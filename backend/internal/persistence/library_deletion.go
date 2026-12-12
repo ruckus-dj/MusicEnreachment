@@ -324,9 +324,8 @@ func (repository *SetupManagerRepository) CaptureLibraryDeletionPreview(
 	return preview, witnesses, err
 }
 
-// FindLibraryDeletionConfirmation resolves a prior confirmation result under
-// the exclusive source-fingerprint mutation gate, without reading the release
-// or acquiring the output-configuration gate.
+// FindLibraryDeletionConfirmation resolves a prior confirmation result without
+// reading the release or acquiring the output-configuration gate.
 func (repository *SetupManagerRepository) FindLibraryDeletionConfirmation(
 	ctx context.Context,
 	operationID uuid.UUID,
@@ -338,8 +337,8 @@ func (repository *SetupManagerRepository) FindLibraryDeletionConfirmation(
 	}
 	var existing *Operation
 	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("find library deletion confirmation: lock source mutation gate: %w", err)
+		if err := lockLibraryDeletionConfirmation(ctx, tx, operationID); err != nil {
+			return err
 		}
 		operation, err := findLibraryDeletionConfirmationTx(ctx, tx, operationID, confirmationDigest)
 		if err != nil {
@@ -352,6 +351,15 @@ func (repository *SetupManagerRepository) FindLibraryDeletionConfirmation(
 		return nil, err
 	}
 	return existing, nil
+}
+
+// A row lock cannot protect the absence of an operation while its original
+// confirmation is settling. Fence lookup and insertion by confirmation ID.
+func lockLibraryDeletionConfirmation(ctx context.Context, tx bun.Tx, id uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(?, 0))`, "library-deletion-confirmation:"+id.String()); err != nil {
+		return fmt.Errorf("lock library deletion confirmation: %w", err)
+	}
+	return nil
 }
 
 func findLibraryDeletionConfirmationTx(ctx context.Context, tx bun.Tx, operationID uuid.UUID, confirmationDigest string) (*Operation, error) {
@@ -661,63 +669,154 @@ func readLibraryDeletionOrphanIdentities(ctx context.Context, tx bun.IDB, depend
 	return nil
 }
 
-func lockLibraryDeletionDependencies(ctx context.Context, tx bun.IDB, dependency libraryDeletionDependencies) error {
-	if len(dependency.CandidateTrackIDs) > 0 {
-		var locked []uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM local_track WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(dependency.CandidateTrackIDs)).Scan(ctx, &locked); err != nil {
-			return fmt.Errorf("lock library deletion candidate tracks: %w", err)
+// Lock releases, the selected artist, tracks and recordings before positions,
+// then guard the other child rows. In particular, two different releases
+// sharing a recording must contend on the recording before either locks any of
+// its positions (including survivors outside the deletion). Each set is ordered
+// by its row key. The caller must then re-read and compare the confirmed scope;
+// rows missing from these lock queries are not permission to widen the scope.
+func lockLibraryDeletionCatalog(ctx context.Context, tx bun.Tx, scope LibraryDeletionScope, dependency libraryDeletionDependencies) error {
+	targetReleases := scope.ArtistReleaseIDs
+	releases := scope.ArtistReferenceReleaseIDs
+	trackIDs, recordingIDs := dependency.CandidateTrackIDs, dependency.CandidateRecordingIDs
+	artistScope := scope.Kind == "artist"
+	if !artistScope {
+		releases = []uuid.UUID{scope.ReleaseID}
+		if scope.Kind == "release" {
+			targetReleases = releases
 		}
-		if len(locked) != len(dependency.CandidateTrackIDs) {
-			return ErrLibraryDeletionConflict
+	} else {
+		// A surviving credit also makes the credited owner's position links
+		// part of the artist's reference-release proof.
+		trackSet := make(map[uuid.UUID]struct{}, len(trackIDs))
+		recordingSet := make(map[uuid.UUID]struct{}, len(recordingIDs))
+		for _, id := range trackIDs {
+			trackSet[id] = struct{}{}
+		}
+		for _, id := range recordingIDs {
+			recordingSet[id] = struct{}{}
+		}
+		for _, raw := range dependency.ArtistReferenceProofs {
+			var reference libraryArtistReference
+			if err := decodeStrictJSON(raw, &reference); err != nil {
+				return fmt.Errorf("decode library deletion artist reference: %w", err)
+			}
+			switch reference.Kind {
+			case "track":
+				trackSet[reference.OwnerID] = struct{}{}
+			case "recording":
+				recordingSet[reference.OwnerID] = struct{}{}
+			}
+		}
+		trackIDs, recordingIDs = sortedUUIDSet(trackSet), sortedUUIDSet(recordingSet)
+	}
+	lock := func(label, query string, args ...any) error {
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("lock library deletion %s: %w", label, err)
+		}
+		return nil
+	}
+	if len(releases) > 0 {
+		query := `SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`
+		if scope.Kind == "publication" {
+			query = `SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR KEY SHARE`
+		}
+		if err := lock("releases", query, bun.List(releases)); err != nil {
+			return err
 		}
 	}
-	if len(dependency.CandidateRecordingIDs) > 0 {
-		var locked []uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM local_recording WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(dependency.CandidateRecordingIDs)).Scan(ctx, &locked); err != nil {
-			return fmt.Errorf("lock library deletion candidate recordings: %w", err)
-		}
-		if len(locked) != len(dependency.CandidateRecordingIDs) {
-			return ErrLibraryDeletionConflict
+	if artistScope {
+		if err := lock("artist", `SELECT id FROM local_artist WHERE id=? FOR UPDATE`, scope.ArtistID); err != nil {
+			return err
 		}
 	}
-	if len(dependency.CandidateTrackIDs) > 0 || len(dependency.CandidateRecordingIDs) > 0 {
-		conditions := make([]string, 0, 2)
-		args := make([]any, 0, 2)
-		if len(dependency.CandidateTrackIDs) > 0 {
-			conditions = append(conditions, `track_id IN (?)`)
-			args = append(args, bun.List(dependency.CandidateTrackIDs))
+	if len(trackIDs) > 0 {
+		if err := lock("tracks", `SELECT id FROM local_track WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(trackIDs)); err != nil {
+			return err
 		}
-		if len(dependency.CandidateRecordingIDs) > 0 {
-			conditions = append(conditions, `recording_id IN (?)`)
-			args = append(args, bun.List(dependency.CandidateRecordingIDs))
+	}
+	if len(recordingIDs) > 0 {
+		if err := lock("recordings", `SELECT id FROM local_recording WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(recordingIDs)); err != nil {
+			return err
 		}
-		query := `SELECT id FROM release_track WHERE ` + strings.Join(conditions, ` OR `) + ` ORDER BY id FOR UPDATE`
-		var locked []uuid.UUID
-		if err := tx.NewRaw(query, args...).Scan(ctx, &locked); err != nil {
-			return fmt.Errorf("lock library deletion position references: %w", err)
+	}
+	var positions []string
+	var args []any
+	add := func(condition string, arg any) {
+		positions = append(positions, condition)
+		args = append(args, arg)
+	}
+	if len(scope.PublicationIDs) > 0 {
+		add(`id IN (?)`, bun.List(scope.PublicationIDs))
+	}
+	if len(trackIDs) > 0 {
+		add(`track_id IN (?)`, bun.List(trackIDs))
+	}
+	if len(recordingIDs) > 0 {
+		add(`recording_id IN (?)`, bun.List(recordingIDs))
+	}
+	if artistScope {
+		add(`primary_artist_id=?`, scope.ArtistID)
+	}
+	if len(positions) > 0 {
+		if err := lock("positions", `SELECT id FROM release_track WHERE `+strings.Join(positions, ` OR `)+` ORDER BY id FOR UPDATE`, args...); err != nil {
+			return err
+		}
+	}
+	// A parent's lock protects against new FK references, but in-place changes
+	// and detachments of existing children also change the dependency proof.
+	if len(targetReleases) > 0 {
+		if err := lock("release media", `SELECT id FROM release_medium WHERE release_id IN (?) ORDER BY id FOR UPDATE`, bun.List(targetReleases)); err != nil {
+			return err
+		}
+		if err := lock("release bindings", `SELECT local_release_id FROM provider_local_release WHERE local_release_id IN (?) ORDER BY provider_id,provider_release_id FOR UPDATE`, bun.List(targetReleases)); err != nil {
+			return err
+		}
+		if err := lock("release covers", `SELECT release_id FROM release_publication_cover WHERE release_id IN (?) ORDER BY release_id FOR UPDATE`, bun.List(targetReleases)); err != nil {
+			return err
+		}
+		if err := lock("manual receipts", `SELECT request_id FROM manual_matching_receipt WHERE original_local_release_id IN (?) ORDER BY request_id FOR UPDATE`, bun.List(targetReleases)); err != nil {
+			return err
+		}
+	}
+	// Use a single lock order per credit table, including an artist's surviving
+	// credits, rather than locking those in a separate pass.
+	for _, credit := range []struct {
+		table, owner string
+		ids          []uuid.UUID
+	}{
+		{"release_artist", "release_id", targetReleases},
+		{"track_artist", "track_id", dependency.OrphanTrackIDs},
+		{"recording_artist", "recording_id", dependency.OrphanRecordingIDs},
+	} {
+		var predicates []string
+		var creditArgs []any
+		if len(credit.ids) > 0 {
+			predicates = append(predicates, credit.owner+` IN (?)`)
+			creditArgs = append(creditArgs, bun.List(credit.ids))
+		}
+		if artistScope {
+			predicates = append(predicates, `artist_id=?`)
+			creditArgs = append(creditArgs, scope.ArtistID)
+		}
+		if len(predicates) > 0 {
+			query := `SELECT position FROM ` + credit.table + ` WHERE ` + strings.Join(predicates, ` OR `) + ` ORDER BY ` + credit.owner + `,position FOR UPDATE`
+			if err := lock(credit.table, query, creditArgs...); err != nil {
+				return err
+			}
 		}
 	}
 	if len(dependency.OrphanTrackIDs) > 0 {
-		var mappingIDs, sourceIDs []uuid.UUID
-		var creditPositions []int
-		if err := tx.NewRaw(`SELECT provider_track_id FROM provider_local_track WHERE local_track_id IN (?) ORDER BY provider_id,provider_track_id FOR UPDATE`, bun.List(dependency.OrphanTrackIDs)).Scan(ctx, &mappingIDs); err != nil {
-			return fmt.Errorf("lock library deletion track mappings: %w", err)
+		if err := lock("track bindings", `SELECT provider_track_id FROM provider_local_track WHERE local_track_id IN (?) ORDER BY provider_id,provider_track_id FOR UPDATE`, bun.List(dependency.OrphanTrackIDs)); err != nil {
+			return err
 		}
-		if err := tx.NewRaw(`SELECT position FROM track_artist WHERE track_id IN (?) ORDER BY track_id,position FOR UPDATE`, bun.List(dependency.OrphanTrackIDs)).Scan(ctx, &creditPositions); err != nil {
-			return fmt.Errorf("lock library deletion track credits: %w", err)
-		}
-		if err := tx.NewRaw(`SELECT id FROM track_source WHERE track_id IN (?) ORDER BY id FOR UPDATE`, bun.List(dependency.OrphanTrackIDs)).Scan(ctx, &sourceIDs); err != nil {
-			return fmt.Errorf("lock library deletion track sources: %w", err)
+		if err := lock("track sources", `SELECT id FROM track_source WHERE track_id IN (?) ORDER BY id FOR UPDATE`, bun.List(dependency.OrphanTrackIDs)); err != nil {
+			return err
 		}
 	}
 	if len(dependency.OrphanRecordingIDs) > 0 {
-		var mappingIDs []uuid.UUID
-		var creditPositions []int
-		if err := tx.NewRaw(`SELECT provider_recording_id FROM provider_local_recording WHERE local_recording_id IN (?) ORDER BY provider_id,provider_recording_id FOR UPDATE`, bun.List(dependency.OrphanRecordingIDs)).Scan(ctx, &mappingIDs); err != nil {
-			return fmt.Errorf("lock library deletion recording mappings: %w", err)
-		}
-		if err := tx.NewRaw(`SELECT position FROM recording_artist WHERE recording_id IN (?) ORDER BY recording_id,position FOR UPDATE`, bun.List(dependency.OrphanRecordingIDs)).Scan(ctx, &creditPositions); err != nil {
-			return fmt.Errorf("lock library deletion recording credits: %w", err)
+		if err := lock("recording bindings", `SELECT provider_recording_id FROM provider_local_recording WHERE local_recording_id IN (?) ORDER BY provider_id,provider_recording_id FOR UPDATE`, bun.List(dependency.OrphanRecordingIDs)); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -808,8 +907,8 @@ func (repository *SetupManagerRepository) AdmitLibraryDeletionOperation(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("admit library deletion: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("admit library deletion: lock source mutations: %w", err)
+		if err := lockLibraryDeletionConfirmation(ctx, tx, operationID); err != nil {
+			return err
 		}
 		existing, err := findLibraryDeletionConfirmationTx(ctx, tx, operationID, confirmationDigest)
 		if err != nil {
@@ -825,43 +924,21 @@ func (repository *SetupManagerRepository) AdmitLibraryDeletionOperation(
 		if !expiresAt.After(time.Now()) {
 			return errors.New("library deletion preview confirmation expired")
 		}
-		var releaseID uuid.UUID
-		if preview.Scope.Kind == "artist" {
-			if len(preview.Scope.ArtistReferenceReleaseIDs) > 0 {
-				var lockedReleases []uuid.UUID
-				if err := tx.NewRaw(`SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(preview.Scope.ArtistReferenceReleaseIDs)).Scan(ctx, &lockedReleases); err != nil {
-					return fmt.Errorf("admit library deletion: lock artist releases: %w", err)
-				}
-				if !slices.Equal(lockedReleases, preview.Scope.ArtistReferenceReleaseIDs) {
-					return ErrLibraryDeletionConflict
-				}
-			}
-			if err := lockLibraryDeletionArtistReferences(ctx, tx, preview.Scope.ArtistID); err != nil {
-				return fmt.Errorf("admit library deletion: lock artist references: %w", err)
-			}
-		} else if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE`, preview.Scope.ReleaseID).Scan(ctx, &releaseID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrLibraryReleaseNotFound
-			}
-			return fmt.Errorf("admit library deletion: lock release: %w", err)
+		dependencyDigest, err := libraryDeletionDependencyDigest(preview.dependencies)
+		if err != nil {
+			return fmt.Errorf("admit library deletion: verify dependency witness: %w", err)
 		}
-		var lockedPositions []uuid.UUID
-		positionQuery := `SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR UPDATE`
-		positionArgs := []any{releaseID}
-		if preview.Scope.Kind == "artist" {
-			if len(preview.Scope.ArtistReleaseIDs) > 0 {
-				positionQuery = `SELECT id FROM release_track WHERE release_id IN (?) ORDER BY id FOR UPDATE`
-				positionArgs = []any{bun.List(preview.Scope.ArtistReleaseIDs)}
-			} else {
-				positionQuery = `SELECT id FROM release_track WHERE false FOR UPDATE`
-				positionArgs = nil
-			}
-		} else if preview.Scope.Kind == "publication" && len(preview.Scope.PublicationIDs) == 1 {
-			positionQuery = `SELECT id FROM release_track WHERE release_id=? AND id=? ORDER BY id FOR UPDATE`
-			positionArgs = append(positionArgs, preview.Scope.PublicationIDs[0])
+		if dependencyDigest != preview.Scope.DependencyDigest {
+			return ErrLibraryDeletionConflict
 		}
-		if err := tx.NewRaw(positionQuery, positionArgs...).Scan(ctx, &lockedPositions); err != nil {
-			return fmt.Errorf("admit library deletion: lock release positions: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("admit library deletion: lock source compatibility: %w", err)
+		}
+		if _, err := lockLibraryDeletionEpoch(ctx, tx); err != nil {
+			return fmt.Errorf("admit library deletion: %w", err)
+		}
+		if err := lockLibraryDeletionCatalog(ctx, tx, preview.Scope, preview.dependencies); err != nil {
+			return err
 		}
 		var positionID uuid.UUID
 		if preview.Scope.Kind == "publication" && len(preview.Scope.PublicationIDs) == 1 {
@@ -875,23 +952,7 @@ func (repository *SetupManagerRepository) AdmitLibraryDeletionOperation(
 		if err != nil {
 			return err
 		}
-		if err := lockLibraryDeletionDependencies(ctx, tx, current.dependencies); err != nil {
-			return fmt.Errorf("admit library deletion: lock dependency witness: %w", err)
-		}
-		if preview.Scope.Kind == "artist" {
-			var artistID uuid.UUID
-			if err := tx.NewRaw(`SELECT id FROM local_artist WHERE id=? AND catalog_visible IS TRUE FOR UPDATE`, preview.Scope.ArtistID).Scan(ctx, &artistID); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return ErrLibraryReleaseNotFound
-				}
-				return fmt.Errorf("admit library deletion: lock artist: %w", err)
-			}
-		}
-		current, err = readLibraryDeletionPreview(ctx, tx, preview.Scope.Kind, selectorID, positionID)
-		if err != nil {
-			return err
-		}
-		if current.ScopeDigest != preview.ScopeDigest || current.Scope.Kind != preview.Scope.Kind || current.Scope.ReleaseID != preview.Scope.ReleaseID || len(current.Blockers) != 0 || !slices.Equal(current.PositionIDs, lockedPositions) {
+		if current.ScopeDigest != preview.ScopeDigest || !sameLibraryDeletionScope(current.Scope, preview.Scope) || len(current.Blockers) != 0 {
 			return ErrLibraryDeletionConflict
 		}
 		if len(current.Publications) != len(ownershipWitnesses) {
@@ -972,10 +1033,10 @@ func (repository *SetupManagerRepository) ClaimLibraryDeletionDelivery(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("claim library deletion delivery: acquire output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("claim library deletion delivery: lock source mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("claim library deletion delivery: lock source compatibility: %w", err)
 		}
-		snapshot, operation, epoch, positions, live, err := lockLibraryDeletionScope(ctx, tx, guard, "claim library deletion delivery")
+		snapshot, operation, epoch, live, err := lockLibraryDeletionScope(ctx, tx, guard, "claim library deletion delivery")
 		if err != nil || !live {
 			return err
 		}
@@ -1111,7 +1172,7 @@ func (repository *SetupManagerRepository) ClaimLibraryDeletionDelivery(
 			}
 		}
 		if operation.State == "queued" {
-			if err := validateLibraryDeletionFrozenScope(ctx, tx, snapshot, epoch, positions); err != nil {
+			if err := validateLibraryDeletionFrozenScope(ctx, tx, snapshot, epoch); err != nil {
 				if !errors.Is(err, ErrLibraryDeletionConflict) && !errors.Is(err, ErrLibraryDeletionBlocked) {
 					return fmt.Errorf("claim library deletion delivery: verify frozen scope: %w", err)
 				}
@@ -1163,96 +1224,72 @@ func libraryDeletionClaimMatches(claim PublicationExecutionClaim, guard LibraryD
 		claim.DeliveryToken == guard.DeliveryToken
 }
 
+// Keep compatibility with legacy namespace transitions taking an exclusive
+// epoch lock before position locks, without serializing scoped deletions.
+func lockLibraryDeletionEpoch(ctx context.Context, tx bun.Tx) (uuid.UUID, error) {
+	var epoch uuid.UUID
+	err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("lock shared library deletion epoch: %w", err)
+	}
+	return epoch, nil
+}
+
 func lockLibraryDeletionScope(
 	ctx context.Context,
 	tx bun.Tx,
 	guard LibraryDeletionDeliveryGuard,
 	action string,
-) (LibraryDeletionOperationSnapshot, *Operation, uuid.UUID, []uuid.UUID, bool, error) {
+) (LibraryDeletionOperationSnapshot, *Operation, uuid.UUID, bool, error) {
 	var empty LibraryDeletionOperationSnapshot
 	var zeroEpoch uuid.UUID
 	var riverID int64
 	var raw []byte
 	if err := tx.NewRaw(`SELECT river_job_id,input_snapshot FROM operation WHERE id=?`, guard.OperationID).Scan(ctx, &riverID, &raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return empty, nil, zeroEpoch, nil, false, nil
+			return empty, nil, zeroEpoch, false, nil
 		}
-		return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: read operation scope: %w", action, err)
+		return empty, nil, zeroEpoch, false, fmt.Errorf("%s: read operation scope: %w", action, err)
 	}
 	if riverID != guard.RiverJobID {
-		return empty, nil, zeroEpoch, nil, false, nil
+		return empty, nil, zeroEpoch, false, nil
 	}
 	var snapshot LibraryDeletionOperationSnapshot
 	if err := decodeStrictJSON(raw, &snapshot); err != nil {
-		return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: decode operation scope: %w", action, err)
+		return empty, nil, zeroEpoch, false, fmt.Errorf("%s: decode operation scope: %w", action, err)
 	}
 	if err := validateLibraryDeletionSnapshot(snapshot); err != nil {
-		return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: validate operation scope: %w", action, err)
+		return empty, nil, zeroEpoch, false, fmt.Errorf("%s: validate operation scope: %w", action, err)
 	}
-	var epoch uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+	epoch, err := lockLibraryDeletionEpoch(ctx, tx)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return empty, nil, zeroEpoch, nil, false, nil
+			return empty, nil, zeroEpoch, false, nil
 		}
-		return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: lock output epoch: %w", action, err)
+		return empty, nil, zeroEpoch, false, fmt.Errorf("%s: %w", action, err)
 	}
-	var positions []uuid.UUID
-	if snapshot.Scope.Kind == "artist" {
-		var lockedReleases []uuid.UUID
-		if len(snapshot.Scope.ArtistReferenceReleaseIDs) > 0 {
-			if err := tx.NewRaw(`SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(snapshot.Scope.ArtistReferenceReleaseIDs)).Scan(ctx, &lockedReleases); err != nil {
-				return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: lock artist releases: %w", action, err)
-			}
-		}
-		if err := lockLibraryDeletionArtistReferences(ctx, tx, snapshot.Scope.ArtistID); err != nil {
-			return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: lock artist references: %w", action, err)
-		}
-		if len(snapshot.Scope.ArtistReleaseIDs) > 0 {
-			if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id IN (?) ORDER BY id FOR UPDATE`, bun.List(snapshot.Scope.ArtistReleaseIDs)).Scan(ctx, &positions); err != nil {
-				return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: lock artist positions: %w", action, err)
-			}
-		}
-		var artistID uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM local_artist WHERE id=? FOR UPDATE`, snapshot.Scope.ArtistID).Scan(ctx, &artistID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return empty, nil, zeroEpoch, nil, false, nil
-			}
-			return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: lock artist: %w", action, err)
-		}
-	} else {
-		var releaseID uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE`, snapshot.Scope.ReleaseID).Scan(ctx, &releaseID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return empty, nil, zeroEpoch, nil, false, nil
-			}
-			return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: lock release: %w", action, err)
-		}
-		positionQuery := `SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR UPDATE`
-		positionArgs := []any{releaseID}
-		if snapshot.Scope.Kind == "publication" {
-			positionQuery = `SELECT id FROM release_track WHERE release_id=? AND id=? ORDER BY id FOR UPDATE`
-			positionArgs = append(positionArgs, snapshot.Scope.PublicationIDs[0])
-		}
-		if err := tx.NewRaw(positionQuery, positionArgs...).Scan(ctx, &positions); err != nil {
-			return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: lock release positions: %w", action, err)
-		}
+	if err := lockLibraryDeletionCatalog(ctx, tx, snapshot.Scope, snapshot.Dependencies); err != nil {
+		return empty, nil, zeroEpoch, false, fmt.Errorf("%s: %w", action, err)
 	}
 	operation := new(Operation)
 	if err := tx.NewSelect().Model(operation).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return empty, nil, zeroEpoch, nil, false, nil
+			return empty, nil, zeroEpoch, false, nil
 		}
-		return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: lock operation: %w", action, err)
+		return empty, nil, zeroEpoch, false, fmt.Errorf("%s: lock operation: %w", action, err)
 	}
 	var latest LibraryDeletionOperationSnapshot
 	if err := decodeStrictJSON(operation.InputSnapshot, &latest); err != nil {
-		return empty, nil, zeroEpoch, nil, false, fmt.Errorf("%s: decode locked operation scope: %w", action, err)
+		return empty, nil, zeroEpoch, false, fmt.Errorf("%s: decode locked operation scope: %w", action, err)
 	}
 	if operation.Kind != LibraryDeletionOperationKind || operation.Attempt != guard.ApplicationAttempt || operation.RiverJobID == nil || *operation.RiverJobID != guard.RiverJobID ||
 		latest.ScopeDigest != snapshot.ScopeDigest || !sameLibraryDeletionScope(latest.Scope, snapshot.Scope) {
-		return empty, nil, zeroEpoch, nil, false, nil
+		return empty, nil, zeroEpoch, false, nil
 	}
-	return latest, operation, epoch, positions, true, nil
+	if err := validateLibraryDeletionSnapshot(latest); err != nil {
+		return empty, nil, zeroEpoch, false, fmt.Errorf("%s: validate locked operation scope: %w", action, err)
+	}
+	return latest, operation, epoch, true, nil
 }
 
 func validateLibraryDeletionSnapshot(snapshot LibraryDeletionOperationSnapshot) error {
@@ -1405,13 +1442,7 @@ func sameLibraryDeletionScope(left, right LibraryDeletionScope) bool {
 	return leftErr == nil && rightErr == nil && bytes.Equal(leftJSON, rightJSON)
 }
 
-func validateLibraryDeletionFrozenScope(ctx context.Context, tx bun.IDB, snapshot LibraryDeletionOperationSnapshot, epoch uuid.UUID, positions []uuid.UUID) error {
-	if !slices.Equal(positions, snapshot.Scope.PublicationIDs) {
-		return ErrLibraryDeletionConflict
-	}
-	if err := lockLibraryDeletionDependencies(ctx, tx, snapshot.Dependencies); err != nil {
-		return fmt.Errorf("lock frozen library deletion dependencies: %w", err)
-	}
+func validateLibraryDeletionFrozenScope(ctx context.Context, tx bun.IDB, snapshot LibraryDeletionOperationSnapshot, epoch uuid.UUID) error {
 	selectorID := snapshot.Scope.ReleaseID
 	if snapshot.Scope.Kind == "artist" {
 		selectorID = snapshot.Scope.ArtistID
@@ -1422,6 +1453,9 @@ func validateLibraryDeletionFrozenScope(ctx context.Context, tx bun.IDB, snapsho
 		}
 		return uuid.Nil
 	}())
+	if errors.Is(err, ErrLibraryReleaseNotFound) {
+		return ErrLibraryDeletionConflict
+	}
 	if err != nil {
 		return err
 	}
@@ -1459,10 +1493,10 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("settle library deletion publication: acquire output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("settle library deletion publication: lock source mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("settle library deletion publication: lock source compatibility: %w", err)
 		}
-		snapshot, operation, epoch, positions, live, err := lockLibraryDeletionScope(ctx, tx, guard, "settle library deletion publication")
+		snapshot, operation, epoch, live, err := lockLibraryDeletionScope(ctx, tx, guard, "settle library deletion publication")
 		if err != nil || !live {
 			return err
 		}
@@ -1481,7 +1515,7 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 			}
 			return err
 		}
-		if err := validateLibraryDeletionFrozenScope(ctx, tx, snapshot, epoch, positions); err != nil {
+		if err := validateLibraryDeletionFrozenScope(ctx, tx, snapshot, epoch); err != nil {
 			return err
 		}
 		if !slices.Contains(snapshot.Scope.PublicationIDs, positionID) {
@@ -1516,35 +1550,54 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 		if current.Epoch != epoch || !frozen.matchesCurrent(current) {
 			return ErrLibraryDeletionConflict
 		}
+		// In a cross-position install, the CURRENT row at this path still
+		// belongs to the predecessor until Finish. A SQL delete fence alone
+		// would be too late: the native removal callback runs first.
+		var nativeInstallPending bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM publication_ordinary_install_permit WHERE epoch=?
+			AND (position_id=? OR predecessor_position_id=? OR relative_path=? OR predecessor_relative_path=?)
+		)`, current.Epoch, current.PositionID, current.PositionID, current.RelativePath, current.RelativePath).Scan(ctx, &nativeInstallPending); err != nil {
+			return fmt.Errorf("settle library deletion publication: check native install permit: %w", err)
+		}
+		if nativeInstallPending {
+			return ErrOrdinaryPublicationInstallPending
+		}
 		if err := validateLibraryDeletionPositionAuthority(ctx, tx, current); err != nil {
 			return err
 		}
-		var fileClaimID uuid.UUID
-		err = tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
-			JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
-			WHERE c.epoch=? AND c.relative_path=? AND c.node_kind='file' AND c.owner_position_id=?
-			AND r.position_id=? AND r.generation=? FOR UPDATE OF c,r`,
-			current.Epoch, current.RelativePath, current.PositionID, current.PositionID, current.Generation).Scan(ctx, &fileClaimID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrLibraryDeletionConflict
+		// Retirement can delete the last reservation and its claim. Take the
+		// involved claims exclusively in the same canonical order as admission,
+		// not file first and then ancestors (the reverse of admission).
+		var claims []struct {
+			ID           uuid.UUID
+			NodeKind     string
+			RelativePath string
 		}
-		if err != nil {
-			return fmt.Errorf("settle library deletion publication: lock file namespace claim: %w", err)
+		if err := tx.NewRaw(`SELECT c.id,c.node_kind,c.relative_path FROM publication_namespace_claim c
+			JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
+			WHERE r.position_id=? AND r.generation=? AND c.epoch=? AND (
+				(c.node_kind='file' AND c.owner_position_id=?)
+				OR (c.node_kind='dir' AND c.owner_position_id IS NULL))
+			ORDER BY c.canonical_key COLLATE "C" FOR UPDATE OF c,r`, positionID, current.Generation, current.Epoch, positionID).Scan(ctx, &claims); err != nil {
+			return fmt.Errorf("settle library deletion publication: lock namespace claims: %w", err)
+		}
+		targetClaimIDs := make([]uuid.UUID, 0, len(claims))
+		var fileClaims int
+		for _, claim := range claims {
+			targetClaimIDs = append(targetClaimIDs, claim.ID)
+			if claim.NodeKind == "file" && claim.RelativePath == current.RelativePath {
+				fileClaims++
+			}
+		}
+		if fileClaims != 1 {
+			return ErrLibraryDeletionConflict
 		}
 		if err := removeOriginal(ctx, append(json.RawMessage(nil), witness...)); err != nil {
 			return fmt.Errorf("settle library deletion publication: remove original output: %w", err)
 		}
 		if _, err := tx.NewRaw(`DELETE FROM position_source_authority WHERE position_id=? AND publication_epoch=? AND publication_generation=?`, positionID, current.Epoch, current.Generation).Exec(ctx); err != nil {
 			return fmt.Errorf("settle library deletion publication: remove position source authority: %w", err)
-		}
-		var targetClaimIDs []uuid.UUID
-		if err := tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
-			JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
-			WHERE r.position_id=? AND r.generation=? AND c.epoch=? AND (
-				(c.node_kind='file' AND c.owner_position_id=?)
-				OR (c.node_kind='dir' AND c.owner_position_id IS NULL))
-			ORDER BY c.id FOR UPDATE OF c`, positionID, current.Generation, current.Epoch, positionID).Scan(ctx, &targetClaimIDs); err != nil {
-			return fmt.Errorf("settle library deletion publication: lock namespace claims: %w", err)
 		}
 		_, err = tx.NewRaw(`DELETE FROM publication_namespace_reservation r USING publication_namespace_claim c
 			WHERE c.id=r.namespace_claim_id AND r.position_id=? AND r.generation=? AND c.epoch=? AND (
@@ -1609,48 +1662,8 @@ func validateLibraryDeletionPositionAuthority(ctx context.Context, tx bun.IDB, c
 	return nil
 }
 
-func lockAndValidateLibraryDeletionOrphans(ctx context.Context, tx bun.IDB, snapshot LibraryDeletionOperationSnapshot) (LibraryDeletionPreview, error) {
-	selectorID := snapshot.Scope.ReleaseID
-	if snapshot.Scope.Kind == "artist" {
-		selectorID = snapshot.Scope.ArtistID
-	}
-	preview, err := readLibraryDeletionPreview(ctx, tx, snapshot.Scope.Kind, selectorID, uuid.Nil)
-	if err != nil {
-		return LibraryDeletionPreview{}, err
-	}
-	if preview.ScopeDigest != snapshot.ScopeDigest || !sameLibraryDeletionScope(preview.Scope, snapshot.Scope) {
-		return LibraryDeletionPreview{}, ErrLibraryDeletionConflict
-	}
-	if len(preview.orphanTrackIDs) > 0 {
-		var locked []uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM local_track WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(preview.orphanTrackIDs)).Scan(ctx, &locked); err != nil {
-			return LibraryDeletionPreview{}, fmt.Errorf("finalize library deletion: lock orphan tracks: %w", err)
-		}
-		if !slices.Equal(locked, preview.orphanTrackIDs) {
-			return LibraryDeletionPreview{}, ErrLibraryDeletionConflict
-		}
-	}
-	if len(preview.RecordingIDs) > 0 {
-		var locked []uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM local_recording WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(preview.RecordingIDs)).Scan(ctx, &locked); err != nil {
-			return LibraryDeletionPreview{}, fmt.Errorf("finalize library deletion: lock orphan recordings: %w", err)
-		}
-		if !slices.Equal(locked, preview.RecordingIDs) {
-			return LibraryDeletionPreview{}, ErrLibraryDeletionConflict
-		}
-	}
-	current, err := readLibraryDeletionPreview(ctx, tx, snapshot.Scope.Kind, selectorID, uuid.Nil)
-	if err != nil {
-		return LibraryDeletionPreview{}, err
-	}
-	if current.ScopeDigest != snapshot.ScopeDigest || !sameLibraryDeletionScope(current.Scope, snapshot.Scope) {
-		return LibraryDeletionPreview{}, ErrLibraryDeletionConflict
-	}
-	return current, nil
-}
-
-func deleteLibraryDeletionOrphans(ctx context.Context, tx bun.IDB, preview LibraryDeletionPreview) error {
-	if len(preview.orphanTrackIDs) > 0 {
+func deleteLibraryDeletionOrphans(ctx context.Context, tx bun.IDB, dependency libraryDeletionDependencies) error {
+	if len(dependency.OrphanTrackIDs) > 0 {
 		for _, statement := range []struct {
 			sql  string
 			name string
@@ -1662,12 +1675,12 @@ func deleteLibraryDeletionOrphans(ctx context.Context, tx bun.IDB, preview Libra
 			{`DELETE FROM track_source WHERE track_id IN (?)`, "orphan track source associations"},
 			{`DELETE FROM local_track WHERE id IN (?)`, "orphan tracks"},
 		} {
-			if _, err := tx.NewRaw(statement.sql, bun.List(preview.orphanTrackIDs)).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(statement.sql, bun.List(dependency.OrphanTrackIDs)).Exec(ctx); err != nil {
 				return fmt.Errorf("finalize library deletion: delete %s: %w", statement.name, err)
 			}
 		}
 	}
-	if len(preview.RecordingIDs) > 0 {
+	if len(dependency.OrphanRecordingIDs) > 0 {
 		for _, statement := range []struct {
 			sql  string
 			name string
@@ -1676,7 +1689,7 @@ func deleteLibraryDeletionOrphans(ctx context.Context, tx bun.IDB, preview Libra
 			{`DELETE FROM recording_artist WHERE recording_id IN (?)`, "orphan recording credits"},
 			{`DELETE FROM local_recording WHERE id IN (?)`, "orphan recordings"},
 		} {
-			if _, err := tx.NewRaw(statement.sql, bun.List(preview.RecordingIDs)).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(statement.sql, bun.List(dependency.OrphanRecordingIDs)).Exec(ctx); err != nil {
 				return fmt.Errorf("finalize library deletion: delete %s: %w", statement.name, err)
 			}
 		}
@@ -1721,10 +1734,10 @@ func (repository *SetupManagerRepository) FinalizeLibraryDeletion(ctx context.Co
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("finalize library deletion: acquire output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("finalize library deletion: lock source mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("finalize library deletion: lock source compatibility: %w", err)
 		}
-		snapshot, operation, epoch, positions, live, err := lockLibraryDeletionScope(ctx, tx, guard, "finalize library deletion")
+		snapshot, operation, epoch, live, err := lockLibraryDeletionScope(ctx, tx, guard, "finalize library deletion")
 		if err != nil || !live {
 			return err
 		}
@@ -1746,7 +1759,7 @@ func (repository *SetupManagerRepository) FinalizeLibraryDeletion(ctx context.Co
 		if len(snapshot.ResidualPublicationIDs) != 0 {
 			return nil
 		}
-		if err := validateLibraryDeletionFrozenScope(ctx, tx, snapshot, epoch, positions); err != nil {
+		if err := validateLibraryDeletionFrozenScope(ctx, tx, snapshot, epoch); err != nil {
 			return err
 		}
 		var publications int
@@ -1757,13 +1770,6 @@ func (repository *SetupManagerRepository) FinalizeLibraryDeletion(ctx context.Co
 		}
 		if publications != 0 {
 			return ErrLibraryDeletionConflict
-		}
-		var deletionPreview LibraryDeletionPreview
-		if snapshot.Scope.Kind == "release" || snapshot.Scope.Kind == "artist" {
-			deletionPreview, err = lockAndValidateLibraryDeletionOrphans(ctx, tx, snapshot)
-			if err != nil {
-				return err
-			}
 		}
 		targetReleaseIDs := []uuid.UUID{}
 		switch snapshot.Scope.Kind {
@@ -1839,7 +1845,7 @@ func (repository *SetupManagerRepository) FinalizeLibraryDeletion(ctx context.Co
 			}
 		}
 		if len(targetReleaseIDs) > 0 {
-			if err := deleteLibraryDeletionOrphans(ctx, tx, deletionPreview); err != nil {
+			if err := deleteLibraryDeletionOrphans(ctx, tx, snapshot.Dependencies); err != nil {
 				return err
 			}
 		}

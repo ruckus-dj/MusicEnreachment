@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 // PublicationDeliveryExecutor owns the complete guarded execution lifecycle.
@@ -27,7 +30,7 @@ type publicationOperationNotifier interface {
 }
 
 // PublicationWorker dispatches the source-free River identity to the service
-// executor; it must not perform settlement or retries independently.
+// executor, which owns settlement and decides whether contention can be retried.
 type PublicationWorker struct {
 	river.WorkerDefaults[publication.TrackArgs]
 	executor   PublicationDeliveryExecutor
@@ -59,6 +62,13 @@ func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[public
 		worker.operations.Notify(job.Args.OperationID)
 	}
 	if err != nil {
+		// Only the executor's standalone proof of claim return allows a short
+		// retry, not a contention cause nested in a joined cleanup failure.
+		if _, retry := err.(*service.CurrentFirstPublicationRetryError); retry &&
+			job.Queue == publication.PreparationQueue && ctx.Err() == nil {
+			delay := time.Second + rand.N(time.Second)
+			return snoozeDelivery(delay, err)
+		}
 		// River recognizes a snooze through the error chain, but returning the
 		// sentinel unchanged keeps preparation's deliberate waiting distinct from
 		// a failed delivery.

@@ -299,9 +299,6 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 		return nil, fmt.Errorf("admit first publication: missing planner")
 	}
 	currentAlbum := hook.automaticAlbumPosition != nil && hook.automaticAlbumPosition.CurrentData
-	if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, hook.sourceSelection != nil, "admit first publication"); err != nil {
-		return nil, err
-	}
 	if hook.receipt != nil {
 		if request.Source == nil {
 			return nil, fmt.Errorf("admit first publication: matching receipt requires an explicit source: %w", ErrPublicationAdmissionConflict)
@@ -311,17 +308,6 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 		}
 	}
 	if hook.automaticAlbum != nil {
-		if hook.automaticAlbumPosition != nil {
-			// Admission consumes the position in this transaction. Acquire
-			// the write lock before taking any shared reads of the grant.
-			row, _, err := lockAutomaticAlbumPrerequisites(ctx, tx, hook.automaticAlbum.ApplyOperationID, hook.automaticAlbum.Delivery)
-			if err != nil {
-				return nil, err
-			}
-			if row == nil {
-				return nil, ErrPublicationAdmissionConflict
-			}
-		}
 		if err := validatePublicationAutoAlbum(ctx, tx, request, hook.automaticAlbum); err != nil {
 			return nil, err
 		}
@@ -341,7 +327,7 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 		}
 	}
 	var snapshot FirstPublicationAdmissionSnapshot
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, &snapshot.Context); err != nil {
+	if err := readGuardedFirstPublicationContext(ctx, tx, request.ExpectedReleaseID, request.PositionID, &snapshot.Context); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("admit first publication: context changed: %w", ErrPublicationAdmissionConflict)
 		}
@@ -437,39 +423,6 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 	coverInput := authoritativeCoverInput
 	hook.coverInput = &coverInput
 	return manifest, nil
-}
-
-func lockFirstPublicationAdmissionReadGuards(ctx context.Context, tx bun.Tx, sourceSelection bool, errorContext string) error {
-	// Provider refresh writes accepted source evidence before updating the shared
-	// provider graph. Acquire these guards before the provider/artist guards below
-	// so admission and refresh use the same source-before-graph lock order.
-	providerSourceTables := []string{
-		"provider_source",
-		"provider_source_entity",
-		"provider_release",
-		"provider_local_release",
-	}
-	for _, table := range providerSourceTables {
-		if _, err := tx.ExecContext(ctx, "LOCK TABLE "+table+" IN SHARE MODE"); err != nil {
-			return fmt.Errorf("%s: guard %s: %w", errorContext, table, err)
-		}
-	}
-	tables := []string{
-		"app_setting", "local_artist", "local_recording", "local_release", "local_track", "media_metadata_result", "media_variant", "release_publication_cover",
-		"provider", "provider_artist", "provider_local_artist", "publication_namespace_claim", "publication_namespace_reservation", "release_artist", "release_track",
-		"source_analysis_step", "source_analysis_work", "source_location", "source_root", "source_work_variant_identity",
-		"tool_installation", "track_artist", "track_source",
-	}
-	for _, table := range tables {
-		mode := "SHARE"
-		if table == "track_source" && sourceSelection {
-			mode = "SHARE ROW EXCLUSIVE"
-		}
-		if _, err := tx.ExecContext(ctx, "LOCK TABLE "+table+" IN "+mode+" MODE"); err != nil {
-			return fmt.Errorf("%s: guard %s: %w", errorContext, table, err)
-		}
-	}
-	return nil
 }
 
 func validFirstPublicationPreviewDigest(digest string) bool {

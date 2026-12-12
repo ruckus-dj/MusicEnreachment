@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -24,12 +25,20 @@ type PipelineQueueState struct {
 	Running []PipelineQueueRunning
 }
 
+// PipelineQueueSnapshot reads active and detached deliveries at one committed
+// point in time. A job that settles during the read cannot appear on both sides.
+type PipelineQueueSnapshot struct {
+	Queues             []PipelineQueueState
+	DetachedDeliveries []PipelineDetachedDelivery
+}
+
 // PipelineQueueRunning names one job holding a pool slot. Operation metadata is
 // empty for periodic, dispatch, and other jobs that own no operation row.
 type PipelineQueueRunning struct {
 	Kind           string
 	JobID          int64
 	Attempt        int
+	AttemptedAt    *time.Time
 	ProviderEpoch  int64
 	OperationID    *uuid.UUID
 	OperationKind  string
@@ -50,11 +59,31 @@ const pipelineRunningDetailLimit = 512
 // identities of jobs holding running slots. It never claims, retries, or writes
 // River rows.
 func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Context, queues []string) ([]PipelineQueueState, error) {
-	if len(queues) == 0 {
-		return []PipelineQueueState{}, nil
-	}
+	snapshot, err := repository.readPipelineQueueSnapshot(ctx, queues, false)
+	return snapshot.Queues, err
+}
+
+func (repository *SetupManagerRepository) ReadPipelineQueueSnapshot(ctx context.Context, queues []string) (PipelineQueueSnapshot, error) {
+	return repository.readPipelineQueueSnapshot(ctx, queues, true)
+}
+
+func (repository *SetupManagerRepository) readPipelineQueueSnapshot(ctx context.Context, queues []string, includeDetached bool) (PipelineQueueSnapshot, error) {
 	states := make([]PipelineQueueState, 0, len(queues))
+	var detached []PipelineDetachedDelivery
+	if len(queues) == 0 && !includeDetached {
+		return PipelineQueueSnapshot{Queues: states}, nil
+	}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		if includeDetached {
+			rows, err := listPipelineDetachedDeliveries(ctx, tx)
+			if err != nil {
+				return err
+			}
+			detached = rows
+		}
+		if len(queues) == 0 {
+			return nil
+		}
 		var counts []struct {
 			Queue string `bun:"queue"`
 			Busy  int    `bun:"busy"`
@@ -62,7 +91,7 @@ func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Co
 		}
 		if err := tx.NewRaw(`SELECT queue,
 				count(*) FILTER (WHERE state='running') AS busy,
-				count(*) FILTER (WHERE state='available') AS ready
+				count(*) FILTER (WHERE state='available' AND scheduled_at <= CURRENT_TIMESTAMP) AS ready
 			FROM river_job
 			WHERE queue IN (?) AND state IN ('running','available')
 			GROUP BY queue`, bun.List(queues)).Scan(ctx, &counts); err != nil {
@@ -86,12 +115,13 @@ func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Co
 			Kind           string         `bun:"kind"`
 			JobID          int64          `bun:"job_id"`
 			Attempt        int            `bun:"attempt"`
+			AttemptedAt    *time.Time     `bun:"attempted_at"`
 			ProviderEpoch  int64          `bun:"provider_epoch"`
 			OperationID    sql.NullString `bun:"operation_id"`
 			OperationKind  sql.NullString `bun:"operation_kind"`
 			OperationState sql.NullString `bun:"operation_state"`
 		}
-		if err := tx.NewRaw(`SELECT job.queue, job.kind, job.id AS job_id, job.attempt, job.args->>'operation_id' AS operation_id,
+		if err := tx.NewRaw(`SELECT job.queue, job.kind, job.id AS job_id, job.attempt, job.attempted_at, job.args->>'operation_id' AS operation_id,
 				op.kind AS operation_kind, op.state AS operation_state, COALESCE(op.provider_execution_epoch, 0) AS provider_epoch
 			FROM river_job job
 			LEFT JOIN operation op ON op.id = CASE
@@ -108,7 +138,9 @@ func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Co
 			if state == nil {
 				continue
 			}
-			entry := PipelineQueueRunning{Kind: job.Kind, JobID: job.JobID, Attempt: job.Attempt, ProviderEpoch: job.ProviderEpoch}
+			entry := PipelineQueueRunning{
+				Kind: job.Kind, JobID: job.JobID, Attempt: job.Attempt, AttemptedAt: job.AttemptedAt, ProviderEpoch: job.ProviderEpoch,
+			}
 			if job.OperationID.Valid {
 				if id, err := uuid.Parse(job.OperationID.String); err == nil {
 					entry.OperationID = &id
@@ -121,9 +153,9 @@ func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Co
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return PipelineQueueSnapshot{}, err
 	}
-	return states, nil
+	return PipelineQueueSnapshot{Queues: states, DetachedDeliveries: detached}, nil
 }
 
 // ListRecentScanPipelineRuns returns a bounded newest-first list of scan

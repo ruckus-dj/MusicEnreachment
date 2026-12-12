@@ -107,6 +107,7 @@ func (service *LibraryPublications) PrepareMatchingRecheckMovedPublication(ctx c
 		InitialLyrics:        initialLyricsAuthorityInput(contextSnapshot),
 		Tools:                append([]persistence.SourceAnalysisToolSelection(nil), tools...),
 	}
+	frozen.Audio.ApprovedAssociationID = &snapshot.SourceAssociationID
 	if err := frozen.Validate(); err != nil {
 		return persistence.PublicationAdmission{}, fmt.Errorf("validate moved publication inputs: %w", err)
 	}

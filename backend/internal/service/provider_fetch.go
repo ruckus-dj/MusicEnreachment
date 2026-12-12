@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
@@ -473,7 +474,9 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		if delay := service.fetchGate.cooldownRemaining(key); delay > 0 && !boundedLookup {
 			// This delivery has not contacted the provider. Keep it retryable
 			// without claiming it or starting a durable TTL failure cooldown.
-			return river.JobSnooze(delay)
+			return providerRetryError{
+				cause: river.JobSnooze(delay), code: "provider_unavailable", safe: "MusicBrainz lookup retry is deferred after a provider failure.",
+			}
 		}
 	}
 	epoch, claimed, err := service.operations.ClaimProviderOperationDelivery(ctx, id, operation.Attempt, jobID)
@@ -824,7 +827,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		}
 		// Returning an error lets River back off and count the retry on this
 		// same job. Do not settle the operation or wake matching yet.
-		return errors.New(retryReason)
+		return musicBrainzRetryError(ctx, err, retryReason)
 	}
 	if err == nil && len(payload) == 0 {
 		err = musicbrainz.ErrEmptyResponse
@@ -858,6 +861,10 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 	stage := "provider_fetch_failed"
 	delivery, tracked := provideractivity.DeliveryFromContext(ctx)
 	activeStage, hasStage := provideractivity.CurrentStage(delivery)
+	if !hasStage {
+		activeStage = provideractivity.FailedStage(ctx)
+		hasStage = activeStage != ""
+	}
 	code, status, safe := musicbrainz.FailureDiagnostic(cause)
 	switch reason := musicbrainz.UnavailableReason(cause); {
 	case reason != "" && ctx.Err() == nil:
@@ -867,46 +874,55 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 		}
 		safe = reason + " Cached data was retained. Retry the operation when MusicBrainz is available."
 	case errors.Is(cause, musicbrainz.ErrLookupAdmissionTimeout):
-		code = "admission_deadline"
-		switch activeStage {
-		case provideractivity.StageWaitingHTTPSlot:
-			code = "http_slot_deadline"
-		case provideractivity.StageWaitingRateLimit:
-			code = "rate_limit_deadline"
-		}
-		safe = musicBrainzLookupAdmissionTimeoutMessage + " Cached data was retained. Retry when provider load is lower."
+		code, safe = musicBrainzAdmissionDiagnostic(activeStage)
+		safe += " Cached data was retained. Retry when provider load is lower."
 	case errors.Is(cause, errMusicBrainzLookupDeadline):
 		code = "retry_window_expired"
 		safe = "The MusicBrainz lookup retry window expired. Cached data was retained. Retry when MusicBrainz is available."
 	case errors.Is(cause, errProviderResultSave):
 		code = "provider_result_save_failed"
 		safe = "The MusicBrainz result could not be saved. Cached data was retained."
+	case errors.Is(cause, context.DeadlineExceeded):
+		switch activeStage {
+		case provideractivity.StageWaitingHTTPSlot, provideractivity.StageWaitingRateLimit:
+			code, safe = musicBrainzAdmissionDiagnostic(activeStage)
+		case provideractivity.StageHTTPRequest:
+			code, safe = "http_deadline", "The MusicBrainz HTTP request timed out."
+		default:
+			code, safe = "deadline_exceeded", "The MusicBrainz lookup exceeded its allowed time."
+		}
+		safe += " Cached data was retained."
 	case errors.Is(cause, errProviderConfigurationChanged):
 		code = "provider_configuration_changed"
 		safe = "MusicBrainz configuration changed before this request could run. Cached data was retained."
 	case errors.Is(cause, ErrInvalidArtistDiscographyEvidence):
 		code = "invalid_response"
 		safe = "MusicBrainz returned inconsistent artist discography data. Cached data was retained."
+	case safe == "" && providerDatabaseFailure(cause):
+		code = "database_error"
+		safe = "The MusicBrainz lookup could not access saved data. Cached data was retained."
 	case safe == "":
 		code = "unknown"
 		safe = "MusicBrainz lookup failed for an unknown reason. Cached data was retained."
 	default:
 		safe += " Cached data was retained."
 	}
-	attrs := []any{"operation_id", operation.ID, "execution_epoch", epoch, "reason", code}
+	outcome := providerOutcome(code, status)
+	attrs := []any{"operation_id", operation.ID, "execution_epoch", epoch, "reason", outcome.Reason}
 	if tracked {
 		attrs = append(attrs, "job_id", delivery.RiverJobID, "attempt", delivery.Attempt)
 		if hasStage {
 			attrs = append(attrs, "stage", activeStage)
 		}
 	}
-	if status != 0 {
-		attrs = append(attrs, "http_status", status)
+	if outcome.HTTPStatus != 0 {
+		attrs = append(attrs, "http_status", outcome.HTTPStatus)
 	}
 	slog.WarnContext(ctx, "MusicBrainz operation failed", attrs...)
 	if err := operations.FailForProviderDelivery(ctx, operation, epoch, stage, safe); err != nil {
 		return err
 	}
+	deliverydiagnostic.ReportFailure(ctx, outcome)
 	// The safe user-facing failure is persisted; do not make River retry a settled operation.
 	return nil
 }
@@ -939,9 +955,11 @@ func (service *ProviderFetchService) snoozeMusicBrainzLookup(ctx context.Context
 	if delivery, ok := provideractivity.DeliveryFromContext(ctx); ok {
 		slog.DebugContext(ctx, "MusicBrainz lookup retry requested",
 			"operation_id", delivery.OperationID, "job_id", delivery.RiverJobID, "attempt", delivery.Attempt, "execution_epoch", delivery.ExecutionEpoch,
-			"stage", provideractivity.StageDeferredRetry, "reason", "provider_cooldown", "next_retry_at", retryAt)
+			"stage", provideractivity.StageDeferredRetry, "reason", "provider_cooldown", "requested_retry_at", retryAt)
 	}
-	return river.JobSnooze(pause)
+	return providerRetryError{
+		cause: river.JobSnooze(pause), code: "provider_cooldown", safe: "MusicBrainz is in a server-directed cooldown.",
+	}
 }
 
 func (service *ProviderFetchService) releaseMusicBrainzLookupDelivery(ctx context.Context, fence persistence.ProviderDeliveryFence) error {
@@ -1029,7 +1047,9 @@ func (service *ProviderFetchService) executeArtistDiscographyOperation(ctx conte
 			if _, releaseErr := service.cache.ReleaseBusyArtistDiscographyDelivery(ctx, *owner.Operation, artistDiscographyCacheKey(artistID)); releaseErr != nil {
 				return releaseErr
 			}
-			return river.JobSnooze(time.Second)
+			return providerRetryError{
+				cause: river.JobSnooze(time.Second), code: "resource_busy", safe: "Artist discography retrieval is already active.",
+			}
 		}
 		return service.failProviderOperation(ctx, operations, operation, epoch, err)
 	}

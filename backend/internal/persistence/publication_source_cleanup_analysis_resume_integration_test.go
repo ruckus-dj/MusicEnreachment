@@ -14,7 +14,7 @@ import (
 
 func TestPublicationSourceCleanupResumesAfterAnalysisTerminalPostgreSQL(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"terminal wake", "reconnect catchup", "step history"} {
+	for _, mode := range []string{"terminal wake", "reconnect catchup", "deleted delivery", "step history"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			testPublicationSourceCleanupResumesAfterAnalysisTerminal(t, mode)
@@ -88,6 +88,20 @@ func testPublicationSourceCleanupResumesAfterAnalysisTerminal(t *testing.T, mode
 		t.Fatalf("catch up live analysis = %v, %v", more, err)
 	}
 	assertRequest(true)
+	if mode == "deleted delivery" {
+		if _, err := f.db.NewRaw(`DELETE FROM river_job WHERE id=?`, job).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if more, err := repo.CatchUpPublicationSourceCleanupAfterAnalysis(ctx, inserter); err != nil || more {
+			t.Fatalf("catch up deleted analysis = %v, %v", more, err)
+		}
+		assertRequest(false)
+		var deliveries int
+		if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='cleanup_publication_sources_v1'`).Scan(ctx, &deliveries); err != nil || deliveries != 1 {
+			t.Fatalf("cleanup deliveries = %d, %v; want 1", deliveries, err)
+		}
+		return
+	}
 	if _, err := f.db.NewRaw(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, job).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

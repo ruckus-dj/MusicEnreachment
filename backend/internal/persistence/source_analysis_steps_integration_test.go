@@ -316,6 +316,14 @@ func runFingerprintPromotionAndDigestlessRerunSerializeAcrossRoots(t *testing.T,
 			CalculatedAt: time.Now().UTC().Add(time.Second).Truncate(time.Microsecond), ParserContractVersion: 1,
 		},
 	}
+	holder, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	if _, err := holder.ExecContext(ctx, holdSourceMutationCompatibility); err != nil {
+		t.Fatal(err)
+	}
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	go func() {

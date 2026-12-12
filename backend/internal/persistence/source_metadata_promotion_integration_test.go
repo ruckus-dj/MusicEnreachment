@@ -99,14 +99,50 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 			VariantID: preview.Members[0].VariantID, MetadataResultID: selectedID, Undo: true,
 		}},
 	}
-	updated, err := corrections.Confirm(ctx, group.ID, undo)
+	requestGeneration := func() int64 {
+		t.Helper()
+		var generation int64
+		if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, group.ID).Scan(ctx, &generation); err != nil {
+			t.Fatal(err)
+		}
+		return generation
+	}
+	before := requestGeneration()
+	other := createInventoryRoot(t, ctx, repository, "/srv/unrelated-encoding-source")
+	holder, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(?,?)`, int32(0x4d545256), int32(4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.ExecContext(ctx, `SELECT id FROM source_root WHERE id=? FOR UPDATE`, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	confirmCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	updated, err := corrections.Confirm(confirmCtx, group.ID, undo)
 	if err != nil || len(updated.Members) != 1 || !updated.Members[0].Stored ||
 		len(updated.Members[0].Report.Automatic.Entries) != 0 ||
 		updated.CorrectionRevision == preview.CorrectionRevision {
 		t.Fatalf("expected saved undo without a repair: %+v, %v", updated, err)
 	}
+	if err := holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if got := requestGeneration(); got != before+1 {
+		t.Fatalf("one correction requested generation %d, want %d", got, before+1)
+	}
 	if _, err := corrections.Confirm(ctx, group.ID, undo); !errors.Is(err, persistence.ErrIncomingTagEncodingConflict) {
 		t.Fatalf("stale undo must be rejected: %v", err)
+	}
+	undo.Digest, undo.CorrectionRevision = updated.Digest, updated.CorrectionRevision
+	if _, err := corrections.Confirm(ctx, group.ID, undo); err != nil {
+		t.Fatalf("validate no-op correction: %v", err)
+	}
+	if got := requestGeneration(); got != before+1 {
+		t.Fatalf("replayed no-op requested generation %d, want %d", got, before+1)
 	}
 	var raw string
 	if err := db.NewRaw(`SELECT observed_tags::text FROM media_metadata_result WHERE id=?`, selectedID).Scan(ctx, &raw); err != nil ||

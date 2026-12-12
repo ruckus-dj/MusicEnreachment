@@ -56,11 +56,21 @@ func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job
 			logMaintenanceOutcome(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, "work_directory_missing", true)
 			return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "The registered work directory is unavailable."}, nil
 		}
-		_, err := worker.cleaner.RemoveRegistered(ctx, artifact.CleanupWorkDirectory, artifact.RelativeOutputPath)
-		logMaintenanceStage(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, err)
+		outcome, err := worker.cleaner.RemoveRegisteredWitness(ctx, artifact.CleanupWorkDirectory, artifact.RelativeOutputPath, artifact.FileWitness)
+		reason := maintenanceReason(err)
+		if outcome == sourcefs.CleanupMissing {
+			reason = "already_missing"
+		}
+		logMaintenanceOutcome(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, reason, err != nil)
 		if err != nil {
+			if errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) || errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
+				return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "The staged file no longer has a verifiable identity. No file was removed."}, nil
+			}
 			if errors.Is(err, context.DeadlineExceeded) {
 				return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "Staged artifact cleanup timed out."}, nil
+			}
+			if errors.Is(err, context.Canceled) {
+				return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "Staged artifact cleanup was cancelled."}, nil
 			}
 			return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "The staged analysis artifact could not be cleaned up."}, nil
 		}

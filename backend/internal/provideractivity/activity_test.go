@@ -1,8 +1,12 @@
 package provideractivity
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,5 +112,148 @@ func TestActivityWithoutDeliveryIsIgnored(t *testing.T) {
 	}))
 	if _, err := transport.RoundTrip(request); err != nil {
 		t.Fatalf("round trip: %v", err)
+	}
+}
+
+func TestSuccessfulWaitDoesNotClaimHTTPOrStayWaiting(t *testing.T) {
+	delivery := JobDelivery(42, 1, time.Now())
+	ctx := WithDelivery(t.Context(), delivery)
+	MarkStageForDelivery(delivery, "")
+	t.Cleanup(func() { ClearDelivery(delivery) })
+	end := ObserveWait(ctx, StageWaitingHTTPSlot)
+	if stage, _ := CurrentStage(delivery); stage != StageWaitingHTTPSlot {
+		t.Fatalf("queued stage = %q", stage)
+	}
+	end(nil)
+	if stage, ok := CurrentStage(delivery); ok {
+		t.Fatalf("after admission, before dispatch = %q", stage)
+	}
+	end = ObserveWait(ctx, StageWaitingRateLimit)
+	end(context.DeadlineExceeded)
+	if stage, ok := CurrentStage(delivery); ok {
+		t.Fatalf("failed wait still appears active: %q", stage)
+	}
+	if stage := FailedStage(ctx); stage != StageWaitingRateLimit {
+		t.Fatalf("deadline lost the wait attribution: %q", stage)
+	}
+}
+
+func TestLateResponseCannotReplaceNewerHTTPStage(t *testing.T) {
+	delivery := JobDelivery(42, 1, time.Now())
+	ctx := WithDelivery(t.Context(), delivery)
+	MarkStageForDelivery(delivery, "")
+	t.Cleanup(func() { ClearDelivery(delivery) })
+	transport := ObserveTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}))
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older, err := transport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, err := transport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = newer.Body.Close() }()
+	if err := older.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stage, _ := CurrentStage(delivery); stage != StageHTTPRequest {
+		t.Fatalf("closing the older response replaced the new HTTP stage with %q", stage)
+	}
+}
+
+func TestExecutionScopeCannotClearNewerStepOrDelivery(t *testing.T) {
+	old := JobDelivery(42, 1, time.Now())
+	oldCtx := WithDelivery(t.Context(), old)
+	MarkStageForDelivery(old, "")
+	finishReading := ObserveExecution(oldCtx, StageReadingState)
+	finishPreparing := ObserveExecution(oldCtx, StagePreparingFile)
+	finishReading(nil)
+	if step := CurrentExecution(old); step != StagePreparingFile {
+		t.Fatalf("old scope removed preparation: %q", step)
+	}
+	ClearDelivery(old)
+	newer := JobDelivery(42, 1, old.AttemptedAt.Add(time.Second))
+	MarkStageForDelivery(newer, "")
+	defer ClearDelivery(newer)
+	finishInstalling := ObserveExecution(WithDelivery(t.Context(), newer), StageInstallingFile)
+	defer finishInstalling(nil)
+	finishPreparing(nil)
+	if CurrentExecution(old) != "" || CurrentExecution(newer) != StageInstallingFile {
+		t.Fatal("late scope recreated a completed delivery or cleared the newer one")
+	}
+}
+
+func TestFailedExecutionReportsSafeStageAtDefaultLevel(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	delivery := JobDelivery(57, 2, time.Now())
+	ctx := WithDelivery(t.Context(), delivery)
+	MarkStageForDelivery(delivery, "")
+	t.Cleanup(func() { ClearDelivery(delivery) })
+	ObserveExecution(ctx, StageReadingState)(nil)
+	ObserveExecution(ctx, StagePreparingFile)(errors.New("private source path"))
+	output := logs.String()
+	for _, field := range []string{`"job_id":57`, `"attempt":2`, `"stage":"preparing_file"`, `"reason":"reason_unknown"`} {
+		if !strings.Contains(output, field) {
+			t.Errorf("missing %s in %s", field, output)
+		}
+	}
+	if strings.Contains(output, "private source path") || strings.Contains(output, "reading_state") {
+		t.Fatalf("unexpected stage diagnostics: %s", output)
+	}
+}
+
+func TestProviderWireDiagnosticsOnlyLogSafeFields(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	delivery := JobDelivery(55, 2, time.Now())
+	ctx := WithDelivery(t.Context(), delivery)
+	MarkStageForDelivery(delivery, "")
+	t.Cleanup(func() { ClearDelivery(delivery) })
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test/?token=secret-url", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "secret-auth")
+
+	failed := ObserveTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("secret-error")
+	}))
+	if _, err := failed.RoundTrip(request); err == nil {
+		t.Fatal("wanted transport error")
+	}
+	if stage, active := CurrentStage(delivery); active || FailedStage(ctx) != StageHTTPRequest {
+		t.Fatalf("completed network failure left active stage %q or lost failure attribution", stage)
+	}
+	unavailable := ObserveTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+	}))
+	response, err := unavailable.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output := logs.String()
+	if strings.Contains(output, "secret-") || strings.Contains(output, request.URL.Host) {
+		t.Fatalf("unsafe provider timing: %s", output)
+	}
+	for _, field := range []string{`"job_id":55`, `"attempt":2`, `"stage":"http_request"`,
+		`"reason":"network_failure"`, `"reason":"http_status"`, `"http_status":503`, `"duration_ms":`} {
+		if !strings.Contains(output, field) {
+			t.Errorf("missing %s in %s", field, output)
+		}
 	}
 }

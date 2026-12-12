@@ -35,7 +35,7 @@ DECLARE
         'musicbrainz_manual_release_receipt', 'obsolete_publication_output_cleanup',
         'operation', 'operation_completion_receipt', 'operation_source_work_hold', 'operation_tool_read_hold',
         'output_reset_journal', 'position_source_authority', 'provider', 'provider_artist',
-        'provider_artist_discography', 'provider_artist_discography_lease', 'provider_local_artist', 'provider_local_recording',
+        'provider_artist_card_delivery', 'provider_artist_discography', 'provider_artist_discography_lease', 'provider_local_artist', 'provider_local_recording',
         'provider_local_release', 'provider_local_track', 'provider_musicbrainz_enrichment', 'provider_musicbrainz_ttl_cooldown',
         'provider_recording', 'provider_release', 'provider_release_artist_credit', 'provider_release_track',
         'provider_response_cache', 'provider_source', 'provider_source_entity', 'provider_source_entity_change',
@@ -156,7 +156,7 @@ BEGIN
     IF to_regclass('public.river_job') IS NOT NULL THEN
         IF EXISTS (
             SELECT 1 FROM public.river_job
-            WHERE kind IN ('musicbrainz_catalog_entity_v1', 'musicbrainz_catalog_scan_v1')
+            WHERE kind IN ('musicbrainz_artist_card_v1', 'musicbrainz_catalog_entity_v1', 'musicbrainz_catalog_scan_v1')
               AND state IN ('available', 'pending', 'running', 'retryable', 'scheduled')
         ) THEN
             RAISE EXCEPTION 'cannot discard MusicBrainz enrichment while jobs are live';

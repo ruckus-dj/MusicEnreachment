@@ -12,7 +12,7 @@ import (
 )
 
 // RetryPublicationOperationAndEnqueue retries one failed first-audio or rewrite
-// publication under the same operation and frozen attempt. The operation, its
+// publication under the same operation and confirmed intent. The operation, its
 // source hold identity transfer, and River delivery are committed atomically.
 func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ctx context.Context, id uuid.UUID, client RiverInserter) (*Operation, error) {
 	if client == nil {
@@ -35,7 +35,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			return fmt.Errorf("retry publication: read frozen attempt identity: %w", err)
 		}
 		var currentEpoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &currentEpoch); err != nil {
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &currentEpoch); err != nil {
 			return fmt.Errorf("retry publication: lock namespace epoch: %w", err)
 		}
 		if currentEpoch != epoch {
@@ -63,6 +63,19 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			len(attempt.FrozenInputs) == 0 || len(attempt.NamespaceManifest) == 0 {
 			return errors.New("retry publication: failed attempt is not a retryable simple publication")
 		}
+		var nativePending bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_ordinary_install_permit WHERE operation_id=?)`, id).Scan(ctx, &nativePending); err != nil {
+			return fmt.Errorf("retry publication: read pending ordinary installation: %w", err)
+		}
+		if nativePending {
+			// Retry inspection of the same application attempt and job, never
+			// transfer a native permit to a new application attempt.
+			if err := retryOrdinaryPublicationInstallation(ctx, tx, client, operation, attempt); err != nil {
+				return err
+			}
+			retried = operation
+			return nil
+		}
 		version, err := frozenPublicationInputVersion(attempt.FrozenInputs)
 		if err != nil {
 			return fmt.Errorf("retry publication: read frozen input version: %w", err)
@@ -80,19 +93,25 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			if claimErr == nil && claim.State == "recovery_required" {
 				return errors.New("retry publication: interrupted source republish requires recovery and cannot be retried")
 			}
-			if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
+			if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget || sourceRepublishCandidateNeedsInspection(attempt) {
 				input, err := DecodePublicationInputs(attempt.FrozenInputs)
 				if err != nil || !validSourceRepublishPreparation(input) || attempt.ExpectedGeneration == nil ||
 					input.SourceRepublish.Current.Generation != *attempt.ExpectedGeneration ||
 					input.SourceRepublish.SourceAuthority.PositionID != attempt.PositionID ||
 					input.SourceRepublish.SourceAuthority.PublicationGeneration != *attempt.ExpectedGeneration ||
-					input.SourceRepublish.SourceAuthority.PublicationEpoch != attempt.Epoch || claimErr != nil ||
-					(claim.State != "executing" && claim.State != "quiescent") || claim.ApplicationAttempt != operation.Attempt ||
+					input.SourceRepublish.SourceAuthority.PublicationEpoch != attempt.Epoch {
+					return errors.New("retry publication: source-republish recovery intent changed")
+				}
+				if claimErr == nil && ((claim.State != "executing" && claim.State != "quiescent") || claim.ApplicationAttempt != operation.Attempt ||
 					operation.RiverJobID == nil || claim.RiverJobID != *operation.RiverJobID || claim.Epoch != attempt.Epoch ||
-					claim.RiverAttempt <= 0 || claim.ClaimUUID == uuid.Nil || claim.BootUUID == uuid.Nil || claim.DeliveryToken == "" {
+					claim.RiverAttempt <= 0 || claim.ClaimUUID == uuid.Nil || claim.BootUUID == uuid.Nil || claim.DeliveryToken == "") {
 					return errors.New("retry publication: source-republish recovery claim is not eligible for guarded retry")
 				}
-				recoveryClaim = claim
+				if claimErr == nil {
+					recoveryClaim = claim
+				} else if !recoverableMissingSourceRepublishDelivery(attempt, input) {
+					return errors.New("retry publication: source-republish recovery has no exact candidate evidence")
+				}
 			} else if attempt.ResumeMode != PublicationResumeModePrepare {
 				return errors.New("retry publication: unsupported publication resume mode")
 			}
@@ -127,7 +146,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			if riverJob.State != "missing" && riverJob.State != "completed" && riverJob.State != "cancelled" && riverJob.State != "discarded" {
 				return errors.New("retry publication: previous River job is not terminal")
 			}
-			if recoveryClaim != nil && (riverJob.State == "missing" || riverJob.ID != recoveryClaim.RiverJobID ||
+			if recoveryClaim != nil && riverJob.State != "missing" && (riverJob.ID != recoveryClaim.RiverJobID ||
 				riverJob.Kind != "publish_track_v1" || riverJob.Attempt != recoveryClaim.RiverAttempt) {
 				return errors.New("retry publication: terminal source-republish delivery does not match recovery claim")
 			}
@@ -175,12 +194,24 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			return err
 		}
 		preparedCandidate := attempt.PreparedCandidate != nil
-		if !riverJob.ArgsMatch {
+		if riverJob.State != "missing" && !riverJob.ArgsMatch {
 			return errors.New("retry publication: original River delivery arguments do not match")
 		}
 		var jobID int64
-		switch riverJob.Kind {
-		case (publication.AssetsArgs{}).Kind():
+		switch {
+		case riverJob.State == "missing":
+			retryInput, err := DecodePublicationInputs(attempt.FrozenInputs)
+			if err != nil {
+				return err
+			}
+			if retryInput.Audio != nil && (held == nil || !publicationSourceHoldMatchesFrozenAudio(*held, *retryInput.Audio)) {
+				return errors.New("retry publication: missing delivery has no retained source hold")
+			}
+			jobID, err = insertMissingPublicationDelivery(ctx, tx, client, attempt)
+			if err != nil {
+				return err
+			}
+		case riverJob.Kind == (publication.AssetsArgs{}).Kind():
 			if riverJob.Queue != publication.AssetsQueue || !publicationAttemptNeedsPreparedLyrics(attempt.FrozenInputs) || preparedCandidate {
 				return errors.New("retry publication: original asset delivery does not match the attempt")
 			}
@@ -207,7 +238,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 				}
 				jobID = result.Job.ID
 			}
-		case (publication.TrackArgs{}).Kind():
+		case riverJob.Kind == (publication.TrackArgs{}).Kind():
 			if !publicationAttemptReadyForTrackDelivery(attempt) {
 				return errors.New("retry publication: track delivery has no prepared lyrics")
 			}
@@ -219,7 +250,9 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			if err != nil {
 				return fmt.Errorf("retry publication: resolve install queue: %w", err)
 			}
-			if riverJob.Queue != trackQueue && (!preparedCandidate || riverJob.Queue != publication.Queue) {
+			validQueue := riverJob.Queue == trackQueue || preparedCandidate && riverJob.Queue == publication.Queue ||
+				trackInput.AudioUpgrade != nil && riverJob.Queue == publication.PreparationQueue
+			if !validQueue {
 				return errors.New("retry publication: original track delivery has an unexpected queue")
 			}
 		default:
@@ -277,4 +310,217 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		return nil, err
 	}
 	return retried, nil
+}
+
+func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation, attempt *TrackPublicationAttempt) error {
+	if operation.RiverJobID == nil {
+		return ErrOrdinaryPublicationInstallPending
+	}
+	oldJobID := *operation.RiverJobID
+	var minRiverAttempt int
+	err := tx.NewRaw(`SELECT CASE WHEN recovery_river_job_id IS NULL THEN river_attempt ELSE 1 END
+		FROM publication_ordinary_install_permit WHERE operation_id=? AND application_attempt=? AND position_id=?
+		AND epoch=? AND candidate_generation=? AND COALESCE(recovery_river_job_id,river_job_id)=? FOR UPDATE`,
+		operation.ID, operation.Attempt, attempt.PositionID, attempt.Epoch, attempt.CandidateGeneration,
+		oldJobID).Scan(ctx, &minRiverAttempt)
+	if err != nil {
+		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
+	}
+	var jobAttempt int
+	var jobState string
+	var jobMatches bool
+	err = tx.NewRaw(`SELECT attempt,state,kind=? AND args=jsonb_build_object('operation_id', ?::text)
+		FROM river_job WHERE id=? FOR UPDATE`, (publication.TrackArgs{}).Kind(), operation.ID.String(), oldJobID).
+		Scan(ctx, &jobAttempt, &jobState, &jobMatches)
+	missing := errors.Is(err, sql.ErrNoRows)
+	if !missing && (err != nil || !jobMatches || jobAttempt < minRiverAttempt ||
+		(jobState != "cancelled" && jobState != "discarded" && jobState != "completed")) {
+		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
+	}
+	var claim PublicationExecutionClaim
+	err = tx.NewSelect().Model(&claim).Where("operation_id=? AND application_attempt=?", operation.ID, operation.Attempt).For("UPDATE").Scan(ctx)
+	if err != nil || claim.RiverJobID != oldJobID || claim.RiverAttempt < minRiverAttempt ||
+		(!missing && claim.RiverAttempt > jobAttempt) || claim.Epoch != attempt.Epoch ||
+		(claim.State != "executing" && claim.State != "quiescent") {
+		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
+	}
+	if err := preserveScanPipelineOperationEnd(ctx, tx, operation); err != nil {
+		return err
+	}
+	if err := recordScanPipelinePublicationManual(ctx, tx, attempt.Epoch, attempt.PositionID, operation); err != nil {
+		return err
+	}
+	var held *PublicationSourceHold
+	if missing {
+		input, err := publicationExecutionInputs(attempt)
+		if err != nil || !publicationAttemptReadyForTrackDelivery(attempt) {
+			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
+		}
+		queue, err := publicationTrackQueue(ctx, tx, operation.ID, attempt, input, false)
+		if err != nil {
+			return err
+		}
+		inserted, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: operation.ID}, publication.TrackInsertOpts(queue))
+		if err != nil || inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 || inserted.Job.ID == oldJobID {
+			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
+		}
+		jobID := inserted.Job.ID
+		if _, err := tx.ExecContext(ctx, `UPDATE publication_ordinary_install_permit SET recovery_river_job_id=? WHERE operation_id=?`, jobID, operation.ID); err != nil {
+			return err
+		}
+		// The claim and source hold have immediate composite FKs to the
+		// operation's delivery. Move both through saved copies atomically.
+		var hold PublicationSourceHold
+		err = tx.NewSelect().Model(&hold).Where("operation_id=?", operation.ID).For("UPDATE").Scan(ctx)
+		if err == nil {
+			if hold.ApplicationAttempt != operation.Attempt || hold.RiverJobID != oldJobID || hold.Epoch != attempt.Epoch {
+				return ErrOrdinaryPublicationInstallPending
+			}
+			held = &hold
+			if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, operation.ID); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=?`,
+			operation.ID, operation.Attempt); err != nil {
+			return err
+		}
+		operation.RiverJobID = &jobID
+	} else {
+		retrier, ok := client.(RiverRetrier)
+		if !ok {
+			return ErrOrdinaryPublicationInstallPending
+		}
+		job, err := retrier.JobRetryTx(ctx, tx.Tx, oldJobID)
+		if err != nil || job == nil || job.ID != oldJobID || string(job.State) != "available" {
+			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
+		}
+	}
+	operation.State, operation.Stage = "running", "preparing"
+	operation.SafeError, operation.FinishedAt = nil, nil
+	if err := tx.NewRaw(`SELECT clock_timestamp()`).Scan(ctx, &operation.UpdatedAt); err != nil {
+		return err
+	}
+	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "river_job_id", "updated_at").WherePK().Exec(ctx); err != nil {
+		return err
+	}
+	if missing {
+		claim.RiverJobID, claim.RiverAttempt, claim.State = *operation.RiverJobID, 1, "quiescent"
+		if _, err := tx.NewInsert().Model(&claim).Exec(ctx); err != nil {
+			return err
+		}
+		if held != nil {
+			held.RiverJobID = *operation.RiverJobID
+			if _, err := tx.NewInsert().Model(held).Exec(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// A missing job does not prove that a rename did or did not happen. Restore
+// the route from the command and retain any prepared or exposed-file evidence.
+func insertMissingPublicationDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, attempt *TrackPublicationAttempt) (int64, error) {
+	input, err := DecodePublicationInputs(attempt.FrozenInputs)
+	if err != nil {
+		return 0, err
+	}
+	currentFirst := attempt.CurrentFirstScope != nil && publicationFirstAudioCandidateInput(attempt, input)
+	var move bool
+	if !currentFirst && input.Audio != nil && attempt.ExpectedGeneration == nil {
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM matching_local_recheck_publication WHERE operation_id=? AND predecessor_position_id<>position_id
+		)`, attempt.OperationID).Scan(ctx, &move); err != nil {
+			return 0, err
+		}
+	}
+	if !currentFirst && !move && !validAudioUpgradeExecution(input) && !validProviderTagRewrite(input) &&
+		!recoverableMissingSourceRepublishDelivery(attempt, input) && !recoverableMissingRewriteDelivery(attempt, input) {
+		return 0, errors.New("retry publication: missing delivery has no recoverable publication grant")
+	}
+	if candidate := attempt.PreparedCandidate; candidate != nil &&
+		(candidate.Validate() != nil || candidate.InputsDigest != PublicationPreparedCandidateInputsDigest(attempt)) {
+		return 0, errors.New("retry publication: invalid prepared candidate receipt")
+	}
+	if attempt.PreparedCandidate != nil && !publicationAttemptReadyForTrackDelivery(attempt) {
+		return 0, errors.New("retry publication: missing prepared lyrics for candidate installation")
+	}
+	if !publicationAttemptReadyForTrackDelivery(attempt) {
+		inserted, err := client.InsertTx(ctx, tx.Tx, publication.AssetsArgs{OperationID: attempt.OperationID}, nil)
+		if err != nil {
+			return 0, fmt.Errorf("retry publication: recreate missing asset delivery: %w", err)
+		}
+		if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
+			return 0, errors.New("retry publication: missing replacement asset delivery")
+		}
+		return inserted.Job.ID, nil
+	}
+	queue, err := publicationTrackQueue(ctx, tx, attempt.OperationID, attempt, input, attempt.PreparedCandidate != nil)
+	if err != nil {
+		return 0, err
+	}
+	inserted, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: attempt.OperationID}, publication.TrackInsertOpts(queue))
+	if err != nil {
+		return 0, fmt.Errorf("retry publication: recreate missing track delivery: %w", err)
+	}
+	if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
+		return 0, errors.New("retry publication: missing replacement track delivery")
+	}
+	return inserted.Job.ID, nil
+}
+
+// Replacement jobs retain the original rewrite witnesses. The worker, not
+// the missing River row, determines whether the exact candidate was installed.
+func recoverableMissingRewriteDelivery(attempt *TrackPublicationAttempt, admitted PublicationInputs) bool {
+	if attempt.ResumeMode != PublicationResumeModePrepare || attempt.IntentKind != "rewrite" ||
+		admitted.Rewrite == nil || attempt.ExpectedGeneration == nil ||
+		*attempt.ExpectedGeneration != admitted.Rewrite.CurrentGeneration || attempt.PreparedCandidate != nil ||
+		attempt.CurrentFirstScope != nil || attempt.ExecutionStart != nil || attempt.SourceRepublishStart != nil {
+		return false
+	}
+	if admitted.AutomaticLyricsRetry != nil {
+		return admitted.SupportsExecution() && attempt.ManualRewriteStart == nil &&
+			(attempt.PreparedLyrics == nil || attempt.PreparedLyrics.Validate() == nil)
+	}
+	if !validManualRewriteExecution(admitted) {
+		return false
+	}
+	if attempt.ManualRewriteStart == nil {
+		return true
+	}
+	input, err := publicationExecutionInputs(attempt)
+	return err == nil && validManualRewriteExecution(input) &&
+		sameJSONValue(mustPublicationJSON(input.Rewrite), mustPublicationJSON(admitted.Rewrite)) &&
+		sameJSONValue(mustPublicationJSON(input.ManualLyrics), mustPublicationJSON(admitted.ManualLyrics)) &&
+		sameJSONValue(mustPublicationJSON(input.ManualCover), mustPublicationJSON(admitted.ManualCover))
+}
+
+func recoverableMissingSourceRepublishDelivery(attempt *TrackPublicationAttempt, admitted PublicationInputs) bool {
+	if !validSourceRepublishPreparation(admitted) || admitted.SourceRepublish.OutputRoot == "" ||
+		attempt.IntentKind != admitted.IntentKind || attempt.ExpectedGeneration == nil ||
+		*attempt.ExpectedGeneration != admitted.SourceRepublish.Current.Generation ||
+		admitted.SourceRepublish.SourceAuthority.PositionID != attempt.PositionID ||
+		admitted.SourceRepublish.SourceAuthority.PublicationEpoch != attempt.Epoch {
+		return false
+	}
+	if attempt.ResumeMode == PublicationResumeModePrepare && !sourceRepublishCandidateNeedsInspection(attempt) {
+		// No exact candidate was recorded. Start reads current inputs under
+		// the original command; the missing delivery is not an install grant.
+		return attempt.SourceRepublishStart == nil || attempt.SourceRepublishStart.Candidate == nil
+	}
+	if attempt.ResumeMode != PublicationResumeModePrepare && attempt.ResumeMode != PublicationResumeModeInspectSourceRepublishTarget ||
+		!sourceRepublishCandidateNeedsInspection(attempt) {
+		return false
+	}
+	input, err := publicationExecutionInputs(attempt)
+	return err == nil && validSourceRepublishPreparation(input) &&
+		sameJSONValue(mustPublicationJSON(input.SourceRepublish.Current), mustPublicationJSON(admitted.SourceRepublish.Current)) &&
+		input.SourceRepublish.Mode == admitted.SourceRepublish.Mode &&
+		input.SourceRepublish.Association == admitted.SourceRepublish.Association &&
+		input.SourceRepublish.SourceAuthority == admitted.SourceRepublish.SourceAuthority &&
+		input.SourceRepublish.OutputRoot == admitted.SourceRepublish.OutputRoot &&
+		input.Audio.AudioFacts.StreamIndex == admitted.Audio.AudioFacts.StreamIndex
 }

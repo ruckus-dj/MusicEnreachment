@@ -138,11 +138,6 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	if prepared == nil || prepared.Admission == nil {
 		return false, persistence.ErrPublicationAdmissionConflict
 	}
-	unlockCompatibility, err := service.acquireReconciliationTransaction(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer unlockCompatibility()
 	id, err := repository.AdmitPublicationProviderTagsFromReconciliation(ctx, *prepared.Admission, guard, service.river)
 	if err != nil {
 		return false, err

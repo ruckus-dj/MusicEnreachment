@@ -61,12 +61,12 @@ func musicBrainzRecordingBindingIncompatible(ctx context.Context, tx bun.Tx, mer
 		WHERE track.provider_id=? AND (
 		    track.recording_id IN (SELECT id FROM affected_recording) OR EXISTS (
 		        SELECT 1 FROM provider_source_release_track st
-		        WHERE st.provider_source_id=? AND st.provider_id=track.provider_id
+		        WHERE st.provider_id=track.provider_id
 		         AND st.track_id=track.id AND st.present AND st.recording_id IN (SELECT id FROM affected_recording)
 		    )
 		) AND (?::uuid='00000000-0000-0000-0000-000000000000'::uuid OR position.recording_id IS DISTINCT FROM ?::uuid)
 	)`, merge.ProviderID, merge.OldProviderEntityID, merge.TargetProviderEntityID, merge.OldMBID, merge.TargetMBID,
-		merge.ProviderID, merge.ProviderSourceID, owner, owner).
+		merge.ProviderID, owner, owner).
 		Scan(ctx, &incompatible); err != nil {
 		return false, fmt.Errorf("check local positions for MusicBrainz recording rebind: %w", err)
 	}

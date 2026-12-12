@@ -3,6 +3,7 @@
 package persistence_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -301,6 +302,48 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	for _, capture := range captures {
 		if capture.MediaVariantID != nil && capture.CaptureAnalysisID != nil {
 			winners[*capture.MediaVariantID] = *capture.CaptureAnalysisID
+		}
+	}
+	if !split && !fallback {
+		holder, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holder.Rollback() }()
+		if _, err := holder.ExecContext(ctx, `SELECT id FROM media_variant WHERE id=? FOR NO KEY UPDATE`, linkedVariant); err != nil {
+			t.Fatal(err)
+		}
+		blockedCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		err = repository.ApplyCurrentMatchingEvaluation(blockedCtx, fixture.group.ID, header.EvaluationRevision)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("apply should wait for the canonical variant even with no track_source link: %v", err)
+		}
+		if err := holder.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+
+		root := createInventoryRoot(t, ctx, persistence.NewSourceInventoryRepository(db), "/srv/unrelated-apply-root")
+		otherGroup := uuid.New()
+		exec(`INSERT INTO incoming_group(id,revision) VALUES (?,'unrelated')`, otherGroup)
+		unrelated, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unrelated.Rollback() }()
+		if _, err := unrelated.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(?,?)`, int32(0x4d545256), int32(4)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := unrelated.ExecContext(ctx, `SELECT id FROM source_root WHERE id=? FOR UPDATE`, root.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := unrelated.ExecContext(ctx, `SELECT id FROM incoming_group WHERE id=? FOR NO KEY UPDATE`, otherGroup); err != nil {
+			t.Fatal(err)
+		}
+		currentCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		apply = func(revision string) error {
+			return repository.ApplyCurrentMatchingEvaluation(currentCtx, fixture.group.ID, revision)
 		}
 	}
 	if err := apply(header.EvaluationRevision); err != nil {

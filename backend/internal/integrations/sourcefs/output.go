@@ -53,6 +53,14 @@ type OutputMutation interface {
 	OpenExistingRegular(context.Context, string) (RegularFile, error)
 }
 
+// OutputExistingLeaseOpener is an optional capability on platforms that
+// establish an inheritable exclusive lease at open instead of locking an
+// already-open file. It opens only an existing regular entry relative to the
+// pinned directory without following links and returns (nil, nil) if busy.
+type OutputExistingLeaseOpener interface {
+	TryOpenExistingLease(context.Context, string) (RegularFile, error)
+}
+
 // OutputRegularFileSync flushes an identity-matched file through a writable
 // handle opened relative to the pinned output directory. The expected snapshot
 // must come from the already-open native file, never from a pathname lookup.

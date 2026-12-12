@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
+
 	"github.com/google/uuid"
 )
 
@@ -42,6 +44,8 @@ var (
 	ErrResponse               = errors.New("invalid AcoustID lookup response")
 	ErrApplicationKeyRejected = errors.New("AcoustID application key was rejected")
 	errAdmissionDeadline      = errors.New("AcoustID admission deadline")
+	errSlotDeadline           = errors.New("AcoustID HTTP slot deadline")
+	errRateLimitDeadline      = errors.New("AcoustID rate limit deadline")
 	errHTTPDeadline           = errors.New("AcoustID HTTP deadline")
 	errEmptyResponse          = errors.New("AcoustID returned an empty response")
 )
@@ -61,6 +65,10 @@ func FailureDiagnostic(err error) (code string, status int, safe string) {
 		return "http_status", failedStatus.status, failedStatus.Error()
 	case errors.Is(err, errAdmissionDeadline):
 		return "admission_deadline", 0, "The AcoustID request timed out waiting for admission."
+	case errors.Is(err, errSlotDeadline):
+		return "http_slot_deadline", 0, "The AcoustID lookup timed out waiting for an HTTP slot."
+	case errors.Is(err, errRateLimitDeadline):
+		return "rate_limit_deadline", 0, "The AcoustID lookup timed out waiting for the rate limit."
 	case errors.Is(err, errHTTPDeadline):
 		return "http_deadline", 0, "The AcoustID HTTP request timed out."
 	case errors.Is(err, context.DeadlineExceeded):
@@ -310,14 +318,28 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 }
 
 func safeRequestFailure(ctx context.Context, err, fallback error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return errHTTPDeadline
-	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		return context.Canceled
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		switch provideractivity.FailedStage(ctx) {
+		case provideractivity.StageWaitingHTTPSlot:
+			return errSlotDeadline
+		case provideractivity.StageWaitingRateLimit:
+			return errRateLimitDeadline
+		case provideractivity.StageHTTPRequest:
+			return errHTTPDeadline
+		}
+		if ctx.Err() == nil {
+			return errHTTPDeadline
+		}
+		if delivery, ok := provideractivity.DeliveryFromContext(ctx); ok {
+			stage, _ := provideractivity.CurrentStage(delivery)
+			if stage == provideractivity.StageHTTPRequest {
+				return errHTTPDeadline
+			}
+		}
+		return context.DeadlineExceeded
 	}
 	return fallback
 }

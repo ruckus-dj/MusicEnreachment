@@ -87,8 +87,7 @@ type IncomingTagEncodingConfirmation struct {
 }
 
 // IncomingTagEncodingRepository reviews and records per-capture tag encoding
-// corrections. It never rewrites observed_tags and never touches matching or
-// display state; the effective projection is a separate reader.
+// corrections without rewriting observed_tags or rebuilding the grouping.
 type IncomingTagEncodingRepository struct{ db *bun.DB }
 
 func NewIncomingTagEncodingRepository(db *bun.DB) *IncomingTagEncodingRepository {
@@ -113,15 +112,16 @@ func (repository *IncomingTagEncodingRepository) Preview(ctx context.Context, gr
 	return group, nil
 }
 
-// Confirm applies one transactional whole-group correction. It serializes with
-// every publisher, selector, and retirer of digest-keyed fingerprint and
-// metadata results, reloads the latest group/capture scope, and refuses a
-// stale generation, group revision, digest, or correction revision.
+// Confirm fences this group's captures and their shared metadata rows before
+// re-reading the preview witnesses and applying the correction.
 func (repository *IncomingTagEncodingRepository) Confirm(ctx context.Context, groupID uuid.UUID, confirmation IncomingTagEncodingConfirmation) (IncomingTagEncodingGroup, error) {
 	var group IncomingTagEncodingGroup
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("lock canonical source mutation gate: %w", err)
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
+			if errors.Is(err, ErrMatchingTargetNeedsRefresh) {
+				return ErrIncomingTagEncodingConflict
+			}
+			return fmt.Errorf("lock incoming tag encoding captures: %w", err)
 		}
 		current, err := loadIncomingTagEncodingGroup(ctx, tx, groupID)
 		if err != nil {
@@ -133,7 +133,11 @@ func (repository *IncomingTagEncodingRepository) Confirm(ctx context.Context, gr
 			current.CorrectionRevision != confirmation.CorrectionRevision {
 			return ErrIncomingTagEncodingConflict
 		}
-		if err := applyIncomingTagEncodingConfirmations(ctx, tx, current, confirmation.Members); err != nil {
+		changed, err := applyIncomingTagEncodingConfirmations(ctx, tx, current, confirmation.Members)
+		if err != nil {
+			return err
+		}
+		if err := requestIncomingTagEncodingMatching(ctx, tx, changed); err != nil {
 			return err
 		}
 		updated, err := loadIncomingTagEncodingGroup(ctx, tx, groupID)
@@ -374,37 +378,38 @@ func incomingTagEncodingHash(value any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func applyIncomingTagEncodingConfirmations(ctx context.Context, tx bun.IDB, group IncomingTagEncodingGroup, corrections []IncomingTagEncodingCorrection) error {
+func applyIncomingTagEncodingConfirmations(ctx context.Context, tx bun.IDB, group IncomingTagEncodingGroup, corrections []IncomingTagEncodingCorrection) ([]uuid.UUID, error) {
 	byVariant := make(map[uuid.UUID]IncomingTagEncodingMember, len(group.Members))
 	for _, member := range group.Members {
 		byVariant[member.VariantID] = member
 	}
 	seen := make(map[uuid.UUID]struct{}, len(corrections))
+	var updated []uuid.UUID
 	for _, correction := range corrections {
 		if correction.VariantID == uuid.Nil {
-			return fmt.Errorf("%w: member identity is required", ErrIncomingTagEncodingInvalid)
+			return nil, fmt.Errorf("%w: member identity is required", ErrIncomingTagEncodingInvalid)
 		}
 		if _, duplicated := seen[correction.VariantID]; duplicated {
-			return fmt.Errorf("%w: member is duplicated", ErrIncomingTagEncodingInvalid)
+			return nil, fmt.Errorf("%w: member is duplicated", ErrIncomingTagEncodingInvalid)
 		}
 		seen[correction.VariantID] = struct{}{}
 		member, exists := byVariant[correction.VariantID]
 		if !exists {
-			return fmt.Errorf("%w: member is not in the group", ErrIncomingTagEncodingInvalid)
+			return nil, fmt.Errorf("%w: member is not in the group", ErrIncomingTagEncodingInvalid)
 		}
 		if member.MetadataResultID != correction.MetadataResultID {
-			return ErrIncomingTagEncodingConflict
+			return nil, ErrIncomingTagEncodingConflict
 		}
 		report, changed, err := correctedIncomingTagEncodingReport(member, correction)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !changed {
 			continue
 		}
 		encoded, err := json.Marshal(report)
 		if err != nil {
-			return fmt.Errorf("encode corrected tag encoding report: %w", err)
+			return nil, fmt.Errorf("encode corrected tag encoding report: %w", err)
 		}
 		var result sql.Result
 		if member.Stored {
@@ -417,17 +422,37 @@ func applyIncomingTagEncodingConfirmations(ctx context.Context, tx bun.IDB, grou
 				string(encoded), member.MetadataResultID, member.winner).Exec(ctx)
 		}
 		if err != nil {
-			return fmt.Errorf("save corrected tag encoding report: %w", err)
+			return nil, fmt.Errorf("save corrected tag encoding report: %w", err)
 		}
 		affected, err := result.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("read corrected tag encoding result: %w", err)
+			return nil, fmt.Errorf("read corrected tag encoding result: %w", err)
 		}
 		if affected != 1 {
-			return ErrIncomingTagEncodingConflict
+			return nil, ErrIncomingTagEncodingConflict
 		}
+		updated = append(updated, member.MetadataResultID)
 	}
-	return nil
+	return updated, nil
+}
+
+func requestIncomingTagEncodingMatching(ctx context.Context, tx bun.IDB, resultIDs []uuid.UUID) error {
+	if len(resultIDs) == 0 {
+		return nil
+	}
+	// A correction belongs to a result, not a folder. A second group can
+	// select the same canonical metadata; wake it too without regrouping.
+	var groups []uuid.UUID
+	if err := tx.NewRaw(`SELECT DISTINCT groups.id FROM source_analysis_step step
+		JOIN incoming_group_member_location location ON location.work_id=step.work_id
+		JOIN incoming_group groups ON groups.id=location.group_id
+		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
+		WHERE step.state='succeeded' AND step.success_metadata_result_id IN (?)
+		  AND groups.manual=false AND COALESCE(authority.mode,'automatic')='automatic'
+		ORDER BY groups.id`, bun.List(resultIDs)).Scan(ctx, &groups); err != nil {
+		return fmt.Errorf("find matching groups affected by tag encoding: %w", err)
+	}
+	return RequestIncomingMatchingReconciliationWith(ctx, tx, groups)
 }
 
 func correctedIncomingTagEncodingReport(member IncomingTagEncodingMember, correction IncomingTagEncodingCorrection) (tagencoding.Report, bool, error) {

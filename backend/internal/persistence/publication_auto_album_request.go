@@ -22,6 +22,9 @@ type PublicationAutoAlbumArgs struct {
 	// Delivery identifies the exact current album job. A resumed delivery has
 	// a fresh identity so uniqueness and the album request CAS remain fenced.
 	Delivery uuid.UUID `json:"delivery"`
+	// FirstLyricsPosition distinguishes durable result signals from dispatchers
+	// that may have read before the result committed.
+	FirstLyricsPosition *uuid.UUID `json:"first_lyrics_position,omitempty"`
 }
 
 // ErrPublicationAlbumDeliveryStale means the durable album request belongs to a
@@ -310,12 +313,24 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery
 	return &row.PublicationAutoAlbumRequest, nil
 }
 
+// A snapshot uses the same queries and transaction as the caller, but selects
+// the nonlocking branch of grant readers that otherwise detect a write Tx.
+type automaticAlbumReadSnapshot struct{ bun.IDB }
+
 func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest) error {
+	return checkPublicationAutoAlbum(ctx, tx, admission, expected, true)
+}
+
+func checkPublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest, locking bool) error {
 	if admission.Source == nil || !slices.Contains(expected.PositionWorkIDs(admission.PositionID), admission.Source.WorkID) ||
 		expected.ReleaseID != admission.ExpectedReleaseID || expected.OutputEpoch != admission.ExpectedEpoch {
 		return ErrPublicationAdmissionConflict
 	}
-	current, err := readPublicationAutoAlbum(ctx, tx, expected.ApplyOperationID, expected.Delivery)
+	var db bun.IDB = tx
+	if !locking {
+		db = automaticAlbumReadSnapshot{tx}
+	}
+	current, err := readPublicationAutoAlbum(ctx, db, expected.ApplyOperationID, expected.Delivery)
 	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
 		return ErrPublicationAdmissionConflict
 	}
@@ -326,7 +341,7 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		return ErrPublicationAdmissionConflict
 	}
 	if expected.LocalLayout != nil {
-		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected)
+		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected, locking)
 	}
 	position := expected.position(admission.PositionID)
 	if expected.ConfirmationID != uuid.Nil {
@@ -335,7 +350,7 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		}
 		return validatePublicationAutoAlbumSource(ctx, tx, admission, expected, position)
 	}
-	threshold, err := matchingLayoutTargetPairThreshold(ctx, tx)
+	threshold, err := readMatchingLayoutPairThreshold(ctx, tx, locking)
 	if err != nil {
 		return err
 	}
@@ -343,8 +358,7 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 	if edition == nil || edition.Threshold != threshold {
 		return ErrPublicationAdmissionConflict
 	}
-	// The first-publication guards already hold configuration and provider
-	// tables stable; don't take the configuration advisory lock here.
+	// The caller already fences configuration and the selected release graph.
 	source, ok, err := catalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return err
@@ -419,17 +433,24 @@ func (repository *SetupManagerRepository) CompletePublicationAutoAlbumDelivery(c
 	if applyID == uuid.Nil || delivery == uuid.Nil {
 		return ErrPublicationAlbumDeliveryStale
 	}
-	return completePublicationAutoAlbumDelivery(ctx, repository.db, applyID, delivery, failed)
-}
-
-func completePublicationAutoAlbumDelivery(ctx context.Context, db bun.IDB, applyID, delivery uuid.UUID, failed bool) error {
-	_, err := db.NewRaw(`WITH request AS (
-		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?
-		AND NOT jsonb_path_exists(scope,?::jsonpath)
-		RETURNING apply_operation_id
-	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?
-	WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, applyID, delivery, automaticAlbumActiveCurrentPositionsPath, failed).Exec(ctx)
-	return err
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, applyID, delivery)
+		if err != nil || row == nil {
+			return err
+		}
+		active, allDone, childFailed := classifyCurrentAutomaticAlbumPositions(scope)
+		if active {
+			return nil
+		}
+		if allDone {
+			return closeAutomaticAlbumPositionsTx(ctx, tx, row, childFailed)
+		}
+		_, err = tx.NewRaw(`WITH request AS (
+			DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? RETURNING apply_operation_id
+		) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?
+		WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, applyID, delivery, failed).Exec(ctx)
+		return err
+	})
 }
 
 // AutomaticAlbumPositionsAlreadyDispatched prevents planner replays from
@@ -437,8 +458,9 @@ func completePublicationAutoAlbumDelivery(ctx context.Context, db bun.IDB, apply
 func (repository *SetupManagerRepository) AutomaticAlbumPositionsAlreadyDispatched(ctx context.Context, applyID, delivery uuid.UUID) (bool, error) {
 	var ready bool
 	err := repository.db.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?
-		AND jsonb_path_exists(scope,?::jsonpath)
-	)`, applyID, delivery, automaticAlbumActiveCurrentPositionsPath).Scan(ctx, &ready)
+		SELECT 1 FROM publication_automatic_album album WHERE apply_operation_id=? AND album_delivery=?
+		AND EXISTS (SELECT 1 FROM publication_automatic_album_position p
+			WHERE p.apply_operation_id=album.apply_operation_id AND p.album_delivery=album.album_delivery AND NOT p.done)
+	)`, applyID, delivery).Scan(ctx, &ready)
 	return ready, err
 }

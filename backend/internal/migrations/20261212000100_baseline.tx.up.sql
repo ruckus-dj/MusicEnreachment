@@ -4216,7 +4216,8 @@ CREATE TABLE public.library_artwork_delivery (
     river_job_id bigint PRIMARY KEY,
     job_kind text NOT NULL CHECK (job_kind IN ('library_artist_photo_v1', 'library_edition_artwork_v1')),
     job_args jsonb NOT NULL,
-    priority integer NOT NULL CHECK (priority BETWEEN 1 AND 4)
+    priority integer NOT NULL CHECK (priority BETWEEN 1 AND 4),
+    renew_on_failure boolean NOT NULL DEFAULT false
 );
 
 
@@ -5116,6 +5117,18 @@ CREATE TABLE public.provider_artist (
     CONSTRAINT provider_artist_raw_source_check CHECK ((jsonb_typeof(raw_source) = ANY (ARRAY['object'::text, 'array'::text])))
 );
 
+
+--
+-- Name: provider_artist_card_delivery; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.provider_artist_card_delivery (
+    river_job_id bigint PRIMARY KEY,
+    provider_source_id uuid NOT NULL,
+    configuration_identity text NOT NULL,
+    artist_mbid uuid NOT NULL,
+    renew_on_failure boolean NOT NULL DEFAULT false
+);
 
 --
 -- Name: provider_artist_discography; Type: TABLE; Schema: public; Owner: -
@@ -6105,7 +6118,9 @@ CREATE TABLE public.source_analysis_artifact (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     requested_steps text[] DEFAULT '{}'::text[] NOT NULL,
     requested_steps_known boolean DEFAULT false NOT NULL,
+    file_witness jsonb,
     CONSTRAINT source_analysis_artifact_check CHECK ((((state = 'cleanup_failed'::text) AND (cleanup_error IS NOT NULL) AND (cleanup_error <> ''::text) AND (cleanup_at IS NOT NULL)) OR ((state <> 'cleanup_failed'::text) AND (cleanup_error IS NULL) AND (cleanup_at IS NULL)))),
+    CONSTRAINT source_analysis_artifact_file_witness_check CHECK (file_witness IS NULL OR jsonb_typeof(file_witness) = 'object'),
     CONSTRAINT source_analysis_artifact_owner_operation_attempt_check CHECK ((owner_operation_attempt > 0)),
     CONSTRAINT source_analysis_artifact_relative_output_path_check CHECK (((relative_output_path <> ''::text) AND (relative_output_path !~ '(^/|(^|/)\.\.?(/|$))'::text))),
     CONSTRAINT source_analysis_artifact_requested_steps_check CHECK ((requested_steps <@ ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text])),
@@ -6659,6 +6674,10 @@ CREATE TABLE public.track_publication_attempt (
     current_first_start jsonb,
     source_republish_start jsonb,
     manual_rewrite_start jsonb,
+    execution_start jsonb,
+    CONSTRAINT track_publication_attempt_execution_start_check CHECK (
+        execution_start IS NULL OR jsonb_typeof(execution_start) = 'object'
+    ),
     CONSTRAINT track_publication_attempt_source_republish_start_check CHECK (
         source_republish_start IS NULL OR (
             jsonb_typeof(source_republish_start) = 'object'
@@ -10366,6 +10385,9 @@ ALTER TABLE ONLY public.provider_local_track
 
 ALTER TABLE ONLY public.provider_musicbrainz_enrichment
     ADD CONSTRAINT provider_musicbrainz_enrichment_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.provider_artist_card_delivery
+    ADD CONSTRAINT provider_artist_card_delivery_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id) ON DELETE CASCADE;
 
 
 --

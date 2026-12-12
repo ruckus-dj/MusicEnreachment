@@ -44,10 +44,10 @@ func (worker *PublicationAssetWorker) Work(ctx context.Context, job *river.Job[p
 	defer cancel()
 	if err := worker.preparer.PreparePublicationAssets(workCtx, job.Args.OperationID, job.ID, job.Attempt); err != nil {
 		if ctx.Err() == nil && errors.Is(workCtx.Err(), context.DeadlineExceeded) {
-			return river.JobSnooze(time.Second)
+			return snoozeDelivery(time.Second, workCtx.Err())
 		}
 		if errors.Is(err, persistence.ErrPublicationAssetInputsChanged) {
-			return river.JobSnooze(time.Second)
+			return snoozeDelivery(time.Second, err)
 		}
 		if errors.Is(err, persistence.ErrPublicationAssetPreparationConflict) {
 			return river.JobCancel(err)

@@ -281,9 +281,8 @@ func Run(ctx context.Context, config Config) error {
 	libraryProviderRefresh := service.NewLibraryProviderRefresh(libraryRepository, providerFetch)
 	libraryReleaseRematch := service.NewLibraryReleaseRematch(libraryRepository, providerFetch, registry)
 	libraryPrimaryArtists := service.NewLibraryPrimaryArtists(libraryRepository)
-	libraryMetadata := service.NewLibraryMetadataService(libraryRepository).WithPublicationCoordinator(publicationCoordinator)
+	libraryMetadata := service.NewLibraryMetadataService(libraryRepository)
 	libraryReleaseCovers := service.NewReleaseCovers(libraryRepository).
-		WithPublicationCoordinator(publicationCoordinator).
 		WithPublicationCoverDerivatives(coverDerivatives).
 		WithPublicationAdmission(
 			registry, setupManagerRepository, setupManagerRepository, riverSlot,
@@ -293,8 +292,7 @@ func Run(ctx context.Context, config Config) error {
 	releaseArtworkScheduler := service.NewReleaseArtworkScheduler(libraryRepository, riverSlot)
 	providerArtwork := service.NewProviderArtwork(libraryRepository, coverArtClient, releaseArtworkScheduler).
 		WithAppleMusic(providerFetch, appleMusic).
-		WithPublicationCoverDerivatives(coverDerivatives).
-		WithPublicationCoordinator(publicationCoordinator)
+		WithPublicationCoverDerivatives(coverDerivatives)
 	libraryReleaseCoverCandidates := service.NewReleaseCoverCandidates(libraryRepository, providerArtwork, libraryReleaseCovers)
 	lyricsTransport := lrclib.NewPublicTransport(nil)
 	lyricsClient, err := lrclib.NewClient(&http.Client{Transport: lyricsTransport, Timeout: 10 * time.Second})
@@ -510,8 +508,10 @@ func Run(ctx context.Context, config Config) error {
 		setupManagerRepository.RiverJobLiveness, registry); err != nil {
 		return fmt.Errorf("reconcile interrupted operations: %w", err)
 	}
-	if err := setupManagerRepository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
-		logger.WarnContext(ctx, "clean up old operations at startup", "error", err)
+	started := time.Now()
+	if err := setupManagerRepository.DeleteSucceededBefore(ctx, started.UTC().Add(-24*time.Hour)); err != nil {
+		logger.WarnContext(ctx, "clean up old operations at startup", "stage", "cleaning_up",
+			"reason", "operation_cleanup_failed", "duration_ms", time.Since(started).Milliseconds())
 	}
 	if err := setupManagerRepository.RunInlineWork(ctx, sourceAnalysis.DispatchPending); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("dispatch pending source analysis: %w", err)
@@ -519,11 +519,15 @@ func Run(ctx context.Context, config Config) error {
 	if err := matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("dispatch pending incoming matching reconciliations: %w", err)
 	}
+	started = time.Now()
 	if err := publicationExecutor.SweepPublicationStaging(ctx); err != nil {
-		logger.WarnContext(ctx, "recover publication staging at startup", "error", err)
+		logger.WarnContext(ctx, "recover publication staging at startup", "stage", "cleaning_up",
+			"reason", "staging_cleanup_failed", "duration_ms", time.Since(started).Milliseconds())
 	}
+	started = time.Now()
 	if _, err := artifactCleanupDrain.RecoverAtStartup(ctx); err != nil {
-		logger.WarnContext(ctx, "recover staged analysis artifacts at startup", "error", err)
+		logger.WarnContext(ctx, "recover staged analysis artifacts at startup", "stage", "cleaning_up",
+			"reason", "artifact_cleanup_failed", "duration_ms", time.Since(started).Milliseconds())
 	}
 	catchUpSourceCleanup := func(ctx context.Context) error {
 		for {
@@ -543,20 +547,31 @@ func Run(ctx context.Context, config Config) error {
 		}
 	}
 	enrichmentHandoff := jobs.NewMusicBrainzEnrichmentHandoff()
+	recoverGenreCatalog := func(ctx context.Context, jobID int64) error {
+		id, err := genreCatalogRepository.RecoverTerminalRefresh(ctx, jobID)
+		if id != uuid.Nil {
+			operationService.Notify(id)
+		}
+		return err
+	}
+	recoverPublicationDeliveries := func(ctx context.Context, jobID int64) error {
+		// Try exact redelivery before settling a missing job as failed.
+		// A temporary preflight error must not consume the retained operation.
+		if err := setupManagerRepository.RecoverMissingPublicationDeliveries(ctx, jobID, riverSlot); err != nil {
+			return err
+		}
+		if jobID != 0 {
+			return setupManagerRepository.RecoverTerminalPublicationJob(ctx, jobID)
+		}
+		return setupManagerRepository.RecoverTerminalPublications(ctx)
+	}
 	catchUpTerminalHandoffs := func(ctx context.Context) error {
 		enrichmentHandoff.Wake()
 		publicationUpdateErr := libraryPublications.DrainPendingPublicationChanges(ctx)
 		ttlErr := jobs.RecoverTerminalMusicBrainzTTL(ctx, setupManagerRepository, operationService, nil)
-		recoverPublications := func() error {
-			// A temporary preflight recovery failure must not hand missing
-			// preflights to generic finalization, or skip unrelated recovery.
-			if err := setupManagerRepository.RecoverMissingPublicationAssetDeliveries(ctx, 0, riverSlot); err != nil {
-				return err
-			}
-			return setupManagerRepository.RecoverTerminalPublications(ctx)
-		}
 		return parkDuringToolInstallation(errors.Join(ttlErr, setupManagerRepository.RecoverTerminalSourceScanHandoffs(ctx),
 			sourceInventory.RecoverTerminalSourceAnalysisDeliveries(ctx),
+			jobs.RecoverLostToolsDeliveries(ctx, setupManagerRepository, operationService, 0),
 			setupManagerRepository.CatchUpMissingSourceAnalysisArtifactCleanupDeliveries(ctx, 0),
 			setupManagerRepository.RecoverTerminalSourceAnalysisArtifactCleanupDeliveries(ctx, 0),
 			setupManagerRepository.CatchUpMissingMaintenanceDeliveries(ctx, 0),
@@ -567,12 +582,41 @@ func Run(ctx context.Context, config Config) error {
 			setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, 0, riverSlot),
 			setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, 0, riverSlot),
 			setupManagerRepository.RecoverPublicationLyricsLookups(ctx, 0, riverSlot),
+			recoverGenreCatalog(ctx, 0),
+			providerCache.RecoverProviderArtistCardDeliveries(ctx, riverSlot, 0),
 			libraryRepository.RecoverLibraryArtworkDeliveries(ctx, 0, riverSlot),
-			recoverPublications(),
+			recoverPublicationDeliveries(ctx, 0),
 			matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx),
-			catchUpLocalRechecks(ctx), publicationUpdateErr))
+			setupManagerRepository.RecoverMissingMatchingRecheckMovedFinalizeDeliveries(ctx),
+			catchUpLocalRechecks(ctx),
+			setupManagerRepository.RunInlineWork(ctx, sourceAnalysis.DispatchPending),
+			publicationUpdateErr))
 	}
 	handoffContext, stopHandoff := context.WithCancel(ctx)
+	toolsRecoveryDone := make(chan struct{})
+	defer func() {
+		stopHandoff()
+		<-toolsRecoveryDone
+	}()
+	go func() {
+		defer close(toolsRecoveryDone)
+		// A lost install can be blocked by ordinary work when the deletion
+		// notification arrives. That work need not emit a terminal notification.
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-handoffContext.Done():
+				return
+			case <-ticker.C:
+				started := time.Now()
+				if err := jobs.RecoverLostToolsDeliveries(handoffContext, setupManagerRepository, operationService, 0); err != nil && handoffContext.Err() == nil {
+					logger.WarnContext(handoffContext, "recover tools deliveries", "stage", "dispatching",
+						"reason", "recovery_failed", "duration_ms", time.Since(started).Milliseconds())
+				}
+			}
+		}
+	}()
 	enrichmentDispatcher := service.NewProviderEnrichmentDispatcher(registry, persistence.NewProviderCacheRepository(db), riverSlot)
 	enrichmentDone := make(chan struct{})
 	defer func() {
@@ -626,19 +670,33 @@ func Run(ctx context.Context, config Config) error {
 					FROM river_job WHERE id=$1 AND state IN ('completed','cancelled','discarded')`, jobID).Scan(&kind, &toolInstall)
 				if errors.Is(err, sql.ErrNoRows) {
 					// The terminal job may have been pruned before this
-					// notification was consumed. Recover by exact owner.
+					// notification was consumed. Recover by exact owner
+					// wherever the ledger still has its delivery ID.
 					enrichmentHandoff.Wake()
 					return parkDuringToolInstallation(errors.Join(
 						setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, jobID, riverSlot),
 						setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, jobID, riverSlot),
+						setupManagerRepository.RecoverTerminalAutomaticAlbumPlanners(ctx),
+						setupManagerRepository.RecoverTerminalAutomaticAlbumChildren(ctx),
 						setupManagerRepository.RecoverPublicationLyricsLookups(ctx, jobID, riverSlot),
-						setupManagerRepository.RecoverMissingPublicationAssetDeliveries(ctx, jobID, riverSlot),
+						recoverPublicationDeliveries(ctx, jobID),
+						setupManagerRepository.RecoverTerminalSourceScanJob(ctx, jobID),
+						sourceInventory.RecoverTerminalSourceAnalysis(ctx, jobID),
+						jobs.RecoverLostToolsDeliveries(ctx, setupManagerRepository, operationService, jobID),
+						jobs.RecoverTerminalMusicBrainzTTL(ctx, setupManagerRepository, operationService, &jobID),
+						recoverGenreCatalog(ctx, jobID),
+						providerCache.RecoverProviderArtistCardDeliveries(ctx, riverSlot, jobID),
 						libraryRepository.RecoverLibraryArtworkDeliveries(ctx, jobID, riverSlot),
 						sourceInventory.RecoverMatchingReconciliationForTerminalJob(ctx, riverSlot, jobID),
+						setupManagerRepository.RecoverMatchingRuntimeForTerminalJob(ctx, riverSlot, jobID),
 						setupManagerRepository.RecoverMatchingApplyForTerminalJob(ctx, riverSlot, jobID),
 						setupManagerRepository.CatchUpMissingMaintenanceDeliveries(ctx, jobID),
 						setupManagerRepository.CatchUpMissingSourceAnalysisArtifactCleanupDeliveries(ctx, jobID),
 						setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequests(ctx, riverSlot),
+						catchUpSourceCleanup(ctx),
+						setupManagerRepository.RecoverMissingMatchingRecheckMovedFinalizeDeliveries(ctx),
+						catchUpLocalRechecks(ctx),
+						setupManagerRepository.RunInlineWork(ctx, sourceAnalysis.DispatchPending),
 					))
 				}
 				if err != nil {
@@ -648,11 +706,17 @@ func Run(ctx context.Context, config Config) error {
 					return catchUpTerminalHandoffs(ctx)
 				}
 				switch kind {
-				case (service.ProviderFetchOperationArgs{}).Kind(), (service.OperationJobArgs{}).Kind():
+				case (persistence.ToolsOperationArgs{}).Kind():
+					return parkDuringToolInstallation(jobs.RecoverLostToolsDeliveries(ctx, setupManagerRepository, operationService, jobID))
+				case persistence.MusicBrainzTTLBackgroundJobKind, (service.ProviderFetchOperationArgs{}).Kind():
 					return parkDuringToolInstallation(jobs.RecoverTerminalMusicBrainzTTL(ctx, setupManagerRepository, operationService, &jobID))
+				case (persistence.GenreCatalogRefreshArgs{}).Kind():
+					return parkDuringToolInstallation(recoverGenreCatalog(ctx, jobID))
 				case (persistence.MusicBrainzCatalogEntityArgs{}).Kind():
 					enrichmentHandoff.Wake()
 					return nil
+				case (persistence.MusicBrainzArtistCardArgs{}).Kind():
+					return parkDuringToolInstallation(providerCache.RecoverProviderArtistCardDeliveries(ctx, riverSlot, jobID))
 				case service.SourceScanJobKind:
 					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalSourceScanJob(ctx, jobID))
 				case persistence.SourceAnalysisJobKind:
@@ -660,6 +724,8 @@ func Run(ctx context.Context, config Config) error {
 						return parkDuringToolInstallation(err)
 					}
 					return parkDuringToolInstallation(setupManagerRepository.ResumePublicationSourceCleanupAfterAnalysis(ctx, jobID, riverSlot))
+				case persistence.SourceAnalysisRootWakeJobKind:
+					return parkDuringToolInstallation(setupManagerRepository.RunInlineWork(ctx, sourceAnalysis.DispatchPending))
 				case (persistence.PublicationAutoAlbumArgs{}).Kind():
 					return setupManagerRepository.RecoverTerminalAutomaticAlbumPlanner(ctx, jobID)
 				case (persistence.AutomaticAlbumPositionArgs{}).Kind():
@@ -678,7 +744,8 @@ func Run(ctx context.Context, config Config) error {
 					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalSourceAnalysisArtifactCleanupDeliveries(ctx, jobID))
 				case persistence.IncomingMatchingReconcileJobKind:
 					return parkDuringToolInstallation(sourceInventory.RecoverMatchingReconciliationForTerminalJob(ctx, riverSlot, jobID))
-				case (persistence.MatchingEvaluationWakeArgs{}).Kind(), (persistence.CurrentArtistCalculationJobArgs{}).Kind():
+				case (persistence.MatchingEvaluationWakeArgs{}).Kind(),
+					(persistence.CurrentArtistCalculationJobArgs{}).Kind(), (persistence.CurrentFallbackCalculationJobArgs{}).Kind():
 					return parkDuringToolInstallation(setupManagerRepository.RecoverMatchingRuntimeForTerminalJob(ctx, riverSlot, jobID))
 				case persistence.MatchingApplyOperationKind:
 					return parkDuringToolInstallation(setupManagerRepository.RecoverMatchingApplyForTerminalJob(ctx, riverSlot, jobID))

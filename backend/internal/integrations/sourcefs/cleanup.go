@@ -34,30 +34,51 @@ type Cleaner struct{}
 // NewCleaner returns the native registered-artifact cleaner.
 func NewCleaner() Cleaner { return Cleaner{} }
 
-// RemoveRegistered removes the registered artifact at canonicalRelativePath.
-// Missing artifact or intermediate staging components are reported as
-// CleanupMissing; an unavailable output root remains an error.
-func (Cleaner) RemoveRegistered(ctx context.Context, outputRoot, canonicalRelativePath string) (CleanupOutcome, error) {
-	if !validRegisteredArtifactPath(canonicalRelativePath) {
-		return 0, ErrInvalidPath
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	return removeRegistered(ctx, outputRoot, canonicalRelativePath, nil)
-}
-
 // RemoveRegisteredMatching removes the registered artifact at
 // canonicalRelativePath only while the current named regular file is the same
 // object described by expected. Callers take expected from the staged input
-// handle before closing its readers; a nil expected skips the identity check
-// and behaves like RemoveRegistered.
-func (Cleaner) RemoveRegisteredMatching(ctx context.Context, outputRoot, canonicalRelativePath string, expected os.FileInfo) (CleanupOutcome, error) {
+// handle before closing its readers. A nil expected can only settle absence.
+func (cleaner Cleaner) RemoveRegisteredMatching(ctx context.Context, outputRoot, canonicalRelativePath string, expected os.FileInfo) (CleanupOutcome, error) {
+	if expected == nil {
+		return cleaner.RemoveRegisteredWitness(ctx, outputRoot, canonicalRelativePath, nil)
+	}
 	if !validRegisteredArtifactPath(canonicalRelativePath) {
 		return 0, ErrInvalidPath
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return removeRegistered(ctx, outputRoot, canonicalRelativePath, expected)
+	return removeRegistered(ctx, outputRoot, canonicalRelativePath, expected, nil)
+}
+
+// RemoveRegisteredWitness settles an absent artifact but unlinks a present
+// file only if it matches the durable witness from exclusive creation.
+func (Cleaner) RemoveRegisteredWitness(ctx context.Context, outputRoot, canonicalRelativePath string, expected *StagedFileWitness) (CleanupOutcome, error) {
+	if !validRegisteredArtifactPath(canonicalRelativePath) {
+		return 0, ErrInvalidPath
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if expected == nil {
+		expected = &StagedFileWitness{}
+	}
+	return removeRegistered(ctx, outputRoot, canonicalRelativePath, nil, expected)
+}
+
+func checkStagedFileWitness(fd uintptr, expected *StagedFileWitness) error {
+	if expected == nil {
+		return nil
+	}
+	if !expected.Valid() {
+		return ErrStagedWitnessUnavailable
+	}
+	actual, err := stagedFileWitness(fd)
+	if err != nil {
+		return err
+	}
+	if actual != *expected {
+		return ErrRegisteredArtifactChanged
+	}
+	return nil
 }

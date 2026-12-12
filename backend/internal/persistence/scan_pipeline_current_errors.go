@@ -129,9 +129,10 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 	albums AS (
 		SELECT work.scan_operation_id,work.scan_attempt,album.apply_operation_id,album.artwork_failure_release_id,
 			album.artwork_failure_release_id IS NULL AND (
-				album.failed OR (album.completed_at IS NULL AND COALESCE(job.state IN ('discarded','cancelled'),false))
+				album.failed OR (album.completed_at IS NULL AND NOT dependency.owned
+					AND COALESCE(job.state IN ('discarded','cancelled'),false))
 			) AS historical_failure,
-			album.completed_at IS NULL AND album.artwork_failure_release_id IS NULL AND namespace.singleton IS TRUE
+			album.completed_at IS NULL AND album.artwork_failure_release_id IS NULL AND namespace.singleton IS TRUE AND NOT dependency.owned
 				AND COALESCE(job.state IN ('discarded','cancelled')
 					AND job.kind='publication_auto_album_v1' AND job.queue='` + PublicationAutoAlbumQueue + `'
 					AND job.args->>'apply_operation_id'=album.apply_operation_id::text
@@ -140,6 +141,16 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 		LEFT JOIN river_job job ON job.id=album.job_id
 		LEFT JOIN publication_automatic_album request USING(apply_operation_id)
 		LEFT JOIN publication_namespace_state namespace ON namespace.singleton AND namespace.output_epoch=request.output_epoch
+		CROSS JOIN LATERAL (
+			SELECT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+					WHERE p.apply_operation_id=request.apply_operation_id AND (p.done OR p.album_delivery=request.album_delivery))
+				OR EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
+					WHERE p.apply_operation_id=request.apply_operation_id AND p.album_delivery=request.album_delivery)
+				OR EXISTS (SELECT 1 FROM publication_automatic_album_lyrics_demand d
+					WHERE d.apply_operation_id=request.apply_operation_id AND d.album_delivery=request.album_delivery AND d.demanded)
+				OR EXISTS (SELECT 1 FROM publication_automatic_album_cover_demand d
+					WHERE d.apply_operation_id=request.apply_operation_id AND d.album_delivery=request.album_delivery) AS owned
+		) dependency
 	),
 	current_artwork AS (
 		` + currentArtworkIssuesSQL + `

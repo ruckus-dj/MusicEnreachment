@@ -10,6 +10,7 @@ import (
 	"reflect"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -23,7 +24,7 @@ func lockCurrentFirstReturnAlbum(ctx context.Context, tx bun.Tx, operationID uui
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	return err
+	return deliverydiagnostic.WithDatabaseAction(err, deliverydiagnostic.LockPublicationReturnAlbum)
 }
 
 func returnCurrentFirstPublicationTx(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, client RiverInserter, manualTakeover bool) error {
@@ -51,15 +52,7 @@ func returnCurrentFirstPublicationTx(ctx context.Context, tx bun.Tx, attempt *Tr
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `WITH released AS (
-		DELETE FROM publication_namespace_reservation r USING publication_namespace_claim c
-		WHERE r.namespace_claim_id=c.id AND c.epoch=? AND r.position_id=? AND r.generation=?
-		RETURNING r.namespace_claim_id
-	) DELETE FROM publication_namespace_claim c USING released r
-		WHERE c.id=r.namespace_claim_id AND NOT EXISTS (
-			SELECT 1 FROM publication_namespace_reservation other WHERE other.namespace_claim_id=c.id
-				AND (other.position_id,other.generation)<>(?,?))`,
-		attempt.Epoch, attempt.PositionID, attempt.CandidateGeneration, attempt.PositionID, attempt.CandidateGeneration); err != nil {
+	if err := releaseUninstalledPublicationNamespaceTx(ctx, tx, attempt); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE operation SET state='failed',stage=?,tools_read_required=false,
@@ -71,6 +64,31 @@ func returnCurrentFirstPublicationTx(ctx context.Context, tx bun.Tx, attempt *Tr
 	// The attempt-delete trigger only sees requests already visible at
 	// deletion. Wake even if a concurrent producer commits one before us.
 	return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
+}
+
+// The caller must have proved that the attempt's generation never touched the
+// filesystem and fenced the output epoch and this position.
+func releaseUninstalledPublicationNamespaceTx(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt) error {
+	// Match admission's ancestor-before-descendant order. An established
+	// directory can gain a reservation while we wait for its shared lock;
+	// the subsequent statement must see those newly committed consumers.
+	if _, err := tx.ExecContext(ctx, `SELECT c.id FROM publication_namespace_claim c
+		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
+		WHERE c.epoch=? AND r.position_id=? AND r.generation=?
+		ORDER BY c.canonical_key COLLATE "C" FOR UPDATE OF c`,
+		attempt.Epoch, attempt.PositionID, attempt.CandidateGeneration); err != nil {
+		return fmt.Errorf("lock uninstalled publication namespace claims: %w", err)
+	}
+	_, err := tx.ExecContext(ctx, `WITH released AS (
+		DELETE FROM publication_namespace_reservation r USING publication_namespace_claim c
+		WHERE r.namespace_claim_id=c.id AND c.epoch=? AND r.position_id=? AND r.generation=?
+		RETURNING r.namespace_claim_id
+	) DELETE FROM publication_namespace_claim c USING released r
+		WHERE c.id=r.namespace_claim_id AND NOT EXISTS (
+			SELECT 1 FROM publication_namespace_reservation other WHERE other.namespace_claim_id=c.id
+				AND (other.position_id,other.generation)<>(?,?))`,
+		attempt.Epoch, attempt.PositionID, attempt.CandidateGeneration, attempt.PositionID, attempt.CandidateGeneration)
+	return err
 }
 
 func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirstPublicationScope, operationID uuid.UUID, client RiverInserter) error {
@@ -119,6 +137,9 @@ func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirs
 			json.Unmarshal(row.Scope, &positions) != nil || len(positions) != len(grant.Scope) {
 			return ErrPublicationAdmissionConflict
 		}
+		if err := readAutomaticAlbumPositions(ctx, tx, &row, positions); err != nil {
+			return err
+		}
 		for i := range positions {
 			if !reflect.DeepEqual(positions[i].PublicationAutoAlbumPosition, grant.Scope[i]) {
 				return ErrPublicationAdmissionConflict
@@ -140,7 +161,7 @@ func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirs
 		if !retained {
 			return nil
 		}
-		rawScope, err := json.Marshal(positions)
+		rawScope, err := json.Marshal(grant.Scope)
 		if err != nil {
 			return err
 		}
@@ -153,8 +174,22 @@ func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirs
 			row.ApplyOperationID, row.OutputEpoch, row.ReleaseID, string(rawScope), layout, row.Delivery); err != nil {
 			return fmt.Errorf("restore current first dispatch grant: %w", err)
 		}
-	} else if err := saveAutomaticAlbumPrerequisites(ctx, tx, &row, positions); err != nil {
-		return err
+		for _, position := range positions {
+			if p := position.Prerequisites; p != nil {
+				if err := insertAutomaticAlbumPosition(ctx, tx, &row, position.PositionID, 0, true, p.Failed); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		if _, err := tx.NewRaw(`DELETE FROM publication_automatic_album_position
+			WHERE apply_operation_id=? AND position_id=?`, row.ApplyOperationID, scope.PositionID).Exec(ctx); err != nil {
+			return fmt.Errorf("rearm current first position: %w", err)
+		}
+		if _, err := tx.NewRaw(`DELETE FROM publication_automatic_album_legacy_position
+			WHERE apply_operation_id=? AND album_delivery=?`, row.ApplyOperationID, row.Delivery).Exec(ctx); err != nil {
+			return fmt.Errorf("retire legacy automatic album handoff: %w", err)
+		}
 	}
 	live, err := readPublicationAutoAlbum(ctx, tx, row.ApplyOperationID, row.Delivery)
 	if err != nil && !errors.Is(err, ErrMatchingTargetNeedsRefresh) {

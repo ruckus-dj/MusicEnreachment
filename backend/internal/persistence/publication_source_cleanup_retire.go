@@ -36,8 +36,13 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("retire publication source cleanup: acquire output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("retire publication source cleanup: lock source mutations: %w", err)
+		if mode == retirePublicationSourceCleanupDisabled {
+			if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
+				return fmt.Errorf("retire publication source cleanup: lock cleanup policy: %w", err)
+			}
+		}
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("retire publication source cleanup: lock source mutation compatibility: %w", err)
 		}
 		if mode == retirePublicationSourceCleanupDisabled {
 			var enabledValue string
@@ -59,7 +64,7 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 			}
 		}
 		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 			return fmt.Errorf("retire publication source cleanup: read output epoch: %w", err)
 		}
 		if epoch != guard.Epoch {

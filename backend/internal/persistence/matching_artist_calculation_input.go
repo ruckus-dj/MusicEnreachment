@@ -119,7 +119,7 @@ func readCurrentMatchingCalculationTarget(ctx context.Context, tx bun.Tx, groupI
 		if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
 			return input, err
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSourceEvidence(ctx, tx, groupID); err != nil {
 			return input, fmt.Errorf("lock current matching source mutations: %w", err)
 		}
 		if err := lockToolsMoveGateShared(ctx, tx); err != nil {

@@ -44,7 +44,7 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 			return err
 		}
 		// Take the mutation gate before validation locks provider source rows.
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingEvaluationSources(ctx, tx, evaluation); err != nil {
 			return fmt.Errorf("publish matching evaluation: lock source fingerprint mutations: %w", err)
 		}
 		if err := validateMatchingPlanEvaluation(ctx, tx, operationID, &evaluation); err != nil {

@@ -65,6 +65,34 @@ type OperationsPipelineBody struct {
 	Subprocesses                 OperationsPipelineSubprocesses            `json:"subprocesses"`
 	Runs                         []OperationsPipelineRun                   `json:"runs"`
 	AutomaticPublicationOutcomes []persistence.AutomaticPublicationOutcome `json:"automatic_publication_outcomes,omitempty" maxItems:"50"`
+	ScheduledRetries             []OperationsPipelineScheduledRetry        `json:"scheduled_retries,omitempty" maxItems:"50" doc:"Committed retries not already represented by a current operation row."`
+	RecentDeliveryFailures       []OperationsPipelineDeliveryFailure       `json:"recent_delivery_failures,omitempty" maxItems:"50" doc:"Recent settled delivery failures not already represented by a current operation row."`
+}
+
+type OperationsPipelineDelivery struct {
+	JobID              int64  `json:"job_id"`
+	Queue              string `json:"queue"`
+	Kind               string `json:"kind"`
+	Attempt            int    `json:"attempt"`
+	DeliveryReason     string `json:"delivery_reason"`
+	DeliveryHTTPStatus *int   `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599"`
+}
+
+type OperationsPipelineScheduledRetry struct {
+	OperationsPipelineDelivery
+	RetryScheduledAt time.Time `json:"retry_scheduled_at"`
+}
+
+type OperationsPipelineDeliveryFailure struct {
+	OperationsPipelineDelivery
+	FinishedAt time.Time `json:"finished_at"`
+}
+
+func operationsPipelineDelivery(job persistence.PipelineDetachedDelivery) OperationsPipelineDelivery {
+	return OperationsPipelineDelivery{
+		JobID: job.JobID, Queue: job.Queue, Kind: job.Kind, Attempt: job.Attempt,
+		DeliveryReason: job.DeliveryReason, DeliveryHTTPStatus: job.DeliveryHTTPStatus,
+	}
 }
 
 type OperationsPipelinePool struct {
@@ -80,7 +108,8 @@ type OperationsPipelineRunning struct {
 	OperationID *uuid.UUID `json:"operation_id,omitempty"`
 	// ProviderState is an observed stage of this exact running delivery. An
 	// absent value does not imply a slot wait or a provider outage.
-	ProviderState string `json:"provider_state,omitempty"`
+	ProviderState  string `json:"provider_state,omitempty"`
+	ExecutionStage string `json:"execution_stage,omitempty"`
 }
 
 type OperationsPipelineSubprocesses struct {
@@ -149,7 +178,8 @@ type OperationResponse struct {
 	TargetRef              *service.OperationTargetRef                       `json:"target_ref,omitempty"`
 	MatchingRecheckMember  bool                                              `json:"matching_recheck_member,omitempty"`
 	RetryScheduledAt       *time.Time                                        `json:"retry_scheduled_at,omitempty" nullable:"true" doc:"Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume."`
-	DeliveryReason         *string                                           `json:"delivery_reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,filesystem_error,network_error,worker_panic,reason_unknown" doc:"Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry."`
+	DeliveryReason         *string                                           `json:"delivery_reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,worker_panic,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,reason_unknown" doc:"Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry."`
+	DeliveryHTTPStatus     *int                                              `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599" doc:"HTTP status of the current delivery's recorded HTTP failure, if known. Only populated by the current list."`
 	DisplayState           string                                            `json:"display_state,omitempty" enum:"failed,running,queued,waiting_retry,waiting_dependency,unconfirmed" doc:"Current list presentation and filter state, not the durable operation state."`
 	BytesCompleted         int64                                             `json:"bytes_completed"`
 	BytesTotal             *int64                                            `json:"bytes_total,omitempty"`
@@ -289,7 +319,7 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 			running := make([]OperationsPipelineRunning, 0, len(pool.Running))
 			for _, job := range pool.Running {
 				running = append(running, OperationsPipelineRunning{
-					Kind: job.Kind, OperationID: job.OperationID, ProviderState: job.ProviderState,
+					Kind: job.Kind, OperationID: job.OperationID, ProviderState: job.ProviderState, ExecutionStage: job.ExecutionStage,
 				})
 			}
 			pools = append(pools, OperationsPipelinePool{
@@ -337,6 +367,18 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 				FinishedAt: run.FinishedAt, Stages: stages,
 			})
 		}
+		retries := make([]OperationsPipelineScheduledRetry, 0, len(snapshot.ScheduledRetries))
+		for _, job := range snapshot.ScheduledRetries {
+			if job.RetryScheduledAt != nil {
+				retries = append(retries, OperationsPipelineScheduledRetry{operationsPipelineDelivery(job), *job.RetryScheduledAt})
+			}
+		}
+		failures := make([]OperationsPipelineDeliveryFailure, 0, len(snapshot.RecentDeliveryFailures))
+		for _, job := range snapshot.RecentDeliveryFailures {
+			if job.FinishedAt != nil {
+				failures = append(failures, OperationsPipelineDeliveryFailure{operationsPipelineDelivery(job), *job.FinishedAt})
+			}
+		}
 		return &OperationsPipelineOutput{
 			CacheControl: "no-store",
 			Body: OperationsPipelineBody{
@@ -345,6 +387,7 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 					Busy: snapshot.Subprocesses.Busy, Limit: snapshot.Subprocesses.Limit,
 				},
 				Runs: runs, AutomaticPublicationOutcomes: snapshot.AutomaticPublicationOutcomes,
+				ScheduledRetries: retries, RecentDeliveryFailures: failures,
 			},
 		}, nil
 	})
@@ -438,6 +481,7 @@ func operationResponse(snapshot service.OperationSnapshot) OperationResponse {
 		MatchingRecheckMember:  snapshot.MatchingRecheckMember,
 		RetryScheduledAt:       snapshot.RetryScheduledAt,
 		DeliveryReason:         snapshot.DeliveryReason,
+		DeliveryHTTPStatus:     snapshot.DeliveryHTTPStatus,
 		DisplayState:           snapshot.DisplayState,
 		BytesCompleted:         snapshot.BytesCompleted, BytesTotal: snapshot.BytesTotal,
 		SafeError: snapshot.SafeError, CreatedAt: snapshot.CreatedAt,

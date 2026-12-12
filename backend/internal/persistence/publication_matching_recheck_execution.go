@@ -2,8 +2,11 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -31,12 +34,17 @@ func (repository *SetupManagerRepository) InstallMatchingRecheckSamePath(
 		if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
 			return err
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingRecheckOperationRetirement(ctx, tx, guard.OperationID, guard.Epoch); err != nil {
 			return err
 		}
 		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "install matching recheck publication")
 		if err != nil || !live {
 			return errors.Join(ErrPublicationAdmissionConflict, err)
+		}
+		if pending, err := readOrdinaryPublicationInstall(ctx, tx, guard); err != nil {
+			return err
+		} else if pending != nil {
+			return ErrOrdinaryPublicationInstallPending
 		}
 		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
 		if err != nil || member == nil {
@@ -70,8 +78,8 @@ func (repository *SetupManagerRepository) InstallMatchingRecheckSamePath(
 		}
 		// Same-path matching moves install through this transaction instead of the
 		// ordinary freshness path. Fence the frozen cover selection before the
-		// native mutation and again immediately before settlement; the row/table
-		// lock is held through commit.
+		// native mutation and again immediately before settlement; the exact
+		// cover row is held through commit.
 		coverCurrent, err := firstAudioCoverSelectionCurrent(ctx, tx, attempt.OperationID)
 		if err != nil {
 			return err
@@ -124,14 +132,7 @@ func (repository *SetupManagerRepository) ReadMatchingRecheckPublicationMoveInpu
 	}
 	var result *MatchingRecheckPublicationMoveInput
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "read matching move publication")
-		if err != nil {
-			return err
-		}
-		if !live {
-			return ErrPublicationAdmissionConflict
-		}
-		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
+		attempt, member, err := lockMatchingRecheckMoveDelivery(ctx, tx, guard, "read matching move publication")
 		if err != nil || member == nil {
 			return err
 		}
@@ -141,12 +142,7 @@ func (repository *SetupManagerRepository) ReadMatchingRecheckPublicationMoveInpu
 		if *member.PredecessorPositionID == member.PositionID {
 			return nil
 		}
-		if member.CommittedAt != nil || member.PositionID != attempt.PositionID ||
-			member.OutputEpoch != attempt.Epoch || member.CandidateGeneration != attempt.CandidateGeneration ||
-			attempt.ExpectedGeneration != nil || attempt.IntentKind != "audio" {
-			return fmt.Errorf("read matching move publication: membership changed: %w", ErrPublicationAdmissionConflict)
-		}
-		_, witness, err := lockMatchingRecheckMovedCurrentTx(ctx, tx, member)
+		witness, err := lockMatchingRecheckMoveClaims(ctx, tx, attempt, member, "")
 		if err != nil {
 			return err
 		}
@@ -160,7 +156,7 @@ func (repository *SetupManagerRepository) ReadMatchingRecheckPublicationMoveInpu
 }
 
 // RecordMatchingRecheckMoveCandidate fences inspection-only recovery to the
-// exact prepared bytes of a different-path install. An occupied destination
+// exact prepared bytes of a cross-position install. An occupied destination
 // rejected before RenameNoReplace must never be adopted on a later delivery.
 // An empty digest clears the proof after an explicit no-replace collision.
 func (repository *SetupManagerRepository) RecordMatchingRecheckMoveCandidate(
@@ -173,19 +169,108 @@ func (repository *SetupManagerRepository) RecordMatchingRecheckMoveCandidate(
 		return ErrPublicationAdmissionConflict
 	}
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "record matching move candidate")
-		if err != nil || !live || claim.State != "executing" {
-			return errors.Join(ErrPublicationAdmissionConflict, err)
-		}
-		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
+		attempt, member, err := lockMatchingRecheckMoveDelivery(ctx, tx, guard, "record matching move candidate")
 		if err != nil {
 			return err
 		}
-		if member == nil || member.SamePath || member.CommittedAt != nil || !publicationResultPathMatches(attempt.NamespaceManifest, relativePath) {
+		if member == nil || member.PredecessorPositionID == nil || *member.PredecessorPositionID == member.PositionID {
 			return ErrPublicationAdmissionConflict
+		}
+		if _, err := lockMatchingRecheckMoveClaims(ctx, tx, attempt, member, relativePath); err != nil {
+			return err
 		}
 		_, err = tx.NewRaw(`UPDATE matching_local_recheck_publication SET candidate_payload_sha256=NULLIF(?,'') WHERE operation_id=?`,
 			digest, member.OperationID).Exec(ctx)
 		return err
 	})
+}
+
+// The initial member only selects the endpoints; it grants no authority.
+// Match retirement's epoch -> sorted positions order before taking delivery
+// or receipt rows. Reading and recording candidate evidence do not retire a
+// source, so they don't need retirement's source and catalog locks.
+func lockMatchingRecheckMoveDelivery(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, action string) (*TrackPublicationAttempt, *publicationMatchingRecheckMember, error) {
+	expected, err := readMatchingRecheckNamespaceMember(ctx, tx, guard.OperationID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if expected != nil && expected.PredecessorPositionID != nil && *expected.PredecessorPositionID != expected.PositionID {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return nil, nil, err
+		}
+		var epoch uuid.UUID
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton FOR SHARE`).Scan(ctx, &epoch); err != nil {
+			return nil, nil, err
+		}
+		if epoch != guard.Epoch || expected.OutputEpoch != epoch || expected.PositionID != guard.ExpectedPositionID ||
+			expected.CandidateGeneration != guard.CandidateGeneration || expected.CommittedAt != nil {
+			return nil, nil, ErrPublicationAdmissionConflict
+		}
+		var endpoints []uuid.UUID
+		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id IN (?,?) ORDER BY id FOR UPDATE NOWAIT`,
+			*expected.PredecessorPositionID, expected.PositionID).Scan(ctx, &endpoints); err != nil {
+			return nil, nil, fmt.Errorf("%s: lock matching move endpoints: %w", action, matchingRetirementConflict(err))
+		}
+		if len(endpoints) != 2 {
+			return nil, nil, ErrPublicationAdmissionConflict
+		}
+	}
+	attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, action)
+	if err != nil || !live {
+		return nil, nil, errors.Join(err, ErrPublicationAdmissionConflict)
+	}
+	member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
+	if err != nil {
+		return nil, nil, err
+	}
+	baseline := member
+	if member != nil {
+		copy := *member
+		copy.CandidatePayloadSHA256 = nil // The initial selector did not read this mutable proof.
+		baseline = &copy
+	}
+	if !reflect.DeepEqual(expected, baseline) {
+		return nil, nil, fmt.Errorf("%s: matching move receipt changed: %w", action, ErrPublicationAdmissionConflict)
+	}
+	return attempt, member, nil
+}
+
+func lockMatchingRecheckMoveClaims(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, member *publicationMatchingRecheckMember, relativePath string) (matchingRecheckPublicationPredecessorWitness, error) {
+	if member.CommittedAt != nil || member.PositionID != attempt.PositionID ||
+		member.OutputEpoch != attempt.Epoch || member.CandidateGeneration != attempt.CandidateGeneration ||
+		attempt.ExpectedGeneration != nil || attempt.IntentKind != "audio" {
+		return matchingRecheckPublicationPredecessorWitness{}, ErrPublicationAdmissionConflict
+	}
+	target, err := firstPublicationManifestFileNode(attempt)
+	if err != nil || relativePath != "" && target.RelativePath != relativePath {
+		return matchingRecheckPublicationPredecessorWitness{}, ErrPublicationAdmissionConflict
+	}
+	_, witness, err := lockMatchingRecheckMovedCurrentTx(ctx, tx, member)
+	if err != nil {
+		return witness, err
+	}
+	if (target.RelativePath == witness.RelativePath) != member.SamePath {
+		return witness, ErrPublicationAdmissionConflict
+	}
+	owner := attempt.PositionID
+	if member.SamePath {
+		owner = witness.PositionID
+	}
+	var claim uuid.UUID
+	digest := sha256.Sum256([]byte(target.CanonicalKey))
+	err = tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
+		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
+		WHERE c.epoch=? AND c.key_digest=? AND c.canonical_key=? AND c.relative_path=?
+			AND c.node_kind='file' AND c.owner_position_id=? AND r.position_id=? AND r.generation=?
+			AND NOT EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=c.id)
+			AND NOT EXISTS (SELECT 1 FROM publication_root_abandonment a WHERE a.epoch=c.epoch AND c.id=ANY(a.namespace_claim_ids))
+		FOR UPDATE OF c,r NOWAIT`, attempt.Epoch, digest[:],
+		target.CanonicalKey, target.RelativePath, owner, attempt.PositionID, attempt.CandidateGeneration).Scan(ctx, &claim)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && member.SamePath && claim != witness.NamespaceClaimID {
+		return witness, ErrPublicationAdmissionConflict
+	}
+	if err != nil {
+		return witness, fmt.Errorf("lock matching move destination claim: %w", matchingRetirementConflict(err))
+	}
+	return witness, nil
 }

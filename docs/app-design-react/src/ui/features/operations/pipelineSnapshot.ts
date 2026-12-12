@@ -35,6 +35,17 @@ export interface OperationsPipelineRunningOperation {
   operationId?: string;
   /** Present only when the current step of the provider delivery is known. */
   providerState?: OperationsPipelineProviderState;
+  executionStage?: string;
+}
+
+export interface OperationsPipelineDetachedDelivery {
+  id: number;
+  kind: string;
+  attempt: number;
+  deliveryReason: string;
+  deliveryHTTPStatus?: number;
+  /** Committed retry schedule or terminal time, depending on its list. */
+  at: string;
 }
 
 export interface OperationsPipelinePool {
@@ -106,4 +117,6 @@ export interface OperationsPipelineSnapshot {
   subprocesses?: OperationsPipelineSubprocesses;
   runs?: readonly OperationsPipelineRun[];
   publicationIssues?: readonly AutomaticPublicationIssue[];
+  scheduledRetries?: readonly OperationsPipelineDetachedDelivery[];
+  recentDeliveryFailures?: readonly OperationsPipelineDetachedDelivery[];
 }

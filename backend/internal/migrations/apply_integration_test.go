@@ -28,7 +28,9 @@ func TestApplyInstallsBaselineAndIsIdempotent(t *testing.T) {
 	assertBaselineHistory(t, db, 1)
 	var pristineSeeds bool
 	if err := db.NewRaw(`SELECT
-		EXISTS (SELECT 1 FROM genre_catalog WHERE singleton AND items='[]'::jsonb AND refresh_request='{"status":"idle"}'::jsonb)
+		EXISTS (SELECT 1 FROM genre_catalog WHERE singleton AND items='[]'::jsonb AND refresh_status='idle'
+			AND refresh_job_id IS NULL AND refresh_operation_id IS NULL AND refresh_token IS NULL
+			AND refresh_configuration_identity IS NULL AND refresh_started_identity IS NULL)
 		AND EXISTS (SELECT 1 FROM incoming_grouping_state WHERE singleton AND revision=0 AND needs_refresh)
 		AND EXISTS (SELECT 1 FROM publication_namespace_state WHERE singleton AND output_epoch IS NOT NULL)
 		AND EXISTS (SELECT 1 FROM provider WHERE id='00000000-0000-4000-8000-000000000001' AND code='local')`).

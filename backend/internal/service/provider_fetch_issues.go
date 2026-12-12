@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -54,9 +56,11 @@ func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Cont
 	}
 	stage := "provider_entity_not_found"
 	safe := "MusicBrainz no longer returns this entry. Local links and files were kept."
+	outcome := deliverydiagnostic.NewOutcome("provider_result_missing", http.StatusNotFound)
 	if issue.Status == persistence.MusicBrainzLookupReplacementPending {
 		stage = "provider_entity_replacement_pending"
 		safe = "MusicBrainz reports a replacement. Local links and files have not changed."
+		outcome = deliverydiagnostic.NewOutcome("provider_result_replaced", http.StatusMovedPermanently)
 	}
 	if err := operations.failForProviderDeliveryWithLookupIssue(ctx, operation, epoch, stage, safe, ticket, issue); err != nil {
 		cause := fmt.Errorf("save MusicBrainz lookup status and fail operation: %w", err)
@@ -69,5 +73,6 @@ func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Cont
 		}
 		return true, cause
 	}
+	deliverydiagnostic.ReportFailure(ctx, outcome)
 	return true, nil
 }

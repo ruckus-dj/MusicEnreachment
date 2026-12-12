@@ -68,6 +68,16 @@ func TestSourceAnalysisInputPreparerReusesReadyArtifactWithoutBorrowingSource(t 
 	if err := os.WriteFile(fixture.finalPath(), []byte(fixture.contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	file, err := os.Open(fixture.finalPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness, err := sourcefs.ReadStagedFileWitness(file)
+	_ = file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact.FileWitness = &witness
 	fixture.artifacts.binding = artifact
 
 	input, err := fixture.preparer.Prepare(context.Background(), fixture.fence)
@@ -117,6 +127,52 @@ func TestSourceAnalysisInputPreparerInvalidatesMissingBindingAndAcquiresFreshArt
 	}
 	if fixture.artifacts.acquireCalls != 1 || fixture.artifacts.readyCalls != 1 {
 		t.Fatalf("fresh acquisition transitions: acquire=%d ready=%d", fixture.artifacts.acquireCalls, fixture.artifacts.readyCalls)
+	}
+}
+
+func TestSourceAnalysisInputPreparerRejectsSameSizeReplacementOfRetainedArtifact(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	stagedPath := fixture.finalPath()
+	if err := os.MkdirAll(filepath.Dir(stagedPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stagedPath, []byte(fixture.contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(stagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness, err := sourcefs.ReadStagedFileWitness(file)
+	_ = file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(stagedPath, stagedPath+".original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stagedPath, []byte(fixture.contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.artifacts.binding = &persistence.SourceAnalysisArtifact{
+		ID: fixture.artifactID, WorkID: fixture.work.ID, FileWitness: &witness,
+		RelativeOutputPath: fixture.artifactPath(fixture.artifactID),
+		SourceSizeBytes:    fixture.work.SizeBytes, SourceMtime: fixture.work.Mtime,
+		OwnerOperationID: uuid.New(), OwnerOperationAttempt: 1, OwnerJobID: 70, State: persistence.SourceAnalysisArtifactReady,
+	}
+	newID := uuid.New()
+	fixture.artifacts.artifactID = newID
+	fixture.preparer.newID = func() uuid.UUID { return newID }
+	input, err := fixture.preparer.Prepare(t.Context(), fixture.fence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = input.Close() }()
+	if fixture.artifacts.invalidateCalls != 1 || input.ArtifactID == nil || *input.ArtifactID != newID {
+		t.Fatalf("replaced artifact was reused: invalidations=%d input=%+v", fixture.artifacts.invalidateCalls, input)
+	}
+	if _, err := os.Stat(stagedPath); err != nil {
+		t.Fatalf("analysis changed the unowned replacement: %v", err)
 	}
 }
 
@@ -638,7 +694,7 @@ func newInputPreparerFixture(t *testing.T, wrap func(sourcefs.OutputFile) source
 	repository := &inputPreparerRepository{work: work, location: location, root: root}
 	artifacts := &inputArtifactRepository{rootID: rootID, workID: workID, artifactID: artifactID, fence: fence, size: info.Size(), mtime: info.ModTime()}
 	settings := &inputOutputSettings{path: workPath}
-	counted := &countBorrowOpener{Opener: sourcefs.NewOpener()}
+	counted := &countBorrowOpener{Opener: sourcefs.NewOpener(), sourcePath: sourcePath}
 	outputOpener := sourcefs.NewOutputOpener()
 	if wrap != nil {
 		outputOpener = wrappingOutputOpener{OutputOpener: outputOpener, wrap: wrap}
@@ -723,6 +779,10 @@ func (repository *inputArtifactRepository) InvalidateBinding(_ context.Context, 
 	}
 	return nil
 }
+func (*inputArtifactRepository) RecordFileWitness(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, sourcefs.StagedFileWitness) error {
+	return nil
+}
+
 func (repository *inputArtifactRepository) MarkReady(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence, _ int64) (*persistence.SourceAnalysisArtifact, error) {
 	repository.readyCalls++
 	if repository.readyErr != nil {
@@ -770,6 +830,7 @@ func (settings *inputOutputSettings) GetWorkDirectory(ctx context.Context) (stri
 
 type countBorrowOpener struct {
 	sourcefs.Opener
+	sourcePath  string
 	borrowCount int
 }
 
@@ -777,6 +838,9 @@ func (opener *countBorrowOpener) OpenRoot(ctx context.Context, path string) (sou
 	directory, err := opener.Opener.OpenRoot(ctx, path)
 	if err != nil {
 		return nil, err
+	}
+	if path != opener.sourcePath {
+		return directory, nil
 	}
 	return countBorrowDirectory{Directory: directory, opener: opener}, nil
 }

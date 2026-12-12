@@ -164,8 +164,19 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 	}
 	manager := &SetupManagerRepository{db: repository.db}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockMatchingRecheckSources(ctx, tx, expected.ID, plan.PrepareMove != nil); err != nil {
+			return err
+		}
 		if err := lockMatchingLocalRecheckEvidence(ctx, tx, evidence); err != nil {
 			return err
+		}
+		if plan.PrepareMove != nil || len(prepared) != 0 {
+			if err := lockFirstPublicationPlanningInputs(ctx, tx); err != nil {
+				return err
+			}
 		}
 		target, incumbent, err := lockMatchingLocalRecheckTarget(ctx, tx, expected)
 		if err != nil {
@@ -195,22 +206,53 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent); err != nil {
 			return err
 		}
-		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision)
-		if err != nil {
-			return fmt.Errorf("materialize matching recheck positions: %w", err)
-		}
-		positions := make([]uuid.UUID, 0, len(destinations)+len(incumbent.Sources))
-		for _, position := range destinations {
-			positions = append(positions, position)
-		}
+		positions := make([]uuid.UUID, 0, len(target.Assignments)+len(incumbent.Sources))
 		for _, source := range incumbent.Sources {
 			positions = append(positions, source.ReleaseTrackID)
 		}
+		var epoch uuid.UUID
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
+			return err
+		}
+		var guardRelease func(uuid.UUID, bool) error
+		if plan.PrepareMove != nil {
+			samePosition := make(map[uuid.UUID]bool, len(plan.Publications)+len(plan.NoOps))
+			for _, item := range plan.Publications {
+				samePosition[item.PositionID] = true
+			}
+			for _, item := range plan.NoOps {
+				samePosition[item.PositionID] = true
+			}
+			var possibleMoves []uuid.UUID
+			for _, position := range positions {
+				if !samePosition[position] {
+					possibleMoves = append(possibleMoves, position)
+				}
+			}
+			guardRelease, err = prepareMatchingRecheckMoveCoverGuard(ctx, tx, epoch, possibleMoves, last.ProviderID, *decision.ProviderReleaseID)
+			if err != nil {
+				return err
+			}
+		}
+		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision, guardRelease)
+		if err != nil {
+			return fmt.Errorf("materialize matching recheck positions: %w", err)
+		}
+		for _, position := range destinations {
+			positions = append(positions, position)
+		}
 		// Serialize against publication admission even if neither position has
 		// CURRENT yet. A source transfer must never bypass a new manual attempt.
-		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+		var locked []uuid.UUID
+		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(positions)).Scan(ctx, &locked); err != nil {
 			return err
+		}
+		required := make(map[uuid.UUID]struct{}, len(positions))
+		for _, position := range positions {
+			required[position] = struct{}{}
+		}
+		if len(locked) != len(required) {
+			return ErrPublicationAdmissionConflict
 		}
 		blocked, err := matchingRecheckPublicationUsesPosition(ctx, tx, epoch, positions...)
 		if err != nil {
@@ -219,16 +261,15 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if blocked {
 			return ErrPublicationAdmissionConflict
 		}
-		var locked []uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(positions)).Scan(ctx, &locked); err != nil {
-			return err
-		}
 		if err := validateMatchingRecheckPublicationPlanTx(ctx, tx, incumbent, destinations, epoch, plan); err != nil {
 			return fmt.Errorf("validate matching recheck publication plan: %w", err)
 		}
 		moves, err := readMatchingRecheckMovesTx(ctx, tx, incumbent, destinations, epoch)
 		if err != nil {
 			return fmt.Errorf("read matching recheck moves: %w", err)
+		}
+		if len(moves) != 0 && guardRelease == nil {
+			return ErrPublicationAdmissionConflict
 		}
 		movePositions := make(map[uuid.UUID]uuid.UUID, len(moves))
 		for _, move := range moves {
@@ -268,8 +309,45 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 	})
 }
 
+// A moved output uses the same cover -> release -> position order as first
+// publication. Account for an existing destination before materialization can
+// lock its binding/positions. If a move appears after this snapshot, retry.
+func prepareMatchingRecheckMoveCoverGuard(ctx context.Context, tx bun.Tx, epoch uuid.UUID, positions []uuid.UUID, provider, edition uuid.UUID) (func(uuid.UUID, bool) error, error) {
+	if len(positions) == 0 {
+		return nil, nil
+	}
+	var hasCurrent bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE epoch=? AND position_id IN (?))`,
+		epoch, bun.List(positions)).Scan(ctx, &hasCurrent); err != nil || !hasCurrent {
+		return nil, err
+	}
+	var releaseID uuid.UUID
+	err := tx.NewRaw(`SELECT local_release_id FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`,
+		provider, edition).Scan(ctx, &releaseID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if releaseID != uuid.Nil {
+		if err := lockReleaseCoverBaseline(ctx, tx, releaseID); err != nil {
+			return nil, err
+		}
+		if err := lockPublicationReleaseBinding(ctx, tx, releaseID); err != nil {
+			return nil, err
+		}
+	}
+	return func(actual uuid.UUID, created bool) error {
+		if releaseID != uuid.Nil && actual == releaseID {
+			return nil
+		}
+		if releaseID == uuid.Nil && created {
+			return lockReleaseCoverBaseline(ctx, tx, actual)
+		}
+		return ErrPublicationAdmissionConflict
+	}, nil
+}
+
 func materializeMatchingRecheckPositions(
-	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision,
+	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision, guardRelease func(uuid.UUID, bool) error,
 ) (map[uuid.UUID]uuid.UUID, error) {
 	evaluation, err := BuildFrozenMatchingLayoutEvaluation(&decision, FrozenMatchingReviewReleases(snapshot.Releases))
 	if err != nil {
@@ -289,7 +367,7 @@ func materializeMatchingRecheckPositions(
 		AcceptedProjectionRevision: snapshot.AcceptedProjectionRevision,
 	}
 	destinations := make(map[uuid.UUID]uuid.UUID, len(group.Members))
-	_, err = materializeMatchingDecision(ctx, tx, client, group, persisted, fence, MatchingLayoutPolicyVersion,
+	_, err = materializeMatchingDecision(ctx, tx, client, group, persisted, fence, MatchingLayoutPolicyVersion, guardRelease,
 		func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int) error {
 			var id uuid.UUID
 			if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? AND track_id=? AND medium=? AND position=?`,
@@ -302,6 +380,9 @@ func materializeMatchingRecheckPositions(
 	return destinations, err
 }
 
+// lockMatchingRecheckManualAuthority checks for manual protection. A mutating
+// caller holds the incumbent variant and grouping fences to exclude competing
+// authority writes.
 func lockMatchingRecheckManualAuthority(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot) error {
 	ids := make([]uuid.UUID, 0, len(incumbent.Sources))
 	variants := make([]uuid.UUID, 0, len(incumbent.Sources))
@@ -328,12 +409,6 @@ func lockMatchingRecheckManualAuthority(ctx context.Context, tx bun.Tx, incumben
 func lockMatchingLocalRecheckEvidence(ctx context.Context, tx bun.Tx, evidence []MatchingProviderLayoutEvidence) error {
 	if len(evidence) == 0 {
 		return ErrIncomingMatchConflict
-	}
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		return err
-	}
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-		return err
 	}
 	if err := lockToolsMoveGateShared(ctx, tx); err != nil {
 		return err

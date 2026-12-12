@@ -53,6 +53,60 @@ func TestToolInstallationDoesNotReserveOverUnfinishedRiverWork(t *testing.T) {
 	}
 }
 
+func TestLostInstallationDeliveryWaitsForWorkAndDoesNotRetarget(t *testing.T) {
+	t.Parallel()
+	ctx, db, repo, rawClient, root := newToolInstallationAdmissionFixture(t)
+	work := persistence.NewWorkEnqueuer(db.DB, rawClient)
+	repo.SetRiverInserter(work)
+	original, err := enqueueToolInstallation(ctx, repo, work, root, "8.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldJob := *original.RiverJobID
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, oldJob); err != nil {
+		t.Fatal(err)
+	}
+	ordinaryArgs := persistence.LibraryEditionArtworkArgs{ReleaseMBID: uuid.NewString()}
+	ordinary, err := work.Insert(ctx, ordinaryArgs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := repo.RestoreLostToolsDeliveries(ctx, oldJob); err != nil || len(ids) != 0 {
+		t.Fatalf("recovery while ordinary work is active = %v, %v", ids, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, ordinary.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := repo.RestoreLostToolsDeliveries(ctx, oldJob); err != nil || len(ids) != 1 || ids[0] != original.ID {
+		t.Fatalf("recovery after ordinary work completed = %v, %v", ids, err)
+	}
+	rebound, err := repo.GetOperation(ctx, original.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebound.State != "queued" || rebound.Attempt != original.Attempt+1 || rebound.RiverJobID == nil ||
+		*rebound.RiverJobID == oldJob || rebound.TargetInstallationID == nil ||
+		*rebound.TargetInstallationID != *original.TargetInstallationID {
+		t.Fatalf("replacement changed installation target: %+v", rebound)
+	}
+	if _, err := work.Insert(ctx, ordinaryArgs, nil); !errors.Is(err, persistence.ErrToolInstallationActive) {
+		t.Fatalf("replacement did not reserve the installation admission gate: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, *rebound.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := repo.RestoreLostToolsDeliveries(ctx, *rebound.RiverJobID); err != nil || len(ids) != 1 || ids[0] != original.ID {
+		t.Fatalf("settle exhausted installation = %v, %v", ids, err)
+	}
+	installation, err := repo.GetInstallation(ctx, *original.TargetInstallationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if installation.State != "failed" {
+		t.Fatalf("terminal job left installation in state %q", installation.State)
+	}
+}
+
 func TestToolInstallationAndRiverWorkReserveAtomically(t *testing.T) {
 	t.Parallel()
 	t.Run("work wins", func(t *testing.T) {
@@ -137,7 +191,7 @@ func TestToolInstallationReservationEndsWithItsDelivery(t *testing.T) {
 				if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running' WHERE id=?`, *install.RiverJobID); err != nil {
 					t.Fatal(err)
 				}
-				ok, err := repo.ClaimToolsExecutionDelivery(ctx, install.ID, install.Attempt, *install.RiverJobID, "install")
+				ok, err := claimTestToolsExecution(ctx, repo, install, *install.RiverJobID)
 				if err != nil || !ok {
 					t.Fatalf("claim installation: %v, %v", ok, err)
 				}
@@ -198,7 +252,7 @@ func TestInstallationSettlementWakesPendingAnalysisWhileClaimBorrowed(t *testing
 			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running' WHERE id=?`, *install.RiverJobID); err != nil {
 				t.Fatal(err)
 			}
-			claimed, err := repo.ClaimToolsExecutionDelivery(ctx, install.ID, install.Attempt, *install.RiverJobID, "install")
+			claimed, err := claimTestToolsExecution(ctx, repo, install, *install.RiverJobID)
 			if err != nil || !claimed {
 				t.Fatalf("claim installation: %v, %v", claimed, err)
 			}

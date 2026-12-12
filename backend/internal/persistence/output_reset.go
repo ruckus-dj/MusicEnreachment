@@ -83,6 +83,19 @@ func (repository *SetupManagerRepository) RunOutputSemanticsRefresh(ctx context.
 		return fmt.Errorf("expected output directory is invalid")
 	}
 	return WithExclusiveOutputAdmissionSession(ctx, repository.db, func(session *OutputResetSession) error {
+		var nativeInstallPending bool
+		if err := session.conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM publication_ordinary_install_permit)`).Scan(&nativeInstallPending); err != nil {
+			return fmt.Errorf("check ordinary installation before refreshing output semantics: %w", err)
+		}
+		if nativeInstallPending {
+			return ErrOrdinaryPublicationInstallPending
+		}
+		if err := session.conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM publication_prepared_install_permit)`).Scan(&nativeInstallPending); err != nil {
+			return fmt.Errorf("check native installation before refreshing output semantics: %w", err)
+		}
+		if nativeInstallPending {
+			return ErrPreparedPublicationInstallPending
+		}
 		tx, err := session.conn.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin output semantics refresh: %w", err)
@@ -390,6 +403,8 @@ func checkResetAllowed(ctx context.Context, queryer interface {
 		EXISTS (SELECT 1 FROM operation WHERE state='running') OR
 		EXISTS (SELECT 1 FROM tools_execution_claim) OR
 		EXISTS (SELECT 1 FROM publication_execution_claim) OR
+		EXISTS (SELECT 1 FROM publication_prepared_install_permit) OR
+		EXISTS (SELECT 1 FROM publication_ordinary_install_permit) OR
 		EXISTS (
 			SELECT 1 FROM publication_source_hold hold
 				JOIN operation operation ON operation.id=hold.operation_id

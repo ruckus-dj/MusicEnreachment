@@ -21,11 +21,11 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanup(ctx con
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("settle publication source cleanup: acquire output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("settle publication source cleanup: lock source mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("settle publication source cleanup: lock source mutation compatibility: %w", err)
 		}
 		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 			return fmt.Errorf("settle publication source cleanup: read output epoch: %w", err)
 		}
 		if epoch != guard.Epoch {

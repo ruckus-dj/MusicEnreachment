@@ -88,6 +88,20 @@ func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
 		}
 		exec(`DELETE FROM musicbrainz_manual_entity_receipt WHERE preview_digest=repeat('a',64)`)
 	}
+	tagAdmission, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tagAdmission.Rollback() }()
+	if locked, err := tryMusicBrainzArtistTagFence(ctx, tagAdmission, source.ProviderID, true); !locked || err != nil {
+		t.Fatalf("reserve provider-tag authority: locked=%v, err=%v", locked, err)
+	}
+	if conflict, err := repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding); conflict != "" || !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("artist merge before provider-tag attempt insert: conflict=%q, err=%v", conflict, err)
+	}
+	if err := tagAdmission.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 	if conflict, err := repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding); err != nil || conflict != "" {
 		t.Fatalf("accept: conflict=%q err=%v", conflict, err)
 	}

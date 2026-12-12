@@ -700,6 +700,17 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		strings.Contains(*failed.SafeError, server.URL) {
 		t.Fatalf("unsafe or imprecise AcoustID error: %v", failed.SafeError)
 	}
+	failedDelivery, err := client.JobGet(ctx, *failed.RiverJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostic, recorded := readDeliveryDiagnostic(failedDelivery)
+	if !recorded || !diagnostic.Failed || diagnostic.Reason != "http_status" || diagnostic.HTTPStatus != http.StatusServiceUnavailable ||
+		strings.Contains(string(failedDelivery.Metadata), "queue-test-key") ||
+		strings.Contains(string(failedDelivery.Metadata), "provider-private-body") ||
+		strings.Contains(string(failedDelivery.Metadata), server.URL) {
+		t.Fatalf("AcoustID settlement lost or leaked its diagnostic: %+v", diagnostic)
+	}
 	newFingerprintID := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO media_fingerprint_result
 		(id,fpcalc_version,version_banner,algorithm_namespace,algorithm_id,fingerprint,reported_duration,calculated_at,applied_operation_id,parser_contract_version,winning_result_id)

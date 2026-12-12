@@ -99,6 +99,12 @@ func TestLibraryDeletionConfirmRetainsCapabilityAcrossCancellationAndResolvesCom
 	}
 	service := newService()
 	service.cachePreview(preview)
+	// Another deletion delivery cannot block confirmation for this scope.
+	otherDelivery, err := service.acquireDelivery(ctx, uuid.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherDelivery()
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := service.Confirm(canceledCtx, digest, nil, nil); err == nil {
@@ -107,7 +113,9 @@ func TestLibraryDeletionConfirmRetainsCapabilityAcrossCancellationAndResolvesCom
 	if repo.findCalls != 0 || repo.admitCalls != 0 {
 		t.Fatalf("canceled confirmation touched repository: find=%d admit=%d", repo.findCalls, repo.admitCalls)
 	}
-	if _, err := service.Confirm(ctx, digest, nil, nil); !errors.Is(err, repo.commitError) {
+	confirmCtx, cancelConfirm := context.WithTimeout(ctx, time.Second)
+	defer cancelConfirm()
+	if _, err := service.Confirm(confirmCtx, digest, nil, nil); !errors.Is(err, repo.commitError) {
 		t.Fatalf("confirmation did not propagate simulated lost acknowledgement: %v", err)
 	}
 	if repo.admitCalls != 1 || repo.committed == nil {

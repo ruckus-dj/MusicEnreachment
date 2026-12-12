@@ -54,11 +54,34 @@ func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A terminal transition before subscription must be recovered by catch-up.
+	// A deleted never-started delivery should be replaced, not failed. The
+	// replacement must still carry the same command and the old job is stale.
 	unapplied, err := scans.Start(ctx, root.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldJobID := *unapplied.RiverJobID
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, oldJobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := setup.RecoverTerminalSourceScanJob(ctx, oldJobID); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := setup.GetOperation(ctx, unapplied.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebound.State != "queued" || rebound.Attempt != unapplied.Attempt+1 ||
+		rebound.RiverJobID == nil || *rebound.RiverJobID == oldJobID {
+		t.Fatalf("scan delivery was not rebound: %+v", rebound)
+	}
+	job, err := client.JobGet(ctx, *rebound.RiverJobID)
+	if err != nil || job.Queue != service.SourceScanQueue || job.Kind != service.SourceScanJobKind {
+		t.Fatalf("replacement job = %+v, %v", job, err)
+	}
+	unapplied = rebound
+
+	// A terminal transition before subscription must be recovered by catch-up.
 	appendScanRecoveryCandidates(t, ctx, inventory, unapplied.ID, scanRecoveryCandidates(t, source, "first.flac")...)
 	before := readScanDispatchLocations(t, ctx, db, root.ID)
 	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded', finalized_at=now() WHERE id=?`, *unapplied.RiverJobID); err != nil {
@@ -107,7 +130,7 @@ func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
 	}
 	worker := NewSourceScanWorker(scanDispatchRepository{SetupManagerRepository: setup, SourceInventoryRepository: inventory})
 	worker.SetAnalysisBatchInserter(failingScanBatchInsert{client})
-	job, err := client.JobGet(ctx, *applied.RiverJobID)
+	job, err = client.JobGet(ctx, *applied.RiverJobID)
 	if err != nil {
 		t.Fatal(err)
 	}

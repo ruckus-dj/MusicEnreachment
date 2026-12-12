@@ -28,13 +28,13 @@ type musicBrainzManualReleaseTrackPlan struct {
 	Shared                  bool            `json:"-" bun:"shared"`
 }
 
-// planMusicBrainzManualReleaseTracks only reads; callers must hold the relevant
-// provider and matching fences and replan on confirmation. The mapping explicitly
-// authorizes every destination, including changes in native track identity.
+// Preview plans on a read-only snapshot; confirmation replans under the provider
+// and matching fences. The mapping explicitly authorizes every destination,
+// including changes in native track identity.
 // A nonempty reason means the proposed plan cannot safely be used.
 func planMusicBrainzManualReleaseTracks(ctx context.Context, tx bun.Tx,
 	sourceID, providerID, oldReleaseID, targetReleaseID, localReleaseID uuid.UUID,
-	targetMBID string, mapping map[uuid.UUID]uuid.UUID,
+	targetMBID string, mapping map[uuid.UUID]uuid.UUID, mode musicBrainzManualReadMode,
 ) ([]musicBrainzManualReleaseTrackPlan, string, error) {
 	const unverified = "release_positions_unverified"
 	var positions []musicBrainzManualReleaseTrackPlan
@@ -54,7 +54,7 @@ func planMusicBrainzManualReleaseTracks(ctx context.Context, tx bun.Tx,
 		LEFT JOIN provider_recording local_recording ON (local_recording.provider_id,local_recording.id)=(r.provider_id,r.provider_recording_id)
 		LEFT JOIN track_publication pub ON pub.position_id=p.id
 		LEFT JOIN position_source_authority authority ON authority.position_id=p.id
-		WHERE p.release_id=? ORDER BY p.medium,p.position,p.id FOR UPDATE OF p`,
+		WHERE p.release_id=? ORDER BY p.medium,p.position,p.id`+mode.lockClause(` FOR UPDATE OF p`),
 		providerID, providerID, localReleaseID).Scan(ctx, &positions); err != nil {
 		return nil, "", fmt.Errorf("read manual MusicBrainz release positions: %w", err)
 	}
@@ -70,7 +70,13 @@ func planMusicBrainzManualReleaseTracks(ctx context.Context, tx bun.Tx,
 	if oldBindings != len(positions) {
 		return nil, unverified, nil
 	}
-	target, err := readMusicBrainzReleaseMergeTracks(ctx, tx, sourceID, providerID, targetReleaseID, targetMBID)
+	readTracks := readMusicBrainzReleaseMergeTracks
+	recordingKeysEqual := musicBrainzMergedRecordingKeysEqual
+	if mode == musicBrainzManualSnapshot {
+		readTracks = readMusicBrainzManualSnapshotTracks
+		recordingKeysEqual = musicBrainzSnapshotRecordingKeysEqual
+	}
+	target, err := readTracks(ctx, tx, sourceID, providerID, targetReleaseID, targetMBID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -89,7 +95,7 @@ func planMusicBrainzManualReleaseTracks(ctx context.Context, tx bun.Tx,
 		if !ok || !proven || id != track.TrackID || seen[id] || position.OldTrackID == nil || position.OldReleaseID == nil || *position.OldReleaseID != oldReleaseID {
 			return nil, unverified, nil
 		}
-		equal, err := musicBrainzMergedRecordingKeysEqual(ctx, tx, providerID, position.OldRecordingKey, position.LocalRecordingKey, track.RecordingKey)
+		equal, err := recordingKeysEqual(ctx, tx, providerID, position.OldRecordingKey, position.LocalRecordingKey, track.RecordingKey)
 		if err != nil {
 			return nil, "", err
 		}

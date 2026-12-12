@@ -1612,20 +1612,13 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("requeue matching apply: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("requeue matching apply: lock source mutations: %w", err)
-		}
-		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return fmt.Errorf("requeue matching apply: lock MusicBrainz configuration: %w", err)
-		}
+		// Redelivery does not consume source, tool or provider evidence. The
+		// worker revalidates the unchanged intent when it takes the new claim.
 		current, err := repository.GetOperationForUpdate(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		if recoveryAttempt != 0 && (current.Attempt != recoveryAttempt || current.Stage != matchingApplyDeferredByToolInstall ||
+		if recoveryAttempt != 0 && (current.Attempt != recoveryAttempt ||
 			(current.State != "queued" && current.State != "running")) {
 			return nil // A retry or settlement already superseded the recovery candidate.
 		}
@@ -1650,7 +1643,7 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		if err != nil && !missing {
 			return fmt.Errorf("requeue matching apply: lock current River delivery: %w", err)
 		}
-		replaceMissing := missing && recoverActive && current.Stage == matchingApplyDeferredByToolInstall && *current.RiverJobID > 0
+		replaceMissing := missing && *current.RiverJobID > 0
 		if !ownsDelivery && !replaceMissing {
 			if recoverActive {
 				return nil
@@ -1663,6 +1656,9 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 			}
 			return fmt.Errorf("requeue matching apply: current River delivery is not terminal")
 		}
+		if recoveryAttempt != 0 && !replaceMissing && current.Stage != matchingApplyDeferredByToolInstall {
+			return nil
+		}
 		intent, err := decodeCurrentArtistApplyIntent(current.InputSnapshot, id)
 		if err != nil {
 			return fmt.Errorf("requeue matching apply: %w", err)
@@ -1670,15 +1666,17 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		if err := validateCurrentArtistApplyAdmission(ctx, tx, intent); err != nil {
 			return fmt.Errorf("requeue matching apply: %w", err)
 		}
-		var exact bool
-		if err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM incoming_match_evaluation
-			WHERE group_id=? AND evaluation_revision=? AND target_run_id=? AND result_kind=?
-		)`, intent.GroupID, intent.EvaluationRevision, intent.ParentRunID, intent.Mode).Scan(ctx, &exact); err != nil {
-			return fmt.Errorf("requeue matching apply: check current result: %w", err)
-		}
-		if !exact {
-			return nil
+		if !recoverActive {
+			var exact bool
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM incoming_match_evaluation
+				WHERE group_id=? AND evaluation_revision=? AND target_run_id=? AND result_kind=?
+			)`, intent.GroupID, intent.EvaluationRevision, intent.ParentRunID, intent.Mode).Scan(ctx, &exact); err != nil {
+				return fmt.Errorf("requeue matching apply: check current result: %w", err)
+			}
+			if !exact {
+				return nil
+			}
 		}
 		var receipt bool
 		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?)`, id, intent.GroupID).Scan(ctx, &receipt); err != nil {
@@ -1694,8 +1692,8 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		}
 		var delivery *rivertype.JobRow
 		if replaceMissing {
-			// The durable deferral already owns this exact apply. Replace only
-			// its vanished delivery; the operation ID, intent and attempt stay fixed.
+			// The durable request owns this exact apply; a replacement delivery
+			// revalidates it against the current evaluation before writing links.
 			var inserted *rivertype.JobInsertResult
 			inserted, err = client.InsertTx(ctx, tx.Tx, MatchingApplyOperationArgs{OperationID: id}, nil)
 			if inserted != nil {
@@ -1879,7 +1877,7 @@ func (repository *SetupManagerRepository) retireObsoleteQuiescedMatchingRun(ctx 
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
 			return fmt.Errorf("lock source mutation gate: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
@@ -1999,7 +1997,7 @@ func (repository *SetupManagerRepository) retireAutomaticFallbackProof(ctx conte
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
 			return fmt.Errorf("lock source mutation gate: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {

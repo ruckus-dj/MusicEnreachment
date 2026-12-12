@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 type githubTokenReader interface {
@@ -55,7 +57,10 @@ func NewGitHubTokenHTTPClient(tokens githubTokenReader) *http.Client {
 	return &http.Client{Transport: githubTokenTransport{base: base, tokens: tokens}, Timeout: 15 * time.Second}
 }
 
-type GitHubRateLimitError struct{ RetryAfter string }
+type GitHubRateLimitError struct {
+	RetryAfter string
+	Status     int
+}
 
 func (e *GitHubRateLimitError) Error() string {
 	if e.RetryAfter != "" {
@@ -64,14 +69,16 @@ func (e *GitHubRateLimitError) Error() string {
 	return "GitHub API rate limit exceeded"
 }
 
+func (e *GitHubRateLimitError) ProviderHTTPStatus() int { return e.Status }
+
 func githubResponseError(response *http.Response) error {
 	retryHeader := make(http.Header)
 	retryHeader.Set("Retry-After", response.Header.Get("Retry-After"))
 	secondaryLimit := githubRateLimitDiagnostic(retryHeader, time.Now()) != ""
 	if response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusForbidden && (response.Header.Get("X-RateLimit-Remaining") == "0" || secondaryLimit) {
-		return &GitHubRateLimitError{RetryAfter: githubRateLimitDiagnostic(response.Header, time.Now())}
+		return &GitHubRateLimitError{RetryAfter: githubRateLimitDiagnostic(response.Header, time.Now()), Status: response.StatusCode}
 	}
-	return fmt.Errorf("GitHub API request failed with status %d", response.StatusCode)
+	return provideractivity.HTTPStatusError{Description: "GitHub API request failed with status", Status: response.StatusCode}
 }
 
 func githubRateLimitDiagnostic(header http.Header, now time.Time) string {

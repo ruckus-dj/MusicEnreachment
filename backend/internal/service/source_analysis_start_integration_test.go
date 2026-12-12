@@ -124,6 +124,39 @@ func TestSourceAnalysisRetryStepEnqueuesNormalizedWorkWithPostgreSQL(t *testing.
 	}
 }
 
+func TestSourceAnalysisRetryReplacesPrunedFailedDelivery(t *testing.T) {
+	t.Parallel()
+	fixture := newSourceAnalysisStartIntegration(t, true)
+	ctx := t.Context()
+	original, err := fixture.starter.RetryStep(ctx, service.SourceAnalysisStepRequest{
+		RootID: fixture.root.ID, LocationID: fixture.location.ID, Step: persistence.SourceStepSHA256,
+		ExpectedSizeBytes: fixture.location.SizeBytes, ExpectedMtime: fixture.location.Mtime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.inventory.SettleNormalizedSourceAnalysisOperation(ctx, original.ID, "failed", "applying", "Digest could not be calculated."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.database.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *original.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := fixture.starter.RetryOperation(ctx, original.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.ID != original.ID || retried.Attempt != original.Attempt+1 || retried.RiverJobID == nil ||
+		*retried.RiverJobID == *original.RiverJobID || retried.TargetWorkID == nil || *retried.TargetWorkID != fixture.work.ID {
+		t.Fatalf("retry did not keep the work and replace only its delivery: %+v", retried)
+	}
+	var selected int
+	if err := fixture.database.NewRaw(`SELECT count(*) FROM source_analysis_step WHERE work_id=? AND step='sha256'
+		AND state='queued' AND execution_operation_id=? AND execution_operation_attempt=? AND execution_job_id=?`,
+		fixture.work.ID, retried.ID, retried.Attempt, retried.RiverJobID).Scan(ctx, &selected); err != nil || selected != 1 {
+		t.Fatalf("replacement retry selected %d steps: %v", selected, err)
+	}
+}
+
 func establishAnalysisStartInventory(t *testing.T, ctx context.Context, database *bun.DB, root *persistence.SourceRoot) {
 	t.Helper()
 	if _, err := database.NewUpdate().Model((*persistence.SourceRoot)(nil)).

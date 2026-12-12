@@ -5,6 +5,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -82,7 +83,11 @@ func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 		}
 	}
 	for index, artifactID := range allArtifactIDs {
-		if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_artifact(id,work_id,relative_output_path,source_size_bytes,source_mtime,owner_operation_id,owner_operation_attempt,owner_job_id,state) VALUES(?,?,?,5,now(),?,1,?,'cleanup_eligible')`, artifactID, workID, filepath.ToSlash(paths[index]), creatorID, creatorJobID); err != nil {
+		witness, err := json.Marshal(cleanupTestWitness(t, filepath.Join(outputRoot, paths[index])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_artifact(id,work_id,relative_output_path,source_size_bytes,source_mtime,owner_operation_id,owner_operation_attempt,owner_job_id,state,file_witness) VALUES(?,?,?,5,now(),?,1,?,'cleanup_eligible',?::jsonb)`, artifactID, workID, filepath.ToSlash(paths[index]), creatorID, creatorJobID, string(witness)); err != nil {
 			t.Fatalf("register staged artifact: %v", err)
 		}
 	}

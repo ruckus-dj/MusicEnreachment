@@ -44,7 +44,8 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupDelivery(
 			return fmt.Errorf("claim publication source cleanup delivery: lock source mutation compatibility: %w", err)
 		}
 		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+		// Output admission excludes the only epoch writer (reset).
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}

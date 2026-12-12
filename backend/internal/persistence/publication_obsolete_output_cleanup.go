@@ -32,6 +32,13 @@ func lockPublicationObsoleteOutputAbsentTx(ctx context.Context, tx bun.Tx, proof
 		proof.NamespaceClaimID == uuid.Nil || proof.RelativePath == "" {
 		return errors.New("invalid output absence authority")
 	}
+	var activeEpoch uuid.UUID
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &activeEpoch); err != nil {
+		return fmt.Errorf("lock namespace epoch: %w", err)
+	}
+	if activeEpoch != proof.Epoch {
+		return errors.New("namespace epoch changed")
+	}
 	var currentGeneration uuid.UUID
 	err := tx.NewRaw(`SELECT generation FROM track_publication WHERE position_id=? FOR UPDATE`, proof.PositionID).Scan(ctx, &currentGeneration)
 	if err != nil {
@@ -78,13 +85,6 @@ func lockPublicationObsoleteOutputAbsentTx(ctx context.Context, tx bun.Tx, proof
 	}
 	if protected {
 		return errors.New("namespace still has a live consumer")
-	}
-	var activeEpoch uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &activeEpoch); err != nil {
-		return fmt.Errorf("read namespace epoch: %w", err)
-	}
-	if activeEpoch != proof.Epoch {
-		return errors.New("namespace epoch changed")
 	}
 	return nil
 }
@@ -150,6 +150,13 @@ func (repository *SetupManagerRepository) AdmitObsoletePublicationOutputCleanupT
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return nil, fmt.Errorf("admit obsolete publication output cleanup: lock output admission gate: %w", err)
 	}
+	var activeEpoch uuid.UUID
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &activeEpoch); err != nil {
+		return nil, fmt.Errorf("admit obsolete publication output cleanup: lock namespace epoch: %w", err)
+	}
+	if activeEpoch != request.Epoch {
+		return nil, errors.New("admit obsolete publication output cleanup: namespace epoch changed")
+	}
 	var currentGeneration uuid.UUID
 	err := tx.NewRaw(`SELECT generation FROM track_publication WHERE position_id=? FOR UPDATE`, request.PositionID).Scan(ctx, &currentGeneration)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -185,13 +192,6 @@ func (repository *SetupManagerRepository) AdmitObsoletePublicationOutputCleanupT
 	}
 	if protected {
 		return nil, errors.New("admit obsolete publication output cleanup: namespace still has a live consumer")
-	}
-	var activeEpoch uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &activeEpoch); err != nil {
-		return nil, fmt.Errorf("admit obsolete publication output cleanup: read namespace epoch: %w", err)
-	}
-	if activeEpoch != request.Epoch {
-		return nil, errors.New("admit obsolete publication output cleanup: namespace epoch changed")
 	}
 	operationID := uuid.New()
 	args := argsFactory(operationID)

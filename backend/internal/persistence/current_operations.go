@@ -51,6 +51,7 @@ type CurrentOperationRow struct {
 	MatchingRecheckMember bool                `bun:"matching_recheck_member"`
 	RetryScheduledAt      *time.Time          `bun:"retry_scheduled_at"`
 	DeliveryReason        *string             `bun:"delivery_reason"`
+	DeliveryHTTPStatus    *int                `bun:"delivery_http_status"`
 	DisplayState          string              `bun:"display_state"`
 	ProviderFailure       *string             `bun:"provider_failure"`
 }

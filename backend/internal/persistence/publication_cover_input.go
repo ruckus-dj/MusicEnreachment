@@ -170,6 +170,11 @@ func (repository *SetupManagerRepository) PublicationAttemptCoverInputForDeliver
 			valid = err == nil
 			return err
 		}
+		if start := attempt.ExecutionStart; start != nil && start.Cover != nil {
+			result, err = publicationStartCover(ctx, tx, attempt, start.ReleaseID, *start.Cover, true)
+			valid = err == nil
+			return err
+		}
 		input, err := DecodePublicationInputs(attempt.FrozenInputs)
 		if err != nil {
 			return err

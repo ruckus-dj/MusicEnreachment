@@ -36,7 +36,7 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 			if member.CommittedAt != nil {
 				continue
 			}
-			if _, err := lockMatchingRecheckAbandonmentDelivery(ctx, tx, member); err != nil {
+			if _, err := readMatchingRecheckAbandonmentDelivery(ctx, tx, member, true); err != nil {
 				if errors.Is(err, ErrPublicationAdmissionConflict) {
 					return ErrSourceRootActiveScan
 				}
@@ -77,8 +77,9 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 	if cleanupOwner {
 		return fmt.Errorf("source cleanup ownership blocks publication abandonment")
 	}
-	// Preserve publication lock order: epoch, positions, attempts, operations,
-	// River jobs, then execution claims.
+	// Confirmed root-wide removal can abandon every operation borrowing this
+	// root. It deliberately keeps the exclusive epoch boundary. Preserve
+	// lock order: epoch, positions, attempts, operations, jobs, then claims.
 	var epoch uuid.UUID
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
 		return err
@@ -130,6 +131,23 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 	for _, attempt := range attempts {
 		if attempt.Epoch != epoch {
 			return fmt.Errorf("publication attempt epoch is not current")
+		}
+		var nativeInstallPending bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM publication_ordinary_install_permit WHERE epoch=? AND (position_id=? OR predecessor_position_id=?)
+		)`, epoch, attempt.PositionID, attempt.PositionID).Scan(ctx, &nativeInstallPending); err != nil {
+			return fmt.Errorf("check abandoned ordinary publication installation: %w", err)
+		}
+		if nativeInstallPending {
+			return ErrOrdinaryPublicationInstallPending
+		}
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM publication_prepared_install_permit WHERE operation_id=?
+		)`, attempt.OperationID).Scan(ctx, &nativeInstallPending); err != nil {
+			return fmt.Errorf("check abandoned publication install authority: %w", err)
+		}
+		if nativeInstallPending {
+			return ErrPreparedPublicationInstallPending
 		}
 		var operation *Operation
 		for i := range opRows {
@@ -404,7 +422,7 @@ func (repository *SetupManagerRepository) MarkPublicationDeliveryReturned(ctx co
 			return fmt.Errorf("return publication delivery: lock output admission: %w", err)
 		}
 		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
 			return fmt.Errorf("return publication delivery: lock epoch: %w", err)
 		}
 		// Find the position without locking the attempt first, preserving the
@@ -442,6 +460,17 @@ func (repository *SetupManagerRepository) MarkPublicationDeliveryReturned(ctx co
 		}
 		if op.Kind != "publish_track_v1" || op.Attempt != guard.ApplicationAttempt || op.RiverJobID == nil || *op.RiverJobID != guard.RiverJobID ||
 			attempt.Epoch != guard.Epoch || attempt.PositionID != guard.ExpectedPositionID || attempt.CandidateGeneration != guard.CandidateGeneration {
+			return nil
+		}
+		var nativeInstallPending bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM publication_prepared_install_permit WHERE operation_id=?
+			UNION ALL SELECT 1 FROM publication_ordinary_install_permit WHERE operation_id=?
+		)`, guard.OperationID, guard.OperationID).Scan(ctx, &nativeInstallPending); err != nil {
+			return fmt.Errorf("return publication delivery: read pending native install: %w", err)
+		}
+		if nativeInstallPending {
+			// Returning the callback does not prove that the file stayed private.
 			return nil
 		}
 		// Lock the job when it still exists, but do not require it to be running,
@@ -491,16 +520,12 @@ func (repository *SetupManagerRepository) CheckPublicationTargetReplacement(ctx 
 			return fmt.Errorf("check publication target replacement: read matching recheck namespace authority: %w", err)
 		}
 		if crossNamespaceAdoption {
-			// The predecessor CURRENT and its source authority are about to be
-			// retired. Take the source mutation gate after the output admission
-			// gate and before the epoch, matching admission order, so a source
-			// change cannot race this replacement. Every other replacement path
-			// keeps its existing lock set.
+			// Use the same exact retirement proof as guarded settlement.
 			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 				return fmt.Errorf("check publication target replacement: lock output admission: %w", err)
 			}
-			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-				return fmt.Errorf("check publication target replacement: lock source mutation gate: %w", err)
+			if err := lockMatchingRecheckOperationRetirement(ctx, tx, guard.OperationID, guard.Epoch); err != nil {
+				return fmt.Errorf("check publication target replacement: guard predecessor retirement: %w", err)
 			}
 		}
 		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check publication target replacement")

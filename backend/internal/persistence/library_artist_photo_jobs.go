@@ -25,15 +25,16 @@ type LibraryArtistPhotoArgs struct {
 
 func (LibraryArtistPhotoArgs) Kind() string { return "library_artist_photo_v1" }
 
-// LibraryArtistPhotoInsertOpts is shared by immediate admission and backfill.
+// LibraryArtistPhotoInsertOpts only coalesces unfinished deliveries. The photo
+// cache certifies a result, not a completed job that may have skipped a stale
+// binding or configuration.
 func LibraryArtistPhotoInsertOpts() *river.InsertOpts {
 	return &river.InsertOpts{
 		Queue: LibraryArtistPhotoQueue, MaxAttempts: 5,
 		UniqueOpts: river.UniqueOpts{
-			ByArgs: true, ByPeriod: LibraryArtistPhotoNoPhotoTTL,
+			ByArgs: true,
 			ByState: []rivertype.JobState{
 				rivertype.JobStateAvailable,
-				rivertype.JobStateCompleted,
 				rivertype.JobStatePending,
 				rivertype.JobStateRunning,
 				rivertype.JobStateRetryable,

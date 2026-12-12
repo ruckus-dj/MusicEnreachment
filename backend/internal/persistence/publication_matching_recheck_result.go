@@ -229,7 +229,11 @@ func validateMatchingRecheckMovedResult(
 		member.SamePath != (previous.RelativePath == observation.RelativePath) {
 		return ErrPublicationAdmissionConflict
 	}
-	if !member.SamePath && (member.CandidatePayloadSHA256 == nil || *member.CandidatePayloadSHA256 != observation.PayloadSHA256) {
+	if start := attempt.ExecutionStart; start != nil {
+		if start.NativeResult == nil || start.NativeResult.InstalledOwnership.Identity.SHA256 != observation.PayloadSHA256 {
+			return fmt.Errorf("matching move has no exact prepared destination proof: %w", ErrPublicationAdmissionConflict)
+		}
+	} else if !member.SamePath && (member.CandidatePayloadSHA256 == nil || *member.CandidatePayloadSHA256 != observation.PayloadSHA256) {
 		return fmt.Errorf("matching move has no exact prepared destination proof: %w", ErrPublicationAdmissionConflict)
 	}
 	return (MatchingRecheckPublicationMoveInput{Current: witness.Current}).ValidateQuality(observation)
@@ -238,21 +242,14 @@ func validateMatchingRecheckMovedResult(
 // matchingRecheckPredecessorCanRetireTx recognizes only the exact automatic
 // Local association owned by this recheck. An existing association, shared
 // track, manual authority or draft is not erased to make room for a move.
-// The caller holds the source mutation gate.
+// Read-only preflight may evaluate this in a snapshot. Mutating callers hold
+// the incumbent source, mapping, grouping and predecessor position fences.
 func matchingRecheckPredecessorCanRetireTx(
 	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember, previous TrackPublication,
 ) (bool, error) {
-	var snapshot string
-	if err := tx.NewRaw(`SELECT incumbent_snapshot::text FROM matching_local_recheck
-		WHERE id=? AND state IN ('waiting','publishing')`, member.RecheckID).Scan(ctx, &snapshot); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, ErrPublicationAdmissionConflict
-		}
+	snapshot, incumbent, err := readMatchingRecheckRetirementIncumbent(ctx, tx, member.RecheckID)
+	if err != nil {
 		return false, fmt.Errorf("read predecessor matching incumbent: %w", err)
-	}
-	var incumbent matchingLocalRecheckSnapshot
-	if err := decodeStrictJSON([]byte(snapshot), &incumbent); err != nil || incumbent.Version != 1 || len(incumbent.Sources) == 0 {
-		return false, ErrPublicationAdmissionConflict
 	}
 	if err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent); err != nil {
 		if errors.Is(err, ErrMatchingManualProtection) {
@@ -288,14 +285,26 @@ func matchingRecheckPredecessorCanRetireTx(
 		}
 	}
 	var protected bool
-	if err := tx.NewRaw(`SELECT EXISTS (
+	if err := tx.NewRaw(`WITH owned AS (
+		SELECT entry.track_source_id,entry.local_track_id,entry.media_variant_id
+		FROM jsonb_to_recordset(?::jsonb->'sources') AS entry(
+			release_track_id uuid,track_source_id uuid,local_track_id uuid,media_variant_id uuid,track_source_inserted boolean)
+		WHERE entry.release_track_id=? AND entry.track_source_inserted
+	) SELECT EXISTS (
 		SELECT 1 FROM position_source_authority WHERE position_id=? AND mode='manual'
 		UNION ALL SELECT 1 FROM release_track position
 			JOIN track_source source ON source.track_id=position.track_id
-			WHERE position.id=? AND (source.id NOT IN (?) OR source.decision_method<>'automatic' OR source.policy_version IS DISTINCT FROM ?)
+			WHERE position.id=? AND (source.decision_method<>'automatic' OR source.policy_version IS DISTINCT FROM ?
+				OR NOT EXISTS (SELECT 1 FROM owned WHERE owned.track_source_id=source.id
+					AND owned.local_track_id=source.track_id AND owned.media_variant_id=source.media_variant_id))
 		UNION ALL SELECT 1 FROM release_track position JOIN release_track shared ON shared.track_id=position.track_id
 			WHERE position.id=? AND shared.id<>position.id
-	)`, previous.PositionID, previous.PositionID, bun.List(allowed), MatchingLayoutPolicyVersion, previous.PositionID).Scan(ctx, &protected); err != nil {
+		UNION ALL SELECT 1 WHERE NOT EXISTS (
+			SELECT 1 FROM release_track position JOIN track_source source ON source.track_id=position.track_id
+			JOIN owned ON owned.track_source_id=source.id AND owned.local_track_id=source.track_id AND owned.media_variant_id=source.media_variant_id
+			WHERE position.id=?)
+	)`, snapshot, previous.PositionID, previous.PositionID, previous.PositionID,
+		MatchingLayoutPolicyVersion, previous.PositionID, previous.PositionID).Scan(ctx, &protected); err != nil {
 		return false, fmt.Errorf("check matching predecessor protection: %w", err)
 	}
 	return !protected, nil

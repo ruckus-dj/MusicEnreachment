@@ -13,7 +13,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
@@ -71,7 +70,6 @@ type ReleaseCoverImage struct {
 
 type ReleaseCovers struct {
 	repository    releaseCoverRepository
-	coordinator   *publication.Coordinator
 	settings      releaseCoverSettings
 	installations releaseCoverInstallationReader
 	admission     releaseCoverAdmissionRepository
@@ -124,11 +122,6 @@ func NewReleaseCovers(repository releaseCoverRepository) *ReleaseCovers {
 	}
 }
 
-func (service *ReleaseCovers) WithPublicationCoordinator(coordinator *publication.Coordinator) *ReleaseCovers {
-	service.coordinator = coordinator
-	return service
-}
-
 func (service *ReleaseCovers) WithPublicationAdmission(runtime releaseCoverSettings, installations releaseCoverInstallationReader, admission releaseCoverAdmissionRepository, river persistence.RiverInserter, platform tools.Platform) *ReleaseCovers {
 	service.settings, service.installations, service.admission, service.river, service.platform = runtime, installations, admission, river, platform
 	return service
@@ -164,6 +157,9 @@ func (service *ReleaseCovers) SaveFromMusicBrainz(ctx context.Context, releaseID
 }
 
 func (service *ReleaseCovers) save(ctx context.Context, releaseID uuid.UUID, expectedRevision int64, data []byte, mime string, expectedMBID *string) (ReleaseCoverSummary, error) {
+	if err := ctx.Err(); err != nil {
+		return ReleaseCoverSummary{}, err
+	}
 	if service == nil || service.repository == nil {
 		return ReleaseCoverSummary{}, errors.New("library release cover service is unavailable")
 	}
@@ -180,10 +176,8 @@ func (service *ReleaseCovers) save(ctx context.Context, releaseID uuid.UUID, exp
 	if _, err := service.repository.ReadReleaseDetail(ctx, releaseID); err != nil {
 		return ReleaseCoverSummary{}, mapReleaseCoverReadError("save", err)
 	}
-	// When the shared preparer is configured, prepare the embedding derivative
-	// before the authority CAS and without the global publication lock. The
-	// revision precheck only avoids wasted work; the CAS remains authoritative.
-	// An unconfigured preparer keeps the previous single-write path.
+	// Prepare the embedding derivative before the authority CAS. The revision
+	// precheck only avoids wasted work; the release row remains authoritative.
 	if service.derivatives != nil {
 		current, err := service.repository.ReadReleaseCover(ctx, releaseID)
 		if err != nil {
@@ -196,41 +190,28 @@ func (service *ReleaseCovers) save(ctx context.Context, releaseID uuid.UUID, exp
 			return ReleaseCoverSummary{}, fmt.Errorf("prepare library release cover derivative: %w", err)
 		}
 	}
-	release := func() (ReleaseCoverSummary, error) {
-		generation, err := uuid.NewRandom()
-		if err != nil {
-			return ReleaseCoverSummary{}, fmt.Errorf("create release cover generation: %w", err)
-		}
-		var cover persistence.ReleaseCover
-		if expectedMBID == nil {
-			cover, err = service.repository.SetPendingReleaseCover(ctx, releaseID, expectedRevision, generation, data, mime)
-		} else if bound, ok := service.repository.(releaseCoverBoundRepository); ok {
-			cover, err = bound.SetPendingReleaseCoverFromMusicBrainz(ctx, releaseID, expectedRevision, *expectedMBID, generation, data, mime)
-		} else {
-			return ReleaseCoverSummary{}, errors.New("library release cover repository does not support bound saves")
-		}
-		if errors.Is(err, persistence.ErrReleaseCoverConflict) {
-			return ReleaseCoverSummary{}, fmt.Errorf("save library release cover: %w", ErrReleaseCoverConflict)
-		}
-		if err != nil {
-			if errors.Is(err, persistence.ErrLibraryReleaseNotFound) {
-				return ReleaseCoverSummary{}, fmt.Errorf("save library release cover: %w", ErrReleaseCoverNotFound)
-			}
-			return ReleaseCoverSummary{}, fmt.Errorf("save library release cover: %w", err)
-		}
-		return releaseCoverSummary(cover), nil
-	}
-	if service.coordinator == nil {
-		return release()
-	}
-	// A pending draft leaves the selected generation intact but changes the
-	// mode and revision frozen into ordinary source republish and cover rewrites.
-	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+	generation, err := uuid.NewRandom()
 	if err != nil {
-		return ReleaseCoverSummary{}, fmt.Errorf("acquire publication mutation lock: %w", err)
+		return ReleaseCoverSummary{}, fmt.Errorf("create release cover generation: %w", err)
 	}
-	defer unlock()
-	return release()
+	var cover persistence.ReleaseCover
+	if expectedMBID == nil {
+		cover, err = service.repository.SetPendingReleaseCover(ctx, releaseID, expectedRevision, generation, data, mime)
+	} else if bound, ok := service.repository.(releaseCoverBoundRepository); ok {
+		cover, err = bound.SetPendingReleaseCoverFromMusicBrainz(ctx, releaseID, expectedRevision, *expectedMBID, generation, data, mime)
+	} else {
+		return ReleaseCoverSummary{}, errors.New("library release cover repository does not support bound saves")
+	}
+	if errors.Is(err, persistence.ErrReleaseCoverConflict) {
+		return ReleaseCoverSummary{}, fmt.Errorf("save library release cover: %w", ErrReleaseCoverConflict)
+	}
+	if err != nil {
+		if errors.Is(err, persistence.ErrLibraryReleaseNotFound) {
+			return ReleaseCoverSummary{}, fmt.Errorf("save library release cover: %w", ErrReleaseCoverNotFound)
+		}
+		return ReleaseCoverSummary{}, fmt.Errorf("save library release cover: %w", err)
+	}
+	return releaseCoverSummary(cover), nil
 }
 
 func (service *ReleaseCovers) Image(ctx context.Context, releaseID, generation uuid.UUID) (ReleaseCoverImage, error) {

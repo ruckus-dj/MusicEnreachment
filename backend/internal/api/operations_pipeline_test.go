@@ -20,7 +20,46 @@ import (
 )
 
 type apiPipelineQueues struct {
-	states []persistence.PipelineQueueState
+	states   []persistence.PipelineQueueState
+	detached []persistence.PipelineDetachedDelivery
+}
+
+func (fixture *apiPipelineQueues) ReadPipelineQueueSnapshot(context.Context, []string) (persistence.PipelineQueueSnapshot, error) {
+	return persistence.PipelineQueueSnapshot{Queues: fixture.states, DetachedDeliveries: fixture.detached}, nil
+}
+
+func TestOperationsPipelineReportsDetachedDeliveryDiagnostics(t *testing.T) {
+	t.Parallel()
+	retryAt := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	finishedAt := retryAt.Add(-time.Hour)
+	httpStatus := http.StatusServiceUnavailable
+	queues := &apiPipelineQueues{detached: []persistence.PipelineDetachedDelivery{
+		{JobID: 21, Queue: "maintenance", Kind: "automatic_album_first_cover_v1",
+			Attempt: 2, DeliveryReason: "http_status", DeliveryHTTPStatus: &httpStatus, RetryScheduledAt: &retryAt},
+		{JobID: 20, Queue: "provider-lrclib", Kind: "automatic_album_first_lyrics_v1",
+			Attempt: 3, DeliveryReason: "dependency_pending", FinishedAt: &finishedAt},
+	}}
+	pipeline := service.NewOperationsPipeline(queues, &apiPipelineRuns{}, apiPipelineLimits{}, nil)
+	router := chi.NewRouter()
+	api.RegisterAll(api.New(router), api.Dependencies{OperationsPipeline: pipeline})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/operations/pipeline", nil))
+	var out api.OperationsPipelineBody
+	if err := json.Unmarshal(response.Body.Bytes(), &out); response.Code != http.StatusOK || err != nil {
+		t.Fatalf("pipeline status = %d, decode: %v", response.Code, err)
+	}
+	if len(out.ScheduledRetries) != 1 || len(out.RecentDeliveryFailures) != 1 {
+		t.Fatalf("detached pipeline diagnostics missing: %+v", out)
+	}
+	retry, failed := out.ScheduledRetries[0], out.RecentDeliveryFailures[0]
+	if retry.JobID != 21 || retry.Attempt != 2 || !retry.RetryScheduledAt.Equal(retryAt) ||
+		retry.DeliveryHTTPStatus == nil || *retry.DeliveryHTTPStatus != httpStatus ||
+		failed.JobID != 20 || failed.DeliveryReason != "dependency_pending" || !failed.FinishedAt.Equal(finishedAt) {
+		t.Fatalf("retry = %+v, recent failure = %+v", retry, failed)
+	}
+	if strings.Contains(response.Body.String(), "operation_id") {
+		t.Fatal("detached delivery was represented as an operation")
+	}
 }
 
 func (fixture *apiPipelineQueues) ReadPipelineQueueStates(context.Context, []string) ([]persistence.PipelineQueueState, error) {

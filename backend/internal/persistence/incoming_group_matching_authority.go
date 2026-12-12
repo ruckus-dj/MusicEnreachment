@@ -126,7 +126,7 @@ func (repository *IncomingMatchCandidateRepository) UnlinkIncomingGroupMatching(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("unlink matching: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
 			return fmt.Errorf("unlink matching: lock source mutations: %w", err)
 		}
 		var saved struct {
@@ -247,7 +247,7 @@ func (repository *IncomingMatchCandidateRepository) ReturnIncomingGroupMatchingT
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("return automatic matching: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
 			return fmt.Errorf("return automatic matching: lock source mutations: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {

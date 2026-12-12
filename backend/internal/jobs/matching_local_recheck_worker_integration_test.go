@@ -37,6 +37,7 @@ const (
 	localRecheckProviderHealthy localRecheckProviderMode = iota
 	localRecheckProviderBlocked
 	localRecheckProviderRetarget
+	localRecheckProviderRetargetCapture
 	localRecheckProviderOutage
 	localRecheckProviderIncomplete
 	localRecheckProviderRedelivery
@@ -69,6 +70,11 @@ func TestMatchingLocalRecheckBlockedProviderDoesNotOccupyDispatchPostgreSQL(t *t
 func TestMatchingLocalRecheckTargetWitnessFencePostgreSQL(t *testing.T) {
 	t.Parallel()
 	runLocalFallbackAndMusicBrainzRecoveryMode(t, "same position", localRecheckProviderRetarget, 0)
+}
+
+func TestMatchingLocalRecheckCaptureWitnessFencePostgreSQL(t *testing.T) {
+	t.Parallel()
+	runLocalFallbackAndMusicBrainzRecoveryMode(t, "same position", localRecheckProviderRetargetCapture, 0)
 }
 
 func TestMatchingLocalRecheckHandoffRedeliveryPostgreSQL(t *testing.T) {
@@ -155,7 +161,7 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 					http.NotFound(w, r)
 				}
 				return
-			case localRecheckProviderBlocked, localRecheckProviderRetarget:
+			case localRecheckProviderBlocked, localRecheckProviderRetarget, localRecheckProviderRetargetCapture:
 				recheckEnteredOnce.Do(func() { close(recheckEntered) })
 				<-recheckRelease
 			}
@@ -360,6 +366,13 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 			t.Fatalf("Local automatic album request=%+v; want apply=%s release=%s epoch=%s position=%s provider_track=%s works=[%s]",
 				album, localApplyID, localReleaseID, epoch, position, providerTrackID, fixture.work.ID)
 		}
+		snapshot, err := fixture.setup.ReadLibraryFirstPublicationContext(ctx, localReleaseID, position)
+		if err != nil || snapshot == nil || len(snapshot.Sources) != 1 {
+			t.Fatalf("read live Local album source: %+v, %v", snapshot, err)
+		}
+		if err := fixture.setup.VerifyAutomaticAlbumPrerequisites(ctx, *album, position, snapshot.Sources[0].Selection); err != nil {
+			t.Fatalf("read-only Local album preflight rejected the live grant: %v", err)
+		}
 		if _, err := db.NewRaw(`UPDATE publication_automatic_album SET local_layout=jsonb_set(local_layout,'{sources}','[null]'::jsonb)
 			WHERE apply_operation_id=?`, localApplyID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "publication_automatic_album_local_layout_check") {
 			t.Fatalf("malformed Local album evidence was not rejected by its constraint: %v", err)
@@ -472,17 +485,33 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 	switch mode {
 	case localRecheckProviderBlocked:
 		driveBlockedMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID, recheckEntered, recheckRelease, nil)
-	case localRecheckProviderRetarget:
+	case localRecheckProviderRetarget, localRecheckProviderRetargetCapture:
 		var due time.Time
 		if err := fixture.database.NewRaw(`SELECT next_recheck_at FROM matching_local_recheck WHERE id=?`, recheckID).Scan(ctx, &due); err != nil {
 			t.Fatal(err)
 		}
 		driveBlockedMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID, recheckEntered, recheckRelease, func() {
+			if mode == localRecheckProviderRetargetCapture {
+				if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result
+					SET observed_tags=observed_tags || '{"ALBUM":["Refreshed album tag"]}'::jsonb
+					WHERE id=(SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id=? AND step='metadata')`,
+					fixture.work.ID); err != nil {
+					t.Errorf("change captured tag during provider retrieval: %v", err)
+				}
+				return
+			}
 			if err := fixture.settings.Set(ctx, settings.MatchingPairThresholdKey, "0.123"); err != nil {
 				t.Errorf("change matching threshold during provider retrieval: %v", err)
 			}
 		})
 		verifyMatchingLocalRecheckWitnessStale(t, ctx, fixture, recheckID, due)
+		if mode == localRecheckProviderRetargetCapture {
+			target, err := persistence.NewIncomingMatchCandidateRepository(db).ReadExactDueMatchingLocalRecheck(ctx, recheckID, due)
+			if err != nil || target == nil || len(target.Captures) != 1 ||
+				!bytes.Contains(target.Captures[0].Tags, []byte("Refreshed album tag")) {
+				t.Fatalf("recheck did not reread analysis for the exact held file: %+v, %v", target, err)
+			}
+		}
 		return
 	case localRecheckProviderRedelivery:
 		verifyMatchingLocalRecheckHandoffRedelivery(t, ctx, fixture, runner, publications, client, recheckID, server.Config.Handler)
@@ -1079,6 +1108,7 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 		if err := db.NewRaw(`SELECT NOT jsonb_path_exists(scope,'$[*].prerequisites')
 			AND NOT jsonb_path_exists(scope,'$[*].first_lyrics_lookup')
 			AND NOT jsonb_path_exists(scope,'$[*].first_cover_demand')
+			AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p WHERE p.apply_operation_id=album.apply_operation_id)
 			AND NOT EXISTS (SELECT 1 FROM river_job job WHERE job.args->>'apply_operation_id'=album.apply_operation_id::text AND job.kind IN (?, ?, ?))
 			FROM publication_automatic_album album WHERE apply_operation_id=?`,
 			(persistence.AutomaticAlbumFirstLyricsArgs{}).Kind(),
@@ -1235,8 +1265,8 @@ func verifyCurrentLocalAlbumSelectsUnselectedSource(t *testing.T, ctx context.Co
 	if err := db.NewRaw(`SELECT scope::text FROM publication_automatic_album WHERE apply_operation_id=?`, album.ApplyOperationID).Scan(ctx, &oldScope); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO publication_first_lyrics_result(position_id,lookup_key,outcome)
-		VALUES (?,?,'not_found')`, lookup.PositionID, lookup.LookupKey); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO publication_first_lyrics_result(position_id,outcome)
+		VALUES (?,'not_found')`, lookup.PositionID); err != nil {
 		t.Fatal(err)
 	}
 	injected := errors.New("roll back current FIRST after selecting the source")
@@ -1267,8 +1297,10 @@ func verifyCurrentLocalAlbumSelectsUnselectedSource(t *testing.T, ctx context.Co
 		sql  string
 		args []any
 	}{
-		{`DELETE FROM publication_first_lyrics_result WHERE position_id=? AND lookup_key=?`, []any{lookup.PositionID, lookup.LookupKey}},
+		{`DELETE FROM publication_first_lyrics_result WHERE position_id=?`, []any{lookup.PositionID}},
 		{`UPDATE publication_automatic_album SET scope=?::jsonb WHERE apply_operation_id=?`, []any{oldScope, album.ApplyOperationID}},
+		{`DELETE FROM publication_automatic_album_position WHERE apply_operation_id=? AND position_id=? AND position_job_id=?`,
+			[]any{album.ApplyOperationID, lookup.PositionID, execution.ID}},
 		{`DELETE FROM river_job WHERE id=?`, []any{execution.ID}},
 	} {
 		if _, err := db.ExecContext(ctx, step.sql, step.args...); err != nil {

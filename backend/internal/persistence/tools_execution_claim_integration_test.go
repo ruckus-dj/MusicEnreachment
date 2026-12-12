@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -19,15 +20,19 @@ func TestToolsExecutionClaimFencesDeliveryAndProtectsHistoryPostgreSQL(t *testin
 	ctx := context.Background()
 	repository := persistence.NewSetupManagerRepository(database)
 	jobID := int64(9001)
+	snapshot, err := json.Marshal(map[string]string{"new_root": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	operation := &persistence.Operation{
 		ID: uuid.New(), Kind: "move_tools_root", State: "queued", Stage: "retry:switched",
-		Attempt: 1, RiverJobID: &jobID, InputSnapshot: []byte(`{}`),
+		Attempt: 1, RiverJobID: &jobID, InputSnapshot: snapshot,
 	}
 	if err := repository.CreateOperation(ctx, operation); err != nil {
 		t.Fatalf("create tools operation: %v", err)
 	}
 
-	claimed, err := repository.ClaimToolsExecutionDelivery(ctx, operation.ID, 1, jobID, operation.Kind)
+	claimed, err := claimTestToolsExecution(ctx, repository, operation, jobID)
 	if err != nil || !claimed {
 		t.Fatalf("claim current delivery = %v, %v; want true, nil", claimed, err)
 	}
@@ -52,10 +57,10 @@ func TestToolsExecutionClaimFencesDeliveryAndProtectsHistoryPostgreSQL(t *testin
 	if err := repository.AbandonToolsExecutionDelivery(ctx, operation.ID, 1, jobID, operation.Kind); err != nil {
 		t.Fatalf("abandon completed callback claim: %v", err)
 	}
-	if claimed, err := repository.ClaimToolsExecutionDelivery(ctx, operation.ID, 1, jobID, operation.Kind); err != nil || !claimed {
+	if claimed, err := claimTestToolsExecution(ctx, repository, operation, jobID); err != nil || !claimed {
 		t.Fatalf("reclaim abandoned delivery = %v, %v; want true, nil", claimed, err)
 	}
-	claimed, err = repository.ClaimToolsExecutionDelivery(ctx, operation.ID, 1, jobID+1, operation.Kind)
+	claimed, err = claimTestToolsExecution(ctx, repository, operation, jobID+1)
 	if err != nil || claimed {
 		t.Fatalf("claim stale delivery = %v, %v; want false, nil", claimed, err)
 	}
@@ -79,4 +84,13 @@ func TestToolsExecutionClaimFencesDeliveryAndProtectsHistoryPostgreSQL(t *testin
 	if err := repository.DismissOperation(ctx, operation.ID); err != nil {
 		t.Fatalf("dismiss operation after claim release: %v", err)
 	}
+}
+
+func claimTestToolsExecution(ctx context.Context, repository *persistence.SetupManagerRepository, operation *persistence.Operation, jobID int64) (claimed bool, err error) {
+	err = repository.WithToolsExecutionLease(ctx, operation.ID, func(ctx context.Context) error {
+		var err error
+		claimed, err = repository.ClaimToolsExecutionDelivery(ctx, operation.ID, operation.Attempt, jobID, operation.Kind)
+		return err
+	})
+	return claimed, err
 }

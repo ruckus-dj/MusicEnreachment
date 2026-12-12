@@ -198,6 +198,15 @@ delete them. An unknown file at an exact managed executable path requires
 explicit overwrite confirmation. When moving a tools root, only recorded tool
 files are copied and verified before switching the setting.
 
+Tools recovery uses one OS lock file per staging root at
+`.staging/.tools-execution`. An installation uses its recorded tools root; a
+move uses its confirmed writable destination, so a copy-only move does not
+need write access to the old root. Servers using the same database must see
+the same tools filesystem with working file locks. Do not remove or replace
+the staging root or its lock file while a tools operation is active or awaiting
+recovery. If the lock cannot be acquired, recovery leaves the durable claim
+and journal untouched.
+
 Platform is immutable for an instance. Moving a PostgreSQL database to a
 different OS/architecture leaves diagnostics and the UI available, but marks
 readiness unsuccessful and blocks Setup/product operations. There is no automatic

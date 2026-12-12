@@ -84,12 +84,12 @@ func TestCurrentArtworkIssuesTrackOnlyNewerOwnedRetry(t *testing.T) {
 	f.exec(`INSERT INTO publication_namespace_state(singleton,output_epoch) VALUES (true,?) ON CONFLICT (singleton) DO NOTHING`, uuid.New())
 	args := AutomaticAlbumFirstCoverArgs{ApplyOperationID: apply, Delivery: delivery, ReleaseID: release, EditionID: edition, PositionID: position}
 	job := f.coverJob(args, f.now.Add(time.Minute))
-	scope := string(mustJSON([]automaticAlbumScopePosition{{
-		PublicationAutoAlbumPosition: PublicationAutoAlbumPosition{PositionID: position, WorkIDs: []uuid.UUID{uuid.New()}},
-		FirstCoverDemand:             &automaticFirstCoverDemand{EditionID: edition, PositionID: position, JobID: job},
-	}}))
+	scope := string(mustJSON([]PublicationAutoAlbumPosition{{PositionID: position, WorkIDs: []uuid.UUID{uuid.New()}}}))
+	oldDelivery := uuid.New()
 	f.exec(`INSERT INTO publication_automatic_album(apply_operation_id,album_delivery,output_epoch,release_id,scope)
-		SELECT ?,?,output_epoch,?,?::jsonb FROM publication_namespace_state WHERE singleton`, apply, uuid.New(), release, scope)
+		SELECT ?,?,output_epoch,?,?::jsonb FROM publication_namespace_state WHERE singleton`, apply, oldDelivery, release, scope)
+	f.exec(`INSERT INTO publication_automatic_album_cover_demand(apply_operation_id,album_delivery,position_id,edition_id,job_id)
+		VALUES (?,?,?,?,?)`, apply, oldDelivery, position, edition, job)
 	f.requireIssue(release, true) // Stale delivery.
 	f.exec(`UPDATE publication_automatic_album SET album_delivery=? WHERE apply_operation_id=?`, delivery, apply)
 	f.exec(`UPDATE river_job SET args=jsonb_set(args,'{edition_id}',to_jsonb(?::text)) WHERE id=?`, uuid.New(), job)

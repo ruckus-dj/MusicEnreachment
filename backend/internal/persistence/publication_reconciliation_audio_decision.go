@@ -46,7 +46,7 @@ func publicationReconciliationAudioUpgradeRequired(
 	if err != nil {
 		return false, "", err
 	}
-	encoded, err := json.Marshal([]any{sources, associations, blockers})
+	encoded, err := json.Marshal([]any{sources, associations, blockers, receiptBound})
 	if err != nil {
 		return false, "", fmt.Errorf("reconcile publication audio: encode source witness: %w", err)
 	}

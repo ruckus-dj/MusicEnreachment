@@ -264,23 +264,3 @@ func appendDeletionLinkJSON(values []json.RawMessage, value libraryDeletionPosit
 	}
 	return append(values, raw)
 }
-
-func lockLibraryDeletionArtistReferences(ctx context.Context, tx bun.IDB, artistID uuid.UUID) error {
-	var releaseCredits, releasePrimaries, positionPrimaries, trackCredits, recordingCredits []uuid.UUID
-	if err := tx.NewRaw(`SELECT release_id FROM release_artist WHERE artist_id=? ORDER BY release_id,position FOR UPDATE`, artistID).Scan(ctx, &releaseCredits); err != nil {
-		return fmt.Errorf("lock library deletion artist release credits: %w", err)
-	}
-	if err := tx.NewRaw(`SELECT id FROM local_release WHERE primary_artist_id=? ORDER BY id FOR UPDATE`, artistID).Scan(ctx, &releasePrimaries); err != nil {
-		return fmt.Errorf("lock library deletion artist primary releases: %w", err)
-	}
-	if err := tx.NewRaw(`SELECT id FROM release_track WHERE primary_artist_id=? ORDER BY id FOR UPDATE`, artistID).Scan(ctx, &positionPrimaries); err != nil {
-		return fmt.Errorf("lock library deletion artist primary positions: %w", err)
-	}
-	if err := tx.NewRaw(`SELECT track_id FROM track_artist WHERE artist_id=? ORDER BY track_id,position FOR UPDATE`, artistID).Scan(ctx, &trackCredits); err != nil {
-		return fmt.Errorf("lock library deletion artist track credits: %w", err)
-	}
-	if err := tx.NewRaw(`SELECT recording_id FROM recording_artist WHERE artist_id=? ORDER BY recording_id,position FOR UPDATE`, artistID).Scan(ctx, &recordingCredits); err != nil {
-		return fmt.Errorf("lock library deletion artist recording credits: %w", err)
-	}
-	return nil
-}

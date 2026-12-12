@@ -126,12 +126,13 @@ func (repository *SetupManagerRepository) RecoverTerminalSourceAnalysisArtifactC
 	for {
 		var candidates []Operation
 		err := repository.db.NewRaw(`SELECT op.id,op.attempt,op.river_job_id
-			FROM operation op JOIN river_job job ON job.id=op.river_job_id
+			FROM operation op LEFT JOIN river_job job ON job.id=op.river_job_id
 			WHERE op.id>? AND op.kind=? AND op.state IN ('queued','running')
-			AND job.kind=? AND job.state IN ('completed','cancelled','discarded')
-			AND job.args->>'operation_id'=op.id::text AND (?=0 OR job.id=?)
+			AND op.river_job_id IS NOT NULL AND (?=0 OR op.river_job_id=?)
+			AND ((job.id IS NULL AND op.state='running')
+				OR (job.kind=? AND job.state IN ('completed','cancelled','discarded') AND job.args->>'operation_id'=op.id::text))
 			ORDER BY op.id LIMIT ?`, after, SourceAnalysisArtifactCleanupOperationKind,
-			SourceAnalysisArtifactCleanupJobKind, jobID, jobID, pageSize).Scan(ctx, &candidates)
+			jobID, jobID, SourceAnalysisArtifactCleanupJobKind, pageSize).Scan(ctx, &candidates)
 		if err != nil {
 			return fmt.Errorf("list terminal staged cleanup deliveries: %w", err)
 		}

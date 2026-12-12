@@ -25,6 +25,10 @@ func resumeAutomaticAlbumDispatcher(ctx context.Context, tx bun.Tx, client River
 	if changed == 0 {
 		return nil
 	}
+	if _, err := tx.NewRaw(`DELETE FROM publication_automatic_album_position
+		WHERE apply_operation_id=? AND album_delivery=? AND NOT done`, applyID, oldDelivery).Exec(ctx); err != nil {
+		return fmt.Errorf("resume automatic album dispatcher: retire unresolved positions: %w", err)
+	}
 	job, err := client.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: applyID, Delivery: nextDelivery}, automaticAlbumResumeInsertOpts())
 	if err != nil {
 		return fmt.Errorf("resume automatic album dispatcher: insert job: %w", err)

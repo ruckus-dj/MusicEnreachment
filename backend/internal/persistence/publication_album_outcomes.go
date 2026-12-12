@@ -114,10 +114,12 @@ func settleAutomaticAlbumPlannerTx(ctx context.Context, tx bun.Tx, applyID, deli
 	if err != nil || row == nil {
 		return err
 	}
-	for _, position := range scope {
-		if position.Prerequisites != nil && position.Prerequisites.CurrentData && !position.Prerequisites.Done {
-			return nil
-		}
+	active, allDone, childFailed := classifyCurrentAutomaticAlbumPositions(scope)
+	if active {
+		return nil
+	}
+	if allDone {
+		return closeAutomaticAlbumPositionsTx(ctx, tx, row, childFailed)
 	}
 	state, reason := automaticPositionSuperseded, ""
 	if failed {

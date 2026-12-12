@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -21,6 +22,10 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		t.Fatal(err)
 	}
 	if err := repo.CreateProviderSource(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	secondary := ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "secondary", Endpoint: "https://secondary.example.test/ws/2", ConfigurationIdentity: "previous"}
+	if err := repo.CreateProviderSource(ctx, &secondary); err != nil {
 		t.Fatal(err)
 	}
 	first, old, target := uuid.New(), uuid.New(), uuid.New()
@@ -81,6 +86,56 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		provider.ID, owner).Scan(ctx, &retained); err != nil || retained != old {
 		t.Fatalf("conflicting merge moved recording binding: %s (%v)", retained, err)
 	}
+	// Now make the predecessor visible only in an inactive source. The
+	// provider-wide registry track deliberately points at another recording.
+	exec := musicBrainzMergeTestExec(t, ctx, db)
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity',?)
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, source.ConfigurationIdentity)
+	unrelatedRecording := uuid.New()
+	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'unrelated')`, unrelatedRecording, provider.ID, uuid.New())
+	exec(`UPDATE provider_release_track SET recording_id=? WHERE provider_id=? AND id=?`, unrelatedRecording, provider.ID, track)
+	exec(`INSERT INTO provider_source_release_track(provider_source_id,provider_id,track_id,release_id,recording_id,
+		medium,position,displayed_number,authority,fetch_order) VALUES (?,?,?,?,?,0,0,'1',3,1)`,
+		secondary.ID, provider.ID, track, release, first)
+	merge := musicBrainzMergeContext{
+		ProviderSourceID: source.ID, ProviderID: provider.ID, Kind: "recording",
+		OldMBID: oldKey.String(), TargetMBID: targetKey.String(),
+		OldProviderEntityID: old, TargetProviderEntityID: target, OldOwnerID: owner,
+	}
+	lockScope := func(ctx context.Context, tx bun.Tx) error {
+		if err := lockMusicBrainzBindingScope(ctx, tx, provider.ID, merge.Kind, merge.OldMBID, merge.TargetMBID); err != nil {
+			return err
+		}
+		return lockMusicBrainzMergePublicationScope(ctx, tx, merge)
+	}
+	holder, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	if err := lockMusicBrainzGraphKeys(ctx, holder, provider.ID, true, musicBrainzGraphKey("recording", firstKey.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunInTx(ctx, nil, lockScope); !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("flatten under a predecessor graph reader: %v, want stale", err)
+	}
+	if err := holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := lockScope(ctx, tx); err != nil {
+			return err
+		}
+		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, `UPDATE provider_source_release_track
+			SET present=false WHERE provider_source_id=? AND track_id=?`, secondary.ID, track))
+		reason, err := moveMusicBrainzRecordingBinding(ctx, tx, merge)
+		if err == nil && reason != "local_recording_conflict" {
+			t.Errorf("merge with an incompatible source-only position: %q", reason)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var position, epoch uuid.UUID
 	if err := db.NewRaw(`SELECT id FROM release_track WHERE track_id=?`, trackID).Scan(ctx, &position); err != nil {
 		t.Fatal(err)
@@ -97,16 +152,34 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication_attempt
 			(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
-			VALUES (?,?,?,?,'rewrite','queued','{}','{}')`, operation, position, epoch, uuid.New()); err != nil {
+			VALUES (?,?,?,?,'rewrite','queued',jsonb_build_object('provider_tags',
+				jsonb_build_object('provider_source_id',?::text)),'{}')`, operation, position, epoch, uuid.New(), secondary.ID); err != nil {
 			return err
 		}
-		blocked, err := musicBrainzMergePublicationBlocked(ctx, tx, musicBrainzMergeContext{
-			ProviderSourceID: source.ID, ProviderID: provider.ID, Kind: "recording",
-			OldMBID: oldKey.String(), TargetMBID: targetKey.String(),
-			OldProviderEntityID: old, TargetProviderEntityID: target, OldOwnerID: owner,
-		})
+		blocked, err := musicBrainzMergePublicationBlocked(ctx, tx, merge)
 		if err == nil && !blocked {
-			t.Error("retained publication on alias-backed position did not block merge")
+			t.Error("retained publication backed only by a secondary source did not block merge")
+		}
+		if err != nil {
+			return err
+		}
+		// No local artist ownership connects this position to the merge. The
+		// old source ID in the retained tag intent is the only artist veto.
+		artistMerge := musicBrainzMergeContext{
+			Kind: "artist", ProviderID: provider.ID, ProviderSourceID: source.ID,
+			OldMBID: uuid.NewString(), TargetMBID: uuid.NewString(),
+		}
+		blocked, err = musicBrainzMergePublicationBlocked(ctx, tx, artistMerge)
+		if err == nil && !blocked {
+			t.Error("provider-only tags from the secondary source did not block artist merge")
+		}
+		if err != nil {
+			return err
+		}
+		artistMerge.ProviderID = uuid.New()
+		blocked, err = musicBrainzMergePublicationBlocked(ctx, tx, artistMerge)
+		if err == nil && blocked {
+			t.Error("retained tags blocked a different provider's artist merge")
 		}
 		return err
 	}); err != nil {

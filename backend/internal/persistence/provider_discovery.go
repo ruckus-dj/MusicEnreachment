@@ -139,7 +139,7 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 		var source ProviderSource
 		var code string
 		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity,provider.code
-			FROM provider_source source JOIN provider ON provider.id=source.provider_id WHERE source.id=? FOR UPDATE OF source`, ticket.ProviderSourceID).
+			FROM provider_source source JOIN provider ON provider.id=source.provider_id WHERE source.id=? FOR SHARE OF source`, ticket.ProviderSourceID).
 			Scan(ctx, &source.ID, &source.ProviderID, &source.Endpoint, &source.ConfigurationIdentity, &code); err != nil {
 			return fmt.Errorf("apply successful discovery: read source: %w", err)
 		}
@@ -150,6 +150,9 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 			if err := beforeGraph(ctx, tx); err != nil {
 				return err
 			}
+		}
+		if err := lockProviderGraphWriteKeys(ctx, tx, source.ProviderID, ticket.CacheKey, response.Graph); err != nil {
+			return err
 		}
 		if err := tx.NewRaw(`SELECT nextval('provider_fetch_order_seq')`).Scan(ctx, &ticket.FetchOrder); err != nil {
 			return fmt.Errorf("apply successful discovery: allocate fetch order: %w", err)

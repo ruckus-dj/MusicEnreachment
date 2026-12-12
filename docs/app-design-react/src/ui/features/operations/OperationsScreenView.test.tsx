@@ -71,12 +71,44 @@ it("keeps review visibility in the UI and commits only the accepted preview", as
   await abandon();
   const second = await screen.findByRole("dialog");
   expect(within(second).getByText("Second.flac")).toBeVisible();
+  await act(async () => {
+    await new Promise<void>((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done())),
+    );
+  });
+  const cancel = within(second).getByRole("button", { name: "Cancel" });
+  cancel.focus();
+  expect(cancel).toHaveFocus();
+  const heading = screen.getByRole("heading", {
+    name: "Current operations",
+    level: 1,
+    hidden: true,
+  });
+  const focusWhileDialogOpen: boolean[] = [];
+  const originalFocus = heading.focus.bind(heading);
+  vi.spyOn(heading, "focus").mockImplementation((options) => {
+    focusWhileDialogOpen.push(second.isConnected);
+    originalFocus(options);
+  });
   fireEvent.click(
     within(second).getByRole("button", { name: "Abandon republications" }),
   );
   expect(readPreview).toHaveBeenCalledTimes(2);
   expect(firstCommit).not.toHaveBeenCalled();
   expect(secondCommit).toHaveBeenCalledTimes(1);
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Current operations", level: 1 }),
+    ).toHaveFocus();
+  });
+  await act(async () => {
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+  });
+  expect(
+    screen.getByRole("heading", { name: "Current operations", level: 1 }),
+  ).toHaveFocus();
+  expect(focusWhileDialogOpen).toEqual([false]);
 });
 
 it("ignores an abandon preview requested on a previous Operations page", async () => {

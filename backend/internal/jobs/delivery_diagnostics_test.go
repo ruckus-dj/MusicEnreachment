@@ -3,6 +3,7 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/uptrace/bun/driver/pgdriver"
 )
 
@@ -38,6 +42,9 @@ func TestDeliveryDiagnosticsRedactWorkerErrorsAndArguments(t *testing.T) {
 		{"snooze", fmt.Errorf("%s: %w", secret, river.JobSnooze(time.Minute)), "reason_unknown"},
 		{"filesystem", &os.PathError{Op: "open", Path: secret, Err: os.ErrNotExist}, "filesystem_error"},
 		{"database", pgdriver.NewError(map[byte]string{'C': "23000", 'M': secret}), "database_error"},
+		{"lock not available", pgdriver.NewError(map[byte]string{'C': "55P03", 'M': secret}), "database_contention"},
+		{"serialization failure", &pgconn.PgError{Code: "40001", Message: secret}, "database_contention"},
+		{"wrapped deadlock", fmt.Errorf("%s: %w", secret, &pgconn.PgError{Code: "40P01", Message: secret}), "database_contention"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -91,6 +98,78 @@ func TestDeliveryDiagnosticsRedactPanic(t *testing.T) {
 	_ = diagnoseDelivery(logger)(t.Context(), job, func(context.Context) error { panic("secret-panic") })
 }
 
+func TestFailedDeliveryDiagnosticsAreVisibleAtInfoLevel(t *testing.T) {
+	t.Parallel()
+
+	const secret = "private database detail"
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"unclassified", errors.New(secret), `"reason":"reason_unknown"`},
+		{"contention snooze", snoozeDelivery(time.Second, &pgconn.PgError{Code: "55P03", Message: secret}), `"sqlstate":"55P03"`},
+		{"safe action", deliverydiagnostic.WithDatabaseAction(&pgconn.PgError{Code: "55P03", Message: secret}, deliverydiagnostic.LockPublicationBindingOwner), `"database_action":"lock_publication_binding_owner"`},
+		{"unknown action", deliverydiagnostic.WithDatabaseAction(&pgconn.PgError{Code: "55P03", Message: secret}, secret), `"reason":"database_contention"`},
+		{"invalid code", &pgconn.PgError{Code: secret, Message: secret}, `"reason":"database_error"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			job := &rivertype.JobRow{ID: 82, Attempt: 3}
+			_ = diagnoseDelivery(logger)(t.Context(), job, func(context.Context) error { return tt.err })
+			output := logs.String()
+			if !strings.Contains(output, tt.want) || strings.Contains(output, secret) || strings.Contains(output, `"stage":"worker_queue"`) {
+				t.Fatalf("unexpected diagnostics: %s", output)
+			}
+		})
+	}
+}
+
+func TestDeliveryDiagnosticsTracksTransportWithoutOperation(t *testing.T) {
+	t.Parallel()
+	started := time.Now().UTC()
+	job := &rivertype.JobRow{ID: 73, Attempt: 2, AttemptedAt: &started, ScheduledAt: started}
+	delivery := provideractivity.JobDelivery(job.ID, job.Attempt, started)
+	var endWait func(error)
+	if err := diagnoseDelivery(slog.Default())(t.Context(), job, func(ctx context.Context) error {
+		if observed, ok := provideractivity.DeliveryFromContext(ctx); !ok || observed != delivery {
+			t.Fatalf("unexpected delivery: %+v, %v", observed, ok)
+		}
+		endWait = provideractivity.ObserveWait(ctx, provideractivity.StageWaitingHTTPSlot)
+		if stage, ok := provideractivity.CurrentStage(delivery); !ok || stage != provideractivity.StageWaitingHTTPSlot {
+			t.Fatalf("true slot wait is not tracked: %q, %v", stage, ok)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	endWait(nil)
+	if stage, ok := provideractivity.CurrentStage(delivery); ok {
+		t.Fatalf("completed job still has a provider stage: %q", stage)
+	}
+}
+
+func TestSettledOutcomeRedactsUnrecognizedDiagnosticWithoutRetry(t *testing.T) {
+	t.Parallel()
+	const secret = "https://provider.invalid/?token=my-secret"
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	job := &rivertype.JobRow{ID: 73, Attempt: 2}
+	err := diagnoseDelivery(logger)(t.Context(), job, func(ctx context.Context) error {
+		deliverydiagnostic.ReportFailure(ctx, deliverydiagnostic.Outcome{Reason: secret, HTTPStatus: 503})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("settled failure must not make River retry: %v", err)
+	}
+	output := logs.String()
+	if strings.Contains(output, secret) || strings.Contains(output, `"http_status"`) ||
+		!strings.Contains(output, `"reason":"reason_unknown"`) {
+		t.Fatalf("diagnostic lost or unsafe: %s", output)
+	}
+}
 func TestDeliverySettlementUsesCommittedRetryAndRedactsUnrecognizedError(t *testing.T) {
 	t.Parallel()
 	var logs bytes.Buffer
@@ -114,5 +193,46 @@ func TestDeliverySettlementUsesCommittedRetryAndRedactsUnrecognizedError(t *test
 	if strings.Contains(output, "next_retry_at") || !strings.Contains(output, `"delivery_state":"discarded"`) ||
 		!strings.Contains(output, `"reason":"database_error"`) {
 		t.Fatalf("unexpected terminal settlement: %s", output)
+	}
+}
+
+func TestDeliverySettlementCorrelatesConfirmedProviderReasonWithSchedule(t *testing.T) {
+	t.Parallel()
+	started := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	scheduled := started.Add(time.Minute)
+	for _, tt := range []struct {
+		name       string
+		event      river.EventKind
+		started    time.Time
+		reason     string
+		wantReason string
+		httpStatus int
+		wantStatus bool
+	}{
+		{"cooldown snooze", river.EventKindJobSnoozed, started, "provider_cooldown", "provider_cooldown", 0, false},
+		{"http retry", river.EventKindJobFailed, started, "http_status", "http_status", 503, true},
+		{"same attempt counter but older snooze", river.EventKindJobSnoozed, started.Add(-time.Minute), "provider_cooldown", "reason_unknown", 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			metadata, err := json.Marshal(map[string]deliveryDiagnostic{"output": {
+				Reason: tt.reason, AttemptedAt: tt.started, HTTPStatus: tt.httpStatus,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := &rivertype.JobRow{
+				ID: 42, Attempt: 2, AttemptedAt: &started, ScheduledAt: scheduled, Metadata: metadata,
+				State: rivertype.JobStateRetryable, Errors: []rivertype.AttemptError{{Attempt: 2, Error: deliveryErrorPrefix + tt.reason}},
+			}
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			logDeliverySettlement(t.Context(), logger, &river.Event{Kind: tt.event, Job: job})
+			output := logs.String()
+			if !strings.Contains(output, `"reason":"`+tt.wantReason+`"`) ||
+				strings.Contains(output, `"http_status":503`) != tt.wantStatus ||
+				!strings.Contains(output, `"next_retry_at":"2026-12-12T10:01:00Z"`) {
+				t.Fatalf("unexpected settlement: %s", output)
+			}
+		})
 	}
 }

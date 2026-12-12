@@ -70,12 +70,13 @@ func TestArtistCardEnqueueRollsBackBrowseProjectionPostgreSQL(t *testing.T) {
 	assertOperationState(t, ctx, repo, op.ID, "failed")
 	assertAccepted := func(want bool) {
 		t.Helper()
-		var releaseAccepted, cardQueued bool
+		var releaseAccepted, cardQueued, deliveryRemembered bool
 		err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_source_entity WHERE entity_kind='release' AND provider_key=?),
-			EXISTS (SELECT 1 FROM river_job WHERE kind=? AND args->>'artist_mbid'=?)`,
-			release, (persistence.MusicBrainzArtistCardArgs{}).Kind(), artist).Scan(ctx, &releaseAccepted, &cardQueued)
-		if err != nil || releaseAccepted != want || cardQueued != want {
-			t.Fatalf("release accepted=%v card queued=%v, want both %v: %v", releaseAccepted, cardQueued, want, err)
+			EXISTS (SELECT 1 FROM river_job WHERE kind=? AND args->>'artist_mbid'=?),
+			EXISTS (SELECT 1 FROM provider_artist_card_delivery WHERE artist_mbid=?)`,
+			release, (persistence.MusicBrainzArtistCardArgs{}).Kind(), artist, artist).Scan(ctx, &releaseAccepted, &cardQueued, &deliveryRemembered)
+		if err != nil || releaseAccepted != want || cardQueued != want || deliveryRemembered != want {
+			t.Fatalf("release accepted=%v card queued=%v delivery remembered=%v, want all %v: %v", releaseAccepted, cardQueued, deliveryRemembered, want, err)
 		}
 	}
 	assertAccepted(false)
@@ -89,6 +90,55 @@ func TestArtistCardEnqueueRollsBackBrowseProjectionPostgreSQL(t *testing.T) {
 	}
 	assertOperationState(t, ctx, repo, retry.ID, "succeeded")
 	assertAccepted(true)
+	var missingID int64
+	if err := db.NewRaw(`DELETE FROM river_job WHERE kind=? AND args->>'artist_mbid'=? RETURNING id`,
+		(persistence.MusicBrainzArtistCardArgs{}).Kind(), artist).Scan(ctx, &missingID); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.RecoverProviderArtistCardDeliveries(ctx, failArtistCardInsert{client}, missingID); err == nil {
+		t.Fatal("expected recovery insert to fail")
+	}
+	if err := cache.RecoverProviderArtistCardDeliveries(ctx, client, missingID); err != nil {
+		t.Fatal(err)
+	}
+	var recoveredID int64
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=max_attempts,attempted_at=now()
+		WHERE kind=? AND args->>'artist_mbid'=? RETURNING id`, (persistence.MusicBrainzArtistCardArgs{}).Kind(), artist).
+		Scan(ctx, &recoveredID); err != nil || recoveredID == missingID {
+		t.Fatalf("recover deleted delivery = %d, %v", recoveredID, err)
+	}
+	next, err := fetch.StartProviderOperation(ctx, "artist_release_browse", artist, 0, 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fetch.ExecuteDurableOperation(ctx, operations, next.ID, *next.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	assertOperationState(t, ctx, repo, next.ID, "succeeded")
+	var renew bool
+	if err := db.NewRaw(`SELECT renew_on_failure FROM provider_artist_card_delivery WHERE river_job_id=?`, recoveredID).Scan(ctx, &renew); err != nil || !renew {
+		t.Fatalf("repeat browse during the final attempt renew=%v, err=%v", renew, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, recoveredID); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.RecoverProviderArtistCardDeliveries(ctx, client, 0); err != nil {
+		t.Fatal(err)
+	}
+	var renewedID int64
+	if err := db.NewRaw(`SELECT river_job_id FROM provider_artist_card_delivery WHERE artist_mbid=?`, artist).Scan(ctx, &renewedID); err != nil || renewedID <= recoveredID {
+		t.Fatalf("renewed delivery = %d after %d, %v", renewedID, recoveredID, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, renewedID); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.RecoverProviderArtistCardDeliveries(ctx, client, renewedID); err != nil {
+		t.Fatal(err)
+	}
+	var outstanding int
+	if err := db.NewRaw(`SELECT count(*) FROM provider_artist_card_delivery WHERE artist_mbid=?`, artist).Scan(ctx, &outstanding); err != nil || outstanding != 0 {
+		t.Fatalf("exhausted delivery with no new demand left %d records: %v", outstanding, err)
+	}
 }
 
 func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {

@@ -66,11 +66,6 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("lock provider output admission gate: %w", err)
 		}
-		if intent.RematchCandidate {
-			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-				return fmt.Errorf("lock rematch source mutations: %w", err)
-			}
-		}
 		configLock := "musicbrainz-config"
 		if operation.Kind == "provider_acoustid_lookup" {
 			configLock = "acoustid-config"
@@ -79,11 +74,11 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 			return fmt.Errorf("lock provider configuration: %w", err)
 		}
 		if intent.RematchCandidate {
-			var sourceID uuid.UUID
-			err := tx.NewRaw(`SELECT s.id FROM provider_source s JOIN provider p ON p.id=s.provider_id
+			var sourceID, providerID uuid.UUID
+			err := tx.NewRaw(`SELECT s.id,s.provider_id FROM provider_source s JOIN provider p ON p.id=s.provider_id
 				JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
-				WHERE s.id=? AND s.configuration_identity=? AND p.code='musicbrainz' FOR UPDATE OF s`,
-				*operation.ProviderSourceID, *operation.ProviderConfigurationIdentity).Scan(ctx, &sourceID)
+				WHERE s.id=? AND s.configuration_identity=? AND p.code='musicbrainz' FOR SHARE OF s`,
+				*operation.ProviderSourceID, *operation.ProviderConfigurationIdentity).Scan(ctx, &sourceID, &providerID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrLibraryReleaseNotFound
 			}
@@ -91,6 +86,9 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 				return fmt.Errorf("lock rematch provider source: %w", err)
 			}
 			if scope := operation.RematchAdmission; scope != nil {
+				if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, true, musicBrainzGraphKey("release", scope.OldMBID.String())); err != nil {
+					return err
+				}
 				if err := repository.ValidateMusicBrainzReleaseBindingTx(ctx, tx, MusicBrainzReleaseBinding{
 					LocalReleaseID: scope.LocalReleaseID, MBID: scope.OldMBID.String(),
 				}); err != nil {
@@ -104,6 +102,9 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 				}
 			} else {
 				scope := operation.EntityRematchAdmission
+				if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, true, musicBrainzGraphKey(scope.Kind, scope.OldMBID.String())); err != nil {
+					return err
+				}
 				if err := authorizeLibraryMusicBrainzRematchTx(ctx, tx, scope.Kind, scope.LocalID, scope.OldMBID, sourceID, *operation.ProviderConfigurationIdentity); err != nil {
 					return err
 				}
@@ -123,7 +124,11 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 			Where("provider_source_id = ?", *operation.ProviderSourceID).
 			Where("provider_configuration_identity = ?", *operation.ProviderConfigurationIdentity).
 			Where("provider_cache_key = ?", *operation.ProviderCacheKey).
-			Where("state IN ('queued', 'running')")
+			Where("state IN ('queued', 'running')").
+			Where(`EXISTS (SELECT 1 FROM river_job job WHERE job.id = operation.river_job_id
+				AND job.kind IN ('provider_fetch_v1', ?)
+				AND job.args->>'operation_id' = operation.id::text
+				AND job.state IN ('available', 'pending', 'running', 'retryable', 'scheduled'))`, MusicBrainzTTLBackgroundJobKind)
 		if intent.RematchCandidate {
 			// Ordinary lookups may reuse raw or stale cache and cannot satisfy
 			// the stronger candidate acquisition contract.

@@ -47,17 +47,17 @@ func (repository *SetupManagerRepository) SettleAutomaticAlbumManualReview(ctx c
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return err
-		}
-		if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, false, "settle automatic album manual review"); err != nil {
+		if err := lockFirstPublicationPlanningInputs(ctx, tx); err != nil {
 			return err
 		}
 		row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, expected.ApplyOperationID, expected.Delivery)
 		if err != nil || row == nil {
+			return err
+		}
+		if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, expected.ReleaseID, false, failure.PositionID); err != nil {
 			return err
 		}
 		for _, position := range scope {
@@ -104,7 +104,7 @@ func (repository *SetupManagerRepository) SettleAutomaticAlbumManualReview(ctx c
 			return wake()
 		}
 		var snapshot *LibraryFirstPublicationContext
-		if err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, positionID, &snapshot); err != nil {
+		if err := readGuardedFirstPublicationContext(ctx, tx, row.ReleaseID, positionID, &snapshot); err != nil {
 			return err
 		}
 		if snapshot.Library.Current != nil || snapshot.Library.ActiveAttempt != nil || snapshot.Library.ActiveEpoch != row.OutputEpoch {
@@ -131,12 +131,12 @@ func (repository *SetupManagerRepository) SettleAutomaticAlbumManualReview(ctx c
 		if err := recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, string(reason), nil); err != nil {
 			return err
 		}
+		if err := insertAutomaticAlbumPosition(ctx, tx, row, positionID, 0, true, false); err != nil {
+			return err
+		}
 		target.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true}
 		for _, position := range scope {
 			if !position.consumedCurrent() {
-				if err := saveAutomaticAlbumPrerequisites(ctx, tx, row, scope); err != nil {
-					return err
-				}
 				settled = true
 				return wake()
 			}

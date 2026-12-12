@@ -82,7 +82,7 @@ func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurre
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return PublicationReconciliationDecision{}, err
 	}
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+	if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 		return PublicationReconciliationDecision{}, err
 	}
 	var selector reconciliationPosition
@@ -92,42 +92,38 @@ func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurre
 	if selector.ReleaseID != releaseID || selector.TrackID == uuid.Nil {
 		return PublicationReconciliationDecision{}, ErrPublicationAdmissionConflict
 	}
-	if err := lockPublicationReconciliationSourceRoots(ctx, tx, selector.TrackID); err != nil {
-		return PublicationReconciliationDecision{}, err
-	}
 	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 		return PublicationReconciliationDecision{}, err
 	}
-	// Use the existing projection-before-binding prefix, including when proving
-	// absence. No table locks are taken on source or local-owner tables.
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE provider_source_entity,provider_source_release_track,provider_source_release_artist_credit,provider_release_track,provider_release_artist_credit IN SHARE MODE`); err != nil {
+	// No projection data participates in this decision. Close the binding
+	// predicates from the local FK side, even when there is no provider row.
+	if err := lockPublicationLocalBinding(ctx, tx, "release", releaseID); err != nil {
 		return PublicationReconciliationDecision{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE provider_local_release,provider_local_recording,provider_local_track IN SHARE MODE`); err != nil {
+	position, err := lockPublicationPosition(ctx, tx, releaseID, guard.PositionID)
+	if err != nil || !reflect.DeepEqual(position, selector) {
+		return PublicationReconciliationDecision{}, errors.Join(err, ErrPublicationAdmissionConflict)
+	}
+	if err := lockPublicationLocalBinding(ctx, tx, "track", position.TrackID); err != nil {
 		return PublicationReconciliationDecision{}, err
+	}
+	if position.RecordingID != nil {
+		if err := lockPublicationLocalBinding(ctx, tx, "recording", *position.RecordingID); err != nil {
+			return PublicationReconciliationDecision{}, err
+		}
 	}
 	var activeConfiguration string
-	err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &activeConfiguration)
+	err = tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &activeConfiguration)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return PublicationReconciliationDecision{}, err
 	}
-	var hasBindings bool
-	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_local_release binding JOIN provider ON provider.id=binding.provider_id AND provider.code='musicbrainz' WHERE binding.local_release_id=?)
-		OR EXISTS(SELECT 1 FROM provider_local_track binding JOIN provider ON provider.id=binding.provider_id AND provider.code='musicbrainz' WHERE binding.local_track_id=?)
-		OR EXISTS(SELECT 1 FROM provider_local_recording binding JOIN provider ON provider.id=binding.provider_id AND provider.code='musicbrainz' WHERE binding.local_recording_id=?)`, releaseID, selector.TrackID, selector.RecordingID).Scan(ctx, &hasBindings); err != nil {
-		return PublicationReconciliationDecision{}, err
-	}
-	owners, err := lockReconciliationLocalOwners(ctx, tx, releaseID, guard.PositionID, selector)
+	bindings, err := readReconciliationBindingWitness(ctx, tx, position)
 	if err != nil {
 		return PublicationReconciliationDecision{}, err
 	}
-	var ownerWitness any = owners
-	var position reconciliationPosition
-	if err := tx.NewRaw(`SELECT release_id,track_id,recording_id FROM release_track WHERE id=? FOR SHARE`, guard.PositionID).Scan(ctx, &position); err != nil {
+	owners, err := readReconciliationLocalOwners(ctx, tx, releaseID, guard.PositionID, selector)
+	if err != nil {
 		return PublicationReconciliationDecision{}, err
-	}
-	if !reflect.DeepEqual(position, selector) {
-		return PublicationReconciliationDecision{}, ErrPublicationAdmissionConflict
 	}
 	var epoch uuid.UUID
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil || epoch != guard.OutputEpoch {
@@ -172,6 +168,14 @@ func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurre
 		}
 		audioErr = fmt.Errorf("evaluate publication reconciliation: current source authority is required: %w", err)
 	} else {
+		if authority.Mode == "automatic" {
+			if err := lockPublicationTrackSources(ctx, tx, position.TrackID, false); err != nil {
+				return PublicationReconciliationDecision{}, err
+			}
+			if err := lockPublicationSourceCandidateFacts(ctx, tx, position.TrackID); err != nil {
+				return PublicationReconciliationDecision{}, err
+			}
+		}
 		audioRequired, audioWitness, audioErr = publicationReconciliationAudioUpgradeRequired(ctx, tx, position.TrackID, current, authority, publication.AudioPublicationFormat(format))
 	}
 	action := AllNoop
@@ -189,7 +193,7 @@ func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurre
 	}
 	decision := PublicationReconciliationDecision{Action: action}
 	if action == AllNoop {
-		encoded, err := json.Marshal([]any{current, authority, format, activeConfiguration, hasBindings, ownerWitness, audioWitness, publication.QualityPolicyVersion})
+		encoded, err := json.Marshal([]any{current, authority, format, activeConfiguration, bindings, owners, audioWitness, publication.QualityPolicyVersion})
 		if err != nil {
 			return PublicationReconciliationDecision{}, err
 		}
@@ -199,21 +203,27 @@ func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurre
 	return decision, nil
 }
 
-func lockPublicationReconciliationSourceRoots(ctx context.Context, tx bun.Tx, trackID uuid.UUID) error {
-	var roots []uuid.UUID
-	if err := tx.NewRaw(`SELECT DISTINCT work.source_root_id FROM track_source association
-		JOIN source_work_variant_identity identity ON identity.media_variant_id=association.media_variant_id
-		JOIN source_analysis_work work ON work.id=identity.work_id
-		WHERE association.track_id=? ORDER BY work.source_root_id`, trackID).Scan(ctx, &roots); err != nil {
-		return err
-	}
-	for _, id := range roots {
-		var locked uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM source_root WHERE id=? FOR SHARE`, id).Scan(ctx, &locked); err != nil {
-			return err
-		}
-	}
-	return nil
+type reconciliationBinding struct {
+	Kind          string
+	ProviderID    uuid.UUID
+	BoundID       uuid.UUID
+	Method        string
+	PolicyVersion *string
+}
+
+func readReconciliationBindingWitness(ctx context.Context, tx bun.Tx, position reconciliationPosition) ([]reconciliationBinding, error) {
+	var bindings []reconciliationBinding
+	err := tx.NewRaw(`SELECT links.kind,links.provider_id,links.bound_id,links.method,links.policy_version
+		FROM (
+			SELECT 'release' AS kind,provider_id,provider_release_id AS bound_id,method,policy_version
+			FROM provider_local_release WHERE local_release_id=?
+			UNION ALL
+			SELECT 'track',provider_id,provider_track_id,method,policy_version FROM provider_local_track WHERE local_track_id=?
+			UNION ALL
+			SELECT 'recording',provider_id,provider_recording_id,method,policy_version FROM provider_local_recording WHERE local_recording_id=?
+		) links JOIN provider ON provider.id=links.provider_id AND provider.code='musicbrainz'
+		ORDER BY links.kind,links.provider_id,links.bound_id`, position.ReleaseID, position.TrackID, position.RecordingID).Scan(ctx, &bindings)
+	return bindings, err
 }
 
 type reconciliationOwner struct {
@@ -222,21 +232,21 @@ type reconciliationOwner struct {
 	Revision int64           `bun:"metadata_revision"`
 }
 
-func lockReconciliationLocalOwners(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, position reconciliationPosition) ([]reconciliationOwner, error) {
+func readReconciliationLocalOwners(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, position reconciliationPosition) ([]reconciliationOwner, error) {
 	owners := []reconciliationOwner{}
 	for _, selected := range []struct {
 		table string
 		id    uuid.UUID
 	}{{"local_release", releaseID}, {"release_track", positionID}, {"local_track", position.TrackID}} {
 		var owner reconciliationOwner
-		if err := tx.NewRaw(`SELECT id,metadata,metadata_revision FROM `+selected.table+` WHERE id=? FOR SHARE`, selected.id).Scan(ctx, &owner); err != nil {
+		if err := tx.NewRaw(`SELECT id,metadata,metadata_revision FROM `+selected.table+` WHERE id=?`, selected.id).Scan(ctx, &owner); err != nil {
 			return nil, err
 		}
 		owners = append(owners, owner)
 	}
 	if position.RecordingID != nil {
 		var owner reconciliationOwner
-		if err := tx.NewRaw(`SELECT id,metadata,metadata_revision FROM local_recording WHERE id=? FOR SHARE`, *position.RecordingID).Scan(ctx, &owner); err != nil {
+		if err := tx.NewRaw(`SELECT id,metadata,metadata_revision FROM local_recording WHERE id=?`, *position.RecordingID).Scan(ctx, &owner); err != nil {
 			return nil, err
 		}
 		owners = append(owners, owner)

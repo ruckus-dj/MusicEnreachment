@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func removeRegistered(ctx context.Context, outputRoot, relative string, expected os.FileInfo) (CleanupOutcome, error) {
+func removeRegistered(ctx context.Context, outputRoot, relative string, expected os.FileInfo, witness *StagedFileWitness) (CleanupOutcome, error) {
 	rootCapability, err := NewOpener().OpenRoot(ctx, outputRoot)
 	if err != nil {
 		return 0, err
@@ -64,8 +64,14 @@ func removeRegistered(ctx context.Context, outputRoot, relative string, expected
 			return statErr
 		}
 		openedInfo = info
+		if err := checkStagedFileWitness(f.Fd(), witness); err != nil {
+			return err
+		}
 		return unix.Fstat(int(f.Fd()), &opened)
 	}); err != nil {
+		return 0, err
+	}
+	if err := verifyCleanupUnixRoot(ctx, outputRoot, rootInfo); err != nil {
 		return 0, err
 	}
 	if err := unix.Fstatat(parentFD, leaf, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -84,9 +90,6 @@ func removeRegistered(ctx context.Context, outputRoot, relative string, expected
 		return 0, ErrRegisteredArtifactChanged
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if err := verifyCleanupUnixRoot(ctx, outputRoot, rootInfo); err != nil {
 		return 0, err
 	}
 	if err := unix.Unlinkat(parentFD, leaf, 0); err != nil {

@@ -98,7 +98,7 @@ func lockAutomaticLocalFallbackEvidence(
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return generation, fmt.Errorf("%s: lock output admission gate: %w", operation, err)
 	}
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+	if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
 		return generation, fmt.Errorf("%s: lock source mutation gate: %w", operation, err)
 	}
 	if err := lockToolsMoveGateShared(ctx, tx); err != nil {
@@ -110,7 +110,7 @@ func lockAutomaticLocalFallbackEvidence(
 	var sourceID uuid.UUID
 	if err := tx.NewRaw(`SELECT source.id FROM matching_run run JOIN provider_source source ON source.id=run.provider_source_id
 		WHERE run.id=? AND source.configuration_identity=run.provider_configuration_identity
-		FOR UPDATE OF source`, outageRunID).Scan(ctx, &sourceID); err != nil {
+		FOR SHARE OF source`, outageRunID).Scan(ctx, &sourceID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return generation, ErrIncomingMatchConflict
 		}

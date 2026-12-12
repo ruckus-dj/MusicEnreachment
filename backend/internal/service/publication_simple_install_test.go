@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -16,6 +18,53 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
+
+func TestSimplePublicationReplacementRequiresOwnedDestination(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		witness     string
+		wantSuccess bool
+	}{
+		{name: "owned current", witness: "the file", wantSuccess: true},
+		{name: "foreign file with the same size and timestamp", witness: "not mine"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			const name = "track.flac"
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("the file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			root, err := sourcefs.NewOutputOpener().OpenRoot(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = root.Close() }()
+			file, err := root.(sourcefs.OutputMutation).OpenExistingRegular(t.Context(), name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			info, err := file.Stat(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			size, mtime := info.Size(), info.ModTime().UnixMicro()
+			move := &persistence.MatchingRecheckPublicationMoveInput{
+				SamePath: true,
+				Current: persistence.PublicationCurrentWitness{RelativePath: name, Ownership: persistence.PublicationFileIdentity{
+					SizeBytes: &size, MTime: &mtime, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(tt.witness))),
+				}},
+			}
+			_, err = verifySimplePublicationReplacement(t.Context(), persistence.PublicationInputs{}, name, file, persistence.PublicationFileIdentity{}, move)
+			if tt.wantSuccess && err != nil || !tt.wantSuccess && !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+				t.Fatalf("replacement authority = %v; want success %t", err, tt.wantSuccess)
+			}
+		})
+	}
+}
 
 func TestResolveSimpleAudioSourcePathUsesHeldRelativePath(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())

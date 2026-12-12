@@ -412,12 +412,7 @@ func matchingLocalRecheckValidateCurrentSourcesTx(ctx context.Context, tx bun.Tx
 		if !exists {
 			return fmt.Errorf("transfer Local recheck sources: protected source location is missing: %w", ErrIncomingMatchConflict)
 		}
-		expected := source.Capture
-		expected.TagEncoding = source.TagEncoding
-		if !jsonObject(expected.TagEncoding) {
-			expected.TagEncoding = nil
-		}
-		if !matchingLocalRecheckCaptureEqual(capture, expected) {
+		if !matchingLocalRecheckSameHeldFile(capture, source.Capture) {
 			return fmt.Errorf("transfer Local recheck sources: protected source capture changed: %w", ErrIncomingMatchConflict)
 		}
 		target, err := matchingLocalRecheckUnlinkTarget(source.Capture.ConfiguredPath, source.Capture.RelativePath)

@@ -3,7 +3,9 @@ package persistence
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,9 +23,11 @@ type MatchingLocalRecheckTarget struct {
 	Next        time.Time
 	Local       MatchingRelease
 	LocalDigest string
-	Assignments []MatchingLayoutDecisionAssignment
-	Captures    []IncomingGroupingCapture
-	Threshold   float64
+	// CaptureDigest covers the current analysis inputs of the exact held sources.
+	CaptureDigest string
+	Assignments   []MatchingLayoutDecisionAssignment
+	Captures      []IncomingGroupingCapture
+	Threshold     float64
 	// ProviderConfigurationIdentity fences postponement by a provider delivery.
 	// An empty value is only current while no MusicBrainz configuration is saved.
 	ProviderConfigurationIdentity string
@@ -72,50 +76,75 @@ func (repository *IncomingMatchCandidateRepository) RetireExactSupersededMatchin
 }
 
 func (repository *IncomingMatchCandidateRepository) retireSupersededMatchingLocalRecheck(ctx context.Context, id uuid.UUID, due *time.Time) (bool, error) {
+	// Most due rows still own their incumbent. Prove that in a snapshot without
+	// taking any write fences. A candidate for retirement is checked again
+	// under the mutation gate before we can release its source veto.
+	var candidate bool
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		incumbent, err := readMatchingLocalRecheckRetirement(ctx, tx, id, due, false)
+		if err != nil || incumbent == nil {
+			return err
+		}
+		candidate, err = matchingLocalRecheckCanRetire(ctx, tx, *incumbent)
+		return err
+	})
+	if err != nil || !candidate {
+		return false, err
+	}
 	var retired bool
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingRecheckSources(ctx, tx, id, false); err != nil {
 			return err
 		}
-		var snapshot string
-		err := tx.NewRaw(`SELECT incumbent_snapshot::text FROM matching_local_recheck
-			WHERE id=? AND state='waiting' AND next_recheck_at<=now()
-			AND (?::timestamptz IS NULL OR next_recheck_at=?::timestamptz) FOR UPDATE`, id, due, due).Scan(ctx, &snapshot)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read waiting Local recheck before retirement: %w", err)
-		}
-		var incumbent matchingLocalRecheckSnapshot
-		if err := json.Unmarshal([]byte(snapshot), &incumbent); err != nil || incumbent.Version != 1 ||
-			incumbent.LocalApplyOperationID == uuid.Nil || len(incumbent.Sources) == 0 {
-			return errors.New("invalid Local recheck incumbent for retirement")
-		}
-		if err := matchingLocalRecheckValidateHeldSourcesTx(ctx, tx, id, incumbent); err != nil {
+		incumbent, err := readMatchingLocalRecheckRetirement(ctx, tx, id, due, true)
+		if err != nil || incumbent == nil {
 			return err
 		}
-		err = lockMatchingRecheckManualAuthority(ctx, tx, incumbent)
-		switch {
-		case errors.Is(err, ErrMatchingManualProtection):
-			retired = true
-		case err != nil:
+		if err := matchingLocalRecheckValidateHeldSourcesTx(ctx, tx, id, *incumbent); err != nil {
 			return err
-		default:
-			retired, err = matchingLocalRecheckAssignmentSuperseded(ctx, tx, incumbent)
-			if err != nil {
-				return err
-			}
 		}
-		if !retired {
-			return nil
+		retired, err = matchingLocalRecheckCanRetire(ctx, tx, *incumbent)
+		if err != nil || !retired {
+			return err
 		}
 		return retireMatchingLocalRecheckTx(ctx, tx, id, incumbent.LocalApplyOperationID)
 	})
 	return retired && err == nil, err
+}
+
+func readMatchingLocalRecheckRetirement(ctx context.Context, tx bun.Tx, id uuid.UUID, due *time.Time, lock bool) (*matchingLocalRecheckSnapshot, error) {
+	query := `SELECT incumbent_snapshot::text FROM matching_local_recheck
+			WHERE id=? AND state='waiting' AND next_recheck_at<=now()
+			AND (?::timestamptz IS NULL OR next_recheck_at=?::timestamptz)`
+	if lock {
+		query += ` FOR UPDATE`
+	}
+	var snapshot string
+	if err := tx.NewRaw(query, id, due, due).Scan(ctx, &snapshot); errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("read waiting Local recheck before retirement: %w", err)
+	}
+	var incumbent matchingLocalRecheckSnapshot
+	if err := json.Unmarshal([]byte(snapshot), &incumbent); err != nil || incumbent.Version != 1 ||
+		incumbent.LocalApplyOperationID == uuid.Nil || len(incumbent.Sources) == 0 {
+		return nil, errors.New("invalid Local recheck incumbent for retirement")
+	}
+	return &incumbent, nil
+}
+
+func matchingLocalRecheckCanRetire(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot) (bool, error) {
+	err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent)
+	if errors.Is(err, ErrMatchingManualProtection) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return matchingLocalRecheckAssignmentSuperseded(ctx, tx, incumbent)
 }
 
 func retireMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, id, applyID uuid.UUID) error {
@@ -205,17 +234,33 @@ func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID
 		ID: id, Next: row.Next, Local: local.Releases[0], LocalDigest: local.Digest,
 		Threshold: threshold, Captures: make([]IncomingGroupingCapture, 0, len(incumbent.Sources)),
 	}
+	locations := make([]uuid.UUID, 0, len(incumbent.Sources))
+	for _, source := range incumbent.Sources {
+		locations = append(locations, source.SourceLocationID)
+	}
+	loaded, err := loadIncomingGroupingCapturesForLocations(ctx, tx, locations)
+	if err != nil {
+		return nil, incumbent, err
+	}
+	live := make(map[uuid.UUID]IncomingGroupingCapture, len(loaded))
+	for _, capture := range loaded {
+		if _, exists := live[capture.LocationID]; exists {
+			return nil, incumbent, fmt.Errorf("local matching recheck current capture is ambiguous: %w", ErrIncomingMatchConflict)
+		}
+		live[capture.LocationID] = capture
+	}
 	seen := make(map[uuid.UUID]uuid.UUID)
 	for _, source := range incumbent.Sources {
-		capture := source.Capture
-		capture.TagEncoding = source.TagEncoding
-		if !jsonObject(capture.TagEncoding) {
-			capture.TagEncoding = nil
-		}
-		identity, ok := matchingLocalRecheckCaptureIdentityOf(capture)
+		identity, ok := matchingLocalRecheckCaptureIdentityOf(source.Capture)
 		if !ok || identity.WorkID != source.WorkID || identity.RootID != source.SourceRootID ||
 			identity.LocationID != source.SourceLocationID || identity.MediaVariantID != source.MediaVariantID {
 			return nil, incumbent, errors.New("local matching recheck capture identity is invalid")
+		}
+		capture, exists := live[source.SourceLocationID]
+		if !exists || !matchingLocalRecheckSameHeldFile(capture, source.Capture) {
+			// A temporary loss of readiness is not proof of supersession.
+			// Keep the durable obligation and never substitute another file.
+			return nil, incumbent, nil
 		}
 		target.Captures = append(target.Captures, capture)
 		if track := seen[capture.VariantID]; track != uuid.Nil {
@@ -229,7 +274,39 @@ func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID
 			FileMemberID: capture.VariantID, ProviderTrackID: source.ProviderTrackID,
 		})
 	}
+	target.CaptureDigest, err = matchingLocalRecheckCaptureDigest(target.Captures)
+	if err != nil {
+		return nil, incumbent, err
+	}
 	return target, incumbent, nil
+}
+
+// Physical scope is assigned by the incumbent, not by the latest analysis.
+// The same file version may have refreshed metadata, probe or fingerprint facts.
+func matchingLocalRecheckSameHeldFile(current, incumbent IncomingGroupingCapture) bool {
+	currentID, currentOK := matchingLocalRecheckCaptureIdentityOf(current)
+	incumbentID, incumbentOK := matchingLocalRecheckCaptureIdentityOf(incumbent)
+	return currentOK && incumbentOK && currentID == incumbentID &&
+		current.ConfiguredPath == incumbent.ConfiguredPath && current.InventoryPath == incumbent.InventoryPath &&
+		current.RelativePath == incumbent.RelativePath && current.SizeBytes == incumbent.SizeBytes &&
+		current.Mtime.Equal(incumbent.Mtime) && bytes.Equal(current.SourceSHA256, incumbent.SourceSHA256)
+}
+
+func matchingLocalRecheckCaptureDigest(captures []IncomingGroupingCapture) (string, error) {
+	type input struct {
+		Capture     IncomingGroupingCapture
+		TagEncoding json.RawMessage
+	}
+	inputs := make([]input, 0, len(captures))
+	for _, capture := range captures {
+		inputs = append(inputs, input{Capture: capture, TagEncoding: capture.TagEncoding})
+	}
+	encoded, err := json.Marshal(inputs)
+	if err != nil {
+		return "", fmt.Errorf("encode local recheck comparison inputs: %w", err)
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:]), nil
 }
 
 // PostponeMatchingLocalRecheck leaves the exact source veto in place while
@@ -276,6 +353,12 @@ func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignmen
 	ctx context.Context, expected MatchingLocalRecheckTarget, provider []MatchingProviderLayoutEvidence,
 ) error {
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockMatchingRecheckSources(ctx, tx, expected.ID, false); err != nil {
+			return err
+		}
 		if err := lockMatchingLocalRecheckEvidence(ctx, tx, provider); err != nil {
 			return err
 		}
@@ -332,24 +415,6 @@ func lockMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, expected Mat
 	if !slices.Equal(current.Assignments, expected.Assignments) ||
 		!slices.EqualFunc(current.Captures, expected.Captures, matchingLocalRecheckCaptureEqual) {
 		return nil, incumbent, ErrIncomingMatchConflict
-	}
-	locations := make([]uuid.UUID, 0, len(current.Captures))
-	wanted := make(map[uuid.UUID]IncomingGroupingCapture, len(current.Captures))
-	for _, capture := range current.Captures {
-		locations = append(locations, capture.LocationID)
-		wanted[capture.LocationID] = capture
-	}
-	loaded, err := loadIncomingGroupingCapturesForLocations(ctx, tx, locations)
-	if err != nil {
-		return nil, incumbent, err
-	}
-	if len(loaded) != len(wanted) {
-		return nil, incumbent, ErrIncomingMatchConflict
-	}
-	for _, capture := range loaded {
-		if !matchingLocalRecheckCaptureEqual(capture, wanted[capture.LocationID]) {
-			return nil, incumbent, fmt.Errorf("revalidate Local matching recheck capture: %w", ErrIncomingMatchConflict)
-		}
 	}
 	return current, incumbent, nil
 }

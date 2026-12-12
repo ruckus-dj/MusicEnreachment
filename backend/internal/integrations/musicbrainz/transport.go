@@ -490,7 +490,13 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	base = preWireTransport{base: provideractivity.ObserveTransport(base), wireContext: startWire}
+	if collector != nil && collector.directLookup {
+		// Exact lookups already report wire timings from the collector.
+		base = provideractivity.ObserveTransportStages(base)
+	} else {
+		base = provideractivity.ObserveTransport(base)
+	}
+	base = preWireTransport{base: base, wireContext: startWire}
 	public := IsPublicHost(req.URL.Hostname())
 	requestTransport := base
 	if !public {

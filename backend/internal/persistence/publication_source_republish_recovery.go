@@ -140,7 +140,7 @@ func (repository *SetupManagerRepository) resumeSourceRepublishPreparation(
 			if err != nil || !lyricsCurrent {
 				return err
 			}
-			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, input.SourceRepublish.Cover, false)
+			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, input.SourceRepublish.Cover)
 			if err != nil || !coverCurrent {
 				return err
 			}

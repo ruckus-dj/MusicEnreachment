@@ -87,6 +87,50 @@ it("reports pool capacity, provider steps, subprocesses and identifiable runs", 
   expect(runs).toHaveTextContent("In progress");
 });
 
+it("shows detached retries and failures outside the running queue", () => {
+  const at = "2026-11-30T19:44:00Z";
+  render(
+    <OperationsPipelinePanel
+      locale="en"
+      pipeline={{
+        ...snapshot,
+        scheduledRetries: [
+          {
+            id: 8,
+            kind: "library_edition_artwork_v1",
+            attempt: 2,
+            deliveryReason: "http_status",
+            deliveryHTTPStatus: 503,
+            at,
+          },
+        ],
+        recentDeliveryFailures: [
+          {
+            id: 5,
+            kind: "library_artist_photo_v1",
+            attempt: 5,
+            deliveryReason: "untrusted-string",
+            at,
+          },
+        ],
+      }}
+    />,
+  );
+  const retries = screen.getByText("Scheduled retries (1)").closest("details");
+  expect(retries).toHaveTextContent("Edition artwork");
+  expect(retries).toHaveTextContent("Provider returned HTTP 503");
+  expect(retries?.querySelector("time")).toHaveAttribute("datetime", at);
+  const failures = screen
+    .getByText("Recent background failures (1)")
+    .closest("details");
+  expect(failures).toHaveTextContent("Artist photo");
+  expect(failures).toHaveTextContent("Reason not established");
+  expect(failures).not.toHaveTextContent("untrusted-string");
+  expect(screen.getByRole("table", { name: "Queues" })).not.toHaveTextContent(
+    "HTTP 503",
+  );
+});
+
 it("keeps claims awaiting settlement distinct from the worker limit", () => {
   render(
     <OperationsPipelinePanel

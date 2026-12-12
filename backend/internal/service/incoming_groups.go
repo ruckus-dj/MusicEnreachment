@@ -206,7 +206,7 @@ func ReplayIncomingGroupingActions(groups []IncomingGroup, baseRevision string, 
 }
 
 // Confirm applies a stateless page draft only if its base and draft revisions
-// still match a fresh database snapshot acquired under source/grouping locks.
+// match a fresh snapshot and its inputs are still current at publication.
 func (groups *IncomingGroups) Confirm(ctx context.Context, epoch int64, draft IncomingGroupDraft, baseRevision, draftRevision string) error {
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")

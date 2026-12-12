@@ -4,6 +4,8 @@ package persistence_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -165,6 +167,23 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if err := os.WriteFile(artifactPath, []byte("staged analysis copy"), 0o600); err != nil {
 		t.Fatalf("write staged analysis copy: %v", err)
 	}
+	staged, err := os.Open(artifactPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness, err := sourcefs.ReadStagedFileWitness(staged)
+	_ = staged.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_artifact SET file_witness=?::jsonb WHERE id=?`,
+		string(payload), artifactID); err != nil {
+		t.Fatal(err)
+	}
 	insertStagedAnalysisArtifact(t, ctx, database, unreadableID, first.ID, first.Attempt, *first.RiverJobID, "", 9, mtime)
 	setOperationState(t, ctx, database, first.ID, "succeeded")
 	second := newSourceScanOperation(t, ctx, database, root, "running")
@@ -215,6 +234,24 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 		t.Fatalf("failed analysis baseline with cleared selectors: %+v, %v", storedFailure, err)
 	}
 	roots := service.NewSourceRoots(inventory, appsettings.New(settings, nil))
+	if err := os.Rename(artifactPath, artifactPath+".original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artifactPath, []byte("staged analysis copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := roots.Delete(ctx, root.ID, root.ConfiguredPath, 2); !errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) {
+		t.Fatalf("delete root with an unowned same-content replica: %v", err)
+	}
+	if _, err := os.Stat(artifactPath); err != nil {
+		t.Fatalf("root deletion removed the unowned replica: %v", err)
+	}
+	if err := os.Remove(artifactPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(artifactPath+".original", artifactPath); err != nil {
+		t.Fatal(err)
+	}
 	if err := roots.Delete(ctx, root.ID, root.ConfiguredPath, 2); err != nil {
 		t.Fatalf("delete source root: %v", err)
 	}

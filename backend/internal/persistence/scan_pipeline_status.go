@@ -252,18 +252,22 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 					AND COALESCE(job.state IN ('discarded','cancelled'), false))) AS failed,
 				album.artwork_failure_reason,album.artwork_failure_release_id,album.lyrics_failure_release_id,
 				album.manual_failure_reason,album.manual_failure_release_id,album.manual_failure_position_id,
-				request.scope,request.output_epoch,scope_state.initialized
+				request.scope,request.output_epoch,request.apply_operation_id,request.album_delivery,scope_state.initialized
 			FROM work JOIN scan_pipeline_album album ON album.apply_operation_id=work.id
 			LEFT JOIN publication_automatic_album request USING(apply_operation_id)
 			LEFT JOIN river_job job ON job.id=album.job_id
 			CROSS JOIN LATERAL (
-				SELECT EXISTS (SELECT 1 FROM jsonb_array_elements(request.scope) pos
-					WHERE pos->'prerequisites' IS NOT NULL AND NOT (pos @> '{"prerequisites":{"current_data":true,"done":true}}'::jsonb)) AS initialized
+				SELECT (EXISTS (SELECT 1 FROM publication_automatic_album_position p
+					WHERE p.apply_operation_id=request.apply_operation_id AND p.album_delivery=request.album_delivery AND NOT p.done)
+					OR EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
+						WHERE p.apply_operation_id=request.apply_operation_id AND p.album_delivery=request.album_delivery)) AS initialized
 			) scope_state
 			CROSS JOIN LATERAL (SELECT scope_state.initialized
-				OR COALESCE(request.scope @> '[{"prerequisites":{"current_data":true,"done":true}}]'::jsonb,false)
-				OR COALESCE(request.scope @> '[{"first_lyrics_demand":true}]'::jsonb,false)
-				OR COALESCE(jsonb_path_exists(request.scope,'$[*].first_cover_demand'),false) AS owned) dependency
+				OR EXISTS (SELECT 1 FROM publication_automatic_album_position p WHERE p.apply_operation_id=request.apply_operation_id AND p.done)
+				OR EXISTS (SELECT 1 FROM publication_automatic_album_lyrics_demand d
+					WHERE d.apply_operation_id=request.apply_operation_id AND d.album_delivery=request.album_delivery AND d.demanded)
+				OR EXISTS (SELECT 1 FROM publication_automatic_album_cover_demand d
+					WHERE d.apply_operation_id=request.apply_operation_id AND d.album_delivery=request.album_delivery) AS owned) dependency
 		),
 		pending_publication_ops AS (
 			SELECT id FROM ops WHERE kind='publish_track_v1' AND pending
@@ -276,8 +280,13 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			UNION ALL
 			SELECT (pos->>'position_id')::uuid,album.output_epoch FROM albums album
 			CROSS JOIN LATERAL jsonb_array_elements(album.scope) pos
-			WHERE album.pending AND (NOT album.initialized OR pos->'prerequisites' IS NOT NULL)
-				AND COALESCE(pos->'prerequisites'->>'done','false') = 'false'
+			LEFT JOIN publication_automatic_album_position p ON p.apply_operation_id=album.apply_operation_id
+				AND p.position_id=(pos->>'position_id')::uuid AND (p.done OR p.album_delivery=album.album_delivery)
+			LEFT JOIN publication_automatic_album_legacy_position legacy ON legacy.apply_operation_id=album.apply_operation_id
+				AND legacy.album_delivery=album.album_delivery AND legacy.position_id=(pos->>'position_id')::uuid
+			WHERE album.pending AND (NOT album.initialized OR legacy.position_id IS NOT NULL OR p.position_id IS NOT NULL)
+				AND NOT COALESCE(legacy.done,false)
+				AND NOT COALESCE(p.done,false)
 				AND NOT EXISTS (SELECT 1 FROM track_publication current
 					WHERE current.position_id=(pos->>'position_id')::uuid AND current.epoch=album.output_epoch)
 		),

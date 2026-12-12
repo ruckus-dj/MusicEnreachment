@@ -109,14 +109,19 @@ func runIncomingMatchingDispatch(
 		// Consume the token before draining. Signals that arrive during this
 		// pass share a successor token; even the last read cannot swallow one.
 		for ctx.Err() == nil {
-			if err := dispatch(ctx); err != nil {
+			started := time.Now()
+			err := dispatch(ctx)
+			if err != nil {
 				if ctx.Err() != nil {
 					break
 				}
-				logger.WarnContext(ctx, "dispatch incoming matching handoff", "reason", classifyBackgroundError(err))
+				logger.WarnContext(ctx, "dispatch incoming matching handoff", "stage", "dispatching",
+					"reason", classifyBackgroundError(err), "duration_ms", time.Since(started).Milliseconds())
 				waitForMatchingHandoffRetry(ctx)
 				continue
 			}
+			logger.DebugContext(ctx, "dispatch incoming matching handoff", "stage", "dispatching",
+				"reason", "ok", "duration_ms", time.Since(started).Milliseconds())
 			break
 		}
 		if onBusy != nil {

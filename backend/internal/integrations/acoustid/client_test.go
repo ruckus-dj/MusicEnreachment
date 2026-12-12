@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 const (
@@ -21,6 +23,38 @@ const (
 	recordingID    = "00112233-4455-6677-8899-aabbccddeeff"
 	releaseID      = "10112233-4455-6677-8899-aabbccddeeff"
 )
+
+func TestFailureDiagnosticAttributesDeadlineToObservedPhase(t *testing.T) {
+	for _, tt := range []struct {
+		stage provideractivity.Stage
+		code  string
+	}{
+		{stage: provideractivity.StageWaitingHTTPSlot, code: "http_slot_deadline"},
+		{stage: provideractivity.StageWaitingRateLimit, code: "rate_limit_deadline"},
+		{stage: provideractivity.StageHTTPRequest, code: "http_deadline"},
+		{code: "deadline"},
+	} {
+		t.Run(tt.code, func(t *testing.T) {
+			expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			defer cancel()
+			delivery := provideractivity.JobDelivery(42, 1, time.Now())
+			ctx := provideractivity.WithDelivery(expired, delivery)
+			provideractivity.MarkStageForDelivery(delivery, "")
+			t.Cleanup(func() { provideractivity.ClearDelivery(delivery) })
+			switch tt.stage {
+			case provideractivity.StageWaitingHTTPSlot, provideractivity.StageWaitingRateLimit:
+				end := provideractivity.ObserveWait(ctx, tt.stage)
+				end(ctx.Err())
+			case provideractivity.StageHTTPRequest:
+				provideractivity.MarkStage(ctx, tt.stage)
+			}
+			code, _, safe := FailureDiagnostic(safeRequestFailure(ctx, errors.New("secret-token"), ErrRequest))
+			if code != tt.code || strings.Contains(safe, "secret-token") {
+				t.Fatalf("deadline diagnostic = %q, %q", code, safe)
+			}
+		})
+	}
+}
 
 type testWaiter struct {
 	calls int

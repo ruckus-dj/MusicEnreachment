@@ -91,7 +91,9 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 		}
 		selections = resolved
 		root := new(SourceRoot)
-		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, *operation.TargetSourceRootID).Scan(ctx, root); err != nil {
+		// Freeze the root configuration without serializing starts for
+		// separate works. Location, work and operation locks fence claims.
+		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR SHARE`, *operation.TargetSourceRootID).Scan(ctx, root); err != nil {
 			return fmt.Errorf("start source analysis delivery: lock source root: %w", err)
 		}
 		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != root.ConfiguredPath {

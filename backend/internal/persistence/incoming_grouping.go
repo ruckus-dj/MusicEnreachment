@@ -438,17 +438,31 @@ func (repository *IncomingGroupingRepository) RefreshIfNeeded(ctx context.Contex
 	return repository.refreshGrouping(ctx, true, compute)
 }
 
-// Confirm computes an explicitly requested correction against a freshly locked
-// snapshot; no page draft is persisted between preview and this call.
+// Confirm computes an explicitly requested correction from a fresh snapshot of
+// the approved revision. It never rebases the correction onto another revision.
 func (repository *IncomingGroupingRepository) Confirm(ctx context.Context, expectedEpoch int64, compute IncomingGroupingCompute) error {
-	return repository.computeGroupingLocked(ctx, &expectedEpoch, false, compute)
+	if compute == nil {
+		return fmt.Errorf("incoming grouping computation is required")
+	}
+	partition, err := repository.ReadPartition(ctx)
+	if err != nil {
+		return err
+	}
+	if partition.State.Revision != expectedEpoch {
+		return ErrIncomingGroupingConflict
+	}
+	err = repository.publishGroupingPartition(ctx, partition, false, true, compute)
+	if errors.Is(err, errIncomingGroupingSnapshotChanged) {
+		return ErrIncomingGroupingConflict
+	}
+	return err
 }
 
 func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Context, onlyIfDirty bool, compute IncomingGroupingCompute) error {
 	if compute == nil {
 		return fmt.Errorf("incoming grouping computation is required")
 	}
-	for range 2 {
+	for range 3 {
 		partition, err := repository.ReadPartition(ctx)
 		if err != nil {
 			return err
@@ -456,40 +470,23 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 		if onlyIfDirty && !partition.State.NeedsRefresh {
 			return nil
 		}
-		replacement, computeErr := prepareIncomingGroupingReplacement(partition.Captures, partition.Groups, false, compute)
-		err = repository.withGroupingWrite(ctx, false, func(ctx context.Context, tx bun.Tx, state IncomingGroupingState) error {
-			if onlyIfDirty && !state.NeedsRefresh {
-				return nil // Another writer covered this refresh.
-			}
-			if state.Revision != partition.State.Revision {
-				return errIncomingGroupingSnapshotChanged
-			}
-			if computeErr != nil {
-				return computeErr
-			}
-			return replacement.publish(ctx, tx, state.Revision)
-		})
+		err = repository.publishGroupingPartition(ctx, partition, onlyIfDirty, false, compute)
 		if !errors.Is(err, errIncomingGroupingSnapshotChanged) {
 			return err
 		}
 	}
-	// Under sustained invalidation a synchronous reader still needs to make
-	// progress. Recompute from fresh rows under the locks, never publish the
-	// speculative replacement, and keep the same atomic write path.
-	return repository.computeGroupingLocked(ctx, nil, onlyIfDirty, compute)
+	// Leave the durable dirty revision for the next wake instead of escalating
+	// to an exclusive source gate and computing with all source rows locked.
+	return ErrIncomingGroupingConflict
 }
 
-func (repository *IncomingGroupingRepository) withGroupingWrite(
-	ctx context.Context, freezeSources bool, write func(context.Context, bun.Tx, IncomingGroupingState) error,
+func (repository *IncomingGroupingRepository) publishGroupingPartition(
+	ctx context.Context, partition IncomingGroupingPartition, onlyIfDirty, manualCorrection bool, compute IncomingGroupingCompute,
 ) error {
+	replacement, computeErr := prepareIncomingGroupingReplacement(partition.Captures, partition.Groups, manualCorrection, compute)
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceMutationScope(ctx, tx, freezeSources); err != nil {
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("lock incoming grouping source compatibility: %w", err)
-		}
-		if freezeSources {
-			if err := lockCurrentIncomingSourceRows(ctx, tx); err != nil {
-				return err
-			}
 		}
 		// Optimistic publication does not lock or change source rows. An
 		// analysis writer either already advanced the revision or will
@@ -498,35 +495,63 @@ func (repository *IncomingGroupingRepository) withGroupingWrite(
 		if err := tx.NewRaw(`SELECT revision, needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &state.Revision, &state.NeedsRefresh); err != nil {
 			return fmt.Errorf("lock incoming grouping state: %w", err)
 		}
-		return write(ctx, tx, state)
-	})
-}
-
-func (repository *IncomingGroupingRepository) computeGroupingLocked(ctx context.Context, expectedEpoch *int64, onlyIfDirty bool, compute IncomingGroupingCompute) error {
-	if compute == nil {
-		return fmt.Errorf("incoming grouping computation is required")
-	}
-	return repository.withGroupingWrite(ctx, true, func(ctx context.Context, tx bun.Tx, state IncomingGroupingState) error {
-		if expectedEpoch != nil && state.Revision != *expectedEpoch {
-			return ErrIncomingGroupingConflict
-		}
 		if onlyIfDirty && !state.NeedsRefresh {
-			return nil
+			return nil // Another writer covered this refresh.
 		}
-		captures, err := loadIncomingGroupingCaptures(ctx, tx)
-		if err != nil {
-			return err
+		if state.Revision != partition.State.Revision {
+			return errIncomingGroupingSnapshotChanged
 		}
-		current, err := loadIncomingGroupingGroups(ctx, tx)
-		if err != nil {
-			return err
+		if manualCorrection {
+			// Materializing a match can hide members without rewriting their
+			// raw group or bumping its revision. Validate that part of the
+			// confirmed draft's input under source compatibility as well.
+			current, err := incomingGroupingLinksUnchanged(ctx, tx, partition.Captures)
+			if err != nil {
+				return err
+			}
+			if !current {
+				return errIncomingGroupingSnapshotChanged
+			}
 		}
-		replacement, err := prepareIncomingGroupingReplacement(captures, current, expectedEpoch != nil, compute)
-		if err != nil {
-			return err
+		if computeErr != nil {
+			return computeErr
 		}
 		return replacement.publish(ctx, tx, state.Revision)
 	})
+}
+
+func incomingGroupingLinksUnchanged(ctx context.Context, tx bun.Tx, captures []IncomingGroupingCapture) (bool, error) {
+	expected := make(map[uuid.UUID]bool)
+	var variants []uuid.UUID
+	for _, capture := range captures {
+		if capture.MediaVariantID == nil {
+			continue
+		}
+		id := *capture.MediaVariantID
+		if _, seen := expected[id]; !seen {
+			variants = append(variants, id)
+		}
+		expected[id] = capture.Linked
+	}
+	if len(variants) == 0 {
+		return true, nil
+	}
+	var linked []uuid.UUID
+	if err := tx.NewRaw(`SELECT DISTINCT media_variant_id FROM track_source WHERE media_variant_id IN (?)`, bun.List(variants)).Scan(ctx, &linked); err != nil {
+		return false, fmt.Errorf("recheck source links for incoming grouping correction: %w", err)
+	}
+	for _, id := range linked {
+		if !expected[id] {
+			return false, nil
+		}
+		delete(expected, id)
+	}
+	for _, wasLinked := range expected {
+		if wasLinked {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 type incomingGroupingReplacement struct {
@@ -749,24 +774,6 @@ func requestChangedAutomaticIncomingGroupsWith(ctx context.Context, tx bun.IDB, 
 		return fmt.Errorf("select changed automatic incoming groups: %w", err)
 	}
 	return RequestIncomingMatchingReconciliationWith(ctx, tx, ids)
-}
-
-func lockCurrentIncomingSourceRows(ctx context.Context, tx bun.Tx) error {
-	queries := []struct {
-		table string
-		query string
-	}{
-		{table: "source_root", query: `SELECT id FROM source_root ORDER BY id FOR UPDATE`},
-		{table: "source_location", query: `SELECT id FROM source_location ORDER BY id FOR UPDATE`},
-		{table: "source_analysis_work", query: `SELECT id FROM source_analysis_work ORDER BY id FOR UPDATE`},
-	}
-	for _, item := range queries {
-		var ids []uuid.UUID
-		if err := tx.NewRaw(item.query).Scan(ctx, &ids); err != nil {
-			return fmt.Errorf("lock %s for incoming grouping: %w", item.table, err)
-		}
-	}
-	return nil
 }
 
 // incomingGroupingGroupRow is one ordered group/member/location row from the

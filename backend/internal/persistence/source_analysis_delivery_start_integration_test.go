@@ -17,13 +17,23 @@ func runStartNormalizedSourceAnalysisDeliveryReplacesAdmissionToolHolds(t *testi
 	t.Run("current selection replaces admission selection", func(t *testing.T) {
 		ctx := context.Background()
 		repository := persistence.NewSourceInventoryRepository(database)
-		_, operation, admissionTool := queuedToolAnalysis(t, ctx, database, repository, mustFixturePath(t, t.TempDir()))
+		root, operation, admissionTool := queuedToolAnalysis(t, ctx, database, repository, mustFixturePath(t, t.TempDir()))
 
 		currentToolID := insertAnalysisInstallation(t, ctx, database, "delivery-current-"+uuid.NewString())
 		if err := persistence.NewSettingsRepository(database).Set(ctx, "active_ffmpeg_installation_id", currentToolID.String()); err != nil {
 			t.Fatalf("select current ffmpeg installation: %v", err)
 		}
 
+		holder, err := database.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holder.Rollback() }()
+		if _, err := holder.ExecContext(ctx, `SELECT id FROM source_root WHERE id=? FOR SHARE`, root.ID); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(ctx, analysisRaceTimeout)
+		defer cancel()
 		started, selections, _, err := repository.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID,
 			persistence.SourceAnalysisOperationDelivery{Attempt: operation.Attempt, JobID: *operation.RiverJobID}, "darwin", "arm64")
 		if err != nil {

@@ -8,12 +8,15 @@ import { AutomaticPublicationIssues } from "./AutomaticPublicationIssues";
 import {
   isOperationsPipelinePool,
   operationsPipelineCopy,
+  operationsPipelineExecutionStageLabel,
   operationsPipelineOperationKindLabel,
   operationsPipelinePoolLabel,
   operationsPipelineStageLabel,
 } from "./operationsPipelineCopy";
+import { deliveryReasonLabel } from "./operationsRowPresentation";
 import { formatOperationTimestamp } from "./operationTimestamp";
 import type {
+  OperationsPipelineDetachedDelivery,
   OperationsPipelinePool,
   OperationsPipelineProviderState,
   OperationsPipelineRun,
@@ -61,15 +64,21 @@ function RunningOperation({
   kind,
   operationId,
   providerState,
+  executionStage,
   count,
 }: {
   locale: Locale;
   kind: string;
   operationId?: string;
   providerState?: OperationsPipelineProviderState;
+  executionStage?: string;
   count: number;
 }) {
   const copy = operationsPipelineCopy[locale];
+  const stageLabel = providerState
+    ? copy.providerState[providerState]
+    : executionStage &&
+      operationsPipelineExecutionStageLabel(locale, executionStage);
   return (
     <li className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-[var(--control-radius)] border border-[var(--line)] bg-[var(--raised)] px-2 py-0.5 text-xs text-[var(--ink)]">
       <span className="min-w-0 truncate">
@@ -84,11 +93,11 @@ function RunningOperation({
           <span className="sr-only">{copy.operationId(operationId)}</span>
         </span>
       )}
-      {providerState && (
+      {stageLabel && (
         <span
-          className={`${badgeClass} ${providerStateToneClass[providerState]}`}
+          className={`${badgeClass} ${providerState ? providerStateToneClass[providerState] : infoBadgeClass}`}
         >
-          {copy.providerState[providerState]}
+          {stageLabel}
         </span>
       )}
       {count > 1 && (
@@ -106,7 +115,12 @@ function groupRunningOperations(
     { operation: OperationsPipelineRunningOperation; count: number }
   >();
   for (const operation of running) {
-    const key = `${operation.kind}:${operation.operationId ?? ""}:${operation.providerState ?? ""}`;
+    const key = JSON.stringify([
+      operation.kind,
+      operation.operationId,
+      operation.providerState,
+      operation.executionStage,
+    ]);
     const group = groups.get(key);
     if (group) group.count += 1;
     else groups.set(key, { operation, count: 1 });
@@ -363,6 +377,55 @@ function RunRow({
   );
 }
 
+function DetachedDeliveryList({
+  locale,
+  title,
+  deliveries,
+}: {
+  locale: Locale;
+  title: string;
+  deliveries: readonly OperationsPipelineDetachedDelivery[];
+}) {
+  const copy = operationsPipelineCopy[locale];
+  return (
+    <details className="min-w-0 border-t border-[var(--line)] px-4 py-2.5">
+      <summary className="cursor-pointer rounded-sm text-sm font-medium text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus)]">
+        {title}
+      </summary>
+      <ul className="m-0 mt-1.5 list-none divide-y divide-[var(--line)] p-0 text-xs">
+        {deliveries.map((delivery) => {
+          const label = operationsPipelineOperationKindLabel(
+            locale,
+            delivery.kind,
+          );
+          return (
+            <li
+              key={delivery.id}
+              className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 py-1.5"
+            >
+              <span className="font-medium text-[var(--ink)]">
+                {label === delivery.kind ? copy.backgroundTask : label}
+              </span>
+              <span className="text-[var(--ink)]">
+                {deliveryReasonLabel(delivery, locale)}
+              </span>
+              <span className="text-[var(--muted)]">
+                {copy.runAttempt(delivery.attempt)}
+              </span>
+              <time
+                className="text-[var(--muted)] [font-variant-numeric:tabular-nums]"
+                dateTime={delivery.at}
+              >
+                {formatOperationTimestamp(delivery.at, locale)}
+              </time>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
+}
+
 export function OperationsPipelinePanel({
   locale,
   pipeline,
@@ -379,6 +442,8 @@ export function OperationsPipelinePanel({
     isOperationsPipelinePool(pool.name),
   );
   const runs = pipeline.runs ?? [];
+  const scheduledRetries = pipeline.scheduledRetries ?? [];
+  const recentFailures = pipeline.recentDeliveryFailures ?? [];
 
   return (
     <section
@@ -484,10 +549,26 @@ export function OperationsPipelinePanel({
         </div>
       )}
       {pipeline.status === "ready" && (
-        <AutomaticPublicationIssues
-          locale={locale}
-          issues={pipeline.publicationIssues ?? []}
-        />
+        <>
+          {scheduledRetries.length > 0 && (
+            <DetachedDeliveryList
+              locale={locale}
+              title={copy.scheduledRetries(scheduledRetries.length)}
+              deliveries={scheduledRetries}
+            />
+          )}
+          {recentFailures.length > 0 && (
+            <DetachedDeliveryList
+              locale={locale}
+              title={copy.recentDeliveryFailures(recentFailures.length)}
+              deliveries={recentFailures}
+            />
+          )}
+          <AutomaticPublicationIssues
+            locale={locale}
+            issues={pipeline.publicationIssues ?? []}
+          />
+        </>
       )}
     </section>
   );

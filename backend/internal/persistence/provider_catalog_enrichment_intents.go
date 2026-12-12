@@ -17,17 +17,20 @@ const (
 	musicBrainzEnrichmentRelease     musicBrainzEnrichmentPredecessor = "release"
 )
 
-// recordMusicBrainzEnrichmentIntentTx records a new accepted predecessor revision.
-// PostgreSQL delivers the wake only if the surrounding transaction commits.
-func recordMusicBrainzEnrichmentIntentTx(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, configID string, kind musicBrainzEnrichmentPredecessor, mbid uuid.UUID, revision int64) error {
+// recordMusicBrainzEnrichmentIntentTx records accepted predecessor work. A
+// fresh request may renew enrichment without changing the content revision;
+// preserve outstanding deliveries so live and missing jobs can still be reused.
+func recordMusicBrainzEnrichmentIntentTx(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, configID string, kind musicBrainzEnrichmentPredecessor, mbid uuid.UUID, revision int64, renew bool) error {
 	result, err := tx.ExecContext(ctx, `INSERT INTO provider_musicbrainz_enrichment
 		(provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid, content_revision)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid)
 		DO UPDATE SET content_revision=EXCLUDED.content_revision, next_offset=0, settled_at=NULL,
-			outstanding_deliveries='{}'::jsonb
-		WHERE provider_musicbrainz_enrichment.content_revision < EXCLUDED.content_revision`,
-		sourceID, configID, kind, mbid, revision)
+			outstanding_deliveries=CASE WHEN provider_musicbrainz_enrichment.content_revision = EXCLUDED.content_revision
+				THEN provider_musicbrainz_enrichment.outstanding_deliveries ELSE '{}'::jsonb END
+		WHERE provider_musicbrainz_enrichment.content_revision < EXCLUDED.content_revision
+			OR (? AND provider_musicbrainz_enrichment.content_revision = EXCLUDED.content_revision)`,
+		sourceID, configID, kind, mbid, revision, renew)
 	if err != nil {
 		return fmt.Errorf("record MusicBrainz enrichment intent: %w", err)
 	}

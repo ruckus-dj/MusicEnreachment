@@ -64,12 +64,12 @@ func incomingEvaluationMatchesActiveMembers(ctx context.Context, db bun.IDB, hea
 	return slices.Equal(evaluated, fence.ActiveMembers), nil
 }
 
-// The caller holds the source mutation gate before taking the group row lock.
+// The caller holds the exact source evidence before taking the group row lock.
 // Raw membership remains the witness for historical seals and unlink scope.
 func readIncomingActiveGroupFence(ctx context.Context, tx bun.Tx, groupID uuid.UUID, locking bool) (incomingActiveGroupFence, error) {
 	query := `SELECT revision FROM incoming_group WHERE id=? FOR SHARE`
 	if locking {
-		query = `SELECT revision FROM incoming_group WHERE id=? FOR UPDATE`
+		query = `SELECT revision FROM incoming_group WHERE id=? FOR NO KEY UPDATE`
 	}
 	return readIncomingActiveGroupFenceWithQuery(ctx, tx, groupID, query)
 }

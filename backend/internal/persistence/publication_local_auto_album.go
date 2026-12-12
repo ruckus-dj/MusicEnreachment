@@ -477,7 +477,7 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 // the first-publication admission transaction. It proves the frozen layout
 // target, the selected-only Local catalog snapshot and every release/position/
 // source binding before any namespace or publication row is written.
-func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest) error {
+func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest, locking bool) error {
 	layout, err := decodePublicationLocalLayout(expected.LocalLayout)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPublicationAdmissionConflict, err)
@@ -492,7 +492,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 	if !publicationLocalSourceForPosition(layout, admission.PositionID, admission.Source) {
 		return ErrPublicationAdmissionConflict
 	}
-	captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, layout.GroupID, layout.PolicyVersion, layout.LayoutTarget)
+	captures, err := recheckMatchingLayoutTarget(ctx, tx, layout.GroupID, layout.PolicyVersion, layout.LayoutTarget, locking)
 	if err != nil {
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, sql.ErrNoRows) {
 			return ErrPublicationAdmissionConflict
@@ -509,8 +509,10 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 		}
 		capturesByLocation[capture.LocationID] = capture
 	}
-	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, []uuid.UUID{layout.ProviderReleaseID}, false); err != nil {
-		return err
+	if locking {
+		if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, []uuid.UUID{layout.ProviderReleaseID}, false); err != nil {
+			return err
+		}
 	}
 	selected, err := readMatchingLocalSelectionSnapshotTx(ctx, tx, []uuid.UUID{layout.ProviderReleaseID})
 	if err != nil {
@@ -540,11 +542,11 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 		if !ok || capture.VariantID != source.FileMemberID || !publicationLocalSourceMatchesCapture(source, capture) {
 			return ErrPublicationAdmissionConflict
 		}
-		if _, err := validateMatchingLocalRecheckSourceBinding(ctx, tx, layout.ProviderReleaseID, layout.LocalReleaseID, matchingLocalMaterializedSource{
+		if _, err := readMatchingLocalRecheckSourceBinding(ctx, tx, layout.ProviderReleaseID, layout.LocalReleaseID, matchingLocalMaterializedSource{
 			FileMemberID: source.FileMemberID, MediaVariantID: source.MediaVariantID,
 			ProviderTrackID: source.ProviderTrackID, LocalTrackID: source.LocalTrackID,
 			ReleaseTrackID: source.ReleaseTrackID, TrackSourceID: source.TrackSourceID, Inserted: source.TrackSourceInserted,
-		}); err != nil {
+		}, locking); err != nil {
 			if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) {
 				return ErrPublicationAdmissionConflict
 			}

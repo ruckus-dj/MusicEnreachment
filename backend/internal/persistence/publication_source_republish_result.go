@@ -292,7 +292,7 @@ func sourceRepublishCoverProjectionTx(
 	outcome PublicationSourceRepublishCoverOutcome,
 ) (*PublicationCoverEmbeddingProjection, error) {
 	if !isCurrentSourceRepublishRecovery(attempt) {
-		coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, frozen, true)
+		coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, frozen)
 		if err != nil {
 			return nil, fmt.Errorf("validate source-republish cover authority: %w", err)
 		}
@@ -390,11 +390,12 @@ func recordSourceRepublishManualLyricsTx(
 	input *PublicationSourceRepublishInput,
 	observation PublicationStageObservation,
 	receipt PublicationSourceRepublishOptionalResult,
+	orderedNativeInstall bool,
 ) error {
 	if input.LyricsAuthority.Desired == nil || input.LyricsAuthority.Desired.Authority != librarymetadata.AuthorityManual {
 		return nil
 	}
-	if isCurrentSourceRepublishRecovery(attempt) {
+	if orderedNativeInstall || isCurrentSourceRepublishRecovery(attempt) {
 		current, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
 			input.LyricsAuthority.ExpectedMetadataRevision, input.LyricsAuthority.Desired)
 		if err != nil || !current {

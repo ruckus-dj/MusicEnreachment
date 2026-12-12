@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/uptrace/bun"
 )
 
@@ -41,8 +42,8 @@ func (repository *SetupManagerRepository) RecoverTerminalAutomaticAlbumPlanner(c
 	return repository.recoverAutomaticAlbumPlanner(ctx, args, jobID)
 }
 
-// RecoverTerminalAutomaticAlbumPlanners covers missed terminal signals and
-// pruned deliveries. It does not admit new work.
+// RecoverTerminalAutomaticAlbumPlanners settles terminal jobs and restores
+// missing jobs for already admitted grants.
 func (repository *SetupManagerRepository) RecoverTerminalAutomaticAlbumPlanners(ctx context.Context) error {
 	var after uuid.UUID
 	for {
@@ -53,11 +54,12 @@ func (repository *SetupManagerRepository) RecoverTerminalAutomaticAlbumPlanners(
 		if err := repository.db.NewRaw(`SELECT a.apply_operation_id,a.album_delivery
 			FROM publication_automatic_album a
 			WHERE a.apply_operation_id>?
-			AND NOT jsonb_path_exists(a.scope,?::jsonpath)
+			AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+				WHERE p.apply_operation_id=a.apply_operation_id AND p.album_delivery=a.album_delivery AND NOT p.done)
 			AND NOT EXISTS (SELECT 1 FROM river_job j WHERE j.kind=? AND j.queue=?
 				AND j.args->>'apply_operation_id'=a.apply_operation_id::text AND j.args->>'delivery'=a.album_delivery::text
 				AND j.state NOT IN ('completed','cancelled','discarded'))
-			ORDER BY a.apply_operation_id LIMIT 128`, after, automaticAlbumActiveCurrentPositionsPath, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue).Scan(ctx, &page); err != nil {
+			ORDER BY a.apply_operation_id LIMIT 128`, after, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue).Scan(ctx, &page); err != nil {
 			return fmt.Errorf("list terminal album planners: %w", err)
 		}
 		for _, row := range page {
@@ -78,12 +80,17 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumPlanner(ctx conte
 		if err != nil || row == nil {
 			return err
 		}
-		if len(scope) > 0 {
-			// Cover delivery recovery owns this budget, even if its River
-			// job has already disappeared. Do not close the album first.
-			if cover := scope[0].FirstCoverDemand; cover != nil && cover.JobID > 0 && !cover.Exhausted {
-				return nil
-			}
+		active, allDone, failed := classifyCurrentAutomaticAlbumPositions(scope)
+		if active {
+			return nil
+		}
+		if allDone {
+			return closeAutomaticAlbumPositionsTx(ctx, tx, row, failed)
+		}
+		// Cover delivery recovery owns this budget, even if its River job
+		// has already disappeared. Do not close the album first.
+		if cover := row.FirstCoverDemand; cover != nil && cover.JobID > 0 && !cover.Exhausted {
+			return nil
 		}
 		for _, position := range scope {
 			if lookup := position.FirstLyricsLookup; position.Prerequisites == nil && lookup != nil && lookup.JobID > 0 && !lookup.Exhausted {
@@ -109,6 +116,16 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumPlanner(ctx conte
 		}
 		if !exact {
 			return nil
+		}
+		if len(jobs) == 0 {
+			// The still-owned grant is the obligation, not the missing
+			// delivery. Running the planner again reads current prerequisites
+			// and cannot grant authority outside this confirmed scope.
+			if repository.riverInserter == nil {
+				return errors.New("restore automatic album planner: River inserter is unavailable")
+			}
+			_, err := repository.riverInserter.InsertTx(ctx, tx.Tx, args, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
+			return err
 		}
 		return settleAutomaticAlbumPlannerTx(ctx, tx, args.ApplyOperationID, args.Delivery, true)
 	})
@@ -136,51 +153,54 @@ func (repository *SetupManagerRepository) RecoverTerminalAutomaticAlbumChild(ctx
 	if err := json.Unmarshal(job.Args, &args); err != nil || args.ApplyOperationID == uuid.Nil || args.Delivery == uuid.Nil || args.PositionID == uuid.Nil {
 		return nil
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, args.ApplyOperationID, args.Delivery)
+	return repository.recoverAutomaticAlbumTerminalPosition(ctx, args, jobID, nil)
+}
+
+// Repair owns only the exact registered position and rechecks the River row
+// after locking that position. A missing row can be replaced; an unrelated job
+// with the same ID cannot authorize either replacement or completion.
+func (repository *SetupManagerRepository) recoverAutomaticAlbumTerminalPosition(ctx context.Context, args AutomaticAlbumPositionArgs, jobID int64, redeliver RiverInserter) error {
+	if err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		row, err := lockAutomaticAlbumPosition(ctx, tx, args, jobID)
 		if err != nil || row == nil {
 			return err
 		}
-		p := automaticAlbumPrerequisiteAt(scope, args.PositionID)
-		if p == nil || p.Done {
+		var job automaticAlbumTerminalJob
+		err = tx.NewRaw(`SELECT kind,queue,state,args FROM river_job WHERE id=? FOR UPDATE`, jobID).Scan(ctx, &job)
+		if errors.Is(err, sql.ErrNoRows) {
+			if redeliver == nil {
+				return nil
+			}
+			result, err := redeliver.InsertTx(ctx, tx.Tx, args, nil)
+			if err != nil {
+				return fmt.Errorf("restore automatic album position delivery: %w", err)
+			}
+			if result == nil || result.Job == nil || result.Job.ID <= 0 {
+				return errors.New("restore automatic album position delivery: missing replacement job ID")
+			}
+			if _, err := tx.NewRaw(`UPDATE publication_automatic_album_position SET position_job_id=?
+				WHERE apply_operation_id=? AND position_id=? AND album_delivery=? AND position_job_id=? AND NOT done`,
+				result.Job.ID, args.ApplyOperationID, args.PositionID, args.Delivery, jobID).Exec(ctx); err != nil {
+				return fmt.Errorf("register replacement automatic album position job: %w", err)
+			}
 			return nil
 		}
-		if err := recoverAutomaticAlbumTerminalPosition(ctx, tx, row, args.PositionID, p, jobID, false); err != nil {
+		if err != nil {
+			return fmt.Errorf("lock terminal automatic album child: %w", err)
+		}
+		var exact AutomaticAlbumPositionArgs
+		if job.Kind != args.Kind() || job.Queue != PublicationAutoAlbumQueue || !automaticAlbumTerminalState(job.State) ||
+			json.Unmarshal(job.Args, &exact) != nil || exact != args {
+			return nil
+		}
+		if err := completeAutomaticAlbumPosition(ctx, tx, args, jobID, true); err != nil {
 			return err
 		}
-		if p.Done {
-			return finishAutomaticAlbumPositionsTx(ctx, tx, row, scope)
-		}
-		return nil
-	})
-}
-
-// recoverAutomaticAlbumTerminalPosition is called with the grant locked. It
-// locks and rechecks the River row after proving the registered child ID.
-func recoverAutomaticAlbumTerminalPosition(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, p *automaticAlbumPrerequisites, jobID int64, allowMissing bool) error {
-	if jobID <= 0 || p.PositionJobID != jobID || p.Done || !p.CurrentData {
-		return nil
+		return recordAutomaticPositionOutcome(ctx, tx, row, args.PositionID, automaticPositionBlocked, "automatic_publication_delivery_interrupted", nil)
+	}); err != nil {
+		return err
 	}
-	var job automaticAlbumTerminalJob
-	err := tx.NewRaw(`SELECT kind,queue,state,args FROM river_job WHERE id=? FOR UPDATE`, jobID).Scan(ctx, &job)
-	if errors.Is(err, sql.ErrNoRows) {
-		if allowMissing {
-			p.Done, p.Failed = true, true
-			return recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, "automatic_publication_delivery_interrupted", nil)
-		}
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("lock terminal automatic album child: %w", err)
-	}
-	var args AutomaticAlbumPositionArgs
-	if job.Kind != args.Kind() || job.Queue != PublicationAutoAlbumQueue || !automaticAlbumTerminalState(job.State) ||
-		json.Unmarshal(job.Args, &args) != nil || args.ApplyOperationID != row.ApplyOperationID ||
-		args.Delivery != row.Delivery || args.PositionID != positionID {
-		return nil
-	}
-	p.Done, p.Failed = true, true
-	return recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, "automatic_publication_delivery_interrupted", nil)
+	return repository.finishCurrentAutomaticAlbumPositions(ctx, args.ApplyOperationID, args.Delivery)
 }
 
 // RecoverTerminalAutomaticAlbumChildren closes the LISTEN reconnect gap once.
@@ -191,54 +211,34 @@ func (repository *SetupManagerRepository) RecoverTerminalAutomaticAlbumChildren(
 		return errors.New("recover terminal automatic album children: invalid input")
 	}
 	const pageSize = 100
-	var afterApply, afterDelivery uuid.UUID
+	var afterApply, afterPosition uuid.UUID
 	for {
 		var page []struct {
-			ApplyID  uuid.UUID `bun:"apply_operation_id"`
-			Delivery uuid.UUID `bun:"album_delivery"`
+			ApplyID    uuid.UUID `bun:"apply_operation_id"`
+			Delivery   uuid.UUID `bun:"album_delivery"`
+			PositionID uuid.UUID `bun:"position_id"`
+			JobID      int64     `bun:"position_job_id"`
 		}
-		err := repository.db.NewRaw(`SELECT a.apply_operation_id,a.album_delivery
-			FROM publication_automatic_album a
-			WHERE (a.apply_operation_id,a.album_delivery) > (?,?)
-			AND EXISTS (
-				SELECT 1 FROM jsonb_array_elements(a.scope) AS pos
-				LEFT JOIN river_job j ON j.id = (pos->'prerequisites'->>'position_job_id')::bigint
-				WHERE pos->'prerequisites'->>'current_data' = 'true'
-					AND COALESCE(pos->'prerequisites'->>'done','false') = 'false'
-					AND (pos->'prerequisites'->>'position_job_id')::bigint > 0
-					AND (j.id IS NULL OR (j.kind=? AND j.queue=?
-						AND j.state IN ('completed','cancelled','discarded')
-						AND j.args->>'apply_operation_id'=a.apply_operation_id::text
-						AND j.args->>'delivery'=a.album_delivery::text
-						AND j.args->>'position_id'=pos->>'position_id'))
-			) ORDER BY a.apply_operation_id,a.album_delivery LIMIT ?`,
-			afterApply, afterDelivery,
+		err := repository.db.NewRaw(`SELECT p.apply_operation_id,p.album_delivery,p.position_id,p.position_job_id
+			FROM publication_automatic_album_position p
+			JOIN publication_automatic_album a USING (apply_operation_id,album_delivery)
+			LEFT JOIN river_job j ON j.id=p.position_job_id
+			WHERE (p.apply_operation_id,p.position_id) > (?,?) AND NOT p.done
+			AND (j.id IS NULL OR (j.kind=? AND j.queue=?
+				AND j.state IN ('completed','cancelled','discarded')
+				AND j.args->>'apply_operation_id'=p.apply_operation_id::text
+				AND j.args->>'delivery'=p.album_delivery::text
+				AND j.args->>'position_id'=p.position_id::text))
+			ORDER BY p.apply_operation_id,p.position_id LIMIT ?`,
+			afterApply, afterPosition,
 			(AutomaticAlbumPositionArgs{}).Kind(), PublicationAutoAlbumQueue, pageSize).Scan(ctx, &page)
 		if err != nil {
 			return fmt.Errorf("find terminal automatic album children: %w", err)
 		}
 		for _, candidate := range page {
-			err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, candidate.ApplyID, candidate.Delivery)
-				if err != nil || row == nil {
-					return err
-				}
-				changed := false
-				for i := range scope {
-					p := scope[i].Prerequisites
-					if p == nil || p.Done {
-						continue
-					}
-					if err := recoverAutomaticAlbumTerminalPosition(ctx, tx, row, scope[i].PositionID, p, p.PositionJobID, true); err != nil {
-						return err
-					}
-					changed = changed || p.Done
-				}
-				if changed {
-					return finishAutomaticAlbumPositionsTx(ctx, tx, row, scope)
-				}
-				return nil
-			})
+			err := repository.recoverAutomaticAlbumTerminalPosition(ctx, AutomaticAlbumPositionArgs{
+				ApplyOperationID: candidate.ApplyID, Delivery: candidate.Delivery, PositionID: candidate.PositionID,
+			}, candidate.JobID, repository.riverInserter)
 			if err != nil {
 				return fmt.Errorf("recover terminal automatic album children: %w", err)
 			}
@@ -247,6 +247,6 @@ func (repository *SetupManagerRepository) RecoverTerminalAutomaticAlbumChildren(
 			return nil
 		}
 		last := page[len(page)-1]
-		afterApply, afterDelivery = last.ApplyID, last.Delivery
+		afterApply, afterPosition = last.ApplyID, last.PositionID
 	}
 }

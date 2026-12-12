@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
@@ -93,19 +94,32 @@ func (service *ProviderFetchService) StartAcoustIDLookup(ctx context.Context, wo
 func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch, jobID int64) error {
 	started := time.Now()
 	fail := func(code, safe string, status int) error {
+		outcome := providerOutcome(code, status)
 		attrs := []any{"operation_id", operation.ID, "job_id", jobID, "execution_epoch", epoch,
-			"reason", code, "elapsed_ms", time.Since(started).Milliseconds()}
+			"reason", outcome.Reason, "elapsed_ms", time.Since(started).Milliseconds()}
 		if delivery, ok := provideractivity.DeliveryFromContext(ctx); ok {
 			attrs = append(attrs, "attempt", delivery.Attempt)
 			if stage, ok := provideractivity.CurrentStage(delivery); ok {
 				attrs = append(attrs, "stage", stage)
+			} else if stage := provideractivity.FailedStage(ctx); stage != "" {
+				attrs = append(attrs, "stage", stage)
 			}
 		}
-		if status != 0 {
-			attrs = append(attrs, "http_status", status)
+		if outcome.HTTPStatus != 0 {
+			attrs = append(attrs, "http_status", outcome.HTTPStatus)
 		}
 		slog.WarnContext(ctx, "AcoustID lookup failed", attrs...)
-		return operations.FailForProviderDelivery(ctx, operation, epoch, "provider_fetch_failed", safe+" Cached data was retained.")
+		if err := operations.FailForProviderDelivery(ctx, operation, epoch, "provider_fetch_failed", safe+" Cached data was retained."); err != nil {
+			return err
+		}
+		deliverydiagnostic.ReportFailure(ctx, outcome)
+		return nil
+	}
+	readFailure := func(cause error, safe string) error {
+		if providerDatabaseFailure(cause) {
+			return fail("database_error", safe, 0)
+		}
+		return fail("reason_unknown", safe, 0)
 	}
 	if operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil || operation.ProviderCacheKey == nil {
 		return fail("invalid_command", "The AcoustID command does not have a provider identity.", 0)
@@ -123,14 +137,14 @@ func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Contex
 		return fail("source_changed", "The source or its usable fingerprint is no longer current.", 0)
 	}
 	if err != nil {
-		return fail("read_failed", "The current AcoustID inputs could not be read.", 0)
+		return readFailure(err, "The current AcoustID inputs could not be read.")
 	}
 	if input.Cached && !operation.ProviderExplicitRefresh {
 		return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_cache_reused")
 	}
 	_, present, currentRevision, err := service.registry.ReadAcoustIDCredential(ctx)
 	if err != nil {
-		return fail("read_failed", "The AcoustID configuration could not be read.", 0)
+		return readFailure(err, "The AcoustID configuration could not be read.")
 	}
 	if !present || currentRevision != input.Revision {
 		return fail("configuration_changed", "The AcoustID configuration changed before the request.", 0)

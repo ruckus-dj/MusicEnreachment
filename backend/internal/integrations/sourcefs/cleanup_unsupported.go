@@ -7,6 +7,6 @@ import (
 	"os"
 )
 
-func removeRegistered(context.Context, string, string, os.FileInfo) (CleanupOutcome, error) {
+func removeRegistered(context.Context, string, string, os.FileInfo, *StagedFileWitness) (CleanupOutcome, error) {
 	return 0, ErrUnsupported
 }

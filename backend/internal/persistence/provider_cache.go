@@ -340,6 +340,11 @@ func (repository *ProviderCacheRepository) BeginRefresh(ctx context.Context, sou
 		if providerCode == "musicbrainz" && isMusicBrainzDiscoveryKey(cacheKey) {
 			return fmt.Errorf("begin provider refresh: MusicBrainz discovery is request-owned")
 		}
+		if kind, mbid, ok := musicBrainzDirectLookupKey(cacheKey); providerCode == "musicbrainz" && ok {
+			if err := lockMusicBrainzGraphKeys(ctx, tx, source.ProviderID, true, musicBrainzGraphKey(kind, mbid)); err != nil {
+				return err
+			}
+		}
 		var generation, fetchOrder int64
 		if err := tx.NewRaw(`INSERT INTO provider_response_cache
 			(provider_source_id, provider_id, cache_key, generation, fetch_order)
@@ -689,10 +694,10 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 			return fmt.Errorf("apply successful provider response: acquire output admission gate: %w", err)
 		}
 		if _, _, direct := musicBrainzDirectLookupKey(ticket.CacheKey); direct {
-			// Project before/after against one CURRENT. The publication
-			// installer and binding writers take this gate before their DB
-			// authorities. No provider request runs under this gate.
-			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			// Ordinary refreshes share the compatibility gate with other
+			// scoped writers. The graph and publication capture fence the
+			// affected binding roots and positions below.
+			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 				return fmt.Errorf("apply successful provider response: lock publication facts: %w", err)
 			}
 		}
@@ -730,7 +735,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		var source ProviderSource
 		var providerCode string
 		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity,provider.code
-			FROM provider_source source JOIN provider ON provider.id=source.provider_id WHERE source.id=? FOR UPDATE OF source`, ticket.ProviderSourceID).
+			FROM provider_source source JOIN provider ON provider.id=source.provider_id WHERE source.id=? FOR SHARE OF source`, ticket.ProviderSourceID).
 			Scan(ctx, &source.ID, &source.ProviderID, &source.Endpoint, &source.ConfigurationIdentity, &providerCode); err != nil {
 			return fmt.Errorf("apply successful provider response: read source: %w", err)
 		}
@@ -786,6 +791,9 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 			}
 		}
 		if err := validateDirectRecordingObservation(response, providerCode, deliveryKind); err != nil {
+			return err
+		}
+		if err := lockProviderGraphWriteKeys(ctx, tx, source.ProviderID, ticket.CacheKey, response.Graph); err != nil {
 			return err
 		}
 		var currentGeneration, currentFetchOrder int64
@@ -915,18 +923,20 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 			if err := recordProviderContent(ctx, tx, ticket, *directEntity, decision, checkedAt); err != nil {
 				return fmt.Errorf("apply successful provider response: record content: %w", err)
 			}
-			if directEntity.Kind == "release" && directEntity.Complete && decision.Changed {
-				if _, ok := accepted.TracksReleaseKeys[directEntity.ProviderKey]; ok {
+			if directEntity.Kind == "release" && directEntity.Complete {
+				if _, ok := accepted.TracksReleaseKeys[directEntity.ProviderKey]; ok || equal {
 					var directTracks bool
-					if err := tx.NewRaw(`SELECT complete AND field_evidence->'__tracks'->>'authority'='3'
+					var revision int64
+					if err := tx.NewRaw(`SELECT COALESCE(complete AND field_evidence->'__tracks'->>'authority'='3'
 						AND field_evidence->'normalized_tracks'=field_evidence->'__tracks'
-						AND (field_evidence->'__tracks'->>'fetch_order')::bigint=?
+						AND (? OR (field_evidence->'__tracks'->>'fetch_order')::bigint=?),false),
+						content_revision
 						FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
-						ticket.FetchOrder, ticket.ProviderSourceID, directEntity.ProviderKey).Scan(ctx, &directTracks); err != nil {
+						equal, ticket.FetchOrder, ticket.ProviderSourceID, directEntity.ProviderKey).Scan(ctx, &directTracks, &revision); err != nil {
 						return fmt.Errorf("apply successful provider response: inspect accepted tracklist: %w", err)
 					}
 					if directTracks {
-						if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, ticket.ProviderSourceID, ticket.ConfigurationIdentity, musicBrainzEnrichmentRelease, uuid.MustParse(directEntity.ProviderKey), decision.PreviousRevision+1); err != nil {
+						if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, ticket.ProviderSourceID, ticket.ConfigurationIdentity, musicBrainzEnrichmentRelease, uuid.MustParse(directEntity.ProviderKey), revision, equal); err != nil {
 							return fmt.Errorf("apply successful provider response: %w", err)
 						}
 					}
@@ -1408,9 +1418,6 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		}
 	}
 	providerID := ticket.ProviderID
-	if err := lockMusicBrainzRegistryGraph(ctx, tx, providerID, graph); err != nil {
-		return err
-	}
 	searchOrBrowse := strings.Contains(ticket.CacheKey, "-search:") ||
 		strings.HasPrefix(ticket.CacheKey, "artist-release-browse:")
 	artistIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Artists))

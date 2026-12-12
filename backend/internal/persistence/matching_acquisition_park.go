@@ -59,7 +59,7 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("park matching acquisition: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingRunSources(ctx, tx, operationID); err != nil {
 			return fmt.Errorf("park matching acquisition: lock source mutation gate: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
@@ -83,7 +83,7 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 		if err := tx.NewRaw(`SELECT generation.group_id FROM incoming_matching_generation generation
 			JOIN matching_run_target target ON target.group_id=generation.group_id AND target.run_id=?
 			JOIN incoming_group current_group ON current_group.id=target.group_id
-			ORDER BY generation.group_id FOR UPDATE OF generation, current_group`, operationID).Scan(ctx, &lockedGroups); err != nil {
+			ORDER BY generation.group_id FOR NO KEY UPDATE OF generation, current_group`, operationID).Scan(ctx, &lockedGroups); err != nil {
 			return fmt.Errorf("park matching acquisition: lock target groups: %w", err)
 		}
 		var stale bool

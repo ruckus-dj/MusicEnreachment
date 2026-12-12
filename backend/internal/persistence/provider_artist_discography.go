@@ -359,6 +359,20 @@ func (repository *ProviderCacheRepository) EnqueueArtistCardForDiscographyOwner(
 		if err := lockArtistDiscographyOwner(ctx, tx, owner, args.SourceID, args.ConfigurationIdentity, args.ArtistMBID); err != nil {
 			return err
 		}
+		artist, err := canonicalArtistMBID(args.ArtistMBID)
+		if err != nil {
+			return err
+		}
+		var revision int64
+		if err := tx.NewRaw(`SELECT content_revision FROM provider_artist_discography
+			WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?
+				AND last_verified_at IS NOT NULL AND release_hints IS NOT NULL AND release_mbids IS NOT NULL FOR SHARE`,
+			args.SourceID, args.ConfigurationIdentity, artist).Scan(ctx, &revision); err != nil {
+			return fmt.Errorf("read discography enrichment predecessor: %w", err)
+		}
+		if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, args.SourceID, args.ConfigurationIdentity, musicBrainzEnrichmentDiscography, artist, revision, true); err != nil {
+			return err
+		}
 		return enqueueArtistCardTx(ctx, tx, client, args)
 	})
 }
@@ -463,13 +477,6 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		if err != nil {
 			return err
 		}
-		var previousRevision sql.NullInt64
-		err = tx.NewRaw(`SELECT content_revision FROM provider_artist_discography
-			WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? FOR UPDATE`,
-			completion.ProviderSourceID, completion.ConfigurationIdentity, artist).Scan(ctx, &previousRevision)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("complete artist discography: read previous revision: %w", err)
-		}
 		var revision int64
 		err = tx.NewRaw(`INSERT INTO provider_artist_discography
 			(provider_source_id, provider_id, configuration_identity, artist_mbid, release_count, completed_at, release_mbids, release_hints, content_revision, last_verified_at)
@@ -484,8 +491,8 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		if err != nil {
 			return fmt.Errorf("complete artist discography: save completion: %w", err)
 		}
-		if providerCode == "musicbrainz" && (!previousRevision.Valid || revision > previousRevision.Int64) {
-			if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, completion.ProviderSourceID, completion.ConfigurationIdentity, musicBrainzEnrichmentDiscography, artist, revision); err != nil {
+		if providerCode == "musicbrainz" {
+			if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, completion.ProviderSourceID, completion.ConfigurationIdentity, musicBrainzEnrichmentDiscography, artist, revision, true); err != nil {
 				return fmt.Errorf("complete artist discography: %w", err)
 			}
 		}

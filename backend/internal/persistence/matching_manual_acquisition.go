@@ -111,11 +111,8 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("manual matching admission: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSourceEvidence(ctx, tx, groupID); err != nil {
 			return fmt.Errorf("manual matching admission: lock source mutations: %w", err)
-		}
-		if err := lockCurrentIncomingSourceRows(ctx, tx); err != nil {
-			return err
 		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 			return err
@@ -148,7 +145,7 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 			Revision     int64 `bun:"revision"`
 			NeedsRefresh bool  `bun:"needs_refresh"`
 		}
-		if err := tx.NewRaw(`SELECT revision,needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &grouping); err != nil || grouping.Revision != plan.GroupingEpoch || grouping.NeedsRefresh {
+		if err := tx.NewRaw(`SELECT revision,needs_refresh FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &grouping); err != nil || grouping.Revision != plan.GroupingEpoch || grouping.NeedsRefresh {
 			return ErrIncomingMatchConflict
 		}
 		activeFence, err := readIncomingActiveGroupFence(ctx, tx, groupID, true)

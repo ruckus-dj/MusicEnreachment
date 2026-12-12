@@ -12,7 +12,6 @@ import (
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -91,13 +90,6 @@ func (l *QueueWorkerLimits) PipelineQueueLimits() []service.PipelineQueueLimit {
 	queues := configuredQueues()
 	limits := make([]service.PipelineQueueLimit, 0, len(queues))
 	for name, config := range queues {
-		switch name {
-		case service.SourceScanQueue, service.SourceAnalysisQueue, persistence.MatchingLocalQueue,
-			publication.PreparationQueue, publication.Queue, publication.AssetsQueue,
-			persistence.MusicBrainzFetchQueue, service.AcoustIDFetchQueue, "incoming-grouping":
-		default:
-			continue
-		}
 		limit := config.MaxWorkers
 		if effective, adjustable := l.limit(name); adjustable {
 			limit = effective

@@ -13,6 +13,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -85,7 +86,9 @@ func NewSourceScanWorker(repository scanWorkerRepository) *SourceScanWorker {
 // before the traversal and a failed traversal or apply both leave the previous
 // inventory untouched and fail the operation with a safe reason; the candidates
 // of the failed attempt are dropped, so no partial snapshot survives it.
-func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service.ScanSourceJobArgs]) error {
+func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service.ScanSourceJobArgs]) (result error) {
+	stopRead := provideractivity.ObserveExecution(ctx, provideractivity.StageReadingState)
+	defer func() { stopRead(result) }()
 	started := time.Now()
 	operation, err := worker.repository.GetOperation(ctx, job.Args.OperationID)
 	if err != nil {
@@ -120,6 +123,7 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	root, sha256Enabled, err := worker.repository.ReadSourceScanInputs(ctx, persistence.SourceScanIdentityFence{
 		OperationID: operation.ID, RootID: snapshot.SourceRootID, ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID,
 	})
+	stopRead(err)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "root_missing", started)
@@ -151,7 +155,9 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 		OperationID: operation.ID, RootID: root.ID, ExpectedConfiguredPath: root.ConfiguredPath,
 		ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID,
 	}
+	stopScan := provideractivity.ObserveExecution(ctx, provideractivity.StageScanningSource)
 	scopes, err := scan.EnumerateObserved(ctx, request)
+	stopScan(err)
 	if err != nil {
 		if ctx.Err() != nil {
 			logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageTraversing, "interrupted", started)
@@ -189,11 +195,14 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 		return err
 	}
 	started = time.Now()
-	if err := worker.repository.ApplySourceEnumeration(ctx, persistence.SourceEnumerationApply{
+	stopApply := provideractivity.ObserveExecution(ctx, provideractivity.StageScanningSource)
+	err = worker.repository.ApplySourceEnumeration(ctx, persistence.SourceEnumerationApply{
 		OperationID: operation.ID, ExpectedConfiguredPath: root.ConfiguredPath,
 		ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID, SHA256Enabled: sha256Enabled,
 		Scopes: scopes, FailureSafeError: failureSafeError,
-	}); err != nil {
+	})
+	stopApply(err)
+	if err != nil {
 		if ctx.Err() != nil {
 			logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageApplying, "interrupted", started)
 			return ctx.Err()

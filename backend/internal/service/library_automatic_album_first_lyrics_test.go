@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -31,12 +32,12 @@ func (currentAlbumFirstLyricsSettings) GetToolsDirectory(context.Context) (strin
 type currentAlbumFirstLyricsFixture struct {
 	*currentAlbumFixture
 	lookups []persistence.AutomaticAlbumFirstLyricsArgs
-	results map[string]persistence.PublicationFirstLyricsResult
+	results map[uuid.UUID]persistence.PublicationFirstLyricsResult
 	wakes   int
 }
 
-func (r *currentAlbumFirstLyricsFixture) ReadPublicationFirstLyricsResult(_ context.Context, _ uuid.UUID, key string) (*persistence.PublicationFirstLyricsResult, error) {
-	result, ok := r.results[key]
+func (r *currentAlbumFirstLyricsFixture) ReadPublicationFirstLyricsResult(_ context.Context, id uuid.UUID) (*persistence.PublicationFirstLyricsResult, error) {
+	result, ok := r.results[id]
 	if !ok {
 		return nil, nil
 	}
@@ -52,9 +53,11 @@ func (r *currentAlbumFirstLyricsFixture) ReadAutomaticAlbumFirstLyricsRequest(co
 	return &r.request, nil
 }
 
-func (r *currentAlbumFirstLyricsFixture) SavePublicationFirstLyricsResult(_ context.Context, args persistence.AutomaticAlbumFirstLyricsArgs, result persistence.PublicationFirstLyricsResult, _ persistence.RiverInserter) error {
-	r.results[args.LookupKey] = result
+func (r *currentAlbumFirstLyricsFixture) SavePublicationFirstLyricsResult(_ context.Context, args persistence.AutomaticAlbumFirstLyricsArgs, _ persistence.PublicationFirstLyricsWriteWitness, result persistence.PublicationFirstLyricsResult, _ persistence.RiverInserter) error {
 	r.wakes++
+	if _, exists := r.results[args.PositionID]; !exists {
+		r.results[args.PositionID] = result
+	}
 	return nil
 }
 
@@ -75,7 +78,13 @@ func (*currentAlbumFirstLyricsFixture) CommitPublicationAssetPreparation(context
 	panic("first lookup must not settle a publication attempt")
 }
 
-func TestAutomaticAlbumFirstLyricsDispatcherUsesExactResult(t *testing.T) {
+type firstLyricsLookupFunc func(context.Context, lrclib.Metadata) (lrclib.LookupResult, error)
+
+func (lookup firstLyricsLookupFunc) Lookup(ctx context.Context, metadata lrclib.Metadata) (lrclib.LookupResult, error) {
+	return lookup(ctx, metadata)
+}
+
+func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	base, runtime, release, position, guard := automaticAdmissionFixture(t)
@@ -98,7 +107,7 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesExactResult(t *testing.T) {
 			ApplyOperationID: uuid.New(), Delivery: uuid.New(), ReleaseID: release, OutputEpoch: guard.OutputEpoch,
 			Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: position, WorkIDs: []uuid.UUID{snapshot.Sources[0].Input.WorkID}}},
 		},
-	}, results: make(map[string]persistence.PublicationFirstLyricsResult)}
+	}, results: make(map[uuid.UUID]persistence.PublicationFirstLyricsResult)}
 	client := libraryPublicationsTestRiver{}
 	planning := currentAlbumFirstLyricsSettings{runtime}
 	publications := newLibraryPublications(fixture, planning, client, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
@@ -138,22 +147,71 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesExactResult(t *testing.T) {
 	}
 	snapshot.Sources = currentSources
 
-	// A different producer can save definitive evidence; a previous delivery's
-	// failure is neither stored as absence nor a fence on successful writers.
-	result := &publicationLyricsLookupFixture{result: lrclib.LookupResult{Outcome: lrclib.LookupFound, Found: true, Lyrics: "[00:01.00]old query"}}
-	freshWriter := NewPublicationAssetPreparer(fixture, client, NewPublicationLyricsResolver(nil, result), planning, tools.Platform{}, nil)
-	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, args, execution); err != nil || len(fixture.results) != 1 || fixture.wakes != 1 {
-		t.Fatalf("replacement producer did not write the fact and wake: %+v, %v", fixture, err)
+	stale := firstLyricsLookupFunc(func(_ context.Context, _ lrclib.Metadata) (lrclib.LookupResult, error) {
+		snapshot.Sources[0].Input.AnalysedMetadata.Tags["TITLE"] = []string{"Changed"}
+		return lrclib.LookupResult{Outcome: lrclib.LookupFound, Found: true, Lyrics: "[00:01.00]old query"}, nil
+	})
+	staleWriter := NewPublicationAssetPreparer(fixture, client, NewPublicationLyricsResolver(nil, stale), planning, tools.Platform{}, nil)
+	if err := staleWriter.PrepareAutomaticAlbumFirstLyrics(ctx, args, execution); err != nil || len(fixture.results) != 0 || fixture.wakes != 1 {
+		t.Fatalf("superseded lookup wrote a result or failed to wake: %+v, %v", fixture, err)
 	}
-	snapshot.Sources[0].Input.AnalysedMetadata.Tags["TITLE"] = []string{"Changed"}
 	dispatch()
 	next := fixture.lookups[0]
 	if next.LookupKey == args.LookupKey || len(fixture.dispatched) != 0 || fixture.admissionWrites != 0 {
 		t.Fatalf("stale query unlocked publication: %+v", fixture)
 	}
-	result.result = lrclib.LookupResult{Outcome: lrclib.LookupInstrumental}
-	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || len(fixture.results) != 2 || fixture.wakes != 2 {
+	associationID := snapshot.Sources[0].AssociationID
+	desired := snapshot.Metadata.Position.Envelope.Desired
+	for _, step := range []struct {
+		name   string
+		change func()
+		undo   func()
+	}{
+		{
+			name: "same query under a replaced association",
+			change: func() {
+				replacement := uuid.New()
+				snapshot.Sources[0].AssociationID = replacement
+				snapshot.SourceAssociations[0].ID = replacement
+			},
+			undo: func() {
+				snapshot.Sources[0].AssociationID = associationID
+				snapshot.SourceAssociations[0].ID = associationID
+			},
+		},
+		{
+			name: "manual lyrics selected during lookup",
+			change: func() {
+				snapshot.Metadata.Position.Envelope.Desired = map[string]librarymetadata.FieldValue{
+					"synced_lyrics": librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false),
+				}
+			},
+			undo: func() {
+				snapshot.Metadata.Position.Envelope.Desired = desired
+			},
+		},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			defer step.undo()
+			lookup := firstLyricsLookupFunc(func(_ context.Context, _ lrclib.Metadata) (lrclib.LookupResult, error) {
+				step.change()
+				return lrclib.LookupResult{Outcome: lrclib.LookupFound, Lyrics: "[00:01.00]stale"}, nil
+			})
+			writer := NewPublicationAssetPreparer(fixture, client, NewPublicationLyricsResolver(nil, lookup), planning, tools.Platform{}, nil)
+			before := fixture.wakes
+			if err := writer.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil ||
+				len(fixture.results) != 0 || fixture.wakes != before+1 {
+				t.Fatalf("a stale result was saved or not reconsidered: %+v, %v", fixture, err)
+			}
+		})
+	}
+	result := &publicationLyricsLookupFixture{result: lrclib.LookupResult{Outcome: lrclib.LookupInstrumental}}
+	freshWriter := NewPublicationAssetPreparer(fixture, client, NewPublicationLyricsResolver(nil, result), planning, tools.Platform{}, nil)
+	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || len(fixture.results) != 1 || fixture.wakes != 4 {
 		t.Fatalf("replacement input has no definitive absence: %+v, %v", fixture, err)
+	}
+	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || len(result.metadata) != 1 {
+		t.Fatalf("definitive absence caused another provider call: %+v, %v", result.metadata, err)
 	}
 	dispatch()
 	if len(fixture.dispatched) != 1 || fixture.dispatched[0] != position || fixture.admissionWrites != 0 {
@@ -168,7 +226,7 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesExactResult(t *testing.T) {
 	}
 	snapshot.SourceAssociations[0].DecisionMethod = "manual"
 	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil ||
-		fixture.wakes != 3 || len(result.metadata) != 2 {
+		fixture.wakes != 6 || len(result.metadata) != 1 {
 		t.Fatalf("manual source did not wake the dispatcher without querying provider: %+v, %v", fixture, err)
 	}
 	if err := publications.AdmitAutomaticAlbum(ctx, fixture.request); !errors.Is(err, ErrAutomaticAlbumCurrentManualSourceRequired) {

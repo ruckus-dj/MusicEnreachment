@@ -55,8 +55,6 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 	sort.Slice(workIDs, func(i, j int) bool { return strings.Compare(workIDs[i].String(), workIDs[j].String()) < 0 })
 	ordinaryBatch := snapshot.Mode == SourceAnalysisModeBatch && snapshot.RetryFailedOperationID == nil
 	retrying := snapshot.RetryFailedOperationID != nil && *snapshot.RetryFailedOperationID == operation.ID
-	withdrawsSuccessfulResult := errors.New("source analysis admission must withdraw a successful result")
-	wide := false
 	admit := func(ctx context.Context, tx bun.Tx) error {
 		if err := lockSourceAnalysisAdmissionEnvironment(ctx, tx); err != nil {
 			return fmt.Errorf("admit source analysis: %w", err)
@@ -64,7 +62,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 		// Ordinary pending batches already use only the root/work/step
 		// reservation protocol. Narrow the former wide fence on the other paths.
 		if !ordinaryBatch {
-			if err := lockSourceMutationScope(ctx, tx, wide); err != nil {
+			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 				return fmt.Errorf("admit source analysis: lock source mutation scope: %w", err)
 			}
 		}
@@ -88,7 +86,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 			}
 		}
 		root := new(SourceRoot)
-		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, *operation.TargetSourceRootID).Scan(ctx, root); err != nil {
+		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR SHARE`, *operation.TargetSourceRootID).Scan(ctx, root); err != nil {
 			if err == sql.ErrNoRows {
 				return fmt.Errorf("admit source analysis: source root disappeared: %w", ErrSourceAnalysisStale)
 			}
@@ -358,39 +356,17 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 		var invalidatedLocations []uuid.UUID
 		for _, row := range selected {
 			if row.State == "succeeded" {
-				// Unlike retries or recovered pending intent, this rerun
-				// withdraws a result. Restart before mutating anything; never
-				// upgrade compatibility while holding source rows.
-				if !wide {
-					return withdrawsSuccessfulResult
-				}
+				// Only the locked work's selection is withdrawn; shared
+				// successful result rows and other works remain untouched.
 				invalidatedLocations = append(invalidatedLocations, row.LocationID)
 			}
 		}
 		var jobID int64
 		if retrying {
-			retrier, ok := client.(RiverRetrier)
-			if !ok {
-				return fmt.Errorf("retry source analysis: transactional River retry is unavailable")
-			}
-			var state, kind string
-			var jobArgs json.RawMessage
-			if err := tx.NewRaw(`SELECT state,kind,args FROM river_job WHERE id=? FOR UPDATE`, *original.RiverJobID).Scan(ctx, &state, &kind, &jobArgs); err != nil {
-				return fmt.Errorf("retry source analysis: lock original River job: %w", err)
-			}
-			var identity SourceAnalysisJobArgs
-			if err := json.Unmarshal(jobArgs, &identity); err != nil || identity.OperationID != original.ID || kind != SourceAnalysisJobKind ||
-				(state != "completed" && state != "discarded" && state != "cancelled") {
-				return fmt.Errorf("retry source analysis: original River delivery is not terminal: %w", ErrSourceAnalysisStale)
-			}
-			job, err := retrier.JobRetryTx(ctx, tx.Tx, *original.RiverJobID)
+			jobID, err = retrySourceAnalysisDelivery(ctx, tx, client, original)
 			if err != nil {
-				return fmt.Errorf("retry source analysis: rearm River job: %w", err)
+				return err
 			}
-			if job.ID != *original.RiverJobID || string(job.State) != "available" {
-				return fmt.Errorf("retry source analysis: River job was not rearmed")
-			}
-			jobID = job.ID
 			operation.Attempt = original.Attempt + 1
 			operation.RiverJobID = &jobID
 			operation.InputSnapshot = original.InputSnapshot
@@ -400,10 +376,10 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return err
 			}
 			operation.RerunTarget = *originalSnapshot.RerunTarget
-			if err := tx.NewRaw(`UPDATE operation SET state='queued',stage=?,attempt=?,safe_error=NULL,started_at=NULL,finished_at=NULL,
+			if err := tx.NewRaw(`UPDATE operation SET state='queued',stage=?,attempt=?,river_job_id=?,safe_error=NULL,started_at=NULL,finished_at=NULL,
 				bytes_completed=0,bytes_total=NULL,target_source_root_id=?,target_source_location_id=?,target_work_id=?,target_step=?,
 				tools_read_required=?,rerun_target=?,updated_at=now() WHERE id=? RETURNING updated_at`,
-				operation.Stage, operation.Attempt, operation.TargetSourceRootID, operation.TargetSourceLocationID,
+				operation.Stage, operation.Attempt, jobID, operation.TargetSourceRootID, operation.TargetSourceLocationID,
 				operation.TargetWorkID, operation.TargetStep, operation.ToolsReadRequired, operation.RerunTarget, operation.ID).Scan(ctx, &operation.UpdatedAt); err != nil {
 				return fmt.Errorf("retry source analysis: update operation: %w", err)
 			}
@@ -456,13 +432,35 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 		}
 		return nil
 	}
-	optionsReadCommitted := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
-	err = repository.db.RunInTx(ctx, optionsReadCommitted, admit)
-	if errors.Is(err, withdrawsSuccessfulResult) {
-		wide = true
-		return repository.db.RunInTx(ctx, optionsReadCommitted, admit)
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, admit)
+}
+
+func retrySourceAnalysisDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, original *Operation) (int64, error) {
+	var state string
+	var owned bool
+	err := tx.NewRaw(`SELECT state,kind=? AND args=jsonb_build_object('operation_id',?::text) FROM river_job WHERE id=? FOR UPDATE`,
+		SourceAnalysisJobKind, original.ID, original.RiverJobID).Scan(ctx, &state, &owned)
+	if errors.Is(err, sql.ErrNoRows) {
+		return insertReplacementSourceAnalysisDelivery(ctx, tx, client, original.ID)
 	}
-	return err
+	if err != nil {
+		return 0, fmt.Errorf("retry source analysis: lock original River job: %w", err)
+	}
+	if !owned || (state != "completed" && state != "discarded" && state != "cancelled") {
+		return 0, fmt.Errorf("retry source analysis: original River delivery is not terminal: %w", ErrSourceAnalysisStale)
+	}
+	retrier, ok := client.(RiverRetrier)
+	if !ok {
+		return 0, fmt.Errorf("retry source analysis: transactional River retry is unavailable")
+	}
+	job, err := retrier.JobRetryTx(ctx, tx.Tx, *original.RiverJobID)
+	if err != nil {
+		return 0, fmt.Errorf("retry source analysis: rearm River job: %w", err)
+	}
+	if job == nil || job.ID != *original.RiverJobID || string(job.State) != "available" {
+		return 0, fmt.Errorf("retry source analysis: River job was not rearmed")
+	}
+	return job.ID, nil
 }
 
 // activeSourceRootMutationExists is called only after locking the source root.

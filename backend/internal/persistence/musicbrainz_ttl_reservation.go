@@ -23,7 +23,7 @@ const (
 )
 
 // ReserveMusicBrainzCardIfNeeded checks current evidence and reserves its
-// generation under the same source lock used by response acceptance. The
+// generation under the same entity lock used by response acceptance. The
 // transaction is committed before the caller sends any network request.
 func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string, mode MusicBrainzReservationMode) (ProviderRefreshTicket, bool, error) {
 	var ticket ProviderRefreshTicket
@@ -45,12 +45,15 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 		}
 		var source ProviderSource
 		var code string
-		if err := tx.NewRaw(`SELECT s.id,s.provider_id,s.configuration_identity,p.code FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id=? FOR UPDATE OF s`, sourceID).
+		if err := tx.NewRaw(`SELECT s.id,s.provider_id,s.configuration_identity,p.code FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id=? FOR SHARE OF s`, sourceID).
 			Scan(ctx, &source.ID, &source.ProviderID, &source.ConfigurationIdentity, &code); err != nil {
 			return fmt.Errorf("reserve MusicBrainz card: lock source: %w", err)
 		}
 		if source.ConfigurationIdentity != identity || code != "musicbrainz" {
 			return errors.New("reserve MusicBrainz card: source changed")
+		}
+		if err := lockMusicBrainzGraphKeys(ctx, tx, source.ProviderID, true, musicBrainzGraphKey(kind, mbid)); err != nil {
+			return err
 		}
 		hours := appsettings.DefaultMusicBrainzMetadataTTLHours
 		if mode != MusicBrainzReserveInitialRelease {

@@ -18,8 +18,21 @@ type publicationFileKeyReader interface {
 	ReadPublicationFileCanonicalKey(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (string, error)
 }
 
+// Publication witnesses captured before admission may inspect CURRENT on
+// disk; fence that position and exclude output reset, not other positions.
+func acquirePublicationPosition(ctx context.Context, coordinator *publication.Coordinator, position uuid.UUID, mode publication.LockMode) (func(), error) {
+	return coordinator.Acquire(ctx, []publication.ResourceLock{
+		{Key: OutputResetResource, Mode: publication.Shared},
+		{Key: publicationPositionResource(position), Mode: mode},
+	})
+}
+
+func publicationPositionResource(position uuid.UUID) string {
+	return "publication-position:" + position.String()
+}
+
 func publicationWriterResources(epoch, position uuid.UUID, canonicalKey string) []publication.ResourceLock {
-	resources := []publication.ResourceLock{{Key: "publication-position:" + position.String(), Mode: publication.Exclusive}}
+	resources := []publication.ResourceLock{{Key: publicationPositionResource(position), Mode: publication.Exclusive}}
 	mode := publication.Exclusive
 	for canonicalKey != "" {
 		resources = append(resources, publication.ResourceLock{

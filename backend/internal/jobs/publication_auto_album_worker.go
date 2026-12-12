@@ -97,7 +97,7 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 		return river.JobCancel(err)
 	}
 	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) || errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) {
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
 	if errors.Is(err, service.ErrAutomaticAlbumCurrentManualSourceRequired) || errors.Is(err, service.ErrAutomaticAlbumCurrentManualLyricsRequired) {
 		var decision *service.AutomaticAlbumManualDecision
@@ -106,13 +106,13 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 		})
 		if !ok || !errors.As(err, &decision) || decision == nil || decision.Request.ApplyOperationID != id || decision.Request.Delivery != job.Args.Delivery {
 			// A bare reason has no authority to settle an exact position.
-			return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+			return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 		}
 		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		settled, settleErr := settler.SettleAutomaticAlbumManualDecision(settleCtx, decision)
 		if settleErr != nil {
-			return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+			return snoozeDelivery(publicationAutoAlbumTransientSnooze, settleErr)
 		}
 		if !settled {
 			return nil
@@ -133,7 +133,7 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	if finalAttempt && transientPublicationAutoAlbum(err) {
 		slog.WarnContext(ctx, "automatic album publication deferred for a transient dependency",
 			"apply_operation_id", id, "attempt", job.Attempt, "reason", classifyBackgroundError(err))
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
 	if !finalAttempt || job.MaxAttempts < 1 {
 		return err

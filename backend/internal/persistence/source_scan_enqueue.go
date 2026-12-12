@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/uptrace/bun"
 )
@@ -12,17 +13,32 @@ import (
 // SourceScanSnapshotVersion is the schema version of the durable source-scan
 // operation snapshot. Producers and consumers share this version through the
 // persistence package so a tool hold validates the same contract as the worker.
-const SourceScanSnapshotVersion = 3
+const (
+	SourceScanSnapshotVersion = 3
+	SourceScanJobKind         = "scan_source_v1"
+	SourceScanQueue           = "source-scan"
+)
+
+// SourceScanJobArgs identifies the durable command, not the directory or
+// settings that its delivery will use.
+type SourceScanJobArgs struct {
+	OperationID uuid.UUID `json:"operation_id"`
+}
+
+func (SourceScanJobArgs) Kind() string { return SourceScanJobKind }
+
+func (SourceScanJobArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: SourceScanQueue}
+}
 
 // CreateSourceScanOperationAndEnqueue records a queued scan of a root and its
 // River job in one transaction: neither record is visible if either insert
 // fails, so no scan is ever left without the job that would run it and no job
 // is ever left without its operation.
 //
-// The transaction takes the operation table lock before it locks the source
-// root row, which is the order DeleteSourceRoot and UpdateSourceRoot use, so a
-// scan cannot start on a root that is being deleted and a deletion cannot pass
-// its check while a scan is being recorded. Holding that lock, the method
+// The transaction locks the source root, as do DeleteSourceRoot and
+// UpdateSourceRoot, so scan admission cannot race a root edit or deletion.
+// Holding that lock, the method
 // refuses a root whose scan is already queued or running with
 // ErrSourceRootActiveScan, which serializes two concurrent starts of the same
 // root. The partial unique index on active scans stays the durable backstop of

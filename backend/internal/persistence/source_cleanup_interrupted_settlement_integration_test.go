@@ -13,6 +13,30 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 )
 
+func TestInterruptedCleanupFinishesFromCommittedOutcomes(t *testing.T) {
+	ctx, repo, artifactID, fence := admitCleanupOutcomeFixture(t)
+	if err := repo.withCleanupDeliverySession(ctx, fence.OperationID, func(session *OutputAdmissionSession) error {
+		if _, err := claimCleanupArtifact(ctx, session, fence, artifactID); err != nil {
+			return err
+		}
+		// Commit the successful item outcome, but simulate losing the delivery
+		// before it could settle its enclosing operation.
+		return finishCleanupArtifact(ctx, session, fence, artifactID, SourceAnalysisArtifactCleanupOutcome{Succeeded: true})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecoverTerminalSourceAnalysisArtifactCleanupDeliveries(ctx, fence.JobID); err != nil {
+		t.Fatal(err)
+	}
+	op, err := repo.GetOperation(ctx, fence.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op.State != "succeeded" || op.SafeError != nil {
+		t.Fatalf("completed outcomes did not settle interrupted cleanup: %+v", op)
+	}
+}
+
 // A process can unlink the owned output and die before committing the durable
 // outcome. Startup recovery must settle metadata only; a later explicit cleanup
 // can then record the already-missing file as successful.

@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 type PackageKind string
@@ -191,6 +193,7 @@ func sourceHTTPClient(client *http.Client, hosts ...string) *http.Client {
 	if client.Timeout <= 0 {
 		client.Timeout = 15 * time.Second
 	}
+	client.Transport = provideractivity.ObserveTransport(client.Transport)
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || allowedHTTPS(request.URL.String(), hosts...) != nil {
 			return fmt.Errorf("release source redirect is not allowlisted")
@@ -371,7 +374,7 @@ func downloadHTTPS(ctx context.Context, baseClient *http.Client, rawURL string, 
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("release artifact returned status %d", response.StatusCode)
+		return 0, provideractivity.HTTPStatusError{Description: "release artifact returned status", Status: response.StatusCode}
 	}
 	if response.ContentLength > maxBytes {
 		return 0, fmt.Errorf("release artifact exceeds size limit")
@@ -577,7 +580,7 @@ func (a *MacOSAdapter) List(ctx context.Context, platform Platform) ([]Release, 
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("release catalog returned %s", response.Status)
+		return nil, provideractivity.HTTPStatusError{Description: "release catalog returned status", Status: response.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
 	if err != nil {

@@ -34,7 +34,7 @@ func (worker *MatchingRecheckMovedFinalizeWorker) Work(ctx context.Context, job 
 	}
 	err := worker.finalizer.FinalizeMatchingRecheckMovedOutputSet(ctx, job.Args.RecheckID, job.Args.OutputEpoch)
 	if errors.Is(err, persistence.ErrMatchingRecheckMovedOutputPending) {
-		return river.JobSnooze(time.Minute)
+		return snoozeDelivery(time.Minute, err)
 	}
 	return err
 }

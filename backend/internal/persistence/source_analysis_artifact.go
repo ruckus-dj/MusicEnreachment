@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -32,22 +33,53 @@ type SourceAnalysisArtifactFence struct {
 type SourceAnalysisArtifact struct {
 	bun.BaseModel `bun:"table:source_analysis_artifact"`
 
-	ID                    uuid.UUID  `bun:"id,pk,type:uuid"`
-	WorkID                uuid.UUID  `bun:"work_id,type:uuid"`
-	RelativeOutputPath    string     `bun:"relative_output_path"`
-	SourceSizeBytes       int64      `bun:"source_size_bytes"`
-	SourceMtime           time.Time  `bun:"source_mtime"`
-	OwnerOperationID      uuid.UUID  `bun:"owner_operation_id,type:uuid"`
-	OwnerOperationAttempt int        `bun:"owner_operation_attempt"`
-	OwnerJobID            int64      `bun:"owner_job_id"`
-	State                 string     `bun:"state"`
-	RequestedSteps        []string   `bun:"requested_steps,array"`
-	RequestedStepsKnown   bool       `bun:"requested_steps_known"`
-	CleanupError          *string    `bun:"cleanup_error,nullzero"`
-	CleanupAt             *time.Time `bun:"cleanup_at,nullzero"`
-	CreatedAt             time.Time  `bun:"created_at,nullzero"`
-	UpdatedAt             time.Time  `bun:"updated_at,nullzero"`
-	CleanupWorkDirectory  string     `bun:"-"`
+	ID                    uuid.UUID                   `bun:"id,pk,type:uuid"`
+	WorkID                uuid.UUID                   `bun:"work_id,type:uuid"`
+	RelativeOutputPath    string                      `bun:"relative_output_path"`
+	SourceSizeBytes       int64                       `bun:"source_size_bytes"`
+	SourceMtime           time.Time                   `bun:"source_mtime"`
+	OwnerOperationID      uuid.UUID                   `bun:"owner_operation_id,type:uuid"`
+	OwnerOperationAttempt int                         `bun:"owner_operation_attempt"`
+	OwnerJobID            int64                       `bun:"owner_job_id"`
+	State                 string                      `bun:"state"`
+	RequestedSteps        []string                    `bun:"requested_steps,array"`
+	RequestedStepsKnown   bool                        `bun:"requested_steps_known"`
+	FileWitness           *sourcefs.StagedFileWitness `bun:"file_witness,type:jsonb,nullzero"`
+	CleanupError          *string                     `bun:"cleanup_error,nullzero"`
+	CleanupAt             *time.Time                  `bun:"cleanup_at,nullzero"`
+	CreatedAt             time.Time                   `bun:"created_at,nullzero"`
+	UpdatedAt             time.Time                   `bun:"updated_at,nullzero"`
+	CleanupWorkDirectory  string                      `bun:"-"`
+}
+
+// RecordFileWitness binds a file created exclusively by this delivery to its
+// acquisition before any copying begins. No subsequent attempt may replace it.
+func (repository *SourceAnalysisArtifactRepository) RecordFileWitness(ctx context.Context, artifactID uuid.UUID, fence SourceAnalysisArtifactFence, witness sourcefs.StagedFileWitness) error {
+	if artifactID == uuid.Nil || !validSourceAnalysisArtifactFence(fence) || !witness.Valid() {
+		return fmt.Errorf("record staged file witness: valid artifact, delivery, and identity are required")
+	}
+	raw, err := json.Marshal(witness)
+	if err != nil {
+		return err
+	}
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		work, _, _, operation, err := lockSourceAnalysisArtifactOwner(ctx, tx, fence)
+		if err != nil {
+			return err
+		}
+		if operation.State != "running" || operation.Attempt != fence.OperationAttempt ||
+			operation.RiverJobID == nil || *operation.RiverJobID != fence.JobID {
+			return ErrSourceAnalysisStale
+		}
+		result, err := tx.NewRaw(`UPDATE source_analysis_artifact SET file_witness=?::jsonb,updated_at=now()
+			WHERE id=? AND work_id=? AND owner_operation_id=? AND owner_operation_attempt=? AND owner_job_id=?
+			  AND state='acquiring' AND (file_witness IS NULL OR file_witness=?::jsonb)`,
+			string(raw), artifactID, work.ID, fence.OperationID, fence.OperationAttempt, fence.JobID, string(raw)).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("record staged file witness: %w", err)
+		}
+		return requireOneRow(result, "record staged file witness")
+	})
 }
 
 // SourceAnalysisArtifactRepository owns the database registry for staged
@@ -258,7 +290,7 @@ func lockSourceAnalysisArtifactOwner(ctx context.Context, tx bun.Tx, fence Sourc
 		return nil, nil, nil, nil, fmt.Errorf("read work identity: %w", err)
 	}
 	root := new(SourceRoot)
-	if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, initial.SourceRootID).Scan(ctx, root); err != nil {
+	if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR SHARE`, initial.SourceRootID).Scan(ctx, root); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("lock source root: %w", err)
 	}
 	location := new(SourceLocation)

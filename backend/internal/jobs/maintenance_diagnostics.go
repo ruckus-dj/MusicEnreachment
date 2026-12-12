@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 func maintenanceReason(err error) string {
@@ -15,8 +18,16 @@ func maintenanceReason(err error) string {
 		return "ok"
 	case errors.Is(err, errMissingMoveRestoreLease):
 		return "recovery_lease_missing"
-	case errors.Is(err, errAmbiguousToolTarget):
+	case errors.Is(err, errAmbiguousToolTarget), errors.Is(err, sourcefs.ErrRegisteredArtifactChanged):
 		return "ownership_conflict"
+	case errors.Is(err, sourcefs.ErrStagedWitnessUnavailable):
+		return "ownership_unverified"
+	case errors.Is(err, service.ErrSourceAnalysisInputChanged):
+		return "source_changed"
+	case errors.Is(err, persistence.ErrSourceAnalysisStale):
+		return "stale_delivery"
+	case errors.Is(err, persistence.ErrToolsRootMoveActive):
+		return "tools_move_active"
 	default:
 		return classifyBackgroundError(err)
 	}

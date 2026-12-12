@@ -90,7 +90,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("automatic fallback matching admission: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSourceEvidence(ctx, tx, admission.GroupID); err != nil {
 			return err
 		}
 		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
@@ -125,7 +125,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			Revision     int64 `bun:"revision"`
 			NeedsRefresh bool  `bun:"needs_refresh"`
 		}
-		if err := tx.NewRaw(`SELECT revision,needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &grouping); err != nil {
+		if err := tx.NewRaw(`SELECT revision,needs_refresh FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &grouping); err != nil {
 			return err
 		}
 		if grouping.NeedsRefresh {
@@ -140,7 +140,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		var group struct {
 			Revision string `bun:"revision"`
 		}
-		if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR UPDATE`, admission.GroupID).Scan(ctx, &group); err != nil {
+		if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=?`, admission.GroupID).Scan(ctx, &group); err != nil {
 			return ErrIncomingMatchConflict
 		}
 		authorityRevision, err := requireAutomaticMatchingAuthority(ctx, tx, admission.GroupID)

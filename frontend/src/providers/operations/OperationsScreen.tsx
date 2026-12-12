@@ -334,6 +334,7 @@ function operationRow(
     stage: operation.stage,
     retryScheduledAt: operation.retry_scheduled_at,
     deliveryReason: operation.delivery_reason,
+    deliveryHTTPStatus: operation.delivery_http_status,
     progress: {
       completed: operation.bytes_completed,
       total: operation.bytes_total,
@@ -427,11 +428,30 @@ export function useOperationsModel({
             providerState: parseOperationsPipelineProviderState(
               job.provider_state,
             ),
+            executionStage: job.execution_stage,
           })),
         })),
         subprocesses: pipelineData.subprocesses,
         publicationIssues: automaticPublicationIssues(
           pipelineData.automatic_publication_outcomes,
+        ),
+        scheduledRetries: pipelineData.scheduled_retries?.map((job) => ({
+          id: job.job_id,
+          kind: job.kind,
+          attempt: job.attempt,
+          deliveryReason: job.delivery_reason,
+          deliveryHTTPStatus: job.delivery_http_status,
+          at: job.retry_scheduled_at,
+        })),
+        recentDeliveryFailures: pipelineData.recent_delivery_failures?.map(
+          (job) => ({
+            id: job.job_id,
+            kind: job.kind,
+            attempt: job.attempt,
+            deliveryReason: job.delivery_reason,
+            deliveryHTTPStatus: job.delivery_http_status,
+            at: job.finished_at,
+          }),
         ),
         runs: (pipelineData.runs ?? []).map((run) => ({
           scanId: run.scan_id,

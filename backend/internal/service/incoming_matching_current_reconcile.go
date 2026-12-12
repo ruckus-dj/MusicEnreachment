@@ -74,7 +74,8 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 			groupIDs = append(groupIDs, groupID)
 		}
 		if err := service.quiesceObsoleteMatchingRunsForGroups(ctx, groupIDs); err != nil {
-			slog.WarnContext(ctx, "best-effort obsolete matching quiescence failed", "group_count", len(groupIDs), "error", err)
+			slog.WarnContext(ctx, "best-effort obsolete matching quiescence failed",
+				"group_count", len(groupIDs), "stage", "matching", "reason", "quiescence_failed")
 		}
 	}()
 	if err := service.groups.RefreshIfNeeded(ctx); err != nil {

@@ -63,14 +63,18 @@ func TestReadPipelineQueueStatesReadsRunningAndReadyJobs(t *testing.T) {
 	inventory := persistence.NewSourceInventoryRepository(db)
 	root := createInventoryRoot(t, ctx, inventory, "/srv/pipeline-queues")
 	scan := newSourceScanOperation(t, ctx, db, root, "running")
-	if _, err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt)
-		VALUES('provider_fetch_v1',jsonb_build_object('operation_id', ?::text),'running','provider-musicbrainz-public',1)`,
+	if _, err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt,attempted_at)
+		VALUES('provider_fetch_v1',jsonb_build_object('operation_id', ?::text),'running','provider-musicbrainz-public',1,now())`,
 		scan.ID).Exec(ctx); err != nil {
 		t.Fatalf("insert running job: %v", err)
 	}
 	if _, err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt)
 		VALUES('provider_fetch_v1','{}'::jsonb,'available','provider-musicbrainz-public',0)`).Exec(ctx); err != nil {
 		t.Fatalf("insert ready job: %v", err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt,scheduled_at)
+		VALUES('provider_fetch_v1','{}'::jsonb,'available','provider-musicbrainz-public',1,now()+interval '10 minutes')`).Exec(ctx); err != nil {
+		t.Fatalf("insert not-yet-due job: %v", err)
 	}
 
 	states, err := repository.ReadPipelineQueueStates(ctx, []string{"provider-musicbrainz-public", "missing"})
@@ -86,7 +90,7 @@ func TestReadPipelineQueueStatesReadsRunningAndReadyJobs(t *testing.T) {
 	}
 	running := provider.Running[0]
 	if running.Kind != "provider_fetch_v1" || running.OperationID == nil ||
-		*running.OperationID != scan.ID || running.OperationState != "running" {
+		*running.OperationID != scan.ID || running.OperationState != "running" || running.AttemptedAt == nil {
 		t.Fatalf("running job = %+v", running)
 	}
 	if states[1].Busy != 0 || states[1].Ready != 0 || len(states[1].Running) != 0 {

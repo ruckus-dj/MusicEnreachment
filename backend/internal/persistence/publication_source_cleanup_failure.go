@@ -26,11 +26,11 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("fail publication source cleanup delivery: acquire output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("fail publication source cleanup delivery: lock source mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("fail publication source cleanup delivery: lock source mutation compatibility: %w", err)
 		}
 		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 			return fmt.Errorf("fail publication source cleanup delivery: read output epoch: %w", err)
 		}
 		if epoch != guard.Epoch {

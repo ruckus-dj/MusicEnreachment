@@ -81,6 +81,23 @@ it("keeps delivery reasons separate from durable and attributed failures", () =>
   });
 });
 
+it("names database contention separately from a generic database error", () => {
+  const retryScheduledAt = Date.UTC(2026, 11, 8, 12, 15);
+  const contended = {
+    ...download,
+    retryScheduledAt,
+    deliveryReason: "database_contention",
+  };
+  expect(presentOperationRow(contended, "en")).toMatchObject({
+    state: "Waiting for retry",
+    stage: "Another task is changing the same data",
+  });
+  expect(presentOperationRow(contended, "ru")).toMatchObject({
+    state: "Ожидает повтора",
+    stage: "Другая задача одновременно меняет эти данные",
+  });
+});
+
 it("distinguishes reading scan state from traversing source folders", () => {
   const scan: OperationsScreenRow = {
     id: "scan",
@@ -95,6 +112,45 @@ it("distinguishes reading scan state from traversing source folders", () => {
   expect(
     presentOperationRow({ ...scan, stage: "traversing" }, "en").stage,
   ).toBe("Reading source folders");
+});
+
+it("distinguishes waiting for an HTTP slot from a request timing out", () => {
+  const lookup: OperationsScreenRow = {
+    id: "lookup",
+    kind: "provider_release_lookup",
+    state: "queued",
+    retryScheduledAt: Date.UTC(2026, 11, 8, 12, 15),
+  };
+  expect(
+    presentOperationRow(
+      { ...lookup, deliveryReason: "http_slot_deadline" },
+      "ru",
+    ),
+  ).toMatchObject({ stage: "Слот HTTP не освободился вовремя" });
+  expect(
+    presentOperationRow({ ...lookup, deliveryReason: "http_deadline" }, "ru"),
+  ).toMatchObject({ stage: "Истекло время HTTP-запроса" });
+  expect(
+    presentOperationRow(
+      { ...lookup, deliveryReason: "http_status", deliveryHTTPStatus: 503 },
+      "ru",
+    ),
+  ).toMatchObject({ stage: "Провайдер вернул HTTP 503" });
+});
+
+it("labels an expired retry window separately from an HTTP deadline", () => {
+  const failedLookup: OperationsScreenRow = {
+    id: "lookup",
+    kind: "provider_release_lookup",
+    state: "failed",
+    deliveryReason: "retry_window_expired",
+  };
+  expect(presentOperationRow(failedLookup, "en").error).toBe(
+    "Retry window expired",
+  );
+  expect(presentOperationRow(failedLookup, "ru").error).toBe(
+    "Истекло окно повторных попыток",
+  );
 });
 
 it("uses the current projection instead of suggesting a dormant phase is running", () => {

@@ -101,7 +101,7 @@ func TestIncomingGroupingAutomaticRefreshDoesNotOverwriteConcurrentManualGroupin
 	}
 }
 
-func TestIncomingGroupingRefreshFallsBackAfterRepeatedInvalidationPostgreSQL(t *testing.T) {
+func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -150,6 +150,41 @@ func TestIncomingGroupingRefreshFallsBackAfterRepeatedInvalidationPostgreSQL(t *
 	}
 }
 
+func TestIncomingGroupingConfirmRejectsInvalidationDuringComputePostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	repository := NewIncomingGroupingRepository(db)
+	initial, err := repository.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	err = repository.Confirm(ctx, initial.Revision, func(_ []IncomingGroupingCapture, _ []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+		calls++
+		// Invalidation must be able to commit while a correction computes.
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+				return err
+			}
+			return InvalidateIncomingGrouping(ctx, tx)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return []IncomingGroupingGroup{{
+			ID: uuid.New(), Manual: true, Revision: "obsolete", Members: []uuid.UUID{uuid.New()},
+		}}, nil
+	})
+	if !errors.Is(err, ErrIncomingGroupingConflict) || calls != 1 {
+		t.Fatalf("confirm returned %v after %d computations, want conflict without rebasing", err, calls)
+	}
+	groups, err := repository.List(ctx)
+	if err != nil || len(groups) != 0 {
+		t.Fatalf("obsolete confirmation persisted: %+v, %v", groups, err)
+	}
+}
+
 func TestIncomingGroupingOptimisticPublicationDoesNotLockUnrelatedSourceRowsPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -180,6 +215,49 @@ func TestIncomingGroupingOptimisticPublicationDoesNotLockUnrelatedSourceRowsPost
 	state, err := repository.State(ctx)
 	if err != nil || state.NeedsRefresh {
 		t.Fatalf("grouping state = %+v, %v; want clean", state, err)
+	}
+}
+
+func TestIncomingMatchingRemovedGroupsShareSourceCoordinationPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	grouping := NewIncomingGroupingRepository(db)
+	present, absent := uuid.New(), uuid.New()
+	if err := grouping.Refresh(ctx, func(_ []IncomingGroupingCapture, _ []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group(id,revision) VALUES (?,'inactive')`, present); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_matching_generation(group_id,requested_generation)
+		VALUES (?,2),(?,2) ON CONFLICT (group_id) DO UPDATE SET requested_generation=2`, present, absent); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	if err := lockSourceMutationCompatibility(ctx, holder); err != nil {
+		t.Fatal(err)
+	}
+	repository := NewSourceInventoryRepository(db)
+	if ok, err := repository.AcknowledgeRemovedCurrentGroup(ctx, absent, 1); err != nil || !ok {
+		t.Fatalf("acknowledge absent group alongside reader: %v, %v", ok, err)
+	}
+	if ok, err := repository.AcknowledgeRemovedActiveCurrentGroup(ctx, present, 1); err != nil || !ok {
+		t.Fatalf("acknowledge inactive group alongside reader: %v, %v", ok, err)
+	}
+	for _, id := range []uuid.UUID{present, absent} {
+		var reconciled int64
+		err := db.NewRaw(`SELECT reconciled_generation FROM incoming_matching_generation WHERE group_id=?`, id).Scan(ctx, &reconciled)
+		if err != nil || reconciled != 1 {
+			t.Fatalf("acknowledgement for %s swallowed a newer request: %d, %v", id, reconciled, err)
+		}
 	}
 }
 

@@ -136,12 +136,14 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 	active := retrying
 	active.ID = uuid.New()
 	scheduledAt := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC)
+	reason, status := "http_status", http.StatusServiceUnavailable
 	repository := &currentOperationsAPIRepository{
 		transitionOperationsRepository: &transitionOperationsRepository{
 			rows: map[uuid.UUID]*persistence.Operation{retrying.ID: &retrying, active.ID: &active},
 		},
 		rows: []persistence.CurrentOperationRow{
-			{Operation: retrying, DisplayState: "waiting_retry", RetryScheduledAt: &scheduledAt},
+			{Operation: retrying, DisplayState: "waiting_retry", RetryScheduledAt: &scheduledAt,
+				DeliveryReason: &reason, DeliveryHTTPStatus: &status},
 			{Operation: active, DisplayState: "running"},
 		},
 	}
@@ -173,12 +175,21 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 	if value, present := page.Operations[1]["retry_scheduled_at"]; present {
 		t.Fatalf("active row carries unexpected retry_scheduled_at = %v", value)
 	}
+	if page.Operations[0]["delivery_reason"] != reason || page.Operations[0]["delivery_http_status"] != float64(status) {
+		t.Fatalf("retrying row lost its HTTP failure: %v", page.Operations[0])
+	}
+	if _, present := page.Operations[1]["delivery_http_status"]; present {
+		t.Fatal("active row unexpectedly reports an HTTP failure")
+	}
 	detail := decodeOperationBody(t, transitionRequest(t, router, http.MethodGet, "/operations/"+retrying.ID.String(), ""))
 	if value, present := detail["retry_scheduled_at"]; present {
 		t.Fatalf("ordinary operation snapshot carries unexpected retry_scheduled_at = %v", value)
 	}
 	if _, present := detail["display_state"]; present {
 		t.Fatal("ordinary operation snapshot unexpectedly includes current-list display state")
+	}
+	if _, present := detail["delivery_http_status"]; present {
+		t.Fatal("ordinary operation snapshot unexpectedly reports an HTTP failure")
 	}
 }
 

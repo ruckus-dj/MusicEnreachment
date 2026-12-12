@@ -30,10 +30,74 @@ const deliveryReasonLabels = new Map<string, LocalizedText>([
   ],
   ["database_error", { en: "Database error", ru: "Ошибка базы данных" }],
   [
+    "database_contention",
+    {
+      en: "Another task is changing the same data",
+      ru: "Другая задача одновременно меняет эти данные",
+    },
+  ],
+  [
     "filesystem_error",
     { en: "File system error", ru: "Ошибка файловой системы" },
   ],
   ["network_error", { en: "Network error", ru: "Ошибка сети" }],
+  [
+    "provider_cooldown",
+    { en: "Provider asked us to wait", ru: "Провайдер запросил паузу" },
+  ],
+  [
+    "provider_unavailable",
+    { en: "Provider unavailable", ru: "Провайдер недоступен" },
+  ],
+  [
+    "admission_deadline",
+    { en: "Request could not start in time", ru: "Запрос не успел начаться" },
+  ],
+  [
+    "http_slot_deadline",
+    {
+      en: "No HTTP slot freed up in time",
+      ru: "Слот HTTP не освободился вовремя",
+    },
+  ],
+  [
+    "rate_limit_deadline",
+    {
+      en: "Timed out waiting for the rate limit",
+      ru: "Истекло время ожидания лимита частоты",
+    },
+  ],
+  [
+    "http_deadline",
+    { en: "HTTP request timed out", ru: "Истекло время HTTP-запроса" },
+  ],
+  [
+    "http_status",
+    { en: "Provider HTTP error", ru: "Ошибка HTTP у провайдера" },
+  ],
+  ["inputs_changed", { en: "Inputs changed", ru: "Входные данные изменились" }],
+  ["resource_busy", { en: "Resource is busy", ru: "Ресурс занят" }],
+  [
+    "dependency_pending",
+    {
+      en: "Required work is not finished",
+      ru: "Нужная задача ещё не завершена",
+    },
+  ],
+  [
+    "provider_result_missing",
+    { en: "No result found", ru: "Результат не найден" },
+  ],
+  [
+    "provider_result_replaced",
+    { en: "Provider reports a replacement", ru: "Провайдер сообщил о замене" },
+  ],
+  [
+    "retry_window_expired",
+    { en: "Retry window expired", ru: "Истекло окно повторных попыток" },
+  ],
+  ["invalid_response", { en: "Invalid response", ru: "Некорректный ответ" }],
+  ["empty_response", { en: "Empty response", ru: "Пустой ответ" }],
   [
     "worker_panic",
     { en: "Worker stopped unexpectedly", ru: "Воркер аварийно завершился" },
@@ -44,8 +108,25 @@ const deliveryReasonLabels = new Map<string, LocalizedText>([
   ],
 ]);
 
-function deliveryReasonLabel(reason: string | undefined, locale: Locale) {
-  return (deliveryReasonLabels.get(reason ?? "") ??
+export function deliveryReasonLabel(
+  {
+    deliveryReason,
+    deliveryHTTPStatus,
+  }: Pick<OperationsScreenRow, "deliveryReason" | "deliveryHTTPStatus">,
+  locale: Locale,
+) {
+  if (
+    deliveryReason === "http_status" &&
+    deliveryHTTPStatus != null &&
+    Number.isInteger(deliveryHTTPStatus) &&
+    deliveryHTTPStatus >= 100 &&
+    deliveryHTTPStatus <= 599
+  ) {
+    return locale === "ru"
+      ? `Провайдер вернул HTTP ${deliveryHTTPStatus}`
+      : `Provider returned HTTP ${deliveryHTTPStatus}`;
+  }
+  return (deliveryReasonLabels.get(deliveryReason ?? "") ??
     deliveryReasonLabels.get("reason_unknown"))?.[locale];
 }
 
@@ -370,7 +451,7 @@ export function presentOperationRow(
   const stage =
     displayState === "waiting_retry" ||
     (displayState === "unconfirmed" && row.deliveryReason)
-      ? deliveryReasonLabel(row.deliveryReason, locale)
+      ? deliveryReasonLabel(row, locale)
       : operationDisplayDetail(row, displayState, locale);
   const failed = row.state === "failed";
   const failureText =
@@ -379,7 +460,7 @@ export function presentOperationRow(
         ? "Откройте релиз и проверьте обложку. При необходимости обновите её и запустите публикацию вручную."
         : "Open the release and check its cover. If needed, update it and publish manually."
       : [row.safeError, row.providerFailure].filter(Boolean).join(" ") ||
-        deliveryReasonLabel(row.deliveryReason, locale);
+        deliveryReasonLabel(row, locale);
   return {
     id: row.id,
     target: operationTargetLabel(row, locale),

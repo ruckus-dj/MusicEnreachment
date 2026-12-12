@@ -88,31 +88,41 @@ func CaptureMatchingLayoutTargetTx(ctx context.Context, tx bun.Tx, groupID uuid.
 // order. The shared tools gate prevents settings writers from changing the
 // threshold, including inserting its first row.
 func lockAndCaptureMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, policyVersion string, saved *automaticArtistTargetCapture) (matchingLayoutTargetEvidence, []IncomingGroupingCapture, error) {
+	return readMatchingLayoutTarget(ctx, tx, groupID, policyVersion, saved, true)
+}
+
+func readMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, policyVersion string, saved *automaticArtistTargetCapture, locking bool) (matchingLayoutTargetEvidence, []IncomingGroupingCapture, error) {
 	var evidence matchingLayoutTargetEvidence
 	if groupID == uuid.Nil || strings.TrimSpace(policyVersion) == "" {
 		return evidence, nil, fmt.Errorf("lock matching layout target: group and policy version are required")
 	}
-	if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
-		return evidence, nil, err
+	if locking {
+		if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
+			return evidence, nil, err
+		}
+		if err := lockMatchingGroupSourceEvidence(ctx, tx, groupID); err != nil {
+			return evidence, nil, fmt.Errorf("lock matching layout target: lock source mutation gate: %w", err)
+		}
+		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
+			return evidence, nil, fmt.Errorf("lock matching layout target: lock settings gate: %w", err)
+		}
 	}
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-		return evidence, nil, fmt.Errorf("lock matching layout target: lock source mutation gate: %w", err)
-	}
-	if err := lockToolsMoveGateShared(ctx, tx); err != nil {
-		return evidence, nil, fmt.Errorf("lock matching layout target: lock settings gate: %w", err)
-	}
-	pairThreshold, err := matchingLayoutTargetPairThreshold(ctx, tx)
+	pairThreshold, err := readMatchingLayoutPairThreshold(ctx, tx, locking)
 	if err != nil {
 		return evidence, nil, err
 	}
-	if err := lockMatchingLayoutTargetRoots(ctx, tx, groupID); err != nil {
-		return evidence, nil, err
+	lockClause := ""
+	if locking {
+		if err := lockMatchingLayoutTargetRoots(ctx, tx, groupID); err != nil {
+			return evidence, nil, err
+		}
+		lockClause = ` FOR SHARE`
 	}
 	var grouping struct {
 		Revision     int64 `bun:"revision"`
 		NeedsRefresh bool  `bun:"needs_refresh"`
 	}
-	if err := tx.NewRaw(`SELECT revision,needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR SHARE`).
+	if err := tx.NewRaw(`SELECT revision,needs_refresh FROM incoming_grouping_state WHERE singleton=true`+lockClause).
 		Scan(ctx, &grouping.Revision, &grouping.NeedsRefresh); err != nil {
 		return evidence, nil, fmt.Errorf("lock matching layout target: read grouping state: %w", err)
 	}
@@ -122,14 +132,24 @@ func lockAndCaptureMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID 
 	var group struct {
 		Revision string `bun:"revision"`
 	}
-	if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR SHARE`, groupID).
+	if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=?`+lockClause, groupID).
 		Scan(ctx, &group.Revision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return evidence, nil, fmt.Errorf("lock matching layout target: group is not current: %w", ErrIncomingMatchConflict)
 		}
 		return evidence, nil, fmt.Errorf("lock matching layout target: read group: %w", err)
 	}
-	authorityRevision, err := requireAutomaticMatchingAuthority(ctx, tx, groupID)
+	var authorityRevision int64
+	if locking {
+		authorityRevision, err = requireAutomaticMatchingAuthority(ctx, tx, groupID)
+	} else {
+		var authority IncomingGroupMatchingAuthority
+		authority, err = readIncomingGroupMatchingAuthority(ctx, tx, groupID, false)
+		if err == nil && authority.Mode != "automatic" {
+			err = ErrIncomingMatchConflict
+		}
+		authorityRevision = authority.Revision
+	}
 	if err != nil {
 		return evidence, nil, fmt.Errorf("lock matching layout target: require automatic authority: %w", err)
 	}
@@ -157,7 +177,7 @@ func lockAndCaptureMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID 
 			return evidence, nil, fmt.Errorf("read matching layout ready count: %w", err)
 		}
 	}
-	target, err := captureAutomaticArtistTarget(ctx, tx, groupID, group.Revision, authorityRevision, members, readyCount)
+	target, err := readAutomaticArtistTarget(ctx, tx, groupID, group.Revision, authorityRevision, members, readyCount, locking)
 	if err != nil {
 		return evidence, nil, err
 	}
@@ -195,6 +215,10 @@ func buildMatchingLayoutTargetEvidence(target automaticArtistTargetCapture, grou
 // policy and the independently authorized group. The source and settings locks
 // stay held until the caller commits or rolls back.
 func RecheckMatchingLayoutTargetTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, policyVersion string, expected json.RawMessage) ([]IncomingGroupingCapture, error) {
+	return recheckMatchingLayoutTarget(ctx, tx, groupID, policyVersion, expected, true)
+}
+
+func recheckMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, policyVersion string, expected json.RawMessage, locking bool) ([]IncomingGroupingCapture, error) {
 	expectedCanonical, err := canonicalMatchingJSON(expected)
 	if err != nil {
 		return nil, fmt.Errorf("recheck matching layout target: canonicalize evidence: %w", err)
@@ -206,7 +230,7 @@ func RecheckMatchingLayoutTargetTx(ctx context.Context, tx bun.Tx, groupID uuid.
 	if err := json.Unmarshal(expectedCanonical, &stored); err != nil {
 		return nil, err
 	}
-	current, readyCaptures, err := lockAndCaptureMatchingLayoutTarget(ctx, tx, groupID, policyVersion, &stored.Target)
+	current, readyCaptures, err := readMatchingLayoutTarget(ctx, tx, groupID, policyVersion, &stored.Target, locking)
 	if err != nil {
 		return nil, err
 	}

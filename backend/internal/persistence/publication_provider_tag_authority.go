@@ -38,6 +38,9 @@ func validatePublicationProviderTagAuthorityTx(ctx context.Context, tx bun.Tx, r
 	if snapshot.Source.ID != provider.ProviderSourceID {
 		return fmt.Errorf("validate provider-tag authority: accepted evidence or protection changed: %w", ErrPublicationAdmissionConflict)
 	}
+	if provider.ReleaseKey != "" && (snapshot.Release.ProviderKey != provider.ReleaseKey || snapshot.Position.ID.String() != provider.TrackKey) {
+		return fmt.Errorf("validate provider-tag authority: accepted target binding changed: %w", ErrPublicationAdmissionConflict)
+	}
 	if provider.Refresh == nil {
 		if snapshot.Digest != provider.AuthorityRevision ||
 			!sameProviderNotices(projection.Notices, provider.Notices) ||
@@ -99,7 +102,7 @@ func lockProviderTagDeliveryAuthorityForLoad(ctx context.Context, tx bun.Tx, gua
 		ReleaseID   uuid.UUID `bun:"release_id,type:uuid"`
 		HasPrepared bool      `bun:"has_prepared"`
 	}
-	err := tx.NewRaw(`SELECT attempt.frozen_inputs::text AS frozen, position.release_id,
+	err := tx.NewRaw(`SELECT COALESCE(attempt.execution_start->'inputs',attempt.frozen_inputs)::text AS frozen, position.release_id,
 		attempt.prepared_candidate IS NOT NULL AS has_prepared
 		FROM track_publication_attempt attempt
 		JOIN release_track position ON position.id=attempt.position_id

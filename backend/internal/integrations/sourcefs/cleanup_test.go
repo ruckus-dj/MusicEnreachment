@@ -31,7 +31,7 @@ func TestCleanerRemovesOnlyRegisteredArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, stagedTestWitness(t, artifact))
 	if err != nil || outcome != CleanupDeleted {
 		t.Fatalf("RemoveRegistered() = (%v, %v), want (%v, nil)", outcome, err, CleanupDeleted)
 	}
@@ -41,7 +41,7 @@ func TestCleanerRemovesOnlyRegisteredArtifact(t *testing.T) {
 	if info, err := os.Stat(filepath.Dir(artifact)); err != nil || !info.IsDir() {
 		t.Fatalf("artifact parent was pruned: stat = (%v, %v)", info, err)
 	}
-	outcome, err = NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err = NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
 	if err != nil || outcome != CleanupMissing {
 		t.Fatalf("second RemoveRegistered() = (%v, %v), want (%v, nil)", outcome, err, CleanupMissing)
 	}
@@ -49,11 +49,11 @@ func TestCleanerRemovesOnlyRegisteredArtifact(t *testing.T) {
 
 func TestCleanerDistinguishesMissingStagingFromMissingOutputRoot(t *testing.T) {
 	root := cleanupTempDir(t)
-	outcome, err := NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
 	if err != nil || outcome != CleanupMissing {
 		t.Fatalf("missing artifact = (%v, %v), want (%v, nil)", outcome, err, CleanupMissing)
 	}
-	_, err = NewCleaner().RemoveRegistered(context.Background(), filepath.Join(root, "missing-root"), cleanupArtifactPath)
+	_, err = NewCleaner().RemoveRegisteredWitness(context.Background(), filepath.Join(root, "missing-root"), cleanupArtifactPath, nil)
 	if err == nil {
 		t.Fatal("missing output root was reported as a missing artifact")
 	}
@@ -75,18 +75,18 @@ func TestCleanerValidatesCanonicalPathBeforeFilesystemAccess(t *testing.T) {
 		cleanupArtifactPath + ".mp3 ",
 		cleanupArtifactPath + "..mp3",
 	} {
-		if _, err := NewCleaner().RemoveRegistered(cancelled, cleanupTempDir(t), path); !errors.Is(err, ErrInvalidPath) {
+		if _, err := NewCleaner().RemoveRegisteredWitness(cancelled, cleanupTempDir(t), path, nil); !errors.Is(err, ErrInvalidPath) {
 			t.Errorf("RemoveRegistered(%q) error = %v, want ErrInvalidPath", path, err)
 		}
 	}
-	if _, err := NewCleaner().RemoveRegistered(cancelled, cleanupTempDir(t), cleanupArtifactPath); !errors.Is(err, context.Canceled) {
+	if _, err := NewCleaner().RemoveRegisteredWitness(cancelled, cleanupTempDir(t), cleanupArtifactPath, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled cleanup error = %v, want context.Canceled", err)
 	}
 }
 
 func TestCleanerMissingStagingCreatesNothing(t *testing.T) {
 	root := cleanupTempDir(t)
-	outcome, err := NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
 	if err != nil || outcome != CleanupMissing {
 		t.Fatalf("RemoveRegistered() = (%v, %v), want (%v, nil)", outcome, err, CleanupMissing)
 	}
@@ -121,7 +121,7 @@ func TestCleanerRemovesArtifactAndPreservesForeignEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, stagedTestWitness(t, artifact))
 	if err != nil || outcome != CleanupDeleted {
 		t.Fatalf("RemoveRegistered() = (%v, %v), want (%v, nil)", outcome, err, CleanupDeleted)
 	}
@@ -134,6 +134,20 @@ func TestCleanerRemovesArtifactAndPreservesForeignEntries(t *testing.T) {
 	if got, err := os.ReadFile(foreign); err != nil || string(got) != "keep" {
 		t.Fatalf("foreign file after cleanup = %q, %v; want untouched", got, err)
 	}
+}
+
+func stagedTestWitness(t *testing.T, path string) *StagedFileWitness {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	witness, err := ReadStagedFileWitness(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &witness
 }
 
 // cleanupExpectedInfo takes the identity from an open staged-input handle, as a

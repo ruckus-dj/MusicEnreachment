@@ -171,6 +171,10 @@ func TestProviderFetchTTLWorkerRechecksAfterPermitPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
+	var holderPID int
+	if err := tx.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &holderPID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(18273645)`); err != nil {
 		t.Fatal(err)
 	}
@@ -180,12 +184,12 @@ func TestProviderFetchTTLWorkerRechecksAfterPermitPostgreSQL(t *testing.T) {
 			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: raw, Graph: graph, ReleaseURLRelationsIncluded: true,
 		})
 	}()
+	var acceptancePID int
 	for {
-		var blocked bool
-		if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%UPDATE provider_source_entity%')`).Scan(ctx, &blocked); err != nil {
+		if err := db.NewRaw(`SELECT COALESCE((SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND ? = ANY(pg_blocking_pids(pid)) AND query LIKE '%UPDATE provider_source_entity%' LIMIT 1), 0)`, holderPID).Scan(ctx, &acceptancePID); err != nil {
 			t.Fatal(err)
 		}
-		if blocked {
+		if acceptancePID != 0 {
 			break
 		}
 		select {
@@ -199,7 +203,7 @@ func TestProviderFetchTTLWorkerRechecksAfterPermitPostgreSQL(t *testing.T) {
 	go func() { done <- deliver(admission.Operation) }()
 	for {
 		var blocked bool
-		if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FOR UPDATE OF s%')`).Scan(ctx, &blocked); err != nil {
+		if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND ? = ANY(pg_blocking_pids(pid)))`, acceptancePID).Scan(ctx, &blocked); err != nil {
 			t.Fatal(err)
 		}
 		if blocked {

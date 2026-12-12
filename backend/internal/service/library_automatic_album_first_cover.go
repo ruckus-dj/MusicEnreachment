@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 type automaticFirstCoverRepository interface {
@@ -185,13 +184,6 @@ func (service *ProviderArtwork) selectAutomaticFirstProviderCover(ctx context.Co
 	if err := ensurePublicationCoverDerivative(ctx, service.derivatives, front.Data); err != nil {
 		return err
 	}
-	if service.acquisition != nil && service.acquisition.coordinator != nil {
-		unlock, err := service.acquisition.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-		if err != nil {
-			return err
-		}
-		defer unlock()
-	}
 	return writer.SelectAutomaticFirstCover(ctx, releaseID, editionID, cover.Revision, front.Data, *front.MIME)
 }
 
@@ -230,13 +222,6 @@ func (service *ProviderArtwork) acquireAutomaticFirstSavedCover(ctx context.Cont
 		}
 	} else if err := ensurePublicationCoverDerivative(ctx, service.derivatives, ranked.Data); err != nil {
 		return err
-	}
-	if service.acquisition != nil && service.acquisition.coordinator != nil {
-		unlock, err := service.acquisition.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-		if err != nil {
-			return err
-		}
-		defer unlock()
 	}
 	decision := persistence.AutomaticSourceCoverDecision{
 		Version: 1, EditionMBID: editionID, CandidateSetSHA256: persistence.ReleaseCoverCandidateSetSHA256(candidates.Candidates), MetadataResultID: ranked.CandidateID,

@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,8 +12,116 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
+
+func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, f, repo, guard, operationID, itemID, _ := setupStartedCleanupRemovalWithDatabase(t, db, uuid.NewString())
+	other, _, variant := publicationSourceCleanupReadyFixtureWithDatabase(t, db, uuid.NewString())
+	// Use different locations, works, and variants on the same root. An
+	// unlink must not reserve its root or the output epoch exclusively.
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		location, work := uuid.New(), uuid.New()
+		if _, err := tx.NewRaw(`INSERT INTO source_location
+			(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
+			SELECT ?,o.source_root_id,'other.flac',l.size_bytes,l.mtime,1,'audio',l.media_variant_id
+			FROM source_cleanup_owner o CROSS JOIN source_location l
+			WHERE o.operation_id=? AND l.media_variant_id=?`, location, operationID, variant).Exec(ctx); err != nil {
+			return err
+		}
+		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work
+			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
+			SELECT ?,l.id,r.id,r.configured_path,r.inventory_path,l.relative_path,l.size_bytes,l.mtime,false,?,l.id
+			FROM source_location l JOIN source_root r ON r.id=l.source_root_id WHERE l.id=?`, work, other.guard.OperationID, location).Exec(ctx); err != nil {
+			return err
+		}
+		if _, err := tx.NewRaw(`DELETE FROM source_work_variant_identity WHERE media_variant_id=?`, variant).Exec(ctx); err != nil {
+			return err
+		}
+		_, err := tx.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, work, variant).Exec(ctx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		outcome PublicationSourceCleanupRemovalOutcome
+		err     error
+	}
+	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan result, 1)
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	go func() {
+		outcome, err := repo.RemovePublicationSourceCleanupItem(runCtx, guard, itemID, func(ctx context.Context, _ PublicationSourceCleanupRemovalRequest) error {
+			close(entered)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		finished <- result{outcome, err}
+	}()
+	defer unblock()
+	select {
+	case <-entered:
+	case got := <-finished:
+		t.Fatalf("first unlink never entered: %v, %v", got.outcome, got.err)
+	case <-runCtx.Done():
+		t.Fatal(runCtx.Err())
+	}
+
+	// A second invocation against the same source cannot run while the first
+	// callback still has authority.
+	blockedCtx, stopBlocked := context.WithTimeout(runCtx, 250*time.Millisecond)
+	outcome, err := repo.RemovePublicationSourceCleanupItem(blockedCtx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) error {
+		t.Error("overlapping same-source callback entered")
+		return nil
+	})
+	stopBlocked()
+	if outcome != PublicationSourceCleanupRemovalBlocked || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("overlapping same-source removal = %v, %v", outcome, err)
+	}
+	// Adding a position for an existing borrower track needs no new source
+	// link, but must still wait for the in-flight unlink authorization.
+	borrowerCtx, stopBorrower := context.WithTimeout(runCtx, 250*time.Millisecond)
+	_, err = db.NewRaw(`INSERT INTO release_track(release_id,position,track_id,medium)
+		SELECT release_id,position+1000,track_id,medium FROM release_track WHERE id=?`,
+		guard.PositionID).Exec(borrowerCtx)
+	stopBorrower()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late borrower insert did not wait for unlink: %v", err)
+	}
+
+	otherGuard, otherOperation := admitAndClaimReadySourceCleanup(t, runCtx, other, repo)
+	if started, err := repo.StartPublicationSourceCleanupExecution(runCtx, otherGuard); !started || err != nil {
+		t.Fatalf("unrelated cleanup start = %v, %v", started, err)
+	}
+	otherItem := mustCleanupItemID(t, runCtx, other, otherOperation)
+	outcome, err = repo.RemovePublicationSourceCleanupItem(runCtx, otherGuard, otherItem, func(context.Context, PublicationSourceCleanupRemovalRequest) error { return nil })
+	if outcome != PublicationSourceCleanupRemovalCompleted || err != nil {
+		t.Fatalf("unrelated unlink = %v, %v", outcome, err)
+	}
+	if settled, err := repo.SettlePublicationSourceCleanup(runCtx, otherGuard); !settled || err != nil {
+		t.Fatalf("unrelated settlement = %v, %v", settled, err)
+	}
+	unblock()
+	select {
+	case got := <-finished:
+		if got.outcome != PublicationSourceCleanupRemovalCompleted || got.err != nil {
+			t.Fatalf("first unlink = %v, %v", got.outcome, got.err)
+		}
+	case <-runCtx.Done():
+		t.Fatal(runCtx.Err())
+	}
+	assertCleanupRemovalRetained(t, runCtx, f, operationID)
+}
 
 func setupStartedCleanupRemoval(t *testing.T) (context.Context, publicationExecutionFixture, *SetupManagerRepository, PublicationSourceCleanupDeliveryGuard, uuid.UUID, uuid.UUID, PublicationSourceCleanupRemovalRequest) {
 	t.Helper()

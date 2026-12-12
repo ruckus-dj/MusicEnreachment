@@ -477,6 +477,7 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	}
 
 	sourceByKey := make(map[matchingLocalRecheckSourceIdentity]matchingLocalMaterializedSource, len(input.Sources))
+	var variantIDs []uuid.UUID
 	for _, source := range input.Sources {
 		if source.FileMemberID == uuid.Nil || source.MediaVariantID == uuid.Nil || source.ProviderTrackID == uuid.Nil ||
 			source.LocalTrackID == uuid.Nil || source.ReleaseTrackID == uuid.Nil || source.TrackSourceID == uuid.Nil {
@@ -487,6 +488,10 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 			return uuid.Nil, errors.New("create Local recheck: materialized sources are ambiguous")
 		}
 		sourceByKey[key] = source
+		variantIDs = append(variantIDs, source.MediaVariantID)
+	}
+	if err := lockNewMatchingLocalRecheckHolds(ctx, tx, variantIDs); err != nil {
+		return uuid.Nil, err
 	}
 
 	locationIDs := make([]uuid.UUID, 0, len(input.Captures))
@@ -642,6 +647,25 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	return recheckID, nil
 }
 
+// matching_local_recheck_source has no FK to media_variant. Pin the variants
+// explicitly before validating and recording a new hold so an automatic
+// MusicBrainz merge cannot observe its absence and then race this insert.
+func lockNewMatchingLocalRecheckHolds(ctx context.Context, tx bun.Tx, variantIDs []uuid.UUID) error {
+	distinct := make(map[uuid.UUID]struct{}, len(variantIDs))
+	for _, id := range variantIDs {
+		distinct[id] = struct{}{}
+	}
+	var locked []uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM media_variant WHERE id=ANY(?::uuid[])
+		ORDER BY source_sha256 NULLS LAST,id FOR KEY SHARE NOWAIT`, uuidArray(variantIDs)).Scan(ctx, &locked); err != nil {
+		return fmt.Errorf("create Local recheck: fence source holds: %w", mapMatchingLocalCatalogLockError(err))
+	}
+	if len(locked) != len(distinct) {
+		return fmt.Errorf("create Local recheck: hold variant disappeared: %w", ErrIncomingMatchConflict)
+	}
+	return nil
+}
+
 func validateMatchingLocalRecheckReleaseBinding(ctx context.Context, tx bun.Tx, providerReleaseID, localReleaseID uuid.UUID) error {
 	var boundReleaseID uuid.UUID
 	err := tx.NewRaw(`SELECT local_release_id FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`,
@@ -663,6 +687,10 @@ func validateMatchingLocalRecheckReleaseBinding(ctx context.Context, tx bun.Tx, 
 // manual provider binding: manual Local edition creation must not hide the
 // automatic association this recheck owns.
 func validateMatchingLocalRecheckSourceBinding(ctx context.Context, tx bun.Tx, providerReleaseID, localReleaseID uuid.UUID, source matchingLocalMaterializedSource) (matchingLocalRecheckValidatedSource, error) {
+	return readMatchingLocalRecheckSourceBinding(ctx, tx, providerReleaseID, localReleaseID, source, true)
+}
+
+func readMatchingLocalRecheckSourceBinding(ctx context.Context, tx bun.Tx, providerReleaseID, localReleaseID uuid.UUID, source matchingLocalMaterializedSource, locking bool) (matchingLocalRecheckValidatedSource, error) {
 	result := matchingLocalRecheckValidatedSource{
 		providerTrackID: source.ProviderTrackID,
 		releaseTrackID:  source.ReleaseTrackID,
@@ -727,8 +755,12 @@ func validateMatchingLocalRecheckSourceBinding(ctx context.Context, tx bun.Tx, p
 		PolicyVersion          *string    `bun:"policy_version"`
 		SourceMetadataResultID *uuid.UUID `bun:"source_metadata_result_id"`
 	}
-	err = tx.NewRaw(`SELECT track_id,media_variant_id,selected,compatible,decision_method,policy_version,source_metadata_result_id
-		FROM track_source WHERE id=? FOR UPDATE`, source.TrackSourceID).Scan(ctx, &association)
+	query := `SELECT track_id,media_variant_id,selected,compatible,decision_method,policy_version,source_metadata_result_id
+		FROM track_source WHERE id=?`
+	if locking {
+		query += ` FOR UPDATE`
+	}
+	err = tx.NewRaw(query, source.TrackSourceID).Scan(ctx, &association)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, fmt.Errorf("create Local recheck: track source association is missing: %w", ErrIncomingMatchConflict)
 	}

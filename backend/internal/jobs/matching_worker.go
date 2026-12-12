@@ -81,8 +81,10 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	case persistence.MatchingDeliveryObsolete:
 		worker.operations.Notify(operation.ID)
 		return nil
-	case persistence.MatchingDeliveryBusy, persistence.MatchingDeliveryGroupingDirty:
-		return river.JobSnooze(time.Second)
+	case persistence.MatchingDeliveryBusy:
+		return snoozeDelivery(time.Second, errDeliveryResourceBusy)
+	case persistence.MatchingDeliveryGroupingDirty:
+		return snoozeDelivery(time.Second, service.ErrMatchingGroupingDirty)
 	case persistence.MatchingDeliveryClaimed:
 	default:
 		return fmt.Errorf("matching delivery claim outcome is invalid")
@@ -200,7 +202,8 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			case len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict):
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case errors.Is(err, service.ErrInvalidMatchingAcquisitionResponse):
-				slog.WarnContext(ctx, "accepted matching acquisition response is invalid", "operation", operation.ID, "cause", err)
+				slog.WarnContext(ctx, "accepted matching acquisition response is invalid", "operation_id", operation.ID,
+					"job_id", job.ID, "attempt", job.Attempt, "stage", "matching", "reason", "invalid_response")
 				safeError = "The accepted provider response is invalid for matching."
 			default:
 				return err
@@ -327,7 +330,7 @@ func (worker *MatchingEvaluationWorker) snoozeDirtyGrouping(ctx context.Context,
 	if err != nil || !released {
 		return err
 	}
-	return river.JobSnooze(time.Second)
+	return snoozeDelivery(time.Second, service.ErrMatchingGroupingDirty)
 }
 
 func manualRevisionMatches(left, right *string) bool {

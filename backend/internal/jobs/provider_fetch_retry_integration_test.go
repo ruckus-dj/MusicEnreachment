@@ -191,6 +191,20 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 						outcome != "" || wakes != 0 {
 						t.Fatalf("retry settled or leaked the operation: err=%v op=%+v outcome=%q wakes=%d", err, current, outcome, wakes)
 					}
+					wantReason, wantHTTP := "http_status", status
+					switch status {
+					case 0:
+						wantReason, wantHTTP = "http_deadline", 0
+					case cooling:
+						wantReason, wantHTTP = "provider_cooldown", 0
+					}
+					if reason, httpStatus := service.ProviderRetryDiagnostic(err); reason != wantReason || httpStatus != wantHTTP {
+						t.Fatalf("provider retry diagnostic = %q, HTTP %d; want %q, HTTP %d", reason, httpStatus, wantReason, wantHTTP)
+					}
+					if reason, safeErr := safeDeliveryError(ctx, err); reason != wantReason || safeErr == nil ||
+						strings.Contains(safeErr.Error(), secret) || errors.As(safeErr, &snooze) != isSnooze {
+						t.Fatalf("River retry diagnostic = %q, %v; want %q (snooze=%v)", reason, safeErr, wantReason, isSnooze)
+					}
 					if isSnooze {
 						if snooze.Duration <= musicbrainz.RequestTimeout ||
 							(tt.retryAfter == time.Hour && snooze.Duration > 2*time.Minute) ||

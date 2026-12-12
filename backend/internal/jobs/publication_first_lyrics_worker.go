@@ -32,7 +32,7 @@ func (worker *AutomaticAlbumFirstLyricsWorker) Work(ctx context.Context, job *ri
 		errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) ||
 		errors.Is(err, persistence.ErrPublicationAlbumDeliveryStale) ||
 		errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh)) {
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
 	if err != nil && !errors.Is(ctx.Err(), context.Canceled) && job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts {
 		settlement, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -40,7 +40,7 @@ func (worker *AutomaticAlbumFirstLyricsWorker) Work(ctx context.Context, job *ri
 		if settleErr := worker.preparer.ExhaustAutomaticAlbumFirstLyrics(settlement, job.Args, execution); settleErr != nil {
 			// Do not consume the last delivery until terminal evidence and its
 			// wake are durable.
-			return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+			return snoozeDelivery(publicationAutoAlbumTransientSnooze, settleErr)
 		}
 	}
 	return err

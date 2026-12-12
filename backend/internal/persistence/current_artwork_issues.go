@@ -122,20 +122,21 @@ AND NOT EXISTS (
 	SELECT 1 FROM publication_automatic_album album
 	JOIN publication_namespace_state namespace ON namespace.singleton AND namespace.output_epoch=album.output_epoch
 	JOIN app_setting setting ON setting.setting_name='publication_auto_complete_albums' AND setting.setting_value='true'
-	CROSS JOIN LATERAL (SELECT album.scope->0->'first_cover_demand' AS payload) demand
-	JOIN river_job job ON job.id=CASE WHEN pg_input_is_valid(demand.payload->>'job_id','bigint')
-		THEN (demand.payload->>'job_id')::bigint END
+	JOIN publication_automatic_album_cover_demand demand ON demand.apply_operation_id=album.apply_operation_id
+		AND demand.album_delivery=album.album_delivery
+	JOIN river_job job ON job.id=demand.job_id
 	WHERE album.release_id=issue.release_id
-		AND demand.payload->>'edition_id'=issue.edition_id
-		AND NOT (demand.payload @> '{"exhausted":true}'::jsonb)
+		AND demand.edition_id::text=issue.edition_id
+		AND NOT demand.exhausted
 		AND job.kind='automatic_album_first_cover_v1' AND job.queue='` + LibraryReleaseCoversQueue + `'
 		AND job.state IN ('available','pending','retryable','running','scheduled')
 		AND GREATEST(job.created_at,job.attempted_at)>issue.failed_at
 		AND job.args->>'apply_operation_id'=album.apply_operation_id::text
 		AND job.args->>'delivery'=album.album_delivery::text
 		AND job.args->>'release_id'=album.release_id::text
-		AND job.args->>'edition_id'=demand.payload->>'edition_id'
-		AND job.args->>'position_id'=demand.payload->>'position_id'
+		AND job.args->>'edition_id'=demand.edition_id::text
+		AND job.args->>'position_id'=demand.position_id::text
+		AND COALESCE(job.args->'fallback','false'::jsonb)=to_jsonb(demand.fallback)
 		AND (
 			(album.local_layout IS NULL AND EXISTS (
 				SELECT 1 FROM matching_apply_receipt receipt
@@ -176,9 +177,10 @@ AND NOT EXISTS (
 		AND EXISTS (
 			SELECT 1 FROM release_track position
 			CROSS JOIN LATERAL jsonb_array_elements(album.scope) slot
-			WHERE position.release_id=album.release_id AND position.id::text=demand.payload->>'position_id'
+			WHERE position.release_id=album.release_id AND position.id=demand.position_id
 				AND slot->>'position_id'=position.id::text
 				AND jsonb_path_exists(slot,'$.work_ids[0]')
-				AND NOT (slot @> '{"prerequisites":{"current_data":true,"done":true}}'::jsonb)
+				AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+					WHERE p.apply_operation_id=album.apply_operation_id AND p.position_id=position.id AND p.done)
 		)
 )`

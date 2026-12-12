@@ -46,6 +46,9 @@ interface OperationsPipelineCopy {
   poolReady: (ready: number) => string;
   runningCount: (count: number) => string;
   operationId: (id: string) => string;
+  scheduledRetries: (count: number) => string;
+  recentDeliveryFailures: (count: number) => string;
+  backgroundTask: string;
   providerState: Record<OperationsPipelineProviderState, string>;
   subprocessUsage: (busy: number, limit: number) => string;
   runAttempt: (attempt: number) => string;
@@ -88,6 +91,11 @@ export const operationsPipelineCopy = {
     poolReady: (ready) => `${formatNumber("en", ready)} ready`,
     runningCount: (count) => `${formatNumber("en", count)} running`,
     operationId: (id) => `Operation ${id}`,
+    scheduledRetries: (count) =>
+      `Scheduled retries (${formatNumber("en", count)})`,
+    recentDeliveryFailures: (count) =>
+      `Recent background failures (${formatNumber("en", count)})`,
+    backgroundTask: "Background task",
     providerState: {
       reading_cache: "Reading cache",
       waiting_http_slot: "Waiting for an HTTP slot",
@@ -144,6 +152,11 @@ export const operationsPipelineCopy = {
     poolReady: (ready) => `${formatNumber("ru", ready)} готово`,
     runningCount: (count) => `${formatNumber("ru", count)} выполняется`,
     operationId: (id) => `Операция ${id}`,
+    scheduledRetries: (count) =>
+      `Запланированные повторы (${formatNumber("ru", count)})`,
+    recentDeliveryFailures: (count) =>
+      `Недавние фоновые сбои (${formatNumber("ru", count)})`,
+    backgroundTask: "Фоновая задача",
     providerState: {
       reading_cache: "Чтение кеша",
       waiting_http_slot: "Ожидание слота HTTP",
@@ -225,6 +238,42 @@ const stageLabels: Record<string, LocalizedText> = {
 };
 
 const operationKinds: Record<string, LocalizedText> = operationKindLabels.kinds;
+
+const executionStages: Record<string, LocalizedText> = {
+  reading_state: {
+    en: "Reading current state",
+    ru: "Чтение актуального состояния",
+  },
+  scanning_source: {
+    en: "Scanning source folders",
+    ru: "Обход папок источника",
+  },
+  analyzing_source: {
+    en: "Analyzing source file",
+    ru: "Анализ исходного файла",
+  },
+  preparing_file: { en: "Preparing file", ru: "Подготовка файла" },
+  installing_file: { en: "Installing file", ru: "Установка файла" },
+  cleaning_up: { en: "Cleaning up", ru: "Очистка файлов" },
+  installing_tool: { en: "Installing tool", ru: "Установка инструмента" },
+  moving_tools: { en: "Moving tools", ru: "Перенос инструментов" },
+  matching: { en: "Matching", ru: "Сопоставление" },
+  dispatching: {
+    en: "Checking work readiness",
+    ru: "Проверка готовности задач",
+  },
+  preparing_assets: {
+    en: "Preparing cover or lyrics",
+    ru: "Подготовка обложки или текста",
+  },
+};
+
+export function operationsPipelineExecutionStageLabel(
+  locale: Locale,
+  stage: string,
+) {
+  return executionStages[stage]?.[locale];
+}
 
 const jobKindLabels: Record<string, LocalizedText> = {
   bootstrap: { en: "Startup", ru: "Запуск" },

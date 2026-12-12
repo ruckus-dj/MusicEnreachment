@@ -382,6 +382,25 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       },
     ],
     subprocesses: { busy: 1, limit: 4 },
+    scheduledRetries: [
+      {
+        id: 8,
+        kind: "library_edition_artwork_v1",
+        attempt: 2,
+        deliveryReason: "http_status",
+        deliveryHTTPStatus: 503,
+        at: "2026-11-30T19:44:00Z",
+      },
+    ],
+    recentDeliveryFailures: [
+      {
+        id: 5,
+        kind: "library_artist_photo_v1",
+        attempt: 5,
+        deliveryReason: "network_error",
+        at: settledAt,
+      },
+    ],
     runs: [
       {
         scanId: activeScanId,

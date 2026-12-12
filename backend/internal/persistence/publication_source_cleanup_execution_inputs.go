@@ -79,8 +79,11 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return false, fmt.Errorf("validate publication source cleanup inputs: acquire output gate: %w", err)
 	}
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-		return false, fmt.Errorf("validate publication source cleanup inputs: lock source mutations: %w", err)
+	if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
+		return false, fmt.Errorf("validate publication source cleanup inputs: lock cleanup policy: %w", err)
+	}
+	if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+		return false, fmt.Errorf("validate publication source cleanup inputs: lock source mutation compatibility: %w", err)
 	}
 	// Discover candidate identities before taking row locks. The values are only
 	// used to establish deterministic lock order; every fact is read again below.
@@ -128,13 +131,15 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 		return false, fmt.Errorf("validate publication source cleanup inputs: lock source identities: %w", err)
 	}
 	var epoch uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+	// Reset is the only epoch writer and is excluded by output admission.
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 		return false, fmt.Errorf("validate publication source cleanup inputs: read namespace epoch: %w", err)
 	}
 	if epoch != guard.Epoch {
 		return false, nil
 	}
-	if err := lockCleanupBorrowerPositions(ctx, tx, candidates); err != nil {
+	lockedPositions, err := lockCleanupBorrowerPositions(ctx, tx, guard.PositionID, candidates)
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -243,6 +248,9 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 	assessment.Candidates, err = filterHandledSourceCleanupCandidatesExcept(ctx, tx, assessment.Candidates, retainedIdentities)
 	if err != nil {
 		return false, err
+	}
+	if !cleanupCandidateScopeCovers(candidates, assessment.Candidates, lockedPositions) {
+		return false, nil
 	}
 	if assessment.Epoch != guard.Epoch || assessment.Generation == uuid.Nil || assessment.ValidatedAt == nil || assessment.ValidatedAt.IsZero() {
 		return false, nil

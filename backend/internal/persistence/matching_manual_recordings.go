@@ -57,7 +57,7 @@ func (repository *IncomingMatchCandidateRepository) MatchingManualRecordingData(
 			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 				return err
 			}
-			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			if err := lockMatchingGroupSourceEvidence(ctx, tx, groupID); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {

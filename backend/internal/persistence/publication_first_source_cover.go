@@ -81,23 +81,18 @@ func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context
 	}
 	digest := sha256.Sum256(data)
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return err
-		}
-		// Follow admission order without upgrading a SHARE lock on the
-		// selected-cover table, which this transaction writes.
-		for _, tables := range []string{
-			"provider_release,provider_local_release,local_release,media_metadata_result IN SHARE MODE",
-			"release_publication_cover IN ROW EXCLUSIVE MODE",
-			"release_track,track_source IN SHARE MODE",
-		} {
-			if _, err := tx.ExecContext(ctx, "LOCK TABLE "+tables); err != nil {
-				return fmt.Errorf("guard saved source cover ranking: %w", err)
-			}
 		}
 		writer := *repository
 		writer.db = tx
 		_, err := writer.mutateReleaseCover(ctx, releaseID, revision, func(tx bun.Tx, cover ReleaseCover) error {
+			if err := lockPublicationReleaseBinding(ctx, tx, releaseID); err != nil {
+				return fmt.Errorf("guard saved source cover edition: %w", err)
+			}
+			if err := lockPublicationReleaseCoverSources(ctx, tx, releaseID); err != nil {
+				return fmt.Errorf("guard saved source cover ranking: %w", err)
+			}
 			mbid, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, true)
 			if err != nil {
 				return err
@@ -223,4 +218,30 @@ func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context
 		})
 		return err
 	})
+}
+
+// The release parent fences a new placement, and the placement rows fence
+// deletion or reassignment. Each track parent and its current associations
+// similarly fence additions and changes to the complete candidate set.
+func lockPublicationReleaseCoverSources(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR SHARE NOWAIT`, releaseID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT track.id FROM local_track track
+		WHERE EXISTS(SELECT 1 FROM release_track position WHERE position.release_id=? AND position.track_id=track.id)
+		ORDER BY track.id FOR UPDATE OF track NOWAIT`, releaseID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT association.id FROM track_source association
+		WHERE EXISTS(SELECT 1 FROM release_track position WHERE position.release_id=? AND position.track_id=association.track_id)
+		ORDER BY association.id FOR SHARE OF association NOWAIT`, releaseID); err != nil {
+		return err
+	}
+	// Include results without covers: one could acquire a cover and enter the
+	// ranking without changing the existing source association.
+	_, err := tx.ExecContext(ctx, `SELECT result.id FROM media_metadata_result result
+		WHERE EXISTS(SELECT 1 FROM release_track position JOIN track_source association ON association.track_id=position.track_id
+			WHERE position.release_id=? AND association.source_metadata_result_id=result.id)
+		ORDER BY result.id FOR SHARE OF result NOWAIT`, releaseID)
+	return err
 }

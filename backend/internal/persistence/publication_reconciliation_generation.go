@@ -26,6 +26,12 @@ type PublicationReconciliationDirtyScope struct {
 func (repository *SetupManagerRepository) ResolvePublicationReconciliationContext(ctx context.Context, guard PendingPublicationUpdate) (*PublicationReconciliationContext, error) {
 	var result *PublicationReconciliationContext
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if guard.SupersededRefreshID != uuid.Nil {
+			released, err := releaseSupersededPublicationRefresh(ctx, tx, guard)
+			if err != nil || !released {
+				return err
+			}
+		}
 		current, err := lockPendingPublicationUpdate(ctx, tx, guard)
 		if err != nil || !current {
 			return err
@@ -88,9 +94,6 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationUn
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("acknowledge unpublished publication reconciliation: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("acknowledge unpublished publication reconciliation: lock source mutations: %w", err)
-		}
 		var epoch uuid.UUID
 		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
 			return fmt.Errorf("acknowledge unpublished publication reconciliation: lock output epoch: %w", err)
@@ -105,9 +108,9 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationUn
 		if actualRelease != releaseID {
 			return nil
 		}
-		// Admission and publication settlement take FOR UPDATE on this singleton
-		// before changing namespace ownership. Holding FOR SHARE serializes this
-		// absence proof with those domain mutations before locking the generation.
+		// CURRENT and the attempt can both be absent. The exact release_track
+		// row above is their shared anchor with admission and settlement; the
+		// epoch lock excludes wide namespace changes, not other positions.
 		var current, retained bool
 		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE position_id=?)`, guard.PositionID).Scan(ctx, &current); err != nil {
 			return fmt.Errorf("acknowledge unpublished publication reconciliation: recheck CURRENT: %w", err)

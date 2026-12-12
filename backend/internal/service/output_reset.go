@@ -47,7 +47,6 @@ func (s *OutputReset) acquirePublicationMutation(ctx context.Context) (func(), e
 	}
 	release, err := s.coordinator.Acquire(ctx, []publication.ResourceLock{
 		{Key: OutputResetResource, Mode: publication.Exclusive},
-		{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("acquire output reset publication resource: %w", err)

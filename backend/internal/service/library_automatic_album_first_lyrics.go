@@ -14,7 +14,7 @@ import (
 )
 
 type firstLyricsResultReader interface {
-	ReadPublicationFirstLyricsResult(context.Context, uuid.UUID, string) (*persistence.PublicationFirstLyricsResult, error)
+	ReadPublicationFirstLyricsResult(context.Context, uuid.UUID) (*persistence.PublicationFirstLyricsResult, error)
 }
 
 type firstLyricsRequestRepository interface {
@@ -56,7 +56,7 @@ type firstLyricsProviderRepository interface {
 	firstPublicationContextReader
 	firstLyricsResultReader
 	ReadAutomaticAlbumFirstLyricsRequest(context.Context, uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error)
-	SavePublicationFirstLyricsResult(context.Context, persistence.AutomaticAlbumFirstLyricsArgs, persistence.PublicationFirstLyricsResult, persistence.RiverInserter) error
+	SavePublicationFirstLyricsResult(context.Context, persistence.AutomaticAlbumFirstLyricsArgs, persistence.PublicationFirstLyricsWriteWitness, persistence.PublicationFirstLyricsResult, persistence.RiverInserter) error
 	ReleaseAutomaticAlbumFirstLyrics(context.Context, persistence.AutomaticAlbumFirstLyricsArgs, persistence.AutomaticAlbumJobExecution, persistence.RiverInserter) error
 	ExhaustAutomaticAlbumFirstLyrics(context.Context, persistence.AutomaticAlbumFirstLyricsArgs, persistence.AutomaticAlbumJobExecution, persistence.RiverInserter) error
 }
@@ -70,8 +70,8 @@ func (service *PublicationAssetPreparer) ExhaustAutomaticAlbumFirstLyrics(ctx co
 }
 
 // resolveAutomaticAlbumCurrentLyrics classifies local authority first, then
-// reads only the result for the exact provider query derived from this source.
-// A nonempty key with ready=false is an unmet lookup, not a no-lyrics answer.
+// reads the definitive provider result for the position. A nonempty key with
+// ready=false is an unmet lookup, not a no-lyrics answer.
 func (service *LibraryPublications) resolveAutomaticAlbumCurrentLyrics(
 	ctx context.Context, snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource, enabled bool,
 ) (lyrics persistence.PublicationPreparedLyrics, key string, ready bool, err error) {
@@ -84,7 +84,7 @@ func (service *LibraryPublications) resolveAutomaticAlbumCurrentLyrics(
 		return lyrics, "", false, nil
 	}
 	key = lookup.ExactLookupKey()
-	result, err := reader.ReadPublicationFirstLyricsResult(ctx, snapshot.Library.PositionID, key)
+	result, err := reader.ReadPublicationFirstLyricsResult(ctx, snapshot.Library.PositionID)
 	if err != nil || result == nil {
 		return lyrics, key, false, err
 	}
@@ -92,8 +92,8 @@ func (service *LibraryPublications) resolveAutomaticAlbumCurrentLyrics(
 	return lyrics, key, err == nil, err
 }
 
-// PrepareAutomaticAlbumFirstLyrics doesn't claim a position or a publication
-// attempt. A restarted or replacement delivery can obtain the same exact fact.
+// PrepareAutomaticAlbumFirstLyrics reads the inputs and calls LRCLIB without
+// claiming an album, position, or publication attempt.
 func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx context.Context, args persistence.AutomaticAlbumFirstLyricsArgs, execution persistence.AutomaticAlbumJobExecution) error {
 	repository, ok := service.repository.(firstLyricsProviderRepository)
 	planning, canPlan := service.registry.(firstPublicationFormatSettings)
@@ -107,55 +107,24 @@ func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx co
 	if len(request.PositionWorkIDs(args.PositionID)) == 0 {
 		return nil
 	}
-	snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, request.ReleaseID, args.PositionID)
-	if errors.Is(err, persistence.ErrPublicationPositionNotFound) {
-		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
-	}
-	if err != nil {
-		return err
-	}
-	if snapshot == nil || snapshot.Library == nil || snapshot.Library.ActiveEpoch != request.OutputEpoch || snapshot.Library.Current != nil {
-		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
-	}
-	if snapshot.Library.ActiveAttempt != nil {
-		return ErrAutomaticAlbumCurrentPositionBusy
-	}
-	runtime, err := planning.ReadPublicationPlanningSettings(ctx)
-	if err != nil {
-		return err
-	}
-	choice, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), request, args.PositionID)
-	if errors.Is(err, ErrAutomaticAlbumCurrentSourcePending) {
-		// The ordinary dispatcher still treats lost source availability as a
-		// skipped album. Keep this live lookup instead of giving it that verdict.
-		return err
-	}
-	if err != nil {
-		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
-	}
-	selected := firstPublicationSourceForChoice(snapshot, choice)
-	_, lookup, _, err := currentAutomaticAlbumLyrics(snapshot, selected, runtime.LRCLIBEnabled)
-	if errors.Is(err, ErrAutomaticAlbumCurrentManualLyricsRequired) {
-		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
-	}
+	lookup, initial, err := readAutomaticAlbumFirstLyricsLookup(ctx, repository, planning, request, args)
 	if err != nil {
 		return err
 	}
 	if lookup == nil || lookup.ExactLookupKey() != args.LookupKey {
 		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
 	}
-	current, err := repository.ReadPublicationFirstLyricsResult(ctx, args.PositionID, args.LookupKey)
+	current, err := repository.ReadPublicationFirstLyricsResult(ctx, args.PositionID)
 	if err != nil {
 		return err
 	}
 	if current != nil {
-		// Another album demand may have obtained the same result. Its wake only
-		// covered that demand; reconsider this one too.
+		// Another demand may already have supplied the position's result.
 		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
 	}
 	remote, err := service.lyrics.lookup.Lookup(ctx, *lookup)
 	if err != nil {
-		return fmt.Errorf("resolve exact first publication lyrics: %w", err)
+		return fmt.Errorf("resolve first publication lyrics: %w", err)
 	}
 	result := persistence.PublicationFirstLyricsResult{Outcome: remote.Outcome}
 	if remote.Outcome == lrclib.LookupFound {
@@ -163,7 +132,76 @@ func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx co
 		result.Lyrics, result.LyricsSHA256 = &remote.Lyrics, digest[:]
 	}
 	if _, err := result.Prepared(); err != nil {
-		return fmt.Errorf("resolve exact first publication lyrics: %w", err)
+		return fmt.Errorf("resolve first publication lyrics: %w", err)
 	}
-	return repository.SavePublicationFirstLyricsResult(ctx, args, result, service.river)
+
+	// Recheck after HTTP without holding a lock. A new source or policy may
+	// have made the result irrelevant, even though the position still exists.
+	request, err = repository.ReadAutomaticAlbumFirstLyricsRequest(ctx, args.ApplyOperationID)
+	if err != nil || request == nil {
+		return err
+	}
+	if len(request.PositionWorkIDs(args.PositionID)) == 0 {
+		return nil
+	}
+	currentLookup, witness, err := readAutomaticAlbumFirstLyricsLookup(ctx, repository, planning, request, args)
+	if err != nil && !errors.Is(err, ErrAutomaticAlbumCurrentSourcePending) && !errors.Is(err, ErrAutomaticAlbumCurrentPositionBusy) {
+		return err
+	}
+	if currentLookup == nil || currentLookup.ExactLookupKey() != lookup.ExactLookupKey() ||
+		witness.AssociationID != initial.AssociationID || witness.MediaVariantID != initial.MediaVariantID {
+		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
+	}
+	return repository.SavePublicationFirstLyricsResult(ctx, args, witness, result, service.river)
+}
+
+func readAutomaticAlbumFirstLyricsLookup(
+	ctx context.Context,
+	repository firstPublicationContextReader,
+	planning firstPublicationFormatSettings,
+	request *persistence.PublicationAutoAlbumRequest,
+	args persistence.AutomaticAlbumFirstLyricsArgs,
+) (*lrclib.Metadata, persistence.PublicationFirstLyricsWriteWitness, error) {
+	var witness persistence.PublicationFirstLyricsWriteWitness
+	snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, request.ReleaseID, args.PositionID)
+	if errors.Is(err, persistence.ErrPublicationPositionNotFound) {
+		return nil, witness, nil
+	}
+	if err != nil {
+		return nil, witness, err
+	}
+	if snapshot == nil || snapshot.Library == nil || snapshot.Library.ActiveEpoch != request.OutputEpoch || snapshot.Library.Current != nil {
+		return nil, witness, nil
+	}
+	if snapshot.Library.ActiveAttempt != nil {
+		return nil, witness, ErrAutomaticAlbumCurrentPositionBusy
+	}
+	runtime, err := planning.ReadPublicationPlanningSettings(ctx)
+	if err != nil {
+		return nil, witness, err
+	}
+	choice, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), request, args.PositionID)
+	if errors.Is(err, ErrAutomaticAlbumCurrentSourcePending) {
+		// The ordinary dispatcher still treats lost source availability as a
+		// skipped album. Keep this live lookup instead of giving it that verdict.
+		return nil, witness, err
+	}
+	if err != nil {
+		return nil, witness, nil
+	}
+	selected := firstPublicationSourceForChoice(snapshot, choice)
+	_, lookup, _, err := currentAutomaticAlbumLyrics(snapshot, selected, runtime.LRCLIBEnabled)
+	if errors.Is(err, ErrAutomaticAlbumCurrentManualLyricsRequired) {
+		return nil, witness, nil
+	}
+	if err != nil || lookup == nil {
+		return nil, witness, err
+	}
+	witness = persistence.PublicationFirstLyricsWriteWitness{
+		ReleaseID: request.ReleaseID, OutputEpoch: request.OutputEpoch, MetadataRevision: snapshot.Metadata.Position.Revision,
+		AssociationID: selected.AssociationID, MediaVariantID: selected.Selection.MediaVariantID,
+		DecisionMethod: request.PositionSourceDecisionMethod(args.PositionID),
+		SourceMetadata: *selected.Input.AnalysedMetadata,
+	}
+	return lookup, witness, nil
 }

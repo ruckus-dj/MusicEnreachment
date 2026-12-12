@@ -57,7 +57,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
@@ -77,13 +77,14 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			return fmt.Errorf("source configuration changed: %w", errMusicBrainzMergeStale)
 		}
 		var locked uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM provider_source WHERE id=? FOR UPDATE`, source.ID).Scan(ctx, &locked); err != nil {
+		if err := tx.NewRaw(`SELECT id FROM provider_source WHERE id=? FOR SHARE NOWAIT`, source.ID).Scan(ctx, &locked); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("source removed: %w", errMusicBrainzMergeStale)
 			}
 			return err
 		}
-		// Recheck after the source lock, which serializes direct issue/cache writes.
+		// Recheck source identity after protecting the source row. The exact
+		// old and target graph keys below protect direct issue/cache writes.
 		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_source WHERE id=? AND provider_id=? AND namespace=? AND endpoint=? AND configuration_identity=?)`,
 			source.ID, source.ProviderID, source.Namespace, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &valid); err != nil {
 			return err
@@ -180,6 +181,9 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 					return fmt.Errorf("entity was manually retired: %w", errMusicBrainzMergeStale)
 				}
 			}
+			if err := lockMusicBrainzMergePublicationScope(ctx, tx, merge); err != nil {
+				return err
+			}
 			blocked, err := musicBrainzMergePublicationBlocked(ctx, tx, merge)
 			if err != nil {
 				return err
@@ -245,7 +249,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		return notifyMusicBrainzLookupIssueChange(ctx, tx, source.ProviderID, input.Kind, input.TargetMBID)
 	})
 	if err != nil {
-		return "", fmt.Errorf("accept MusicBrainz merge: %w", err)
+		return "", fmt.Errorf("accept MusicBrainz merge: %w", musicBrainzMergeLockError(err))
 	}
 	return conflict, nil
 }

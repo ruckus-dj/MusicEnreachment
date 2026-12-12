@@ -37,19 +37,26 @@ func TestCurrentOperationsDeliveryReasonsAreSafeAndAttemptScoped(t *testing.T) {
 		wantDisplay string
 		wantRetry   bool
 		wantReason  string
+		httpJSON    string
+		wantHTTP    int
 	}{
-		{"running hides diagnostic", "running", "filesystem_error", attemptedAt, "running", false, ""},
-		{"short snooze has actual saved time", "available", "reason_unknown", attemptedAt, "waiting_retry", true, "reason_unknown"},
-		{"retry hides previous delivery's diagnosis", "retryable", "filesystem_error", attemptedAt.Add(-time.Minute), "waiting_retry", true, ""},
-		{"retry rejects arbitrary diagnostic", "retryable", "database_error secret=password", attemptedAt, "waiting_retry", true, ""},
-		{"terminal reason survives", "discarded", "filesystem_error", attemptedAt, "unconfirmed", false, "filesystem_error"},
+		{"running hides diagnostic", "running", "http_status", attemptedAt, "running", false, "", "503", 0},
+		{"short snooze has actual saved time", "available", "provider_cooldown", attemptedAt, "waiting_retry", true, "provider_cooldown", "", 0},
+		{"retry hides previous delivery's diagnosis", "retryable", "http_status", attemptedAt.Add(-time.Minute), "waiting_retry", true, "", "503", 0},
+		{"retry rejects arbitrary diagnostic", "retryable", "database_error secret=password", attemptedAt, "waiting_retry", true, "", "", 0},
+		{"retry displays provider HTTP failure", "retryable", "http_status", attemptedAt, "waiting_retry", true, "http_status", "503", 503},
+		{"retry rejects out of range HTTP status", "retryable", "http_status", attemptedAt, "waiting_retry", true, "http_status", "600", 0},
+		{"retry rejects string HTTP status", "retryable", "http_status", attemptedAt, "waiting_retry", true, "http_status", `"503"`, 0},
+		{"retry only displays HTTP status with its reason", "retryable", "network_error", attemptedAt, "waiting_retry", true, "network_error", "503", 0},
+		{"terminal reason survives", "discarded", "http_status", attemptedAt, "unconfirmed", false, "http_status", "503", 503},
+		{"cancellation takes precedence over previous retry", "cancelled", "http_status", attemptedAt, "unconfirmed", false, "cancelled", "503", 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if _, err := db.NewRaw(`UPDATE river_job SET state=?::river_job_state,
-				finalized_at=CASE WHEN ?='discarded' THEN CURRENT_TIMESTAMP END,
+				finalized_at=CASE WHEN ? IN ('discarded','cancelled') THEN CURRENT_TIMESTAMP END,
 				metadata=jsonb_build_object('snoozes',1,'output',jsonb_build_object(
-					'delivery_attempted_at',?::timestamptz, 'delivery_reason',?::text)) WHERE id=?`,
-				tt.jobState, tt.jobState, tt.reportedAt, tt.reason, jobID).Exec(ctx); err != nil {
+					'delivery_attempted_at',?::timestamptz, 'delivery_reason',?::text, 'delivery_http_status',NULLIF(?,'')::jsonb)) WHERE id=?`,
+				tt.jobState, tt.jobState, tt.reportedAt, tt.reason, tt.httpJSON, jobID).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}
 			// Status filtering and status sorting project dispatch data before
@@ -68,6 +75,9 @@ func TestCurrentOperationsDeliveryReasonsAreSafeAndAttemptScoped(t *testing.T) {
 				}
 				if got := row.DeliveryReason; (tt.wantReason == "") != (got == nil) || (got != nil && *got != tt.wantReason) {
 					t.Fatalf("delivery reason = %v; want %q", got, tt.wantReason)
+				}
+				if got := row.DeliveryHTTPStatus; (tt.wantHTTP == 0) != (got == nil) || (got != nil && *got != tt.wantHTTP) {
+					t.Fatalf("delivery HTTP status = %v; want %d", got, tt.wantHTTP)
 				}
 			}
 		})

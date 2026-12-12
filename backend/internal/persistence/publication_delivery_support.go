@@ -20,7 +20,7 @@ func (repository *SetupManagerRepository) PublicationSourceHoldForDelivery(ctx c
 	var holdUUID uuid.UUID
 	valid := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		_, _, _, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "publication source hold", true)
+		_, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "publication source hold")
 		if err != nil || !live {
 			return err
 		}

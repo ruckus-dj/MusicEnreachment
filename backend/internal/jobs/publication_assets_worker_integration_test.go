@@ -98,7 +98,7 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, lostID); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.RecoverMissingPublicationAssetDeliveries(ctx, lostID, client); err != nil {
+	if err := repository.RecoverMissingPublicationDeliveries(ctx, lostID, client); err != nil {
 		t.Fatal(err)
 	}
 	operation, err := repository.GetOperation(ctx, operationID)

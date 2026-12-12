@@ -13,7 +13,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 type LibraryMetadataResult struct {
@@ -97,9 +96,8 @@ type libraryMetadataGenreCatalog interface {
 }
 
 type LibraryMetadataService struct {
-	repository  libraryMetadataRepository
-	genres      libraryMetadataGenreCatalog
-	coordinator *publication.Coordinator
+	repository libraryMetadataRepository
+	genres     libraryMetadataGenreCatalog
 }
 
 func NewLibraryMetadataService(repository libraryMetadataRepository) *LibraryMetadataService {
@@ -107,11 +105,6 @@ func NewLibraryMetadataService(repository libraryMetadataRepository) *LibraryMet
 	if genres, ok := repository.(libraryMetadataGenreCatalog); ok {
 		service.genres = genres
 	}
-	return service
-}
-
-func (service *LibraryMetadataService) WithPublicationCoordinator(coordinator *publication.Coordinator) *LibraryMetadataService {
-	service.coordinator = coordinator
 	return service
 }
 
@@ -214,17 +207,6 @@ func (service *LibraryMetadataService) UpdateArtist(ctx context.Context, artistI
 func (service *LibraryMetadataService) update(ctx context.Context, scope librarymetadata.Scope, releaseID, ownerID uuid.UUID, expected int64, changes map[string]json.RawMessage, artist *persistence.LibraryArtistDetailsChange) (LibraryMetadataResult, error) {
 	if service == nil || service.repository == nil {
 		return LibraryMetadataResult{}, errors.New("library metadata is unavailable")
-	}
-	if service.coordinator != nil {
-		// Owner-row revision checks coordinate concurrent metadata saves. Still
-		// exclude native publication mutations across their check/install/commit.
-		release, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{
-			{Key: GlobalPublicationMutationResource, Mode: publication.Shared},
-		})
-		if err != nil {
-			return LibraryMetadataResult{}, fmt.Errorf("acquire library metadata mutation resource: %w", err)
-		}
-		defer release()
 	}
 	if expected < 1 || (len(changes) == 0 && artist == nil) {
 		return LibraryMetadataResult{}, ErrLibraryMetadataInvalidRequest

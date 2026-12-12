@@ -16,6 +16,85 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
+func TestFirstLyricsSiblingSettlementsAreIndependentPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[persistence.PublicationAutoAlbumArgs]) error { return nil }))
+		river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[persistence.AutomaticAlbumFirstLyricsArgs]) error { return nil }))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	apply, first, second, work := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, apply, uuid.NewString())
+	request := persistence.PublicationAutoAlbumRequest{ApplyOperationID: apply, Delivery: delivery, ReleaseID: releaseID,
+		Scope: []persistence.PublicationAutoAlbumPosition{
+			{PositionID: first, WorkIDs: []uuid.UUID{work}}, {PositionID: second, WorkIDs: []uuid.UUID{work}},
+		},
+	}
+	if err := db.NewRaw(`UPDATE publication_automatic_album SET scope=jsonb_build_array(
+		jsonb_build_object('position_id',?::uuid,'work_ids',jsonb_build_array(?::uuid)),
+		jsonb_build_object('position_id',?::uuid,'work_ids',jsonb_build_array(?::uuid)))
+		WHERE apply_operation_id=? RETURNING output_epoch`, first, work, second, work, apply).Scan(ctx, &request.OutputEpoch); err != nil {
+		t.Fatal(err)
+	}
+	firstLookup := persistence.AutomaticAlbumFirstLyricsArgs{
+		ApplyOperationID: apply, Delivery: delivery, PositionID: first, LookupKey: lrclib.Metadata{Title: "first"}.ExactLookupKey(),
+	}
+	secondLookup := firstLookup
+	secondLookup.PositionID = second
+	repo := persistence.NewSetupManagerRepository(db)
+	lookups := []persistence.AutomaticAlbumFirstLyricsArgs{firstLookup, secondLookup}
+	for range 2 {
+		if enqueued, err := repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, client); err != nil || !enqueued {
+			t.Fatalf("register replay of sibling lookups: %t, %v", enqueued, err)
+		}
+	}
+	var execution persistence.AutomaticAlbumJobExecution
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+		WHERE kind=? AND args->>'position_id'=? RETURNING id,attempt,attempted_at`,
+		secondLookup.Kind(), second.String()).Scan(ctx, &execution.ID, &execution.Attempt, &execution.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+
+	lock, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback() }()
+	if _, err := lock.ExecContext(ctx, `SELECT apply_operation_id FROM publication_automatic_album
+		WHERE apply_operation_id=? FOR SHARE`, apply); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lock.ExecContext(ctx, `SELECT position_id FROM publication_automatic_album_lyrics_demand
+		WHERE apply_operation_id=? AND position_id=? FOR UPDATE`, apply, first); err != nil {
+		t.Fatal(err)
+	}
+
+	childCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	stale := execution
+	stale.Attempt++
+	for _, current := range []persistence.AutomaticAlbumJobExecution{stale, execution, execution} {
+		if err := repo.ExhaustAutomaticAlbumFirstLyrics(childCtx, secondLookup, current, client); err != nil {
+			t.Fatalf("sibling settlement waited on the first lookup: %v", err)
+		}
+	}
+	var consistent bool
+	if err := db.NewRaw(`SELECT count(*)=2 AND count(*) FILTER (WHERE exhausted AND job_id=?)=1
+		AND (SELECT count(*) FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?)=2
+		AND (SELECT count(*) FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?)=1
+		FROM publication_automatic_album_lyrics_demand WHERE apply_operation_id=?`,
+		execution.ID, secondLookup.Kind(), apply.String(), (persistence.PublicationAutoAlbumArgs{}).Kind(), apply.String(), apply).
+		Scan(ctx, &consistent); err != nil || !consistent {
+		t.Fatalf("replayed sibling lookup wrote duplicate jobs or altered unrelated demand: %t, %v", consistent, err)
+	}
+}
+
 func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -34,6 +113,8 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	scanID, groupID := uuid.New(), uuid.New()
 	releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, applyID, editionID.String())
 	workID := uuid.New()
+	sourceID, variantID, metadataID, winningID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	const sourceTags = `{"ARTIST":["Artist"],"TITLE":["Exact lookup track"]}`
 	for _, step := range []struct {
 		sql  string
 		args []any
@@ -46,6 +127,11 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
 			VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp()),
 				(?,'matching_evaluation_v1','succeeded','finished','{}',clock_timestamp())`, []any{scanID, applyID}},
+		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, []any{variantID}},
+		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
+			VALUES (?,?::jsonb,'{}',now(),?,?)`, []any{metadataID, sourceTags, winningID, applyID}},
+		{`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version,source_metadata_result_id)
+			VALUES (?,?,?,'automatic','test',?)`, []any{sourceID, trackID, variantID, metadataID}},
 		{`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
 			VALUES(?,1,clock_timestamp(),clock_timestamp())`, []any{scanID}},
 		{`INSERT INTO scan_pipeline_match_request VALUES(?,1,?,1,false)`, []any{scanID, groupID}},
@@ -178,7 +264,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}
 	read := func() *persistence.PublicationFirstLyricsResult {
 		t.Helper()
-		result, err := repository.ReadPublicationFirstLyricsResult(ctx, posID, args.LookupKey)
+		result, err := repository.ReadPublicationFirstLyricsResult(ctx, posID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -196,15 +282,119 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}
 	assertNoPublication()
 
+	witness := persistence.PublicationFirstLyricsWriteWitness{
+		ReleaseID: releaseID, OutputEpoch: request.OutputEpoch, AssociationID: sourceID, MediaVariantID: variantID,
+		DecisionMethod: "automatic",
+		SourceMetadata: persistence.PublicationAnalysedMetadata{
+			MetadataResultID: metadataID, WinningResultID: winningID,
+			Tags: map[string][]string{"ARTIST": {"Artist"}, "TITLE": {"Exact lookup track"}},
+		},
+	}
+	if err := db.NewRaw(`SELECT metadata_revision FROM release_track WHERE id=?`, posID).Scan(ctx, &witness.MetadataRevision); err != nil {
+		t.Fatal(err)
+	}
 	noMatch := persistence.PublicationFirstLyricsResult{Outcome: lrclib.LookupNotFound}
-	if err := repository.SavePublicationFirstLyricsResult(ctx, args, noMatch, prerequisiteFailInserter{}); err == nil {
+	if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, noMatch, prerequisiteFailInserter{}); err == nil {
 		t.Fatal("expected dispatcher insertion failure")
 	}
 	if result := read(); result != nil {
 		t.Fatalf("failed wake committed a fact: %+v", result)
 	}
-	if err := repository.SavePublicationFirstLyricsResult(ctx, args, noMatch, client); err != nil {
+	for _, step := range []struct {
+		name, change, undo string
+		id                 uuid.UUID
+	}{
+		{"manual lyrics", `UPDATE release_track SET metadata='{"local_metadata":{"desired":{"synced_lyrics":{"authority":"manual"}}}}' WHERE id=?`,
+			`UPDATE release_track SET metadata='{}' WHERE id=?`, posID},
+		{"changed source artist", `UPDATE media_metadata_result SET observed_tags=jsonb_set(observed_tags,'{ARTIST}','["Different"]') WHERE id=?`,
+			`UPDATE media_metadata_result SET observed_tags='` + sourceTags + `' WHERE id=?`, metadataID},
+		{"incompatible association", `UPDATE track_source SET compatible=false WHERE id=?`,
+			`UPDATE track_source SET compatible=true WHERE id=?`, sourceID},
+	} {
+		if _, err := db.ExecContext(ctx, step.change, step.id); err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, noMatch, prerequisiteFailInserter{}); err != nil || read() != nil {
+			t.Fatalf("%s allowed a provider write or wake: %v", step.name, err)
+		}
+		if _, err := db.ExecContext(ctx, step.undo, step.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted := args
+	deleted.PositionID = uuid.New()
+	if err := repository.SavePublicationFirstLyricsResult(ctx, deleted, witness, noMatch, prerequisiteFailInserter{}); err != nil {
+		t.Fatalf("missing position was not a no-op: %v", err)
+	}
+
+	// A winning result wakes every outstanding demand, even if the album and
+	// scan attribution rows are held by another writer.
+	parallelApply, parallelDelivery, routedApply, routedDelivery := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	addDemand := func(applyIDForDemand, deliveryForDemand uuid.UUID) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+			VALUES (?,'matching_evaluation_v1','succeeded','finished','{}',clock_timestamp())`, applyIDForDemand); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO publication_automatic_album(apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
+			SELECT ?,?,output_epoch,release_id,jsonb_build_array(jsonb_build_object('position_id',?::text)),local_layout
+			FROM publication_automatic_album WHERE apply_operation_id=?`,
+			applyIDForDemand, deliveryForDemand, posID.String(), applyID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addDemand(parallelApply, parallelDelivery)
+	addDemand(routedApply, routedDelivery)
+	if _, err := db.ExecContext(ctx, `INSERT INTO publication_automatic_album_position(apply_operation_id,position_id,album_delivery,done)
+		VALUES (?,?,?,true)`, routedApply, posID, routedDelivery); err != nil {
 		t.Fatal(err)
+	}
+	lock, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback() }()
+	if _, err := lock.ExecContext(ctx, `SELECT apply_operation_id FROM publication_automatic_album WHERE apply_operation_id IN (?,?) FOR UPDATE`,
+		applyID, parallelApply); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lock.ExecContext(ctx, `SELECT apply_operation_id FROM scan_pipeline_album WHERE apply_operation_id=? FOR UPDATE`, applyID); err != nil {
+		t.Fatal(err)
+	}
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 3*time.Second)
+	err = repository.SavePublicationFirstLyricsResult(writeCtx, args, witness, noMatch, client)
+	cancelWrite()
+	if err != nil {
+		t.Fatalf("position result waited on album or scan attribution lock: %v", err)
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	assertWakeCount := func(applyID uuid.UUID, want int) {
+		t.Helper()
+		var count int
+		err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?`,
+			(persistence.PublicationAutoAlbumArgs{}).Kind(), applyID.String()).Scan(ctx, &count)
+		if err != nil || count != want {
+			t.Fatalf("album %s wake count = %d, want %d: %v", applyID, count, want, err)
+		}
+	}
+	assertWakeCount(parallelApply, 1)
+	assertWakeCount(routedApply, 0)
+	parallelArgs := args
+	parallelArgs.ApplyOperationID, parallelArgs.Delivery = parallelApply, parallelDelivery
+	if err := repository.SavePublicationFirstLyricsResult(ctx, parallelArgs, witness, noMatch, prerequisiteFailInserter{}); err != nil {
+		t.Fatalf("losing writer attempted a duplicate wake: %v", err)
+	}
+	late := args
+	late.ApplyOperationID, late.Delivery = uuid.New(), uuid.New()
+	addDemand(late.ApplyOperationID, late.Delivery)
+	if err := repository.SavePublicationFirstLyricsResult(ctx, late, witness, noMatch, client); err != nil {
+		t.Fatalf("losing writer did not wake a new consumer: %v", err)
+	}
+	assertWakeCount(late.ApplyOperationID, 1)
+	if err := repository.SavePublicationFirstLyricsResult(ctx, late, witness, noMatch, prerequisiteFailInserter{}); err != nil {
+		t.Fatalf("late consumer's signal was not idempotent: %v", err)
 	}
 	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, client); err != nil || !enqueued {
 		t.Fatalf("dispatcher did not reuse the repaired result: %t, %v", enqueued, err)
@@ -230,9 +420,8 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wakeID int64
-	if err := db.NewRaw(`SELECT job.id FROM scan_pipeline_album album JOIN river_job job ON job.id=album.job_id
-		WHERE album.apply_operation_id=? AND album.completed_at IS NULL AND job.kind=? AND job.queue=?
-	`, applyID, (persistence.PublicationAutoAlbumArgs{}).Kind(), persistence.PublicationAutoAlbumQueue).Scan(ctx, &wakeID); err != nil || wakeID <= 0 {
+	if err := db.NewRaw(`SELECT max(id) FROM river_job WHERE args->>'apply_operation_id'=? AND kind=? AND queue=?`,
+		applyID.String(), (persistence.PublicationAutoAlbumArgs{}).Kind(), persistence.PublicationAutoAlbumQueue).Scan(ctx, &wakeID); err != nil || wakeID <= 0 {
 		t.Fatalf("dispatcher wake not committed with fact: %d, %v", wakeID, err)
 	}
 	if err := repository.RecoverAutomaticFirstLyricsDeliveries(ctx, 0, prerequisiteFailInserter{}); err != nil {
@@ -242,7 +431,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	text := "[00:01.00] Different answer"
 	digest := sha256.Sum256([]byte(text))
 	different := persistence.PublicationFirstLyricsResult{Outcome: lrclib.LookupFound, Lyrics: &text, LyricsSHA256: digest[:]}
-	if err := repository.SavePublicationFirstLyricsResult(ctx, args, different, client); err != nil {
+	if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, different, prerequisiteFailInserter{}); err != nil {
 		t.Fatal(err)
 	}
 	if result := read(); result == nil || result.Outcome != lrclib.LookupNotFound || result.Lyrics != nil {
@@ -250,43 +439,11 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}
 	lookup.Duration++
 	args.LookupKey = lookup.ExactLookupKey()
-	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{args}, nil, client); err != nil || !enqueued {
-		t.Fatalf("new exact lookup did not start: %t, %v", enqueued, err)
+	if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, different, prerequisiteFailInserter{}); err != nil {
+		t.Fatalf("a different lookup witness tried to insert or wake again: %v", err)
 	}
-	factExecution := makeRunning(args)
-	var runningWake int64
-	if err := db.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &runningWake); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, runningWake); err != nil {
-		t.Fatal(err)
-	}
-	if err := repository.SavePublicationFirstLyricsResult(ctx, args, different, client); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &wakeID); err != nil || wakeID == runningWake {
-		t.Fatalf("running dispatcher swallowed a later fact's wake: previous=%d wake=%d err=%v", runningWake, wakeID, err)
-	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, factExecution.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := repository.RecoverAutomaticFirstLyricsDeliveries(ctx, 0, client); err != nil {
-		t.Fatal(err)
-	}
-	var factReconciled bool
-	if err := db.NewRaw(`SELECT (position->'first_lyrics_lookup'->>'job_id')::bigint=0
-		AND NOT COALESCE((position->'first_lyrics_lookup'->>'exhausted')::boolean,false)
-		FROM publication_automatic_album album CROSS JOIN LATERAL jsonb_array_elements(album.scope) AS scope(position)
-		WHERE album.apply_operation_id=? AND position->>'position_id'=?`, applyID, posID.String()).Scan(ctx, &factReconciled); err != nil || !factReconciled {
-		t.Fatalf("committed exact fact did not beat pruned delivery: %t, %v", factReconciled, err)
-	}
-	result := read()
-	if result == nil {
-		t.Fatal("found lyrics were not stored for the new exact query")
-	}
-	prepared, err := result.Prepared()
-	if err != nil || prepared.Source != "lrclib" || prepared.Lyrics != text {
-		t.Fatalf("persisted synced text did not round-trip: %+v, %v", prepared, err)
+	if result := read(); result == nil || result.Outcome != lrclib.LookupNotFound {
+		t.Fatalf("a different lookup witness overwrote position result: %+v", result)
 	}
 	lockedKey := func(siblingKey string) persistence.CurrentFirstLyricsLookupKey {
 		return func(_ context.Context, snapshot *persistence.LibraryFirstPublicationContext, _ map[string]string) (string, error) {
@@ -327,7 +484,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		Scan(ctx, &terminal); err != nil || !terminal {
 		t.Fatalf("last unresolved exhaustion did not settle failure: terminal=%v, err=%v", terminal, err)
 	}
-	if result, err := repository.ReadPublicationFirstLyricsResult(ctx, siblingID, sibling.LookupKey); err != nil || result != nil {
+	if result, err := repository.ReadPublicationFirstLyricsResult(ctx, siblingID); err != nil || result != nil {
 		t.Fatalf("terminal sibling became fabricated absence: result=%+v, err=%v", result, err)
 	}
 	status, err = inventory.ReadScanPipelineStatus(ctx, scanID, 1)

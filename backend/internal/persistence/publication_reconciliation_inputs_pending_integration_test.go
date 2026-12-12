@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -149,6 +150,13 @@ func prepareBoundPublicationProvider(t *testing.T, f publicationExecutionFixture
 
 func refreshBoundPublicationProvider(t *testing.T, ctx context.Context, fixture pendingGraphFixture, refreshedTitle string) {
 	t.Helper()
+	if err := fixture.cache.ApplySuccessfulResponse(ctx, boundPublicationProviderRefresh(t, ctx, fixture, refreshedTitle)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func boundPublicationProviderRefresh(t *testing.T, ctx context.Context, fixture pendingGraphFixture, refreshedTitle string) ProviderSuccessfulResponse {
+	t.Helper()
 	refresh, err := fixture.cache.BeginRefresh(ctx, fixture.source.ID, "release-lookup:"+fixture.releaseKey, pendingGraphTestIdentity)
 	if err != nil {
 		t.Fatal(err)
@@ -183,9 +191,7 @@ func refreshBoundPublicationProvider(t *testing.T, ctx context.Context, fixture 
 		}
 		entity.Name, entity.RawSource = refreshedTitle, encoded
 	}
-	if err := fixture.cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: refresh, FetchedAt: time.Now().UTC(), Payload: encoded, Graph: graph}); err != nil {
-		t.Fatal(err)
-	}
+	return ProviderSuccessfulResponse{Ticket: refresh, FetchedAt: time.Now().UTC(), Payload: encoded, Graph: graph}
 }
 
 func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, fixture pendingGraphFixture) {
@@ -239,4 +245,171 @@ func TestMusicBrainzRefreshPersistsDeltaDuringFirstPublicationPostgreSQL(t *test
 		delta.AfterTags["ALBUM"][0] != title || delta.AfterPathTokens["ALBUM_NAME"] != title {
 		t.Fatalf("first publication lost accepted MusicBrainz tag/path diff: %+v, %v", delta, err)
 	}
+}
+
+func TestMusicBrainzRefreshIncludesConcurrentFirstPublicationBinding(t *testing.T) {
+	fixture := prepareConcurrentFirstProviderRefresh(t)
+	f := fixture.f
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var releaseParent, trackParent, localTrack uuid.UUID
+	if err := f.db.NewRaw(`DELETE FROM provider_local_release WHERE local_release_id=? AND provider_id=? RETURNING provider_release_id`,
+		fixture.release, fixture.source.ProviderID).Scan(ctx, &releaseParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.NewRaw(`DELETE FROM provider_local_track WHERE provider_id=?
+		AND local_track_id=(SELECT track_id FROM release_track WHERE id=?) RETURNING provider_track_id,local_track_id`,
+		fixture.source.ProviderID, fixture.position).Scan(ctx, &trackParent, &localTrack); err != nil {
+		t.Fatal(err)
+	}
+	binder, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = binder.Rollback() }()
+	if _, err := binder.ExecContext(ctx, `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
+		VALUES (?,?,?,'manual')`, fixture.source.ProviderID, releaseParent, fixture.release); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := binder.ExecContext(ctx, `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
+		VALUES (?,?,?,'manual')`, fixture.source.ProviderID, trackParent, localTrack); err != nil {
+		t.Fatal(err)
+	}
+	assertConcurrentFirstProviderRefresh(t, ctx, fixture, binder, "FROM provider_release WHERE", "During a concurrent binding")
+}
+
+func TestMusicBrainzRefreshWaitsForPositionBeforeFirstEligibility(t *testing.T) {
+	fixture := prepareConcurrentFirstProviderRefresh(t)
+	f := fixture.f
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	// Hide FIRST eligibility before the race without changing its local
+	// binding. Then make the retained FIRST visible under the same position
+	// row lock used by the production admission path.
+	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt SET expected_generation=? WHERE operation_id=?`,
+		uuid.New(), f.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	admission, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = admission.Rollback() }()
+	if _, err := lockPublicationPosition(ctx, admission, fixture.release, fixture.position); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admission.ExecContext(ctx, `UPDATE track_publication_attempt SET expected_generation=NULL WHERE operation_id=?`, f.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	assertConcurrentFirstProviderRefresh(t, ctx, fixture, admission, "FROM release_track WHERE id IN", "During concurrent FIRST admission")
+}
+
+func prepareConcurrentFirstProviderRefresh(t *testing.T) pendingGraphFixture {
+	t.Helper()
+	f := preparePublicationResultFixture(t)
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE local_track SET metadata=jsonb_set(
+		metadata,'{artist_credit_origin}','{"version":1,"kind":"provider_position"}'::jsonb,true)
+		WHERE id=(SELECT track_id FROM release_track WHERE id=?)`, f.guard.ExpectedPositionID); err != nil {
+		t.Fatal(err)
+	}
+	return prepareBoundPublicationProvider(t, f)
+}
+
+func assertConcurrentFirstProviderRefresh(t *testing.T, ctx context.Context, fixture pendingGraphFixture, owner bun.Tx, waitingQuery, title string) {
+	t.Helper()
+	f := fixture.f
+	var blockerPID int
+	if err := owner.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &blockerPID); err != nil {
+		t.Fatal(err)
+	}
+	response := boundPublicationProviderRefresh(t, ctx, fixture, title)
+	done := make(chan error, 1)
+	go func() { done <- fixture.cache.ApplySuccessfulResponse(ctx, response) }()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var blocked bool
+		if err := f.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname=current_database() AND wait_event_type='Lock' AND strpos(query, ?) > 0
+			AND ?=ANY(pg_blocking_pids(pid)))`, waitingQuery, blockerPID).Scan(ctx, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("refresh skipped the %q lock: %v", waitingQuery, err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	if err := owner.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if committed, err := fixture.repo.CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); err != nil || !committed {
+		t.Fatalf("settle first publication = %v, %v", committed, err)
+	}
+	guard, err := fixture.repo.ReadPendingPublicationUpdate(ctx, f.guard.Epoch, fixture.position)
+	if err != nil || guard == nil {
+		t.Fatalf("first publication lost concurrent refresh: %+v, %v", guard, err)
+	}
+	delta, err := fixture.repo.ReadPublicationMusicBrainzDelta(ctx, *guard)
+	if err != nil || delta == nil || len(delta.AfterTags["ALBUM"]) != 1 || delta.AfterTags["ALBUM"][0] != title {
+		t.Fatalf("first publication lost accepted MusicBrainz tag diff: %+v, %v", delta, err)
+	}
+}
+
+func TestFirstPublicationFencesProviderOnlyArtistRefresh(t *testing.T) {
+	ctx := t.Context()
+	f := preparePublicationResultFixture(t)
+	fixture := prepareBoundPublicationProvider(t, f)
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value)
+		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url',?)
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, pendingGraphMusicBrainzWebsite); err != nil {
+		t.Fatal(err)
+	}
+	graph := pendingGraphAuthorityGraph(t)
+	artist := graph.Artists[0].ProviderKey
+	embeddedArtist := uuid.NewString()
+	if _, err := f.db.ExecContext(ctx, `UPDATE provider_source_entity SET fields=jsonb_set(fields,
+		'{normalized_tracks,0,recording,artist-credit}',jsonb_build_array(jsonb_build_object('artist',jsonb_build_object('id',?::text))))
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, embeddedArtist, fixture.source.ID, fixture.releaseKey); err != nil {
+		t.Fatal(err)
+	}
+	var locallyBound bool
+	if err := f.db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM provider_local_artist b JOIN provider_artist a ON a.provider_id=b.provider_id AND a.id=b.provider_artist_id
+		WHERE a.provider_id=? AND a.provider_key=?)`, fixture.source.ProviderID, artist).Scan(ctx, &locallyBound); err != nil || locallyBound {
+		t.Fatalf("artist binding = %v, %v; fixture must exercise provider-only credits", locallyBound, err)
+	}
+	assertGuard := func(key string, wantConflict bool) {
+		t.Helper()
+		writer, err := f.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = writer.Rollback() }()
+		if err := lockMusicBrainzGraphKeys(ctx, writer, fixture.source.ProviderID, false, musicBrainzGraphKey("artist", key)); err != nil {
+			t.Fatal(err)
+		}
+		err = f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return lockFirstPublicationAdmissionReadGuards(ctx, tx, fixture.release, false, fixture.position)
+		})
+		if wantConflict && !errors.Is(err, errPublicationProjectionChanged) || !wantConflict && err != nil {
+			t.Fatalf("FIRST guard for artist %q = %v; want conflict %v", key, err, wantConflict)
+		}
+	}
+	assertGuard(artist, true)
+	assertGuard(embeddedArtist, true)
+	assertGuard(uuid.NewString(), false)
 }

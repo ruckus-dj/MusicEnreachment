@@ -93,7 +93,7 @@ func (service *LibraryPublications) previewCurrentAudioUpgradeFromMatchingReceip
 	if service.coordinator == nil {
 		return FirstPublicationPreview{}, errors.New("publication coordinator is unavailable")
 	}
-	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Shared}})
+	unlock, err := acquirePublicationPosition(ctx, service.coordinator, positionID, publication.Shared)
 	if err != nil {
 		return FirstPublicationPreview{}, fmt.Errorf("acquire matching receipt CURRENT preview lock: %w", err)
 	}
@@ -142,7 +142,7 @@ func (service *LibraryPublications) admitCurrentAudioUpgradeFromMatchingReceipt(
 	if !ok {
 		return uuid.Nil, errors.New("first publication settings are unavailable")
 	}
-	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+	unlock, err := acquirePublicationPosition(ctx, service.coordinator, positionID, publication.Exclusive)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("acquire matching receipt CURRENT admission lock: %w", err)
 	}

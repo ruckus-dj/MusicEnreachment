@@ -60,38 +60,48 @@ func (repository *SourceInventoryRepository) InvalidateSourceAnalysisWork(ctx co
 // invalidateCurrentSourceAnalysisWork is shared by execution-time revocation
 // and scan reconciliation. The caller owns root, location, and work row locks.
 func invalidateCurrentSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID, locationID uuid.UUID) error {
-	result, err := tx.NewRaw(`UPDATE source_analysis_work
-		SET invalidated_at=COALESCE(invalidated_at,now()),current_location_id=NULL
-		WHERE id=? AND location_id=? AND current_location_id=? AND invalidated_at IS NULL`, workID, locationID, locationID).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("detach invalidated source work: %w", err)
-	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("read invalidated source work result: %w", err)
-	}
-	if changed == 0 {
-		var invalidated bool
-		if err := tx.NewRaw(`SELECT invalidated_at IS NOT NULL FROM source_analysis_work WHERE id=? AND location_id=?`, workID, locationID).Scan(ctx, &invalidated); err != nil {
-			return fmt.Errorf("verify invalidated source work: %w", err)
-		}
-		if !invalidated {
-			return ErrSourceAnalysisStale
-		}
-		return nil
-	}
-	if err := resetChangedSourceLocation(ctx, tx, locationID); err != nil {
+	detached, err := detachChangedSourceAnalysisWork(ctx, tx, workID, locationID)
+	if err != nil || !detached {
 		return err
+	}
+	if err := invalidateIncomingGroupingForLocations(ctx, tx, locationID); err != nil {
+		return fmt.Errorf("invalidate incoming grouping for changed source: %w", err)
 	}
 	return supersedeScanPipelineAnalysis(ctx, tx, workID, true)
 }
 
-func resetChangedSourceLocation(ctx context.Context, tx bun.IDB, locationID uuid.UUID) error {
+// Detach only the source rows. Scan publication invalidates grouping after
+// pruning so it cannot hold the grouping revision while waiting for results.
+func detachChangedSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID, locationID uuid.UUID) (bool, error) {
+	result, err := tx.NewRaw(`UPDATE source_analysis_work
+		SET invalidated_at=COALESCE(invalidated_at,now()),current_location_id=NULL
+		WHERE id=? AND location_id=? AND current_location_id=? AND invalidated_at IS NULL`, workID, locationID, locationID).Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("detach invalidated source work: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read invalidated source work result: %w", err)
+	}
+	if changed == 0 {
+		var invalidated bool
+		if err := tx.NewRaw(`SELECT invalidated_at IS NOT NULL FROM source_analysis_work WHERE id=? AND location_id=?`, workID, locationID).Scan(ctx, &invalidated); err != nil {
+			return false, fmt.Errorf("verify invalidated source work: %w", err)
+		}
+		if !invalidated {
+			return false, ErrSourceAnalysisStale
+		}
+		return false, nil
+	}
+	if err := clearChangedSourceLocation(ctx, tx, locationID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func clearChangedSourceLocation(ctx context.Context, tx bun.IDB, locationID uuid.UUID) error {
 	if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=NULL,probe_status='not_analyzed',safe_error=NULL,updated_at=now() WHERE id=?`, locationID).Exec(ctx); err != nil {
 		return fmt.Errorf("reset changed source location identity: %w", err)
-	}
-	if err := invalidateIncomingGroupingForLocations(ctx, tx, locationID); err != nil {
-		return fmt.Errorf("invalidate incoming grouping for changed source: %w", err)
 	}
 	return nil
 }
@@ -181,7 +191,10 @@ func (repository *SourceInventoryRepository) ObserveChangedSourceFile(ctx contex
 				return ErrSourceAnalysisStale
 			}
 			if location.SizeBytes != observation.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(observation.Mtime)) {
-				return resetChangedSourceLocation(ctx, tx, target.LocationID)
+				if err := clearChangedSourceLocation(ctx, tx, target.LocationID); err != nil {
+					return err
+				}
+				return invalidateIncomingGroupingForLocations(ctx, tx, target.LocationID)
 			}
 			return nil
 		}

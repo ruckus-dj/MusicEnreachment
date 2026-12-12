@@ -37,8 +37,9 @@ func (repository *SetupManagerRepository) ResumePublicationSourceCleanupAfterAna
 }
 
 // CatchUpPublicationSourceCleanupAfterAnalysis processes at most 256 ready
-// retained requests. The caller should repeat while more is true, on startup
-// and reconnect only. Still-live analysis requests are excluded, not retried.
+// retained requests. The caller should repeat while more is true, on startup,
+// reconnect, or when a delivery disappears. Still-live analysis requests are
+// excluded, not retried.
 func (repository *SetupManagerRepository) CatchUpPublicationSourceCleanupAfterAnalysis(ctx context.Context, client RiverInserter) (more bool, err error) {
 	if client == nil {
 		return false, fmt.Errorf("catch up publication source cleanup: River client is required")

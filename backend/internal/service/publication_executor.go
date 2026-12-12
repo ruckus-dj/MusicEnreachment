@@ -8,12 +8,26 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
+
+// ErrPublicationExecutionPanic deliberately omits the recovered value.
+var ErrPublicationExecutionPanic = errors.New("publication execution panicked")
+
+// CurrentFirstPublicationRetryError reports pre-file start contention after
+// the executor successfully returned its delivery claim.
+type CurrentFirstPublicationRetryError struct {
+	Cause *persistence.CurrentFirstPublicationContentionError
+}
+
+func (err *CurrentFirstPublicationRetryError) Error() string { return err.Cause.Error() }
+func (err *CurrentFirstPublicationRetryError) Unwrap() error { return err.Cause }
 
 // PublicationExecutor owns the entry point for one River publication delivery.
 type PublicationExecutor struct {
@@ -50,10 +64,6 @@ type currentFirstPublicationStarter interface {
 }
 
 var _ publicationExecutorRepository = (*persistence.SetupManagerRepository)(nil)
-
-// GlobalPublicationMutationResource coordinates authority changes with the
-// ordinary check/install/commit path, which has no in-transaction native callback.
-const GlobalPublicationMutationResource = "publication-global-mutation"
 
 func NewPublicationExecutor(
 	repository *persistence.SetupManagerRepository,
@@ -131,6 +141,8 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 			}
 		}
 	}()
+	stopRead := provideractivity.ObserveExecution(ctx, provideractivity.StageReadingState)
+	defer func() { stopRead(resultErr) }()
 	operation, err := executor.repository.GetOperation(ctx, operationID)
 	if err != nil {
 		return fmt.Errorf("read publication operation: %w", err)
@@ -161,12 +173,14 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		return errors.New("publication River job does not match the running operation")
 	}
 	attempt, err := executor.repository.ReadPublicationAttempt(ctx, operationID)
+	stopRead(err)
 	if err != nil {
 		return fmt.Errorf("read publication attempt: %w", err)
 	}
 	if attempt == nil || attempt.Phase != "queued" && attempt.Phase != "preparing" {
 		return errors.New("publication attempt is unavailable")
 	}
+	admittedPhase := attempt.Phase
 	if attempt.CurrentFirstScope != nil && !prepare && attempt.PreparedCandidate == nil {
 		return errors.New("current first publication installation requires a prepared candidate")
 	}
@@ -202,7 +216,8 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 		if currentSourceRepublish && filepath.Clean(outputPath) != input.SourceRepublish.OutputRoot ||
 			attempt.CurrentFirstScope != nil && filepath.Clean(outputPath) != attempt.CurrentFirstScope.Namespace.OutputRoot ||
-			attempt.ManualRewriteStart != nil && filepath.Clean(outputPath) != attempt.ManualRewriteStart.OutputRoot {
+			attempt.ManualRewriteStart != nil && filepath.Clean(outputPath) != attempt.ManualRewriteStart.OutputRoot ||
+			attempt.ExecutionStart != nil && filepath.Clean(outputPath) != attempt.ExecutionStart.OutputRoot {
 			return persistence.ErrPublicationAdmissionConflict
 		}
 	}
@@ -225,38 +240,84 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		planner := persistence.CurrentSourceRepublishPlanner(executor.planCurrentSourceRepublish)
 		guard.PlanSourceRepublish = &planner
 	}
-	resources := []publication.ResourceLock{
+	// A repeated River delivery can replace a durable claim, so keep native
+	// work for this position serialized until it is known to have returned.
+	// Source mutation is fenced by the durable source hold, not a root mutex.
+	release, err := executor.coordinator.Acquire(ctx, []publication.ResourceLock{
 		{Key: "publication-delivery-position:" + attempt.PositionID.String(), Mode: publication.Exclusive},
-	}
-	if input.Audio != nil {
-		resources = append(resources, publication.ResourceLock{Key: "source-root:" + input.Audio.RootID.String(), Mode: publication.Shared})
-	}
-	release, err := executor.coordinator.Acquire(ctx, resources)
+	})
 	if err != nil {
 		return err
 	}
 	releaseResources = release
+	var preparedWork *publicationStagingCandidate
+	var ordinaryWork *simplePublicationStaging
+	var ordinaryReceipt *persistence.OrdinaryPublicationInstallReceipt
+	ordinaryInstaller, _ := executor.repository.(durableOrdinaryPublicationInstaller)
+	if !prepare && attempt.PreparedCandidate == nil && ordinaryInstaller != nil {
+		ordinaryReceipt, err = ordinaryInstaller.PendingOrdinaryPublicationInstall(ctx, guard)
+		if err != nil {
+			return err
+		}
+		if ordinaryReceipt != nil {
+			ordinaryWork, err = openOrdinaryInstallRecovery(ctx, root, outputPath, ordinaryReceipt)
+			if err != nil {
+				if errors.Is(err, errSimplePublicationStagingBusy) {
+					return errors.Join(err, river.JobSnooze(time.Second))
+				}
+				return err
+			}
+			defer func() { resultErr = errors.Join(resultErr, ordinaryWork.close()) }()
+			guard.OrdinaryInstallLeaseToken = ordinaryReceipt.Token
+		}
+	}
+	if !prepare && attempt.PreparedCandidate != nil {
+		preparedWork, err = openPreparedInstall(ctx, root, outputPath, attempt.PreparedCandidate)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			resultErr = errors.Join(resultErr, preparedWork.releaseInstallLease(), preparedWork.dir.Close(), preparedWork.staging.close())
+		}()
+		guard.PreparedCandidateLeaseDirectory = preparedWork.name
+	}
 	claim, err := executor.repository.ClaimPublicationDelivery(ctx, guard)
 	if err != nil || claim != persistence.PublicationDeliveryAcquired && claim != persistence.PublicationDeliveryInterrupted &&
 		claim != persistence.PublicationDeliverySourceRepublishRecovery && claim != persistence.PublicationDeliveryReprepare {
 		return errors.Join(err, errors.New("publication delivery claim was not acquired"))
 	}
+	var startContention *persistence.CurrentFirstPublicationContentionError
 	defer func() {
 		if commands.QuiescenceUnknown() {
 			return
 		}
 		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		resultErr = errors.Join(resultErr, executor.repository.MarkPublicationDeliveryReturned(markCtx, guard))
+		if err := executor.repository.MarkPublicationDeliveryReturned(markCtx, guard); err != nil {
+			resultErr = errors.Join(resultErr, err)
+			return
+		}
+		if startContention != nil && resultErr == startContention {
+			resultErr = &CurrentFirstPublicationRetryError{Cause: startContention}
+		}
 	}()
+	defer func() {
+		if recover() != nil {
+			resultErr = ErrPublicationExecutionPanic
+		}
+	}()
+	if ordinaryWork != nil {
+		settled, err := recoverOrdinaryInstall(ctx, ordinaryInstaller, guard, ordinaryWork, ordinaryReceipt)
+		if err != nil || settled {
+			return err
+		}
+		// The file provably did not move. Give the next delivery a clean
+		// start so it revalidates the live plan before authorizing a rename.
+		return river.JobSnooze(time.Second)
+	}
 	if input.SourceRepublish != nil && !currentSourceRepublish && claim != persistence.PublicationDeliverySourceRepublishRecovery {
 		return errors.New("source republish has no confirmed output root; confirm a new publication")
 	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			resultErr = fmt.Errorf("publication execution panicked: %v", recovered)
-		}
-	}()
 	var authorizedObservedSourceRepublishTarget persistence.PublicationFileIdentity
 	if claim == persistence.PublicationDeliverySourceRepublishRecovery {
 		attempt, err = executor.repository.ReadPublicationAttempt(ctx, operationID)
@@ -277,8 +338,12 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 			return err
 		}
 		started, returned, err := starter.StartCurrentFirstPublication(ctx, guard, ready, executor.candidateJobs)
-		if err != nil || returned {
+		if err != nil {
+			startContention, _ = err.(*persistence.CurrentFirstPublicationContentionError)
 			return err
+		}
+		if returned {
+			return nil
 		}
 		if started == nil || started.CurrentFirstStart == nil {
 			return persistence.ErrPublicationAdmissionConflict
@@ -291,9 +356,53 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 			return persistence.ErrPublicationAdmissionConflict
 		}
 	}
+	starter, currentExecution := executor.repository.(interface {
+		StartCurrentPublicationExecution(context.Context, persistence.PublicationDeliveryGuard, string,
+			persistence.ManualRewriteToolSelector, persistence.CurrentPublicationMoveProjection, persistence.RiverInserter) (*persistence.TrackPublicationAttempt, error)
+	})
+	if currentExecution && attempt.CurrentFirstScope == nil &&
+		(input.ProviderTags != nil || input.AudioUpgrade != nil || input.Audio != nil && attempt.ExpectedGeneration == nil) {
+		// The receipt may have been committed by the previous delivery while
+		// this one was waiting for the position or acquiring its claim.
+		attempt, err = executor.repository.ReadPublicationAttempt(ctx, operationID)
+		if err != nil || attempt == nil {
+			return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+		}
+		if attempt.ExecutionStart != nil && filepath.Clean(outputPath) != attempt.ExecutionStart.OutputRoot {
+			return persistence.ErrPublicationAdmissionConflict
+		}
+	}
+	startCurrentExecution := func() (bool, error) {
+		started, err := starter.StartCurrentPublicationExecution(ctx, guard, outputPath, func(installation *persistence.ToolInstallation) ([]persistence.SourceAnalysisToolSelection, error) {
+			return selectedFFmpegPairFromInstallation(installation, executor.platform)
+		}, projectCurrentMatchingMove, executor.candidateJobs)
+		if err != nil {
+			return false, err
+		}
+		if started == nil {
+			return false, nil // Asset handoff or a settled no-op.
+		}
+		if started.ExecutionStart == nil {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
+		attempt, input = started, started.ExecutionStart.Inputs
+		return true, nil
+	}
+	hasNativeReceipt := attempt.ExecutionStart != nil && attempt.ExecutionStart.NativeResult != nil
+	startProviderExecution := currentExecution && input.ProviderTags != nil && attempt.PreparedCandidate == nil
+	if currentExecution && attempt.PreparedCandidate == nil && !hasNativeReceipt &&
+		(input.ProviderTags != nil || prepare && input.AudioUpgrade != nil) {
+		if ready, err := startCurrentExecution(); err != nil || !ready {
+			return err
+		}
+	}
 	var guarded persistence.PublicationInputs
 	var live bool
-	if currentSourceRepublish && claim != persistence.PublicationDeliverySourceRepublishRecovery {
+	if hasNativeReceipt {
+		// Earlier native work belongs to its own projection. It is not
+		// permission to prepare that old projection on this delivery.
+		guarded, live = attempt.ExecutionStart.Inputs, true
+	} else if currentSourceRepublish && claim != persistence.PublicationDeliverySourceRepublishRecovery {
 		// The guarded start below binds the live plan; admission supplies
 		// only the exact command and predecessor witness.
 		guarded, live = input, true
@@ -310,13 +419,17 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	input = guarded
 	if prepare || attempt.PreparedCandidate != nil {
 		if prepare {
+			stop := provideractivity.ObserveExecution(ctx, provideractivity.StagePreparingFile)
+			defer func() { stop(resultErr) }()
 			return executor.prepareFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root, commands)
 		}
 		releaseWriter, err = executor.acquirePublicationWriter(ctx, attempt, input, nil)
 		if err != nil {
 			return err
 		}
-		return executor.installFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root)
+		stop := provideractivity.ObserveExecution(ctx, provideractivity.StageInstallingFile)
+		defer func() { stop(resultErr) }()
+		return executor.installFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root, preparedWork)
 	}
 	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 		return errors.New("provider-tag refresh requires a prepared publication candidate")
@@ -334,25 +447,22 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	if err != nil {
 		return err
 	}
-	retryMatchingMove := matchingMove != nil && (claim == persistence.PublicationDeliveryInterrupted ||
-		claim == persistence.PublicationDeliveryReprepare || attempt.Phase != "queued" ||
-		guard.ApplicationAttempt > 1 || guard.RiverAttempt > 1)
-	retryAudioUpgrade := input.AudioUpgrade != nil && (claim == persistence.PublicationDeliveryReprepare ||
-		attempt.Phase != "queued" || guard.ApplicationAttempt > 1 || guard.RiverAttempt > 1)
-	retryManualRewrite := attempt.ManualRewriteStart != nil && attempt.ManualRewriteStart.Candidate != nil
-	if claim == persistence.PublicationDeliverySourceRepublishRecovery || claim == persistence.PublicationDeliveryInterrupted || retryMatchingMove || retryAudioUpgrade || retryManualRewrite {
-		// Inspection/recovery may settle an earlier rename. Keep the ordinary
-		// authority fence until that outcome is known, but don't hold it while
-		// preparing a new candidate after a non-settling inspection.
-		releaseAuthority, err := executor.acquireOrdinaryPublicationAuthority(ctx)
-		if err != nil {
+	if hasNativeReceipt {
+		recovered, err := executor.recoverCurrentPublicationNativeResult(ctx, attempt, guard, root, matchingMove)
+		if err != nil || recovered {
 			return err
 		}
-		defer func() {
-			if !commands.QuiescenceUnknown() {
-				releaseAuthority()
-			}
-		}()
+	}
+	retryMatchingMove := matchingMove != nil && (claim == persistence.PublicationDeliveryInterrupted ||
+		claim == persistence.PublicationDeliveryReprepare || admittedPhase != "queued" ||
+		guard.ApplicationAttempt > 1 || guard.RiverAttempt > 1)
+	retryAudioUpgrade := input.AudioUpgrade != nil && (claim == persistence.PublicationDeliveryReprepare ||
+		admittedPhase != "queued" || guard.ApplicationAttempt > 1 || guard.RiverAttempt > 1)
+	retryManualRewrite := attempt.ManualRewriteStart != nil && attempt.ManualRewriteStart.Candidate != nil
+	projectedExecution := currentExecution && (input.ProviderTags != nil || input.AudioUpgrade != nil || matchingMove != nil)
+	if !projectedExecution && (claim == persistence.PublicationDeliverySourceRepublishRecovery || claim == persistence.PublicationDeliveryInterrupted || retryMatchingMove || retryAudioUpgrade || retryManualRewrite) {
+		// Recovery inspects the exact target under its writer keys. Settlement
+		// still validates durable delivery and publication authority.
 		resume, err := executor.recoverOrdinaryPublication(ctx, attempt, input, guard, outputPath, root, commands, matchingMove, claim, retryMatchingMove, retryAudioUpgrade, &authorizedObservedSourceRepublishTarget)
 		if err != nil || !resume {
 			return err
@@ -363,7 +473,6 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 				return err
 			}
 		}
-		releaseAuthority()
 	}
 	if input.SourceRepublish != nil && !currentSourceRepublish {
 		// Keep evidence inspection for an interrupted delivery from before
@@ -406,12 +515,29 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 		attempt.ManualRewriteStart, input = start, start.Inputs
 	}
+	if currentExecution && (input.AudioUpgrade != nil || matchingMove != nil || startProviderExecution && hasNativeReceipt) {
+		if ready, err := startCurrentExecution(); err != nil || !ready {
+			return err
+		}
+	}
 	allowSourceRepublishReprepare := claim == persistence.PublicationDeliveryReprepare || guard.ApplicationAttempt > 1
 	return executor.executeSimplePublication(ctx, attempt, input, guard, outputPath, root, commands, allowSourceRepublishReprepare, authorizedObservedSourceRepublishTarget, matchingMove, retryMatchingMove)
 }
 
-func (executor *PublicationExecutor) acquireOrdinaryPublicationAuthority(ctx context.Context) (func(), error) {
-	return executor.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+func projectCurrentMatchingMove(snapshot *persistence.LibraryFirstPublicationContext, source persistence.FirstPublicationSource,
+	previous persistence.TrackPublication, format publication.AudioPublicationFormat, plan publication.AudioTransformPlan,
+) (map[string][]string, *persistence.PublicationInitialLyricsInput, error) {
+	if err := matchingRecheckMovedQuality(&plan, &source, previous, format); err != nil {
+		return nil, nil, err
+	}
+	tags := withFirstPublicationTitle(snapshot).Tags
+	tags.OutputContainer = plan.OutputContainer
+	var sourceTags map[string][]string
+	if source.Input.AnalysedMetadata != nil {
+		sourceTags = source.Input.AnalysedMetadata.Tags
+	}
+	projection, err := publication.ProjectSelectedSourceTags(tags, sourceTags, plan.Action)
+	return projection.Tags, initialLyricsAuthorityInput(snapshot), err
 }
 
 func (executor *PublicationExecutor) recoverOrdinaryPublication(ctx context.Context, attempt *persistence.TrackPublicationAttempt, input persistence.PublicationInputs,

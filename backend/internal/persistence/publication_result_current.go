@@ -33,7 +33,7 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
 			return err
 		}
-		attempt, _, claim, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "check publication result freshness", guard.PlanSourceRepublish != nil)
+		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check publication result freshness")
 		if err != nil || !live {
 			return err
 		}
@@ -87,8 +87,10 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 				return nil
 			}
 			if isCurrentSourceRepublishRecovery(attempt) {
-				current, err = lockCurrentSourceRepublishAssociation(ctx, tx, attempt, input)
-				return err
+				// The recovery worker verifies the recorded installed bytes.
+				// Only the predecessor and its settlement authority must still match.
+				current = true
+				return nil
 			}
 			lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
 				input.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, input.SourceRepublish.LyricsAuthority.Desired)
@@ -98,7 +100,7 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 			if !lyricsCurrent {
 				return nil
 			}
-			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, input.SourceRepublish.Cover, false)
+			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, input.SourceRepublish.Cover)
 			if err != nil {
 				return fmt.Errorf("check publication result freshness: validate source-republish cover authority: %w", err)
 			}
@@ -184,7 +186,11 @@ func firstAudioCoverSelectionCurrent(ctx context.Context, tx bun.IDB, operationI
 
 func readFirstAudioCoverChoice(ctx context.Context, tx bun.IDB, operationID uuid.UUID) (PublicationAttemptCoverInput, error) {
 	var receipt PublicationAttemptCoverInput
-	err := tx.NewRaw(`SELECT release_id,state,generation FROM publication_attempt_cover_input WHERE operation_id=?`, operationID).
+	err := tx.NewRaw(`SELECT COALESCE((a.execution_start->>'release_id')::uuid, c.release_id),
+			COALESCE(a.execution_start #>> '{cover,state}', c.state),
+			CASE WHEN jsonb_exists(a.execution_start,'cover') THEN (a.execution_start #>> '{cover,generation}')::uuid ELSE c.generation END
+		FROM publication_attempt_cover_input c JOIN track_publication_attempt a ON a.operation_id=c.operation_id
+		WHERE c.operation_id=?`, operationID).
 		Scan(ctx, &receipt.ReleaseID, &receipt.State, &receipt.Generation)
 	return receipt, err
 }
@@ -193,28 +199,17 @@ func lockFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt Publi
 	if receipt.ReleaseID == uuid.Nil {
 		return false, nil
 	}
-	if receipt.State == "absent" {
-		// A missing cover row is the absent baseline. Lock the table so a
-		// concurrent first selection cannot commit between this check and the
-		// caller's final commit.
-		if _, err := tx.ExecContext(ctx, `LOCK TABLE release_publication_cover IN SHARE MODE`); err != nil {
-			return false, fmt.Errorf("lock release cover for absence check: %w", err)
-		}
-		var selected *uuid.UUID
-		err := tx.NewRaw(`SELECT selected_generation FROM release_publication_cover WHERE release_id=?`, receipt.ReleaseID).Scan(ctx, &selected)
-		if errors.Is(err, sql.ErrNoRows) {
-			return firstAudioCoverSelectionMatches(receipt, nil), nil
-		}
-		if err != nil {
-			return false, fmt.Errorf("read release cover selected generation: %w", err)
-		}
-		return firstAudioCoverSelectionMatches(receipt, selected), nil
-	}
-	if receipt.State != "value" || receipt.Generation == nil || *receipt.Generation == uuid.Nil {
+	if receipt.State != "absent" && (receipt.State != "value" || receipt.Generation == nil || *receipt.Generation == uuid.Nil) {
 		return false, nil
 	}
 	var selected *uuid.UUID
 	err := tx.NewRaw(`SELECT selected_generation FROM release_publication_cover WHERE release_id=? FOR SHARE`, receipt.ReleaseID).Scan(ctx, &selected)
+	if errors.Is(err, sql.ErrNoRows) && receipt.State == "absent" {
+		if err := lockReleaseCoverBaseline(ctx, tx, receipt.ReleaseID); err != nil {
+			return false, err
+		}
+		err = tx.NewRaw(`SELECT selected_generation FROM release_publication_cover WHERE release_id=?`, receipt.ReleaseID).Scan(ctx, &selected)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -222,6 +217,24 @@ func lockFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt Publi
 		return false, fmt.Errorf("read release cover selected generation: %w", err)
 	}
 	return firstAudioCoverSelectionMatches(receipt, selected), nil
+}
+
+// lockReleaseCoverBaseline makes the implicit default a lockable row, using
+// the same unique key as all cover writers. If another transaction creates the
+// first selection, wait for that exact release and read the winner.
+func lockReleaseCoverBaseline(ctx context.Context, tx bun.IDB, releaseID uuid.UUID) error {
+	var locked uuid.UUID
+	err := tx.NewRaw(`SELECT release_id FROM release_publication_cover WHERE release_id=? FOR SHARE`, releaseID).Scan(ctx, &locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO release_publication_cover(release_id) VALUES (?) ON CONFLICT (release_id) DO NOTHING`, releaseID); err != nil {
+			return fmt.Errorf("materialize release cover baseline: %w", err)
+		}
+		err = tx.NewRaw(`SELECT release_id FROM release_publication_cover WHERE release_id=? FOR SHARE`, releaseID).Scan(ctx, &locked)
+	}
+	if err != nil {
+		return fmt.Errorf("lock release cover baseline: %w", err)
+	}
+	return nil
 }
 
 // firstAudioCoverSelectionMatches compares only the selected generation. A
@@ -261,15 +274,13 @@ func sourceRepublishCurrent(current TrackPublication, authority PositionSourceAu
 }
 
 // validateSourceRepublishCoverAuthorityTx compares frozen selected-cover
-// authority in the caller's guarded transaction. Result commits materialize
-// implicit defaults and lock the row; freshness readers instead hold a SHARE
-// table lock so an implicit default cannot race a concurrent insertion.
+// authority in the caller's guarded transaction. Implicit defaults also need
+// a per-release row so the first selection cannot race an absence check.
 func validateSourceRepublishCoverAuthorityTx(
 	ctx context.Context,
 	tx bun.Tx,
 	positionID uuid.UUID,
 	frozen PublicationRepublishCover,
-	materialize bool,
 ) (bool, error) {
 	var releaseID uuid.UUID
 	if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=? FOR UPDATE`, positionID).Scan(ctx, &releaseID); err != nil {
@@ -281,21 +292,11 @@ func validateSourceRepublishCoverAuthorityTx(
 	if releaseID != frozen.ReleaseID {
 		return false, nil
 	}
-	if materialize {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO release_publication_cover(release_id) VALUES (?) ON CONFLICT (release_id) DO NOTHING`, frozen.ReleaseID); err != nil {
-			return false, fmt.Errorf("materialize source-republish cover baseline: %w", err)
-		}
-		var locked uuid.UUID
-		if err := tx.NewRaw(`SELECT release_id FROM release_publication_cover WHERE release_id=? FOR UPDATE`, frozen.ReleaseID).Scan(ctx, &locked); err != nil {
-			return false, fmt.Errorf("lock source-republish cover authority: %w", err)
-		}
-	} else if _, err := tx.ExecContext(ctx, `LOCK TABLE release_publication_cover IN SHARE MODE`); err != nil {
-		return false, fmt.Errorf("serialize source-republish cover freshness: %w", err)
+	if err := lockReleaseCoverBaseline(ctx, tx, frozen.ReleaseID); err != nil {
+		return false, err
 	}
 	cover, err := readReleaseCover(ctx, tx, frozen.ReleaseID)
-	if errors.Is(err, sql.ErrNoRows) {
-		cover = ReleaseCover{ReleaseID: frozen.ReleaseID, Revision: 1, Mode: "automatic"}
-	} else if err != nil {
+	if err != nil {
 		return false, fmt.Errorf("read source-republish cover authority: %w", err)
 	}
 	return sourceRepublishCoverAuthorityMatches(frozen, cover), nil

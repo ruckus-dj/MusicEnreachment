@@ -185,3 +185,88 @@ func TestMusicBrainzEnrichmentTerminalUncapsRiverPostgreSQL(t *testing.T) {
 		})
 	}
 }
+
+func TestMusicBrainzEnrichmentRenewedByUnchangedReleasePostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://musicbrainz.example"); err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	fetch := service.NewProviderFetchService(registry, nil, cache)
+	current, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := cache.ResolveMusicBrainzSource(ctx, current.Endpoint, current.ConfigurationIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, NewProviderCatalogEntityWorker(nil))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	const release = "10000000-0000-4000-8000-000000000001"
+	const recording = "10000000-0000-4000-8000-000000000002"
+	payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Release","media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"20000000-0000-4000-8000-000000000001","position":1,"number":"1","title":"Track","recording":{"id":%q,"title":"Summary"}}]}]}`, release, recording))
+	graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{ID: release, Raw: payload}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept := func() persistence.ProviderSuccessfulResponse {
+		t.Helper()
+		ticket, err := cache.BeginRefresh(ctx, source.ID, "release-lookup:"+release, source.ConfigurationIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now(), Payload: payload, Graph: graph}
+		if err := cache.ApplySuccessfulResponse(ctx, response); err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	dispatch := func(want int) {
+		t.Helper()
+		if count, err := cache.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 2); err != nil || count != want {
+			t.Fatalf("dispatch = %d, %v; want %d", count, err, want)
+		}
+	}
+	initial := accept()
+	dispatch(1)
+	var oldID int64
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=max_attempts,attempted_at=now()
+		WHERE kind=? AND args->>'mbid'=? RETURNING id`, (persistence.MusicBrainzCatalogEntityArgs{}).Kind(), recording).Scan(ctx, &oldID); err != nil {
+		t.Fatal(err)
+	}
+	renewed := accept()
+	dispatch(0) // The final attempt was already running when renewed.
+	discard := func(id int64) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	discard(oldID)
+	dispatch(1)
+	var nextID, revision int64
+	if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args->>'mbid'=? AND state='available'`,
+		(persistence.MusicBrainzCatalogEntityArgs{}).Kind(), recording).Scan(ctx, &nextID); err != nil || nextID == oldID {
+		t.Fatalf("replacement job = %d (old %d), %v", nextID, oldID, err)
+	}
+	if err := db.NewRaw(`SELECT content_revision FROM provider_musicbrainz_enrichment WHERE predecessor_kind='release' AND predecessor_mbid=?`, release).Scan(ctx, &revision); err != nil || revision != 1 {
+		t.Fatalf("unchanged release revision = %d, %v", revision, err)
+	}
+	discard(nextID)
+	dispatch(0)
+	if err := cache.ApplySuccessfulResponse(ctx, renewed); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(0) // Replaying the same accepted generation isn't a new request.
+	if err := cache.ApplySuccessfulResponse(ctx, initial); err == nil {
+		t.Fatal("older generation was accepted")
+	}
+}

@@ -19,6 +19,8 @@ func TestQueueWorkerLimitsExposeUserFacingPools(t *testing.T) {
 		"source-scan": 4, "source_analysis": 3, "matching-local": 2,
 		"publication": 1, "publication-preparation": 4,
 		"provider-lrclib": 1, "provider-musicbrainz": 1, "provider-acoustid": 1,
+		"library-artist-photo": 1, "library-release-covers": 1,
+		"maintenance": 4, "tools": 1, "pipeline-dispatch": 4, "publication-auto-album": 4, "matching-local-recheck": 4,
 	}
 	for name, want := range wantPools {
 		if got := byName[name]; got != want {

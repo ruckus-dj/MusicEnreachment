@@ -26,9 +26,13 @@ type PublicationDeliveryGuard struct {
 	Epoch               uuid.UUID
 	CandidateGeneration uuid.UUID
 	ExpectedPositionID  uuid.UUID
-	// PlanCurrentFirst is process-local and not part of durable claim identity.
+	// These fields are process-local and not part of durable claim identity.
 	PlanCurrentFirst    *CurrentFirstPublicationPlanner
 	PlanSourceRepublish *CurrentSourceRepublishPlanner
+	// Set only while holding this prepared candidate's native staging lease.
+	PreparedCandidateLeaseDirectory string
+	// Set only while holding the exact ordinary installation staging lease.
+	OrdinaryInstallLeaseToken uuid.UUID
 }
 
 type PublicationDeliveryClaimOutcome string
@@ -112,13 +116,34 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 		if !publicationAttemptReadyForTrackDelivery(attempt) {
 			return nil
 		}
+		ordinary, err := readOrdinaryPublicationInstall(ctx, tx, guard)
+		if err != nil {
+			return err
+		}
+		if ordinary != nil && ordinary.Receipt.Token != guard.OrdinaryInstallLeaseToken ||
+			ordinary == nil && guard.OrdinaryInstallLeaseToken != uuid.Nil {
+			return ErrOrdinaryPublicationInstallPending
+		}
+		var nativePending bool
+		if attempt.PreparedCandidate != nil {
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_prepared_install_permit WHERE position_id=?)`, attempt.PositionID).Scan(ctx, &nativePending); err != nil {
+				return err
+			}
+		}
+		if (nativePending || guard.PreparedCandidateLeaseDirectory != "") &&
+			(attempt.PreparedCandidate == nil || attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory) {
+			return nil
+		}
 
 		var currentGeneration *uuid.UUID
-		err := tx.NewRaw(`SELECT generation FROM track_publication WHERE position_id=?`, guard.ExpectedPositionID).Scan(ctx, &currentGeneration)
+		err = tx.NewRaw(`SELECT generation FROM track_publication WHERE position_id=?`, guard.ExpectedPositionID).Scan(ctx, &currentGeneration)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("claim publication delivery: read current publication: %w", err)
 		}
 		if !sameOptionalUUID(currentGeneration, attempt.ExpectedGeneration) {
+			if ordinary != nil {
+				return ErrOrdinaryPublicationInstallPending
+			}
 			return nil
 		}
 
@@ -129,6 +154,20 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 		}
 		if len(existing) > 0 {
 			claim := existing[0]
+			if ordinary != nil {
+				if op.State != "running" || claim.ApplicationAttempt != guard.ApplicationAttempt ||
+					claim.RiverJobID != guard.RiverJobID || claim.RiverAttempt > guard.RiverAttempt || claim.Epoch != guard.Epoch ||
+					(claim.State != "executing" && claim.State != "quiescent") {
+					return ErrOrdinaryPublicationInstallPending
+				}
+				if !publicationClaimMatches(claim, guard) || claim.State != "executing" {
+					if err := replacePublicationExecutionClaim(ctx, tx, claim, guard); err != nil {
+						return err
+					}
+				}
+				outcome = PublicationDeliveryInterrupted
+				return nil
+			}
 			if publicationClaimMatches(claim, guard) && claim.State == "executing" {
 				outcome = PublicationDeliveryAlreadyOwned
 				if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
@@ -207,6 +246,9 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 				outcome = PublicationDeliveryInterrupted
 			}
 			return nil
+		}
+		if ordinary != nil {
+			return ErrOrdinaryPublicationInstallPending
 		}
 		// A running operation without its durable claim cannot safely be borrowed.
 		if op.State != "queued" || attempt.Phase != "queued" {

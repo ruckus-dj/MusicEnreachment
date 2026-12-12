@@ -10,12 +10,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
-	"github.com/uptrace/bun"
 )
 
 const holdSourceMutationCompatibility = "SELECT pg_advisory_xact_lock_shared(1297371734, 4)"
 
-func TestSourceRootEditSharesSourceMutationGatePostgreSQL(t *testing.T) {
+func TestSourceRootDisplayNameEditDoesNotNeedSourceMutationGatePostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), analysisRaceTimeout)
@@ -28,7 +27,7 @@ func TestSourceRootEditSharesSourceMutationGatePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = holder.Rollback() }()
-	if _, err := holder.ExecContext(ctx, holdSourceMutationCompatibility); err != nil {
+	if _, err := holder.ExecContext(ctx, "SELECT pg_advisory_xact_lock(1297371734, 4)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := holder.NewRaw(`SELECT id FROM source_root WHERE id=? FOR UPDATE`, other.ID).Scan(ctx, new(uuid.UUID)); err != nil {
@@ -43,7 +42,7 @@ func TestSourceRootEditSharesSourceMutationGatePostgreSQL(t *testing.T) {
 	}
 }
 
-func TestSourceAnalysisFingerprintAdmissionChoosesGateByLockedStepStatePostgreSQL(t *testing.T) {
+func TestSourceAnalysisFingerprintAdmissionDoesNotExcludeUnrelatedSourceWork(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
@@ -117,8 +116,15 @@ func TestSourceAnalysisFingerprintAdmissionChoosesGateByLockedStepStatePostgreSQ
 				t.Fatal(err)
 			}
 			before := analysisJobs(t, ctx, db)
-			if err := runQueryRace(t, ctx, db, holdSourceMutationCompatibility, "pg_advisory_xact_lock(1297371734, 4)",
-				func(context.Context, bun.Tx) error { return nil }, admit); err != nil {
+			holder, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holder.Rollback() }()
+			if _, err := holder.ExecContext(ctx, holdSourceMutationCompatibility); err != nil {
+				t.Fatal(err)
+			}
+			if err := admit(ctx); err != nil {
 				t.Fatalf("withdraw successful fingerprint: %v", err)
 			}
 			if jobs := analysisJobs(t, ctx, db); jobs != before+1 {

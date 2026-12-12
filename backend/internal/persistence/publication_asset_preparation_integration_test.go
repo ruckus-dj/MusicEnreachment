@@ -94,8 +94,10 @@ func TestPublicationAssetPreparationCommitPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stored PublicationPreparedLyrics
-	if err := json.Unmarshal(preparedRaw, &stored); err != nil || stored != prepared {
-		t.Fatalf("stored prepared lyrics = %+v, %v; want %+v", stored, err, prepared)
+	expected := prepared
+	expected.InputDigest = PublicationFirstLyricsInputDigest(capture.Current)
+	if err := json.Unmarshal(preparedRaw, &stored); err != nil || stored != expected {
+		t.Fatalf("stored prepared lyrics = %+v, %v; want %+v", stored, err, expected)
 	}
 	var holdJobID int64
 	if err := f.db.NewRaw(`SELECT river_job_id FROM publication_source_hold WHERE operation_id=?`, f.guard.OperationID).

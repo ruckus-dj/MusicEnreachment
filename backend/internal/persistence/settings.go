@@ -71,7 +71,22 @@ func (r *SettingsRepository) Delete(ctx context.Context, name string) error {
 	if isMusicBrainzConfigSetting(name) {
 		return fmt.Errorf("MusicBrainz configuration must be updated as a group")
 	}
-	if _, err := r.db.NewDelete().Model((*AppSetting)(nil)).Where("setting_name = ?", name).Exec(ctx); err != nil {
+	remove := func(db bun.IDB) error {
+		_, err := db.NewDelete().Model((*AppSetting)(nil)).Where("setting_name = ?", name).Exec(ctx)
+		return err
+	}
+	var err error
+	if firstPublicationPlanningSetting(name) {
+		err = r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := lockToolsMoveGateExclusive(ctx, tx); err != nil {
+				return err
+			}
+			return remove(tx)
+		})
+	} else {
+		err = remove(r.db)
+	}
+	if err != nil {
 		return fmt.Errorf("delete setting %q: %w", name, err)
 	}
 	return nil
@@ -198,6 +213,10 @@ func (r *SettingsRepository) SetMany(ctx context.Context, values map[string]stri
 	_, caseChange := values["output_case_sensitive"]
 	_, unicodeChange := values["output_unicode_normalization"]
 	_, matchingThresholdChange := values[appsettings.MatchingPairThresholdKey]
+	publicationPlanningChange := false
+	for name := range values {
+		publicationPlanningChange = publicationPlanningChange || firstPublicationPlanningSetting(name)
+	}
 	runtimeChange := toolsChange || outputChange || caseChange || unicodeChange
 	expectedTools, expectedOutput := "", ""
 	expectedToolsCanonical, expectedOutputCanonical := "", ""
@@ -233,7 +252,7 @@ func (r *SettingsRepository) SetMany(ctx context.Context, values map[string]stri
 		if toolsChange {
 			packages = []string{"ffmpeg", "fpcalc"}
 		}
-		if runtimeChange || matchingThresholdChange {
+		if runtimeChange || matchingThresholdChange || publicationPlanningChange {
 			if err := lockToolsMoveGateExclusive(ctx, tx); err != nil {
 				return fmt.Errorf("lock tools move gate: %w", err)
 			}
@@ -1150,6 +1169,11 @@ func (r *SettingsRepository) SetIfAbsent(ctx context.Context, name, value string
 		return "", fmt.Errorf("MusicBrainz configuration must be updated as a group")
 	}
 	err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if firstPublicationPlanningSetting(name) {
+			if err := lockToolsMoveGateExclusive(ctx, tx); err != nil {
+				return err
+			}
+		}
 		_, err := tx.NewInsert().Model(&AppSetting{Name: name, Value: value}).On("CONFLICT (setting_name) DO NOTHING").Exec(ctx)
 		return err
 	})

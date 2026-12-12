@@ -16,10 +16,32 @@ func requeueCurrentFirstLyrics(ctx context.Context, tx bun.Tx, attempt *TrackPub
 		publication.AssetsArgs{OperationID: attempt.OperationID}, nil, true)
 }
 
-// RestartExplicitFirstCandidate is called only after the installer proves that
+// RestartProjectedPublicationCandidate returns a verified private candidate
+// to preparation without changing its admitted destination or source.
+func (repository *SetupManagerRepository) RestartProjectedPublicationCandidate(ctx context.Context, guard PublicationDeliveryGuard, digest string, client RiverInserter) (bool, error) {
+	restarted := false
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		attempt, op, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "restart projected publication")
+		if err != nil || !live {
+			return err
+		}
+		if attempt.Phase != "preparing" || attempt.ExecutionStart == nil || attempt.ExecutionStart.NativeResult != nil ||
+			attempt.PreparedCandidate == nil || attempt.PreparedCandidate.InputsDigest != digest ||
+			!publicationPreparedCandidateInput(attempt, attempt.ExecutionStart.Inputs) {
+			return nil
+		}
+		err = requeueCurrentFirstDelivery(ctx, tx, attempt, op, guard, client,
+			publication.TrackArgs{OperationID: attempt.OperationID}, publication.TrackInsertOpts(publication.PreparationQueue), false)
+		restarted = err == nil
+		return err
+	})
+	return restarted && err == nil, err
+}
+
+// RestartCurrentFirstCandidate is called only after the installer proves that
 // the exact stale candidate is still private. An already installed file must
 // instead retain its receipt and use interruption recovery.
-func (repository *SetupManagerRepository) RestartExplicitFirstCandidate(ctx context.Context, guard PublicationDeliveryGuard, digest string, client RiverInserter) (bool, error) {
+func (repository *SetupManagerRepository) RestartCurrentFirstCandidate(ctx context.Context, guard PublicationDeliveryGuard, digest string, client RiverInserter) (bool, error) {
 	restarted := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -28,18 +50,24 @@ func (repository *SetupManagerRepository) RestartExplicitFirstCandidate(ctx cont
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return err
 		}
-		attempt, op, _, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "restart explicit first publication", true)
+		attempt, op, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "restart current first publication")
 		if err != nil || !live {
 			return err
 		}
-		if attempt.Phase != "preparing" || attempt.CurrentFirstScope == nil || attempt.CurrentFirstScope.ExplicitReleaseID == ([16]byte{}) ||
+		if attempt.Phase != "preparing" || attempt.ExpectedGeneration != nil || attempt.CurrentFirstScope == nil ||
 			attempt.PreparedCandidate == nil || attempt.PreparedCandidate.InputsDigest != digest {
 			return nil
 		}
 		current, err := loadCurrentFirstPlan(ctx, tx, attempt, guard)
+		automatic := attempt.CurrentFirstScope.ExplicitReleaseID == ([16]byte{})
 		switch {
 		case errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation):
 			err = requeueCurrentFirstLyrics(ctx, tx, attempt, op, guard, client)
+		case automatic && (errors.Is(err, ErrCurrentFirstPublicationManualTakeover) || err == nil && current == nil):
+			// Preparation checks authority again and can return the grant
+			// to the dispatcher without installing this stale file.
+			err = requeueCurrentFirstDelivery(ctx, tx, attempt, op, guard, client,
+				publication.TrackArgs{OperationID: attempt.OperationID}, publication.TrackInsertOpts(publication.PreparationQueue), false)
 		case err != nil:
 			return err
 		case current == nil || sameCurrentFirstPlan(attempt.CurrentFirstStart, current):
@@ -59,34 +87,39 @@ func requeueCurrentFirstDelivery(ctx context.Context, tx bun.Tx, attempt *TrackP
 		return ErrPublicationAdmissionConflict
 	}
 	var hold PublicationSourceHold
-	if err := tx.NewSelect().Model(&hold).Where("operation_id=? AND application_attempt=? AND river_job_id=?",
-		attempt.OperationID, guard.ApplicationAttempt, guard.RiverJobID).For("UPDATE").Scan(ctx); err != nil {
-		return fmt.Errorf("restart explicit first publication: read source hold: %w", err)
+	holdErr := tx.NewSelect().Model(&hold).Where("operation_id=? AND application_attempt=? AND river_job_id=?",
+		attempt.OperationID, guard.ApplicationAttempt, guard.RiverJobID).For("UPDATE").Scan(ctx)
+	if holdErr != nil && (!errors.Is(holdErr, sql.ErrNoRows) || attempt.IntentKind != "rewrite") {
+		return fmt.Errorf("restart publication preparation: read source hold: %w", holdErr)
 	}
 	inserted, err := client.InsertTx(ctx, tx.Tx, args, opts)
 	if err != nil {
-		return fmt.Errorf("restart explicit first publication: insert successor: %w", err)
+		return fmt.Errorf("restart current first publication: insert successor: %w", err)
 	}
 	if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
-		return errors.New("restart explicit first publication: successor is unavailable")
+		return errors.New("restart current first publication: successor is unavailable")
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_execution_claim WHERE operation_id=?`, attempt.OperationID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, attempt.OperationID); err != nil {
-		return err
+	if holdErr == nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, attempt.OperationID); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE operation SET river_job_id=?,state='queued',stage='queued',updated_at=now() WHERE id=?`,
 		inserted.Job.ID, attempt.OperationID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE track_publication_attempt SET phase='queued',current_first_start=NULL,prepared_candidate=NULL,
+	if _, err := tx.ExecContext(ctx, `UPDATE track_publication_attempt SET phase='queued',current_first_start=NULL,execution_start=NULL,prepared_candidate=NULL,
 		prepared_lyrics=CASE WHEN ? THEN NULL ELSE prepared_lyrics END WHERE operation_id=?`, clearLyrics, attempt.OperationID); err != nil {
 		return err
 	}
-	hold.RiverJobID = inserted.Job.ID
-	if _, err := tx.NewInsert().Model(&hold).Exec(ctx); err != nil {
-		return fmt.Errorf("restart explicit first publication: transfer source hold: %w", err)
+	if holdErr == nil {
+		hold.RiverJobID = inserted.Job.ID
+		if _, err := tx.NewInsert().Model(&hold).Exec(ctx); err != nil {
+			return fmt.Errorf("restart publication preparation: transfer source hold: %w", err)
+		}
 	}
 	return nil
 }

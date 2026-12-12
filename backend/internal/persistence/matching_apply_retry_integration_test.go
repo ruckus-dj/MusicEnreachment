@@ -123,6 +123,10 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 	}
 	assertState("available", op.Attempt+1, false)
 	setState("running", "deferred:tool_installation", "discarded")
+	deferred, err := setup.GetOperation(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	lostJobID := jobID
 	if _, err := db.NewRaw(`DELETE FROM river_job WHERE id=?`, lostJobID).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -131,26 +135,38 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 	if err := setup.RecoverUndeliveredMatchingApplies(ctx, client); err != nil {
 		t.Fatal(err)
 	}
-	unchanged, err := setup.GetOperation(ctx, id)
-	if err != nil || unchanged.RiverJobID == nil || *unchanged.RiverJobID != lostJobID {
-		t.Fatalf("recovery retargeted a superseded apply: operation=%+v err=%v", unchanged, err)
-	}
-	setRevision(header.EvaluationRevision)
-	if err := setup.RecoverUndeliveredMatchingApplies(ctx, client); err != nil {
-		t.Fatal(err)
-	}
 	recovered, err := setup.GetOperation(ctx, id)
 	if err != nil || recovered.RiverJobID == nil || *recovered.RiverJobID == lostJobID {
 		t.Fatalf("lost deferred delivery was not replaced: operation=%+v err=%v", recovered, err)
 	}
 	jobID = *recovered.RiverJobID
-	if recovered.State != "queued" || recovered.ProviderExecutionEpoch <= unchanged.ProviderExecutionEpoch {
+	if recovered.State != "queued" || recovered.ProviderExecutionEpoch <= deferred.ProviderExecutionEpoch ||
+		string(recovered.InputSnapshot) != string(deferred.InputSnapshot) {
 		t.Fatalf("recovery did not reset the execution fence: %+v", recovered)
 	}
 	if err := setup.RecoverMatchingApplyForTerminalJob(ctx, client, lostJobID); err != nil {
 		t.Fatal(err)
 	}
 	assertState("available", op.Attempt+1, false)
+	// A normal lost delivery (not a tool deferral) also uses the exact durable
+	// apply request, even if a newer evaluation now needs separate confirmation.
+	setState("running", "working", "running")
+	setRevision("newer-current-result")
+	lostJobID = jobID
+	if _, err := db.NewRaw(`DELETE FROM river_job WHERE id=?`, lostJobID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := setup.RecoverMatchingApplyForTerminalJob(ctx, client, lostJobID); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := setup.GetOperation(ctx, id)
+	if err != nil || replacement.RiverJobID == nil || *replacement.RiverJobID == lostJobID ||
+		string(replacement.InputSnapshot) != string(recovered.InputSnapshot) {
+		t.Fatalf("recovery did not redeliver the unchanged apply intent: operation=%+v err=%v", replacement, err)
+	}
+	jobID = *replacement.RiverJobID
+	assertState("available", op.Attempt+1, false)
+	setRevision(header.EvaluationRevision)
 	setState("failed", "failed", "discarded")
 	if _, err := db.NewRaw(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome) VALUES (?,?,'applied')`, id, fixture.group.ID).Exec(ctx); err != nil {
 		t.Fatal(err)

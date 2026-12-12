@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -34,10 +33,10 @@ func (repository *SetupManagerRepository) FailLibraryDeletionDelivery(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("fail library deletion delivery: acquire output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("fail library deletion delivery: lock source mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("fail library deletion delivery: lock source compatibility: %w", err)
 		}
-		snapshot, operation, _, _, live, err := lockLibraryDeletionScope(ctx, tx, guard, "fail library deletion delivery")
+		snapshot, operation, _, live, err := lockLibraryDeletionScope(ctx, tx, guard, "fail library deletion delivery")
 		if err != nil || !live {
 			return err
 		}
@@ -117,61 +116,18 @@ func (repository *SetupManagerRepository) RetryLibraryDeletionOperationAndEnqueu
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("retry library deletion: acquire output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("retry library deletion: lock source mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("retry library deletion: lock source compatibility: %w", err)
 		}
-		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
-			return fmt.Errorf("retry library deletion: lock output epoch: %w", err)
+		epoch, err := lockLibraryDeletionEpoch(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("retry library deletion: %w", err)
 		}
-		var positions []uuid.UUID
-		if capturedSnapshot.Scope.Kind == "artist" {
-			if len(capturedSnapshot.Scope.ArtistReferenceReleaseIDs) > 0 {
-				var lockedReleases []uuid.UUID
-				if err := tx.NewRaw(`SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(capturedSnapshot.Scope.ArtistReferenceReleaseIDs)).Scan(ctx, &lockedReleases); err != nil {
-					return fmt.Errorf("retry library deletion: lock artist releases: %w", err)
-				}
-				if !slices.Equal(lockedReleases, capturedSnapshot.Scope.ArtistReferenceReleaseIDs) {
-					return ErrLibraryDeletionConflict
-				}
-			}
-			if err := lockLibraryDeletionArtistReferences(ctx, tx, capturedSnapshot.Scope.ArtistID); err != nil {
-				return fmt.Errorf("retry library deletion: lock artist references: %w", err)
-			}
-			if len(capturedSnapshot.Scope.ArtistReleaseIDs) > 0 {
-				if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id IN (?) ORDER BY id FOR UPDATE`, bun.List(capturedSnapshot.Scope.ArtistReleaseIDs)).Scan(ctx, &positions); err != nil {
-					return fmt.Errorf("retry library deletion: lock artist positions: %w", err)
-				}
-			}
-		} else {
-			var releaseID uuid.UUID
-			if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE`, capturedSnapshot.Scope.ReleaseID).Scan(ctx, &releaseID); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return ErrLibraryReleaseNotFound
-				}
-				return fmt.Errorf("retry library deletion: lock release: %w", err)
-			}
-			positionQuery := `SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR UPDATE`
-			positionArgs := []any{releaseID}
-			if capturedSnapshot.Scope.Kind == "publication" {
-				positionQuery = `SELECT id FROM release_track WHERE release_id=? AND id=? ORDER BY id FOR UPDATE`
-				positionArgs = append(positionArgs, capturedSnapshot.Scope.PublicationIDs[0])
-			}
-			if err := tx.NewRaw(positionQuery, positionArgs...).Scan(ctx, &positions); err != nil {
-				return fmt.Errorf("retry library deletion: lock release positions: %w", err)
-			}
+		if err := lockLibraryDeletionCatalog(ctx, tx, capturedSnapshot.Scope, capturedSnapshot.Dependencies); err != nil {
+			return fmt.Errorf("retry library deletion: %w", err)
 		}
-		if err := validateLibraryDeletionFrozenScope(ctx, tx, capturedSnapshot, epoch, positions); err != nil {
+		if err := validateLibraryDeletionFrozenScope(ctx, tx, capturedSnapshot, epoch); err != nil {
 			return fmt.Errorf("retry library deletion: frozen scope is no longer eligible: %w", err)
-		}
-		if capturedSnapshot.Scope.Kind == "artist" {
-			var artistID uuid.UUID
-			if err := tx.NewRaw(`SELECT id FROM local_artist WHERE id=? AND catalog_visible IS TRUE FOR UPDATE`, capturedSnapshot.Scope.ArtistID).Scan(ctx, &artistID); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return ErrLibraryReleaseNotFound
-				}
-				return fmt.Errorf("retry library deletion: lock artist: %w", err)
-			}
 		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, id)
 		if err != nil {

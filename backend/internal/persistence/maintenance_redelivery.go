@@ -29,10 +29,9 @@ func (ToolsOperationArgs) InsertOpts() river.InsertOpts {
 // action took place. Staged analysis cleanup has its own recovery protocol.
 func (repository *SetupManagerRepository) RestoreMissingMaintenanceDelivery(ctx context.Context, expected *Operation) (bool, error) {
 	var args river.JobArgs
-	queue := MaintenanceQueue
 	switch expected.Kind {
 	case "install", "move_tools_root":
-		args, queue = ToolsOperationArgs{expected.ID}, ToolsOperationQueue
+		return repository.restoreLostToolsDelivery(ctx, expected, true)
 	case LibraryDeletionOperationKind:
 		args = LibraryDeletionOperationArgs{expected.ID}
 	case ObsoletePublicationOutputCleanupOperationKind:
@@ -70,10 +69,8 @@ func (repository *SetupManagerRepository) RestoreMissingMaintenanceDelivery(ctx 
 		}
 		var occupied bool
 		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM river_job WHERE id=?)
-			OR EXISTS(SELECT 1 FROM publication_execution_claim WHERE operation_id=?)
-			OR EXISTS(SELECT 1 FROM tools_execution_claim WHERE operation_id=?
-				AND NOT (attempt=? AND river_job_id IS NOT DISTINCT FROM ?::bigint AND borrower=? AND NOT borrowed))`,
-			operation.RiverJobID, operation.ID, operation.ID, operation.Attempt, operation.RiverJobID, operation.Kind).
+			OR EXISTS(SELECT 1 FROM publication_execution_claim WHERE operation_id=?)`,
+			operation.RiverJobID, operation.ID).
 			Scan(ctx, &occupied); err != nil || occupied {
 			return err
 		}
@@ -102,27 +99,12 @@ func (repository *SetupManagerRepository) RestoreMissingMaintenanceDelivery(ctx 
 		if repository.riverInserter == nil {
 			return errors.New("replace missing maintenance delivery: River client is required")
 		}
-		options := &river.InsertOpts{Queue: queue}
-		if operation.Kind == "install" {
-			ctx, err = reserveToolInstallation(ctx, tx.Tx)
-			if err != nil {
-				return err
-			}
-			options = installationInsertOpts(options)
-		}
-		result, err := repository.riverInserter.InsertTx(ctx, tx.Tx, args, options)
+		result, err := repository.riverInserter.InsertTx(ctx, tx.Tx, args, &river.InsertOpts{Queue: MaintenanceQueue})
 		if err != nil {
 			return fmt.Errorf("replace missing maintenance delivery: %w", err)
 		}
 		if result == nil || result.Job == nil || result.Job.ID < 1 {
 			return errors.New("replacement maintenance delivery has no job identity")
-		}
-		if queue == ToolsOperationQueue {
-			if _, err := tx.NewRaw(`UPDATE tools_execution_claim SET attempt=?,river_job_id=?,claimed_at=now()
-				WHERE operation_id=? AND attempt=? AND river_job_id=? AND borrower=? AND NOT borrowed`,
-				operation.Attempt+1, result.Job.ID, operation.ID, operation.Attempt, operation.RiverJobID, operation.Kind).Exec(ctx); err != nil {
-				return fmt.Errorf("rebind tools recovery claim: %w", err)
-			}
 		}
 		updated, err := tx.NewRaw(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now() WHERE id=?`,
 			result.Job.ID, operation.ID).Exec(ctx)
@@ -189,7 +171,7 @@ func (repository *SetupManagerRepository) CatchUpMissingMaintenanceDeliveries(ct
 	var after uuid.UUID
 	for {
 		var candidates []Operation
-		err := repository.db.NewRaw(`SELECT op.id,op.kind,op.attempt,op.river_job_id FROM operation op
+		err := repository.db.NewRaw(`SELECT op.id,op.kind,op.attempt,op.river_job_id,op.target_installation_id FROM operation op
 			WHERE op.id>? AND op.state='queued' AND op.started_at IS NULL
 			AND op.kind IN ('install','move_tools_root','cleanup_publication_sources_v1','retry_publication_sources_v1',?,?)
 			AND (?=0 OR op.river_job_id=?)

@@ -138,8 +138,8 @@ func (s *SourceAnalysisOperations) RerunFingerprint(ctx context.Context, request
 	return s.enqueueSingleStep(ctx, detail, work, persistence.SourceStepFingerprint, true, toolsPinned)
 }
 
-// RetryOperation re-arms the failed operation's existing delivery using its own
-// normalized snapshot. A single-step failure keeps its exact target, and an
+// RetryOperation re-arms or replaces the failed operation's delivery using its
+// own normalized intent. A single-step failure keeps its exact target, and an
 // automatic single-work batch retries only the steps this operation left
 // failed, preserving successful siblings. Legacy multi-work batches are
 // refused instead of partially retried. It never infers a target outside the

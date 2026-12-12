@@ -413,3 +413,41 @@ func TestLimiterMarksProviderRequestOnlyAfterAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLimiterSeparatesPacingWaitFromHTTP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		finish := make(chan struct{})
+		limiter := NewLimiter(Options{Concurrency: 1, StartInterval: time.Minute})
+		transport := limiter.Transport(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/second" {
+				close(started)
+				<-finish
+			}
+			return testResponse(request, http.StatusOK, nil, http.NoBody), nil
+		}))
+		if err := <-issue(t, transport, t.Context(), "/first"); err != nil {
+			t.Fatal(err)
+		}
+		delivery := provideractivity.JobDelivery(42, 1, time.Now())
+		provideractivity.MarkStageForDelivery(delivery, "")
+		defer provideractivity.ClearDelivery(delivery)
+		ctx := provideractivity.WithDelivery(t.Context(), delivery)
+		second := issue(t, transport, ctx, "/second")
+		synctest.Wait()
+		if stage, _ := provideractivity.CurrentStage(delivery); stage != provideractivity.StageWaitingRateLimit {
+			t.Errorf("while pacing, provider stage = %q", stage)
+		}
+		<-started
+		if stage, _ := provideractivity.CurrentStage(delivery); stage != provideractivity.StageHTTPRequest {
+			t.Errorf("once dispatched, provider stage = %q", stage)
+		}
+		close(finish)
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+		if stage, _ := provideractivity.CurrentStage(delivery); stage != provideractivity.StageProcessingResponse {
+			t.Fatalf("after closing response body, provider stage = %q", stage)
+		}
+	})
+}

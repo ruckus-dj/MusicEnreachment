@@ -124,11 +124,8 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("confirm local matching: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
 			return fmt.Errorf("confirm local matching: lock source mutations: %w", err)
-		}
-		if err := lockCurrentIncomingSourceRows(ctx, tx); err != nil {
-			return err
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "local-matching-request:"+requestID.String()); err != nil {
 			return err

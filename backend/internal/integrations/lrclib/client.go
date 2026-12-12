@@ -8,12 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 const (
@@ -152,22 +155,22 @@ func (c *Client) Lookup(ctx context.Context, metadata Metadata) (LookupResult, e
 	track := reply.Track
 	if reply.Synced != nil {
 		if err := json.Unmarshal(reply.Synced, &track.SyncedLyrics); err != nil {
-			return LookupResult{}, errors.New("invalid lrclib synced lyrics")
+			return LookupResult{}, provideractivity.ResponseFailure{Code: "invalid_response", Message: "invalid lrclib synced lyrics"}
 		}
 	}
 	lyrics, err := usableSyncedLyrics(track.SyncedLyrics)
 	if err != nil {
-		return LookupResult{}, errors.New("invalid lrclib synced lyrics")
+		return LookupResult{}, provideractivity.ResponseFailure{Code: "invalid_response", Message: "invalid lrclib synced lyrics"}
 	}
 	if track.Instrumental {
 		if !track.identified() {
-			return LookupResult{}, errors.New("invalid lrclib response")
+			return LookupResult{}, provideractivity.ResponseFailure{Code: "invalid_response", Message: "invalid lrclib response"}
 		}
 		return LookupResult{Outcome: LookupInstrumental, Track: track}, nil
 	}
 	if lyrics == "" {
 		if !track.identified() || reply.Synced == nil {
-			return LookupResult{}, errors.New("invalid lrclib response")
+			return LookupResult{}, provideractivity.ResponseFailure{Code: "invalid_response", Message: "invalid lrclib response"}
 		}
 		return LookupResult{Outcome: LookupNoSyncedLyrics, Track: track}, nil
 	}
@@ -210,10 +213,13 @@ func (c *Client) get(ctx context.Context, path string, values url.Values, target
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if deadline := deadlineDiagnostic(ctx, err, "lrclib request failed"); deadline != nil {
+			return false, deadline
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, ctxErr
 		}
-		return false, errors.New("lrclib request failed")
+		return false, provideractivity.ResponseFailure{Code: "network_error", Message: "lrclib request failed"}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if lookup && resp.StatusCode == http.StatusNotFound {
@@ -227,12 +233,48 @@ func (c *Client) get(ctx context.Context, path string, values url.Values, target
 		// The response headers arrived, but reading the body can fail because the
 		// request context was canceled or its deadline expired mid-read. Preserve
 		// that cause instead of reporting a generic decode failure.
+		if deadline := deadlineDiagnostic(ctx, err, "invalid lrclib response"); deadline != nil {
+			return false, deadline
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, ctxErr
 		}
-		return false, errors.New("invalid lrclib response")
+		code := "invalid_response"
+		if errors.Is(err, io.EOF) {
+			code = "empty_response"
+		}
+		return false, provideractivity.ResponseFailure{Code: code, Message: "invalid lrclib response"}
 	}
 	return true, nil
+}
+
+func deadlineDiagnostic(ctx context.Context, err error, message string) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil
+	}
+	var code string
+	switch provideractivity.FailedStage(ctx) {
+	case provideractivity.StageWaitingHTTPSlot:
+		code = "http_slot_deadline"
+	case provideractivity.StageWaitingRateLimit:
+		code = "rate_limit_deadline"
+	case provideractivity.StageHTTPRequest:
+		code = "http_deadline"
+	default:
+		// If caller budget expired and admission wasn't observed, don't
+		// guess which phase consumed it.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		code = "http_deadline"
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return provideractivity.ResponseFailure{Code: code, Message: "context deadline exceeded", Cause: context.DeadlineExceeded}
+	}
+	return provideractivity.ResponseFailure{Code: code, Message: message}
 }
 
 func parseRetryAfter(value string, now time.Time) *time.Time {

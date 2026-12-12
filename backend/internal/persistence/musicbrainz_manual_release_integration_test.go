@@ -3,6 +3,7 @@
 package persistence
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -215,10 +216,42 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	if _, err := repo.PreviewLibraryReleaseRematch(ctx, intent); !errors.Is(err, ErrLibraryReleaseRematchConflict) {
 		t.Fatalf("unrelated recording preview: %v", err)
 	}
-	exec(`UPDATE provider_local_recording SET provider_recording_id=? WHERE provider_id=? AND local_recording_id=?`, graph.Recordings[0].ID, provider.ID, recording)
-	digest, err := repo.PreviewLibraryReleaseRematch(ctx, intent)
-	if err != nil {
-		t.Fatal(err)
+	// Both target evidence and local compatibility now require following the
+	// accepted recording alias rather than matching raw keys.
+	targetRecordingKey := graph.Recordings[0].ProviderKey
+	exec(`INSERT INTO musicbrainz_accepted_alias
+		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
+		VALUES (?,'recording',?,?::uuid,?::uuid,?,?,1)`, provider.ID, otherKey, targetRecordingKey, targetRecordingKey, source.ID, source.ConfigurationIdentity)
+	exec(`UPDATE provider_release_track SET recording_id=? WHERE provider_id=? AND id=?`, otherRecording, provider.ID, graph.Tracks[0].ID)
+	var digest string
+	if !t.Run("read previews while an unrelated writer holds the global gate", func(t *testing.T) {
+		holder, err := db.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := holder.Rollback(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if err := lockSourceFingerprintMutations(t.Context(), holder); err != nil {
+			t.Fatal(err)
+		}
+		previewCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		candidate, err := repo.ReadLibraryReleaseRematchCandidate(previewCtx, intent)
+		if err != nil {
+			t.Fatalf("read candidate while the global gate is held: %v", err)
+		}
+		if len(candidate.Positions) != 1 || candidate.Positions[0].CompatibleTargetTrackID == nil || *candidate.Positions[0].CompatibleTargetTrackID != graph.Tracks[0].ID {
+			t.Fatalf("alias-compatible candidate: %+v", candidate)
+		}
+		digest, err = repo.PreviewLibraryReleaseRematch(previewCtx, intent)
+		if err != nil {
+			t.Fatalf("preview assigned tracks while the global gate is held: %v", err)
+		}
+	}) {
+		return
 	}
 	confirmation := LibraryReleaseRematchConfirmation{RequestID: uuid.New(), PreviewDigest: digest}
 	exec(`UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, position)

@@ -33,6 +33,9 @@ const (
 	publicationStagingByteBudget  = 32 << 30
 )
 
+// ErrPublicationStagingBusy covers only a held staging lease or filled quota.
+var ErrPublicationStagingBusy = errors.New("publication staging capacity is occupied")
+
 type publicationStagingStore interface {
 	HasPublicationPreparedCandidate(context.Context, string) (bool, error)
 }
@@ -173,7 +176,7 @@ func (staging *publicationStaging) reserve(ctx context.Context, store publicatio
 		return nil, err
 	}
 	if !acquired {
-		return nil, river.JobSnooze(time.Second)
+		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second))
 	}
 	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
 	count, reserved, err := staging.sweep(ctx, store)
@@ -181,7 +184,7 @@ func (staging *publicationStaging) reserve(ctx context.Context, store publicatio
 		return nil, err
 	}
 	if count >= publicationStagingMaxDirs || reserved > publicationStagingByteBudget-publicationStagingReservation {
-		return nil, river.JobSnooze(5 * time.Second)
+		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(5*time.Second))
 	}
 	name := uuid.NewString()
 	dir, err := staging.dir.CreateDirExclusive(ctx, name)

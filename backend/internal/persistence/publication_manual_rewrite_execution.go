@@ -51,7 +51,7 @@ func (repository *SetupManagerRepository) StartCurrentManualRewrite(ctx context.
 		if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
 			return err
 		}
-		attempt, operation, _, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "start current manual rewrite", true)
+		attempt, operation, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "start current manual rewrite")
 		if err != nil {
 			return err
 		}
@@ -162,7 +162,7 @@ func (repository *SetupManagerRepository) RecordCurrentManualRewriteCandidate(ct
 		return errors.New("manual rewrite candidate identity is invalid")
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, _, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "record manual rewrite candidate", true)
+		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "record manual rewrite candidate")
 		if err != nil {
 			return err
 		}

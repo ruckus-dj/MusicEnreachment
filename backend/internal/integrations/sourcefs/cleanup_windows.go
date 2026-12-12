@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func removeRegistered(ctx context.Context, outputRoot, relative string, expected os.FileInfo) (CleanupOutcome, error) {
+func removeRegistered(ctx context.Context, outputRoot, relative string, expected os.FileInfo, witness *StagedFileWitness) (CleanupOutcome, error) {
 	if expected != nil {
 		// Windows os.SameFile loads path-derived identities lazily at comparison
 		// time; bind the caller's expected identity before the name can change.
@@ -81,6 +81,9 @@ func removeRegistered(ctx context.Context, outputRoot, relative string, expected
 	}
 	defer func() { _ = windows.CloseHandle(handle) }()
 	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := checkStagedFileWitness(uintptr(handle), witness); err != nil {
 		return 0, err
 	}
 	if expected != nil {

@@ -84,7 +84,7 @@ func validateCurrentArtistApplyAdmission(ctx context.Context, tx bun.Tx, intent 
 	return nil
 }
 
-// The caller holds the output/source gates and owns the locked child operation.
+// The caller holds the exact source scope and owns the locked child operation.
 func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx context.Context, tx bun.Tx, operation *Operation, riverJobID int64) (bool, error) {
 	intent, err := decodeCurrentArtistApplyIntent(operation.InputSnapshot, operation.ID)
 	if err != nil {

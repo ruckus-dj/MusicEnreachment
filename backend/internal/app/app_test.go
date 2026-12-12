@@ -99,6 +99,10 @@ func (repository *workerOperationRepository) ClaimToolsExecutionDelivery(_ conte
 	return true, nil
 }
 
+func (*workerOperationRepository) WithToolsExecutionLease(ctx context.Context, _ uuid.UUID, run func(context.Context) error) error {
+	return run(ctx)
+}
+
 func (repository *workerOperationRepository) ReleaseToolsExecutionDelivery(_ context.Context, id uuid.UUID, attempt int, jobID int64, borrower string) error {
 	if repository.operation != nil && repository.operation.ID == id && repository.claimHeld &&
 		repository.claimAttempt == attempt && repository.claimJobID == jobID && repository.claimBorrower == borrower {

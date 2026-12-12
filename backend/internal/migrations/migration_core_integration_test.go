@@ -17,8 +17,14 @@ import (
 )
 
 const initialSchemaMigration = "20261212000100"
+const automaticAlbumPositionMigration = "20261212000200"
+const firstLyricsPositionResultMigration = "20261212000300"
+const automaticAlbumCoordinationMigration = "20261212000400"
+const preparedPublicationInstallMigration = "20261212000500"
+const ordinaryPublicationInstallMigration = "20261212000600"
+const genreCatalogRefreshLifecycleMigration = "20261212000700"
 
-var currentMigrationNames = []string{initialSchemaMigration}
+var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration}
 
 func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	t.Parallel()
@@ -54,7 +60,7 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	}
 	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
 	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request",
-		"automatic_publication_outcome", "matching_local_recheck_handoff", "library_artwork_delivery"} {
+		"automatic_publication_outcome", "publication_automatic_album_position", "matching_local_recheck_handoff", "library_artwork_delivery"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after rollback", table)
 		}
@@ -316,9 +322,7 @@ func TestBaselineRollbackRefusesFinishedGenreCatalogEvidence(t *testing.T) {
 			db := testpostgres.Open(t)
 			testpostgres.Reset(t, db)
 			ctx := context.Background()
-			if err := migrations.Apply(ctx, db); err != nil {
-				t.Fatalf("apply baseline migrations: %v", err)
-			}
+			applyMigrationsThrough(t, db, initialSchemaMigration)
 			if _, err := db.ExecContext(ctx, update); err != nil {
 				t.Fatalf("seed finished catalog evidence: %v", err)
 			}

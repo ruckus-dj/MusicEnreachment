@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,6 +24,8 @@ type publicationCandidateStore interface {
 	CheckFirstPublicationCandidateCurrent(context.Context, persistence.PublicationDeliveryGuard) (bool, error)
 	CommitPublicationPreparedCandidate(context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationPreparedCandidate) (bool, error)
 	InstallPreparedPublicationCandidate(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationResult, func(context.Context) error) (bool, error)
+	PendingPreparedPublicationInstall(context.Context, persistence.PublicationDeliveryGuard) (uuid.UUID, error)
+	AbortUnstartedPreparedPublicationInstall(context.Context, persistence.PublicationDeliveryGuard, uuid.UUID) error
 }
 
 func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
@@ -69,7 +72,7 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 			return err
 		}
 		if !current {
-			if attempt.CurrentFirstScope != nil && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+			if attempt.CurrentFirstScope != nil {
 				return persistence.ErrPublicationAdmissionConflict // the retry rereads the plan
 			}
 			return river.JobCancel(persistence.ErrPublicationAdmissionConflict)
@@ -188,7 +191,7 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		return err
 	}
 	// Verify the prepared bytes against the inspector's audio evidence before
-	// handing it off. Installation does not rehash for filesystem identity.
+	// handing it off. Recovery uses this digest when the private leaf is gone.
 	info, digest, err := observePublicationCandidate(ctx, work.dir, fileName, true)
 	if err != nil {
 		return err
@@ -247,6 +250,11 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		return fmt.Errorf("hand off prepared publication candidate: %w", err)
 	}
 	if !committed {
+		if attempt.CurrentFirstScope != nil {
+			// A new input may have invalidated this preparation, not the
+			// confirmed grant. Let River retry from a new worker-start plan.
+			return persistence.ErrPublicationAdmissionConflict
+		}
 		return river.JobCancel(persistence.ErrPublicationAdmissionConflict)
 	}
 	return nil
@@ -259,10 +267,12 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	guard persistence.PublicationDeliveryGuard,
 	outputPath string,
 	root sourcefs.OutputDirectory,
+	work *publicationStagingCandidate,
 ) (resultErr error) {
 	store, ok := executor.repository.(publicationCandidateStore)
 	refresh := input.ProviderTags != nil && input.ProviderTags.Refresh != nil
-	if !ok || (input.Audio == nil && !refresh) || attempt.PreparedCandidate == nil {
+	if !ok || (input.Audio == nil && !refresh) || attempt.PreparedCandidate == nil ||
+		work == nil || work.lease == nil || work.name != attempt.PreparedCandidate.DirectoryName {
 		return errors.New("publication candidate installation is unavailable")
 	}
 	receipt := attempt.PreparedCandidate
@@ -302,24 +312,9 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		*recorded.MTime == *predecessorOwnership.MTime {
 		return river.JobCancel(errors.New("cannot distinguish the prepared file from CURRENT by size and modification time; prepare a new candidate before retrying"))
 	}
-	// Reopen the private staging path without links. The configured path and
-	// guarded epoch bind the root, not its mount identity.
-	staging, err := openPublicationStaging(ctx, root, outputPath, false)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return river.JobCancel(errors.New("publication staging tree is missing; inspect the reserved target and restore the staging tree before retrying"))
-		}
+	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, staging.close()) }()
-	work, err := staging.openCandidate(ctx, receipt.DirectoryName)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return river.JobCancel(errors.New("publication staging directory is missing; inspect the reserved target and restore its staging directory before retrying"))
-		}
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, work.dir.Close()) }()
 	info, _, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, false)
 	alreadyMoved := errors.Is(err, fs.ErrNotExist)
 	if err != nil && !alreadyMoved {
@@ -327,6 +322,55 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	}
 	var createdParent sourcefs.OutputDirectory
 	if !alreadyMoved {
+		pending, err := store.PendingPreparedPublicationInstall(ctx, guard)
+		if err != nil {
+			return err
+		}
+		if pending != uuid.Nil {
+			if err := verifyPreparedInstallDidNotRun(ctx, work, receipt, root, manifest.RelativePath, samePath, predecessorOwnership); err != nil {
+				return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending, err))
+			}
+			if err := store.AbortUnstartedPreparedPublicationInstall(ctx, guard, pending); err != nil {
+				return err
+			}
+		}
+		if attempt.ExecutionStart != nil {
+			restarter, ok := store.(interface {
+				CheckProjectedPublicationCandidateCurrent(context.Context, persistence.PublicationDeliveryGuard) (bool, error)
+				RestartProjectedPublicationCandidate(context.Context, persistence.PublicationDeliveryGuard, string, persistence.RiverInserter) (bool, error)
+			})
+			if !ok {
+				return errors.New("projected publication candidate revalidation is unavailable")
+			}
+			current, err := restarter.CheckProjectedPublicationCandidateCurrent(ctx, guard)
+			if err != nil {
+				return err
+			}
+			if !current {
+				privateInfo, digest, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, true)
+				if err != nil {
+					return err
+				}
+				if !matchesPreparedPublicationStamp(privateInfo, recorded) || digest != recorded.SHA256 {
+					return river.JobCancel(errors.New("stale publication candidate no longer matches its private receipt"))
+				}
+				restarted, err := restarter.RestartProjectedPublicationCandidate(ctx, guard, receipt.InputsDigest, executor.candidateJobs)
+				if err != nil {
+					return err
+				}
+				if !restarted {
+					return persistence.ErrPublicationAdmissionConflict
+				}
+				if err := work.releaseInstallLease(); err != nil {
+					return err
+				}
+				if err := work.sweepSettledPublication(ctx, store, receipt.FileName); err != nil {
+					slog.WarnContext(ctx, "clean superseded publication staging", "operation_id", guard.OperationID,
+						"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
+				}
+				return nil
+			}
+		}
 		if !refresh && input.AudioUpgrade == nil {
 			current, err := store.CheckFirstPublicationCandidateCurrent(ctx, guard)
 			if err != nil {
@@ -334,8 +378,8 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			}
 			if !current {
 				if restarter, ok := store.(interface {
-					RestartExplicitFirstCandidate(context.Context, persistence.PublicationDeliveryGuard, string, persistence.RiverInserter) (bool, error)
-				}); ok && attempt.CurrentFirstScope != nil && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+					RestartCurrentFirstCandidate(context.Context, persistence.PublicationDeliveryGuard, string, persistence.RiverInserter) (bool, error)
+				}); ok && attempt.CurrentFirstScope != nil {
 					privateInfo, digest, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, true)
 					if err != nil {
 						return err
@@ -344,13 +388,17 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 						privateInfo.ModTime().UnixMicro() != *recorded.MTime || digest != recorded.SHA256 {
 						return river.JobCancel(errors.New("stale publication candidate no longer matches its private receipt"))
 					}
-					restarted, err := restarter.RestartExplicitFirstCandidate(ctx, guard, receipt.InputsDigest, executor.candidateJobs)
+					restarted, err := restarter.RestartCurrentFirstCandidate(ctx, guard, receipt.InputsDigest, executor.candidateJobs)
 					if err != nil {
 						return err
 					}
 					if restarted {
+						if err := work.releaseInstallLease(); err != nil {
+							return err
+						}
 						if cleanupErr := work.sweepSettledPublication(ctx, store, receipt.FileName); cleanupErr != nil {
-							slog.WarnContext(ctx, "clean superseded publication staging", "error", cleanupErr)
+							slog.WarnContext(ctx, "clean superseded publication staging", "operation_id", guard.OperationID,
+								"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
 						}
 						return nil
 					}
@@ -395,12 +443,16 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		// The original private leaf is gone. Inspect only the reserved final
 		// path, without creating parents or treating another name as evidence.
 		candidateParent, candidateName = parent, targetName
-		info, _, err = observePublicationCandidate(ctx, parent, targetName, false)
+		var digest string
+		info, digest, err = observePublicationCandidate(ctx, parent, targetName, true)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, sourcefs.ErrNotRegular) || errors.Is(err, sourcefs.ErrLink) {
 				return river.JobCancel(fmt.Errorf("prepared publication is missing and the reserved target cannot be recovered: %w", err))
 			}
 			return fmt.Errorf("read reserved publication target for settlement: %w", err)
+		}
+		if digest != recorded.SHA256 {
+			return river.JobCancel(errors.New("reserved target does not match the prepared file; inspect the target before retrying"))
 		}
 	}
 	if !matchesPreparedPublicationStamp(info, recorded) {
@@ -440,6 +492,16 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			}
 		}
 	}
+	if err := syncPublicationPinnedAncestors(ctx, chain); err != nil {
+		return err
+	}
+	if alreadyMoved {
+		// The interrupted delivery may have renamed but not flushed these
+		// directories. The guarded callback still rechecks the exact moved file.
+		if err := syncPublicationChangedDirectories(ctx, work.dir, chain); err != nil {
+			return err
+		}
+	}
 	committed, err := store.InstallPreparedPublicationCandidate(ctx, guard, result, func(ctx context.Context) error {
 		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 			return err
@@ -462,7 +524,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 				return errors.Join(err, errors.New("publication recovery candidate unexpectedly exists"))
 			}
 		}
-		// The guarded transaction holds database authority, but an external
+		// The durable permit holds installation authority, but an external
 		// writer may have changed the source since its earlier inspection.
 		if audio := input.Audio; audio != nil && !alreadyMoved {
 			if _, err := resolveSimpleAudioSourcePath(ctx, audio.ConfiguredRootPath, audio.RelativePath, audio.SizeBytes, audio.MTime); err != nil {
@@ -501,13 +563,8 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		if err := verifyPublicationCandidateMeasurement(nativeCtx, parent, targetName, info); err != nil {
 			return err
 		}
-		if err := syncPublicationDirectories(nativeCtx, work.dir); err != nil {
+		if err := syncPublicationChangedDirectories(nativeCtx, work.dir, chain); err != nil {
 			return err
-		}
-		for i := len(chain) - 1; i >= 0; i-- {
-			if err := syncPublicationDirectories(nativeCtx, chain[i].dir); err != nil {
-				return err
-			}
 		}
 		return verifyPublicationParentChain(nativeCtx, root, chain)
 	})
@@ -521,12 +578,111 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	// best-effort and must not turn a committed publication into a failure.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if err := work.releaseInstallLease(); err != nil {
+		slog.WarnContext(cleanupCtx, "close prepared publication lease", "operation_id", guard.OperationID,
+			"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
+		return nil
+	}
 	if !alreadyMoved {
 		if cleanupErr := work.sweepCommittedPublication(cleanupCtx, store); cleanupErr != nil {
-			slog.WarnContext(cleanupCtx, "clean committed publication staging", "error", cleanupErr)
+			slog.WarnContext(cleanupCtx, "clean committed publication staging", "operation_id", guard.OperationID,
+				"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
 		}
 	}
 	return nil
+}
+
+// Open the same private lease used by preparation and staging cleanup before
+// claiming delivery. A concurrent process must not replace the live claim.
+func openPreparedInstall(ctx context.Context, root sourcefs.OutputDirectory, outputPath string, receipt *persistence.PublicationPreparedCandidate) (_ *publicationStagingCandidate, resultErr error) {
+	if receipt.OutputPath != filepath.Clean(outputPath) {
+		return nil, errors.New("publication output path changed after preparation")
+	}
+	staging, err := openPublicationStaging(ctx, root, outputPath, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, river.JobCancel(errors.New("publication staging tree is missing; inspect the reserved target and restore the staging tree before retrying"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, staging.close())
+		}
+	}()
+	work, err := staging.openCandidate(ctx, receipt.DirectoryName)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, river.JobCancel(errors.New("publication staging directory is missing; inspect the reserved target and restore its staging directory before retrying"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, work.releaseInstallLease(), work.dir.Close())
+		}
+	}()
+	if err := work.verify(ctx); err != nil {
+		return nil, err
+	}
+	files, err := work.readFiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(files, func(entry sourcefs.Entry) bool {
+		return entry.Name == publicationStagingWriterLock && entry.Kind == sourcefs.KindRegular
+	}) {
+		return nil, river.JobCancel(errors.New("prepared publication staging writer lease is missing"))
+	}
+	var acquired bool
+	work.lease, acquired, err = tools.TryPublicationStagingLeasePath(filepath.Join(work.absolute, publicationStagingWriterLock))
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second))
+	}
+	if err := work.verify(ctx); err != nil {
+		return nil, err
+	}
+	return work, nil
+}
+
+func (work *publicationStagingCandidate) releaseInstallLease() error {
+	if work.lease == nil {
+		return nil
+	}
+	err := work.lease.Close()
+	work.lease = nil
+	return err
+}
+
+// A retry may clear an interrupted permit only if the entire private candidate
+// still exists and the destination is absent or exactly its old version.
+func verifyPreparedInstallDidNotRun(ctx context.Context, work *publicationStagingCandidate, receipt *persistence.PublicationPreparedCandidate,
+	root sourcefs.OutputDirectory, target string, samePath bool, predecessor persistence.PublicationFileIdentity) error {
+	staged, digest, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, true)
+	installed := receipt.Result.InstalledOwnership.Identity
+	if err != nil || !matchesPreparedPublicationStamp(staged, installed) || digest != installed.SHA256 {
+		return errors.Join(err, errors.New("private publication candidate does not match the permit"))
+	}
+	parent, chain, err := openExistingPublicationParent(ctx, root, target)
+	if !samePath && errors.Is(err, fs.ErrNotExist) {
+		return work.verify(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	defer closeOutputChain(chain)
+	old, digest, err := observePublicationCandidate(ctx, parent, path.Base(target), samePath)
+	if samePath {
+		if err != nil || !matchesPreparedPublicationStamp(old, predecessor) || digest != predecessor.SHA256 {
+			return errors.Join(err, errors.New("destination no longer matches the original publication"))
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(err, errors.New("destination is occupied"))
+	}
+	return errors.Join(work.verify(ctx), verifyPublicationParentChain(ctx, root, chain))
 }
 
 func observePublicationCandidate(ctx context.Context, dir sourcefs.OutputDirectory, name string, hash bool) (
@@ -586,6 +742,31 @@ func verifyPublicationCandidateMeasurement(ctx context.Context, dir sourcefs.Out
 func samePublicationCandidateMeasurement(a, b fs.FileInfo) bool {
 	return a != nil && b != nil && b.Mode().IsRegular() &&
 		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+// syncPublicationPinnedAncestors flushes the pinned destination ancestors that a
+// rename into the destination parent cannot change (chain indexes len-2 down to
+// 0). The destination parent itself gains the candidate entry and must still be
+// flushed after the rename. Call this before the guarded result transaction so
+// the transaction only flushes the directories the rename actually mutates.
+func syncPublicationPinnedAncestors(ctx context.Context, chain []recoveryDirectory) error {
+	for i := len(chain) - 2; i >= 0; i-- {
+		if err := syncPublicationDirectories(ctx, chain[i].dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncPublicationChangedDirectories flushes the source directory that loses the
+// candidate entry and the destination parent that gains it. Both change in the
+// rename, so they must be flushed while the result transaction still holds the
+// authoritative locks.
+func syncPublicationChangedDirectories(ctx context.Context, source sourcefs.OutputDirectory, chain []recoveryDirectory) error {
+	if err := syncPublicationDirectories(ctx, source); err != nil {
+		return err
+	}
+	return syncPublicationDirectories(ctx, chain[len(chain)-1].dir)
 }
 
 func syncPublicationDirectories(ctx context.Context, directories ...sourcefs.OutputDirectory) error {

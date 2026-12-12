@@ -365,7 +365,7 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		if !reflect.DeepEqual(observed, current) {
 			return ErrPublicationAssetInputsChanged
 		}
-		if attempt.CurrentFirstScope != nil && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+		if input.InitialLyrics != nil {
 			prepared.InputDigest = PublicationFirstLyricsInputDigest(current)
 		}
 		encoded, err := json.Marshal(prepared)

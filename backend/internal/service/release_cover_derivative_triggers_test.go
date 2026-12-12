@@ -6,12 +6,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"testing"
-	"testing/synctest"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
@@ -61,10 +59,10 @@ func (fixture *automaticCoverAcquisitionFixture) RecordAutomaticReleaseCoverSele
 	return fixture.cover, nil
 }
 
-type releaseCoverSettingsFixture struct{}
+type releaseCoverSettingsFixture func(context.Context) (settings.RuntimeSettings, error)
 
-func (releaseCoverSettingsFixture) ReadRuntimeSettings(context.Context) (settings.RuntimeSettings, error) {
-	return settings.RuntimeSettings{}, nil
+func (fixture releaseCoverSettingsFixture) ReadRuntimeSettings(ctx context.Context) (settings.RuntimeSettings, error) {
+	return fixture(ctx)
 }
 
 type releaseCoverInstallationsFixture struct{}
@@ -182,76 +180,6 @@ func TestReleaseCoverAcquisitionExistingSelectedDoesNotRerunAutomaticSelection(t
 	}
 }
 
-func TestReleaseCoverAcquisitionCannotChangeSelectionDuringInstallation(t *testing.T) {
-	coordinator := publication.NewCoordinator()
-	releaseID := uuid.New()
-	unlock, err := coordinator.Acquire(t.Context(), []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
-
-	data := releaseCoverPNG(t)
-	fixture := &automaticCoverAcquisitionFixture{
-		cover: persistence.ReleaseCover{ReleaseID: releaseID, Revision: 1, Mode: "automatic"},
-		candidates: &persistence.ReleaseCoverCandidates{Candidates: []persistence.ReleaseCoverCandidate{{
-			ID: uuid.New(), MIME: "image/png", Data: data, SizeBytes: int64(len(data)),
-		}}},
-	}
-	prepared := make(chan struct{})
-	derivatives := &publicationCoverDerivativeTriggerFixture{onEnsure: func() { close(prepared) }}
-	acquisition := NewReleaseCoverAcquisition(fixture, NewReleaseCoverResolver(fixture, nil)).
-		WithPublicationCoverDerivatives(derivatives)
-	acquisition.coordinator = coordinator
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- acquisition.Ensure(ctx, releaseID) }()
-	select {
-	case <-prepared:
-	case err := <-done:
-		t.Fatalf("acquisition returned before preparation: %v", err)
-	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("automatic selection did not wait for installation: %v", err)
-	}
-	if fixture.recordCalls != 0 {
-		t.Fatal("automatic selection changed authority while installation owned the fence")
-	}
-}
-
-func TestReleaseCoverAcquisitionCannotBumpRevisionDuringInstallation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		coordinator := publication.NewCoordinator()
-		unlock, err := coordinator.Acquire(t.Context(), []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer unlock()
-
-		releaseID := uuid.New()
-		fixture := &automaticCoverAcquisitionFixture{
-			cover:      persistence.ReleaseCover{ReleaseID: releaseID, Revision: 1, Mode: "automatic"},
-			candidates: &persistence.ReleaseCoverCandidates{},
-		}
-		acquisition := NewReleaseCoverAcquisition(fixture, NewReleaseCoverResolver(fixture, nil))
-		acquisition.coordinator = coordinator
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- acquisition.Ensure(ctx, releaseID) }()
-		synctest.Wait()
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("warning-only acquisition did not wait for installation: %v", err)
-		}
-		if fixture.recordCalls != 0 {
-			t.Fatal("warning-only acquisition changed authority while installation owned the fence")
-		}
-	})
-}
-
 func TestReleaseCoverAdmissionDerivativeUsesExpectedImage(t *testing.T) {
 	releaseID := uuid.New()
 	pendingGeneration, selectedGeneration := uuid.New(), uuid.New()
@@ -336,7 +264,7 @@ func TestReleaseCoverAdmissionDerivativeUsesExpectedImage(t *testing.T) {
 	}
 }
 
-func TestReleaseCoverApplyPreparesBeforePublicationLock(t *testing.T) {
+func TestReleaseCoverApplyPreparesBeforePublicationAdmission(t *testing.T) {
 	releaseID, generation := uuid.New(), uuid.New()
 	data := releaseCoverPNG(t)
 	fixture := &releaseCoverRepositoryFixture{cover: persistence.ReleaseCover{
@@ -344,19 +272,20 @@ func TestReleaseCoverApplyPreparesBeforePublicationLock(t *testing.T) {
 		PendingGeneration: &generation, PendingBytes: data,
 	}}
 	derivatives := &publicationCoverDerivativeTriggerFixture{}
+	settingsErr := errors.New("stop before admission")
+	runtime := releaseCoverSettingsFixture(func(context.Context) (settings.RuntimeSettings, error) {
+		if len(derivatives.calls) != 1 || !bytes.Equal(derivatives.calls[0], data) {
+			t.Fatalf("expected exact derivative before reading admission settings, got %d calls", len(derivatives.calls))
+		}
+		return settings.RuntimeSettings{}, settingsErr
+	})
 	service := NewReleaseCovers(fixture).
-		WithPublicationCoordinator(publication.NewCoordinator()).
-		WithPublicationAdmission(releaseCoverSettingsFixture{}, releaseCoverInstallationsFixture{}, releaseCoverAdmissionFixture{}, noOpRiverInserter{}, tools.Platform{}).
+		WithPublicationAdmission(runtime, releaseCoverInstallationsFixture{}, releaseCoverAdmissionFixture{}, noOpRiverInserter{}, tools.Platform{}).
 		WithPublicationCoverDerivatives(derivatives)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err := service.Apply(ctx, releaseID, ReleaseCoverApplyRequest{
+	_, err := service.Apply(t.Context(), releaseID, ReleaseCoverApplyRequest{
 		ExpectedEpoch: uuid.New(), ExpectedRevision: 4, ExpectedPendingGeneration: generation,
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled apply error = %v, want context cancellation", err)
-	}
-	if len(derivatives.calls) != 1 {
-		t.Fatalf("derivative calls = %d, want preparation before the lock wait", len(derivatives.calls))
+	if !errors.Is(err, settingsErr) {
+		t.Fatalf("apply error = %v, want settings error", err)
 	}
 }

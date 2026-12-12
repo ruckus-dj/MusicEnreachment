@@ -58,16 +58,21 @@ func (worker *AutomaticAlbumFirstCoverWorker) Work(ctx context.Context, job *riv
 				return ctx.Err()
 			}
 		}
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
 	finalAttempt := job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts
+	var recoveredProviderFailure error
 	if finalAttempt && errors.Is(err, service.ErrAutomaticFirstCoverProviderUnresolved) {
 		if fallback, ok := worker.preparer.(interface {
 			FallbackAutomaticAlbumFirstCover(context.Context, persistence.AutomaticAlbumFirstCoverArgs) error
 		}); ok {
 			fallbackCtx, stop := context.WithTimeout(ctx, automaticFirstCoverSettlementTimeout)
+			originalErr := err
 			err = fallback.FallbackAutomaticAlbumFirstCover(fallbackCtx, job.Args)
 			stop()
+			if err == nil {
+				recoveredProviderFailure = originalErr
+			}
 		}
 	}
 	if ctx.Err() != nil {
@@ -82,10 +87,11 @@ func (worker *AutomaticAlbumFirstCoverWorker) Work(ctx context.Context, job *riv
 	settleCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), automaticFirstCoverSettlementTimeout)
 	defer stop()
 	if finishErr := worker.finisher.FinishAutomaticAlbumFirstCover(settleCtx, job.Args, execution, exhausted, worker.river); finishErr != nil {
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		return snoozeDelivery(publicationAutoAlbumTransientSnooze, finishErr)
 	}
 	if permanent {
 		return river.JobCancel(err)
 	}
+	acknowledgeChildFailure(ctx, recoveredProviderFailure)
 	return err
 }

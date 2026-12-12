@@ -13,8 +13,8 @@ import (
 )
 
 // sourceResultPruning contains only results whose references the current
-// transaction may remove. Its callers with cross-root mutations still take
-// the exclusive source mutation fence before locking roots and work.
+// transaction may remove. Callers fence the inventory owners before taking
+// the affected result anchors.
 type sourceResultPruning struct {
 	variants, fingerprints, metadata []uuid.UUID
 }
@@ -109,11 +109,10 @@ func (pruning *sourceResultPruning) collectWorkResults(ctx context.Context, tx b
 // deleteUnlocatedTrackSources removes associations only for variants whose
 // locations are being removed. Capture metadata references dropped with them.
 func (pruning *sourceResultPruning) deleteUnlocatedTrackSources(ctx context.Context, tx bun.Tx, variantIDs []uuid.UUID) error {
+	if err := lockSourcePruningVariants(ctx, tx, variantIDs); err != nil {
+		return err
+	}
 	for batch := range sourcePruningBatches(variantIDs) {
-		if _, err := tx.NewRaw(`SELECT id FROM media_variant WHERE id IN (?) ORDER BY id FOR UPDATE`,
-			bun.List(batch)).Exec(ctx); err != nil {
-			return fmt.Errorf("lock media variants for track source pruning: %w", err)
-		}
 		if _, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source association
 			WHERE association.media_variant_id IN (?)
 			AND NOT EXISTS (
@@ -121,6 +120,18 @@ func (pruning *sourceResultPruning) deleteUnlocatedTrackSources(ctx context.Cont
 			)`, bun.List(batch)); err != nil {
 			return fmt.Errorf("delete track sources without locations: %w", err)
 		}
+	}
+	return nil
+}
+
+func lockSourcePruningVariants(ctx context.Context, tx bun.Tx, variantIDs []uuid.UUID) error {
+	if len(variantIDs) == 0 {
+		return nil
+	}
+	// Match the order used by matching readers and digest-aware publishers.
+	if _, err := tx.NewRaw(`SELECT id FROM media_variant WHERE id=ANY(?::uuid[])
+		ORDER BY source_sha256 NULLS LAST,id FOR UPDATE`, uuidArray(variantIDs)).Exec(ctx); err != nil {
+		return fmt.Errorf("lock affected media variants for source pruning: %w", err)
 	}
 	return nil
 }

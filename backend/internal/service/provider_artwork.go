@@ -15,7 +15,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 // ErrProviderArtworkPending means the archive has not provided a complete,
@@ -150,13 +149,6 @@ func (service *ProviderArtwork) WithPublicationCoverDerivatives(derivatives publ
 	if service.acquisition != nil {
 		service.acquisition.WithPublicationCoverDerivatives(derivatives)
 	}
-	return service
-}
-
-// WithPublicationCoordinator serializes new default choices with publication
-// installation, without holding the coordinator during downloads or conversion.
-func (service *ProviderArtwork) WithPublicationCoordinator(coordinator *publication.Coordinator) *ProviderArtwork {
-	service.acquisition.coordinator = coordinator
 	return service
 }
 

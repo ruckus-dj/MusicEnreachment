@@ -65,11 +65,8 @@ func (repository *SetupManagerRepository) prepareSourceRepublishAdmission(ctx co
 	if hook == nil || hook.prepare == nil {
 		return fmt.Errorf("admit source republish: missing planner: %w", ErrPublicationAdmissionConflict)
 	}
-	if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, false, "admit source republish"); err != nil {
-		return err
-	}
 	var snapshot FirstPublicationAdmissionSnapshot
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, &snapshot.Context); err != nil {
+	if err := readGuardedFirstPublicationContext(ctx, tx, request.ExpectedReleaseID, request.PositionID, &snapshot.Context); err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("admit source republish: context changed: %w", ErrPublicationAdmissionConflict)
 		}

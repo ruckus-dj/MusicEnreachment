@@ -45,13 +45,13 @@ func TestSourceScanPrunesOnlyAffectedVariantsWithPostgreSQL(t *testing.T) {
 	}
 }
 
-func TestSourceEnumerationPrunesUnlinkedLocationWhileOtherRootIsLockedPostgreSQL(t *testing.T) {
+func TestSourceEnumerationPrunesLinkedLocationWhileOtherRootIsLockedPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	inventory := persistence.NewSourceInventoryRepository(db)
-	root := createInventoryRoot(t, ctx, inventory, "/srv/unlinked-pruning-root")
-	foreign := createInventoryRoot(t, ctx, inventory, "/srv/unlinked-pruning-other-root")
+	root := createInventoryRoot(t, ctx, inventory, "/srv/pruning-root")
+	foreign := createInventoryRoot(t, ctx, inventory, "/srv/pruning-other-root")
 	first := newSourceScanOperation(t, ctx, db, root, "running")
 	if err := inventory.ReplaceSourceScanCandidates(ctx, first.ID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate("missing.flac", 5, probeMtime()),
@@ -59,6 +59,10 @@ func TestSourceEnumerationPrunesUnlinkedLocationWhileOtherRootIsLockedPostgreSQL
 		t.Fatal(err)
 	}
 	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(first, root, nil)); err != nil {
+		t.Fatal(err)
+	}
+	variant := insertAssociationCleanupVariant(t, ctx, db, false)
+	if _, err := db.ExecContext(ctx, `UPDATE source_location SET media_variant_id=? WHERE source_root_id=?`, variant, root.ID); err != nil {
 		t.Fatal(err)
 	}
 	setOperationState(t, ctx, db, first.ID, "succeeded")
@@ -78,10 +82,13 @@ func TestSourceEnumerationPrunesUnlinkedLocationWhileOtherRootIsLockedPostgreSQL
 	pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := inventory.ApplySourceEnumeration(pruneCtx, enumerationApply(second, root, nil)); err != nil {
-		t.Fatalf("pruning without affected variants blocked on unrelated root: %v", err)
+		t.Fatalf("pruning an affected variant blocked on unrelated root: %v", err)
 	}
 	if count, err := inventory.CountSourceLocations(ctx, root.ID); err != nil || count != 0 {
 		t.Fatalf("pruned root location count=%d, err=%v", count, err)
+	}
+	if mediaVariantExists(t, ctx, db, variant) {
+		t.Fatal("pruning left the orphaned variant")
 	}
 }
 
@@ -168,7 +175,7 @@ func TestSourceRootPruningRechecksCrossRootVariantReferenceWithPostgreSQL(t *tes
 
 	err := runQueryRace(t, ctx, db,
 		fmt.Sprintf(`SELECT id FROM media_variant WHERE id='%s' FOR KEY SHARE`, variant),
-		"SELECT id FROM media_variant WHERE id IN",
+		"SELECT id FROM media_variant WHERE id=ANY",
 		func(ctx context.Context, tx bun.Tx) error {
 			_, err := tx.ExecContext(ctx, `INSERT INTO source_location
 				(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
@@ -182,5 +189,71 @@ func TestSourceRootPruningRechecksCrossRootVariantReferenceWithPostgreSQL(t *tes
 	assertTrackSourceCount(t, ctx, db, variant, 1)
 	if !mediaVariantExists(t, ctx, db, variant) || !mediaVariantExists(t, ctx, db, unrelated) {
 		t.Fatal("the deletion removed a newly referenced variant or an unrelated orphan")
+	}
+}
+
+func TestSourceRootPruningDoesNotExcludeUnrelatedRootWork(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	inventory := persistence.NewSourceInventoryRepository(db)
+	root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-independent-root")
+	foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-independent-root")
+	variant := insertAssociationCleanupVariant(t, ctx, db, false)
+	insertAssociationCleanupLocation(t, ctx, db, root.ID, "gone.flac", variant)
+	holder, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	for _, key := range []int{3, 4, 94017} {
+		if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(1297371734, ?)`, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := holder.ExecContext(ctx, `SELECT id FROM source_root WHERE id=? FOR UPDATE`, foreign.ID); err != nil {
+		t.Fatal(err)
+	}
+	pruneCtx, cancel := context.WithTimeout(ctx, analysisRaceTimeout)
+	defer cancel()
+	if err := deleteInventoryRoot(pruneCtx, inventory, root.ID); err != nil {
+		t.Fatalf("ordinary root deletion blocked behind unrelated work: %v", err)
+	}
+	if mediaVariantExists(t, ctx, db, variant) {
+		t.Fatal("ordinary root deletion left the orphaned variant")
+	}
+}
+
+func TestSourceEnumerationRechecksVariantAfterConcurrentAttachmentPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	inventory := persistence.NewSourceInventoryRepository(db)
+	root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-scan-root")
+	foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-scan-root")
+	variant := insertAssociationCleanupVariant(t, ctx, db, false)
+	insertAssociationCleanupLocation(t, ctx, db, root.ID, "gone.flac", variant)
+	scan := newSourceScanOperation(t, ctx, db, root, "running")
+
+	err := runQueryRace(t, ctx, db,
+		fmt.Sprintf(`SELECT id FROM media_variant WHERE id='%s' FOR KEY SHARE`, variant),
+		"SELECT id FROM media_variant WHERE id=ANY",
+		func(ctx context.Context, tx bun.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO source_location
+				(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
+				VALUES (?,?,'survives.flac',123,now(),1,'audio',?)`, uuid.New(), foreign.ID, variant)
+			return err
+		},
+		func(ctx context.Context) error {
+			return inventory.ApplySourceEnumeration(ctx, enumerationApply(scan, root, nil))
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := inventory.CountSourceLocations(ctx, root.ID); err != nil || count != 0 {
+		t.Fatalf("pruned root location count=%d, err=%v", count, err)
+	}
+	if !mediaVariantExists(t, ctx, db, variant) {
+		t.Fatal("the scan pruned a concurrently attached variant")
 	}
 }

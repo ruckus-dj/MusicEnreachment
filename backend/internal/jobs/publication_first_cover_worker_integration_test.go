@@ -189,8 +189,8 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 			if scenario.orphan != "" && !scenario.local {
 				var fallback bool
 				if err := db.NewRaw(`SELECT COALESCE((job.args->>'fallback')::boolean,false)
-					FROM scan_pipeline_album album JOIN river_job job ON job.id=album.job_id
-					WHERE album.apply_operation_id=? AND job.kind=? AND job.id<>? AND job.state='available'`, applyID, args.Kind(), execution.ID).
+					FROM publication_automatic_album_cover_demand demand JOIN river_job job ON job.id=demand.job_id
+					WHERE demand.apply_operation_id=? AND job.kind=? AND job.id<>? AND job.state='available'`, applyID, args.Kind(), execution.ID).
 					Scan(ctx, &fallback); err != nil || fallback != (scenario.orphan == "cancelled") {
 					t.Fatalf("recovered cover delivery fallback=%t: %v", fallback, err)
 				}

@@ -17,6 +17,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -111,9 +112,16 @@ func (worker *SourceAnalysisWorker) SetPendingDispatcher(dispatcher pendingDispa
 	worker.pendingDispatcher = dispatcher
 }
 
-func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[service.SourceAnalysisJobArgs]) error {
+func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[service.SourceAnalysisJobArgs]) (result error) {
+	if job == nil || job.JobRow == nil || job.Args.OperationID == uuid.Nil || job.ID < 1 {
+		return persistence.ErrSourceAnalysisStale
+	}
+	stopRead := provideractivity.ObserveExecution(ctx, provideractivity.StageReadingState)
+	defer func() { stopRead(result) }()
+	started := time.Now()
 	operation, err := worker.repository.GetOperation(ctx, job.Args.OperationID)
 	if err != nil {
+		logMaintenanceStage(ctx, "source analysis", job.Args.OperationID, job.ID, job.Attempt, "read_state", started, err)
 		return err
 	}
 	if operation.Kind != service.SourceAnalysisOperationKind {
@@ -175,15 +183,16 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 	}
 	if !invalidatedQueuedWork {
 		if err := worker.ready(ctx); err != nil {
-			slog.Warn("source analysis cannot start", "operation", operation.ID, "cause", err)
+			logMaintenanceOutcome(ctx, "source analysis", operation.ID, job.ID, job.Attempt, "read_state", started, "analysis_unavailable", true)
 			return worker.terminalFailure(ctx, operation, job.ID, service.SourceAnalysisStageQueued, analysisSafeNotReady)
 		}
 	}
 	admittedOperation := operation
 	operation, selections, _, err := worker.repository.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, worker.platform.Platform.GOOS, worker.platform.Platform.GOARCH)
 	if err != nil {
+		logMaintenanceStage(ctx, "source analysis", admittedOperation.ID, job.ID, job.Attempt, "read_state", started, err)
 		if errors.Is(err, persistence.ErrToolsRootMoveActive) {
-			return river.JobSnooze(time.Second)
+			return snoozeDelivery(time.Second, err)
 		}
 		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
 			// A delivery that still owns the operation fence can become stale
@@ -202,6 +211,8 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 	// A batch only owns the queued execution triples written at admission. It never
 	// expands to newly-pending steps and never revisits source scans.
 	executions, err := worker.repository.ListNormalizedSourceAnalysisExecution(ctx, operation.ID, operation.Attempt, job.ID)
+	stopRead(err)
+	logMaintenanceStage(ctx, "source analysis", operation.ID, job.ID, job.Attempt, "read_state", started, err)
 	if err != nil {
 		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
 			return worker.recoverStaleDelivery(ctx, operation, delivery)
@@ -212,7 +223,9 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 	if err != nil {
 		return worker.terminalFailure(ctx, operation, job.ID, service.SourceAnalysisStageQueued, analysisSafeInvalidInput)
 	}
+	stopAnalysis := provideractivity.ObserveExecution(ctx, provideractivity.StageAnalyzingSource)
 	groupErr := worker.runWorkGroup(ctx, operation, snapshot, job.ID, executions)
+	stopAnalysis(groupErr)
 	var singleFailure *sourceAnalysisStepFailure
 	if groupErr != nil {
 		if errors.Is(groupErr, service.ErrSourceAnalysisInputChanged) {
@@ -227,7 +240,6 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 		if !errors.As(groupErr, &singleFailure) {
 			return groupErr
 		}
-		slog.Warn("source analysis work delivery failed", "operation", operation.ID, "work", executions[0].Work.ID, "cause", groupErr)
 	}
 	worker.operations.Notify(operation.ID)
 	state, safeError := "succeeded", ""
@@ -304,7 +316,9 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 	if worker.inputPreparer == nil {
 		return fmt.Errorf("source analysis input preparer is unavailable")
 	}
+	prepareStarted := time.Now()
 	input, err := worker.inputPreparer.PrepareMode(ctx, fence, execution.ProcessingMode)
+	logSourceAnalysisStep(ctx, fence, "", 0, "prepare_input", prepareStarted, maintenanceReason(err), err != nil)
 	if err != nil {
 		if errors.Is(err, service.ErrSourceAnalysisInputChanged) {
 			return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
@@ -315,7 +329,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
 			return err
 		}
-		return worker.failClaimedSteps(ctx, operation, jobID, executions, claims, "The source file could not be prepared for analysis.")
+		return worker.failClaimedSteps(ctx, operation, jobID, executions, claims, safeAnalysisReadFailure(err, "The source file could not be prepared for analysis."))
 	}
 	defer func() {
 		// Every step reader has been joined by the loop below. Close the shared
@@ -363,12 +377,14 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 	}
 	var digest *[32]byte
 	if _, hasSHA := byStep[persistence.SourceStepSHA256]; hasSHA {
+		started := time.Now()
 		prepared := preparer.Prepare(ctx, service.SourceAnalysisPrepareRequest{File: input.File, Targets: service.SourceAnalysisTargetSHA256})
+		logSourceAnalysisComputation(ctx, fence, persistence.SourceStepSHA256, claims[persistence.SourceStepSHA256], started, prepared.SHA256.State)
 		if err := input.Validate(ctx); err != nil {
 			if errors.Is(err, service.ErrSourceAnalysisInputChanged) {
 				return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
 			}
-			failures = append(failures, worker.failStep(ctx, operation, byStep[persistence.SourceStepSHA256], persistence.SourceStepSHA256, claims[persistence.SourceStepSHA256], jobID, "The source file changed. Start a new analysis."))
+			failures = append(failures, worker.failStep(ctx, operation, byStep[persistence.SourceStepSHA256], persistence.SourceStepSHA256, claims[persistence.SourceStepSHA256], jobID, safeAnalysisReadFailure(err, "The source file could not be checked before saving the digest.")))
 		} else {
 			computed, applyErr := worker.applyPreparedStep(ctx, operation, snapshot, jobID, byStep[persistence.SourceStepSHA256], claims[persistence.SourceStepSHA256], &executions[0].Work, persistence.SourceStepSHA256, prepared)
 			if applyErr != nil {
@@ -405,7 +421,17 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 					return
 				}
 			}
-			outcomes <- stepOutcome{step: step, prepared: preparer.Prepare(runnerCtx, request)}
+			started := time.Now()
+			prepared := preparer.Prepare(runnerCtx, request)
+			state := prepared.Probe.State
+			switch step {
+			case persistence.SourceStepFingerprint:
+				state = prepared.Fingerprint.State
+			case persistence.SourceStepMetadata:
+				state = prepared.Metadata.State
+			}
+			logSourceAnalysisComputation(runnerCtx, fence, step, claims[step], started, state)
+			outcomes <- stepOutcome{step: step, prepared: prepared}
 		}()
 	}
 	inputChanged := false
@@ -422,7 +448,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 			continue
 		}
 		if outcome.err != nil {
-			failures = append(failures, worker.failStep(ctx, operation, byStep[outcome.step], outcome.step, claims[outcome.step], jobID, "The source file changed. Start a new analysis."))
+			failures = append(failures, worker.failStep(ctx, operation, byStep[outcome.step], outcome.step, claims[outcome.step], jobID, safeAnalysisReadFailure(outcome.err, "The source file could not be checked before analysis.")))
 			continue
 		}
 		if err := input.Validate(ctx); err != nil {
@@ -432,7 +458,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 				invalidationErr = worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, outcome.step)
 				continue
 			}
-			failures = append(failures, worker.failStep(ctx, operation, byStep[outcome.step], outcome.step, claims[outcome.step], jobID, "The source file changed. Start a new analysis."))
+			failures = append(failures, worker.failStep(ctx, operation, byStep[outcome.step], outcome.step, claims[outcome.step], jobID, safeAnalysisReadFailure(err, "The source file could not be checked before saving the analysis.")))
 			continue
 		}
 		_, applyErr := worker.applyPreparedStep(ctx, operation, snapshot, jobID, byStep[outcome.step], claims[outcome.step], &executions[0].Work, outcome.step, outcome.prepared)
@@ -515,7 +541,18 @@ func (worker *SourceAnalysisWorker) failClaimedSteps(ctx context.Context, operat
 	return errors.Join(failures...)
 }
 
-func (worker *SourceAnalysisWorker) applyPreparedStep(ctx context.Context, operation *persistence.Operation, snapshot persistence.SourceAnalysisOperationSnapshot, jobID int64, execution persistence.SourceAnalysisExecution, attempt int, work *persistence.SourceAnalysisWork, step persistence.SourceStepName, prepared service.SourceAnalysisPreparation) (*[32]byte, error) {
+func (worker *SourceAnalysisWorker) applyPreparedStep(ctx context.Context, operation *persistence.Operation, snapshot persistence.SourceAnalysisOperationSnapshot, jobID int64, execution persistence.SourceAnalysisExecution, attempt int, work *persistence.SourceAnalysisWork, step persistence.SourceStepName, prepared service.SourceAnalysisPreparation) (_ *[32]byte, result error) {
+	started := time.Now()
+	defer func() {
+		reason := maintenanceReason(result)
+		var failure *sourceAnalysisStepFailure
+		if errors.As(result, &failure) {
+			reason = "step_failed"
+		}
+		logSourceAnalysisStep(ctx, persistence.SourceAnalysisArtifactFence{
+			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: jobID,
+		}, step, attempt, "store_step", started, reason, result != nil)
+	}()
 	fence := func() persistence.SourceStepFailure {
 		return persistence.SourceStepFailure{WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: jobID, StepAttempt: attempt, Step: step}
 	}
@@ -772,6 +809,36 @@ func (worker *SourceAnalysisWorker) failStep(ctx context.Context, operation *per
 type sourceAnalysisStepFailure struct{ safeError string }
 
 func (failure *sourceAnalysisStepFailure) Error() string { return failure.safeError }
+
+func safeAnalysisReadFailure(err error, fallback string) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "Reading the source file timed out. Retry the failed steps."
+	}
+	return fallback
+}
+
+func logSourceAnalysisComputation(ctx context.Context, fence persistence.SourceAnalysisArtifactFence, step persistence.SourceStepName, attempt int, started time.Time, state service.SourceAnalysisOutcomeState) {
+	reason := "reason_unknown"
+	switch state {
+	case service.SourceAnalysisSucceeded:
+		reason = "ok"
+	case service.SourceAnalysisCacheHit:
+		reason = "cache_hit"
+	case service.SourceAnalysisFailed:
+		reason = "step_failed"
+	}
+	logSourceAnalysisStep(ctx, fence, step, attempt, "compute_step", started, reason, reason != "ok" && reason != "cache_hit")
+}
+
+func logSourceAnalysisStep(ctx context.Context, fence persistence.SourceAnalysisArtifactFence, step persistence.SourceStepName, attempt int, stage string, started time.Time, reason string, failed bool) {
+	level := slog.LevelDebug
+	if failed {
+		level = slog.LevelWarn
+	}
+	slog.Log(ctx, level, "source analysis stage completed", "work_id", fence.WorkID, "operation_id", fence.OperationID,
+		"application_attempt", fence.OperationAttempt, "job_id", fence.JobID, "step", step, "step_attempt", attempt,
+		"stage", stage, "reason", reason, "duration_ms", time.Since(started).Milliseconds())
+}
 
 func (worker *SourceAnalysisWorker) persistStepFailure(ctx context.Context, failure persistence.SourceStepFailure) error {
 	if err := worker.repository.FailSourceAnalysisStep(ctx, failure); err != nil {

@@ -36,37 +36,33 @@ type AutomaticAlbumReadyPosition struct {
 }
 
 type automaticAlbumPrerequisites struct {
-	CurrentData   bool  `json:"current_data,omitempty"`
-	PositionJobID int64 `json:"position_job_id,omitempty"`
-	Done          bool  `json:"done,omitempty"`
-	Failed        bool  `json:"failed,omitempty"`
+	CurrentData bool
+	Done        bool
+	Failed      bool
 }
 type automaticAlbumScopePosition struct {
 	PublicationAutoAlbumPosition
-	FirstLyricsDemand bool                         `json:"first_lyrics_demand,omitempty"`
-	FirstLyricsLookup *automaticFirstLyricsLookup  `json:"first_lyrics_lookup,omitempty"`
-	FirstCoverDemand  *automaticFirstCoverDemand   `json:"first_cover_demand,omitempty"`
-	Prerequisites     *automaticAlbumPrerequisites `json:"prerequisites,omitempty"`
+	FirstLyricsLookup *automaticFirstLyricsLookup  `json:"-"`
+	Prerequisites     *automaticAlbumPrerequisites `json:"-"`
 }
 
 func (position automaticAlbumScopePosition) consumedCurrent() bool {
 	return position.Prerequisites != nil && position.Prerequisites.CurrentData && position.Prerequisites.Done
 }
 
-// Consumed current slots remain in the exact authorization scope, but do not
-// own a job or block a new prerequisite handoff for a returned slot.
-const automaticAlbumBlockingPrerequisitesPath = `$[*].prerequisites ? (!exists(@.current_data) || @.current_data != true || !exists(@.done) || @.done != true)`
-const automaticAlbumActiveCurrentPositionsPath = `$[*].prerequisites ? (@.current_data == true && (!exists(@.done) || @.done == false))`
-
 type automaticAlbumPrerequisiteRow struct {
-	ApplyOperationID uuid.UUID       `bun:"apply_operation_id"`
-	Delivery         uuid.UUID       `bun:"album_delivery"`
-	OutputEpoch      uuid.UUID       `bun:"output_epoch"`
-	ReleaseID        uuid.UUID       `bun:"release_id"`
-	Scope            json.RawMessage `bun:"scope"`
-	LocalLayout      json.RawMessage `bun:"local_layout"`
+	ApplyOperationID uuid.UUID                  `bun:"apply_operation_id"`
+	Delivery         uuid.UUID                  `bun:"album_delivery"`
+	OutputEpoch      uuid.UUID                  `bun:"output_epoch"`
+	ReleaseID        uuid.UUID                  `bun:"release_id"`
+	Scope            json.RawMessage            `bun:"scope"`
+	LocalLayout      json.RawMessage            `bun:"local_layout"`
+	FirstCoverDemand *automaticFirstCoverDemand `bun:"-"`
 }
 
+// Dispatcher transactions take this exact grant after their admission and
+// planning gates, but before cover/release/position guards. Saving a lyrics
+// result does not take this exclusive grant lock.
 func lockAutomaticAlbumPrerequisites(ctx context.Context, tx bun.Tx, applyID, delivery uuid.UUID) (*automaticAlbumPrerequisiteRow, []automaticAlbumScopePosition, error) {
 	var row automaticAlbumPrerequisiteRow
 	err := tx.NewRaw(`SELECT apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? FOR UPDATE`, applyID, delivery).Scan(ctx, &row)
@@ -80,71 +76,72 @@ func lockAutomaticAlbumPrerequisites(ctx context.Context, tx bun.Tx, applyID, de
 	if err := json.Unmarshal(row.Scope, &scope); err != nil {
 		return nil, nil, fmt.Errorf("decode automatic album prerequisites: %w", err)
 	}
+	if err := readAutomaticAlbumPositions(ctx, tx, &row, scope); err != nil {
+		return nil, nil, err
+	}
+	if err := readAutomaticAlbumAssetDemands(ctx, tx, &row, scope); err != nil {
+		return nil, nil, err
+	}
 	return &row, scope, nil
-}
-func saveAutomaticAlbumPrerequisites(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition) error {
-	encoded, err := json.Marshal(scope)
-	if err != nil {
-		return fmt.Errorf("encode automatic album prerequisites: %w", err)
-	}
-	if _, err := tx.NewRaw(`UPDATE publication_automatic_album SET scope=?::jsonb WHERE apply_operation_id=? AND album_delivery=?`, string(encoded), row.ApplyOperationID, row.Delivery).Exec(ctx); err != nil {
-		return fmt.Errorf("save automatic album prerequisites: %w", err)
-	}
-	return nil
 }
 
 // VerifyAutomaticAlbumPrerequisites avoids contacting providers for an album
 // whose layout or threshold is already stale. Admission still re-proves the
 // current grant on each position before writing an operation.
 func (repository *SetupManagerRepository) VerifyAutomaticAlbumPrerequisites(ctx context.Context, request PublicationAutoAlbumRequest, positionID uuid.UUID, source PublicationSourceSelection) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, true, "verify automatic album prerequisites"); err != nil {
-			return err
-		}
-		return validatePublicationAutoAlbum(ctx, tx, PublicationAdmission{
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		return checkPublicationAutoAlbum(ctx, tx, PublicationAdmission{
 			PositionID: positionID, ExpectedReleaseID: request.ReleaseID,
 			ExpectedEpoch: request.OutputEpoch, Source: &source,
-		}, &request)
+		}, &request, false)
 	})
 }
 
-func automaticAlbumPrerequisiteAt(scope []automaticAlbumScopePosition, positionID uuid.UUID) *automaticAlbumPrerequisites {
-	for i := range scope {
-		if scope[i].PositionID == positionID {
-			return scope[i].Prerequisites
-		}
-	}
-	return nil
-}
+// ReadAutomaticAlbumReadyPosition is a routing probe. Admission and completion
+// separately claim and recheck the same position/job under transaction locks.
 func (repository *SetupManagerRepository) ReadAutomaticAlbumReadyPosition(ctx context.Context, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution) (*AutomaticAlbumReadyPosition, error) {
 	if repository == nil || repository.db == nil || execution.ID <= 0 || execution.Attempt <= 0 {
 		return nil, errors.New("read automatic album position: invalid input")
 	}
-	var result *AutomaticAlbumReadyPosition
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		var err error
-		result, err = lockAutomaticAlbumReadyPosition(ctx, tx, args, execution)
-		return err
-	})
-	return result, err
+	var ready bool
+	err := repository.db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM publication_automatic_album album
+		JOIN publication_automatic_album_position p USING (apply_operation_id,album_delivery)
+		JOIN river_job j ON j.id=p.position_job_id
+		WHERE album.apply_operation_id=? AND album.album_delivery=? AND p.position_id=? AND NOT p.done
+			AND album.scope @> jsonb_build_array(jsonb_build_object('position_id',p.position_id::text))
+			AND j.id=? AND j.kind=? AND j.queue=? AND j.state='running'
+			AND j.attempt=? AND j.attempted_at IS NOT DISTINCT FROM ?
+			AND j.args->>'apply_operation_id'=album.apply_operation_id::text
+			AND j.args->>'delivery'=album.album_delivery::text AND j.args->>'position_id'=p.position_id::text
+	)`, args.ApplyOperationID, args.Delivery, args.PositionID, execution.ID, args.Kind(),
+		PublicationAutoAlbumQueue, execution.Attempt, execution.AttemptedAt).Scan(ctx, &ready)
+	if err != nil {
+		return nil, fmt.Errorf("read automatic album position readiness: %w", err)
+	}
+	if !ready {
+		return nil, nil
+	}
+	return &AutomaticAlbumReadyPosition{CurrentData: true}, nil
 }
 
 // lockAutomaticAlbumReadyPosition fences admission against both the grant and
 // the exact currently running River delivery. The caller retains the locks.
 func lockAutomaticAlbumReadyPosition(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution) (*AutomaticAlbumReadyPosition, error) {
+	row, err := lockRunningAutomaticAlbumPosition(ctx, tx, args, execution)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	return &AutomaticAlbumReadyPosition{CurrentData: true}, nil
+}
+
+func lockRunningAutomaticAlbumPosition(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution) (*automaticAlbumPrerequisiteRow, error) {
 	if execution.ID <= 0 || execution.Attempt <= 0 {
 		return nil, nil
 	}
-	_, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, args.ApplyOperationID, args.Delivery)
-	if err != nil {
+	row, err := lockAutomaticAlbumPosition(ctx, tx, args, execution.ID)
+	if err != nil || row == nil {
 		return nil, err
-	}
-	p := automaticAlbumPrerequisiteAt(scope, args.PositionID)
-	if p == nil || p.PositionJobID != execution.ID || p.Done || !p.CurrentData {
-		return nil, nil
 	}
 	var id int64
 	err = tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND kind=? AND queue=? AND state='running'
@@ -156,7 +153,7 @@ func lockAutomaticAlbumReadyPosition(ctx context.Context, tx bun.Tx, args Automa
 	if err != nil {
 		return nil, fmt.Errorf("lock automatic album position job: %w", err)
 	}
-	return &AutomaticAlbumReadyPosition{CurrentData: true}, nil
+	return row, nil
 }
 func (repository *SetupManagerRepository) CompleteAutomaticAlbumReadyPosition(ctx context.Context, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, failed bool) error {
 	if repository == nil || repository.db == nil || execution.ID <= 0 || execution.Attempt <= 0 {
@@ -166,44 +163,60 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumReadyPosition(ct
 	if failed {
 		reason = "automatic_publication_admission_failed"
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	if err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return completeAutomaticAlbumReadyPositionTx(ctx, tx, args, execution, reason, nil)
-	})
+	}); err != nil {
+		return err
+	}
+	return repository.finishCurrentAutomaticAlbumPositions(ctx, args.ApplyOperationID, args.Delivery)
 }
 
 func completeAutomaticAlbumReadyPositionTx(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, reason string, operationID *uuid.UUID) error {
-	ready, err := lockAutomaticAlbumReadyPosition(ctx, tx, args, execution)
-	if err != nil || ready == nil {
+	row, err := lockRunningAutomaticAlbumPosition(ctx, tx, args, execution)
+	if err != nil {
 		return err
 	}
-	row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, args.ApplyOperationID, args.Delivery)
-	if err != nil || row == nil {
+	if row == nil {
+		if operationID != nil {
+			return ErrPublicationAdmissionConflict
+		}
+		return nil
+	}
+	failed := reason != ""
+	if err := completeAutomaticAlbumPosition(ctx, tx, args, execution.ID, failed); err != nil {
 		return err
 	}
-	p := automaticAlbumPrerequisiteAt(scope, args.PositionID)
-	p.Done, p.Failed = true, reason != ""
 	state := automaticPositionSuperseded
 	if operationID != nil {
 		state = automaticPositionAdmitted
-	} else if p.Failed {
+	} else if failed {
 		state = automaticPositionBlocked
 	}
-	if err := recordAutomaticPositionOutcome(ctx, tx, row, args.PositionID, state, reason, operationID); err != nil {
-		return err
+	return recordAutomaticPositionOutcome(ctx, tx, row, args.PositionID, state, reason, operationID)
+}
+
+func classifyCurrentAutomaticAlbumPositions(scope []automaticAlbumScopePosition) (active, allDone, failed bool) {
+	allDone = len(scope) > 0
+	for _, position := range scope {
+		p := position.Prerequisites
+		switch {
+		case p == nil || !p.CurrentData:
+			allDone = false
+		case !p.Done:
+			allDone = false
+			active = true
+		default:
+			failed = failed || p.Failed
+		}
 	}
-	return finishAutomaticAlbumPositionsTx(ctx, tx, row, scope)
+	return active, allDone, failed
 }
 
 func finishAutomaticAlbumPositionsTx(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition) error {
-	anyFailed := false
-	for _, position := range scope {
-		if p := position.Prerequisites; p == nil || !p.Done {
-			return saveAutomaticAlbumPrerequisites(ctx, tx, row, scope)
-		} else {
-			anyFailed = anyFailed || p.Failed
-		}
+	if _, allDone, failed := classifyCurrentAutomaticAlbumPositions(scope); allDone {
+		return closeAutomaticAlbumPositionsTx(ctx, tx, row, failed)
 	}
-	return closeAutomaticAlbumPositionsTx(ctx, tx, row, anyFailed)
+	return nil
 }
 
 func closeAutomaticAlbumPositionsTx(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, failed bool) error {

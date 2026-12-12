@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -93,6 +95,55 @@ func TestPublicationWorkerPassesThroughSnooze(t *testing.T) {
 	var snooze *river.JobSnoozeError
 	if !errors.As(err, &snooze) || snooze.Duration != time.Second {
 		t.Fatalf("Work() error = %v, want the original snooze", err)
+	}
+}
+
+func TestPublicationWorkerCurrentFirstContentionSnooze(t *testing.T) {
+	t.Parallel()
+
+	postgres := &pgconn.PgError{Code: "40001"}
+	contention := &persistence.CurrentFirstPublicationContentionError{Cause: postgres}
+	proof := &service.CurrentFirstPublicationRetryError{Cause: contention}
+	for _, tt := range []struct {
+		name        string
+		executorErr error
+		wantsSnooze bool
+	}{
+		{name: "returned pre-file claim", executorErr: proof, wantsSnooze: true},
+		{name: "raw PostgreSQL contention", executorErr: postgres},
+		{name: "contention without claim return proof", executorErr: contention},
+		{name: "joined errors", executorErr: errors.Join(proof, errors.New("cleanup failed"))},
+		{name: "unknown database error", executorErr: &pgconn.PgError{Code: "23505"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			worker := NewPublicationWorker(publicationPreparationExecutorFunc(
+				func(context.Context, uuid.UUID, int64, int) error { return tt.executorErr },
+			), nil)
+			job := publicationWorkerTestJob(uuid.New(), 44, 2)
+			job.Queue = publication.PreparationQueue
+			err := worker.Work(t.Context(), job)
+
+			var snooze *river.JobSnoozeError
+			if got := errors.As(err, &snooze); got != tt.wantsSnooze {
+				t.Fatalf("Work() error = %v; snooze = %t, want %t", err, got, tt.wantsSnooze)
+			}
+			if !tt.wantsSnooze {
+				if !errors.Is(err, tt.executorErr) {
+					t.Fatalf("Work() error = %v; lost %v", err, tt.executorErr)
+				}
+				return
+			}
+			if snooze.Duration < time.Second || snooze.Duration >= 2*time.Second {
+				t.Errorf("snooze = %v, want [1s, 2s)", snooze.Duration)
+			}
+			var diagnosed deliverySnooze
+			if !errors.As(err, &diagnosed) || !errors.Is(diagnosed.reason, postgres) {
+				t.Fatalf("snooze lost its PostgreSQL cause: %v", err)
+			}
+			if reason, _ := safeDeliveryError(t.Context(), err); reason != "database_contention" {
+				t.Errorf("snooze reason = %q, want database_contention", reason)
+			}
+		})
 	}
 }
 

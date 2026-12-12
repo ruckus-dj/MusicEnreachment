@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -29,10 +28,8 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 	if len(apply.Scopes) > 0 && apply.FailureSafeError == "" {
 		return fmt.Errorf("apply source enumeration: unreadable scopes require a safe failure reason")
 	}
-	wide := false
-	errPruningRequired := errors.New("source enumeration may prune shared results")
 	applyTx := func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceMutationScope(ctx, tx, wide); err != nil {
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("apply source enumeration: lock source mutation compatibility: %w", err)
 		}
 		rootID, err := operationTargetSourceRoot(ctx, tx, apply.OperationID)
@@ -145,12 +142,14 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			missingVariantIDs = append(missingVariantIDs, historicalVariantIDs...)
 			pruning.variants = append(pruning.variants, historicalVariantIDs...)
 		}
-		if !wide && len(pruning.variants) > 0 {
-			// Invalidation can take the grouping lock; other roots can hold
-			// a shared variant before taking that lock. Keep the wide fence
-			// when later cleanup needs variant anchors.
-			return errPruningRequired
+		// A missing location can remove track associations for its variant;
+		// a changed location can orphan a digest-less variant. Take both sets
+		// of FK anchors in one order so overlapping scans cannot deadlock.
+		// Recheck references in subsequent statements after obtaining the locks.
+		if err := lockSourcePruningVariants(ctx, tx, pruning.variants); err != nil {
+			return fmt.Errorf("apply source enumeration: %w", err)
 		}
+		var invalidatedWorkIDs []uuid.UUID
 		for _, location := range oldLocations {
 			candidate, seen := candidateByPath[location.RelativePath]
 			var old SourceAnalysisWork
@@ -166,8 +165,12 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			if unchanged {
 				continue
 			}
-			if err := invalidateCurrentSourceAnalysisWork(ctx, tx, old.ID, location.ID); err != nil {
+			detached, err := detachChangedSourceAnalysisWork(ctx, tx, old.ID, location.ID)
+			if err != nil {
 				return fmt.Errorf("apply source enumeration: invalidate changed analysis work: %w", err)
+			}
+			if detached {
+				invalidatedWorkIDs = append(invalidatedWorkIDs, old.ID)
 			}
 		}
 
@@ -253,6 +256,11 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 				return fmt.Errorf("apply source enumeration: %w", err)
 			}
+			for _, workID := range invalidatedWorkIDs {
+				if err := supersedeScanPipelineAnalysis(ctx, tx, workID, true); err != nil {
+					return err
+				}
+			}
 		} else {
 			// Share an outstanding refresh without advancing its revision. Take
 			// the same lock as the changed-inventory path before linking the scan.
@@ -272,14 +280,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		}
 		return recordScanPipelineInventory(ctx, tx, operation, root.ID, generation, inventoryChanged, groupingPending)
 	}
-	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
-	err := repository.db.RunInTx(ctx, options, applyTx)
-	if errors.Is(err, errPruningRequired) {
-		// Revalidate the root and delivery after releasing the shared fence.
-		wide = true
-		err = repository.db.RunInTx(ctx, options, applyTx)
-	}
-	return err
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, applyTx)
 }
 
 func pruneEnumeratedLocations(ctx context.Context, tx bun.Tx, rootID uuid.UUID, locations []SourceLocation) error {

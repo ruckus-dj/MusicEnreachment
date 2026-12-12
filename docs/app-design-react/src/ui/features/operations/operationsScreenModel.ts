@@ -54,6 +54,7 @@ export interface OperationsScreenRow {
   stage?: string;
   retryScheduledAt?: string | number | null;
   deliveryReason?: string;
+  deliveryHTTPStatus?: number;
   targetLabel?: string;
   targetHref?: string;
   targetDetail?: string;

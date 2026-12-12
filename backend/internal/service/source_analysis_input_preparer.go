@@ -28,6 +28,7 @@ type sourceAnalysisInputRepository interface {
 
 type sourceAnalysisArtifactRepository interface {
 	Acquire(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence) (*persistence.SourceAnalysisArtifact, error)
+	RecordFileWitness(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, sourcefs.StagedFileWitness) error
 	MarkReady(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, int64) (*persistence.SourceAnalysisArtifact, error)
 	ForgetUncreated(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence) error
 }
@@ -264,6 +265,19 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		}
 		return nil, primary
 	}
+	var witness sourcefs.StagedFileWitness
+	err = outputFile.BorrowRead(ctx, func(file *os.File) error {
+		var readErr error
+		witness, readErr = sourcefs.ReadStagedFileWitness(file)
+		return readErr
+	})
+	if err == nil {
+		if err := preparer.artifacts.RecordFileWitness(ctx, artifactID, fence, witness); err != nil {
+			return failCreated(fmt.Errorf("record exclusively created staged file: %w", err))
+		}
+	} else if !errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
+		return failCreated(fmt.Errorf("identify exclusively created staged file: %w", err))
+	}
 
 	sourceRoot, err = preparer.sourceOpen.OpenRoot(ctx, work.InventoryPath)
 	if err != nil {
@@ -457,6 +471,9 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 		bound.SourceSizeBytes != work.SizeBytes || !sameSourceMtime(bound.SourceMtime, work.Mtime) {
 		return nil, false, fmt.Errorf("prepare source analysis input: retained artifact identity does not match current work")
 	}
+	if bound.FileWitness == nil || !bound.FileWitness.Valid() {
+		return preparer.invalidateMissingRetained(ctx, repository, artifact.ID, fence)
+	}
 
 	pinnedRoot, err := preparer.sourceOpen.OpenRoot(ctx, outputPath)
 	if err != nil {
@@ -483,6 +500,20 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 		_ = file.Close()
 		_ = pinnedRoot.Close()
 		return preparer.invalidateMissingRetained(ctx, repository, artifact.ID, fence)
+	}
+	if err := file.Borrow(ctx, func(opened *os.File) error {
+		actual, err := sourcefs.ReadStagedFileWitness(opened)
+		if err == nil && actual != *bound.FileWitness {
+			return sourcefs.ErrRegisteredArtifactChanged
+		}
+		return err
+	}); err != nil {
+		_ = file.Close()
+		_ = pinnedRoot.Close()
+		if errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) || errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
+			return preparer.invalidateMissingRetained(ctx, repository, artifact.ID, fence)
+		}
+		return nil, false, fmt.Errorf("verify retained staged artifact identity: %w", err)
 	}
 	if err := verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, bound.RelativeOutputPath, info); err != nil {
 		_ = file.Close()
@@ -547,7 +578,7 @@ func (preparer *SourceAnalysisInputPreparer) invalidateMissingRetained(
 	fence persistence.SourceAnalysisArtifactFence,
 ) (*SourceAnalysisPreparedInput, bool, error) {
 	if err := repository.InvalidateBinding(ctx, artifactID, fence); err != nil {
-		return nil, false, fmt.Errorf("invalidate missing retained source analysis artifact: %w", err)
+		return nil, false, fmt.Errorf("invalidate unavailable retained source analysis artifact: %w", err)
 	}
 	return nil, false, nil
 }

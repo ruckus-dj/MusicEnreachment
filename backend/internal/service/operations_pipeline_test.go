@@ -269,6 +269,54 @@ func TestOperationsPipelineReadReportsProviderResponseWait(t *testing.T) {
 	}
 }
 
+func TestPipelineUsesExactRiverStartForNonOperationProviderJob(t *testing.T) {
+	started := time.Now().UTC()
+	priorStart := started.Add(-time.Minute)
+	delivery := provideractivity.JobDelivery(83, 2, started)
+	prior := provideractivity.JobDelivery(83, 2, priorStart)
+	provideractivity.MarkStageForDelivery(delivery, provideractivity.StageWaitingHTTPSlot)
+	t.Cleanup(func() { provideractivity.ClearDelivery(delivery) })
+	provideractivity.MarkStageForDelivery(prior, provideractivity.StageHTTPRequest)
+	provideractivity.ClearDelivery(prior)
+
+	job := persistence.PipelineQueueRunning{
+		Kind: "automatic_album_first_lyrics_v1", JobID: 83, Attempt: 2, AttemptedAt: &started,
+	}
+	if got := pipelineProviderState(job); got != "waiting_http_slot" {
+		t.Fatalf("current start = %q", got)
+	}
+	job.AttemptedAt = &priorStart
+	if got := pipelineProviderState(job); got != "" {
+		t.Fatalf("old start = %q", got)
+	}
+}
+
+func TestPipelineExecutionStageRequiresCurrentDelivery(t *testing.T) {
+	firstStarted := time.Now().UTC()
+	nextStarted := firstStarted.Add(time.Second)
+	old := provideractivity.JobDelivery(84, 1, firstStarted)
+	current := provideractivity.JobDelivery(84, 1, nextStarted)
+	for _, delivery := range []provideractivity.Delivery{old, current} {
+		provideractivity.MarkStageForDelivery(delivery, "")
+		t.Cleanup(func() { provideractivity.ClearDelivery(delivery) })
+	}
+	oldStop := provideractivity.ObserveExecution(provideractivity.WithDelivery(t.Context(), old), provideractivity.StagePreparingFile)
+	stop := provideractivity.ObserveExecution(provideractivity.WithDelivery(t.Context(), current), provideractivity.StageInstallingFile)
+	defer stop(nil)
+	oldStop(nil)
+
+	job := persistence.PipelineQueueRunning{
+		Kind: "publish_track_v1", JobID: 84, Attempt: 1, AttemptedAt: &nextStarted, OperationState: "running",
+	}
+	if got := pipelineExecutionStage(job); got != "installing_file" {
+		t.Fatalf("current publication stage = %q", got)
+	}
+	job.OperationState = "succeeded"
+	if got := pipelineExecutionStage(job); got != "" {
+		t.Fatalf("terminal operation exposes a live stage: %q", got)
+	}
+}
+
 func TestOperationsPipelineReadSkipsDeletedRunAndRejectsUnavailableDependencies(t *testing.T) {
 	deleted := uuid.New()
 	runs := &pipelineRunFixture{

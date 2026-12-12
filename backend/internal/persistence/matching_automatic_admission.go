@@ -108,7 +108,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("automatic artist matching admission: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSourceEvidence(ctx, tx, admission.GroupID); err != nil {
 			return fmt.Errorf("automatic artist matching admission: lock source mutation gate: %w", err)
 		}
 		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
@@ -140,7 +140,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			Revision     int64 `bun:"revision"`
 			NeedsRefresh bool  `bun:"needs_refresh"`
 		}
-		if err := tx.NewRaw(`SELECT revision,needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &grouping); err != nil {
+		if err := tx.NewRaw(`SELECT revision,needs_refresh FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &grouping); err != nil {
 			return err
 		}
 		if grouping.NeedsRefresh {
@@ -155,7 +155,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		var group struct {
 			Revision string `bun:"revision"`
 		}
-		if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR UPDATE`, admission.GroupID).Scan(ctx, &group); err != nil {
+		if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=?`, admission.GroupID).Scan(ctx, &group); err != nil {
 			return ErrIncomingMatchConflict
 		}
 		authorityRevision, err := requireAutomaticMatchingAuthority(ctx, tx, admission.GroupID)
@@ -407,6 +407,10 @@ func validateAutomaticArtistEventFence(ctx context.Context, tx bun.Tx, admission
 // their exact identity, and freezes the computed active revision. The raw
 // revision stays in GroupRevision for seals and historical recheck evidence.
 func captureAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, authorityRevision int64, activeMembers []uuid.UUID, readyCount int) (automaticArtistTargetCapture, error) {
+	return readAutomaticArtistTarget(ctx, tx, groupID, revision, authorityRevision, activeMembers, readyCount, true)
+}
+
+func readAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, authorityRevision int64, activeMembers []uuid.UUID, readyCount int, locking bool) (automaticArtistTargetCapture, error) {
 	capture := automaticArtistTargetCapture{SchemaVersion: 2, GroupID: groupID, GroupRevision: revision, AuthorityRevision: authorityRevision, Members: make([]automaticArtistTargetMember, 0)}
 	var expectedMembers map[uuid.UUID]bool
 	if activeMembers != nil {
@@ -429,7 +433,10 @@ func captureAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.U
 		memberQuery += ` AND variant_id IN (?)`
 		memberArgs = append(memberArgs, bun.List(activeMembers))
 	}
-	memberQuery += ` ORDER BY variant_id FOR SHARE`
+	memberQuery += ` ORDER BY variant_id`
+	if locking {
+		memberQuery += ` FOR SHARE`
+	}
 	if err := tx.NewRaw(memberQuery, memberArgs...).Scan(ctx, &members); err != nil {
 		return capture, err
 	}

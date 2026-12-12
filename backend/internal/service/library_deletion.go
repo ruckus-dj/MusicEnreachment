@@ -112,13 +112,14 @@ func NewLibraryDeletionService(repository *persistence.SetupManagerRepository, c
 	return &LibraryDeletionService{repository: repositoryDependency, coordinator: coordinator, bootUUID: bootUUID, opener: opener, previews: make(map[string]cachedLibraryDeletionPreview)}
 }
 
-// Preview captures output ownership while both process publication mutation
-// coordination and the database output-configuration gate are held.
+// Preview captures witnessed output versions from a database snapshot. It
+// excludes output reset, but a concurrent mutation of a position can only make
+// the preview ineligible at capture or at the exact confirmation check.
 func (service *LibraryDeletionService) Preview(ctx context.Context, kind string, releaseID, positionID uuid.UUID) (*LibraryDeletionPreview, error) {
 	if err := service.validateDependencies(ctx); err != nil {
 		return nil, err
 	}
-	unlock, err := service.acquire(ctx)
+	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: OutputResetResource, Mode: publication.Shared}})
 	if err != nil {
 		return nil, err
 	}
@@ -212,15 +213,18 @@ func (service *LibraryDeletionService) Confirm(ctx context.Context, confirmation
 	if err := service.validateDependencies(ctx); err != nil {
 		return nil, err
 	}
-	unlock, err := service.acquire(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
 	operationID, err := persistence.LibraryDeletionOperationID(confirmationDigest)
 	if err != nil {
 		return nil, fmt.Errorf("confirm library deletion: %w", err)
 	}
+	// Confirmation never touches the filesystem. Admission rechecks the
+	// confirmed scope under the release/position locks; only another use of
+	// this same confirmation needs to wait for the in-memory capability.
+	unlock, err := service.acquireDelivery(ctx, operationID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	existing, err := service.repository.FindLibraryDeletionConfirmation(ctx, operationID, confirmationDigest)
 	if err != nil {
 		return nil, fmt.Errorf("resolve library deletion confirmation: %w", err)
@@ -422,14 +426,6 @@ func (service *LibraryDeletionService) validateDependencies(ctx context.Context)
 		return errors.New("library deletion context is required")
 	}
 	return nil
-}
-
-func (service *LibraryDeletionService) acquire(ctx context.Context) (func(), error) {
-	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-	if err != nil {
-		return nil, fmt.Errorf("acquire publication mutation coordinator for library deletion: %w", err)
-	}
-	return unlock, nil
 }
 
 // A rescued delivery can observe new River state while the old native callback

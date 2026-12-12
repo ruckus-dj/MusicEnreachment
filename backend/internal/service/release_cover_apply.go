@@ -7,7 +7,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 type ReleaseCoverApplyRequest struct {
@@ -46,9 +45,6 @@ func (service *ReleaseCovers) admit(ctx context.Context, releaseID uuid.UUID, re
 		(!retry && request.ExpectedPendingGeneration == uuid.Nil) || (retry && request.ExpectedSelectedGeneration == uuid.Nil) {
 		return ReleaseCoverBatch{}, fmt.Errorf("admit release cover publication: %w", ErrReleaseCoverInvalid)
 	}
-	if service.coordinator == nil {
-		return ReleaseCoverBatch{}, errors.New("release cover publication coordinator is unavailable")
-	}
 	// A previously selected or pending image may predate this cache. Prepare it
 	// before taking the publication lock; admission revalidates the expected
 	// revision and generation under that lock, so a stale read cannot authorize.
@@ -57,14 +53,6 @@ func (service *ReleaseCovers) admit(ctx context.Context, releaseID uuid.UUID, re
 			return ReleaseCoverBatch{}, err
 		}
 	}
-	// Apply changes effective cover authority and both variants admit attempts
-	// for a whole release. Keep the wide fence against ordinary native installs.
-	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-	if err != nil {
-		return ReleaseCoverBatch{}, fmt.Errorf("acquire publication mutation lock: %w", err)
-	}
-	defer unlock()
-
 	runtimeSettings, err := service.settings.ReadRuntimeSettings(ctx)
 	if err != nil {
 		return ReleaseCoverBatch{}, fmt.Errorf("read active ffmpeg installation: %w", err)

@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -21,6 +20,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 var requestPool = providerpool.New(1, 0)
@@ -159,7 +159,7 @@ func newResolver(client *http.Client, commonsEndpoint, wikidataEndpoint string, 
 	}
 	clone := *client
 	clone.Timeout = requestTimeout
-	clone.Transport = requestPool.Transport(clone.Transport)
+	clone.Transport = requestPool.Transport(provideractivity.ObserveTransport(clone.Transport))
 	resolver := &Resolver{
 		client:            &clone,
 		commonsEndpoint:   commonsEndpoint,
@@ -420,7 +420,7 @@ func (r *Resolver) downloadImage(ctx context.Context, target *url.URL, limit int
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return Image{}, fmt.Errorf("wikimedia image returned HTTP %d", response.StatusCode)
+		return Image{}, provideractivity.HTTPStatusError{Description: "wikimedia image returned HTTP", Status: response.StatusCode}
 	}
 	mime := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
 	if !downloadableMIMEs[mime] {
@@ -790,7 +790,7 @@ func (r *Resolver) getJSON(ctx context.Context, endpoint string, query url.Value
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("wikimedia returned HTTP %d", response.StatusCode)
+		return provideractivity.HTTPStatusError{Description: "wikimedia returned HTTP", Status: response.StatusCode}
 	}
 	contentType := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
 	if contentType != "application/json" && !strings.HasSuffix(contentType, "+json") {

@@ -48,7 +48,7 @@ func (worker *PublicationLyricsPreparationWorker) Work(ctx context.Context, job 
 		return nil
 	}
 	if ctx.Err() == nil && errors.Is(workCtx.Err(), context.DeadlineExceeded) {
-		return river.JobSnooze(time.Second)
+		return snoozeDelivery(time.Second, workCtx.Err())
 	}
 	finalAttempt := job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts
 	if !finalAttempt {
@@ -57,6 +57,7 @@ func (worker *PublicationLyricsPreparationWorker) Work(ctx context.Context, job 
 	if failErr := worker.preparer.FailPublicationLyrics(ctx, job.Args.OperationID, job.ID, job.Attempt, "lyrics_lookup_failed"); failErr != nil {
 		return errors.Join(err, fmt.Errorf("settle publication lyrics preparation: %w", failErr))
 	}
+	acknowledgeChildFailure(ctx, err)
 	if worker.operations != nil {
 		worker.operations.Notify(job.Args.OperationID)
 	}

@@ -5,13 +5,16 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -108,6 +111,62 @@ func TestSourceAnalysisStartupRecoveryPostgreSQL(t *testing.T) {
 			t.Fatalf("live probe execution selector was changed: %+v", selected)
 		}
 	})
+
+	t.Run("missing queued delivery is rebound without changing its work", func(t *testing.T) {
+		fixture := newAnalysisDispatchFixture(t)
+		ctx := t.Context()
+		operation := fixture.createOrphanAnalysis(t, ctx, "queued", service.SourceAnalysisStageQueued)
+		oldJobID := *operation.RiverJobID
+		if _, err := fixture.database.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, oldJobID); err != nil {
+			t.Fatal(err)
+		}
+		fixture.inventory.SetRiverInserter(failingAnalysisRedelivery{fixture.client})
+		if err := fixture.inventory.RecoverTerminalSourceAnalysis(ctx, oldJobID); !errors.Is(err, errAnalysisRedelivery) {
+			t.Fatalf("recovery with failed insert = %v", err)
+		}
+		unchanged := fixture.readOperation(t, ctx, operation.ID)
+		var jobs int
+		if err := fixture.database.NewRaw(`SELECT count(*) FROM river_job WHERE args->>'operation_id'=?`,
+			operation.ID.String()).Scan(ctx, &jobs); err != nil || jobs != 0 ||
+			unchanged.Attempt != operation.Attempt || unchanged.RiverJobID == nil || *unchanged.RiverJobID != oldJobID {
+			t.Fatalf("failed repair did not roll back: jobs=%d, error=%v, operation=%+v", jobs, err, unchanged)
+		}
+		fixture.inventory.SetRiverInserter(fixture.client)
+		if err := fixture.inventory.RecoverTerminalSourceAnalysis(ctx, oldJobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.inventory.RecoverTerminalSourceAnalysis(ctx, oldJobID); err != nil {
+			t.Fatal(err)
+		}
+		stored := fixture.readOperation(t, ctx, operation.ID)
+		if stored.State != "queued" || stored.Attempt != operation.Attempt+1 ||
+			stored.RiverJobID == nil || *stored.RiverJobID == oldJobID {
+			t.Fatalf("delivery was not rebound: %+v", stored)
+		}
+		job, err := fixture.client.JobGet(ctx, *stored.RiverJobID)
+		if err != nil || job.Queue != service.SourceAnalysisQueue || job.Kind != persistence.SourceAnalysisJobKind {
+			t.Fatalf("replacement job = %+v, %v", job, err)
+		}
+		var count int
+		if err := fixture.database.NewRaw(`SELECT count(*) FROM source_analysis_step
+			WHERE work_id=? AND state='queued' AND execution_operation_id=?
+			AND execution_operation_attempt=? AND execution_job_id=?`, fixture.work.ID, operation.ID,
+			stored.Attempt, stored.RiverJobID).Scan(ctx, &count); err != nil || count != 2 {
+			t.Fatalf("rebound step count = %d, %v", count, err)
+		}
+		requireAnalysisHolds(t, ctx, fixture, operation.ID, []uuid.UUID{fixture.installationID}, []uuid.UUID{fixture.work.ID})
+	})
+}
+
+var errAnalysisRedelivery = errors.New("injected failure after analysis delivery insert")
+
+type failingAnalysisRedelivery struct{ persistence.RiverInserter }
+
+func (inserter failingAnalysisRedelivery) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	if _, err := inserter.RiverInserter.InsertTx(ctx, tx, args, opts); err != nil {
+		return nil, err
+	}
+	return nil, errAnalysisRedelivery
 }
 
 // createOrphanAnalysis admits a real operation against normalized work with a

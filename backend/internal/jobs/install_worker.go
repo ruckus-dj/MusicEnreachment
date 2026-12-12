@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -39,6 +40,10 @@ type setupSettings interface {
 
 type toolsExecutionInputsReader interface {
 	ReadToolsExecutionInputs(context.Context, *uuid.UUID, string, string) (persistence.ToolsExecutionInputs, error)
+}
+
+type toolsExecutionLeaser interface {
+	WithToolsExecutionLease(context.Context, uuid.UUID, func(context.Context) error) error
 }
 
 type InstallationWorker struct {
@@ -101,6 +106,16 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 			result = maintenanceDeliveryError{safe, result}
 		}
 	}()
+	if repository, ok := worker.repository.(toolsExecutionLeaser); ok {
+		return repository.WithToolsExecutionLease(ctx, operationID, func(ctx context.Context) error {
+			return worker.workDelivery(ctx, job)
+		})
+	}
+	return worker.workDelivery(ctx, job)
+}
+
+func (worker *InstallationWorker) workDelivery(ctx context.Context, job *river.Job[service.OperationJobArgs]) (result error) {
+	operationID := job.Args.OperationID
 	operation, err := worker.repository.GetOperation(ctx, operationID)
 	if err != nil {
 		return err
@@ -151,12 +166,16 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 			return fmt.Errorf("tools root move worker is unavailable")
 		}
 		operation.State, operation.Stage = admissionState, admissionStage
+		stopMove := provideractivity.ObserveExecution(ctx, provideractivity.StageMovingTools)
+		defer func() { stopMove(result) }()
 		return worker.moveWorker.Work(ctx, operation)
 	}
 	if operation.Kind != "install" {
 		return fmt.Errorf("operation is not an installation")
 	}
 	if operation.State == "succeeded" || operation.State == "failed" {
+		stopCleanup := provideractivity.ObserveExecution(ctx, provideractivity.StageCleaningUp)
+		defer func() { stopCleanup(result) }()
 		return worker.cleanupTerminalInstallation(ctx, operation)
 	}
 	if operation.TargetInstallationID == nil {
@@ -169,11 +188,15 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 		operation.State, operation.Stage = admissionState, admissionStage
 	}
 	readStarted := time.Now()
+	stopRead := provideractivity.ObserveExecution(ctx, provideractivity.StageReadingState)
 	installation, root, exists, err := worker.readCurrentInputs(ctx, *operation.TargetInstallationID)
+	stopRead(err)
 	logMaintenanceStage(ctx, "tool installation", operation.ID, job.ID, job.Attempt, "read_state", readStarted, err)
 	if err != nil {
 		return err
 	}
+	stopInstall := provideractivity.ObserveExecution(ctx, provideractivity.StageInstallingTool)
+	defer func() { stopInstall(result) }()
 	var snapshot service.InstallInputSnapshot
 	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil {
 		return worker.fail(ctx, operation, installation, "resolve", err)
@@ -303,7 +326,10 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 		if identity.ChecksumAvailable && checksum == "" {
 			return worker.failWithStaging(ctx, operation, installation, "verify", fmt.Errorf("published checksum is unavailable"), snapshot.ToolsRoot)
 		}
-		if err := tools.VerifySHA256(archivePath, checksum); err != nil {
+		verifyStarted := time.Now()
+		err = tools.VerifySHA256(archivePath, checksum)
+		logMaintenanceStage(ctx, "tool installation", operation.ID, job.ID, job.Attempt, "verify_checksum", verifyStarted, err)
+		if err != nil {
 			return worker.failWithStaging(ctx, operation, installation, "verify", err, snapshot.ToolsRoot)
 		}
 		downloadedBytes += count

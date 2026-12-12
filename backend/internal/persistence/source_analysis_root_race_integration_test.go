@@ -41,9 +41,9 @@ func newAnalysisRaceFixtureWithDB(t *testing.T, database *bun.DB, path string) a
 }
 
 // TestSourceAnalysisStartRacesRootMutationsWithPostgreSQL runs the analysis
-// start against a competing transaction that reaches the operation table lock
-// first and commits a conflicting state under it: another analysis of the root
-// and a scan of the root are active operations, an edit moves the configured
+// start against a competing transaction that locks the root first and commits
+// a conflicting state: another analysis of the work, a scan of the root,
+// an edit that moves the configured
 // path and a deletion removes the root. Each action reaches its lock (proven by
 // the query barrier) before the competing transaction commits, so the refusal
 // is decided at the transaction boundary, not by scheduling.
@@ -56,7 +56,7 @@ func runSourceAnalysisStartRacesRootMutations(t *testing.T, database *bun.DB) {
 		operation := normalizedOperation(t, fixture.root, fixture.location, fixture.work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
 		jobsBefore := analysisJobs(t, ctx, fixture.database)
 		holdRoot := fmt.Sprintf("SELECT id FROM source_root WHERE id = '%s' FOR UPDATE", fixture.root.ID)
-		err := runQueryRace(t, ctx, fixture.database, holdRoot, "FOR UPDATE",
+		err := runQueryRace(t, ctx, fixture.database, holdRoot, "FOR SHARE",
 			func(ctx context.Context, tx bun.Tx) error { return compete(ctx, tx, fixture) },
 			func(ctx context.Context) error {
 				return enqueueNormalizedAnalysis(t, ctx, fixture.inventory, fixture.client, operation)

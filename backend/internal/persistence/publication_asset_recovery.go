@@ -11,10 +11,10 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// RecoverMissingPublicationAssetDeliveries restores only a preflight which
-// has not produced a receipt or claimed file execution. No external mutation
-// can be retried by this path.
-func (repository *SetupManagerRepository) RecoverMissingPublicationAssetDeliveries(ctx context.Context, jobID int64, client RiverInserter) error {
+// RecoverMissingPublicationDeliveries restores an unclaimed delivery only when
+// the retained grant determines its route. Prepared candidates and recorded
+// native results stay attached to their attempts.
+func (repository *SetupManagerRepository) RecoverMissingPublicationDeliveries(ctx context.Context, jobID int64, client RiverInserter) error {
 	cursor := uuid.Nil
 	const page = 128
 	var result error
@@ -24,14 +24,20 @@ func (repository *SetupManagerRepository) RecoverMissingPublicationAssetDeliveri
 		JOIN track_publication_attempt a ON a.operation_id=o.id
 		LEFT JOIN river_job j ON j.id=o.river_job_id
 		WHERE o.kind='publish_track_v1' AND o.state='queued' AND a.phase='queued'
-			AND o.river_job_id IS NOT NULL AND (?=0 OR o.river_job_id=?) AND o.id>? AND j.id IS NULL AND a.prepared_lyrics IS NULL
-			AND (a.frozen_inputs->>'initial_lyrics' IS NOT NULL OR a.frozen_inputs->>'automatic_lyrics_retry' IS NOT NULL)
+			AND o.river_job_id IS NOT NULL AND (?=0 OR o.river_job_id=?) AND o.id>? AND j.id IS NULL
+			AND (a.current_first_scope IS NOT NULL OR jsonb_exists(a.frozen_inputs,'provider_tags') OR jsonb_exists(a.frozen_inputs,'audio_upgrade')
+				OR COALESCE(a.frozen_inputs #>> '{source_republish,output_root}','')<>''
+				OR a.frozen_inputs->>'manual_cover' IS NOT NULL OR a.frozen_inputs->>'manual_lyrics' IS NOT NULL
+				OR a.frozen_inputs->>'automatic_lyrics_retry' IS NOT NULL
+				OR EXISTS (SELECT 1 FROM matching_local_recheck_publication m
+					WHERE m.operation_id=a.operation_id AND m.predecessor_position_id<>m.position_id)
+				OR (a.prepared_lyrics IS NULL AND a.frozen_inputs->>'initial_lyrics' IS NOT NULL))
 			AND NOT EXISTS (SELECT 1 FROM publication_execution_claim claim WHERE claim.operation_id=o.id)
 		ORDER BY o.id LIMIT ?`, jobID, jobID, cursor, page).Scan(ctx, &ids); err != nil {
-			return errors.Join(result, fmt.Errorf("find missing publication asset deliveries: %w", err))
+			return errors.Join(result, fmt.Errorf("find missing publication deliveries: %w", err))
 		}
 		for _, id := range ids {
-			result = errors.Join(result, repository.recoverMissingPublicationAssetDelivery(ctx, id, jobID, client))
+			result = errors.Join(result, repository.recoverMissingPublicationDelivery(ctx, id, jobID, client))
 		}
 		if len(ids) < page {
 			return result
@@ -40,7 +46,7 @@ func (repository *SetupManagerRepository) RecoverMissingPublicationAssetDeliveri
 	}
 }
 
-func (repository *SetupManagerRepository) recoverMissingPublicationAssetDelivery(ctx context.Context, id uuid.UUID, jobID int64, client RiverInserter) error {
+func (repository *SetupManagerRepository) recoverMissingPublicationDelivery(ctx context.Context, id uuid.UUID, jobID int64, client RiverInserter) error {
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
@@ -69,7 +75,7 @@ func (repository *SetupManagerRepository) recoverMissingPublicationAssetDelivery
 			return err
 		}
 		if attempt.Phase != "queued" || attempt.PositionID != positionID || attempt.Epoch != epoch ||
-			attempt.PreparedLyrics != nil || !publicationAttemptNeedsPreparedLyrics(attempt.FrozenInputs) {
+			attempt.PreparedCandidate != nil && !publicationAttemptReadyForTrackDelivery(attempt) {
 			return nil
 		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, id)
@@ -105,23 +111,32 @@ func (repository *SetupManagerRepository) recoverMissingPublicationAssetDelivery
 				hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio)) {
 			return nil // No usable admission authority; ordinary recovery settles it.
 		}
-		job, err := client.InsertTx(ctx, tx.Tx, publication.AssetsArgs{OperationID: id}, nil)
-		if err != nil {
-			return fmt.Errorf("redeliver publication assets: %w", err)
-		}
-		if job == nil || job.Job == nil || job.Job.ID <= 0 {
-			return errors.New("redeliver publication assets: missing job identity")
+		var newJobID int64
+		if attempt.CurrentFirstScope != nil || input.AutomaticLyricsRetry != nil || publicationAttemptReadyForTrackDelivery(attempt) {
+			newJobID, err = insertMissingPublicationDelivery(ctx, tx, client, attempt)
+			if err != nil {
+				return err
+			}
+		} else {
+			job, err := client.InsertTx(ctx, tx.Tx, publication.AssetsArgs{OperationID: id}, nil)
+			if err != nil {
+				return fmt.Errorf("redeliver publication assets: %w", err)
+			}
+			if job == nil || job.Job == nil || job.Job.ID <= 0 {
+				return errors.New("redeliver publication assets: missing job identity")
+			}
+			newJobID = job.Job.ID
 		}
 		if holdErr == nil {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, id); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE operation SET river_job_id=?,updated_at=now() WHERE id=?`, job.Job.ID, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE operation SET river_job_id=?,updated_at=now() WHERE id=?`, newJobID, id); err != nil {
 			return err
 		}
 		if holdErr == nil {
-			hold.RiverJobID = job.Job.ID
+			hold.RiverJobID = newJobID
 			if _, err := tx.NewInsert().Model(hold).Exec(ctx); err != nil {
 				return err
 			}

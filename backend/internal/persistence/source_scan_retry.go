@@ -151,7 +151,6 @@ func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx
 }
 
 func retrySourceScanDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation, args river.JobArgs, opts *river.InsertOpts) (int64, error) {
-	const kind = "scan_source_v1"
 	if operation.RiverJobID != nil {
 		var state, jobKind string
 		var argsMatch bool
@@ -164,7 +163,7 @@ func retrySourceScanDelivery(ctx context.Context, tx bun.Tx, client RiverInserte
 		case err != nil:
 			return 0, fmt.Errorf("retry source scan: lock original River job: %w", err)
 		default:
-			if jobKind != kind || !argsMatch || (state != "completed" && state != "discarded" && state != "cancelled") {
+			if jobKind != SourceScanJobKind || !argsMatch || (state != "completed" && state != "discarded" && state != "cancelled") {
 				return 0, fmt.Errorf("retry source scan: original River delivery is not the terminal scan delivery")
 			}
 			retrier, ok := client.(RiverRetrier)
@@ -183,7 +182,7 @@ func retrySourceScanDelivery(ctx context.Context, tx bun.Tx, client RiverInserte
 	}
 
 	payload, err := json.Marshal(args)
-	if err != nil || args == nil || args.Kind() != kind ||
+	if err != nil || args == nil || args.Kind() != SourceScanJobKind ||
 		string(payload) != `{"operation_id":"`+operation.ID.String()+`"}` {
 		return 0, fmt.Errorf("retry source scan: invalid replacement delivery")
 	}

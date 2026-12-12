@@ -16,20 +16,39 @@ type PendingPublicationUpdate struct {
 	OutputEpoch        uuid.UUID
 	PositionID         uuid.UUID
 	ObservedGeneration int64
+	// A scheduling hint only. The resolver must prove the old delivery
+	// quiescent and its filesystem stage unstarted before retiring it.
+	SupersededRefreshID uuid.UUID
 }
 
-// This lookup is a scheduling hint, not admission authority. Revalidation
-// under the output-admission gate rejects a changed generation or a retained
-// publication attempt. An attempt of any phase blocks planning for its position.
+// Retained attempts block new admission. Compare a failed unprepared refresh
+// against the generation it actually started, not just its admitted hint.
+const publicationRefreshObservedGeneration = `GREATEST(
+	a.frozen_inputs #> '{provider_tags,refresh,observed_generation}',
+	a.execution_start #> '{inputs,provider_tags,refresh,observed_generation}')`
+
 const selectPendingPublicationUpdates = `
-	SELECT r.output_epoch,r.position_id,r.requested_generation AS observed_generation
+	SELECT r.output_epoch,r.position_id,r.requested_generation AS observed_generation,
+		COALESCE(a.operation_id,'00000000-0000-0000-0000-000000000000'::uuid) AS superseded_refresh_id
 	FROM publication_reconciliation_request r
 	JOIN publication_namespace_state ns ON ns.singleton=true AND ns.output_epoch=r.output_epoch
+	LEFT JOIN track_publication_attempt a ON a.position_id=r.position_id
+	LEFT JOIN operation o ON o.id=a.operation_id
+	LEFT JOIN river_job j ON j.id=o.river_job_id
 	WHERE r.requested_generation>r.reconciled_generation
-	  AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)`
+	  AND (a.operation_id IS NULL OR (
+		a.epoch=r.output_epoch AND a.expected_generation IS NOT NULL AND a.prepared_candidate IS NULL
+		AND a.execution_start->'native_result' IS NULL
+		AND o.kind='publish_track_v1' AND o.state='failed'
+		AND (j.id IS NULL OR j.state IN ('cancelled','discarded','completed'))
+		AND a.frozen_inputs #> '{provider_tags,refresh,observed_generation}' > '0'::jsonb
+		AND ` + publicationRefreshObservedGeneration + ` < to_jsonb(r.requested_generation)
+		AND NOT EXISTS (SELECT 1 FROM publication_execution_claim claim
+			WHERE claim.operation_id=a.operation_id AND claim.state<>'quiescent')
+	  ))`
 
 // ReadPendingPublicationUpdate returns the currently actionable generation for
-// this position, or nil if no work is pending or an attempt owns the position.
+// this position, or nil if the request is absent or blocked by a retained attempt.
 func (repository *SetupManagerRepository) ReadPendingPublicationUpdate(
 	ctx context.Context, epoch, position uuid.UUID,
 ) (*PendingPublicationUpdate, error) {

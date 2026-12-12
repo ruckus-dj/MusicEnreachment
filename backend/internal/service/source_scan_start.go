@@ -21,10 +21,10 @@ const (
 	// SourceScanJobKind is the River job kind that runs a scan operation. A scan
 	// is delivered under its own kind so its worker is registered next to the
 	// traversal it drives.
-	SourceScanJobKind = "scan_source_v1"
+	SourceScanJobKind = persistence.SourceScanJobKind
 	// SourceScanQueue is the isolated pool for source scans. A traversal does
 	// not share a worker with analysis, matching, dispatch, or publication.
-	SourceScanQueue = "source-scan"
+	SourceScanQueue = persistence.SourceScanQueue
 	// SourceScanSnapshotVersion is the schema version of the snapshot a scan
 	// start writes. A worker refuses a snapshot it does not know.
 	SourceScanSnapshotVersion = persistence.SourceScanSnapshotVersion
@@ -44,16 +44,7 @@ type ScanSourceSnapshot struct {
 // ScanSourceJobArgs carries only the durable operation ID. The worker reloads
 // the root, the path and the platform from that operation, so a job never
 // carries an input that could contradict the snapshot.
-type ScanSourceJobArgs struct {
-	OperationID uuid.UUID `json:"operation_id"`
-}
-
-func (ScanSourceJobArgs) Kind() string { return SourceScanJobKind }
-
-// InsertOpts routes every ordinary start and explicit retry to the scan pool.
-func (ScanSourceJobArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: SourceScanQueue}
-}
+type ScanSourceJobArgs = persistence.SourceScanJobArgs
 
 // SourceScanStartRepository is the persistence contract of a scan start. The
 // enqueue creates the operation with its River job in one transaction and

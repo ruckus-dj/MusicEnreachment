@@ -134,6 +134,45 @@ func TestRiverTerminalListenerCommittedAndReconnect(t *testing.T) {
 		}
 		waitID(id)
 	}
+	for _, terminal := range []string{"discarded", "completed"} {
+		id := insert(persistence.SourceAnalysisRootWakeJobKind)
+		if _, err := db.DB.ExecContext(ctx, `UPDATE river_job SET state=$1,finalized_at=now() WHERE id=$2`, terminal, id); err != nil {
+			t.Fatal(err)
+		}
+		if terminal == "discarded" {
+			waitID(id)
+		} else {
+			noWake()
+		}
+	}
+
+	// A lost delivery, unlike the pruning of an already terminal one,
+	// must wake the listener even without a River row to inspect.
+	for _, kind := range []string{
+		"scan_source_v1",
+		persistence.SourceAnalysisJobKind,
+		persistence.SourceAnalysisRootWakeJobKind,
+		persistence.MusicBrainzTTLBackgroundJobKind,
+		(persistence.MusicBrainzArtistCardArgs{}).Kind(),
+		(persistence.CurrentFallbackCalculationJobArgs{}).Kind(),
+		persistence.MatchingLocalRecheckDueJobKind,
+		persistence.MatchingLocalRecheckFetchJobKind,
+		persistence.MatchingLocalRecheckSettlementJobKind,
+		persistence.MatchingRecheckMovedFinalizeJobKind,
+		(persistence.PublicationAutoAlbumArgs{}).Kind(),
+		(persistence.AutomaticAlbumPositionArgs{}).Kind(),
+		"publish_track_v1",
+	} {
+		id := insert(kind)
+		if _, err := db.DB.ExecContext(ctx, `DELETE FROM river_job WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
+		waitID(id)
+	}
+	if _, err := db.DB.ExecContext(ctx, `DELETE FROM river_job WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	noWake()
 
 	// A failed individual handler forces reconnect and a catch-up. Commit a
 	// second job in the retry interval, when no listener is subscribed.

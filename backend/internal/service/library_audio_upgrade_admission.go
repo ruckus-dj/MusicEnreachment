@@ -26,9 +26,9 @@ type automaticAudioUpgradeAdmissionRepository interface {
 	AdmitAutomaticAudioUpgradeFromReconciliation(context.Context, persistence.PublicationAdmission, persistence.PendingPublicationUpdate, persistence.RiverInserter) (uuid.UUID, error)
 }
 
-// admitAutomaticAudioUpgrade freezes a source-authorized audio improvement
-// while excluding all in-process publication mutations. Reconciliation remains
-// responsible for atomically acknowledging this producer's delivery.
+// admitAutomaticAudioUpgrade captures the CURRENT witness while fencing only
+// this position and output reset. Reconciliation atomically acknowledges the
+// observed generation with admission.
 func (service *LibraryPublications) admitAutomaticAudioUpgrade(
 	ctx context.Context,
 	releaseID, positionID uuid.UUID,
@@ -47,7 +47,7 @@ func (service *LibraryPublications) admitAutomaticAudioUpgrade(
 	if !ok {
 		return uuid.Nil, errors.New("automatic audio-upgrade settings are unavailable")
 	}
-	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+	unlock, err := acquirePublicationPosition(ctx, service.coordinator, positionID, publication.Exclusive)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("acquire automatic audio-upgrade publication lock: %w", err)
 	}
@@ -174,6 +174,7 @@ func (service *LibraryPublications) admitAutomaticAudioUpgrade(
 		DesiredTags: desiredTags,
 		Tools:       append([]persistence.SourceAnalysisToolSelection(nil), selectedTools...),
 	}
+	input.Audio.ApprovedAssociationID = &selected.AssociationID
 	if err := input.Validate(); err != nil {
 		return uuid.Nil, fmt.Errorf("validate automatic audio-upgrade inputs: %w", err)
 	}

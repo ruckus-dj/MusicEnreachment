@@ -116,6 +116,9 @@ func TestGenreCatalogAdmissionFencedLifecyclePostgreSQL(t *testing.T) {
 	if err != nil || !claimed || oldToken == newToken {
 		t.Fatalf("redelivery claim failed to rotate token: %v %v", claimed, err)
 	}
+	if started, err := repo.BeginClaimedRefresh(ctx, ids[0], oldToken, "obsolete-config", time.Now()); err != nil || started {
+		t.Fatalf("stale claim began refresh: %v %v", started, err)
+	}
 	started, err := repo.BeginClaimedRefresh(ctx, ids[0], newToken, configA.Identity, time.Now().UTC())
 	if err != nil || !started {
 		t.Fatalf("begin: %v %v", started, err)
@@ -136,7 +139,12 @@ func TestGenreCatalogAdmissionFencedLifecyclePostgreSQL(t *testing.T) {
 	if string(state.Items) != `["good"]` || state.RefreshRequest.Status != "finished" || state.RefreshDueAt == nil || !state.RefreshDueAt.Equal(due) {
 		t.Fatalf("unexpected finished state: %+v", state)
 	}
-	operation, err = NewSetupManagerRepository(db).GetOperation(ctx, state.RefreshRequest.OperationID)
+	request := state.RefreshRequest
+	if request.JobID != ids[0] || request.OperationID != operation.ID || request.Token != newToken ||
+		request.StartedIdentity != configA.Identity || request.ConfigurationIdentity != "" {
+		t.Fatalf("finished refresh lost its fence: %+v", request)
+	}
+	operation, err = NewSetupManagerRepository(db).GetOperation(ctx, request.OperationID)
 	if err != nil || operation.State != "succeeded" || operation.FinishedAt == nil {
 		t.Fatalf("successful refresh operation = %+v, err=%v", operation, err)
 	}
@@ -277,8 +285,17 @@ func TestGenreCatalogAdmissionRetiresLostOperationPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstOperation := state.RefreshRequest.OperationID
+	if recovered, err := repo.RecoverTerminalRefresh(ctx, firstJob); err != nil || recovered != uuid.Nil {
+		t.Fatalf("live delivery recovered: %s, %v", recovered, err)
+	}
 	if _, err := db.NewRaw(`DELETE FROM river_job WHERE id=?`, firstJob).Exec(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if recovered, err := repo.RecoverTerminalRefresh(ctx, firstJob+1); err != nil || recovered != uuid.Nil {
+		t.Fatalf("wrong delivery recovered: %s, %v", recovered, err)
+	}
+	if recovered, err := repo.RecoverTerminalRefresh(ctx, firstJob); err != nil || recovered != firstOperation {
+		t.Fatalf("lost delivery recovered: %s, %v", recovered, err)
 	}
 	secondJob, err := repo.AdmitRefresh(ctx, inserter, time.Now().UTC(), nil)
 	if err != nil {
@@ -290,6 +307,49 @@ func TestGenreCatalogAdmissionRetiresLostOperationPostgreSQL(t *testing.T) {
 	operation, err := operations.GetOperation(ctx, firstOperation)
 	if err != nil || operation.State != "failed" || operation.FinishedAt == nil {
 		t.Fatalf("lost delivery operation = %+v, err=%v", operation, err)
+	}
+}
+
+func TestGenreCatalogRefreshSupersedesAnActiveObsoleteConfiguration(t *testing.T) {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	operations := NewSetupManagerRepository(db)
+	repo := NewGenreCatalogRepository(db, operations)
+	registry := settings.New(NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://musicbrainz.example/a"); err != nil {
+		t.Fatal(err)
+	}
+	inserter := &genreCatalogIntegrationInserter{}
+	now := time.Now().UTC()
+	first, err := repo.AdmitRefresh(ctx, inserter, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := repo.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := state.RefreshRequest.OperationID
+	token, claimed, err := repo.ClaimRefresh(ctx, first)
+	if err != nil || !claimed {
+		t.Fatalf("claim refresh: %v, %v", claimed, err)
+	}
+	if repeat, err := repo.AdmitRefresh(ctx, inserter, now, nil); err != nil || repeat != first {
+		t.Fatalf("same-configuration request was not coalesced: %d, %v", repeat, err)
+	}
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://musicbrainz.example/b"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := repo.AdmitRefresh(ctx, inserter, now, nil)
+	if err != nil || second == first {
+		t.Fatalf("request for the new configuration was lost: %d, %v", second, err)
+	}
+	oldOperation, err := operations.GetOperation(ctx, old)
+	if err != nil || oldOperation.State != "failed" {
+		t.Fatalf("old request was not retired: %+v, %v", oldOperation, err)
+	}
+	if started, err := repo.BeginClaimedRefresh(ctx, first, token, "stale", now); err != nil || started {
+		t.Fatalf("obsolete delivery can still begin: %v, %v", started, err)
 	}
 }
 

@@ -56,6 +56,7 @@ func (worker *MatchingApplyWorker) Work(ctx context.Context, job *river.Job[pers
 		return err
 	}
 	if !claimed {
+		// A refused claim can also be stale. It does not confirm contention.
 		return river.JobSnooze(time.Second)
 	}
 	changed, err := worker.repository.ApplyMatchingOperation(ctx, operation.ID, int64(job.ID), epoch)

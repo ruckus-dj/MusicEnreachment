@@ -20,6 +20,64 @@ import (
 	"github.com/uptrace/bun"
 )
 
+func TestFirstPublicationCoverAbsenceFencesOnlyItsReleasePostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	releaseID := seedReleaseCoverRelease(t, db, ctx)
+	otherReleaseID := seedReleaseCoverRelease(t, db, ctx)
+	receipt := PublicationAttemptCoverInput{ReleaseID: releaseID, State: "absent"}
+
+	guard, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = guard.Rollback() }()
+	if err := lockReleaseCoverBaseline(ctx, guard, releaseID); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := lockFirstAudioCoverSelection(ctx, guard, receipt); err != nil || !current {
+		t.Fatalf("guard absent cover: current=%v, error=%v", current, err)
+	}
+
+	createCoverAuthority := func(id uuid.UUID) error {
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout='500ms'`); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO release_publication_cover(release_id) VALUES (?) ON CONFLICT DO NOTHING`, id)
+			return err
+		})
+	}
+	if err := createCoverAuthority(otherReleaseID); err != nil {
+		t.Fatalf("unrelated release must not wait: %v", err)
+	}
+	if err := createCoverAuthority(releaseID); err == nil || !strings.Contains(err.Error(), "55P03") {
+		t.Fatalf("first writer for guarded release must wait: %v", err)
+	}
+	if err := guard.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	repository := NewLibraryRepository(db)
+	generation := uuid.New()
+	pending, err := repository.SetPendingReleaseCover(ctx, releaseID, 1, generation, releaseCoverPNG(t), "image/png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ApplyPendingReleaseCover(ctx, releaseID, pending.Revision, generation); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if current, err := lockFirstAudioCoverSelection(ctx, tx, receipt); err != nil || current {
+			t.Fatalf("old absence after cover selection: current=%v, error=%v", current, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReleaseCoverAuthorityCASAndManualPendingIsolationPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()

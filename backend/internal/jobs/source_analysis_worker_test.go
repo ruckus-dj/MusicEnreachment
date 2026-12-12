@@ -216,6 +216,10 @@ func (repository *stagedArtifactRepository) Acquire(_ context.Context, id uuid.U
 	return artifact, nil
 }
 
+func (*stagedArtifactRepository) RecordFileWitness(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, sourcefs.StagedFileWitness) error {
+	return nil
+}
+
 func (repository *stagedArtifactRepository) MarkReady(_ context.Context, id uuid.UUID, _ persistence.SourceAnalysisArtifactFence, _ int64) (*persistence.SourceAnalysisArtifact, error) {
 	if repository.acquired == nil || repository.acquired.ID != id {
 		return nil, errors.New("mark ready for an unknown artifact")

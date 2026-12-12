@@ -49,7 +49,7 @@ func (repository *SetupManagerRepository) PublicationToolsForDelivery(ctx contex
 		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
 			return fmt.Errorf("resolve publication tools: lock tools root: %w", err)
 		}
-		if err := lockInstallationPackages(ctx, tx, "ffmpeg"); err != nil {
+		if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
 			return fmt.Errorf("resolve publication tools: lock package: %w", err)
 		}
 		attempt, _, _, ok, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "resolve publication tools")
@@ -99,6 +99,9 @@ func (repository *SetupManagerRepository) PublicationToolsForDelivery(ctx contex
 			return nil
 		}
 		if attempt.ManualRewriteStart != nil && filepath.Clean(root) != attempt.ManualRewriteStart.ToolsRoot {
+			return nil
+		}
+		if attempt.ExecutionStart != nil && filepath.Clean(root) != attempt.ExecutionStart.ToolsRoot {
 			return nil
 		}
 		valid = true

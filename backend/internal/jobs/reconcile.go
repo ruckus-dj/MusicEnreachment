@@ -36,6 +36,17 @@ type interruptedOperationSettings interface {
 	SetupCompleted(context.Context) (bool, error)
 }
 
+// RecoverLostToolsDeliveries is the online counterpart of startup recovery for
+// missing or terminal tools jobs. Replacement workers reopen current settings
+// and reconcile the original operation's journal; this listener performs no IO.
+func RecoverLostToolsDeliveries(ctx context.Context, repository *persistence.SetupManagerRepository, operations *service.Operations, jobID int64) error {
+	restored, err := repository.RestoreLostToolsDeliveries(ctx, jobID)
+	for _, id := range restored {
+		operations.Notify(id)
+	}
+	return err
+}
+
 var errInvalidInstallPublicationEvidence = errors.New("invalid installation publication evidence")
 
 // analysisSafeInterrupted is the retryable reason startup recovery records for a
@@ -74,14 +85,45 @@ type interruptedPublicationRecovery interface {
 	FailTerminalPublication(context.Context, persistence.TerminalPublicationCandidate) (bool, error)
 }
 
+func withToolsStartupLease(ctx context.Context, repository interruptedOperationRepository, operation *persistence.Operation, run func(context.Context) error) error {
+	if operation.Kind == "install" || operation.Kind == "move_tools_root" {
+		if leases, ok := repository.(toolsExecutionLeaser); ok {
+			err := leases.WithToolsExecutionLease(ctx, operation.ID, run)
+			if errors.Is(err, persistence.ErrToolsExecutionClaimHeld) {
+				return nil
+			}
+			if errors.Is(err, persistence.ErrToolsExecutionLeaseUnavailable) {
+				slog.WarnContext(ctx, "tools startup recovery deferred", "operation_id", operation.ID, "reason", "native_lease_unavailable")
+				return nil
+			}
+			return err
+		}
+	}
+	return run(ctx)
+}
+
+func recoverClaimedToolsAtStartup(ctx context.Context, repository interruptedOperationRepository, operations *service.Operations, operation *persistence.Operation) (bool, error) {
+	recovery, ok := repository.(interface {
+		RecoverClaimedToolsAtStartup(context.Context, *persistence.Operation) (bool, bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	handled, changed, err := recovery.RecoverClaimedToolsAtStartup(ctx, operation)
+	if changed {
+		operations.Notify(operation.ID)
+	}
+	return handled, err
+}
+
 // ReconcileInterruptedOperations marks queued/running operations whose River
 // delivery is not live as retryable failures and removes their private staging.
 // An interrupted scan is resolved against its root first: a generation the root
 // already records as applied is finished as succeeded without being applied
 // again, and a scan that never applied drops its private candidates and stays
 // retryable, while both leave the previous inventory untouched. The caller runs
-// this before starting River workers, so persisted running jobs belong to a
-// previous process and are not mistaken for live work.
+// this before starting its River workers. Tools recovery still fences peers
+// with a native lease; the caller's startup is not proof of their death.
 func ReconcileInterruptedOperations(ctx context.Context, repository interruptedOperationRepository, operations *service.Operations, isLive riverJobLiveness, runtimeSettings interruptedOperationSettings, lifecycles ...*tools.Lifecycle) error {
 	lifecycle := tools.NewLifecycle(nil)
 	if len(lifecycles) > 0 && lifecycles[0] != nil {
@@ -92,10 +134,10 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 		return fmt.Errorf("list active operations for recovery: %w", err)
 	}
 	for index := range active {
-		if err := func() (recoveryErr error) {
+		if err := withToolsStartupLease(ctx, repository, &active[index], func(ctx context.Context) (recoveryErr error) {
 			operation := &active[index]
 			var unlock func()
-			if operation.Kind == "install" {
+			if operation.Kind == "install" || operation.Kind == "move_tools_root" {
 				unlock = lockInstallationExecution(operation.ID)
 				defer func() {
 					if unlock != nil {
@@ -104,7 +146,13 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 				}()
 				operation, err = repository.GetOperation(ctx, operation.ID)
 				if err != nil {
-					return fmt.Errorf("reload installation %s for recovery: %w", active[index].ID, err)
+					return fmt.Errorf("reload tools operation %s for recovery: %w", active[index].ID, err)
+				}
+				if operation.State != "queued" && operation.State != "running" {
+					return nil
+				}
+				if handled, err := recoverClaimedToolsAtStartup(ctx, repository, operations, operation); handled || err != nil {
+					return err
 				}
 			}
 			live := false
@@ -147,7 +195,7 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 					"kind", operation.Kind, "reason", "recovery_not_verified")
 				return nil
 			}
-			if operation.RiverJobID != nil && persistence.IsRecoverableMusicBrainzTerminalOperation(operation) &&
+			if operation.RiverJobID != nil && persistence.IsRecoverableProviderTerminalOperation(operation) &&
 				!persistence.IsMusicBrainzTTLOperation(operation) {
 				// Terminal catch-up checks the job's ownership and settles matching
 				// dependents atomically. Liveness alone cannot authorize failure.
@@ -342,7 +390,7 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 				return fmt.Errorf("mark interrupted operation failed: %w", err)
 			}
 			return nil
-		}(); err != nil {
+		}); err != nil {
 			return err
 		}
 	}
@@ -387,64 +435,70 @@ func cleanupTerminalMoves(ctx context.Context, repository interruptedOperationRe
 		if listed.Kind != "move_tools_root" {
 			continue
 		}
-		unlock := lockInstallationExecution(listed.ID)
-		operation, err := repository.GetOperation(ctx, listed.ID)
-		if err != nil {
-			unlock()
-			return fmt.Errorf("reload terminal tools move %s: %w", listed.ID, err)
+		if err := withToolsStartupLease(ctx, repository, listed, func(ctx context.Context) error {
+			return cleanupTerminalMove(ctx, repository, operations, listed.ID)
+		}); err != nil {
+			return err
 		}
-		if operation.State != "succeeded" && operation.State != "failed" {
-			unlock()
-			continue
+	}
+	return nil
+}
+
+func cleanupTerminalMove(ctx context.Context, repository interruptedOperationRepository, operations *service.Operations, id uuid.UUID) error {
+	unlock := lockInstallationExecution(id)
+	defer unlock()
+	operation, err := repository.GetOperation(ctx, id)
+	if err != nil {
+		return fmt.Errorf("reload terminal tools move %s: %w", id, err)
+	}
+	if operation.State != "succeeded" && operation.State != "failed" {
+		return nil
+	}
+	if operation.State == "failed" {
+		if handled, err := recoverClaimedToolsAtStartup(ctx, repository, operations, operation); handled || err != nil {
+			return err
 		}
-		var snapshot service.MoveSnapshot
-		if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil || snapshot.NewRoot == "" {
-			unlock()
-			return fmt.Errorf("invalid succeeded move snapshot for cleanup")
-		}
-		if operation.State == "failed" && moveNeedsRollbackOnRetry(operation.Stage) {
-			if operation.RiverJobID != nil {
-				if claims, ok := repository.(interface {
-					AbandonToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
-				}); ok {
-					if err := claims.AbandonToolsExecutionDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, operation.Kind); err != nil {
-						unlock()
-						return fmt.Errorf("retain unresolved failed move %s for retry: %w", operation.ID, err)
-					}
-				}
-			}
-			unlock()
-			continue
-		}
-		if err := cleanupOldSourceRestoreStaging(snapshot, operation.ID); err != nil {
-			if operation.RiverJobID != nil {
-				if claims, ok := repository.(interface {
-					AbandonToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
-				}); ok {
-					err = errors.Join(err, claims.AbandonToolsExecutionDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, operation.Kind))
-				}
-			}
-			unlock()
-			return fmt.Errorf("clean succeeded move restore staging %s: %w", operation.ID, err)
-		}
-		if err := tools.CleanupOperationStaging(snapshot.NewRoot, operation.ID); err != nil {
-			if operation.RiverJobID != nil {
-				if claims, ok := repository.(interface {
-					AbandonToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
-				}); ok {
-					err = errors.Join(err, claims.AbandonToolsExecutionDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, operation.Kind))
-				}
-			}
-			unlock()
-			return fmt.Errorf("clean succeeded move staging %s: %w", operation.ID, err)
-		}
+	}
+	var snapshot service.MoveSnapshot
+	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil || snapshot.NewRoot == "" {
+		return fmt.Errorf("invalid succeeded move snapshot for cleanup")
+	}
+	if operation.State == "failed" && moveNeedsRollbackOnRetry(operation.Stage) {
 		if operation.RiverJobID != nil {
-			if err := operations.ReleaseToolsExecutionDelivery(ctx, operation, *operation.RiverJobID); err != nil {
-				unlock()
-				return fmt.Errorf("release recovered succeeded move %s: %w", operation.ID, err)
+			if claims, ok := repository.(interface {
+				AbandonToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
+			}); ok {
+				if err := claims.AbandonToolsExecutionDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, operation.Kind); err != nil {
+					return fmt.Errorf("retain unresolved failed move %s for retry: %w", operation.ID, err)
+				}
 			}
 		}
-		unlock()
+		return nil
+	}
+	if err := cleanupOldSourceRestoreStaging(snapshot, operation.ID); err != nil {
+		if operation.RiverJobID != nil {
+			if claims, ok := repository.(interface {
+				AbandonToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
+			}); ok {
+				err = errors.Join(err, claims.AbandonToolsExecutionDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, operation.Kind))
+			}
+		}
+		return fmt.Errorf("clean succeeded move restore staging %s: %w", operation.ID, err)
+	}
+	if err := tools.CleanupOperationStaging(snapshot.NewRoot, operation.ID); err != nil {
+		if operation.RiverJobID != nil {
+			if claims, ok := repository.(interface {
+				AbandonToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
+			}); ok {
+				err = errors.Join(err, claims.AbandonToolsExecutionDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, operation.Kind))
+			}
+		}
+		return fmt.Errorf("clean succeeded move staging %s: %w", operation.ID, err)
+	}
+	if operation.RiverJobID != nil {
+		if err := operations.ReleaseToolsExecutionDelivery(ctx, operation, *operation.RiverJobID); err != nil {
+			return fmt.Errorf("release recovered succeeded move %s: %w", operation.ID, err)
+		}
 	}
 	return nil
 }
@@ -459,51 +513,59 @@ func cleanupTerminalInstallations(ctx context.Context, repository interruptedOpe
 		if listed.Kind != "install" {
 			continue
 		}
-		unlock := lockInstallationExecution(listed.ID)
-		operation, err := repository.GetOperation(ctx, listed.ID)
-		if err != nil {
-			unlock()
-			return fmt.Errorf("reload terminal installation %s: %w", listed.ID, err)
+		if err := withToolsStartupLease(ctx, repository, listed, func(ctx context.Context) error {
+			return cleanupTerminalInstall(ctx, repository, operations, runtimeSettings, listed.ID)
+		}); err != nil {
+			return err
 		}
-		if operation.State != "succeeded" && operation.State != "failed" {
-			unlock()
-			continue
+	}
+	return nil
+}
+
+func cleanupTerminalInstall(ctx context.Context, repository interruptedOperationRepository, operations *service.Operations, runtimeSettings interruptedOperationSettings, id uuid.UUID) error {
+	unlock := lockInstallationExecution(id)
+	defer unlock()
+	operation, err := repository.GetOperation(ctx, id)
+	if err != nil {
+		return fmt.Errorf("reload terminal installation %s: %w", id, err)
+	}
+	if operation.State != "succeeded" && operation.State != "failed" {
+		return nil
+	}
+	if operation.State == "failed" {
+		if handled, err := recoverClaimedToolsAtStartup(ctx, repository, operations, operation); handled || err != nil {
+			return err
 		}
-		worker := &InstallationWorker{repository: repository, platform: tools.Platform{}}
-		// Installation metadata determines platform identity during terminal
-		// cleanup; no executable is verified or activated here.
-		if operation.TargetInstallationID != nil {
-			installation, getErr := repository.GetInstallation(ctx, *operation.TargetInstallationID)
-			if getErr != nil {
-				unlock()
-				return fmt.Errorf("load terminal installation target %s: %w", operation.ID, getErr)
+	}
+	worker := &InstallationWorker{repository: repository, platform: tools.Platform{}}
+	// Installation metadata determines platform identity during terminal
+	// cleanup; no executable is verified or activated here.
+	if operation.TargetInstallationID != nil {
+		installation, getErr := repository.GetInstallation(ctx, *operation.TargetInstallationID)
+		if getErr != nil {
+			return fmt.Errorf("load terminal installation target %s: %w", operation.ID, getErr)
+		}
+		worker.platform = tools.Platform{GOOS: installation.PlatformGOOS, GOARCH: installation.PlatformGOARCH}
+	}
+	getRoot, exists, rootErr := runtimeSettings.GetToolsDirectory(ctx)
+	if rootErr != nil {
+		return fmt.Errorf("read tools directory for terminal installation %s: %w", operation.ID, rootErr)
+	}
+	var snapshot service.InstallInputSnapshot
+	if exists && getRoot != "" && json.Unmarshal(operation.InputSnapshot, &snapshot) == nil && snapshot.ToolsRoot == getRoot {
+		if cleanupErr := worker.cleanupTerminalInstallation(ctx, operation); cleanupErr != nil {
+			if errors.Is(cleanupErr, errInvalidInstallPublicationEvidence) {
+				slog.WarnContext(ctx, "terminal installation staging was preserved because its publication evidence is invalid",
+					"operation", operation.ID)
+				return nil
 			}
-			worker.platform = tools.Platform{GOOS: installation.PlatformGOOS, GOARCH: installation.PlatformGOARCH}
+			return fmt.Errorf("clean terminal installation %s: %w", operation.ID, cleanupErr)
 		}
-		getRoot, exists, rootErr := runtimeSettings.GetToolsDirectory(ctx)
-		if rootErr != nil {
-			unlock()
-			return fmt.Errorf("read tools directory for terminal installation %s: %w", operation.ID, rootErr)
-		}
-		var snapshot service.InstallInputSnapshot
-		if exists && getRoot != "" && json.Unmarshal(operation.InputSnapshot, &snapshot) == nil && snapshot.ToolsRoot == getRoot {
-			if cleanupErr := worker.cleanupTerminalInstallation(ctx, operation); cleanupErr != nil {
-				unlock()
-				if errors.Is(cleanupErr, errInvalidInstallPublicationEvidence) {
-					slog.WarnContext(ctx, "terminal installation staging was preserved because its publication evidence is invalid",
-						"operation", operation.ID)
-					continue
-				}
-				return fmt.Errorf("clean terminal installation %s: %w", operation.ID, cleanupErr)
-			}
-			if operation.RiverJobID != nil {
-				if err := operations.ReleaseToolsExecutionDelivery(ctx, operation, *operation.RiverJobID); err != nil {
-					unlock()
-					return fmt.Errorf("release recovered terminal installation %s: %w", operation.ID, err)
-				}
+		if operation.RiverJobID != nil {
+			if err := operations.ReleaseToolsExecutionDelivery(ctx, operation, *operation.RiverJobID); err != nil {
+				return fmt.Errorf("release recovered terminal installation %s: %w", operation.ID, err)
 			}
 		}
-		unlock()
 	}
 	return nil
 }
@@ -532,11 +594,14 @@ func recoverInterruptedSourceScan(ctx context.Context, repository interruptedOpe
 	if !ok {
 		return fmt.Errorf("recover source scan %s: the repository does not support source scan recovery", operation.ID)
 	}
-	applied, err := recovery.FinishRecoveredSourceScanWithMatchingReconcileEvent(ctx, operation.ID, operation.Attempt, scanSucceededStage)
+	handled, err := recovery.FinishRecoveredSourceScanWithMatchingReconcileEvent(ctx, operation.ID, operation.Attempt, scanSucceededStage)
+	if errors.Is(err, persistence.ErrToolInstallationActive) {
+		return nil // The terminal catch-up will retry after the installation.
+	}
 	if err != nil {
 		return fmt.Errorf("recover source scan %s: %w", operation.ID, err)
 	}
-	if applied {
+	if handled {
 		operations.Notify(operation.ID)
 		return nil
 	}
@@ -554,6 +619,9 @@ func recoverInterruptedSourceAnalysis(ctx context.Context, repository interrupte
 		return fmt.Errorf("recover source analysis %s: the repository does not support source analysis recovery", operation.ID)
 	}
 	if err := recovery.RecoverInterruptedSourceAnalysis(ctx, operation.ID, analysisSafeInterrupted); err != nil {
+		if errors.Is(err, persistence.ErrToolInstallationActive) {
+			return nil // Repair can resume after the installation.
+		}
 		return fmt.Errorf("recover source analysis %s: %w", operation.ID, err)
 	}
 	return nil

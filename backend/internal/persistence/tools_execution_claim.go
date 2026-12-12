@@ -14,6 +14,9 @@ var ErrToolsExecutionClaimHeld = errors.New("tools filesystem recovery is still 
 // ClaimToolsExecutionDelivery fences tools filesystem work by the durable
 // operation attempt and River job before a worker inspects or mutates disk.
 func (repository *SetupManagerRepository) ClaimToolsExecutionDelivery(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, borrower string) (bool, error) {
+	if !holdsToolsExecutionLease(ctx, operationID) {
+		return false, ErrToolsExecutionClaimHeld
+	}
 	claimed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		// Admission has to precede the operation row lock, matching the lock order
@@ -44,8 +47,7 @@ func (repository *SetupManagerRepository) ClaimToolsExecutionDelivery(ctx contex
 				claimed_at = now(), borrowed = true
 			WHERE tools_execution_claim.attempt = EXCLUDED.attempt AND
 				 tools_execution_claim.river_job_id = EXCLUDED.river_job_id AND
-				 tools_execution_claim.borrower = EXCLUDED.borrower AND
-				 NOT tools_execution_claim.borrowed`,
+				 tools_execution_claim.borrower = EXCLUDED.borrower`,
 			operationID, attempt, riverJobID, borrower).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("claim tools operation delivery: %w", err)
@@ -76,9 +78,17 @@ func (repository *SetupManagerRepository) ClaimToolsExecutionDelivery(ctx contex
 // AbandonToolsExecutionDelivery keeps unresolved filesystem ownership durable,
 // but makes it available to a later delivery after the current callback ended.
 func (repository *SetupManagerRepository) AbandonToolsExecutionDelivery(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, borrower string) error {
-	_, err := repository.db.NewUpdate().Table("tools_execution_claim").
-		Set("borrowed = false").
-		Where("operation_id = ? AND attempt = ? AND river_job_id = ? AND borrower = ?", operationID, attempt, riverJobID, borrower).Exec(ctx)
+	// A deleted job's listener notification can arrive while a callback still
+	// holds the borrowed claim. Wake the exact operation again once that callback
+	// exits; no filesystem work runs inside the recovery listener itself.
+	_, err := repository.db.NewRaw(`WITH released AS (
+		UPDATE tools_execution_claim SET borrowed=false
+		WHERE operation_id=? AND attempt=? AND river_job_id=? AND borrower=? AND borrowed
+		RETURNING river_job_id)
+		SELECT pg_notify('river_terminal', released.river_job_id::text) FROM released
+		WHERE NOT EXISTS (SELECT 1 FROM river_job WHERE id=released.river_job_id
+			AND state NOT IN ('completed','cancelled','discarded'))`,
+		operationID, attempt, riverJobID, borrower).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("abandon tools operation delivery: %w", err)
 	}

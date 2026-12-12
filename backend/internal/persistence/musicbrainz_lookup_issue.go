@@ -113,11 +113,14 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	}
 	var providerID uuid.UUID
 	var identity, providerCode string
-	if err := tx.NewRaw(`SELECT s.provider_id,s.configuration_identity,p.code FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id=? FOR UPDATE OF s`, ticket.ProviderSourceID).Scan(ctx, &providerID, &identity, &providerCode); err != nil {
+	if err := tx.NewRaw(`SELECT s.provider_id,s.configuration_identity,p.code FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id=? FOR SHARE OF s`, ticket.ProviderSourceID).Scan(ctx, &providerID, &identity, &providerCode); err != nil {
 		return fmt.Errorf("record MusicBrainz lookup issue: read source: %w", err)
 	}
 	if providerID != ticket.ProviderID || identity != ticket.ConfigurationIdentity || providerCode != "musicbrainz" {
 		return fmt.Errorf("record MusicBrainz lookup issue: source configuration changed")
+	}
+	if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, false, musicBrainzGraphKey(kind, mbid)); err != nil {
+		return fmt.Errorf("record MusicBrainz lookup issue: lock lookup identity: %w", err)
 	}
 	var generation, order int64
 	var accepted sql.NullInt64
@@ -129,9 +132,6 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	}
 	var conflictReason, classifiedOrder any
 	if issue.Status == MusicBrainzLookupReplacementPending {
-		if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, true, musicBrainzGraphKey(kind, mbid)); err != nil {
-			return fmt.Errorf("record MusicBrainz lookup issue: lock alias identity: %w", err)
-		}
 		var terminal, original string
 		// A merge of the terminal may flatten this inbound alias without
 		// taking its old MBID lock. Freeze the existing edge as well.

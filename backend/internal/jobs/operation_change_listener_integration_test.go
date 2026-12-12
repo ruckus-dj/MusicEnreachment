@@ -218,3 +218,42 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 	wait("pipeline reconnect", pipelineWake)
 	expectData(service.DataChange{Scope: "all"})
 }
+
+func TestSettledDiagnosticWakesAlreadyFailedOperationPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := InstallPipelineChangeTrigger(ctx, db.DB); err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.New()
+	var jobID int64
+	if err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt,attempted_at)
+		VALUES ('genre_catalog_refresh_v1',jsonb_build_object('operation_id',?::text),'running','provider-musicbrainz',1,now())
+		RETURNING id`, id).Scan(ctx, &jobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,river_job_id,safe_error,finished_at)
+		VALUES (?,'refresh_genre_catalog_v1','failed','refresh_failed','{}'::jsonb,?,'The provider was unavailable.',now())`,
+		id, jobID); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(ctx, testpostgres.URL(t, db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.OperationChangeChannel}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed', finalized_at=now(),
+		metadata=jsonb_build_object('output',jsonb_build_object('delivery_attempted_at',attempted_at,
+			'delivery_attempt',attempt,'delivery_failed',true,'delivery_reason','http_status','delivery_http_status',503))
+		WHERE id=?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.WaitForNotification(ctx); err != nil {
+		t.Fatalf("committed delivery diagnostic did not wake current operations: %v", err)
+	}
+}

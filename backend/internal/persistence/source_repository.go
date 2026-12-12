@@ -159,8 +159,8 @@ func (repository *SourceInventoryRepository) CreateSourceRoot(ctx context.Contex
 		root.Status = "unknown"
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockWorkDirectoryGate(ctx, tx); err != nil {
-			return err
+		if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
+			return fmt.Errorf("create source root: protect work directory configuration: %w", err)
 		}
 		if err := validateSourceRootAgainstWorkDirectory(ctx, tx, root.ConfiguredPath); err != nil {
 			return err
@@ -214,13 +214,15 @@ func (repository *SourceInventoryRepository) ListSourceRoots(ctx context.Context
 // incoming grouping because the operator-visible root set changed.
 func (repository *SourceInventoryRepository) UpdateSourceRoot(ctx context.Context, patch SourceRootPatch) error {
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockWorkDirectoryGate(ctx, tx); err != nil {
-			return err
-		}
-		// Root edits are fenced by the root row; keep legacy writers out
-		// until they also lock the source identity they use.
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return fmt.Errorf("update source root: lock source mutation compatibility: %w", err)
+		if patch.ConfiguredPath != nil {
+			if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
+				return fmt.Errorf("update source root: protect work directory configuration: %w", err)
+			}
+			// A path change can invalidate the source authority used by
+			// legacy cross-root writers. Other fields only need the root.
+			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+				return fmt.Errorf("update source root: lock source mutation compatibility: %w", err)
+			}
 		}
 		current := new(SourceRoot)
 		if err := tx.NewRaw("SELECT * FROM source_root WHERE id = ? FOR UPDATE", patch.ID).Scan(ctx, current); err != nil {
@@ -292,23 +294,23 @@ func (repository *SourceInventoryRepository) DeleteSourceRoot(ctx context.Contex
 // a failed callback or transaction rolls back the database and missing files
 // are accepted by the callback on a subsequent request.
 func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx context.Context, id uuid.UUID, confirmedPath string, confirmedLocations int64, cleanup func(context.Context, string, []SourceAnalysisArtifact) error) error {
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockWorkDirectoryGate(ctx, tx); err != nil {
+	wide := false
+	errCrossRootRecovery := errors.New("source root removal touches retained cross-root recovery")
+	deleteTx := func(ctx context.Context, tx bun.Tx) error {
+		// The cleanup-abandonment trigger also takes this gate exclusively.
+		// Acquire it before output on the fresh wide retry, never upgrade it
+		// while staged analysis can hold the shared gate and wait for output.
+		if err := advisoryXactLock(ctx, tx, !wide, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
 			return fmt.Errorf("delete source root: lock work directory configuration: %w", err)
 		}
-		if err := advisoryXactLock(ctx, tx, false, toolsCoordinationNamespace, outputAdmissionGateKey); err != nil {
+		if wide {
+			if err := lockOutputAdmissionGateExclusive(ctx, tx); err != nil {
+				return fmt.Errorf("delete source root: lock output recovery: %w", err)
+			}
+		} else if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("delete source root: lock output admission: %w", err)
 		}
-		var unresolvedReset bool
-		if err := tx.NewRaw("SELECT EXISTS (SELECT 1 FROM output_reset_journal WHERE state <> 'finished')").Scan(ctx, &unresolvedReset); err != nil {
-			return fmt.Errorf("delete source root: check output reset: %w", err)
-		}
-		if unresolvedReset {
-			return fmt.Errorf("delete source root: output reset recovery is required")
-		}
-		// Root removal can abandon an entire publication or cleanup graph
-		// that still owns work in other roots. Keep those writers excluded.
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockSourceMutationScope(ctx, tx, wide); err != nil {
 			return fmt.Errorf("delete source root: lock fingerprint mutations: %w", err)
 		}
 		root := new(SourceRoot)
@@ -358,11 +360,26 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 		if liveAnalysisDelivery {
 			return fmt.Errorf("delete source root: %w", ErrSourceRootActiveScan)
 		}
-		if err := abandonFailedSourceCleanupForRoot(ctx, tx, id, confirmedPath, confirmedLocations); err != nil {
-			return fmt.Errorf("delete source root: abandon failed source cleanup: %w", err)
+		var recoveryGraph bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM source_cleanup_owner WHERE source_root_id=?)
+			OR EXISTS(SELECT 1 FROM publication_source_hold h JOIN operation op ON op.id=h.operation_id
+				WHERE h.source_root_id=? AND op.kind='publish_track_v1' AND op.state='failed')
+			OR EXISTS(SELECT 1 FROM matching_local_recheck r JOIN matching_local_recheck_source s ON s.recheck_id=r.id
+				WHERE s.source_root_id=? AND r.state='publishing')`, id, id, id).Scan(ctx, &recoveryGraph); err != nil {
+			return fmt.Errorf("delete source root: find retained recovery graph: %w", err)
 		}
-		if err := abandonFailedPublicationsForRoot(ctx, tx, id); err != nil {
-			return fmt.Errorf("delete source root: abandon failed publications: %w", err)
+		if recoveryGraph {
+			// A recovery graph may include other roots and source-free
+			// publication attempts. Retry before touching rows or disk.
+			if !wide {
+				return errCrossRootRecovery
+			}
+			if err := abandonFailedSourceCleanupForRoot(ctx, tx, id, confirmedPath, confirmedLocations); err != nil {
+				return fmt.Errorf("delete source root: abandon failed source cleanup: %w", err)
+			}
+			if err := abandonFailedPublicationsForRoot(ctx, tx, id); err != nil {
+				return fmt.Errorf("delete source root: abandon failed publications: %w", err)
+			}
 		}
 		held, err := sourceHoldExists(ctx, tx, id, uuid.Nil, uuid.Nil)
 		if err != nil {
@@ -476,6 +493,9 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 		if err := pruning.collectWorkResults(ctx, tx, works); err != nil {
 			return fmt.Errorf("delete source root: %w", err)
 		}
+		if err := lockSourcePruningVariants(ctx, tx, pruning.variants); err != nil {
+			return fmt.Errorf("delete source root: %w", err)
+		}
 		if err := deleteRootAnalysisState(ctx, tx, works, failedOperationIDs); err != nil {
 			return fmt.Errorf("delete source root: remove root analysis state: %w", err)
 		}
@@ -498,16 +518,25 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("delete source root: %w", err)
 		}
+		if len(works) > 0 {
+			if _, err := tx.NewRaw(`UPDATE scan_pipeline_analysis SET outcome='superseded',settled_at=clock_timestamp()
+				WHERE work_id IN (?) AND outcome IS NULL`, bun.List(works)).Exec(ctx); err != nil {
+				return fmt.Errorf("supersede scan pipeline analysis for removed root: %w", err)
+			}
+		}
 		return nil
-	})
+	}
+	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	err := repository.db.RunInTx(ctx, options, deleteTx)
+	if errors.Is(err, errCrossRootRecovery) {
+		wide = true
+		return repository.db.RunInTx(ctx, options, deleteTx)
+	}
+	return err
 }
 
 func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operationIDs []uuid.UUID) error {
 	if len(workIDs) > 0 {
-		if _, err := tx.NewRaw(`UPDATE scan_pipeline_analysis SET outcome='superseded',settled_at=clock_timestamp()
-			WHERE work_id IN (?) AND outcome IS NULL`, bun.List(workIDs)).Exec(ctx); err != nil {
-			return fmt.Errorf("supersede scan pipeline analysis for removed root: %w", err)
-		}
 		if _, err := tx.NewRaw(`DELETE FROM source_analysis_artifact_cleanup_item item
 		USING source_analysis_artifact artifact
 		WHERE item.artifact_id=artifact.id AND artifact.work_id IN (?)`, bun.List(workIDs)).Exec(ctx); err != nil {
@@ -679,15 +708,18 @@ func (repository *SourceInventoryRepository) ApplySourceScan(ctx context.Context
 		if err != nil {
 			return fmt.Errorf("apply source scan: %w", err)
 		}
-		if !wide && (len(preparedPaths) > 0 || len(pruning.variants) > 0) {
-			// Prepared analysis may migrate shared selections; orphan cleanup
-			// takes variant/result locks after applying the inventory.
+		if !wide && len(preparedPaths) > 0 {
+			// Prepared scans can publish several digests and reusable results.
+			// River scans use stat-only ApplySourceEnumeration instead.
 			return errWideScan
 		}
 		if len(preparedPaths) > 0 {
 			if err := pruning.collectPreparedScanWorkResults(ctx, tx, root.ID, preparedPaths); err != nil {
 				return fmt.Errorf("apply source scan: %w", err)
 			}
+		}
+		if err := lockSourcePruningVariants(ctx, tx, pruning.variants); err != nil {
+			return fmt.Errorf("apply source scan: %w", err)
 		}
 		generation := root.ScanGeneration + 1
 		if err := applySourceScanCandidates(ctx, tx, root, generation, stored); err != nil {

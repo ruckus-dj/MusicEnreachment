@@ -97,10 +97,10 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanup(ctx cont
 		if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
 			return fmt.Errorf("admit publication source cleanup: lock policy gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("admit publication source cleanup: lock source mutation gate: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("admit publication source cleanup: lock source mutation compatibility: %w", err)
 		}
-		admissionResult, err := repository.admitPublicationSourceCleanupTx(ctx, tx, request, client)
+		admissionResult, err := repository.admitPublicationSourceCleanupTx(ctx, tx, request, client, nil)
 		result = admissionResult
 		if err != nil {
 			return err
@@ -182,41 +182,91 @@ func lockCleanupCandidateRows(ctx context.Context, tx bun.IDB, candidates []Publ
 		}
 	}
 	for _, group := range []struct {
-		table, key string
-		ids        map[uuid.UUID]bool
-	}{{"source_root", "id", roots}, {"source_location", "id", locations}, {"source_analysis_work", "id", works}, {"source_work_variant_identity", "media_variant_id", variants}} {
+		query string
+		ids   map[uuid.UUID]bool
+	}{
+		{`SELECT id FROM source_root WHERE id=? FOR SHARE`, roots},
+		{`SELECT id FROM source_location WHERE id=? FOR UPDATE`, locations},
+		{`SELECT id FROM source_analysis_work WHERE id=? FOR UPDATE`, works},
+	} {
 		ids := sortedCleanupIDs(group.ids)
 		for _, id := range ids {
-			if group.table == "source_work_variant_identity" {
-				var locked []uuid.UUID
-				if err := tx.NewRaw("SELECT work_id FROM "+group.table+" WHERE media_variant_id=? ORDER BY work_id FOR UPDATE", id).Scan(ctx, &locked); err != nil {
-					return err
-				}
-				continue
-			}
 			var locked uuid.UUID
-			if err := tx.NewRaw("SELECT "+group.key+" FROM "+group.table+" WHERE "+group.key+"=? FOR UPDATE", id).Scan(ctx, &locked); err != nil {
+			if err := tx.NewRaw(group.query, id).Scan(ctx, &locked); err != nil {
 				return err
 			}
+		}
+	}
+	// Work locks protect their current identity. Lock the variants themselves
+	// in digest order to fence analysis promotion and association writers,
+	// including a new borrower whose association does not exist yet.
+	if len(variants) != 0 {
+		var locked []uuid.UUID
+		if err := tx.NewRaw(`SELECT id FROM media_variant WHERE id IN (?)
+			ORDER BY source_sha256 NULLS LAST,id FOR SHARE`, bun.List(sortedCleanupIDs(variants))).Scan(ctx, &locked); err != nil {
+			return err
+		}
+		if len(locked) != len(variants) {
+			return sql.ErrNoRows
 		}
 	}
 	return nil
 }
 
-func lockCleanupBorrowerPositions(ctx context.Context, tx bun.IDB, candidates []PublicationSourceCleanupCandidate) error {
-	ids := map[uuid.UUID]bool{}
+func lockCleanupBorrowerPositions(ctx context.Context, tx bun.IDB, position uuid.UUID, candidates []PublicationSourceCleanupCandidate) (map[uuid.UUID]bool, error) {
+	variants := map[uuid.UUID]bool{}
 	for _, c := range candidates {
-		for _, b := range c.Borrowers {
-			ids[b.PositionID] = true
+		if c.MediaVariantID != uuid.Nil {
+			variants[c.MediaVariantID] = true
 		}
 	}
-	for _, id := range sortedCleanupIDs(ids) {
-		var locked uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? FOR UPDATE`, id).Scan(ctx, &locked); err != nil {
-			return err
+	// Lock the FK anchors as well as today's positions: an existing borrower
+	// track can gain a release position without rewriting its source links.
+	// The origin track can also gain a new alternative to a different variant.
+	query := `SELECT id FROM local_track WHERE id IN (SELECT track_id FROM release_track WHERE id=?`
+	args := []any{position}
+	if len(variants) != 0 {
+		query += ` UNION SELECT track_id FROM track_source WHERE media_variant_id IN (?)`
+		args = append(args, bun.List(sortedCleanupIDs(variants)))
+	}
+	var tracks []uuid.UUID
+	if err := tx.NewRaw(query+`) ORDER BY id FOR UPDATE`, args...).Scan(ctx, &tracks); err != nil {
+		return nil, err
+	}
+	if len(tracks) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	var positions []uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM release_track
+		WHERE track_id IN (?) ORDER BY id FOR UPDATE`, bun.List(tracks)).Scan(ctx, &positions); err != nil {
+		return nil, err
+	}
+	locked := make(map[uuid.UUID]bool, len(positions))
+	for _, id := range positions {
+		locked[id] = true
+	}
+	if !locked[position] {
+		return nil, sql.ErrNoRows
+	}
+	return locked, nil
+}
+
+func cleanupCandidateScopeCovers(discovered, current []PublicationSourceCleanupCandidate, lockedPositions map[uuid.UUID]bool) bool {
+	identities := make(map[string]bool, len(discovered))
+	for _, candidate := range discovered {
+		identities[cleanupIdentityKey(candidate)] = true
+	}
+	for _, candidate := range current {
+		if !identities[cleanupIdentityKey(candidate)] {
+			return false
+		}
+		for _, borrower := range candidate.Borrowers {
+			if !lockedPositions[borrower.PositionID] {
+				return false
+			}
 		}
 	}
-	return nil
+	return true
 }
 
 func sortedCleanupIDs(ids map[uuid.UUID]bool) []uuid.UUID {

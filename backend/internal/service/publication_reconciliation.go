@@ -198,24 +198,5 @@ func (service *LibraryPublications) reconcileCurrentPublication(ctx context.Cont
 }
 
 func (service *LibraryPublications) acquireReconciliationPosition(ctx context.Context, guard persistence.PendingPublicationUpdate) (func(), error) {
-	unlockPosition, err := service.coordinator.Acquire(ctx, publicationWriterResources(guard.OutputEpoch, guard.PositionID, ""))
-	if err != nil {
-		return nil, err
-	}
-	unlockCompatibility, err := service.acquireReconciliationTransaction(ctx)
-	if err != nil {
-		unlockPosition()
-		return nil, err
-	}
-	return func() {
-		unlockCompatibility()
-		unlockPosition()
-	}, nil
-}
-
-func (service *LibraryPublications) acquireReconciliationTransaction(ctx context.Context) (func(), error) {
-	// Acquire after the position lock, like the native writer. Keep compatibility
-	// with wide mutations: cover batch admission can lock the namespace before
-	// acquiring the source mutation gate, while reconciliation does the reverse.
-	return service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Shared}})
+	return acquirePublicationPosition(ctx, service.coordinator, guard.PositionID, publication.Shared)
 }

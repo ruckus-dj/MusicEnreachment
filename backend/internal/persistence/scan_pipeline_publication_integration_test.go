@@ -338,18 +338,29 @@ func TestScanPipelineCountsDistinctPendingPublicationPositions(t *testing.T) {
 	) UPDATE operation SET input_snapshot=jsonb_set(input_snapshot,'{output_epoch}',to_jsonb(obsolete.epoch))
 	FROM obsolete WHERE operation.id=obsolete.operation_id`, obsoleteEpoch, guard.OperationID)
 	assertPending("obsolete album and track attempt epoch", 0, false)
-	exec(`UPDATE publication_automatic_album SET output_epoch=?,
-		scope=jsonb_set(scope,'{0,prerequisites}','{}'::jsonb) WHERE apply_operation_id=?`, guard.Epoch, matching)
+	exec(`UPDATE publication_automatic_album SET output_epoch=? WHERE apply_operation_id=?`, guard.Epoch, matching)
+	exec(`INSERT INTO publication_automatic_album_legacy_position(apply_operation_id,album_delivery,position_id)
+		SELECT apply_operation_id,album_delivery,(scope->0->>'position_id')::uuid FROM publication_automatic_album
+		WHERE apply_operation_id=?`, matching)
 	exec(`UPDATE river_job SET state='completed',finalized_at=clock_timestamp()
 		WHERE id=(SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?)`, matching)
 	assertPending("initialized album keeps only selected position after planner completion", 1, false)
 
-	exec(`UPDATE publication_automatic_album SET scope=jsonb_set(scope,'{0,prerequisites,done}','true'::jsonb)
-		WHERE apply_operation_id=?`, matching)
+	exec(`UPDATE publication_automatic_album_legacy_position SET done=true WHERE apply_operation_id=?`, matching)
 	assertPending("done position no longer contributes before album settlement", 0, false)
 
+	exec(`DELETE FROM publication_automatic_album_legacy_position WHERE apply_operation_id=?`, matching)
+	exec(`INSERT INTO publication_automatic_album_position(apply_operation_id,position_id,album_delivery,position_job_id,done)
+		SELECT album.apply_operation_id,(slot->>'position_id')::uuid,album.album_delivery,
+			CASE WHEN ordinal=1 THEN pipeline.job_id ELSE NULL END,ordinal<>1
+		FROM publication_automatic_album album JOIN scan_pipeline_album pipeline USING (apply_operation_id)
+		CROSS JOIN LATERAL jsonb_array_elements(album.scope) WITH ORDINALITY AS scope(slot,ordinal)
+		WHERE album.apply_operation_id=?`, matching)
+	assertPending("relational dispatch keeps only the registered position", 1, false)
+	exec(`UPDATE publication_automatic_album_position SET done=true WHERE apply_operation_id=?`, matching)
+	assertPending("relational completion no longer contributes before album settlement", 0, false)
+
 	exec(`UPDATE scan_pipeline_album SET completed_at=clock_timestamp() WHERE apply_operation_id=?`, matching)
-	exec(`UPDATE publication_automatic_album SET scope=scope #- '{0,prerequisites,done}' WHERE apply_operation_id=?`, matching)
 	assertPending("completed album no longer contributes, but obsolete attempt still holds the scan open", 0, false)
 	exec(`UPDATE operation SET state='succeeded',stage='finished',finished_at=clock_timestamp() WHERE id=?`, guard.OperationID)
 	assertPending("all automatic publication work settled", 0, true)
@@ -370,7 +381,7 @@ func TestScanPipelineWaitsForAutomaticAlbumCoverSettlement(t *testing.T) {
 			VALUES (?,'{}','available') RETURNING id`, (AutomaticAlbumFirstCoverArgs{}).Kind()).Scan(ctx, &coverJobID); err != nil {
 			return err
 		}
-		positionID := uuid.New()
+		positionID, delivery := uuid.New(), uuid.New()
 		for _, stmt := range []struct {
 			query string
 			args  []any
@@ -386,9 +397,10 @@ func TestScanPipelineWaitsForAutomaticAlbumCoverSettlement(t *testing.T) {
 			{`INSERT INTO scan_pipeline_album(apply_operation_id,job_id) VALUES(?,?)`, []any{apply, plannerJobID}},
 			{`SET LOCAL session_replication_role=replica`, nil}, // No full matching receipt needed for the owner.
 			{`INSERT INTO publication_automatic_album(apply_operation_id,output_epoch,release_id,scope,album_delivery)
-				VALUES (?,?,?,jsonb_build_array(jsonb_build_object('position_id',?::uuid,'first_cover_demand',
-					jsonb_build_object('edition_id',?::uuid,'position_id',?::uuid,'job_id',?::bigint))),?)`,
-				[]any{apply, uuid.New(), uuid.New(), positionID, uuid.Nil, positionID, coverJobID, uuid.New()}},
+				VALUES (?,?,?,jsonb_build_array(jsonb_build_object('position_id',?::uuid)),?)`,
+				[]any{apply, uuid.New(), uuid.New(), positionID, delivery}},
+			{`INSERT INTO publication_automatic_album_cover_demand(apply_operation_id,album_delivery,position_id,edition_id,job_id)
+				VALUES (?,?,?,?,?)`, []any{apply, delivery, positionID, uuid.Nil, coverJobID}},
 		} {
 			if _, err := tx.NewRaw(stmt.query, stmt.args...).Exec(ctx); err != nil {
 				return err

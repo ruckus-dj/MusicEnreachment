@@ -11,6 +11,7 @@ import (
 )
 
 const failedPublicationDeliveryError = "Publication delivery was cancelled or discarded before completion. Retry the publication to continue."
+const pendingNativeInstallRecoveryError = "The file installation was interrupted. Retry to inspect and recover the reserved file without overwriting an unrelated file."
 
 // TerminalPublicationCandidate is a bounded maintenance candidate for a
 // publication whose currently registered River job is terminal or missing.
@@ -157,7 +158,8 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 			return nil
 		}
 		var riverState string
-		err := tx.NewRaw(`SELECT state FROM river_job WHERE id=? FOR UPDATE`, candidate.RiverJobID).Scan(ctx, &riverState)
+		var riverAttempt int
+		err := tx.NewRaw(`SELECT state,attempt FROM river_job WHERE id=? FOR UPDATE`, candidate.RiverJobID).Scan(ctx, &riverState, &riverAttempt)
 		if errors.Is(err, sql.ErrNoRows) {
 			riverState = "missing"
 		} else if err != nil {
@@ -166,9 +168,35 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		if riverState != candidate.RiverState || (riverState != "cancelled" && riverState != "discarded" && riverState != "missing") {
 			return nil
 		}
-		result, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='failed',safe_error=?,finished_at=now(),updated_at=now()
+		stage, safeError := "failed", failedPublicationDeliveryError
+		var permittedRiverAttempt int
+		err = tx.NewRaw(`SELECT river_attempt FROM publication_prepared_install_permit WHERE operation_id=?
+			UNION ALL SELECT CASE WHEN recovery_river_job_id IS NULL THEN river_attempt ELSE 1 END
+				FROM publication_ordinary_install_permit WHERE operation_id=?`, candidate.OperationID, candidate.OperationID).
+			Scan(ctx, &permittedRiverAttempt)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("fail terminal publication: read pending native install: %w", err)
+		}
+		if err == nil {
+			// A terminal River row does not establish whether the rename ran.
+			// Give the retained delivery one more chance to acquire the native
+			// lease and inspect the receipt. Never discard the permit or rearm
+			// endlessly when the target evidence is ambiguous.
+			if retrier, ok := repository.riverInserter.(RiverRetrier); ok && riverState != "missing" && riverAttempt == permittedRiverAttempt {
+				job, err := retrier.JobRetryTx(ctx, tx.Tx, candidate.RiverJobID)
+				if err != nil {
+					return fmt.Errorf("rearm publication installation for recovery: %w", err)
+				}
+				if job == nil || job.ID != candidate.RiverJobID || string(job.State) != "available" {
+					return errors.New("publication installation recovery delivery was not rearmed")
+				}
+				return nil
+			}
+			stage, safeError = "native_install_recovery_required", pendingNativeInstallRecoveryError
+		}
+		result, err := tx.NewRaw(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=now(),updated_at=now()
 			WHERE id=? AND kind='publish_track_v1' AND state IN ('queued','running') AND attempt=? AND river_job_id=?`,
-			failedPublicationDeliveryError, candidate.OperationID, candidate.ApplicationAttempt, candidate.RiverJobID).Exec(ctx)
+			stage, safeError, candidate.OperationID, candidate.ApplicationAttempt, candidate.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail terminal publication: update operation: %w", err)
 		}
@@ -177,6 +205,11 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 			return fmt.Errorf("fail terminal publication: inspect operation update: %w", err)
 		}
 		changed = rows == 1
+		if changed {
+			// A newer reconciliation request may have arrived while this
+			// delivery was still active and therefore not yet supersedable.
+			return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
+		}
 		return nil
 	})
 	if err != nil {

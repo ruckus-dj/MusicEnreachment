@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	integrationtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
@@ -65,15 +67,19 @@ func TestPublicationRejectsChangedSourceAfterCandidatePreparationPostgreSQL(t *t
 // No native command is needed to place a deterministic fault at this boundary.
 func afterPublicationToolsResolved(executor *PublicationExecutor, callback func()) {
 	executor.repository = &publicationToolResolutionBoundary{
-		publicationExecutorRepository: executor.repository,
-		currentSourceRepublishStarter: executor.repository.(currentSourceRepublishStarter),
-		callback:                      callback,
+		publicationExecutorRepository:       executor.repository,
+		currentSourceRepublishStarter:       executor.repository.(currentSourceRepublishStarter),
+		ordinaryPublicationInstaller:        executor.repository.(ordinaryPublicationInstaller),
+		durableOrdinaryPublicationInstaller: executor.repository.(durableOrdinaryPublicationInstaller),
+		callback:                            callback,
 	}
 }
 
 type publicationToolResolutionBoundary struct {
 	publicationExecutorRepository
 	currentSourceRepublishStarter
+	ordinaryPublicationInstaller
+	durableOrdinaryPublicationInstaller
 	callback  func()
 	readTools bool
 }
@@ -270,10 +276,27 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		}
 		writer := &countingSourceRepublishMetadataWriter{delegate: metadata.Writer{}}
 		executor.metadata = writer
+		client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
 		updateComment("will be reverted before delivery")
 		unchangedAttempt, unchangedJob := admitRepublish()
 		updateComment("")
-		if err := executor.ExecutePublicationDelivery(ctx, unchangedAttempt.OperationID, unchangedJob, 1); err != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, unchangedJob); err != nil {
+			t.Fatal(err)
+		}
+		if err := manager.RecoverMissingPublicationDeliveries(ctx, unchangedJob, client); err != nil {
+			t.Fatalf("restore unstarted source-republish delivery: %v", err)
+		}
+		replacement, err := manager.GetOperation(ctx, unchangedAttempt.OperationID)
+		if err != nil || replacement == nil || replacement.RiverJobID == nil || *replacement.RiverJobID == unchangedJob {
+			t.Fatalf("read restored source-republish delivery: %+v, %v", replacement, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *replacement.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := executor.ExecutePublicationDelivery(ctx, unchangedAttempt.OperationID, *replacement.RiverJobID, 1); err != nil {
 			t.Fatalf("settle republish made unchanged while queued: %v", err)
 		}
 		var unchangedCurrent persistence.TrackPublication
@@ -287,7 +310,7 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		updateComment("current before first execution")
 		priorBoot := uuid.New()
 		afterPublicationToolsResolved(executor, func() { panic("simulated process interruption before candidate installation") })
-		if err := executor.ExecutePublicationDelivery(ctx, beforeMoveAttempt.OperationID, beforeMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "simulated process interruption") {
+		if err := executor.ExecutePublicationDelivery(ctx, beforeMoveAttempt.OperationID, beforeMoveJobID, 1); !errors.Is(err, ErrPublicationExecutionPanic) {
 			t.Fatalf("before-move interrupted delivery error = %v", err)
 		}
 		updateComment("current on retry")
@@ -348,9 +371,11 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatal(err)
 		}
 		attempt, err := manager.ReadPublicationAttempt(ctx, afterMoveAttempt.OperationID)
-		if err != nil || attempt == nil || attempt.ResumeMode != persistence.PublicationResumeModePrepare {
+		if err != nil || attempt == nil || attempt.ResumeMode != persistence.PublicationResumeModePrepare ||
+			attempt.SourceRepublishStart == nil || attempt.SourceRepublishStart.Candidate == nil {
 			t.Fatalf("after-move attempt before redelivery = %+v, %v; want preparation mode before prior-boot recovery", attempt, err)
 		}
+		associationID := attempt.SourceRepublishStart.Inputs.SourceRepublish.Association.ID
 		var committedBeforeFault persistence.TrackPublication
 		if err := db.NewSelect().Model(&committedBeforeFault).Where("position_id=?", before.PositionID).Scan(ctx); err != nil || committedBeforeFault.Generation != firstRepublish.Generation {
 			t.Fatalf("CURRENT after injected result rollback = %+v, %v; want prior committed generation", committedBeforeFault, err)
@@ -359,17 +384,51 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err != nil || len(installed.Tags["COMMENT"]) != 1 || installed.Tags["COMMENT"][0] != "after-move recovery" {
 			t.Fatalf("installed after-move candidate before recovery = %#v, %v", installed.Tags, err)
 		}
-		// Ordinary redelivery after the result transaction rolls back leaves the
-		// claim quiescent. The exact already-installed candidate must be
-		// registered without re-encoding.
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2 WHERE id=?`, afterMoveJobID); err != nil {
+		installedInfo, err := os.Stat(filepath.Join(output, filepath.FromSlash(target)))
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 2); err != nil {
-			t.Fatalf("ordinary quiescent after-move redelivery: %v", err)
+		// Lose the original River delivery after the native rename while
+		// retaining the application receipt. Retry must inspect that file,
+		// not prepare from the now-different desired metadata.
+		updateComment("changed after rename and before replacement delivery")
+		if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=false WHERE id=?`, associationID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, afterMoveJobID); err != nil {
+			t.Fatal(err)
+		}
+		failed, err := manager.FailTerminalPublication(ctx, persistence.TerminalPublicationCandidate{
+			OperationID: afterMoveAttempt.OperationID, ApplicationAttempt: 1, RiverJobID: afterMoveJobID, RiverState: "missing",
+		})
+		if err != nil || !failed {
+			t.Fatalf("record missing delivery: %v, %v", failed, err)
+		}
+		retried, err := manager.RetryPublicationOperationAndEnqueue(ctx, afterMoveAttempt.OperationID, client)
+		if err != nil || retried == nil || retried.RiverJobID == nil || *retried.RiverJobID == afterMoveJobID {
+			t.Fatalf("recreate missing source-republish delivery: %+v, %v", retried, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *retried.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+		restarted := *executor
+		restarted.bootUUID = uuid.New()
+		if err := restarted.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, *retried.RiverJobID, 1); err != nil {
+			t.Fatalf("recover exact installed file from replacement delivery: %v", err)
+		}
+		recoveredInfo, err := os.Stat(filepath.Join(output, filepath.FromSlash(target)))
+		if err != nil || !os.SameFile(installedInfo, recoveredInfo) {
+			t.Fatalf("replacement delivery did not keep installed file: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=true WHERE id=?`, associationID); err != nil {
+			t.Fatal(err)
 		}
 		if writer.calls != 2 {
 			t.Fatalf("writer calls after ordinary after-move redelivery = %d, want no further preparation", writer.calls)
+		}
+		recoveredCapture, err := (metadata.Reader{}).Read(ctx, filepath.Join(output, filepath.FromSlash(target)), metadata.ReadRequest{})
+		if err != nil || len(recoveredCapture.Tags["COMMENT"]) != 1 || recoveredCapture.Tags["COMMENT"][0] != "after-move recovery" {
+			t.Fatalf("retry reinterpreted the recorded rename using new metadata: %#v, %v", recoveredCapture.Tags, err)
 		}
 		var ordinarilySettled persistence.TrackPublication
 		if err := db.NewSelect().Model(&ordinarilySettled).Where("position_id=?", before.PositionID).Scan(ctx); err != nil || ordinarilySettled.Generation != afterMoveAttempt.CandidateGeneration {
@@ -380,9 +439,9 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatalf("attempt after ordinary after-move redelivery = %+v, %v; want settled", attempt, err)
 		}
 
-		// A second valid operation proves the missing-final-target path. Fail
-		// settlement after the native replacement, remove that installed final
-		// using the fixture's real output path, then redeliver with source intact.
+		// With both names absent, an intact source does not prove that the
+		// installed candidate never moved. Retain the permit until the exact
+		// file can be restored.
 		updateComment("missing-final retry")
 		afterMoveAttempt, afterMoveJobID = admitRepublish()
 		if _, err := db.ExecContext(ctx, `CREATE FUNCTION reject_test_source_republish_current_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected source-republish CURRENT update failure'; END $$`); err != nil {
@@ -401,17 +460,30 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatal(err)
 		}
 		finalPath := filepath.Join(output, filepath.FromSlash(target))
-		if err := os.Remove(finalPath); err != nil {
-			t.Fatalf("remove installed final target before retry: %v", err)
+		retainedPath := finalPath + ".retained-test-file"
+		if err := os.Rename(finalPath, retainedPath); err != nil {
+			t.Fatalf("move installed final target aside before retry: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2 WHERE id=?`, afterMoveJobID); err != nil {
 			t.Fatal(err)
 		}
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 2); err != nil {
-			t.Fatalf("missing-final source-backed retry: %v", err)
+		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 2); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
+			t.Fatalf("missing final and private files must remain unresolved: %v", err)
 		}
-		if writer.calls != 4 {
-			t.Fatalf("writer calls after missing-final retry = %d, want full source preparation (4)", writer.calls)
+		if _, err := os.Stat(finalPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing file was recreated: %v", err)
+		}
+		if err := os.Rename(retainedPath, finalPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=3 WHERE id=?`, afterMoveJobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 3); err != nil {
+			t.Fatalf("recover restored exact candidate: %v", err)
+		}
+		if writer.calls != 3 {
+			t.Fatalf("writer calls after missing-final retry = %d, want no further preparation", writer.calls)
 		}
 		missingFinalOutput, err := (metadata.Reader{}).Read(ctx, finalPath, metadata.ReadRequest{})
 		if err != nil || len(missingFinalOutput.Tags["COMMENT"]) != 1 || missingFinalOutput.Tags["COMMENT"][0] != "missing-final retry" {
@@ -449,6 +521,9 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if _, err := db.ExecContext(ctx, `DROP FUNCTION reject_test_source_republish_current_update()`); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.Rename(finalPath, retainedPath); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(finalPath, oldCurrentBytes, 0o600); err != nil {
 			t.Fatalf("restore old CURRENT bytes: %v", err)
 		}
@@ -468,35 +543,24 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := os.Chtimes(finalPath, driftedMtime, driftedMtime); err != nil {
 			t.Fatalf("drift old CURRENT mtime: %v", err)
 		}
-		oldBoot := uuid.New()
-		if oldBoot == executor.bootUUID {
-			t.Fatal("simulated prior boot identity matches current executor")
-		}
-		result, err := db.ExecContext(ctx, `UPDATE publication_execution_claim SET state='executing',boot_uuid=? WHERE operation_id=? AND state='quiescent'`, oldBoot, afterMoveAttempt.OperationID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-			t.Fatalf("restore external-target old claim rows=%d err=%v", affected, err)
-		}
 		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, afterMoveJobID); err != nil {
 			t.Fatal(err)
 		}
 		executor = NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{})
 		executor.metadata = writer
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "does not match the recorded candidate") {
+		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
 			t.Fatalf("interrupted source-republish target mismatch error = %v", err)
 		}
 		attempt, err = manager.ReadPublicationAttempt(ctx, afterMoveAttempt.OperationID)
-		if err != nil || attempt == nil || attempt.ResumeMode != persistence.PublicationResumeModeInspectSourceRepublishTarget {
-			t.Fatalf("inspection mode after failed source-backed preparation = %+v, %v", attempt, err)
+		if err != nil || attempt == nil || attempt.ResumeMode != persistence.PublicationResumeModePrepare {
+			t.Fatalf("receipt recovery should not switch to legacy inspection mode: %+v, %v", attempt, err)
 		}
 		stillExternal, err := (metadata.Reader{}).Read(ctx, finalPath, metadata.ReadRequest{})
 		if err != nil || len(stillExternal.Tags["COMMENT"]) != 1 || stillExternal.Tags["COMMENT"][0] != "external modification" {
 			t.Fatalf("target after failed source-backed preparation = %#v, %v", stillExternal.Tags, err)
 		}
-		if err := os.Remove(finalPath); err != nil {
-			t.Fatalf("remove foreign target before authorized retry: %v", err)
+		if err := os.Rename(retainedPath, finalPath); err != nil {
+			t.Fatalf("restore exact installed file before retry: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2 WHERE id=?`, afterMoveJobID); err != nil {
 			t.Fatal(err)
@@ -504,8 +568,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 2); err != nil {
 			t.Fatalf("externally modified target source-backed recovery retry: %v", err)
 		}
-		if writer.calls != 6 {
-			t.Fatalf("writer calls after external-target recovery = %d, want one preparation after absence (6)", writer.calls)
+		if writer.calls != 4 {
+			t.Fatalf("writer calls after external-target recovery = %d, want no further preparation", writer.calls)
 		}
 		driftedOutput, err := (metadata.Reader{}).Read(ctx, finalPath, metadata.ReadRequest{})
 		if err != nil || len(driftedOutput.Tags["COMMENT"]) != 1 || driftedOutput.Tags["COMMENT"][0] != "ownership drift replacement" {
@@ -535,17 +599,6 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if _, err := db.ExecContext(ctx, `DROP FUNCTION reject_test_source_republish_current_update()`); err != nil {
 			t.Fatal(err)
 		}
-		oldBoot = uuid.New()
-		if oldBoot == executor.bootUUID {
-			t.Fatal("simulated prior boot identity matches current executor")
-		}
-		result, err = db.ExecContext(ctx, `UPDATE publication_execution_claim SET state='executing',boot_uuid=? WHERE operation_id=? AND state='quiescent'`, oldBoot, afterMoveAttempt.OperationID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-			t.Fatalf("restore after-move old claim rows=%d err=%v", affected, err)
-		}
 		if err := os.Remove(sourceFile); err != nil {
 			t.Fatal(err)
 		}
@@ -554,21 +607,13 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		}
 		executor = NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{})
 		executor.metadata = writer
-		inspectedStickyMode := false
 		afterPublicationToolsResolved(executor, func() {
-			liveAttempt, err := manager.ReadPublicationAttempt(ctx, afterMoveAttempt.OperationID)
-			if err != nil || liveAttempt == nil || liveAttempt.ResumeMode != persistence.PublicationResumeModeInspectSourceRepublishTarget {
-				t.Fatalf("sticky source-republish recovery mode during source-free redelivery = %+v, %v", liveAttempt, err)
-			}
-			inspectedStickyMode = true
+			t.Error("receipt-only recovery resolved tools unnecessarily")
 		})
 		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err != nil {
 			t.Fatalf("source-free after-move inspection recovery: %v", err)
 		}
-		if !inspectedStickyMode {
-			t.Fatal("source-free recovery did not observe sticky inspection mode")
-		}
-		if writer.calls != 7 {
+		if writer.calls != 5 {
 			t.Fatalf("writer calls after source-free inspection recovery = %d, want no re-preparation", writer.calls)
 		}
 		var recovered persistence.TrackPublication
@@ -582,8 +627,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err != nil {
 			t.Fatalf("completed source-free redelivery: %v", err)
 		}
-		if writer.calls != 7 {
-			t.Fatalf("writer calls after completed redelivery = %d, want 7", writer.calls)
+		if writer.calls != 5 {
+			t.Fatalf("writer calls after completed redelivery = %d, want 5", writer.calls)
 		}
 	}})
 }

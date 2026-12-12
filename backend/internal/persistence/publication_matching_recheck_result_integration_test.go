@@ -77,16 +77,123 @@ func seedMatchingRecheckMove(t *testing.T, f publicationExecutionFixture, output
 	exec(`INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation) VALUES (?,?,?)`,
 		fileClaim, f.guard.ExpectedPositionID, f.guard.CandidateGeneration)
 	if samePath {
-		directoryID := uuid.New()
-		directoryDigest := sha256.Sum256([]byte("album"))
-		exec(`INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,directory_scope_key)
-			VALUES (?,?,?,'album','album','dir','album')`, directoryID, old.Epoch, directoryDigest[:])
-		exec(`INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation) VALUES (?,?,?),(?,?,?)`,
-			directoryID, position, old.Generation, directoryID, f.guard.ExpectedPositionID, f.guard.CandidateGeneration)
+		dirs := scopePublicationManifest([]PublicationNamespaceNode{
+			{CanonicalKey: "album", RelativePath: "album", NodeKind: "dir", DirectoryScope: "album"},
+		}, f.namespaceScope)
+		for _, node := range dirs {
+			directoryID := uuid.New()
+			exec(`INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,directory_scope_key)
+				VALUES (?,?,?,?,?,'dir',?)`, directoryID, old.Epoch, publicationNamespaceKeyDigest(node.CanonicalKey),
+				node.CanonicalKey, node.RelativePath, node.DirectoryScope)
+			exec(`INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation) VALUES (?,?,?),(?,?,?)`,
+				directoryID, position, old.Generation, directoryID, f.guard.ExpectedPositionID, f.guard.CandidateGeneration)
+		}
 	}
 	return old, claimID, matchingLocalRecheckSnapshotSource{
 		ReleaseTrackID: position, LocalTrackID: track, TrackSourceID: association, TrackSourceInserted: true, MediaVariantID: variant,
 	}, outcome
+}
+
+func TestMatchingRecheckSamePathRetirementScopesOverlapPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	first := preparePublicationResultFixture(t)
+	second := preparePublicationResultFixtureWithDatabase(t, first.db, "independent")
+	moved := preparePublicationResultFixtureWithDatabase(t, first.db, "batch")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstOld, firstClaim, firstSource, firstResult := seedMatchingRecheckMove(t, first, "", true)
+	secondOld, secondClaim, secondSource, secondResult := seedMatchingRecheckMove(t, second, "", true)
+	movedOld, movedClaim, movedSource, movedResult := seedMatchingRecheckMove(t, moved, root, false)
+	sourceRoot, scan := uuid.New(), uuid.New()
+	sourcePath := t.TempDir()
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := first.db.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO source_root(id,configured_path,display_name,scan_generation,inventory_path,processing_mode,status)
+		VALUES (?,?,'Retirement source',1,?,'in_place','available')`, sourceRoot, sourcePath, sourcePath)
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+		VALUES (?,'scan_source','succeeded','succeeded','{}'::jsonb,now())`, scan)
+	bindWork := func(source *matchingLocalRecheckSnapshotSource, path string) {
+		source.SourceRootID, source.SourceLocationID, source.WorkID = sourceRoot, uuid.New(), uuid.New()
+		exec(`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
+			VALUES (?,?,?,10,'2025-01-01 UTC',1,'audio',?)`, source.SourceLocationID, sourceRoot, path, source.MediaVariantID)
+		exec(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,10,'2025-01-01 UTC',false,?,?)`, source.WorkID, source.SourceLocationID, sourceRoot, sourcePath,
+			sourcePath, path, scan, source.SourceLocationID)
+		exec(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, source.WorkID, source.MediaVariantID)
+	}
+	// Distinct source works under one root must not conflict.
+	bindWork(&firstSource, "first.flac")
+	bindWork(&secondSource, "second.flac")
+	seedMatchingRecheckReceipt(t, first, seedMatchingRecheckBatch(t, first.db, firstSource), firstOld, firstClaim, true)
+	seedMatchingRecheckReceipt(t, second, seedMatchingRecheckBatch(t, first.db, secondSource), secondOld, secondClaim, true)
+	movedRecheck := seedMatchingRecheckBatch(t, first.db, movedSource)
+	seedMatchingRecheckReceipt(t, moved, movedRecheck, movedOld, movedClaim, false)
+	repository := NewSetupManagerRepository(first.db)
+	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, first.db))
+	if err := repository.RecordMatchingRecheckMoveCandidate(ctx, moved.guard, movedResult.Observation.RelativePath, movedResult.Observation.PayloadSHA256); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := repository.CommitPublicationResult(ctx, moved.guard, movedResult); err != nil || !committed {
+		t.Fatalf("commit independent different-path result: committed=%v error=%v", committed, err)
+	}
+	paused, release := coordinationRelease(t)
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- repository.InstallMatchingRecheckSamePath(ctx, first.guard, firstOld.RelativePath, func() (PublicationResult, error) {
+			close(started)
+			select {
+			case <-paused:
+				return firstResult, nil
+			case <-ctx.Done():
+				return PublicationResult{}, ctx.Err()
+			}
+		})
+	}()
+	awaitCoordinationSignal(t, started)
+	if allowed, err := repository.CheckPublicationTargetReplacement(ctx, second.guard, secondOld.RelativePath); err != nil || !allowed {
+		t.Fatalf("independent preflight did not overlap paused install: allowed=%v error=%v", allowed, err)
+	}
+	if err := repository.InstallMatchingRecheckSamePath(ctx, second.guard, secondOld.RelativePath, func() (PublicationResult, error) {
+		return secondResult, nil
+	}); err != nil {
+		t.Fatalf("independent install did not overlap paused install: %v", err)
+	}
+	capture := func(_ context.Context, relative string, current TrackPublication, claim uuid.UUID) (*ObsoletePublicationOutputCleanupAdmission, error) {
+		native := filepath.Join(root, filepath.FromSlash(relative))
+		info, err := os.Stat(native)
+		if err != nil {
+			return nil, err
+		}
+		return &ObsoletePublicationOutputCleanupAdmission{Epoch: current.Epoch, PositionID: current.PositionID, Generation: current.Generation,
+			RelativePath: relative, NamespaceClaimID: claim, NativePath: native, FileSize: info.Size(), ModifiedAt: info.ModTime()}, nil
+	}
+	acquire := func(context.Context, []MatchingRecheckPublicationEndpoint) (func(), error) {
+		return func() {}, nil
+	}
+	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, movedRecheck, moved.guard.Epoch, acquire, capture); err != nil {
+		t.Fatalf("independent batch finalization did not overlap paused install: %v", err)
+	}
+	var retained bool
+	if err := first.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)`, movedRecheck).Scan(ctx, &retained); err != nil || retained {
+		t.Fatalf("batch finalization did not retire its predecessor while first move was paused: retained=%v error=%v", retained, err)
+	}
+	assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, first.db,
+		`UPDATE track_source SET decision_method='manual',policy_version=NULL WHERE id=?`, firstSource.TrackSourceID))
+	assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, first.db,
+		`DELETE FROM source_work_variant_identity WHERE work_id=?`, firstSource.WorkID))
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func seedMatchingRecheckBatch(t *testing.T, db *bun.DB, sources ...matchingLocalRecheckSnapshotSource) uuid.UUID {
@@ -141,6 +248,19 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 		t.Fatalf("manual protection reached native callback: calls=%d err=%v", calls, err)
 	}
 	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic', policy_version=? WHERE id=?`, MatchingLayoutPolicyVersion, association).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	foreignVariant := uuid.New()
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,10)`, foreignVariant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE track_source SET media_variant_id=? WHERE id=?`, foreignVariant, association); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.InstallMatchingRecheckSamePath(ctx, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
+		t.Fatalf("changed predecessor variant reached native callback: calls=%d err=%v", calls, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE track_source SET media_variant_id=? WHERE id=?`, source.MediaVariantID, association); err != nil {
 		t.Fatal(err)
 	}
 	unblockInstall, releaseInstall := coordinationRelease(t)
@@ -290,6 +410,11 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		t.Fatalf("unsettled destination is deletable: %v, %v", blocked, err)
 	}
 	var captures int
+	var endpoints []MatchingRecheckPublicationEndpoint
+	acquire := func(_ context.Context, lockScope []MatchingRecheckPublicationEndpoint) (func(), error) {
+		endpoints = lockScope
+		return func() {}, nil
+	}
 	capture := func(_ context.Context, relative string, current TrackPublication, claim uuid.UUID) (*ObsoletePublicationOutputCleanupAdmission, error) {
 		captures++
 		native := filepath.Join(root, filepath.FromSlash(relative))
@@ -310,13 +435,16 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	}
 	finalize := func() {
 		t.Helper()
-		if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, capture); err != nil {
+		if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, acquire, capture); err != nil {
 			t.Fatal(err)
 		}
 	}
 	finalize()
-	if captures != 0 {
+	if captures != 0 || len(endpoints) != 0 {
 		t.Fatal("partial success reached native proof")
+	}
+	if err := repository.RecoverMissingMatchingRecheckMovedFinalizeDeliveries(ctx); err != nil || countFinalizeJobs() != 0 {
+		t.Fatalf("recovery enqueued partial receipt set: %v", err)
 	}
 	if err := repository.RecordMatchingRecheckMoveCandidate(ctx, second.guard, secondResult.Observation.RelativePath, secondResult.Observation.PayloadSHA256); err != nil {
 		t.Fatal(err)
@@ -335,14 +463,37 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if countFinalizeJobs() != 1 {
 		t.Fatal("complete receipt set did not enqueue exact finalization")
 	}
-	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, uuid.New(), capture); err != nil || captures != 0 {
+	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, uuid.New(), acquire, capture); err != nil || captures != 0 || len(endpoints) != 0 {
 		t.Fatalf("stale epoch reached native proof: captures=%d err=%v", captures, err)
+	}
+	if _, err := first.db.NewRaw(`DELETE FROM river_job WHERE kind=? AND args->>'recheck_id'=?`,
+		MatchingRecheckMovedFinalizeJobKind, recheck.String()).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recovered := make(chan error, 2)
+	for range cap(recovered) {
+		go func() { recovered <- repository.RecoverMissingMatchingRecheckMovedFinalizeDeliveries(ctx) }()
+	}
+	for range cap(recovered) {
+		if err := <-recovered; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if countFinalizeJobs() != 1 {
+		t.Fatal("concurrent recovery did not restore exactly one missing delivery")
+	}
+	if _, err := first.db.NewRaw(`UPDATE river_job SET state='completed', finalized_at=now() WHERE kind=? AND args->>'recheck_id'=?`,
+		MatchingRecheckMovedFinalizeJobKind, recheck.String()).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RecoverMissingMatchingRecheckMovedFinalizeDeliveries(ctx); err != nil || countFinalizeJobs() != 2 {
+		t.Fatalf("terminal job suppressed recovery: %v", err)
 	}
 	secondTarget := filepath.Join(root, filepath.FromSlash(secondResult.Observation.RelativePath))
 	if err := os.Rename(secondTarget, secondTarget+".hidden"); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, capture); !errors.Is(err, ErrMatchingRecheckMovedOutputPending) {
+	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, acquire, capture); !errors.Is(err, ErrMatchingRecheckMovedOutputPending) {
 		t.Fatalf("missing destination: got %v, want pending", err)
 	}
 	var predecessors int
@@ -360,14 +511,37 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if err := os.Chtimes(secondTarget, mtime, mtime); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, capture); !errors.Is(err, ErrMatchingRecheckMovedOutputPending) {
+	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, acquire, capture); !errors.Is(err, ErrMatchingRecheckMovedOutputPending) {
 		t.Fatalf("changed destination mtime: got %v, want pending", err)
 	}
 	if err := os.Chtimes(secondTarget, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
+	// A changed complete set must invalidate the plan even when none of the
+	// moved receipts changed and the new receipt needs no native cleanup.
+	same := preparePublicationResultFixtureWithDatabase(t, first.db, "drift-same")
+	sameOld, sameClaim, _, _ := seedMatchingRecheckMove(t, same, root, true)
+	drift := func(ctx context.Context, relative string, current TrackPublication, claim uuid.UUID) (*ObsoletePublicationOutputCleanupAdmission, error) {
+		if current.PositionID == firstOld.PositionID {
+			seedMatchingRecheckReceipt(t, same, recheck, sameOld, sameClaim, true)
+			if _, err := first.db.NewRaw(`UPDATE matching_local_recheck_publication SET committed_at=now()
+				WHERE operation_id=?`, same.guard.OperationID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return capture(ctx, relative, current, claim)
+	}
+	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, acquire, drift); !errors.Is(err, ErrMatchingRecheckMovedOutputPending) {
+		t.Fatalf("changed receipt: got %v, want pending", err)
+	}
+	if _, err := first.db.NewRaw(`DELETE FROM matching_local_recheck_publication WHERE operation_id=?`, same.guard.OperationID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
 	captures = 0
 	finalize()
+	if len(endpoints) != 4 {
+		t.Fatalf("finalization did not fence the full receipt set: %+v", endpoints)
+	}
 	var settled bool
 	err = first.db.NewRaw(`SELECT NOT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)
 		AND NOT EXISTS(SELECT 1 FROM track_publication WHERE position_id IN (?,?))
@@ -412,9 +586,32 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		if err := os.Remove(filepath.Join(root, filepath.FromSlash(failedResult.Observation.RelativePath))); err != nil {
 			t.Fatal(err)
 		}
-		preview, err := repository.PreviewMatchingRecheckAbandonment(ctx, failed.guard.OperationID)
+		holder, err := first.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holder.Rollback() }()
+		if _, err := holder.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, failed.guard.ExpectedPositionID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := holder.ExecContext(ctx, `SELECT operation_id FROM track_publication_attempt WHERE operation_id=? FOR UPDATE`, failed.guard.OperationID); err != nil {
+			t.Fatal(err)
+		}
+		previewCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		preview, err := repository.PreviewMatchingRecheckAbandonment(previewCtx, failed.guard.OperationID)
 		if err != nil || len(preview.Positions) != 2 {
-			t.Fatalf("preview partial abandonment: %+v, %v", preview, err)
+			t.Fatalf("preview did not use a nonlocking snapshot: %+v, %v", preview, err)
+		}
+		if err := repository.AbandonMatchingRecheckPublications(previewCtx, failed.guard.OperationID, preview.Revision, acquire,
+			func(context.Context, string, []MatchingRecheckAbandonmentPredecessor) error {
+				t.Error("abandonment verified native output while a writer owned its destination")
+				return nil
+			}); !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("abandonment did not fence the held endpoint before native proof: %v", err)
+		}
+		if err := holder.Rollback(); err != nil {
+			t.Fatal(err)
 		}
 		verify := func(ctx context.Context, output string, pred []MatchingRecheckAbandonmentPredecessor) error {
 			if output != root || len(pred) != 1 || pred[0].Current.PositionID != failedOld.PositionID ||
@@ -427,11 +624,14 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 			_, err := capture(ctx, pred[0].Current.RelativePath, pred[0].Current, pred[0].NamespaceClaimID)
 			return err
 		}
-		if err := repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, strings.Repeat("0", 64), verify); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		if err := repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, strings.Repeat("0", 64), acquire, verify); !errors.Is(err, ErrPublicationAdmissionConflict) {
 			t.Fatalf("changed abandonment revision: %v", err)
 		}
-		if err := repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, preview.Revision, verify); err != nil {
+		if err := repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, preview.Revision, acquire, verify); err != nil {
 			t.Fatal(err)
+		}
+		if len(endpoints) != 4 {
+			t.Fatalf("abandonment did not fence committed and unfinished members: %+v", endpoints)
 		}
 		var closed bool
 		if err := first.db.NewRaw(`SELECT NOT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)

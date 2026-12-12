@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -139,7 +140,14 @@ func (pool *IncomingGroupingPool) run(ctx context.Context, dispatch chan<- struc
 			notify()
 		}
 
+		started := time.Now()
 		pass.err = pool.refresh(ctx)
+		level := slog.LevelDebug
+		if pass.err != nil {
+			level = slog.LevelWarn
+		}
+		logger.Log(ctx, level, "refresh incoming grouping", "stage", "matching", "reason",
+			maintenanceReason(pass.err), "duration_ms", time.Since(started).Milliseconds())
 		pool.mu.Lock()
 		pool.running = false
 		notify = pool.pipelineNotify
@@ -155,7 +163,6 @@ func (pool *IncomingGroupingPool) run(ctx context.Context, dispatch chan<- struc
 		if !handoff || pass.err == nil {
 			continue
 		}
-		logger.WarnContext(ctx, "refresh incoming grouping", "error", pass.err)
 		pool.request(true)
 		waitForMatchingHandoffRetry(ctx)
 	}

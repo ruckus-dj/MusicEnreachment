@@ -131,6 +131,10 @@ func TestMusicBrainzDirectTerminalRecoveryOwnershipPostgreSQL(t *testing.T) {
 		}
 	}
 	search := admit("provider_release_search", true)
+	browse := admit("provider_artist_release_browse", true)
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *browse.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
 	repo.SetRiverInserter(terminalDeferredInserter{})
 	if err := RecoverTerminalMusicBrainzTTL(ctx, repo, operations, owned.RiverJobID); !errors.Is(err, persistence.ErrToolInstallationActive) {
 		t.Fatalf("deferred recovery: %v", err)
@@ -140,7 +144,7 @@ func TestMusicBrainzDirectTerminalRecoveryOwnershipPostgreSQL(t *testing.T) {
 		t.Fatalf("deferred recovery did not roll back: %+v, %v", current, err)
 	}
 	repo.SetRiverInserter(client)
-	for _, op := range []*persistence.Operation{nonowned, search} {
+	for _, op := range []*persistence.Operation{nonowned, search, browse} {
 		if err := RecoverTerminalMusicBrainzTTL(ctx, repo, operations, op.RiverJobID); err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +156,7 @@ func TestMusicBrainzDirectTerminalRecoveryOwnershipPostgreSQL(t *testing.T) {
 	for _, tc := range []struct {
 		op    *persistence.Operation
 		state string
-	}{{owned, "failed"}, {nonowned, "queued"}, {search, "queued"}} {
+	}{{owned, "failed"}, {nonowned, "queued"}, {search, "failed"}, {browse, "failed"}} {
 		current, err := repo.GetOperation(ctx, tc.op.ID)
 		if err != nil || current.State != tc.state {
 			t.Fatalf("operation %s: got %+v, %v; want %s", tc.op.ID, current, err, tc.state)
@@ -169,6 +173,22 @@ func TestMusicBrainzDirectTerminalRecoveryOwnershipPostgreSQL(t *testing.T) {
 	}
 	if err := db.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=?`, parent).Scan(ctx, &wakes); err != nil || wakes != 1 {
 		t.Fatalf("matching wakes=%d err=%v", wakes, err)
+	}
+	// A stale operation that never owned its terminal job cannot suppress a
+	// new explicit request for the same key.
+	fresh := *nonowned
+	fresh.ID = uuid.New()
+	fresh.RiverJobID = nil
+	result, err := repo.StartOrReuseActiveProviderOperation(ctx, &fresh, client, service.ProviderFetchOperationArgs{OperationID: fresh.ID})
+	if err != nil || result.ID != fresh.ID {
+		t.Fatalf("start after dead delivery = %+v, %v", result, err)
+	}
+	duplicate := fresh
+	duplicate.ID = uuid.New()
+	duplicate.RiverJobID = nil
+	result, err = repo.StartOrReuseActiveProviderOperation(ctx, &duplicate, client, service.ProviderFetchOperationArgs{OperationID: duplicate.ID})
+	if err != nil || result.ID != fresh.ID {
+		t.Fatalf("start with healthy delivery = %+v, %v", result, err)
 	}
 }
 
@@ -336,8 +356,8 @@ func TestMusicBrainzTTLTerminalRecoveryFreesBudgetPostgreSQL(t *testing.T) {
 	}
 	admit(next[0].MBID)
 
-	// Lose a terminal notification and its River row before reconnect. The
-	// exact-ID path must not infer failure from absence; catch-up may do so.
+	// Lose the River row while the listener is disconnected. An exact-ID
+	// deletion wake can settle that delivery without a broad catch-up.
 	stopListener()
 	<-done
 	if _, err := client.JobCancel(ctx, *refill.RiverJobID); err != nil {
@@ -349,25 +369,18 @@ func TestMusicBrainzTTLTerminalRecoveryFreesBudgetPostgreSQL(t *testing.T) {
 	if err := RecoverTerminalMusicBrainzTTL(ctx, repo, operations, refill.RiverJobID); err != nil {
 		t.Fatal(err)
 	}
+	awaitFailedWake(refill.ID, catchUpWake)
+	if err := RecoverTerminalMusicBrainzTTL(ctx, repo, operations, nil); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-catchUpWake:
-		t.Fatal("exact recovery of a missing job sent a wake")
+		t.Fatal("catch-up sent a duplicate wake")
 	default:
 	}
 	current, err := repo.GetOperation(ctx, refill.ID)
-	if err != nil || current.State != "queued" {
-		t.Fatalf("exact recovery of missing job: %+v, %v", current, err)
-	}
-	stopListener, done = startListener()
-	select {
-	case <-ready:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	awaitFailedWake(refill.ID, catchUpWake)
-	current, err = repo.GetOperation(ctx, refill.ID)
 	if err != nil || current.State != "failed" {
-		t.Fatalf("reconnect recovery of pruned job: %+v, %v", current, err)
+		t.Fatalf("exact recovery of missing job: %+v, %v", current, err)
 	}
 	next = list()
 	if len(next) != 1 || "release-lookup:"+next[0].MBID == *refill.ProviderCacheKey {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/uptrace/bun"
 )
 
@@ -113,7 +114,7 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		sort.Slice(orderedRoots, func(i, j int) bool { return strings.Compare(orderedRoots[i].String(), orderedRoots[j].String()) < 0 })
 		for _, id := range orderedRoots {
 			root := new(SourceRoot)
-			if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, id).Scan(ctx, root); err != nil && err != sql.ErrNoRows {
+			if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR SHARE`, id).Scan(ctx, root); err != nil && err != sql.ErrNoRows {
 				return fmt.Errorf("recover source analysis: lock source root: %w", err)
 			}
 		}
@@ -183,6 +184,12 @@ func recoverInterruptedNormalizedSourceAnalysis(
 			WHERE hold.operation_id=? AND work.invalidated_at IS NOT NULL)`, operationID).Scan(ctx, &invalidated); err != nil {
 			return fmt.Errorf("recover source analysis: check invalidated work: %w", err)
 		}
+		if !strictFence && !invalidated && client != nil && operation.State == "queued" && operation.StartedAt == nil && len(artifactWorkIDs) == 0 {
+			restored, err := restoreMissingQueuedAnalysisDelivery(ctx, tx, operation, client)
+			if err != nil || restored {
+				return err
+			}
+		}
 		stepState, stepSafeError, operationSafeError := "pending", (*string)(nil), safeError
 		operationStage := "recovered"
 		if invalidated {
@@ -237,6 +244,58 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		if invalidated {
 			return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
 		}
+		if !strictFence && captured.TargetSourceRootID != nil {
+			return enqueueSourceAnalysisRootWake(ctx, tx, *captured.TargetSourceRootID, client)
+		}
 		return nil
 	})
+}
+
+// Restore only a vanished, never-started delivery. The caller already owns
+// the root, work and operation locks; holds and the selected steps belong to
+// the same command and remain in place when its fence is rebound.
+func restoreMissingQueuedAnalysisDelivery(ctx context.Context, tx bun.Tx, operation *Operation, client RiverInserter) (bool, error) {
+	var hasDeliveryOrEvidence bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM river_job WHERE id=?)
+		OR EXISTS(SELECT 1 FROM source_analysis_work_execution WHERE operation_id=? AND operation_attempt=? AND job_id=?)
+		OR EXISTS(SELECT 1 FROM source_analysis_step WHERE execution_operation_id=? AND state <> 'queued')`,
+		operation.RiverJobID, operation.ID, operation.Attempt, operation.RiverJobID, operation.ID).Scan(ctx, &hasDeliveryOrEvidence); err != nil {
+		return false, fmt.Errorf("check queued analysis delivery and execution evidence: %w", err)
+	}
+	if hasDeliveryOrEvidence {
+		return false, nil
+	}
+	jobID, err := insertReplacementSourceAnalysisDelivery(ctx, tx, client, operation.ID)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.NewRaw(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now() WHERE id=?`,
+		jobID, operation.ID).Exec(ctx); err != nil {
+		return false, fmt.Errorf("rebind analysis operation: %w", err)
+	}
+	updated, err := tx.NewRaw(`UPDATE source_analysis_step SET execution_operation_attempt=?, execution_job_id=?,updated_at=now()
+		WHERE execution_operation_id=? AND execution_operation_attempt=? AND execution_job_id=? AND state='queued'`,
+		operation.Attempt+1, jobID, operation.ID, operation.Attempt, operation.RiverJobID).Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("rebind analysis step fences: %w", err)
+	}
+	count, err := updated.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read rebound analysis step count: %w", err)
+	}
+	if count == 0 {
+		return false, fmt.Errorf("missing queued analysis delivery did not own any steps")
+	}
+	return true, nil
+}
+
+func insertReplacementSourceAnalysisDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, operationID uuid.UUID) (int64, error) {
+	result, err := client.InsertTx(ctx, tx.Tx, SourceAnalysisJobArgs{OperationID: operationID}, &river.InsertOpts{Queue: SourceAnalysisQueue})
+	if err != nil {
+		return 0, fmt.Errorf("insert replacement analysis delivery: %w", err)
+	}
+	if result == nil || result.Job == nil || result.Job.ID < 1 || string(result.Job.State) != "available" {
+		return 0, fmt.Errorf("replacement analysis delivery is not available")
+	}
+	return result.Job.ID, nil
 }

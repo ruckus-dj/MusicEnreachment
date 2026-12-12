@@ -38,7 +38,7 @@ func (repository *SetupManagerRepository) StartCurrentSourceRepublish(ctx contex
 		if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
 			return err
 		}
-		attempt, op, claim, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "start current source republish", true)
+		attempt, op, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "start current source republish")
 		if err != nil {
 			return err
 		}
@@ -83,7 +83,7 @@ func (repository *SetupManagerRepository) RecordCurrentSourceRepublishCandidate(
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return err
 		}
-		attempt, _, _, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "record source republish candidate", true)
+		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "record source republish candidate")
 		if err != nil {
 			return err
 		}
@@ -214,7 +214,7 @@ func (repository *SetupManagerRepository) CompleteUnchangedCurrentSourceRepublis
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return err
 		}
-		attempt, _, _, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "complete unchanged source republish", true)
+		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "complete unchanged source republish")
 		if err != nil || !live {
 			return err
 		}

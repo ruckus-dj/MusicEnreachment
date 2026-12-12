@@ -31,7 +31,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 		if err := lockProviderTagDeliveryAuthorityForLoad(ctx, tx, guard, true); err != nil {
 			return err
 		}
-		attempt, operation, _, ok, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "read publication preparation inputs", true)
+		attempt, operation, _, ok, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "read publication preparation inputs")
 		if err != nil || !ok || attempt.Phase != "preparing" || operation.Stage != "preparing" {
 			return err
 		}
@@ -81,7 +81,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 			if !lyricsCurrent {
 				return nil
 			}
-			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, decoded.SourceRepublish.Cover, false)
+			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, decoded.SourceRepublish.Cover)
 			if err != nil {
 				return fmt.Errorf("read source-republish preparation cover authority: %w", err)
 			}

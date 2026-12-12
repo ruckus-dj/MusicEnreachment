@@ -91,16 +91,25 @@ func (repository *SetupManagerRepository) validateAudioUpgradeAdmission(ctx cont
 	if frozen == nil || request.Source == nil || request.ExpectedGeneration == nil || input.Audio == nil {
 		return ErrPublicationAdmissionConflict
 	}
-	for _, table := range []string{"app_setting", "local_artist", "local_recording", "local_release", "local_track", "media_variant", "provider", "provider_artist", "provider_local_artist", "release_artist", "release_track", "source_analysis_step", "source_analysis_work", "source_location", "source_root", "source_work_variant_identity", "tool_installation", "track_artist", "track_source"} {
-		if _, err := tx.ExecContext(ctx, "LOCK TABLE "+table+" IN SHARE MODE"); err != nil {
-			return fmt.Errorf("admit audio upgrade: guard %s: %w", table, err)
-		}
+	var trackID uuid.UUID
+	if err := tx.NewRaw(`SELECT track.id FROM release_track position JOIN local_track track ON track.id=position.track_id
+		WHERE position.id=? AND position.release_id=? FOR UPDATE OF track`, request.PositionID, request.ExpectedReleaseID).Scan(ctx, &trackID); err != nil {
+		return fmt.Errorf("admit audio upgrade: guard source track: %w", err)
+	}
+	// The position and analysis writers are already fenced by admission.
+	// Protect the candidate universe, including a new track_source FK, and
+	// take update locks before automatic selection writes the association.
+	if err := lockPublicationTrackSources(ctx, tx, trackID, request.matchingReceiptAudioUpgrade == nil); err != nil {
+		return fmt.Errorf("admit audio upgrade: guard source candidates: %w", err)
+	}
+	if err := lockPublicationSourceCandidateFacts(ctx, tx, trackID); err != nil {
+		return fmt.Errorf("admit audio upgrade: guard source candidate facts: %w", err)
 	}
 	var configuredFormat, configuredInstallation string
-	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='publication_format'`).Scan(ctx, &configuredFormat); err != nil {
+	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='publication_format' FOR SHARE`).Scan(ctx, &configuredFormat); err != nil {
 		return fmt.Errorf("admit audio upgrade: read publication format: %w", err)
 	}
-	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='active_ffmpeg_installation_id'`).Scan(ctx, &configuredInstallation); err != nil {
+	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='active_ffmpeg_installation_id' FOR SHARE`).Scan(ctx, &configuredInstallation); err != nil {
 		return fmt.Errorf("admit audio upgrade: read active ffmpeg: %w", err)
 	}
 	if configuredFormat != string(input.Format) || len(input.Tools) == 0 || input.Tools[0].InstallationID.String() != configuredInstallation {
@@ -155,19 +164,18 @@ func (repository *SetupManagerRepository) validateAudioUpgradeAdmission(ctx cont
 	if err := tx.NewSelect().Model(&authority).Where("position_id = ?", request.PositionID).For("UPDATE").Scan(ctx); err != nil || authority.Mode != "automatic" || authority.Revision != frozen.SourceAuthorityRevision || authority.PublicationEpoch != epoch || authority.PublicationGeneration != current.Generation {
 		return fmt.Errorf("admit audio upgrade: automatic source authority changed: %w", ErrPublicationAdmissionConflict)
 	}
-	var contextSnapshot *LibraryFirstPublicationContext
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, &contextSnapshot); err != nil {
+	var sources []FirstPublicationSource
+	var associations []PublicationSourceAssociation
+	var blockers []string
+	if err := readFirstPublicationSources(ctx, tx, trackID, &sources, &associations, &blockers, nil); err != nil {
 		return fmt.Errorf("admit audio upgrade: read source candidate universe: %w", ErrPublicationAdmissionConflict)
-	}
-	if contextSnapshot.Library == nil || contextSnapshot.Library.Current == nil {
-		return ErrPublicationAdmissionConflict
 	}
 	receiptBound, err := receiptBoundTrackSourceIDs(ctx, tx, request.PositionID)
 	if err != nil {
 		return err
 	}
-	candidates := make([]publication.QualityCandidate, 0, len(contextSnapshot.Sources))
-	for _, source := range contextSnapshot.Sources {
+	candidates := make([]publication.QualityCandidate, 0, len(sources))
+	for _, source := range sources {
 		if _, heldForConfirmation := receiptBound[source.AssociationID]; heldForConfirmation {
 			continue
 		}
@@ -186,7 +194,7 @@ func (repository *SetupManagerRepository) validateAudioUpgradeAdmission(ctx cont
 		Layout: frozen.Current.AudioFacts.ChannelLayout, BitDepth: frozen.Current.AudioFacts.BitDepth, SampleRate: frozen.Current.AudioFacts.SampleRate, Bitrate: frozen.Current.AudioFacts.Bitrate}
 	selection := publication.SelectQuality(candidates, &currentCandidate)
 	if !selection.ReplacesCurrent || selection.Candidate == nil || selection.Candidate.VariantUUID != input.Audio.MediaVariantID.String() ||
-		selection.Candidate.LocationUUID != input.Audio.LocationID.String() || selection.Candidate.StreamIndex != input.Audio.AudioFacts.StreamIndex || !reflect.DeepEqual(input.Audio.AudioFacts, sourceFactsForUpgrade(contextSnapshot.Sources, *request.Source, input.Audio.AudioFacts.StreamIndex)) {
+		selection.Candidate.LocationUUID != input.Audio.LocationID.String() || selection.Candidate.StreamIndex != input.Audio.AudioFacts.StreamIndex || !reflect.DeepEqual(input.Audio.AudioFacts, sourceFactsForUpgrade(sources, *request.Source, input.Audio.AudioFacts.StreamIndex)) {
 		return fmt.Errorf("admit audio upgrade: selected source is not a strictly better candidate: %w", ErrPublicationAdmissionConflict)
 	}
 	return nil
@@ -235,7 +243,7 @@ func validateMatchingReceiptAudioUpgradeAdmission(ctx context.Context, tx bun.Tx
 		return err
 	}
 	var outputDirectory string
-	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='output_directory'`).Scan(ctx, &outputDirectory); err != nil {
+	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='output_directory' FOR SHARE`).Scan(ctx, &outputDirectory); err != nil {
 		return fmt.Errorf("admit matching receipt audio upgrade: read output directory: %w", err)
 	}
 	if !filepath.IsAbs(outputDirectory) || filepath.Clean(outputDirectory) != filepath.Clean(hook.outputRoot) {
@@ -372,15 +380,22 @@ func sourceFactsForUpgrade(sources []FirstPublicationSource, selected Publicatio
 }
 
 func (repository *SetupManagerRepository) applyAutomaticAudioUpgradeSourceSelection(ctx context.Context, tx bun.Tx, request PublicationAdmission, input PublicationInputs) (uuid.UUID, bool, error) {
-	var snapshot *LibraryFirstPublicationContext
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, &snapshot); err != nil {
-		return uuid.Nil, false, fmt.Errorf("admit audio upgrade: read source association witness: %w", ErrPublicationAdmissionConflict)
-	}
-	if snapshot == nil || input.Audio == nil || request.Source == nil {
+	if input.Audio == nil || request.Source == nil {
 		return uuid.Nil, false, ErrPublicationAdmissionConflict
 	}
+	var selectedTrackID uuid.UUID
+	if err := tx.NewRaw(`SELECT track_id FROM release_track WHERE id=? AND release_id=?`,
+		request.PositionID, request.ExpectedReleaseID).Scan(ctx, &selectedTrackID); err != nil {
+		return uuid.Nil, false, fmt.Errorf("admit audio upgrade: read source association witness: %w", err)
+	}
+	var sources []FirstPublicationSource
+	var associations []PublicationSourceAssociation
+	var blockers []string
+	if err := readFirstPublicationSources(ctx, tx, selectedTrackID, &sources, &associations, &blockers, nil); err != nil {
+		return uuid.Nil, false, fmt.Errorf("admit audio upgrade: read source association witness: %w", err)
+	}
 	var associationID uuid.UUID
-	for _, source := range snapshot.Sources {
+	for _, source := range sources {
 		if source.Input.WorkID == request.Source.WorkID && source.Selection.LocationID == request.Source.LocationID &&
 			source.Selection.MediaVariantID == request.Source.MediaVariantID && source.Quality.StreamIndex == input.Audio.AudioFacts.StreamIndex &&
 			!source.RequiresExplicitStreamSelection && source.AudioStreamCount == 1 {
@@ -388,11 +403,11 @@ func (repository *SetupManagerRepository) applyAutomaticAudioUpgradeSourceSelect
 			break
 		}
 	}
-	if associationID == uuid.Nil {
+	if associationID == uuid.Nil || input.Audio.ApprovedAssociationID != nil && associationID != *input.Audio.ApprovedAssociationID {
 		return uuid.Nil, false, fmt.Errorf("admit audio upgrade: winning source association changed: %w", ErrPublicationAdmissionConflict)
 	}
 	trackID, changed, err := applyTrackSourceSelection(ctx, tx, request.PositionID, *request.Source, *input.Audio,
-		FirstPublicationSourceSelection{AssociationID: associationID, Associations: snapshot.SourceAssociations}, "admit audio upgrade")
+		FirstPublicationSourceSelection{AssociationID: associationID, Associations: associations}, "admit audio upgrade")
 	if err != nil {
 		return uuid.Nil, false, err
 	}

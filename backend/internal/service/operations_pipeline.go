@@ -54,9 +54,10 @@ type PipelineCurrentErrorsRepository interface {
 
 // PipelineRunning is one job holding a pool slot.
 type PipelineRunning struct {
-	Kind          string
-	OperationID   *uuid.UUID
-	ProviderState string
+	Kind           string
+	OperationID    *uuid.UUID
+	ProviderState  string
+	ExecutionStage string
 }
 
 // PipelinePool is one River queue's current state.
@@ -107,6 +108,8 @@ type OperationsPipelineSnapshot struct {
 	Subprocesses                 PipelineSubprocesses
 	Runs                         []PipelineRun
 	AutomaticPublicationOutcomes []persistence.AutomaticPublicationOutcome
+	ScheduledRetries             []persistence.PipelineDetachedDelivery
+	RecentDeliveryFailures       []persistence.PipelineDetachedDelivery
 }
 
 type pipelineRunKey struct {
@@ -166,12 +169,20 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 	for _, limit := range limits {
 		names = append(names, limit.Name)
 	}
-	states, err := pipeline.queues.ReadPipelineQueueStates(ctx, names)
+	var snapshot persistence.PipelineQueueSnapshot
+	var err error
+	if reader, ok := pipeline.queues.(interface {
+		ReadPipelineQueueSnapshot(context.Context, []string) (persistence.PipelineQueueSnapshot, error)
+	}); ok {
+		snapshot, err = reader.ReadPipelineQueueSnapshot(ctx, names)
+	} else {
+		snapshot.Queues, err = pipeline.queues.ReadPipelineQueueStates(ctx, names)
+	}
 	if err != nil {
 		return OperationsPipelineSnapshot{}, err
 	}
-	stateByName := make(map[string]persistence.PipelineQueueState, len(states))
-	for _, state := range states {
+	stateByName := make(map[string]persistence.PipelineQueueState, len(snapshot.Queues))
+	for _, state := range snapshot.Queues {
 		stateByName[state.Name] = state
 	}
 	pools := make([]PipelinePool, 0, len(limits))
@@ -184,7 +195,8 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 		for _, job := range state.Running {
 			pool.Running = append(pool.Running, PipelineRunning{
 				Kind: job.Kind, OperationID: job.OperationID,
-				ProviderState: pipelineProviderState(job),
+				ProviderState:  pipelineProviderState(job),
+				ExecutionStage: pipelineExecutionStage(job),
 			})
 		}
 		pools = append(pools, pool)
@@ -234,9 +246,17 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 			return OperationsPipelineSnapshot{}, err
 		}
 	}
+	var retries, failures []persistence.PipelineDetachedDelivery
+	for _, delivery := range snapshot.DetachedDeliveries {
+		if delivery.RetryScheduledAt != nil {
+			retries = append(retries, delivery)
+		} else {
+			failures = append(failures, delivery)
+		}
+	}
 	return OperationsPipelineSnapshot{
 		Pools: pools, Subprocesses: PipelineSubprocesses{Busy: busy, Limit: limit}, Runs: runs,
-		AutomaticPublicationOutcomes: outcomes,
+		AutomaticPublicationOutcomes: outcomes, ScheduledRetries: retries, RecentDeliveryFailures: failures,
 	}, nil
 }
 
@@ -302,22 +322,38 @@ func pipelineRunStages(status persistence.ScanPipelineStatus, current persistenc
 }
 
 func pipelineProviderState(job persistence.PipelineQueueRunning) string {
-	if job.OperationID == nil || !isPipelineProviderKind(job.OperationKind) {
-		return ""
+	if job.OperationID != nil && isPipelineProviderKind(job.OperationKind) {
+		if job.OperationState != "queued" && job.OperationState != "running" {
+			return ""
+		}
+		delivery := provideractivity.Delivery{
+			OperationID: *job.OperationID, RiverJobID: job.JobID, Attempt: job.Attempt, ExecutionEpoch: job.ProviderEpoch,
+		}
+		if stage, ok := provideractivity.CurrentStage(delivery); ok {
+			return string(stage)
+		}
 	}
 	// Report only a stage confirmed by the delivery itself. A queued or running
 	// provider job without a recorded stage has no known wait reason.
-	delivery := provideractivity.Delivery{
-		OperationID: *job.OperationID, RiverJobID: job.JobID, Attempt: job.Attempt, ExecutionEpoch: job.ProviderEpoch,
-	}
-	if stage, ok := provideractivity.CurrentStage(delivery); ok {
-		return string(stage)
+	if job.AttemptedAt != nil {
+		delivery := provideractivity.JobDelivery(job.JobID, job.Attempt, *job.AttemptedAt)
+		if stage, ok := provideractivity.CurrentStage(delivery); ok {
+			return string(stage)
+		}
 	}
 	return ""
 }
 
 func isPipelineProviderKind(kind string) bool {
 	return kind == "provider_acoustid_lookup" || strings.HasPrefix(kind, "provider_")
+}
+
+func pipelineExecutionStage(job persistence.PipelineQueueRunning) string {
+	if job.AttemptedAt == nil || job.OperationState != "" && job.OperationState != "queued" && job.OperationState != "running" {
+		return ""
+	}
+	delivery := provideractivity.JobDelivery(job.JobID, job.Attempt, *job.AttemptedAt)
+	return string(provideractivity.CurrentExecution(delivery))
 }
 
 // Notify coalesces a change and wakes every connected dashboard stream. It is

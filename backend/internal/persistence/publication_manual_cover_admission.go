@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -62,21 +64,12 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 	}
 	result := ReleaseCoverBatchAdmission{ReleaseID: releaseID, Operations: make([]ReleaseCoverPositionOperation, 0)}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		// Match publication admission's lock order before taking the namespace
-		// singleton. Per-position admissions reacquire these same transaction locks.
-		if err := lockReleaseCoverAdmission(ctx, tx, epoch, tools); err != nil {
+		if err := repository.lockReleaseCoverAdmission(ctx, tx, epoch, tools); err != nil {
 			return err
 		}
-		var existing uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE`, releaseID).Scan(ctx, &existing); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrLibraryReleaseNotFound
-			}
+		positions, err := lockReleaseCoverPublicationPositions(ctx, tx, releaseID)
+		if err != nil {
 			return err
-		}
-		var positions []uuid.UUID
-		if err := tx.NewRaw(`SELECT p.position_id FROM track_publication p JOIN release_track t ON t.id=p.position_id WHERE t.release_id=? ORDER BY p.position_id FOR UPDATE OF p,t`, releaseID).Scan(ctx, &positions); err != nil {
-			return fmt.Errorf("lock release publications: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT release_id FROM release_publication_cover WHERE release_id=? FOR UPDATE`, releaseID); err != nil {
 			return err
@@ -166,9 +159,17 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 	return result, nil
 }
 
-func lockReleaseCoverAdmission(ctx context.Context, tx bun.Tx, epoch uuid.UUID, tools []SourceAnalysisToolSelection) error {
+func (repository *SetupManagerRepository) lockReleaseCoverAdmission(ctx context.Context, tx bun.Tx, epoch uuid.UUID, tools []SourceAnalysisToolSelection) error {
+	// Match admission's output -> source -> tools -> provider configuration
+	// -> installation -> epoch order. The per-position admissions reacquire
+	// these same transaction locks while holding the release and its positions.
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return err
+	}
+	if repository.publicationScorer != nil {
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if err := lockToolsMoveReaders(ctx, tx); err != nil {
 		return err
@@ -181,6 +182,11 @@ func lockReleaseCoverAdmission(ctx context.Context, tx bun.Tx, epoch uuid.UUID, 
 	if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
 		return err
 	}
+	if repository.publicationScorer != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return err
+		}
+	}
 	if err := lockCompatibleInstallations(ctx, tx, []uuid.UUID{tools[0].InstallationID}); err != nil {
 		return err
 	}
@@ -192,11 +198,48 @@ func lockReleaseCoverAdmission(ctx context.Context, tx bun.Tx, epoch uuid.UUID, 
 		return err
 	}
 	var actual uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &actual); err != nil {
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &actual); err != nil {
 		return err
 	}
 	if actual != epoch {
 		return ErrPublicationAdmissionConflict
 	}
 	return nil
+}
+
+func lockReleaseCoverPublicationPositions(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) ([]uuid.UUID, error) {
+	// Installers lock position before reading or materializing cover. Include
+	// unpublished positions here so a concurrent first install either enters
+	// the batch, or runs after it and observes the new cover authority.
+	var locked []uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR UPDATE`, releaseID).Scan(ctx, &locked); err != nil {
+		return nil, fmt.Errorf("lock release positions: %w", err)
+	}
+	// The FK parent closes insertion into the set. Do not wait on a catalog
+	// editor that may already own the release and be waiting for a position.
+	var release uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE NOWAIT`, releaseID).Scan(ctx, &release); err != nil {
+		var pgErr *pgconn.PgError
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil, ErrLibraryReleaseNotFound
+		case errors.As(err, &pgErr) && pgErr.Code == "55P03":
+			return nil, fmt.Errorf("lock release position set: %w", ErrPublicationAdmissionConflict)
+		default:
+			return nil, fmt.Errorf("lock release position set: %w", err)
+		}
+	}
+	var current []uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? ORDER BY id`, releaseID).Scan(ctx, &current); err != nil {
+		return nil, fmt.Errorf("validate release position set: %w", err)
+	}
+	if !slices.Equal(locked, current) {
+		return nil, fmt.Errorf("release position set changed: %w", ErrPublicationAdmissionConflict)
+	}
+	var published []uuid.UUID
+	if err := tx.NewRaw(`SELECT p.position_id FROM track_publication p JOIN release_track t ON t.id=p.position_id
+		WHERE t.release_id=? ORDER BY p.position_id FOR UPDATE OF p`, releaseID).Scan(ctx, &published); err != nil {
+		return nil, fmt.Errorf("lock release publications: %w", err)
+	}
+	return published, nil
 }

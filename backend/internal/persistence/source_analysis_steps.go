@@ -247,11 +247,13 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		return nil, fmt.Errorf("apply source sha256: valid digest and delivery fence are required")
 	}
 	var canonical *SourceMediaVariant
-	widePromotion := false
-	errWidePromotion := errors.New("source sha256 promotion may migrate references outside this work")
 	applyTx := func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceMutationScope(ctx, tx, widePromotion); err != nil {
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("apply source sha256: lock source mutation compatibility: %w", err)
+		}
+		scope, err := lockSourcePromotionScope(ctx, tx, apply.WorkID)
+		if err != nil {
+			return fmt.Errorf("apply source sha256: %w", err)
 		}
 		locked, err := lockSourceAnalysisStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepSHA256)
 		if err != nil {
@@ -272,34 +274,6 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if locked.Operation.State != "running" {
 			return fmt.Errorf("apply source sha256: %w", ErrSourceAnalysisStale)
 		}
-		if !widePromotion {
-			// Legacy pre-SHA results can already be selected by another work
-			// or a track association. Promotion moves those references, so
-			// don't take their locks out of work order. Scoped cache reuse can
-			// only add references to SHA-keyed results, not these candidates.
-			var mayMoveReferences bool
-			if err := tx.NewRaw(`SELECT EXISTS (
-				SELECT 1 FROM source_analysis_step step
-				LEFT JOIN media_fingerprint_result fingerprint ON fingerprint.id=step.success_fingerprint_result_id
-				LEFT JOIN media_metadata_result metadata ON metadata.id=step.success_metadata_result_id
-				WHERE step.work_id=? AND (
-					(fingerprint.id IS NOT NULL AND fingerprint.source_sha256 IS NULL AND EXISTS (
-						SELECT 1 FROM source_analysis_step other
-						WHERE other.success_fingerprint_result_id=fingerprint.id AND other.work_id<>step.work_id
-					))
-					OR (metadata.id IS NOT NULL AND metadata.source_sha256 IS NULL AND (
-						EXISTS (SELECT 1 FROM source_analysis_step other
-							WHERE other.success_metadata_result_id=metadata.id AND other.work_id<>step.work_id)
-						OR EXISTS (SELECT 1 FROM track_source source WHERE source.source_metadata_result_id=metadata.id)
-					))
-				)
-			)`, locked.Work.ID).Scan(ctx, &mayMoveReferences); err != nil {
-				return fmt.Errorf("apply source sha256: check selected results: %w", err)
-			}
-			if mayMoveReferences {
-				return errWidePromotion
-			}
-		}
 		if _, err := tx.NewRaw(`INSERT INTO media_variant (id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
 			VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (source_sha256) DO NOTHING`, uuid.New(), locked.Work.SizeBytes, apply.SHA256, apply.CalculatedAt, apply.Algorithm, apply.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source sha256: insert canonical digest: %w", err)
@@ -310,6 +284,9 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		}
 		if canonical.SizeBytes != locked.Work.SizeBytes {
 			return fmt.Errorf("apply source sha256: canonical digest has conflicting size")
+		}
+		if err := fenceSourcePromotionConsumers(ctx, tx, apply.WorkID, scope); err != nil {
+			return fmt.Errorf("apply source sha256: %w", err)
 		}
 		var shared incomingSharedAnalysisResults
 		if err := promoteSourceResults(ctx, tx, locked, canonical, &shared); err != nil {
@@ -336,10 +313,7 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 	}
 	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 	err := repository.db.RunInTx(ctx, options, applyTx)
-	if errors.Is(err, errWidePromotion) {
-		// Release the shared fence and recheck all delivery fences in a new
-		// transaction; an advisory lock upgrade can deadlock.
-		widePromotion = true
+	if errors.Is(err, errSourcePromotionScopeChanged) {
 		err = repository.db.RunInTx(ctx, options, applyTx)
 	}
 	if err != nil {
@@ -868,22 +842,8 @@ func (repository *SourceInventoryRepository) CleanupSourceMediaVariants(ctx cont
 		return nil
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("cleanup source media variants: lock source mutation gate: %w", err)
-		}
-		if _, err := tx.NewRaw(`DELETE FROM media_variant v WHERE v.id IN (?) AND v.source_sha256 IS NULL
-		AND NOT EXISTS (SELECT 1 FROM source_location l WHERE l.media_variant_id=v.id)
-		AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_sha_variant_id=v.id OR s.success_probe_variant_id=v.id)
-		AND NOT EXISTS (SELECT 1 FROM source_work_variant_identity i WHERE i.media_variant_id=v.id)
-		AND NOT EXISTS (SELECT 1 FROM media_probe_cache c WHERE c.result_id=v.id)
-		AND NOT EXISTS (SELECT 1 FROM track_source t WHERE t.media_variant_id=v.id)
-			AND NOT EXISTS (SELECT 1 FROM operation_source_work_hold h JOIN source_analysis_step s ON s.work_id=h.work_id
-				WHERE h.operation_id IN (SELECT id FROM operation WHERE state IN ('queued','running'))
-				AND (s.success_sha_variant_id=v.id OR s.success_probe_variant_id=v.id))
-			AND NOT EXISTS (SELECT 1 FROM publication_source_hold h WHERE h.media_variant_id=v.id)`, bun.List(ids)).Exec(ctx); err != nil {
-			return fmt.Errorf("cleanup source media variants: %w", err)
-		}
-		return nil
+		pruning := sourceResultPruning{variants: append([]uuid.UUID(nil), ids...)}
+		return pruning.deleteOrphans(ctx, tx)
 	})
 }
 

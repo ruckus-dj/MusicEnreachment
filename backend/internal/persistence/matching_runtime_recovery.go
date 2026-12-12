@@ -23,15 +23,15 @@ type matchingRuntimeRecoveryCandidate struct {
 	CurrentJob *int64    `bun:"current_river_job_id"`
 }
 
-// RecoverMatchingRuntime repairs eligible automatic fallback and current
-// artist deliveries left behind by a crashed or restarted worker.
+// RecoverMatchingRuntime repairs registered evaluation and calculation
+// deliveries left behind by a crashed or restarted worker.
 func (repository *SetupManagerRepository) RecoverMatchingRuntime(ctx context.Context, client RiverInserter) error {
 	return repository.recoverMatchingRuntime(ctx, client, 0)
 }
 
 // RecoverMatchingRuntimeForTerminalJob handles only work owned by the given
-// terminal River delivery. A reconnect should use RecoverMatchingRuntime to
-// also discover missing deliveries and notifications missed while offline.
+// terminal or deleted River delivery. A reconnect should use RecoverMatchingRuntime
+// to discover notifications missed while offline.
 func (repository *SetupManagerRepository) RecoverMatchingRuntimeForTerminalJob(ctx context.Context, client RiverInserter, jobID int64) error {
 	if jobID < 1 {
 		return fmt.Errorf("recover matching runtime: invalid River job ID")
@@ -53,24 +53,22 @@ func (repository *SetupManagerRepository) recoverMatchingRuntime(ctx context.Con
 	}
 	var candidates []matchingRuntimeRecoveryCandidate
 	err := repository.db.NewRaw(`
-		SELECT run.id AS run_id, operation.attempt AS operation_attempt, acquisition.revision,
-			acquisition.current_phase, run.current_river_job_id
+		SELECT run.id AS run_id, operation.attempt AS operation_attempt, COALESCE(acquisition.revision,0) AS revision,
+			COALESCE(acquisition.current_phase,'') AS current_phase, operation.river_job_id AS current_river_job_id
 		FROM matching_run run
 			JOIN operation ON operation.id=run.operation_id
-			JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
-			LEFT JOIN river_job job ON job.id=run.current_river_job_id
+			LEFT JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
+			LEFT JOIN river_job job ON job.id=operation.river_job_id
 			WHERE operation.kind='matching_evaluation_v1' AND run.quiesced_at IS NULL
-			AND acquisition.current_phase IN ('artist_current_calculation','fallback_current_wait','fallback_current_calculation')
-			AND operation.state IN ('queued','running') AND run.current_river_job_id=operation.river_job_id
+			AND operation.state IN ('queued','running')
+			AND (run.current_river_job_id=operation.river_job_id OR
+			     (run.current_river_job_id IS NULL AND run.state='queued' AND run.active_river_job_id IS NULL))
+			AND run.state IN ('queued','running','waiting_provider')
 			AND (job.id IS NULL OR job.state IN ('completed','cancelled','discarded'))
-			AND (? = 0 OR EXISTS (
-				SELECT 1 FROM matching_delivery terminal_delivery
-				JOIN river_job terminal_job ON terminal_job.id=terminal_delivery.river_job_id
-				WHERE terminal_delivery.run_id=run.id
-				  AND terminal_delivery.operation_attempt=operation.attempt
-				  AND terminal_delivery.river_job_id=?
-				  AND terminal_job.state IN ('completed','cancelled','discarded')
-			))
+			AND EXISTS (SELECT 1 FROM matching_delivery owned WHERE owned.run_id=run.id
+			  AND owned.river_job_id=operation.river_job_id AND owned.operation_attempt=operation.attempt
+			  AND owned.consumed_at IS NULL)
+			AND (? = 0 OR operation.river_job_id=?)
 		ORDER BY run.id`, jobID, jobID).Scan(ctx, &candidates)
 	if err != nil {
 		return fmt.Errorf("recover matching runtime: list candidates: %w", err)
@@ -90,22 +88,101 @@ func (repository *SetupManagerRepository) recoverMatchingRuntime(ctx context.Con
 			}); err != nil {
 				return fmt.Errorf("recover matching runtime: recover current artist delivery: %w", err)
 			}
+		default:
+			if err := repository.recoverEarlyMatchingDelivery(ctx, client, candidate); err != nil {
+				return fmt.Errorf("recover matching runtime: recover evaluation delivery: %w", err)
+			}
 		}
 	}
 	return nil
 }
 
+func (repository *SetupManagerRepository) recoverEarlyMatchingDelivery(
+	ctx context.Context, client RiverInserter, candidate matchingRuntimeRecoveryCandidate,
+) error {
+	jobID := *candidate.CurrentJob
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		// Redelivery does not consume any source/provider evidence. Its exact
+		// owner checks the current inputs upon claiming the replacement.
+		var job struct {
+			State string
+			Exact bool
+		}
+		err := tx.NewRaw(`SELECT state,kind=? AND queue=? AND args=jsonb_build_object('operation_id',?::text) AS exact
+			FROM river_job WHERE id=? FOR UPDATE`, (MatchingEvaluationWakeArgs{}).Kind(), MatchingLocalQueue, candidate.RunID.String(), jobID).
+			Scan(ctx, &job)
+		missing := errors.Is(err, sql.ErrNoRows)
+		if err != nil && !missing {
+			return err
+		}
+		if !missing && (!job.Exact || job.State != "completed" && job.State != "cancelled" && job.State != "discarded") {
+			return nil
+		}
+		operation, err := repository.GetOperationForUpdate(ctx, tx, candidate.RunID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if operation.Kind != (MatchingEvaluationWakeArgs{}).Kind() || operation.Attempt != candidate.Attempt ||
+			operation.RiverJobID == nil || *operation.RiverJobID != jobID || (operation.State != "queued" && operation.State != "running") {
+			return nil
+		}
+		var run matchingClaimRun
+		err = tx.NewRaw(`SELECT state,current_river_job_id,active_river_job_id,quiesced_at FROM matching_run
+			WHERE id=? AND operation_id=? FOR UPDATE`, candidate.RunID, operation.ID).Scan(ctx, &run)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if run.QuiescedAt != nil || (run.State != "queued" && run.State != "running" && run.State != "waiting_provider") ||
+			run.ActiveRiverJobID != nil && *run.ActiveRiverJobID != jobID ||
+			run.CurrentRiverJobID != nil && *run.CurrentRiverJobID != jobID ||
+			run.CurrentRiverJobID == nil && (run.State != "queued" || run.ActiveRiverJobID != nil) {
+			return nil
+		}
+		var phase string
+		if err := tx.NewRaw(`SELECT COALESCE((SELECT current_phase FROM matching_acquisition WHERE run_id=?),'')`, candidate.RunID).Scan(ctx, &phase); err != nil {
+			return err
+		}
+		if phase != candidate.Phase {
+			return nil
+		}
+		var owned bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_delivery WHERE run_id=? AND river_job_id=?
+			AND operation_attempt=? AND consumed_at IS NULL)`, candidate.RunID, jobID, operation.Attempt).Scan(ctx, &owned); err != nil || !owned {
+			return err
+		}
+		if !missing {
+			if run.CurrentRiverJobID == nil {
+				if _, err := tx.NewRaw(`UPDATE matching_run SET current_river_job_id=? WHERE id=?`, jobID, candidate.RunID).Exec(ctx); err != nil {
+					return err
+				}
+			}
+			return failCurrentArtistDelivery(ctx, tx, operation, jobID, "Matching evaluation delivery ended before completion; retry the operation.")
+		}
+		return replaceCurrentArtistDelivery(ctx, tx, client, operation, jobID,
+			MatchingEvaluationWakeArgs{OperationID: operation.ID}, nil, "queued", "evaluation_queued", time.Now().UTC())
+	})
+}
+
 const matchingApplyDeferredByToolInstall = "deferred:tool_installation"
 
-// RecoverUndeliveredMatchingApplies catches up terminal apply deliveries:
-// deferred deliveries are rearmed even if pruned; other terminal deliveries
-// that did not finish their operation are failed.
+// RecoverUndeliveredMatchingApplies replaces missing deliveries and rearms
+// terminal deliveries deferred by tool installation. Other deliveries that
+// exhausted their attempts settle failed and may be explicitly retried.
 func (repository *SetupManagerRepository) RecoverUndeliveredMatchingApplies(ctx context.Context, client RiverInserter) error {
 	return repository.recoverUndeliveredMatchingApplies(ctx, client, 0)
 }
 
 // RecoverMatchingApplyForTerminalJob handles only the supplied current
-// terminal River delivery.
+// terminal or deleted River delivery.
 func (repository *SetupManagerRepository) RecoverMatchingApplyForTerminalJob(ctx context.Context, client RiverInserter, jobID int64) error {
 	if jobID < 1 {
 		return fmt.Errorf("recover matching apply: invalid River job ID")
@@ -119,24 +196,25 @@ func (repository *SetupManagerRepository) recoverUndeliveredMatchingApplies(ctx 
 		Attempt int
 		JobID   int64 `bun:"river_job_id"`
 		Stage   string
+		Missing bool
 	}
 	if err := repository.db.NewRaw(`
-		SELECT operation.id, operation.attempt, operation.river_job_id, operation.stage
+		SELECT operation.id, operation.attempt, operation.river_job_id, operation.stage, job.id IS NULL AS missing
 		FROM operation LEFT JOIN river_job job ON job.id=operation.river_job_id
 		WHERE operation.kind=? AND operation.state IN ('queued', 'running')
 		  AND (
 		    (job.kind=? AND job.queue=? AND job.args=jsonb_build_object('operation_id', operation.id::text)
 		     AND job.state IN ('completed', 'cancelled', 'discarded'))
-		    OR (operation.stage=? AND operation.river_job_id > 0 AND job.id IS NULL)
+		    OR (operation.river_job_id > 0 AND job.id IS NULL)
 		  )
 		  AND (? = 0 OR operation.river_job_id=?)
 		ORDER BY operation.created_at, operation.id`,
 		MatchingApplyOperationKind, MatchingApplyOperationKind, MatchingLocalQueue,
-		matchingApplyDeferredByToolInstall, jobID, jobID).Scan(ctx, &candidates); err != nil {
+		jobID, jobID).Scan(ctx, &candidates); err != nil {
 		return fmt.Errorf("list matching applies without a delivery: %w", err)
 	}
 	for _, candidate := range candidates {
-		if candidate.Stage != matchingApplyDeferredByToolInstall {
+		if !candidate.Missing && candidate.Stage != matchingApplyDeferredByToolInstall {
 			if err := repository.failTerminalMatchingApply(ctx, candidate.ID, candidate.Attempt, candidate.JobID); err != nil {
 				return fmt.Errorf("settle terminal matching apply %s: %w", candidate.ID, err)
 			}
@@ -289,7 +367,7 @@ func quiesceObsoleteAutomaticMatchingRun(ctx context.Context, db bun.IDB, runID 
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
 			return fmt.Errorf("lock source mutation gate: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
@@ -555,7 +633,7 @@ func (repository *SetupManagerRepository) automaticArtistReviewWaitStillCurrent(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("check automatic artist review wait: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
 			return fmt.Errorf("check automatic artist review wait: lock source mutations: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {

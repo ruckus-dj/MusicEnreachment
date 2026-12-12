@@ -32,7 +32,7 @@ func TestCleanerRejectsSymlinkedParentWithoutTouchingTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
 	if !errors.Is(err, ErrLink) && !errors.Is(err, ErrNotDirectory) {
 		t.Fatalf("RemoveRegistered(symlinked parent) = (%v, %v), want a no-follow rejection", outcome, err)
 	}
@@ -56,7 +56,7 @@ func TestCleanerRejectsSymlinkedLeafWithoutTouchingTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
 	if !errors.Is(err, ErrLink) {
 		t.Fatalf("RemoveRegistered(symlinked leaf) = (%v, %v), want ErrLink", outcome, err)
 	}
@@ -75,7 +75,7 @@ func TestCleanerLeavesDirectoryLeafUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
 	if !errors.Is(err, ErrNotRegular) {
 		t.Fatalf("RemoveRegistered(directory leaf) = (%v, %v), want ErrNotRegular", outcome, err)
 	}
@@ -94,7 +94,7 @@ func TestCleanerLeavesNonRegularLeafUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegistered(context.Background(), root, cleanupArtifactPath)
+	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
 	if !errors.Is(err, ErrNotRegular) {
 		t.Fatalf("RemoveRegistered(FIFO leaf) = (%v, %v), want ErrNotRegular", outcome, err)
 	}

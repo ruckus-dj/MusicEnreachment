@@ -81,8 +81,7 @@ type musicBrainzManualEntityState struct {
 func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent LibraryMusicBrainzRematchIntent) (musicBrainzManualReleaseState, error) {
 	var state musicBrainzManualReleaseState
 	_, _, _, _, _, ok := manualEntityTables(intent.Kind)
-	if !ok || intent.LocalID == uuid.Nil || intent.OldMBID == uuid.Nil || intent.TargetMBID == uuid.Nil ||
-		intent.OldMBID == intent.TargetMBID || intent.FreshAfter.IsZero() {
+	if !ok || !validMusicBrainzManualRematch(intent.LocalID, intent.OldMBID, intent.TargetMBID, intent.FreshAfter) {
 		return state, ErrLibraryReleaseRematchConflict
 	}
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -95,10 +94,8 @@ func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent Lib
 		return state, err
 	}
 	source := intent.Source
-	err := tx.NewRaw(`SELECT s.id FROM provider_source s JOIN provider p ON p.id=s.provider_id
-		JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
-		WHERE s.id=? AND s.provider_id=? AND p.code='musicbrainz' AND s.endpoint=? AND s.configuration_identity=?
-		FOR UPDATE OF s`, source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &state.SourceID)
+	err := tx.NewRaw(musicBrainzManualRematchSourceSQL+` FOR SHARE OF s`,
+		source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &state.SourceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, ErrLibraryReleaseRematchConflict
 	}
@@ -109,13 +106,13 @@ func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent Lib
 		return state, fmt.Errorf("lock manual musicbrainz entity bindings: %w", err)
 	}
 	state.Configuration, state.LocalID = source.ConfigurationIdentity, intent.LocalID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE NOWAIT`).Scan(ctx, &state.OutputEpoch); err != nil {
+	if err := tx.NewRaw(musicBrainzManualRematchOutputEpochSQL+` FOR SHARE NOWAIT`).Scan(ctx, &state.OutputEpoch); err != nil {
 		return state, fmt.Errorf("lock publication namespace for manual musicbrainz entity rematch: %w", err)
 	}
 	return state, nil
 }
 
-func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent LibraryMusicBrainzRematchIntent, scope musicBrainzManualReleaseState) (musicBrainzManualEntityState, error) {
+func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent LibraryMusicBrainzRematchIntent, scope musicBrainzManualReleaseState, mode musicBrainzManualReadMode) (musicBrainzManualEntityState, error) {
 	state := musicBrainzManualEntityState{Intent: intent, Scope: scope}
 	entity, binding, localColumn, providerColumn, label, ok := manualEntityTables(intent.Kind)
 	if !ok {
@@ -125,9 +122,9 @@ func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent Lib
 		JOIN %s old ON old.provider_id=source.provider_id AND old.provider_key=issue.mbid::text
 		JOIN %s b ON b.provider_id=old.provider_id AND b.%s=old.id
 		WHERE source.id=? AND issue.configuration_identity=? AND issue.entity_kind=? AND issue.mbid=?
-		AND b.provider_id=? AND b.%s=? AND %s FOR UPDATE OF b`,
+		AND b.provider_id=? AND b.%s=? AND %s`,
 		libraryMusicBrainzIssueSource, entity, binding, providerColumn, localColumn, libraryMusicBrainzRematchAllowed)
-	err := tx.NewRaw(query, intent.Source.ID, intent.Source.ConfigurationIdentity, intent.Kind, intent.OldMBID,
+	err := tx.NewRaw(query+mode.lockClause(` FOR UPDATE OF b`), intent.Source.ID, intent.Source.ConfigurationIdentity, intent.Kind, intent.OldMBID,
 		intent.Source.ProviderID, intent.LocalID).Scan(ctx, &state.OldProviderID, &state.IssueFetchOrder)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, ErrLibraryReleaseRematchConflict
@@ -178,12 +175,16 @@ func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent Lib
 
 func (repository *LibraryRepository) ReadLibraryMusicBrainzRematchCandidate(ctx context.Context, intent LibraryMusicBrainzRematchIntent) (LibraryMusicBrainzRematchCandidate, error) {
 	result := LibraryMusicBrainzRematchCandidate{LocalID: intent.LocalID, OldMBID: intent.OldMBID, TargetMBID: intent.TargetMBID}
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := lockMusicBrainzManualEntityScope(ctx, tx, intent)
+	_, _, _, _, _, ok := manualEntityTables(intent.Kind)
+	if !ok || !validMusicBrainzManualRematch(intent.LocalID, intent.OldMBID, intent.TargetMBID, intent.FreshAfter) {
+		return result, ErrLibraryReleaseRematchConflict
+	}
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		scope, err := readMusicBrainzManualRematchScope(ctx, tx, intent.Source, intent.LocalID)
 		if err != nil {
 			return err
 		}
-		state, err := readMusicBrainzManualEntityState(ctx, tx, intent, scope)
+		state, err := readMusicBrainzManualEntityState(ctx, tx, intent, scope, musicBrainzManualSnapshot)
 		if err != nil {
 			return err
 		}
@@ -242,7 +243,7 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 		if done, err := replay(); done || err != nil {
 			return err
 		}
-		state, err := readMusicBrainzManualEntityState(ctx, tx, intent, scope)
+		state, err := readMusicBrainzManualEntityState(ctx, tx, intent, scope, musicBrainzManualConfirmation)
 		if err != nil {
 			return err
 		}

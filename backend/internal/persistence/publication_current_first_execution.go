@@ -95,6 +95,12 @@ var ErrCurrentFirstPublicationLyricsNeedPreparation = errors.New("current first 
 // worker-start plan on a current-read attempt.
 func publicationExecutionInputs(attempt *TrackPublicationAttempt) (PublicationInputs, error) {
 	if attempt.CurrentFirstScope == nil {
+		if start := attempt.ExecutionStart; start != nil {
+			if start.Version != 1 || start.Inputs.Validate() != nil {
+				return PublicationInputs{}, errors.New("publication execution start plan is invalid")
+			}
+			return start.Inputs.Clone(), nil
+		}
 		if start := attempt.ManualRewriteStart; start != nil {
 			if start.Version != 1 || !validManualRewriteExecution(start.Inputs) ||
 				start.Candidate != nil && !validManualRewriteIdentity(start.Candidate) {
@@ -123,6 +129,15 @@ func publicationExecutionInputs(attempt *TrackPublicationAttempt) (PublicationIn
 	return start.Inputs.Clone(), nil
 }
 
+// CurrentFirstPublicationContentionError reports a known PostgreSQL rollback
+// from the pre-file start transaction. It is not a delivery retry instruction.
+type CurrentFirstPublicationContentionError struct {
+	Cause error
+}
+
+func (err *CurrentFirstPublicationContentionError) Error() string { return err.Cause.Error() }
+func (err *CurrentFirstPublicationContentionError) Unwrap() error { return err.Cause }
+
 // StartCurrentFirstPublication captures the inputs just before preparation. It
 // never refreshes an artifact that has already been handed off for install.
 // A return commits both the disposition of this attempt and dispatcher demand.
@@ -136,7 +151,18 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		var explicit bool
+		err := tx.NewRaw(`SELECT COALESCE((current_first_scope->>'explicit_release_id')::uuid<>?, false)
+			FROM track_publication_attempt WHERE operation_id=?`, uuid.Nil, guard.OperationID).Scan(ctx, &explicit)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// The automatic handback deletes only this attempt's hold, and its
+		// current plan fences candidate facts by source identity.
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return err
 		}
 		if err := lockToolsMoveReaders(ctx, tx); err != nil {
@@ -148,14 +174,19 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return err
 		}
-		if err := lockCurrentFirstReturnAlbum(ctx, tx, guard.OperationID); err != nil {
-			return err
+		if !explicit {
+			if err := lockCurrentFirstReturnAlbum(ctx, tx, guard.OperationID); err != nil {
+				return err
+			}
 		}
 		attempt, op, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "start current first publication")
 		if err != nil || !live {
 			return err
 		}
 		if attempt.Phase != "preparing" || op.Stage != "preparing" || attempt.CurrentFirstScope == nil || attempt.PreparedCandidate != nil {
+			return ErrPublicationAdmissionConflict
+		}
+		if explicit != (attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil) {
 			return ErrPublicationAdmissionConflict
 		}
 		var queue string
@@ -165,11 +196,11 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 		if queue != publication.PreparationQueue {
 			return ErrPublicationAdmissionConflict
 		}
-		if !sourceReady && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+		if !sourceReady && explicit {
 			return ErrPublicationAdmissionConflict
 		}
 		start, err := loadCurrentFirstPlan(ctx, tx, attempt, guard)
-		if errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+		if errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) && explicit {
 			if err := requeueCurrentFirstLyrics(ctx, tx, attempt, op, guard, client); err != nil {
 				return err
 			}
@@ -180,7 +211,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 			return err
 		}
 		if start == nil || !sourceReady {
-			if attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+			if explicit {
 				// Returning an explicit grant to the album dispatcher would
 				// authorize a different source or destination.
 				return ErrPublicationAdmissionConflict
@@ -191,7 +222,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 			returned = true
 			return nil
 		}
-		if attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+		if explicit {
 			if err := pinCurrentPublicationTools(ctx, tx, attempt.OperationID, start.Inputs.Tools); err != nil {
 				return err
 			}
@@ -204,9 +235,26 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 		return nil
 	})
 	if err != nil {
-		return nil, false, fmt.Errorf("start current first publication: %w", err)
+		return nil, false, currentFirstPublicationStartError(err)
 	}
 	return result, returned, nil
+}
+
+func currentFirstPublicationStartError(err error) error {
+	wrapped := fmt.Errorf("start current first publication: %w", err)
+	// Follow only a single cause. A joined failure might contain other errors
+	// for which the start transaction cannot promise a safe retry.
+	cause := err
+	for next := errors.Unwrap(cause); next != nil; next = errors.Unwrap(cause) {
+		cause = next
+	}
+	if postgres, ok := cause.(interface{ SQLState() string }); ok {
+		switch postgres.SQLState() {
+		case "55P03", "40001", "40P01": // lock not available, serialization failure, deadlock detected
+			return &CurrentFirstPublicationContentionError{Cause: wrapped}
+		}
+	}
+	return wrapped
 }
 
 func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*CurrentFirstPublicationStart, error) {
@@ -223,13 +271,16 @@ func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicat
 	if err != nil || admitted.Audio == nil {
 		return nil, errors.Join(err, errors.New("current first publication source witness is unavailable"))
 	}
-	if !explicit {
-		if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, false, "refresh current first publication"); err != nil {
+	var snapshot FirstPublicationAdmissionSnapshot
+	if explicit {
+		err = readLibraryFirstPublicationContextTx(ctx, tx, scope.ReleaseID(), scope.PositionID, &snapshot.Context)
+	} else {
+		if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, scope.ReleaseID(), false, scope.PositionID); err != nil {
 			return nil, err
 		}
+		err = readGuardedFirstPublicationContext(ctx, tx, scope.ReleaseID(), scope.PositionID, &snapshot.Context)
 	}
-	var snapshot FirstPublicationAdmissionSnapshot
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, scope.ReleaseID(), scope.PositionID, &snapshot.Context); err != nil {
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -254,8 +305,8 @@ func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicat
 		Audio: *admitted.Audio, SourceMode: admitted.SourceAuthorityMode, Format: admitted.Format,
 		PreparedLyrics: attempt.PreparedLyrics,
 	}
-	plan, err := (*guard.PlanCurrentFirst)(ctx, *scope, snapshot, intent, func(key string) (*PublicationFirstLyricsResult, error) {
-		return readPublicationFirstLyricsResult(ctx, tx, scope.PositionID, key)
+	plan, err := (*guard.PlanCurrentFirst)(ctx, *scope, snapshot, intent, func(string) (*PublicationFirstLyricsResult, error) {
+		return readPublicationFirstLyricsResult(ctx, tx, scope.PositionID)
 	})
 	if err != nil || plan == nil {
 		return nil, err
@@ -372,9 +423,12 @@ func currentFirstStartCover(ctx context.Context, tx bun.IDB, attempt *TrackPubli
 	if attempt.CurrentFirstScope == nil || attempt.CurrentFirstStart == nil {
 		return PublicationAttemptCoverInput{}, errors.New("current first publication cover receipt is unavailable")
 	}
-	binding := attempt.CurrentFirstStart.Cover
+	return publicationStartCover(ctx, tx, attempt, attempt.CurrentFirstScope.ReleaseID(), attempt.CurrentFirstStart.Cover, includeBytes)
+}
+
+func publicationStartCover(ctx context.Context, tx bun.IDB, attempt *TrackPublicationAttempt, release uuid.UUID, binding currentFirstPublicationCover, includeBytes bool) (PublicationAttemptCoverInput, error) {
 	cover := PublicationAttemptCoverInput{
-		OperationID: attempt.OperationID, PositionID: attempt.PositionID, ReleaseID: attempt.CurrentFirstScope.ReleaseID(),
+		OperationID: attempt.OperationID, PositionID: attempt.PositionID, ReleaseID: release,
 		Revision: binding.Revision, Mode: binding.Mode, State: binding.State,
 		Generation: binding.Generation, SHA256: binding.OriginalSHA256, TransformVersion: binding.TransformVersion,
 	}

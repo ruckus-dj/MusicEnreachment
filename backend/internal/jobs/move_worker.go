@@ -90,7 +90,9 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		}
 		return worker.failBeforeRecovery(ctx, operation, err)
 	}
+	started := time.Now()
 	inputs, err := worker.readCurrentInputs(ctx)
+	logMoveStage(ctx, operation, "read_state", started, err)
 	if err != nil {
 		return err
 	}
@@ -245,22 +247,25 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 	for _, file := range snapshot.Files {
 		bytesTotal += file.Size
 	}
+	started = time.Now()
 	for _, file := range snapshot.Files {
 		payloadPath := filepath.Join(payloadRoot, file.RelativePath, file.Executable)
 		if err := copyMovePayload(snapshot.OldRoot, staging, file, payloadPath, func(copied int64) {
-			_ = worker.operations.Progress(ctx, operation.ID, "copy", bytesCopied+copied, &bytesTotal)
+			_ = worker.operations.ProgressForDelivery(ctx, operation, "copy", bytesCopied+copied, &bytesTotal)
 		}); err != nil {
+			logMoveStage(ctx, operation, "copy", started, err)
 			if ctx.Err() != nil {
 				return err
 			}
 			return worker.rollbackTargets(ctx, operation, snapshot, staging, err)
 		}
 		bytesCopied += file.Size
-		if err := worker.operations.Progress(ctx, operation.ID, "copy", bytesCopied, &bytesTotal); err != nil {
+		if err := worker.operations.ProgressForDelivery(ctx, operation, "copy", bytesCopied, &bytesTotal); err != nil {
 			return err
 		}
 	}
-	if err := worker.operations.Running(ctx, operation.ID, "verify"); err != nil {
+	logMoveStage(ctx, operation, "copy", started, nil)
+	if err := worker.operations.RunningForDelivery(ctx, operation, "verify"); err != nil {
 		return err
 	}
 	verified := make(map[uuid.UUID]struct{})
@@ -273,7 +278,7 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		}
 		verified[file.InstallationID] = struct{}{}
 	}
-	if err := worker.operations.Running(ctx, operation.ID, "commit_targets"); err != nil {
+	if err := worker.operations.RunningForDelivery(ctx, operation, "commit_targets"); err != nil {
 		if ctx.Err() != nil {
 			return err
 		}
@@ -285,7 +290,10 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 			return worker.rollbackTargets(ctx, operation, snapshot, staging, err)
 		}
 	}
-	if err := worker.commitTargets(ctx, snapshot, staging, publication); err != nil {
+	started = time.Now()
+	err = worker.commitTargets(ctx, snapshot, staging, publication)
+	logMoveStage(ctx, operation, "commit_targets", started, err)
+	if err != nil {
 		if ctx.Err() != nil {
 			return err
 		}
@@ -294,7 +302,7 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 	if err := worker.verifyTargets(ctx, snapshot); err != nil {
 		return worker.rollbackTargets(ctx, operation, snapshot, staging, err)
 	}
-	if err := worker.operations.Running(ctx, operation.ID, "prepare_restore"); err != nil {
+	if err := worker.operations.RunningForDelivery(ctx, operation, "prepare_restore"); err != nil {
 		return err
 	}
 	if err := recordMoveSources(snapshot, staging); err != nil {
@@ -303,13 +311,16 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		}
 		return worker.rollbackTargets(ctx, operation, snapshot, staging, err)
 	}
-	if err := worker.operations.Running(ctx, operation.ID, "switch"); err != nil {
+	if err := worker.operations.RunningForDelivery(ctx, operation, "switch"); err != nil {
 		if ctx.Err() != nil {
 			return err
 		}
 		return worker.rollbackTargets(ctx, operation, snapshot, staging, err)
 	}
-	if err := worker.repository.CommitToolsRootMove(ctx, operation.ID, snapshot.OldRoot, snapshot.NewRoot); err != nil {
+	started = time.Now()
+	err = worker.repository.CommitToolsRootMove(ctx, operation.ID, snapshot.OldRoot, snapshot.NewRoot)
+	logMoveStage(ctx, operation, "switch", started, err)
+	if err != nil {
 		if ctx.Err() != nil {
 			return err
 		}
@@ -892,7 +903,7 @@ func (worker *MoveWorker) rollbackSwitched(ctx context.Context, operation *persi
 		return ctx.Err()
 	}
 	if operation.Stage != "rollback_pending" {
-		if err := worker.operations.Running(ctx, operation.ID, "rollback_pending"); err != nil {
+		if err := worker.operations.RunningForDelivery(ctx, operation, "rollback_pending"); err != nil {
 			return err
 		}
 	}
@@ -1015,4 +1026,14 @@ func (worker *MoveWorker) dispatchPending(ctx context.Context, operationID uuid.
 			"operation_id", operationID, "stage", "dispatch_pending", "reason", maintenanceReason(err),
 			"duration_ms", time.Since(started).Milliseconds())
 	}
+}
+
+func logMoveStage(ctx context.Context, operation *persistence.Operation, stage string, started time.Time, err error) {
+	level := slog.LevelDebug
+	if err != nil {
+		level = slog.LevelWarn
+	}
+	slog.Log(ctx, level, "tools move stage completed", "operation_id", operation.ID, "job_id", operation.RiverJobID,
+		"application_attempt", operation.Attempt, "stage", stage, "reason", maintenanceReason(err),
+		"duration_ms", time.Since(started).Milliseconds())
 }

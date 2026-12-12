@@ -95,9 +95,28 @@ it("shows only confirmed provider stages reported by the pipeline API", async ()
             ready: 0,
             running,
           },
+          {
+            name: "publication",
+            busy: 1,
+            limit: 1,
+            ready: 0,
+            running: [
+              { kind: "publish_track_v1", execution_stage: "installing_file" },
+            ],
+          },
         ],
         subprocesses: { busy: 0, limit: 1 },
         runs: [],
+        scheduled_retries: [
+          {
+            job_id: 8,
+            kind: "library_edition_artwork_v1",
+            attempt: 2,
+            delivery_reason: "http_status",
+            delivery_http_status: 503,
+            retry_scheduled_at: "2026-12-08T12:15:00Z",
+          },
+        ],
       }),
     ),
   );
@@ -113,6 +132,13 @@ it("shows only confirmed provider stages reported by the pipeline API", async ()
   expect(within(pool).queryByText("future_stage")).not.toBeInTheDocument();
   const unknown = within(pool).getByText("2 running").closest("li");
   expect(unknown).toHaveTextContent(/^Release lookup\s*2 running$/);
+  const retries = screen.getByText("Scheduled retries (1)").closest("details");
+  expect(retries).toHaveTextContent("Edition artwork");
+  expect(retries).toHaveTextContent("Provider returned HTTP 503");
+  expect(pool).not.toHaveTextContent("HTTP 503");
+  expect(screen.getByRole("row", { name: /^Publication / })).toHaveTextContent(
+    "Installing file",
+  );
 });
 
 it("shows a localized scheduled retry instead of active preparation in the row and details", async () => {
@@ -146,8 +172,22 @@ it("shows a localized scheduled retry instead of active preparation in the row a
             updated_at: "2026-12-08T12:01:00Z",
             retry_scheduled_at: null,
           },
+          {
+            id: "retrying-lookup",
+            kind: "provider_release_lookup",
+            state: "queued",
+            stage: "fetching_provider",
+            display_state: "waiting_retry",
+            bytes_completed: 0,
+            target_label: "Waiting release lookup",
+            created_at: "2026-12-08T12:00:00Z",
+            updated_at: "2026-12-08T12:01:00Z",
+            retry_scheduled_at: retryAt,
+            delivery_reason: "http_status",
+            delivery_http_status: 503,
+          },
         ],
-        total: 2,
+        total: 3,
       }),
     ),
   );
@@ -159,6 +199,9 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   expect(waiting).toHaveTextContent("Database error");
   expect(waiting).toHaveTextContent(englishSchedule);
   expect(waiting).not.toHaveTextContent("Preparing publication");
+  expect(
+    screen.getByRole("row", { name: /Waiting release lookup/ }),
+  ).toHaveTextContent("Provider returned HTTP 503");
   expect(active).toHaveTextContent("Running");
   expect(active).toHaveTextContent("Preparing publication");
   expect(active).not.toHaveTextContent("Waiting for retry");
@@ -170,10 +213,12 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
 
   fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
-  await screen.findByText("Ожидает повтора");
   const translated = await screen.findByRole("row", { name: /Waiting track/ });
-  expect(translated).toHaveTextContent("Ожидает повтора");
+  await within(translated).findByText("Ожидает повтора");
   expect(translated).toHaveTextContent("Ошибка базы данных");
+  expect(
+    screen.getByRole("row", { name: /Waiting release lookup/ }),
+  ).toHaveTextContent("Провайдер вернул HTTP 503");
   expect(translated).toHaveTextContent(
     `Повтор запланирован на ${new Date(retryAt).toLocaleString("ru")}`,
   );

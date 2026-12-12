@@ -15,26 +15,40 @@ func mergeFreshAfter(t time.Time) any {
 	return t
 }
 
-// The admission and source fingerprint gates are held by the caller. Defer
-// without recording a conflict so an unchanged issue can be retried.
+// The caller holds either the automatic merge's bounded publication scope or
+// the manual rematch's locks. Defer without recording a conflict.
 func musicBrainzMergePublicationBlocked(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (bool, error) {
 	var blocked bool
 	if merge.Kind == "artist" {
 		// A provider-tag attempt can depend on provider-only artist credits
 		// not materialized in local credit rows. Its digest does not expose
-		// those artist keys, so defer artist binding writes for this source
-		// until the retained provider-tag attempt settles.
+		// those artist keys, so defer provider-wide artist binding writes
+		// until the retained attempt settles, even for an inactive source.
 		err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM track_publication_attempt
-			WHERE frozen_inputs#>>'{provider_tags,provider_source_id}'=?
-		)`, merge.ProviderSourceID.String()).Scan(ctx, &blocked)
+			SELECT 1 FROM track_publication_attempt a
+			JOIN provider_source s ON s.id::text=(a.frozen_inputs#>>'{provider_tags,provider_source_id}')
+			WHERE s.provider_id=?
+		)`, merge.ProviderID).Scan(ctx, &blocked)
 		if err != nil || blocked {
 			return blocked, err
 		}
 	}
-	err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM release_track p
-		WHERE (
+	err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM release_track p WHERE `+musicBrainzMergeAffectedPositions+` AND (
+			EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=p.id)
+			OR EXISTS (SELECT 1 FROM matching_local_recheck_publication r
+				WHERE (r.position_id=p.id OR r.predecessor_position_id=p.id) AND r.committed_at IS NULL)
+			OR EXISTS (SELECT 1 FROM track_source src
+				JOIN matching_local_recheck_source held ON held.media_variant_id=src.media_variant_id
+				WHERE src.track_id=p.track_id)
+		)
+	)`, musicBrainzMergeAffectedPositionArgs(merge)...).Scan(ctx, &blocked)
+	if err != nil {
+		return false, fmt.Errorf("check retained publication authority for MusicBrainz merge: %w", err)
+	}
+	return blocked, nil
+}
+
+const musicBrainzMergeAffectedPositions = `(
 			(?='release' AND (p.release_id IN (?,?) OR EXISTS (
 				SELECT 1 FROM provider_local_track b JOIN provider_release_track t
 				  ON (t.provider_id,t.id)=(b.provider_id,b.provider_track_id)
@@ -53,7 +67,7 @@ func musicBrainzMergePublicationBlocked(ctx context.Context, tx bun.Tx, merge mu
 						WHERE pr.provider_id=t.provider_id AND pr.id=t.recording_id AND a.target_mbid IN (?::uuid,?::uuid))
 					OR EXISTS (
 						SELECT 1 FROM provider_source_release_track st
-						WHERE st.provider_source_id=? AND st.provider_id=t.provider_id AND st.track_id=t.id
+						WHERE st.provider_id=t.provider_id AND st.track_id=t.id
 						  AND st.present AND (st.recording_id IN (?,?) OR EXISTS (
 							SELECT 1 FROM provider_recording pr JOIN musicbrainz_accepted_alias a
 								ON a.provider_id=pr.provider_id AND a.entity_kind='recording' AND a.old_mbid::text=pr.provider_key
@@ -67,23 +81,15 @@ func musicBrainzMergePublicationBlocked(ctx context.Context, tx bun.Tx, merge mu
 				OR EXISTS (SELECT 1 FROM recording_artist a WHERE a.recording_id=p.recording_id AND a.artist_id IN (?,?))
 				OR EXISTS (SELECT 1 FROM track_artist a WHERE a.track_id=p.track_id AND a.artist_id IN (?,?))
 			))
-		) AND (
-			EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=p.id)
-			OR EXISTS (SELECT 1 FROM matching_local_recheck_publication r
-				WHERE (r.position_id=p.id OR r.predecessor_position_id=p.id) AND r.committed_at IS NULL)
-			OR EXISTS (SELECT 1 FROM track_source src
-				JOIN matching_local_recheck_source held ON held.media_variant_id=src.media_variant_id
-				WHERE src.track_id=p.track_id)
-		)
-	)`,
+		)`
+
+func musicBrainzMergeAffectedPositionArgs(merge musicBrainzMergeContext) []any {
+	return []any{
 		merge.Kind, merge.OldOwnerID, merge.TargetOwnerID, merge.ProviderID, merge.OldProviderEntityID, merge.TargetProviderEntityID,
 		merge.OldMBID, merge.TargetMBID,
 		merge.Kind, merge.OldOwnerID, merge.TargetOwnerID, merge.ProviderID, merge.OldProviderEntityID, merge.TargetProviderEntityID,
-		merge.OldMBID, merge.TargetMBID, merge.ProviderSourceID, merge.OldProviderEntityID, merge.TargetProviderEntityID, merge.OldMBID, merge.TargetMBID,
+		merge.OldMBID, merge.TargetMBID, merge.OldProviderEntityID, merge.TargetProviderEntityID, merge.OldMBID, merge.TargetMBID,
 		merge.Kind, merge.OldOwnerID, merge.TargetOwnerID, merge.OldOwnerID, merge.TargetOwnerID,
-		merge.OldOwnerID, merge.TargetOwnerID, merge.OldOwnerID, merge.TargetOwnerID).Scan(ctx, &blocked)
-	if err != nil {
-		return false, fmt.Errorf("check retained publication authority for MusicBrainz merge: %w", err)
+		merge.OldOwnerID, merge.TargetOwnerID, merge.OldOwnerID, merge.TargetOwnerID,
 	}
-	return blocked, nil
 }

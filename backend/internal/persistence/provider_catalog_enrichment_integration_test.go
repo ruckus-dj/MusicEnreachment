@@ -36,6 +36,23 @@ func (inserter *failSecondEnrichmentInsert) InsertTx(ctx context.Context, tx *sq
 	return result, err
 }
 
+type enrichmentInsertFinalDuplicate struct {
+	RiverInserter
+	jobID int64
+}
+
+func (inserter *enrichmentInsertFinalDuplicate) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	first, err := inserter.RiverInserter.InsertTx(ctx, tx, args, opts)
+	if err != nil {
+		return nil, err
+	}
+	inserter.jobID = first.Job.ID
+	if _, err := tx.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=max_attempts,attempted_at=now() WHERE id=$1`, inserter.jobID); err != nil {
+		return nil, err
+	}
+	return inserter.RiverInserter.InsertTx(ctx, tx, args, opts)
+}
+
 func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
@@ -113,6 +130,14 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 	var lostJobID int64
 	if err := db.NewRaw(`DELETE FROM river_job WHERE kind=? AND state='available' RETURNING id`,
 		(MusicBrainzCatalogEntityArgs{}).Kind()).Scan(ctx, &lostJobID); err != nil {
+		t.Fatal(err)
+	}
+	finalDuplicate := &enrichmentInsertFinalDuplicate{RiverInserter: client}
+	n, err = repo.DispatchMusicBrainzEnrichmentPage(ctx, finalDuplicate, source, 2)
+	if err != nil || n != 0 || finalDuplicate.jobID == 0 {
+		t.Fatalf("race with a final attempt: inserted=%d competing job=%d err=%v", n, finalDuplicate.jobID, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, finalDuplicate.jobID); err != nil {
 		t.Fatal(err)
 	}
 	n, err = repo.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 2)

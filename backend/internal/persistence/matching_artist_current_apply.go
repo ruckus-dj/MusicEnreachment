@@ -17,7 +17,7 @@ import (
 
 // applyArtistCurrentEvaluationTx materializes the decision against the facts
 // at apply time, not the values or provider evidence observed by calculation.
-// The caller holds the output admission and source mutation gates.
+// The caller holds the output admission and exact source mutation fences.
 func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluationTx(ctx context.Context, tx bun.Tx, observed IncomingMatchEvaluationHeader) error {
 	selected, _, err := currentAutomaticApplyDecision(observed)
 	if err != nil {

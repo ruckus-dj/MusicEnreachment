@@ -1,0 +1,133 @@
+//go:build integration
+
+package persistence
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+)
+
+func TestMissingRewriteDeliveriesPostgreSQL(t *testing.T) {
+	tests := []struct {
+		name        string
+		rewrite     string
+		failed      bool
+		nativeProof bool
+		preflight   bool
+	}{
+		{name: "manual cover before claim", rewrite: "cover"},
+		{name: "manual lyrics before claim", rewrite: "lyrics"},
+		{name: "manual cover retry with candidate", rewrite: "cover", failed: true, nativeProof: true},
+		{name: "manual lyrics retry with candidate", rewrite: "lyrics", failed: true, nativeProof: true},
+		{name: "automatic lyrics before preflight", rewrite: "automatic"},
+		{name: "automatic lyrics after preflight before claim", rewrite: "automatic", preflight: true},
+		{name: "automatic lyrics retry after preflight", rewrite: "automatic", failed: true, preflight: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			f, repository, input, _ := prepareManualLyricsCommitFixture(t)
+			client := openPublicationRetryRiver(t, ctx, f.db)
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := f.db.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch tt.rewrite {
+			case "cover":
+				var releaseID uuid.UUID
+				if err := f.db.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, f.guard.ExpectedPositionID).Scan(ctx, &releaseID); err != nil {
+					t.Fatal(err)
+				}
+				input.ManualLyrics = nil
+				input.ManualCover = &PublicationManualCoverInput{ReleaseID: releaseID, AuthorityRevision: 1, SelectedGeneration: uuid.New(), AuthorityMode: "manual"}
+			case "automatic":
+				input.ManualLyrics = nil
+				input.AutomaticLyricsRetry = &PublicationAutomaticLyricsRetryInput{
+					ExpectedMetadataRevision: 7, ConfirmedCurrentGeneration: input.Rewrite.CurrentGeneration,
+					CurrentAssets: PublicationAssetOutcomes{
+						Version: PublicationAssetOutcomesVersion,
+						Cover:   PublicationCoverOutcome{State: PublicationAssetAbsent},
+						Lyrics:  PublicationLyricsOutcome{State: PublicationAssetAbsent},
+					},
+				}
+			}
+			if err := input.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			exec(`UPDATE track_publication_attempt SET frozen_inputs=?::jsonb,prepared_lyrics=NULL WHERE operation_id=?`, string(mustJSON(input)), f.guard.OperationID)
+			if tt.nativeProof {
+				start := CurrentManualRewriteStart{
+					Version: 1, Inputs: input, OutputRoot: filepath.Join(t.TempDir(), "output"), ToolsRoot: filepath.Join(t.TempDir(), "tools"),
+					Candidate: &PublicationFileIdentity{SizeBytes: publicationFixtureInt64(11), MTime: publicationFixtureInt64(21), SHA256: strings.Repeat("a", 64)},
+				}
+				exec(`UPDATE track_publication_attempt SET manual_rewrite_start=?::jsonb WHERE operation_id=?`, string(mustJSON(start)), f.guard.OperationID)
+			}
+			if tt.preflight {
+				const lyrics = "[00:01.00]Recovered lyrics\r\n"
+				digest := sha256.Sum256([]byte(lyrics))
+				receipt := PublicationPreparedLyrics{Source: "lrclib", Lyrics: lyrics, SHA256: hex.EncodeToString(digest[:])}
+				exec(`UPDATE track_publication_attempt SET prepared_lyrics=?::jsonb WHERE operation_id=?`, string(mustJSON(receipt)), f.guard.OperationID)
+			}
+			if tt.failed {
+				exec(`UPDATE publication_execution_claim SET state='quiescent' WHERE operation_id=?`, f.guard.OperationID)
+			} else {
+				exec(`DELETE FROM publication_execution_claim WHERE operation_id=?`, f.guard.OperationID)
+				exec(`UPDATE track_publication_attempt SET phase='queued' WHERE operation_id=?`, f.guard.OperationID)
+				exec(`UPDATE operation SET state='queued',stage='queued',started_at=NULL WHERE id=?`, f.guard.OperationID)
+			}
+			exec(`DELETE FROM river_job WHERE id=?`, f.guard.RiverJobID)
+			before, err := repository.ReadPublicationAttempt(ctx, f.guard.OperationID)
+			if err != nil || before == nil {
+				t.Fatalf("read retained rewrite: %+v, %v", before, err)
+			}
+			wantAttempt := f.guard.ApplicationAttempt
+			if tt.failed {
+				failed, err := repository.FailTerminalPublication(ctx, TerminalPublicationCandidate{
+					OperationID: f.guard.OperationID, ApplicationAttempt: wantAttempt, RiverJobID: f.guard.RiverJobID, RiverState: "missing",
+				})
+				if err != nil || !failed {
+					t.Fatalf("fail missing delivery: %v, %v", failed, err)
+				}
+				wantAttempt++
+				if _, err := repository.RetryPublicationOperationAndEnqueue(ctx, f.guard.OperationID, client); err != nil {
+					t.Fatalf("retry missing delivery: %v", err)
+				}
+			} else if err := repository.RecoverMissingPublicationDeliveries(ctx, f.guard.RiverJobID, client); err != nil {
+				t.Fatalf("restore missing delivery: %v", err)
+			}
+			op, err := repository.GetOperation(ctx, f.guard.OperationID)
+			if err != nil || op == nil || op.State != "queued" || op.Attempt != wantAttempt || op.RiverJobID == nil || *op.RiverJobID == f.guard.RiverJobID {
+				t.Fatalf("replacement operation = %+v, %v", op, err)
+			}
+			wantKind, wantQueue := (publication.TrackArgs{}).Kind(), publication.Queue
+			if tt.rewrite == "automatic" && !tt.preflight {
+				wantKind, wantQueue = (publication.AssetsArgs{}).Kind(), publication.AssetsQueue
+			}
+			var routed bool
+			err = f.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM river_job WHERE id=? AND kind=? AND queue=? AND args=jsonb_build_object('operation_id',?::text))`,
+				*op.RiverJobID, wantKind, wantQueue, f.guard.OperationID.String()).Scan(ctx, &routed)
+			if err != nil || !routed {
+				t.Fatalf("replacement did not route to %s/%s: %v", wantKind, wantQueue, err)
+			}
+			after, err := repository.ReadPublicationAttempt(ctx, f.guard.OperationID)
+			before.Phase = "queued"
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("replacement changed rewrite intent or evidence: before=%+v after=%+v err=%v", before, after, err)
+			}
+			var generation uuid.UUID
+			if err := f.db.NewRaw(`SELECT generation FROM track_publication WHERE position_id=?`, f.guard.ExpectedPositionID).
+				Scan(ctx, &generation); err != nil || generation != input.Rewrite.CurrentGeneration {
+				t.Fatalf("replacement changed CURRENT: %s, %v", generation, err)
+			}
+		})
+	}
+}

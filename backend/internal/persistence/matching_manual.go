@@ -131,7 +131,7 @@ func (repository *IncomingMatchCandidateRepository) PreviewMatchingManual(ctx co
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("preview manual matching: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSourceEvidence(ctx, tx, groupID); err != nil {
 			return fmt.Errorf("preview manual matching: lock source mutations: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
@@ -155,7 +155,7 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("confirm manual matching: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
 			return fmt.Errorf("confirm manual matching: lock source mutations: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {

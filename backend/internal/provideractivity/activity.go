@@ -1,5 +1,5 @@
-// Package provideractivity tracks the in-process, read-only wait stage of
-// durable provider operations. It is a dashboard signal, never a work queue.
+// Package provideractivity tracks the in-process provider stage of
+// background deliveries. It is a dashboard signal, never a work queue.
 package provideractivity
 
 import (
@@ -42,31 +42,39 @@ const (
 	StageDeferredRetry Stage = "deferred_retry"
 )
 
-// Delivery is the identity of one durable provider worker attempt.
+// Delivery is the identity of one worker attempt.
 type Delivery struct {
 	OperationID    uuid.UUID
 	RiverJobID     int64
 	Attempt        int
-	ExecutionEpoch int64 // River can reuse its attempt number after a snooze.
+	ExecutionEpoch int64     // River can reuse its attempt number after a snooze.
+	AttemptedAt    time.Time // River start for workers without a provider execution epoch.
 }
 
 func (delivery Delivery) valid() bool {
-	return delivery.OperationID != uuid.Nil && delivery.RiverJobID > 0
+	return delivery.RiverJobID > 0 && (delivery.OperationID != uuid.Nil || !delivery.AttemptedAt.IsZero())
+}
+
+// JobDelivery identifies a River execution independently of an operation row.
+func JobDelivery(jobID int64, attempt int, attemptedAt time.Time) Delivery {
+	return Delivery{RiverJobID: jobID, Attempt: attempt, AttemptedAt: attemptedAt.UTC()}
 }
 
 // Snapshot is the current stage of one delivery. RetryAt is the intended
 // schedule while handing the delivery back; readers use the committed job
 // schedule to display a retry after the worker returns.
 type Snapshot struct {
-	Stage    Stage
-	Delivery Delivery
-	RetryAt  *time.Time
+	Stage       Stage
+	Delivery    Delivery
+	RetryAt     *time.Time
+	started     time.Time
+	failedStage Stage
 }
 
 type deliveryContextKey struct{}
 
 var (
-	states   sync.Map // map[Delivery]Snapshot
+	states   sync.Map // map[Delivery]*Snapshot
 	observer atomic.Pointer[func()]
 )
 
@@ -106,7 +114,7 @@ func DeliveryFromContext(ctx context.Context) (Delivery, bool) {
 // when ctx carries no delivery, so generic transports can call it freely.
 func MarkStage(ctx context.Context, stage Stage) {
 	if delivery, ok := DeliveryFromContext(ctx); ok {
-		mark(delivery, stage, nil)
+		mark(ctx, delivery, stage, nil)
 	}
 }
 
@@ -117,8 +125,8 @@ func ObserveWait(ctx context.Context, stage Stage) func(error) {
 	if !tracked {
 		return func(error) {}
 	}
-	mark(delivery, stage, nil)
 	started := time.Now()
+	current := mark(ctx, delivery, stage, nil)
 	return func(err error) {
 		reason := "admitted"
 		switch {
@@ -129,18 +137,24 @@ func ObserveWait(ctx context.Context, stage Stage) func(error) {
 		case err != nil:
 			reason = "wait_failed"
 		}
-		slog.DebugContext(ctx, "provider wait completed", "operation_id", delivery.OperationID,
-			"job_id", delivery.RiverJobID, "attempt", delivery.Attempt, "execution_epoch", delivery.ExecutionEpoch, "stage", stage,
-			"reason", reason, "duration_ms", time.Since(started).Milliseconds())
+		// Once admitted, no wait is taking place. The next step could be a
+		// different admission check, so don't assume we're on the wire yet.
+		failed := Stage("")
+		if err != nil {
+			failed = stage
+		}
+		replaceStage(current, "", failed)
+		logStage(ctx, delivery, stage, reason, started, 0)
 	}
 }
 
 // MarkStageForDelivery opens tracking once the delivery owns this execution.
 func MarkStageForDelivery(delivery Delivery, stage Stage) {
-	if !delivery.valid() || stage == "" {
+	if !delivery.valid() {
 		return
 	}
-	if _, exists := states.LoadOrStore(delivery, Snapshot{Stage: stage, Delivery: delivery}); !exists {
+	executions.LoadOrStore(delivery, &atomic.Pointer[executionScope]{})
+	if _, exists := states.LoadOrStore(delivery, &Snapshot{Stage: stage, Delivery: delivery, started: time.Now()}); !exists && stage != "" {
 		notifyChange()
 	}
 }
@@ -152,27 +166,40 @@ func MarkDeferredRetry(ctx context.Context, until time.Time) {
 		return
 	}
 	retryAt := until
-	mark(delivery, StageDeferredRetry, &retryAt)
+	mark(ctx, delivery, StageDeferredRetry, &retryAt)
 }
 
-func mark(delivery Delivery, stage Stage, retryAt *time.Time) {
+func mark(ctx context.Context, delivery Delivery, stage Stage, retryAt *time.Time) *Snapshot {
 	if !delivery.valid() || stage == "" {
-		return
+		return nil
 	}
 	for {
 		current, ok := states.Load(delivery)
 		if !ok {
 			// A late HTTP callback must not recreate a completed delivery.
-			return
+			return nil
 		}
-		existing := current.(Snapshot)
-		if existing.Stage == stage && sameRetryAt(existing.RetryAt, retryAt) {
-			return
+		existing := current.(*Snapshot)
+		next := &Snapshot{Stage: stage, Delivery: delivery, RetryAt: retryAt, started: time.Now()}
+		if existing.Stage == stage && isLocalStage(stage) {
+			return existing // Keep measuring across successive reads or parser steps.
 		}
-		if states.CompareAndSwap(delivery, existing, Snapshot{Stage: stage, Delivery: delivery, RetryAt: retryAt}) {
-			notifyChange()
-			return
+		if states.CompareAndSwap(delivery, existing, next) {
+			if existing.Stage != stage || !sameRetryAt(existing.RetryAt, retryAt) {
+				logLocalStageEnd(ctx, existing)
+				notifyChange()
+			}
+			return next
 		}
+	}
+}
+
+// replaceStage is used by completion callbacks. They may only update the
+// stage they opened, not a later request or an attempt that has completed.
+func replaceStage(current *Snapshot, stage, failedStage Stage) {
+	if current != nil && states.CompareAndSwap(current.Delivery, current,
+		&Snapshot{Stage: stage, Delivery: current.Delivery, started: time.Now(), failedStage: failedStage}) {
+		notifyChange()
 	}
 }
 
@@ -189,8 +216,8 @@ func Current(delivery Delivery) (Snapshot, bool) {
 	if !ok {
 		return Snapshot{}, false
 	}
-	snapshot, ok := value.(Snapshot)
-	return snapshot, ok
+	snapshot := value.(*Snapshot)
+	return *snapshot, snapshot.Stage != ""
 }
 
 // CurrentStage reports just the current stage of one delivery.
@@ -199,69 +226,160 @@ func CurrentStage(delivery Delivery) (Stage, bool) {
 	return snapshot.Stage, ok
 }
 
+// FailedStage attributes the failure without presenting the step as active.
+// It applies only until another stage starts.
+func FailedStage(ctx context.Context) Stage {
+	if delivery, ok := DeliveryFromContext(ctx); ok {
+		snapshot, _ := Current(delivery)
+		return snapshot.failedStage
+	}
+	return ""
+}
+
 // ClearDelivery drops the operation stage only when the caller still owns it.
 func ClearDelivery(delivery Delivery) {
 	if !delivery.valid() {
 		return
 	}
-	if _, loaded := states.LoadAndDelete(delivery); loaded {
+	activeExecution := false
+	if execution, ok := executions.LoadAndDelete(delivery); ok {
+		activeExecution = execution.(*atomic.Pointer[executionScope]).Swap(nil) != nil
+	}
+	activeProvider := false
+	if value, loaded := states.LoadAndDelete(delivery); loaded && value.(*Snapshot).Stage != "" {
+		logLocalStageEnd(context.Background(), value.(*Snapshot))
+		activeProvider = true
+	}
+	if activeProvider || activeExecution {
 		notifyChange()
 	}
 }
 
 type observingTransport struct {
-	base http.RoundTripper
+	base        http.RoundTripper
+	logExchange bool
 }
 
 // ObserveTransport wraps the innermost transport of a provider client. Marking
 // here means pool admission, pacing and rate limiting have already completed.
 func ObserveTransport(base http.RoundTripper) http.RoundTripper {
+	return observeTransport(base, true)
+}
+
+// ObserveTransportStages is for transports that emit their own HTTP timings.
+func ObserveTransportStages(base http.RoundTripper) http.RoundTripper {
+	return observeTransport(base, false)
+}
+
+func observeTransport(base http.RoundTripper, logExchange bool) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return observingTransport{base: base}
+	return observingTransport{base: base, logExchange: logExchange}
 }
 
 func (transport observingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	delivery, tracked := DeliveryFromContext(request.Context())
+	ctx := request.Context()
+	delivery, tracked := DeliveryFromContext(ctx)
 	if !tracked {
 		return transport.base.RoundTrip(request)
 	}
-	mark(delivery, StageHTTPRequest, nil)
+	started := time.Now()
+	current := mark(ctx, delivery, StageHTTPRequest, nil)
 	response, err := transport.base.RoundTrip(request)
-	if response == nil {
+	status := 0
+	if response != nil {
+		status = response.StatusCode
+	}
+	complete := func(err error) {
+		if transport.logExchange {
+			logStage(ctx, delivery, StageHTTPRequest, exchangeReason(status, err), started, status)
+		}
+		if err == nil {
+			replaceStage(current, StageProcessingResponse, "")
+		} else {
+			replaceStage(current, "", StageHTTPRequest)
+		}
+	}
+	if response == nil || err != nil {
+		complete(err)
 		return response, err
 	}
 	if response.Body == nil {
-		mark(delivery, StageProcessingResponse, nil)
+		complete(nil)
 		return response, err
 	}
-	response.Body = &observingBody{ReadCloser: response.Body, delivery: delivery}
+	response.Body = &observingBody{ReadCloser: response.Body, finish: complete}
 	return response, err
+}
+
+func exchangeReason(status int, err error) string {
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "http_deadline"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case err != nil:
+		return "network_failure"
+	case status >= http.StatusBadRequest:
+		return "http_status"
+	default:
+		return "http_complete"
+	}
+}
+
+func logStage(ctx context.Context, delivery Delivery, stage Stage, reason string, started time.Time, status int) {
+	logStageAt(ctx, slog.LevelDebug, delivery, stage, reason, started, status)
+}
+
+func logStageAt(ctx context.Context, level slog.Level, delivery Delivery, stage Stage, reason string, started time.Time, status int) {
+	attrs := []any{"job_id", delivery.RiverJobID, "attempt", delivery.Attempt, "stage", stage,
+		"reason", reason, "duration_ms", time.Since(started).Milliseconds()}
+	if delivery.OperationID != uuid.Nil {
+		attrs = append(attrs, "operation_id", delivery.OperationID, "execution_epoch", delivery.ExecutionEpoch)
+	}
+	if !delivery.AttemptedAt.IsZero() {
+		attrs = append(attrs, "attempted_at", delivery.AttemptedAt)
+	}
+	if status != 0 {
+		attrs = append(attrs, "http_status", status)
+	}
+	slog.Log(ctx, level, "background stage ended", attrs...)
+}
+
+func isLocalStage(stage Stage) bool {
+	return stage == StageReadingCache || stage == StageProcessingResponse || stage == StageSavingResult
+}
+
+func logLocalStageEnd(ctx context.Context, snapshot *Snapshot) {
+	if isLocalStage(snapshot.Stage) {
+		logStage(ctx, snapshot.Delivery, snapshot.Stage, "stage_ended", snapshot.started, 0)
+	}
 }
 
 // observingBody reports response processing as soon as this response is
 // consumed, so a following page or request is not mistaken for the current one.
 type observingBody struct {
 	io.ReadCloser
-	delivery Delivery
-	once     sync.Once
+	finish func(error)
+	once   sync.Once
 }
 
 func (body *observingBody) Read(data []byte) (int, error) {
 	count, err := body.ReadCloser.Read(data)
 	if err != nil {
-		body.complete()
+		cause := err
+		if errors.Is(err, io.EOF) {
+			cause = nil
+		}
+		body.once.Do(func() { body.finish(cause) })
 	}
 	return count, err
 }
 
 func (body *observingBody) Close() error {
 	err := body.ReadCloser.Close()
-	body.complete()
+	body.once.Do(func() { body.finish(err) })
 	return err
-}
-
-func (body *observingBody) complete() {
-	body.once.Do(func() { mark(body.delivery, StageProcessingResponse, nil) })
 }

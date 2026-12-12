@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -60,7 +61,7 @@ func TestPublicationExecutorRejectsStaleResultAfterPreparation(t *testing.T) {
 	if err == nil {
 		t.Fatal("stale publication delivery unexpectedly succeeded")
 	}
-	if !strings.Contains(err.Error(), "current generation changed before installation") {
+	if !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 		t.Fatalf("stale publication delivery failed before its late currentness check: %v", err)
 	}
 	if resultCurrentCalls != 1 {

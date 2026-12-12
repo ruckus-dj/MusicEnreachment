@@ -36,11 +36,27 @@ func (repository *IncomingMatchCandidateRepository) ApplyCurrentMatchingEvaluati
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply matching evaluation: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("apply matching evaluation: lock source mutation gate: %w", err)
+		if err := lockMatchingApplySources(ctx, tx, groupID, expectedEvaluationRevision); err != nil {
+			return err
 		}
 		return repository.applyCurrentMatchingEvaluationTx(ctx, tx, groupID, expectedEvaluationRevision)
 	})
+}
+
+// A split mutates the shared grouping projection. Decide its lock strength
+// before taking any grouping lock; upgrading later can deadlock two applies.
+// The evaluation revision is checked again by the apply itself.
+func lockMatchingApplySources(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string) error {
+	header, err := readIncomingMatchEvaluationHeader(ctx, tx, groupID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	split := false
+	if err == nil && header.EvaluationRevision == revision && currentMatchingApplyMode(header.ResultKind) {
+		decision, _, err := currentAutomaticApplyDecision(header)
+		split = err == nil && decision.SplitLeftovers
+	}
+	return lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, split)
 }
 
 func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluationTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, expectedEvaluationRevision string) error {
@@ -265,20 +281,38 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply matching operation: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("apply matching operation: lock source mutations: %w", err)
+		var observed Operation
+		if err := tx.NewSelect().Model(&observed).Where("id = ?", operationID).Scan(ctx); err != nil {
+			return err
+		}
+		if !matchingApplyOwnsDelivery(&observed, riverJobID, executionEpoch) {
+			return nil
+		}
+		intent, err := decodeCurrentArtistApplyIntent(observed.InputSnapshot, operationID)
+		if err != nil {
+			return err
+		}
+		if err := lockMatchingApplySources(ctx, tx, intent.GroupID, intent.EvaluationRevision); err != nil {
+			return err
 		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
 		if err != nil {
 			return err
 		}
-		if operation.Kind != MatchingApplyOperationKind || operation.RiverJobID == nil || *operation.RiverJobID != riverJobID || operation.ProviderExecutionEpoch != executionEpoch || operation.ProviderDeliveryClaimedAt == nil || operation.ProviderDeliveryClaimedAt.Before(time.Now().UTC().Add(-5*time.Minute)) || (operation.State != "queued" && operation.State != "running") {
+		if !matchingApplyOwnsDelivery(operation, riverJobID, executionEpoch) || !bytes.Equal(observed.InputSnapshot, operation.InputSnapshot) {
 			return nil
 		}
 		changed, err = repository.applyCurrentArtistOperationTx(ctx, tx, operation, riverJobID)
 		return err
 	})
 	return changed, err
+}
+
+func matchingApplyOwnsDelivery(operation *Operation, riverJobID, executionEpoch int64) bool {
+	return operation.Kind == MatchingApplyOperationKind && operation.RiverJobID != nil && *operation.RiverJobID == riverJobID &&
+		operation.ProviderExecutionEpoch == executionEpoch && operation.ProviderDeliveryClaimedAt != nil &&
+		!operation.ProviderDeliveryClaimedAt.Before(time.Now().UTC().Add(-5*time.Minute)) &&
+		(operation.State == "queued" || operation.State == "running")
 }
 
 type persistedMatchingDecision struct {
@@ -363,14 +397,14 @@ func decodePersistedMatchingDecision(evidence json.RawMessage) (persistedMatchin
 // applyPersistedMatchingDecision materializes one persisted unique decision and
 // returns the release positions whose publication inputs it changed.
 func applyPersistedMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, capturedMetadata ...map[uuid.UUID]capturedMatchingSourceMetadata) ([]uuid.UUID, error) {
-	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, policy, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int) error {
+	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, policy, nil, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int) error {
 		return attachMatchingDecisionSources(ctx, tx, member, localTrackID, policy, capturedMetadata)
 	})
 }
 
 type matchingPositionMaterialized func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int) error
 
-func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, onPosition matchingPositionMaterialized) ([]uuid.UUID, error) {
+func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, onRelease func(uuid.UUID, bool) error, onPosition matchingPositionMaterialized) ([]uuid.UUID, error) {
 	if len(decision.Assignments) != len(group.Members) {
 		return nil, fmt.Errorf("apply matching evaluation: assignments do not cover every group member")
 	}
@@ -409,6 +443,11 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 	localReleaseID, releaseCreated, err := ensureAutomaticLocalRelease(ctx, tx, fence.ProviderID, releaseID, releaseTitle, policy)
 	if err != nil {
 		return nil, err
+	}
+	if onRelease != nil {
+		if err := onRelease(localReleaseID, releaseCreated); err != nil {
+			return nil, err
+		}
 	}
 	if releaseCreated {
 		if err := writeAutomaticMetadata(ctx, tx, "local_release", localReleaseID, "title", releaseKey, fence.ProviderSourceID, fence.ProviderID, fence.AcceptedProjectionRevision, json.RawMessage(releaseEvidence)); err != nil {
@@ -1547,7 +1586,7 @@ func settleMatchingApplyOperation(operation *Operation, outcome string) {
 	}
 }
 
-func ensureManualLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title string) (uuid.UUID, bool, error) {
+func ensureManualLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title string, lockedParents ...map[uuid.UUID]struct{}) (uuid.UUID, bool, error) {
 	var err error
 	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
 	if err != nil {
@@ -1556,6 +1595,11 @@ func ensureManualLocalRecording(ctx context.Context, tx bun.Tx, providerID, prov
 	var localID uuid.UUID
 	err = tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID)
 	if err == nil {
+		if len(lockedParents) != 0 {
+			if _, locked := lockedParents[0][localID]; !locked {
+				return uuid.Nil, false, ErrLibraryReleaseCreateProviderConflict
+			}
+		}
 		if err := ensureManualRecordingAuthority(ctx, tx, providerID, providerRecordingID, materializationAuthority{method: "manual"}); err != nil {
 			return uuid.Nil, false, err
 		}
@@ -1570,6 +1614,9 @@ func ensureManualLocalRecording(ctx context.Context, tx bun.Tx, providerID, prov
 	}
 	if _, err := tx.NewRaw(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,'manual',NULL)`, providerID, providerRecordingID, localID).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: map provider recording: %w", err)
+	}
+	if len(lockedParents) != 0 {
+		lockedParents[0][localID] = struct{}{}
 	}
 	return localID, true, nil
 }

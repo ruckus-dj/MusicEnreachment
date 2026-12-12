@@ -98,6 +98,12 @@ func (repository *audioUpgradeCrashRepository) CommitPublicationResult(context.C
 	return false, nil
 }
 
+func (repository *audioUpgradeCrashRepository) FinishOrdinaryPublicationInstall(
+	ctx context.Context, guard persistence.PublicationDeliveryGuard, _ uuid.UUID,
+) (bool, error) {
+	return repository.CommitPublicationResult(ctx, guard, persistence.PublicationResult{})
+}
+
 func TestAudioUpgradePublicationCrashChild(t *testing.T) {
 	selected := false
 	for _, argument := range os.Args {
@@ -524,6 +530,40 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			if frozen.Audio == nil || frozen.Audio.MediaVariantID != higherVariantID || frozen.AudioUpgrade == nil || len(frozen.AudioUpgrade.Current.ArtworkInventory) != 2 {
 				t.Fatalf("reconciliation froze unexpected source/CURRENT witness: %+v", frozen)
 			}
+			// A repeated request arriving while the upgrade is queued must survive
+			// without starting another preparation for this position.
+			if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				return repository.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{positionID}, []string{"audio"})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := reconciliationService.ApplyPendingPublicationChanges(ctx, epoch, positionID); err != nil {
+				t.Fatalf("recheck queued upgrade: %v", err)
+			}
+			var retainedAttempt uuid.UUID
+			if err := db.NewRaw(`SELECT operation_id FROM track_publication_attempt WHERE position_id=?`, positionID).Scan(ctx, &retainedAttempt); err != nil || retainedAttempt != upgradeAttempt.OperationID {
+				t.Fatalf("queued upgrade replaced or duplicated: %v, %v", retainedAttempt, err)
+			}
+			// A new saved analysis result for the same source version can
+			// refine source-only encoder tags without changing the grant.
+			const freshEncoder = "Reanalysed source after the upgrade was admitted"
+			freshMetadata := uuid.New()
+			if _, err := db.ExecContext(ctx, `INSERT INTO media_metadata_result
+				(id,observed_tags,provenance,properties,observed_at,winning_result_id,applied_operation_id)
+				SELECT ?,jsonb_set(observed_tags,'{ENCODEDBY}',jsonb_build_array(?::text)),provenance,properties,now(),?,applied_operation_id
+				FROM media_metadata_result WHERE id=?`, freshMetadata, freshEncoder, freshMetadata, metadataResultID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_metadata_result_id=? WHERE work_id=? AND step='metadata'`,
+				freshMetadata, higherWorkID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=? WHERE track_id=? AND media_variant_id=?`,
+				freshMetadata, fixtureTrackID, higherVariantID); err != nil {
+				t.Fatal(err)
+			}
+			upgradedTags := cloneTagMap(expectedTags)
+			upgradedTags["ENCODEDBY"] = []string{freshEncoder}
 			upgradeOperation := upgradeAttempt.OperationID
 			upgradeOp, err := repository.GetOperation(ctx, upgradeOperation)
 			if err != nil || upgradeOp == nil || upgradeOp.RiverJobID == nil {
@@ -546,6 +586,14 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			if callbacks.AudioTranscodes == 0 || callbacks.MetadataWrites == 0 {
 				t.Fatalf("crash boundary did not exercise preparation callbacks: %+v", callbacks)
 			}
+			projected, err := repository.ReadPublicationAttempt(ctx, upgradeOperation)
+			if err != nil || projected == nil || projected.ExecutionStart == nil || projected.ExecutionStart.NativeResult == nil ||
+				projected.ExecutionStart.Inputs.Audio == nil ||
+				projected.ExecutionStart.Inputs.Audio.AnalysedMetadata == nil ||
+				projected.ExecutionStart.Inputs.Audio.AnalysedMetadata.MetadataResultID != freshMetadata ||
+				projected.ExecutionStart.Inputs.Audio.MediaVariantID != higherVariantID {
+				t.Fatalf("upgrade receipt did not pin the latest evidence for the same admitted source: %+v, %v", projected, err)
+			}
 			callbacksBeforeRecovery := callbacks
 			var executionState string
 			var executionBoot uuid.UUID
@@ -554,7 +602,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			}
 			interruptedTarget := filepath.Join(output, filepath.FromSlash(target))
 			installedBeforeRecovery, err := (metadata.Reader{}).Read(ctx, interruptedTarget, metadata.ReadRequest{CoverInspection: true})
-			if err != nil || !reflect.DeepEqual(installedBeforeRecovery.Tags, expectedTags) {
+			if err != nil || !reflect.DeepEqual(installedBeforeRecovery.Tags, upgradedTags) {
 				t.Fatalf("interrupted automatic-upgrade target = %#v, %v; want complete CURRENT tags", installedBeforeRecovery.Tags, err)
 			}
 			interruptedInfo, err := os.Stat(interruptedTarget)
@@ -574,6 +622,13 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			}
 			if err := os.Remove(upgradeSource); err != nil {
 				t.Fatalf("make frozen automatic-upgrade source unavailable: %v", err)
+			}
+			association := projected.ExecutionStart.Inputs.Audio.ApprovedAssociationID
+			if association == nil {
+				t.Fatal("automatic upgrade did not retain the approved association")
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=false WHERE id=?`, *association); err != nil {
+				t.Fatal(err)
 			}
 			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2,attempted_at=now() WHERE id=?`, upgradeJob); err != nil {
 				t.Fatal(err)
@@ -604,6 +659,9 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			if err := os.Chtimes(upgradeSource, originalHigherModTime, originalHigherModTime); err != nil {
 				t.Fatalf("restore higher-quality source observation for subsequent scenario: %v", err)
 			}
+			if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=true WHERE id=?`, *association); err != nil {
+				t.Fatal(err)
+			}
 			committedGeneration = upgradeAttempt.CandidateGeneration
 			currentContext, err := repository.ReadLibraryPublicationContext(ctx, fixtureReleaseID, positionID)
 			if err != nil || currentContext == nil || currentContext.Current == nil || currentContext.Current.Record.Generation != committedGeneration {
@@ -620,8 +678,8 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				t.Fatalf("audio upgrade changed target path %q to %q", target, currentContext.Current.Record.RelativePath)
 			}
 			finalCapture, err := (metadata.Reader{}).Read(ctx, installed, metadata.ReadRequest{CoverInspection: true, LimitSourceCover: false})
-			if err != nil || !reflect.DeepEqual(finalCapture.Tags, expectedTags) {
-				t.Fatalf("upgraded publication tags/lyrics = %#v, want %#v (err=%v)", finalCapture.Tags, expectedTags, err)
+			if err != nil || !reflect.DeepEqual(finalCapture.Tags, upgradedTags) {
+				t.Fatalf("upgraded publication tags/lyrics = %#v, want %#v (err=%v)", finalCapture.Tags, upgradedTags, err)
 			}
 			finalArtwork, err := metadata.ReadArtworkSnapshot(ctx, installed)
 			if err != nil || !sameArtworkSnapshot(finalArtwork, expectedArtwork) {
@@ -728,6 +786,20 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			var cleanupCount int
 			if err := db.NewRaw(`SELECT count(*) FROM obsolete_publication_output_cleanup WHERE position_id=? AND relative_path=? AND generation=?`, positionID, oldCurrent.Record.RelativePath, committedGeneration).Scan(ctx, &cleanupCount); err != nil || cleanupCount != 1 {
 				t.Fatalf("old CURRENT cleanup authority count=%d err=%v", cleanupCount, err)
+			}
+
+			if pending, err := repository.ReadPendingPublicationUpdate(ctx, epoch, positionID); err != nil || pending == nil {
+				t.Fatalf("queued follow-up did not survive installation: %+v, %v", pending, err)
+			}
+			if err := reconciliationService.ApplyPendingPublicationChanges(ctx, epoch, positionID); err != nil {
+				t.Fatalf("recheck installed audio: %v", err)
+			}
+			var duplicates int
+			if err := db.NewRaw(`SELECT count(*) FROM track_publication_attempt WHERE position_id=?`, positionID).Scan(ctx, &duplicates); err != nil || duplicates != 0 {
+				t.Fatalf("already-installed audio prepared again: attempts=%d, error=%v", duplicates, err)
+			}
+			if pending, err := repository.ReadPendingPublicationUpdate(ctx, epoch, positionID); err != nil || pending != nil {
+				t.Fatalf("satisfied audio follow-up was not acknowledged: %+v, %v", pending, err)
 			}
 
 			// A manual matching result is a separate authority from the
@@ -958,13 +1030,16 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			reopenedRepository.SetRiverInserter(inserter)
 			reopened := NewPublicationExecutor(reopenedRepository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).
 				WithPreparedCandidateInserter(inserter)
-			// Remove the native input without disturbing the exact frozen
-			// association, then also mark its inventory root unavailable.
+			// Make the input unavailable and remove its work/variant link after
+			// the rename. The exact association remains pinned by the hold.
 			offlinePath := receiptNative + ".offline"
 			if err := os.Rename(receiptNative, offlinePath); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := db.NewRaw(`UPDATE source_root SET status='unavailable',safe_error='source is offline' WHERE id=?`, rootID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.NewRaw(`DELETE FROM source_work_variant_identity WHERE work_id=? AND media_variant_id=?`, receiptWork, receiptVariant).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}
 			retryAttempt := installAttempt + 1
@@ -1004,10 +1079,13 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				t.Fatalf("receipt recovery mutated its installed artifact: %v", err)
 			}
 			settled, err := repository.ReadLibraryPublicationContext(ctx, fixtureReleaseID, positionID)
+			// The receipt's new source has no saved encoder descriptions;
+			// descriptions of the superseded source must not be copied.
+			wantReceiptTags := publication.ProjectAudioUpgradeTags(beforeReceipt.Metadata.Tags, nil, publication.AudioCodecCopy)
 			if err != nil || settled == nil || settled.Current == nil ||
 				settled.Current.Record.Generation == beforeReceipt.Record.Generation || settled.Current.Record.RelativePath != expectedRelative ||
 				publication.CompareQuality(audioUpgradeQualityCandidate(settled.Current.Audio.Facts), audioUpgradeQualityCandidate(beforeReceipt.Audio.Facts)) != publication.QualityBetter ||
-				!reflect.DeepEqual(settled.Current.Metadata.Tags, beforeReceipt.Metadata.Tags) || !reflect.DeepEqual(settled.Current.Assets, beforeReceipt.Assets) {
+				!reflect.DeepEqual(settled.Current.Metadata.Tags, wantReceiptTags) || !reflect.DeepEqual(settled.Current.Assets, beforeReceipt.Assets) {
 				t.Fatalf("settled confirmed upgrade must retain CURRENT metadata and improve audio: %+v, %v", settled, err)
 			}
 			var ownership persistence.PublicationCurrentOwnership
@@ -1046,6 +1124,9 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			var held bool
 			if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_source_hold WHERE operation_id=?)`, op).Scan(ctx, &held); err != nil || held {
 				t.Fatalf("settled receipt retained its source hold: %v, %v", held, err)
+			}
+			if _, err := db.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, receiptWork, receiptVariant).Exec(ctx); err != nil {
+				t.Fatal(err)
 			}
 			unchanged, err := republishService.PreviewFromMatchingReceipt(ctx, fixtureReleaseID, positionID, *receipt, nil)
 			if err != nil || unchanged.ConfirmationCapability == nil || unchanged.ConfirmationCapability.Status != "unchanged" {

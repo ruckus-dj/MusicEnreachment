@@ -186,9 +186,25 @@ export const OperationResponseDeliveryReason = {
   cancelled: 'cancelled',
   deadline_exceeded: 'deadline_exceeded',
   database_error: 'database_error',
+  database_contention: 'database_contention',
   filesystem_error: 'filesystem_error',
   network_error: 'network_error',
   worker_panic: 'worker_panic',
+  provider_cooldown: 'provider_cooldown',
+  provider_unavailable: 'provider_unavailable',
+  admission_deadline: 'admission_deadline',
+  http_slot_deadline: 'http_slot_deadline',
+  rate_limit_deadline: 'rate_limit_deadline',
+  http_deadline: 'http_deadline',
+  http_status: 'http_status',
+  inputs_changed: 'inputs_changed',
+  resource_busy: 'resource_busy',
+  dependency_pending: 'dependency_pending',
+  provider_result_missing: 'provider_result_missing',
+  provider_result_replaced: 'provider_result_replaced',
+  invalid_response: 'invalid_response',
+  empty_response: 'empty_response',
+  retry_window_expired: 'retry_window_expired',
   reason_unknown: 'reason_unknown',
 } as const;
 
@@ -225,6 +241,12 @@ export interface OperationResponse {
   /** @nullable */
   cleanup_results?: SourceAnalysisArtifactCleanupItemResult[] | null;
   created_at: string;
+  /**
+     * HTTP status of the current delivery's recorded HTTP failure, if known. Only populated by the current list.
+     * @minimum 100
+     * @maximum 599
+     */
+  delivery_http_status?: number;
   /** Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry. */
   delivery_reason?: OperationResponseDeliveryReason;
   /** Current list presentation and filter state, not the durable operation state. */
@@ -2278,6 +2300,7 @@ export interface OperationsPipelineArtworkFailure {
 }
 
 export interface OperationsPipelineRunning {
+  execution_stage?: string;
   kind: string;
   operation_id?: string;
   provider_state?: string;
@@ -2290,6 +2313,20 @@ export interface OperationsPipelinePool {
   ready: number;
   /** @nullable */
   running: OperationsPipelineRunning[] | null;
+}
+
+export interface OperationsPipelineDeliveryFailure {
+  attempt: number;
+  /**
+     * @minimum 100
+     * @maximum 599
+     */
+  delivery_http_status?: number;
+  delivery_reason: string;
+  finished_at: string;
+  job_id: number;
+  kind: string;
+  queue: string;
 }
 
 export type OperationsPipelineLyricsFailureReason = typeof OperationsPipelineLyricsFailureReason[keyof typeof OperationsPipelineLyricsFailureReason];
@@ -2360,6 +2397,20 @@ export interface OperationsPipelineRun {
   target?: string;
 }
 
+export interface OperationsPipelineScheduledRetry {
+  attempt: number;
+  /**
+     * @minimum 100
+     * @maximum 599
+     */
+  delivery_http_status?: number;
+  delivery_reason: string;
+  job_id: number;
+  kind: string;
+  queue: string;
+  retry_scheduled_at: string;
+}
+
 export interface OperationsPipelineSubprocesses {
   busy: number;
   limit: number;
@@ -2375,8 +2426,20 @@ export interface OperationsPipelineBody {
   automatic_publication_outcomes?: AutomaticPublicationOutcome[] | null;
   /** @nullable */
   pools: OperationsPipelinePool[] | null;
+  /**
+     * Recent settled delivery failures not already represented by a current operation row.
+     * @maxItems 50
+     * @nullable
+     */
+  recent_delivery_failures?: OperationsPipelineDeliveryFailure[] | null;
   /** @nullable */
   runs: OperationsPipelineRun[] | null;
+  /**
+     * Committed retries not already represented by a current operation row.
+     * @maxItems 50
+     * @nullable
+     */
+  scheduled_retries?: OperationsPipelineScheduledRetry[] | null;
   subprocesses: OperationsPipelineSubprocesses;
 }
 

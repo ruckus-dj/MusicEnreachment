@@ -100,6 +100,13 @@ func TestBaselineRollbackRefusesRetainedDeliveryEvidence(t *testing.T) {
 			query: `INSERT INTO library_artwork_delivery(river_job_id,job_kind,job_args,priority)
 				VALUES (1,'library_artist_photo_v1','{}',1)`,
 		},
+		{
+			table: "provider_artist_card_delivery",
+			query: `WITH s AS (INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
+					SELECT gen_random_uuid(),id,'fixture','https://example.test','fixture' FROM provider WHERE code='local' RETURNING id)
+				INSERT INTO provider_artist_card_delivery(river_job_id,provider_source_id,configuration_identity,artist_mbid)
+				SELECT 1,id,'fixture',gen_random_uuid() FROM s`,
+		},
 	} {
 		t.Run(test.table, func(t *testing.T) {
 			t.Parallel()

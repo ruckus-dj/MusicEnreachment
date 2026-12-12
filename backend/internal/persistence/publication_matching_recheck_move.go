@@ -124,8 +124,11 @@ func admitMatchingRecheckMoveTx(
 	if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, move.destination).Scan(ctx, &releaseID); err != nil {
 		return fmt.Errorf("read matching move destination release: %w", err)
 	}
+	if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, releaseID, true, move.destination); err != nil {
+		return fmt.Errorf("guard matching move publication inputs: %w", err)
+	}
 	var contextSnapshot *LibraryFirstPublicationContext
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, move.destination, &contextSnapshot); err != nil {
+	if err := readGuardedFirstPublicationContext(ctx, tx, releaseID, move.destination, &contextSnapshot); err != nil {
 		return fmt.Errorf("read matching move publication context: %w", err)
 	}
 	if contextSnapshot == nil || contextSnapshot.Library == nil || contextSnapshot.Library.ActiveEpoch != previous.Epoch ||

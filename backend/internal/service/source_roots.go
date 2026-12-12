@@ -96,7 +96,7 @@ type SourceRoots struct {
 }
 
 type sourceArtifactRootCleaner interface {
-	RemoveRegistered(context.Context, string, string) (sourcefs.CleanupOutcome, error)
+	RemoveRegisteredWitness(context.Context, string, string, *sourcefs.StagedFileWitness) (sourcefs.CleanupOutcome, error)
 }
 
 func NewSourceRoots(repository SourceRootRepository, managedPaths ManagedPathsReader) *SourceRoots {
@@ -227,7 +227,7 @@ func (s *SourceRoots) Delete(ctx context.Context, id uuid.UUID, confirmedPath st
 			return fmt.Errorf("work directory is unavailable for staged artifact cleanup")
 		}
 		for _, artifact := range artifacts {
-			if _, err := s.cleaner.RemoveRegistered(ctx, workRoot, artifact.RelativeOutputPath); err != nil {
+			if _, err := s.cleaner.RemoveRegisteredWitness(ctx, workRoot, artifact.RelativeOutputPath, artifact.FileWitness); err != nil {
 				return fmt.Errorf("remove registered staged analysis artifact %s: %w", artifact.ID, err)
 			}
 		}

@@ -87,6 +87,7 @@ type PublicationAutomaticLyricsRetryInput struct {
 // PublicationAudioInput identifies the source file and verified audio result
 // selected at admission. No codec classification is inferred from the path.
 type PublicationAudioInput struct {
+	ApprovedAssociationID *uuid.UUID                   `json:"approved_association_id,omitempty"`
 	WorkID                uuid.UUID                    `json:"work_id"`
 	RootID                uuid.UUID                    `json:"root_id"`
 	LocationID            uuid.UUID                    `json:"location_id"`
@@ -366,6 +367,9 @@ func (input PublicationInputs) SupportsExecution() bool {
 }
 
 func (input PublicationAudioInput) Validate() error {
+	if input.ApprovedAssociationID != nil && *input.ApprovedAssociationID == uuid.Nil {
+		return errors.New("approved publication source association must not be empty")
+	}
 	if input.WorkID == uuid.Nil || input.RootID == uuid.Nil || input.LocationID == uuid.Nil || input.MediaVariantID == uuid.Nil || input.ProbeResultID == uuid.Nil {
 		return fmt.Errorf("work, root, location, canonical media variant and probe result selectors are required")
 	}
@@ -476,6 +480,10 @@ func (input PublicationInputs) Clone() PublicationInputs {
 	clone.Tools = append([]SourceAnalysisToolSelection(nil), input.Tools...)
 	if input.Audio != nil {
 		audio := *input.Audio
+		if input.Audio.ApprovedAssociationID != nil {
+			association := *input.Audio.ApprovedAssociationID
+			audio.ApprovedAssociationID = &association
+		}
 		audio.AudioFacts = clonePersistedAudioFacts(audio.AudioFacts)
 		audio.AnalysedMetadata = clonePublicationAnalysedMetadata(audio.AnalysedMetadata)
 		clone.Audio = &audio

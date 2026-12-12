@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 var requestPool = providerpool.New(1, 0)
@@ -129,7 +130,7 @@ func newClient(client *http.Client, endpoint, testHost string) *Client {
 		clone := *client
 		client = &clone
 	}
-	client.Transport = requestPool.Transport(client.Transport)
+	client.Transport = requestPool.Transport(provideractivity.ObserveTransport(client.Transport))
 	previousRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || !allowedRedirect(req.URL, testHost) {
@@ -176,30 +177,33 @@ func (c *Client) ListImages(ctx context.Context, releaseMBID string) ([]Image, e
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusNotFound {
 		if !definitiveNotFound(request, response) {
-			return nil, errors.New("cover art listing not found after redirect")
+			return nil, provideractivity.HTTPStatusError{Description: "redirected cover art listing returned status", Status: response.StatusCode}
 		}
 		return []Image{}, nil
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("cover art provider returned status %d", response.StatusCode)
+		return nil, provideractivity.HTTPStatusError{Description: "cover art provider returned status", Status: response.StatusCode}
 	}
 	mime := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
 	if mime != "application/json" {
-		return nil, errors.New("cover art provider returned an unsupported listing type")
+		return nil, provideractivity.ResponseFailure{Code: "invalid_response", Message: "cover art provider returned an unsupported listing type"}
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxReleaseListingBytes+1))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, errors.New("read cover art release listing")
+		return nil, provideractivity.ResponseFailure{Code: "network_error", Message: "read cover art release listing"}
 	}
 	if len(raw) > maxReleaseListingBytes {
 		return nil, errors.New("cover art release listing is too large")
 	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, provideractivity.ResponseFailure{Code: "empty_response", Message: "cover art release listing is empty"}
+	}
 	var listing releaseListing
 	if err := json.Unmarshal(raw, &listing); err != nil {
-		return nil, errors.New("invalid cover art release listing")
+		return nil, provideractivity.ResponseFailure{Code: "invalid_response", Message: "invalid cover art release listing"}
 	}
 	if listing.Images == nil {
 		return nil, errors.New("cover art release listing is missing images")
@@ -442,9 +446,9 @@ func (c *Client) downloadAttempt(
 			_ = discardResume(ctx, options, resume.ImageID, resume.MIME)
 			return Result{}, errResumeRejected
 		}
-		return Result{}, fmt.Errorf("cover art provider returned status %d", response.StatusCode)
+		return Result{}, provideractivity.HTTPStatusError{Description: "cover art provider returned status", Status: response.StatusCode}
 	default:
-		return Result{}, fmt.Errorf("cover art provider returned status %d", response.StatusCode)
+		return Result{}, provideractivity.HTTPStatusError{Description: "cover art provider returned status", Status: response.StatusCode}
 	}
 }
 

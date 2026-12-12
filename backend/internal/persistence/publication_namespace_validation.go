@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/uptrace/bun"
@@ -58,6 +59,8 @@ func validatePublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt 
 	for parent := parentPath(targetCanonicalKey); parent != ""; parent = parentPath(parent) {
 		keys = append(keys, parent)
 	}
+	// Match namespace admission and retirement: ancestors before the leaf.
+	slices.Reverse(keys)
 	for _, key := range keys {
 		var node *PublicationNamespaceNode
 		for _, n := range manifest.Nodes {
@@ -109,12 +112,11 @@ func validatePublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt 
 		if node.NodeKind == "file" && claim.DirectoryScopeKey != nil {
 			return sql.ErrNoRows
 		}
-		var reserved bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_namespace_reservation WHERE namespace_claim_id=? AND position_id=? AND generation=?)`, claim.ID, attempt.PositionID, attempt.CandidateGeneration).Scan(ctx, &reserved); err != nil {
+		var reserved int
+		if err := tx.NewRaw(`SELECT 1 FROM publication_namespace_reservation
+			WHERE namespace_claim_id=? AND position_id=? AND generation=? FOR SHARE`,
+			claim.ID, attempt.PositionID, attempt.CandidateGeneration).Scan(ctx, &reserved); err != nil {
 			return err
-		}
-		if !reserved {
-			return sql.ErrNoRows
 		}
 	}
 	return nil

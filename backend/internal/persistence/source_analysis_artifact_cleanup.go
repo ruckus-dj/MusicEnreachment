@@ -309,38 +309,50 @@ func (repository *SetupManagerRepository) RunSourceAnalysisArtifactCleanupDelive
 
 func finishCleanupOperation(ctx context.Context, session *OutputAdmissionSession, fence SourceAnalysisArtifactCleanupFence) error {
 	return session.RunInTx(ctx, func(tx *sql.Tx) error {
-		var total, claimed, failures int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE state='claimed'),count(*) FILTER (WHERE state='failed')
-			FROM source_analysis_artifact_cleanup_item WHERE operation_id=$1 AND operation_attempt=$2 AND job_id=$3`,
-			fence.OperationID, fence.OperationAttempt, fence.JobID).Scan(&total, &claimed, &failures); err != nil {
-			return fmt.Errorf("read cleanup delivery outcomes: %w", err)
-		}
-		var snapshot []byte
-		if err := tx.QueryRowContext(ctx, `SELECT input_snapshot FROM operation
-			WHERE id=$1 AND kind=$2 AND state='running' AND attempt=$3 AND river_job_id=$4 FOR UPDATE`,
-			fence.OperationID, SourceAnalysisArtifactCleanupOperationKind, fence.OperationAttempt, fence.JobID).Scan(&snapshot); err != nil {
-			return fmt.Errorf("lock cleanup operation to finish: %w", err)
-		}
-		var value SourceAnalysisArtifactCleanupSnapshot
-		if err := json.Unmarshal(snapshot, &value); err != nil || len(value.ArtifactIDs) != total || claimed != 0 {
+		finished, err := finishCleanupOperationFromOutcomes(ctx, tx, fence)
+		if err == nil && !finished {
 			return fmt.Errorf("cleanup delivery does not have a complete durable outcome set")
 		}
-		state, safe := "succeeded", ""
-		if failures > 0 {
-			state, safe = "failed", "One or more staged analysis artifacts could not be cleaned up."
-		}
-		result, err := tx.ExecContext(ctx, `UPDATE operation SET state=$5,stage='finished',safe_error=NULLIF($6,''),finished_at=now(),updated_at=now()
-			WHERE id=$1 AND kind=$2 AND state='running' AND attempt=$3 AND river_job_id=$4`,
-			fence.OperationID, SourceAnalysisArtifactCleanupOperationKind, fence.OperationAttempt, fence.JobID, state, safe)
-		if err != nil {
-			return fmt.Errorf("finish cleanup operation: %w", err)
-		}
-		changed, err := result.RowsAffected()
-		if err != nil || changed != 1 {
-			return fmt.Errorf("finish cleanup operation: delivery fence is stale")
-		}
-		return nil
+		return err
 	})
+}
+
+// A committed outcome for every selected artifact is sufficient to finish an
+// interrupted delivery without reopening the managed directory.
+func finishCleanupOperationFromOutcomes(ctx context.Context, tx *sql.Tx, fence SourceAnalysisArtifactCleanupFence) (bool, error) {
+	var snapshot []byte
+	if err := tx.QueryRowContext(ctx, `SELECT input_snapshot FROM operation
+		WHERE id=$1 AND kind=$2 AND state='running' AND attempt=$3 AND river_job_id=$4 FOR UPDATE`,
+		fence.OperationID, SourceAnalysisArtifactCleanupOperationKind, fence.OperationAttempt, fence.JobID).Scan(&snapshot); err != nil {
+		return false, fmt.Errorf("lock cleanup operation to finish: %w", err)
+	}
+	ids, err := decodeCleanupArtifactIDs(snapshot)
+	if err != nil {
+		return false, err
+	}
+	var finished, failures int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state IN ('succeeded','failed')),count(*) FILTER (WHERE state='failed')
+		FROM source_analysis_artifact_cleanup_item WHERE operation_id=$1 AND operation_attempt=$2 AND job_id=$3
+		AND artifact_id=ANY($4::uuid[])`, fence.OperationID, fence.OperationAttempt, fence.JobID, uuidArray(ids)).Scan(&finished, &failures); err != nil {
+		return false, fmt.Errorf("read cleanup delivery outcomes: %w", err)
+	}
+	if len(ids) != finished {
+		return false, nil
+	}
+	state, safe := "succeeded", ""
+	if failures > 0 {
+		state, safe = "failed", "One or more staged analysis artifacts could not be cleaned up."
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE operation SET state=$5,stage='finished',safe_error=NULLIF($6,''),finished_at=now(),updated_at=now()
+		WHERE id=$1 AND kind=$2 AND state='running' AND attempt=$3 AND river_job_id=$4`,
+		fence.OperationID, SourceAnalysisArtifactCleanupOperationKind, fence.OperationAttempt, fence.JobID, state, safe)
+	if err != nil {
+		return false, fmt.Errorf("finish cleanup operation: %w", err)
+	}
+	if err := requireOneRow(result, "finish cleanup operation"); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ListSourceAnalysisArtifactCleanupCandidates returns a stable, bounded selection
@@ -430,13 +442,19 @@ func claimCleanupArtifact(ctx context.Context, session *OutputAdmissionSession, 
 		if bound {
 			return fmt.Errorf("claim cleanup artifact: artifact still has a binding")
 		}
+		var witness []byte
 		if err := tx.QueryRowContext(ctx, `SELECT id,work_id,relative_output_path,source_size_bytes,source_mtime,
-			owner_operation_id,owner_operation_attempt,owner_job_id,state,cleanup_error,cleanup_at,created_at,updated_at
+			owner_operation_id,owner_operation_attempt,owner_job_id,state,cleanup_error,cleanup_at,created_at,updated_at,file_witness
 			FROM source_analysis_artifact WHERE id=$1 AND state IN ('cleanup_eligible','cleanup_failed') FOR UPDATE`, artifactID).Scan(
 			&artifact.ID, &artifact.WorkID, &artifact.RelativeOutputPath, &artifact.SourceSizeBytes, &artifact.SourceMtime,
 			&artifact.OwnerOperationID, &artifact.OwnerOperationAttempt, &artifact.OwnerJobID, &artifact.State,
-			&artifact.CleanupError, &artifact.CleanupAt, &artifact.CreatedAt, &artifact.UpdatedAt); err != nil {
+			&artifact.CleanupError, &artifact.CleanupAt, &artifact.CreatedAt, &artifact.UpdatedAt, &witness); err != nil {
 			return fmt.Errorf("claim cleanup artifact %s: %w", artifactID, err)
+		}
+		if len(witness) != 0 {
+			if err := json.Unmarshal(witness, &artifact.FileWitness); err != nil {
+				return fmt.Errorf("decode staged file witness: %w", err)
+			}
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(
 			(SELECT setting_value FROM app_setting WHERE setting_name='work_directory'), '')`).Scan(&artifact.CleanupWorkDirectory); err != nil {
@@ -514,9 +532,9 @@ func (repository *SetupManagerRepository) recoverInterruptedSourceAnalysisArtifa
 			if live {
 				return fmt.Errorf("recover source analysis artifact cleanup: River delivery is still live")
 			}
-			var lockedID uuid.UUID
-			if err := tx.QueryRowContext(ctx, `SELECT id FROM operation WHERE id=$1 AND kind=$2 AND state IN ('queued','running')
-					AND attempt=$3 AND river_job_id=$4 FOR UPDATE`, operationID, SourceAnalysisArtifactCleanupOperationKind, attempt, jobID).Scan(&lockedID); err != nil {
+			var state string
+			if err := tx.QueryRowContext(ctx, `SELECT state FROM operation WHERE id=$1 AND kind=$2 AND state IN ('queued','running')
+					AND attempt=$3 AND river_job_id=$4 FOR UPDATE`, operationID, SourceAnalysisArtifactCleanupOperationKind, attempt, jobID).Scan(&state); err != nil {
 				return fmt.Errorf("lock interrupted cleanup operation: %w", err)
 			}
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
@@ -529,6 +547,12 @@ func (repository *SetupManagerRepository) recoverInterruptedSourceAnalysisArtifa
 			}
 			if live {
 				return fmt.Errorf("recover source analysis artifact cleanup: River delivery became live")
+			}
+			if state == "running" {
+				finished, err := finishCleanupOperationFromOutcomes(ctx, tx, fence)
+				if err != nil || finished {
+					return err
+				}
 			}
 			const safeError = "Artifact cleanup was interrupted. Select the remaining artifacts again to retry."
 			rows, err := tx.QueryContext(ctx, `SELECT artifact_id FROM source_analysis_artifact_cleanup_item

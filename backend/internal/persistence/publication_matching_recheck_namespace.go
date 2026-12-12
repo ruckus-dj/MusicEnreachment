@@ -114,8 +114,8 @@ func (request *PublicationAdmission) requireMatchingRecheckNamespacePredecessor(
 }
 
 // validatePublicationNamespaceAdoptionTx proves that one existing file claim is
-// exactly the predecessor named by the adoption grant. The caller has already
-// locked the epoch's claims and reused this claim for the destination node.
+// exactly the predecessor named by the adoption grant. The caller holds the
+// exact file claim exclusively for potential reuse by the destination node.
 func validatePublicationNamespaceAdoptionTx(
 	ctx context.Context, tx bun.Tx, request PublicationAdmission, claim PublicationNamespaceClaim, node PublicationNamespaceNode,
 ) error {

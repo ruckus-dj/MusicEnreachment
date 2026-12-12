@@ -16,6 +16,8 @@ import (
 type PublicationProviderTagInput struct {
 	Current               PublicationCurrentWitness      `json:"current"`
 	Refresh               *PublicationProviderTagRefresh `json:"refresh,omitempty"`
+	ReleaseKey            string                         `json:"release_key,omitempty"`
+	TrackKey              string                         `json:"track_key,omitempty"`
 	AudioPayloadSHA256    string                         `json:"audio_payload_sha256"`
 	ProviderSourceID      uuid.UUID                      `json:"provider_source_id"`
 	Endpoint              string                         `json:"endpoint"`
@@ -52,6 +54,13 @@ func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInpu
 	}
 	if input.ProviderSourceID == uuid.Nil {
 		return errors.New("provider source identity is required")
+	}
+	if (input.ReleaseKey == "") != (input.TrackKey == "") {
+		return errors.New("provider release and track identity must be supplied together")
+	}
+	if input.Refresh != nil && input.ReleaseKey != "" &&
+		(input.ReleaseKey != input.Refresh.ReleaseKey || input.TrackKey != input.Refresh.TrackKey) {
+		return errors.New("provider refresh binding differs from the admitted binding")
 	}
 	endpoint, err := url.Parse(input.Endpoint)
 	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" || strings.Contains(input.Endpoint, "#") {

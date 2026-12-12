@@ -43,17 +43,16 @@ func IsMusicBrainzTTLOperation(operation *Operation) bool {
 	return intent.TTLRefresh
 }
 
-// IsRecoverableMusicBrainzTerminalOperation identifies operations owned by
-// the fenced terminal-delivery recovery workflow.
-func IsRecoverableMusicBrainzTerminalOperation(operation *Operation) bool {
-	if IsMusicBrainzTTLOperation(operation) {
-		return true
-	}
+// IsRecoverableProviderTerminalOperation identifies provider fetch operations
+// whose exact delivery can be settled by terminal recovery.
+func IsRecoverableProviderTerminalOperation(operation *Operation) bool {
 	if operation == nil || operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil || operation.ProviderCacheKey == nil {
 		return false
 	}
 	switch operation.Kind {
-	case "provider_artist_lookup", "provider_release_lookup", "provider_recording_lookup":
+	case "provider_artist_lookup", "provider_release_lookup", "provider_recording_lookup",
+		"provider_artist_search", "provider_release_search", "provider_recording_search",
+		"provider_artist_release_browse", "provider_acoustid_lookup":
 		return true
 	default:
 		return false
@@ -94,18 +93,22 @@ func recordMusicBrainzTTLFailure(ctx context.Context, tx bun.Tx, operation *Oper
 // FailInterruptedMusicBrainzTTL fences startup recovery against replacement
 // deliveries, including an operation whose captured River job was absent.
 func (repository *SetupManagerRepository) FailInterruptedMusicBrainzTTL(ctx context.Context, expected *Operation, safe string) (bool, error) {
-	return repository.failInterruptedMusicBrainzTTL(ctx, expected, safe, false, false)
+	return repository.failInterruptedMusicBrainzTTL(ctx, expected, safe, false)
 }
 
-func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx context.Context, expected *Operation, safe string, requireTerminal, allowMissing bool) (bool, error) {
+func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx context.Context, expected *Operation, safe string, requireTerminal bool) (bool, error) {
 	if safe == "" || (!requireTerminal && !IsMusicBrainzTTLOperation(expected)) ||
-		(requireTerminal && !IsRecoverableMusicBrainzTerminalOperation(expected)) {
+		(requireTerminal && !IsRecoverableProviderTerminalOperation(expected)) {
 		return false, errors.New("invalid interrupted MusicBrainz TTL operation")
 	}
 	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return fmt.Errorf("recover MusicBrainz TTL: lock configuration: %w", err)
+		configLock := "musicbrainz-config"
+		if expected.Kind == "provider_acoustid_lookup" {
+			configLock = "acoustid-config"
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, configLock); err != nil {
+			return fmt.Errorf("recover provider operation: lock configuration: %w", err)
 		}
 		if requireTerminal {
 			if expected.RiverJobID == nil {
@@ -118,15 +121,12 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx cont
 			}
 			err := tx.NewRaw(`SELECT kind, state, args->>'operation_id' AS operation_id
 				FROM river_job WHERE id=? FOR UPDATE`, *expected.RiverJobID).Scan(ctx, &job)
-			if errors.Is(err, sql.ErrNoRows) {
-				if !allowMissing {
-					return nil
-				}
-			} else if err != nil {
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("recover MusicBrainz TTL: lock terminal job: %w", err)
-			} else if (job.Kind != "provider_fetch_v1" && job.Kind != "operation_v1" && job.Kind != MusicBrainzTTLBackgroundJobKind) ||
+			}
+			if err == nil && ((job.Kind != "provider_fetch_v1" && job.Kind != "operation_v1" && job.Kind != MusicBrainzTTLBackgroundJobKind) ||
 				(job.State != "completed" && job.State != "cancelled" && job.State != "discarded") ||
-				!job.OperationID.Valid || job.OperationID.String != expected.ID.String() {
+				!job.OperationID.Valid || job.OperationID.String != expected.ID.String()) {
 				return nil
 			}
 		}
@@ -134,7 +134,7 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx cont
 		if err != nil {
 			return err
 		}
-		if !IsRecoverableMusicBrainzTerminalOperation(operation) ||
+		if !IsRecoverableProviderTerminalOperation(operation) ||
 			IsMusicBrainzTTLOperation(operation) != IsMusicBrainzTTLOperation(expected) || operation.Kind != expected.Kind ||
 			*operation.ProviderSourceID != *expected.ProviderSourceID ||
 			*operation.ProviderConfigurationIdentity != *expected.ProviderConfigurationIdentity ||
@@ -146,9 +146,9 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx cont
 			return nil
 		}
 		now := time.Now().UTC()
-		operation.State, operation.SafeError, operation.FinishedAt, operation.UpdatedAt = "failed", &safe, &now, now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "safe_error", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
-			return fmt.Errorf("recover MusicBrainz TTL: fail operation: %w", err)
+		operation.State, operation.Stage, operation.SafeError, operation.FinishedAt, operation.UpdatedAt = "failed", "provider_fetch_failed", &safe, &now, now
+		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+			return fmt.Errorf("recover provider operation: fail operation: %w", err)
 		}
 		if err := recordMusicBrainzTTLFailure(ctx, tx, operation); err != nil {
 			return err

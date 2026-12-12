@@ -511,7 +511,7 @@ func TestGenericSettingsWritesSerializeActiveSelectionsAndCanonicalizeRootsPostg
 
 	t.Run("active selection waits for move gate", func(t *testing.T) {
 		err := runQueryRace(t, ctx, database,
-			"SELECT pg_advisory_xact_lock(1297371734, 1)", "pg_advisory_xact_lock_shared",
+			"SELECT pg_advisory_xact_lock(1297371734, 1)", "pg_advisory_xact_lock(",
 			func(context.Context, bun.Tx) error { return nil },
 			func(ctx context.Context) error {
 				return settingsRepository.Set(ctx, "active_ffmpeg_installation_id", uuid.NewString())

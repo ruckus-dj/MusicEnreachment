@@ -66,7 +66,7 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 		}
 		if rootID != nil {
 			root := new(SourceRoot)
-			if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, *rootID).Scan(ctx, root); err != nil && err != sql.ErrNoRows {
+			if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR SHARE`, *rootID).Scan(ctx, root); err != nil && err != sql.ErrNoRows {
 				return fmt.Errorf("settle source analysis: lock source root: %w", err)
 			}
 			type workLocation struct {

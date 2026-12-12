@@ -4,7 +4,6 @@ package jobs
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	"github.com/google/uuid"
@@ -27,6 +26,7 @@ func TestAutomaticAlbumTerminalPlannerRecoveryPostgreSQL(t *testing.T) {
 			}
 			defer listener.Close()
 			repo := persistence.NewSetupManagerRepository(db)
+			repo.SetRiverInserter(client)
 			applyID := uuid.New()
 			delivery := insertAutomaticAlbumRequest(t, ctx, db, applyID)
 			planner, err := client.Insert(ctx, persistence.PublicationAutoAlbumArgs{ApplyOperationID: applyID, Delivery: delivery}, &river.InsertOpts{Queue: persistence.PublicationAutoAlbumQueue})
@@ -61,14 +61,15 @@ func TestAutomaticAlbumTerminalPlannerRecoveryPostgreSQL(t *testing.T) {
 			assertGrant(true)
 
 			if mode == "position_owner" {
-				scope, err := json.Marshal([]map[string]any{{
-					"position_id":   uuid.New(),
-					"prerequisites": map[string]any{"current_data": true, "position_job_id": planner.Job.ID + 1},
-				}})
-				if err != nil {
+				position := uuid.New()
+				if _, err := db.NewRaw(`UPDATE publication_automatic_album
+					SET scope=jsonb_build_array(jsonb_build_object('position_id',?::uuid)) WHERE apply_operation_id=?`,
+					position, applyID).Exec(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.NewRaw(`UPDATE publication_automatic_album SET scope=?::jsonb WHERE apply_operation_id=?`, string(scope), applyID).Exec(ctx); err != nil {
+				if _, err := db.NewRaw(`INSERT INTO publication_automatic_album_position
+					(apply_operation_id,album_delivery,position_id,position_job_id) VALUES (?,?,?,?)`,
+					applyID, delivery, position, planner.Job.ID+1).Exec(ctx); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -80,7 +81,7 @@ func TestAutomaticAlbumTerminalPlannerRecoveryPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			wantPending := mode == "position_owner"
+			wantPending := mode == "position_owner" || mode == "pruned"
 			if mode == "notification" || mode == "position_owner" {
 				recoverNotification()
 				assertGrant(wantPending)
@@ -88,6 +89,15 @@ func TestAutomaticAlbumTerminalPlannerRecoveryPostgreSQL(t *testing.T) {
 			recoverCatchup()
 			recoverNotification()
 			assertGrant(wantPending)
+			if mode == "pruned" {
+				recoverCatchup()
+				var replacements int
+				err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND queue=? AND args->>'apply_operation_id'=? AND args->>'delivery'=?`,
+					(persistence.PublicationAutoAlbumArgs{}).Kind(), persistence.PublicationAutoAlbumQueue, applyID.String(), delivery.String()).Scan(ctx, &replacements)
+				if err != nil || replacements != 1 {
+					t.Fatalf("want exactly one scoped planner replacement: got %d, err=%v", replacements, err)
+				}
+			}
 		})
 	}
 }

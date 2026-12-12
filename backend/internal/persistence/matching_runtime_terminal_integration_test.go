@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -63,5 +64,73 @@ func TestMatchingRuntimeRecoversOnlyCurrentTerminalWakePostgreSQL(t *testing.T) 
 	recover(currentJob)
 	if after := readQuiescedMatchingGraph(t, f); !reflect.DeepEqual(after, failed) {
 		t.Fatalf("replayed terminal event changed matching: before=%+v after=%+v", failed, after)
+	}
+}
+
+func TestMatchingRuntimeRecoversEarlyLostDeliveryAtomicallyPostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := newAutomaticMatchingTargetFenceFixture(t)
+	client := openScanEnqueueRiver(t, f.db)
+	before, err := f.repository.GetOperation(f.ctx, f.runID)
+	if err != nil || before.RiverJobID == nil {
+		t.Fatalf("read early evaluation: %+v %v", before, err)
+	}
+	jobID := *before.RiverJobID
+	if _, err := f.db.ExecContext(f.ctx, `DELETE FROM river_job WHERE id=?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.repository.RecoverMatchingRuntimeForTerminalJob(f.ctx, failResumeAfterInsert{client}, jobID); !errors.Is(err, errResumeInsert) {
+		t.Fatalf("expected recovery to roll back after an injected River insert failure: %v", err)
+	}
+	var oldConsumed bool
+	var currentJobID int64
+	var replacements int
+	assertDelivery := func(wantConsumed bool, wantReplacements int) {
+		t.Helper()
+		if err := f.db.NewRaw(`SELECT delivery.consumed_at IS NOT NULL, op.river_job_id,
+			(SELECT count(*) FROM river_job WHERE kind='matching_evaluation_v1' AND args->>'operation_id'=?)
+			FROM matching_delivery delivery JOIN operation op ON op.id=delivery.run_id
+			WHERE delivery.run_id=? AND delivery.river_job_id=?`, f.runID.String(), f.runID, jobID).
+			Scan(f.ctx, &oldConsumed, &currentJobID, &replacements); err != nil {
+			t.Fatal(err)
+		}
+		if oldConsumed != wantConsumed || replacements != wantReplacements {
+			t.Fatalf("delivery consumed=%v current=%d replacements=%d", oldConsumed, currentJobID, replacements)
+		}
+	}
+	assertDelivery(false, 0)
+	if currentJobID != jobID {
+		t.Fatal("failed replacement changed operation")
+	}
+	for range 2 {
+		if err := f.repository.RecoverMatchingRuntimeForTerminalJob(f.ctx, client, jobID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertDelivery(true, 1)
+	if currentJobID == jobID {
+		t.Fatal("recovery kept deleted job ID")
+	}
+	after, err := f.repository.GetOperation(f.ctx, f.runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Attempt != before.Attempt || !reflect.DeepEqual(after.InputSnapshot, before.InputSnapshot) {
+		t.Fatal("recovery changed the admitted attempt or intent")
+	}
+	if _, err := f.db.ExecContext(f.ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, currentJobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.repository.RecoverMatchingRuntimeForTerminalJob(f.ctx, client, currentJobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(f.ctx, `DELETE FROM river_job WHERE id=?`, currentJobID); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := f.repository.RetryMatchingEvaluationOperationAndEnqueue(f.ctx, f.runID, client,
+		persistence.MatchingEvaluationWakeArgs{OperationID: f.runID}, nil)
+	if err != nil || retried == nil || retried.RiverJobID == nil || *retried.RiverJobID == currentJobID ||
+		retried.Attempt != before.Attempt+1 || !reflect.DeepEqual(retried.InputSnapshot, before.InputSnapshot) {
+		t.Fatalf("explicit retry did not replace the pruned job without changing its intent: %+v %v", retried, err)
 	}
 }

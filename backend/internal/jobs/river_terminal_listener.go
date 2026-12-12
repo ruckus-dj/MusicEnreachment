@@ -38,7 +38,9 @@ func InstallRiverTerminalTrigger(ctx context.Context, database *sql.DB) error {
 					'cleanup_source_analysis_artifacts_v1',
 					'incoming_matching_reconcile_v1', 'matching_evaluation_v1', 'matching_artist_calculation_v1', 'matching_fallback_calculation_v1', 'matching_apply_v1',
 					'matching_local_recheck_due_v1', 'matching_local_recheck_fetch_v1', 'matching_local_recheck_settlement_v1',
-						'musicbrainz_catalog_entity_v1', 'musicbrainz_ttl_fetch_v1', 'provider_fetch_v1', 'operation_v1')
+					'musicbrainz_catalog_entity_v1', 'musicbrainz_artist_card_v1', 'musicbrainz_ttl_fetch_v1',
+					'provider_fetch_v1', 'genre_catalog_refresh_v1', 'operation_v1')
+					OR (n.kind='source_analysis_root_wake_v1' AND n.state IN ('cancelled','discarded'))
 					OR 'melotrove-tool-installation' = ANY(n.tags))
 				  AND n.state IN ('completed', 'cancelled', 'discarded')
 				  AND o.state NOT IN ('completed', 'cancelled', 'discarded')
@@ -56,8 +58,14 @@ func InstallRiverTerminalTrigger(ctx context.Context, database *sql.DB) error {
 		BEGIN
 			PERFORM pg_notify('river_terminal', id::text) FROM deleted_jobs
 			WHERE state NOT IN ('completed','cancelled','discarded')
-			AND kind IN ('prepare_publication_assets_v1','prepare_publication_lyrics_v1',
+			AND kind IN ('scan_source_v1','analyze_source_v1','source_analysis_root_wake_v1','publish_track_v1','prepare_publication_assets_v1','prepare_publication_lyrics_v1',
+				'incoming_matching_reconcile_v1','matching_evaluation_v1','matching_artist_calculation_v1',
+				'matching_fallback_calculation_v1','matching_apply_v1',
+				'matching_local_recheck_due_v1','matching_local_recheck_fetch_v1','matching_local_recheck_settlement_v1',
+				'matching_recheck_moved_finalize_v1',
 				'automatic_album_first_lyrics_v1','automatic_album_first_cover_v1','musicbrainz_catalog_entity_v1',
+				'publication_auto_album_v1','automatic_album_position_v1',
+				'musicbrainz_artist_card_v1','musicbrainz_ttl_fetch_v1','provider_fetch_v1','genre_catalog_refresh_v1',
 				'library_artist_photo_v1','library_edition_artwork_v1','operation_v1',
 				'cleanup_source_analysis_artifacts_v1','cleanup_publication_sources_v1','retry_publication_sources_v1',
 				'obsolete_publication_output_cleanup_v1','delete_library_v1','publication_source_cleanup_request_v1');
@@ -91,11 +99,16 @@ func RunRiverTerminalListener(
 	runCommittedNotifications(ctx, config, riverTerminalChannel, func(ctx context.Context, payload string) error {
 		id, err := strconv.ParseInt(payload, 10, 64)
 		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != payload {
-			return fmt.Errorf("invalid River terminal job ID %q", payload)
+			return fmt.Errorf("invalid River terminal job ID")
 		}
+		started := time.Now()
 		if err := recoverOne(ctx, id); err != nil {
+			slog.WarnContext(ctx, "terminal delivery recovery", "job_id", id, "stage", "dispatching",
+				"reason", maintenanceReason(err), "duration_ms", time.Since(started).Milliseconds())
 			return fmt.Errorf("recover River terminal job %d: %w", id, err)
 		}
+		slog.DebugContext(ctx, "terminal delivery recovery", "job_id", id, "stage", "dispatching",
+			"reason", "ok", "duration_ms", time.Since(started).Milliseconds())
 		return nil
 	}, catchUp, logger)
 }
@@ -151,7 +164,11 @@ func listenCommittedNotifications(
 	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
 		return fmt.Errorf("subscribe: %w", err)
 	}
-	if err := catchUp(ctx); err != nil {
+	started := time.Now()
+	err = catchUp(ctx)
+	logger.DebugContext(ctx, "notification catch-up", "channel", channel, "stage", "dispatching",
+		"reason", maintenanceReason(err), "duration_ms", time.Since(started).Milliseconds())
+	if err != nil {
 		return fmt.Errorf("catch up: %w", err)
 	}
 	for {
@@ -159,7 +176,11 @@ func listenCommittedNotifications(
 		if err != nil {
 			return fmt.Errorf("wait for notification: %w", err)
 		}
-		if err := consume(ctx, notification.Payload); err != nil {
+		started := time.Now()
+		err = consume(ctx, notification.Payload)
+		logger.DebugContext(ctx, "notification dispatch", "channel", channel, "stage", "dispatching",
+			"reason", maintenanceReason(err), "duration_ms", time.Since(started).Milliseconds())
+		if err != nil {
 			return err
 		}
 	}

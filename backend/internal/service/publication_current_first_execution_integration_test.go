@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -209,14 +210,60 @@ func TestCurrentFirstPreparationConflictsOnPostStartChange(t *testing.T) {
 		}
 		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]Different after start")
 		close(runner.release)
-		if err := <-result; !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-			t.Fatalf("post-start change = %v, want conflict", err)
+		var canceled *river.JobCancelError
+		if err := <-result; !errors.Is(err, persistence.ErrPublicationAdmissionConflict) || errors.As(err, &canceled) {
+			t.Fatalf("post-start change = %v, want retryable conflict", err)
 		}
 		attempt := fixture.readAttempt(t)
 		if attempt == nil || attempt.PreparedCandidate != nil {
 			t.Fatalf("conflicting preparation committed candidate: %+v", attempt)
 		}
 		fixture.assertNoCurrent(t)
+		fixture.startRiverJob(t, fixture.riverJobID, 2, publication.PreparationQueue)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 2); err != nil {
+			t.Fatalf("retry preparation with current inputs: %v", err)
+		}
+		attempt = fixture.readAttempt(t)
+		if attempt == nil || attempt.PreparedCandidate == nil || attempt.CurrentFirstStart == nil ||
+			attempt.CurrentFirstStart.Lyrics.Lyrics != "[00:01.00]Different after start" {
+			t.Fatalf("retry did not prepare current lyrics: %+v", attempt)
+		}
+	})
+}
+
+func TestAutomaticFirstRestartsPrivateCandidateWithCurrentInputs(t *testing.T) {
+	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+		fixture.enableCurrentFirstExecution(t)
+		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]First worker read")
+		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
+		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatal(err)
+		}
+		first := fixture.readAttempt(t)
+		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]Current album lyrics")
+		job := fixture.startInstall(t, 1)
+		if err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 1); err != nil {
+			t.Fatalf("stale automatic candidate did not schedule fresh preparation: %v", err)
+		}
+		fixture.assertNoCurrent(t)
+		fixture.reload(t)
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatal(err)
+		}
+		current := fixture.readAttempt(t)
+		if current == nil || current.PreparedCandidate == nil || current.CurrentFirstStart == nil ||
+			current.CurrentFirstStart.Lyrics.Lyrics != "[00:01.00]Current album lyrics" ||
+			current.CandidateGeneration != first.CandidateGeneration {
+			t.Fatalf("automatic preparation did not retain the grant and use current inputs: %+v", current)
+		}
+		job = fixture.startInstall(t, 1)
+		if err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 1); err != nil {
+			t.Fatal(err)
+		}
+		fixture.assertCurrent(t, current)
 	})
 }
 
@@ -361,9 +408,14 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 					return err
 				}
 				if _, err := tx.ExecContext(ctx, `INSERT INTO publication_automatic_album(apply_operation_id,output_epoch,release_id,album_delivery,scope)
-					VALUES (?,?,?,?,jsonb_set(jsonb_set(?::jsonb,'{1,prerequisites}','{"current_data":true,"done":true}'),
-						'{2,prerequisites}','{"current_data":true,"done":true}'))`,
+					VALUES (?,?,?,?,?::jsonb)`,
 					scope.Album.ApplyOperationID, scope.Album.OutputEpoch, scope.Album.ReleaseID, scope.Album.Delivery, string(rawScope)); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO publication_automatic_album_position
+					(apply_operation_id,album_delivery,position_id,done) VALUES (?,?,?,true),(?,?,?,true)`,
+					scope.Album.ApplyOperationID, scope.Album.Delivery, fixture.positionID,
+					scope.Album.ApplyOperationID, scope.Album.Delivery, sibling); err != nil {
 					return err
 				}
 				if _, err := tx.ExecContext(ctx, `UPDATE scan_pipeline_album SET completed_at=NULL WHERE apply_operation_id=?`,
@@ -505,11 +557,14 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 		if err := fixture.db.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?
 			AND EXISTS (
 				SELECT 1 FROM jsonb_array_elements(scope) slot
-				WHERE slot->>'position_id'=? AND NOT jsonb_exists(slot,'prerequisites')
+				WHERE slot->>'position_id'=? AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+					WHERE p.apply_operation_id=publication_automatic_album.apply_operation_id AND p.position_id::text=slot->>'position_id')
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM jsonb_array_elements(scope) slot
-				WHERE slot->>'position_id'<>? AND NOT (slot @> '{"prerequisites":{"current_data":true,"done":true}}')
+				WHERE slot->>'position_id'<>? AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+					WHERE p.apply_operation_id=publication_automatic_album.apply_operation_id
+						AND p.position_id::text=slot->>'position_id' AND p.done)
 			)`,
 			scope.Album.ApplyOperationID, fixture.positionID.String(), fixture.positionID.String()).Scan(fixture.ctx, &delivery); err != nil || delivery == scope.Album.Delivery {
 			t.Fatalf("returned scoped demand = %s, %v", delivery, err)

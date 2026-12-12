@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -340,16 +341,22 @@ func (catalog *GenreCatalogService) RefreshDelivery(ctx context.Context, operati
 	if err != nil {
 		return catalog.failDelivery(ctx, operationID, jobID, token, identity, fmt.Errorf("create MusicBrainz genre provider: %w", err))
 	}
-	items, err := LoadGenreCatalog(ctx, provider)
+	checkConfiguration := func(ctx context.Context) error {
+		current, err := catalog.registry.GetMusicBrainzConfig(ctx)
+		if err != nil {
+			return fmt.Errorf("recheck MusicBrainz genre configuration: %w", err)
+		}
+		if current.Identity != identity || (pinnedIdentity != "" && current.VerifiedAt == nil) {
+			return errors.New("MusicBrainz configuration changed during genre catalog refresh")
+		}
+		return nil
+	}
+	items, err := LoadGenreCatalog(musicbrainz.WithPreWireCheck(ctx, checkConfiguration), provider)
 	if err != nil {
 		return catalog.failDelivery(ctx, operationID, jobID, token, identity, err)
 	}
-	current, err := catalog.registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		return catalog.failDelivery(ctx, operationID, jobID, token, identity, fmt.Errorf("recheck MusicBrainz genre configuration: %w", err))
-	}
-	if current.Identity != identity || (pinnedIdentity != "" && current.VerifiedAt == nil) {
-		return catalog.failDelivery(ctx, operationID, jobID, token, identity, fmt.Errorf("MusicBrainz configuration changed during genre catalog refresh"))
+	if err := checkConfiguration(ctx); err != nil {
+		return catalog.failDelivery(ctx, operationID, jobID, token, identity, err)
 	}
 	raw, err := json.Marshal(items)
 	if err != nil {
@@ -377,7 +384,10 @@ func (catalog *GenreCatalogService) publishDelivery(ctx context.Context, operati
 }
 
 func (catalog *GenreCatalogService) failDelivery(ctx context.Context, operationID uuid.UUID, jobID int64, token, identity string, cause error) error {
-	const safeMessage = "MusicBrainz genre catalog refresh failed"
+	safeMessage := "MusicBrainz genre catalog refresh failed"
+	if _, _, safe := musicbrainz.FailureDiagnostic(cause); safe != "" {
+		safeMessage += ": " + safe
+	}
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	store, ok := catalog.store.(genreCatalogDeliveryStore)

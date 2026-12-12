@@ -122,7 +122,22 @@ func TestPublicationAdmissionAtomicNamespaceAndFencesPostgreSQL(t *testing.T) {
 	req := newRewriteRequest(positions[0], "root/a.flac")
 	inserter := new(publicationAdmissionInserter)
 	repo := NewSetupManagerRepository(db)
-	op, err := repo.AdmitPublication(ctx, req, inserter)
+	// Another ordinary output delivery can pin the active epoch while this
+	// admission reserves its own position and paths.
+	admissionCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var op uuid.UUID
+	err := db.RunInTx(admissionCtx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT output_epoch FROM publication_namespace_state WHERE singleton FOR SHARE`); err != nil {
+			return err
+		}
+		var err error
+		op, err = repo.AdmitPublication(ctx, req, inserter)
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

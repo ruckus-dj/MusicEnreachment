@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 func TestMaintenanceDiagnosticsDoNotExposeUnderlyingError(t *testing.T) {
@@ -33,5 +35,21 @@ func TestMaintenanceDiagnosticsDoNotExposeUnderlyingError(t *testing.T) {
 	}
 	if reason := maintenanceReason(context.DeadlineExceeded); reason != "deadline_exceeded" {
 		t.Fatalf("timeout reason = %s", reason)
+	}
+	if reason := maintenanceReason(service.ErrSourceAnalysisInputChanged); reason != "source_changed" {
+		t.Fatalf("changed source reason = %s", reason)
+	}
+	jobID := int64(24)
+	logMoveStage(t.Context(), &persistence.Operation{ID: op, Attempt: 3, RiverJobID: &jobID}, "copy", time.Now(), cause)
+	logSourceAnalysisComputation(t.Context(), persistence.SourceAnalysisArtifactFence{
+		WorkID: uuid.New(), OperationID: op, OperationAttempt: 1, JobID: jobID,
+	}, persistence.SourceStepProbe, 2, time.Now(), service.SourceAnalysisFailed)
+	for _, field := range []string{`"application_attempt":3`, `"stage":"copy"`, `"step":"probe"`, `"step_attempt":2`, `"reason":"step_failed"`} {
+		if !strings.Contains(records.String(), field) {
+			t.Fatalf("expected %q in stage diagnostics: %s", field, records.String())
+		}
+	}
+	if strings.Contains(records.String(), secret) {
+		t.Fatal("stage diagnostics exposed their underlying cause")
 	}
 }

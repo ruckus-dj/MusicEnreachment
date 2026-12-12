@@ -34,17 +34,17 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 	err := worker.positions.AdmitAutomaticAlbumPosition(ctx, job.Args, execution)
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) {
 		if worker.groups == nil {
-			return river.JobSnooze(time.Second)
+			return snoozeDelivery(time.Second, err)
 		}
 		if err = worker.groups.RefreshIfNeeded(ctx); err == nil {
-			return river.JobSnooze(time.Second)
+			return snoozeDelivery(time.Second, persistence.ErrMatchingTargetNeedsRefresh)
 		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) || errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) {
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
 	if errors.Is(err, persistence.ErrPublicationAdmissionConflict) ||
 		errors.Is(err, persistence.ErrPublicationPositionNotFound) ||
@@ -59,10 +59,10 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 	if errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) ||
 		errors.Is(err, service.ErrAutomaticAlbumCurrentInputsChanged) ||
 		errors.Is(err, service.ErrProviderArtworkPending) {
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
 	if completeErr := worker.completer.CompleteAutomaticAlbumReadyPosition(ctx, job.Args, execution, err != nil); completeErr != nil {
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		return snoozeDelivery(publicationAutoAlbumTransientSnooze, completeErr)
 	}
 	return err
 }

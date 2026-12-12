@@ -126,8 +126,8 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("lock source fingerprint mutations: %w", err)
+		if err := lockStandaloneReleaseSources(ctx, tx, request); err != nil {
+			return err
 		}
 		if libraryReleaseCreateUsesProviderRecording(request) {
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
@@ -154,6 +154,10 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 				return fmt.Errorf("create local artist: %w", err)
 			}
 			artists[artist.Key] = releaseCreateArtist{id: aid, name: artist.Name}
+		}
+		recordingParents := make(map[uuid.UUID]struct{})
+		if err := lockStandaloneReleaseCatalogParents(ctx, tx, request, recordingParents); err != nil {
+			return err
 		}
 		recordings := make(map[string]uuid.UUID, len(request.NewRecordings))
 		for _, recording := range request.NewRecordings {
@@ -183,7 +187,7 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 				var recordingPtr *uuid.UUID
 				if pos.RecordingRef != nil {
 					var err error
-					recordingID, err = resolveCreateRecording(ctx, tx, recordings, *pos.RecordingRef)
+					recordingID, err = resolveCreateRecording(ctx, tx, recordings, recordingParents, *pos.RecordingRef)
 					if err != nil {
 						return err
 					}
@@ -228,6 +232,140 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 		return LibraryReleaseCreateResult{}, fmt.Errorf("create standalone release: %w", err)
 	}
 	return result, nil
+}
+
+// A standalone release can add a manual link to the same variant automatic
+// matching is about to attach. Both writers take the canonical variant row
+// before looking for an association, even when neither has created one yet.
+func lockStandaloneReleaseSources(ctx context.Context, tx bun.Tx, request LibraryReleaseCreateRequest) error {
+	var variants, metadata []uuid.UUID
+	for _, medium := range request.Media {
+		for _, position := range medium.Positions {
+			for _, source := range position.Sources {
+				variants = append(variants, source.MediaVariantID)
+				if source.MetadataResultID != nil {
+					metadata = append(metadata, *source.MetadataResultID)
+				}
+			}
+		}
+	}
+	if request.Cover != nil {
+		metadata = append(metadata, request.Cover.MetadataResultID)
+	}
+	if len(variants) == 0 && len(metadata) == 0 {
+		return nil
+	}
+	if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+		return err
+	}
+	if len(variants) != 0 {
+		if _, err := tx.NewRaw(`SELECT id FROM media_variant WHERE id IN (?)
+			ORDER BY source_sha256 NULLS LAST,id FOR NO KEY UPDATE`, bun.List(variants)).Exec(ctx); err != nil {
+			return fmt.Errorf("lock manual release source variants: %w", err)
+		}
+	}
+	if len(metadata) != 0 {
+		if _, err := tx.NewRaw(`SELECT id FROM media_metadata_result WHERE id IN (?) ORDER BY id FOR SHARE`, bun.List(metadata)).Exec(ctx); err != nil {
+			return fmt.Errorf("lock saved manual release metadata: %w", err)
+		}
+	}
+	if len(variants) != 0 {
+		// Adding links changes active grouping membership without rewriting its
+		// raw rows. Keep this compatible with a manual grouping correction CAS.
+		if _, err := tx.NewRaw(`SELECT revision FROM incoming_grouping_state WHERE singleton FOR SHARE`).Exec(ctx); err != nil {
+			return fmt.Errorf("lock grouping visibility for manual release sources: %w", err)
+		}
+	}
+	return nil
+}
+
+// Existing catalog parents must precede positions and binding rows, matching
+// library deletion's release -> artist -> track -> recording -> child order.
+// The standalone release and tracks are new and cannot be locked by deletion.
+func lockStandaloneReleaseCatalogParents(ctx context.Context, tx bun.Tx, request LibraryReleaseCreateRequest, recordingParents map[uuid.UUID]struct{}) error {
+	var artistIDs, recordingIDs []uuid.UUID
+	for _, credit := range request.Credits {
+		if credit.ArtistRef.Kind == "existing" {
+			artistIDs = append(artistIDs, credit.ArtistRef.ID)
+		}
+	}
+	seen := make(map[LibraryReleaseCreateRecordingRef]bool)
+	for _, medium := range request.Media {
+		for _, position := range medium.Positions {
+			if position.RecordingRef == nil || seen[*position.RecordingRef] {
+				continue
+			}
+			ref := *position.RecordingRef
+			seen[ref] = true
+			switch ref.Kind {
+			case "existing":
+				recordingIDs = append(recordingIDs, ref.ID)
+			case "provider":
+				var mapped []uuid.UUID
+				if err := tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording
+					WHERE provider_id=? AND provider_recording_id=?`, ref.ProviderID, ref.ProviderRecordingID).Scan(ctx, &mapped); err != nil {
+					return fmt.Errorf("discover manual release recording bindings: %w", err)
+				}
+				if len(mapped) == 0 {
+					resolved, err := resolveMatchingAlias(ctx, tx, ref.ProviderID, ref.ProviderRecordingID, "recording")
+					if err != nil {
+						return err
+					}
+					if resolved != ref.ProviderRecordingID {
+						if err := tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording
+							WHERE provider_id=? AND provider_recording_id=?`, ref.ProviderID, resolved).Scan(ctx, &mapped); err != nil {
+							return fmt.Errorf("discover manual release recording alias binding: %w", err)
+						}
+					}
+				}
+				recordingIDs = append(recordingIDs, mapped...)
+				if len(mapped) != 0 {
+					continue
+				}
+				// Creating a mapping can also materialize recording credits.
+				// Fence any existing credited artist before the recording locks.
+				credits, err := acceptedRecordingArtistCredits(ctx, tx, ref.ProviderID, ref.ProviderSourceID, ref.ProviderRecordingID)
+				if err != nil {
+					return err
+				}
+				for _, credit := range credits {
+					var providerArtist uuid.UUID
+					err := tx.NewRaw(`SELECT id FROM provider_artist WHERE provider_id=? AND provider_key=?`, ref.ProviderID, credit.ProviderKey).Scan(ctx, &providerArtist)
+					if errors.Is(err, sql.ErrNoRows) {
+						continue
+					}
+					if err != nil {
+						return fmt.Errorf("discover manual release recording artist: %w", err)
+					}
+					resolvedArtist, err := resolveMatchingAlias(ctx, tx, ref.ProviderID, providerArtist, "artist")
+					if err != nil {
+						return err
+					}
+					var mappedArtists []uuid.UUID
+					if err := tx.NewRaw(`SELECT local_artist_id FROM provider_local_artist
+						WHERE provider_id=? AND provider_artist_id=?`, ref.ProviderID, resolvedArtist).Scan(ctx, &mappedArtists); err != nil {
+						return fmt.Errorf("discover manual release artist binding: %w", err)
+					}
+					artistIDs = append(artistIDs, mappedArtists...)
+				}
+			}
+		}
+	}
+	if len(artistIDs) != 0 {
+		if _, err := tx.NewRaw(`SELECT id FROM local_artist WHERE id IN (?) ORDER BY id FOR KEY SHARE`, bun.List(artistIDs)).Exec(ctx); err != nil {
+			return fmt.Errorf("lock manual release artist parents: %w", err)
+		}
+	}
+	if len(recordingIDs) != 0 {
+		var locked []uuid.UUID
+		if err := tx.NewRaw(`SELECT id FROM local_recording WHERE id IN (?) ORDER BY id FOR NO KEY UPDATE`, bun.List(recordingIDs)).Scan(ctx, &locked); err != nil {
+			return fmt.Errorf("lock manual release recording parents: %w", err)
+		}
+		for _, id := range locked {
+			recordingParents[id] = struct{}{}
+		}
+	}
+	return nil
 }
 
 func validateLibraryReleaseCreate(r LibraryReleaseCreateRequest) error {
@@ -337,7 +475,7 @@ func resolveCreateArtist(ctx context.Context, tx bun.Tx, created map[string]rele
 	}
 	return a, nil
 }
-func resolveCreateRecording(ctx context.Context, tx bun.Tx, created map[string]uuid.UUID, ref LibraryReleaseCreateRecordingRef) (uuid.UUID, error) {
+func resolveCreateRecording(ctx context.Context, tx bun.Tx, created map[string]uuid.UUID, recordingParents map[uuid.UUID]struct{}, ref LibraryReleaseCreateRecordingRef) (uuid.UUID, error) {
 	switch ref.Kind {
 	case "new":
 		id, ok := created[ref.Key]
@@ -359,7 +497,7 @@ func resolveCreateRecording(ctx context.Context, tx bun.Tx, created map[string]u
 		}
 		return id, nil
 	case "provider":
-		return resolveCreateProviderRecording(ctx, tx, ref)
+		return resolveCreateProviderRecording(ctx, tx, recordingParents, ref)
 	default:
 		return uuid.Nil, errors.New("recording reference kind is invalid")
 	}
@@ -376,7 +514,7 @@ func libraryReleaseCreateUsesProviderRecording(request LibraryReleaseCreateReque
 	return false
 }
 
-func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, ref LibraryReleaseCreateRecordingRef) (uuid.UUID, error) {
+func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, recordingParents map[uuid.UUID]struct{}, ref LibraryReleaseCreateRecordingRef) (uuid.UUID, error) {
 	if ref.ProviderID == uuid.Nil || ref.ProviderSourceID == uuid.Nil || ref.ProviderRecordingID == uuid.Nil || ref.ConfigurationIdentity == "" {
 		return uuid.Nil, errors.New("provider recording authority is incomplete")
 	}
@@ -407,6 +545,9 @@ func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, ref LibraryR
 	var mapped uuid.UUID
 	err = tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, ref.ProviderID, ref.ProviderRecordingID).Scan(ctx, &mapped)
 	if err == nil {
+		if _, locked := recordingParents[mapped]; !locked {
+			return uuid.Nil, ErrLibraryReleaseCreateProviderConflict
+		}
 		if err := ensureManualRecordingAuthority(ctx, tx, ref.ProviderID, ref.ProviderRecordingID, materializationAuthority{method: "manual"}); err != nil {
 			return uuid.Nil, err
 		}
@@ -416,7 +557,7 @@ func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, ref LibraryR
 		return uuid.Nil, fmt.Errorf("read provider recording mapping: %w", err)
 	}
 	// Configuration and accepted source are fenced before mapping authority is read.
-	mapped, created, err := ensureManualLocalRecording(ctx, tx, ref.ProviderID, ref.ProviderRecordingID, title)
+	mapped, created, err := ensureManualLocalRecording(ctx, tx, ref.ProviderID, ref.ProviderRecordingID, title, recordingParents)
 	if err != nil {
 		return uuid.Nil, err
 	}

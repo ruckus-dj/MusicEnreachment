@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -135,9 +136,8 @@ func (repository *SourceInventoryRepository) AcknowledgeCurrentRequest(ctx conte
 }
 
 // AcknowledgeRemovedCurrentGroup acknowledges an observed request only when a
-// fresh, locked grouping projection proves that its group was removed. The
-// source mutation gate prevents a concurrent grouping replacement or recreation
-// until this transaction commits.
+// fresh, locked grouping projection proves that its group was removed. A share
+// lock on that projection prevents replacement or recreation until commit.
 func (repository *SourceInventoryRepository) AcknowledgeRemovedCurrentGroup(ctx context.Context, groupID uuid.UUID, observedGeneration int64) (bool, error) {
 	if repository == nil || groupID == uuid.Nil || observedGeneration < 1 {
 		return false, fmt.Errorf("acknowledge removed current incoming group: valid group and generation are required")
@@ -147,14 +147,8 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedCurrentGroup(ctx 
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("acknowledge removed current incoming group: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("acknowledge removed current incoming group: lock source mutation gate: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return fmt.Errorf("acknowledge removed current incoming group: lock provider configuration: %w", err)
-		}
 		var needsRefresh bool
-		if err := tx.NewRaw(`SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &needsRefresh); err != nil {
+		if err := tx.NewRaw(`SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR SHARE`).Scan(ctx, &needsRefresh); err != nil {
 			return fmt.Errorf("acknowledge removed current incoming group: lock grouping state: %w", err)
 		}
 		if needsRefresh {
@@ -214,14 +208,16 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedActiveCurrentGrou
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("acknowledge removed active current incoming group: lock output gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("acknowledge removed active current incoming group: lock source mutation gate: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return fmt.Errorf("acknowledge removed active current incoming group: lock provider configuration: %w", err)
+		if err := lockMatchingGroupSourceEvidence(ctx, tx, groupID); errors.Is(err, ErrMatchingTargetNeedsRefresh) {
+			return nil
+		} else if err != nil {
+			return err
 		}
 		var needsRefresh bool
-		if err := tx.NewRaw(`SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &needsRefresh); err != nil {
+		if err := tx.NewRaw(`SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &needsRefresh); err != nil {
 			return fmt.Errorf("acknowledge removed active current incoming group: lock grouping state: %w", err)
 		}
 		if needsRefresh {

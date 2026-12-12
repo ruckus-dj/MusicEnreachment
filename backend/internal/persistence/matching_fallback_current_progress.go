@@ -407,7 +407,7 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
 			return err
 		}
 		route, err := readCurrentFallbackCalculationRoute(ctx, tx, runID)

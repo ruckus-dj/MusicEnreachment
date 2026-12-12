@@ -66,6 +66,10 @@ func (windowsOutputOpener) OpenRoot(ctx context.Context, path string) (OutputDir
 }
 
 func outputWindowsOpen(parent windows.Handle, name string, access, disposition uint32, directory bool) (windows.Handle, error) {
+	return outputWindowsOpenWithShare(parent, name, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, disposition, directory)
+}
+
+func outputWindowsOpenWithShare(parent windows.Handle, name string, access, share, disposition uint32, directory bool) (windows.Handle, error) {
 	n, err := windows.NewNTUnicodeString(name)
 	if err != nil {
 		return windows.InvalidHandle, ErrInvalidPath
@@ -85,7 +89,7 @@ func outputWindowsOpen(parent windows.Handle, name string, access, disposition u
 	} else {
 		opts |= windows.FILE_NON_DIRECTORY_FILE
 	}
-	status := windows.NtCreateFile(&h, access, &a, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, disposition, opts, 0, 0)
+	status := windows.NtCreateFile(&h, access, &a, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL, share, disposition, opts, 0, 0)
 	runtime.KeepAlive(n)
 	if status != nil {
 		if nt, ok := status.(windows.NTStatus); ok {
@@ -361,6 +365,24 @@ func (d *windowsOutputDir) CreateExclusive(ctx context.Context, name string) (Ou
 }
 
 func (d *windowsOutputDir) OpenExistingRegular(ctx context.Context, name string) (RegularFile, error) {
+	return d.openExistingRegularWithShare(ctx, name, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+}
+
+func (d *windowsOutputDir) TryOpenExistingLease(ctx context.Context, name string) (RegularFile, error) {
+	// Deny write sharing rather than use LockFileEx: sharing restrictions
+	// survive a backend exit if a child still holds the duplicated handle.
+	// Shared reads permit the named witness check; shared delete permits the
+	// identity-matched cleanup while the original lease remains held.
+	lease, err := d.openExistingRegularWithShare(ctx, name, windows.GENERIC_READ|windows.FILE_WRITE_DATA|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE)
+	if errors.Is(err, windows.STATUS_SHARING_VIOLATION) {
+		return nil, nil
+	}
+	return lease, err
+}
+
+func (d *windowsOutputDir) openExistingRegularWithShare(ctx context.Context, name string, access, share uint32) (RegularFile, error) {
 	if invalidWindowsName(name) {
 		return nil, ErrInvalidPath
 	}
@@ -372,7 +394,7 @@ func (d *windowsOutputDir) OpenExistingRegular(ctx context.Context, name string)
 		d.mu.Unlock()
 		return nil, os.ErrClosed
 	}
-	h, err := outputWindowsOpen(d.handle, name, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, false)
+	h, err := outputWindowsOpenWithShare(d.handle, name, access, share, windows.FILE_OPEN, false)
 	d.mu.Unlock()
 	if err != nil {
 		if nt, ok := err.(windows.NTStatus); ok && (nt == windows.STATUS_OBJECT_NAME_NOT_FOUND || nt == windows.STATUS_OBJECT_PATH_NOT_FOUND) {

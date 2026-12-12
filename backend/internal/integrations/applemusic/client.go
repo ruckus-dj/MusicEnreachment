@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 var requestPool = providerpool.New(1, 0)
@@ -74,7 +75,7 @@ func NewClient(client *http.Client) *Client {
 		clone := *client
 		client = &clone
 	}
-	client.Transport = requestPool.Transport(client.Transport)
+	client.Transport = requestPool.Transport(provideractivity.ObserveTransport(client.Transport))
 	return &Client{httpClient: client}
 }
 
@@ -149,7 +150,7 @@ func (c *Client) fetchPage(ctx context.Context, page Page) ([]byte, error) {
 		return nil, fmt.Errorf("apple music page not found: %w", ErrArtworkNotFound)
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("apple music page returned status %d", response.StatusCode)
+		return nil, provideractivity.HTTPStatusError{Description: "apple music page returned status", Status: response.StatusCode}
 	}
 	if !isHTMLContentType(response.Header.Get("Content-Type")) {
 		return nil, errors.New("apple music page returned an unsupported content type")
@@ -202,7 +203,7 @@ func (c *Client) fetchImage(ctx context.Context, artwork artworkCandidate) (Imag
 		return Image{}, fmt.Errorf("apple music artwork returned status 404: %w", ErrArtworkNotFound)
 	}
 	if response.StatusCode != http.StatusOK {
-		return Image{}, fmt.Errorf("apple music artwork returned status %d", response.StatusCode)
+		return Image{}, provideractivity.HTTPStatusError{Description: "apple music artwork returned status", Status: response.StatusCode}
 	}
 	contentType := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
 	if contentType != "image/jpeg" && contentType != "image/png" {

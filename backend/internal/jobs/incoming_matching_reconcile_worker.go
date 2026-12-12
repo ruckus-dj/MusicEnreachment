@@ -44,7 +44,7 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 	case persistence.IncomingMatchingReconciliationNotClaimed:
 		return nil
 	case persistence.IncomingMatchingReconciliationBusy:
-		return river.JobSnooze(time.Second)
+		return snoozeDelivery(time.Second, errDeliveryResourceBusy)
 	case persistence.IncomingMatchingReconciliationClaimed:
 	default:
 		return fmt.Errorf("incoming matching reconciliation claim outcome is invalid")
@@ -63,7 +63,7 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 			if !released {
 				return nil
 			}
-			return river.JobSnooze(time.Minute)
+			return snoozeDelivery(time.Minute, err)
 		}
 		return errors.Join(err, worker.release(ctx, delivery))
 	}

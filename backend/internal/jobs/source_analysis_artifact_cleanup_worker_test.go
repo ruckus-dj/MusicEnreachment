@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -74,7 +75,7 @@ func TestSourceAnalysisArtifactCleanupUsesFrozenWorkDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 		repository := &cleanupWorkerRepository{operation: operation(), artifact: &persistence.SourceAnalysisArtifact{
-			RelativeOutputPath: relative, CleanupWorkDirectory: root,
+			RelativeOutputPath: relative, CleanupWorkDirectory: root, FileWitness: cleanupTestWitness(t, staged),
 		}}
 		run(t, repository)
 		if len(repository.outcomes) != 1 || !repository.outcomes[0].Succeeded {
@@ -82,6 +83,40 @@ func TestSourceAnalysisArtifactCleanupUsesFrozenWorkDirectory(t *testing.T) {
 		}
 		if _, err := os.Stat(staged); !os.IsNotExist(err) {
 			t.Fatalf("staged artifact still present after cleanup: %v", err)
+		}
+	})
+
+	t.Run("replacement regular file is never removed", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		relative := "analysis/staging/" + uuid.NewString() + "/" + uuid.NewString() + "/" + uuid.NewString()
+		staged := filepath.Join(root, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(staged), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staged, []byte("same content"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		witness := cleanupTestWitness(t, staged)
+		if err := os.Rename(staged, staged+".original"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staged, []byte("same content"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, expected := range []*sourcefs.StagedFileWitness{witness, nil} {
+			repository := &cleanupWorkerRepository{operation: operation(), artifact: &persistence.SourceAnalysisArtifact{
+				RelativeOutputPath: relative, CleanupWorkDirectory: root, FileWitness: expected,
+			}}
+			run(t, repository)
+			if len(repository.outcomes) != 1 || repository.outcomes[0].Succeeded || repository.outcomes[0].SafeError == "" {
+				t.Fatalf("cleanup outcomes = %+v, want one safe failure", repository.outcomes)
+			}
+			if content, err := os.ReadFile(staged); err != nil || string(content) != "same content" {
+				t.Fatalf("replacement was removed or changed: %q, %v", content, err)
+			}
 		}
 	})
 
@@ -102,4 +137,18 @@ func TestSourceAnalysisArtifactCleanupUsesFrozenWorkDirectory(t *testing.T) {
 			t.Fatalf("cleanup outcomes = %+v, want none", repository.outcomes)
 		}
 	})
+}
+
+func cleanupTestWitness(t *testing.T, path string) *sourcefs.StagedFileWitness {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	witness, err := sourcefs.ReadStagedFileWitness(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &witness
 }

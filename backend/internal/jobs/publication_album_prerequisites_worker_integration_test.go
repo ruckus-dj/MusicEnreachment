@@ -46,6 +46,7 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 	}
 	defer listener.Close()
 	repo := persistence.NewSetupManagerRepository(db)
+	repo.SetRiverInserter(client)
 	applyID, edition := uuid.New(), uuid.New()
 	releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, applyID, edition.String())
 	position, consumed := uuid.New(), uuid.New()
@@ -65,11 +66,16 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 		VALUES (?,'matching_evaluation_v1','succeeded','succeeded','{}',now())`, applyID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.NewRaw(`UPDATE publication_automatic_album SET scope=jsonb_set(?::jsonb,'{1,prerequisites}','{"current_data":true,"done":true}'),
+	if err := db.NewRaw(`UPDATE publication_automatic_album SET scope=?::jsonb,
 		output_epoch=(SELECT output_epoch FROM publication_namespace_state WHERE singleton), local_layout=jsonb_build_object(
 		'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
 		'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb) WHERE apply_operation_id=?
 		RETURNING output_epoch,local_layout`, string(encoded), applyID).Scan(ctx, &request.OutputEpoch, &request.LocalLayout); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO publication_automatic_album_position
+		(apply_operation_id,position_id,album_delivery,done) VALUES (?,?,?,true)`,
+		applyID, consumed, delivery).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if released, err := repo.AutomaticAlbumPositionsAlreadyDispatched(ctx, applyID, delivery); err != nil || released {
@@ -95,8 +101,11 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 		t.Fatalf("position deliveries=%v, error=%v", jobIDs, err)
 	}
 	var bareRouting bool
-	if err := db.NewRaw(`SELECT NOT jsonb_exists_any(scope->0->'prerequisites', ARRAY['input','prepared','cover_ready','lyrics_job_id'])
-		FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &bareRouting); err != nil || !bareRouting {
+	if err := db.NewRaw(`SELECT scope=?::jsonb AND EXISTS (
+		SELECT 1 FROM publication_automatic_album_position p
+		WHERE p.apply_operation_id=album.apply_operation_id AND p.position_id=? AND p.album_delivery=album.album_delivery
+			AND p.position_job_id=? AND NOT p.done AND NOT p.failed)
+		FROM publication_automatic_album album WHERE apply_operation_id=?`, string(encoded), position, jobIDs[0], applyID).Scan(ctx, &bareRouting); err != nil || !bareRouting {
 		t.Fatalf("durable scope recorded asset payload: bare routing=%t, error=%v", bareRouting, err)
 	}
 	if err := repo.CompletePublicationAutoAlbumDelivery(ctx, applyID, delivery, true); err != nil {
@@ -147,9 +156,11 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 		t.Fatalf("superseded position can still run: %+v, %v", ready, err)
 	}
 	var freshDelivery uuid.UUID
-	if err := db.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?
-		AND NOT jsonb_exists(scope->0, 'prerequisites') AND scope->1->'prerequisites' @> '{"current_data":true,"done":true}'`,
-		applyID).Scan(ctx, &freshDelivery); err != nil || freshDelivery == delivery {
+	if err := db.NewRaw(`SELECT album_delivery FROM publication_automatic_album album WHERE apply_operation_id=?
+		AND scope=?::jsonb
+		AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position WHERE apply_operation_id=album.apply_operation_id AND position_id=?)
+		AND EXISTS (SELECT 1 FROM publication_automatic_album_position WHERE apply_operation_id=album.apply_operation_id AND position_id=? AND done)`,
+		applyID, string(encoded), position, consumed).Scan(ctx, &freshDelivery); err != nil || freshDelivery == delivery {
 		t.Fatalf("dispatcher demand was not restored: fresh=%s, error=%v", freshDelivery, err)
 	}
 	request.Delivery, args.Delivery = freshDelivery, freshDelivery
@@ -160,6 +171,17 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 		WHERE kind=? AND args->>'delivery'=? RETURNING id,attempt,attempted_at`, args.Kind(), freshDelivery.String()).
 		Scan(ctx, &execution.ID, &execution.Attempt, &execution.AttemptedAt); err != nil {
 		t.Fatal(err)
+	}
+	lost := execution.ID
+	if _, err := db.NewRaw(`DELETE FROM river_job WHERE id=?`, lost).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecoverTerminalAutomaticAlbumChildren(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args->>'delivery'=?`,
+		args.Kind(), freshDelivery.String()).Scan(ctx, &execution.ID); err != nil || execution.ID == lost {
+		t.Fatalf("restore exact album position delivery: new=%d, old=%d, %v", execution.ID, lost, err)
 	}
 	if _, err := db.NewRaw(`UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, execution.ID).Exec(ctx); err != nil {
 		t.Fatal(err)

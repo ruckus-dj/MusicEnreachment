@@ -7,9 +7,11 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestPublicationSourceCleanupRootAbandonmentPostgreSQL(t *testing.T) {
@@ -80,9 +82,9 @@ func TestPublicationSourceCleanupRootAbandonmentPostgreSQL(t *testing.T) {
 		t.Fatalf("abandonment receipts after callback rollback=%d,%v; want zero", receipts, err)
 	}
 
-	if err := repository.DeleteSourceRootWithCleanup(ctx, rootID, configuredPath, rootLocations, nil); err != nil {
-		t.Fatalf("delete abandoned failed-cleanup root: %v", err)
-	}
+	deleteAbandonedCleanupRootWhileStagedAnalysisIsAdmitted(t, f.fixture.db, func(ctx context.Context) error {
+		return repository.DeleteSourceRootWithCleanup(ctx, rootID, configuredPath, rootLocations, nil)
+	})
 	var preserved int
 	if err := f.fixture.db.NewRaw(`SELECT
 		(SELECT count(*) FROM source_cleanup_root_abandonment WHERE original_operation_id=? AND root_id=? AND evidence IS NOT NULL)
@@ -94,6 +96,71 @@ func TestPublicationSourceCleanupRootAbandonmentPostgreSQL(t *testing.T) {
 	publicationAfter := rootAbandonmentPublicationEvidence(t, f)
 	if publicationAfter != publicationBefore {
 		t.Fatalf("root abandonment changed CURRENT/library/namespace evidence:\nbefore %s\nafter  %s", publicationBefore, publicationAfter)
+	}
+}
+
+func deleteAbandonedCleanupRootWhileStagedAnalysisIsAdmitted(t *testing.T, db *bun.DB, deleteRoot func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	staged, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		_ = staged.Rollback()
+	}()
+	var stagedPID int
+	if err := staged.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &stagedPID); err != nil {
+		t.Fatal(err)
+	}
+	if err := advisoryXactLock(ctx, staged, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
+		t.Fatal(err)
+	}
+
+	finished := make(chan error, 1)
+	go func() { finished <- deleteRoot(ctx) }()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		// Wait for the wide retry (the scoped pass can share this gate).
+		// Both a correctly ordered request and the old trigger upgrade
+		// wait on this exact key, so next prove output is still available.
+		var waiting bool
+		if err := db.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM pg_locks l WHERE l.locktype='advisory' AND NOT l.granted
+			AND l.classid=? AND l.objid=? AND ?=ANY(pg_blocking_pids(l.pid)))`,
+			toolsCoordinationNamespace, workDirectoryCoordinationLock, stagedPID).Scan(ctx, &waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-finished:
+			t.Fatalf("root deletion finished before reaching the work-directory gate: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("wide retry did not wait for the work-directory gate: %v", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	var outputAvailable bool
+	if err := staged.NewRaw(`SELECT pg_try_advisory_xact_lock_shared(?,?)`,
+		toolsCoordinationNamespace, outputAdmissionGateKey).Scan(ctx, &outputAvailable); err != nil || !outputAvailable {
+		t.Fatalf("staged analysis could not acquire output while wide retry waited for work directory: available=%t, err=%v",
+			outputAvailable, err)
+	}
+	if err := staged.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatalf("delete abandoned failed-cleanup root: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("wide retry did not finish after staged analysis released its gates: %v", ctx.Err())
 	}
 }
 

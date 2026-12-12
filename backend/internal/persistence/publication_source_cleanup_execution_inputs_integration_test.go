@@ -498,6 +498,11 @@ func admitAndClaimSourceCleanup(t *testing.T, ctx context.Context, f publication
 	if _, err := f.db.NewRaw(`UPDATE source_root SET status=?`, SourceRootStatusAvailable).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
+	return admitAndClaimReadySourceCleanup(t, ctx, f, repo)
+}
+
+func admitAndClaimReadySourceCleanup(t *testing.T, ctx context.Context, f publicationExecutionFixture, repo *SetupManagerRepository) (PublicationSourceCleanupDeliveryGuard, uuid.UUID) {
+	t.Helper()
 	request := PublicationSourceCleanupAdmission{PositionID: f.guard.ExpectedPositionID, ExpectedEpoch: f.guard.Epoch, ExpectedGeneration: f.guard.CandidateGeneration}
 	inserter := new(publicationSourceCleanupTestInserter)
 	result, err := repo.AdmitPublicationSourceCleanup(ctx, request, inserter)

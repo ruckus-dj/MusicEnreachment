@@ -228,9 +228,13 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 				break
 			}
 			var enqueued bool
-			jobID, enqueued, err = enqueueCatalogEnrichmentTx(ctx, tx, client, args)
+			jobID, enqueued, finalAttemptRunning, err = enqueueCatalogEnrichmentTx(ctx, tx, client, args)
 			if err != nil {
 				return 0, false, false, err
+			}
+			if finalAttemptRunning {
+				awaitingTerminal = true
+				break
 			}
 			if enqueued {
 				inserted++
@@ -252,7 +256,7 @@ func activeCatalogEnrichmentJob(ctx context.Context, tx bun.Tx, args MusicBrainz
 	err := tx.NewRaw(`SELECT id, state='running' AND attempt>=max_attempts
 		FROM river_job WHERE kind=? AND queue=? AND args->>'source_id'=? AND args->>'configuration_identity'=?
 		AND args->>'entity_kind'=? AND args->>'mbid'=? AND state IN ('available','pending','running','retryable','scheduled')
-		ORDER BY id DESC LIMIT 1`, args.Kind(), MusicBrainzFetchQueue, args.SourceID.String(), args.ConfigurationIdentity, args.EntityKind, args.MBID).
+		ORDER BY id DESC LIMIT 1 FOR SHARE`, args.Kind(), MusicBrainzFetchQueue, args.SourceID.String(), args.ConfigurationIdentity, args.EntityKind, args.MBID).
 		Scan(ctx, &id, &final)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
@@ -280,9 +284,14 @@ func repairCatalogEnrichmentDeliveries(ctx context.Context, tx bun.Tx, client Ri
 				continue
 			}
 			args := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, EntityKind: entityKind, MBID: key}
-			id, enqueued, err := enqueueCatalogEnrichmentTx(ctx, tx, client, args)
+			id, enqueued, finalAttemptRunning, err := enqueueCatalogEnrichmentTx(ctx, tx, client, args)
 			if err != nil {
 				return 0, false, err
+			}
+			if finalAttemptRunning {
+				// Do not consume a lost obligation by adopting somebody
+				// else's already-running final attempt.
+				continue
 			}
 			deliveries[key] = id
 			if enqueued {
@@ -299,14 +308,14 @@ func repairCatalogEnrichmentDeliveries(ctx context.Context, tx bun.Tx, client Ri
 	return inserted, changed, nil
 }
 
-func enqueueCatalogEnrichmentTx(ctx context.Context, tx bun.Tx, client RiverInserter, args MusicBrainzCatalogEntityArgs) (int64, bool, error) {
+func enqueueCatalogEnrichmentTx(ctx context.Context, tx bun.Tx, client RiverInserter, args MusicBrainzCatalogEntityArgs) (id int64, inserted, finalAttemptRunning bool, err error) {
 	opts := args.InsertOpts()
 	result, err := client.InsertTx(ctx, tx.Tx, args, &opts)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	if result == nil || result.Job == nil || result.Job.ID < 1 {
-		return 0, false, errors.New("enqueue catalog enrichment: River job identity is missing")
+		return 0, false, false, errors.New("enqueue catalog enrichment: River job identity is missing")
 	}
-	return result.Job.ID, !result.UniqueSkippedAsDuplicate, nil
+	return result.Job.ID, !result.UniqueSkippedAsDuplicate, duplicatesFinalProviderAttempt(result), nil
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 type releaseCoverRepositoryFixture struct {
@@ -302,32 +301,19 @@ func TestReleaseCoverSaveAcceptsJPEGAndMapsMissingRelease(t *testing.T) {
 	}
 }
 
-func TestReleaseCoverSaveCanceledWhileWaitingDoesNotWrite(t *testing.T) {
-	coordinator := publication.NewCoordinator()
-	release, err := coordinator.Acquire(context.Background(), []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestReleaseCoverSaveCanceledDoesNotWrite(t *testing.T) {
 	fixture := &releaseCoverRepositoryFixture{cover: persistence.ReleaseCover{ReleaseID: uuid.New(), Revision: 1}}
-	covers := NewReleaseCovers(fixture).WithPublicationCoordinator(coordinator)
-	ctx := newCancelOnDoneContext()
-	done := make(chan error, 1)
-	go func() { _, err := covers.Save(ctx, uuid.New(), 1, releaseCoverPNG(t), "image/png"); done <- err }()
-	select {
-	case <-ctx.waiting:
-	case <-time.After(5 * time.Second):
-		t.Fatal("save did not wait for coordinator")
-	}
-	ctx.cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
+	covers := NewReleaseCovers(fixture)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := covers.Save(ctx, fixture.cover.ReleaseID, 1, releaseCoverPNG(t), "image/png"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled save error = %v", err)
 	}
 	if fixture.setCalls != 0 {
 		t.Fatal("canceled save wrote pending cover")
 	}
-	release()
 	if _, err := covers.Save(context.Background(), fixture.cover.ReleaseID, 1, releaseCoverPNG(t), "image/png"); err != nil {
-		t.Fatalf("save after release: %v", err)
+		t.Fatalf("save with a live context: %v", err)
 	}
 	if fixture.setCalls != 1 {
 		t.Fatalf("set calls = %d, want 1", fixture.setCalls)

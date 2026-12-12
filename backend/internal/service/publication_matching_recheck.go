@@ -59,7 +59,7 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 	if !ok {
 		return nil, errors.New("matching recheck publication settings are unavailable")
 	}
-	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+	unlock, err := acquirePublicationPosition(ctx, service.coordinator, positionID, publication.Shared)
 	if err != nil {
 		return nil, fmt.Errorf("acquire matching recheck publication lock: %w", err)
 	}
@@ -238,7 +238,9 @@ func (service *LibraryPublications) prepareProviderTagRewrite(
 			AudioFacts:        current.Audio.Facts,
 		},
 		ProviderTags: &persistence.PublicationProviderTagInput{
-			Refresh: refresh,
+			Refresh:    refresh,
+			ReleaseKey: providerContext.Release.ProviderKey,
+			TrackKey:   providerContext.Position.ID.String(),
 			Current: persistence.PublicationCurrentWitness{
 				Generation:       current.Record.Generation,
 				RelativePath:     current.Record.RelativePath,

@@ -32,8 +32,9 @@ const (
 // is write-once for a given row. A settlement whose witness no longer matches
 // leaves the obligation due for the next dispatch.
 type MatchingLocalRecheckTargetWitness struct {
-	Threshold   string `json:"threshold"`
-	LocalDigest string `json:"local_digest"`
+	Threshold     string `json:"threshold"`
+	LocalDigest   string `json:"local_digest"`
+	CaptureDigest string `json:"capture_digest"`
 }
 
 // MatchingLocalRecheckRetrievalResult is the bounded, accepted evidence handed
@@ -389,7 +390,8 @@ func (service *MatchingLocalRecheckService) apply(ctx context.Context, target pe
 	}
 	if err != nil {
 		if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-			slog.DebugContext(ctx, "postpone Local recheck after winning layout lost authority", "recheck", target.ID, "cause", err)
+			slog.DebugContext(ctx, "postpone Local recheck after winning layout lost authority",
+				"recheck_id", target.ID, "phase", "apply", "reason", "authority_changed")
 			return service.postpone(ctx, target, matchingLocalRecheckRetryDelay)
 		}
 		return fmt.Errorf("apply MusicBrainz layout for Local matching recheck %s: %w", target.ID, err)
@@ -469,7 +471,7 @@ func matchingLocalRecheckWitness(target persistence.MatchingLocalRecheckTarget) 
 	if err != nil {
 		return MatchingLocalRecheckTargetWitness{}, err
 	}
-	return MatchingLocalRecheckTargetWitness{Threshold: threshold, LocalDigest: target.LocalDigest}, nil
+	return MatchingLocalRecheckTargetWitness{Threshold: threshold, LocalDigest: target.LocalDigest, CaptureDigest: target.CaptureDigest}, nil
 }
 
 // matches reports whether the comparison inputs still equal the witness that
@@ -479,7 +481,8 @@ func (witness MatchingLocalRecheckTargetWitness) matches(target *persistence.Mat
 		return false
 	}
 	threshold, err := persistence.CanonicalMatchingLayoutThreshold(target.Threshold)
-	return err == nil && witness.Threshold == threshold && witness.LocalDigest == target.LocalDigest
+	return err == nil && witness.Threshold == threshold && witness.LocalDigest == target.LocalDigest &&
+		witness.CaptureDigest == target.CaptureDigest
 }
 
 func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrainzRetrieval) MatchingLocalRecheckRetrievalResult {

@@ -117,7 +117,7 @@ func (repository *IncomingMatchCandidateRepository) SaveMatchingLocalRecheckHand
 		if err != nil || target == nil {
 			return err
 		}
-		if target.LocalDigest != expected.LocalDigest || target.Threshold != expected.Threshold {
+		if target.LocalDigest != expected.LocalDigest || target.CaptureDigest != expected.CaptureDigest || target.Threshold != expected.Threshold {
 			return nil
 		}
 		if handoff == nil {
@@ -138,7 +138,7 @@ func (repository *IncomingMatchCandidateRepository) SaveMatchingLocalRecheckHand
 					provider_id=EXCLUDED.provider_id,endpoint=EXCLUDED.endpoint,configuration_identity=EXCLUDED.configuration_identity,
 					threshold=EXCLUDED.threshold,local_digest=EXCLUDED.local_digest,failure=EXCLUDED.failure,retrieval=EXCLUDED.retrieval`,
 				target.ID, handoff.ID, target.Next, source.ID, source.ProviderID, source.Endpoint,
-				source.ConfigurationIdentity, threshold, target.LocalDigest, failure, encoded); err != nil {
+				source.ConfigurationIdentity, threshold, matchingLocalRecheckHandoffDigest(target), failure, encoded); err != nil {
 				return fmt.Errorf("save Local matching recheck retrieval: %w", err)
 			}
 		}
@@ -192,7 +192,7 @@ func readMatchingLocalRecheckHandoffTx(ctx context.Context, tx bun.Tx, id uuid.U
 	err = tx.NewRaw(`SELECT id,failure,retrieval FROM matching_local_recheck_handoff
 		WHERE recheck_id=? AND due_at=? AND provider_source_id=? AND provider_id=? AND endpoint=?
 		  AND configuration_identity=? AND threshold=? AND local_digest=?`,
-		id, due, source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity, threshold, target.LocalDigest).
+		id, due, source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity, threshold, matchingLocalRecheckHandoffDigest(target)).
 		Scan(ctx, &handoff)
 	if errors.Is(err, sql.ErrNoRows) {
 		return target, nil, nil
@@ -201,4 +201,10 @@ func readMatchingLocalRecheckHandoffTx(ctx context.Context, tx bun.Tx, id uuid.U
 		return nil, nil, err
 	}
 	return target, &handoff, nil
+}
+
+// local_digest in the handoff is a witness for both sides of the Local input:
+// the incumbent catalog layout and the current analysis for the held files.
+func matchingLocalRecheckHandoffDigest(target *MatchingLocalRecheckTarget) string {
+	return target.LocalDigest + ":" + target.CaptureDigest
 }

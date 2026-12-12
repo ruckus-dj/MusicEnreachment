@@ -149,6 +149,13 @@ export function OperationsScreenView({
   } = useModel({ location, search });
   const displayedActionError = previewFailure ?? actionError;
   const { headingRef, focusHeading } = useOperationsHeadingFocus();
+  const focusAfterAbandon = useRef(false);
+  useLayoutEffect(() => {
+    if (!abandonPreview && focusAfterAbandon.current) {
+      focusAfterAbandon.current = false;
+      focusHeading();
+    }
+  }, [abandonPreview, focusHeading]);
   const copy = operationsScreenCopy[locale];
   const lastOffset = operationsLastPageOffset(page.total);
   const correctedHref =
@@ -200,8 +207,8 @@ export function OperationsScreenView({
       if (!isCurrent()) return;
       if (result.kind === "error") setAbandonError(result.failure);
       else {
+        focusAfterAbandon.current = result.kind === "removed";
         setAbandonPreview(undefined);
-        if (result.kind === "removed") focusHeading();
       }
     } catch {
       if (isCurrent()) setAbandonError({});

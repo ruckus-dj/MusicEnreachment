@@ -178,7 +178,7 @@ func (repository *SourceInventoryRepository) FailPendingSourceAnalysisStep(ctx c
 			return fmt.Errorf("fail pending source analysis step: %w", ErrToolsRootMoveActive)
 		}
 		root := new(SourceRoot)
-		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, rootID).Scan(ctx, root); err != nil {
+		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR SHARE`, rootID).Scan(ctx, root); err != nil {
 			return fmt.Errorf("fail pending source analysis step: lock root: %w", err)
 		}
 		_, active, err := activeSourceRootMutationExists(ctx, tx, rootID)

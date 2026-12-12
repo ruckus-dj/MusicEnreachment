@@ -122,6 +122,19 @@ func (repository *scriptedPublicationExecutorRepository) CommitPublicationResult
 	}
 	return repository.commit(ctx, guard, result)
 }
+func (repository *scriptedPublicationExecutorRepository) InstallOrdinaryPublicationResult(
+	ctx context.Context, guard persistence.PublicationDeliveryGuard, _ persistence.PublicationInputs,
+	result persistence.PublicationResult, _ bool, install func(context.Context) error,
+) (bool, error) {
+	current, err := repository.CheckPublicationResultCurrent(ctx, guard)
+	if err != nil || !current {
+		return false, errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+	}
+	if err := install(ctx); err != nil {
+		return false, err
+	}
+	return repository.CommitPublicationResult(ctx, guard, result)
+}
 func (repository *scriptedPublicationExecutorRepository) PublicationToolsForDelivery(ctx context.Context, guard persistence.PublicationDeliveryGuard) ([]persistence.SourceAnalysisToolSelection, *persistence.ToolInstallation, string, bool, error) {
 	repository.record(guard)
 	if repository.publicationToolsForDelivery == nil {

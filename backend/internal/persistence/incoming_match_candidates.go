@@ -265,7 +265,7 @@ func lockAndValidateMatchingPrelude(ctx context.Context, tx bun.Tx, evaluation I
 			return ErrIncomingMatchConflict
 		}
 	}
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+	if err := lockMatchingEvaluationSources(ctx, tx, evaluation); err != nil {
 		return fmt.Errorf("%s: lock source mutation gate: %w", operation, err)
 	}
 	if evaluation.TargetFenceVersion == 2 && manualContext == nil && evaluation.MatchingAuthorityMode != "manual_review" {
@@ -310,9 +310,6 @@ func lockAndValidateMatchingPrelude(ctx context.Context, tx bun.Tx, evaluation I
 		if err := lockAcoustIDCacheKeys(ctx, tx, officialAcoustIDSourceID(), keys, false); err != nil {
 			return fmt.Errorf("%s: lock AcoustID response keys: %w", operation, err)
 		}
-	}
-	if err := lockCurrentIncomingSourceRows(ctx, tx); err != nil {
-		return err
 	}
 	var state struct {
 		Revision     int64 `bun:"revision"`
@@ -733,8 +730,10 @@ func validateCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation Incom
 		ID       uuid.UUID `bun:"id"`
 		Revision string    `bun:"revision"`
 	}
-	if err := tx.NewRaw(`SELECT id, revision FROM incoming_group ORDER BY id FOR SHARE`).Scan(ctx, &currentGroups); err != nil {
-		return fmt.Errorf("replace incoming matches: lock current groups: %w", err)
+	// The grouping revision is already fenced. This legacy layout digest
+	// reads other groups but must not take locks on any unrelated group.
+	if err := tx.NewRaw(`SELECT id, revision FROM incoming_group ORDER BY id`).Scan(ctx, &currentGroups); err != nil {
+		return fmt.Errorf("replace incoming matches: read current groups: %w", err)
 	}
 	identities := make([]struct {
 		ID       string   `json:"id"`
@@ -743,8 +742,8 @@ func validateCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation Incom
 	}, 0, len(currentGroups))
 	for _, group := range currentGroups {
 		var members []uuid.UUID
-		if err := tx.NewRaw(`SELECT variant_id FROM incoming_group_member WHERE group_id=? AND ready=true ORDER BY variant_id FOR SHARE`, group.ID).Scan(ctx, &members); err != nil {
-			return fmt.Errorf("replace incoming matches: lock current group members: %w", err)
+		if err := tx.NewRaw(`SELECT variant_id FROM incoming_group_member WHERE group_id=? AND ready=true ORDER BY variant_id`, group.ID).Scan(ctx, &members); err != nil {
+			return fmt.Errorf("replace incoming matches: read current group members: %w", err)
 		}
 		if len(members) == 0 {
 			continue

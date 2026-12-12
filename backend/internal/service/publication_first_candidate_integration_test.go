@@ -351,19 +351,16 @@ func TestPublicationPreparationRunsInParallelAndInstallsOnSingleSlotPostgreSQL(t
 				t.Fatalf("both preparations did not reach the command stage (started %d): %v", i, ctx.Err())
 			}
 		}
-		// Preparation must not hold the global mutation or the output root while
-		// a subprocess is running. Installer serialization covers those resources.
-		releaseGlobal, err := coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+		// Preparation claims do not hold the native writer or reset resource
+		// while a subprocess is running.
+		releaseOutput, err := coordinator.Acquire(ctx, []publication.ResourceLock{
+			{Key: OutputResetResource, Mode: publication.Exclusive},
+			{Key: publicationPositionResource(first.positionID), Mode: publication.Exclusive},
+		})
 		if err != nil {
-			t.Fatalf("acquire global publication lock during preparation: %v", err)
-		}
-		releaseOutput, err := coordinator.Acquire(ctx, []publication.ResourceLock{{Key: "publication-output:" + filepath.Clean(first.output), Mode: publication.Exclusive}})
-		if err != nil {
-			releaseGlobal()
-			t.Fatalf("acquire output root lock during preparation: %v", err)
+			t.Fatalf("acquire writer resources during preparation: %v", err)
 		}
 		releaseOutput()
-		releaseGlobal()
 		close(runner.release)
 		wait.Wait()
 		close(errorsByPosition)
@@ -404,6 +401,108 @@ func TestPublicationPreparationRunsInParallelAndInstallsOnSingleSlotPostgreSQL(t
 		}
 		if calls := runner.encodeCalls(); calls != 2 {
 			t.Fatalf("install repeated an encode: calls=%d, want 2", calls)
+		}
+	})
+}
+
+func TestPublicationReconciliationCoalescesAcrossQueuedAndRunningFLACPreparation(t *testing.T) {
+	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		request := func() int64 {
+			t.Helper()
+			if err := fixture.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				return fixture.manager.RequestPublicationReconciliationWith(ctx, tx, fixture.epoch,
+					[]uuid.UUID{fixture.positionID}, []string{"source_selection"})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.publications.ApplyPendingPublicationChanges(ctx, fixture.epoch, fixture.positionID); err != nil {
+				t.Fatal(err)
+			}
+			if pending, err := fixture.manager.ReadPendingPublicationUpdate(ctx, fixture.epoch, fixture.positionID); err != nil || pending != nil {
+				t.Fatalf("reconciliation must not bypass the retained delivery: %+v, %v", pending, err)
+			}
+			var generation int64
+			if err := fixture.db.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request
+				WHERE output_epoch=? AND position_id=?`, fixture.epoch, fixture.positionID).Scan(ctx, &generation); err != nil {
+				t.Fatal(err)
+			}
+			return generation
+		}
+		countJobs := func() int {
+			t.Helper()
+			var count int
+			if err := fixture.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='publish_track_v1'`).Scan(ctx, &count); err != nil {
+				t.Fatal(err)
+			}
+			return count
+		}
+		queued := countJobs()
+		request()
+		queuedGeneration := request()
+		if got := countJobs(); got != queued {
+			t.Fatalf("queued duplicate created another publication delivery: %d → %d", queued, got)
+		}
+
+		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}, started: make(chan struct{}, 4), release: make(chan struct{})}
+		coordinator := publication.NewCoordinator()
+		fixture.publications.coordinator = coordinator
+		executor := fixture.newExecutor(coordinator, runner, uuid.New())
+		fixture.startPreparation(t)
+		var wait sync.WaitGroup
+		done := make(chan error, 1)
+		wait.Go(func() {
+			done <- executor.ExecutePublicationPreparationDelivery(ctx, fixture.operationID, fixture.riverJobID, 1)
+		})
+		defer func() {
+			cancel()
+			wait.Wait()
+		}()
+		select {
+		case <-runner.started:
+		case err := <-done:
+			t.Fatalf("preparation returned before the command stage: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		runningGeneration := request()
+		if runningGeneration <= queuedGeneration {
+			t.Fatalf("running demand did not advance queued generation: %d → %d", queuedGeneration, runningGeneration)
+		}
+		fixture.assertNoCurrent(t)
+		close(runner.release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		attempt := fixture.readAttempt(t)
+		if attempt == nil || attempt.PreparedCandidate == nil {
+			t.Fatal("expected prepared FLAC candidate")
+		}
+		if err := executor.ExecutePublicationDelivery(ctx, fixture.operationID, fixture.startInstall(t, 1), 1); err != nil {
+			t.Fatal(err)
+		}
+		if pending, err := fixture.manager.ReadPendingPublicationUpdate(ctx, fixture.epoch, fixture.positionID); err != nil || pending == nil || pending.ObservedGeneration < runningGeneration {
+			t.Fatalf("running demand was lost at installation: %+v, %v", pending, err)
+		}
+		installedJobs, installedCalls := countJobs(), runner.encodeCalls()
+		filename := filepath.Join(fixture.output, filepath.FromSlash(fixture.target))
+		installed, err := os.ReadFile(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.publications.ApplyPendingPublicationChanges(ctx, fixture.epoch, fixture.positionID); err != nil {
+			t.Fatal(err)
+		}
+		if pending, err := fixture.manager.ReadPendingPublicationUpdate(ctx, fixture.epoch, fixture.positionID); err != nil || pending != nil {
+			t.Fatalf("matching installed output should settle pending demand: %+v, %v", pending, err)
+		}
+		fixture.assertCurrent(t, attempt)
+		if jobs, calls := countJobs(), runner.encodeCalls(); jobs != installedJobs || calls != installedCalls {
+			t.Fatalf("no-op reconciliation queued or prepared again: jobs %d → %d, calls %d → %d", installedJobs, jobs, installedCalls, calls)
+		}
+		if after, err := os.ReadFile(filename); err != nil || !bytes.Equal(installed, after) {
+			t.Fatalf("no-op reconciliation changed the installed FLAC: %v", err)
 		}
 	})
 }
@@ -719,11 +818,13 @@ func TestPublicationPreparedCandidateMissingStagingStopsRetryPostgreSQL(t *testi
 
 func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *testing.T) {
 	for _, test := range []struct {
-		name        string
-		afterRename bool
+		name                string
+		afterRename         bool
+		changeBytesNotStamp bool
 	}{
 		{name: "exact-byte foreign destination"},
 		{name: "exact-byte destination with changed mtime after rename", afterRename: true},
+		{name: "different bytes with matching stamp after rename", afterRename: true, changeBytesNotStamp: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			runT11FirstPublication(t, func(fixture *t11FirstPublication) {
@@ -756,11 +857,14 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 						t.Fatal(err)
 					}
 				}
+				if test.changeBytesNotStamp {
+					candidateBytes[0] ^= 0xff
+				}
 				if err := os.WriteFile(targetPath, candidateBytes, 0o600); err != nil {
 					t.Fatalf("write foreign target: %v", err)
 				}
 				mtime := original.ModTime()
-				if test.afterRename {
+				if test.afterRename && !test.changeBytesNotStamp {
 					mtime = mtime.Add(2 * time.Second)
 				}
 				if err := os.Chtimes(targetPath, mtime, mtime); err != nil {
@@ -839,6 +943,80 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 			})
 		})
 	}
+}
+
+func TestRetryFirstPublicationRestoresMissingInstallerAfterRename(t *testing.T) {
+	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
+		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatal(err)
+		}
+		attempt := fixture.readAttempt(t)
+		target := filepath.Join(fixture.output, filepath.FromSlash(fixture.target))
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(fixture.candidatePath(t, attempt), target); err != nil {
+			t.Fatal(err)
+		}
+		oldJob := fixture.startInstall(t, 1)
+		if _, err := fixture.db.ExecContext(fixture.ctx, `DELETE FROM river_job WHERE id=?`, oldJob); err != nil {
+			t.Fatal(err)
+		}
+		changed, err := fixture.manager.FailTerminalPublication(fixture.ctx, persistence.TerminalPublicationCandidate{
+			OperationID: fixture.operationID, ApplicationAttempt: 1, RiverJobID: oldJob, RiverState: "missing",
+		})
+		if err != nil || !changed {
+			t.Fatalf("record lost delivery: changed=%v, %v", changed, err)
+		}
+		client, err := river.NewClient(riverdatabasesql.New(fixture.db.DB), &river.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		retried, err := fixture.manager.RetryPublicationOperationAndEnqueue(fixture.ctx, fixture.operationID, client)
+		if err != nil || retried == nil || retried.RiverJobID == nil || *retried.RiverJobID == oldJob {
+			t.Fatalf("retry missing installer: %+v, %v", retried, err)
+		}
+		job := fixture.startInstall(t, 1)
+		if err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 1); err != nil {
+			t.Fatalf("settle durable receipt from replacement installer: %v", err)
+		}
+		fixture.assertCurrent(t, attempt)
+		if runner.encodeCalls() != 1 {
+			t.Fatalf("recovery reran encoding %d times", runner.encodeCalls())
+		}
+	})
+}
+
+func TestRecoverFirstPublicationRestoresQueuedPreparation(t *testing.T) {
+	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+		oldJob := fixture.riverJobID
+		if _, err := fixture.db.ExecContext(fixture.ctx, `DELETE FROM river_job WHERE id=?`, oldJob); err != nil {
+			t.Fatal(err)
+		}
+		client, err := river.NewClient(riverdatabasesql.New(fixture.db.DB), &river.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.manager.RecoverMissingPublicationDeliveries(fixture.ctx, 0, client); err != nil {
+			t.Fatal(err)
+		}
+		fixture.reload(t)
+		if fixture.riverJobID == oldJob {
+			t.Fatal("catch-up did not replace the missing delivery")
+		}
+		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
+		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatal(err)
+		}
+		if attempt := fixture.readAttempt(t); attempt == nil || attempt.PreparedCandidate == nil {
+			t.Fatalf("replacement job did not prepare a candidate: %+v", attempt)
+		}
+	})
 }
 
 func TestPublicationPreparationCancelLeavesLeaseFencedOrphanPostgreSQL(t *testing.T) {

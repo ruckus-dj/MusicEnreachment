@@ -242,7 +242,7 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 							jobID = jobFor(wakeKind, "waiting_provider")
 						}
 						exec(`DELETE FROM river_job WHERE id=?`, jobID)
-						if err := repository.RecoverMatchingRuntime(ctx, client); err != nil {
+						if err := repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, jobID); err != nil {
 							t.Fatal(err)
 						}
 					}

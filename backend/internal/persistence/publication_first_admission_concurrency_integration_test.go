@@ -18,12 +18,12 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// This exercises the actual first-admission callback while its SHARE table
-// guards are held. A previously absent track_source association and provider
-// source entity must not be inserted until admission commits.
+// The actual admission snapshot fences a new association for its track, but
+// does not prevent an unrelated provider projection from being written.
 func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	initializeRiver(t, ctx, db)
 	repo := NewSetupManagerRepository(db)
@@ -97,99 +97,53 @@ func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	newTrackID := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'phantom association target')`, newTrackID); err != nil {
+	newVariantID := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,24)`, newVariantID); err != nil {
 		t.Fatal(err)
 	}
 	request := PublicationAdmission{PositionID: positionID, ExpectedReleaseID: releaseID, ExpectedEpoch: epoch, CandidateGeneration: uuid.New(), IntentKind: "audio", ToolsReadRequired: true, Tools: tools, Source: &PublicationSourceSelection{RootID: rootID, LocationID: locationID, WorkID: workID, MediaVariantID: variantID, ConfiguredPath: rootPath, InventoryPath: rootPath, RelativePath: "track.flac", SizeBytes: 42, MTime: now, HoldUUID: uuid.New()}, FrozenInputs: frozen, NamespaceManifest: []PublicationNamespaceNode{{CanonicalKey: "root", RelativePath: "root", NodeKind: "dir", DirectoryScope: "root"}, {CanonicalKey: "root/provisional.flac", RelativePath: "root/provisional.flac", NodeKind: "file"}}}
-	entered := make(chan struct{})
-	writerDone := make(chan error, 1)
-	writerStarted := make(chan struct{})
-	providerWriterPID := make(chan int, 1)
-	providerWriterDone := make(chan error, 1)
-	finished := false
+	otherPublication, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = otherPublication.Rollback() }()
+	if err := lockSourceMutationCompatibility(ctx, otherPublication); err != nil {
+		t.Fatal(err)
+	}
+	repo.SetPublicationMatchingScorer(func(IncomingGroupingCapture, PublicationProviderTagContext) (*float64, error) {
+		return nil, nil
+	})
+	const insertSource = `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
+		VALUES (?,?,?,false,true,'manual','{}'::jsonb)`
+	newAssociationID := uuid.New()
+	var recordingID uuid.UUID
+	if err := db.NewRaw(`SELECT recording_id FROM release_track WHERE id=?`, positionID).Scan(ctx, &recordingID); err != nil {
+		t.Fatal(err)
+	}
+	mergeRepo, mergeSource := seedMusicBrainzMergeSource(t, ctx, db)
+	merge := seedMusicBrainzRecordingMerge(t, ctx, db, mergeSource, recordingID)
 	first := FirstPublicationAdmission{PublicationAdmission: request, PreviewDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PrepareFirst: func(_ context.Context, _ FirstPublicationAdmissionSnapshot, _ PublicationAdmission) ([]PublicationNamespaceNode, error) {
-		close(entered)
-		go func() {
-			close(writerStarted)
-			_, e := db.ExecContext(ctx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata) VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, uuid.New(), newTrackID, variantID)
-			writerDone <- e
-		}()
-		go func() {
-			e := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				var pid int
-				if err := tx.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &pid); err != nil {
-					return err
-				}
-				providerWriterPID <- pid
-				_, err := tx.ExecContext(ctx, `INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order) VALUES (?,?,'release','release-key',0,1)`, providerSourceID, providerID)
-				return err
-			})
-			providerWriterDone <- e
-		}()
-		<-writerStarted
-		select {
-		case e := <-writerDone:
-			t.Errorf("track_source insert escaped admission SHARE guard: %v", e)
-			return nil, errors.New("phantom association was not blocked")
-		case <-time.After(150 * time.Millisecond):
+		// FIRST has locked the position but does not yet have a retained
+		// attempt. A merge must defer before trying to move the binding.
+		mergeCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		if conflict, err := mergeRepo.acceptMusicBrainzMerge(mergeCtx, merge, moveMusicBrainzRecordingBinding); !errors.Is(err, errMusicBrainzMergeStale) || conflict != "" {
+			return nil, fmt.Errorf("merge with FIRST preparing: conflict=%q, err=%w", conflict, err)
 		}
-		var pid int
-		select {
-		case pid = <-providerWriterPID:
-		case err := <-providerWriterDone:
-			if err != nil {
-				return nil, fmt.Errorf("provider source writer exited before attempting insert: %w", err)
-			}
-			return nil, errors.New("provider source insert completed before admission committed")
-		case <-time.After(5 * time.Second):
-			return nil, errors.New("provider source writer did not start")
-		}
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			var waiting bool
-			if err := db.NewRaw(`SELECT COALESCE((SELECT wait_event_type='Lock' FROM pg_stat_activity WHERE pid=?),false)`, pid).Scan(ctx, &waiting); err != nil {
-				return nil, fmt.Errorf("inspect provider source writer wait: %w", err)
-			}
-			if waiting {
-				break
-			}
-			select {
-			case err := <-providerWriterDone:
-				if err != nil {
-					return nil, fmt.Errorf("provider source insert failed before admission committed: %w", err)
-				}
-				return nil, errors.New("provider source insert escaped admission SHARE guard")
-			default:
-			}
-			if time.Now().After(deadline) {
-				return nil, errors.New("provider source insert did not reach a lock wait")
-			}
-			time.Sleep(10 * time.Millisecond)
+		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, insertSource, newAssociationID, trackID, newVariantID))
+		if err := publicationGuardWriteWithTimeout(ctx, db, `INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order)
+			VALUES (?,?,'release','release-key',0,1)`, providerSourceID, providerID); err != nil {
+			return nil, fmt.Errorf("unrelated provider source insert failed: %w", err)
 		}
 		return []PublicationNamespaceNode{{CanonicalKey: "root", RelativePath: "root", NodeKind: "dir", DirectoryScope: "root"}, {CanonicalKey: "root/final.flac", RelativePath: "root/final.flac", NodeKind: "file"}}, nil
 	}}
 	if _, err := repo.AdmitFirstPublicationFromPreview(ctx, first, new(publicationAdmissionInserter)); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case err := <-writerDone:
-		if err != nil {
-			t.Fatalf("writer failed after admission committed: %v", err)
-		}
-		finished = true
-	case <-time.After(5 * time.Second):
-		t.Fatal("blocked association insert did not resume after admission commit")
+	if conflict, err := mergeRepo.acceptMusicBrainzMerge(ctx, merge, moveMusicBrainzRecordingBinding); !errors.Is(err, errMusicBrainzMergeStale) || conflict != "" {
+		t.Fatalf("merge with retained FIRST: conflict=%q, err=%v", conflict, err)
 	}
-	if !finished {
-		t.Fatal("association insert did not complete")
-	}
-	select {
-	case err := <-providerWriterDone:
-		if err != nil {
-			t.Fatalf("provider source insert failed after admission committed: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("blocked provider source insert did not resume after admission committed")
+	if err := publicationGuardWriteWithTimeout(ctx, db, insertSource, newAssociationID, trackID, newVariantID); err != nil {
+		t.Fatalf("association insert remained blocked after admission commit: %v", err)
 	}
 }

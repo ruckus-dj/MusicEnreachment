@@ -51,6 +51,12 @@ func TestEmbeddedMigrationInventoryHasUniquePrefixesAndUpDownPairs(t *testing.T)
 	}
 	expected := map[string]string{
 		"20261212000100": "baseline",
+		"20261212000200": "automatic_album_position",
+		"20261212000300": "first_lyrics_position_result",
+		"20261212000400": "automatic_album_coordination",
+		"20261212000500": "prepared_publication_install",
+		"20261212000600": "ordinary_publication_install",
+		"20261212000700": "genre_catalog_refresh_lifecycle",
 	}
 	if len(pairs) != len(expected) {
 		t.Fatalf("found %d embedded migrations; want %d", len(pairs), len(expected))

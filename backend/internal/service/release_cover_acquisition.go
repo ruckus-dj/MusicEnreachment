@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 const (
@@ -44,7 +43,6 @@ type ReleaseCoverAcquisition struct {
 	repository  automaticReleaseCoverRepository
 	resolver    *ReleaseCoverResolver
 	derivatives publicationCoverDerivativeEnsurer
-	coordinator *publication.Coordinator
 	// timeout bounds the optional provider lookup.
 	timeout time.Duration
 
@@ -200,17 +198,6 @@ func (acquisition *ReleaseCoverAcquisition) ensure(ctx context.Context, releaseI
 			return fmt.Errorf("prepare automatic release cover derivative: %w", err)
 		}
 	}
-	// A new selection changes first-audio authority, and even a warning-only
-	// write advances the revision frozen into source republish. Keep both out
-	// of the ordinary installer's gap between its authority check and rename.
-	if acquisition.coordinator != nil {
-		unlock, err := acquisition.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-		if err != nil {
-			return fmt.Errorf("acquire publication mutation lock for automatic cover result: %w", err)
-		}
-		defer unlock()
-	}
-
 	binding := expectedMBID
 	if binding == "" {
 		binding = resolved.ProviderMBID

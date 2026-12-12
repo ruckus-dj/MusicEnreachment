@@ -27,17 +27,19 @@ func rememberLibraryArtworkDelivery(ctx context.Context, tx bun.Tx, args river.J
 	if priority == 0 {
 		priority = result.Job.Priority
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO library_artwork_delivery(river_job_id,job_kind,job_args,priority)
-		VALUES (?,?,?::jsonb,?) ON CONFLICT (river_job_id)
-		DO UPDATE SET priority=LEAST(library_artwork_delivery.priority,EXCLUDED.priority)`,
-		result.Job.ID, args.Kind(), string(payload), priority); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO library_artwork_delivery(river_job_id,job_kind,job_args,priority,renew_on_failure)
+		VALUES (?,?,?::jsonb,?,?) ON CONFLICT (river_job_id)
+		DO UPDATE SET priority=LEAST(library_artwork_delivery.priority,EXCLUDED.priority),
+			renew_on_failure=library_artwork_delivery.renew_on_failure OR EXCLUDED.renew_on_failure`,
+		result.Job.ID, args.Kind(), string(payload), priority, duplicatesFinalProviderAttempt(result)); err != nil {
 		return fmt.Errorf("remember library artwork delivery: %w", err)
 	}
 	return nil
 }
 
 // RecoverLibraryArtworkDeliveries uses only known admissions, not a catalog
-// sweep. A missing job is redelivered; a terminal job has spent its budget.
+// sweep. A missing job is redelivered; a terminal job has spent its budget
+// unless a newer request joined during its already-running final attempt.
 func (repository *LibraryRepository) RecoverLibraryArtworkDeliveries(ctx context.Context, jobID int64, client RiverInserter) error {
 	const page = 128
 	var cursor int64
@@ -67,8 +69,9 @@ func (repository *LibraryRepository) recoverLibraryArtworkDelivery(ctx context.C
 		var kind string
 		var payload json.RawMessage
 		var priority int
-		if err := tx.NewRaw(`SELECT job_kind,job_args,priority FROM library_artwork_delivery WHERE river_job_id=? FOR UPDATE`, id).
-			Scan(ctx, &kind, &payload, &priority); err != nil {
+		var renew bool
+		if err := tx.NewRaw(`SELECT job_kind,job_args,priority,renew_on_failure FROM library_artwork_delivery WHERE river_job_id=? FOR UPDATE`, id).
+			Scan(ctx, &kind, &payload, &priority, &renew); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -76,7 +79,8 @@ func (repository *LibraryRepository) recoverLibraryArtworkDelivery(ctx context.C
 		}
 		var state string
 		err := tx.NewRaw(`SELECT state FROM river_job WHERE id=?`, id).Scan(ctx, &state)
-		if errors.Is(err, sql.ErrNoRows) {
+		switch {
+		case errors.Is(err, sql.ErrNoRows), err == nil && renew && (state == "cancelled" || state == "discarded"):
 			switch kind {
 			case (LibraryArtistPhotoArgs{}).Kind():
 				var args LibraryArtistPhotoArgs
@@ -97,9 +101,9 @@ func (repository *LibraryRepository) recoverLibraryArtworkDelivery(ctx context.C
 			default:
 				return errors.New("unsupported library artwork action")
 			}
-		} else if err != nil {
+		case err != nil:
 			return err
-		} else if state != "cancelled" && state != "completed" && state != "discarded" {
+		case state != "cancelled" && state != "completed" && state != "discarded":
 			return nil
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM library_artwork_delivery WHERE river_job_id=?`, id)

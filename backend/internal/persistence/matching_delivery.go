@@ -53,8 +53,14 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("claim matching delivery: lock source mutation compatibility: %w", err)
 		}
-		// Provider configuration follows the source mutation gate everywhere
-		// that a matching delivery captures provider-source identity.
+		scopeErr := lockMatchingDeliverySourceEvidence(ctx, tx, operationID, runPlan.FenceVersion == 2)
+		if scopeErr != nil && !errors.Is(scopeErr, ErrMatchingTargetNeedsRefresh) {
+			return fmt.Errorf("claim matching delivery: %w", scopeErr)
+		}
+		if err := lockMatchingDeliveryTargetRows(ctx, tx, operationID); err != nil {
+			return fmt.Errorf("claim matching delivery: lock target groups and generations: %w", err)
+		}
+		// Match admission's source/group-before-provider order.
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 			return fmt.Errorf("claim matching delivery: lock provider configuration: %w", err)
 		}
@@ -64,13 +70,6 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		}
 		if runPlan.FenceVersion == 1 && sourceIdentity != runPlan.Identity {
 			return nil
-		}
-		scopeErr := lockMatchingDeliverySourceEvidence(ctx, tx, operationID, runPlan.FenceVersion == 2)
-		if scopeErr != nil && !errors.Is(scopeErr, ErrMatchingTargetNeedsRefresh) {
-			return fmt.Errorf("claim matching delivery: %w", scopeErr)
-		}
-		if err := lockMatchingDeliveryTargetRows(ctx, tx, operationID); err != nil {
-			return fmt.Errorf("claim matching delivery: lock target groups and generations: %w", err)
 		}
 		var identity string
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
@@ -454,8 +453,12 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("fail matching delivery: lock source mutation compatibility: %w", err)
 		}
-		// Provider configuration follows the source mutation gate everywhere
-		// that a matching delivery captures provider-source identity.
+		if err := lockMatchingDeliverySourceEvidence(ctx, tx, operationID, runPlan.FenceVersion == 2); err != nil {
+			return fmt.Errorf("fail matching delivery: %w", err)
+		}
+		if err := lockMatchingDeliveryTargetRows(ctx, tx, operationID); err != nil {
+			return fmt.Errorf("fail matching delivery: lock target groups and generations: %w", err)
+		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 			return fmt.Errorf("fail matching delivery: lock provider configuration: %w", err)
 		}
@@ -465,12 +468,6 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 		}
 		if !canonicalStale && sourceIdentity != runPlan.Identity {
 			return nil
-		}
-		if err := lockMatchingDeliverySourceEvidence(ctx, tx, operationID, runPlan.FenceVersion == 2); err != nil {
-			return fmt.Errorf("fail matching delivery: %w", err)
-		}
-		if err := lockMatchingDeliveryTargetRows(ctx, tx, operationID); err != nil {
-			return fmt.Errorf("fail matching delivery: lock target groups and generations: %w", err)
 		}
 		var configurationIdentity string
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &configurationIdentity); err != nil {

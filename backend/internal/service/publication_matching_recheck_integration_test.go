@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -17,9 +19,28 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
+
+type matchingInstallAdmissionProbe struct {
+	*persistence.SetupManagerRepository
+	probe func(*persistence.OrdinaryPublicationInstallReceipt)
+}
+
+func (repo *matchingInstallAdmissionProbe) BeginOrdinaryPublicationInstall(
+	ctx context.Context, guard persistence.PublicationDeliveryGuard, input persistence.PublicationInputs, receipt persistence.OrdinaryPublicationInstallReceipt,
+) (*persistence.OrdinaryPublicationInstallReceipt, error) {
+	admitted, err := repo.SetupManagerRepository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
+	if err != nil {
+		return nil, err
+	}
+	repo.probe(admitted)
+	return nil, context.Canceled
+}
 
 func TestMatchingRecheckNativeInstallAndRecoveryPostgreSQL(t *testing.T) {
 	t.Run("same path", func(t *testing.T) { testMatchingRecheckNativeInstall(t, true) })
@@ -61,7 +82,14 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 			// This fixture constructs the matching move admission from the
 			// FIRST attempt's source/namespace leases. Real matching moves
 			// are serial and never have a standalone FIRST grant.
-			exec(`UPDATE track_publication_attempt SET current_first_scope=NULL WHERE operation_id=?`, operationID)
+			var approvedAssociation uuid.UUID
+			if err := db.NewRaw(`SELECT s.id FROM track_source s JOIN release_track p ON p.track_id=s.track_id
+				WHERE p.id=? AND s.media_variant_id=? AND s.selected`, attempt.PositionID, input.Audio.MediaVariantID).
+				Scan(ctx, &approvedAssociation); err != nil {
+				t.Fatal(err)
+			}
+			input.Audio.ApprovedAssociationID = &approvedAssociation
+			exec(`UPDATE track_publication_attempt SET current_first_scope=NULL,frozen_inputs=?::jsonb WHERE operation_id=?`, encode(input), operationID)
 			exec(`UPDATE track_source SET decision_method='automatic',policy_version=?
 				WHERE media_variant_id=? AND track_id=(SELECT track_id FROM release_track WHERE id=?)`,
 				persistence.MatchingLayoutPolicyVersion, input.Audio.MediaVariantID, attempt.PositionID)
@@ -159,6 +187,46 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 					t.Fatal(err)
 				}
 			}
+			const freshAlbum = "Updated after the move was admitted"
+			exec(`UPDATE local_release SET title=? WHERE id=(SELECT release_id FROM release_track WHERE id=?)`, freshAlbum, attempt.PositionID)
+			if samePath {
+				executor.repository = &matchingInstallAdmissionProbe{
+					SetupManagerRepository: manager,
+					probe: func(admitted *persistence.OrdinaryPublicationInstallReceipt) {
+						if admitted == nil {
+							t.Error("native admission returned no permit")
+						}
+						for _, endpoint := range []uuid.UUID{position, attempt.PositionID} {
+							if _, err := db.NewRaw(`SELECT id FROM release_track WHERE id=? FOR UPDATE NOWAIT`, endpoint).Exec(ctx); err != nil {
+								t.Errorf("native move holds endpoint %s locked: %v", endpoint, err)
+							}
+						}
+						if _, err := db.NewRaw(`DELETE FROM track_publication WHERE position_id=?`, position).Exec(ctx); err == nil ||
+							!strings.Contains(err.Error(), "ordinary publication installation is unresolved") {
+							t.Errorf("live permit did not fence predecessor retirement: %v", err)
+						}
+						contender := *executor
+						contender.repository, contender.coordinator, contender.bootUUID = manager, publication.NewCoordinator(), uuid.New()
+						if err := contender.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, errSimplePublicationStagingBusy) {
+							t.Errorf("competing process did not defer to native lease: %v", err)
+						}
+					},
+				}
+				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, context.Canceled) {
+					t.Fatalf("interrupted native move before rename: %v", err)
+				}
+				if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, original) {
+					t.Fatalf("interrupted delivery changed predecessor: %v", err)
+				}
+				executor.repository = manager
+				delivery++
+				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+				var snooze *river.JobSnoozeError
+				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.As(err, &snooze) {
+					t.Fatalf("unmoved permit was not retired for fresh admission: %v", err)
+				}
+				delivery++
+			}
 			exec(`CREATE FUNCTION reject_matching_install() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected matching settlement failure'; END $$`)
 			exec(`CREATE TRIGGER reject_matching_install BEFORE INSERT ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_matching_install()`)
 			exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
@@ -169,11 +237,65 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 			if err != nil || bytes.Equal(replaced, original) {
 				t.Fatalf("native replacement did not happen: %v", err)
 			}
+			installedInfo, err := os.Stat(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			projected, err := manager.ReadPublicationAttempt(ctx, operationID)
+			if err != nil || projected == nil || projected.ExecutionStart == nil ||
+				len(projected.ExecutionStart.Inputs.DesiredTags["ALBUM"]) != 1 || projected.ExecutionStart.Inputs.DesiredTags["ALBUM"][0] != freshAlbum {
+				t.Fatalf("retained receipt did not record the current execution projection: %+v, %v", projected, err)
+			}
+			var pending int
+			if err := db.NewRaw(`SELECT count(*) FROM publication_ordinary_install_permit WHERE operation_id=?`, operationID).Scan(ctx, &pending); err != nil || pending != 1 {
+				t.Fatalf("durable permit after rename = %d, %v; want one", pending, err)
+			}
+			if !samePath {
+				retained := destination + ".retained-test-file"
+				if err := os.Rename(destination, retained); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(destination, replaced, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(destination, installedInfo.ModTime(), installedInfo.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				delivery++
+				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
+					t.Fatalf("same bytes on a foreign inode did not remain unresolved: %v", err)
+				}
+				if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, replaced) {
+					t.Fatalf("recovery modified foreign destination: %v", err)
+				}
+				if err := os.Rename(retained, destination); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`UPDATE local_release SET title='Changed after the rename' WHERE id=(SELECT release_id FROM release_track WHERE id=?)`, attempt.PositionID)
+			exec(`UPDATE track_source SET selected=false WHERE id=?`, approvedAssociation)
 			exec(`DROP TRIGGER reject_matching_install ON track_publication`)
 			delivery++
 			exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
-			if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); err != nil {
+			// A successor process has no in-memory evidence from the first delivery.
+			freshManager := persistence.NewSetupManagerRepository(db)
+			freshManager.SetRiverInserter(client)
+			fresh := NewPublicationExecutor(freshManager,
+				settings.New(persistence.NewSettingsRepository(db), nil),
+				tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{}).
+				WithPreparedCandidateInserter(libraryPublicationTestInserter{})
+			writer := &countingPublicationMetadataWriter{delegate: metadata.Writer{}}
+			fresh.metadata = writer
+			if err := fresh.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); err != nil {
 				t.Fatalf("recover replaced matching output: %v", err)
+			}
+			recoveredInfo, err := os.Stat(destination)
+			if err != nil || !os.SameFile(installedInfo, recoveredInfo) || writer.calls != 0 {
+				t.Fatalf("recovery rebuilt or replaced installed file: metadata calls=%d, err=%v", writer.calls, err)
+			}
+			if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, replaced) {
+				t.Fatalf("recovery applied new inputs instead of settling the recorded bytes: %v", err)
 			}
 			var settled bool
 			owner := position
