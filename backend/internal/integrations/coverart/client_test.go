@@ -483,6 +483,49 @@ func (body *interruptedBody) Read(data []byte) (int, error) {
 
 func (body *interruptedBody) Close() error { return nil }
 
+// Characterizes an interrupted 206 separately from interruption of the initial
+// 200: the caller receives the old verified prefix plus newly read bytes, but
+// no completed image.
+func TestDownloadFrontInterruptedPartialResponse(t *testing.T) {
+	const original = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
+	const split = 600
+	const next = 650
+	requests := 0
+	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		response := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
+		switch req.URL.String() {
+		case officialEndpoint + "/release/" + testMBID + "/front":
+			response.StatusCode = http.StatusTemporaryRedirect
+			response.Header.Set("Location", original)
+		case original:
+			requests++
+			if req.Header.Get("Range") != "bytes=600-" || req.Header.Get("If-Range") != `"resume-1"` {
+				t.Fatalf("resume headers: %v", req.Header)
+			}
+			response.StatusCode = http.StatusPartialContent
+			response.Header.Set("Content-Type", "image/png")
+			response.Header.Set("ETag", `"resume-1"`)
+			response.Header.Set("Content-Range", "bytes 600-727/728")
+			response.ContentLength = int64(len(png) - split)
+			response.Body = &interruptedBody{reader: bytes.NewReader(png[split:next]), err: context.DeadlineExceeded}
+		default:
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		return response, nil
+	})})
+	var output bytes.Buffer
+	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &output, Options{
+		Resume: ResumeHooks{Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
+			return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:split]}, true, nil
+		}},
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || result.Found || result.OriginalID != "456" ||
+		result.ETag != `"resume-1"` || result.Total != int64(len(png)) ||
+		!bytes.Equal(output.Bytes(), png[:next]) || requests != 1 {
+		t.Fatalf("result=%+v err=%v bytes=%d requests=%d", result, err, output.Len(), requests)
+	}
+}
+
 func TestDownloadFrontRejectsIncompleteHTTPBody(t *testing.T) {
 	for _, tc := range []struct {
 		name string

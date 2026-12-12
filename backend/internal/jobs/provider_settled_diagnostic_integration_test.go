@@ -5,9 +5,11 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,7 +42,12 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 		body        string
 	}
 	fixtures := map[string]fixture{}
+	var artistRequests atomic.Int32
 	transport := lookupRetryTransport(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/ws/2/artist/" {
+			artistRequests.Add(1)
+			return nil, fmt.Errorf("%s: %w", secret, context.DeadlineExceeded)
+		}
 		mbid := strings.TrimPrefix(request.URL.Path, "/ws/2/release/")
 		tt, ok := fixtures[mbid]
 		if !ok || tt.status == 0 {
@@ -58,12 +65,15 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 	worker := NewProviderFetchWorker(fetch, service.NewOperations(repository))
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
+		river.AddWorker(workers, &terminalMatchingWakeWorker{})
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
 	fetch.WithDurableOperations(repository, client)
+	repository.SetRiverInserter(client)
+	worker.operations = service.NewOperationsWithRiver(repository, client)
 	wantByJobID := map[int64]fixture{}
 	for _, tt := range []fixture{
 		{reason: "retry_window_expired"},
@@ -89,28 +99,82 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 			}
 		}
 	}
+	// This deliberately records today's one-attempt terminal failure, not the
+	// planned retry behavior. River has a budget greater than one.
+	artist, err := fetch.StartProviderOperation(ctx, "artist_search", "Kultur Shock (USA)", 0, 10, false)
+	if err != nil || artist.RiverJobID == nil {
+		t.Fatalf("admit artist search: %v", err)
+	}
+	wantByJobID[*artist.RiverJobID] = fixture{operationID: artist.ID, reason: "http_deadline"}
+	parent := uuid.New()
+	parentJob, err := client.Insert(ctx, persistence.MatchingEvaluationWakeArgs{OperationID: parent}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,river_job_id)
+		VALUES (?, 'matching_evaluation_v1', 'queued', 'queued', '{}'::jsonb, ?)`, parent, parentJob.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
+		VALUES (?,?,?,?,'{}'::jsonb,0,0,?,?,'test','waiting_provider')`,
+		parent, parent, parent.String(), make([]byte, 32), *artist.ProviderSourceID, *artist.ProviderConfigurationIdentity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key)
+		VALUES (?,?,?)`, parent, artist.ID, *artist.ProviderCacheKey); err != nil {
+		t.Fatal(err)
+	}
 	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted, river.EventKindJobFailed)
 	defer unsubscribe()
 	if err := client.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer stopRiverClient(t, client)
-	for range wantByJobID {
+	remaining := len(wantByJobID)
+	for remaining > 0 {
 		select {
 		case event := <-events:
 			tt, ok := wantByJobID[event.Job.ID]
+			if !ok {
+				continue
+			}
 			diagnostic, recorded := readDeliveryDiagnostic(event.Job)
-			if !ok || event.Kind != river.EventKindJobCompleted || event.Job.State != rivertype.JobStateCompleted ||
+			if event.Kind != river.EventKindJobCompleted || event.Job.State != rivertype.JobStateCompleted ||
 				len(event.Job.Errors) != 0 || !recorded || !diagnostic.Failed || diagnostic.Attempt != 1 ||
 				diagnostic.Reason != tt.reason || diagnostic.HTTPStatus != tt.wantHTTP {
-				t.Fatalf("unexpected settlement for %s: %s (%+v)", tt.reason, event.Kind, diagnostic)
+				t.Fatalf("unexpected settlement for %s: %s (%+v), errors=%+v", tt.reason, event.Kind, diagnostic, event.Job.Errors)
 			}
 			if strings.Contains(string(event.Job.Metadata), secret) || strings.Contains(string(event.Job.Metadata), endpoint) {
 				t.Fatalf("River kept an unsafe diagnostic for %s", tt.reason)
 			}
+			remaining--
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+	}
+	job, err := client.JobGet(ctx, *artist.RiverJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostic, recorded := readDeliveryDiagnostic(job)
+	if job.State != rivertype.JobStateCompleted || job.Attempt != 1 || job.MaxAttempts <= 1 ||
+		len(job.Errors) != 0 || !recorded || !diagnostic.Failed || diagnostic.Attempt != 1 ||
+		diagnostic.Reason != "http_deadline" || diagnostic.HTTPStatus != 0 || artistRequests.Load() != 1 ||
+		strings.Contains(string(job.Metadata), secret) || strings.Contains(string(job.Metadata), endpoint) {
+		t.Fatalf("artist persisted job=%+v diagnostic=%+v recorded=%v requests=%d", job, diagnostic, recorded, artistRequests.Load())
+	}
+	var outcome string
+	var wakes int
+	if err := db.NewRaw(`SELECT coalesce(terminal_outcome,'') FROM matching_provider_dependency
+		WHERE parent_run_id=? AND request_id=?`, parent, artist.ID).Scan(ctx, &outcome); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=?`, parent).Scan(ctx, &wakes); err != nil {
+		t.Fatal(err)
+	}
+	if outcome != "failed" || wakes != 1 {
+		t.Fatalf("artist dependency outcome=%q wakes=%d", outcome, wakes)
 	}
 	rows, _, err := repository.ListCurrentOperations(ctx, persistence.CurrentOperationsFilter{Status: "failed"})
 	if err != nil || len(rows) != len(wantByJobID) {
@@ -128,6 +192,9 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 		}
 		if row.SafeError == nil || strings.Contains(*row.SafeError, secret) || strings.Contains(*row.SafeError, endpoint) {
 			t.Fatalf("unsafe provider failure for %s", tt.reason)
+		}
+		if row.ID == artist.ID && !strings.Contains(*row.SafeError, "timed out") {
+			t.Fatalf("artist timeout safe error = %q", *row.SafeError)
 		}
 	}
 }

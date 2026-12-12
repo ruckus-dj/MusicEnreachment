@@ -17,6 +17,98 @@ import (
 
 const simpleStagingTestTarget = "album/track.flac"
 
+// This baseline captures the pre-return ownership gap; update it when staging
+// creation owns and safely removes its partial directory on failure.
+func TestSimplePublicationStagingWriterCreationFailureBaseline(t *testing.T) {
+	t.Parallel()
+	output, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := openSimpleStagingTestRoot(t, output)
+	primary := errors.New("injected writer creation failure")
+	closing := errors.New("injected staging close failure")
+	wrapped := &failingSimpleStagingRoot{OutputDirectory: root, primary: primary, closing: closing}
+	work, err := createSimplePublicationStaging(t.Context(), wrapped, output, "track.flac")
+	if work != nil || !errors.Is(err, primary) || !errors.Is(err, closing) {
+		t.Fatalf("work=%v error=%v; want both creation and close failures", work, err)
+	}
+	entries, err := os.ReadDir(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || !entries[0].IsDir() || entries[0].Name() != wrapped.createdName {
+		t.Fatalf("unexpected remaining staging entries: %v", entries)
+	}
+	children, err := os.ReadDir(filepath.Join(output, wrapped.createdName))
+	if err != nil || len(children) != 0 {
+		t.Fatalf("expected empty abandoned staging directory; entries=%v error=%v", children, err)
+	}
+}
+
+// Simulates the witness error after the marker was created. It does not
+// simulate the Linux statx syscall or establish why that error was returned.
+func TestSimplePublicationStagingWitnessFailureBaseline(t *testing.T) {
+	t.Parallel()
+	output, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := openSimpleStagingTestRoot(t, output)
+	wrapped := &failingSimpleStagingRoot{OutputDirectory: root, witnessFailure: true}
+	work, err := createSimplePublicationStaging(t.Context(), wrapped, output, "track.flac")
+	if work != nil || !errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
+		t.Fatalf("work=%v error=%v; want witness failure", work, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(output, wrapped.createdName))
+	if err != nil || len(entries) != 1 || entries[0].Name() != publicationStagingWriterLock {
+		t.Fatalf("expected abandoned writer marker; entries=%v error=%v", entries, err)
+	}
+}
+
+type failingSimpleStagingRoot struct {
+	sourcefs.OutputDirectory
+	primary, closing error
+	createdName      string
+	witnessFailure   bool
+}
+
+func (root *failingSimpleStagingRoot) CreateDirExclusiveWithMode(ctx context.Context, name string, mode fs.FileMode) (sourcefs.OutputDirectory, error) {
+	dir, err := root.OutputDirectory.(sourcefs.OutputDirectoryModeCreator).CreateDirExclusiveWithMode(ctx, name, mode)
+	if err != nil {
+		return nil, err
+	}
+	root.createdName = name
+	return &failingSimpleStagingDir{OutputDirectory: dir, primary: root.primary, closing: root.closing, witnessFailure: root.witnessFailure}, nil
+}
+
+type failingSimpleStagingDir struct {
+	sourcefs.OutputDirectory
+	primary, closing error
+	witnessFailure   bool
+}
+
+func (dir *failingSimpleStagingDir) CreateExclusive(ctx context.Context, name string) (sourcefs.OutputFile, error) {
+	if !dir.witnessFailure {
+		return nil, dir.primary
+	}
+	file, err := dir.OutputDirectory.CreateExclusive(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return failingSimpleStagingFile{OutputFile: file}, nil
+}
+
+func (dir *failingSimpleStagingDir) Close() error {
+	return errors.Join(dir.OutputDirectory.Close(), dir.closing)
+}
+
+type failingSimpleStagingFile struct{ sourcefs.OutputFile }
+
+func (failingSimpleStagingFile) BorrowRead(context.Context, func(*os.File) error) error {
+	return sourcefs.ErrStagedWitnessUnavailable
+}
+
 func TestSimplePublicationStagingCrossProcessLease(t *testing.T) {
 	if child := os.Getenv("MELOTROVE_TEST_ORDINARY_STAGING"); child != "" {
 		var locator simplePublicationStagingLocator
