@@ -59,10 +59,17 @@ func TestProviderArtworkSharesOriginalRequestBudgetWithPostgreSQL(t *testing.T) 
 			assertArtworkOriginalRequestBudget(t, ctx, db, mbid, persistence.CoverArtOriginalUnresolvedFront, 0, "pending")
 
 			provider := newService()
-			for attempt := 2; attempt < persistence.CoverArtOriginalMaxRequests; attempt++ {
+			for attempt := 2; attempt <= 4; attempt++ {
 				if err := provider.EnsureGallery(ctx, mbid.String()); !errors.Is(err, errProviderArtworkInvalidOriginal) {
 					t.Fatalf("gallery attempt %d error = %v, want invalid original", attempt, err)
 				}
+			}
+			// Simulate older charged requests with intervening progress. The
+			// next request is both the 30th total and the potential fifth miss.
+			if _, err := db.NewRaw(`UPDATE cover_art_original_request_budget SET request_count=?
+				WHERE release_mbid=? AND original_id=? AND no_progress_streak=4`,
+				persistence.CoverArtOriginalMaxRequests-1, mbid, imageID).Exec(ctx); err != nil {
+				t.Fatal(err)
 			}
 			assertArtworkOriginalRequestBudget(t, ctx, db, mbid, imageID, persistence.CoverArtOriginalMaxRequests-1, "pending")
 
@@ -110,13 +117,95 @@ func TestProviderArtworkSharesOriginalRequestBudgetWithPostgreSQL(t *testing.T) 
 			if got := transport.countURL(transport.imageURL(imageID)); got != numericBefore {
 				t.Fatalf("retry dispatched %d additional numeric requests", got-numericBefore)
 			}
-			if got := transport.countURL(transport.archiveURL(imageID)); got != persistence.CoverArtOriginalMaxRequests {
-				t.Fatalf("archive requests = %d, want %d", got, persistence.CoverArtOriginalMaxRequests)
+			if got := transport.countURL(transport.archiveURL(imageID)); got != 5 {
+				t.Fatalf("archive requests = %d, want 5", got)
 			}
 			assertArtworkOriginalRequestBudget(t, ctx, db, mbid, imageID, persistence.CoverArtOriginalMaxRequests, terminal.state)
 			assertArtworkOriginalRequestBudget(t, ctx, db, mbid, persistence.CoverArtOriginalUnresolvedFront, 0, "pending")
 		})
 	}
+}
+
+func TestProviderArtworkRecoversCacheCommittedDuringAdmissionWithPostgreSQL(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		proven bool
+		front  bool
+	}{
+		{name: "front current redirect proof", proven: true, front: true},
+		{name: "front cannot reuse unproven gallery bytes", front: true},
+		{name: "gallery cached listed image", proven: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := testpostgres.OpenMigrated(t)
+			repository := persistence.NewLibraryRepository(db)
+			mbid := uuid.New()
+			seedProviderArtworkIntegrationRelease(t, ctx, db, mbid.String())
+			const id = "1001"
+			for range 5 {
+				token := uuid.New()
+				if err := repository.ReserveCoverArtOriginalRequest(ctx, mbid, id, token); err != nil {
+					t.Fatal(err)
+				}
+				if err := repository.FinishCoverArtOriginalRequest(ctx, mbid, id, token, persistence.CoverArtOriginalRequestConsumed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := providerArtworkPNG(t, color.RGBA{R: 110, A: 255})
+			transport := newProviderArtworkIntegrationTransport(t, mbid.String(), `{"images":[{"id":1001,"front":true}]}`)
+			transport.frontImageID = id
+			provider := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
+			published := false
+			provider.originals = racingArtworkOriginalStore{
+				LibraryRepository: repository,
+				afterDenied: func(ctx context.Context) error {
+					published = true
+					return repository.SaveCoverArtArchiveImageData(ctx, mbid.String(), id, body, "image/png", tt.proven)
+				},
+			}
+			run := provider.EnsureGallery
+			if tt.front {
+				run = provider.EnsureFront
+			}
+			err := run(ctx, mbid.String())
+			if tt.proven && err != nil || !tt.proven && !errors.Is(err, persistence.ErrCoverArtOriginalRequestExhausted) {
+				t.Fatalf("original acquisition with racing cache commit returned %v", err)
+			}
+			if got := transport.countURL(transport.archiveURL(id)); !published || got != 0 {
+				t.Fatalf("cache committed during denial=%v, archive requests=%d", published, got)
+			}
+			if tt.front {
+				front, err := repository.ReadCoverArtArchiveFront(ctx, mbid.String())
+				if err != nil || front.Found != tt.proven || tt.proven && (!bytes.Equal(front.Data, body) || front.LastError != nil) {
+					t.Fatalf("recovered front found=%v, bytes=%d, error=%v (%v)", front.Found, len(front.Data), front.LastError, err)
+				}
+			} else {
+				state, err := repository.ReadCoverArtArchiveRelease(ctx, mbid.String())
+				if err != nil || state.GalleryStatus != persistence.CoverArtArchiveGalleryComplete || state.GalleryError != nil {
+					t.Fatalf("gallery recovery state=%q, error=%v (%v)", state.GalleryStatus, state.GalleryError, err)
+				}
+			}
+			assertArtworkOriginalRequestBudget(t, ctx, db, mbid, id, 5, "exhausted")
+		})
+	}
+}
+
+type racingArtworkOriginalStore struct {
+	*persistence.LibraryRepository
+	afterDenied func(context.Context) error
+}
+
+func (store racingArtworkOriginalStore) ReserveCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID) error {
+	err := store.LibraryRepository.ReserveCoverArtOriginalRequest(ctx, release, originalID, token)
+	if errors.Is(err, persistence.ErrCoverArtOriginalRequestExhausted) {
+		if writeErr := store.afterDenied(ctx); writeErr != nil {
+			return writeErr
+		}
+	}
+	return err
 }
 
 func TestProviderArtworkDefersOnlyBusyGalleryOriginals(t *testing.T) {

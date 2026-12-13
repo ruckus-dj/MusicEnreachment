@@ -16,6 +16,7 @@ const (
 	// whose exact CAA image ID has not been established by a trusted redirect.
 	CoverArtOriginalUnresolvedFront = ""
 	CoverArtOriginalMaxRequests     = 30
+	coverArtOriginalMaxMisses       = 5
 
 	// CoverArtOriginalRequestLease must outlast the caller's entire bounded
 	// request and settlement, including waits after reservation. No database
@@ -28,6 +29,7 @@ var (
 	ErrCoverArtOriginalRequestNotDue    = errors.New("cover art original request is not due")
 	ErrCoverArtOriginalRequestExhausted = errors.New("cover art original request budget is exhausted")
 	ErrCoverArtOriginalRequestSucceeded = errors.New("cover art original request already succeeded")
+	errCoverArtOriginalClaimExpired     = errors.New("cover art original request claim expired during settlement")
 )
 
 // CoverArtOriginalRequestBusyError defers a competing request until the live
@@ -59,9 +61,18 @@ func (repository *LibraryRepository) ReserveCoverArtOriginalRequest(ctx context.
 	}
 	var blocked error
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if originalID != CoverArtOriginalUnresolvedFront {
+			// Establish the cache lock root before admitting a claim. A partial
+			// finisher must be able to lock it without writing anything first.
+			if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release (release_mbid) VALUES (?)
+				ON CONFLICT (release_mbid) DO NOTHING`, release).Exec(ctx); err != nil {
+				return fmt.Errorf("ensure release cache: %w", err)
+			}
+		}
 		// Seed only a new budget's high-water mark, not its request count.
 		// A later TTL cleanup or representation change must not reinitialize it.
-		if _, err := tx.NewRaw(`INSERT INTO cover_art_original_request_budget
+		if _, err := tx.NewRaw(`WITH new_budget AS (
+			INSERT INTO cover_art_original_request_budget
 			(release_mbid, original_id, representation_mime, representation_etag,
 			 representation_total_bytes, confirmed_prefix_bytes)
 			SELECT ?::uuid, ?, prefix.mime, prefix.etag, prefix.total_size_bytes, COALESCE(prefix.size, 0)
@@ -76,35 +87,46 @@ func (repository *LibraryRepository) ReserveCoverArtOriginalRequest(ctx context.
 				ORDER BY updated_at DESC, mime LIMIT 1
 			) AS prefix ON true
 			WHERE NOT EXISTS (SELECT 1 FROM cover_art_original_request_budget WHERE release_mbid=? AND original_id=?)
-			ON CONFLICT (release_mbid, original_id) DO NOTHING`,
+			ON CONFLICT (release_mbid, original_id) DO NOTHING
+			RETURNING release_mbid, original_id, representation_mime, representation_etag,
+			          representation_total_bytes, confirmed_prefix_bytes
+		)
+		INSERT INTO cover_art_original_request_progress
+			(release_mbid, original_id, mime, etag, total_size_bytes, confirmed_prefix_bytes)
+		SELECT release_mbid, original_id, representation_mime, representation_etag,
+		       representation_total_bytes, confirmed_prefix_bytes
+		FROM new_budget WHERE confirmed_prefix_bytes > 0`,
 			release, originalID, release, originalID, int64(CoverArtArchiveResumeTTL/time.Second), release, originalID).Exec(ctx); err != nil {
 			return fmt.Errorf("initialize budget: %w", err)
 		}
 
-		var count int
+		var count, misses int
 		var state string
 		var lease, retryAt *time.Time
 		var now time.Time
 		// Read the wall clock in the outer query, after obtaining the row
 		// lock, so waiting for another process cannot freeze the lease clock.
-		if err := tx.NewRaw(`SELECT request_count, state, claim_expires_at, retry_at, clock_timestamp()
+		if err := tx.NewRaw(`SELECT request_count, no_progress_streak, state, claim_expires_at, retry_at, clock_timestamp()
 			FROM (
-				SELECT request_count, state, claim_expires_at, retry_at
+				SELECT request_count, no_progress_streak, state, claim_expires_at, retry_at
 				FROM cover_art_original_request_budget
 				WHERE release_mbid=? AND original_id=? FOR UPDATE
-			) AS budget`, release, originalID).Scan(ctx, &count, &state, &lease, &retryAt, &now); err != nil {
+			) AS budget`, release, originalID).Scan(ctx, &count, &misses, &state, &lease, &retryAt, &now); err != nil {
 			return fmt.Errorf("lock budget: %w", err)
 		}
 		if lease != nil && !lease.After(now) {
 			// The charge was committed before dispatch. Loss of the claimant
 			// is not evidence that it failed to send, so never refund here.
-			reason := "claim_expired"
-			if count == CoverArtOriginalMaxRequests {
-				state, reason = "exhausted", "request_limit"
+			misses++
+			reason := coverArtOriginalRequestLimitReason(count, misses)
+			if reason == "" {
+				reason = "claim_expired"
+			} else {
+				state = "exhausted"
 			}
 			if _, err := tx.NewRaw(`UPDATE cover_art_original_request_budget
-				SET claim_expires_at=NULL, state=?, reason=?
-				WHERE release_mbid=? AND original_id=?`, state, reason, release, originalID).Exec(ctx); err != nil {
+				SET claim_expires_at=NULL, no_progress_streak=?, state=?, reason=?
+				WHERE release_mbid=? AND original_id=?`, misses, state, reason, release, originalID).Exec(ctx); err != nil {
 				return fmt.Errorf("expire claim: %w", err)
 			}
 			lease = nil
@@ -148,11 +170,40 @@ func (repository *LibraryRepository) ReserveCoverArtOriginalRequest(ctx context.
 	return blocked
 }
 
+func coverArtOriginalRequestLimitReason(count, misses int) string {
+	switch {
+	case count >= CoverArtOriginalMaxRequests:
+		return "request_limit"
+	case misses >= coverArtOriginalMaxMisses:
+		return "no_progress_limit"
+	default:
+		return ""
+	}
+}
+
 // FinishCoverArtOriginalRequest settles only an exact, still-live claim.
 // Duplicate, stale and unknown tokens are no-ops, including on a retry after an
 // ambiguous commit. Refund only a verified redirect hop or proven non-dispatch.
 // Success means a complete, verified result has been stored, not just received.
 func (repository *LibraryRepository) FinishCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition) error {
+	return repository.finishCoverArtOriginalRequest(ctx, release, originalID, token, disposition, nil)
+}
+
+// FinishCoverArtOriginalRequestWithPrefix consumes a live numbered claim and
+// stores its verified prefix in the same transaction. A stale claim cannot
+// change the checkpoint, including its expiry.
+func (repository *LibraryRepository) FinishCoverArtOriginalRequestWithPrefix(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, prefix CoverArtArchiveResume) error {
+	prefix, err := canonicalCoverArtArchiveResume(prefix)
+	if err != nil {
+		return fmt.Errorf("finish cover art original request: %w", err)
+	}
+	if prefix.ImageID != originalID {
+		return errors.New("finish cover art original request: prefix does not match claimed original")
+	}
+	return repository.finishCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, &prefix)
+}
+
+func (repository *LibraryRepository) finishCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, prefix *CoverArtArchiveResume) error {
 	if err := validateCoverArtOriginalRequestKey(release, originalID, token); err != nil {
 		return fmt.Errorf("finish cover art original request: %w", err)
 	}
@@ -166,34 +217,116 @@ func (repository *LibraryRepository) FinishCoverArtOriginalRequest(ctx context.C
 	}
 
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		var claim int
-		err := tx.NewRaw(`SELECT 1 FROM cover_art_original_request_budget
-			WHERE release_mbid=? AND original_id=? AND claim_token=? AND claim_expires_at IS NOT NULL
-			FOR UPDATE`, release, originalID, token).Scan(ctx, &claim)
+		if prefix != nil {
+			var locked int
+			err := tx.NewRaw(`SELECT 1 FROM cover_art_archive_release
+				WHERE release_mbid=? FOR UPDATE`, release).Scan(ctx, &locked)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("lock release cache: %w", err)
+			}
+		}
+		var count, misses int
+		var live bool
+		err := tx.NewRaw(`SELECT request_count, no_progress_streak, claim_expires_at > clock_timestamp()
+			FROM (
+				SELECT request_count, no_progress_streak, claim_expires_at FROM cover_art_original_request_budget
+				WHERE release_mbid=? AND original_id=? AND claim_token=? AND claim_expires_at IS NOT NULL
+				FOR UPDATE
+			) AS claim`, release, originalID, token).Scan(ctx, &count, &misses, &live)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("lock claim: %w", err)
 		}
-		// The lease test runs after locking, not before a potentially long row
-		// lock wait. A late finisher cannot refund or change the newer budget.
-		succeeded := disposition == CoverArtOriginalRequestSucceeded
-		_, err = tx.NewRaw(`UPDATE cover_art_original_request_budget
-			SET claim_expires_at=NULL,
-			    request_count=request_count - CASE WHEN ? THEN 1 ELSE 0 END,
-			    state=CASE WHEN ? THEN 'succeeded' WHEN NOT ? AND request_count=? THEN 'exhausted' ELSE state END,
-			    retry_at=CASE WHEN ? THEN NULL ELSE retry_at END,
-			    reason=CASE WHEN ? THEN NULL WHEN NOT ? AND request_count=? THEN 'request_limit' ELSE reason END
-			WHERE release_mbid=? AND original_id=? AND claim_token=? AND claim_expires_at > clock_timestamp()`,
-			refund, succeeded, refund, CoverArtOriginalMaxRequests, succeeded, succeeded,
-			refund, CoverArtOriginalMaxRequests, release, originalID, token).Exec(ctx)
+		// Check the wall clock after both locks, before any write.
+		if !live {
+			return nil
+		}
+		var progress bool
+		if prefix != nil {
+			progress, err = recordCoverArtOriginalRequestPrefix(ctx, tx, release, *prefix)
+			if err != nil {
+				return err
+			}
+		}
+
+		state := "pending"
+		var reason string
+		switch {
+		case disposition == CoverArtOriginalRequestSucceeded:
+			state, misses = "succeeded", 0
+		case refund:
+			count--
+		default:
+			if progress {
+				misses = 0
+			} else {
+				misses++
+			}
+			if reason = coverArtOriginalRequestLimitReason(count, misses); reason != "" {
+				state = "exhausted"
+			}
+		}
+		var settled int
+		err = tx.NewRaw(`UPDATE cover_art_original_request_budget
+			SET claim_expires_at=NULL, request_count=?, no_progress_streak=?, state=?,
+			    retry_at=CASE WHEN ? = 'succeeded' THEN NULL ELSE retry_at END,
+			    reason=CASE WHEN ? = 'succeeded' THEN NULL ELSE COALESCE(NULLIF(?, ''), reason) END
+			WHERE release_mbid=? AND original_id=? AND claim_token=? AND claim_expires_at > clock_timestamp()
+			RETURNING 1`,
+			count, misses, state, state, state, reason, release, originalID, token).Scan(ctx, &settled)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Expiry during the payload write must roll back that write too.
+			return errCoverArtOriginalClaimExpired
+		}
 		return err
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errCoverArtOriginalClaimExpired) {
 		return fmt.Errorf("finish cover art original request: %w", err)
 	}
 	return nil
+}
+
+func recordCoverArtOriginalRequestPrefix(ctx context.Context, tx bun.Tx, release uuid.UUID, prefix CoverArtArchiveResume) (bool, error) {
+	cached, err := hasCachedCoverArtArchiveOriginal(ctx, tx, release.String(), prefix.ImageID)
+	if err != nil || cached {
+		return false, err
+	}
+	written, err := writeCoverArtArchiveResume(ctx, tx, release.String(), prefix)
+	if err != nil || written == 0 {
+		return false, err
+	}
+	// Budget locking serializes all writers of this witness. A first save for
+	// an unseen tuple is a miss. On A→B→A, the historical A high-water still
+	// applies: only a write strictly beyond it earns progress.
+	var old int
+	err = tx.NewRaw(`SELECT confirmed_prefix_bytes FROM cover_art_original_request_progress
+		WHERE release_mbid=? AND original_id=? AND mime=? AND etag=? AND total_size_bytes=?`,
+		release, prefix.ImageID, prefix.MIME, prefix.ETag, prefix.TotalSizeBytes).Scan(ctx, &old)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("read progress witness: %w", err)
+	}
+	if written > old {
+		if _, err := tx.NewRaw(`INSERT INTO cover_art_original_request_progress
+			(release_mbid, original_id, mime, etag, total_size_bytes, confirmed_prefix_bytes)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT (release_mbid, original_id, mime, etag, total_size_bytes)
+			DO UPDATE SET confirmed_prefix_bytes=EXCLUDED.confirmed_prefix_bytes`,
+			release, prefix.ImageID, prefix.MIME, prefix.ETag, prefix.TotalSizeBytes, written).Exec(ctx); err != nil {
+			return false, fmt.Errorf("advance progress witness: %w", err)
+		}
+	}
+	if _, err := tx.NewRaw(`UPDATE cover_art_original_request_budget
+		SET representation_mime=?, representation_etag=?, representation_total_bytes=?, confirmed_prefix_bytes=?
+		WHERE release_mbid=? AND original_id=?`,
+		prefix.MIME, prefix.ETag, prefix.TotalSizeBytes, max(written, old), release, prefix.ImageID).Exec(ctx); err != nil {
+		return false, fmt.Errorf("store latest representation: %w", err)
+	}
+	return old > 0 && written > old, nil
 }
 
 func validateCoverArtOriginalRequestKey(release uuid.UUID, originalID string, token uuid.UUID) error {

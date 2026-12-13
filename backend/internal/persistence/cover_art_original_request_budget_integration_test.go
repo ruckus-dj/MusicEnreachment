@@ -72,10 +72,12 @@ func TestCoverArtOriginalRequestLimitAndLastSuccess(t *testing.T) {
 		wantErr     error
 		wantState   string
 		expire      bool
+		progress    bool
 	}{
-		{"consumed", persistence.CoverArtOriginalRequestConsumed, persistence.ErrCoverArtOriginalRequestExhausted, "exhausted", false},
-		{"success", persistence.CoverArtOriginalRequestSucceeded, persistence.ErrCoverArtOriginalRequestSucceeded, "succeeded", false},
-		{"expired", "", persistence.ErrCoverArtOriginalRequestExhausted, "exhausted", true},
+		{"consumed", persistence.CoverArtOriginalRequestConsumed, persistence.ErrCoverArtOriginalRequestExhausted, "exhausted", false, false},
+		{"success", persistence.CoverArtOriginalRequestSucceeded, persistence.ErrCoverArtOriginalRequestSucceeded, "succeeded", false, false},
+		{"expired", "", persistence.ErrCoverArtOriginalRequestExhausted, "exhausted", true, false},
+		{"progress", "", persistence.ErrCoverArtOriginalRequestExhausted, "exhausted", false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -88,6 +90,13 @@ func TestCoverArtOriginalRequestLimitAndLastSuccess(t *testing.T) {
 				token := uuid.New()
 				if err := repo.ReserveCoverArtOriginalRequest(ctx, release, originalID, token); err != nil {
 					t.Fatalf("reserve request %d of 30: %v", attempt, err)
+				}
+				if attempt < 30 {
+					if err := repo.FinishCoverArtOriginalRequestWithPrefix(ctx, release, originalID, token,
+						originalRequestPrefix(originalID, `"growth"`, attempt)); err != nil {
+						t.Fatalf("commit prefix on request %d of 30: %v", attempt, err)
+					}
+					continue
 				}
 				disposition := persistence.CoverArtOriginalRequestConsumed
 				if attempt == 30 {
@@ -111,6 +120,13 @@ func TestCoverArtOriginalRequestLimitAndLastSuccess(t *testing.T) {
 					if err := repo.ReserveCoverArtOriginalRequest(ctx, release, originalID, token); err != nil {
 						t.Fatalf("reserve final refunded slot: %v", err)
 					}
+					if tt.progress {
+						if err := repo.FinishCoverArtOriginalRequestWithPrefix(ctx, release, originalID, token,
+							originalRequestPrefix(originalID, `"growth"`, attempt)); err != nil {
+							t.Fatalf("commit prefix on final request: %v", err)
+						}
+						break
+					}
 					disposition = tt.disposition
 				}
 				if err := repo.FinishCoverArtOriginalRequest(ctx, release, originalID, token, disposition); err != nil {
@@ -131,6 +147,12 @@ func TestCoverArtOriginalRequestLimitAndLastSuccess(t *testing.T) {
 				t.Fatalf("persisted count/state = %d/%s, want 30/%s", count, state, tt.wantState)
 			}
 		})
+	}
+}
+
+func originalRequestPrefix(id, etag string, size int) persistence.CoverArtArchiveResume {
+	return persistence.CoverArtArchiveResume{
+		ImageID: id, MIME: "image/png", ETag: etag, TotalSizeBytes: 100, Data: make([]byte, size),
 	}
 }
 
@@ -266,7 +288,8 @@ func TestCoverArtOriginalRequestNotDueAndSeedsOnlyFreshCheckpoints(t *testing.T)
 	if err := repo.DeleteCoverArtArchiveResume(ctx, release.String(), "41"); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ReserveCoverArtOriginalRequest(ctx, release, "41", uuid.New()); err != nil {
+	token := uuid.New()
+	if err := repo.ReserveCoverArtOriginalRequest(ctx, release, "41", token); err != nil {
 		t.Fatal(err)
 	}
 	var bytes, count int
@@ -276,5 +299,14 @@ func TestCoverArtOriginalRequestNotDueAndSeedsOnlyFreshCheckpoints(t *testing.T)
 	}
 	if bytes != 2 || count != 2 {
 		t.Fatalf("after not-due and checkpoint deletion: prefix=%d, count=%d; want 2/2", bytes, count)
+	}
+	if err := repo.FinishCoverArtOriginalRequestWithPrefix(ctx, release, "41", token,
+		originalRequestPrefix("41", `"strong"`, 3)); err != nil {
+		t.Fatal(err)
+	}
+	var misses int
+	if err := db.NewRaw(`SELECT no_progress_streak FROM cover_art_original_request_budget
+		WHERE release_mbid=? AND original_id='41'`, release).Scan(ctx, &misses); err != nil || misses != 0 {
+		t.Fatalf("growth beyond the seeded witness after deletion: misses=%d, err=%v; want 0", misses, err)
 	}
 }

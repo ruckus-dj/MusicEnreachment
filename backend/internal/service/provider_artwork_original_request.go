@@ -28,6 +28,12 @@ type providerArtworkOriginalStore interface {
 	FinishCoverArtOriginalRequest(context.Context, uuid.UUID, string, uuid.UUID, persistence.CoverArtOriginalRequestDisposition) error
 }
 
+type providerArtworkOriginalPrefixStore interface {
+	FinishCoverArtOriginalRequestWithPrefix(context.Context, uuid.UUID, string, uuid.UUID, persistence.CoverArtArchiveResume) error
+}
+
+var _ providerArtworkOriginalPrefixStore = (*persistence.LibraryRepository)(nil)
+
 type artworkOriginalRequest struct {
 	store      providerArtworkOriginalStore
 	releaseID  uuid.UUID
@@ -71,6 +77,26 @@ func (request *artworkOriginalRequest) finish(ctx context.Context, disposition p
 		return err
 	}
 	return request.store.FinishCoverArtOriginalRequest(ctx, request.releaseID, request.originalID, request.token, disposition)
+}
+
+func (request *artworkOriginalRequest) finishWithPrefix(ctx context.Context, prefix persistence.CoverArtArchiveResume) error {
+	store, ok := request.store.(providerArtworkOriginalPrefixStore)
+	if !ok {
+		return errArtworkOriginalBudgetUnavailable
+	}
+	ctx, cancel := context.WithDeadline(ctx, request.settleBy)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return store.FinishCoverArtOriginalRequestWithPrefix(ctx, request.releaseID, request.originalID, request.token, prefix)
+}
+
+func artworkOriginalAdmissionDenied(err error) bool {
+	return errors.Is(err, persistence.ErrCoverArtOriginalRequestBusy) ||
+		errors.Is(err, persistence.ErrCoverArtOriginalRequestNotDue) ||
+		errors.Is(err, persistence.ErrCoverArtOriginalRequestExhausted) ||
+		errors.Is(err, persistence.ErrCoverArtOriginalRequestSucceeded)
 }
 
 func (service *ProviderArtwork) checkArtworkOriginalReservation(result coverart.Result, err error) (coverart.Result, error) {

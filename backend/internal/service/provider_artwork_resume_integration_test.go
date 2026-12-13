@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -20,16 +21,17 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-// TestProviderArtworkResumesInterruptedFrontWithPostgreSQL expires only the
-// HTTP client budget, not the job context. The service must still store the
-// verified prefix, and a restarted service must continue the exact original.
+// TestProviderArtworkResumesInterruptedFrontWithPostgreSQL cancels the job
+// after verified bytes arrive. A restarted worker must continue the exact
+// original using the prefix atomically settled during cancellation.
 func TestProviderArtworkResumesInterruptedFrontWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	repository := persistence.NewLibraryRepository(db)
-	mbid := uuid.NewString()
+	release := uuid.New()
+	mbid := release.String()
 	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
 
 	body := providerArtworkResumePNG(t)
@@ -39,10 +41,14 @@ func TestProviderArtworkResumesInterruptedFrontWithPostgreSQL(t *testing.T) {
 	}
 	transport := newProviderArtworkResumeTransport(t, mbid, `{"images":[{"id":1001,"front":true}]}`, "1001", body, split)
 	transport.interrupt = true
+	jobCtx, cancelJob := context.WithCancel(ctx)
+	defer cancelJob()
+	transport.onInterrupt = cancelJob
 	first := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
-	if err := first.EnsureFront(ctx, mbid); err == nil {
-		t.Fatal("interrupted front returned no error")
+	if err := first.EnsureFront(jobCtx, mbid); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted front returned %v, want cancellation", err)
 	}
+	assertArtworkOriginalRequestBudget(t, ctx, db, release, "1001", 1, "pending")
 	front, err := repository.ReadCoverArtArchiveFront(ctx, mbid)
 	if err != nil || front.Checked || front.Found {
 		t.Fatalf("front after interruption = %#v, %v", front, err)
@@ -66,6 +72,72 @@ func TestProviderArtworkResumesInterruptedFrontWithPostgreSQL(t *testing.T) {
 		t.Fatalf("resume after completion found=%v, %v", found, err)
 	}
 	transport.assertResumedRequest(t, split, `"archive-resume"`)
+	assertArtworkOriginalRequestBudget(t, ctx, db, release, "1001", 2, "succeeded")
+}
+
+func TestProviderArtworkRefusesFullFallbackAfterFifthMissWithPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	repository := persistence.NewLibraryRepository(db)
+	release := uuid.New()
+	mbid := release.String()
+	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
+
+	const id = "1001"
+	body := providerArtworkResumePNG(t)
+	split := len(body) / 2
+	transport := newProviderArtworkResumeTransport(t, mbid, `{"images":[{"id":1001,"front":true}]}`, id, body, split)
+	transport.interrupt = true
+	run := func() error {
+		provider := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
+		return provider.EnsureFront(ctx, mbid)
+	}
+	assertMisses := func(count, misses int, state, reason string) {
+		t.Helper()
+		assertArtworkOriginalRequestBudget(t, ctx, db, release, id, count, state)
+		var actualMisses int
+		var actualReason string
+		err := db.NewRaw(`SELECT no_progress_streak, COALESCE(reason, '')
+			FROM cover_art_original_request_budget WHERE release_mbid=? AND original_id=?`,
+			release, id).Scan(ctx, &actualMisses, &actualReason)
+		if err != nil || actualMisses != misses || actualReason != reason {
+			t.Fatalf("miss streak/reason = %d/%q, %v; want %d/%q", actualMisses, actualReason, err, misses, reason)
+		}
+	}
+	if err := run(); err == nil {
+		t.Fatal("interrupted initial transfer succeeded")
+	}
+	// The first prefix establishes a baseline. Persisting a longer prefix
+	// of that representation resets the miss streak.
+	assertMisses(1, 1, "pending", "")
+	split += (len(body) - split) / 2
+	transport.split = split
+	if err := run(); err == nil {
+		t.Fatal("interrupted transfer with progress succeeded")
+	}
+	assertMisses(2, 0, "pending", "")
+	for miss := 1; miss <= 4; miss++ {
+		// The provider ignores Range and returns the same interrupted 200.
+		// Its prefix is still usable, but does not advance the high-water mark.
+		if err := run(); err == nil {
+			t.Fatalf("no-progress transfer %d succeeded", miss)
+		}
+		assertMisses(miss+2, miss, "pending", "")
+	}
+	prefix, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, id, "image/png")
+	if err != nil || !found || !bytes.Equal(prefix.Data, body[:split]) {
+		t.Fatalf("no-op lost prefix: found=%v, bytes=%d, %v", found, len(prefix.Data), err)
+	}
+	transport.interrupt = false
+	transport.rejectRange = true
+	if err := run(); !errors.Is(err, persistence.ErrCoverArtOriginalRequestExhausted) {
+		t.Fatalf("rejected Range returned %v, want denied fifth-miss fallback", err)
+	}
+	assertMisses(7, 5, "exhausted", "no_progress_limit")
+	if transport.archive != 7 || transport.ranges[6] != fmt.Sprintf("bytes=%d-", split) {
+		t.Fatalf("archive requests=%d, Range headers=%v; fallback must not dispatch", transport.archive, transport.ranges)
+	}
 }
 
 func TestProviderArtworkResumesInterruptedGalleryWithPostgreSQL(t *testing.T) {
@@ -162,13 +234,15 @@ func providerArtworkResumePNG(t *testing.T) []byte {
 }
 
 type providerArtworkResumeTransport struct {
-	t         *testing.T
-	mbid      string
-	listing   string
-	name      string
-	body      []byte
-	split     int
-	interrupt bool
+	t           *testing.T
+	mbid        string
+	listing     string
+	name        string
+	body        []byte
+	split       int
+	interrupt   bool
+	rejectRange bool
+	onInterrupt func()
 
 	mu       sync.Mutex
 	archive  int
@@ -215,11 +289,17 @@ func (transport *providerArtworkResumeTransport) archiveResponse(request *http.R
 	transport.ranges = append(transport.ranges, request.Header.Get("Range"))
 	transport.ifRanges = append(transport.ifRanges, request.Header.Get("If-Range"))
 	transport.mu.Unlock()
+	if transport.rejectRange {
+		if request.Header.Get("Range") == "" {
+			return providerArtworkIntegrationResponse(request, http.StatusOK, "image/png", transport.body), nil
+		}
+		return providerArtworkIntegrationResponse(request, http.StatusRequestedRangeNotSatisfiable, "text/plain", nil), nil
+	}
 	if interrupt {
 		response := providerArtworkIntegrationResponse(request, http.StatusOK, "image/png", nil)
 		response.ContentLength = int64(len(transport.body))
 		response.Header.Set("ETag", `"archive-resume"`)
-		response.Body = &providerArtworkInterruptedBody{data: transport.body[:transport.split]}
+		response.Body = &providerArtworkInterruptedBody{data: transport.body[:transport.split], onInterrupt: transport.onInterrupt}
 		return response, nil
 	}
 	remainder := transport.body[transport.split:]
@@ -246,10 +326,10 @@ func (transport *providerArtworkResumeTransport) assertResumedRequest(t *testing
 }
 
 // providerArtworkInterruptedBody returns the verified prefix, then fails as an
-// expired HTTP read would. The service's parent context stays alive, so the
-// prefix must be stored instead of discarded with the failed transfer.
+// expired HTTP read would, optionally cancelling the job as well.
 type providerArtworkInterruptedBody struct {
-	data []byte
+	data        []byte
+	onInterrupt func()
 }
 
 func (body *providerArtworkInterruptedBody) Read(destination []byte) (int, error) {
@@ -257,6 +337,9 @@ func (body *providerArtworkInterruptedBody) Read(destination []byte) (int, error
 		count := copy(destination, body.data)
 		body.data = body.data[count:]
 		return count, nil
+	}
+	if body.onInterrupt != nil {
+		body.onInterrupt()
 	}
 	return 0, context.DeadlineExceeded
 }

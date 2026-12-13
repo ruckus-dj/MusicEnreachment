@@ -86,23 +86,8 @@ func (repository *LibraryRepository) SaveCoverArtArchiveResume(ctx context.Conte
 	if err != nil {
 		return fmt.Errorf("save cover art archive resume: %w", err)
 	}
-	id, ok := canonicalCoverArtArchiveImageID(resume.ImageID)
-	if !ok {
-		return errors.New("save cover art archive resume: image ID is invalid")
-	}
-	mime, err := canonicalCoverArtArchiveMIME(resume.MIME)
+	resume, err = canonicalCoverArtArchiveResume(resume)
 	if err != nil {
-		return fmt.Errorf("save cover art archive resume: %w", err)
-	}
-	etag, err := canonicalCoverArtArchiveETag(resume.ETag)
-	if err != nil {
-		return fmt.Errorf("save cover art archive resume: %w", err)
-	}
-	resume = CoverArtArchiveResume{
-		ImageID: id, MIME: mime, ETag: etag,
-		TotalSizeBytes: resume.TotalSizeBytes, Data: resume.Data,
-	}
-	if err := validateCoverArtArchiveResume(resume); err != nil {
 		return fmt.Errorf("save cover art archive resume: %w", err)
 	}
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -110,47 +95,96 @@ func (repository *LibraryRepository) SaveCoverArtArchiveResume(ctx context.Conte
 			ON CONFLICT (release_mbid) DO UPDATE SET updated_at=now()`, mbid).Exec(ctx); err != nil {
 			return fmt.Errorf("save cover art archive resume: ensure release cache: %w", err)
 		}
-		// The release row is the shared lock root for every artwork mutation, so
-		// this check cannot race a canonical original that is being committed.
-		var cached int
-		err := tx.NewRaw(`SELECT 1 FROM cover_art_archive_image
-			WHERE release_mbid=? AND image_id=? AND original_mime IS NOT NULL AND data IS NOT NULL`,
-			mbid, id).Scan(ctx, &cached)
-		switch {
-		case err == nil:
+		cached, err := hasCachedCoverArtArchiveOriginal(ctx, tx, mbid, resume.ImageID)
+		if err != nil {
+			return fmt.Errorf("save cover art archive resume: %w", err)
+		}
+		if cached {
 			// A completed canonical original makes a resumable prefix stale.
 			if _, err := tx.NewRaw(`DELETE FROM cover_art_archive_resume
-				WHERE release_mbid=? AND image_id=?`, mbid, id).Exec(ctx); err != nil {
+				WHERE release_mbid=? AND image_id=?`, mbid, resume.ImageID).Exec(ctx); err != nil {
 				return fmt.Errorf("save cover art archive resume: discard completed prefix: %w", err)
 			}
 			return nil
-		case !errors.Is(err, sql.ErrNoRows):
-			return fmt.Errorf("save cover art archive resume: inspect cached original: %w", err)
 		}
-		if _, err := tx.NewRaw(`DELETE FROM cover_art_archive_resume
-			WHERE release_mbid=? AND image_id=? AND mime<>?`, mbid, id, mime).Exec(ctx); err != nil {
-			return fmt.Errorf("save cover art archive resume: replace other MIME: %w", err)
-		}
-		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_resume
-			(release_mbid, image_id, mime, etag, total_size_bytes, data, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, now())
-			ON CONFLICT (release_mbid, image_id, mime) DO UPDATE SET
-				etag=EXCLUDED.etag, total_size_bytes=EXCLUDED.total_size_bytes,
-				data=EXCLUDED.data, updated_at=now()
-			WHERE cover_art_archive_resume.etag <> EXCLUDED.etag
-				OR cover_art_archive_resume.total_size_bytes <> EXCLUDED.total_size_bytes
-				OR octet_length(cover_art_archive_resume.data) < octet_length(EXCLUDED.data)`,
-			mbid, id, mime, resume.ETag, resume.TotalSizeBytes, resume.Data).Exec(ctx); err != nil {
-			return fmt.Errorf("save cover art archive resume: store prefix: %w", err)
-		}
-		// Refresh the checkpoint even when a shorter concurrent attempt did not
-		// replace the longer stored prefix.
-		if _, err := tx.NewRaw(`UPDATE cover_art_archive_resume SET updated_at=now()
-			WHERE release_mbid=? AND image_id=? AND mime=?`, mbid, id, mime).Exec(ctx); err != nil {
-			return fmt.Errorf("save cover art archive resume: refresh prefix: %w", err)
+		if _, err := writeCoverArtArchiveResume(ctx, tx, mbid, resume); err != nil {
+			return fmt.Errorf("save cover art archive resume: %w", err)
 		}
 		return nil
 	})
+}
+
+func canonicalCoverArtArchiveResume(resume CoverArtArchiveResume) (CoverArtArchiveResume, error) {
+	id, ok := canonicalCoverArtArchiveImageID(resume.ImageID)
+	if !ok {
+		return CoverArtArchiveResume{}, errors.New("resume image ID is invalid")
+	}
+	mime, err := canonicalCoverArtArchiveMIME(resume.MIME)
+	if err != nil {
+		return CoverArtArchiveResume{}, err
+	}
+	etag, err := canonicalCoverArtArchiveETag(resume.ETag)
+	if err != nil {
+		return CoverArtArchiveResume{}, err
+	}
+	resume = CoverArtArchiveResume{
+		ImageID: id, MIME: mime, ETag: etag,
+		TotalSizeBytes: resume.TotalSizeBytes, Data: resume.Data,
+	}
+	if err := validateCoverArtArchiveResume(resume); err != nil {
+		return CoverArtArchiveResume{}, err
+	}
+	return resume, nil
+}
+
+// The release row must already be locked, so this cannot race a canonical
+// original being committed.
+func hasCachedCoverArtArchiveOriginal(ctx context.Context, tx bun.Tx, mbid, id string) (bool, error) {
+	var cached int
+	err := tx.NewRaw(`SELECT 1 FROM cover_art_archive_image
+		WHERE release_mbid=? AND image_id=? AND original_mime IS NOT NULL AND data IS NOT NULL`,
+		mbid, id).Scan(ctx, &cached)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect cached original: %w", err)
+	}
+	return true, nil
+}
+
+// writeCoverArtArchiveResume requires the release lock and returns only the
+// number of bytes written by this attempt, not the length of a preexisting row.
+func writeCoverArtArchiveResume(ctx context.Context, tx bun.Tx, mbid string, resume CoverArtArchiveResume) (int, error) {
+	if _, err := tx.NewRaw(`DELETE FROM cover_art_archive_resume
+		WHERE release_mbid=? AND image_id=? AND mime<>?`, mbid, resume.ImageID, resume.MIME).Exec(ctx); err != nil {
+		return 0, fmt.Errorf("replace other MIME: %w", err)
+	}
+	var written int
+	err := tx.NewRaw(`INSERT INTO cover_art_archive_resume
+		(release_mbid, image_id, mime, etag, total_size_bytes, data, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, now())
+		ON CONFLICT (release_mbid, image_id, mime) DO UPDATE SET
+			etag=EXCLUDED.etag, total_size_bytes=EXCLUDED.total_size_bytes,
+			data=EXCLUDED.data, updated_at=now()
+		WHERE cover_art_archive_resume.etag <> EXCLUDED.etag
+			OR cover_art_archive_resume.total_size_bytes <> EXCLUDED.total_size_bytes
+			OR octet_length(cover_art_archive_resume.data) < octet_length(EXCLUDED.data)
+		RETURNING octet_length(data)`,
+		mbid, resume.ImageID, resume.MIME, resume.ETag, resume.TotalSizeBytes, resume.Data).Scan(ctx, &written)
+	if err == nil {
+		return written, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("store prefix: %w", err)
+	}
+	// Preserve the legacy TTL refresh for shorter attempts, but that is not
+	// payload progress.
+	if _, err := tx.NewRaw(`UPDATE cover_art_archive_resume SET updated_at=now()
+		WHERE release_mbid=? AND image_id=? AND mime=?`, mbid, resume.ImageID, resume.MIME).Exec(ctx); err != nil {
+		return 0, fmt.Errorf("refresh prefix: %w", err)
+	}
+	return 0, nil
 }
 
 // DeleteCoverArtArchiveResume removes every resumable prefix for one exact
