@@ -451,6 +451,15 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 			if err := db.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &lastWake); err != nil {
 				t.Fatal(err)
 			}
+			// A planner that has already started may have read before the
+			// next fact commits, so each writer must leave a successor.
+			claimWake := func() {
+				t.Helper()
+				if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+					WHERE id=?`, lastWake); err != nil {
+					t.Fatal(err)
+				}
+			}
 			assertWoke := func() {
 				t.Helper()
 				var latest int64
@@ -467,6 +476,7 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			// A failed dispatcher wake must roll back the exact front fact.
+			claimWake()
 			failingWriter := persistence.NewLibraryRepository(db).WithAutomaticFirstCoverWakes(prerequisiteFailInserter{})
 			if err := failingWriter.SaveCoverArtArchiveFront(ctx, editionID.String(), "", pngData.Bytes(), "image/png"); err == nil {
 				t.Fatal("expected writer to fail atomically with the dispatcher wake")
@@ -480,12 +490,14 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 			}
 			assertWoke()
 			readiness(false)
+			claimWake()
 			if err := library.SelectAutomaticFirstCover(ctx, releaseID, editionID, 1, pngData.Bytes(), "image/png"); err != nil {
 				t.Fatal(err)
 			}
 			assertWoke()
 			readiness(false)
 			digest := sha256.Sum256(pngData.Bytes())
+			claimWake()
 			if err := library.SavePublicationCoverDerivativeReady(ctx, digest[:], pngData.Bytes()); err != nil {
 				t.Fatal(err)
 			}

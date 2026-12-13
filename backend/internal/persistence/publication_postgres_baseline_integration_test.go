@@ -74,8 +74,8 @@ func TestPublicationR31PostgreSQLBaseline(t *testing.T) {
 	}, childJobs[0])
 }
 
-// Assert delivery safety, not the current duplicate count, so the same test
-// can report the count before and after a wake-only change.
+// Keep the baseline fixture while requiring cover commits to reuse its
+// unstarted successor.
 func TestPublicationR31PostgreSQLBaselinePlannerWakes(t *testing.T) {
 	f := newPublicationWorkloadFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -149,8 +149,8 @@ func TestPublicationR31PostgreSQLBaselinePlannerWakes(t *testing.T) {
 	for i := range burst {
 		commitFront(byte(i + 2))
 		got := countWakes()
-		if got.Running != 1 || got.Pending < 1 || got.Pending > i+2 {
-			t.Fatalf("commit lost the running planner or did not leave an exact pending successor: %+v", got)
+		if got != first {
+			t.Fatalf("commit did not reuse the exact pending successor: %+v", got)
 		}
 	}
 	final := countWakes()
