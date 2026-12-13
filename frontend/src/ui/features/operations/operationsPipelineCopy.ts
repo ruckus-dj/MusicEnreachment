@@ -1,6 +1,9 @@
 import type { Locale } from "../../i18n/types";
 import operationKindLabels from "./operationKindLabels.json";
-import type { OperationsPipelineProviderState } from "./pipelineSnapshot";
+import type {
+  OperationsPipelineProviderState,
+  OperationsPipelineStageWorkloadBucket,
+} from "./pipelineSnapshot";
 
 type LocalizedText = Record<Locale, string>;
 
@@ -55,8 +58,12 @@ interface OperationsPipelineCopy {
   riverAttempt: (attempt: number) => string;
   runScanId: (id: string) => string;
   runFinished: (time: string) => string;
-  stagePending: (count: number) => string;
+  stageRecordedPending: (count: number) => string;
+  stageWorkloadUnknown: string;
+  stageWorkloadPartial: string;
+  stageWorkload: Record<OperationsPipelineStageWorkloadBucket, string>;
   stageErrors: (count: number) => string;
+  stageIssues: (count: number) => string;
   stageManual: (count: number) => string;
   artworkUnavailable: string;
   openRelease: (id: string) => string;
@@ -112,9 +119,21 @@ export const operationsPipelineCopy = {
     riverAttempt: (attempt) => `River attempt ${formatNumber("en", attempt)}`,
     runScanId: (id) => `Scan ${id}`,
     runFinished: (time) => `Finished ${time}`,
-    stagePending: (count) => `${formatNumber("en", count)} pending`,
+    stageRecordedPending: (count) =>
+      `Recorded pending: ${formatNumber("en", count)}`,
+    stageWorkloadUnknown: "Current workload unknown",
+    stageWorkloadPartial: "Partial counts",
+    stageWorkload: {
+      active: "{count} active",
+      ready: "{count} ready",
+      waitingDependency: "{count} waiting for dependencies",
+      delayed: "{count} delayed",
+      blocked: "{count} blocked",
+      failed: "{count} failed",
+    },
     stageErrors: (count) =>
       `${formatNumber("en", count)} ${count === 1 ? "error" : "errors"}`,
+    stageIssues: (count) => `Reported issues: ${formatNumber("en", count)}`,
     stageManual: (count) => `${formatNumber("en", count)} manual`,
     artworkUnavailable:
       "Automatic publication could not prepare the album cover.",
@@ -174,8 +193,20 @@ export const operationsPipelineCopy = {
     riverAttempt: (attempt) => `Попытка River ${formatNumber("ru", attempt)}`,
     runScanId: (id) => `Прогон ${id}`,
     runFinished: (time) => `Завершён ${time}`,
-    stagePending: (count) => `${formatNumber("ru", count)} в ожидании`,
+    stageRecordedPending: (count) =>
+      `В ожидании по журналу: ${formatNumber("ru", count)}`,
+    stageWorkloadUnknown: "Текущая нагрузка неизвестна",
+    stageWorkloadPartial: "Неполные данные",
+    stageWorkload: {
+      active: "{count} в работе",
+      ready: "{count} готово к запуску",
+      waitingDependency: "{count} в ожидании зависимостей",
+      delayed: "{count} отложено",
+      blocked: "{count} заблокировано",
+      failed: "{count} со сбоем",
+    },
     stageErrors: russianErrors,
+    stageIssues: (count) => `Отмечено проблем: ${formatNumber("ru", count)}`,
     stageManual: (count) => `${formatNumber("ru", count)} вручную`,
     artworkUnavailable:
       "Не удалось подготовить обложку альбома для автоматической публикации.",
@@ -197,6 +228,17 @@ export const operationsPipelineCopy = {
     manualFailuresTruncated: "Другие треки тоже требуют ручной проверки.",
   },
 } as const satisfies Record<Locale, OperationsPipelineCopy>;
+
+export function operationsPipelineStageWorkloadLabel(
+  locale: Locale,
+  bucket: OperationsPipelineStageWorkloadBucket,
+  count: number,
+) {
+  return operationsPipelineCopy[locale].stageWorkload[bucket].replace(
+    "{count}",
+    formatNumber(locale, count),
+  );
+}
 
 const poolLabels: Record<string, LocalizedText> = {
   "source-scan": { en: "Source scan", ru: "Сканирование источников" },

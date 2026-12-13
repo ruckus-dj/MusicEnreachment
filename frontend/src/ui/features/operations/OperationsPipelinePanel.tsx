@@ -14,6 +14,7 @@ import {
   operationsPipelineOperationKindLabel,
   operationsPipelinePoolLabel,
   operationsPipelineStageLabel,
+  operationsPipelineStageWorkloadLabel,
 } from "./operationsPipelineCopy";
 import { formatOperationTimestamp } from "./operationTimestamp";
 import type {
@@ -24,6 +25,7 @@ import type {
   OperationsPipelineRunningOperation,
   OperationsPipelineSnapshot,
   OperationsPipelineStage,
+  OperationsPipelineStageWorkloadBucket,
 } from "./pipelineSnapshot";
 
 /**
@@ -187,7 +189,7 @@ function PublicationFailureDetails({
   truncatedNotice?: string;
 }) {
   return (
-    <div className="w-full space-y-0.5 pt-1">
+    <div className="col-span-full w-full space-y-0.5 pt-1">
       <p className="text-[var(--ink)]">{explanation}</p>
       <p className="text-[var(--muted)]">{nextStep}</p>
       <ul className="m-0 flex list-none flex-wrap gap-x-3 gap-y-1 p-0">
@@ -210,6 +212,25 @@ function PublicationFailureDetails({
   );
 }
 
+const stageWorkloadBuckets = [
+  "active",
+  "ready",
+  "waitingDependency",
+  "delayed",
+  "blocked",
+  "failed",
+] as const satisfies readonly OperationsPipelineStageWorkloadBucket[];
+
+const stageCountTone = (
+  bucket: OperationsPipelineStageWorkloadBucket,
+  count: number,
+) => {
+  if (count === 0) return "text-[var(--muted)]";
+  if (bucket === "blocked") return "text-[var(--warning)]";
+  if (bucket === "failed") return "text-[var(--error)]";
+  return "text-[var(--ink)]";
+};
+
 function StageRow({
   locale,
   stage,
@@ -223,44 +244,62 @@ function StageRow({
     pending,
     errors,
     manual,
+    workload,
     artworkFailures,
     lyricsFailureReleaseIds,
   } = stage;
+  // Stage issues can have different units from workload failures, so equal
+  // counts do not prove that they describe the same work.
+  const showErrors = !workload || errors > 0;
   return (
-    <li className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-      <span className="min-w-[5.5rem] text-[var(--muted)]">
+    <li className="grid min-w-0 grid-cols-[minmax(0,7.5rem)_minmax(0,1fr)] items-baseline gap-x-2 gap-y-0.5 max-[380px]:grid-cols-1">
+      <span className="text-[var(--muted)] [overflow-wrap:anywhere]">
         {operationsPipelineStageLabel(locale, name)}
       </span>
-      <span className="[font-variant-numeric:tabular-nums]">
-        {copy.stagePending(pending)}
-      </span>
-      <span aria-hidden="true" className="text-[var(--muted)]">
-        ·
-      </span>
-      <span
-        className={
-          errors > 0 && !stage.historicalErrors
-            ? "[font-variant-numeric:tabular-nums] text-[var(--error)]"
-            : "[font-variant-numeric:tabular-nums] text-[var(--muted)]"
-        }
-      >
-        {copy.stageErrors(errors)}
-        {errors > 0 &&
-          stage.historicalErrors &&
-          (locale === "ru" ? " при завершении" : " at completion")}
-      </span>
-      <span aria-hidden="true" className="text-[var(--muted)]">
-        ·
-      </span>
-      <span
-        className={
-          manual > 0
-            ? "[font-variant-numeric:tabular-nums] text-[var(--warning)]"
-            : "[font-variant-numeric:tabular-nums] text-[var(--muted)]"
-        }
-      >
-        {copy.stageManual(manual)}
-      </span>
+      <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 [font-variant-numeric:tabular-nums]">
+        {!workload || workload.partial ? (
+          <span className="text-[var(--muted)]">
+            {workload ? copy.stageWorkloadPartial : copy.stageWorkloadUnknown}
+          </span>
+        ) : null}
+        {workload
+          ? stageWorkloadBuckets.map((bucket) => {
+              const count = workload[bucket];
+              return workload.partial && count === 0 ? null : (
+                <span key={bucket} className={stageCountTone(bucket, count)}>
+                  {operationsPipelineStageWorkloadLabel(locale, bucket, count)}
+                </span>
+              );
+            })
+          : pending > 0 && (
+              <span className="text-[var(--muted)]">
+                {copy.stageRecordedPending(pending)}
+              </span>
+            )}
+        {showErrors && (
+          <span
+            className={
+              errors > 0 && !stage.historicalErrors
+                ? "text-[var(--error)]"
+                : "text-[var(--muted)]"
+            }
+          >
+            {workload && !stage.historicalErrors
+              ? copy.stageIssues(errors)
+              : copy.stageErrors(errors)}
+            {errors > 0 &&
+              stage.historicalErrors &&
+              (locale === "ru" ? " при завершении" : " at completion")}
+          </span>
+        )}
+        <span
+          className={
+            manual > 0 ? "text-[var(--warning)]" : "text-[var(--muted)]"
+          }
+        >
+          {copy.stageManual(manual)}
+        </span>
+      </div>
       {name === "publication" &&
         artworkFailures &&
         artworkFailures.length > 0 && (
@@ -294,7 +333,7 @@ function StageRow({
       {name === "publication" &&
         stage.manualFailures &&
         stage.manualFailures.length > 0 && (
-          <div className="w-full space-y-0.5 pt-1">
+          <div className="col-span-full w-full space-y-0.5 pt-1">
             <ul className="m-0 list-none space-y-0.5 p-0">
               {stage.manualFailures.map(({ reason, releaseId, positionId }) => (
                 <li
@@ -366,7 +405,7 @@ function RunRow({
         </span>
       </div>
       {run.stages.length > 0 ? (
-        <ul className="m-0 grid list-none gap-0.5 p-0 text-xs">
+        <ul className="m-0 grid list-none gap-0.5 p-0 text-xs max-[380px]:gap-1.5">
           {run.stages.map((stage) => (
             <StageRow key={stage.name} locale={locale} stage={stage} />
           ))}

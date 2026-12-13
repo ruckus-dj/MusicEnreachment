@@ -52,6 +52,15 @@ type PipelineCurrentErrorsRepository interface {
 	ReadScanPipelineCurrentErrors(context.Context, []persistence.PipelineScanRunRef) ([]persistence.ScanPipelineCurrentErrors, error)
 }
 
+// PipelineRunSnapshotRepository reads the status and both live overlays for
+// one exact attempt from one committed snapshot.
+type PipelineRunSnapshotRepository interface {
+	ReadScanPipelineAttemptSnapshot(context.Context, uuid.UUID, int) (persistence.ScanPipelineAttemptSnapshot, error)
+}
+
+// The production reader must not fall back to the separate legacy reads.
+var _ PipelineRunSnapshotRepository = (*persistence.SourceInventoryRepository)(nil)
+
 // PipelineRunning is one job holding a pool slot.
 type PipelineRunning struct {
 	Kind           string
@@ -81,6 +90,7 @@ type PipelineStage struct {
 	Pending                         int
 	Errors                          int
 	CurrentErrors                   *int
+	Workload                        *persistence.ScanPipelineWorkload
 	Manual                          int
 	ArtworkFailures                 []persistence.ScanPipelineArtworkFailure
 	ArtworkFailuresTruncated        bool
@@ -206,36 +216,9 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 	}
 
 	busy, limit := pipeline.subprocesses()
-	refs, err := pipeline.runs.ListRecentScanPipelineRuns(ctx, pipeline.recentRuns)
+	runs, err := pipeline.readRuns(ctx)
 	if err != nil {
 		return OperationsPipelineSnapshot{}, err
-	}
-	currentByRun := make(map[pipelineRunKey]persistence.ScanPipelineCurrentErrors, len(refs))
-	if currentReader, ok := pipeline.runs.(PipelineCurrentErrorsRepository); ok && len(refs) != 0 {
-		current, err := currentReader.ReadScanPipelineCurrentErrors(ctx, refs)
-		if err != nil {
-			return OperationsPipelineSnapshot{}, err
-		}
-		for _, row := range current {
-			currentByRun[pipelineRunKey{scanID: row.ScanID, attempt: row.Attempt}] = row
-		}
-	}
-	runs := make([]PipelineRun, 0, len(refs))
-	for _, ref := range refs {
-		status, err := pipeline.readRunStatus(ctx, ref.ScanID, ref.Attempt)
-		if errors.Is(err, sql.ErrNoRows) {
-			// A terminal operation may be deleted between the run list and its
-			// status read. It is no longer a current dashboard row.
-			continue
-		}
-		if err != nil {
-			return OperationsPipelineSnapshot{}, err
-		}
-		runs = append(runs, PipelineRun{
-			ScanID: ref.ScanID, Attempt: ref.Attempt, Target: ref.Target,
-			FinishedAt: status.FinishedAt,
-			Stages:     pipelineRunStages(status, currentByRun[pipelineRunKey{scanID: ref.ScanID, attempt: ref.Attempt}]),
-		})
 	}
 	var outcomes []persistence.AutomaticPublicationOutcome
 	if reader, ok := pipeline.queues.(interface {
@@ -260,6 +243,56 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 	}, nil
 }
 
+func (pipeline *OperationsPipeline) readRuns(ctx context.Context) ([]PipelineRun, error) {
+	refs, err := pipeline.runs.ListRecentScanPipelineRuns(ctx, pipeline.recentRuns)
+	if err != nil {
+		return nil, err
+	}
+	reader, exact := pipeline.runs.(PipelineRunSnapshotRepository)
+	currentByRun := make(map[pipelineRunKey]persistence.ScanPipelineCurrentErrors, len(refs))
+	// Legacy fixtures can still report optional current errors without a
+	// combined reader. They never supply workload.
+	if currentReader, ok := pipeline.runs.(PipelineCurrentErrorsRepository); !exact && ok && len(refs) != 0 {
+		current, err := currentReader.ReadScanPipelineCurrentErrors(ctx, refs)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range current {
+			currentByRun[pipelineRunKey{scanID: row.ScanID, attempt: row.Attempt}] = row
+		}
+	}
+	runs := make([]PipelineRun, 0, len(refs))
+	for _, ref := range refs {
+		key := pipelineRunKey{scanID: ref.ScanID, attempt: ref.Attempt}
+		var row persistence.ScanPipelineAttemptSnapshot
+		var err error
+		if exact {
+			row, err = reader.ReadScanPipelineAttemptSnapshot(ctx, ref.ScanID, ref.Attempt)
+			if err == nil {
+				// Cache only completed historical status, never the live overlays.
+				row.Status = pipeline.rememberCompletedStatus(key, row.Status)
+			}
+		} else {
+			row.Status, err = pipeline.readRunStatus(ctx, ref.ScanID, ref.Attempt)
+			row.CurrentErrors = currentByRun[key]
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			// A terminal operation may be deleted between the run list and its
+			// status read. It is no longer a current dashboard row.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		runs = append(runs, PipelineRun{
+			ScanID: ref.ScanID, Attempt: ref.Attempt, Target: ref.Target,
+			FinishedAt: row.Status.FinishedAt,
+			Stages:     pipelineRunStages(row),
+		})
+	}
+	return runs, nil
+}
+
 func (pipeline *OperationsPipeline) readRunStatus(ctx context.Context, scanID uuid.UUID, attempt int) (persistence.ScanPipelineStatus, error) {
 	key := pipelineRunKey{scanID: scanID, attempt: attempt}
 	pipeline.completedMu.Lock()
@@ -273,12 +306,19 @@ func (pipeline *OperationsPipeline) readRunStatus(ctx context.Context, scanID uu
 	if err != nil || status.FinishedAt == nil {
 		return status, err
 	}
-	// A terminal run was already settled. Pool-only wakes need not recompute
-	// its history; never use the cache for the live stages or the target label.
+	return pipeline.rememberCompletedStatus(key, status), nil
+}
+
+func (pipeline *OperationsPipeline) rememberCompletedStatus(key pipelineRunKey, status persistence.ScanPipelineStatus) persistence.ScanPipelineStatus {
+	// Preserve the historical projection of a settled run. The current
+	// workload, current errors, and target label are never cached here.
 	pipeline.completedMu.Lock()
 	defer pipeline.completedMu.Unlock()
 	if cached, ok := pipeline.completedRuns[key]; ok {
-		return cached, nil
+		return cached
+	}
+	if status.FinishedAt == nil {
+		return status
 	}
 	if len(pipeline.completedRuns) >= 2*pipeline.recentRuns {
 		for evicted := range pipeline.completedRuns {
@@ -287,10 +327,11 @@ func (pipeline *OperationsPipeline) readRunStatus(ctx context.Context, scanID uu
 		}
 	}
 	pipeline.completedRuns[key] = status
-	return status, nil
+	return status
 }
 
-func pipelineRunStages(status persistence.ScanPipelineStatus, current persistence.ScanPipelineCurrentErrors) []PipelineStage {
+func pipelineRunStages(row persistence.ScanPipelineAttemptSnapshot) []PipelineStage {
+	status, current := row.Status, row.CurrentErrors
 	scanPending, scanErrors := 0, 0
 	if status.ScanFinishedAt == nil {
 		scanPending = 1
@@ -302,7 +343,7 @@ func pipelineRunStages(status persistence.ScanPipelineStatus, current persistenc
 	if status.GroupingPending {
 		groupingPending = 1
 	}
-	return []PipelineStage{
+	stages := []PipelineStage{
 		{Name: "scan", Pending: scanPending, Errors: scanErrors, CurrentErrors: current.Scan},
 		{Name: "analysis", Pending: status.Pending, Errors: status.Failed, CurrentErrors: current.Analysis},
 		{Name: "grouping", Pending: groupingPending, CurrentErrors: current.Grouping},
@@ -319,6 +360,12 @@ func pipelineRunStages(status persistence.ScanPipelineStatus, current persistenc
 			ManualFailures: status.ManualFailures, ManualFailuresTruncated: status.ManualFailuresTruncated,
 		},
 	}
+	for i := range stages {
+		if workload, measured := row.Workload[stages[i].Name]; measured {
+			stages[i].Workload = &workload
+		}
+	}
+	return stages
 }
 
 func pipelineProviderState(job persistence.PipelineQueueRunning) string {

@@ -53,6 +53,64 @@ type PipelineScanRunRef struct {
 	Target  string
 }
 
+// ScanPipelineWorkload counts obligations by current disposition, not queue
+// occupancy or the scan's historical result.
+type ScanPipelineWorkload struct {
+	Active            int `json:"active"`
+	Ready             int `json:"ready"`
+	WaitingDependency int `json:"waiting_dependency"`
+	Delayed           int `json:"delayed"`
+	Blocked           int `json:"blocked"`
+	Failed            int `json:"failed"`
+	// Partial marks counts that cover only the attributable subset. Zero
+	// buckets in a partial workload do not establish an absence of work.
+	Partial bool `json:"partial,omitempty"`
+}
+
+// ScanPipelineAttemptSnapshot pairs the attempt's ledger with its live overlay.
+// A missing workload entry means a stage cannot be attributed reliably.
+type ScanPipelineAttemptSnapshot struct {
+	Status        ScanPipelineStatus
+	CurrentErrors ScanPipelineCurrentErrors
+	Workload      map[string]ScanPipelineWorkload
+	AsOf          time.Time
+}
+
+// ReadScanPipelineAttemptSnapshot reads one exact attempt without freezing its
+// result or using the global queue or detached-delivery views.
+func (repository *SourceInventoryRepository) ReadScanPipelineAttemptSnapshot(
+	ctx context.Context, scanID uuid.UUID, attempt int,
+) (ScanPipelineAttemptSnapshot, error) {
+	var snapshot ScanPipelineAttemptSnapshot
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		if err := tx.NewRaw("SELECT statement_timestamp()").Scan(ctx, &snapshot.AsOf); err != nil {
+			return fmt.Errorf("read scan pipeline snapshot clock: %w", err)
+		}
+		if _, err := tx.NewRaw("SET LOCAL jit = off").Exec(ctx); err != nil {
+			return fmt.Errorf("disable jit for scan pipeline snapshot: %w", err)
+		}
+		var err error
+		snapshot.Status, err = readScanPipelineStatusTx(ctx, tx, scanID, attempt, false)
+		if err != nil {
+			return err
+		}
+		rows, err := readScanPipelineCurrentErrorsTx(ctx, tx, []PipelineScanRunRef{{ScanID: scanID, Attempt: attempt}})
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return sql.ErrNoRows
+		}
+		snapshot.CurrentErrors = rows[0]
+		snapshot.Workload, err = readScanPipelineWorkload(ctx, tx, scanID, attempt, snapshot.AsOf, snapshot.CurrentErrors)
+		return err
+	})
+	if err != nil {
+		return ScanPipelineAttemptSnapshot{}, fmt.Errorf("read scan pipeline attempt snapshot: %w", err)
+	}
+	return snapshot, nil
+}
+
 const pipelineRunningDetailLimit = 512
 
 // ReadPipelineQueueStates reads current running and ready counts plus the

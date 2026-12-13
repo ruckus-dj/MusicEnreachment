@@ -976,10 +976,40 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
             attempt: 1,
             target: "Music folder",
             stages: [
-              { name: "matching", pending: 1, errors: 0, manual: 2 },
+              {
+                name: "matching",
+                pending: 1,
+                errors: 1,
+                current_errors: 1,
+                manual: 2,
+                workload: {
+                  active: 3,
+                  ready: 4,
+                  waiting_dependency: 5,
+                  delayed: 0,
+                  blocked: 2,
+                  failed: 2,
+                  partial: true,
+                },
+              },
+              {
+                name: "grouping",
+                pending: 0,
+                errors: 0,
+                current_errors: 1,
+                manual: 0,
+                workload: {
+                  active: 6,
+                  ready: 0,
+                  waiting_dependency: 0,
+                  delayed: 0,
+                  blocked: 0,
+                  failed: 0,
+                },
+              },
               {
                 name: "publication",
-                pending: 0,
+                pending: 8,
                 errors: 1,
                 ...(coverRecovered ? { current_errors: 0 } : {}),
                 manual: 2,
@@ -1032,6 +1062,30 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
   ).toBeInTheDocument();
   expect(pipeline.getByText("2 / 4 in use")).toBeInTheDocument();
   expect(pipeline.getByText("Music folder")).toBeInTheDocument();
+  for (const label of [
+    "3 active",
+    "4 ready",
+    "5 waiting for dependencies",
+    "2 blocked",
+    "2 failed",
+    "Partial counts",
+  ]) {
+    expect(pipeline.getByText(label)).toBeVisible();
+  }
+  expect(pipeline.queryByText("Recorded pending: 1")).not.toBeInTheDocument();
+  const matchingStage = pipeline.getByText("2 failed").closest("li");
+  expect(matchingStage).not.toHaveTextContent(/1 error|0 delayed/);
+  expect(matchingStage).toHaveTextContent("Reported issues: 1");
+  const groupingStage = pipeline.getByText("0 delayed").closest("li");
+  expect(groupingStage).toHaveTextContent("6 active");
+  expect(groupingStage).toHaveTextContent("0 failed");
+  expect(groupingStage).toHaveTextContent("Reported issues: 1");
+  expect(groupingStage).not.toHaveTextContent("Partial counts");
+  const publicationStage = pipeline
+    .getByText("Current workload unknown")
+    .closest("li");
+  expect(publicationStage).toHaveTextContent("Recorded pending: 8");
+  expect(publicationStage).not.toHaveTextContent("0 active");
   expect(pipeline.getAllByText("2 manual")).toHaveLength(2);
   expect(
     pipeline.getByText(

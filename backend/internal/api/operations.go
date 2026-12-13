@@ -196,6 +196,7 @@ type OperationsPipelineStage struct {
 	Pending                         int                                `json:"pending"`
 	Errors                          int                                `json:"errors"`
 	CurrentErrors                   *int                               `json:"current_errors,omitempty" doc:"Current unresolved errors attributed to this stage. Omitted where only historical counts are available."`
+	Workload                        *OperationsPipelineStageWorkload   `json:"workload,omitempty" doc:"Current workload attributed to this stage of this scan attempt. Omitted when unmeasured."`
 	Manual                          int                                `json:"manual"`
 	ArtworkFailures                 []OperationsPipelineArtworkFailure `json:"artwork_failures,omitempty" maxItems:"10"`
 	ArtworkFailuresTruncated        bool                               `json:"artwork_failures_truncated,omitempty"`
@@ -205,6 +206,16 @@ type OperationsPipelineStage struct {
 	LyricsFailuresTruncated         bool                               `json:"lyrics_failures_truncated,omitempty"`
 	ManualFailures                  []OperationsPipelineManualFailure  `json:"manual_failures,omitempty" maxItems:"10"`
 	ManualFailuresTruncated         bool                               `json:"manual_failures_truncated,omitempty"`
+}
+
+type OperationsPipelineStageWorkload struct {
+	Active            int  `json:"active" minimum:"0"`
+	Ready             int  `json:"ready" minimum:"0"`
+	WaitingDependency int  `json:"waiting_dependency" minimum:"0"`
+	Delayed           int  `json:"delayed" minimum:"0"`
+	Blocked           int  `json:"blocked" minimum:"0"`
+	Failed            int  `json:"failed" minimum:"0"`
+	Partial           bool `json:"partial,omitempty" doc:"Only the confirmed subset is counted; other work for this stage may be unmeasured."`
 }
 
 type OperationsPipelineArtworkFailure struct {
@@ -488,8 +499,16 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 						Reason: string(failure.Reason), ReleaseID: failure.ReleaseID, PositionID: failure.PositionID,
 					})
 				}
+				var workload *OperationsPipelineStageWorkload
+				if measured := stage.Workload; measured != nil {
+					workload = &OperationsPipelineStageWorkload{
+						Active: measured.Active, Ready: measured.Ready, WaitingDependency: measured.WaitingDependency,
+						Delayed: measured.Delayed, Blocked: measured.Blocked, Failed: measured.Failed, Partial: measured.Partial,
+					}
+				}
 				stages = append(stages, OperationsPipelineStage{
 					Name: stage.Name, Pending: stage.Pending, Errors: stage.Errors, CurrentErrors: stage.CurrentErrors, Manual: stage.Manual,
+					Workload:        workload,
 					ArtworkFailures: failures, ArtworkFailuresTruncated: stage.ArtworkFailuresTruncated,
 					CurrentArtworkFailures: currentFailures, CurrentArtworkFailuresTruncated: stage.CurrentArtworkFailuresTruncated,
 					LyricsFailures: lyricsFailures, LyricsFailuresTruncated: stage.LyricsFailuresTruncated,

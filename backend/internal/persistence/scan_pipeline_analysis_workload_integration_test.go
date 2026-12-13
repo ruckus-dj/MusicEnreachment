@@ -1,0 +1,264 @@
+//go:build integration
+
+package persistence_test
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
+)
+
+func TestScanPipelineAnalysisWorkloadUsesExactClaims(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	f := normalizedWorkOperationWithDatabase(t, db, "/srv/workload-analysis", true, []persistence.SourceAnalysisStepInput{
+		{Step: persistence.SourceStepSHA256, State: "pending"},
+		{Step: persistence.SourceStepMetadata, State: "pending"},
+		{Step: persistence.SourceStepProbe, State: "pending"},
+		{Step: persistence.SourceStepFingerprint, State: "failed", SafeError: new("test failure")},
+	})
+	run := finishedWorkloadScan(t, db, f.root)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.NewRaw(query, args...).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
+		VALUES (?,2,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, run.ID)
+	foreignLocation := insertAnalysisLocation(t, ctx, db, f.root.ID, "other/unrelated.flac", 2048, probeMtime())
+	foreignWork := normalizedWork(t, ctx, f.repository, f.root, foreignLocation, true,
+		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
+	exec(`INSERT INTO scan_pipeline_analysis(scan_operation_id,scan_attempt,work_id,step,outcome,settled_at)
+		VALUES (?,2,?,'sha256','failed',CURRENT_TIMESTAMP)`, run.ID, foreignWork.ID)
+	exec(`INSERT INTO scan_pipeline_analysis(scan_operation_id,scan_attempt,work_id,step)
+		VALUES (?,1,?,'sha256'), (?,1,?,'probe'), (?,1,?,'metadata'), (?,1,?,'probe')`,
+		run.ID, f.work.ID, run.ID, f.work.ID, run.ID, f.work.ID, run.ID, uuid.New())
+	// A committed failure that is still the exact step's current state.
+	exec(`INSERT INTO scan_pipeline_analysis(scan_operation_id,scan_attempt,work_id,step,outcome,settled_at)
+		VALUES (?,1,?,'fingerprint','failed',CURRENT_TIMESTAMP)`, run.ID, f.work.ID)
+	assertWorkload := func(want persistence.ScanPipelineWorkload) {
+		t.Helper()
+		snapshot, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, run.Attempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := snapshot.Workload["analysis"]; !ok || got != want {
+			t.Fatalf("analysis workload = %+v (present %t), want %+v", got, ok, want)
+		}
+	}
+	assertWorkload(persistence.ScanPipelineWorkload{Ready: 3, Blocked: 1, Failed: 1})
+
+	op := normalizedOperation(t, f.root, f.location, f.work,
+		persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil, true)
+	if err := f.admit(t, ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	jobID := *op.RiverJobID
+	exec(`UPDATE river_job SET queue=?, state='available', scheduled_at='2000-01-01 00:00:00+00' WHERE id=?`,
+		persistence.SourceAnalysisQueue, jobID)
+	assertWorkload(persistence.ScanPipelineWorkload{Ready: 2, WaitingDependency: 1, Blocked: 1, Failed: 1})
+	exec(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text) WHERE id=?`, uuid.New(), jobID)
+	assertWorkload(persistence.ScanPipelineWorkload{WaitingDependency: 1, Blocked: 3, Failed: 1})
+	exec(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text),
+		state='retryable', scheduled_at='2999-01-01 00:00:00+00' WHERE id=?`, op.ID, jobID)
+	assertWorkload(persistence.ScanPipelineWorkload{WaitingDependency: 1, Delayed: 2, Blocked: 1, Failed: 1})
+	exec(`UPDATE river_job SET state='retryable', scheduled_at='2000-01-01 00:00:00+00' WHERE id=?`, jobID)
+	assertWorkload(persistence.ScanPipelineWorkload{Ready: 2, WaitingDependency: 1, Blocked: 1, Failed: 1})
+
+	exec(`UPDATE river_job SET state='running', attempt=1, attempted_at='2000-01-01 00:00:00+00' WHERE id=?`, jobID)
+	if _, _, _, err := f.repository.StartNormalizedSourceAnalysisDelivery(ctx, op.ID,
+		persistence.SourceAnalysisOperationDelivery{Attempt: op.Attempt, JobID: jobID}, "linux", "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.repository.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
+		WorkID: f.work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: jobID, Step: persistence.SourceStepSHA256,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkload(persistence.ScanPipelineWorkload{Active: 1, Ready: 1, WaitingDependency: 1, Blocked: 1, Failed: 1})
+
+	// The same River row may be redelivered. Its new execution does not
+	// reactivate a claim persisted by the previous execution.
+	exec(`UPDATE operation SET started_at='2000-01-02 00:00:00+00' WHERE id=?`, op.ID)
+	exec(`UPDATE source_analysis_step SET updated_at='2000-01-02 00:00:00+00' WHERE work_id=? AND step='sha256'`, f.work.ID)
+	exec(`UPDATE river_job SET attempt=2, attempted_at='2000-01-03 00:00:00+00' WHERE id=?`, jobID)
+	assertWorkload(persistence.ScanPipelineWorkload{WaitingDependency: 1, Blocked: 3, Failed: 1})
+}
+
+func TestScanPipelineAnalysisWorkloadSeparatesFailedReceiptFromRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	f := normalizedWorkOperationWithDatabase(t, db, "/srv/workload-analysis-retry", true,
+		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
+	run := finishedWorkloadScan(t, db, f.root)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.NewRaw(query, args...).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO scan_pipeline_analysis(scan_operation_id,scan_attempt,work_id,step)
+		VALUES (?,?,?,'sha256')`, run.ID, run.Attempt, f.work.ID)
+	op := f.batchOperation(t)
+	if err := f.admit(t, ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(op *persistence.Operation, riverAttempt int) int {
+		t.Helper()
+		jobID := *op.RiverJobID
+		exec(`UPDATE river_job SET state='running',finalized_at=NULL,queue=?,attempt=?,
+			attempted_at='2000-01-01 00:00:00+00' WHERE id=?`, persistence.SourceAnalysisQueue, riverAttempt, jobID)
+		if _, _, _, err := f.repository.StartNormalizedSourceAnalysisDelivery(ctx, op.ID,
+			persistence.SourceAnalysisOperationDelivery{Attempt: op.Attempt, JobID: jobID}, "linux", "amd64"); err != nil {
+			t.Fatal(err)
+		}
+		attempt, err := f.repository.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
+			WorkID: f.work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: jobID, Step: persistence.SourceStepSHA256,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return attempt
+	}
+	if err := f.repository.FailSourceAnalysisStep(ctx, persistence.SourceStepFailure{
+		WorkID: f.work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID,
+		Step: persistence.SourceStepSHA256, StepAttempt: claim(op, 1), SafeError: "test failure",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delivery := persistence.SourceAnalysisOperationDelivery{Attempt: op.Attempt, JobID: *op.RiverJobID}
+	if err := f.repository.SettleNormalizedSourceAnalysisDelivery(ctx, op.ID, delivery, "failed", "failed", "test failure"); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE river_job SET state='completed',finalized_at=CURRENT_TIMESTAMP WHERE id=?`, *op.RiverJobID)
+	frozen, err := f.repository.ReadScanPipelineStatus(ctx, run.ID, run.Attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frozen.FinishedAt == nil || frozen.Failed != 1 {
+		t.Fatalf("expected a frozen scan result with one analysis failure: %+v", frozen)
+	}
+	assertWorkload := func(want persistence.ScanPipelineWorkload, wantCurrentFailures int) {
+		t.Helper()
+		snapshot, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, run.Attempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := snapshot.Workload["analysis"]; !ok || got != want {
+			t.Fatalf("analysis workload = %+v (present %t), want %+v", got, ok, want)
+		}
+		if got := snapshot.CurrentErrors.Analysis; got == nil {
+			t.Fatalf("current analysis failures are unknown, want %d", wantCurrentFailures)
+		} else if *got != wantCurrentFailures {
+			t.Fatalf("current analysis failures = %d, want %d", *got, wantCurrentFailures)
+		}
+		if snapshot.Status.Failed != 1 {
+			t.Fatalf("historical analysis failures = %d, want 1", snapshot.Status.Failed)
+		}
+	}
+	assertWorkload(persistence.ScanPipelineWorkload{Failed: 1}, 1)
+
+	// An unrelated operation's later failure is not workload of this attempt,
+	// even on the same immutable work/step selected by the display-error overlay.
+	exec(`UPDATE source_analysis_step SET last_operation_id=? WHERE work_id=? AND step='sha256'`, uuid.New(), f.work.ID)
+	snapshot, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, run.Attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := snapshot.Workload["analysis"]; ok {
+		t.Fatalf("unattributable analysis workload was reported: %+v", got)
+	}
+
+	// Recovery returns the same exact step to pending while preserving its prior owner.
+	exec(`UPDATE source_analysis_step SET state='pending',safe_error=NULL,last_operation_id=?
+		WHERE work_id=? AND step='sha256'`, op.ID, f.work.ID)
+	assertWorkload(persistence.ScanPipelineWorkload{Ready: 1}, 0)
+	exec(`UPDATE source_analysis_step SET state='failed',safe_error='test failure'
+		WHERE work_id=? AND step='sha256'`, f.work.ID)
+
+	retry := f.batchOperation(t)
+	retry.ID, retry.Attempt, retry.RiverJobID = op.ID, op.Attempt, op.RiverJobID
+	intent, err := persistence.DecodeSourceAnalysisOperationSnapshot(retry.InputSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent.RetryFailedOperationID = &op.ID
+	retry.InputSnapshot, err = json.Marshal(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.admit(t, ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE river_job SET scheduled_at='2000-01-01 00:00:00+00' WHERE id=?`, *retry.RiverJobID)
+	assertWorkload(persistence.ScanPipelineWorkload{Ready: 1}, 0)
+	stepAttempt := claim(retry, 2)
+	assertWorkload(persistence.ScanPipelineWorkload{Active: 1}, 0)
+	digest := sha256.Sum256([]byte("successful retry"))
+	if _, err := f.repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+		WorkID: f.work.ID, OperationID: retry.ID, OperationAttempt: retry.Attempt, JobID: *retry.RiverJobID,
+		StepAttempt: stepAttempt, SHA256: digest[:], CalculatedAt: time.Unix(1, 0), Algorithm: "sha256",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkload(persistence.ScanPipelineWorkload{}, 0)
+}
+
+func TestScanPipelineGroupingWorkloadRequiresExactPendingObligation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	repository := persistence.NewSourceInventoryRepository(db)
+	root := createInventoryRoot(t, ctx, repository, "/srv/workload-grouping")
+	run := finishedWorkloadScan(t, db, root)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.NewRaw(query, args...).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at,grouping_pending)
+		VALUES (?,2,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,true)`, run.ID)
+	exec(`INSERT INTO scan_pipeline_folder(scan_operation_id,scan_attempt,root_id,folder,pending)
+		VALUES (?,1,?,'a/',true), (?,1,?,'b/',true), (?,1,?,'c/',false), (?,2,?,'a/',true)`,
+		run.ID, root.ID, run.ID, root.ID, run.ID, root.ID, run.ID, root.ID)
+	assertWorkload := func(want persistence.ScanPipelineWorkload) {
+		t.Helper()
+		snapshot, err := repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, run.Attempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := snapshot.Workload["grouping"]; !ok || got != want {
+			t.Fatalf("grouping workload = %+v (present %t), want %+v", got, ok, want)
+		}
+	}
+
+	exec(`UPDATE incoming_grouping_state SET needs_refresh=true WHERE singleton`)
+	assertWorkload(persistence.ScanPipelineWorkload{})
+	exec(`UPDATE scan_pipeline_run SET grouping_pending=true WHERE scan_operation_id=? AND scan_attempt=1`, run.ID)
+	assertWorkload(persistence.ScanPipelineWorkload{Ready: 2})
+	exec(`UPDATE scan_pipeline_folder SET pending=false WHERE scan_operation_id=? AND scan_attempt=1`, run.ID)
+	assertWorkload(persistence.ScanPipelineWorkload{Ready: 1})
+	exec(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton`)
+	assertWorkload(persistence.ScanPipelineWorkload{Blocked: 1})
+}
+
+func finishedWorkloadScan(t *testing.T, db *bun.DB, root *persistence.SourceRoot) *persistence.Operation {
+	t.Helper()
+	ctx := t.Context()
+	run := newSourceScanOperation(t, ctx, db, root, "running")
+	repository := persistence.NewSourceInventoryRepository(db)
+	if err := repository.FinishSourceScanDelivery(ctx, run.ID, run.Attempt, *run.RiverJobID, "succeeded", "finished", ""); err != nil {
+		t.Fatal(err)
+	}
+	return run
+}

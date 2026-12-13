@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -149,6 +150,76 @@ func (fixture *apiPipelineRuns) ListRecentScanPipelineRuns(context.Context, int)
 
 func (fixture *apiPipelineRuns) ReadScanPipelineStatusReadOnly(_ context.Context, scanID uuid.UUID, _ int) (persistence.ScanPipelineStatus, error) {
 	return fixture.statuses[scanID], nil
+}
+
+type apiExactPipelineRuns struct {
+	apiPipelineRuns
+	snapshot persistence.ScanPipelineAttemptSnapshot
+}
+
+func (fixture *apiExactPipelineRuns) ReadScanPipelineAttemptSnapshot(
+	context.Context, uuid.UUID, int,
+) (persistence.ScanPipelineAttemptSnapshot, error) {
+	return fixture.snapshot, nil
+}
+
+func TestOperationsPipelineReportsMeasuredStageWorkload(t *testing.T) {
+	t.Parallel()
+	scanID := uuid.New()
+	runs := &apiExactPipelineRuns{
+		apiPipelineRuns: apiPipelineRuns{refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}}},
+		snapshot: persistence.ScanPipelineAttemptSnapshot{
+			Status: persistence.ScanPipelineStatus{
+				Matching: persistence.ScanPipelineStageStatus{Pending: 9, TerminalErrors: 7},
+			},
+			Workload: map[string]persistence.ScanPipelineWorkload{
+				"analysis":    {},
+				"matching":    {Active: 1, Ready: 2, WaitingDependency: 3, Delayed: 4, Blocked: 5, Failed: 6},
+				"publication": {Active: 1, Partial: true},
+			},
+		},
+	}
+	pipeline := service.NewOperationsPipeline(&apiPipelineQueues{}, runs, apiPipelineLimits{}, nil)
+	router := chi.NewRouter()
+	api.RegisterAll(api.New(router), api.Dependencies{OperationsPipeline: pipeline})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/operations/pipeline", nil))
+
+	var out struct {
+		Runs []struct {
+			Stages []struct {
+				Name     string         `json:"name"`
+				Pending  int            `json:"pending"`
+				Errors   int            `json:"errors"`
+				Workload map[string]any `json:"workload"`
+			} `json:"stages"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &out); response.Code != http.StatusOK || err != nil {
+		t.Fatalf("pipeline status = %d, decode: %v", response.Code, err)
+	}
+	if len(out.Runs) != 1 || len(out.Runs[0].Stages) != 5 {
+		t.Fatalf("unexpected run stages: %+v", out)
+	}
+	stages := out.Runs[0].Stages
+	wantZero := map[string]any{
+		"active": float64(0), "ready": float64(0), "waiting_dependency": float64(0),
+		"delayed": float64(0), "blocked": float64(0), "failed": float64(0),
+	}
+	wantMatching := map[string]any{
+		"active": float64(1), "ready": float64(2), "waiting_dependency": float64(3),
+		"delayed": float64(4), "blocked": float64(5), "failed": float64(6),
+	}
+	wantPartial := map[string]any{
+		"active": float64(1), "ready": float64(0), "waiting_dependency": float64(0),
+		"delayed": float64(0), "blocked": float64(0), "failed": float64(0), "partial": true,
+	}
+	if strings.Count(response.Body.String(), `"workload"`) != 3 || stages[0].Workload != nil ||
+		!reflect.DeepEqual(stages[1].Workload, wantZero) || !reflect.DeepEqual(stages[3].Workload, wantMatching) ||
+		!reflect.DeepEqual(stages[4].Workload, wantPartial) ||
+		stages[3].Name != "matching" || stages[3].Pending != 9 || stages[3].Errors != 7 {
+		t.Fatalf("stage workload changed historical data or did not distinguish zero from unmeasured: %+v", stages)
+	}
 }
 
 type apiPipelineLimits struct {

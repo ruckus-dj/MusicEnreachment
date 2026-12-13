@@ -81,10 +81,203 @@ it("reports pool capacity, provider steps, subprocesses and identifiable runs", 
   expect(region).toHaveTextContent("2 / 4 in use");
   const runs = within(region).getByRole("list", { name: "Scan runs" });
   expect(runs).toHaveTextContent("Attempt 2");
-  expect(runs).toHaveTextContent("18 pending");
+  expect(runs).toHaveTextContent("Recorded pending: 18");
   expect(runs).toHaveTextContent("1 error");
   expect(runs).toHaveTextContent("1 manual");
   expect(runs).toHaveTextContent("In progress");
+});
+
+const zeroWorkload = {
+  active: 0,
+  ready: 0,
+  waitingDependency: 0,
+  delayed: 0,
+  blocked: 0,
+  failed: 0,
+};
+
+const workloadFixture: OperationsPipelineSnapshot = {
+  ...snapshot,
+  runs: [
+    {
+      scanId: "workload",
+      attempt: 1,
+      stages: [
+        { name: "analysis", pending: 18, errors: 0, manual: 0 },
+        {
+          name: "scan",
+          pending: 12,
+          errors: 0,
+          manual: 0,
+          workload: { ...zeroWorkload, active: 8, partial: true },
+        },
+        {
+          name: "grouping",
+          pending: 0,
+          errors: 0,
+          manual: 0,
+          workload: zeroWorkload,
+        },
+        {
+          name: "matching",
+          pending: 17,
+          errors: 5,
+          manual: 1,
+          workload: {
+            active: 3,
+            ready: 4,
+            waitingDependency: 7,
+            delayed: 2,
+            blocked: 6,
+            failed: 5,
+          },
+        },
+        {
+          name: "publication",
+          pending: 0,
+          errors: 1,
+          manual: 0,
+          workload: { ...zeroWorkload, active: 6 },
+          artworkFailures: [
+            {
+              reason: "automatic_album_cover_unavailable",
+              releaseId: "album-1",
+            },
+          ],
+        },
+        {
+          name: "dispatch",
+          pending: 0,
+          errors: 5,
+          historicalErrors: true,
+          manual: 0,
+          workload: { ...zeroWorkload, failed: 5 },
+        },
+      ],
+    },
+  ],
+};
+
+it.each([
+  {
+    locale: "en" as const,
+    runs: "Scan runs",
+    queue: "Queues",
+    stage: "Matching",
+    unknownStage: "Analysis",
+    zeroStage: "Grouping",
+    known: [
+      "3 active",
+      "4 ready",
+      "7 waiting for dependencies",
+      "2 delayed",
+      "6 blocked",
+      "5 failed",
+    ],
+    zero: [
+      "0 active",
+      "0 ready",
+      "0 waiting for dependencies",
+      "0 delayed",
+      "0 blocked",
+      "0 failed",
+    ],
+    pending: "Recorded pending: 18",
+    supersededPending: "Recorded pending: 17",
+    unknown: "Current workload unknown",
+    partialStage: "Scan",
+    partial: "Partial counts",
+    partialActive: "8 active",
+    manual: "1 manual",
+    unqualifiedError: "5 errors",
+    equalIssueCount: "Reported issues: 5",
+    publication: "Publication",
+    publicationActive: "6 active",
+    publicationIssues: "Reported issues: 1",
+    publicationLink: "Open release album-1",
+    historic: "5 errors at completion",
+  },
+  {
+    locale: "ru" as const,
+    runs: "Прогоны сканирования",
+    queue: "Очереди",
+    stage: "Сопоставление",
+    unknownStage: "Анализ",
+    zeroStage: "Группировка",
+    known: [
+      "3 в работе",
+      "4 готово к запуску",
+      "7 в ожидании зависимостей",
+      "2 отложено",
+      "6 заблокировано",
+      "5 со сбоем",
+    ],
+    zero: [
+      "0 в работе",
+      "0 готово к запуску",
+      "0 в ожидании зависимостей",
+      "0 отложено",
+      "0 заблокировано",
+      "0 со сбоем",
+    ],
+    pending: "В ожидании по журналу: 18",
+    supersededPending: "В ожидании по журналу: 17",
+    unknown: "Текущая нагрузка неизвестна",
+    partialStage: "Сканирование",
+    partial: "Неполные данные",
+    partialActive: "8 в работе",
+    manual: "1 вручную",
+    unqualifiedError: "5 ошибок",
+    equalIssueCount: "Отмечено проблем: 5",
+    publication: "Публикация",
+    publicationActive: "6 в работе",
+    publicationIssues: "Отмечено проблем: 1",
+    publicationLink: "Открыть релиз album-1",
+    historic: "5 ошибок при завершении",
+  },
+])("separates mixed, zero and unknown stage workloads in $locale", (copy) => {
+  render(
+    <OperationsPipelinePanel locale={copy.locale} pipeline={workloadFixture} />,
+  );
+  const runs = within(screen.getByRole("list", { name: copy.runs }));
+  const queue = within(screen.getByRole("table", { name: copy.queue }));
+  const stage = (label: string) => {
+    const row = runs.getByText(label).closest("li");
+    if (!row) throw new Error(`Missing stage ${label}`);
+    return within(row);
+  };
+  const mixed = stage(copy.stage);
+  const zero = stage(copy.zeroStage);
+  const unknown = stage(copy.unknownStage);
+  const partial = stage(copy.partialStage);
+  const publication = stage(copy.publication);
+  for (const label of copy.known) {
+    expect(mixed.getByText(label)).toBeVisible();
+    expect(queue.queryByText(label)).not.toBeInTheDocument();
+  }
+  for (const label of copy.zero) {
+    expect(zero.getByText(label)).toBeVisible();
+    expect(unknown.queryByText(label)).not.toBeInTheDocument();
+    expect(partial.queryByText(label)).not.toBeInTheDocument();
+  }
+  expect(unknown.getByText(copy.pending)).toBeVisible();
+  expect(unknown.getByText(copy.unknown)).toBeVisible();
+  expect(partial.getByText(copy.partial)).toBeVisible();
+  expect(partial.getByText(copy.partialActive)).toBeVisible();
+  expect(partial.queryByText(copy.unknown)).not.toBeInTheDocument();
+  expect(zero.queryByText(copy.partial)).not.toBeInTheDocument();
+  expect(zero.queryByText(copy.unknown)).not.toBeInTheDocument();
+  expect(mixed.queryByText(copy.supersededPending)).not.toBeInTheDocument();
+  expect(mixed.queryByText(copy.unqualifiedError)).not.toBeInTheDocument();
+  expect(mixed.getByText(copy.equalIssueCount)).toBeVisible();
+  expect(mixed.getByText(copy.manual)).toBeVisible();
+  expect(publication.getByText(copy.publicationActive)).toBeVisible();
+  expect(publication.getByText(copy.zero[5])).toBeVisible();
+  expect(publication.getByText(copy.publicationIssues)).toBeVisible();
+  expect(
+    publication.getByRole("link", { name: copy.publicationLink }),
+  ).toHaveAttribute("href", "#/library/releases/album-1");
+  expect(runs.getByText(copy.historic)).toBeVisible();
 });
 
 it("shows detached retries and failures outside the running queue", () => {
@@ -188,7 +381,7 @@ it("uses Russian product copy for headings, waits and runs", () => {
   expect(within(region).getByText("Ожидание слота HTTP")).toBeVisible();
   expect(within(region).getByText("Прогоны сканирования")).toBeVisible();
   expect(within(region).getByText("Выполняется")).toBeVisible();
-  expect(within(region).getByText("18 в ожидании")).toBeVisible();
+  expect(within(region).getByText("В ожидании по журналу: 18")).toBeVisible();
 });
 
 it("shows a cover failure next to Publication and links to the affected edition", () => {

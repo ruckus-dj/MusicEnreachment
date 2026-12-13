@@ -520,7 +520,9 @@ it("shows the background pipeline loading and advancing through live queue and r
   const activeRun = within(runs).getByText("Входящие").closest("li");
   if (!activeRun) throw new Error("Missing active pipeline run");
   expect(activeRun).toHaveTextContent("Attempt 2");
-  expect(activeRun).toHaveTextContent("18 pending");
+  expect(activeRun).toHaveTextContent("Recorded pending: 18");
+  expect(activeRun).toHaveTextContent("Current workload unknown");
+  expect(activeRun).toHaveTextContent("Partial counts");
   expect(activeRun).toHaveTextContent("In progress");
   const finishedRun = within(runs)
     .getByText("Музыкальная библиотека")
@@ -535,8 +537,12 @@ it("shows the background pipeline loading and advancing through live queue and r
   expect(region).toHaveTextContent("3 / 4 in use");
   const nextActiveRun = within(runs).getByText("Входящие").closest("li");
   if (!nextActiveRun) throw new Error("Missing next pipeline run");
-  expect(nextActiveRun).toHaveTextContent("9 pending");
+  expect(nextActiveRun).toHaveTextContent("Recorded pending: 9");
   expect(nextActiveRun).toHaveTextContent("1 error");
+  expect(nextActiveRun).toHaveTextContent("1 active");
+  expect(nextActiveRun).toHaveTextContent("1 blocked");
+  expect(nextActiveRun).toHaveTextContent("1 failed");
+  expect(nextActiveRun).toHaveTextContent("Reported issues: 1");
   expect(nextActiveRun).toHaveTextContent("In progress");
 
   advance(demoPipelineStepDelayMs);
@@ -547,6 +553,7 @@ it("shows the background pipeline loading and advancing through live queue and r
   const settledRun = within(runs).getByText("Входящие").closest("li");
   if (!settledRun) throw new Error("Missing settled pipeline run");
   expect(settledRun).toHaveTextContent("Finished");
+  expect(settledRun).toHaveTextContent("0 active");
   expect(settledRun).not.toHaveTextContent("In progress");
   expect(region).toHaveTextContent("0 / 4 in use");
 });

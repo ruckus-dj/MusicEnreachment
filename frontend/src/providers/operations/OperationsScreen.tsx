@@ -536,6 +536,17 @@ export function useOperationsModel({
             historicalErrors:
               stage.current_errors == null && Boolean(run.finished_at),
             manual: stage.manual,
+            workload: stage.workload
+              ? {
+                  active: stage.workload.active,
+                  ready: stage.workload.ready,
+                  waitingDependency: stage.workload.waiting_dependency,
+                  delayed: stage.workload.delayed,
+                  blocked: stage.workload.blocked,
+                  failed: stage.workload.failed,
+                  partial: stage.workload.partial,
+                }
+              : undefined,
             artworkFailures: (stage.current_errors == null
               ? stage.artwork_failures
               : stage.current_artwork_failures

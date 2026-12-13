@@ -30,10 +30,23 @@ func (repository *SourceInventoryRepository) ReadScanPipelineCurrentErrors(
 	ctx context.Context,
 	refs []PipelineScanRunRef,
 ) ([]ScanPipelineCurrentErrors, error) {
-	rows := make([]ScanPipelineCurrentErrors, 0, len(refs))
+	var rows []ScanPipelineCurrentErrors
 	if len(refs) == 0 {
-		return rows, nil
+		return []ScanPipelineCurrentErrors{}, nil
 	}
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewRaw("SET LOCAL jit = off").Exec(ctx); err != nil {
+			return fmt.Errorf("disable jit for scan pipeline current errors: %w", err)
+		}
+		var err error
+		rows, err = readScanPipelineCurrentErrorsTx(ctx, tx, refs)
+		return err
+	})
+	return rows, err
+}
+
+func readScanPipelineCurrentErrorsTx(ctx context.Context, tx bun.Tx, refs []PipelineScanRunRef) ([]ScanPipelineCurrentErrors, error) {
+	rows := make([]ScanPipelineCurrentErrors, 0, len(refs))
 	type scanKey struct {
 		ID      uuid.UUID `json:"scan_operation_id"`
 		Attempt int       `json:"scan_attempt"`
@@ -46,17 +59,8 @@ func (repository *SourceInventoryRepository) ReadScanPipelineCurrentErrors(
 	if err != nil {
 		return nil, fmt.Errorf("encode scan pipeline references: %w", err)
 	}
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw("SET LOCAL jit = off").Exec(ctx); err != nil {
-			return fmt.Errorf("disable jit for scan pipeline current errors: %w", err)
-		}
-		return tx.NewRaw(
-			scanPipelineCurrentErrorsSQL,
-			string(input),
-			bun.Ident("parent.id"),
-			maxScanPipelineArtworkFailures+1,
-		).Scan(ctx, &rows)
-	})
+	err = tx.NewRaw(scanPipelineCurrentErrorsSQL, string(input), bun.Ident("parent.id"),
+		maxScanPipelineArtworkFailures+1).Scan(ctx, &rows)
 	if err != nil {
 		return nil, fmt.Errorf("read scan pipeline current errors: %w", err)
 	}

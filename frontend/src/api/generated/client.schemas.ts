@@ -2954,6 +2954,23 @@ export interface OperationsPipelineManualFailure {
   release_id: string;
 }
 
+export interface OperationsPipelineStageWorkload {
+  /** @minimum 0 */
+  active: number;
+  /** @minimum 0 */
+  blocked: number;
+  /** @minimum 0 */
+  delayed: number;
+  /** @minimum 0 */
+  failed: number;
+  /** Only the confirmed subset is counted; other work for this stage may be unmeasured. */
+  partial?: boolean;
+  /** @minimum 0 */
+  ready: number;
+  /** @minimum 0 */
+  waiting_dependency: number;
+}
+
 export interface OperationsPipelineStage {
   /**
      * @maxItems 10
@@ -2985,6 +3002,8 @@ export interface OperationsPipelineStage {
   manual_failures_truncated?: boolean;
   name: string;
   pending: number;
+  /** Current workload attributed to this stage of this scan attempt. Omitted when unmeasured. */
+  workload?: OperationsPipelineStageWorkload;
 }
 
 export interface OperationsPipelineRun {

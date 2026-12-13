@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -138,6 +139,92 @@ func TestOperationsPipelineRefreshesCurrentErrorsWithoutRewritingHistory(t *test
 		!reflect.DeepEqual(active.ArtworkFailures, []persistence.ScanPipelineArtworkFailure{detail}) ||
 		!after.Runs[1].FinishedAt.Equal(finished) {
 		t.Fatalf("retry did not refresh only the overlay: live reads=%d historical reads=%v stage=%+v", runs.reads, runs.readCount, active)
+	}
+}
+
+type exactPipelineRunFixture struct {
+	*livePipelineRunFixture
+	snapshots map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot
+	calls     []pipelineRunKey
+	err       error
+}
+
+func (fixture *exactPipelineRunFixture) ReadScanPipelineAttemptSnapshot(
+	_ context.Context, scanID uuid.UUID, attempt int,
+) (persistence.ScanPipelineAttemptSnapshot, error) {
+	key := pipelineRunKey{scanID: scanID, attempt: attempt}
+	fixture.calls = append(fixture.calls, key)
+	return fixture.snapshots[key], fixture.err
+}
+
+func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesWorkload(t *testing.T) {
+	t.Parallel()
+	scanID := uuid.New()
+	first := pipelineRunKey{scanID: scanID, attempt: 1}
+	second := pipelineRunKey{scanID: scanID, attempt: 2}
+	finished := time.Now()
+	one, zero := 1, 0
+	partial := persistence.ScanPipelineWorkload{Active: 1, WaitingDependency: 2, Partial: true}
+	runs := &exactPipelineRunFixture{
+		livePipelineRunFixture: &livePipelineRunFixture{
+			pipelineRunFixture: &pipelineRunFixture{
+				refs: []persistence.PipelineScanRunRef{
+					{ScanID: scanID, Attempt: 1}, {ScanID: scanID, Attempt: 2},
+				},
+			},
+		},
+		snapshots: map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot{
+			first: {
+				Status: persistence.ScanPipelineStatus{FinishedAt: &finished},
+			},
+			second: {
+				Status: persistence.ScanPipelineStatus{
+					FinishedAt: &finished, Matching: persistence.ScanPipelineStageStatus{TerminalErrors: 3},
+				},
+				CurrentErrors: persistence.ScanPipelineCurrentErrors{Matching: &one},
+				Workload:      map[string]persistence.ScanPipelineWorkload{"matching": partial},
+			},
+		},
+	}
+	queues := &pipelineQueueFixture{states: []persistence.PipelineQueueState{{Name: "matching", Busy: 7, Ready: 8}}}
+	limits := pipelineLimitFixture{limits: []PipelineQueueLimit{{Name: "matching", Limit: 10}}}
+	pipeline := NewOperationsPipeline(queues, runs, limits, nil)
+	before, err := pipeline.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived := before.Runs[0].Stages[3]
+	matching := before.Runs[1].Stages[3]
+	if archived.Workload != nil || archived.CurrentErrors != nil {
+		t.Fatalf("unmeasured attempt borrowed live or global data: %+v", archived)
+	}
+	if matching.Workload == nil || *matching.Workload != partial || matching.CurrentErrors == nil || *matching.CurrentErrors != 1 {
+		t.Fatalf("exact attempt's partial workload or live errors missing: %+v", matching)
+	}
+
+	runs.snapshots[second] = persistence.ScanPipelineAttemptSnapshot{
+		CurrentErrors: persistence.ScanPipelineCurrentErrors{Matching: &zero},
+		Workload:      map[string]persistence.ScanPipelineWorkload{"matching": {}},
+	}
+	after, err := pipeline.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	matching = after.Runs[1].Stages[3]
+	if matching.Workload == nil || *matching.Workload != (persistence.ScanPipelineWorkload{}) ||
+		matching.CurrentErrors == nil || *matching.CurrentErrors != 0 || matching.Errors != 3 ||
+		after.Runs[1].FinishedAt == nil || !after.Runs[1].FinishedAt.Equal(finished) {
+		t.Fatalf("live read did not refresh separately from completed history: %+v", after.Runs[1])
+	}
+	if !reflect.DeepEqual(runs.calls, []pipelineRunKey{first, second, first, second}) || runs.readOnly || runs.reads != 0 {
+		t.Fatalf("expected one combined read per attempt per request: calls %v, separate status %t, separate errors %d",
+			runs.calls, runs.readOnly, runs.reads)
+	}
+
+	runs.err = errors.New("combined read unavailable")
+	if _, err := pipeline.Read(t.Context()); !errors.Is(err, runs.err) || runs.readOnly || runs.reads != 0 {
+		t.Fatalf("combined read must not fall back on error: err %v, separate status %t, separate errors %d",
+			err, runs.readOnly, runs.reads)
 	}
 }
 

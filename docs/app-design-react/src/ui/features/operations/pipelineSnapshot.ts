@@ -67,6 +67,22 @@ export interface OperationsPipelineSubprocesses {
   limit: number;
 }
 
+export interface OperationsPipelineStageWorkload {
+  active: number;
+  ready: number;
+  waitingDependency: number;
+  delayed: number;
+  blocked: number;
+  failed: number;
+  /** Some workload is unclassified; zero buckets are not confirmed empty. */
+  partial?: boolean;
+}
+
+export type OperationsPipelineStageWorkloadBucket = Exclude<
+  keyof OperationsPipelineStageWorkload,
+  "partial"
+>;
+
 export interface OperationsPipelineStage {
   /** Stage name from the API, for example `analysis` or `publication`. */
   name: string;
@@ -74,6 +90,8 @@ export interface OperationsPipelineStage {
   errors: number;
   historicalErrors?: boolean;
   manual: number;
+  /** Current stage counts may overlap; absent when the workload is unknown. */
+  workload?: OperationsPipelineStageWorkload;
   artworkFailures?: readonly OperationsPipelineArtworkFailure[];
   artworkFailuresTruncated?: boolean;
   lyricsFailureReleaseIds?: readonly string[];
