@@ -144,6 +144,7 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 				output,
 				staging.root,
 				install,
+				func() {},
 			)
 			if tt.changeBytes || tt.changeMTime {
 				var canceled *river.JobCancelError

@@ -537,6 +537,23 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if _, err := first.db.NewRaw(`DELETE FROM matching_local_recheck_publication WHERE operation_id=?`, same.guard.OperationID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("pending install on committed destination", func(t *testing.T) {
+		writer := newPublicationExecutionFixtureWithDatabase(t, first.db, "finalize-custody")
+		destination := firstResult.Observation.RelativePath
+		release, want := seedDestructiveConsumerPermit(t, first.db, writer.guard, true, publicationInstallScope{
+			Target: publicationInstallEndpoint{PositionID: writer.guard.ExpectedPositionID, CanonicalKey: destination, RelativePath: destination},
+		})
+		defer release()
+		if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, acquire, capture); !errors.Is(err, ErrMatchingRecheckMovedOutputPending) || !errors.Is(err, want) {
+			t.Fatalf("finalize with destination custody: %v", err)
+		}
+		var retained bool
+		if err := first.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE position_id=?)
+			AND NOT EXISTS(SELECT 1 FROM obsolete_publication_output_cleanup WHERE namespace_claim_id=?)`,
+			firstOld.PositionID, firstClaim).Scan(ctx, &retained); err != nil || !retained {
+			t.Fatalf("custody did not keep predecessor and defer cleanup: retained=%t err=%v", retained, err)
+		}
+	})
 	captures = 0
 	finalize()
 	if len(endpoints) != 4 {
@@ -627,6 +644,26 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		if err := repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, strings.Repeat("0", 64), acquire, verify); !errors.Is(err, ErrPublicationAdmissionConflict) {
 			t.Fatalf("changed abandonment revision: %v", err)
 		}
+		var want error
+		var release func()
+		claimCustody := func(ctx context.Context, lockScope []MatchingRecheckPublicationEndpoint) (func(), error) {
+			release, want = seedDestructiveConsumerPermit(t, first.db, failed.guard, true, publicationInstallScope{
+				Target: publicationInstallEndpoint{
+					PositionID: failed.guard.ExpectedPositionID, CanonicalKey: failedResult.Observation.RelativePath,
+					RelativePath: failedResult.Observation.RelativePath,
+				},
+			})
+			return acquire(ctx, lockScope)
+		}
+		err = repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, preview.Revision, claimCustody,
+			func(context.Context, string, []MatchingRecheckAbandonmentPredecessor) error {
+				t.Error("abandonment verified native output despite newly acquired custody")
+				return nil
+			})
+		if want == nil || !errors.Is(err, want) {
+			t.Fatalf("abandonment with newly acquired prepared custody: %v", err)
+		}
+		release()
 		if err := repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, preview.Revision, acquire, verify); err != nil {
 			t.Fatal(err)
 		}

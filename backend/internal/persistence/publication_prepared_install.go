@@ -155,7 +155,20 @@ func (permit *preparedPublicationInstall) read(ctx context.Context, tx bun.Tx, g
 	return nil
 }
 
-func (permit *preparedPublicationInstall) admit(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, attempt *TrackPublicationAttempt, result PublicationResult) error {
+func (permit *preparedPublicationInstall) checkScope(ctx context.Context, tx bun.Tx, operationID uuid.UUID, scope publicationInstallScope) error {
+	if !permit.existing {
+		return nil
+	}
+	var matches bool
+	err := tx.NewRaw(`SELECT install_scope=?::jsonb FROM publication_prepared_install_permit WHERE token=? AND operation_id=?`,
+		string(mustPublicationJSON(scope)), permit.token, operationID).Scan(ctx, &matches)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !matches {
+		return ErrPreparedPublicationInstallPending
+	}
+	return err
+}
+
+func (permit *preparedPublicationInstall) admit(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, attempt *TrackPublicationAttempt, result PublicationResult, scope publicationInstallScope) error {
 	if attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory {
 		return ErrPreparedPublicationInstallPending
 	}
@@ -164,12 +177,13 @@ func (permit *preparedPublicationInstall) admit(ctx context.Context, tx bun.Tx, 
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO publication_prepared_install_permit
 		(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,river_attempt,
-		 claim_uuid,boot_uuid,delivery_token,native_authorized,candidate_receipt,result_receipt)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?::jsonb)`,
+		 claim_uuid,boot_uuid,delivery_token,native_authorized,candidate_receipt,result_receipt,install_scope)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?::jsonb,?::jsonb)`,
 		permit.token, guard.OperationID, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
 		guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken,
-		!permit.recovering, string(mustPublicationJSON(attempt.PreparedCandidate)), string(mustPublicationJSON(result)))
-	return err
+		!permit.recovering, string(mustPublicationJSON(attempt.PreparedCandidate)), string(mustPublicationJSON(result)),
+		string(mustPublicationJSON(scope)))
+	return publicationInstallEndpointAdmissionError(err)
 }
 
 func (permit *preparedPublicationInstall) consume(ctx context.Context, tx bun.Tx, operationID uuid.UUID) error {

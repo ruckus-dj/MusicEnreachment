@@ -245,16 +245,16 @@ func TestPublicationWorkspaceCleanupPreparedAndPermitCustodyPostgreSQL(t *testin
 			"ordinary",
 			`INSERT INTO publication_ordinary_install_permit
 				(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,river_attempt,
-				 claim_uuid,boot_uuid,delivery_token,relative_path,receipt)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,'unrelated','{}')`,
+				 claim_uuid,boot_uuid,delivery_token,relative_path,receipt,install_scope)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,'unrelated','{}','{"Target":{"CanonicalKey":"unrelated","RelativePath":"unrelated"}}')`,
 			`DELETE FROM publication_ordinary_install_permit WHERE operation_id=?`,
 		},
 		{
 			"prepared",
 			`INSERT INTO publication_prepared_install_permit
 				(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,river_attempt,
-				 claim_uuid,boot_uuid,delivery_token,native_authorized,candidate_receipt,result_receipt)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,false,'{}','{}')`,
+				 claim_uuid,boot_uuid,delivery_token,native_authorized,candidate_receipt,result_receipt,install_scope)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,false,'{}','{}','{"Target":{"CanonicalKey":"unrelated","RelativePath":"unrelated"}}')`,
 			`DELETE FROM publication_prepared_install_permit WHERE operation_id=?`,
 		},
 	} {

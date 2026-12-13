@@ -1006,6 +1006,32 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				}
 				writeReceipt(*candidate)
 				installAttempt++
+
+				// Change only the bytes after the permit is committed. A fresh
+				// replacement must still honor the recorded predecessor digest.
+				receiptExecutor.repository = &interceptPreparedNativeRepository{
+					SetupManagerRepository: repository,
+					install: func(ctx context.Context, install func(context.Context) error) error {
+						writeCurrent(stale, info.ModTime())
+						changed, err := os.Stat(newPath)
+						if err != nil || !samePublicationCandidateMeasurement(info, changed) {
+							t.Fatalf("changed predecessor must retain its exact version: %v", err)
+						}
+						return install(ctx)
+					},
+				}
+				if err := deliver(receiptExecutor, installAttempt); err == nil || !strings.Contains(err.Error(), "current publication checksum changed") {
+					t.Fatalf("installer accepted a changed predecessor at the same version: %v", err)
+				}
+				if current, err := os.ReadFile(newPath); err != nil || !reflect.DeepEqual(current, stale) {
+					t.Fatalf("checksum refusal altered CURRENT: %v", err)
+				}
+				if currentCandidate, err := os.ReadFile(candidatePath); err != nil || !reflect.DeepEqual(currentCandidate, candidateBytes) {
+					t.Fatalf("checksum refusal consumed the prepared candidate: %v", err)
+				}
+				receiptExecutor.repository = repository
+				writeCurrent(beforeInstall, info.ModTime())
+				installAttempt++
 			}
 			if _, err := db.ExecContext(ctx, `CREATE FUNCTION reject_upgrade_settlement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected upgrade settlement failure'; END $$;
 				CREATE TRIGGER reject_upgrade_settlement BEFORE UPDATE ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_upgrade_settlement()`); err != nil {

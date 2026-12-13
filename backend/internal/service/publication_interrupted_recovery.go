@@ -297,6 +297,11 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 		return false, err
 	}
+	releaseWriter, err := executor.acquirePublicationWriter(ctx, attempt, input, nil)
+	if err != nil {
+		return false, err
+	}
+	defer releaseWriter()
 	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
 		return false, err
 	}
@@ -699,6 +704,11 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 	if commands.QuiescenceUnknown() {
 		return false, errors.New("publication command quiescence is unknown")
 	}
+	releaseWriter, err := executor.acquirePublicationWriter(ctx, attempt, input, move)
+	if err != nil {
+		return false, err
+	}
+	defer releaseWriter()
 	reopenedInfo, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest)
 	if err != nil {
 		return false, err
@@ -974,6 +984,11 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 		return false, false, err
 	}
+	releaseWriter, err := executor.acquirePublicationWriter(ctx, attempt, input, nil)
+	if err != nil {
+		return false, false, err
+	}
+	defer releaseWriter()
 	if attempt.SourceRepublishStart == nil {
 		if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
 			return false, false, err

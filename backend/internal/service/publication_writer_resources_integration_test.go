@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -180,6 +181,21 @@ func TestPreparedNativeInstallTerminalDeliverySchedulesRecovery(t *testing.T) {
 }
 
 func TestDistinctCurrentFirstInstallRecoveriesOverlapPostgreSQL(t *testing.T) {
+	t.Run("different parents", func(t *testing.T) {
+		testDistinctCurrentFirstInstallRecoveriesOverlap(t, false)
+	})
+	t.Run("same parent", func(t *testing.T) {
+		testDistinctCurrentFirstInstallRecoveriesOverlap(t, true)
+	})
+}
+
+func testDistinctCurrentFirstInstallRecoveriesOverlap(t *testing.T, sameParent bool) {
+	t.Helper()
+	const firstTemplate = "Album/{TRACK_NAME}.{EXT}"
+	secondTemplate := "Second/{TRACK_NAME}.{EXT}"
+	if sameParent {
+		secondTemplate = firstTemplate
+	}
 	runT11FirstPublication(t, func(first *t11FirstPublication) {
 		executor := first.newExecutor(publication.NewCoordinator(), &t11TestRunner{delegate: audioDeliveryTestCommands{}}, uuid.New())
 		type pendingInstall struct {
@@ -212,7 +228,11 @@ func TestDistinctCurrentFirstInstallRecoveriesOverlapPostgreSQL(t *testing.T) {
 			pending = append(pending, pendingInstall{fixture, attempt, fixture.startInstall(t, 1)})
 		}
 		prepareRecovery(first)
-		prepareRecovery(first.addSecond(t, "Second publication", "Second/{TRACK_NAME}.{EXT}"))
+		second := first.addSecond(t, "Second publication", secondTemplate)
+		if gotSameParent := path.Dir(first.target) == path.Dir(second.target); gotSameParent != sameParent {
+			t.Fatalf("unexpected native test paths: %q, %q", first.target, second.target)
+		}
+		prepareRecovery(second)
 		gated := &concurrentPreparedInstallRepository{
 			SetupManagerRepository: first.manager, entered: make(chan uuid.UUID, 2), resume: make(chan struct{}),
 		}
@@ -247,5 +267,5 @@ func TestDistinctCurrentFirstInstallRecoveriesOverlapPostgreSQL(t *testing.T) {
 		for _, item := range pending {
 			item.assertCurrent(t, item.attempt)
 		}
-	})
+	}, firstTemplate)
 }

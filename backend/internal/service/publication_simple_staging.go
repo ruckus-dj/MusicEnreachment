@@ -63,14 +63,39 @@ func (executor *PublicationExecutor) allocateSimplePublicationStaging(
 	if err != nil {
 		return nil, err
 	}
-	parent, err := openPublicationTargetParent(ctx, root, targetRelative, nodes)
-	if err != nil {
-		return nil, fmt.Errorf("open publication destination parent: %w", err)
-	}
-	if parent != root {
-		defer func() { _ = parent.Close() }()
+	if err := executor.ensureSimplePublicationParent(ctx, guard, root, targetRelative, nodes); err != nil {
+		return nil, err
 	}
 	return createRegisteredSimplePublicationStaging(ctx, root, outputRoot, targetRelative, registration)
+}
+
+func (executor *PublicationExecutor) ensureSimplePublicationParent(ctx context.Context, guard persistence.PublicationDeliveryGuard,
+	root sourcefs.OutputDirectory, targetRelative string, nodes []persistence.PublicationNamespaceNode,
+) error {
+	if executor.coordinator != nil {
+		for _, node := range nodes {
+			if node.NodeKind == "file" && node.RelativePath == targetRelative {
+				// Exclude writers which would use an ancestor as a file, but
+				// allow siblings to reopen a directory created concurrently.
+				if keys := publicationAncestorResources(guard.Epoch, node.CanonicalKey); len(keys) != 0 {
+					release, err := executor.coordinator.Acquire(ctx, keys)
+					if err != nil {
+						return err
+					}
+					defer release()
+				}
+				break
+			}
+		}
+	}
+	parent, err := openPublicationTargetParent(ctx, root, targetRelative, nodes)
+	if err != nil {
+		return fmt.Errorf("open publication destination parent: %w", err)
+	}
+	if parent != root {
+		return parent.Close()
+	}
+	return nil
 }
 
 func createRegisteredSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string, registration publicationWorkspaceRegistration) (_ *simplePublicationStaging, resultErr error) {

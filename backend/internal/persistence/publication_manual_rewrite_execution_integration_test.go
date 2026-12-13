@@ -107,15 +107,18 @@ func TestManualRewriteStartReadsCurrentAndBindsRecoveryPostgreSQL(t *testing.T) 
 		"TITLE": {"current title"}, "LYRICS": {admitted.ManualLyrics.Value},
 	}})
 	result.InstalledOwnership.Identity = evidence
+	workspace, err := repository.RegisterPublicationWorkspace(ctx, f.guard, PublicationWorkspaceOrdinary, outputRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := ordinaryPublicationInstallFixture(input, result.Observation, outputRoot)
+	receipt.StagingName, receipt.Result = workspace.ID.String(), result
 	exec(`UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, f.guard.ExpectedPositionID)
 	if _, current, err := repository.PublicationManualLyricsPreparationInputs(ctx, f.guard); err != nil || current {
 		t.Fatalf("accepted stale manual confirmation: %v, %v", current, err)
 	}
-	if committed, err := repository.InstallOrdinaryPublicationResult(ctx, f.guard, input, result, false, func(context.Context) error {
-		t.Error("stale authority reached the native callback")
-		return nil
-	}); committed || !errors.Is(err, ErrPublicationAdmissionConflict) {
-		t.Fatalf("stale guarded install = %v, %v", committed, err)
+	if permit, err := repository.BeginOrdinaryPublicationInstall(ctx, f.guard, input, receipt); permit != nil || !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("stale guarded install = %v, %v", permit, err)
 	}
 	attempt, err := repository.ReadPublicationAttempt(ctx, f.guard.OperationID)
 	if err != nil || attempt == nil || attempt.ManualRewriteStart == nil ||
@@ -123,13 +126,13 @@ func TestManualRewriteStartReadsCurrentAndBindsRecoveryPostgreSQL(t *testing.T) 
 		t.Fatalf("retained candidate evidence = %+v, %v", attempt, err)
 	}
 	exec(`UPDATE release_track SET metadata_revision=? WHERE id=?`, admitted.ManualLyrics.ExpectedMetadataRevision, f.guard.ExpectedPositionID)
-	nativeErr := errors.New("injected native installation failure")
-	if committed, err := repository.InstallOrdinaryPublicationResult(ctx, f.guard, input, result, false, func(context.Context) error {
-		return nativeErr
-	}); committed || !errors.Is(err, nativeErr) {
-		t.Fatalf("guarded install with native failure = %v, %v", committed, err)
+	permit, err := repository.BeginOrdinaryPublicationInstall(ctx, f.guard, input, receipt)
+	if err != nil || permit == nil {
+		t.Fatalf("begin guarded install = %v, %v", permit, err)
 	}
-	if committed, err := repository.CommitPublicationResult(ctx, f.guard, result); err != nil || !committed {
+	guard := f.guard
+	guard.OrdinaryInstallLeaseToken = permit.Token
+	if committed, err := repository.FinishOrdinaryPublicationInstall(ctx, guard, permit.Token); err != nil || !committed {
 		t.Fatalf("could not settle the exact recorded candidate: %v, %v", committed, err)
 	}
 }

@@ -55,6 +55,12 @@ func lockPublicationObsoleteOutputAbsentTx(ctx context.Context, tx bun.Tx, proof
 	if err := tx.NewSelect().Model(&reservation).Where("namespace_claim_id=? AND position_id=? AND generation=?", proof.NamespaceClaimID, proof.PositionID, proof.Generation).For("UPDATE").Scan(ctx); err != nil {
 		return fmt.Errorf("lock old reservation: %w", err)
 	}
+	if err := checkPublicationInstallEndpointConflictsTx(
+		ctx, tx, proof.Epoch, uuid.Nil,
+		publicationInstallEndpoint{PositionID: proof.PositionID, CanonicalKey: claim.CanonicalKey, RelativePath: proof.RelativePath},
+	); err != nil {
+		return fmt.Errorf("check native install custody: %w", err)
+	}
 	var cleanupExists bool
 	if err := tx.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM obsolete_publication_output_cleanup
@@ -157,6 +163,11 @@ func (repository *SetupManagerRepository) AdmitObsoletePublicationOutputCleanupT
 	if activeEpoch != request.Epoch {
 		return nil, errors.New("admit obsolete publication output cleanup: namespace epoch changed")
 	}
+	// Match install admission's position fence even when a new candidate
+	// uses a different path. The retired position need not still exist.
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, request.PositionID); err != nil {
+		return nil, fmt.Errorf("admit obsolete publication output cleanup: lock retired position: %w", err)
+	}
 	var currentGeneration uuid.UUID
 	err := tx.NewRaw(`SELECT generation FROM track_publication WHERE position_id=? FOR UPDATE`, request.PositionID).Scan(ctx, &currentGeneration)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -172,6 +183,12 @@ func (repository *SetupManagerRepository) AdmitObsoletePublicationOutputCleanupT
 	var reservation PublicationNamespaceReservation
 	if err := tx.NewSelect().Model(&reservation).Where("namespace_claim_id=? AND position_id=? AND generation=?", request.NamespaceClaimID, request.PositionID, request.Generation).For("UPDATE").Scan(ctx); err != nil {
 		return nil, fmt.Errorf("admit obsolete publication output cleanup: lock old reservation: %w", err)
+	}
+	if err := checkPublicationInstallEndpointConflictsTx(
+		ctx, tx, request.Epoch, uuid.Nil,
+		publicationInstallEndpoint{PositionID: request.PositionID, CanonicalKey: claim.CanonicalKey, RelativePath: request.RelativePath},
+	); err != nil {
+		return nil, fmt.Errorf("admit obsolete publication output cleanup: check native install custody: %w", err)
 	}
 	var protected bool
 	if err := tx.NewRaw(`SELECT EXISTS (

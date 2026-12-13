@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -29,7 +31,8 @@ import (
 
 type matchingInstallAdmissionProbe struct {
 	*persistence.SetupManagerRepository
-	probe func(*persistence.OrdinaryPublicationInstallReceipt)
+	probe     func(*persistence.OrdinaryPublicationInstallReceipt)
+	interrupt bool
 }
 
 func (repo *matchingInstallAdmissionProbe) BeginOrdinaryPublicationInstall(
@@ -40,7 +43,20 @@ func (repo *matchingInstallAdmissionProbe) BeginOrdinaryPublicationInstall(
 		return nil, err
 	}
 	repo.probe(admitted)
-	return nil, context.Canceled
+	if repo.interrupt {
+		return nil, context.Canceled
+	}
+	return admitted, nil
+}
+
+type matchingInstallRecoveryProbe struct {
+	*persistence.SetupManagerRepository
+	probe func()
+}
+
+func (repo *matchingInstallRecoveryProbe) FinishOrdinaryPublicationInstall(ctx context.Context, guard persistence.PublicationDeliveryGuard, token uuid.UUID) (bool, error) {
+	repo.probe()
+	return repo.SetupManagerRepository.FinishOrdinaryPublicationInstall(ctx, guard, token)
 }
 
 func TestMatchingRecheckNativeInstallAndRecoveryPostgreSQL(t *testing.T) {
@@ -191,11 +207,50 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			}
 			const freshAlbum = "Updated after the move was admitted"
 			exec(`UPDATE local_release SET title=? WHERE id=(SELECT release_id FROM release_track WHERE id=?)`, freshAlbum, attempt.PositionID)
+			targetNode, _, err := publicationTarget(attempt.NamespaceManifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldKey, err := manager.ReadPublicationFileCanonicalKey(ctx, attempt.Epoch, position, generation, predecessorPath)
+			if err != nil || oldKey == "" {
+				t.Fatalf("read fixture predecessor namespace: %q, %v", oldKey, err)
+			}
+			assertWriterKeys := func(coordinator *publication.Coordinator) {
+				t.Helper()
+				for _, resources := range [][]publication.ResourceLock{
+					publicationWriterResources(attempt.Epoch, uuid.New(), targetNode.CanonicalKey),
+					publicationWriterResources(attempt.Epoch, uuid.New(), oldKey),
+					{{Key: publicationPositionResource(position), Mode: publication.Exclusive}},
+					{{Key: OutputResetResource, Mode: publication.Exclusive}},
+				} {
+					waitCtx, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+					unlock, err := coordinator.Acquire(waitCtx, resources)
+					stop()
+					if unlock != nil {
+						unlock()
+					}
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("conflicting writer keys %v were not fenced: %v", resources, err)
+					}
+				}
+				waitCtx, stop := context.WithTimeout(ctx, time.Second)
+				defer stop()
+				unlock, err := coordinator.Acquire(waitCtx, publicationWriterResources(
+					attempt.Epoch, uuid.New(), path.Join(path.Dir(targetNode.CanonicalKey), "unrelated.flac"),
+				))
+				if err != nil {
+					t.Errorf("sibling target blocked by native publication: %v", err)
+				} else {
+					unlock()
+				}
+			}
 			if samePath {
 				var permit *persistence.OrdinaryPublicationInstallReceipt
 				executor.repository = &matchingInstallAdmissionProbe{
 					SetupManagerRepository: manager,
+					interrupt:              true,
 					probe: func(admitted *persistence.OrdinaryPublicationInstallReceipt) {
+						assertWriterKeys(executor.coordinator)
 						permit = admitted
 						if admitted == nil {
 							t.Error("native admission returned no permit")
@@ -238,9 +293,16 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			exec(`CREATE FUNCTION reject_matching_install() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected matching settlement failure'; END $$`)
 			exec(`CREATE TRIGGER reject_matching_install BEFORE INSERT ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_matching_install()`)
 			exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+			executor.repository = &matchingInstallAdmissionProbe{
+				SetupManagerRepository: manager,
+				probe: func(*persistence.OrdinaryPublicationInstallReceipt) {
+					assertWriterKeys(executor.coordinator)
+				},
+			}
 			if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); err == nil || !strings.Contains(err.Error(), "injected matching settlement failure") {
 				t.Fatalf("replacement did not reach injected result failure: %v", err)
 			}
+			executor.repository = manager
 			replaced, err := os.ReadFile(destination)
 			if err != nil || bytes.Equal(replaced, original) {
 				t.Fatalf("native replacement did not happen: %v", err)
@@ -268,6 +330,19 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				writeOrdinaryVersionTestFile(t, destination, string(foreign), installedInfo.ModTime())
 				delivery++
 				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+				holdOld, err := executor.coordinator.Acquire(ctx, publicationWriterResources(attempt.Epoch, uuid.New(), oldKey))
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitCtx, stop := context.WithTimeout(ctx, time.Second)
+				blocked := executor.ExecutePublicationDelivery(waitCtx, operationID, jobID, delivery)
+				stop()
+				holdOld()
+				if !errors.Is(blocked, context.DeadlineExceeded) {
+					t.Fatalf("recovery inspected the wrong target bytes before acquiring the old-path fence: %v", blocked)
+				}
+				delivery++
+				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
 				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
 					t.Fatalf("different bytes at the retained version did not remain unresolved: %v", err)
 				}
@@ -292,8 +367,19 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				WithPreparedCandidateInserter(libraryPublicationTestInserter{})
 			writer := &countingPublicationMetadataWriter{delegate: metadata.Writer{}}
 			fresh.metadata = writer
+			recoveryChecks := 0
+			fresh.repository = &matchingInstallRecoveryProbe{
+				SetupManagerRepository: freshManager,
+				probe: func() {
+					recoveryChecks++
+					assertWriterKeys(fresh.coordinator)
+				},
+			}
 			if err := fresh.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); err != nil {
 				t.Fatalf("recover replaced matching output: %v", err)
+			}
+			if recoveryChecks != 1 {
+				t.Fatalf("ordinary recovery settlements = %d, want one", recoveryChecks)
 			}
 			recoveredInfo, err := os.Stat(destination)
 			if err != nil || !os.SameFile(installedInfo, recoveredInfo) || writer.calls != 0 {

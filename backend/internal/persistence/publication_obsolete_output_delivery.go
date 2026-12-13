@@ -83,6 +83,11 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		if activeEpoch != row.Epoch {
 			return nil
 		}
+		// Match install admission's position fence even when a new candidate
+		// uses a different path. The retired position need not still exist.
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, row.PositionID); err != nil {
+			return fmt.Errorf("execute obsolete publication output cleanup: lock retired position: %w", err)
+		}
 		claim := new(PublicationNamespaceClaim)
 		if err := tx.NewSelect().Model(claim).Where("id = ? AND epoch = ? AND relative_path = ? AND node_kind = 'file' AND owner_position_id = ?", row.NamespaceClaimID, row.Epoch, row.RelativePath, row.PositionID).For("UPDATE").Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -96,6 +101,12 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 				return nil
 			}
 			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace reservation: %w", err)
+		}
+		if err := checkPublicationInstallEndpointConflictsTx(
+			ctx, tx, row.Epoch, uuid.Nil,
+			publicationInstallEndpoint{PositionID: row.PositionID, CanonicalKey: claim.CanonicalKey, RelativePath: row.RelativePath},
+		); err != nil {
+			return fmt.Errorf("execute obsolete publication output cleanup: check native install custody: %w", err)
 		}
 		var protected bool
 		if err := tx.NewRaw(`

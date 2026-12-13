@@ -28,12 +28,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
-type ordinaryPublicationInstaller interface {
-	InstallOrdinaryPublicationResult(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationInputs, persistence.PublicationResult, bool, func(context.Context) error) (bool, error)
-}
-
 // executeSimplePublication builds and verifies a private candidate before the
-// short installation transaction. The caller holds the scoped writer keys.
+// final admission and native mutation under the scoped writer keys.
 func (executor *PublicationExecutor) executeSimplePublication(
 	ctx context.Context,
 	attempt *persistence.TrackPublicationAttempt,
@@ -42,7 +38,6 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	outputRoot string,
 	root sourcefs.OutputDirectory,
 	commands *simplePublicationTrackingRunner,
-	_ bool,
 	authorizedObservedSourceRepublishTarget persistence.PublicationFileIdentity,
 	matchingMove *persistence.MatchingRecheckPublicationMoveInput,
 	retryMatchingMove bool,
@@ -58,8 +53,8 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	stopPrepare := provideractivity.ObserveExecution(ctx, provideractivity.StagePreparingFile)
 	defer func() { stopPrepare(resultErr) }()
 	manifest, nodes, err := publicationTarget(attempt.NamespaceManifest)
-	if err != nil {
-		return err
+	if err != nil || !publicationTargetIsExactlyReserved(manifest, nodes) {
+		return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
 	}
 	if input.Rewrite != nil {
 		if manifest.RelativePath != input.Rewrite.RelativePath || attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != input.Rewrite.CurrentGeneration {
@@ -86,7 +81,6 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	if !filepath.IsAbs(targetAbsolute) || filepath.Clean(targetAbsolute) != targetAbsolute {
 		return errors.New("publication destination path is invalid")
 	}
-	durable, _ := executor.repository.(durableOrdinaryPublicationInstaller)
 	work, err := executor.allocateSimplePublicationStaging(ctx, guard, root, outputRoot, manifest.RelativePath, nodes)
 	if err != nil {
 		return err
@@ -118,13 +112,11 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			if currentAbsolute := filepath.Join(outputRoot, filepath.FromSlash(input.AudioUpgrade.Current.RelativePath)); !filepath.IsAbs(currentAbsolute) || filepath.Clean(currentAbsolute) != currentAbsolute {
 				return errors.New("audio-upgrade current path is invalid")
 			}
-			currentParent, parentErr := openPublicationTargetParent(ctx, root, input.AudioUpgrade.Current.RelativePath, nodes)
+			currentParent, currentChain, parentErr := openExistingPublicationParent(ctx, root, input.AudioUpgrade.Current.RelativePath)
 			if parentErr != nil {
 				return fmt.Errorf("open current audio-upgrade parent: %w", parentErr)
 			}
-			if currentParent != root {
-				defer func() { _ = currentParent.Close() }()
-			}
+			defer closeOutputChain(currentChain)
 			currentMutation, ok := currentParent.(sourcefs.OutputMutation)
 			if !ok {
 				return errors.New("native current publication inspection is unavailable")
@@ -232,9 +224,6 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			return err
 		}
 	}
-	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
-		return err
-	}
 	if commands.QuiescenceUnknown() {
 		return errors.New("publication command quiescence is unknown")
 	}
@@ -255,6 +244,11 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			return fmt.Errorf("read superseded publication output: %w", err)
 		}
 		if previous != nil {
+			_, predecessor := publicationWriterPredecessor(attempt.PositionID, input, matchingMove)
+			if previous.Publication.RelativePath != predecessor.RelativePath || previous.Publication.Generation != predecessor.Generation ||
+				previous.Publication.PositionID != attempt.PositionID || previous.Publication.Epoch != attempt.Epoch {
+				return persistence.ErrPublicationAdmissionConflict
+			}
 			if input.SourceRepublish != nil {
 				obsoleteOutput, obsoleteOutputAbsent, err = captureSourceRepublishObsoleteOutput(ctx, root, outputRoot, previous.Publication, previous.NamespaceClaimID)
 			} else {
@@ -325,27 +319,11 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		prepared.CoverEmbedding.Generation = guard.CandidateGeneration
 		result.CoverEmbedding = prepared.CoverEmbedding
 	}
-	clearMatchingCandidate, err := executor.recordSimplePublicationCandidate(ctx, attempt, guard, input, identity, manifest.RelativePath, matchingMove)
-	if err != nil {
-		return err
-	}
-	if attempt.ExecutionStart != nil {
-		recorder, ok := executor.repository.(interface {
-			RecordCurrentPublicationNativeResult(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationInputs, persistence.PublicationResult) error
-		})
-		if !ok {
-			return errors.New("publication candidate result recorder is unavailable")
-		}
-		if err := recorder.RecordCurrentPublicationNativeResult(ctx, guard, input, result); err != nil {
-			return err
-		}
-	}
 	if err := syncPublicationPinnedAncestors(ctx, chain); err != nil {
 		return err
 	}
 	noReplaceCollision := false
-	var admitted *persistence.OrdinaryPublicationInstallReceipt
-	installNative := func(nativeCtx context.Context) error {
+	installNative := func(nativeCtx context.Context, admitted *persistence.OrdinaryPublicationInstallReceipt) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -366,8 +344,11 @@ func (executor *PublicationExecutor) executeSimplePublication(
 				return err
 			}
 		}
+		if err := verifyOrdinaryInstallPredecessor(nativeCtx, root, admitted, true); err != nil {
+			return err
+		}
 		if currentReplacer != nil {
-			if admitted != nil && admitted.PreviousTarget != nil {
+			if admitted.PreviousTarget != nil {
 				if err := verifySimplePublicationCandidateProof(nativeCtx, targetParent, targetName, admitted.PreviousTarget.Identity); err != nil {
 					return err
 				}
@@ -379,96 +360,108 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			noReplaceCollision = errors.Is(err, fs.ErrExist)
 			return publicationNativeInstallFailure("install publication without replacement", err)
 		}
-		if err := verifyInstalledSimplePublicationVersion(nativeCtx, targetParent, targetName, identity); err != nil {
-			if durable != nil {
-				err = errors.Join(persistence.ErrOrdinaryPublicationInstallPending, err)
-			}
-			return err
-		}
 		if err := syncPublicationChangedDirectories(nativeCtx, candidateRoot, chain); err != nil {
 			return err
 		}
-		if err := verifyPublicationTargetAtAuthorizedPath(nativeCtx, outputRoot, manifest.RelativePath, identity); err != nil {
-			if durable != nil {
-				err = errors.Join(persistence.ErrOrdinaryPublicationInstallPending, err)
-			}
-			return ordinaryInstallVersionFailure(err)
+		if err := verifyOrdinaryInstallReadback(nativeCtx, outputRoot, manifest.RelativePath, identity); err != nil {
+			return ordinaryInstallVersionFailure(errors.Join(persistence.ErrOrdinaryPublicationInstallPending, err))
 		}
 		return nil
 	}
-	if durable != nil {
-		var previousPath string
-		if obsoleteOutput != nil {
-			previousPath = obsoleteOutput.RelativePath
-		}
-		if matchingMove != nil && !matchingMove.SamePath {
-			previousPath = matchingMove.Current.RelativePath
-		}
-		receipt, err := makeOrdinaryInstallReceipt(ctx, work, result, currentInfo, previousPath,
-			authorizedObservedSourceRepublishTarget.SHA256 != "")
-		if err != nil {
+	var previousPath string
+	if obsoleteOutput != nil {
+		previousPath = obsoleteOutput.RelativePath
+	}
+	if matchingMove != nil && !matchingMove.SamePath {
+		previousPath = matchingMove.Current.RelativePath
+	}
+	receipt, err := makeOrdinaryInstallReceipt(ctx, work, result, currentInfo, previousPath,
+		authorizedObservedSourceRepublishTarget.SHA256 != "")
+	if err != nil {
+		return err
+	}
+	if receipt.ReplaceInspectedSourceRepublish && (receipt.PreviousTarget == nil ||
+		receipt.PreviousTarget.Identity.SHA256 != authorizedObservedSourceRepublishTarget.SHA256) {
+		return persistence.ErrPublicationAdmissionConflict
+	}
+	releaseWriter, err := executor.acquirePublicationWriter(ctx, attempt, input, matchingMove)
+	if err != nil {
+		return err
+	}
+	defer releaseWriter()
+	if err := executor.verifyPublicationWriterSnapshot(ctx, guard, attempt, root, outputRoot); err != nil {
+		return err
+	}
+	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
+		return err
+	}
+	liveMove, err := executor.readPublicationMatchingMove(ctx, attempt, input, guard)
+	if err != nil || !sameMatchingMoveWriterWitness(matchingMove, liveMove) {
+		return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+	}
+	if err := work.verify(ctx); err != nil {
+		return err
+	}
+	if err := verifyPublicationCandidateMeasurement(ctx, candidateRoot, tempName, candidateInfo); err != nil {
+		return err
+	}
+	if currentInfo != nil {
+		if err := verifyPublicationCandidateMeasurement(ctx, targetParent, targetName, currentInfo); err != nil {
 			return err
 		}
-		if receipt.ReplaceInspectedSourceRepublish && (receipt.PreviousTarget == nil ||
-			receipt.PreviousTarget.Identity.SHA256 != authorizedObservedSourceRepublishTarget.SHA256) {
-			return persistence.ErrPublicationAdmissionConflict
+	} else if err := verifyOrdinaryTargetAbsent(ctx, targetParent, targetName); err != nil {
+		return err
+	}
+	if err := verifyOrdinaryInstallPredecessor(ctx, root, &receipt, false); err != nil {
+		return err
+	}
+	if err := executor.recordSimplePublicationCandidate(ctx, attempt, guard, input, identity, manifest.RelativePath, matchingMove); err != nil {
+		return err
+	}
+	if attempt.ExecutionStart != nil {
+		recorder, ok := executor.repository.(interface {
+			RecordCurrentPublicationNativeResult(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationInputs, persistence.PublicationResult) error
+		})
+		if !ok {
+			return errors.New("publication candidate result recorder is unavailable")
 		}
-		// Even a failed response may follow a committed permit.
-		retain = true
-		admitted, err = durable.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
-		if err != nil {
-			retain = !errors.Is(err, persistence.ErrOrdinaryPublicationInstallNotAdmitted)
+		if err := recorder.RecordCurrentPublicationNativeResult(ctx, guard, input, result); err != nil {
 			return err
 		}
-		if admitted == nil || admitted.Token == uuid.Nil {
-			return persistence.ErrOrdinaryPublicationInstallPending
-		}
-		guard.OrdinaryInstallLeaseToken = admitted.Token
-		if err := installNative(ctx); err != nil {
-			if noReplaceCollision {
-				collisionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				abortErr := durable.AbortUnstartedOrdinaryPublicationInstall(collisionCtx, guard, admitted.Token)
-				// Even after abort, the recorded payload belongs to the janitor.
-				return errors.Join(err, abortErr)
-			}
-			return err
-		}
-		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		settled, err := durable.FinishOrdinaryPublicationInstall(finishCtx, guard, admitted.Token)
-		if err != nil || !settled {
-			return errors.Join(err, errors.New("publication result was not committed"))
-		}
-		// The allocating River job is still running, so the fenced janitor
-		// cannot retire this workspace yet. Leave its marker as cleanup proof.
-		if err := work.close(); err != nil {
-			slog.WarnContext(finishCtx, "close committed publication staging", "operation_id", guard.OperationID,
-				"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
-		}
-		return nil
 	}
-	installer, ok := executor.repository.(ordinaryPublicationInstaller)
-	if !ok {
-		return errors.New("guarded ordinary publication installation is unavailable")
+	durable := executor.repository
+	// Even a failed response may follow a committed permit.
+	retain = true
+	admitted, err := durable.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
+	if err != nil {
+		retain = !errors.Is(err, persistence.ErrOrdinaryPublicationInstallNotAdmitted)
+		return err
 	}
-	committed, err := installer.InstallOrdinaryPublicationResult(context.WithoutCancel(ctx), guard, input, result,
-		authorizedObservedSourceRepublishTarget.SHA256 != "", installNative)
-	if noReplaceCollision {
-		recoveryCtx := context.WithoutCancel(ctx)
-		if clearMatchingCandidate != nil {
-			err = errors.Join(err, clearMatchingCandidate(recoveryCtx))
-		}
-		if attempt.ExecutionStart != nil || input.SourceRepublish != nil && input.SourceRepublish.OutputRoot != "" {
-			if recorder, ok := executor.repository.(interface {
-				DiscardOrdinaryPublicationCollision(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationResult) error
-			}); ok {
-				err = errors.Join(err, recorder.DiscardOrdinaryPublicationCollision(recoveryCtx, guard, result))
-			}
-		}
+	if admitted == nil || admitted.Token == uuid.Nil {
+		return persistence.ErrOrdinaryPublicationInstallPending
 	}
-	if err != nil || !committed {
+	guard.OrdinaryInstallLeaseToken = admitted.Token
+	if err := installNative(ctx, admitted); err != nil {
+		if noReplaceCollision {
+			collisionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			abortErr := durable.AbortUnstartedOrdinaryPublicationInstall(collisionCtx, guard, admitted.Token)
+			// Even after abort, the recorded payload belongs to the janitor.
+			return errors.Join(err, abortErr)
+		}
+		return err
+	}
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	settled, err := durable.FinishOrdinaryPublicationInstall(finishCtx, guard, admitted.Token)
+	if err != nil || !settled {
 		return errors.Join(err, errors.New("publication result was not committed"))
+	}
+	// The allocating River job is still running, so the fenced janitor
+	// cannot retire this workspace yet. Leave its marker as cleanup proof.
+	if err := work.close(); err != nil {
+		slog.WarnContext(finishCtx, "close committed publication staging", "operation_id", guard.OperationID,
+			"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
 	}
 	return nil
 }
@@ -559,40 +552,35 @@ func (executor *PublicationExecutor) recordSimplePublicationCandidate(
 	ctx context.Context, attempt *persistence.TrackPublicationAttempt, guard persistence.PublicationDeliveryGuard,
 	input persistence.PublicationInputs, identity persistence.PublicationFileIdentity, relativePath string,
 	move *persistence.MatchingRecheckPublicationMoveInput,
-) (clearMatchingCandidate func(context.Context) error, err error) {
+) error {
 	if attempt.ManualRewriteStart != nil {
 		recorder, ok := executor.repository.(interface {
 			RecordCurrentManualRewriteCandidate(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationFileIdentity) error
 		})
 		if !ok {
-			return nil, errors.New("manual rewrite candidate recorder is unavailable")
+			return errors.New("manual rewrite candidate recorder is unavailable")
 		}
-		return nil, recorder.RecordCurrentManualRewriteCandidate(ctx, guard, identity)
+		return recorder.RecordCurrentManualRewriteCandidate(ctx, guard, identity)
 	}
 	if input.SourceRepublish != nil && input.SourceRepublish.OutputRoot != "" {
 		recorder, ok := executor.repository.(interface {
 			RecordCurrentSourceRepublishCandidate(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationFileIdentity) error
 		})
 		if !ok {
-			return nil, errors.New("source republish candidate recorder is unavailable")
+			return errors.New("source republish candidate recorder is unavailable")
 		}
-		return nil, recorder.RecordCurrentSourceRepublishCandidate(ctx, guard, identity)
+		return recorder.RecordCurrentSourceRepublishCandidate(ctx, guard, identity)
 	}
 	if move != nil && attempt.ExecutionStart == nil {
 		recorder, ok := executor.repository.(interface {
 			RecordMatchingRecheckMoveCandidate(context.Context, persistence.PublicationDeliveryGuard, string, string) error
 		})
 		if !ok {
-			return nil, errors.New("matching move candidate recorder is unavailable")
+			return errors.New("matching move candidate recorder is unavailable")
 		}
-		if err := recorder.RecordMatchingRecheckMoveCandidate(ctx, guard, relativePath, identity.SHA256); err != nil {
-			return nil, err
-		}
-		return func(ctx context.Context) error {
-			return recorder.RecordMatchingRecheckMoveCandidate(ctx, guard, relativePath, "")
-		}, nil
+		return recorder.RecordMatchingRecheckMoveCandidate(ctx, guard, relativePath, identity.SHA256)
 	}
-	return nil, nil
+	return nil
 }
 
 type simpleManualLyricsValidator struct {

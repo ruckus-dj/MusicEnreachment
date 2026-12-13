@@ -301,6 +301,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	outputPath string,
 	root sourcefs.OutputDirectory,
 	work *publicationStagingCandidate,
+	releaseWriter func(),
 ) (resultErr error) {
 	store, ok := executor.repository.(publicationCandidateStore)
 	refresh := input.ProviderTags != nil && input.ProviderTags.Refresh != nil
@@ -391,6 +392,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 				if !restarted {
 					return persistence.ErrPublicationAdmissionConflict
 				}
+				releaseWriter()
 				if err := work.releaseInstallLease(); err != nil {
 					return err
 				}
@@ -422,6 +424,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 						return err
 					}
 					if restarted {
+						releaseWriter()
 						if err := work.releaseInstallLease(); err != nil {
 							return err
 						}
@@ -556,6 +559,14 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			if err != nil || !samePublicationCandidateMeasurement(oldInfo, current) {
 				return errors.Join(err, errors.New("current publication changed before settlement"))
 			}
+			// A recorded checksum is part of the authority for a fresh mutation.
+			// Do not introduce a checksum requirement for stamp-only witnesses or
+			// change the recovery decision for a candidate that has already moved.
+			if !alreadyMoved && predecessorOwnership.SHA256 != "" {
+				if err := verifySimplePublicationCandidateProof(ctx, oldParent, path.Base(predecessorPath), predecessorOwnership); err != nil {
+					return fmt.Errorf("current publication checksum changed before replacement: %w", err)
+				}
+			}
 		}
 		if alreadyMoved {
 			return verifyPublicationTargetAtAuthorizedPath(ctx, outputPath, manifest.RelativePath, recorded)
@@ -592,6 +603,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		}
 		return errors.Join(err, errors.New("prepared publication result was not committed"))
 	}
+	releaseWriter()
 	// Release the install lease before requesting fenced cleanup. A blocked
 	// workspace is left for the janitor; cleanup cannot fail this publication.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

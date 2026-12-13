@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path"
 	"strings"
@@ -107,6 +108,96 @@ func openOrdinaryInstallRecovery(
 	return work, nil
 }
 
+func verifyOrdinaryRecoveryPaths(attempt *persistence.TrackPublicationAttempt, input persistence.PublicationInputs,
+	move *persistence.MatchingRecheckPublicationMoveInput, receipt *persistence.OrdinaryPublicationInstallReceipt,
+) error {
+	target, _, err := publicationTarget(attempt.NamespaceManifest)
+	if err != nil || target.RelativePath != receipt.Result.Observation.RelativePath {
+		return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+	}
+	_, current := publicationWriterPredecessor(attempt.PositionID, input, move)
+	if receipt.PreviousOutput != nil &&
+		(receipt.PreviousOutput.RelativePath != current.RelativePath || current.RelativePath == target.RelativePath) {
+		return persistence.ErrOrdinaryPublicationInstallPending
+	}
+	if absent := receipt.Result.ObsoleteOutputAbsent; absent != nil &&
+		(absent.RelativePath != current.RelativePath || current.RelativePath == target.RelativePath) {
+		return persistence.ErrOrdinaryPublicationInstallPending
+	}
+	return nil
+}
+
+func verifyOrdinaryTargetAbsent(ctx context.Context, parent sourcefs.OutputDirectory, name string) error {
+	mutation, ok := parent.(sourcefs.OutputMutation)
+	if !ok {
+		return sourcefs.ErrUnsupported
+	}
+	file, err := mutation.OpenExistingRegular(ctx, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if file != nil {
+		err = errors.Join(err, file.Close())
+	}
+	return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+}
+
+func verifyOrdinaryInstallPredecessor(ctx context.Context, root sourcefs.OutputDirectory, receipt *persistence.OrdinaryPublicationInstallReceipt, verifyDigest bool) error {
+	if old := receipt.PreviousOutput; old != nil {
+		parent, chain, err := openExistingPublicationParent(ctx, root, old.RelativePath)
+		if err != nil {
+			return err
+		}
+		defer closeOutputChain(chain)
+		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
+			return err
+		}
+		name := path.Base(old.RelativePath)
+		if verifyDigest {
+			return verifySimplePublicationCandidateProof(ctx, parent, name, old.Identity)
+		}
+		info, _, err := observePublicationCandidate(ctx, parent, name, false)
+		if err != nil || !matchesOrdinaryPublicationVersion(info, old.Identity) {
+			return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+		}
+		return nil
+	}
+	if old := receipt.Result.ObsoleteOutputAbsent; old != nil {
+		parent, chain, err := openExistingPublicationParent(ctx, root, old.RelativePath)
+		if errors.Is(err, fs.ErrNotExist) {
+			return root.Verify(ctx)
+		}
+		if err != nil {
+			return err
+		}
+		defer closeOutputChain(chain)
+		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
+			return err
+		}
+		return verifyOrdinaryTargetAbsent(ctx, parent, path.Base(old.RelativePath))
+	}
+	return nil
+}
+
+// Read the destination through the currently configured path, not just the
+// pinned directory used for mutation. Ordinary files have no staging size cap.
+func verifyOrdinaryInstallReadback(ctx context.Context, outputRoot, relative string, expected persistence.PublicationFileIdentity) (resultErr error) {
+	root, err := sourcefs.NewOutputOpener().OpenRoot(ctx, outputRoot)
+	if err != nil {
+		return fmt.Errorf("reopen configured publication root: %w", err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
+	parent, chain, err := openExistingPublicationParent(ctx, root, relative)
+	if err != nil {
+		return fmt.Errorf("reopen authorized publication parent: %w", err)
+	}
+	defer closeOutputChain(chain)
+	if err := verifyInstalledSimplePublicationVersion(ctx, parent, path.Base(relative), expected); err != nil {
+		return err
+	}
+	return verifyPublicationParentChain(ctx, root, chain)
+}
+
 func recoverOrdinaryInstall(
 	ctx context.Context, installer durableOrdinaryPublicationInstaller, guard persistence.PublicationDeliveryGuard,
 	work *simplePublicationStaging, receipt *persistence.OrdinaryPublicationInstallReceipt,
@@ -121,6 +212,9 @@ func recoverOrdinaryInstall(
 	if err := work.verify(ctx); err != nil {
 		return false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
 	}
+	if err := verifyOrdinaryInstallPredecessor(ctx, work.root, receipt, true); err != nil {
+		return false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+	}
 	private, privateDigest, privateErr := observeSimplePublicationCandidate(ctx, work.dir, name)
 	target, targetDigest, targetErr := observeSimplePublicationCandidate(ctx, work.parent, name)
 	want := receipt.Result.InstalledOwnership.Identity
@@ -132,7 +226,7 @@ func recoverOrdinaryInstall(
 		if err := work.verify(ctx); err != nil {
 			return false, err
 		}
-		if err := verifySimplePublicationCandidateProof(ctx, work.parent, name, want); err != nil {
+		if err := verifyOrdinaryInstallReadback(ctx, work.outputRoot, receipt.Result.Observation.RelativePath, want); err != nil {
 			return false, err
 		}
 		settled, err := installer.FinishOrdinaryPublicationInstall(ctx, guard, receipt.Token)

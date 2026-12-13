@@ -142,6 +142,9 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputs(
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		return repository.finalizeMatchingRecheckMovedOutputsTx(ctx, tx, recheckID, expectedEpoch, scope, outputs, proofs)
 	})
+	if errors.Is(err, ErrOrdinaryPublicationInstallPending) || errors.Is(err, ErrPreparedPublicationInstallPending) {
+		return errors.Join(ErrMatchingRecheckMovedOutputPending, err)
+	}
 	if errors.Is(err, ErrPublicationAdmissionConflict) {
 		// Drift keeps the predecessor CURRENT and the obligation pending.
 		return nil
@@ -380,6 +383,13 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 		if err := lockMatchingRecheckMovedDestinationTx(ctx, tx, member, current, expectedByOperation[member.OperationID]); err != nil {
 			return err
 		}
+		endpoints := currentScope.endpoints[index]
+		if err := checkPublicationInstallEndpointConflictsTx(
+			ctx, tx, epoch, uuid.Nil,
+			endpoints.Predecessor.installEndpoint(), endpoints.Target.installEndpoint(),
+		); err != nil {
+			return fmt.Errorf("finalize matching recheck moved outputs: check native install custody: %w", err)
+		}
 		plan = append(plan, matchingRecheckMovedCleanup{member: *member, current: current, proof: proof})
 	}
 
@@ -480,7 +490,7 @@ func matchingRecheckMovedDestinationClaim(ctx context.Context, tx bun.Tx, destin
 	err := tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
 		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
 		WHERE c.owner_position_id=? AND c.epoch=? AND c.relative_path=? AND c.node_kind='file'
-			AND r.position_id=? AND r.generation=?`, destination.PositionID, destination.Epoch,
+			AND r.position_id=? AND r.generation=? FOR UPDATE OF c,r`, destination.PositionID, destination.Epoch,
 		destination.RelativePath, destination.PositionID, destination.Generation).Scan(ctx, &id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, fmt.Errorf("read matching recheck destination file claim: %w", err)

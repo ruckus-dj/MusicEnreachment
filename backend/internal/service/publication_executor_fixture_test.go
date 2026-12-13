@@ -15,6 +15,7 @@ import (
 type scriptedPublicationExecutorRepository struct {
 	guards                      []persistence.PublicationDeliveryGuard
 	committedResult             *persistence.PublicationResult
+	pendingOrdinary             *persistence.OrdinaryPublicationInstallReceipt
 	getOperation                func(context.Context, uuid.UUID) (*persistence.Operation, error)
 	readAttempt                 func(context.Context, uuid.UUID) (*persistence.TrackPublicationAttempt, error)
 	claim                       func(context.Context, persistence.PublicationDeliveryGuard) (persistence.PublicationDeliveryClaimOutcome, error)
@@ -147,18 +148,40 @@ func (repository *scriptedPublicationExecutorRepository) CommitPublicationResult
 	}
 	return repository.commit(ctx, guard, result)
 }
-func (repository *scriptedPublicationExecutorRepository) InstallOrdinaryPublicationResult(
+func (repository *scriptedPublicationExecutorRepository) BeginOrdinaryPublicationInstall(
 	ctx context.Context, guard persistence.PublicationDeliveryGuard, _ persistence.PublicationInputs,
-	result persistence.PublicationResult, _ bool, install func(context.Context) error,
-) (bool, error) {
+	receipt persistence.OrdinaryPublicationInstallReceipt,
+) (*persistence.OrdinaryPublicationInstallReceipt, error) {
 	current, err := repository.CheckPublicationResultCurrent(ctx, guard)
 	if err != nil || !current {
-		return false, errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+		return nil, errors.Join(err, persistence.ErrPublicationAdmissionConflict, persistence.ErrOrdinaryPublicationInstallNotAdmitted)
 	}
-	if err := install(ctx); err != nil {
-		return false, err
+	if repository.pendingOrdinary != nil {
+		return nil, persistence.ErrOrdinaryPublicationInstallPending
 	}
-	return repository.CommitPublicationResult(ctx, guard, result)
+	receipt.Token = uuid.New()
+	repository.pendingOrdinary = &receipt
+	return &receipt, nil
+}
+func (repository *scriptedPublicationExecutorRepository) PendingOrdinaryPublicationInstall(context.Context, persistence.PublicationDeliveryGuard) (*persistence.OrdinaryPublicationInstallReceipt, error) {
+	return repository.pendingOrdinary, nil
+}
+func (repository *scriptedPublicationExecutorRepository) FinishOrdinaryPublicationInstall(ctx context.Context, guard persistence.PublicationDeliveryGuard, token uuid.UUID) (bool, error) {
+	if repository.pendingOrdinary == nil || repository.pendingOrdinary.Token != token || guard.OrdinaryInstallLeaseToken != token {
+		return false, errUnexpectedPublicationRepositoryCall
+	}
+	ok, err := repository.CommitPublicationResult(ctx, guard, repository.pendingOrdinary.Result)
+	if err == nil && ok {
+		repository.pendingOrdinary = nil
+	}
+	return ok, err
+}
+func (repository *scriptedPublicationExecutorRepository) AbortUnstartedOrdinaryPublicationInstall(_ context.Context, guard persistence.PublicationDeliveryGuard, token uuid.UUID) error {
+	if repository.pendingOrdinary == nil || repository.pendingOrdinary.Token != token || guard.OrdinaryInstallLeaseToken != token {
+		return errUnexpectedPublicationRepositoryCall
+	}
+	repository.pendingOrdinary = nil
+	return nil
 }
 func (repository *scriptedPublicationExecutorRepository) PublicationToolsForDelivery(ctx context.Context, guard persistence.PublicationDeliveryGuard) ([]persistence.SourceAnalysisToolSelection, *persistence.ToolInstallation, string, bool, error) {
 	repository.record(guard)

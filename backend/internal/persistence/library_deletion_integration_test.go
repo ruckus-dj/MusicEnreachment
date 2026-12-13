@@ -304,6 +304,69 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	}
 
 	releaseGuard := admitAndClaim("release", targetRelease, uuid.Nil, true)
+	writer := newPublicationExecutionFixtureWithDatabase(t, db, "deletion-custody")
+	for _, scenario := range []struct {
+		name     string
+		prepared bool
+		path     string
+	}{
+		{name: "ordinary predecessor path", path: "root/target.flac"},
+		{name: "prepared predecessor canonical alias", prepared: true, path: "Root/Target.flac"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			release, want := seedDestructiveConsumerPermit(t, db, writer.guard, scenario.prepared, publicationInstallScope{
+				Target: publicationInstallEndpoint{PositionID: writer.guard.ExpectedPositionID, CanonicalKey: "incoming.flac", RelativePath: "incoming.flac"},
+				Predecessor: &publicationInstallPredecessor{publicationInstallEndpoint: publicationInstallEndpoint{
+					PositionID: writer.guard.ExpectedPositionID, CanonicalKey: "root/target.flac", RelativePath: scenario.path,
+				}},
+			})
+			defer release()
+			settled, err := repository.SettleLibraryDeletionPublication(ctx, releaseGuard, targetPosition,
+				func(context.Context, json.RawMessage) error {
+					t.Error("library deletion invoked native removal despite in-flight custody")
+					return nil
+				})
+			if settled || !errors.Is(err, want) {
+				t.Fatalf("settle against install custody: settled=%t err=%v", settled, err)
+			}
+		})
+	}
+	t.Run("prepared install on scoped position", func(t *testing.T) {
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE track_publication_attempt SET position_id=?, expected_generation=? WHERE operation_id=?`,
+				targetPosition, targetGeneration, writer.guard.OperationID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE operation SET input_snapshot=jsonb_set(input_snapshot,'{position_id}',to_jsonb(?::text)) WHERE id=?`,
+				targetPosition.String(), writer.guard.OperationID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		guard := writer.guard
+		guard.ExpectedPositionID = targetPosition
+		release, want := seedDestructiveConsumerPermit(t, db, guard, true, publicationInstallScope{
+			Target: publicationInstallEndpoint{PositionID: targetPosition, CanonicalKey: "incoming.flac", RelativePath: "incoming.flac"},
+		})
+		settled, err := repository.SettleLibraryDeletionPublication(ctx, releaseGuard, targetPosition,
+			func(context.Context, json.RawMessage) error {
+				t.Error("library deletion invoked native removal despite in-flight custody")
+				return nil
+			})
+		release()
+		if settled || !errors.Is(err, want) {
+			t.Fatalf("settle against blocked position with prepared custody: settled=%t err=%v", settled, err)
+		}
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, guard.OperationID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `DELETE FROM operation WHERE id=?`, guard.OperationID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 	if settled, err := repository.SettleLibraryDeletionPublication(ctx, releaseGuard, targetPosition, func(context.Context, json.RawMessage) error { return nil }); err != nil || !settled {
 		t.Fatalf("settle release publication: settled=%t err=%v", settled, err)
 	}

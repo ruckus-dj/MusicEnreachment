@@ -74,6 +74,34 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	if _, err := f.db.ExecContext(ctx, `DROP TRIGGER reject_ordinary_handoff ON publication_ordinary_install_permit`); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("omitted CURRENT measurement", func(t *testing.T) {
+		missing := receipt
+		missing.PreviousTarget = nil
+		assertWorkspaceRejected(t, missing)
+	})
+	t.Run("unvalidated output root", func(t *testing.T) {
+		wrongRoot := receipt
+		wrongRoot.OutputRoot = t.TempDir()
+		assertWorkspaceRejected(t, wrongRoot)
+	})
+	t.Run("prepared predecessor with aliased spelling", func(t *testing.T) {
+		writer := newPublicationExecutionFixtureWithDatabase(t, f.db, "prepared-writer")
+		release, want := seedDestructiveConsumerPermit(t, f.db, writer.guard, true, publicationInstallScope{
+			Root:   root,
+			Target: publicationInstallEndpoint{PositionID: writer.guard.ExpectedPositionID, CanonicalKey: "independent.flac", RelativePath: "independent.flac"},
+			Predecessor: &publicationInstallPredecessor{
+				publicationInstallEndpoint: publicationInstallEndpoint{
+					PositionID: uuid.New(), CanonicalKey: observation.RelativePath, RelativePath: "ROOT/FINAL.flac",
+				},
+			},
+		})
+		defer release()
+		got, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
+		if got != nil || !errors.Is(err, want) || !errors.Is(err, ErrOrdinaryPublicationInstallNotAdmitted) {
+			t.Fatalf("ordinary begin with prepared predecessor = %v, %v", got, err)
+		}
+		assertNoPublicationWorkspacePayload(t, f.db, workspace)
+	})
 	stale := receipt
 	stale.PreviousTarget = &OrdinaryPublicationFileMeasurement{
 		RelativePath: receipt.PreviousTarget.RelativePath,

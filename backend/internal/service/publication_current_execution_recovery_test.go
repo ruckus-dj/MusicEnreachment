@@ -15,6 +15,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 func TestRecoverCurrentPublicationNativeResultRequiresDistinctRecordedVersion(t *testing.T) {
@@ -97,7 +98,7 @@ func TestRecoverCurrentPublicationNativeResultRequiresDistinctRecordedVersion(t 
 					return result.RecordedNativeRecovery, nil
 				},
 			}
-			executor := &PublicationExecutor{repository: repo}
+			executor := &PublicationExecutor{repository: repo, coordinator: publication.NewCoordinator()}
 			recovered, err := executor.recoverCurrentPublicationNativeResult(t.Context(), attempt,
 				persistence.PublicationDeliveryGuard{}, root, move)
 			if recovered != tt.wantRecovery || (repo.committedResult != nil) != tt.wantRecovery {

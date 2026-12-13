@@ -63,6 +63,11 @@ func (executor *PublicationExecutor) recoverCurrentPublicationNativeResult(ctx c
 	if !matchesPreparedPublicationStamp(info, identity) || digest != identity.SHA256 {
 		return false, persistence.ErrPublicationAdmissionConflict
 	}
+	releaseWriter, err := executor.acquirePublicationWriter(ctx, attempt, start.Inputs, move)
+	if err != nil {
+		return false, err
+	}
+	defer releaseWriter()
 	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 		return false, err
 	}

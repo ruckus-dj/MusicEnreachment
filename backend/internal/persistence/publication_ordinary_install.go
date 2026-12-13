@@ -51,9 +51,10 @@ type ordinaryPublicationInstallRecord struct {
 	Receipt      OrdinaryPublicationInstallReceipt
 	SourceLyrics *PublicationInitialLyricsProjection
 	SourceCover  *PublicationCoverEmbeddingProjection
+	Scope        publicationInstallScope
 }
 
-const ordinaryPublicationInstallRecordVersion = 2
+const ordinaryPublicationInstallRecordVersion = 3
 
 // BeginOrdinaryPublicationInstall grants one fresh rename after validating the
 // exact result and attempt. An existing receipt is never reissued as authority.
@@ -175,6 +176,7 @@ func readOrdinaryPublicationInstall(ctx context.Context, db bun.IDB, guard Publi
 	var token uuid.UUID
 	var matches bool
 	err := db.NewRaw(`SELECT token,receipt,operation_id=? AND epoch=? AND candidate_generation=?
+		AND (install_scope IS NOT DISTINCT FROM receipt->'Scope')
 		AND application_attempt=? AND COALESCE(recovery_river_job_id,river_job_id)=?
 		AND (CASE WHEN recovery_river_job_id IS NULL THEN river_attempt ELSE 1 END)<=?
 		FROM publication_ordinary_install_permit WHERE position_id=?`,
@@ -190,25 +192,27 @@ func readOrdinaryPublicationInstall(ctx context.Context, db bun.IDB, guard Publi
 	if !matches || decodeStrictJSON(raw, &record) != nil || record.Version != ordinaryPublicationInstallRecordVersion || record.Receipt.Token != token {
 		return nil, ErrOrdinaryPublicationInstallPending
 	}
-	if !validOrdinaryPublicationInstallReceipt(record.Receipt) {
+	if !validOrdinaryPublicationInstallReceipt(record.Receipt) || record.Scope.Root != record.Receipt.OutputRoot ||
+		record.Scope.Target.PositionID != guard.ExpectedPositionID ||
+		record.Scope.Target.RelativePath != record.Receipt.Result.Observation.RelativePath {
 		return nil, ErrOrdinaryPublicationInstallPending
 	}
 	return &record, nil
 }
 
 func (record *ordinaryPublicationInstallRecord) admit(
-	ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, predecessor *TrackPublication,
+	ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard,
 ) error {
 	var previousPosition *uuid.UUID
 	var previousPath *string
-	if predecessor != nil {
-		previousPosition, previousPath = &predecessor.PositionID, &predecessor.RelativePath
+	if old := record.Scope.Predecessor; old != nil {
+		previousPosition, previousPath = &old.PositionID, &old.RelativePath
 	}
 	receipt := record.Receipt
 	workspace := PublicationWorkspace{
 		ID:           uuid.MustParse(receipt.StagingName),
-		RootPath:     receipt.OutputRoot,
-		RelativePath: path.Join(path.Dir(receipt.Result.Observation.RelativePath), ".publication-delivery-"+receipt.StagingName),
+		RootPath:     record.Scope.Root,
+		RelativePath: path.Join(path.Dir(record.Scope.Target.RelativePath), ".publication-delivery-"+receipt.StagingName),
 	}
 	if err := retainPublicationWorkspacePayload(ctx, tx, guard, PublicationWorkspaceOrdinary, workspace,
 		path.Base(receipt.Result.Observation.RelativePath), receipt.Result.InstalledOwnership.Identity); err != nil {
@@ -216,13 +220,13 @@ func (record *ordinaryPublicationInstallRecord) admit(
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO publication_ordinary_install_permit
 		(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,river_attempt,
-		 claim_uuid,boot_uuid,delivery_token,relative_path,predecessor_position_id,predecessor_relative_path,receipt)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb)`,
+		 claim_uuid,boot_uuid,delivery_token,relative_path,predecessor_position_id,predecessor_relative_path,receipt,install_scope)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?::jsonb)`,
 		record.Receipt.Token, guard.OperationID, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
 		guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID,
-		guard.DeliveryToken, record.Receipt.Result.Observation.RelativePath, previousPosition, previousPath,
-		string(mustPublicationJSON(record)))
-	return err
+		guard.DeliveryToken, record.Scope.Target.RelativePath, previousPosition, previousPath,
+		string(mustPublicationJSON(record)), string(mustPublicationJSON(record.Scope)))
+	return publicationInstallEndpointAdmissionError(err)
 }
 
 func consumeOrdinaryPublicationInstall(ctx context.Context, tx bun.Tx, operationID, token uuid.UUID) error {
@@ -233,27 +237,6 @@ func consumeOrdinaryPublicationInstall(ctx context.Context, tx bun.Tx, operation
 	count, err := result.RowsAffected()
 	if err != nil || count != 1 {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
-	}
-	return nil
-}
-
-func checkOtherOrdinaryPublicationInstall(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, relativePath string, previous *TrackPublication) error {
-	var previousPosition uuid.UUID
-	var previousPath string
-	if previous != nil {
-		previousPosition, previousPath = previous.PositionID, previous.RelativePath
-	}
-	var blocked bool
-	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_ordinary_install_permit
-		WHERE epoch=? AND operation_id<>? AND (
-			position_id IN (?,?) OR predecessor_position_id IN (?,?) OR
-			relative_path IN (?,?) OR predecessor_relative_path IN (?,?)))`,
-		guard.Epoch, guard.OperationID, guard.ExpectedPositionID, previousPosition, guard.ExpectedPositionID, previousPosition,
-		relativePath, previousPath, relativePath, previousPath).Scan(ctx, &blocked); err != nil {
-		return err
-	}
-	if blocked {
-		return ErrOrdinaryPublicationInstallPending
 	}
 	return nil
 }
@@ -280,25 +263,32 @@ func validOrdinaryPublicationInstallReceipt(receipt OrdinaryPublicationInstallRe
 		(!receipt.ReplaceInspectedSourceRepublish || receipt.PreviousTarget != nil)
 }
 
-func (record *ordinaryPublicationInstallRecord) matchesPredecessor(previous *TrackPublication) bool {
+func (record *ordinaryPublicationInstallRecord) matchesPredecessor(scope publicationInstallScope) bool {
 	receipt := record.Receipt
+	previous := scope.Predecessor
+	if previous == nil {
+		return receipt.PreviousTarget == nil && receipt.PreviousOutput == nil
+	}
 	matches := func(measurement *OrdinaryPublicationFileMeasurement) bool {
-		if measurement == nil {
-			return true
-		}
-		if previous == nil || previous.RelativePath != measurement.RelativePath {
-			return false
-		}
-		var old PublicationCurrentOwnership
-		return decodeStrictJSON(previous.Ownership, &old) == nil && old.Version == PublicationCurrentOwnershipVersion &&
-			(old.Identity.SizeBytes == nil || sameOptionalInt64(old.Identity.SizeBytes, measurement.Identity.SizeBytes)) &&
-			(old.Identity.MTime == nil || sameOptionalInt64(old.Identity.MTime, measurement.Identity.MTime)) &&
-			(old.Identity.SHA256 == "" || old.Identity.SHA256 == measurement.Identity.SHA256)
+		identity := previous.Ownership.Identity
+		return measurement != nil && previous.RelativePath == measurement.RelativePath &&
+			sameOptionalInt64(identity.SizeBytes, measurement.Identity.SizeBytes) &&
+			sameOptionalInt64(identity.MTime, measurement.Identity.MTime) &&
+			identity.SHA256 == measurement.Identity.SHA256
+	}
+	if previous.RelativePath == scope.Target.RelativePath {
+		return matches(receipt.PreviousTarget) && receipt.PreviousOutput == nil
 	}
 	// Legacy source-republish inspection can authorize replacing an
-	// independently observed destination. Its CURRENT baseline is validated
-	// separately and may be the measured old output at a different path.
-	return (receipt.ReplaceInspectedSourceRepublish || matches(receipt.PreviousTarget)) && matches(receipt.PreviousOutput)
+	// independently observed destination, never skipping the old CURRENT.
+	if (receipt.PreviousTarget != nil) != receipt.ReplaceInspectedSourceRepublish {
+		return false
+	}
+	if receipt.Result.ObsoleteOutputAbsent != nil {
+		// Its exact position, generation, path and claim are validated separately.
+		return receipt.PreviousOutput == nil
+	}
+	return matches(receipt.PreviousOutput)
 }
 
 func ordinaryPublicationInstallConflict(err error) error {

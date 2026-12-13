@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/google/uuid"
@@ -60,5 +61,24 @@ func TestObsoletePublicationOutputCleanupWorkerPropagatesRunnerFailure(t *testin
 	job := &river.Job[persistence.ObsoletePublicationOutputCleanupJobArgs]{JobRow: &rivertype.JobRow{ID: 2}, Args: persistence.ObsoletePublicationOutputCleanupJobArgs{OperationID: uuid.New()}}
 	if err := worker.Work(context.Background(), job); !errors.Is(err, want) {
 		t.Fatalf("Work error = %v", err)
+	}
+}
+
+func TestObsoletePublicationOutputCleanupWorkerSnoozesPendingInstall(t *testing.T) {
+	t.Parallel()
+	for _, pending := range []error{persistence.ErrOrdinaryPublicationInstallPending, persistence.ErrPreparedPublicationInstallPending} {
+		t.Run(pending.Error(), func(t *testing.T) {
+			id := uuid.New()
+			worker := NewObsoletePublicationOutputCleanupWorker(&obsoleteCleanupRunnerSpy{err: fmt.Errorf("check native custody: %w", pending)})
+			job := &river.Job[persistence.ObsoletePublicationOutputCleanupJobArgs]{
+				JobRow: &rivertype.JobRow{ID: 1},
+				Args:   persistence.ObsoletePublicationOutputCleanupJobArgs{OperationID: id},
+			}
+			err := worker.Work(t.Context(), job)
+			var snooze *river.JobSnoozeError
+			if !errors.As(err, &snooze) || describeDeliveryCause(err).Reason != "resource_busy" {
+				t.Fatalf("pending install should snooze and retain its reason: %v", err)
+			}
+		})
 	}
 }

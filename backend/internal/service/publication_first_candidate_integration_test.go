@@ -78,13 +78,19 @@ func (runner *t11TestRunner) RunFile(ctx context.Context, request tools.FileComm
 
 func (runner *t11TestRunner) encodeCalls() int64 { return runner.calls.Load() }
 
-func runT11FirstPublication(t *testing.T, run func(*t11FirstPublication)) {
+func runT11FirstPublication(t *testing.T, run func(*t11FirstPublication), templates ...string) {
 	t.Helper()
 	var fixture *t11FirstPublication
 	testPublicationSourceExecution(t, "Track.flac", true, func(db *bun.DB, releaseID, positionID, trackID, epoch uuid.UUID, publications *LibraryPublications) {
 		ctx := context.Background()
 		manager := persistence.NewSetupManagerRepository(db)
-		registry := settings.New(persistence.NewSettingsRepository(db), nil)
+		store := persistence.NewSettingsRepository(db)
+		if len(templates) > 0 {
+			if err := store.Set(ctx, settings.PublicationPathTemplateKey, templates[0]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		registry := settings.New(store, nil)
 		output, configured, err := registry.GetOutputDirectory(ctx)
 		if err != nil || !configured {
 			t.Fatalf("read fixture output directory = %q, %v", output, err)

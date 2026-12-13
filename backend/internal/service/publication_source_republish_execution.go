@@ -163,7 +163,10 @@ func (executor *PublicationExecutor) planCurrentSourceRepublish(ctx context.Cont
 	return &persistence.CurrentSourceRepublishStart{Version: 1, Inputs: input, ToolsRoot: filepath.Clean(runtime.ToolsDirectory), Unchanged: unchanged}, nil
 }
 
-func completeUnchangedSourceRepublish(ctx context.Context, starter currentSourceRepublishStarter, guard persistence.PublicationDeliveryGuard, root sourcefs.OutputDirectory, start *persistence.CurrentSourceRepublishStart) (bool, error) {
+func (executor *PublicationExecutor) completeUnchangedSourceRepublish(ctx context.Context, starter currentSourceRepublishStarter,
+	guard persistence.PublicationDeliveryGuard, attempt *persistence.TrackPublicationAttempt, root sourcefs.OutputDirectory,
+	start *persistence.CurrentSourceRepublishStart,
+) (bool, error) {
 	witness := start.Inputs.SourceRepublish.Current
 	parent, chain, err := openExistingPublicationParent(ctx, root, witness.RelativePath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -199,7 +202,15 @@ func completeUnchangedSourceRepublish(ctx context.Context, starter currentSource
 	if !samePublicationFileIdentity(observed, witness.Ownership) {
 		return false, nil
 	}
+	release, err := executor.acquirePublicationWriter(ctx, attempt, start.Inputs, nil)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
+		return false, err
+	}
+	if err := verifySimplePublicationCandidateProof(ctx, parent, name, observed); err != nil {
 		return false, err
 	}
 	return starter.CompleteUnchangedCurrentSourceRepublish(ctx, guard, observed)

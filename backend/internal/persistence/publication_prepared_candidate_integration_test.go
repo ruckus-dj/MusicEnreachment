@@ -201,6 +201,26 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE position_source_authority SET revision=? WHERE position_id=?`, fixture.authority.Revision, fixture.position); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("ordinary predecessor overlaps prepared target", func(t *testing.T) {
+		writer := newPublicationExecutionFixtureWithDatabase(t, db, "ordinary-writer")
+		release, want := seedDestructiveConsumerPermit(t, db, writer.guard, false, publicationInstallScope{
+			Root:   candidate.OutputPath,
+			Target: publicationInstallEndpoint{PositionID: writer.guard.ExpectedPositionID, CanonicalKey: "independent.flac", RelativePath: "independent.flac"},
+			Predecessor: &publicationInstallPredecessor{
+				publicationInstallEndpoint: publicationInstallEndpoint{
+					PositionID: uuid.New(), CanonicalKey: "other-key.flac", RelativePath: candidate.Result.Observation.RelativePath,
+				},
+			},
+		})
+		defer release()
+		committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
+			calls++
+			return nil
+		})
+		if committed || calls != 0 || !errors.Is(err, want) {
+			t.Fatalf("prepared install under ordinary fence = %v, %v, callbacks=%d", committed, err, calls)
+		}
+	})
 	if _, err := db.ExecContext(ctx, `UPDATE track_publication SET initial_lyrics='{"generation":123}'::jsonb WHERE position_id=?`, fixture.position); err != nil {
 		t.Fatal(err)
 	}
@@ -210,5 +230,34 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	})
 	if err == nil || committed || calls != 0 {
 		t.Fatalf("invalid carried lyrics install = %v, %v; callbacks=%d", committed, err, calls)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE track_publication SET initial_lyrics=NULL WHERE position_id=?`, fixture.position); err != nil {
+		t.Fatal(err)
+	}
+	guard.PreparedCandidateLeaseDirectory = candidate.DirectoryName
+	nativeErr := errors.New("injected prepared native failure")
+	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(ctx context.Context) error {
+		var count int
+		err := db.NewRaw(`SELECT count(*) FROM publication_prepared_install_permit
+			WHERE operation_id=? AND install_scope->>'Root'=?
+				AND install_scope #>> '{Target,RelativePath}'=?
+				AND install_scope #>> '{Predecessor,RelativePath}'=?
+				AND install_scope #>> '{Predecessor,Generation}'=?
+				AND install_scope #>> '{Predecessor,CanonicalKey}' IS NOT NULL`,
+			guard.OperationID, candidate.OutputPath, candidate.Result.Observation.RelativePath,
+			input.AudioUpgrade.Current.RelativePath, input.AudioUpgrade.Current.Generation.String()).Scan(ctx, &count)
+		if err != nil || count != 1 {
+			t.Errorf("exact permit not durably visible during native callback: %d, %v", count, err)
+		}
+		return nativeErr
+	})
+	if committed || !errors.Is(err, nativeErr) {
+		t.Fatalf("prepared install under native failure = %v, %v", committed, err)
+	}
+	recovery := candidate.Result
+	recovery.PreparedCandidateRecovery = true
+	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, recovery, func(context.Context) error { return nil })
+	if !committed || err != nil {
+		t.Fatalf("settle exact retained prepared permit = %v, %v", committed, err)
 	}
 }

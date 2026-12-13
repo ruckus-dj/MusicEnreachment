@@ -68,19 +68,17 @@ func TestPublicationRejectsChangedSourceAfterCandidatePreparationPostgreSQL(t *t
 // No native command is needed to place a deterministic fault at this boundary.
 func afterPublicationToolsResolved(executor *PublicationExecutor, callback func()) {
 	executor.repository = &publicationToolResolutionBoundary{
-		publicationExecutorRepository:       executor.repository,
-		currentSourceRepublishStarter:       executor.repository.(currentSourceRepublishStarter),
-		ordinaryPublicationInstaller:        executor.repository.(ordinaryPublicationInstaller),
-		durableOrdinaryPublicationInstaller: executor.repository.(durableOrdinaryPublicationInstaller),
-		callback:                            callback,
+		publicationExecutorRepository: executor.repository,
+		currentSourceRepublishStarter: executor.repository.(currentSourceRepublishStarter),
+		publicationFileKeyReader:      executor.repository.(publicationFileKeyReader),
+		callback:                      callback,
 	}
 }
 
 type publicationToolResolutionBoundary struct {
 	publicationExecutorRepository
 	currentSourceRepublishStarter
-	ordinaryPublicationInstaller
-	durableOrdinaryPublicationInstaller
+	publicationFileKeyReader
 	callback  func()
 	readTools bool
 }

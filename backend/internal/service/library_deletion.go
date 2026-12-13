@@ -409,6 +409,9 @@ func (service *LibraryDeletionService) fail(ctx context.Context, guard persisten
 		SQLState: deliverydiagnostic.SQLStateOf(cause), DatabaseAction: deliverydiagnostic.DatabaseActionOf(cause),
 	}
 	switch {
+	case errors.Is(cause, persistence.ErrOrdinaryPublicationInstallPending), errors.Is(cause, persistence.ErrPreparedPublicationInstallPending):
+		safe = "A publication installation must be resolved before deletion can continue. No conflicting file was removed."
+		facts.Reason = "resource_busy"
 	case errors.Is(cause, persistence.ErrRegisteredOutputChanged), errors.Is(cause, persistence.ErrLibraryDeletionConflict):
 		safe = "The confirmed deletion scope or file changed. No conflicting file was removed."
 		facts.Reason, facts.NextStep = "inputs_changed", deliverydiagnostic.NextCheckInputs

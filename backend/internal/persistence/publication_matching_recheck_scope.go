@@ -25,6 +25,12 @@ type matchingRecheckPublicationFile struct {
 	RelativePath string
 }
 
+func (file matchingRecheckPublicationFile) installEndpoint() publicationInstallEndpoint {
+	return publicationInstallEndpoint{
+		PositionID: file.PositionID, CanonicalKey: file.CanonicalKey, RelativePath: file.RelativePath,
+	}
+}
+
 type matchingRecheckPublicationEndpoints struct {
 	Predecessor matchingRecheckPublicationFile
 	Target      matchingRecheckPublicationFile

@@ -193,6 +193,31 @@ func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID 
 			hasCommitted = true
 			continue
 		}
+		endpoints := scope.endpoints[i]
+		if lock {
+			var claims []uuid.UUID
+			if err := tx.NewRaw(`SELECT id FROM publication_namespace_claim WHERE epoch=? AND id IN (?,?)
+				ORDER BY canonical_key COLLATE "C" FOR UPDATE`,
+				epoch, endpoints.Predecessor.ClaimID, endpoints.Target.ClaimID).Scan(ctx, &claims); err != nil {
+				return scope, fmt.Errorf("lock matching recheck abandonment endpoint claims: %w", err)
+			}
+			claimCount := 2
+			if member.SamePath {
+				claimCount = 1
+			}
+			if len(claims) != claimCount {
+				return scope, ErrPublicationAdmissionConflict
+			}
+		}
+		// Native verification is read-only, but abandonment releases the
+		// unfinished member's namespace and attempt authority. Do not exempt
+		// even that member's own permit: it first needs install recovery.
+		if err := checkPublicationInstallEndpointConflictsTx(
+			ctx, tx, epoch, uuid.Nil,
+			endpoints.Predecessor.installEndpoint(), endpoints.Target.installEndpoint(),
+		); err != nil {
+			return scope, fmt.Errorf("check matching recheck abandonment native install custody: %w", err)
+		}
 		var current TrackPublication
 		predecessor := tx.NewSelect().Model(&current).Where("position_id=?", witness.PositionID)
 		if lock {
@@ -274,13 +299,6 @@ type matchingRecheckAbandonmentDelivery struct {
 
 func readMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, member publicationMatchingRecheckMember, lock bool) (matchingRecheckAbandonmentDelivery, error) {
 	var delivery matchingRecheckAbandonmentDelivery
-	var pending bool
-	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_ordinary_install_permit WHERE operation_id=?)`, member.OperationID).Scan(ctx, &pending); err != nil {
-		return delivery, err
-	}
-	if pending {
-		return delivery, ErrOrdinaryPublicationInstallPending
-	}
 	var operation Operation
 	attemptQuery := tx.NewSelect().Model(&delivery.Attempt).Where("operation_id=?", member.OperationID)
 	operationQuery := tx.NewSelect().Model(&operation).Where("id=?", member.OperationID)

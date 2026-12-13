@@ -1540,17 +1540,21 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 			}
 			return err
 		}
-		if err := validateLibraryDeletionFrozenScope(ctx, tx, snapshot, epoch); err != nil {
-			return err
+		scopeErr := validateLibraryDeletionFrozenScope(ctx, tx, snapshot, epoch)
+		if scopeErr != nil && !errors.Is(scopeErr, ErrLibraryDeletionBlocked) {
+			return scopeErr
 		}
 		if !slices.Contains(snapshot.Scope.PublicationIDs, positionID) {
 			return ErrLibraryDeletionConflict
 		}
 		witness, hasWitness := libraryDeletionWitness(snapshot, positionID)
 		if !hasWitness {
-			return nil
+			return scopeErr
 		}
 		if !slices.Contains(snapshot.ResidualPublicationIDs, positionID) {
+			if scopeErr != nil {
+				return scopeErr
+			}
 			var exists bool
 			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE position_id=?)`, positionID).Scan(ctx, &exists); err != nil {
 				return fmt.Errorf("settle library deletion publication: verify prior settlement: %w", err)
@@ -1575,19 +1579,6 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 		if current.Epoch != epoch || !frozen.matchesCurrent(current) {
 			return ErrLibraryDeletionConflict
 		}
-		// In a cross-position install, the CURRENT row at this path still
-		// belongs to the predecessor until Finish. A SQL delete fence alone
-		// would be too late: the native removal callback runs first.
-		var nativeInstallPending bool
-		if err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM publication_ordinary_install_permit WHERE epoch=?
-			AND (position_id=? OR predecessor_position_id=? OR relative_path=? OR predecessor_relative_path=?)
-		)`, current.Epoch, current.PositionID, current.PositionID, current.RelativePath, current.RelativePath).Scan(ctx, &nativeInstallPending); err != nil {
-			return fmt.Errorf("settle library deletion publication: check native install permit: %w", err)
-		}
-		if nativeInstallPending {
-			return ErrOrdinaryPublicationInstallPending
-		}
 		if err := validateLibraryDeletionPositionAuthority(ctx, tx, current); err != nil {
 			return err
 		}
@@ -1598,8 +1589,9 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 			ID           uuid.UUID
 			NodeKind     string
 			RelativePath string
+			CanonicalKey string
 		}
-		if err := tx.NewRaw(`SELECT c.id,c.node_kind,c.relative_path FROM publication_namespace_claim c
+		if err := tx.NewRaw(`SELECT c.id,c.node_kind,c.relative_path,c.canonical_key FROM publication_namespace_claim c
 			JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
 			WHERE r.position_id=? AND r.generation=? AND c.epoch=? AND (
 				(c.node_kind='file' AND c.owner_position_id=?)
@@ -1609,14 +1601,29 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 		}
 		targetClaimIDs := make([]uuid.UUID, 0, len(claims))
 		var fileClaims int
+		var canonicalKey string
 		for _, claim := range claims {
 			targetClaimIDs = append(targetClaimIDs, claim.ID)
 			if claim.NodeKind == "file" && claim.RelativePath == current.RelativePath {
 				fileClaims++
+				canonicalKey = claim.CanonicalKey
 			}
 		}
 		if fileClaims != 1 {
 			return ErrLibraryDeletionConflict
+		}
+		// A durable installer can already have changed the bytes while CURRENT
+		// still names the predecessor. Check custody before the native removal.
+		if err := checkPublicationInstallEndpointConflictsTx(
+			ctx, tx, epoch, uuid.Nil,
+			publicationInstallEndpoint{PositionID: positionID, CanonicalKey: canonicalKey, RelativePath: current.RelativePath},
+		); err != nil {
+			return fmt.Errorf("settle library deletion publication: check native install custody: %w", err)
+		}
+		// If custody is the blocker, report it rather than the generic scope
+		// blocker (for example, the installer's still-live publication attempt).
+		if scopeErr != nil {
+			return scopeErr
 		}
 		if err := removeOriginal(ctx, append(json.RawMessage(nil), witness...)); err != nil {
 			return fmt.Errorf("settle library deletion publication: remove original output: %w", err)

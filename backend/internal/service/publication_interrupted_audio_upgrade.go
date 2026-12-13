@@ -173,6 +173,11 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 		return false, err
 	}
+	releaseWriter, err := executor.acquirePublicationWriter(ctx, attempt, input, nil)
+	if err != nil {
+		return false, err
+	}
+	defer releaseWriter()
 	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
 		return false, err
 	}

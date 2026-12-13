@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"time"
 
@@ -78,38 +79,9 @@ func (repository *SetupManagerRepository) CommitPublicationResult(ctx context.Co
 	return committed && err == nil, err
 }
 
-// InstallOrdinaryPublicationResult settles a prevalidated candidate and its
-// native rename under the same database fences. The callback must only perform
-// short filesystem operations; it must not use the repository.
-func (repository *SetupManagerRepository) InstallOrdinaryPublicationResult(
-	ctx context.Context,
-	guard PublicationDeliveryGuard,
-	input PublicationInputs,
-	result PublicationResult,
-	replaceInspectedSourceRepublish bool,
-	install func(context.Context) error,
-) (bool, error) {
-	if install == nil || result.PreparedCandidateRecovery || result.RecordedNativeRecovery {
-		return false, ErrPublicationAdmissionConflict
-	}
-	var committed bool
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		var err error
-		committed, err = repository.settlePublicationResultTx(ctx, tx, guard, result, nil, &ordinaryPublicationInstall{
-			input: input, replaceInspectedSourceRepublish: replaceInspectedSourceRepublish, install: install,
-		})
-		if err == nil && !committed {
-			return ErrPublicationAdmissionConflict
-		}
-		return err
-	})
-	return committed && err == nil, err
-}
-
 type ordinaryPublicationInstall struct {
 	input                           PublicationInputs
 	replaceInspectedSourceRepublish bool
-	install                         func(context.Context) error
 	begin                           bool
 	finishToken                     uuid.UUID
 	record                          *ordinaryPublicationInstallRecord
@@ -374,7 +346,8 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				!sameJSONValue(mustPublicationJSON(result.InstalledOwnership.Identity), mustPublicationJSON(attempt.SourceRepublishStart.Candidate))) {
 			return errors.New("commit publication result: source-republish candidate does not match installation evidence")
 		}
-		if observation.QualityPolicyVersion != input.QualityPolicyVersion || !publicationResultPathMatches(attempt.NamespaceManifest, observation.RelativePath) {
+		target, targetErr := publicationResultFileNode(attempt.NamespaceManifest, observation.RelativePath)
+		if observation.QualityPolicyVersion != input.QualityPolicyVersion || targetErr != nil {
 			if sourceRepublish {
 				return errors.New("commit publication result: source-republish observation does not match its frozen policy or namespace")
 			}
@@ -558,11 +531,63 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		if matchingPredecessor != nil {
 			predecessor = matchingPredecessor
 		}
-		if err := checkOtherOrdinaryPublicationInstall(ctx, tx, guard, observation.RelativePath, predecessor); err != nil {
+		endpoint := publicationInstallEndpoint{PositionID: attempt.PositionID, CanonicalKey: target.CanonicalKey, RelativePath: target.RelativePath}
+		endpoints := []publicationInstallEndpoint{endpoint}
+		var scope publicationInstallScope
+		var ownPermit uuid.UUID
+		if ordinary != nil || prepared != nil {
+			var root string
+			if ordinary != nil {
+				root = ordinary.record.Receipt.OutputRoot
+			} else {
+				root = attempt.PreparedCandidate.OutputPath
+			}
+			scope, err = loadPublicationInstallScope(ctx, tx, attempt, endpoint, input, predecessor, root)
+			if err != nil {
+				return err
+			}
+			if scope.Predecessor != nil {
+				endpoints = append(endpoints, scope.Predecessor.publicationInstallEndpoint)
+			}
+			if orderedOrdinaryInstall || prepared != nil && prepared.existing {
+				ownPermit = attempt.OperationID
+			}
+		} else if predecessor != nil {
+			old := publicationInstallPredecessor{
+				publicationInstallEndpoint: publicationInstallEndpoint{
+					PositionID: predecessor.PositionID, RelativePath: predecessor.RelativePath,
+				},
+			}
+			if err := lockPublicationInstallPredecessorClaim(ctx, tx, predecessor, &old); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			endpoints = append(endpoints, old.publicationInstallEndpoint)
+		}
+		if err := checkPublicationInstallEndpointConflictsTx(ctx, tx, attempt.Epoch, ownPermit, endpoints...); err != nil {
 			return err
 		}
-		if ordinary != nil && ordinary.record != nil && !ordinary.record.matchesPredecessor(predecessor) {
-			return ErrPublicationAdmissionConflict
+		if ordinary != nil {
+			if !ordinary.record.matchesPredecessor(scope) {
+				return ErrPublicationAdmissionConflict
+			}
+			if orderedOrdinaryInstall && !sameJSONValue(mustPublicationJSON(ordinary.record.Scope), mustPublicationJSON(scope)) {
+				return ErrOrdinaryPublicationInstallPending
+			}
+		}
+		if prepared != nil {
+			if err := prepared.checkScope(ctx, tx, attempt.OperationID, scope); err != nil {
+				return err
+			}
+		}
+		if scope.Predecessor != nil {
+			if absent := result.ObsoleteOutputAbsent; absent != nil && absent.NamespaceClaimID != scope.Predecessor.ClaimID {
+				return ErrPublicationAdmissionConflict
+			}
+			if cleanup := result.ObsoleteOutputCleanup; cleanup != nil &&
+				(cleanup.NamespaceClaimID != scope.Predecessor.ClaimID ||
+					cleanup.NativePath != filepath.Join(scope.Root, filepath.FromSlash(scope.Predecessor.RelativePath))) {
+				return ErrPublicationAdmissionConflict
+			}
 		}
 		pathChanged := previous != nil && previous.RelativePath != observation.RelativePath
 		if result.ObsoleteOutputAbsent != nil {
@@ -772,7 +797,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		// Complete database validation before crossing the filesystem boundary.
 		// A mismatched receipt or invalid metadata must not attempt a rename.
 		if prepared != nil && prepared.begin {
-			if err := prepared.admit(ctx, tx, guard, attempt, result); err != nil {
+			if err := prepared.admit(ctx, tx, guard, attempt, result, scope); err != nil {
 				return err
 			}
 			committed = true // only the permit is written in Begin
@@ -788,7 +813,8 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				}
 			}
 			ordinary.record.SourceLyrics, ordinary.record.SourceCover = sourceLyricsProjection, sourceCoverProjection
-			if err := ordinary.record.admit(ctx, tx, guard, predecessor); err != nil {
+			ordinary.record.Scope = scope
+			if err := ordinary.record.admit(ctx, tx, guard); err != nil {
 				return err
 			}
 			committed = true
@@ -800,9 +826,10 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			if err := consumeOrdinaryPublicationInstall(ctx, tx, guard.OperationID, ordinary.finishToken); err != nil {
 				return err
 			}
-		} else if ordinary != nil {
-			if err := ordinary.install(ctx); err != nil {
-				return fmt.Errorf("commit publication result: native ordinary install: %w", err)
+		} else if prepared != nil {
+			// Its CURRENT fence must also come down before the projection write.
+			if err := prepared.consume(ctx, tx, attempt.OperationID); err != nil {
+				return err
 			}
 		}
 		publication.ValidatedAt = time.Now().UTC()
@@ -942,11 +969,6 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		}
 		if _, err := tx.NewRaw(`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=?`, guard.OperationID, guard.ApplicationAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: delete delivery claim: %w", err)
-		}
-		if prepared != nil {
-			if err := prepared.consume(ctx, tx, attempt.OperationID); err != nil {
-				return err
-			}
 		}
 		if _, err := tx.NewRaw(`DELETE FROM track_publication_attempt WHERE operation_id=?`, attempt.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: consume attempt: %w", err)
@@ -1107,19 +1129,31 @@ func samePublicationCoverOutcome(a, b PublicationCoverOutcome) bool {
 }
 
 func publicationResultPathMatches(raw json.RawMessage, resultPath string) bool {
+	_, err := publicationResultFileNode(raw, resultPath)
+	return err == nil
+}
+
+func publicationResultFileNode(raw json.RawMessage, resultPath string) (PublicationNamespaceNode, error) {
 	var manifest struct {
 		Version int                        `json:"version"`
 		Nodes   []PublicationNamespaceNode `json:"nodes"`
 	}
 	if decodeStrictJSON(raw, &manifest) != nil || manifest.Version != 1 || len(manifest.Nodes) == 0 {
-		return false
+		return PublicationNamespaceNode{}, ErrPublicationAdmissionConflict
 	}
+	var target *PublicationNamespaceNode
 	for _, node := range manifest.Nodes {
 		if node.NodeKind == "file" && node.RelativePath == resultPath {
-			return true
+			if target != nil {
+				return PublicationNamespaceNode{}, ErrPublicationAdmissionConflict
+			}
+			target = &node
 		}
 	}
-	return false
+	if target == nil {
+		return PublicationNamespaceNode{}, ErrPublicationAdmissionConflict
+	}
+	return *target, nil
 }
 
 func manualLyricsResultCurrent(ctx context.Context, tx bun.Tx, positionID uuid.UUID, manual PublicationManualLyricsInput, current TrackPublication) bool {

@@ -43,6 +43,7 @@ type PublicationExecutor struct {
 }
 
 type publicationExecutorRepository interface {
+	durableOrdinaryPublicationInstaller
 	publicationPinnedToolsRepository
 	publicationWorkspaceCheckpoints
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
@@ -129,12 +130,9 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 	}
 	commands := newSimplePublicationTrackingRunner(executor.commands)
-	var releaseResources, releaseWriter func()
+	var releaseResources func()
 	defer func() {
 		if !commands.QuiescenceUnknown() {
-			if releaseWriter != nil {
-				releaseWriter()
-			}
 			if releaseResources != nil {
 				releaseResources()
 			}
@@ -255,13 +253,15 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	var preparedWork *publicationStagingCandidate
 	var ordinaryWork *simplePublicationStaging
 	var ordinaryReceipt *persistence.OrdinaryPublicationInstallReceipt
-	ordinaryInstaller, _ := executor.repository.(durableOrdinaryPublicationInstaller)
-	if !prepare && attempt.PreparedCandidate == nil && ordinaryInstaller != nil {
-		ordinaryReceipt, err = ordinaryInstaller.PendingOrdinaryPublicationInstall(ctx, guard)
+	if !prepare && attempt.PreparedCandidate == nil {
+		ordinaryReceipt, err = executor.repository.PendingOrdinaryPublicationInstall(ctx, guard)
 		if err != nil {
 			return err
 		}
 		if ordinaryReceipt != nil {
+			// Pin the private marker before acquiring the durable claim. Native
+			// candidate/target evidence is inspected only after taking the
+			// writer keys below; matching predecessor authority needs the claim.
 			ordinaryWork, err = openOrdinaryInstallRecovery(ctx, root, outputPath, ordinaryReceipt)
 			if err != nil {
 				if errors.Is(err, errSimplePublicationStagingBusy) {
@@ -309,7 +309,42 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 	}()
 	if ordinaryWork != nil {
-		settled, err := recoverOrdinaryInstall(ctx, ordinaryInstaller, guard, ordinaryWork, ordinaryReceipt)
+		// The receipt belongs to the started execution, not necessarily the
+		// original confirmation (notably for current-read republish). This
+		// delivery may have read the attempt before the native writer returned.
+		attempt, err = executor.repository.ReadPublicationAttempt(ctx, operationID)
+		if err != nil || attempt == nil || attempt.PositionID != guard.ExpectedPositionID ||
+			attempt.Epoch != guard.Epoch || attempt.CandidateGeneration != guard.CandidateGeneration {
+			return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+		}
+		switch {
+		case attempt.ExecutionStart != nil:
+			input = attempt.ExecutionStart.Inputs
+		case attempt.ManualRewriteStart != nil:
+			input = attempt.ManualRewriteStart.Inputs
+		case attempt.SourceRepublishStart != nil:
+			input = attempt.SourceRepublishStart.Inputs
+		}
+		move, err := executor.readPublicationMatchingMove(ctx, attempt, input, guard)
+		if err != nil {
+			return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+		}
+		release, err := executor.acquirePublicationWriter(ctx, attempt, input, move)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := executor.verifyPublicationWriterSnapshot(ctx, guard, attempt, root, outputPath); err != nil {
+			return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+		}
+		liveMove, err := executor.readPublicationMatchingMove(ctx, attempt, input, guard)
+		if err != nil || !sameMatchingMoveWriterWitness(move, liveMove) {
+			return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+		}
+		if err := verifyOrdinaryRecoveryPaths(attempt, input, move, ordinaryReceipt); err != nil {
+			return err
+		}
+		settled, err := recoverOrdinaryInstall(ctx, executor.repository, guard, ordinaryWork, ordinaryReceipt)
 		if err != nil || settled {
 			return err
 		}
@@ -425,27 +460,22 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 			defer func() { stop(resultErr) }()
 			return executor.prepareFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root, commands)
 		}
-		releaseWriter, err = executor.acquirePublicationWriter(ctx, attempt, input, nil)
+		releaseWriter, err := executor.acquirePublicationWriter(ctx, attempt, input, nil)
 		if err != nil {
+			return err
+		}
+		defer releaseWriter()
+		if err := executor.verifyPublicationWriterSnapshot(ctx, guard, attempt, root, outputPath); err != nil {
 			return err
 		}
 		stop := provideractivity.ObserveExecution(ctx, provideractivity.StageInstallingFile)
 		defer func() { stop(resultErr) }()
-		return executor.installFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root, preparedWork)
+		return executor.installFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root, preparedWork, releaseWriter)
 	}
 	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 		return errors.New("provider-tag refresh requires a prepared publication candidate")
 	}
-	var matchingMove *persistence.MatchingRecheckPublicationMoveInput
-	if reader, ok := executor.repository.(interface {
-		ReadMatchingRecheckPublicationMoveInput(context.Context, persistence.PublicationDeliveryGuard) (*persistence.MatchingRecheckPublicationMoveInput, error)
-	}); ok && input.Audio != nil && attempt.ExpectedGeneration == nil {
-		matchingMove, err = reader.ReadMatchingRecheckPublicationMoveInput(ctx, guard)
-		if err != nil {
-			return err
-		}
-	}
-	releaseWriter, err = executor.acquirePublicationWriter(ctx, attempt, input, matchingMove)
+	matchingMove, err := executor.readPublicationMatchingMove(ctx, attempt, input, guard)
 	if err != nil {
 		return err
 	}
@@ -496,7 +526,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 		input = start.Inputs
 		if start.Unchanged && authorizedObservedSourceRepublishTarget.SHA256 == "" {
-			completed, err := completeUnchangedSourceRepublish(ctx, starter, guard, root, start)
+			completed, err := executor.completeUnchangedSourceRepublish(ctx, starter, guard, attempt, root, start)
 			if err != nil || completed {
 				return err
 			}
@@ -521,9 +551,25 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		if ready, err := startCurrentExecution(); err != nil || !ready {
 			return err
 		}
+		if matchingMove != nil {
+			matchingMove, err = executor.readPublicationMatchingMove(ctx, attempt, input, guard)
+			if err != nil || matchingMove == nil {
+				return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+			}
+		}
 	}
-	allowSourceRepublishReprepare := claim == persistence.PublicationDeliveryReprepare || guard.ApplicationAttempt > 1
-	return executor.executeSimplePublication(ctx, attempt, input, guard, outputPath, root, commands, allowSourceRepublishReprepare, authorizedObservedSourceRepublishTarget, matchingMove, retryMatchingMove)
+	return executor.executeSimplePublication(ctx, attempt, input, guard, outputPath, root, commands, authorizedObservedSourceRepublishTarget, matchingMove, retryMatchingMove)
+}
+
+func (executor *PublicationExecutor) readPublicationMatchingMove(ctx context.Context, attempt *persistence.TrackPublicationAttempt,
+	input persistence.PublicationInputs, guard persistence.PublicationDeliveryGuard,
+) (*persistence.MatchingRecheckPublicationMoveInput, error) {
+	if reader, ok := executor.repository.(interface {
+		ReadMatchingRecheckPublicationMoveInput(context.Context, persistence.PublicationDeliveryGuard) (*persistence.MatchingRecheckPublicationMoveInput, error)
+	}); ok && input.Audio != nil && attempt.ExpectedGeneration == nil {
+		return reader.ReadMatchingRecheckPublicationMoveInput(ctx, guard)
+	}
+	return nil, nil
 }
 
 func projectCurrentMatchingMove(snapshot *persistence.LibraryFirstPublicationContext, source persistence.FirstPublicationSource,
