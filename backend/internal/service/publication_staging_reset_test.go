@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -18,7 +19,7 @@ func TestRetiredPublicationStagingRemovesOnlyRecordedDirectory(t *testing.T) {
 	receipts := publicationStagingReceipts{}
 	reserve := func() *publicationStagingCandidate {
 		t.Helper()
-		work, err := staging.reserve(ctx, receipts)
+		work, err := staging.reserve(ctx, receipts, uuid.NewString())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,7 +100,7 @@ func TestRetiredPublicationStagingPreservesAmbiguousPaths(t *testing.T) {
 			t.Parallel()
 			staging := testPublicationStaging(t)
 			receipts := publicationStagingReceipts{}
-			work, err := staging.reserve(t.Context(), receipts)
+			work, err := staging.reserve(t.Context(), receipts, uuid.NewString())
 			if err != nil {
 				t.Fatal(err)
 			}

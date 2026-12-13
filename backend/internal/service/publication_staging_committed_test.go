@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func TestSweepCommittedPublication(t *testing.T) {
@@ -15,7 +17,7 @@ func TestSweepCommittedPublication(t *testing.T) {
 			staging := testPublicationStaging(t)
 			ctx := t.Context()
 			receipts := publicationStagingReceipts{}
-			work, err := staging.reserve(ctx, receipts)
+			work, err := staging.reserve(ctx, receipts, uuid.NewString())
 			if err != nil {
 				t.Fatal(err)
 			}

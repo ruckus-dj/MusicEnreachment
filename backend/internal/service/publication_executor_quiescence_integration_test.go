@@ -148,6 +148,13 @@ func newQuiescenceExecutorFixture(t *testing.T, commands PublicationCommandRunne
 		return selections, installation, toolsRoot, true, nil
 	}
 	repository.checkDelivery = func(_ context.Context, _ persistence.PublicationDeliveryGuard) (bool, error) { return true, nil }
+	repository.registerWorkspace = func(_ context.Context, _ persistence.PublicationDeliveryGuard, kind persistence.PublicationWorkspaceKind, root string) (persistence.PublicationWorkspace, error) {
+		if kind != persistence.PublicationWorkspaceOrdinary || root != output {
+			return persistence.PublicationWorkspace{}, errUnexpectedPublicationRepositoryCall
+		}
+		id := uuid.New()
+		return persistence.PublicationWorkspace{ID: id, RootPath: output, RelativePath: simplePublicationStagingPrefix + id.String()}, nil
+	}
 	coordinator := publication.NewCoordinator()
 	executor := newPublicationExecutor(repository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, coordinator, uuid.New(), commands)
 	return quiescenceExecutorFixture{executor: executor, repository: repository, operationID: operationID, riverJobID: riverJobID, positionID: positionID, outputPath: output}

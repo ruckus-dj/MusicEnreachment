@@ -27,9 +27,17 @@ type scriptedPublicationExecutorRepository struct {
 	commit                      func(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationResult) (bool, error)
 	publicationToolsForDelivery func(context.Context, persistence.PublicationDeliveryGuard) ([]persistence.SourceAnalysisToolSelection, *persistence.ToolInstallation, string, bool, error)
 	checkDelivery               func(context.Context, persistence.PublicationDeliveryGuard) (bool, error)
+	registerWorkspace           func(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationWorkspaceKind, string) (persistence.PublicationWorkspace, error)
 }
 
 var errUnexpectedPublicationRepositoryCall = errors.New("unexpected publication repository call")
+
+func (repository *scriptedPublicationExecutorRepository) RegisterPublicationWorkspace(ctx context.Context, guard persistence.PublicationDeliveryGuard, kind persistence.PublicationWorkspaceKind, root string) (persistence.PublicationWorkspace, error) {
+	if repository.registerWorkspace == nil {
+		return persistence.PublicationWorkspace{}, errUnexpectedPublicationRepositoryCall
+	}
+	return repository.registerWorkspace(ctx, guard, kind, root)
+}
 
 var _ publicationExecutorRepository = (*scriptedPublicationExecutorRepository)(nil)
 

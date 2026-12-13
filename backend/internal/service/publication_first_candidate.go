@@ -103,15 +103,12 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if err != nil {
 		return err
 	}
-	staging, err := openPublicationStaging(ctx, root, outputPath, true)
+	work, err := executor.allocatePreparedPublicationStaging(ctx, guard, store, root, outputPath)
 	if err != nil {
 		return err
 	}
+	staging := work.staging
 	defer func() { resultErr = errors.Join(resultErr, staging.close()) }()
-	work, err := staging.reserve(ctx, store)
-	if err != nil {
-		return err
-	}
 	defer func() {
 		resultErr = errors.Join(resultErr, work.dir.Close())
 		if commands.QuiescenceUnknown() {

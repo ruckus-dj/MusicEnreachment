@@ -206,7 +206,7 @@ type stagedArtifactRepository struct {
 	forgetCalls        int
 }
 
-func (repository *stagedArtifactRepository) Acquire(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence) (*persistence.SourceAnalysisArtifact, error) {
+func (repository *stagedArtifactRepository) Acquire(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence, _ string) (*persistence.SourceAnalysisArtifact, error) {
 	artifact := &persistence.SourceAnalysisArtifact{
 		ID: id, WorkID: repository.workID,
 		RelativeOutputPath: sourcefs.StagedArtifactPath(repository.rootID, repository.workID, id, repository.sourceRelativePath),

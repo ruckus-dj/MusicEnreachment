@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 )
@@ -24,7 +25,7 @@ func TestPublicationStagingPreservesWritersAndReceipts(t *testing.T) {
 	staging := testPublicationStaging(t)
 	receipts := publicationStagingReceipts{}
 	ctx := t.Context()
-	work, err := staging.reserve(ctx, receipts)
+	work, err := staging.reserve(ctx, receipts, uuid.NewString())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestPublicationStagingSnoozesAtCapacity(t *testing.T) {
 				maximum = publicationStagingByteBudget / publicationStagingReservation
 			}
 			for i := 0; i < maximum; i++ {
-				work, err := staging.reserve(ctx, receipts)
+				work, err := staging.reserve(ctx, receipts, uuid.NewString())
 				if err != nil {
 					t.Fatalf("reserve %d: %v", i, err)
 				}
@@ -94,7 +95,7 @@ func TestPublicationStagingSnoozesAtCapacity(t *testing.T) {
 					t.Cleanup(func() { _ = work.lease.Close() })
 				}
 			}
-			work, err := staging.reserve(ctx, receipts)
+			work, err := staging.reserve(ctx, receipts, uuid.NewString())
 			var snooze *river.JobSnoozeError
 			if work != nil || !errors.As(err, &snooze) {
 				t.Fatalf("reservation beyond capacity = %v, %v; want a snooze without reserving", work, err)

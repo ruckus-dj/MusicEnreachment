@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 const (
@@ -154,7 +155,32 @@ func (work *publicationStagingCandidate) verify(ctx context.Context) error {
 	return work.staging.dir.VerifyChild(ctx, work.name)
 }
 
-func (staging *publicationStaging) reserve(ctx context.Context, store publicationStagingStore) (_ *publicationStagingCandidate, resultErr error) {
+func (executor *PublicationExecutor) allocatePreparedPublicationStaging(
+	ctx context.Context,
+	guard persistence.PublicationDeliveryGuard,
+	store publicationStagingStore,
+	root sourcefs.OutputDirectory,
+	outputPath string,
+) (*publicationStagingCandidate, error) {
+	name, err := executor.registerPublicationWorkspace(ctx, guard, persistence.PublicationWorkspacePrepared, outputPath, "")
+	if err != nil {
+		return nil, err
+	}
+	staging, err := openPublicationStaging(ctx, root, outputPath, true)
+	if err != nil {
+		return nil, err
+	}
+	work, err := staging.reserve(ctx, store, name)
+	if err != nil {
+		return nil, errors.Join(err, staging.close())
+	}
+	return work, nil
+}
+
+func (staging *publicationStaging) reserve(ctx context.Context, store publicationStagingStore, name string) (_ *publicationStagingCandidate, resultErr error) {
+	if !validPublicationStagingName(name) {
+		return nil, errors.New("publication staging directory name is invalid")
+	}
 	if err := staging.verify(ctx); err != nil {
 		return nil, err
 	}
@@ -173,7 +199,6 @@ func (staging *publicationStaging) reserve(ctx context.Context, store publicatio
 	if count >= publicationStagingMaxDirs || reserved > publicationStagingByteBudget-publicationStagingReservation {
 		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(5*time.Second))
 	}
-	name := uuid.NewString()
 	dir, err := staging.dir.CreateDirExclusive(ctx, name)
 	if err != nil {
 		return nil, err

@@ -74,12 +74,15 @@ func (repository *SourceAnalysisArtifactRepository) ListRetained(ctx context.Con
 
 // BindRetained assigns a ready retained artifact to the exact current staged
 // delivery. A stale borrower can be replaced; a live owner is never stolen.
-func (repository *SourceAnalysisArtifactRepository) BindRetained(ctx context.Context, artifactID uuid.UUID, fence SourceAnalysisArtifactFence) (*SourceAnalysisArtifact, error) {
+func (repository *SourceAnalysisArtifactRepository) BindRetained(ctx context.Context, artifactID uuid.UUID, fence SourceAnalysisArtifactFence, expectedWorkDirectory string) (*SourceAnalysisArtifact, error) {
 	if artifactID == uuid.Nil || !validSourceAnalysisArtifactFence(fence) {
 		return nil, fmt.Errorf("bind retained source analysis artifact: valid artifact and delivery fence are required")
 	}
 	var artifact *SourceAnalysisArtifact
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := lockExpectedArtifactWorkDirectory(ctx, tx, expectedWorkDirectory); err != nil {
+			return fmt.Errorf("bind retained source analysis artifact: %w", err)
+		}
 		work, root, location, operation, err := lockSourceAnalysisArtifactOwner(ctx, tx, fence)
 		if err != nil {
 			return fmt.Errorf("bind retained source analysis artifact: %w", err)

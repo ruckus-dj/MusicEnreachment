@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -56,7 +57,7 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 			ctx := t.Context()
 			staging := testPublicationStaging(t)
 			output := filepath.Dir(filepath.Dir(staging.absolute))
-			work, err := staging.reserve(ctx, publicationStagingReceipts{})
+			work, err := staging.reserve(ctx, publicationStagingReceipts{}, uuid.NewString())
 			if err != nil {
 				t.Fatal(err)
 			}

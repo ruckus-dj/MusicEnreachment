@@ -25,8 +25,9 @@ const ordinaryPublicationInstallMigration = "20261212000600"
 const genreCatalogRefreshLifecycleMigration = "20261212000700"
 const operationDeliveryDiagnosticMigration = "20261213000100"
 const sourceAnalysisArtifactVersionMigration = "20261213000200"
+const publicationWorkspaceMigration = "20261213000300"
 
-var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration, operationDeliveryDiagnosticMigration, sourceAnalysisArtifactVersionMigration}
+var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration, operationDeliveryDiagnosticMigration, sourceAnalysisArtifactVersionMigration, publicationWorkspaceMigration}
 
 func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	t.Parallel()
@@ -63,7 +64,7 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
 	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request",
 		"automatic_publication_outcome", "publication_automatic_album_position", "matching_local_recheck_handoff", "library_artwork_delivery",
-		"operation_delivery_diagnostic"} {
+		"operation_delivery_diagnostic", "publication_workspace"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after rollback", table)
 		}
@@ -392,6 +393,9 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	t.Helper()
 	if relationName(t, database, "operation_delivery_diagnostic") == nil {
 		t.Fatal("operation delivery diagnostic table missing after migration")
+	}
+	if relationName(t, database, "publication_workspace") == nil {
+		t.Fatal("publication workspace table missing after migration")
 	}
 	var nativeColumns, nativeConstraints, identityColumns, identityConstraints, positionMetadataColumns, artistMetadataRevision, artistMetadataConstraint, coverObserved, coverConstraint, sourceMetadataReference, coverPreparationDiagnostic, publicationResumeMode, publicationResumeModeConstraint, publicationPreparedLyricsColumns int
 	var deletionShape, deletionTargetShape, manualReceiptOriginalRelease, manualReceiptRetirementShape, artistCatalogVisibility, artistDeletionScopeShape int

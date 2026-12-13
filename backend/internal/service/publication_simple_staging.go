@@ -53,9 +53,33 @@ type simplePublicationInspection struct {
 	files map[string]fs.FileInfo
 }
 
-func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string) (_ *simplePublicationStaging, resultErr error) {
+func (executor *PublicationExecutor) allocateSimplePublicationStaging(
+	ctx context.Context,
+	guard persistence.PublicationDeliveryGuard,
+	root sourcefs.OutputDirectory,
+	outputRoot, targetRelative string,
+	nodes []persistence.PublicationNamespaceNode,
+) (*simplePublicationStaging, error) {
+	name, err := executor.registerPublicationWorkspace(ctx, guard, persistence.PublicationWorkspaceOrdinary, outputRoot, targetRelative)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := openPublicationTargetParent(ctx, root, targetRelative, nodes)
+	if err != nil {
+		return nil, fmt.Errorf("open publication destination parent: %w", err)
+	}
+	if parent != root {
+		defer func() { _ = parent.Close() }()
+	}
+	return createSimplePublicationStaging(ctx, root, outputRoot, targetRelative, name)
+}
+
+func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative, workspaceName string) (_ *simplePublicationStaging, resultErr error) {
+	if !validSimplePublicationStagingName(workspaceName) {
+		return nil, errors.New("invalid publication delivery staging directory name")
+	}
 	work, err := pinSimplePublicationStagingParent(ctx, root, outputRoot, targetRelative, simplePublicationStagingLocator{
-		DirectoryName: simplePublicationStagingPrefix + uuid.NewString(),
+		DirectoryName: workspaceName,
 		LeaseToken:    uuid.New(),
 	})
 	if err != nil {
@@ -127,9 +151,13 @@ func stagingCleanupFailure(err error, action deliverydiagnostic.Action) error {
 	})
 }
 
+func validSimplePublicationStagingName(name string) bool {
+	id, hasPrefix := strings.CutPrefix(name, simplePublicationStagingPrefix)
+	return hasPrefix && validPublicationStagingName(id)
+}
+
 func openSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string, locator simplePublicationStagingLocator) (_ *simplePublicationStaging, resultErr error) {
-	name, hasPrefix := strings.CutPrefix(locator.DirectoryName, simplePublicationStagingPrefix)
-	if !hasPrefix || !validPublicationStagingName(name) || locator.LeaseToken == uuid.Nil || !locator.LeaseVersion.Valid() {
+	if !validSimplePublicationStagingName(locator.DirectoryName) || locator.LeaseToken == uuid.Nil || !locator.LeaseVersion.Valid() {
 		return nil, errors.New("invalid publication delivery staging locator")
 	}
 	work, err := pinSimplePublicationStagingParent(ctx, root, outputRoot, targetRelative, locator)

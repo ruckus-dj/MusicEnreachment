@@ -72,7 +72,7 @@ func prepareArtifactRetirement(t *testing.T, database *bun.DB) artifactRetiremen
 	}
 	artifacts := persistence.NewSourceAnalysisArtifactRepository(database)
 	artifactID := uuid.New()
-	artifact, err := artifacts.Acquire(ctx, artifactID, fence)
+	artifact, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory)
 	if err != nil {
 		t.Fatalf("acquire staged artifact: %v", err)
 	}

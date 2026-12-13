@@ -47,6 +47,7 @@ type publicationExecutorRepository interface {
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
 	ReadPublicationAttempt(context.Context, uuid.UUID) (*persistence.TrackPublicationAttempt, error)
 	ClaimPublicationDelivery(context.Context, persistence.PublicationDeliveryGuard) (persistence.PublicationDeliveryClaimOutcome, error)
+	RegisterPublicationWorkspace(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationWorkspaceKind, string) (persistence.PublicationWorkspace, error)
 	MarkPublicationDeliveryReturned(context.Context, persistence.PublicationDeliveryGuard) error
 	PublicationPreparationInputs(context.Context, persistence.PublicationDeliveryGuard) (persistence.PublicationInputs, bool, error)
 	PublicationManualLyricsPreparationInputs(context.Context, persistence.PublicationDeliveryGuard) (persistence.PublicationInputs, bool, error)

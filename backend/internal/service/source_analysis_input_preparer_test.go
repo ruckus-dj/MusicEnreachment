@@ -319,6 +319,19 @@ func TestSourceAnalysisInputPreparerRejectsNonCurrentWorkBeforeFileIO(t *testing
 	}
 }
 
+func TestSourceAnalysisInputPreparerDoesNotCreatePathAfterRejectedRegistration(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	fixture.artifacts.workDirectory = filepath.Join(fixture.temp, "changed-work-root")
+	if _, err := fixture.preparer.Prepare(t.Context(), fixture.fence); err == nil {
+		t.Fatal("expected rejection after the registered work root changed")
+	}
+	entries, err := os.ReadDir(fixture.workPath)
+	if err != nil || len(entries) != 0 || fixture.artifacts.acquireCalls != 1 || fixture.source.borrowCount != 0 {
+		t.Fatalf("rejected registration used the stale workspace: entries=%v err=%v acquire=%d borrows=%d",
+			entries, err, fixture.artifacts.acquireCalls, fixture.source.borrowCount)
+	}
+}
+
 func TestSourceAnalysisInputPreparerUsesExecutionModeInsteadOfCurrentRootMode(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
 	// The current root is staged, but this already-running execution was pinned
@@ -766,7 +779,7 @@ func newInputPreparerFixture(t *testing.T, wrap func(sourcefs.OutputFile) source
 	fence := persistence.SourceAnalysisArtifactFence{WorkID: workID, OperationID: uuid.New(), OperationAttempt: 1, JobID: 71}
 	artifactID := uuid.New()
 	repository := &inputPreparerRepository{work: work, location: location, root: root}
-	artifacts := &inputArtifactRepository{rootID: rootID, workID: workID, artifactID: artifactID, fence: fence, size: info.Size(), mtime: info.ModTime()}
+	artifacts := &inputArtifactRepository{rootID: rootID, workID: workID, artifactID: artifactID, fence: fence, workDirectory: workPath, size: info.Size(), mtime: info.ModTime()}
 	settings := &inputOutputSettings{path: workPath}
 	counted := &countBorrowOpener{Opener: sourcefs.NewOpener(), sourcePath: sourcePath}
 	outputOpener := sourcefs.NewOutputOpener()
@@ -809,6 +822,7 @@ type inputArtifactRepository struct {
 	workID          uuid.UUID
 	artifactID      uuid.UUID
 	fence           persistence.SourceAnalysisArtifactFence
+	workDirectory   string
 	size            int64
 	mtime           time.Time
 	readyCalls      int
@@ -820,9 +834,9 @@ type inputArtifactRepository struct {
 	binding         *persistence.SourceAnalysisArtifact
 }
 
-func (repository *inputArtifactRepository) Acquire(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence) (*persistence.SourceAnalysisArtifact, error) {
+func (repository *inputArtifactRepository) Acquire(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence, expectedWorkDirectory string) (*persistence.SourceAnalysisArtifact, error) {
 	repository.acquireCalls++
-	if id != repository.artifactID || fence != repository.fence {
+	if id != repository.artifactID || fence != repository.fence || expectedWorkDirectory != repository.workDirectory {
 		return nil, errors.New("unexpected acquire")
 	}
 	return &persistence.SourceAnalysisArtifact{ID: id, WorkID: repository.workID, RelativeOutputPath: sourcefs.StagedArtifactPath(repository.rootID, repository.workID, id, "audio.bin"),
@@ -839,9 +853,9 @@ func (repository *inputArtifactRepository) ListRetained(context.Context, uuid.UU
 	}
 	return []*persistence.SourceAnalysisArtifact{repository.binding}, nil
 }
-func (repository *inputArtifactRepository) BindRetained(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence) (*persistence.SourceAnalysisArtifact, error) {
+func (repository *inputArtifactRepository) BindRetained(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence, expectedWorkDirectory string) (*persistence.SourceAnalysisArtifact, error) {
 	repository.bindCalls++
-	if repository.binding == nil || repository.binding.ID != id || fence != repository.fence {
+	if repository.binding == nil || repository.binding.ID != id || fence != repository.fence || expectedWorkDirectory != repository.workDirectory {
 		return nil, errors.New("unexpected retained bind")
 	}
 	return repository.binding, nil

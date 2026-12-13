@@ -80,20 +80,13 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	} else if manifest.RelativePath == "" || attempt.ExpectedGeneration != nil {
 		return errors.New("first publication target does not match the frozen candidate")
 	}
-	createdParent, err := openPublicationTargetParent(ctx, root, manifest.RelativePath, nodes)
-	if err != nil {
-		return fmt.Errorf("open publication destination parent: %w", err)
-	}
-	if createdParent != root {
-		defer func() { _ = createdParent.Close() }()
-	}
 	targetName := path.Base(manifest.RelativePath)
 	targetAbsolute := filepath.Join(outputRoot, filepath.FromSlash(manifest.RelativePath))
 	if !filepath.IsAbs(targetAbsolute) || filepath.Clean(targetAbsolute) != targetAbsolute {
 		return errors.New("publication destination path is invalid")
 	}
 	durable, _ := executor.repository.(durableOrdinaryPublicationInstaller)
-	work, err := createSimplePublicationStaging(ctx, root, outputRoot, manifest.RelativePath)
+	work, err := executor.allocateSimplePublicationStaging(ctx, guard, root, outputRoot, manifest.RelativePath, nodes)
 	if err != nil {
 		return err
 	}

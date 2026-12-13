@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
 
@@ -72,15 +74,19 @@ func NewSourceAnalysisArtifactRepository(db *bun.DB) *SourceAnalysisArtifactRepo
 	return &SourceAnalysisArtifactRepository{db: db}
 }
 
-// Acquire records exclusive database ownership for the canonical staged path.
+// Acquire records exclusive database ownership for a new canonical staged path
+// under the work directory selected by the caller.
 // It has no filesystem side effects; callers create the path only after this
 // transaction succeeds.
-func (repository *SourceAnalysisArtifactRepository) Acquire(ctx context.Context, artifactID uuid.UUID, fence SourceAnalysisArtifactFence) (*SourceAnalysisArtifact, error) {
+func (repository *SourceAnalysisArtifactRepository) Acquire(ctx context.Context, artifactID uuid.UUID, fence SourceAnalysisArtifactFence, expectedWorkDirectory string) (*SourceAnalysisArtifact, error) {
 	if artifactID == uuid.Nil || !validSourceAnalysisArtifactFence(fence) {
 		return nil, fmt.Errorf("acquire source analysis artifact: valid artifact and delivery fence are required")
 	}
 	var artifact *SourceAnalysisArtifact
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := lockExpectedArtifactWorkDirectory(ctx, tx, expectedWorkDirectory); err != nil {
+			return fmt.Errorf("acquire source analysis artifact: %w", err)
+		}
 		work, root, location, operation, err := lockSourceAnalysisArtifactOwner(ctx, tx, fence)
 		if err != nil {
 			return fmt.Errorf("acquire source analysis artifact: %w", err)
@@ -104,20 +110,6 @@ func (repository *SourceAnalysisArtifactRepository) Acquire(ctx context.Context,
 			return fmt.Errorf("acquire source analysis artifact: execution was not started in staged mode")
 		}
 
-		artifact = new(SourceAnalysisArtifact)
-		readErr := tx.NewRaw(`SELECT * FROM source_analysis_artifact WHERE id=? FOR UPDATE`, artifactID).Scan(ctx, artifact)
-		if readErr == nil {
-			if artifact.WorkID != work.ID || !sourcefs.MatchesStagedArtifactPath(artifact.RelativeOutputPath, root.ID, work.ID, artifactID, work.RelativePath) ||
-				!fileversion.Same(artifact.SourceSizeBytes, artifact.SourceMtime, work.SizeBytes, work.Mtime) ||
-				!artifactOwnedByFence(artifact, fence) || (artifact.State != SourceAnalysisArtifactAcquiring && artifact.State != SourceAnalysisArtifactReady) {
-				return fmt.Errorf("acquire source analysis artifact: artifact identity is already owned or incompatible")
-			}
-			return bindAcquiredArtifact(ctx, tx, work, artifact, operation, fence)
-		}
-		if readErr != sql.ErrNoRows {
-			return fmt.Errorf("acquire source analysis artifact: read existing artifact: %w", readErr)
-		}
-
 		artifact = &SourceAnalysisArtifact{
 			ID: artifactID, WorkID: work.ID,
 			RelativeOutputPath: sourcefs.StagedArtifactPath(root.ID, work.ID, artifactID, work.RelativePath),
@@ -126,6 +118,8 @@ func (repository *SourceAnalysisArtifactRepository) Acquire(ctx context.Context,
 			OwnerJobID: fence.JobID, State: SourceAnalysisArtifactAcquiring,
 			RequestedSteps: []string{}, RequestedStepsKnown: false,
 		}
+		// The registry rejects both an existing ID and a path already reserved
+		// by another ID. Never reuse an ownership record, even on the same fence.
 		if _, err := tx.NewInsert().Model(artifact).Exec(ctx); err != nil {
 			return fmt.Errorf("acquire source analysis artifact: insert ownership record: %w", err)
 		}
@@ -238,6 +232,27 @@ func (repository *SourceAnalysisArtifactRepository) ForgetUncreated(ctx context.
 
 func validSourceAnalysisArtifactFence(fence SourceAnalysisArtifactFence) bool {
 	return fence.WorkID != uuid.Nil && fence.OperationID != uuid.Nil && fence.OperationAttempt > 0 && fence.JobID > 0
+}
+
+// Take the shared work-directory gate before the output and owner locks, in
+// the same order used by source-analysis admission and reset coordination.
+func lockExpectedArtifactWorkDirectory(ctx context.Context, tx bun.Tx, expected string) error {
+	if !filepath.IsAbs(expected) {
+		return fmt.Errorf("expected work directory must be absolute")
+	}
+	if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
+		return fmt.Errorf("lock work directory configuration: %w", err)
+	}
+	current, err := readOptionalSetting(ctx, tx, settings.WorkDirectoryKey)
+	if err != nil {
+		return fmt.Errorf("read current work directory: %w", err)
+	}
+	// Compare the saved canonical spelling, not a fresh filesystem resolution
+	// that might follow a replacement symlink at the configured directory.
+	if current == nil || *current != expected {
+		return fmt.Errorf("configured work directory changed")
+	}
+	return nil
 }
 
 // These joins keep list queries bounded while checking the same exact

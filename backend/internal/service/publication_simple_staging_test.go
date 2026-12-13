@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -30,7 +31,7 @@ func TestSimplePublicationStagingWriterCreationFailureBaseline(t *testing.T) {
 	primary := &os.PathError{Op: "open", Path: "private-staging-path", Err: fs.ErrPermission}
 	closing := errors.New("injected staging close failure")
 	wrapped := &failingSimpleStagingRoot{OutputDirectory: root, primary: primary, closing: closing}
-	work, err := createSimplePublicationStaging(t.Context(), wrapped, output, "track.flac")
+	work, err := createSimplePublicationStaging(t.Context(), wrapped, output, "track.flac", simplePublicationStagingPrefix+uuid.NewString())
 	if work != nil || !errors.Is(err, primary) || !errors.Is(err, closing) {
 		t.Fatalf("work=%v error=%v; want both creation and close failures", work, err)
 	}
@@ -386,7 +387,7 @@ func makeSimpleStagingTestWork(t *testing.T) (string, sourcefs.OutputDirectory, 
 		t.Fatal(err)
 	}
 	root := openSimpleStagingTestRoot(t, output)
-	work, err := createSimplePublicationStaging(t.Context(), root, output, simpleStagingTestTarget)
+	work, err := createSimplePublicationStaging(t.Context(), root, output, simpleStagingTestTarget, simplePublicationStagingPrefix+uuid.NewString())
 	if err != nil {
 		t.Fatal(err)
 	}

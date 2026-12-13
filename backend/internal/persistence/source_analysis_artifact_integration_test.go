@@ -12,6 +12,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -20,8 +21,29 @@ func stagedFixtureVersion(size int64) fileversion.Stamp {
 	return fileversion.Stamp{SizeBytes: size, MTime: time.Unix(1_234_567, 123_456_789)}
 }
 
+func stagedFixtureWorkDirectory(t *testing.T, ctx context.Context, database *bun.DB) string {
+	t.Helper()
+	store := persistence.NewSettingsRepository(database)
+	workDirectory, configured, err := store.Get(ctx, settings.WorkDirectoryKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured && workDirectory != "" {
+		return workDirectory
+	}
+	workDirectory, err = settings.NormalizePath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(ctx, settings.WorkDirectoryKey, workDirectory); err != nil {
+		t.Fatal(err)
+	}
+	return workDirectory
+}
+
 func TestSourceAnalysisDatabaseGroupWithPostgreSQL(t *testing.T) {
 	database := testpostgres.OpenMigratedWithRiver(t)
+	stagedFixtureWorkDirectory(t, t.Context(), database)
 	t.Run("scenario_01", func(t *testing.T) { runSourceAnalysisArtifactAcquireAndReadyFencingWithPostgreSQL(t, database) })
 	t.Run("scenario_02", func(t *testing.T) {
 		runSourceAnalysisArtifactRejectsStaleWorkAndForgetsOnlyOwnedAcquiringRowWithPostgreSQL(t, database)
@@ -58,6 +80,7 @@ func TestSourceAnalysisDatabaseGroupWithPostgreSQL(t *testing.T) {
 
 func runInvalidationRetainsExecutionAuthorityAndRevokesStep(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
+	workDirectory := stagedFixtureWorkDirectory(t, ctx, database)
 	fixture := normalizedWorkOperationWithDatabase(t, database, t.TempDir(), true,
 		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
 	artifacts := persistence.NewSourceAnalysisArtifactRepository(database)
@@ -81,7 +104,7 @@ func runInvalidationRetainsExecutionAuthorityAndRevokesStep(t *testing.T, databa
 		t.Fatalf("claim running step baseline: attempt=%d err=%v", attempt, err)
 	}
 	artifactID := uuid.New()
-	if _, err := artifacts.Acquire(ctx, artifactID, fence); err != nil {
+	if _, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory); err != nil {
 		t.Fatalf("acquire staged artifact: %v", err)
 	}
 	if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(fixture.work.SizeBytes)); err != nil {
@@ -163,6 +186,8 @@ func runInvalidationRetainsExecutionAuthorityAndRevokesStep(t *testing.T, databa
 
 func runSourceAnalysisArtifactAcquireAndReadyFencingWithPostgreSQL(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
+	workDirectory := stagedFixtureWorkDirectory(t, ctx, database)
+	staleWorkDirectory := t.TempDir()
 	fixture := normalizedWorkOperationWithDatabase(t, database, t.TempDir(), true,
 		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
 	artifacts := persistence.NewSourceAnalysisArtifactRepository(fixture.database)
@@ -188,15 +213,18 @@ func runSourceAnalysisArtifactAcquireAndReadyFencingWithPostgreSQL(t *testing.T,
 	}
 
 	artifactID := uuid.New()
-	artifact, err := artifacts.Acquire(ctx, artifactID, fence)
+	if _, err := artifacts.Acquire(ctx, artifactID, fence, staleWorkDirectory); err == nil || !strings.Contains(err.Error(), "configured work directory changed") {
+		t.Fatalf("acquire with stale work directory: %v", err)
+	}
+	artifact, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory)
 	if err != nil {
 		t.Fatalf("acquire artifact: %v", err)
 	}
 	if !artifact.RequestedStepsKnown || len(artifact.RequestedSteps) != 1 || artifact.RequestedSteps[0] != string(persistence.SourceStepSHA256) {
 		t.Fatalf("acquired artifact intent = %v (known %t), want known sha256", artifact.RequestedSteps, artifact.RequestedStepsKnown)
 	}
-	if _, err := artifacts.Acquire(ctx, artifactID, fence); err != nil {
-		t.Fatalf("repeat artifact acquisition: %v", err)
+	if _, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory); err == nil {
+		t.Fatal("repeat acquisition reused the registered path")
 	}
 	var binding struct {
 		RequestedSteps []string `bun:"requested_steps,array"`
@@ -232,13 +260,13 @@ func runSourceAnalysisArtifactAcquireAndReadyFencingWithPostgreSQL(t *testing.T,
 		fixture.work.Mtime, operation.ID, operation.Attempt, *operation.RiverJobID); err != nil {
 		t.Fatalf("insert path collision fixture: %v", err)
 	}
-	if _, err := artifacts.Acquire(ctx, collisionID, fence); err == nil {
+	if _, err := artifacts.Acquire(ctx, collisionID, fence, workDirectory); err == nil {
 		t.Fatal("acquire adopted an artifact path already registered to another artifact")
 	}
 
 	stale := fence
 	stale.JobID++
-	if _, err := artifacts.Acquire(ctx, uuid.New(), stale); err == nil {
+	if _, err := artifacts.Acquire(ctx, uuid.New(), stale, workDirectory); err == nil {
 		t.Fatal("stale delivery acquired artifact")
 	}
 	staged := stagedFixtureVersion(artifact.SourceSizeBytes)
@@ -276,7 +304,10 @@ func runSourceAnalysisArtifactAcquireAndReadyFencingWithPostgreSQL(t *testing.T,
 	if err != nil || len(retained) != 1 || retained[0].ID != artifactID {
 		t.Fatalf("retained artifacts = %+v, %v; want the canonical ready artifact", retained, err)
 	}
-	borrowed, err := artifacts.BindRetained(ctx, artifactID, fence)
+	if _, err := artifacts.BindRetained(ctx, artifactID, fence, staleWorkDirectory); err == nil || !strings.Contains(err.Error(), "configured work directory changed") {
+		t.Fatalf("bind retained artifact with stale work directory: %v", err)
+	}
+	borrowed, err := artifacts.BindRetained(ctx, artifactID, fence, workDirectory)
 	if err != nil || borrowed == nil || borrowed.ID != artifactID || !borrowed.RequestedStepsKnown {
 		t.Fatalf("idempotently bind retained artifact = %+v, %v", borrowed, err)
 	}
@@ -287,6 +318,7 @@ func runSourceAnalysisArtifactAcquireAndReadyFencingWithPostgreSQL(t *testing.T,
 
 func runSourceAnalysisArtifactRejectsStaleWorkAndForgetsOnlyOwnedAcquiringRowWithPostgreSQL(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
+	workDirectory := stagedFixtureWorkDirectory(t, ctx, database)
 	fixture := normalizedWorkOperationWithDatabase(t, database, t.TempDir(), true,
 		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
 	artifacts := persistence.NewSourceAnalysisArtifactRepository(fixture.database)
@@ -310,7 +342,7 @@ func runSourceAnalysisArtifactRejectsStaleWorkAndForgetsOnlyOwnedAcquiringRowWit
 		t.Fatalf("claim analysis step: %v", err)
 	}
 	artifactID := uuid.New()
-	if _, err := artifacts.Acquire(ctx, artifactID, fence); err != nil {
+	if _, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory); err != nil {
 		t.Fatalf("acquire artifact: %v", err)
 	}
 
@@ -334,13 +366,14 @@ func runSourceAnalysisArtifactRejectsStaleWorkAndForgetsOnlyOwnedAcquiringRowWit
 	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_location SET size_bytes=? WHERE id=?`, changed, fixture.location.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := artifacts.Acquire(ctx, uuid.New(), fence); err == nil {
+	if _, err := artifacts.Acquire(ctx, uuid.New(), fence, workDirectory); err == nil {
 		t.Fatal("stale source stat acquired artifact")
 	}
 }
 
 func runSourceAnalysisArtifactAcquireReplacesOnlyOrphanedSelectionWithPostgreSQL(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
+	workDirectory := stagedFixtureWorkDirectory(t, ctx, database)
 	fixture := normalizedWorkOperationWithDatabase(t, database, t.TempDir(), true,
 		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
 	artifacts := persistence.NewSourceAnalysisArtifactRepository(fixture.database)
@@ -364,7 +397,7 @@ func runSourceAnalysisArtifactAcquireReplacesOnlyOrphanedSelectionWithPostgreSQL
 		t.Fatalf("claim first delivery: %v", err)
 	}
 	oldArtifactID := uuid.New()
-	if _, err := artifacts.Acquire(ctx, oldArtifactID, first); err != nil {
+	if _, err := artifacts.Acquire(ctx, oldArtifactID, first, workDirectory); err != nil {
 		t.Fatalf("acquire first artifact: %v", err)
 	}
 	second := first
@@ -398,7 +431,7 @@ func runSourceAnalysisArtifactAcquireReplacesOnlyOrphanedSelectionWithPostgreSQL
 		t.Fatalf("commit replacement delivery fixture: %v", err)
 	}
 	newArtifactID := uuid.New()
-	if _, err := artifacts.Acquire(ctx, newArtifactID, second); err != nil {
+	if _, err := artifacts.Acquire(ctx, newArtifactID, second, workDirectory); err != nil {
 		t.Fatalf("replace terminal creator's stale selection: %v", err)
 	}
 	if err := artifacts.ForgetUncreated(ctx, oldArtifactID, first); err == nil {
@@ -409,14 +442,17 @@ func runSourceAnalysisArtifactAcquireReplacesOnlyOrphanedSelectionWithPostgreSQL
 	}
 	assertArtifactBinding(t, ctx, fixture, newArtifactID)
 
-	if _, err := artifacts.Acquire(ctx, uuid.New(), second); err == nil {
+	if _, err := artifacts.Acquire(ctx, uuid.New(), second, workDirectory); err == nil {
 		t.Fatal("acquire stole a binding with a live creator/borrower")
 	}
 	if err := artifacts.InvalidateBinding(ctx, newArtifactID, second); err != nil {
 		t.Fatalf("invalidate exact current binding: %v", err)
 	}
+	if _, err := artifacts.Acquire(ctx, newArtifactID, second, workDirectory); err == nil {
+		t.Fatal("acquire reused the prior registered path after detaching its binding")
+	}
 	replacementID := uuid.New()
-	if _, err := artifacts.Acquire(ctx, replacementID, second); err != nil {
+	if _, err := artifacts.Acquire(ctx, replacementID, second, workDirectory); err != nil {
 		t.Fatalf("acquire after missing selection was invalidated: %v", err)
 	}
 	assertArtifactBinding(t, ctx, fixture, replacementID)
@@ -443,6 +479,7 @@ func assertArtifactBinding(t *testing.T, ctx context.Context, fixture normalized
 
 func runSourceAnalysisExecutionModeIsImmutableAcrossRootModeChangesAndRetryWithPostgreSQL(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
+	workDirectory := stagedFixtureWorkDirectory(t, ctx, database)
 	fixture := normalizedWorkOperationWithDatabase(t, database, t.TempDir(), true,
 		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
 	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_root SET processing_mode='staged' WHERE id=?`, fixture.root.ID); err != nil {
@@ -469,7 +506,7 @@ func runSourceAnalysisExecutionModeIsImmutableAcrossRootModeChangesAndRetryWithP
 	}
 	artifacts := persistence.NewSourceAnalysisArtifactRepository(fixture.database)
 	artifactID := uuid.New()
-	artifact, err := artifacts.Acquire(ctx, artifactID, fence)
+	artifact, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory)
 	if err != nil {
 		t.Fatalf("acquire artifact for staged execution: %v", err)
 	}
@@ -526,6 +563,7 @@ func runSourceAnalysisExecutionModeIsImmutableAcrossRootModeChangesAndRetryWithP
 
 func runSourceAnalysisArtifactSettlementKeepsCumulativeCopyForSingleStepRetryWithPostgreSQL(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
+	workDirectory := stagedFixtureWorkDirectory(t, ctx, database)
 	fixture := normalizedWorkOperationWithDatabase(t, database, t.TempDir(), true,
 		[]persistence.SourceAnalysisStepInput{
 			{Step: persistence.SourceStepSHA256, State: "failed", SafeError: sourceAnalysisArtifactString("prior SHA failure")},
@@ -556,7 +594,7 @@ func runSourceAnalysisArtifactSettlementKeepsCumulativeCopyForSingleStepRetryWit
 	}
 	artifacts := persistence.NewSourceAnalysisArtifactRepository(fixture.database)
 	artifactID := uuid.New()
-	artifact, err := artifacts.Acquire(ctx, artifactID, fence)
+	artifact, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory)
 	if err != nil {
 		t.Fatalf("acquire staged artifact: %v", err)
 	}
@@ -634,6 +672,7 @@ func runSourceAnalysisArtifactSettlementKeepsCumulativeCopyForSingleStepRetryWit
 
 func runSourceAnalysisArtifactRetainedBindingsAccumulateCanonicalRequestedStepsWithPostgreSQL(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
+	workDirectory := stagedFixtureWorkDirectory(t, ctx, database)
 	fixture := normalizedWorkOperationWithDatabase(t, database, t.TempDir(), true,
 		[]persistence.SourceAnalysisStepInput{
 			{Step: persistence.SourceStepSHA256, State: "failed", SafeError: sourceAnalysisArtifactString("retry SHA")},
@@ -685,7 +724,7 @@ func runSourceAnalysisArtifactRetainedBindingsAccumulateCanonicalRequestedStepsW
 		if index == 0 {
 			artifactID = uuid.New()
 			creatorOperationID = operation.ID
-			artifact, err := artifacts.Acquire(ctx, artifactID, fence)
+			artifact, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory)
 			if err != nil {
 				t.Fatalf("acquire staged artifact for %s: %v", step, err)
 			}
@@ -701,7 +740,7 @@ func runSourceAnalysisArtifactRetainedBindingsAccumulateCanonicalRequestedStepsW
 			if err != nil || len(retained) != 1 || retained[0].ID != artifactID {
 				t.Fatalf("retained artifacts before %s = %+v, %v", step, retained, err)
 			}
-			bound, err := artifacts.BindRetained(ctx, artifactID, fence)
+			bound, err := artifacts.BindRetained(ctx, artifactID, fence, workDirectory)
 			if err != nil || bound == nil || bound.ID != artifactID || !bound.RequestedStepsKnown {
 				t.Fatalf("bind retained artifact for %s = %+v, %v", step, bound, err)
 			}

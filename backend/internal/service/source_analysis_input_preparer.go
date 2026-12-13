@@ -28,7 +28,7 @@ type sourceAnalysisInputRepository interface {
 }
 
 type sourceAnalysisArtifactRepository interface {
-	Acquire(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence) (*persistence.SourceAnalysisArtifact, error)
+	Acquire(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, string) (*persistence.SourceAnalysisArtifact, error)
 	MarkReady(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, fileversion.Stamp) (*persistence.SourceAnalysisArtifact, error)
 	ForgetUncreated(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence) error
 }
@@ -36,7 +36,7 @@ type sourceAnalysisArtifactRepository interface {
 type retainedSourceAnalysisArtifactRepository interface {
 	GetBinding(context.Context, uuid.UUID) (*persistence.SourceAnalysisArtifact, error)
 	ListRetained(context.Context, uuid.UUID) ([]*persistence.SourceAnalysisArtifact, error)
-	BindRetained(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence) (*persistence.SourceAnalysisArtifact, error)
+	BindRetained(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, string) (*persistence.SourceAnalysisArtifact, error)
 	InvalidateBinding(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence) error
 }
 
@@ -165,7 +165,7 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		}
 	}
 	artifactID := preparer.newID()
-	artifact, err := preparer.artifacts.Acquire(ctx, artifactID, fence)
+	artifact, err := preparer.artifacts.Acquire(ctx, artifactID, fence, outputPath)
 	if err != nil {
 		return nil, fmt.Errorf("prepare source analysis input: acquire staged artifact: %w", err)
 	}
@@ -404,7 +404,7 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 	if artifact.State != persistence.SourceAnalysisArtifactReady {
 		return nil, false, fmt.Errorf("prepare source analysis input: retained artifact is not ready")
 	}
-	bound, err := repository.BindRetained(ctx, artifact.ID, fence)
+	bound, err := repository.BindRetained(ctx, artifact.ID, fence, outputPath)
 	if err != nil {
 		return nil, false, fmt.Errorf("prepare source analysis input: bind retained artifact: %w", err)
 	}

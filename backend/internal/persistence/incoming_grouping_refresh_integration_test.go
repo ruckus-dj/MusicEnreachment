@@ -20,6 +20,7 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	workDirectory := stagedFixtureWorkDirectory(t, ctx, db)
 	inventory := persistence.NewSourceInventoryRepository(db)
 	root := createInventoryRoot(t, ctx, inventory, "/srv/incoming-folder-refresh")
 	root.ProcessingMode = service.SourceProcessingModeStaged
@@ -65,7 +66,7 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 		fence := persistence.SourceAnalysisArtifactFence{WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: *operation.RiverJobID}
 		artifacts := persistence.NewSourceAnalysisArtifactRepository(db)
 		artifactID := uuid.New()
-		if _, err := artifacts.Acquire(ctx, artifactID, fence); err != nil {
+		if _, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(location.SizeBytes)); err != nil {
