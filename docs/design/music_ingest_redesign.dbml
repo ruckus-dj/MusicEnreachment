@@ -286,7 +286,7 @@ Table source_location {
   media_variant_id uuid [note: 'NULL, пока новый или изменённый файл ожидает успешного анализа']
   relative_path text [not null, note: 'Точное имя, полученное от filesystem; без безусловного case folding или Unicode normalization']
   size_bytes bigint [not null]
-  mtime_ns bigint [not null]
+  mtime timestamptz [not null, note: 'Наблюдаемое mtime в UTC с точностью хранения до микросекунды']
   last_seen_scan_generation bigint [not null]
   observed_at timestamptz [not null]
 
@@ -549,7 +549,7 @@ Table track_publication {
   output_codec varchar(64) [not null]
   output_digest varchar(128) [note: 'Опциональный digest; периодическая проверка публикации не требует hash']
   published_size_bytes bigint [not null, note: 'Размер файла при регистрации фактического результата; неизменяемая база для stat-проверки']
-  published_mtime_ns bigint [not null, note: 'mtime файла при регистрации фактического результата; неизменяемая база для stat-проверки']
+  published_mtime timestamptz [not null, note: 'mtime файла на целевой ФС при регистрации результата, в UTC с точностью до микросекунды; неизменяемая база для stat-проверки']
   filesystem_problem varchar(16) [note: 'NULL при отсутствии известного расхождения; missing или drift после проверки зарегистрированного результата. Недоступность output root не означает missing и не меняет baseline.']
   published_version integer [not null]
   published_at timestamptz [not null]
@@ -558,7 +558,7 @@ Table track_publication {
     (collection_release_id, relative_audio_path) [unique]
   }
 
-  Note: 'Публикация актуальна, когда published_version равен collection_track.publication_version. published_size_bytes и published_mtime_ns — baseline фактического аудиофайла при регистрации; периодический stat сравнивает оба значения, помечает missing/drift и никогда не принимает произвольный файл как новый baseline. Artwork и lyrics встроены в аудиофайл; отдельные файлы публикации для них не проверяются. Недоступный output root не считается missing. Период проверки не задан. Добавление или удаление source само по себе версию не меняет. Уникальность (collection_release_id, relative_audio_path) относится к одному релизу и сама по себе не предотвращает конфликт полных путей файлов разных релизов в общей папке; правило запрета перезаписи чужой позиции действует и между релизами. Publication tables содержат только текущий зарегистрированный результат; отдельные step journals, backups, prepared-result records и receipts отсутствуют. Удаление library entities выполняется async service operation, удаляющей managed output до строк публикаций; SQL/cascade delete не может удалять publication row. FK на collection_track и collection_release — RESTRICT. Незавершённая operation восстанавливается по известному frozen target: сначала читаются tags и technical parameters без транскодирования/full preparation и проверяются против operation inputs и текущей authority; при несовпадении выполняется обычный полный retry. Время файла не является доказательством успеха. First-publication recovery также использует frozen target operation, когда publication row ещё отсутствует; неизвестные файлы автоматически не сопоставляются.'
+  Note: 'Публикация актуальна, когда published_version равен collection_track.publication_version. published_size_bytes и published_mtime — baseline фактического аудиофайла при регистрации; периодический stat сравнивает оба значения, помечает missing/drift и никогда не принимает произвольный файл как новый baseline. Artwork и lyrics встроены в аудиофайл; отдельные файлы публикации для них не проверяются. Недоступный output root не считается missing. Период проверки не задан. Добавление или удаление source само по себе версию не меняет. Уникальность (collection_release_id, relative_audio_path) относится к одному релизу и сама по себе не предотвращает конфликт полных путей файлов разных релизов в общей папке; правило запрета перезаписи чужой позиции действует и между релизами. Publication tables содержат только текущий зарегистрированный результат; отдельные step journals, backups, prepared-result records и receipts отсутствуют. Удаление library entities выполняется async service operation, удаляющей managed output до строк публикаций; SQL/cascade delete не может удалять publication row. FK на collection_track и collection_release — RESTRICT. Незавершённая operation восстанавливается по известному frozen target: сначала читаются tags и technical parameters без транскодирования/full preparation и проверяются против operation inputs и текущей authority; при несовпадении выполняется обычный полный retry. Время файла само по себе не доказывает успех. First-publication recovery также использует frozen target operation, когда publication row ещё отсутствует; неизвестные файлы автоматически не сопоставляются.'
 }
 
 TableGroup provider_cache {
