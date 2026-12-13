@@ -10,6 +10,9 @@ import (
 	"errors"
 	"image"
 	"image/png"
+	"io"
+	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,9 +20,170 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
+
+func TestAutomaticFirstCoverGetsNextSharedCAAPermit(t *testing.T) {
+	// This test observes the process-global CAA pool, so it must run serially.
+	for _, cancelWaiting := range []bool{false, true} {
+		name := "first cover precedes older ordinary waiter"
+		if cancelWaiting {
+			name = "cancelled first cover leaves next permit to ordinary waiter"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := testpostgres.OpenMigratedWithRiver(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			holder, ordinary, edition, apply := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+			releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, apply, edition.String())
+			_, pngBytes, _, _ := independentFrontArchive(t, edition.String())
+			releasePermit := make(chan struct{})
+			starts := make(chan string, 3)
+			var active, maxActive atomic.Int32
+			transport := testArchiveTransport(func(req *http.Request) (*http.Response, error) {
+				inflight := active.Add(1)
+				for {
+					prior := maxActive.Load()
+					if prior >= inflight || maxActive.CompareAndSwap(prior, inflight) {
+						break
+					}
+				}
+				defer active.Add(-1)
+				select {
+				case starts <- req.URL.Path:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+				if req.URL.Path == "/release/"+holder.String()+"/front" {
+					select {
+					case <-releasePermit:
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"image/png"}},
+					Body: io.NopCloser(bytes.NewReader(pngBytes)), ContentLength: int64(len(pngBytes)), Request: req,
+				}, nil
+			})
+			repository := persistence.NewLibraryRepository(db)
+			provider := service.NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
+			preparer := &busyFirstCoverFixture{provider: provider}
+			client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+				river.AddWorker(workers, NewLibraryEditionArtworkWorker(provider))
+				river.AddWorker(workers, NewAutomaticAlbumFirstCoverWorker(preparer, preparer, nil))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			wakes := make(chan struct{}, 1)
+			coverart.SetRequestPoolObserver(func() {
+				select {
+				case wakes <- struct{}{}:
+				default:
+				}
+			})
+			defer coverart.SetRequestPoolObserver(nil)
+			waitForPool := func(waiting int) {
+				t.Helper()
+				for {
+					busy, limit, waiters := coverart.RequestPoolUsage()
+					if limit == 1 && busy == 1 && waiters == waiting {
+						return
+					}
+					select {
+					case <-wakes:
+					case <-ctx.Done():
+						t.Fatalf("want %d CAA waiters; busy=%d limit=%d waiting=%d", waiting, busy, limit, waiters)
+					}
+				}
+			}
+			nextStart := func(mbid uuid.UUID) {
+				t.Helper()
+				select {
+				case got := <-starts:
+					if want := "/release/" + mbid.String() + "/front"; got != want {
+						t.Fatalf("CAA started %s, want %s", got, want)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			events, unsubscribe := client.Subscribe(river.EventKindJobCompleted, river.EventKindJobCancelled, river.EventKindJobFailed)
+			defer unsubscribe()
+			if err := client.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer stopRiverClient(t, client)
+			defer cancel()
+			background, err := client.Insert(ctx, service.LibraryEditionArtworkArgs{ReleaseMBID: holder.String(), FrontOnly: true},
+				persistence.ReleaseArtworkInsertOpts(3))
+			if err != nil {
+				t.Fatal(err)
+			}
+			nextStart(holder)
+			ordinaryResult := make(chan error, 1)
+			go func() {
+				// A separate client still uses the same process-wide CAA permit.
+				archive := coverart.NewClient(&http.Client{Transport: transport})
+				_, err := archive.DownloadFront(ctx, ordinary.String(), io.Discard)
+				ordinaryResult <- err
+			}()
+			waitForPool(1)
+			firstCover, err := client.Insert(ctx, persistence.AutomaticAlbumFirstCoverArgs{
+				ApplyOperationID: apply, Delivery: delivery, ReleaseID: releaseID, EditionID: edition, PositionID: uuid.New(),
+			}, &river.InsertOpts{Queue: persistence.LibraryFirstCoversQueue, MaxAttempts: 5, Priority: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A waiter exists while the edition River queue is still held by
+			// the first request. The older ordinary waiter remains queued.
+			waitForPool(2)
+			if cancelWaiting {
+				if _, err := client.JobCancel(ctx, firstCover.Job.ID); err != nil {
+					t.Fatal(err)
+				}
+				waitForPool(1)
+			}
+			close(releasePermit)
+			if !cancelWaiting {
+				nextStart(edition)
+			}
+			nextStart(ordinary)
+			select {
+			case err := <-ordinaryResult:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			want := map[int64]river.EventKind{background.Job.ID: river.EventKindJobCompleted, firstCover.Job.ID: river.EventKindJobCompleted}
+			if cancelWaiting {
+				want[firstCover.Job.ID] = river.EventKindJobCancelled
+			}
+			for len(want) > 0 {
+				select {
+				case event := <-events:
+					if want[event.Job.ID] != event.Kind {
+						t.Fatalf("unexpected settlement %v for job %d; awaiting %v", event.Kind, event.Job.ID, want)
+					}
+					delete(want, event.Job.ID)
+				case <-ctx.Done():
+					t.Fatalf("River settlements %v: %v", want, ctx.Err())
+				}
+			}
+			if maxActive.Load() != 1 || preparer.fallbacks.Load() != 0 || cancelWaiting && preparer.settlements.Load() != 0 {
+				t.Fatalf("invalid wire concurrency or fallback after waiting: concurrent=%d fallbacks=%d settlements=%d",
+					maxActive.Load(), preparer.fallbacks.Load(), preparer.settlements.Load())
+			}
+		})
+	}
+}
 
 func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 	t.Parallel()
@@ -28,12 +192,16 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 		repair bool
 		orphan string
 		local  bool
+		legacy bool
 	}{
 		{name: "a different writer repairs the current decision before settlement", repair: true},
 		{name: "exhausted missing front is actionable but never absence"},
 		{name: "cancelled provider delivery hands off fallback", orphan: "cancelled"},
 		{name: "deleted provider delivery is replaced without claiming exhaustion", orphan: "pruned"},
 		{name: "unlinked malformed witness settles without replacing the image", orphan: "cancelled", local: true},
+		{name: "exact legacy delivery can still settle diagnostics", legacy: true},
+		{name: "exact legacy delivery is recovered only after termination", legacy: true, orphan: "cancelled"},
+		{name: "mismatched legacy delivery is replaced without claiming exhaustion", legacy: true, orphan: "mismatched"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Parallel()
@@ -114,14 +282,42 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 				ApplyOperationID: applyID, Delivery: delivery, ReleaseID: releaseID, EditionID: editionID, PositionID: positionID,
 			}
 			var execution persistence.AutomaticAlbumJobExecution
-			var jobs []int64
-			if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=?`, args.Kind()).Scan(ctx, &jobs); err != nil || len(jobs) != 1 {
+			var jobs []struct {
+				ID          int64
+				Queue       string
+				MaxAttempts int
+				Priority    int
+			}
+			if err := db.NewRaw(`SELECT id,queue,max_attempts,priority FROM river_job WHERE kind=?`, args.Kind()).Scan(ctx, &jobs); err != nil || len(jobs) != 1 {
 				t.Fatalf("request replay duplicated acquisition: jobs=%v, error=%v", jobs, err)
 			}
-			execution.ID = jobs[0]
+			job := jobs[0]
+			if job.Queue != persistence.LibraryFirstCoversQueue || job.MaxAttempts != 5 || job.Priority != 1 {
+				t.Fatalf("first-cover delivery shape = %+v", job)
+			}
+			execution.ID = job.ID
 			if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
 				WHERE id=? RETURNING attempt,attempted_at`, execution.ID).Scan(ctx, &execution.Attempt, &execution.AttemptedAt); err != nil {
 				t.Fatal(err)
+			}
+			if scenario.legacy {
+				if _, err := db.ExecContext(ctx, `UPDATE river_job SET queue=? WHERE id=?`, persistence.LibraryReleaseCoversQueue, execution.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := manager.RecoverAutomaticFirstCoverDeliveries(ctx, 0, client); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := manager.EnqueueAutomaticAlbumFirstCover(ctx, request, positionID, editionID, client); err != nil || !ok {
+					t.Fatalf("request with running legacy cover: %t, %v", ok, err)
+				}
+				var exact bool
+				if err := db.NewRaw(`SELECT job.id=? AND job.queue=? AND job.state='running' AND job.attempt=?
+					AND job.attempted_at=? AND (SELECT count(*) FROM river_job WHERE kind=?)=1
+					FROM publication_automatic_album_cover_demand demand JOIN river_job job ON job.id=demand.job_id
+					WHERE demand.apply_operation_id=?`, execution.ID, persistence.LibraryReleaseCoversQueue,
+					execution.Attempt, execution.AttemptedAt, args.Kind(), applyID).Scan(ctx, &exact); err != nil || !exact {
+					t.Fatalf("exact legacy cover was replaced or changed: %t, %v", exact, err)
+				}
 			}
 			if !scenario.local {
 				if err := library.RecordCoverArtArchiveFrontError(ctx, editionID.String(), "temporary failure"); err != nil {
@@ -133,6 +329,14 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch scenario.orphan {
+			case "mismatched":
+				if _, err := db.ExecContext(ctx, `UPDATE river_job SET args=jsonb_set(args, '{position_id}', to_jsonb(?::text))
+					WHERE id=?`, uuid.NewString(), execution.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := manager.RecoverAutomaticFirstCoverDeliveries(ctx, 0, client); err != nil {
+					t.Fatal(err)
+				}
 			case "cancelled", "pruned":
 				if err := InstallRiverTerminalTrigger(ctx, db.DB); err != nil {
 					t.Fatal(err)
@@ -212,7 +416,8 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 				var fallback bool
 				if err := db.NewRaw(`SELECT COALESCE((job.args->>'fallback')::boolean,false)
 					FROM publication_automatic_album_cover_demand demand JOIN river_job job ON job.id=demand.job_id
-					WHERE demand.apply_operation_id=? AND job.kind=? AND job.id<>? AND job.state='available'`, applyID, args.Kind(), execution.ID).
+					WHERE demand.apply_operation_id=? AND job.kind=? AND job.id<>? AND job.state='available' AND job.queue=?`,
+					applyID, args.Kind(), execution.ID, persistence.LibraryFirstCoversQueue).
 					Scan(ctx, &fallback); err != nil || fallback != (scenario.orphan == "cancelled") {
 					t.Fatalf("recovered cover delivery fallback=%t: %v", fallback, err)
 				}

@@ -37,25 +37,31 @@ type providerArtworkOriginalStore interface {
 	SaveClaimedUnprovenCoverArtArchiveImageData(context.Context, uuid.UUID, string, string, uuid.UUID, []byte, string, *persistence.CoverArtArchiveResumeWitness) (bool, error)
 }
 
+type providerArtworkOriginalRetryStore interface {
+	FinishCoverArtOriginalRequestFailureWithRetry(context.Context, uuid.UUID, string, uuid.UUID, *persistence.CoverArtArchiveResumeWitness, bool, *persistence.CoverArtArchiveResume, time.Duration) (bool, error)
+}
+
 var _ providerArtworkOriginalStore = (*persistence.LibraryRepository)(nil)
+var _ providerArtworkOriginalRetryStore = (*persistence.LibraryRepository)(nil)
 var _ coverart.OriginalRequestInvalidator = (*artworkOriginalRequest)(nil)
 
 type artworkOriginalRequest struct {
 	store      providerArtworkOriginalStore
+	retryStore providerArtworkOriginalRetryStore
 	releaseID  uuid.UUID
 	originalID string
 	token      uuid.UUID
 	settleBy   time.Time
 }
 
-func (service *ProviderArtwork) reserveArtworkOriginal(mbid string) func(context.Context, string) (coverart.OriginalRequest, error) {
+func (service *ProviderArtwork) reserveArtworkOriginal(mbid string, retryStore providerArtworkOriginalRetryStore) func(context.Context, string) (coverart.OriginalRequest, error) {
 	releaseID, parseErr := uuid.Parse(mbid)
 	return func(ctx context.Context, originalID string) (coverart.OriginalRequest, error) {
 		if parseErr != nil {
 			return nil, fmt.Errorf("reserve cover art original request: %w", parseErr)
 		}
 		request := &artworkOriginalRequest{
-			store: service.originals, releaseID: releaseID, originalID: originalID, token: uuid.New(),
+			store: service.originals, retryStore: retryStore, releaseID: releaseID, originalID: originalID, token: uuid.New(),
 			// Conservative local lease bound, measured before the DB grants it.
 			settleBy: time.Now().Add(persistence.CoverArtOriginalRequestLease),
 		}
@@ -84,7 +90,7 @@ func (request *artworkOriginalRequest) ConsumeWithInvalidation(ctx context.Conte
 	if witness == nil {
 		return false, errArtworkOriginalNotApplied
 	}
-	applied, err := request.finishFailure(ctx, witness, true, nil)
+	applied, err := request.finishFailure(ctx, witness, true, nil, 0)
 	if err == nil && !applied {
 		return false, errArtworkOriginalNotApplied
 	}
@@ -111,11 +117,14 @@ func (request *artworkOriginalRequest) finish(ctx context.Context, disposition p
 	return request.store.FinishCoverArtOriginalRequest(ctx, request.releaseID, request.originalID, request.token, disposition)
 }
 
-func (request *artworkOriginalRequest) finishFailure(ctx context.Context, observed *persistence.CoverArtArchiveResumeWitness, invalidate bool, prefix *persistence.CoverArtArchiveResume) (bool, error) {
+func (request *artworkOriginalRequest) finishFailure(ctx context.Context, observed *persistence.CoverArtArchiveResumeWitness, invalidate bool, prefix *persistence.CoverArtArchiveResume, retryAfter time.Duration) (bool, error) {
 	ctx, cancel := context.WithDeadline(ctx, request.settleBy)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if request.retryStore != nil {
+		return request.retryStore.FinishCoverArtOriginalRequestFailureWithRetry(ctx, request.releaseID, request.originalID, request.token, observed, invalidate, prefix, retryAfter)
 	}
 	return request.store.FinishCoverArtOriginalRequestFailure(ctx, request.releaseID, request.originalID, request.token, observed, invalidate, prefix)
 }
@@ -138,6 +147,10 @@ func (service *ProviderArtwork) checkArtworkOriginalReservation(result coverart.
 // that received the response. Invalidation and verified new bytes are settled
 // together, so neither can overwrite a superseding checkpoint.
 func (service *ProviderArtwork) finishArtworkDownloadFailure(ctx context.Context, mbid string, data []byte, result coverart.Result, invalidOriginal bool) error {
+	return service.finishArtworkDownloadFailureWithRetry(ctx, mbid, data, result, invalidOriginal, 0)
+}
+
+func (service *ProviderArtwork) finishArtworkDownloadFailureWithRetry(ctx context.Context, mbid string, data []byte, result coverart.Result, invalidOriginal bool, retryAfter time.Duration) error {
 	if result.OriginalRequest == nil {
 		return nil
 	}
@@ -163,7 +176,7 @@ func (service *ProviderArtwork) finishArtworkDownloadFailure(ctx context.Context
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	applied, err := request.finishFailure(saveCtx, observed, result.InvalidateResume || invalidOriginal, prefix)
+	applied, err := request.finishFailure(saveCtx, observed, result.InvalidateResume || invalidOriginal, prefix, retryAfter)
 	if err != nil {
 		// Don't settle a second time after an unconfirmed transaction.
 		return fmt.Errorf("finish failed cover art original request: %w", err)
@@ -216,6 +229,9 @@ func (service *ProviderArtwork) commitArtworkDownload(ctx context.Context, mbid,
 	}
 	if err == nil && applied {
 		return ctx.Err()
+	}
+	if errors.Is(err, persistence.ErrReleaseArtworkExecutionStale) {
+		return err
 	}
 	// A connection error can hide a committed transaction. A stale claim or
 	// an immutable cache can also coexist with a matching stored result. Read

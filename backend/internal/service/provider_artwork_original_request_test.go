@@ -17,6 +17,36 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+func TestProviderArtworkFrontCacheReadFailureIsNotAnAdmissionWait(t *testing.T) {
+	t.Parallel()
+	deadline := time.Now().Add(time.Minute)
+	for _, tt := range []struct {
+		name string
+		wait error
+	}{
+		{name: "busy", wait: persistence.CoverArtOriginalRequestBusyError{ExpiresAt: deadline}},
+		{name: "not due", wait: persistence.CoverArtOriginalRequestNotDueError{RetryAt: deadline}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			store := newProviderArtworkStoreFixture()
+			client := newProviderArtworkClientFixture()
+			readErr := errors.New("injected front cache read failure")
+			client.frontHook = func(io.Writer) (coverart.Result, error) {
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				store.readReleaseErr = readErr
+				return coverart.Result{}, tt.wait
+			}
+			service := newProviderArtwork(store, client)
+			err := service.EnsureFront(t.Context(), uuid.NewString())
+			if !errors.Is(err, readErr) || artworkOriginalAdmissionDenied(err) {
+				t.Fatalf("front returned %v, want ordinary retry for the cache read failure", err)
+			}
+		})
+	}
+}
+
 func TestProviderArtworkOriginalWorkExpiresBeforeClaimLease(t *testing.T) {
 	var pngData bytes.Buffer
 	if err := png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, artwork.MaxOriginalDimension+1, 1))); err != nil {

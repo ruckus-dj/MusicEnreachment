@@ -6,17 +6,16 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/ruckus/MusicEnreachment/backend/internal/capacity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 // Pool is safe for concurrent use. It is shared by every transport it creates,
 // so the concurrency and spacing budgets apply across all provider clients.
 type Pool struct {
-	slots    *capacity.Limiter
 	interval time.Duration
 
 	mu        sync.Mutex
@@ -24,9 +23,23 @@ type Pool struct {
 	now       func() time.Time
 
 	usageMu  sync.Mutex
+	limit    int
 	busy     int
-	waiting  int
+	waiters  [2][]*slotWaiter // FIFO within each lane; priority is lane 1.
 	observer func()
+}
+
+type slotWaiter struct {
+	ready   chan struct{}
+	granted bool // guarded by usageMu
+}
+
+type priorityKey struct{}
+
+// WithPriority gives requests on this pool priority over ordinary queued
+// requests. It does not preempt a held permit or affect other pools.
+func (p *Pool) WithPriority(ctx context.Context) context.Context {
+	return context.WithValue(ctx, priorityKey{}, p)
 }
 
 // New constructs a pool admitting at most concurrency requests at a time.
@@ -38,7 +51,7 @@ func New(concurrency int, interval time.Duration) *Pool {
 		interval = 0
 	}
 	return &Pool{
-		slots:    capacity.New(concurrency),
+		limit:    max(1, concurrency),
 		interval: interval,
 		now:      time.Now,
 	}
@@ -47,7 +60,8 @@ func New(concurrency int, interval time.Duration) *Pool {
 // SetLimit changes admission without stopping existing HTTP responses.
 func (p *Pool) SetLimit(limit int) {
 	p.usageMu.Lock()
-	p.slots.SetLimit(limit)
+	p.limit = max(1, limit)
+	p.dispatchLocked()
 	p.usageMu.Unlock()
 	p.notifyChange()
 }
@@ -59,7 +73,7 @@ func (p *Pool) Usage() (busy, limit, waiting int) {
 	}
 	p.usageMu.Lock()
 	defer p.usageMu.Unlock()
-	return p.busy, p.slots.Limit(), p.waiting
+	return p.busy, p.limit, len(p.waiters[0]) + len(p.waiters[1])
 }
 
 // SetChangeObserver installs an optional wake-up callback for usage changes.
@@ -125,39 +139,57 @@ func (p *Pool) acquire(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var finishWait func(error)
-	release, err := p.slots.AcquireObserved(ctx, func() {
-		finishWait = provideractivity.ObserveWait(ctx, provideractivity.StageWaitingHTTPSlot)
-		p.usageMu.Lock()
-		p.waiting++
-		p.usageMu.Unlock()
-		p.notifyChange()
-	})
-	if finishWait != nil {
-		finishWait(err)
-	}
 
+	lane := 0
+	if ctx.Value(priorityKey{}) == p {
+		lane = 1
+	}
 	p.usageMu.Lock()
-	if finishWait != nil {
-		p.waiting--
-	}
-	if err == nil {
+	if p.busy < p.limit {
 		p.busy++
+		p.usageMu.Unlock()
+	} else {
+		waiter := &slotWaiter{ready: make(chan struct{})}
+		p.waiters[lane] = append(p.waiters[lane], waiter)
+		p.usageMu.Unlock()
+		finishWait := provideractivity.ObserveWait(ctx, provideractivity.StageWaitingHTTPSlot)
+		p.notifyChange()
+
+		select {
+		case <-waiter.ready:
+		case <-ctx.Done():
+		}
+		err := ctx.Err()
+		finishWait(err)
+		if err != nil {
+			p.usageMu.Lock()
+			if waiter.granted {
+				p.busy--
+				p.dispatchLocked()
+			} else {
+				queue := p.waiters[lane]
+				index := slices.Index(queue, waiter)
+				if len(queue) == 1 {
+					p.waiters[lane] = nil
+				} else {
+					p.waiters[lane] = slices.Delete(queue, index, index+1)
+				}
+			}
+			p.usageMu.Unlock()
+			p.notifyChange()
+			return nil, err
+		}
 	}
-	p.usageMu.Unlock()
 	p.notifyChange()
-	if err != nil {
-		return nil, err
-	}
+
 	var once sync.Once
-	releaseSlot := release
-	release = func() {
+	release := func() {
 		changed := false
 		once.Do(func() {
 			p.usageMu.Lock()
 			p.busy--
+			p.dispatchLocked()
 			p.usageMu.Unlock()
-			releaseSlot()
 			changed = true
 		})
 		if changed {
@@ -173,6 +205,29 @@ func (p *Pool) acquire(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 	return release, nil
+}
+
+func (p *Pool) dispatchLocked() {
+	for p.busy < p.limit {
+		lane := 1
+		if len(p.waiters[lane]) == 0 {
+			lane = 0
+		}
+		queue := p.waiters[lane]
+		if len(queue) == 0 {
+			return
+		}
+		waiter := queue[0]
+		queue[0] = nil
+		if len(queue) == 1 {
+			p.waiters[lane] = nil
+		} else {
+			p.waiters[lane] = queue[1:]
+		}
+		p.busy++
+		waiter.granted = true
+		close(waiter.ready)
+	}
 }
 
 // waitStart serializes admissions and advances the next start slot only when a

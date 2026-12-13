@@ -26,6 +26,7 @@ func configuredQueues() map[string]river.QueueConfig {
 		persistence.PublicationAutoAlbumQueue: {MaxWorkers: 4},
 		service.LibraryArtistPhotoQueue:       {MaxWorkers: 1},
 		service.LibraryReleaseCoversQueue:     {MaxWorkers: 1},
+		persistence.LibraryFirstCoversQueue:   {MaxWorkers: 1},
 		persistence.MusicBrainzFetchQueue:     {MaxWorkers: 1},
 		service.AcoustIDFetchQueue:            {MaxWorkers: 1},
 		service.ToolsOperationQueue:           {MaxWorkers: 1},

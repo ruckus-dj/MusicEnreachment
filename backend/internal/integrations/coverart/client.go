@@ -31,6 +31,13 @@ func RequestPoolUsage() (busy, limit, waiting int) { return requestPool.Usage() 
 // SetRequestPoolObserver observes changes to the shared transport budget.
 func SetRequestPoolObserver(observer func()) { requestPool.SetChangeObserver(observer) }
 
+// WithFirstCoverPriority gives an automatic first-cover request the next
+// available CAA permit ahead of ordinary queued requests. The priority stays
+// local to the process and applies to all HTTP hops in the request chain.
+func WithFirstCoverPriority(ctx context.Context) context.Context {
+	return requestPool.WithPriority(ctx)
+}
+
 const (
 	officialEndpoint = "https://coverartarchive.org"
 
@@ -121,6 +128,30 @@ type CanonicalOriginal struct {
 // not to send the original GET after the endpoint proved its identity.
 var ErrOriginalDeferred = errors.New("cover art original deferred after canonical redirect")
 
+// ErrOriginalRestartRequired means the rejected Range debit was consumed and
+// its exact checkpoint invalidated. No unconditional fallback was requested.
+var ErrOriginalRestartRequired = errors.New("cover art original requires a fresh request after rejected range")
+
+// RateLimitError reports a gallery listing or original 429 without exposing
+// raw headers, URLs, or response bodies. RetryAfter is zero if no hint is usable.
+type RateLimitError struct {
+	RetryAfter time.Time
+}
+
+func (*RateLimitError) Error() string { return coverArtHTTPStatus(http.StatusTooManyRequests).Error() }
+
+func (*RateLimitError) Unwrap() error { return coverArtHTTPStatus(http.StatusTooManyRequests) }
+
+func (*RateLimitError) ProviderHTTPStatus() int { return http.StatusTooManyRequests }
+
+func coverArtHTTPStatus(status int) provideractivity.HTTPStatusError {
+	return provideractivity.HTTPStatusError{Description: "cover art provider returned status", Status: status}
+}
+
+func rateLimitError(response *http.Response) *RateLimitError {
+	return &RateLimitError{RetryAfter: parseRetryAfter(response.Header.Values("Retry-After"), time.Now())}
+}
+
 // Options carries optional cache, resume and request-budget behavior.
 type Options struct {
 	Reuse  func(context.Context, string, string) (bool, error)
@@ -136,6 +167,11 @@ type Options struct {
 	// DeferOriginal can stop at the canonical redirect, before loading a
 	// checkpoint or requesting the original. Cache reuse takes precedence.
 	DeferOriginal func(CanonicalOriginal) bool
+	// YieldOnRangeRejection reports ErrOriginalRestartRequired after a confirmed
+	// exact invalidation instead of doing an immediate unconditional GET. This
+	// opt-in mode also exposes RateLimitError for original 429 responses.
+	// DownloadFrontWithOptions ignores this option.
+	YieldOnRangeRejection bool
 }
 
 // OriginalRequest is a provisional debit for one provider exchange. Refund
@@ -237,8 +273,11 @@ func (c *Client) ListImages(ctx context.Context, releaseMBID string) ([]Image, e
 		}
 		return []Image{}, nil
 	}
+	if response.StatusCode == http.StatusTooManyRequests {
+		return nil, rateLimitError(response)
+	}
 	if response.StatusCode != http.StatusOK {
-		return nil, provideractivity.HTTPStatusError{Description: "cover art provider returned status", Status: response.StatusCode}
+		return nil, coverArtHTTPStatus(response.StatusCode)
 	}
 	mime := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
 	if mime != "application/json" {
@@ -323,6 +362,7 @@ func (c *Client) DownloadFrontWithOptions(ctx context.Context, releaseUUID strin
 	if !validUUID(releaseUUID) {
 		return Result{}, errors.New("invalid cover art release UUID")
 	}
+	options.YieldOnRangeRejection = false
 	return c.download(ctx, strings.ToLower(releaseUUID), "front", destination, options)
 }
 
@@ -393,6 +433,9 @@ func (c *Client) download(
 	result.InvalidateResume = false
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if options.YieldOnRangeRejection {
+		return result, ErrOriginalRestartRequired
 	}
 	return c.downloadAttempt(ctx, &client, mbid, name, destination, options, false)
 }
@@ -578,10 +621,36 @@ func (c *Client) downloadAttempt(
 		if resume != nil && allowResume {
 			return Result{OriginalID: originalID, MIME: originalMIME, InvalidateResume: true}, errResumeRejected
 		}
-		return Result{}, provideractivity.HTTPStatusError{Description: "cover art provider returned status", Status: response.StatusCode}
+		return Result{}, coverArtHTTPStatus(response.StatusCode)
+	case http.StatusTooManyRequests:
+		if options.YieldOnRangeRejection {
+			return Result{}, rateLimitError(response)
+		}
+		return Result{}, coverArtHTTPStatus(response.StatusCode)
 	default:
-		return Result{}, provideractivity.HTTPStatusError{Description: "cover art provider returned status", Status: response.StatusCode}
+		return Result{}, coverArtHTTPStatus(response.StatusCode)
 	}
+}
+
+func parseRetryAfter(values []string, now time.Time) time.Time {
+	if len(values) != 1 {
+		return time.Time{}
+	}
+	value := strings.TrimSpace(values[0])
+	if value == "" {
+		return time.Time{}
+	}
+	if value[0] >= '0' && value[0] <= '9' {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		const maxSeconds = uint64((1<<63 - 1) / int64(time.Second))
+		if err == nil && seconds > 0 && seconds <= maxSeconds {
+			return now.Add(time.Duration(seconds) * time.Second)
+		}
+	}
+	if at, err := http.ParseTime(value); err == nil && at.After(now) {
+		return at
+	}
+	return time.Time{}
 }
 
 var errInvalidImagePrefix = errors.New("cover art original is not a supported image")

@@ -99,6 +99,12 @@ func (repository *LibraryRepository) SaveCoverArtArchiveGalleryCandidates(ctx co
 	if err != nil {
 		return fmt.Errorf("save cover art archive gallery candidates: %w", err)
 	}
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return saveCoverArtArchiveGalleryCandidates(ctx, tx, mbid, images)
+	})
+}
+
+func saveCoverArtArchiveGalleryCandidates(ctx context.Context, tx bun.Tx, mbid string, images []CoverArtArchiveImage) error {
 	if len(images) > maxCoverArtArchiveGalleryImages {
 		return errors.New("save cover art archive gallery candidates: too many images")
 	}
@@ -132,34 +138,31 @@ func (repository *LibraryRepository) SaveCoverArtArchiveGalleryCandidates(ctx co
 			types: string(encodedTypes), comment: image.Comment, thumbnailURL: image.ThumbnailURL,
 		})
 	}
-	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release
+	if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release
 			(release_mbid, gallery_status, gallery_listed_at, gallery_checked_at, gallery_error)
 			VALUES (?, 'unchecked', now(), NULL, NULL)
 			ON CONFLICT (release_mbid) DO UPDATE SET
 				gallery_status='unchecked', gallery_listed_at=now(), gallery_checked_at=NULL,
 				gallery_error=NULL, updated_at=now()`, mbid).Exec(ctx); err != nil {
-			return fmt.Errorf("save cover art archive gallery candidates: record listing: %w", err)
-		}
-		if _, err := tx.NewRaw(`UPDATE cover_art_archive_image SET listed=false, updated_at=now()
+		return fmt.Errorf("save cover art archive gallery candidates: record listing: %w", err)
+	}
+	if _, err := tx.NewRaw(`UPDATE cover_art_archive_image SET listed=false, updated_at=now()
 			WHERE release_mbid=? AND listed`, mbid).Exec(ctx); err != nil {
-			return fmt.Errorf("save cover art archive gallery candidates: retire previous listing: %w", err)
-		}
-		for _, image := range stored {
-			if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_image
+		return fmt.Errorf("save cover art archive gallery candidates: retire previous listing: %w", err)
+	}
+	for _, image := range stored {
+		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_image
 				(release_mbid, image_id, position, front, back, types, comment, thumbnail_url, listed)
 				VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?, true)
 				ON CONFLICT (release_mbid, image_id) DO UPDATE SET
 					position=EXCLUDED.position, front=EXCLUDED.front, back=EXCLUDED.back,
 					types=EXCLUDED.types, comment=EXCLUDED.comment, thumbnail_url=EXCLUDED.thumbnail_url,
 					listed=true, updated_at=now()`,
-				mbid, image.id, image.position, image.front, image.back, image.types, image.comment, image.thumbnailURL).Exec(ctx); err != nil {
-				return fmt.Errorf("save cover art archive gallery candidates: record image %s: %w", image.id, err)
-			}
+			mbid, image.id, image.position, image.front, image.back, image.types, image.comment, image.thumbnailURL).Exec(ctx); err != nil {
+			return fmt.Errorf("save cover art archive gallery candidates: record image %s: %w", image.id, err)
 		}
-		return nil
-	})
-	return err
+	}
+	return nil
 }
 
 // CompleteCoverArtArchiveGallery atomically marks the current listed candidates
@@ -543,19 +546,30 @@ func (repository *LibraryRepository) RecordCoverArtArchiveImageError(ctx context
 	if strings.TrimSpace(message) == "" {
 		return errors.New("record cover art archive image error: message is required")
 	}
-	result, err := repository.db.NewRaw(`UPDATE cover_art_archive_image
-		SET download_error=?, updated_at=now() WHERE release_mbid=? AND image_id=?`, message, mbid, id).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("record cover art archive image error: %w", err)
+	recordError := func(ctx context.Context, database bun.IDB) error {
+		result, err := database.NewRaw(`UPDATE cover_art_archive_image
+			SET download_error=?, updated_at=now() WHERE release_mbid=? AND image_id=?`, message, mbid, id).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("record cover art archive image error: %w", err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("record cover art archive image error: inspect update: %w", err)
+		}
+		if affected == 0 {
+			return ErrCoverArtArchiveImageNotFound
+		}
+		return nil
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("record cover art archive image error: inspect update: %w", err)
+	if _, selected := ctx.Value(selectedReleaseArtworkTurnKey{}).(selectedReleaseArtworkTurn); selected {
+		return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := lockSelectedReleaseArtworkTurn(ctx, tx, mbid, id); err != nil {
+				return err
+			}
+			return recordError(ctx, tx)
+		})
 	}
-	if affected == 0 {
-		return ErrCoverArtArchiveImageNotFound
-	}
-	return nil
+	return recordError(ctx, repository.db)
 }
 
 // ReadCoverArtArchiveRelease returns independent front/gallery status and the

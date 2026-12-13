@@ -13,6 +13,14 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// LibraryFirstCoversQueue lets automatic first-cover work wait for the shared
+// CAA request pool without waiting behind a high-cardinality edition gallery.
+const LibraryFirstCoversQueue = "library-first-covers"
+
+// Exact legacy jobs still belong to their original demand, including jobs
+// already running at upgrade. Only new deliveries use the new queue.
+const automaticFirstCoverQueuesSQL = "('" + LibraryFirstCoversQueue + "','" + LibraryReleaseCoversQueue + "')"
+
 type AutomaticAlbumFirstCoverArgs struct {
 	ApplyOperationID uuid.UUID `json:"apply_operation_id"`
 	Delivery         uuid.UUID `json:"delivery"`
@@ -154,7 +162,7 @@ func insertAutomaticFirstCoverDelivery(ctx context.Context, tx bun.Tx, row *auto
 	job, err := client.InsertTx(ctx, tx.Tx, AutomaticAlbumFirstCoverArgs{
 		ApplyOperationID: row.ApplyOperationID, Delivery: row.Delivery, ReleaseID: row.ReleaseID,
 		EditionID: editionID, PositionID: positionID, Fallback: fallback,
-	}, &river.InsertOpts{Queue: LibraryReleaseCoversQueue, MaxAttempts: 5, Priority: 1})
+	}, &river.InsertOpts{Queue: LibraryFirstCoversQueue, MaxAttempts: 5, Priority: 1})
 	if err != nil {
 		return fmt.Errorf("enqueue automatic first cover: %w", err)
 	}
@@ -185,10 +193,10 @@ func automaticFirstCoverDeliveryActive(state string) bool {
 
 func automaticFirstCoverDeliveryState(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, demand *automaticFirstCoverDemand) (string, error) {
 	var state string
-	err := tx.NewRaw(`SELECT state FROM river_job WHERE id=? AND kind=? AND queue=?
+	err := tx.NewRaw(`SELECT state FROM river_job WHERE id=? AND kind=? AND queue IN `+automaticFirstCoverQueuesSQL+`
 		AND args->>'apply_operation_id'=? AND args->>'delivery'=? AND args->>'release_id'=? AND args->>'edition_id'=?
 		AND args->>'position_id'=? AND COALESCE(args->'fallback','false'::jsonb)=to_jsonb(?::boolean)`,
-		demand.JobID, (AutomaticAlbumFirstCoverArgs{}).Kind(), LibraryReleaseCoversQueue,
+		demand.JobID, (AutomaticAlbumFirstCoverArgs{}).Kind(),
 		row.ApplyOperationID.String(), row.Delivery.String(), row.ReleaseID.String(), demand.EditionID.String(), demand.PositionID.String(), demand.Fallback).Scan(ctx, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
@@ -209,7 +217,7 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstCoverDeliveries(c
 		LEFT JOIN river_job job ON job.id=demand.job_id
 		WHERE demand.job_id IS NOT NULL AND NOT demand.exhausted
 		AND (job.id IS NULL OR job.state IN ('completed','discarded','cancelled')
-			OR job.kind<>? OR job.queue<>?
+			OR job.kind<>? OR job.queue NOT IN ` + automaticFirstCoverQueuesSQL + `
 			OR job.args->>'apply_operation_id' IS DISTINCT FROM album.apply_operation_id::text
 			OR job.args->>'delivery' IS DISTINCT FROM album.album_delivery::text
 			OR job.args->>'release_id' IS DISTINCT FROM album.release_id::text
@@ -219,7 +227,7 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstCoverDeliveries(c
 		AND (?=0 OR demand.job_id=?)
 		ORDER BY album.apply_operation_id`
 	var owners []owner
-	if err := repository.db.NewRaw(query, (AutomaticAlbumFirstCoverArgs{}).Kind(), LibraryReleaseCoversQueue, jobID, jobID).Scan(ctx, &owners); err != nil {
+	if err := repository.db.NewRaw(query, (AutomaticAlbumFirstCoverArgs{}).Kind(), jobID, jobID).Scan(ctx, &owners); err != nil {
 		return fmt.Errorf("find unresolved automatic first cover deliveries: %w", err)
 	}
 	var result error
@@ -297,12 +305,12 @@ func (repository *SetupManagerRepository) FinishAutomaticAlbumFirstCover(ctx con
 			return nil
 		}
 		var jobID int64
-		err = tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND kind=? AND queue=? AND attempt=?
+		err = tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND kind=? AND queue IN `+automaticFirstCoverQueuesSQL+` AND attempt=?
 			AND attempted_at IS NOT DISTINCT FROM ? AND state='running'
 			AND args->>'apply_operation_id'=? AND args->>'delivery'=? AND args->>'release_id'=?
 			AND args->>'edition_id'=? AND args->>'position_id'=?
 			AND COALESCE(args->'fallback','false'::jsonb)=to_jsonb(?::boolean) FOR UPDATE`,
-			execution.ID, args.Kind(), LibraryReleaseCoversQueue, execution.Attempt, execution.AttemptedAt,
+			execution.ID, args.Kind(), execution.Attempt, execution.AttemptedAt,
 			args.ApplyOperationID.String(), args.Delivery.String(), args.ReleaseID.String(),
 			args.EditionID.String(), args.PositionID.String(), args.Fallback).Scan(ctx, &jobID)
 		if errors.Is(err, sql.ErrNoRows) {

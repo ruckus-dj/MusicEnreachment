@@ -460,6 +460,64 @@ func TestPoolWaitForPermitIsCancelable(t *testing.T) {
 	})
 }
 
+func TestPoolPriorityPreservesFIFOWithinEachLane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(1, 0)
+		entered := make(chan string, 6)
+		client := &http.Client{Transport: pool.Transport(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			entered <- request.URL.Path
+			return testResponse(request, io.NopCloser(strings.NewReader("body"))), nil
+		}))}
+		held, err := client.Do(testRequest(t, t.Context(), "/held"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = held.Body.Close() }()
+		<-entered
+		queue := func(ctx context.Context, path string) chan error {
+			t.Helper()
+			done := testDo(t, client, ctx, path)
+			synctest.Wait()
+			return done
+		}
+		ordinaryOne := queue(t.Context(), "/ordinary-one")
+		otherPool := providerpool.New(1, 0)
+		ordinaryTwo := queue(otherPool.WithPriority(t.Context()), "/ordinary-two")
+		priority := pool.WithPriority(t.Context())
+		ctx, cancel := context.WithCancel(priority)
+		defer cancel()
+		canceled := queue(ctx, "/canceled")
+		priorityOne := queue(priority, "/priority-one")
+		priorityTwo := queue(priority, "/priority-two")
+		if busy, limit, waiting := pool.Usage(); busy != 1 || limit != 1 || waiting != 5 || len(entered) != 0 {
+			t.Fatalf("held request was preempted or queue leaked: usage=(%d,%d,%d), entered=%d", busy, limit, waiting, len(entered))
+		}
+		cancel()
+		// Race cancellation against the grant of the first priority permit.
+		_ = held.Body.Close()
+		if err := <-canceled; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled priority request: %v", err)
+		}
+		for _, next := range []struct {
+			path string
+			done <-chan error
+		}{
+			{"/priority-one", priorityOne}, {"/priority-two", priorityTwo},
+			{"/ordinary-one", ordinaryOne}, {"/ordinary-two", ordinaryTwo},
+		} {
+			if got := <-entered; got != next.path {
+				t.Fatalf("dispatch order: got %q, want %q", got, next.path)
+			}
+			if err := <-next.done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if busy, limit, waiting := pool.Usage(); busy != 0 || limit != 1 || waiting != 0 || len(entered) != 0 {
+			t.Fatalf("after drain: usage=(%d,%d,%d), entered=%d", busy, limit, waiting, len(entered))
+		}
+	})
+}
+
 type trackingBody struct {
 	mu     sync.Mutex
 	closed bool

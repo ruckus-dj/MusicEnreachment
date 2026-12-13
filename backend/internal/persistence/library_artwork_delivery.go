@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
@@ -39,7 +40,8 @@ func rememberLibraryArtworkDelivery(ctx context.Context, tx bun.Tx, args river.J
 
 // RecoverLibraryArtworkDeliveries uses only known admissions, not a catalog
 // sweep. A missing job is redelivered; a terminal job has spent its budget
-// unless a newer request joined during its already-running final attempt.
+// unless that execution committed an owed handoff or a newer request joined
+// during its already-running final attempt.
 func (repository *LibraryRepository) RecoverLibraryArtworkDeliveries(ctx context.Context, jobID int64, client RiverInserter) error {
 	const page = 128
 	var cursor int64
@@ -66,21 +68,44 @@ func (repository *LibraryRepository) RecoverLibraryArtworkDeliveries(ctx context
 
 func (repository *LibraryRepository) recoverLibraryArtworkDelivery(ctx context.Context, id int64, client RiverInserter) error {
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var edition string
+		err := tx.NewRaw(`SELECT COALESCE(job_args->>'release_mbid', '') FROM library_artwork_delivery
+			WHERE river_job_id=? AND job_kind='library_edition_artwork_v1'
+				AND COALESCE(job_args->>'front_only', 'false')='false'`, id).Scan(ctx, &edition)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if edition != "" {
+			if err := lockReleaseArtworkEdition(ctx, tx, edition); err != nil {
+				return err
+			}
+		}
 		var kind string
 		var payload json.RawMessage
 		var priority int
-		var renew bool
-		if err := tx.NewRaw(`SELECT job_kind,job_args,priority,renew_on_failure FROM library_artwork_delivery WHERE river_job_id=? FOR UPDATE`, id).
-			Scan(ctx, &kind, &payload, &priority, &renew); err != nil {
+		var renew, owed bool
+		var committed *time.Time
+		if err := tx.NewRaw(`SELECT job_kind,job_args,priority,renew_on_failure,continuation_owed,committed_attempted_at
+			FROM library_artwork_delivery WHERE river_job_id=? FOR UPDATE`, id).
+			Scan(ctx, &kind, &payload, &priority, &renew, &owed, &committed); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
 			return err
 		}
 		var state string
-		err := tx.NewRaw(`SELECT state FROM river_job WHERE id=?`, id).Scan(ctx, &state)
+		var attempted *time.Time
+		query := `SELECT state,attempted_at FROM river_job WHERE id=?`
+		if edition != "" {
+			// Full-edition admission and execution both take the edition lock
+			// first. Other artwork jobs retain their existing River lock order.
+			query += ` FOR UPDATE`
+		}
+		err = tx.NewRaw(query, id).Scan(ctx, &state, &attempted)
+		terminal := state == "cancelled" || state == "completed" || state == "discarded"
+		handoff := owed && ((committed == nil && attempted == nil) || (committed != nil && attempted != nil && committed.Equal(*attempted)))
 		switch {
-		case errors.Is(err, sql.ErrNoRows), err == nil && renew && (state == "cancelled" || state == "discarded"):
+		case errors.Is(err, sql.ErrNoRows), err == nil && (terminal && handoff || renew && (state == "cancelled" || state == "discarded")):
 			switch kind {
 			case (LibraryArtistPhotoArgs{}).Kind():
 				var args LibraryArtistPhotoArgs
@@ -103,7 +128,7 @@ func (repository *LibraryRepository) recoverLibraryArtworkDelivery(ctx context.C
 			}
 		case err != nil:
 			return err
-		case state != "cancelled" && state != "completed" && state != "discarded":
+		case !terminal:
 			return nil
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM library_artwork_delivery WHERE river_job_id=?`, id)

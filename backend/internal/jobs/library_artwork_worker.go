@@ -32,6 +32,15 @@ type libraryArtworkEditionDeliveryProvider interface {
 	EnsureEditionGallery(context.Context, string, service.EditionArtworkFrontAttempts) error
 }
 
+type libraryArtworkEditionTurnProvider interface {
+	EnsureEditionFront(context.Context, string) (service.EditionArtworkFrontAttempts, error)
+	ReadEditionArtworkFrontPhase(context.Context, string, persistence.ReleaseArtworkExecution) (prepared, attempted bool, err error)
+	MarkEditionArtworkFrontAttempted(context.Context, string, persistence.ReleaseArtworkExecution, bool) error
+	EnsureEditionGalleryTurn(context.Context, string, service.EditionArtworkFrontAttempts, persistence.ReleaseArtworkExecution) error
+}
+
+var _ libraryArtworkEditionTurnProvider = (*service.ProviderArtwork)(nil)
+
 // libraryArtworkEditionDefaultSelector optionally applies automatic cover
 // selection and embedding preparation once the front is definitive. It is an
 // optional interface so narrow fixtures keep testing front/gallery fan-out only.
@@ -127,6 +136,13 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 		}
 		return err
 	}
+	if delivery, ok := worker.artwork.(libraryArtworkEditionTurnProvider); ok && job.JobRow != nil {
+		if job.ID <= 0 || job.AttemptedAt == nil || job.AttemptedAt.IsZero() {
+			return errors.New("library edition artwork delivery is missing its execution identity")
+		}
+		execution := persistence.ReleaseArtworkExecution{JobID: job.ID, AttemptedAt: *job.AttemptedAt}
+		return worker.workTurn(ctx, releaseMBID, delivery, execution)
+	}
 	ensureFront, ensureGallery := worker.artwork.EnsureFront, worker.artwork.EnsureGallery
 	if delivery, ok := worker.artwork.(libraryArtworkEditionDeliveryProvider); ok {
 		var attempts service.EditionArtworkFrontAttempts
@@ -159,20 +175,91 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	return errors.Join(frontErr, galleryErr)
 }
 
-// A lost claimant has already spent its debit. Wait for the persisted lease
-// on this same job rather than burning River's ordinary delivery attempts.
-func snoozeArtworkOriginalClaim(causes ...error) error {
-	const expiryBuffer = time.Second
-	var latest persistence.CoverArtOriginalRequestBusyError
-	for _, cause := range causes {
-		if busy, ok := errors.AsType[persistence.CoverArtOriginalRequestBusyError](cause); ok && busy.ExpiresAt.After(latest.ExpiresAt) {
-			latest = busy
+func (worker *LibraryEditionArtworkWorker) workTurn(ctx context.Context, mbid string, delivery libraryArtworkEditionTurnProvider, execution persistence.ReleaseArtworkExecution) error {
+	var attempts service.EditionArtworkFrontAttempts
+	prepared, attempted, err := delivery.ReadEditionArtworkFrontPhase(ctx, mbid, execution)
+	if err != nil {
+		return fmt.Errorf("read edition %s front preparation: %w", mbid, err)
+	}
+	var frontErr error
+	prepare := func() error {
+		return worker.prepareFront(ctx, mbid, func(ctx context.Context, mbid string) error {
+			var err error
+			attempts, err = delivery.EnsureEditionFront(ctx, mbid)
+			return err
+		})
+	}
+	if !prepared && !attempted {
+		frontErr = prepare()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := delivery.MarkEditionArtworkFrontAttempted(ctx, mbid, execution, frontErr == nil); err != nil {
+			return errors.Join(frontErr, fmt.Errorf("mark edition %s front preparation: %w", mbid, err))
 		}
 	}
-	if latest.ExpiresAt.IsZero() {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	galleryCtx, cancel := context.WithTimeout(ctx, libraryEditionArtworkGalleryTimeout)
+	defer cancel()
+	galleryErr := delivery.EnsureEditionGalleryTurn(galleryCtx, mbid, attempts, execution)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Only the explicit continuation outcome is free. An error that happens to
+	// wrap a continuation (for example alongside a failed write) still retries.
+	continuation, yielded := galleryErr.(service.EditionArtworkGalleryContinuation)
+	if !yielded {
+		if err := errors.Join(galleryErr, galleryCtx.Err()); err != nil {
+			return errors.Join(frontErr, fmt.Errorf("ensure edition %s gallery turn: %w", mbid, err))
+		}
+	}
+
+	if yielded {
+		// Respect the committed gallery handoff even if front preparation
+		// failed. Retrying now would spend ordinary attempts on each original
+		// and recovery would interpret terminal exhaustion as an owed handoff.
+		const immediateTurn = 100 * time.Millisecond
+		delay := continuation.WakeAfter
+		if delay <= 0 && !continuation.WakeAt.IsZero() {
+			delay = time.Until(continuation.WakeAt)
+		}
+		return snoozeDelivery(max(immediateTurn, delay), service.ErrProviderArtworkPending)
+	}
+	if !prepared && attempted {
+		// Front previously failed. Recheck it once the gallery is no
+		// longer owed, so a persistent failure receives ordinary retries.
+		frontErr = prepare()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if frontWait := snoozeArtworkOriginalClaim(frontErr); frontWait != nil && !errors.Is(frontErr, context.DeadlineExceeded) {
+		return frontWait
+	}
+	return frontErr
+}
+
+// Wait for the persisted claim lease or retry deadline on this same job
+// rather than burning River's ordinary delivery attempts.
+func snoozeArtworkOriginalClaim(causes ...error) error {
+	const expiryBuffer = time.Second
+	var latest time.Time
+	var reason error
+	for _, cause := range causes {
+		if busy, ok := errors.AsType[persistence.CoverArtOriginalRequestBusyError](cause); ok && busy.ExpiresAt.After(latest) {
+			latest, reason = busy.ExpiresAt, busy
+		}
+		if notDue, ok := errors.AsType[persistence.CoverArtOriginalRequestNotDueError](cause); ok && notDue.RetryAt.After(latest) {
+			latest, reason = notDue.RetryAt, notDue
+		}
+	}
+	if latest.IsZero() {
 		return nil
 	}
-	return snoozeDelivery(max(expiryBuffer, time.Until(latest.ExpiresAt)+expiryBuffer), latest)
+	return snoozeDelivery(max(expiryBuffer, time.Until(latest)+expiryBuffer), reason)
 }
 
 func (worker *LibraryEditionArtworkWorker) prepareFront(

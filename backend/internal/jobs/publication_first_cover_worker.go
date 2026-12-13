@@ -53,6 +53,8 @@ func (worker *AutomaticAlbumFirstCoverWorker) Work(ctx context.Context, job *riv
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	// A persisted original lease or cooldown is not a failed live cover
+	// attempt; in particular, it must not trigger the final-attempt fallback.
 	if deferred := snoozeArtworkOriginalClaim(err); deferred != nil {
 		return deferred
 	}

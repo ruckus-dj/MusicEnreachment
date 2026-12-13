@@ -87,7 +87,11 @@ func TestArtworkWorkersSnoozeLostOriginalClaimPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer stopRiverClient(t, client)
-			insert, err := client.Insert(ctx, args, &river.InsertOpts{Queue: service.LibraryReleaseCoversQueue, MaxAttempts: 1})
+			queue := service.LibraryReleaseCoversQueue
+			if worker.independent {
+				queue = persistence.LibraryFirstCoversQueue
+			}
+			insert, err := client.Insert(ctx, args, &river.InsertOpts{Queue: queue, MaxAttempts: 1})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -127,9 +131,32 @@ func TestArtworkWorkersSnoozeLostOriginalClaimPostgreSQL(t *testing.T) {
 			}
 			assertClaim(1, "pending", true)
 
-			// Simulate passing the lease expiry and release that same durable
-			// job immediately; do not wait ten minutes in a test.
-			if _, err := db.NewRaw(`UPDATE cover_art_original_request_budget SET claim_expires_at=clock_timestamp()-interval '1 second'
+			// Simulate the claimant expiring just now. Its debit is still
+			// spent, and the next execution observes the cooldown, not a
+			// denial that should trigger the final-attempt fallback.
+			if err := db.NewRaw(`UPDATE cover_art_original_request_budget SET claim_expires_at=clock_timestamp()-interval '1 second'
+				WHERE release_mbid=? AND original_id=? RETURNING claim_expires_at`, edition, target).Scan(ctx, &expiry); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.JobRetry(ctx, job.ID); err != nil {
+				t.Fatal(err)
+			}
+			job = receive(river.EventKindJobSnoozed)
+			var retryAt time.Time
+			if err := db.NewRaw(`SELECT retry_at FROM cover_art_original_request_budget
+				WHERE release_mbid=? AND original_id=?`, edition, target).Scan(ctx, &retryAt); err != nil {
+				t.Fatal(err)
+			}
+			if !retryAt.Equal(expiry.Add(5*time.Second)) || job.Attempt != 0 || len(job.Errors) != 0 ||
+				job.ScheduledAt.Before(retryAt) || requests.Load() != 0 ||
+				firstCover.fallbacks.Load() != 0 || firstCover.settlements.Load() != 0 {
+				t.Fatalf("cooldown %v after expired lease %v did not defer the same job: %+v", retryAt, expiry, job)
+			}
+			assertClaim(1, "pending", false)
+
+			// Release that same durable delivery once the cooldown has
+			// elapsed, without a wall-clock sleep in the integration test.
+			if _, err := db.NewRaw(`UPDATE cover_art_original_request_budget SET retry_at=clock_timestamp()-interval '1 minute'
 				WHERE release_mbid=? AND original_id=?`, edition, target).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}

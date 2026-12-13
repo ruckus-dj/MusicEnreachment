@@ -216,13 +216,14 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, ob
 				// and admission, even before a redirect proves a numbered image.
 				current, readErr := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
 				if readErr != nil {
-					return errors.Join(err, readErr)
+					return fmt.Errorf("reread cover art front cache after admission denial: %w", readErr)
 				}
 				if current.FrontStatus == persistence.CoverArtArchiveFrontPresent {
 					return nil
 				}
 			}
-			if _, busy := errors.AsType[persistence.CoverArtOriginalRequestBusyError](err); busy {
+			if errors.Is(err, persistence.ErrCoverArtOriginalRequestBusy) ||
+				errors.Is(err, persistence.ErrCoverArtOriginalRequestNotDue) {
 				return err
 			}
 			if errors.Is(err, errArtworkOriginalNotApplied) {
@@ -320,13 +321,9 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 			failure = errors.Join(failure, coverart.ErrOriginalDeferred)
 		}
 	}()
-	if err := service.takeTransfer(ctx); err != nil {
-		return err
-	}
-	list, err := service.client.ListImages(ctx, mbid)
-	<-service.transfers
+	candidates, err := service.listGalleryCandidates(ctx, mbid)
 	if err != nil {
-		return fmt.Errorf("read provider artwork gallery: %w", err)
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -334,13 +331,6 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 	eligible, err := service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
 	if err != nil || !eligible {
 		return err
-	}
-	candidates := make([]persistence.CoverArtArchiveImage, 0, len(list))
-	for _, entry := range list {
-		candidates = append(candidates, persistence.CoverArtArchiveImage{
-			ID: entry.ID, Front: entry.Front, Back: entry.Back, Types: entry.Types,
-			Comment: entry.Comment,
-		})
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -383,7 +373,7 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 				// listed ID, even if a separate front lookup could not reuse it.
 				current, readErr := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
 				if readErr != nil {
-					return errors.Join(err, readErr)
+					return fmt.Errorf("reread cover art gallery cache after admission denial: %w", readErr)
 				}
 				if slices.ContainsFunc(current.Images, func(image persistence.CoverArtArchiveImage) bool {
 					return image.ID == entry.ID && image.Cached
@@ -440,6 +430,24 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 		return err
 	}
 	return service.store.CompleteCoverArtArchiveGallery(ctx, mbid)
+}
+
+func (service *ProviderArtwork) listGalleryCandidates(ctx context.Context, mbid string) ([]persistence.CoverArtArchiveImage, error) {
+	if err := service.takeTransfer(ctx); err != nil {
+		return nil, err
+	}
+	list, err := service.client.ListImages(ctx, mbid)
+	<-service.transfers
+	if err != nil {
+		return nil, fmt.Errorf("read provider artwork gallery: %w", err)
+	}
+	candidates := make([]persistence.CoverArtArchiveImage, 0, len(list))
+	for _, entry := range list {
+		candidates = append(candidates, persistence.CoverArtArchiveImage{
+			ID: entry.ID, Front: entry.Front, Back: entry.Back, Types: entry.Types, Comment: entry.Comment,
+		})
+	}
+	return candidates, ctx.Err()
 }
 
 // publicationArtworkPreparationTimeout bounds interactive cover preparation.
@@ -775,7 +783,7 @@ func (service *ProviderArtwork) downloadBudgetedFront(ctx context.Context, mbid 
 		// only the same numbered image and MIME that this attempt proved.
 		reused, readErr := reuse(ctx, provenID, provenMIME)
 		if readErr != nil {
-			return result, errors.Join(err, readErr)
+			return result, fmt.Errorf("reread proven cover art front after admission denial: %w", readErr)
 		}
 		if reused {
 			return coverart.Result{Found: true, OriginalID: provenID, MIME: provenMIME, Reused: true}, nil
@@ -790,12 +798,7 @@ func (service *ProviderArtwork) downloadImage(
 	destination io.Writer,
 	attempts EditionArtworkFrontAttempts,
 ) (coverart.Result, error) {
-	options := service.artworkOptions(mbid)
-	if len(attempts.originals) != 0 {
-		options.DeferOriginal = func(original coverart.CanonicalOriginal) bool {
-			return slices.Contains(attempts.originals, original)
-		}
-	}
+	options := service.galleryArtworkOptions(mbid, attempts)
 	if client, ok := service.client.(providerArtworkOptionsClient); ok {
 		return service.checkArtworkOriginalReservation(client.DownloadImageWithOptions(ctx, mbid, imageID, destination, options))
 	}
@@ -805,10 +808,20 @@ func (service *ProviderArtwork) downloadImage(
 	return service.client.DownloadImage(ctx, mbid, imageID, destination)
 }
 
+func (service *ProviderArtwork) galleryArtworkOptions(mbid string, attempts EditionArtworkFrontAttempts) coverart.Options {
+	options := service.artworkOptions(mbid)
+	if len(attempts.originals) != 0 {
+		options.DeferOriginal = func(original coverart.CanonicalOriginal) bool {
+			return slices.Contains(attempts.originals, original)
+		}
+	}
+	return options
+}
+
 func (service *ProviderArtwork) artworkOptions(mbid string) coverart.Options {
 	options := coverart.Options{}
 	if service.originals != nil {
-		options.ReserveOriginal = service.reserveArtworkOriginal(mbid)
+		options.ReserveOriginal = service.reserveArtworkOriginal(mbid, nil)
 	}
 	store, ok := service.store.(providerArtworkResumeStore)
 	if !ok {

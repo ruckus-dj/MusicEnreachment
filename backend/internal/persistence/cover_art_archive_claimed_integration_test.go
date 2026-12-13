@@ -42,7 +42,7 @@ func TestCoverArtOriginalRequestGuardsCheckpointGeneration(t *testing.T) {
 		siblingHighWater != len(sibling.Data) {
 		t.Fatalf("initial budget lost sibling high-water: got %d, err=%v", siblingHighWater, err)
 	}
-	coverArtTestExec(t, db, `UPDATE cover_art_original_request_budget SET claim_expires_at = clock_timestamp() - interval '1 second'
+	coverArtTestExec(t, db, `UPDATE cover_art_original_request_budget SET claim_expires_at = clock_timestamp() - interval '1 minute'
 		WHERE release_mbid=?`, release)
 	requireCoverArtSave(t, repository.ReserveCoverArtOriginalRequest(ctx, release, prefix.ImageID, live))
 	applied, err := repository.FinishCoverArtOriginalRequestFailure(ctx, release, prefix.ImageID, stale, &old, true, nil)
@@ -299,7 +299,7 @@ func TestCoverArtOriginalRequestUnprovenWritesRequireCurrentClaim(t *testing.T) 
 			requireCoverArtSave(t, tx.NewRaw(`SELECT pg_backend_pid() FROM cover_art_archive_release WHERE release_mbid=? FOR UPDATE`, release).Scan(ctx, &pid))
 			done := startRejectedCoverArtWrite(func() (bool, error) { return save(stale, []byte("stale")) })
 			waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
-			_, err = db.NewRaw(`UPDATE cover_art_original_request_budget SET claim_expires_at=clock_timestamp()-interval '1 second'
+			_, err = db.NewRaw(`UPDATE cover_art_original_request_budget SET claim_expires_at=clock_timestamp()-interval '1 minute'
 				WHERE release_mbid=? AND original_id=?`, release, key.ImageID).Exec(ctx)
 			requireCoverArtSave(t, err)
 			requireCoverArtSave(t, repository.ReserveCoverArtOriginalRequest(ctx, release, key.ImageID, live))

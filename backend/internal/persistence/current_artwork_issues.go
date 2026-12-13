@@ -31,7 +31,7 @@ captured_failure_editions AS (
 		END AS edition_id
 	FROM failures failure
 	JOIN river_job job ON job.args->>'apply_operation_id'=failure.apply_operation_id::text
-		AND job.kind='automatic_album_first_cover_v1' AND job.queue='` + LibraryReleaseCoversQueue + `'
+		AND job.kind='automatic_album_first_cover_v1' AND job.queue IN ` + automaticFirstCoverQueuesSQL + `
 		AND job.args->>'release_id'=failure.release_id::text
 		AND pg_input_is_valid(job.args->>'edition_id','uuid')
 		AND job.created_at<=failure.failed_at
@@ -128,7 +128,7 @@ AND NOT EXISTS (
 	WHERE album.release_id=issue.release_id
 		AND demand.edition_id::text=issue.edition_id
 		AND NOT demand.exhausted
-		AND job.kind='automatic_album_first_cover_v1' AND job.queue='` + LibraryReleaseCoversQueue + `'
+		AND job.kind='automatic_album_first_cover_v1' AND job.queue IN ` + automaticFirstCoverQueuesSQL + `
 		AND job.state IN ('available','pending','retryable','running','scheduled')
 		AND GREATEST(job.created_at,job.attempted_at)>issue.failed_at
 		AND job.args->>'apply_operation_id'=album.apply_operation_id::text

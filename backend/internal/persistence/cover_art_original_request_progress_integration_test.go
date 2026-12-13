@@ -213,7 +213,7 @@ func (f originalProgressFixture) reserve() uuid.UUID {
 
 func (f originalProgressFixture) expire() {
 	f.t.Helper()
-	f.exec(`UPDATE cover_art_original_request_budget SET claim_expires_at=clock_timestamp()-interval '1 second'
+	f.exec(`UPDATE cover_art_original_request_budget SET claim_expires_at=clock_timestamp()-interval '1 minute'
 		WHERE release_mbid=? AND original_id=?`, f.release, f.id)
 }
 

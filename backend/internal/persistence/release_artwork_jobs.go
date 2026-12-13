@@ -2,15 +2,18 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/uptrace/bun"
 )
 
-// LibraryReleaseCoversQueue is the independent pool for exact-edition cover
-// downloads. Publication and discovery share this queue.
+// LibraryReleaseCoversQueue carries exact-edition artwork deliveries, including
+// front-only cache requests. The shared CAA transport controls wire concurrency.
 const LibraryReleaseCoversQueue = "library-release-covers"
 
 // LibraryEditionArtworkArgs names the exact provider edition. Artist, local
@@ -53,6 +56,48 @@ func (repository *LibraryRepository) EnqueueReleaseArtwork(ctx context.Context, 
 // insertReleaseArtworkJobTx is shared by the background sweep and the automatic
 // album handoff so both paths reuse and promote the same unfinished job.
 func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInserter, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	var predecessor int64
+	if edition, ok := args.(LibraryEditionArtworkArgs); ok && !edition.FrontOnly {
+		if err := lockReleaseArtworkEdition(ctx, tx, edition.ReleaseMBID); err != nil {
+			return nil, fmt.Errorf("lock release artwork edition: %w", err)
+		}
+		// River itself does not take our edition lock when it finishes or
+		// deletes a job. Pin known rows before deciding whether admission will
+		// reuse one or create a replacement that must inherit its handoff.
+		var locked []int64
+		if err := tx.NewRaw(`SELECT j.id FROM library_artwork_delivery d JOIN river_job j ON j.id=d.river_job_id
+			WHERE d.job_kind='library_edition_artwork_v1' AND d.job_args->>'release_mbid'=?
+				AND COALESCE(d.job_args->>'front_only', 'false')='false'
+			ORDER BY j.id FOR UPDATE OF j`, edition.ReleaseMBID).Scan(ctx, &locked); err != nil {
+			return nil, fmt.Errorf("lock previous release artwork jobs: %w", err)
+		}
+		var wake *time.Time
+		var priority int
+		// Admission may race the recovery scan. Move the old state even when
+		// this request, not the recovery scan, wins the edition lock.
+		err := tx.NewRaw(`SELECT d.river_job_id, d.next_wake_at, d.priority FROM library_artwork_delivery d
+			LEFT JOIN river_job j ON j.id=d.river_job_id
+			WHERE d.job_kind='library_edition_artwork_v1' AND d.job_args->>'release_mbid'=?
+				AND COALESCE(d.job_args->>'front_only', 'false')='false'
+				AND (j.id IS NULL OR (
+					j.state IN ('cancelled','completed','discarded') AND d.continuation_owed
+					AND d.committed_attempted_at IS NOT DISTINCT FROM j.attempted_at
+				))
+			ORDER BY d.river_job_id DESC LIMIT 1 FOR UPDATE OF d`, edition.ReleaseMBID).Scan(ctx, &predecessor, &wake, &priority)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("find previous release artwork delivery: %w", err)
+		}
+		if predecessor != 0 {
+			replacement := *opts
+			if wake != nil && wake.After(replacement.ScheduledAt) {
+				replacement.ScheduledAt = *wake
+			}
+			if replacement.Priority == 0 || priority < replacement.Priority {
+				replacement.Priority = priority
+			}
+			opts = &replacement
+		}
+	}
 	result, err := client.InsertTx(ctx, tx.Tx, args, opts)
 	if err != nil {
 		return nil, fmt.Errorf("insert release artwork job: %w", err)
@@ -62,6 +107,12 @@ func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInser
 	}
 	if err := rememberLibraryArtworkDelivery(ctx, tx, args, opts.Priority, result); err != nil {
 		return nil, err
+	}
+	if predecessor > 0 && predecessor != result.Job.ID {
+		err := moveReleaseArtworkContinuation(ctx, tx, predecessor, result.Job.ID)
+		if err != nil {
+			return nil, fmt.Errorf("move release artwork continuation: %w", err)
+		}
 	}
 	if !result.UniqueSkippedAsDuplicate || result.Job.Priority <= opts.Priority {
 		return result, nil
@@ -75,4 +126,21 @@ func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInser
 		return nil, fmt.Errorf("promote release artwork job: %w", err)
 	}
 	return result, nil
+}
+
+func moveReleaseArtworkContinuation(ctx context.Context, tx bun.Tx, from, to int64) error {
+	// If existing unfinished work was returned by River, preserve any
+	// continuation it already started rather than overwrite newer evidence.
+	if _, err := tx.ExecContext(ctx, `UPDATE library_artwork_delivery next
+		SET gallery_image_ids=prev.gallery_image_ids, gallery_cursor=prev.gallery_cursor,
+		    front_attempted=next.front_attempted OR prev.front_attempted,
+		    front_prepared=next.front_prepared OR prev.front_prepared,
+		    continuation_owed=prev.continuation_owed, next_wake_at=prev.next_wake_at
+		FROM library_artwork_delivery prev WHERE prev.river_job_id=? AND next.river_job_id=?
+		    AND next.gallery_image_ids IS NULL AND next.next_wake_at IS NULL
+		    AND next.committed_attempted_at IS NULL AND next.selected_attempted_at IS NULL`, from, to); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM library_artwork_delivery WHERE river_job_id=?`, from)
+	return err
 }

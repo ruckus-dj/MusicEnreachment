@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -138,7 +139,7 @@ func (service *ProviderArtwork) acquireAutomaticFirstCover(ctx context.Context, 
 		return service.acquireAutomaticFirstSavedCover(ctx, releaseID, editionID, cover, false)
 	}
 	if !fallback {
-		if err := service.EnsureFront(ctx, mbid); err != nil {
+		if err := service.EnsureFront(coverart.WithFirstCoverPriority(ctx), mbid); err != nil {
 			return fmt.Errorf("%w: %w", ErrAutomaticFirstCoverProviderUnresolved, err)
 		}
 	}

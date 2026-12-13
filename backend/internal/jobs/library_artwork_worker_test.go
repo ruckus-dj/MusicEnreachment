@@ -5,9 +5,11 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -215,6 +217,109 @@ func TestLibraryEditionArtworkWorkerUsesDeliveryPhasesWithoutHidingFrontFailure(
 		!reflect.DeepEqual(artwork.deliveryGallery, []string{mbid}) ||
 		len(artwork.front)+len(artwork.gallery)+len(artwork.defaults) != 0 {
 		t.Fatalf("wrong provider phases: %+v", artwork)
+	}
+}
+
+type editionArtworkTurnFixture struct {
+	editionArtworkDeliveryFixture
+	executions                       []persistence.ReleaseArtworkExecution
+	prepared, attempted              bool
+	markErr, turnErr                 error
+	legacyCalls, reads, marks, turns int
+}
+
+func (fixture *editionArtworkTurnFixture) EnsureEditionGallery(context.Context, string, service.EditionArtworkFrontAttempts) error {
+	fixture.legacyCalls++
+	return nil
+}
+
+func (fixture *editionArtworkTurnFixture) ReadEditionArtworkFrontPhase(_ context.Context, _ string, execution persistence.ReleaseArtworkExecution) (bool, bool, error) {
+	fixture.executions = append(fixture.executions, execution)
+	fixture.reads++
+	return fixture.prepared, fixture.attempted, nil
+}
+
+func (fixture *editionArtworkTurnFixture) MarkEditionArtworkFrontAttempted(_ context.Context, _ string, execution persistence.ReleaseArtworkExecution, prepared bool) error {
+	fixture.executions = append(fixture.executions, execution)
+	fixture.marks++
+	if fixture.markErr == nil {
+		fixture.attempted, fixture.prepared = true, prepared
+	}
+	return fixture.markErr
+}
+
+func (fixture *editionArtworkTurnFixture) EnsureEditionGalleryTurn(_ context.Context, _ string, _ service.EditionArtworkFrontAttempts, execution persistence.ReleaseArtworkExecution) error {
+	fixture.executions = append(fixture.executions, execution)
+	fixture.turns++
+	return fixture.turnErr
+}
+
+func TestLibraryEditionArtworkWorkerOnlySnoozesConfirmedContinuation(t *testing.T) {
+	t.Parallel()
+	continuation := service.EditionArtworkGalleryContinuation{WakeAt: time.Now().Add(time.Hour), WakeAfter: 3 * time.Second}
+	busy := persistence.CoverArtOriginalRequestBusyError{ExpiresAt: time.Now().Add(time.Hour)}
+	failedWrite, failedFront := errors.New("gallery state write failed"), errors.New("front default preparation failed")
+	for _, tt := range []struct {
+		name       string
+		prepared   bool
+		attempted  bool
+		frontErr   error
+		markErr    error
+		turnErr    error
+		wantErr    error
+		wantSnooze time.Duration
+		wantMarks  int
+		wantFront  bool
+	}{
+		{name: "free turn prefers DB relative deadline", turnErr: continuation, wantSnooze: 3 * time.Second, wantMarks: 1, wantFront: true},
+		{name: "uncommitted continuation retries", prepared: true, turnErr: errors.Join(continuation, failedWrite), wantErr: failedWrite},
+		{name: "busy front does not mask failed gallery write", frontErr: busy, turnErr: failedWrite, wantErr: failedWrite, wantMarks: 1, wantFront: true},
+		{name: "busy front does not defer a due gallery original", frontErr: busy, turnErr: continuation, wantSnooze: 3 * time.Second, wantMarks: 1, wantFront: true},
+		{name: "genuine front failure does not consume an owed gallery handoff", frontErr: failedFront, turnErr: continuation, wantSnooze: 3 * time.Second, wantMarks: 1, wantFront: true},
+		{name: "continuation skips previously failed front", attempted: true, frontErr: failedFront, turnErr: continuation, wantSnooze: 3 * time.Second},
+		{name: "previous front failure is rechecked and returned after gallery", attempted: true, frontErr: failedFront, wantErr: failedFront, wantFront: true},
+		{name: "previous front failure can recover after gallery", attempted: true, wantFront: true},
+		{name: "failed front preparation stamp retries", markErr: failedWrite, turnErr: continuation, wantErr: failedWrite, wantMarks: 1, wantFront: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			artwork := &editionArtworkTurnFixture{
+				prepared:  tt.prepared,
+				attempted: tt.attempted,
+				markErr:   tt.markErr,
+				turnErr:   tt.turnErr,
+			}
+			artwork.err = tt.frontErr
+			now := time.Now()
+			job := &river.Job[service.LibraryEditionArtworkArgs]{
+				JobRow: &rivertype.JobRow{ID: 45, AttemptedAt: &now},
+				Args:   service.LibraryEditionArtworkArgs{ReleaseMBID: uuid.NewString()},
+			}
+			err := NewLibraryEditionArtworkWorker(artwork).Work(t.Context(), job)
+			snooze, snoozed := errors.AsType[*river.JobSnoozeError](err)
+			if tt.wantSnooze != 0 && (!snoozed || snooze.Duration != tt.wantSnooze) ||
+				tt.wantSnooze == 0 && (snoozed || !errors.Is(err, tt.wantErr)) {
+				t.Fatalf("work = %v; want error %v or snooze %v", err, tt.wantErr, tt.wantSnooze)
+			}
+			wantTurns, wantFronts := 1, 0
+			if tt.markErr != nil {
+				wantTurns = 0
+			}
+			if tt.wantFront {
+				wantFronts = 1
+			}
+			if artwork.reads != 1 || artwork.marks != tt.wantMarks || artwork.legacyCalls != 0 ||
+				artwork.turns != wantTurns || len(artwork.deliveryFront) != wantFronts {
+				t.Fatalf("unexpected preparation/turn calls: %+v", artwork)
+			}
+			if artwork.prepared != (tt.prepared || tt.wantMarks == 1 && tt.markErr == nil && tt.frontErr == nil) {
+				t.Fatalf("failed front work recorded as prepared: %+v", artwork)
+			}
+			for _, execution := range artwork.executions {
+				if execution.JobID != job.ID || !execution.AttemptedAt.Equal(now) {
+					t.Fatalf("service received execution %+v, want job %d attempted_at %s", execution, job.ID, now)
+				}
+			}
+		})
 	}
 }
 

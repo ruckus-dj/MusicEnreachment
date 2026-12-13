@@ -190,7 +190,8 @@ func TestDeferOriginalRequiresExactGalleryRedirect(t *testing.T) {
 				return budgetResponse(req, http.StatusOK, ""), nil
 			})})
 			options := Options{
-				ReserveOriginal: log.reserve,
+				ReserveOriginal:       log.reserve,
+				YieldOnRangeRejection: true,
 				DeferOriginal: func(original CanonicalOriginal) bool {
 					return original == (CanonicalOriginal{ReleaseMBID: release, ID: "456", MIME: "image/png"})
 				},
@@ -230,6 +231,7 @@ func TestOriginalRequestRangeFallbackSettlesPriorDebit(t *testing.T) {
 		denyFallback bool
 		badFallback  bool
 		changedProof bool
+		gallery      bool
 		wantErr      error
 		wantHandle   bool
 		wantEvents   []string
@@ -263,6 +265,15 @@ func TestOriginalRequestRangeFallbackSettlesPriorDebit(t *testing.T) {
 			"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "invalidate:456",
 			"reserve:", "wire:", "refund:", "reserve:789", "wire:",
 		}},
+		{name: "gallery yields only after exact invalidation", gallery: true, wantErr: ErrOriginalRestartRequired, wantEvents: []string{
+			"reserve:456", "wire:", "refund:456", "reserve:456", "wire:bytes=700-", "invalidate:456",
+		}},
+		{name: "stale gallery range is not a restart", gallery: true, stale: true, wantErr: errResumeRejected, wantEvents: []string{
+			"reserve:456", "wire:", "refund:456", "reserve:456", "wire:bytes=700-", "invalidate:456",
+		}},
+		{name: "uncertain gallery range is not a restart", gallery: true, consumeErr: ackErr, wantErr: ackErr, wantEvents: []string{
+			"reserve:456", "wire:", "refund:456", "reserve:456", "wire:bytes=700-", "invalidate:456",
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -290,7 +301,8 @@ func TestOriginalRequestRangeFallbackSettlesPriorDebit(t *testing.T) {
 					return budgetResponse(req, http.StatusOK, ""), nil
 				}
 			})})
-			result, err := client.DownloadFrontWithOptions(ctx, testMBID, io.Discard, Options{
+			options := Options{
+				YieldOnRangeRejection: true,
 				ReserveOriginal: func(ctx context.Context, id string) (OriginalRequest, error) {
 					if tc.denyFallback && id == "456" && log.invalidatedBy != nil {
 						log.events = append(log.events, "deny:"+id)
@@ -304,7 +316,18 @@ func TestOriginalRequestRangeFallbackSettlesPriorDebit(t *testing.T) {
 					}
 					return loaded, log.invalidatedBy == nil, nil
 				}},
-			})
+			}
+			var dst bytes.Buffer
+			var result Result
+			var err error
+			if tc.gallery {
+				result, err = client.DownloadImageWithOptions(ctx, testMBID, "456", &dst, options)
+				if dst.Len() != 0 || tc.wantErr == ErrOriginalRestartRequired && result.InvalidateResume {
+					t.Fatalf("rejected gallery Range wrote %d bytes or still needs cleanup: %+v", dst.Len(), result)
+				}
+			} else {
+				result, err = client.DownloadFrontWithOptions(ctx, testMBID, io.Discard, options)
+			}
 			wantFound := tc.wantErr == nil && !tc.badFallback
 			if (!tc.badFallback && !errors.Is(err, tc.wantErr)) || (tc.badFallback && err == nil) || result.Found != wantFound {
 				t.Fatalf("result=%+v err=%v, want error %v and found=%v", result, err, tc.wantErr, wantFound)
@@ -322,6 +345,64 @@ func TestOriginalRequestRangeFallbackSettlesPriorDebit(t *testing.T) {
 			if result.OriginalRequest != wantHandle || !slices.Equal(log.events, tc.wantEvents) {
 				t.Fatalf("result=%+v events %q, want last reservation and events %q", result, log.events, tc.wantEvents)
 			}
+		})
+	}
+}
+
+func TestGalleryRateLimitReportsOnlySafeRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		header     []string
+		dateOffset time.Duration
+		delay      time.Duration
+	}{
+		{name: "delta", header: []string{" 25 "}, delay: 25 * time.Second},
+		{name: "date", dateOffset: time.Minute, delay: time.Minute},
+		{name: "missing"},
+		{name: "past", dateOffset: -time.Minute},
+		{name: "ambiguous", header: []string{"25", "30"}},
+		{name: "overflow", header: []string{"999999999999999999"}},
+		{name: "negative", header: []string{"-1"}},
+		{name: "signed", header: []string{"+1"}},
+		{name: "raw secret", header: []string{"https://example.invalid/secret"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				header := tc.header
+				if tc.dateOffset != 0 {
+					header = []string{now.Add(tc.dateOffset).UTC().Format(http.TimeFormat)}
+				}
+				var log originalRequestLog
+				client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					resp := budgetResponse(req, http.StatusTooManyRequests, "")
+					resp.Header["Retry-After"] = header
+					return resp, nil
+				})})
+				options := Options{ReserveOriginal: log.reserve, YieldOnRangeRejection: true}
+				result, err := client.DownloadImageWithOptions(t.Context(), testMBID, "456", io.Discard, options)
+				var rateLimit *RateLimitError
+				var httpStatus interface{ ProviderHTTPStatus() int }
+				if !errors.As(err, &rateLimit) || !errors.As(err, &httpStatus) || httpStatus.ProviderHTTPStatus() != 429 ||
+					err.Error() != "cover art provider returned status 429" ||
+					result.OriginalRequest != log.last || !slices.Equal(log.events, []string{"reserve:456"}) {
+					t.Fatalf("result=%+v events=%v err=%v", result, log.events, err)
+				}
+				var want time.Time
+				if tc.delay > 0 {
+					want = now.Add(tc.delay)
+				}
+				if !rateLimit.RetryAfter.Equal(want) {
+					t.Fatalf("Retry-After=%v, want %v", rateLimit.RetryAfter, want)
+				}
+				if _, err := client.ListImages(t.Context(), testMBID); !errors.As(err, &rateLimit) || !rateLimit.RetryAfter.Equal(want) {
+					t.Fatalf("listing did not report matching Retry-After: %v", err)
+				}
+				_, err = client.DownloadFrontWithOptions(t.Context(), testMBID, io.Discard, options)
+				if errors.As(err, &rateLimit) {
+					t.Fatalf("front unexpectedly exposed gallery rate-limit error: %v", err)
+				}
+			})
 		})
 	}
 }
@@ -483,6 +564,156 @@ func TestOriginalRequestCancelledWhileWaitingForListing(t *testing.T) {
 	cancelQueued()
 	if err := <-originalDone; !errors.Is(err, context.Canceled) || len(log.events) != 0 {
 		t.Fatalf("cancelled wait err=%v events=%q", err, log.events)
+	}
+}
+
+func TestFirstCoverPrioritySharesPoolAcrossListingsAndRedirectHops(t *testing.T) {
+	const (
+		listing = "/release/" + testMBID
+		front   = listing + "/front"
+		normal1 = listing + "/456"
+		normal2 = listing + "/789"
+		body    = "/original.png"
+	)
+	entered := make(chan string, 8)
+	releaseListing := make(chan struct{})
+	releaseNormal := make(chan struct{})
+	var active atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if active.Add(1) != 1 {
+			t.Error("CAA exchanged concurrent GETs")
+		}
+		defer active.Add(-1)
+		if req.Method != http.MethodGet {
+			t.Errorf("method = %s, want GET", req.Method)
+		}
+		entered <- req.URL.Path
+		switch req.URL.Path {
+		case listing:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"images":`)
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Error(err)
+			}
+			select {
+			case <-req.Context().Done():
+				return
+			case <-releaseListing:
+			}
+			_, _ = io.WriteString(w, `[]}`)
+		case front:
+			w.Header().Set("Location", body)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case normal1:
+			select {
+			case <-req.Context().Done():
+				return
+			case <-releaseNormal:
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case normal2:
+			w.WriteHeader(http.StatusNotFound)
+		case body:
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png)
+		default:
+			t.Errorf("unexpected request %q", req.URL.Path)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, err := newClientWithEndpoint(server.Client(), server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCoverClient, err := newClientWithEndpoint(server.Client(), server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := make(chan struct{}, 1)
+	SetRequestPoolObserver(func() {
+		select {
+		case changes <- struct{}{}:
+		default:
+		}
+	})
+	defer SetRequestPoolObserver(nil)
+	waitQueued := func(want int) {
+		t.Helper()
+		for {
+			if _, _, count := RequestPoolUsage(); count == want {
+				return
+			}
+			select {
+			case <-changes:
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %d queued requests", want)
+			}
+		}
+	}
+	expectWire := func(path string) {
+		t.Helper()
+		select {
+		case got := <-entered:
+			if got != path {
+				t.Fatalf("wire order: got %q, want %q", got, path)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", path)
+		}
+	}
+	start := func(run func() error) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- run() }()
+		return done
+	}
+	listingDone := start(func() error {
+		_, err := client.ListImages(ctx, testMBID)
+		return err
+	})
+	expectWire(listing)
+	ordinary1 := start(func() error {
+		_, err := client.DownloadImage(ctx, testMBID, "456", io.Discard)
+		return err
+	})
+	waitQueued(1)
+	ordinary2 := start(func() error {
+		_, err := client.DownloadImage(ctx, testMBID, "789", io.Discard)
+		return err
+	})
+	waitQueued(2)
+	var log originalRequestLog
+	first := start(func() error {
+		result, err := firstCoverClient.DownloadFrontWithOptions(WithFirstCoverPriority(ctx), testMBID, io.Discard, Options{ReserveOriginal: log.reserve})
+		if err == nil && (!result.Found || result.OriginalRequest == nil) {
+			t.Errorf("first cover did not retain its terminal reservation: %+v", result)
+		}
+		return err
+	})
+	waitQueued(3)
+	if len(entered) != 0 {
+		t.Fatal("an outstanding listing was preempted")
+	}
+	close(releaseListing)
+	expectWire(front)
+	// Already queued work can get the permit after the redirect response;
+	// the continuation cannot preempt it, but should pass the second waiter.
+	expectWire(normal1)
+	waitQueued(2)
+	close(releaseNormal)
+	expectWire(body)
+	expectWire(normal2)
+	for _, done := range []<-chan error{listingDone, ordinary1, ordinary2, first} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(log.events, []string{"reserve:", "refund:", "reserve:"}) {
+		t.Fatalf("front redirect budget events = %v", log.events)
+	}
+	if busy, limit, waiting := RequestPoolUsage(); busy != 0 || limit != 1 || waiting != 0 || len(entered) != 0 {
+		t.Fatalf("CAA pool leaked: usage=(%d,%d,%d), unexpected requests=%d", busy, limit, waiting, len(entered))
 	}
 }
 

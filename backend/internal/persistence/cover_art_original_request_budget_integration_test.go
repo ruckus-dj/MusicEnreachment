@@ -216,7 +216,7 @@ func TestCoverArtOriginalRequestSettlementAndExpiry(t *testing.T) {
 		t.Fatalf("delayed first refund released current claim: %v", err)
 	}
 	if _, err := db.NewRaw(`UPDATE cover_art_original_request_budget
-		SET claim_expires_at=clock_timestamp()-interval '1 second'
+		SET claim_expires_at=clock_timestamp()-interval '1 minute'
 		WHERE release_mbid=? AND original_id=?`, release, originalID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

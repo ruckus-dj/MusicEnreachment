@@ -97,7 +97,11 @@ func TestCurrentArtworkIssuesTrackOnlyNewerOwnedRetry(t *testing.T) {
 	f.exec(`UPDATE river_job SET args=?::jsonb,created_at=? WHERE id=?`, string(mustJSON(args)), f.now.Add(-time.Minute), job)
 	f.requireIssue(release, true) // Not newer.
 	f.exec(`UPDATE river_job SET created_at=? WHERE id=?`, f.now.Add(time.Minute), job)
-	f.requireIssue(release, false)
+	f.requireIssue(release, false) // An exact owned legacy row still suppresses the issue.
+	f.exec(`UPDATE river_job SET queue='maintenance' WHERE id=?`, job)
+	f.requireIssue(release, true) // Matching arguments on an unrelated queue do not own the retry.
+	f.exec(`UPDATE river_job SET queue=? WHERE id=?`, LibraryFirstCoversQueue, job)
+	f.requireIssue(release, false) // A new queue delivery has the same exact ownership requirements.
 	f.exec(`UPDATE incoming_matching_generation SET committed_current_artist_order=2 WHERE group_id=?`, group)
 	f.requireIssue(release, true) // The grant belongs to a superseded calculation.
 	f.exec(`UPDATE incoming_matching_generation SET committed_current_artist_order=1 WHERE group_id=?`, group)
