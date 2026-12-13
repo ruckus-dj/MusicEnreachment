@@ -148,7 +148,14 @@ func (c *Client) CheckConnectivityWithBasicAuth(ctx context.Context, mode, baseU
 	if err != nil {
 		return CheckResult{Success: false, Error: "failed to create request"}
 	}
-
+	var probe probeExchange
+	req = req.WithContext(context.WithValue(req.Context(), probeExchangeKey{}, &probe))
+	var readErr error
+	defer func() {
+		if probe.exchange != nil {
+			probe.exchange.log(ctx, readErr)
+		}
+	}()
 	req.Header.Set("User-Agent", "MeloTrove/0.1.0 (https://github.com/ruckus/MusicEnreachment)")
 	req.Header.Set("Accept", "application/json")
 
@@ -178,8 +185,15 @@ func (c *Client) CheckConnectivityWithBasicAuth(ctx context.Context, mode, baseU
 	}
 
 	body := io.LimitReader(resp.Body, MaxResponseSize+1)
-	data, err := io.ReadAll(body)
-	if err != nil {
+	var started time.Time
+	if probe.exchange != nil {
+		started = time.Now()
+	}
+	data, readErr := io.ReadAll(body)
+	if exchange := probe.exchange; exchange != nil {
+		exchange.bodyStart, exchange.bodyEnd, exchange.bodyFailed = started, time.Now(), readErr != nil
+	}
+	if readErr != nil {
 		return CheckResult{Success: false, Error: "failed to read response"}
 	}
 	if len(data) > MaxResponseSize {

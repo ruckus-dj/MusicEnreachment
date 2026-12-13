@@ -235,9 +235,9 @@ func lookupOriginHost(u *url.URL) string {
 	return originHost(u)
 }
 
-func (p *Provider) callContext(ctx context.Context) (context.Context, context.CancelFunc, *responseCollector) {
+func (p *Provider) callContext(ctx context.Context, kind requestKind) (context.Context, context.CancelFunc, *responseCollector) {
 	ctx, cancel := context.WithCancel(ctx)
-	collector := &responseCollector{}
+	collector := &responseCollector{kind: kind}
 	return context.WithValue(ctx, requestCollectorKey{}, collector), cancel, collector
 }
 
@@ -245,7 +245,7 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, e
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz artist id")
 	}
-	ctx, cancel, collector := p.callContext(ctx)
+	ctx, cancel, collector := p.callContext(ctx, requestArtistLookup)
 	defer cancel()
 	collector.directLookup = true
 	if err := p.lookup(ctx, collector, "artist", id, "genres url-rels"); err != nil {
@@ -283,7 +283,7 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz release id")
 	}
-	ctx, cancel, collector := p.callContext(ctx)
+	ctx, cancel, collector := p.callContext(ctx, requestReleaseLookup)
 	defer cancel()
 	collector.directLookup = true
 	if err := p.lookup(ctx, collector, "release", id, "artists artist-credits recordings labels release-groups genres isrcs "+
@@ -320,7 +320,7 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz recording id")
 	}
-	ctx, cancel, collector := p.callContext(ctx)
+	ctx, cancel, collector := p.callContext(ctx, requestRecordingLookup)
 	defer cancel()
 	collector.directLookup = true
 	if err := p.lookup(ctx, collector, "recording", id, "artists artist-credits releases genres isrcs work-level-rels work-rels artist-rels"); err != nil {
@@ -347,7 +347,7 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult
 }
 
 func (p *Provider) SearchReleases(ctx context.Context, query string, offset, limit int) (SearchResult, error) {
-	ctx, cancel, collector := p.callContext(ctx)
+	ctx, cancel, collector := p.callContext(ctx, requestReleaseSearch)
 	defer cancel()
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
@@ -368,7 +368,7 @@ func (p *Provider) SearchReleases(ctx context.Context, query string, offset, lim
 }
 
 func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, limit int) (SearchResult, error) {
-	ctx, cancel, collector := p.callContext(ctx)
+	ctx, cancel, collector := p.callContext(ctx, requestRecordingSearch)
 	defer cancel()
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
@@ -391,7 +391,7 @@ func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, l
 // SearchArtists searches MusicBrainz artists while retaining each provider
 // entity's raw representation for downstream sparse normalization.
 func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limit int) (SearchResult, error) {
-	ctx, cancel, collector := p.callContext(ctx)
+	ctx, cancel, collector := p.callContext(ctx, requestArtistSearch)
 	defer cancel()
 	collector.mandatoryArtistSearch, _ = ctx.Value(mandatoryArtistSearchDispatchKey{}).(bool)
 	if err := validateSearch(query, offset, limit); err != nil {
@@ -439,7 +439,7 @@ var ErrInvalidArtistBrowseResponse = errors.New("invalid musicbrainz artist brow
 // BrowseReleasesByArtist returns one provider page of lightweight release
 // summaries for an artist. It intentionally does not request tracklists.
 func (p *Provider) BrowseReleasesByArtist(ctx context.Context, artistID string, offset, limit int) (SearchResult, error) {
-	ctx, cancel, collector := p.callContext(ctx)
+	ctx, cancel, collector := p.callContext(ctx, requestArtistReleaseBrowse)
 	defer cancel()
 	if !validRequestedMBID(artistID) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
 		return SearchResult{}, errors.New("invalid musicbrainz artist browse parameters")
@@ -465,7 +465,7 @@ func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (GenrePage,
 	if offset < 0 || limit < 1 || limit > 100 {
 		return GenrePage{}, errors.New("invalid musicbrainz genre page parameters")
 	}
-	ctx, cancel, collector := p.callContext(ctx)
+	ctx, cancel, collector := p.callContext(ctx, requestGenrePage)
 	defer cancel()
 	query := pageQuery(offset, limit)
 	query.Set("fmt", "json")

@@ -118,16 +118,31 @@ func MarkStage(ctx context.Context, stage Stage) {
 	}
 }
 
+type waitObserverKey struct{}
+
+// WithWaitObserver reports confirmed waits on this request, independently of
+// delivery tracking. The observer runs synchronously when the wait ends.
+func WithWaitObserver(ctx context.Context, observe func(Stage, time.Duration)) context.Context {
+	return context.WithValue(ctx, waitObserverKey{}, observe)
+}
+
 // ObserveWait records a confirmed wait and returns a callback for its measured
 // duration. It never logs the underlying provider error or request.
 func ObserveWait(ctx context.Context, stage Stage) func(error) {
 	delivery, tracked := DeliveryFromContext(ctx)
-	if !tracked {
+	observe, _ := ctx.Value(waitObserverKey{}).(func(Stage, time.Duration))
+	if !tracked && observe == nil {
 		return func(error) {}
 	}
 	started := time.Now()
+	if !tracked {
+		return func(error) { observe(stage, time.Since(started)) }
+	}
 	current := mark(ctx, delivery, stage, nil)
 	return func(err error) {
+		if observe != nil {
+			observe(stage, time.Since(started))
+		}
 		reason := "admitted"
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):

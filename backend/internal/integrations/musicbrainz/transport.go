@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -75,6 +74,7 @@ func WithPreWireCheck(ctx context.Context, check func(context.Context) error) co
 }
 
 type responseCollector struct {
+	kind          requestKind
 	directLookup  bool
 	status        int
 	location      string
@@ -85,8 +85,6 @@ type responseCollector struct {
 	unavailable   *availabilityError
 	dispatched    bool
 	preWireError  error
-	wireStarted   time.Time
-	wireDuration  time.Duration
 	lastStatus    int
 	networkFailed bool
 
@@ -124,9 +122,6 @@ func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
 		collector.mu.Lock()
 		collector.dispatched = true
-		if collector.directLookup {
-			collector.wireStarted = time.Now()
-		}
 		collector.mu.Unlock()
 	}
 	if t.wireContext != nil {
@@ -142,27 +137,6 @@ func directLookupLogAttrs(ctx context.Context) []any {
 			"attempt", delivery.Attempt, "execution_epoch", delivery.ExecutionEpoch)
 	}
 	return attributes
-}
-
-func (c *responseCollector) logDirectLookupWire(ctx context.Context, status int, reason string) {
-	c.mu.Lock()
-	if !c.directLookup || c.wireStarted.IsZero() {
-		c.mu.Unlock()
-		return
-	}
-	c.wireDuration = time.Since(c.wireStarted)
-	duration := c.wireDuration
-	c.mu.Unlock()
-	attributes := []any{
-		"stage", string(provideractivity.StageHTTPRequest),
-		"status", status, "reason", reason,
-		"wire_duration_us", duration.Microseconds(),
-	}
-	if delivery, ok := provideractivity.DeliveryFromContext(ctx); ok {
-		attributes = append(attributes, "operation_id", delivery.OperationID, "job_id", delivery.RiverJobID,
-			"attempt", delivery.Attempt, "execution_epoch", delivery.ExecutionEpoch)
-	}
-	slog.DebugContext(ctx, "musicbrainz direct lookup HTTP exchange completed", attributes...)
 }
 
 func isRequestTimeout(ctx context.Context, err error) bool {
@@ -431,7 +405,7 @@ func (g *PublicRateGate) wait(ctx context.Context) error {
 // next dispatch is spaced from this completion by at least g.interval. The
 // dispatch permit is a separate channel from wait's admission permit, so
 // waiting here never reenters wait and cannot deadlock.
-func (g *PublicRateGate) dispatchRoundTrip(ctx context.Context, fn func() (*http.Response, error)) (*http.Response, error) {
+func (g *PublicRateGate) dispatchRoundTrip(ctx context.Context, exchange *httpExchange, fn func() (*http.Response, error)) (*http.Response, error) {
 	if g == nil {
 		return fn()
 	}
@@ -451,17 +425,20 @@ func (g *PublicRateGate) dispatchRoundTrip(ctx context.Context, fn func() (*http
 	select {
 	case <-dispatch:
 	default:
+		started := time.Now()
 		finishWait := provideractivity.ObserveWait(ctx, provideractivity.StageWaitingHTTPSlot)
 		select {
 		case <-ctx.Done():
+			exchange.dispatch.add(time.Since(started))
 			finishWait(ctx.Err())
 			return nil, ctx.Err()
 		case <-dispatch:
+			exchange.dispatch.add(time.Since(started))
 			finishWait(nil)
 		}
 	}
 	defer func() { dispatch <- struct{}{} }()
-	if err := g.wait(ctx); err != nil {
+	if err := exchange.admitRate(ctx, g.wait); err != nil {
 		return nil, err
 	}
 	resp, err := fn()
@@ -505,11 +482,18 @@ type governedTransport struct {
 	selfHostedPool   *providerpool.Pool
 }
 
-func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response, resultErr error) {
 	parent := req.Context()
 	collector, _ := parent.Value(requestCollectorKey{}).(*responseCollector)
+	probe, _ := parent.Value(probeExchangeKey{}).(*probeExchange)
+	exchange := &httpExchange{id: nextExchangeID.Add(1), started: time.Now()}
+	if collector != nil {
+		exchange.kind = collector.kind
+	} else if probe != nil {
+		exchange.kind = requestConnectivity
+	}
 	wireCtx := parent
-	var startWire func() context.Context
+	startWire := func() context.Context { return wireCtx }
 	if collector != nil {
 		admissionCtx, cancelAdmission := context.WithTimeoutCause(parent, providerAdmissionTimeout, errMusicBrainzAdmissionDeadline)
 		defer cancelAdmission()
@@ -528,11 +512,20 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		collector.dispatched, collector.networkFailed = false, false
 		collector.preWireError, collector.unavailable = nil, nil
 		collector.networkCause = nil
-		collector.wireStarted, collector.retryAfter = time.Time{}, time.Time{}
+		collector.retryAfter = time.Time{}
 		collector.status, collector.lastStatus = 0, 0
 		collector.body, collector.contentType = nil, ""
 		collector.mu.Unlock()
 	}
+	admissionCtx := req.Context()
+	defer func() {
+		if collector == nil && probe != nil && resultErr == nil && result != nil &&
+			result.StatusCode == http.StatusOK && result.Body != nil {
+			probe.exchange = exchange
+			return
+		}
+		exchange.log(admissionCtx, resultErr)
+	}()
 	base := t.base
 	if base == nil {
 		base = http.DefaultTransport
@@ -552,27 +545,26 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		defer isolated.CloseIdleConnections()
 		base = isolated
 	}
-	if collector != nil && collector.directLookup {
-		// Exact lookups already report wire timings from the collector.
-		base = provideractivity.ObserveTransportStages(base)
-	} else {
-		base = provideractivity.ObserveTransport(base)
-	}
+	base = provideractivity.ObserveTransportStages(exchangeTransport{base: base, exchange: exchange})
 	base = preWireTransport{base: base, wireContext: startWire}
 	public := IsPublicHost(req.URL.Hostname())
 	requestTransport := base
 	if !public {
 		if t.selfHosted != nil || t.sharedSelfHosted != nil {
-			requestTransport = selfHostedThrottleTransport{base: base, selfHosted: t.selfHosted, shared: t.sharedSelfHosted}
+			requestTransport = selfHostedThrottleTransport{
+				base: base, selfHosted: t.selfHosted, shared: t.sharedSelfHosted, exchange: exchange, waitCtx: admissionCtx,
+			}
 		}
 		if t.selfHostedPool != nil {
 			// Acquire the shared concurrency permit before spending the optional
 			// throttle budget so queued requests cannot pass the throttle while
 			// the pool is full and then burst when capacity frees.
 			requestTransport = t.selfHostedPool.Transport(requestTransport)
+			req = req.WithContext(provideractivity.WithWaitObserver(admissionCtx, exchange.observePoolWait))
 		}
 	} else if t.gate != nil && t.gate.bodyPool != nil {
 		requestTransport = t.gate.bodyPool.Transport(base)
+		req = req.WithContext(provideractivity.WithWaitObserver(admissionCtx, exchange.observePoolWait))
 	}
 	dispatched := false
 	roundTrip := func() (*http.Response, error) {
@@ -618,7 +610,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	var resp *http.Response
 	var err error
 	if public && t.gate != nil {
-		resp, err = t.gate.dispatchRoundTrip(req.Context(), roundTrip)
+		resp, err = t.gate.dispatchRoundTrip(admissionCtx, exchange, roundTrip)
 	} else {
 		resp, err = roundTrip()
 	}
@@ -635,14 +627,6 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 				collector.preWireError = ErrLookupAdmissionTimeout
 			}
 			collector.mu.Unlock()
-			reason := "network_failure"
-			switch {
-			case isRequestTimeout(wireCtx, err):
-				reason = "http_deadline"
-			case errors.Is(err, context.Canceled):
-				reason = "cancelled"
-			}
-			collector.logDirectLookupWire(req.Context(), 0, reason)
 		}
 		if durable || mandatory {
 			if public && t.gate != nil && !dispatched {
@@ -671,22 +655,11 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			// The worker will classify the status; its error body is not needed.
 			_ = resp.Body.Close()
 			resp.Body = http.NoBody
-			collector.logDirectLookupWire(req.Context(), resp.StatusCode, "http_status")
 			return resp, nil
 		}
+		exchange.bodyStart = time.Now()
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, ResponseBodyLimit+1))
-		reason := "ok"
-		switch {
-		case readErr != nil && isRequestTimeout(wireCtx, readErr):
-			reason = "http_deadline"
-		case readErr != nil && errors.Is(readErr, context.Canceled):
-			reason = "cancelled"
-		case readErr != nil:
-			reason = "body_read_failed"
-		case resp.StatusCode != http.StatusOK:
-			reason = "http_status"
-		}
-		collector.logDirectLookupWire(req.Context(), resp.StatusCode, reason)
+		exchange.bodyEnd, exchange.bodyFailed = time.Now(), readErr != nil
 		closeErr := resp.Body.Close()
 		if readErr != nil {
 			collector.observeAvailability(wireCtx, resp.StatusCode, readErr)
@@ -723,17 +696,19 @@ type selfHostedThrottleTransport struct {
 	base       http.RoundTripper
 	selfHosted *selfHostedGate
 	shared     *SelfHostedRateGate
+	exchange   *httpExchange
+	waitCtx    context.Context
 }
 
 func (t selfHostedThrottleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.selfHosted != nil {
-		if err := t.selfHosted.wait(req.Context()); err != nil {
+		if err := t.exchange.admitRate(t.waitCtx, t.selfHosted.wait); err != nil {
 			closeRequestBody(req)
 			return nil, err
 		}
 	}
 	if t.shared != nil {
-		if err := t.shared.Wait(req.Context()); err != nil {
+		if err := t.exchange.admitRate(t.waitCtx, t.shared.Wait); err != nil {
 			closeRequestBody(req)
 			return nil, err
 		}

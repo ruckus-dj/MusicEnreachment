@@ -52,6 +52,9 @@ func TestLookupDiagnosticsDoNotExposeRequestOrResponse(t *testing.T) {
 				t.Errorf("diagnostic log lacks %q: %s", field, output)
 			}
 		}
+		if events := readExchangeLogs(t, bytes.NewBuffer(bytes.TrimSuffix(output, []byte("PASS\n"))), 3); events[0]["body_read_us"] != nil {
+			t.Error("durable lookup logged a body read for a status-only response")
+		}
 		return
 	}
 
