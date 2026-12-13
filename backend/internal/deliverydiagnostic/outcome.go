@@ -19,7 +19,7 @@ func NewOutcome(reason string, status int) Outcome {
 func safeOutcome(outcome Outcome) Outcome {
 	outcome = outcome.Safe()
 	if outcome.Reason == "" {
-		outcome.Reason = "reason_unknown"
+		outcome.Reason = ReasonUnknown
 	}
 	return outcome
 }
@@ -119,19 +119,4 @@ func LastStage(ctx context.Context) Stage {
 		}
 	}
 	return ""
-}
-
-// KnownReason reports whether reason is safe to persist or log.
-func KnownReason(reason string) bool {
-	switch reason {
-	case "cancelled", "deadline_exceeded", "database_error", "database_contention", "filesystem_error", "network_error", "worker_panic",
-		"provider_cooldown", "provider_unavailable", "admission_deadline", "http_slot_deadline", "rate_limit_deadline",
-		"http_deadline", "http_status", "inputs_changed", "resource_busy", "dependency_pending",
-		"provider_result_missing", "provider_result_replaced", "invalid_response", "empty_response",
-		"retry_window_expired", "invalid_command", "invalid_input", "encode_failed",
-		"reason_unknown", ReasonPermissionDenied, ReasonFileWitnessUnavailable:
-		return true
-	default:
-		return false
-	}
 }

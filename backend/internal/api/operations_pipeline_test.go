@@ -35,7 +35,10 @@ func TestOperationsPipelineReportsDetachedDeliveryDiagnostics(t *testing.T) {
 	httpStatus := http.StatusServiceUnavailable
 	queues := &apiPipelineQueues{detached: []persistence.PipelineDetachedDelivery{
 		{JobID: 21, Queue: "maintenance", Kind: "automatic_album_first_cover_v1",
-			Attempt: 2, DeliveryReason: "http_status", DeliveryHTTPStatus: &httpStatus, RetryScheduledAt: &retryAt},
+			Attempt: 2, DeliveryReason: "http_status", DeliveryHTTPStatus: &httpStatus, RetryScheduledAt: &retryAt,
+			DeliveryDiagnostic: &persistence.DeliveryDiagnostic{
+				Reference: "d1_00000000000000000000000000000000", Action: "read_cover_body",
+			}},
 		{JobID: 20, Queue: "provider-lrclib", Kind: "automatic_album_first_lyrics_v1",
 			Attempt: 3, DeliveryReason: "dependency_pending", FinishedAt: &finishedAt},
 	}}
@@ -54,7 +57,10 @@ func TestOperationsPipelineReportsDetachedDeliveryDiagnostics(t *testing.T) {
 	retry, failed := out.ScheduledRetries[0], out.RecentDeliveryFailures[0]
 	if retry.JobID != 21 || retry.Attempt != 2 || !retry.RetryScheduledAt.Equal(retryAt) ||
 		retry.DeliveryHTTPStatus == nil || *retry.DeliveryHTTPStatus != httpStatus ||
-		failed.JobID != 20 || failed.DeliveryReason != "dependency_pending" || !failed.FinishedAt.Equal(finishedAt) {
+		retry.DeliveryDiagnostic == nil || retry.DeliveryDiagnostic.Action != "read_cover_body" ||
+		retry.DeliveryDiagnostic.Reference != "d1_00000000000000000000000000000000" ||
+		failed.JobID != 20 || failed.DeliveryReason != "dependency_pending" || !failed.FinishedAt.Equal(finishedAt) ||
+		failed.DeliveryDiagnostic != nil {
 		t.Fatalf("retry = %+v, recent failure = %+v", retry, failed)
 	}
 	if strings.Contains(response.Body.String(), "operation_id") {

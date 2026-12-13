@@ -157,3 +157,31 @@ func TestDetachedDeliveryDoesNotReplaceCommittedRiverOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestUnknownOwnerLookupFailureIsCounted(t *testing.T) {
+	t.Parallel()
+
+	const secret = "private owner lookup failure"
+	var logs strings.Builder
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	start := time.Now().UTC()
+	job := &rivertype.JobRow{
+		ID: 37, Attempt: 1, AttemptedAt: &start,
+		EncodedArgs: []byte(`{"operation_id":"` + uuid.New().String() + `"}`),
+	}
+	store := operationDiagnosticStoreFuncs{
+		find: func(context.Context, deliverydiagnostic.ExecutionStamp, uuid.UUID) (persistence.OperationDiagnosticOwner, bool, error) {
+			return persistence.OperationDiagnosticOwner{}, false, errors.New(secret)
+		},
+	}
+	err := diagnoseDelivery(logger, store)(t.Context(), job, func(context.Context) error {
+		t.Fatal("work ran after owner lookup failed")
+		return nil
+	})
+	output := logs.String()
+	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(output, secret) ||
+		strings.Count(output, `"unclassified_failure":true`) != 1 ||
+		!strings.Contains(output, `"execution_stage":"reading_state"`) {
+		t.Fatalf("unexpected owner lookup outcome: error=%v logs=%s", err, output)
+	}
+}

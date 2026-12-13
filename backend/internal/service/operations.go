@@ -74,6 +74,7 @@ type OperationSnapshot struct {
 	RetryScheduledAt      *time.Time
 	DeliveryReason        *string
 	DeliveryHTTPStatus    *int
+	DeliveryDiagnostic    *persistence.DeliveryDiagnostic
 	DisplayState          string
 	ProviderFailure       *string
 	BytesCompleted        int64
@@ -339,6 +340,7 @@ func (s *Operations) ListCurrentSnapshots(ctx context.Context, query CurrentOper
 		snapshot.RetryScheduledAt = rows[index].RetryScheduledAt
 		snapshot.DeliveryReason = rows[index].DeliveryReason
 		snapshot.DeliveryHTTPStatus = rows[index].DeliveryHTTPStatus
+		snapshot.DeliveryDiagnostic = rows[index].DeliveryDiagnostic
 		snapshot.DisplayState = rows[index].DisplayState
 		snapshot.ProviderFailure = rows[index].ProviderFailure
 		snapshots = append(snapshots, snapshot)

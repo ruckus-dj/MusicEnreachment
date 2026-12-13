@@ -21,7 +21,7 @@ func DecodeOutput(raw json.RawMessage, attemptedAt time.Time, actualAttempt int)
 		return DeliveryOutput{}, false
 	}
 	facts := decodeDiagnosticCause(fields)
-	if cleanup := diagnosticField[diagnosticFields](fields, "delivery_cleanup"); cleanup != nil {
+	if cleanup := diagnosticField[diagnosticFields](fields, cleanupWireKey); cleanup != nil {
 		secondary := decodeDiagnosticCause(cleanup).Safe()
 		if secondary != (Facts{}) {
 			facts.Cleanup = &secondary
@@ -34,22 +34,6 @@ func DecodeOutput(raw json.RawMessage, attemptedAt time.Time, actualAttempt int)
 		Failed:    diagnosticField[bool](fields, "delivery_failed"),
 		Object:    diagnosticField[*WorkObject](fields, "delivery_object"),
 	}, true
-}
-
-func decodeDiagnosticCause(fields diagnosticFields) Facts {
-	return Facts{
-		Reason:         diagnosticField[string](fields, "delivery_reason"),
-		Action:         diagnosticField[Action](fields, "delivery_action"),
-		Stage:          diagnosticField[Stage](fields, "delivery_stage"),
-		Role:           diagnosticField[Role](fields, "delivery_role"),
-		HTTPStatus:     diagnosticField[int](fields, "delivery_http_status"),
-		DatabaseAction: diagnosticField[DatabaseAction](fields, "delivery_database_action"),
-		SQLState:       diagnosticField[string](fields, "delivery_sqlstate"),
-		OSCode:         diagnosticField[int](fields, "delivery_os_code"),
-		Impact:         diagnosticField[Impact](fields, "delivery_impact"),
-		RetryCondition: diagnosticField[RetryCondition](fields, "delivery_retry_condition"),
-		NextStep:       diagnosticField[NextStep](fields, "delivery_next_step"),
-	}
 }
 
 func diagnosticField[T any](fields diagnosticFields, key string) T {

@@ -4,7 +4,9 @@ package persistence_test
 
 import (
 	"testing"
+	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -73,7 +75,31 @@ func TestCurrentOperationsSeparateMatchingWaitFromClaimedExecution(t *testing.T)
 		t.Fatalf("claim wake outcome=%v err=%v", outcome, err)
 	}
 	expect("running", "running", 1)
-	exec(`UPDATE river_job SET state='retryable' WHERE id=?`, wake)
+	exec(`UPDATE river_job SET state='retryable', metadata=jsonb_build_object('output',jsonb_build_object(
+		'delivery_attempted_at', attempted_at, 'delivery_attempt', attempt, 'delivery_reason', 'dependency_pending',
+		'delivery_action', 'reconcile_matching', 'delivery_stage', 'matching')) WHERE id=?`, wake)
 	expect("queued", "waiting_retry", 1)
 	expect("running", "", 0)
+	var started time.Time
+	if err := f.db.NewRaw(`SELECT attempted_at FROM river_job WHERE id=?`, wake).Scan(f.ctx, &started); err != nil {
+		t.Fatal(err)
+	}
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: wake, Attempt: 1, AttemptedAt: started}
+	retryRows, _, err := f.repository.ListCurrentOperations(f.ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "queued"})
+	if err != nil || len(retryRows) != 1 {
+		t.Fatalf("read matching retry: rows=%+v err=%v", retryRows, err)
+	}
+	row := retryRows[0]
+	if row.DeliveryReason == nil || *row.DeliveryReason != "dependency_pending" ||
+		row.DeliveryDiagnostic == nil || row.DeliveryDiagnostic.Reference != stamp.Reference() ||
+		row.DeliveryDiagnostic.Action != deliverydiagnostic.ActionReconcileMatching ||
+		row.DeliveryDiagnostic.Stage != deliverydiagnostic.StageMatching {
+		t.Fatalf("registered matching retry lost its own evidence: %+v", row)
+	}
+	exec(`UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=?`, wake)
+	retryRows, _, err = f.repository.ListCurrentOperations(f.ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "queued"})
+	if err != nil || len(retryRows) != 1 || retryRows[0].DisplayState != "waiting_retry" ||
+		retryRows[0].DeliveryReason != nil || retryRows[0].DeliveryDiagnostic != nil {
+		t.Fatalf("stale matching evidence changed the retry display: rows=%+v err=%v", retryRows, err)
+	}
 }

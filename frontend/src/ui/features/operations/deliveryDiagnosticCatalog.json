@@ -1,0 +1,259 @@
+{
+  "reasons": {
+    "cancelled": {
+      "en": "Attempt cancelled",
+      "ru": "Попытка отменена"
+    },
+    "deadline_exceeded": {
+      "en": "Attempt timed out",
+      "ru": "Время выполнения попытки истекло"
+    },
+    "database_error": {
+      "en": "Database error",
+      "ru": "Ошибка базы данных"
+    },
+    "database_contention": {
+      "en": "Another task is changing the same data",
+      "ru": "Другая задача одновременно меняет эти данные"
+    },
+    "filesystem_error": {
+      "en": "File system error",
+      "ru": "Ошибка файловой системы"
+    },
+    "network_error": {
+      "en": "Network error",
+      "ru": "Ошибка сети"
+    },
+    "provider_cooldown": {
+      "en": "Provider asked us to wait",
+      "ru": "Провайдер запросил паузу"
+    },
+    "provider_unavailable": {
+      "en": "Provider unavailable",
+      "ru": "Провайдер недоступен"
+    },
+    "admission_deadline": {
+      "en": "Request could not start in time",
+      "ru": "Запрос не успел начаться"
+    },
+    "http_slot_deadline": {
+      "en": "No HTTP slot freed up in time",
+      "ru": "Слот HTTP не освободился вовремя"
+    },
+    "rate_limit_deadline": {
+      "en": "Timed out waiting for the rate limit",
+      "ru": "Истекло время ожидания лимита частоты"
+    },
+    "http_deadline": {
+      "en": "HTTP request timed out",
+      "ru": "Истекло время HTTP-запроса"
+    },
+    "http_status": {
+      "en": "Provider HTTP error",
+      "ru": "Ошибка HTTP у провайдера"
+    },
+    "inputs_changed": {
+      "en": "Inputs changed",
+      "ru": "Входные данные изменились"
+    },
+    "resource_busy": {
+      "en": "Resource is busy",
+      "ru": "Ресурс занят"
+    },
+    "dependency_pending": {
+      "en": "Required work is not finished",
+      "ru": "Нужная задача ещё не завершена"
+    },
+    "provider_result_missing": {
+      "en": "No result found",
+      "ru": "Результат не найден"
+    },
+    "provider_result_replaced": {
+      "en": "Provider reports a replacement",
+      "ru": "Провайдер сообщил о замене"
+    },
+    "invalid_response": {
+      "en": "Invalid response",
+      "ru": "Некорректный ответ"
+    },
+    "empty_response": {
+      "en": "Empty response",
+      "ru": "Пустой ответ"
+    },
+    "retry_window_expired": {
+      "en": "Retry window expired",
+      "ru": "Истекло окно повторных попыток"
+    },
+    "worker_panic": {
+      "en": "Worker stopped unexpectedly",
+      "ru": "Воркер аварийно завершился"
+    },
+    "invalid_command": {
+      "en": "Invalid command",
+      "ru": "Некорректная команда"
+    },
+    "invalid_input": {
+      "en": "Invalid input",
+      "ru": "Некорректные входные данные"
+    },
+    "encode_failed": {
+      "en": "Encoding failed",
+      "ru": "Не удалось закодировать данные"
+    },
+    "permission_denied": {
+      "en": "Permission denied",
+      "ru": "Отказано в доступе"
+    },
+    "file_witness_unavailable": {
+      "en": "Could not verify the file identity",
+      "ru": "Не удалось подтвердить идентичность файла"
+    },
+    "reason_unknown": {
+      "en": "Reason not established",
+      "ru": "Причина не установлена"
+    }
+  },
+  "reference": {
+    "wireKey": "reference",
+    "pattern": "^d1_[0-9a-f]{32}$"
+  },
+  "parameters": {
+    "action": {
+      "wireKey": "delivery_action",
+      "kind": "enum",
+      "values": [
+        "create_staging_directory",
+        "create_writer_marker",
+        "initialize_writer_marker",
+        "acquire_writer_marker",
+        "close_staging",
+        "remove_staging",
+        "close_writer_marker",
+        "remove_source_file",
+        "read_cover_body",
+        "write_cover_body",
+        "analyze_source",
+        "prepare_file",
+        "install_file",
+        "cleanup",
+        "release_claim",
+        "provider_request",
+        "decode_response",
+        "read_response_body",
+        "persist_result",
+        "acquire_position",
+        "reconcile_matching",
+        "install_tool",
+        "move_tools"
+      ]
+    },
+    "stage": {
+      "wireKey": "delivery_stage",
+      "kind": "enum",
+      "values": [
+        "reading_state",
+        "scanning_source",
+        "analyzing_source",
+        "preparing_file",
+        "installing_file",
+        "cleaning_up",
+        "installing_tool",
+        "moving_tools",
+        "matching",
+        "dispatching",
+        "preparing_assets",
+        "reading_cache",
+        "waiting_http_slot",
+        "waiting_rate_limit",
+        "http_request",
+        "processing_response",
+        "saving_result",
+        "deferred_retry"
+      ]
+    },
+    "role": {
+      "wireKey": "delivery_role",
+      "kind": "enum",
+      "values": [
+        "source",
+        "publication_staging",
+        "writer_marker",
+        "cover_original",
+        "source_file",
+        "staged_output",
+        "installed_output",
+        "provider_response",
+        "provider_cache",
+        "album_position",
+        "reconciliation",
+        "analysis_artifact",
+        "tool"
+      ]
+    },
+    "httpStatus": {
+      "wireKey": "delivery_http_status",
+      "kind": "integer",
+      "minimum": 100,
+      "maximum": 599
+    },
+    "databaseAction": {
+      "wireKey": "delivery_database_action",
+      "kind": "enum",
+      "values": [
+        "lock_publication_binding_owner",
+        "lock_publication_binding_rows",
+        "lock_publication_artist_owners",
+        "lock_publication_return_album"
+      ]
+    },
+    "sqlState": {
+      "wireKey": "delivery_sqlstate",
+      "kind": "code",
+      "pattern": "^[0-9A-Z]{5}$"
+    },
+    "osCode": {
+      "wireKey": "delivery_os_code",
+      "kind": "integer",
+      "minimum": 1,
+      "maximum": 4095
+    },
+    "impact": {
+      "wireKey": "delivery_impact",
+      "kind": "enum",
+      "values": [
+        "failed",
+        "waiting",
+        "deferred",
+        "cancelled",
+        "fallback"
+      ]
+    },
+    "retryCondition": {
+      "wireKey": "delivery_retry_condition",
+      "kind": "enum",
+      "values": [
+        "resource_available",
+        "dependency_ready",
+        "provider_available",
+        "inputs_refreshed",
+        "not_applicable"
+      ]
+    },
+    "nextStep": {
+      "wireKey": "delivery_next_step",
+      "kind": "enum",
+      "values": [
+        "wait",
+        "inspect_logs",
+        "check_inputs",
+        "check_permissions",
+        "use_fallback"
+      ]
+    },
+    "cleanup": {
+      "wireKey": "delivery_cleanup",
+      "kind": "cause",
+      "maxDepth": 1
+    }
+  }
+}

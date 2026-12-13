@@ -57,10 +57,11 @@ tasks:
       - node tools/stage-frontend.mjs
 
   generate:
-    desc: Generate operation-kind ordering, OpenAPI and Orval client code
+    desc: Generate operation catalogs, OpenAPI and Orval client code
     deps: [frontend:install]
     cmds:
       - node tools/generate-operation-kind-order.mjs
+      - node tools/generate-delivery-diagnostic-catalog.mjs
       - task: go:openapi
       - npm --prefix frontend run generate
 

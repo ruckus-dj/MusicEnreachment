@@ -73,7 +73,7 @@ func (f operationDiagnosticFixture) record(t *testing.T, owner OperationDiagnost
 	}
 }
 
-func (f operationDiagnosticFixture) assertCurrent(t *testing.T, display, reason string, httpStatus int, retryAt time.Time) {
+func (f operationDiagnosticFixture) assertCurrent(t *testing.T, display, reason string, httpStatus int, retryAt time.Time, diagnostic ...DeliveryDiagnostic) {
 	t.Helper()
 	repo := NewSetupManagerRepository(f.db)
 	// Both status sorting (before paging) and ordinary reads use this projection.
@@ -95,6 +95,10 @@ func (f operationDiagnosticFixture) assertCurrent(t *testing.T, display, reason 
 		if got := row.DeliveryHTTPStatus; (got == nil) != (httpStatus == 0) || (got != nil && *got != httpStatus) {
 			t.Fatalf("delivery HTTP status = %v; want %d", got, httpStatus)
 		}
+		if got := row.DeliveryDiagnostic; (len(diagnostic) == 0 && got != nil) ||
+			(len(diagnostic) != 0 && (got == nil || *got != diagnostic[0])) {
+			t.Fatalf("delivery diagnostic = %+v; want %v", got, diagnostic)
+		}
 	}
 }
 
@@ -111,7 +115,7 @@ func TestOperationDiagnosticSameAttemptNewStart(t *testing.T) {
 	// Snoozing restores the counter but not the last execution timestamp.
 	f.exec(t, `UPDATE river_job SET state='available',attempt=attempt-1,metadata='{"snoozes":1}',scheduled_at=? WHERE id=?`,
 		retryAt, f.stamp.JobID)
-	f.assertCurrent(t, "waiting_retry", "http_status", 503, retryAt)
+	f.assertCurrent(t, "waiting_retry", "http_status", 503, retryAt, DeliveryDiagnostic{Reference: f.stamp.Reference()})
 	f.record(t, owner, f.stamp, httpFailure, false, false)
 
 	// The next pickup reuses the actual attempt number. The old stamp can no
@@ -148,12 +152,27 @@ func TestOperationDiagnosticSameAttemptNewStart(t *testing.T) {
 		t.Fatalf("unexpected persisted facts: %s", facts)
 	}
 	f.exec(t, `UPDATE river_job SET state='retryable' WHERE id=?`, next.JobID)
-	f.assertCurrent(t, "waiting_retry", "reason_unknown", 429, retryAt)
+	f.assertCurrent(t, "waiting_retry", "reason_unknown", 429, retryAt, DeliveryDiagnostic{
+		Reference: next.Reference(), Stage: deliverydiagnostic.StageHTTPRequest,
+	})
 	// Even a malformed stored projection value must not escape or raise SQL errors.
-	f.exec(t, `UPDATE operation_delivery_diagnostic SET facts='{"delivery_reason":"secret","delivery_http_status":"503"}' WHERE operation_id=?`, f.id)
-	f.assertCurrent(t, "waiting_retry", "", 0, retryAt)
+	f.exec(t, `UPDATE operation_delivery_diagnostic SET facts='{
+		"delivery_reason":{"token":"secret"},
+		"delivery_action":"secret-URL",
+		"delivery_stage":"saving_result",
+		"delivery_http_status":"503",
+		"delivery_sqlstate":"55P03",
+		"delivery_database_action":"lock_publication_binding_rows",
+		"delivery_os_code":13,
+		"delivery_cleanup":{"delivery_reason":"secret-argument"}
+	}' WHERE operation_id=?`, f.id)
+	detail := DeliveryDiagnostic{
+		Reference: next.Reference(), Stage: deliverydiagnostic.StageSavingResult, OSCode: 13,
+		SQLState: "55P03", DatabaseAction: deliverydiagnostic.LockPublicationBindingRows,
+	}
+	f.assertCurrent(t, "waiting_retry", "reason_unknown", 0, retryAt, detail)
 	f.exec(t, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, next.JobID)
-	f.assertCurrent(t, "unconfirmed", "reason_unknown", 0, time.Time{})
+	f.assertCurrent(t, "unconfirmed", "reason_unknown", 0, time.Time{}, detail)
 	f.exec(t, `UPDATE river_job SET state='cancelled' WHERE id=?`, next.JobID)
 	f.assertCurrent(t, "unconfirmed", "cancelled", 0, time.Time{})
 }
@@ -263,12 +282,13 @@ func TestOperationDiagnosticProviderSettlementSurvivesRiverPrune(t *testing.T) {
 	f.record(t, owner, f.stamp, deliverydiagnostic.Facts{}, false, false)
 	f.exec(t, `UPDATE river_job SET attempt=attempt+1,attempted_at=? WHERE id=?`,
 		f.stamp.AttemptedAt.Add(time.Second), f.stamp.JobID)
-	f.assertCurrent(t, "failed", "http_deadline", 0, time.Time{})
+	detail := DeliveryDiagnostic{Reference: f.stamp.Reference(), Stage: deliverydiagnostic.StageHTTPRequest}
+	f.assertCurrent(t, "failed", "http_deadline", 0, time.Time{}, detail)
 	f.exec(t, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, f.stamp.JobID)
-	f.assertCurrent(t, "failed", "http_deadline", 0, time.Time{})
+	f.assertCurrent(t, "failed", "http_deadline", 0, time.Time{}, detail)
 	f.exec(t, `DELETE FROM river_job WHERE id=?`, f.stamp.JobID)
 	f.record(t, owner, f.stamp, deliverydiagnostic.Facts{Reason: "network_error"}, true, false)
-	f.assertCurrent(t, "failed", "http_deadline", 0, time.Time{})
+	f.assertCurrent(t, "failed", "http_deadline", 0, time.Time{}, detail)
 	f.exec(t, `UPDATE operation SET provider_execution_epoch=2 WHERE id=?`, f.id)
 	f.assertCurrent(t, "failed", "", 0, time.Time{})
 }

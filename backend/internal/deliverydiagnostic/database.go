@@ -30,16 +30,6 @@ func IsContentionSQLState(state string) bool {
 	}
 }
 
-// DatabaseAction identifies a query site without disclosing SQL or inputs.
-type DatabaseAction string
-
-const (
-	LockPublicationBindingOwner DatabaseAction = "lock_publication_binding_owner"
-	LockPublicationBindingRows  DatabaseAction = "lock_publication_binding_rows"
-	LockPublicationArtistOwners DatabaseAction = "lock_publication_artist_owners"
-	LockPublicationReturnAlbum  DatabaseAction = "lock_publication_return_album"
-)
-
 type databaseActionError struct {
 	action DatabaseAction
 	cause  error
@@ -61,13 +51,4 @@ func DatabaseActionOf(err error) DatabaseAction {
 		return ""
 	}
 	return marked.action.safe()
-}
-
-func (action DatabaseAction) safe() DatabaseAction {
-	switch action {
-	case LockPublicationBindingOwner, LockPublicationBindingRows, LockPublicationArtistOwners, LockPublicationReturnAlbum:
-		return action
-	default:
-		return ""
-	}
 }

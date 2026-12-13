@@ -124,6 +124,8 @@ export interface OperationsListRow {
 	created?: string;
 	/** Safe, user-facing failure text. Never raw diagnostics. */
 	error?: string;
+	failureReason?: string;
+	deliveryDetail?: string;
 	actions?: OperationsListAction[];
 }
 
@@ -508,14 +510,31 @@ function OperationDetails({
 									{row.retrySchedule}
 								</span>
 							)}
+							{row.deliveryDetail && !row.error && (
+								<span className="mt-0.5 block text-[var(--muted)]">
+									{row.deliveryDetail}
+								</span>
+							)}
 						</DetailField>
 						{row.progress && (
 							<DetailField label={copy.progress}>{row.progress}</DetailField>
 						)}
 						<DetailField label={copy.created}>{row.created || "—"}</DetailField>
 						<DetailField label={copy.error}>
+							{row.failureReason && (
+								<span className="block text-[var(--error)]">
+									{row.failureReason}
+								</span>
+							)}
 							{row.error ? (
-								<span className="text-[var(--error)]">{row.error}</span>
+								<>
+									<span className="text-[var(--error)]">{row.error}</span>
+									{row.deliveryDetail && (
+										<span className="mt-0.5 block text-[var(--muted)]">
+											{row.deliveryDetail}
+										</span>
+									)}
+								</>
 							) : (
 								<span className="text-[var(--muted)]">—</span>
 							)}

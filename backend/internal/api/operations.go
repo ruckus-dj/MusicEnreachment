@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -70,12 +71,34 @@ type OperationsPipelineBody struct {
 }
 
 type OperationsPipelineDelivery struct {
-	JobID              int64  `json:"job_id"`
-	Queue              string `json:"queue"`
-	Kind               string `json:"kind"`
-	Attempt            int    `json:"attempt"`
-	DeliveryReason     string `json:"delivery_reason"`
-	DeliveryHTTPStatus *int   `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599"`
+	JobID              int64               `json:"job_id"`
+	Queue              string              `json:"queue"`
+	Kind               string              `json:"kind"`
+	Attempt            int                 `json:"attempt"`
+	DeliveryReason     string              `json:"delivery_reason" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,worker_panic,invalid_command,invalid_input,encode_failed,permission_denied,file_witness_unavailable,reason_unknown"`
+	DeliveryHTTPStatus *int                `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599"`
+	DeliveryDiagnostic *DeliveryDiagnostic `json:"delivery_diagnostic,omitempty"`
+}
+
+// DeliveryDiagnostic exposes only validated facts from the same execution as
+// the delivery reason and HTTP status.
+type DeliveryDiagnostic struct {
+	Reference      string                            `json:"reference" pattern:"^d1_[0-9a-f]{32}$" doc:"Opaque lookup key for the execution in structured logs."`
+	Action         deliverydiagnostic.Action         `json:"action,omitempty" enum:"create_staging_directory,create_writer_marker,initialize_writer_marker,acquire_writer_marker,close_staging,remove_staging,close_writer_marker,remove_source_file,read_cover_body,write_cover_body,analyze_source,prepare_file,install_file,cleanup,release_claim,provider_request,decode_response,read_response_body,persist_result,acquire_position,reconcile_matching,install_tool,move_tools"`
+	Stage          deliverydiagnostic.Stage          `json:"stage,omitempty" enum:"reading_state,scanning_source,analyzing_source,preparing_file,installing_file,cleaning_up,installing_tool,moving_tools,matching,dispatching,preparing_assets,reading_cache,waiting_http_slot,waiting_rate_limit,http_request,processing_response,saving_result,deferred_retry"`
+	OSCode         int                               `json:"os_code,omitempty" minimum:"1" maximum:"4095"`
+	SQLState       string                            `json:"sqlstate,omitempty" pattern:"^[0-9A-Z]{5}$"`
+	DatabaseAction deliverydiagnostic.DatabaseAction `json:"database_action,omitempty" enum:"lock_publication_binding_owner,lock_publication_binding_rows,lock_publication_artist_owners,lock_publication_return_album"`
+}
+
+func deliveryDiagnosticResponse(detail *persistence.DeliveryDiagnostic) *DeliveryDiagnostic {
+	if detail == nil {
+		return nil
+	}
+	return &DeliveryDiagnostic{
+		Reference: detail.Reference, Action: detail.Action, Stage: detail.Stage,
+		OSCode: detail.OSCode, SQLState: detail.SQLState, DatabaseAction: detail.DatabaseAction,
+	}
 }
 
 type OperationsPipelineScheduledRetry struct {
@@ -92,6 +115,7 @@ func operationsPipelineDelivery(job persistence.PipelineDetachedDelivery) Operat
 	return OperationsPipelineDelivery{
 		JobID: job.JobID, Queue: job.Queue, Kind: job.Kind, Attempt: job.Attempt,
 		DeliveryReason: job.DeliveryReason, DeliveryHTTPStatus: job.DeliveryHTTPStatus,
+		DeliveryDiagnostic: deliveryDiagnosticResponse(job.DeliveryDiagnostic),
 	}
 }
 
@@ -178,8 +202,9 @@ type OperationResponse struct {
 	TargetRef              *service.OperationTargetRef                       `json:"target_ref,omitempty"`
 	MatchingRecheckMember  bool                                              `json:"matching_recheck_member,omitempty"`
 	RetryScheduledAt       *time.Time                                        `json:"retry_scheduled_at,omitempty" nullable:"true" doc:"Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume."`
-	DeliveryReason         *string                                           `json:"delivery_reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,worker_panic,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,reason_unknown" doc:"Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry."`
+	DeliveryReason         *string                                           `json:"delivery_reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,worker_panic,invalid_command,invalid_input,encode_failed,permission_denied,file_witness_unavailable,reason_unknown" doc:"Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry."`
 	DeliveryHTTPStatus     *int                                              `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599" doc:"HTTP status of the current delivery's recorded HTTP failure, if known. Only populated by the current list."`
+	DeliveryDiagnostic     *DeliveryDiagnostic                               `json:"delivery_diagnostic,omitempty" doc:"Validated detail for the current delivery, if recorded. Only populated by the current list."`
 	DisplayState           string                                            `json:"display_state,omitempty" enum:"failed,running,queued,waiting_retry,waiting_dependency,unconfirmed" doc:"Current list presentation and filter state, not the durable operation state."`
 	BytesCompleted         int64                                             `json:"bytes_completed"`
 	BytesTotal             *int64                                            `json:"bytes_total,omitempty"`
@@ -482,6 +507,7 @@ func operationResponse(snapshot service.OperationSnapshot) OperationResponse {
 		RetryScheduledAt:       snapshot.RetryScheduledAt,
 		DeliveryReason:         snapshot.DeliveryReason,
 		DeliveryHTTPStatus:     snapshot.DeliveryHTTPStatus,
+		DeliveryDiagnostic:     deliveryDiagnosticResponse(snapshot.DeliveryDiagnostic),
 		DisplayState:           snapshot.DisplayState,
 		BytesCompleted:         snapshot.BytesCompleted, BytesTotal: snapshot.BytesTotal,
 		SafeError: snapshot.SafeError, CreatedAt: snapshot.CreatedAt,

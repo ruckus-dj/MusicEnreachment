@@ -176,6 +176,87 @@ export interface SourceAnalysisArtifactCleanupItemResult {
   state: string;
 }
 
+export type DeliveryDiagnosticAction = typeof DeliveryDiagnosticAction[keyof typeof DeliveryDiagnosticAction];
+
+
+export const DeliveryDiagnosticAction = {
+  create_staging_directory: 'create_staging_directory',
+  create_writer_marker: 'create_writer_marker',
+  initialize_writer_marker: 'initialize_writer_marker',
+  acquire_writer_marker: 'acquire_writer_marker',
+  close_staging: 'close_staging',
+  remove_staging: 'remove_staging',
+  close_writer_marker: 'close_writer_marker',
+  remove_source_file: 'remove_source_file',
+  read_cover_body: 'read_cover_body',
+  write_cover_body: 'write_cover_body',
+  analyze_source: 'analyze_source',
+  prepare_file: 'prepare_file',
+  install_file: 'install_file',
+  cleanup: 'cleanup',
+  release_claim: 'release_claim',
+  provider_request: 'provider_request',
+  decode_response: 'decode_response',
+  read_response_body: 'read_response_body',
+  persist_result: 'persist_result',
+  acquire_position: 'acquire_position',
+  reconcile_matching: 'reconcile_matching',
+  install_tool: 'install_tool',
+  move_tools: 'move_tools',
+} as const;
+
+export type DeliveryDiagnosticDatabaseAction = typeof DeliveryDiagnosticDatabaseAction[keyof typeof DeliveryDiagnosticDatabaseAction];
+
+
+export const DeliveryDiagnosticDatabaseAction = {
+  lock_publication_binding_owner: 'lock_publication_binding_owner',
+  lock_publication_binding_rows: 'lock_publication_binding_rows',
+  lock_publication_artist_owners: 'lock_publication_artist_owners',
+  lock_publication_return_album: 'lock_publication_return_album',
+} as const;
+
+export type DeliveryDiagnosticStage = typeof DeliveryDiagnosticStage[keyof typeof DeliveryDiagnosticStage];
+
+
+export const DeliveryDiagnosticStage = {
+  reading_state: 'reading_state',
+  scanning_source: 'scanning_source',
+  analyzing_source: 'analyzing_source',
+  preparing_file: 'preparing_file',
+  installing_file: 'installing_file',
+  cleaning_up: 'cleaning_up',
+  installing_tool: 'installing_tool',
+  moving_tools: 'moving_tools',
+  matching: 'matching',
+  dispatching: 'dispatching',
+  preparing_assets: 'preparing_assets',
+  reading_cache: 'reading_cache',
+  waiting_http_slot: 'waiting_http_slot',
+  waiting_rate_limit: 'waiting_rate_limit',
+  http_request: 'http_request',
+  processing_response: 'processing_response',
+  saving_result: 'saving_result',
+  deferred_retry: 'deferred_retry',
+} as const;
+
+export interface DeliveryDiagnostic {
+  action?: DeliveryDiagnosticAction;
+  database_action?: DeliveryDiagnosticDatabaseAction;
+  /**
+     * @minimum 1
+     * @maximum 4095
+     */
+  os_code?: number;
+  /**
+     * Opaque lookup key for the execution in structured logs.
+     * @pattern ^d1_[0-9a-f]{32}$
+     */
+  reference: string;
+  /** @pattern ^[0-9A-Z]{5}$ */
+  sqlstate?: string;
+  stage?: DeliveryDiagnosticStage;
+}
+
 /**
  * Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry.
  */
@@ -189,7 +270,6 @@ export const OperationResponseDeliveryReason = {
   database_contention: 'database_contention',
   filesystem_error: 'filesystem_error',
   network_error: 'network_error',
-  worker_panic: 'worker_panic',
   provider_cooldown: 'provider_cooldown',
   provider_unavailable: 'provider_unavailable',
   admission_deadline: 'admission_deadline',
@@ -205,6 +285,12 @@ export const OperationResponseDeliveryReason = {
   invalid_response: 'invalid_response',
   empty_response: 'empty_response',
   retry_window_expired: 'retry_window_expired',
+  worker_panic: 'worker_panic',
+  invalid_command: 'invalid_command',
+  invalid_input: 'invalid_input',
+  encode_failed: 'encode_failed',
+  permission_denied: 'permission_denied',
+  file_witness_unavailable: 'file_witness_unavailable',
   reason_unknown: 'reason_unknown',
 } as const;
 
@@ -241,6 +327,8 @@ export interface OperationResponse {
   /** @nullable */
   cleanup_results?: SourceAnalysisArtifactCleanupItemResult[] | null;
   created_at: string;
+  /** Validated detail for the current delivery, if recorded. Only populated by the current list. */
+  delivery_diagnostic?: DeliveryDiagnostic;
   /**
      * HTTP status of the current delivery's recorded HTTP failure, if known. Only populated by the current list.
      * @minimum 100
@@ -2315,14 +2403,49 @@ export interface OperationsPipelinePool {
   running: OperationsPipelineRunning[] | null;
 }
 
+export type OperationsPipelineDeliveryFailureDeliveryReason = typeof OperationsPipelineDeliveryFailureDeliveryReason[keyof typeof OperationsPipelineDeliveryFailureDeliveryReason];
+
+
+export const OperationsPipelineDeliveryFailureDeliveryReason = {
+  cancelled: 'cancelled',
+  deadline_exceeded: 'deadline_exceeded',
+  database_error: 'database_error',
+  database_contention: 'database_contention',
+  filesystem_error: 'filesystem_error',
+  network_error: 'network_error',
+  provider_cooldown: 'provider_cooldown',
+  provider_unavailable: 'provider_unavailable',
+  admission_deadline: 'admission_deadline',
+  http_slot_deadline: 'http_slot_deadline',
+  rate_limit_deadline: 'rate_limit_deadline',
+  http_deadline: 'http_deadline',
+  http_status: 'http_status',
+  inputs_changed: 'inputs_changed',
+  resource_busy: 'resource_busy',
+  dependency_pending: 'dependency_pending',
+  provider_result_missing: 'provider_result_missing',
+  provider_result_replaced: 'provider_result_replaced',
+  invalid_response: 'invalid_response',
+  empty_response: 'empty_response',
+  retry_window_expired: 'retry_window_expired',
+  worker_panic: 'worker_panic',
+  invalid_command: 'invalid_command',
+  invalid_input: 'invalid_input',
+  encode_failed: 'encode_failed',
+  permission_denied: 'permission_denied',
+  file_witness_unavailable: 'file_witness_unavailable',
+  reason_unknown: 'reason_unknown',
+} as const;
+
 export interface OperationsPipelineDeliveryFailure {
   attempt: number;
+  delivery_diagnostic?: DeliveryDiagnostic;
   /**
      * @minimum 100
      * @maximum 599
      */
   delivery_http_status?: number;
-  delivery_reason: string;
+  delivery_reason: OperationsPipelineDeliveryFailureDeliveryReason;
   finished_at: string;
   job_id: number;
   kind: string;
@@ -2397,14 +2520,49 @@ export interface OperationsPipelineRun {
   target?: string;
 }
 
+export type OperationsPipelineScheduledRetryDeliveryReason = typeof OperationsPipelineScheduledRetryDeliveryReason[keyof typeof OperationsPipelineScheduledRetryDeliveryReason];
+
+
+export const OperationsPipelineScheduledRetryDeliveryReason = {
+  cancelled: 'cancelled',
+  deadline_exceeded: 'deadline_exceeded',
+  database_error: 'database_error',
+  database_contention: 'database_contention',
+  filesystem_error: 'filesystem_error',
+  network_error: 'network_error',
+  provider_cooldown: 'provider_cooldown',
+  provider_unavailable: 'provider_unavailable',
+  admission_deadline: 'admission_deadline',
+  http_slot_deadline: 'http_slot_deadline',
+  rate_limit_deadline: 'rate_limit_deadline',
+  http_deadline: 'http_deadline',
+  http_status: 'http_status',
+  inputs_changed: 'inputs_changed',
+  resource_busy: 'resource_busy',
+  dependency_pending: 'dependency_pending',
+  provider_result_missing: 'provider_result_missing',
+  provider_result_replaced: 'provider_result_replaced',
+  invalid_response: 'invalid_response',
+  empty_response: 'empty_response',
+  retry_window_expired: 'retry_window_expired',
+  worker_panic: 'worker_panic',
+  invalid_command: 'invalid_command',
+  invalid_input: 'invalid_input',
+  encode_failed: 'encode_failed',
+  permission_denied: 'permission_denied',
+  file_witness_unavailable: 'file_witness_unavailable',
+  reason_unknown: 'reason_unknown',
+} as const;
+
 export interface OperationsPipelineScheduledRetry {
   attempt: number;
+  delivery_diagnostic?: DeliveryDiagnostic;
   /**
      * @minimum 100
      * @maximum 599
      */
   delivery_http_status?: number;
-  delivery_reason: string;
+  delivery_reason: OperationsPipelineScheduledRetryDeliveryReason;
   job_id: number;
   kind: string;
   queue: string;

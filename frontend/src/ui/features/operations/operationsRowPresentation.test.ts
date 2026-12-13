@@ -68,8 +68,12 @@ it("keeps delivery reasons separate from durable and attributed failures", () =>
         providerFailure: "MusicBrainz returned HTTP 503.",
       },
       "en",
-    ).error,
-  ).toBe("Required response unavailable. MusicBrainz returned HTTP 503.");
+    ),
+  ).toMatchObject({
+    error: "Required response unavailable. MusicBrainz returned HTTP 503.",
+    failureReason: "Database error",
+    deliveryDetail: undefined,
+  });
   expect(
     presentOperationRow(
       { ...download, displayState: "unconfirmed", deliveryReason: "secret" },

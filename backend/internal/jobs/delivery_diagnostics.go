@@ -68,7 +68,10 @@ func diagnoseDelivery(logger *slog.Logger, operationDiagnostics operationDiagnos
 			owner, owned, err = operationDiagnostics.FindOwner(ctx, stamp, id)
 			if err != nil {
 				facts, safeErr := safeDeliveryError(ctx, err)
-				logDeliveryExecution(ctx, logger, attrs, start, facts)
+				if facts.Stage == "" {
+					facts.Stage = deliverydiagnostic.StageReadingState
+				}
+				logDeliveryExecution(ctx, logger, attrs, start, facts, err)
 				_ = recordOutput(deliveryDiagnostic{Facts: facts})
 				return safeErr
 			}
@@ -90,7 +93,7 @@ func diagnoseDelivery(logger *slog.Logger, operationDiagnostics operationDiagnos
 				// Let River retain its normal panic recovery, but not the value
 				// supplied by the worker (which could contain credentials).
 				facts := executionFacts(ctx, deliverydiagnostic.Facts{Reason: "worker_panic", Impact: deliverydiagnostic.ImpactFailed})
-				logDeliveryExecution(ctx, logger, attrs, start, facts)
+				logDeliveryExecution(ctx, logger, attrs, start, facts, nil)
 				_, _ = persistOperation(facts, false) // The failure to persist is logged; it cannot replace the panic.
 				_ = recordOutput(deliveryDiagnostic{Facts: facts})
 				panic(deliveryErrorPrefix + "worker_panic")
@@ -124,7 +127,7 @@ func diagnoseDelivery(logger *slog.Logger, operationDiagnostics operationDiagnos
 				}
 			}
 		}
-		logDeliveryExecution(ctx, logger, attrs, start, facts)
+		logDeliveryExecution(ctx, logger, attrs, start, facts, err)
 		if err != nil {
 			var cancelled *river.JobCancelError
 			if !deliverydiagnostic.FailureWasPersisted(ctx) {
@@ -184,7 +187,15 @@ func acknowledgeChildFailure(ctx context.Context, err error) {
 	deliverydiagnostic.ReportFailure(ctx, describeDeliveryCause(err))
 }
 
-func logDeliveryExecution(ctx context.Context, logger *slog.Logger, attrs []slog.Attr, start time.Time, facts deliverydiagnostic.Facts) {
+func logDeliveryExecution(ctx context.Context, logger *slog.Logger, attrs []slog.Attr, start time.Time, facts deliverydiagnostic.Facts, err error) {
+	// Count only the selected execution failure, never an intermediate
+	// stage failure or its later River settlement event.
+	failed := facts.Impact == deliverydiagnostic.ImpactFailed || facts.Impact == deliverydiagnostic.ImpactFallback
+	interrupted := errors.Is(err, context.Canceled) ||
+		ctx.Err() == context.Canceled && errors.Is(err, context.Cause(ctx))
+	if facts.Reason == deliverydiagnostic.ReasonUnknown && failed && !interrupted {
+		attrs = append(attrs, slog.Bool("unclassified_failure", true))
+	}
 	level := slog.LevelDebug
 	if facts.Reason != "acknowledged" {
 		level = slog.LevelInfo
@@ -320,6 +331,10 @@ func deliveryAttributes(job *rivertype.JobRow, attempt int) []slog.Attr {
 	}
 	if job.AttemptedAt != nil {
 		attrs = append(attrs, slog.Time("attempted_at", *job.AttemptedAt))
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: job.ID, Attempt: attempt, AttemptedAt: *job.AttemptedAt}
+		if ref := stamp.Reference(); ref != "" {
+			attrs = append(attrs, slog.String("diagnostic_ref", ref))
+		}
 	}
 	// Only recognized UUID fields are eligible for logging. Never serialize
 	// the arguments or accept arbitrary strings that happen to end in "_id".

@@ -1,3 +1,5 @@
+import type { DeliveryDiagnostic } from "./deliveryDiagnostic";
+
 /**
  * Host-neutral snapshot of background pipeline capacity, shared subprocess
  * use and scan runs.
@@ -44,6 +46,7 @@ export interface OperationsPipelineDetachedDelivery {
   attempt: number;
   deliveryReason: string;
   deliveryHTTPStatus?: number;
+  deliveryDiagnostic?: DeliveryDiagnostic;
   /** Committed retry schedule or terminal time, depending on its list. */
   at: string;
 }

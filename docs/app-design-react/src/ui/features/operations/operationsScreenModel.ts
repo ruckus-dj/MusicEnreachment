@@ -1,3 +1,5 @@
+import type { DeliveryDiagnostic } from "./deliveryDiagnostic";
+
 /** A committed removal can resolve before the host's background refresh. */
 export type OperationsCommand = () =>
   | void
@@ -55,6 +57,7 @@ export interface OperationsScreenRow {
   retryScheduledAt?: string | number | null;
   deliveryReason?: string;
   deliveryHTTPStatus?: number;
+  deliveryDiagnostic?: DeliveryDiagnostic;
   targetLabel?: string;
   targetHref?: string;
   targetDetail?: string;

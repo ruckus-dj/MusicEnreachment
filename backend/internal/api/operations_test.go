@@ -143,7 +143,11 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 		},
 		rows: []persistence.CurrentOperationRow{
 			{Operation: retrying, DisplayState: "waiting_retry", RetryScheduledAt: &scheduledAt,
-				DeliveryReason: &reason, DeliveryHTTPStatus: &status},
+				DeliveryReason: &reason, DeliveryHTTPStatus: &status,
+				DeliveryDiagnostic: &persistence.DeliveryDiagnostic{
+					Reference: "d1_00000000000000000000000000000000", Stage: "http_request",
+					Action: "provider_request", OSCode: 13, SQLState: "55P03", DatabaseAction: "lock_publication_binding_rows",
+				}},
 			{Operation: active, DisplayState: "running"},
 		},
 	}
@@ -178,6 +182,16 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 	if page.Operations[0]["delivery_reason"] != reason || page.Operations[0]["delivery_http_status"] != float64(status) {
 		t.Fatalf("retrying row lost its HTTP failure: %v", page.Operations[0])
 	}
+	diagnostic, ok := page.Operations[0]["delivery_diagnostic"].(map[string]any)
+	if !ok || len(diagnostic) != 6 || diagnostic["reference"] != "d1_00000000000000000000000000000000" ||
+		diagnostic["stage"] != "http_request" || diagnostic["action"] != "provider_request" ||
+		diagnostic["os_code"] != float64(13) || diagnostic["sqlstate"] != "55P03" ||
+		diagnostic["database_action"] != "lock_publication_binding_rows" {
+		t.Fatalf("retrying row has unexpected diagnostic detail: %v", diagnostic)
+	}
+	if _, present := page.Operations[1]["delivery_diagnostic"]; present {
+		t.Fatal("active row unexpectedly reports diagnostic detail")
+	}
 	if _, present := page.Operations[1]["delivery_http_status"]; present {
 		t.Fatal("active row unexpectedly reports an HTTP failure")
 	}
@@ -190,6 +204,9 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 	}
 	if _, present := detail["delivery_http_status"]; present {
 		t.Fatal("ordinary operation snapshot unexpectedly reports an HTTP failure")
+	}
+	if _, present := detail["delivery_diagnostic"]; present {
+		t.Fatal("ordinary operation snapshot unexpectedly reports diagnostic detail")
 	}
 }
 

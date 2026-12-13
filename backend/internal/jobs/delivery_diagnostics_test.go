@@ -193,6 +193,124 @@ func TestSettledOutcomeRedactsUnrecognizedDiagnosticWithoutRetry(t *testing.T) {
 		t.Fatalf("diagnostic lost or unsafe: %s", output)
 	}
 }
+
+func TestDeliveryDiagnosticReferenceAndUnclassifiedFailureMarker(t *testing.T) {
+	t.Parallel()
+
+	const secret = "unclassified private provider detail"
+	unknown := deliverydiagnostic.Facts{Reason: secret, HTTPStatus: 503}
+	start := time.Date(2026, 12, 12, 12, 34, 56, 123456000, time.UTC)
+	for i, tt := range []struct {
+		name       string
+		err        error
+		outcome    bool
+		eventKind  river.EventKind
+		wantMarker bool
+	}{
+		{
+			name: "unclassified error", err: deliverydiagnostic.WithFacts(errors.New(secret), unknown),
+			eventKind: river.EventKindJobFailed, wantMarker: true,
+		},
+		{
+			name: "unclassified business failure acknowledged", outcome: true,
+			eventKind: river.EventKindJobCompleted, wantMarker: true,
+		},
+		{
+			name: "resource wait", err: snoozeDelivery(time.Second, errDeliveryResourceBusy),
+			eventKind: river.EventKindJobSnoozed,
+		},
+		{
+			name: "unclassified snooze", err: snoozeDelivery(time.Second, errors.New(secret)),
+			eventKind: river.EventKindJobSnoozed,
+		},
+		{
+			name: "interrupted", err: deliverydiagnostic.WithFacts(context.Canceled, unknown),
+			eventKind: river.EventKindJobInterrupted,
+		},
+		{
+			name: "stage failure followed by normal acknowledgement", eventKind: river.EventKindJobCompleted,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			stamp := deliverydiagnostic.ExecutionStamp{JobID: int64(73 + i), Attempt: 2, AttemptedAt: start}
+			job := &rivertype.JobRow{ID: stamp.JobID, Attempt: stamp.Attempt, AttemptedAt: &start}
+			err := diagnoseDelivery(logger, nil)(t.Context(), job, func(ctx context.Context) error {
+				finish := provideractivity.ObserveExecution(ctx, provideractivity.StagePreparingFile)
+				finish(errors.New(secret))
+				if tt.outcome {
+					deliverydiagnostic.ReportCommittedFailure(ctx, unknown)
+				}
+				return tt.err
+			})
+			if (err == nil) != (tt.err == nil) {
+				t.Fatalf("unexpected worker result: %v", err)
+			}
+			if tt.eventKind == river.EventKindJobSnoozed || tt.eventKind == river.EventKindJobInterrupted {
+				job.Attempt--
+			}
+			if tt.wantMarker {
+				// The committed event also contains the failure, but cannot count it again.
+				output := deliverydiagnostic.DeliveryOutput{
+					Facts: deliverydiagnostic.Facts{
+						Reason: "reason_unknown", Stage: deliverydiagnostic.StagePreparingFile, HTTPStatus: 503,
+					},
+					Failed: tt.outcome,
+				}
+				var encodeErr error
+				job.Metadata, encodeErr = json.Marshal(map[string]any{"output": output.SafeFor(stamp)})
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
+				}
+			}
+			logDeliverySettlement(t.Context(), logger, &river.Event{Kind: tt.eventKind, Job: job})
+			if strings.Contains(logs.String(), secret) {
+				t.Fatalf("raw reason leaked: %s", logs.String())
+			}
+			var execution, settlement, markers int
+			for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
+				var fields struct {
+					Stage          string `json:"stage"`
+					Reference      string `json:"diagnostic_ref"`
+					Unclassified   bool   `json:"unclassified_failure"`
+					Reason         string `json:"reason"`
+					ExecutionStage string `json:"execution_stage"`
+					HTTPStatus     int    `json:"http_status"`
+				}
+				if err := json.Unmarshal([]byte(line), &fields); err != nil {
+					t.Fatal(err)
+				}
+				switch fields.Stage {
+				case "worker_execution":
+					execution++
+				case "delivery_settlement":
+					settlement++
+					if tt.wantMarker && fields.Reason != "reason_unknown" {
+						t.Errorf("settlement lost the selected reason: %s", line)
+					}
+				}
+				if fields.Stage == "worker_execution" || fields.Stage == "delivery_settlement" {
+					if fields.Reference != stamp.Reference() {
+						t.Errorf("wrong execution reference: %s", line)
+					}
+				}
+				if fields.Unclassified {
+					markers++
+					if fields.Stage != "worker_execution" || fields.Reason != "reason_unknown" ||
+						fields.ExecutionStage != "preparing_file" || fields.HTTPStatus != 503 {
+						t.Errorf("wrong marker location or facts: %s", line)
+					}
+				}
+			}
+			if execution != 1 || settlement != 1 || markers > 1 || (markers == 1) != tt.wantMarker {
+				t.Fatalf("unexpected execution, settlement, or marker counts: %s", logs.String())
+			}
+		})
+	}
+}
+
 func TestDeliverySettlementUsesCommittedRetryAndRedactsUnrecognizedError(t *testing.T) {
 	t.Parallel()
 	var logs bytes.Buffer

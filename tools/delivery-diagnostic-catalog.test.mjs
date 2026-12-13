@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+import * as client from "../frontend/src/api/generated/client.schemas.ts";
+import {
+  canonicalCatalog,
+  prototypeCatalog,
+  renderCatalog,
+} from "./generate-delivery-diagnostic-catalog.mjs";
+
+const canonical = readFileSync(canonicalCatalog);
+const catalog = JSON.parse(canonical);
+const { schemas } = JSON.parse(
+  readFileSync(new URL("../frontend/openapi.json", import.meta.url)),
+).components;
+
+test("the prototype carries the identical diagnostic catalog", () => {
+  assert.deepEqual(readFileSync(prototypeCatalog), canonical);
+});
+
+test("the generator rejects a reason that is not safe as a SQL literal", () => {
+  assert.throws(() => renderCatalog({
+    ...catalog,
+    reasons: { ...catalog.reasons, "'": { en: "English", ru: "Русский" } },
+  }), /safe codes/);
+});
+
+test("current operations and both detached delivery schemas match the canonical catalog", () => {
+  const expectedReasons = Object.keys(catalog.reasons).sort();
+  const { wireKey, minimum, maximum } = catalog.parameters.httpStatus;
+  for (const name of ["OperationResponse", "OperationsPipelineScheduledRetry", "OperationsPipelineDeliveryFailure"]) {
+    const { properties: fields, required } = schemas[name];
+    assert.deepEqual([...fields.delivery_reason.enum].sort(), expectedReasons, `${name} OpenAPI reasons`);
+    assert.deepEqual(Object.values(client[`${name}DeliveryReason`]).sort(), expectedReasons, `${name} client reasons`);
+    assert.equal(required.includes("delivery_reason"), name !== "OperationResponse");
+    assert.equal(required.includes(wireKey), false);
+    assert.equal(required.includes("delivery_diagnostic"), false);
+    assert.equal(fields.delivery_diagnostic.$ref, "#/components/schemas/DeliveryDiagnostic");
+    assert.equal(fields[wireKey].type, "integer");
+    assert.equal(fields[wireKey].minimum, minimum, `${name} minimum HTTP status`);
+    assert.equal(fields[wireKey].maximum, maximum, `${name} maximum HTTP status`);
+  }
+});
+
+test("the public diagnostic detail matches the canonical enumerations, bounds, and patterns", () => {
+  const { reference, parameters } = catalog;
+  const { osCode, sqlState, action, stage, databaseAction } = parameters;
+  const schema = schemas.DeliveryDiagnostic;
+  const fields = schema.properties;
+  for (const [wireKey, modelField, parameter] of [
+    ["action", "Action", action],
+    ["stage", "Stage", stage],
+    ["database_action", "DatabaseAction", databaseAction],
+  ]) {
+    const expected = [...parameter.values].sort();
+    assert.deepEqual([...fields[wireKey].enum].sort(), expected, `${wireKey} OpenAPI values`);
+    assert.deepEqual(Object.values(client[`DeliveryDiagnostic${modelField}`]).sort(), expected, `${wireKey} client values`);
+  }
+  assert.equal(fields.os_code.minimum, osCode.minimum);
+  assert.equal(fields.os_code.maximum, osCode.maximum);
+  assert.equal(fields.sqlstate.pattern, sqlState.pattern);
+  assert.equal(fields[reference.wireKey].pattern, reference.pattern);
+  assert.deepEqual(schema.required, [reference.wireKey]);
+});

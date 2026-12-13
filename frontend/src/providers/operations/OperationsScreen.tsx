@@ -25,6 +25,7 @@ import {
   libraryPositionHref,
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
+import type { DeliveryDiagnostic } from "../../ui/features/operations/deliveryDiagnostic";
 import type {
   OperationsReadRequest,
   OperationsScreenModel,
@@ -55,6 +56,20 @@ import { toolInstallIdentity } from "./operationPresentation";
 import { useOperationsLiveRefresh } from "./operationsLiveRefresh";
 
 const operationsListQueryKey = getListCurrentOperationsQueryKey();
+
+function operationDeliveryDiagnostic(
+  detail: OperationResponse["delivery_diagnostic"],
+): DeliveryDiagnostic | undefined {
+  if (!detail) return undefined;
+  return {
+    referenceId: detail.reference,
+    action: detail.action,
+    stage: detail.stage,
+    osCode: detail.os_code,
+    sqlState: detail.sqlstate,
+    databaseAction: detail.database_action,
+  };
+}
 
 function automaticPublicationIssues(
   outcomes: OperationsPipelineBody["automatic_publication_outcomes"],
@@ -335,6 +350,9 @@ function operationRow(
     retryScheduledAt: operation.retry_scheduled_at,
     deliveryReason: operation.delivery_reason,
     deliveryHTTPStatus: operation.delivery_http_status,
+    deliveryDiagnostic: operationDeliveryDiagnostic(
+      operation.delivery_diagnostic,
+    ),
     progress: {
       completed: operation.bytes_completed,
       total: operation.bytes_total,
@@ -441,6 +459,9 @@ export function useOperationsModel({
           attempt: job.attempt,
           deliveryReason: job.delivery_reason,
           deliveryHTTPStatus: job.delivery_http_status,
+          deliveryDiagnostic: operationDeliveryDiagnostic(
+            job.delivery_diagnostic,
+          ),
           at: job.retry_scheduled_at,
         })),
         recentDeliveryFailures: pipelineData.recent_delivery_failures?.map(
@@ -450,6 +471,9 @@ export function useOperationsModel({
             attempt: job.attempt,
             deliveryReason: job.delivery_reason,
             deliveryHTTPStatus: job.delivery_http_status,
+            deliveryDiagnostic: operationDeliveryDiagnostic(
+              job.delivery_diagnostic,
+            ),
             at: job.finished_at,
           }),
         ),

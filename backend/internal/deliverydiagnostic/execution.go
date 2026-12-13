@@ -2,6 +2,9 @@ package deliverydiagnostic
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +20,18 @@ type ExecutionStamp struct {
 
 func (stamp ExecutionStamp) Valid() bool {
 	return stamp.JobID > 0 && stamp.Attempt > 0 && !stamp.AttemptedAt.IsZero()
+}
+
+// Reference returns the stable, bounded log lookup key for this execution.
+// An invalid stamp has no reference. The key is not an authorization token.
+func (stamp ExecutionStamp) Reference() string {
+	if !stamp.Valid() {
+		return ""
+	}
+	key := fmt.Sprintf("%d/%d/%d/%d",
+		stamp.JobID, stamp.Attempt, stamp.AttemptedAt.Unix(), stamp.AttemptedAt.Nanosecond())
+	digest := sha256.Sum256([]byte(key))
+	return "d1_" + hex.EncodeToString(digest[:16])
 }
 
 type executionStampKey struct{}

@@ -224,6 +224,100 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   );
 });
 
+it("maps bounded unknown diagnostics for the current list and both detached delivery lists", async () => {
+  const secret = "secret://token@example.com/private";
+  const reference = "d1_124f6ad549cb1a87488ebcfae58b7030";
+  const now = "2026-12-08T12:15:00Z";
+  const failure = {
+    delivery_reason: secret,
+    delivery_http_status: 503,
+    delivery_diagnostic: {
+      reference,
+      action: "persist_result",
+      stage: "saving_result",
+      os_code: 13,
+      sqlstate: "55P03",
+      database_action: "lock_publication_binding_rows",
+      raw_error: secret,
+    },
+  };
+  const job = {
+    job_id: 8,
+    kind: "library_edition_artwork_v1",
+    queue: "library-artwork",
+    attempt: 2,
+    ...failure,
+  };
+  server.use(
+    http.get("/api/operations/current", () =>
+      HttpResponse.json({
+        operations: [
+          {
+            id: "failed-publication",
+            kind: "publish_track_v1",
+            state: "failed",
+            stage: "failed",
+            bytes_completed: 0,
+            created_at: now,
+            updated_at: now,
+            target_label: "Failed track",
+            safe_error: "Publication needs attention.",
+            ...failure,
+          },
+        ],
+        total: 1,
+      }),
+    ),
+    http.get("/api/operations/pipeline", () =>
+      HttpResponse.json({
+        pools: [],
+        subprocesses: { busy: 0, limit: 1 },
+        runs: [],
+        scheduled_retries: [{ ...job, retry_scheduled_at: now }],
+        recent_delivery_failures: [{ ...job, job_id: 9, finished_at: now }],
+      }),
+    ),
+  );
+  renderScreen(true);
+
+  const row = await screen.findByRole("row", { name: /Failed track/ });
+  fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("Reason not established")).toBeVisible();
+  expect(
+    within(dialog).getByText("Publication needs attention."),
+  ).toBeVisible();
+  expect(dialog).toHaveTextContent(
+    `Last confirmed action: persist_result · Stage: saving_result · HTTP 503 · OS code: 13 · SQLSTATE: 55P03 · Database action: lock_publication_binding_rows · Diagnostic ID: ${reference}. Search the logs for this ID.`,
+  );
+  expect(dialog).not.toHaveTextContent(secret);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+  for (const title of [
+    "Scheduled retries (1)",
+    "Recent background failures (1)",
+  ]) {
+    const heading = await screen.findByText(title);
+    const deliveryList = heading.closest("details");
+    expect(deliveryList).toHaveTextContent("Reason not established");
+    expect(deliveryList).toHaveTextContent(`Diagnostic ID: ${reference}`);
+    expect(deliveryList).not.toHaveTextContent(secret);
+  }
+
+  fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
+  fireEvent.click(
+    await within(row).findByRole("button", { name: "Подробности" }),
+  );
+  const translatedDialog = await screen.findByRole("dialog");
+  expect(
+    within(translatedDialog).getByText("Причина не установлена"),
+  ).toBeVisible();
+  expect(translatedDialog).toHaveTextContent(
+    `ID диагностики: ${reference}. Найдите этот ID в журнале.`,
+  );
+  expect(translatedDialog).not.toHaveTextContent(secret);
+});
+
 it("renders server-projected handoffs and provider waits as non-running work", async () => {
   window.location.hash = "#/operations?status=queued";
   server.use(

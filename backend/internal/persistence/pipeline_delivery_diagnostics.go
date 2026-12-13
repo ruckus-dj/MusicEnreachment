@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -13,19 +14,20 @@ const pipelineDetachedDeliveryLimit = 50
 // PipelineDetachedDelivery is a bounded read of River-owned diagnostic facts.
 // It contains no job arguments, errors, or arbitrary output metadata.
 type PipelineDetachedDelivery struct {
-	JobID              int64      `bun:"job_id"`
-	Queue              string     `bun:"queue"`
-	Kind               string     `bun:"kind"`
-	Attempt            int        `bun:"attempt"`
-	DeliveryReason     string     `bun:"delivery_reason"`
-	DeliveryHTTPStatus *int       `bun:"delivery_http_status"`
-	RetryScheduledAt   *time.Time `bun:"retry_scheduled_at"`
-	FinishedAt         *time.Time `bun:"finished_at"`
+	JobID              int64               `bun:"job_id"`
+	Queue              string              `bun:"queue"`
+	Kind               string              `bun:"kind"`
+	Attempt            int                 `bun:"attempt"`
+	DeliveryReason     string              `bun:"delivery_reason"`
+	DeliveryHTTPStatus *int                `bun:"-"`
+	DeliveryDiagnostic *DeliveryDiagnostic `bun:"-"`
+	RetryScheduledAt   *time.Time          `bun:"retry_scheduled_at"`
+	FinishedAt         *time.Time          `bun:"finished_at"`
 }
 
 // An operation ID in the arguments may be a parent, not the owner of the
 // delivery shown in the current operations read model.
-const pipelineDeliveryNotRepresented = `NOT EXISTS (
+var pipelineDeliveryNotRepresented = `NOT EXISTS (
 	SELECT 1 FROM operation op
 	CROSS JOIN LATERAL (SELECT job.*) AS delivery` + currentMatchingDeliveryJoin + `
 	WHERE op.id=CASE
@@ -46,7 +48,10 @@ const pipelineDeliveryNotRepresented = `NOT EXISTS (
 )`
 
 func listPipelineDetachedDeliveries(ctx context.Context, db bun.IDB) ([]PipelineDetachedDelivery, error) {
-	var rows []PipelineDetachedDelivery
+	var rows []struct {
+		PipelineDetachedDelivery `bun:",extend"`
+		DeliveryEvidence         *deliveryDiagnosticEvidence `bun:"delivery_evidence,type:jsonb"`
+	}
 	err := db.NewRaw(`WITH scheduled AS (
 		SELECT job.id AS job_id, job.queue, job.kind, job.attempt, job.attempted_at, job.metadata,
 			job.state, job.scheduled_at AS retry_scheduled_at, NULL::timestamptz AS finished_at
@@ -61,18 +66,29 @@ func listPipelineDetachedDeliveries(ctx context.Context, db bun.IDB) ([]Pipeline
 			AND `+pipelineDeliveryNotRepresented+`
 		ORDER BY job.finalized_at DESC, job.id DESC LIMIT ?
 	)
-	SELECT job.job_id, job.queue, job.kind, COALESCE(`+currentDeliveryAttempt+`,GREATEST(job.attempt,1)) AS attempt,
-		CASE WHEN job.state='cancelled' THEN CASE WHEN `+currentDeliveryCancelledByWorker+`
-			THEN COALESCE(NULLIF(`+safeDeliveryReasonSQL(currentDeliveryReason)+`,'reason_unknown'),'cancelled')
-			ELSE 'cancelled' END
-			ELSE COALESCE(`+safeDeliveryReasonSQL(currentDeliveryReason)+`,'reason_unknown') END AS delivery_reason,
-		CASE WHEN job.state<>'cancelled' OR `+currentDeliveryCancelledByWorker+` THEN `+currentDeliveryHTTPStatus+`
-		END AS delivery_http_status, job.retry_scheduled_at, job.finished_at
+	SELECT job.job_id, job.queue, job.kind, GREATEST(job.attempt,1) AS attempt,
+		CASE WHEN job.state='cancelled' THEN 'cancelled' ELSE 'reason_unknown' END AS delivery_reason,
+		CASE WHEN job.state<>'cancelled' OR `+currentDeliveryCancelledByWorker+` THEN
+			`+currentRiverDiagnosticEvidenceSQL("job.job_id")+`
+		END AS delivery_evidence, job.retry_scheduled_at, job.finished_at
 	FROM (SELECT * FROM scheduled UNION ALL SELECT * FROM settled) job
 	ORDER BY job.retry_scheduled_at NULLS LAST, job.finished_at DESC NULLS LAST, job.job_id`,
 		pipelineDetachedDeliveryLimit, pipelineDetachedDeliveryLimit).Scan(ctx, &rows)
 	if err != nil {
 		return nil, fmt.Errorf("read detached pipeline deliveries: %w", err)
 	}
-	return rows, nil
+	result := make([]PipelineDetachedDelivery, 0, len(rows))
+	for _, row := range rows {
+		projected := row.PipelineDetachedDelivery
+		if detail, output := row.DeliveryEvidence.decode(); detail != nil {
+			projected.DeliveryDiagnostic = detail
+			if output.Reason != deliverydiagnostic.ReasonUnknown {
+				projected.DeliveryReason = output.Reason
+			}
+			projected.DeliveryHTTPStatus = deliveryHTTPStatusPointer(output.HTTPStatus)
+			projected.Attempt = output.Attempt
+		}
+		result = append(result, projected)
+	}
+	return result, nil
 }

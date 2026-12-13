@@ -51,19 +51,21 @@ type CurrentOperationRow struct {
 	MatchingRecheckMember bool                `bun:"matching_recheck_member"`
 	RetryScheduledAt      *time.Time          `bun:"retry_scheduled_at"`
 	DeliveryReason        *string             `bun:"delivery_reason"`
-	DeliveryHTTPStatus    *int                `bun:"delivery_http_status"`
+	DeliveryHTTPStatus    *int                `bun:"-"`
+	DeliveryDiagnostic    *DeliveryDiagnostic `bun:"-"`
 	DisplayState          string              `bun:"display_state"`
 	ProviderFailure       *string             `bun:"provider_failure"`
 }
 
 type currentOperationTargetRow struct {
 	CurrentOperationRow `bun:",extend"`
-	RootID              *uuid.UUID `bun:"resolved_root_id"`
-	LocationID          *uuid.UUID `bun:"resolved_location_id"`
-	ReleaseID           *uuid.UUID `bun:"resolved_release_id"`
-	PositionID          *uuid.UUID `bun:"resolved_position_id"`
-	GroupID             *uuid.UUID `bun:"resolved_group_id"`
-	ArtistID            *uuid.UUID `bun:"resolved_artist_id"`
+	DeliveryEvidence    *deliveryDiagnosticEvidence `bun:"delivery_evidence,type:jsonb"`
+	RootID              *uuid.UUID                  `bun:"resolved_root_id"`
+	LocationID          *uuid.UUID                  `bun:"resolved_location_id"`
+	ReleaseID           *uuid.UUID                  `bun:"resolved_release_id"`
+	PositionID          *uuid.UUID                  `bun:"resolved_position_id"`
+	GroupID             *uuid.UUID                  `bun:"resolved_group_id"`
+	ArtistID            *uuid.UUID                  `bun:"resolved_artist_id"`
 }
 
 // ListCurrentOperations is a read-only, bounded list for the Operations screen.
@@ -233,6 +235,11 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 	for _, row := range rows {
 		projected := row.CurrentOperationRow
 		projected.TargetRef = row.targetRef()
+		if detail, output := row.DeliveryEvidence.decode(); detail != nil {
+			projected.DeliveryDiagnostic = detail
+			projected.DeliveryReason = &output.Reason
+			projected.DeliveryHTTPStatus = deliveryHTTPStatusPointer(output.HTTPStatus)
+		}
 		result = append(result, projected)
 	}
 	return result, int(total), int(issueCount), nil

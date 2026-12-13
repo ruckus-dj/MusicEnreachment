@@ -5,6 +5,7 @@ import {
   libraryReleaseHref,
 } from "../library/libraryDetailRoute";
 import { AutomaticPublicationIssues } from "./AutomaticPublicationIssues";
+import { formatDeliveryDiagnostic } from "./deliveryDiagnostic";
 import {
   isOperationsPipelinePool,
   operationsPipelineCopy,
@@ -13,7 +14,6 @@ import {
   operationsPipelinePoolLabel,
   operationsPipelineStageLabel,
 } from "./operationsPipelineCopy";
-import { deliveryReasonLabel } from "./operationsRowPresentation";
 import { formatOperationTimestamp } from "./operationTimestamp";
 import type {
   OperationsPipelineDetachedDelivery,
@@ -398,6 +398,7 @@ function DetachedDeliveryList({
             locale,
             delivery.kind,
           );
+          const diagnostic = formatDeliveryDiagnostic(delivery, locale);
           return (
             <li
               key={delivery.id}
@@ -406,9 +407,7 @@ function DetachedDeliveryList({
               <span className="font-medium text-[var(--ink)]">
                 {label === delivery.kind ? copy.backgroundTask : label}
               </span>
-              <span className="text-[var(--ink)]">
-                {deliveryReasonLabel(delivery, locale)}
-              </span>
+              <span className="text-[var(--ink)]">{diagnostic.label}</span>
               <span className="text-[var(--muted)]">
                 {copy.runAttempt(delivery.attempt)}
               </span>
@@ -418,6 +417,11 @@ function DetachedDeliveryList({
               >
                 {formatOperationTimestamp(delivery.at, locale)}
               </time>
+              {diagnostic.detail && (
+                <span className="basis-full [overflow-wrap:anywhere] text-[var(--muted)]">
+                  {diagnostic.detail}
+                </span>
+              )}
             </li>
           );
         })}

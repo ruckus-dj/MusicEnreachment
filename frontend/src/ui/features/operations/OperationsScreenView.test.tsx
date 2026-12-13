@@ -14,6 +14,41 @@ import {
 } from "./OperationsScreenView";
 import type { OperationsAbandonPreview } from "./operationsScreenModel";
 
+it("adds unknown delivery facts to the existing details without replacing the safe error", async () => {
+  window.history.replaceState(null, "", "#/operations");
+  const secret = "secret://token@example.com/private";
+  const useModel: OperationsModelSource = ({ location }) => ({
+    locale: "en",
+    rows: [
+      {
+        id: "failed",
+        kind: "publish_track_v1",
+        state: "failed",
+        safeError: "Publication needs attention.",
+        deliveryReason: secret,
+        deliveryDiagnostic: {
+          referenceId: "d1_124f6ad549cb1a87488ebcfae58b7030",
+          action: "create_writer_marker",
+          stage: secret,
+        },
+      },
+    ],
+    page: { offset: location.offset, total: 1, canClamp: true },
+  });
+  render(<OperationsScreenView useModel={useModel} />);
+
+  fireEvent.click(screen.getByRole("button", { name: "Details" }));
+  const details = await screen.findByRole("dialog");
+  expect(within(details).getByText("Reason not established")).toBeVisible();
+  expect(
+    within(details).getByText("Publication needs attention."),
+  ).toBeVisible();
+  expect(details).toHaveTextContent(
+    "Last confirmed action: create_writer_marker · Diagnostic ID: d1_124f6ad549cb1a87488ebcfae58b7030. Search the logs for this ID.",
+  );
+  expect(details).not.toHaveTextContent(secret);
+});
+
 function renderOperations(
   readPreview: () => Promise<OperationsAbandonPreview | undefined>,
 ) {
