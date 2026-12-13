@@ -138,7 +138,7 @@ func TestExplicitRetryRunnerMappingErrorsAndStopsBeforeNextItem(t *testing.T) {
 	}{
 		{name: "inconsistent removed", native: sourcefs.SourceRemovalRemoved, nativeErr: errors.New("remove failed")},
 		{name: "unresolved missing", native: sourcefs.SourceRemovalMissingLeaf, nativeErr: errors.New("not absent")},
-		{name: "unknown", native: sourcefs.SourceRemovalUnresolved},
+		{name: "unknown", native: sourcefs.SourceRemovalUncertain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := validExplicitRetryFake()
@@ -176,6 +176,48 @@ func TestExplicitRetryRunnerMissingLeafOutcomeIsPassedWithExactError(t *testing.
 		facts.Stage != deliverydiagnostic.StageCleaningUp || facts.Role != deliverydiagnostic.RoleSourceFile ||
 		facts.NextStep != deliverydiagnostic.NextCheckInputs {
 		t.Fatalf("missing leaf diagnostic = %+v", facts)
+	}
+}
+
+func TestExplicitRetryRunnerUnavailableIsNotLeafAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		outcome  sourcefs.SourceRemovalOutcome
+		cause    error
+		reason   string
+		nextStep deliverydiagnostic.NextStep
+	}{
+		{name: "native no-op", outcome: sourcefs.SourceRemovalNotRemoved, cause: fs.ErrNotExist, reason: deliverydiagnostic.ReasonSourcePathUnavailable, nextStep: deliverydiagnostic.NextCheckInputs},
+		{name: "typed unavailable overrides leaf absence", outcome: sourcefs.SourceRemovalMissingLeaf, cause: fs.ErrNotExist, reason: deliverydiagnostic.ReasonSourcePathUnavailable, nextStep: deliverydiagnostic.NextCheckInputs},
+		{name: "permission overrides unavailable diagnostic", outcome: sourcefs.SourceRemovalNotRemoved, cause: fs.ErrPermission, reason: deliverydiagnostic.ReasonPermissionDenied, nextStep: deliverydiagnostic.NextCheckPermissions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := validExplicitRetryFake()
+			fake.fail = true
+			remover := &outcomeRetryFakeRemover{
+				outcome: tc.outcome, err: errors.Join(sourcefs.ErrSourcePathUnavailable, tc.cause),
+			}
+			outcome, err := newExplicitRetryRunner(t, fake, remover).ExecutePublicationSourceCleanupExplicitRetry(t.Context(), uuid.New(), 9, 1)
+			if outcome != PublicationSourceCleanupRecoveryRequired || !errors.Is(err, sourcefs.ErrSourcePathUnavailable) ||
+				fake.native != persistence.PublicationSourceCleanupNativeNotRemoved || !reflect.DeepEqual(fake.trace, []string{"load", "claim", "resolve", "fail"}) {
+				t.Fatalf("outcome=%q native=%q err=%v trace=%v", outcome, fake.native, err, fake.trace)
+			}
+			facts := describePublicationSourceCleanupFailure(err)
+			if facts.Reason != tc.reason || facts.NextStep != tc.nextStep {
+				t.Fatalf("unavailable source diagnostic=%+v", facts)
+			}
+		})
+	}
+}
+
+func TestExplicitRetryRunnerDoesNotReturnOwnerWithUnrecordedNoMutation(t *testing.T) {
+	fake := validExplicitRetryFake()
+	fake.resolveErr = persistence.ErrPublicationSourceCleanupRetryNoMutationUnrecorded
+	outcome, err := newExplicitRetryRunner(t, fake, &outcomeRetryFakeRemover{outcome: sourcefs.SourceRemovalRemoved}).
+		ExecutePublicationSourceCleanupExplicitRetry(t.Context(), uuid.New(), 9, 1)
+	if outcome != PublicationSourceCleanupBlocked || !errors.Is(err, fake.resolveErr) ||
+		!reflect.DeepEqual(fake.trace, []string{"load", "claim", "resolve"}) {
+		t.Fatalf("outcome=%q err=%v trace=%v", outcome, err, fake.trace)
 	}
 }
 

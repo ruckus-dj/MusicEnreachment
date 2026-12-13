@@ -112,6 +112,10 @@
       "en": "Atomic installation is unavailable. Check the output filesystem",
       "ru": "Атомарная установка недоступна. Проверьте выходную файловую систему"
     },
+    "source_path_unavailable": {
+      "en": "The source directory is unavailable",
+      "ru": "Каталог источника недоступен"
+    },
     "reason_unknown": {
       "en": "Reason not established",
       "ru": "Причина не установлена"

@@ -28,7 +28,10 @@ type publicationSourceCleanupFake struct {
 	removeErr      error
 	settle         bool
 	settleErr      error
-	fail           bool
+	failure        persistence.PublicationSourceCleanupFailureOutcome
+	proof          *persistence.PublicationSourceCleanupNoMutationProof
+	failureProof   *persistence.PublicationSourceCleanupNoMutationProof
+	native         persistence.PublicationSourceCleanupNativeOutcome
 	failErr        error
 	removeRequests []persistence.PublicationSourceCleanupRemovalRequest
 	trace          []string
@@ -66,39 +69,43 @@ func (fake *publicationSourceCleanupFake) FailUnstartedPublicationSourceCleanupD
 	fake.trace = append(fake.trace, "retire:"+safe)
 	return fake.retire, fake.retireErr
 }
-func (fake *publicationSourceCleanupFake) RemovePublicationSourceCleanupItem(ctx context.Context, g persistence.PublicationSourceCleanupDeliveryGuard, item uuid.UUID, remove func(context.Context, persistence.PublicationSourceCleanupRemovalRequest) error) (persistence.PublicationSourceCleanupRemovalOutcome, error) {
+func (fake *publicationSourceCleanupFake) RemovePublicationSourceCleanupItem(ctx context.Context, g persistence.PublicationSourceCleanupDeliveryGuard, item uuid.UUID, remove func(context.Context, persistence.PublicationSourceCleanupRemovalRequest) (persistence.PublicationSourceCleanupNativeOutcome, error)) (persistence.PublicationSourceCleanupRemovalOutcome, *persistence.PublicationSourceCleanupNoMutationProof, error) {
 	fake.recordGuard(g)
 	fake.itemIDs = append(fake.itemIDs, item)
 	fake.trace = append(fake.trace, "remove")
 	request := persistence.PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: `C:\Music`, RelativePath: `Artist\track.flac`, SizeBytes: 123, MTime: time.Date(2025, 2, 3, 4, 5, 6, 0, time.UTC)}
 	fake.removeRequests = append(fake.removeRequests, request)
 	if fake.removeErr != nil {
-		return fake.removeResult, fake.removeErr
+		return fake.removeResult, fake.proof, fake.removeErr
 	}
-	if err := remove(ctx, request); err != nil {
-		return fake.removeResult, err
-	}
-	return fake.removeResult, nil
+	native, err := remove(ctx, request)
+	fake.native = native
+	return fake.removeResult, fake.proof, err
 }
 func (fake *publicationSourceCleanupFake) SettlePublicationSourceCleanup(_ context.Context, g persistence.PublicationSourceCleanupDeliveryGuard) (bool, error) {
 	fake.recordGuard(g)
 	fake.trace = append(fake.trace, "settle")
 	return fake.settle, fake.settleErr
 }
-func (fake *publicationSourceCleanupFake) FailPublicationSourceCleanupDelivery(_ context.Context, g persistence.PublicationSourceCleanupDeliveryGuard, safe string) (bool, error) {
+func (fake *publicationSourceCleanupFake) FailPublicationSourceCleanupDelivery(_ context.Context, g persistence.PublicationSourceCleanupDeliveryGuard, safe string, proof *persistence.PublicationSourceCleanupNoMutationProof) (persistence.PublicationSourceCleanupFailureOutcome, error) {
 	fake.recordGuard(g)
 	fake.trace = append(fake.trace, "fail:"+safe)
-	return fake.fail, fake.failErr
+	fake.failureProof = proof
+	return fake.failure, fake.failErr
 }
 
 type publicationSourceCleanupFakeRemover struct {
-	paths []persistence.PublicationSourceCleanupRemovalRequest
-	err   error
+	paths   []persistence.PublicationSourceCleanupRemovalRequest
+	outcome sourcefs.SourceRemovalOutcome
+	err     error
 }
 
-func (remover *publicationSourceCleanupFakeRemover) Remove(_ context.Context, root, relative string, size int64, mtime time.Time) error {
+func (remover *publicationSourceCleanupFakeRemover) RemoveWithOutcome(_ context.Context, root, relative string, size int64, mtime time.Time) (sourcefs.SourceRemovalOutcome, error) {
 	remover.paths = append(remover.paths, persistence.PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: root, RelativePath: relative, SizeBytes: size, MTime: mtime})
-	return remover.err
+	if remover.err == nil {
+		return sourcefs.SourceRemovalRemoved, nil
+	}
+	return remover.outcome, remover.err
 }
 
 func newPublicationSourceCleanupRunner(t *testing.T, fake *publicationSourceCleanupFake, remover *publicationSourceCleanupFakeRemover) *PublicationSourceCleanupRunner {
@@ -114,7 +121,7 @@ func validPublicationSourceCleanupFake() *publicationSourceCleanupFake {
 	return &publicationSourceCleanupFake{input: persistence.PublicationSourceCleanupDeliveryInput{
 		ApplicationAttempt: 2, Epoch: uuid.New(), PositionID: uuid.New(),
 		ItemIDs: []uuid.UUID{uuid.New(), uuid.New()}, RemovalEnabled: true,
-	}, claim: persistence.PublicationDeliveryAcquired, start: true,
+	}, claim: persistence.PublicationDeliveryAcquired, start: true, failure: persistence.PublicationSourceCleanupFailureBlocked,
 		removeResult: persistence.PublicationSourceCleanupRemovalCompleted, settle: true}
 }
 
@@ -239,9 +246,11 @@ func TestPublicationSourceCleanupRunnerFalseTransitionsAndCancelErrors(t *testin
 func TestPublicationSourceCleanupRunnerNativeRemovalErrorFailsDelivery(t *testing.T) {
 	fake := validPublicationSourceCleanupFake()
 	fake.removeResult = persistence.PublicationSourceCleanupRemovalBlocked
-	fake.fail = true
-	nativeErr := errors.New("native removal failed")
-	remover := &publicationSourceCleanupFakeRemover{err: nativeErr}
+	fake.failure = persistence.PublicationSourceCleanupFailureRecoveryRequired
+	// ENOENT from a deletion attempt is not evidence that the leaf was
+	// already missing at the first no-follow observation.
+	nativeErr := &os.PathError{Op: "unlink", Path: "/private/source", Err: os.ErrNotExist}
+	remover := &publicationSourceCleanupFakeRemover{outcome: sourcefs.SourceRemovalUncertain, err: nativeErr}
 	outcome, err := newPublicationSourceCleanupRunner(t, fake, remover).ExecutePublicationSourceCleanupDelivery(context.Background(), uuid.New(), 91, 1)
 	if outcome != PublicationSourceCleanupRecoveryRequired || !errors.Is(err, nativeErr) {
 		t.Fatalf("Execute() = %q, %v", outcome, err)
@@ -249,31 +258,51 @@ func TestPublicationSourceCleanupRunnerNativeRemovalErrorFailsDelivery(t *testin
 	if !reflect.DeepEqual(fake.trace, []string{"load", "claim", "start", "remove", "fail:" + publicationSourceCleanupSafeError}) {
 		t.Fatalf("trace = %v", fake.trace)
 	}
+	if fake.native != persistence.PublicationSourceCleanupNativeUnresolved || fake.failureProof != nil {
+		t.Fatalf("uncertain native result = %q, proof present = %t", fake.native, fake.failureProof != nil)
+	}
 }
 
 func TestPublicationSourceCleanupFailureFacts(t *testing.T) {
 	for _, tt := range []struct {
 		name, reason string
 		err          error
+		outcome      sourcefs.SourceRemovalOutcome
+		native       persistence.PublicationSourceCleanupNativeOutcome
 		action       deliverydiagnostic.Action
 		next         deliverydiagnostic.NextStep
 		osCode       int
 	}{
 		{name: "unknown blocked removal", reason: "reason_unknown", action: deliverydiagnostic.ActionCleanup},
-		{name: "changed source", err: sourcefs.ErrSourceChanged, reason: "inputs_changed",
+		{name: "changed source", outcome: sourcefs.SourceRemovalNotRemoved, native: persistence.PublicationSourceCleanupNativeNotRemoved, err: sourcefs.ErrSourceChanged, reason: "inputs_changed",
 			action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckInputs},
-		{name: "typed native failure", err: &os.PathError{Op: "remove", Path: "/private/source", Err: syscall.EACCES},
-			reason: "filesystem_error", action: deliverydiagnostic.ActionRemoveSourceFile, osCode: int(syscall.EACCES)},
+		{name: "missing leaf", outcome: sourcefs.SourceRemovalMissingLeaf, native: persistence.PublicationSourceCleanupNativeMissingLeaf, err: os.ErrNotExist, reason: "inputs_changed",
+			action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckInputs},
+		{name: "path unavailable", outcome: sourcefs.SourceRemovalNotRemoved, native: persistence.PublicationSourceCleanupNativeNotRemoved, err: errors.Join(sourcefs.ErrSourcePathUnavailable, os.ErrNotExist),
+			reason: deliverydiagnostic.ReasonSourcePathUnavailable, action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckInputs},
+		{name: "permission denied", outcome: sourcefs.SourceRemovalNotRemoved, native: persistence.PublicationSourceCleanupNativeNotRemoved,
+			err:    &os.PathError{Op: "remove", Path: "/private/source", Err: syscall.EACCES},
+			reason: deliverydiagnostic.ReasonPermissionDenied, action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckPermissions, osCode: int(syscall.EACCES)},
+		{name: "permission denied resolving parent", outcome: sourcefs.SourceRemovalNotRemoved, native: persistence.PublicationSourceCleanupNativeNotRemoved,
+			err:    errors.Join(sourcefs.ErrSourcePathUnavailable, syscall.EACCES),
+			reason: deliverydiagnostic.ReasonPermissionDenied, action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckPermissions, osCode: int(syscall.EACCES)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := validPublicationSourceCleanupFake()
 			fake.removeResult = persistence.PublicationSourceCleanupRemovalBlocked
 			fake.retire = true
+			if tt.native != "" {
+				fake.proof = new(persistence.PublicationSourceCleanupNoMutationProof)
+				fake.failure = persistence.PublicationSourceCleanupFailureKnown
+			}
 			ctx, reported := deliverydiagnostic.WithOutcome(t.Context())
-			remover := &publicationSourceCleanupFakeRemover{err: tt.err}
+			remover := &publicationSourceCleanupFakeRemover{err: tt.err, outcome: tt.outcome}
 			outcome, err := newPublicationSourceCleanupRunner(t, fake, remover).ExecutePublicationSourceCleanupDelivery(ctx, uuid.New(), 91, 1)
 			if outcome != PublicationSourceCleanupFailed || !errors.Is(err, tt.err) {
 				t.Fatalf("Execute() = %q, %v", outcome, err)
+			}
+			if tt.native != "" && (fake.native != tt.native || fake.failureProof != fake.proof || len(fake.itemIDs) != 1) {
+				t.Fatalf("typed native result = %q, proof carried = %t, attempted items = %v", fake.native, fake.failureProof == fake.proof, fake.itemIDs)
 			}
 			facts, ok := reported()
 			if !ok || deliverydiagnostic.FailureWasPersisted(ctx) ||
@@ -347,7 +376,7 @@ func TestPublicationSourceCleanupRunnerPropagatesCancellationAfterBlockedRemoval
 func TestPublicationSourceCleanupRunnerRemovalErrorFailsWithoutSettlement(t *testing.T) {
 	fake := validPublicationSourceCleanupFake()
 	fake.removeErr = errors.New("native removal failed")
-	fake.fail = true
+	fake.failure = persistence.PublicationSourceCleanupFailureRecoveryRequired
 	outcome, err := newPublicationSourceCleanupRunner(t, fake, new(publicationSourceCleanupFakeRemover)).ExecutePublicationSourceCleanupDelivery(context.Background(), uuid.New(), 91, 1)
 	if outcome != PublicationSourceCleanupRecoveryRequired || !errors.Is(err, fake.removeErr) || fake.trace[len(fake.trace)-1] != "fail:"+publicationSourceCleanupSafeError {
 		t.Fatalf("Execute() = %q, %v, trace %v", outcome, err, fake.trace)

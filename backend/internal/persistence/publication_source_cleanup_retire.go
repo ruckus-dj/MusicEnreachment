@@ -154,28 +154,8 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 		} else if len(claims) != 1 || claims[0].State != "executing" || !publicationSourceCleanupClaimMatches(claims[0], guard) {
 			return nil
 		}
-		ownerDelete, err := tx.NewRaw(`DELETE FROM source_cleanup_owner WHERE operation_id=?`, guard.OperationID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("retire publication source cleanup: delete owners: %w", err)
-		}
-		if err := requireRowsAffected(ownerDelete, int64(len(owners)), "cancel publication source cleanup owners"); err != nil {
+		if err := releasePublicationSourceCleanupDeliveryTx(ctx, tx, guard, len(owners), len(items), len(claims) == 1); err != nil {
 			return err
-		}
-		itemDelete, err := tx.NewRaw(`DELETE FROM source_cleanup_item WHERE operation_id=?`, guard.OperationID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("retire publication source cleanup: delete items: %w", err)
-		}
-		if err := requireRowsAffected(itemDelete, int64(len(items)), "cancel publication source cleanup items"); err != nil {
-			return err
-		}
-		if len(claims) == 1 {
-			claimDelete, err := tx.NewRaw(`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=? AND state='executing'`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch).Exec(ctx)
-			if err != nil {
-				return fmt.Errorf("retire publication source cleanup: delete execution claim: %w", err)
-			}
-			if err := requireRowsAffected(claimDelete, 1, "cancel publication source cleanup execution claim"); err != nil {
-				return err
-			}
 		}
 		operationUpdate, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='finished',finished_at=now(),updated_at=now(),safe_error=?
 			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state=? AND attempt=? AND river_job_id=?`, strings.TrimSpace(reason), guard.OperationID, operation.State, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
@@ -203,4 +183,33 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 		deliverydiagnostic.ReportCommittedFailure(ctx, facts)
 	}
 	return retired, nil
+}
+
+// releasePublicationSourceCleanupDeliveryTx drops execution state after all
+// starts are known resolved. The successful prefix's source_cleanup_completion
+// rows are independent durable evidence and are not changed here.
+func releasePublicationSourceCleanupDeliveryTx(ctx context.Context, tx bun.Tx, guard PublicationSourceCleanupDeliveryGuard, ownerCount, itemCount int, hasClaim bool) error {
+	ownerDelete, err := tx.NewRaw(`DELETE FROM source_cleanup_owner WHERE operation_id=?`, guard.OperationID).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("retire publication source cleanup: delete owners: %w", err)
+	}
+	if err := requireRowsAffected(ownerDelete, int64(ownerCount), "retire publication source cleanup owners"); err != nil {
+		return err
+	}
+	itemDelete, err := tx.NewRaw(`DELETE FROM source_cleanup_item WHERE operation_id=?
+		AND (mutation_started_at IS NULL OR mutation_completed_at IS NOT NULL)`, guard.OperationID).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("retire publication source cleanup: delete items: %w", err)
+	}
+	if err := requireRowsAffected(itemDelete, int64(itemCount), "retire publication source cleanup items"); err != nil {
+		return err
+	}
+	if !hasClaim {
+		return nil
+	}
+	claimDelete, err := tx.NewRaw(`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=? AND state='executing'`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("retire publication source cleanup: delete execution claim: %w", err)
+	}
+	return requireRowsAffected(claimDelete, 1, "retire publication source cleanup execution claim")
 }

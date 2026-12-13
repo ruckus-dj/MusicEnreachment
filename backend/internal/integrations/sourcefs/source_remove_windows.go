@@ -17,34 +17,55 @@ func (d *windowsDirectory) removeSourceLeaf(ctx context.Context, name string, ex
 		return err
 	})
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return SourceRemovalMissingLeaf, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return SourceRemovalNotRemoved, ctxErr
 		}
-		return SourceRemovalUnresolved, err
+		return windowsSourceLookupFailure(err)
 	}
 
 	file := os.NewFile(uintptr(h), name)
+	if file == nil {
+		return SourceRemovalNotRemoved, errors.Join(ErrNotRegular, d.closeHandle(h))
+	}
 	defer func() {
 		if err := file.Close(); err != nil {
-			outcome = SourceRemovalUnresolved
+			if outcome == SourceRemovalRemoved {
+				outcome = SourceRemovalUncertain
+			}
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
 	info, err := file.Stat()
 	if err != nil {
-		return SourceRemovalUnresolved, err
+		return SourceRemovalNotRemoved, err
 	}
 	if !info.Mode().IsRegular() {
-		return SourceRemovalUnresolved, ErrNotRegular
+		return SourceRemovalNotRemoved, ErrNotRegular
 	}
 	if !expected.Matches(info) {
-		return SourceRemovalUnresolved, ErrSourceChanged
+		return SourceRemovalNotRemoved, ErrSourceChanged
 	}
 	if err := ctx.Err(); err != nil {
-		return SourceRemovalUnresolved, err
+		return SourceRemovalNotRemoved, err
 	}
 	if err := markWindowsDelete(h); err != nil {
-		return SourceRemovalUnresolved, err
+		if errors.Is(err, os.ErrPermission) {
+			return SourceRemovalNotRemoved, err
+		}
+		return SourceRemovalUncertain, err
 	}
 	return SourceRemovalRemoved, nil
+}
+
+func windowsSourceLookupFailure(err error) (SourceRemovalOutcome, error) {
+	// The native helper preserves NTStatus alongside os.ErrNotExist, which is
+	// also used for path failures that cannot establish terminal absence.
+	switch {
+	case errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND):
+		return SourceRemovalMissingLeaf, err
+	case errors.Is(err, windows.STATUS_OBJECT_PATH_NOT_FOUND):
+		return SourceRemovalNotRemoved, sourceRemovalPathError(err)
+	default:
+		return SourceRemovalNotRemoved, err
+	}
 }

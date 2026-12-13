@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -20,9 +21,9 @@ type failCleanupCall struct {
 	safe  string
 }
 
-func (repository *returnedCleanupRepository) FailPublicationSourceCleanupDelivery(_ context.Context, guard persistence.PublicationSourceCleanupDeliveryGuard, safe string) (bool, error) {
+func (repository *returnedCleanupRepository) FailPublicationSourceCleanupDelivery(_ context.Context, guard persistence.PublicationSourceCleanupDeliveryGuard, safe string, _ *persistence.PublicationSourceCleanupNoMutationProof) (persistence.PublicationSourceCleanupFailureOutcome, error) {
 	repository.failCalls <- failCleanupCall{guard: guard, safe: safe}
-	return true, nil
+	return persistence.PublicationSourceCleanupFailureRecoveryRequired, nil
 }
 
 type blockingCleanupRemover struct {
@@ -31,10 +32,10 @@ type blockingCleanupRemover struct {
 	err     error
 }
 
-func (remover *blockingCleanupRemover) Remove(context.Context, string, string, int64, time.Time) error {
+func (remover *blockingCleanupRemover) RemoveWithOutcome(context.Context, string, string, int64, time.Time) (sourcefs.SourceRemovalOutcome, error) {
 	close(remover.entered)
 	<-remover.release
-	return remover.err
+	return sourcefs.SourceRemovalUncertain, remover.err
 }
 
 func TestPublicationSourceCleanupRunnerFailsOnlyAfterNativeRemovalReturns(t *testing.T) {

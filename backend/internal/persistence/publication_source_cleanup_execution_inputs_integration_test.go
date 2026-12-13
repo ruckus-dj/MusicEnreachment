@@ -417,8 +417,11 @@ func assertMatchingLocalRecheckBlocksCleanupRemoval(t *testing.T, ctx context.Co
 	// different work and location IDs. The path veto must block the callback.
 	recheckID := insertMatchingLocalRecheckSourceProtection(t, ctx, f.db, operationID, true)
 	calls := 0
-	remove := func(context.Context, PublicationSourceCleanupRemovalRequest) error { calls++; return nil }
-	outcome, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
+	remove := func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		calls++
+		return PublicationSourceCleanupNativeRemoved, nil
+	}
+	outcome, _, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
 	if err != nil || outcome != PublicationSourceCleanupRemovalBlocked || calls != 0 {
 		t.Fatalf("Local recheck veto removal=%v,%v callbacks=%d", outcome, err, calls)
 	}
@@ -430,7 +433,7 @@ func assertMatchingLocalRecheckBlocksCleanupRemoval(t *testing.T, ctx context.Co
 		t.Fatal("Local recheck veto started a filesystem mutation frontier")
 	}
 	deleteMatchingLocalRecheckSourceProtection(t, ctx, f.db, recheckID)
-	outcome, err = repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
+	outcome, _, err = repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
 	if err != nil || outcome != PublicationSourceCleanupRemovalCompleted || calls != 1 {
 		t.Fatalf("removal after Local recheck veto removal=%v,%v callbacks=%d", outcome, err, calls)
 	}

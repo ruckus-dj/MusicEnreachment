@@ -50,7 +50,9 @@ func TestFailUnstartedPublicationSourceCleanupDeliveryRequiresExactZeroFrontierP
 
 	t.Run("started mutation frontier retained", func(t *testing.T) {
 		ctx, fixture, repository, guard, operationID, itemID, _ := setupStartedCleanupRemoval(t)
-		if outcome, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) error { return context.Canceled }); err == nil || outcome != PublicationSourceCleanupRemovalBlocked {
+		if outcome, _, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+			return PublicationSourceCleanupNativeUnresolved, context.Canceled
+		}); err == nil || outcome != PublicationSourceCleanupRemovalBlocked {
 			t.Fatalf("start removal = %v, %v", outcome, err)
 		}
 		retireAndAssert(t, ctx, fixture, repository, guard, operationID, itemID, false, false)
@@ -87,7 +89,10 @@ func TestFailUnstartedPublicationSourceCleanupDeliveryRetiresQueuedClaimAndBlock
 		t.Fatalf("retirement rows items/owners/claims=%d/%d/%d", items, owners, claims)
 	}
 	calls := 0
-	outcome, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) error { calls++; return nil })
+	outcome, _, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		calls++
+		return PublicationSourceCleanupNativeRemoved, nil
+	})
 	if err != nil || outcome != PublicationSourceCleanupRemovalBlocked || calls != 0 {
 		t.Fatalf("late removal = %q, %v, callback calls=%d", outcome, err, calls)
 	}

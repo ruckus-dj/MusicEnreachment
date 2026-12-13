@@ -57,13 +57,13 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	go func() {
-		outcome, err := repo.RemovePublicationSourceCleanupItem(runCtx, guard, itemID, func(ctx context.Context, _ PublicationSourceCleanupRemovalRequest) error {
+		outcome, _, err := repo.RemovePublicationSourceCleanupItem(runCtx, guard, itemID, func(ctx context.Context, _ PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 			close(entered)
 			select {
 			case <-release:
-				return nil
+				return PublicationSourceCleanupNativeRemoved, nil
 			case <-ctx.Done():
-				return ctx.Err()
+				return PublicationSourceCleanupNativeUnresolved, ctx.Err()
 			}
 		})
 		finished <- result{outcome, err}
@@ -80,12 +80,12 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 	// A second invocation against the same source cannot run while the first
 	// callback still has authority.
 	blockedCtx, stopBlocked := context.WithTimeout(runCtx, 250*time.Millisecond)
-	outcome, err := repo.RemovePublicationSourceCleanupItem(blockedCtx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) error {
+	outcome, proof, err := repo.RemovePublicationSourceCleanupItem(blockedCtx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 		t.Error("overlapping same-source callback entered")
-		return nil
+		return PublicationSourceCleanupNativeUnresolved, nil
 	})
 	stopBlocked()
-	if outcome != PublicationSourceCleanupRemovalBlocked || !errors.Is(err, context.DeadlineExceeded) {
+	if outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("overlapping same-source removal = %v, %v", outcome, err)
 	}
 	// Adding a position for an existing borrower track needs no new source
@@ -104,7 +104,7 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 		t.Fatalf("unrelated cleanup start = %v, %v", started, err)
 	}
 	otherItem := mustCleanupItemID(t, runCtx, other, otherOperation)
-	outcome, err = repo.RemovePublicationSourceCleanupItem(runCtx, otherGuard, otherItem, func(context.Context, PublicationSourceCleanupRemovalRequest) error { return nil })
+	outcome, _, err = repo.RemovePublicationSourceCleanupItem(runCtx, otherGuard, otherItem, successfulPublicationSourceCleanupRemoval)
 	if outcome != PublicationSourceCleanupRemovalCompleted || err != nil {
 		t.Fatalf("unrelated unlink = %v, %v", outcome, err)
 	}
@@ -178,18 +178,22 @@ func setupStartedCleanupRemovalWithDatabase(t *testing.T, db *bun.DB, scope stri
 	return ctx, f, repo, guard, operationID, itemID, request
 }
 
+func successfulPublicationSourceCleanupRemoval(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+	return PublicationSourceCleanupNativeRemoved, nil
+}
+
 func testRemovePublicationSourceCleanupItemConcurrentSingleCallbackPostgreSQL(t *testing.T, db *bun.DB) {
 	scope := uuid.NewString()
 	preservePublicationRemoveSourcesSetting(t, db)
 	ctx, _, repo, guard, _, itemID, _ := setupStartedCleanupRemovalWithDatabase(t, db, scope)
 	var calls atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
-	remove := func(context.Context, PublicationSourceCleanupRemovalRequest) error {
+	remove := func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 		if calls.Add(1) == 1 {
 			close(entered)
 		}
 		<-release
-		return nil
+		return PublicationSourceCleanupNativeRemoved, nil
 	}
 	results := make(chan PublicationSourceCleanupRemovalOutcome, 2)
 	errs := make(chan error, 2)
@@ -198,7 +202,7 @@ func testRemovePublicationSourceCleanupItemConcurrentSingleCallbackPostgreSQL(t 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			result, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
+			result, _, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
 			results <- result
 			errs <- err
 		}()
@@ -240,9 +244,12 @@ func testRemovePublicationSourceCleanupItemDeferredCommitFailureDoesNotRetryPost
 		t.Fatal(err)
 	}
 	calls := 0
-	remove := func(context.Context, PublicationSourceCleanupRemovalRequest) error { calls++; return nil }
-	outcome, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
-	if outcome != PublicationSourceCleanupRemovalBlocked || err == nil || !strings.Contains(err.Error(), "injected completion commit failure") || calls != 1 {
+	remove := func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		calls++
+		return PublicationSourceCleanupNativeRemoved, nil
+	}
+	outcome, proof, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
+	if outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || err == nil || !strings.Contains(err.Error(), "injected completion commit failure") || calls != 1 {
 		t.Fatalf("commit failure=%v,%v calls=%d", outcome, err, calls)
 	}
 	var started, completed any
@@ -259,9 +266,12 @@ func testRemovePublicationSourceCleanupItemDeferredCommitFailureDoesNotRetryPost
 	if _, err := f.db.ExecContext(ctx, `DROP TRIGGER fail_cleanup_completion_commit ON source_cleanup_item; DROP FUNCTION fail_cleanup_completion_commit()`); err != nil {
 		t.Fatal(err)
 	}
-	outcome, err = repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
-	if outcome != PublicationSourceCleanupRemovalBlocked || err != nil || calls != 1 {
+	outcome, proof, err = repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, remove)
+	if outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || err != nil || calls != 1 {
 		t.Fatalf("retry after uncertain mutation=%v,%v calls=%d", outcome, err, calls)
+	}
+	if outcome, err := repo.FailPublicationSourceCleanupDelivery(ctx, guard, "source removal commit failed", proof); err != nil || outcome != PublicationSourceCleanupFailureRecoveryRequired {
+		t.Fatalf("native success with failed commit must retain recovery authority: %s,%v", outcome, err)
 	}
 }
 
@@ -276,8 +286,11 @@ func testRemovePublicationSourceCleanupItemRechecksPermissionAfterFrontierPostgr
 		t.Fatal(err)
 	}
 	calls := 0
-	outcome, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) error { calls++; return nil })
-	if err != nil || outcome != PublicationSourceCleanupRemovalBlocked || calls != 0 {
+	outcome, proof, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		calls++
+		return PublicationSourceCleanupNativeRemoved, nil
+	})
+	if err != nil || outcome != PublicationSourceCleanupRemovalBlocked || proof == nil || calls != 0 {
 		t.Fatalf("permission recheck=%v,%v calls=%d", outcome, err, calls)
 	}
 	var started, completed any
@@ -286,6 +299,9 @@ func testRemovePublicationSourceCleanupItemRechecksPermissionAfterFrontierPostgr
 	}
 	if started == nil || completed != nil {
 		t.Fatalf("blocked frontier started=%v completed=%v", started, completed)
+	}
+	if outcome, err := repo.FailPublicationSourceCleanupDelivery(ctx, guard, "source removal permission changed", proof); err != nil || outcome != PublicationSourceCleanupFailureKnown {
+		t.Fatalf("retire unused start=%s,%v", outcome, err)
 	}
 }
 

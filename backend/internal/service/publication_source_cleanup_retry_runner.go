@@ -74,19 +74,30 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 	for _, itemID := range input.ItemIDs {
 		resolution, resolveErr := runner.repository.ResolvePublicationSourceCleanupRetryItem(ctx, guard, itemID, func(ctx context.Context, request persistence.PublicationSourceCleanupRemovalRequest) (persistence.PublicationSourceCleanupNativeOutcome, error) {
 			outcome, err := runner.remover.RemoveWithOutcome(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
-			switch {
-			case outcome == sourcefs.SourceRemovalRemoved && err == nil:
-				return persistence.PublicationSourceCleanupNativeRemoved, nil
-			case outcome == sourcefs.SourceRemovalMissingLeaf && errors.Is(err, fs.ErrNotExist):
-				return persistence.PublicationSourceCleanupNativeMissingLeaf, describeExplicitRetryRemovalError(err, true)
-			default:
-				if err == nil {
-					err = fmt.Errorf("native source remover returned inconsistent outcome %d", outcome)
-				}
-				return persistence.PublicationSourceCleanupNativeUnresolved, describeExplicitRetryRemovalError(err, false)
+			native := publicationSourceCleanupNativeOutcome(outcome)
+			if native == persistence.PublicationSourceCleanupNativeRemoved && err == nil {
+				return native, nil
 			}
+			missingLeaf := native == persistence.PublicationSourceCleanupNativeMissingLeaf &&
+				errors.Is(err, fs.ErrNotExist) && !errors.Is(err, sourcefs.ErrSourcePathUnavailable)
+			if errors.Is(err, sourcefs.ErrSourcePathUnavailable) && native == persistence.PublicationSourceCleanupNativeMissingLeaf {
+				native = persistence.PublicationSourceCleanupNativeNotRemoved
+			}
+			if native != persistence.PublicationSourceCleanupNativeNotRemoved && !missingLeaf {
+				native = persistence.PublicationSourceCleanupNativeUnresolved
+			}
+			if err == nil {
+				err = fmt.Errorf("native source remover returned inconsistent outcome %d", outcome)
+			}
+			if native == persistence.PublicationSourceCleanupNativeUnresolved {
+				outcome = sourcefs.SourceRemovalUncertain
+			}
+			return native, deliverydiagnostic.WithFacts(err, describeNativePublicationSourceCleanupFailure(outcome, err))
 		})
 		if resolveErr != nil {
+			if errors.Is(resolveErr, persistence.ErrPublicationSourceCleanupRetryNoMutationUnrecorded) {
+				return PublicationSourceCleanupBlocked, fmt.Errorf("resolve explicit publication source cleanup retry item: %w", resolveErr)
+			}
 			return runner.failAfterStop(ctx, guard, fmt.Errorf("resolve explicit publication source cleanup retry item: %w", resolveErr))
 		}
 		if resolution != persistence.PublicationSourceCleanupRetryResolutionCompleted && resolution != persistence.PublicationSourceCleanupRetryResolutionAlreadyCompleted {
@@ -101,20 +112,6 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 		return runner.failAfterStop(ctx, guard, fmt.Errorf("settle explicit publication source cleanup retry: settlement was not acknowledged"))
 	}
 	return PublicationSourceCleanupCompleted, nil
-}
-
-func describeExplicitRetryRemovalError(err error, missingLeaf bool) error {
-	facts := deliverydiagnostic.Facts{
-		Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionRemoveSourceFile,
-		Role: deliverydiagnostic.RoleSourceFile,
-	}
-	switch {
-	case missingLeaf, errors.Is(err, sourcefs.ErrSourceChanged):
-		facts.Reason, facts.NextStep = "inputs_changed", deliverydiagnostic.NextCheckInputs
-	case errors.Is(err, fs.ErrPermission):
-		facts.Reason, facts.NextStep = deliverydiagnostic.ReasonPermissionDenied, deliverydiagnostic.NextCheckPermissions
-	}
-	return deliverydiagnostic.WithFacts(err, facts)
 }
 
 func (runner *PublicationSourceCleanupExplicitRetryRunner) failAfterStop(ctx context.Context, guard persistence.PublicationSourceCleanupDeliveryGuard, cause error) (PublicationSourceCleanupRunOutcome, error) {

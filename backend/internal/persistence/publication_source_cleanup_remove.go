@@ -26,14 +26,28 @@ const (
 	PublicationSourceCleanupRemovalAlreadyCompleted PublicationSourceCleanupRemovalOutcome = "already_completed"
 )
 
+// PublicationSourceCleanupNoMutationProof identifies the exact start written by
+// a remover call that did not mutate. Only the synchronous owning call can
+// produce it; the durable start alone cannot establish what native code did.
+type PublicationSourceCleanupNoMutationProof struct {
+	guard  PublicationSourceCleanupDeliveryGuard
+	itemID uuid.UUID
+	start  time.Time
+}
+
 // RemovePublicationSourceCleanupItem performs the durable mutation-start
 // fence, invokes remove synchronously while the second validation transaction
 // is held, and records completion only after successful removal. The callback
 // must never be deferred to a background mutation.
-func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(ctx context.Context, guard PublicationSourceCleanupDeliveryGuard, itemID uuid.UUID, remove func(context.Context, PublicationSourceCleanupRemovalRequest) error) (PublicationSourceCleanupRemovalOutcome, error) {
+func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
+	ctx context.Context,
+	guard PublicationSourceCleanupDeliveryGuard,
+	itemID uuid.UUID,
+	remove func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error),
+) (PublicationSourceCleanupRemovalOutcome, *PublicationSourceCleanupNoMutationProof, error) {
 	blocked := PublicationSourceCleanupRemovalBlocked
 	if itemID == uuid.Nil || remove == nil {
-		return blocked, fmt.Errorf("remove publication source cleanup item: item and remover are required")
+		return blocked, nil, fmt.Errorf("remove publication source cleanup item: item and remover are required")
 	}
 	var start time.Time
 	var existingDone bool
@@ -83,17 +97,17 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(ctx
 		return nil
 	})
 	if err != nil {
-		return blocked, err
+		return blocked, nil, err
 	}
 	if existingDone {
-		return PublicationSourceCleanupRemovalAlreadyCompleted, nil
+		return PublicationSourceCleanupRemovalAlreadyCompleted, nil, nil
 	}
 	if start.IsZero() {
-		return blocked, nil
+		return blocked, nil, nil
 	}
 
-	var request PublicationSourceCleanupRemovalRequest
-	completed := false
+	var completed, invoked bool
+	var native PublicationSourceCleanupNativeOutcome
 	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		valid, err := validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx, tx, guard, publicationSourceCleanupRemovalPhase)
 		if err != nil || !valid {
@@ -118,9 +132,14 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(ctx
 		if err != nil || mtime.IsZero() || frozen.Version != 1 || frozen.ConfiguredPath == "" || frozen.RelativePath == "" || frozen.SizeBytes < 0 {
 			return nil
 		}
-		request = PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: frozen.ConfiguredPath, RelativePath: frozen.RelativePath, SizeBytes: frozen.SizeBytes, MTime: mtime}
-		if err := remove(ctx, request); err != nil {
+		request := PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: frozen.ConfiguredPath, RelativePath: frozen.RelativePath, SizeBytes: frozen.SizeBytes, MTime: mtime}
+		invoked = true
+		native, err = remove(ctx, request)
+		if err != nil {
 			return fmt.Errorf("remove publication source cleanup item: remove source: %w", err)
+		}
+		if native != PublicationSourceCleanupNativeRemoved {
+			return fmt.Errorf("remove publication source cleanup item: native removal did not report success")
 		}
 		if err := recordSourceCleanupCompletion(ctx, tx, frozen, "native_removed"); err != nil {
 			return err
@@ -136,11 +155,14 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(ctx
 		completed = true
 		return nil
 	})
-	if err != nil {
-		return blocked, err
+	if !invoked || native == PublicationSourceCleanupNativeMissingLeaf || native == PublicationSourceCleanupNativeNotRemoved {
+		// Transfer the process-local proof to the owner-return transaction.
+		// Neither a start surviving process loss nor a transaction error after
+		// native success can be treated as a no-mutation result.
+		return blocked, &PublicationSourceCleanupNoMutationProof{guard: guard, itemID: itemID, start: start}, err
 	}
-	if !completed {
-		return blocked, nil
+	if err != nil || !completed {
+		return blocked, nil, err
 	}
-	return PublicationSourceCleanupRemovalCompleted, nil
+	return PublicationSourceCleanupRemovalCompleted, nil, nil
 }

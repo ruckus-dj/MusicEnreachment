@@ -219,13 +219,17 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 					result.Blockers = []string{"resolution does not match returned recovery tuple"}
 					return nil
 				}
-				if resolution.CompletedAt == nil {
+				switch {
+				case resolution.NoMutationAt != nil:
+					// The attempted retry added no mutation evidence. Keep the
+					// incoming kind and its timestamps, including uncertainty.
+				case resolution.CompletedAt == nil:
 					if v.Kind != "original_native_completed" && v.Kind != "native_removed" && v.Kind != "absent_after_explicit_retry" {
 						v.Kind = "uncertain"
 						v.StartedAt = &resolution.StartedAt
 						v.CompletedAt = nil
 					}
-				} else if resolution.ResolutionKind != nil {
+				case resolution.ResolutionKind != nil:
 					kind := *resolution.ResolutionKind
 					compatible := v.Kind == "original_native_completed" && kind == "original_native_completed" || v.Kind == "native_removed" && kind == "native_removed" || v.Kind == "absent_after_explicit_retry" && kind == "absent_after_explicit_retry" || v.Kind == "uncertain" && (kind == "native_removed" || kind == "absent_after_explicit_retry") || v.Kind == "never_started" && kind == "native_removed"
 					if !compatible {

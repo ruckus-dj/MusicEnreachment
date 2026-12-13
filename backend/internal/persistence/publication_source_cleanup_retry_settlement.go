@@ -120,7 +120,7 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanupExplicit
 			} else {
 				validKind = resolution.ResolutionKind != nil && validRetryResolutionKind(*resolution.ResolutionKind, item)
 			}
-			if resolution.ItemID != item.ItemID || !publicationSourceCleanupRetryResolutionMatches(resolution, grant.ID, item.ItemID, guard) || resolution.CompletedAt == nil || resolution.CompletedAt.IsZero() || !validKind {
+			if resolution.ItemID != item.ItemID || !publicationSourceCleanupRetryResolutionMatches(resolution, grant.ID, item.ItemID, guard) || resolution.NoMutationAt != nil || resolution.CompletedAt == nil || resolution.CompletedAt.IsZero() || !validKind {
 				return nil
 			}
 		}
@@ -160,7 +160,10 @@ func validRetryResolutionKind(kind string, item publicationSourceCleanupRetryIte
 		_, startedOK := retryMutationTime(item.MutationStartedAt)
 		return item.State == "recovery_required" && item.MutationClaimUUID != nil && item.MutationCompletedAt == nil && *item.MutationClaimUUID != uuid.Nil && startedOK
 	case "native_removed":
-		return item.State == "claimed" && item.MutationClaimUUID == nil && item.MutationStartedAt == nil && item.MutationCompletedAt == nil
+		_, startedOK := retryMutationTime(item.MutationStartedAt)
+		return item.MutationCompletedAt == nil &&
+			(item.State == "claimed" && item.MutationClaimUUID == nil && item.MutationStartedAt == nil ||
+				item.State == "recovery_required" && item.MutationClaimUUID != nil && *item.MutationClaimUUID != uuid.Nil && startedOK)
 	default:
 		return false
 	}

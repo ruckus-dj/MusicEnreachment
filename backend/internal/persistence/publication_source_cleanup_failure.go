@@ -29,19 +29,33 @@ func publicationSourceCleanupFailureFacts(ctx context.Context) deliverydiagnosti
 	return facts
 }
 
-// FailPublicationSourceCleanupDelivery records an ambiguous cleanup failure.
-// It retains all cleanup evidence and never retries or performs filesystem work.
+type PublicationSourceCleanupFailureOutcome string
+
+const (
+	PublicationSourceCleanupFailureBlocked          PublicationSourceCleanupFailureOutcome = "blocked"
+	PublicationSourceCleanupFailureKnown            PublicationSourceCleanupFailureOutcome = "failed"
+	PublicationSourceCleanupFailureRecoveryRequired PublicationSourceCleanupFailureOutcome = "recovery_required"
+)
+
+// FailPublicationSourceCleanupDelivery records a cleanup failure without
+// retrying or performing filesystem work. An unresolved start retains recovery
+// authority; a matching no-mutation proof can release an otherwise resolved delivery.
 // Only the owning sequential runner may call this after its synchronous remover
 // has returned, and that runner must not start another item afterward. Recovery
 // relies on this owner-returned fence; gate acquisition alone cannot prove callback
 // exit after a database connection loss. Watchdogs must not manufacture this state.
-func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(ctx context.Context, guard PublicationSourceCleanupDeliveryGuard, safeError string) (bool, error) {
+func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(ctx context.Context, guard PublicationSourceCleanupDeliveryGuard, safeError string, proof *PublicationSourceCleanupNoMutationProof) (PublicationSourceCleanupFailureOutcome, error) {
+	blocked := PublicationSourceCleanupFailureBlocked
 	if guard.OperationID == uuid.Nil || guard.ApplicationAttempt <= 0 || guard.RiverJobID <= 0 || guard.RiverAttempt <= 0 || guard.ClaimUUID == uuid.Nil || guard.BootUUID == uuid.Nil || guard.DeliveryToken == "" || guard.Epoch == uuid.Nil || guard.PositionID == uuid.Nil || strings.TrimSpace(safeError) == "" {
-		return false, fmt.Errorf("fail publication source cleanup delivery: valid guard and safe error are required")
+		return blocked, fmt.Errorf("fail publication source cleanup delivery: valid guard and safe error are required")
+	}
+	if proof != nil && (proof.guard != guard || proof.itemID == uuid.Nil || proof.start.IsZero()) {
+		return blocked, nil
 	}
 	safeError = strings.TrimSpace(safeError)
 	facts := publicationSourceCleanupFailureFacts(ctx)
-	var failed, diagnosticWritten bool
+	outcome := blocked
+	var diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("fail publication source cleanup delivery: acquire output gate: %w", err)
@@ -94,6 +108,7 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 			return nil
 		}
 		startedIncomplete := make([]uuid.UUID, 0, len(items))
+		matchedProof := false
 		for i, item := range items {
 			owner := owners[i]
 			if item.ID == uuid.Nil || item.OperationID != guard.OperationID || item.PositionID != guard.PositionID || item.Epoch != guard.Epoch || item.PublicationGeneration == uuid.Nil || item.State != "claimed" || len(item.SourceSnapshot) == 0 || item.BorrowerRevision == nil || *item.BorrowerRevision == uuid.Nil {
@@ -113,14 +128,18 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 			case item.MutationClaimUUID == nil && item.MutationStartedAt == nil && item.MutationCompletedAt == nil:
 				// Not started under this delivery; retain unchanged.
 			case item.MutationClaimUUID != nil && *item.MutationClaimUUID == guard.ClaimUUID && item.MutationStartedAt != nil && !item.MutationStartedAt.IsZero() && item.MutationCompletedAt == nil:
-				startedIncomplete = append(startedIncomplete, item.ID)
+				if proof != nil && proof.itemID == item.ID && item.MutationStartedAt.Equal(proof.start) {
+					matchedProof = true
+				} else {
+					startedIncomplete = append(startedIncomplete, item.ID)
+				}
 			case item.MutationClaimUUID != nil && *item.MutationClaimUUID == guard.ClaimUUID && item.MutationStartedAt != nil && !item.MutationStartedAt.IsZero() && item.MutationCompletedAt != nil && !item.MutationCompletedAt.Before(*item.MutationStartedAt):
-				// Completed evidence remains untouched by a failure of another item.
+				// A completed start is not uncertain; its durable completion remains.
 			default:
 				return nil
 			}
 		}
-		if len(startedIncomplete) == 0 {
+		if (proof != nil && !matchedProof) || (!matchedProof && len(startedIncomplete) == 0) {
 			return nil
 		}
 
@@ -148,24 +167,33 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 			return nil
 		}
 
-		for _, itemID := range startedIncomplete {
-			result, err := tx.NewRaw(`UPDATE source_cleanup_item SET state='recovery_required',safe_error=? WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid=? AND mutation_started_at IS NOT NULL AND mutation_completed_at IS NULL`, safeError, itemID, guard.OperationID, guard.ClaimUUID).Exec(ctx)
+		if matchedProof {
+			result, err := tx.NewRaw(`UPDATE source_cleanup_item SET mutation_claim_uuid=NULL,mutation_started_at=NULL
+				WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid=? AND mutation_started_at=? AND mutation_completed_at IS NULL`,
+				proof.itemID, guard.OperationID, guard.ClaimUUID, proof.start).Exec(ctx)
 			if err != nil {
-				return fmt.Errorf("fail publication source cleanup delivery: mark item recovery required: %w", err)
+				return fmt.Errorf("fail publication source cleanup delivery: clear non-mutation start: %w", err)
 			}
-			if err := requireRowsAffected(result, 1, "fail publication source cleanup item"); err != nil {
+			if err := requireRowsAffected(result, 1, "clear publication source cleanup non-mutation start"); err != nil {
 				return err
 			}
 		}
-		claimResult, err := tx.NewRaw(`UPDATE publication_execution_claim SET state='recovery_required' WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=? AND state='executing'`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("fail publication source cleanup delivery: mark claim recovery required: %w", err)
+
+		stage := "finished"
+		if len(startedIncomplete) == 0 {
+			if err := releasePublicationSourceCleanupDeliveryTx(ctx, tx, guard, len(owners), len(items), true); err != nil {
+				return err
+			}
+			outcome = PublicationSourceCleanupFailureKnown
+		} else {
+			stage = "cleanup_recovery_required"
+			if err := requirePublicationSourceCleanupRecoveryTx(ctx, tx, guard, startedIncomplete, safeError); err != nil {
+				return err
+			}
+			outcome = PublicationSourceCleanupFailureRecoveryRequired
 		}
-		if err := requireRowsAffected(claimResult, 1, "fail publication source cleanup claim"); err != nil {
-			return err
-		}
-		operationResult, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='cleanup_recovery_required',finished_at=now(),updated_at=now(),safe_error=?
-			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='running' AND attempt=? AND river_job_id=?`, safeError, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		operationResult, err := tx.NewRaw(`UPDATE operation SET state='failed',stage=?,finished_at=now(),updated_at=now(),safe_error=?
+			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='running' AND attempt=? AND river_job_id=?`, stage, safeError, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail publication source cleanup delivery: fail operation: %w", err)
 		}
@@ -178,14 +206,33 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 		if err != nil {
 			return fmt.Errorf("fail publication source cleanup delivery: save diagnostic: %w", err)
 		}
-		failed = true
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return blocked, err
 	}
-	if failed && diagnosticWritten {
+	if diagnosticWritten {
 		deliverydiagnostic.ReportCommittedFailure(ctx, facts)
 	}
-	return failed, nil
+	return outcome, nil
+}
+
+func requirePublicationSourceCleanupRecoveryTx(ctx context.Context, tx bun.Tx, guard PublicationSourceCleanupDeliveryGuard, startedIncomplete []uuid.UUID, safeError string) error {
+	for _, itemID := range startedIncomplete {
+		result, err := tx.NewRaw(`UPDATE source_cleanup_item SET state='recovery_required',safe_error=? WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid=? AND mutation_started_at IS NOT NULL AND mutation_completed_at IS NULL`, safeError, itemID, guard.OperationID, guard.ClaimUUID).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("fail publication source cleanup delivery: mark item recovery required: %w", err)
+		}
+		if err := requireRowsAffected(result, 1, "fail publication source cleanup item"); err != nil {
+			return err
+		}
+	}
+	claimResult, err := tx.NewRaw(`UPDATE publication_execution_claim SET state='recovery_required' WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=? AND state='executing'`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("fail publication source cleanup delivery: mark claim recovery required: %w", err)
+	}
+	if err := requireRowsAffected(claimResult, 1, "fail publication source cleanup claim"); err != nil {
+		return err
+	}
+	return nil
 }

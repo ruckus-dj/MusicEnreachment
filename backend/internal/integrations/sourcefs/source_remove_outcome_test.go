@@ -26,7 +26,7 @@ func TestSourceRemoverRemoveWithOutcome(t *testing.T) {
 	t.Run("missing leaf", func(t *testing.T) {
 		root := canonicalTempDir(t)
 		outcome, err := (SourceRemover{}).RemoveWithOutcome(context.Background(), root, "missing.flac", 0, time.Time{})
-		if outcome != SourceRemovalMissingLeaf || !errors.Is(err, os.ErrNotExist) {
+		if outcome != SourceRemovalMissingLeaf || !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrSourcePathUnavailable) {
 			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, os.ErrNotExist)", outcome, err, SourceRemovalMissingLeaf)
 		}
 		if ordinaryErr := (SourceRemover{}).Remove(context.Background(), root, "ordinary-missing.flac", 0, time.Time{}); !errors.Is(ordinaryErr, os.ErrNotExist) {
@@ -38,16 +38,16 @@ func TestSourceRemoverRemoveWithOutcome(t *testing.T) {
 		parent := canonicalTempDir(t)
 		root := filepath.Join(parent, "missing-root")
 		outcome, err := (SourceRemover{}).RemoveWithOutcome(context.Background(), root, "track.flac", 0, time.Time{})
-		if outcome != SourceRemovalUnresolved || !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, os.ErrNotExist)", outcome, err, SourceRemovalUnresolved)
+		if outcome != SourceRemovalNotRemoved || !errors.Is(err, ErrSourcePathUnavailable) || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, ErrSourcePathUnavailable containing os.ErrNotExist)", outcome, err, SourceRemovalNotRemoved)
 		}
 	})
 
 	t.Run("missing parent", func(t *testing.T) {
 		root := canonicalTempDir(t)
 		outcome, err := (SourceRemover{}).RemoveWithOutcome(context.Background(), root, "missing-parent/track.flac", 0, time.Time{})
-		if outcome != SourceRemovalUnresolved || !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, os.ErrNotExist)", outcome, err, SourceRemovalUnresolved)
+		if outcome != SourceRemovalNotRemoved || !errors.Is(err, ErrSourcePathUnavailable) || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, ErrSourcePathUnavailable containing os.ErrNotExist)", outcome, err, SourceRemovalNotRemoved)
 		}
 	})
 
@@ -61,8 +61,8 @@ func TestSourceRemoverRemoveWithOutcome(t *testing.T) {
 				mtime = mtime.Add(time.Second)
 			}
 			outcome, err := (SourceRemover{}).RemoveWithOutcome(context.Background(), root, "track.flac", size, mtime)
-			if outcome != SourceRemovalUnresolved || !errors.Is(err, ErrSourceChanged) {
-				t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, ErrSourceChanged)", outcome, err, SourceRemovalUnresolved)
+			if outcome != SourceRemovalNotRemoved || !errors.Is(err, ErrSourceChanged) {
+				t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, ErrSourceChanged)", outcome, err, SourceRemovalNotRemoved)
 			}
 			if _, statErr := os.Lstat(path); statErr != nil {
 				t.Fatalf("changed file was removed: %v", statErr)
@@ -77,8 +77,19 @@ func TestSourceRemoverRemoveWithOutcome(t *testing.T) {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
 		outcome, err := (SourceRemover{}).RemoveWithOutcome(context.Background(), root, "link.flac", info.Size(), info.ModTime())
-		if outcome != SourceRemovalUnresolved || !errors.Is(err, ErrLink) {
-			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, ErrLink)", outcome, err, SourceRemovalUnresolved)
+		if outcome != SourceRemovalNotRemoved || !errors.Is(err, ErrLink) {
+			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, ErrLink)", outcome, err, SourceRemovalNotRemoved)
+		}
+	})
+
+	t.Run("terminal directory", func(t *testing.T) {
+		root := canonicalTempDir(t)
+		if err := os.Mkdir(filepath.Join(root, "album"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outcome, err := (SourceRemover{}).RemoveWithOutcome(context.Background(), root, "album", 0, time.Time{})
+		if outcome != SourceRemovalNotRemoved || !errors.Is(err, ErrNotRegular) {
+			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, ErrNotRegular)", outcome, err, SourceRemovalNotRemoved)
 		}
 	})
 
@@ -87,8 +98,8 @@ func TestSourceRemoverRemoveWithOutcome(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		outcome, err := (SourceRemover{}).RemoveWithOutcome(ctx, root, "missing.flac", 0, time.Time{})
-		if outcome != SourceRemovalUnresolved || !errors.Is(err, context.Canceled) {
-			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, context.Canceled)", outcome, err, SourceRemovalUnresolved)
+		if outcome != SourceRemovalNotRemoved || !errors.Is(err, context.Canceled) || errors.Is(err, ErrSourcePathUnavailable) {
+			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, context.Canceled)", outcome, err, SourceRemovalNotRemoved)
 		}
 	})
 }
@@ -133,8 +144,8 @@ func TestSourceRemoverRejectsObservableAncestorSwap(t *testing.T) {
 		return os.Rename(replacement, parent)
 	}}
 	outcome, err := removeSourceWithOutcome(context.Background(), opener, root, "album/"+leaf, expected)
-	if outcome != SourceRemovalUnresolved || (!errors.Is(err, ErrLink) && !errors.Is(err, ErrNotDirectory)) {
-		t.Fatalf("removal after ancestor swap = (%v, %v), want (%v, link or not-directory error)", outcome, err, SourceRemovalUnresolved)
+	if outcome != SourceRemovalNotRemoved || !errors.Is(err, ErrSourcePathUnavailable) || (!errors.Is(err, ErrLink) && !errors.Is(err, ErrNotDirectory)) {
+		t.Fatalf("removal after ancestor swap = (%v, %v), want (%v, unavailable path with link or not-directory error)", outcome, err, SourceRemovalNotRemoved)
 	}
 	if data, err := os.ReadFile(filepath.Join(movedParent, leaf)); err != nil || string(data) != "audio" {
 		t.Errorf("file in moved parent changed: contents %q, error %v", data, err)
@@ -150,7 +161,7 @@ func TestSourceRemoverUsesCurrentParentNamespace(t *testing.T) {
 		replacement bool
 		want        SourceRemovalOutcome
 	}{
-		{name: "missing parent", want: SourceRemovalUnresolved},
+		{name: "missing parent", want: SourceRemovalNotRemoved},
 		{name: "replacement parent missing leaf", replacement: true, want: SourceRemovalMissingLeaf},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -175,7 +186,7 @@ func TestSourceRemoverUsesCurrentParentNamespace(t *testing.T) {
 			}}
 			expected := fileversion.Stamp{SizeBytes: info.Size(), MTime: info.ModTime()}
 			outcome, err := removeSourceWithOutcome(context.Background(), opener, root, "album/"+leaf, expected)
-			if outcome != test.want || !errors.Is(err, os.ErrNotExist) {
+			if outcome != test.want || !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrSourcePathUnavailable) != !test.replacement {
 				t.Fatalf("removal after parent rename = (%v, %v), want (%v, os.ErrNotExist)", outcome, err, test.want)
 			}
 			if data, err := os.ReadFile(filepath.Join(movedParent, leaf)); err != nil || string(data) != "audio" {

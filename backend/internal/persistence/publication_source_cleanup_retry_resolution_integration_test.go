@@ -47,7 +47,10 @@ func newRetryResolutionFixtureWithDatabase(t *testing.T, db *bun.DB, scope strin
 	}
 	// Freeze a native absolute root, including a volume on Windows. The shared
 	// read-only protection fixture's "/source" is not an executable Windows root.
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !filepath.IsAbs(root) {
 		t.Fatalf("retry source root is not native absolute: %q", root)
 	}
@@ -67,15 +70,17 @@ func newRetryResolutionFixtureWithDatabase(t *testing.T, db *bun.DB, scope strin
 	if err := fixture.db.NewSelect().Model(&items).Where("operation_id=?", originalID).Order("id ASC").Scan(ctx); err != nil || len(items) != 3 {
 		t.Fatalf("original cleanup items=%d,%v; want three", len(items), err)
 	}
-	if outcome, err := repository.RemovePublicationSourceCleanupItem(ctx, oldGuard, items[0].ID, func(context.Context, PublicationSourceCleanupRemovalRequest) error { return nil }); err != nil || outcome != PublicationSourceCleanupRemovalCompleted {
+	if outcome, proof, err := repository.RemovePublicationSourceCleanupItem(ctx, oldGuard, items[0].ID, successfulPublicationSourceCleanupRemoval); err != nil || proof != nil || outcome != PublicationSourceCleanupRemovalCompleted {
 		t.Fatalf("complete original first item=%s,%v", outcome, err)
 	}
 	uncertain := errors.New("callback result is uncertain")
-	if outcome, err := repository.RemovePublicationSourceCleanupItem(ctx, oldGuard, items[1].ID, func(context.Context, PublicationSourceCleanupRemovalRequest) error { return uncertain }); outcome != PublicationSourceCleanupRemovalBlocked || !errors.Is(err, uncertain) {
+	if outcome, proof, err := repository.RemovePublicationSourceCleanupItem(ctx, oldGuard, items[1].ID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		return PublicationSourceCleanupNativeUnresolved, uncertain
+	}); outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || !errors.Is(err, uncertain) {
 		t.Fatalf("leave original second item uncertain=%s,%v", outcome, err)
 	}
-	if failed, err := repository.FailPublicationSourceCleanupDelivery(ctx, oldGuard, "source removal result is unknown"); err != nil || !failed {
-		t.Fatalf("return original delivery=%t,%v", failed, err)
+	if failed, err := repository.FailPublicationSourceCleanupDelivery(ctx, oldGuard, "source removal result is unknown", nil); err != nil || failed != PublicationSourceCleanupFailureRecoveryRequired {
+		t.Fatalf("return original delivery=%s,%v", failed, err)
 	}
 	admitted, err := repository.AdmitPublicationSourceCleanupExplicitRetry(ctx, originalID, new(publicationSourceCleanupTestInserter))
 	if err != nil || admitted.OperationID == uuid.Nil || len(admitted.Blockers) != 0 {

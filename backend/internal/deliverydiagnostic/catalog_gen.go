@@ -8,6 +8,7 @@ const (
 	ReasonPermissionDenied         = "permission_denied"
 	ReasonFileVersionUnavailable   = "file_version_unavailable"
 	ReasonAtomicInstallUnavailable = "atomic_install_unavailable"
+	ReasonSourcePathUnavailable    = "source_path_unavailable"
 )
 
 var knownReasons = [...]string{
@@ -39,6 +40,7 @@ var knownReasons = [...]string{
 	"permission_denied",
 	"file_version_unavailable",
 	"atomic_install_unavailable",
+	"source_path_unavailable",
 	"reason_unknown",
 }
 

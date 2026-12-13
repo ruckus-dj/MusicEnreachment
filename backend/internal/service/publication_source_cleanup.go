@@ -19,13 +19,13 @@ type publicationSourceCleanupRepository interface {
 	StartPublicationSourceCleanupExecution(context.Context, persistence.PublicationSourceCleanupDeliveryGuard) (bool, error)
 	CancelUnstartedPublicationSourceCleanupDelivery(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, string) (bool, error)
 	FailUnstartedPublicationSourceCleanupDelivery(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, string) (bool, error)
-	RemovePublicationSourceCleanupItem(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, uuid.UUID, func(context.Context, persistence.PublicationSourceCleanupRemovalRequest) error) (persistence.PublicationSourceCleanupRemovalOutcome, error)
+	RemovePublicationSourceCleanupItem(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, uuid.UUID, func(context.Context, persistence.PublicationSourceCleanupRemovalRequest) (persistence.PublicationSourceCleanupNativeOutcome, error)) (persistence.PublicationSourceCleanupRemovalOutcome, *persistence.PublicationSourceCleanupNoMutationProof, error)
 	SettlePublicationSourceCleanup(context.Context, persistence.PublicationSourceCleanupDeliveryGuard) (bool, error)
-	FailPublicationSourceCleanupDelivery(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, string) (bool, error)
+	FailPublicationSourceCleanupDelivery(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, string, *persistence.PublicationSourceCleanupNoMutationProof) (persistence.PublicationSourceCleanupFailureOutcome, error)
 }
 
 type publicationSourceCleanupRemover interface {
-	Remove(context.Context, string, string, int64, time.Time) error
+	RemoveWithOutcome(context.Context, string, string, int64, time.Time) (sourcefs.SourceRemovalOutcome, error)
 }
 
 type PublicationSourceCleanupRunOutcome string
@@ -101,36 +101,52 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 		})
 	}
 	for _, itemID := range input.ItemIDs {
-		result, removeErr := runner.repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(ctx context.Context, request persistence.PublicationSourceCleanupRemovalRequest) error {
-			err := runner.remover.Remove(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
-			facts := deliverydiagnostic.Facts{
-				Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
+		result, proof, removeErr := runner.repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(ctx context.Context, request persistence.PublicationSourceCleanupRemovalRequest) (persistence.PublicationSourceCleanupNativeOutcome, error) {
+			outcome, err := runner.remover.RemoveWithOutcome(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
+			if err == nil && outcome != sourcefs.SourceRemovalRemoved {
+				err = fmt.Errorf("native source remover reported unsuccessful outcome %d", outcome)
 			}
-			if errors.Is(err, sourcefs.ErrSourceChanged) {
-				facts.Reason = "inputs_changed"
-				facts.NextStep = deliverydiagnostic.NextCheckInputs
-			}
-			return deliverydiagnostic.WithFacts(err, facts)
+			facts := describeNativePublicationSourceCleanupFailure(outcome, err)
+			return publicationSourceCleanupNativeOutcome(outcome), deliverydiagnostic.WithFacts(err, facts)
 		})
 		if removeErr != nil || result == persistence.PublicationSourceCleanupRemovalBlocked {
 			facts := describePublicationSourceCleanupFailure(removeErr)
+			if proof != nil && removeErr == nil {
+				facts = deliverydiagnostic.Facts{
+					Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
+					Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
+					NextStep: deliverydiagnostic.NextCheckInputs,
+				}
+			}
 			// This runner has stopped invoking native removal. A cancellation
 			// must not prevent it from recording that fact before River returns.
 			settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			failed, failErr := runner.repository.FailPublicationSourceCleanupDelivery(
-				persistence.WithPublicationSourceCleanupFailureFacts(settlementCtx, facts), guard, publicationSourceCleanupSafeError)
+			failure, failErr := runner.repository.FailPublicationSourceCleanupDelivery(
+				persistence.WithPublicationSourceCleanupFailureFacts(settlementCtx, facts), guard, publicationSourceCleanupSafeError, proof)
 			cancel()
 			if failErr != nil {
 				return PublicationSourceCleanupBlocked, errors.Join(wrapCleanupError("record publication source cleanup failure", failErr), wrapCleanupError("remove publication source cleanup item", removeErr))
 			}
-			if !failed {
+			switch failure {
+			case persistence.PublicationSourceCleanupFailureKnown:
+				if !deliverydiagnostic.FailureWasPersisted(ctx) {
+					deliverydiagnostic.ReportFailure(ctx, facts)
+				}
+				return PublicationSourceCleanupFailed, wrapCleanupError("remove publication source cleanup item", removeErr)
+			case persistence.PublicationSourceCleanupFailureRecoveryRequired:
+				return PublicationSourceCleanupRecoveryRequired, wrapCleanupError("remove publication source cleanup item", removeErr)
+			case persistence.PublicationSourceCleanupFailureBlocked:
+				if proof != nil {
+					return PublicationSourceCleanupBlocked, wrapCleanupError("remove publication source cleanup item", removeErr)
+				}
 				outcome, retireErr := runner.retireIfUnstarted(ctx, guard, publicationSourceCleanupSafeError, facts)
 				if retireErr != nil {
 					return PublicationSourceCleanupBlocked, errors.Join(wrapCleanupError("remove publication source cleanup item", removeErr), retireErr)
 				}
 				return outcome, wrapCleanupError("remove publication source cleanup item", removeErr)
+			default:
+				return PublicationSourceCleanupBlocked, fmt.Errorf("record publication source cleanup failure: unknown result %q", failure)
 			}
-			return PublicationSourceCleanupRecoveryRequired, wrapCleanupError("remove publication source cleanup item", removeErr)
 		}
 		if result != persistence.PublicationSourceCleanupRemovalCompleted && result != persistence.PublicationSourceCleanupRemovalAlreadyCompleted {
 			return PublicationSourceCleanupBlocked, fmt.Errorf("remove publication source cleanup item: unknown result %q", result)
@@ -144,6 +160,37 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 		return PublicationSourceCleanupBlocked, nil
 	}
 	return PublicationSourceCleanupCompleted, nil
+}
+
+func publicationSourceCleanupNativeOutcome(outcome sourcefs.SourceRemovalOutcome) persistence.PublicationSourceCleanupNativeOutcome {
+	switch outcome {
+	case sourcefs.SourceRemovalRemoved:
+		return persistence.PublicationSourceCleanupNativeRemoved
+	case sourcefs.SourceRemovalMissingLeaf:
+		return persistence.PublicationSourceCleanupNativeMissingLeaf
+	case sourcefs.SourceRemovalNotRemoved:
+		return persistence.PublicationSourceCleanupNativeNotRemoved
+	default:
+		return persistence.PublicationSourceCleanupNativeUnresolved
+	}
+}
+
+func describeNativePublicationSourceCleanupFailure(outcome sourcefs.SourceRemovalOutcome, err error) deliverydiagnostic.Facts {
+	facts := deliverydiagnostic.Facts{
+		Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
+	}
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// Keep the normal cancellation/deadline classification even when a
+		// path lookup was interrupted.
+	case errors.Is(err, os.ErrPermission):
+		facts.Reason, facts.NextStep = deliverydiagnostic.ReasonPermissionDenied, deliverydiagnostic.NextCheckPermissions
+	case errors.Is(err, sourcefs.ErrSourcePathUnavailable):
+		facts.Reason, facts.NextStep = deliverydiagnostic.ReasonSourcePathUnavailable, deliverydiagnostic.NextCheckInputs
+	case outcome == sourcefs.SourceRemovalMissingLeaf, errors.Is(err, sourcefs.ErrSourceChanged):
+		facts.Reason, facts.NextStep = "inputs_changed", deliverydiagnostic.NextCheckInputs
+	}
+	return facts
 }
 
 func (runner *PublicationSourceCleanupRunner) cancelIfUnstarted(ctx context.Context, guard persistence.PublicationSourceCleanupDeliveryGuard) (PublicationSourceCleanupRunOutcome, error) {

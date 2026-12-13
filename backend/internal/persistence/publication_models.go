@@ -247,4 +247,5 @@ type SourceCleanupExplicitRetryResolution struct {
 	StartedAt           time.Time  `bun:"started_at"`
 	CompletedAt         *time.Time `bun:"completed_at,nullzero"`
 	ResolutionKind      *string    `bun:"resolution_kind,nullzero"`
+	NoMutationAt        *time.Time `bun:"no_mutation_at,nullzero"`
 }

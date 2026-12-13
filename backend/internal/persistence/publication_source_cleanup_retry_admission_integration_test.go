@@ -45,11 +45,13 @@ func failedPublicationSourceCleanupForRetryWithDatabase(t *testing.T, db *bun.DB
 	t.Helper()
 	ctx, fixture, repository, guard, operationID, itemID, _ := setupStartedCleanupRemovalWithDatabase(t, db, scope)
 	removeErr := errors.New("unlink result is uncertain")
-	if outcome, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) error { return removeErr }); outcome != PublicationSourceCleanupRemovalBlocked || !errors.Is(err, removeErr) {
+	if outcome, proof, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		return PublicationSourceCleanupNativeUnresolved, removeErr
+	}); outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || !errors.Is(err, removeErr) {
 		t.Fatalf("persist started failure frontier = %v, %v", outcome, err)
 	}
-	failed, err := repository.FailPublicationSourceCleanupDelivery(ctx, guard, "source removal outcome is unknown")
-	if err != nil || !failed {
+	failed, err := repository.FailPublicationSourceCleanupDelivery(ctx, guard, "source removal outcome is unknown", nil)
+	if err != nil || failed != PublicationSourceCleanupFailureRecoveryRequired {
 		t.Fatalf("owner-returned failure transition = %v, %v", failed, err)
 	}
 	return ctx, fixture, repository, guard, operationID
@@ -99,11 +101,13 @@ func testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturned
 	assertBlocked("claim still executing")
 	itemID := mustCleanupItemID(t, ctx, fixture, originalOperationID)
 	uncertain := errors.New("uncertain native result")
-	if outcome, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) error { return uncertain }); outcome != PublicationSourceCleanupRemovalBlocked || !errors.Is(err, uncertain) {
+	if outcome, proof, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		return PublicationSourceCleanupNativeUnresolved, uncertain
+	}); outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || !errors.Is(err, uncertain) {
 		t.Fatalf("persist uncertain removal=%s,%v", outcome, err)
 	}
-	if failed, err := repository.FailPublicationSourceCleanupDelivery(ctx, guard, "source removal outcome is unknown"); err != nil || !failed {
-		t.Fatalf("record owner return=%t,%v", failed, err)
+	if failed, err := repository.FailPublicationSourceCleanupDelivery(ctx, guard, "source removal outcome is unknown", nil); err != nil || failed != PublicationSourceCleanupFailureRecoveryRequired {
+		t.Fatalf("record owner return=%s,%v", failed, err)
 	}
 	before := cleanupRetryRetainedEvidence(t, ctx, fixture, originalOperationID)
 	var locationID uuid.UUID

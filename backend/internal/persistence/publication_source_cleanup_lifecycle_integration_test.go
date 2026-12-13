@@ -170,23 +170,26 @@ func TestPublicationSourceCleanupTwoItemLifecyclePostgreSQL(t *testing.T) {
 	}
 	for _, item := range items {
 		calls := 0
-		outcome, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, item.ID, func(ctx context.Context, request PublicationSourceCleanupRemovalRequest) error {
+		outcome, _, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, item.ID, func(ctx context.Context, request PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 			calls++
 			var frontier any
 			if err := f.db.NewRaw(`SELECT mutation_started_at FROM source_cleanup_item WHERE id=?`, item.ID).Scan(ctx, &frontier); err != nil {
-				return err
+				return PublicationSourceCleanupNativeNotRemoved, err
 			}
 			if frontier == nil {
-				return errors.New("mutation frontier was not committed before filesystem callback")
+				return PublicationSourceCleanupNativeNotRemoved, errors.New("mutation frontier was not committed before filesystem callback")
 			}
-			return (sourcefs.SourceRemover{}).Remove(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
+			if err := (sourcefs.SourceRemover{}).Remove(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime); err != nil {
+				return PublicationSourceCleanupNativeUnresolved, err
+			}
+			return PublicationSourceCleanupNativeRemoved, nil
 		})
 		if err != nil || outcome != PublicationSourceCleanupRemovalCompleted {
 			t.Fatalf("remove item %s=%s,%v", item.ID, outcome, err)
 		}
-		outcome, err = repo.RemovePublicationSourceCleanupItem(ctx, guard, item.ID, func(context.Context, PublicationSourceCleanupRemovalRequest) error {
+		outcome, _, err = repo.RemovePublicationSourceCleanupItem(ctx, guard, item.ID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 			calls++
-			return nil
+			return PublicationSourceCleanupNativeRemoved, nil
 		})
 		if err != nil || outcome != PublicationSourceCleanupRemovalAlreadyCompleted || calls != 1 {
 			t.Fatalf("completed item replay=%s,%v callback calls=%d", outcome, err, calls)
