@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -169,6 +170,66 @@ func newQuiescenceExecutorFixture(t *testing.T, commands PublicationCommandRunne
 
 func quiescenceBoolPointer(value bool) *bool { return &value }
 func quiescenceIntPointer(value int) *int    { return &value }
+
+func TestPublicationExecutorRequiresQuiescentReturnBeforeTerminalRefusal(t *testing.T) {
+	returnErr := errors.New("publication delivery return not acknowledged")
+	for _, tt := range []struct {
+		name        string
+		quiescent   bool
+		markErr     error
+		wantReturns int
+		wantKind    filedecision.Kind
+	}{
+		{name: "returns quiescent delivery", quiescent: true, wantReturns: 1, wantKind: filedecision.RefusedBeforeMutation},
+		{name: "return mark failed", quiescent: true, markErr: returnErr, wantReturns: 1, wantKind: filedecision.RecoveryRequired},
+		{name: "command quiescence unknown", wantKind: filedecision.RecoveryRequired},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			refusal := errors.New("publication transform refused")
+			runner := &refusingPublicationCommandRunner{
+				err: filedecision.WithKind(refusal, filedecision.RefusedBeforeMutation), quiescent: tt.quiescent,
+			}
+			fixture := newQuiescenceExecutorFixture(t, runner)
+			repo := &publicationReturnProbe{scriptedPublicationExecutorRepository: fixture.repository, markErr: tt.markErr}
+			fixture.executor.repository = repo
+			preparationInputs := repo.preparationInputs
+			repo.preparationInputs = func(ctx context.Context, guard persistence.PublicationDeliveryGuard) (persistence.PublicationInputs, bool, error) {
+				input, valid, err := preparationInputs(ctx, guard)
+				input.Format = publication.AudioFormatMKA
+				return input, valid, err
+			}
+			err := fixture.executor.ExecutePublicationDelivery(t.Context(), fixture.operationID, fixture.riverJobID, 1)
+			if filedecision.KindOf(err) != tt.wantKind || !errors.Is(err, refusal) || tt.markErr != nil && !errors.Is(err, tt.markErr) {
+				t.Fatalf("delivery decision = %v (%v), want %v", filedecision.KindOf(err), err, tt.wantKind)
+			}
+			if runner.calls != 1 || repo.returns != tt.wantReturns {
+				t.Fatalf("transform calls = %d, return calls = %d", runner.calls, repo.returns)
+			}
+		})
+	}
+}
+
+type refusingPublicationCommandRunner struct {
+	err       error
+	quiescent bool
+	calls     int
+}
+
+func (runner *refusingPublicationCommandRunner) Run(context.Context, string, ...string) (PublicationCommandResult, error) {
+	runner.calls++
+	return PublicationCommandResult{QuiescenceEstablished: runner.quiescent}, runner.err
+}
+
+type publicationReturnProbe struct {
+	*scriptedPublicationExecutorRepository
+	markErr error
+	returns int
+}
+
+func (repo *publicationReturnProbe) MarkPublicationDeliveryReturned(context.Context, persistence.PublicationDeliveryGuard) error {
+	repo.returns++
+	return repo.markErr
+}
 
 type interruptedRewriteValidator struct {
 	observation PublicationStageObservation

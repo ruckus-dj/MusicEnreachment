@@ -15,6 +15,8 @@ import (
 )
 
 // PublicationDeliveryExecutor owns the complete guarded execution lifecycle.
+// A final RefusedBeforeMutation must mean a quiescent refusal with no native
+// install left to reconcile.
 type PublicationDeliveryExecutor interface {
 	ExecutePublicationDelivery(context.Context, uuid.UUID, int64, int) error
 }
@@ -70,13 +72,31 @@ func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[public
 			delay := time.Second + rand.N(time.Second)
 			return filedecision.WithKind(snoozeDelivery(delay, err), filedecision.TemporaryFailure)
 		}
-		// Keep the executor's deliberate wait and its original River instruction.
+		// Keep the executor's explicit River instructions ahead of file decisions.
 		var snooze *river.JobSnoozeError
 		if errors.As(err, &snooze) {
 			if filedecision.KindOf(err) != 0 {
 				return err
 			}
 			return filedecision.WithKind(err, filedecision.Wait)
+		}
+		var cancelled *river.JobCancelError
+		if errors.As(err, &cancelled) {
+			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			// Keep the original diagnostic, but let River recognize interruption
+			// (including a soft stop) even when the executor returned another cause.
+			err = errors.Join(err, ctxErr)
+		}
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			switch filedecision.KindOf(err) {
+			case filedecision.RefusedBeforeMutation:
+				return river.JobCancel(err)
+			case filedecision.CompletedCleanupOutstanding:
+				// The executor owns cleanup diagnostics. Do not replay a completed publication.
+				return nil
+			}
 		}
 		return fmt.Errorf("execute publication delivery: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,7 +146,6 @@ func TestCurrentFirstPreparationAdoptsReadyInputsAndReclaimsReservedFile(t *test
 			attempt.PreparedCandidate.Result.CoverEmbedding == nil || attempt.PreparedCandidate.Result.CoverEmbedding.RequestedGeneration != *stagedCover.PendingGeneration {
 			t.Fatalf("prepared artifact did not bind worker-start lyrics and cover: %+v", attempt)
 		}
-		candidate := fixture.candidatePath(t, attempt)
 		target := filepath.Join(fixture.output, filepath.FromSlash(fixture.target))
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 			t.Fatal(err)
@@ -162,11 +162,34 @@ func TestCurrentFirstPreparationAdoptsReadyInputsAndReclaimsReservedFile(t *test
 			t.Fatalf("foreign target changed: %q, %v", actual, err)
 		}
 		fixture.assertNoCurrent(t)
+		var permitCount int
+		if err := fixture.db.NewRaw(`SELECT count(*) FROM publication_prepared_install_permit WHERE operation_id=?`,
+			fixture.operationID).Scan(fixture.ctx, &permitCount); err != nil || permitCount != 0 {
+			t.Fatalf("definitive collision left a permit: count=%d, err=%v", permitCount, err)
+		}
 		if err := os.Remove(target); err != nil {
 			t.Fatal(err)
 		}
-		// Simulate a successful native rename followed by an aborted DB commit.
-		if err := os.Rename(candidate, target); err != nil {
+		// A new delivery must obtain its own permit. Let the native rename
+		// succeed, then interrupt the result write rather than moving the file
+		// under the already-aborted collision permit.
+		if _, err := fixture.db.ExecContext(fixture.ctx, `
+			CREATE FUNCTION reject_current_first_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'injected current first settlement failure'; END $$;
+			CREATE TRIGGER reject_current_first_settlement BEFORE INSERT ON track_publication
+			FOR EACH ROW EXECUTE FUNCTION reject_current_first_settlement()
+		`); err != nil {
+			t.Fatal(err)
+		}
+		job = fixture.startInstall(t, 2)
+		installErr := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 2)
+		if installErr == nil || !strings.Contains(installErr.Error(), "injected current first settlement failure") {
+			t.Fatalf("interrupted install = %v, want failed settlement after native rename", installErr)
+		}
+		if _, err := fixture.db.ExecContext(fixture.ctx, `
+			DROP TRIGGER reject_current_first_settlement ON track_publication;
+			DROP FUNCTION reject_current_first_settlement()
+		`); err != nil {
 			t.Fatal(err)
 		}
 		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]Too late for this artifact")
@@ -177,9 +200,9 @@ func TestCurrentFirstPreparationAdoptsReadyInputsAndReclaimsReservedFile(t *test
 		if _, err := library.ApplyPendingReleaseCover(fixture.ctx, fixture.releaseID, next.Revision, *next.PendingGeneration); err != nil {
 			t.Fatal(err)
 		}
-		job = fixture.startInstall(t, 2)
+		job = fixture.startInstall(t, 3)
 		restarted := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
-		if err := restarted.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 2); err != nil {
+		if err := restarted.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 3); err != nil {
 			t.Fatalf("reclaim reserved native file: %v", err)
 		}
 		fixture.assertCurrent(t, attempt)

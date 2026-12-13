@@ -29,6 +29,8 @@ type durableOrdinaryPublicationInstaller interface {
 
 var _ durableOrdinaryPublicationInstaller = (*persistence.SetupManagerRepository)(nil)
 
+var errOrdinaryTargetOccupied = errors.New("publication destination is occupied")
+
 func ordinaryInstallSettlementContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }
@@ -54,11 +56,11 @@ func beginOrdinaryInstall(ctx context.Context, installer durableOrdinaryPublicat
 		switch {
 		case errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending), errors.Is(err, persistence.ErrPreparedPublicationInstallPending):
 			err = filedecision.WithKind(err, filedecision.Wait)
-		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
-			err = filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
 		case deliverydiagnostic.IsContentionSQLState(deliverydiagnostic.SQLStateOf(err)):
 			err = filedecision.WithKind(err, filedecision.TemporaryFailure)
 		}
+		// Admission conflicts can also be stale delivery or namespace authority;
+		// a definite rollback alone is not a deterministic file refusal.
 		return nil, false, err
 	}
 	if readErr == nil && pending != nil {
@@ -237,8 +239,12 @@ func verifyOrdinaryTargetAbsent(ctx context.Context, parent sourcefs.OutputDirec
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	occupied := (err == nil && file != nil) || ordinaryPublicationForeignEntry(err)
 	if file != nil {
 		err = errors.Join(err, file.Close())
+	}
+	if occupied {
+		return errors.Join(errOrdinaryTargetOccupied, persistence.ErrPublicationAdmissionConflict, err)
 	}
 	return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
 }
@@ -362,6 +368,35 @@ func recoverOrdinaryInstall(
 		return false, err
 	}
 	return false, nil
+}
+
+// finishFreshOrdinaryInstall consumes newly admitted authority once, under the
+// destination writer keys and staging lease. Recovery must not call it.
+func finishFreshOrdinaryInstall(ctx context.Context, installer durableOrdinaryPublicationInstaller, guard persistence.PublicationDeliveryGuard,
+	work *simplePublicationStaging, receipt *persistence.OrdinaryPublicationInstallReceipt, noReplace bool, install func() error,
+) error {
+	if receipt.Token == uuid.Nil || receipt.Token != guard.OrdinaryInstallLeaseToken {
+		return filedecision.WithKind(persistence.ErrOrdinaryPublicationInstallPending, filedecision.RecoveryRequired)
+	}
+	if err := install(); err != nil {
+		action := "atomically replace current publication"
+		if noReplace {
+			action = "install publication without replacement"
+		}
+		failure := publicationNativeInstallFailure(action, err, noReplace && errors.Is(err, fs.ErrExist))
+		if filedecision.KindOf(failure) != filedecision.RefusedBeforeMutation {
+			return failure
+		}
+		settlementCtx, cancel := ordinaryInstallSettlementContext(ctx)
+		defer cancel()
+		if err := settleOrdinaryInstall(settlementCtx, installer, guard, receipt, persistence.OrdinaryPublicationInstallAborted); err != nil {
+			return filedecision.WithKind(errors.Join(failure, err), filedecision.RecoveryRequired)
+		}
+		// The native operation did not expose the candidate, and this exact
+		// permit was durably aborted. The workspace journal still owns cleanup.
+		return failure
+	}
+	return finishVerifiedOrdinaryInstall(ctx, installer, guard, work, receipt)
 }
 
 func finishVerifiedOrdinaryInstall(ctx context.Context, installer durableOrdinaryPublicationInstaller, guard persistence.PublicationDeliveryGuard,

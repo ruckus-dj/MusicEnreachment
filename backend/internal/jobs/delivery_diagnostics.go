@@ -259,7 +259,7 @@ func safeDeliveryError(ctx context.Context, err error) (deliverydiagnostic.Facts
 			facts.Reason = "cancelled"
 		}
 		facts.Impact = deliverydiagnostic.ImpactCancelled
-		return executionFacts(ctx, facts), river.JobCancel(deliveryError{reason: facts.Reason})
+		return executionFacts(ctx, facts), river.JobCancel(deliveryError{reason: facts.Reason, original: err})
 	}
 	var snooze *river.JobSnoozeError
 	if errors.As(err, &snooze) {

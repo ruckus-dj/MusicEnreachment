@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"syscall"
 	"testing"
 	"time"
 
@@ -191,6 +192,77 @@ func TestPublicationWorkerPreservesFileDecisionIndependentlyOfReason(t *testing.
 				if !errors.As(err, &canceled) || !errors.Is(err, cause) {
 					t.Fatalf("Work() = %v, want original cancellation and cause", err)
 				}
+			}
+		})
+	}
+}
+
+func TestPublicationWorkerSchedulesOnlyFinalRefusalAsCancel(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("private output path")
+	diagnosed := deliverydiagnostic.WithFacts(cause, deliverydiagnostic.Facts{
+		Reason: deliverydiagnostic.ReasonAtomicInstallUnavailable,
+		Stage:  deliverydiagnostic.StageInstallingFile,
+	})
+	refused := filedecision.WithKind(diagnosed, filedecision.RefusedBeforeMutation)
+	explicitWait := filedecision.WithKind(errors.Join(diagnosed, river.JobSnooze(time.Second)), filedecision.RefusedBeforeMutation)
+	for _, tt := range []struct {
+		name        string
+		err         error
+		interrupt   bool
+		wantCause   error
+		wantCancel  bool
+		wantSnooze  bool
+		wantSuccess bool
+	}{
+		{name: "final refusal", err: refused, wantCause: cause, wantCancel: true},
+		{name: "same reason without decision", err: diagnosed, wantCause: cause},
+		{name: "generic I/O", err: syscall.EIO, wantCause: syscall.EIO},
+		{name: "stale admission authority", err: persistence.ErrPublicationAdmissionConflict, wantCause: persistence.ErrPublicationAdmissionConflict},
+		{name: "temporary", err: filedecision.WithKind(refused, filedecision.TemporaryFailure), wantCause: cause},
+		{name: "ambiguous", err: filedecision.WithKind(refused, filedecision.RecoveryRequired), wantCause: cause},
+		{name: "secondary refusal", err: errors.Join(syscall.EIO, refused), wantCause: syscall.EIO},
+		{name: "completed", err: filedecision.WithKind(diagnosed, filedecision.CompletedCleanupOutstanding), wantSuccess: true},
+		{name: "explicit snooze", err: explicitWait, wantCause: cause, wantSnooze: true},
+		{name: "executor returned context cancellation", err: errors.Join(refused, context.Canceled), wantCause: context.Canceled},
+		{name: "executor returned context deadline", err: errors.Join(refused, context.DeadlineExceeded), wantCause: context.DeadlineExceeded},
+		{name: "interrupted during refusal", err: refused, interrupt: true, wantCause: context.Canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			worker := NewPublicationWorker(publicationExecutorFunc(func(context.Context, uuid.UUID, int64, int) error {
+				if tt.interrupt {
+					cancel()
+				}
+				return tt.err
+			}), nil)
+			err := worker.Work(ctx, publicationWorkerTestJob(uuid.New(), 44, 1))
+			if (err == nil) != tt.wantSuccess {
+				t.Fatalf("Work() error = %v, want success %t", err, tt.wantSuccess)
+			}
+			if tt.wantSuccess {
+				return
+			}
+			var canceled *river.JobCancelError
+			var snoozed *river.JobSnoozeError
+			if errors.As(err, &canceled) != tt.wantCancel || errors.As(err, &snoozed) != tt.wantSnooze ||
+				!errors.Is(err, tt.wantCause) {
+				t.Fatalf("Work() = %v, want cause %v, cancel %t, snooze %t", err, tt.wantCause, tt.wantCancel, tt.wantSnooze)
+			}
+			facts, safeErr := safeDeliveryError(ctx, err)
+			if errors.As(safeErr, &canceled) != tt.wantCancel {
+				t.Fatalf("safe error = %v, want cancel %t", safeErr, tt.wantCancel)
+			}
+			if !tt.wantSnooze && !errors.Is(safeErr, tt.wantCause) {
+				t.Fatalf("safe error = %v, want cause %v", safeErr, tt.wantCause)
+			}
+			if tt.wantCancel && (facts.Reason != deliverydiagnostic.ReasonAtomicInstallUnavailable ||
+				facts.Stage != deliverydiagnostic.StageInstallingFile ||
+				safeErr.Error() != "JobCancelError: delivery:atomic_install_unavailable") {
+				t.Fatalf("safe cancellation lost its cause or diagnostic: error=%v facts=%+v", safeErr, facts)
 			}
 		})
 	}

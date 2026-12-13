@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -297,7 +298,7 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	}
 	// Model an unstarted permit whose staged file and predecessor the service
 	// has verified. Even a durably committed abort cannot authorize rename.
-	err = base.repo.abortUnstartedPreparedPublicationInstall(ctx, guard, firstPermit, loseCommit(1))
+	err = base.repo.abortUnstartedPreparedPublicationInstall(ctx, guard, firstPermit, nil, loseCommit(1))
 	if !errors.Is(err, lostCommit) || !errors.Is(err, ErrPreparedPublicationInstallPending) ||
 		!strings.Contains(err.Error(), "commit outcome unknown") {
 		t.Fatalf("lost abort acknowledgment = %v", err)
@@ -305,6 +306,100 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending != uuid.Nil {
 		t.Fatalf("read durable abort = %s, %v", pending, err)
 	}
+
+	refusal := filedecision.WithKind(errors.New("native rename refused before mutation"), filedecision.RefusedBeforeMutation)
+	t.Run("fresh refusal consumes only its admitted token", func(t *testing.T) {
+		var freshToken uuid.UUID
+		calls := 0
+		committed, err := base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(ctx context.Context) error {
+			calls++
+			token, err := base.repo.PendingPreparedPublicationInstall(ctx, guard)
+			if err != nil || token == uuid.Nil || token == firstPermit {
+				t.Errorf("missing fresh callback permit: %s, %v", token, err)
+			}
+			freshToken = token
+			return refusal
+		})
+		if committed || calls != 1 || !errors.Is(err, refusal) || errors.Is(err, ErrPreparedPublicationInstallPending) ||
+			filedecision.KindOf(err) != filedecision.RefusedBeforeMutation {
+			t.Fatalf("fresh refusal = %v, %v; callbacks=%d", committed, err, calls)
+		}
+		if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending != uuid.Nil {
+			t.Fatalf("refusal did not consume exact token %s: %s, %v", freshToken, pending, err)
+		}
+		assertPublicationWorkspacePayload(t, db, workspace, candidate.FileName, candidate.Result.InstalledOwnership.Identity)
+		attempt, err := base.repo.ReadPublicationAttempt(ctx, guard.OperationID)
+		if err != nil || attempt == nil || attempt.PreparedCandidate == nil || attempt.PreparedCandidate.DirectoryName != candidate.DirectoryName {
+			t.Fatalf("refusal lost the prepared candidate: %v, %v", attempt, err)
+		}
+		var generation uuid.UUID
+		if err := db.NewRaw(`SELECT generation FROM track_publication WHERE position_id=?`, fixture.position).Scan(ctx, &generation); err != nil ||
+			generation != input.AudioUpgrade.Current.Generation {
+			t.Fatalf("refusal changed CURRENT: %s, %v", generation, err)
+		}
+	})
+	t.Run("uncertain abort remains recovery required", func(t *testing.T) {
+		calls := 0
+		committed, err := base.repo.installPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
+			calls++
+			return refusal
+		}, loseCommit(2))
+		if committed || calls != 1 || !errors.Is(err, refusal) || !errors.Is(err, lostCommit) ||
+			!errors.Is(err, ErrPreparedPublicationInstallPending) || filedecision.KindOf(err) != filedecision.RecoveryRequired {
+			t.Fatalf("ambiguous abort = %v, %v; callbacks=%d", committed, err, calls)
+		}
+		if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending != uuid.Nil {
+			t.Fatalf("read committed abort with lost acknowledgment: %s, %v", pending, err)
+		}
+	})
+	t.Run("stale abort and recovered refusal retain exact permit", func(t *testing.T) {
+		var admitted uuid.UUID
+		freshCalls := 0
+		committed, err := base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(ctx context.Context) error {
+			freshCalls++
+			token, err := base.repo.PendingPreparedPublicationInstall(ctx, guard)
+			if err != nil || token == uuid.Nil {
+				t.Errorf("missing callback permit: %s, %v", token, err)
+			}
+			admitted = token
+			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='retryable' WHERE id=?`, guard.RiverJobID); err != nil {
+				t.Fatal(err)
+			}
+			return refusal
+		})
+		if committed || freshCalls != 1 || !errors.Is(err, refusal) || !errors.Is(err, ErrPreparedPublicationInstallPending) ||
+			filedecision.KindOf(err) != filedecision.RecoveryRequired {
+			t.Fatalf("stale abort = %v, %v; callbacks=%d", committed, err, freshCalls)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running' WHERE id=?`, guard.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+		freshRetryCalls := 0
+		committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
+			freshRetryCalls++
+			return refusal
+		})
+		if committed || freshRetryCalls != 0 || !errors.Is(err, ErrPreparedPublicationInstallPending) ||
+			filedecision.KindOf(err) != filedecision.RecoveryRequired {
+			t.Fatalf("retained token replayed = %v, %v; callbacks=%d", committed, err, freshRetryCalls)
+		}
+		inspectCalls := 0
+		committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, recovery, func(context.Context) error {
+			inspectCalls++
+			return refusal
+		})
+		if committed || inspectCalls != 1 || !errors.Is(err, refusal) || !errors.Is(err, ErrPreparedPublicationInstallPending) ||
+			filedecision.KindOf(err) != filedecision.RecoveryRequired {
+			t.Fatalf("inspection refusal = %v, %v; callbacks=%d", committed, err, inspectCalls)
+		}
+		if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending != admitted {
+			t.Fatalf("refusal changed retained token: %s, %v; want %s", pending, err, admitted)
+		}
+		// The fixture's native callback did not mutate; resume the independent finish tests.
+		if err := base.repo.AbortUnstartedPreparedPublicationInstall(ctx, guard, admitted); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	finishRefusedCalls := 0
 	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(ctx context.Context) error {

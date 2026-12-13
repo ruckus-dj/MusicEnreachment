@@ -359,7 +359,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	pending, err := store.PendingPreparedPublicationInstall(ctx, guard)
 	requiresRecovery := alreadyMoved || pending != uuid.Nil || err != nil
 	defer func() {
-		if requiresRecovery {
+		if requiresRecovery || errors.Is(resultErr, persistence.ErrPreparedPublicationInstallPending) {
 			resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
 		}
 	}()
@@ -502,9 +502,21 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	} else if !matchesPreparedPublicationStamp(info, recorded) {
 		return filedecision.WithKind(errors.New("publication installation candidate does not match the prepared file"), filedecision.RefusedBeforeMutation)
 	}
-	mutation, ok := parent.(sourcefs.OutputMutation)
-	if !ok {
-		return filedecision.WithKind(errors.New("native publication installation is unavailable"), filedecision.RefusedBeforeMutation)
+	var mutation sourcefs.OutputMutation
+	var replacer sourcefs.OutputAtomicReplace
+	if !alreadyMoved {
+		// Do not preflight a rename for read-only recovery.
+		if samePath {
+			replacer, ok = parent.(sourcefs.OutputAtomicReplace)
+			if !ok {
+				return filedecision.WithKind(errors.New("native atomic publication replacement is unavailable"), filedecision.RefusedBeforeMutation)
+			}
+		} else {
+			mutation, ok = parent.(sourcefs.OutputMutation)
+			if !ok {
+				return filedecision.WithKind(errors.New("native publication installation is unavailable"), filedecision.RefusedBeforeMutation)
+			}
+		}
 	}
 	result := receipt.Result
 	result.PreparedCandidateRecovery = alreadyMoved
@@ -536,7 +548,15 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	if err := syncPublicationPinnedAncestors(ctx, chain); err != nil {
 		return err
 	}
-	committed, err := store.InstallPreparedPublicationCandidate(ctx, guard, result, func(ctx context.Context) error {
+	committed, err := store.InstallPreparedPublicationCandidate(ctx, guard, result, func(ctx context.Context) (nativeErr error) {
+		// Only the primitive's explicit refusal is proof that this permit was
+		// unused. Readback and flush errors must never be treated as refusals.
+		primitiveFailed := false
+		defer func() {
+			if !primitiveFailed && filedecision.KindOf(nativeErr) == filedecision.RefusedBeforeMutation {
+				nativeErr = filedecision.WithKind(nativeErr, filedecision.RecoveryRequired)
+			}
+		}()
 		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 			return err
 		}
@@ -590,14 +610,12 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			return executor.verifyPreparedPublicationReadback(ctx, root, outputPath, manifest.RelativePath, recorded)
 		}
 		if samePath {
-			replacer, ok := parent.(sourcefs.OutputAtomicReplace)
-			if !ok {
-				return filedecision.WithKind(errors.New("native atomic publication replacement is unavailable"), filedecision.RefusedBeforeMutation)
-			}
 			if err := replacer.AtomicReplaceExisting(ctx, work.dir, receipt.FileName, info, targetName, oldInfo); err != nil {
+				primitiveFailed = true
 				return publicationNativeInstallFailure("replace current publication with prepared candidate", err, false)
 			}
 		} else if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
+			primitiveFailed = true
 			return publicationNativeInstallFailure("install prepared publication without replacing the target", err, errors.Is(err, fs.ErrExist))
 		}
 		requiresRecovery = true
@@ -621,13 +639,8 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
 				errors.New("publication recovery authority changed; inspect the reserved target before starting another publication")))
 		}
-		if !requiresRecovery && filedecision.KindOf(err) == 0 {
-			switch {
-			case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
-				err = filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
-			case errors.Is(err, persistence.ErrPublicationProjectionBusy):
-				err = filedecision.WithKind(err, filedecision.TemporaryFailure)
-			}
+		if !requiresRecovery && filedecision.KindOf(err) == 0 && errors.Is(err, persistence.ErrPublicationProjectionBusy) {
+			err = filedecision.WithKind(err, filedecision.TemporaryFailure)
 		}
 		return errors.Join(err, errors.New("prepared publication result was not committed"))
 	}

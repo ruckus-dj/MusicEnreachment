@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -1007,6 +1008,22 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 				err = executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 1)
 				if err == nil {
 					t.Fatal("install replaced a foreign target")
+				}
+				if !test.afterRename {
+					if !errors.Is(err, os.ErrExist) || filedecision.KindOf(err) != filedecision.RefusedBeforeMutation ||
+						errors.Is(err, persistence.ErrPreparedPublicationInstallPending) {
+						t.Fatalf("no-replace collision should be a settled refusal: %v", err)
+					}
+					var pending bool
+					if err := fixture.db.NewRaw(`SELECT EXISTS (
+						SELECT 1 FROM publication_prepared_install_permit WHERE operation_id=?)`, fixture.operationID).
+						Scan(fixture.ctx, &pending); err != nil || pending {
+						t.Fatalf("no-replace collision retained a permit: %v, %v", pending, err)
+					}
+					stagedBytes, err := os.ReadFile(candidatePath)
+					if err != nil || !bytes.Equal(stagedBytes, candidateBytes) {
+						t.Fatalf("no-replace collision changed the staged candidate: %v", err)
+					}
 				}
 				after, statErr := os.Stat(targetPath)
 				if statErr != nil || !samePublicationCandidateMeasurement(before, after) {

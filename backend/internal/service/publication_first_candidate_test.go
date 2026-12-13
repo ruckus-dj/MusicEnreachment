@@ -63,6 +63,20 @@ type preparedRecoverySyncFailure struct {
 
 func (dir preparedRecoverySyncFailure) SyncDirectory(context.Context) error { return dir.err }
 
+type preparedRecoveryReadOnlyDirectory struct {
+	sourcefs.OutputDirectory
+	sourcefs.OutputDirectorySync
+	reader sourcefs.OutputMutation
+}
+
+func (dir preparedRecoveryReadOnlyDirectory) OpenExistingRegular(ctx context.Context, name string) (sourcefs.RegularFile, error) {
+	return dir.reader.OpenExistingRegular(ctx, name)
+}
+
+func (dir preparedRecoveryReadOnlyDirectory) RenameNoReplace(context.Context, sourcefs.OutputDirectory, string, sourcefs.OutputDirectory, string) error {
+	return errors.New("recovery attempted to replay native installation")
+}
+
 func TestPreparedUnusedPermitAcceptsUnchangedStampOnlyPredecessor(t *testing.T) {
 	ctx := t.Context()
 	staging := testPublicationStaging(t)
@@ -120,8 +134,10 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 		failPending bool
 		failCleanup bool
 		changedRoot bool
+		noMutation  bool
 	}{
 		{name: "exact renamed candidate settles"},
+		{name: "read-only recovery never invokes rename", noMutation: true},
 		{name: "same version different bytes", changeBytes: true},
 		{name: "same bytes stale version", changeMTime: true},
 		{name: "exact target without permit is preserved", noPermit: true},
@@ -227,7 +243,8 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 				store.cleanupErr = errors.New("injected cleanup failure")
 			}
 			if tt.failSync {
-				install.dir = preparedRecoverySyncFailure{install.dir, install.dir.(sourcefs.OutputMutation), syncErr}
+				install.dir = preparedRecoverySyncFailure{install.dir, install.dir.(sourcefs.OutputMutation),
+					filedecision.WithKind(syncErr, filedecision.RefusedBeforeMutation)}
 			}
 			configured := output
 			if tt.changedRoot {
@@ -235,13 +252,17 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 			}
 			executor := &PublicationExecutor{repository: store,
 				registry: settings.New(newScriptedSettingsStore(map[string]string{settings.OutputDirectoryKey: configured}), nil)}
+			root := staging.root
+			if tt.noMutation {
+				root = preparedRecoveryReadOnlyDirectory{root, root.(sourcefs.OutputDirectorySync), root.(sourcefs.OutputMutation)}
+			}
 			err = executor.installFirstPublicationCandidate(
 				ctx,
 				attempt,
 				persistence.PublicationInputs{Audio: &persistence.PublicationAudioInput{}},
 				persistence.PublicationDeliveryGuard{},
 				output,
-				staging.root,
+				root,
 				install,
 				func() {},
 			)

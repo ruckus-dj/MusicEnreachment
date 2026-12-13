@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/uptrace/bun"
 )
 
@@ -51,13 +52,14 @@ func (repository *SetupManagerRepository) PendingPreparedPublicationInstall(ctx 
 // service proves, under the candidate lease, that native installation did not
 // happen. A later Begin still performs every fresh validation.
 func (repository *SetupManagerRepository) AbortUnstartedPreparedPublicationInstall(ctx context.Context, guard PublicationDeliveryGuard, token uuid.UUID) error {
-	return repository.abortUnstartedPreparedPublicationInstall(ctx, guard, token, repository.db.RunInTx)
+	return repository.abortUnstartedPreparedPublicationInstall(ctx, guard, token, nil, repository.db.RunInTx)
 }
 
 func (repository *SetupManagerRepository) abortUnstartedPreparedPublicationInstall(
 	ctx context.Context,
 	guard PublicationDeliveryGuard,
 	token uuid.UUID,
+	freshResult *PublicationResult,
 	runInTx preparedInstallTransaction,
 ) error {
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
@@ -73,13 +75,22 @@ func (repository *SetupManagerRepository) abortUnstartedPreparedPublicationInsta
 			attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory {
 			return ErrPreparedPublicationInstallPending
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM publication_prepared_install_permit WHERE token=? AND operation_id=?
+		query := `DELETE FROM publication_prepared_install_permit WHERE token=? AND operation_id=?
 			AND position_id=? AND epoch=? AND candidate_generation=? AND native_authorized AND candidate_receipt=?::jsonb
 			AND install_scope->>'Root'=? AND install_scope #>> '{Target,PositionID}'=position_id::text
-			AND install_scope #>> '{Target,RelativePath}'=?`,
-			token, guard.OperationID, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
+			AND install_scope #>> '{Target,RelativePath}'=?`
+		args := []any{token, guard.OperationID, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
 			string(mustPublicationJSON(attempt.PreparedCandidate)), attempt.PreparedCandidate.OutputPath,
-			attempt.PreparedCandidate.Result.Observation.RelativePath)
+			attempt.PreparedCandidate.Result.Observation.RelativePath}
+		if freshResult != nil {
+			// A callback refusal proves non-mutation only for this delivery's
+			// exact fresh authorization, not a permit from a previous delivery.
+			query += ` AND result_receipt=?::jsonb AND application_attempt=? AND river_job_id=? AND river_attempt=?
+				AND claim_uuid=? AND boot_uuid=? AND delivery_token=?`
+			args = append(args, string(mustPublicationJSON(*freshResult)), guard.ApplicationAttempt,
+				guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken)
+		}
+		res, err := tx.ExecContext(ctx, query, args...)
 		err = exactlyOnePreparedPermit(res, err)
 		readyToCommit = err == nil
 		return err
@@ -106,6 +117,8 @@ type preparedPublicationInstall struct {
 // prepared result, runs the native callback outside a database transaction, and
 // settles or retains the permit. The caller must own the candidate's native
 // lease throughout and must only verify (never rename) a recovery result.
+// The callback may report RefusedBeforeMutation only when the primitive or
+// a check before invoking it definitively establishes that no mutation ran.
 func (repository *SetupManagerRepository) InstallPreparedPublicationCandidate(
 	ctx context.Context,
 	guard PublicationDeliveryGuard,
@@ -124,7 +137,12 @@ func (repository *SetupManagerRepository) installPreparedPublicationCandidate(
 	result PublicationResult,
 	install func(context.Context) error,
 	runInTx preparedInstallTransaction,
-) (bool, error) {
+) (_ bool, resultErr error) {
+	defer func() {
+		if errors.Is(resultErr, ErrPreparedPublicationInstallPending) {
+			resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+		}
+	}()
 	permit := &preparedPublicationInstall{token: uuid.New(), begin: true, recovering: result.PreparedCandidateRecovery}
 	run := func(ctx context.Context) (readyToCommit bool, err error) {
 		err = runInTx(ctx, firstCandidateTransactionOptions(guard), func(ctx context.Context, tx bun.Tx) error {
@@ -152,9 +170,18 @@ func (repository *SetupManagerRepository) installPreparedPublicationCandidate(
 		return false, nil
 	}
 	if err := install(ctx); err != nil {
-		// Native errors can occur after rename. Only receipt-based inspection
-		// may proceed; do not clear the permit or retry the rename.
-		return false, errors.Join(ErrPreparedPublicationInstallPending, fmt.Errorf("commit publication result: native prepared install: %w", err))
+		nativeErr := fmt.Errorf("commit publication result: native prepared install: %w", err)
+		if !permit.recovering && !permit.existing && filedecision.KindOf(err) == filedecision.RefusedBeforeMutation {
+			abortErr := repository.abortUnstartedPreparedPublicationInstall(ctx, guard, permit.token, &result, runInTx)
+			if abortErr == nil {
+				return false, nativeErr
+			}
+			return false, errors.Join(ErrPreparedPublicationInstallPending, nativeErr,
+				fmt.Errorf("abort refused prepared publication installation: %w", abortErr))
+		}
+		// Possible mutation and failed recovery inspection retain the exact
+		// permit. No callback error authorizes another rename.
+		return false, errors.Join(ErrPreparedPublicationInstallPending, nativeErr)
 	}
 	permit.begin = false
 	result.PreparedCandidateRecovery = true

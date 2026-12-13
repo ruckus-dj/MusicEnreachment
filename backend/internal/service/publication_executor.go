@@ -133,13 +133,18 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	commands := newSimplePublicationTrackingRunner(executor.commands)
 	var releaseResources func()
 	defer func() {
-		if !commands.QuiescenceUnknown() {
-			if releaseResources != nil {
-				releaseResources()
+		if commands.QuiescenceUnknown() {
+			if resultErr == nil {
+				resultErr = errors.New("publication command quiescence is unknown")
 			}
-			if releaseReset != nil {
-				releaseReset()
-			}
+			resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+			return
+		}
+		if releaseResources != nil {
+			releaseResources()
+		}
+		if releaseReset != nil {
+			releaseReset()
 		}
 	}()
 	stopRead := provideractivity.ObserveExecution(ctx, provideractivity.StageReadingState)
@@ -224,7 +229,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	}
 	defer func() {
 		if root != nil {
-			resultErr = errors.Join(resultErr, root.Close())
+			resultErr = joinPublicationUnwindError(resultErr, root.Close())
 		}
 	}()
 	guard := persistence.PublicationDeliveryGuard{
@@ -270,7 +275,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 				}
 				return err
 			}
-			defer func() { resultErr = errors.Join(resultErr, ordinaryWork.close()) }()
+			defer func() { resultErr = joinPublicationUnwindError(resultErr, ordinaryWork.close()) }()
 			guard.OrdinaryInstallLeaseToken = ordinaryReceipt.Token
 		}
 	}
@@ -280,7 +285,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 			return err
 		}
 		defer func() {
-			resultErr = errors.Join(resultErr, preparedWork.releaseInstallLease(), preparedWork.dir.Close(), preparedWork.staging.close())
+			resultErr = joinPublicationUnwindError(resultErr, errors.Join(preparedWork.releaseInstallLease(), preparedWork.dir.Close(), preparedWork.staging.close()))
 		}()
 		guard.PreparedCandidateLeaseDirectory = preparedWork.name
 	}
@@ -306,7 +311,8 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := executor.repository.MarkPublicationDeliveryReturned(markCtx, guard); err != nil {
-			resultErr = errors.Join(resultErr, err)
+			// A terminal result needs confirmation that the exact delivery returned.
+			resultErr = joinPublicationUnwindError(resultErr, err)
 			return
 		}
 		if startContention != nil && resultErr == startContention {
@@ -576,6 +582,18 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 	}
 	return executor.executeSimplePublication(ctx, attempt, input, guard, outputPath, root, commands, authorizedObservedSourceRepublishTarget, matchingMove, retryMatchingMove)
+}
+
+func joinPublicationUnwindError(resultErr, unwindErr error) error {
+	return requireSafePublicationUnwind(errors.Join(resultErr, unwindErr), unwindErr)
+}
+
+func requireSafePublicationUnwind(resultErr, unwindErr error) error {
+	if unwindErr != nil && filedecision.KindOf(resultErr) == filedecision.RefusedBeforeMutation {
+		// Native refusal alone does not establish a safe terminal unwind.
+		return filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+	}
+	return resultErr
 }
 
 func (executor *PublicationExecutor) readPublicationMatchingMove(ctx context.Context, attempt *persistence.TrackPublicationAttempt,

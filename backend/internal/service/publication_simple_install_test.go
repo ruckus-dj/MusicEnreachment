@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -123,6 +124,63 @@ func TestSimplePublicationTempDirectoryCleanupRequiresCommandQuiescence(t *testi
 			}
 		})
 	}
+}
+
+func TestSimplePublicationRefusalRequiresSuccessfulStagingUnwind(t *testing.T) {
+	t.Parallel()
+	refusal := errors.New("publication refused")
+	closeErr := errors.New("publication lease close not acknowledged")
+	for _, tt := range []struct {
+		name       string
+		changeFile bool
+		failClose  bool
+		wantKind   filedecision.Kind
+	}{
+		{name: "clean unwind", wantKind: filedecision.RefusedBeforeMutation},
+		{name: "staging cleanup fails", changeFile: true, wantKind: filedecision.RecoveryRequired},
+		{name: "retained lease close fails", failClose: true, wantKind: filedecision.RecoveryRequired},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, work := makeSimpleStagingTestWork(t)
+			ctx := t.Context()
+			private := filepath.Join(work.absolute, "private-input")
+			if err := os.WriteFile(private, []byte("private"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := work.rememberScratch(ctx, private); err != nil {
+				t.Fatal(err)
+			}
+			if tt.changeFile {
+				if err := os.WriteFile(private, []byte("foreign version"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.failClose {
+				work.lease = ordinaryInstallLeaseCloseFailure{RegularFile: work.lease, err: closeErr}
+			}
+			commands := newSimplePublicationTrackingRunner(simplePublicationCommandFake{})
+			err := unwindSimplePublicationStaging(ctx, work, commands, tt.failClose, filepath.Base(simpleStagingTestTarget),
+				filedecision.WithKind(refusal, filedecision.RefusedBeforeMutation))
+			if filedecision.KindOf(err) != tt.wantKind || !errors.Is(err, refusal) || tt.failClose && !errors.Is(err, closeErr) {
+				t.Fatalf("unwind decision = %v (%v), want %v", filedecision.KindOf(err), err, tt.wantKind)
+			}
+			if tt.changeFile {
+				assertOrdinaryVersionTestBytes(t, private, "foreign version")
+			}
+			if tt.failClose {
+				assertOrdinaryVersionTestBytes(t, private, "private")
+			}
+		})
+	}
+}
+
+type ordinaryInstallLeaseCloseFailure struct {
+	sourcefs.RegularFile
+	err error
+}
+
+func (lease ordinaryInstallLeaseCloseFailure) Close() error {
+	return errors.Join(lease.RegularFile.Close(), lease.err)
 }
 
 func TestSimplePublicationTrackingRunnerTracksFileQuiescence(t *testing.T) {

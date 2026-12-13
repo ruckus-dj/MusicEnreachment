@@ -45,16 +45,20 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	if input.IntentKind == "rewrite" && (input.Rewrite == nil || input.Audio != nil || input.AudioUpgrade != nil) ||
 		input.IntentKind == "audio" && (input.Audio == nil || input.Rewrite != nil) ||
 		input.IntentKind != "rewrite" && input.IntentKind != "audio" {
-		return errors.New("simple publication input is incomplete")
+		return filedecision.WithKind(errors.New("simple publication input is incomplete"), filedecision.RefusedBeforeMutation)
 	}
 	if err := input.Validate(); err != nil {
-		return fmt.Errorf("validate frozen publication inputs: %w", err)
+		return filedecision.WithKind(fmt.Errorf("validate frozen publication inputs: %w", err), filedecision.RefusedBeforeMutation)
 	}
 	stopPrepare := provideractivity.ObserveExecution(ctx, provideractivity.StagePreparingFile)
 	defer func() { stopPrepare(resultErr) }()
 	manifest, nodes, err := publicationTarget(attempt.NamespaceManifest)
-	if err != nil || !publicationTargetIsExactlyReserved(manifest, nodes) {
-		return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+	if err != nil || !fs.ValidPath(manifest.RelativePath) || strings.ContainsAny(manifest.RelativePath, "\\:\x00") ||
+		!validSimpleStagingCandidateName(path.Base(manifest.RelativePath)) {
+		return filedecision.WithKind(errors.Join(err, persistence.ErrPublicationAdmissionConflict), filedecision.RefusedBeforeMutation)
+	}
+	if !publicationTargetIsExactlyReserved(manifest, nodes) {
+		return persistence.ErrPublicationAdmissionConflict
 	}
 	if input.Rewrite != nil {
 		if manifest.RelativePath != input.Rewrite.RelativePath || attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != input.Rewrite.CurrentGeneration {
@@ -79,7 +83,7 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	targetName := path.Base(manifest.RelativePath)
 	targetAbsolute := filepath.Join(outputRoot, filepath.FromSlash(manifest.RelativePath))
 	if !filepath.IsAbs(targetAbsolute) || filepath.Clean(targetAbsolute) != targetAbsolute {
-		return errors.New("publication destination path is invalid")
+		return filedecision.WithKind(errors.New("publication destination path is invalid"), filedecision.RefusedBeforeMutation)
 	}
 	work, err := executor.allocateSimplePublicationStaging(ctx, guard, root, outputRoot, manifest.RelativePath, nodes)
 	if err != nil {
@@ -88,13 +92,7 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	tempDir, targetParent, chain := work.absolute, work.parent, work.chain
 	retain := false
 	defer func() {
-		if !retain {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			cleanupErr := work.cleanupAfterDelivery(cleanupCtx, commands, false, targetName, nil)
-			resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(cleanupErr, deliverydiagnostic.ActionRemoveStaging))
-		}
-		resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(work.close(), deliverydiagnostic.ActionCloseStaging))
+		resultErr = unwindSimplePublicationStaging(ctx, work, commands, retain, targetName, resultErr)
 	}()
 	mutation, ok := targetParent.(sourcefs.OutputMutation)
 	if !ok {
@@ -110,7 +108,7 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		}
 		if input.AudioUpgrade != nil {
 			if currentAbsolute := filepath.Join(outputRoot, filepath.FromSlash(input.AudioUpgrade.Current.RelativePath)); !filepath.IsAbs(currentAbsolute) || filepath.Clean(currentAbsolute) != currentAbsolute {
-				return errors.New("audio-upgrade current path is invalid")
+				return filedecision.WithKind(errors.New("audio-upgrade current path is invalid"), filedecision.RefusedBeforeMutation)
 			}
 			currentParent, currentChain, parentErr := openExistingPublicationParent(ctx, root, input.AudioUpgrade.Current.RelativePath)
 			if parentErr != nil {
@@ -119,11 +117,11 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			defer closeOutputChain(currentChain)
 			currentMutation, ok := currentParent.(sourcefs.OutputMutation)
 			if !ok {
-				return errors.New("native current publication inspection is unavailable")
+				return filedecision.WithKind(errors.New("native current publication inspection is unavailable"), filedecision.RefusedBeforeMutation)
 			}
 			currentFile, openErr := currentMutation.OpenExistingRegular(ctx, path.Base(input.AudioUpgrade.Current.RelativePath))
 			if openErr != nil {
-				return fmt.Errorf("open current audio-upgrade publication: %w", openErr)
+				return ordinaryPublicationOpenFailure("open current audio-upgrade publication", openErr)
 			}
 			// Copy through the verified handle: the preparation reader must never
 			// reopen the live CURRENT path after the identity check.
@@ -144,7 +142,7 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	} else {
 		currentFile, openErr := mutation.OpenExistingRegular(ctx, targetName)
 		if openErr != nil {
-			return fmt.Errorf("open current publication rewrite input: %w", openErr)
+			return ordinaryPublicationOpenFailure("open current publication rewrite input", openErr)
 		}
 		if attempt.ManualRewriteStart != nil {
 			inspectionDir, err := work.createInspection(ctx)
@@ -277,10 +275,10 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			return filedecision.WithKind(errors.New("native atomic publication replacement is unavailable"), filedecision.RefusedBeforeMutation)
 		}
 	} else if !errors.Is(currentErr, fs.ErrNotExist) {
-		return fmt.Errorf("inspect current publication destination: %w", currentErr)
+		return ordinaryPublicationOpenFailure("inspect current publication destination", currentErr)
 	} else if input.Rewrite != nil || audioUpgradeSamePath || matchingMove != nil && matchingMove.SamePath && !retryMatchingMove ||
 		authorizedObservedSourceRepublishTarget.SHA256 != "" {
-		return filedecision.WithKind(fmt.Errorf("publication destination disappeared before replacement: %w", persistence.ErrPublicationAdmissionConflict), filedecision.RefusedBeforeMutation)
+		return fmt.Errorf("publication destination disappeared before replacement: %w", persistence.ErrPublicationAdmissionConflict)
 	}
 	var oldParent sourcefs.OutputDirectory
 	var oldChain []recoveryDirectory
@@ -296,7 +294,7 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		defer closeOutputChain(oldChain)
 		oldMutation, ok := oldParent.(sourcefs.OutputMutation)
 		if !ok {
-			return sourcefs.ErrUnsupported
+			return filedecision.WithKind(sourcefs.ErrUnsupported, filedecision.RefusedBeforeMutation)
 		}
 		oldInfo, err = reopenFrozenAudioUpgradePredecessor(ctx, oldMutation, oldName, input.AudioUpgrade.Current.Ownership)
 		if err != nil {
@@ -322,8 +320,7 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	if err := syncPublicationPinnedAncestors(ctx, chain); err != nil {
 		return err
 	}
-	noReplaceCollision := false
-	installNative := func(nativeCtx context.Context, admitted *persistence.OrdinaryPublicationInstallReceipt) error {
+	verifyNativeInputs := func(nativeCtx context.Context, admitted *persistence.OrdinaryPublicationInstallReceipt) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -347,18 +344,8 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		if err := verifyOrdinaryInstallPredecessor(nativeCtx, root, admitted, true); err != nil {
 			return err
 		}
-		if currentReplacer != nil {
-			if admitted.PreviousTarget != nil {
-				if err := verifySimplePublicationCandidateProof(nativeCtx, targetParent, targetName, admitted.PreviousTarget.Identity); err != nil {
-					return err
-				}
-			}
-			if err := currentReplacer.AtomicReplaceExisting(nativeCtx, candidateRoot, tempName, candidateInfo, targetName, currentInfo); err != nil {
-				return publicationNativeInstallFailure("atomically replace current publication", err, false)
-			}
-		} else if err := mutation.RenameNoReplace(nativeCtx, candidateRoot, tempName, targetParent, targetName); err != nil {
-			noReplaceCollision = errors.Is(err, fs.ErrExist)
-			return publicationNativeInstallFailure("install publication without replacement", err, noReplaceCollision)
+		if currentReplacer != nil && admitted.PreviousTarget != nil {
+			return verifySimplePublicationCandidateProof(nativeCtx, targetParent, targetName, admitted.PreviousTarget.Identity)
 		}
 		return nil
 	}
@@ -404,6 +391,9 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			return err
 		}
 	} else if err := verifyOrdinaryTargetAbsent(ctx, targetParent, targetName); err != nil {
+		if errors.Is(err, errOrdinaryTargetOccupied) {
+			return filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
+		}
 		return err
 	}
 	if err := verifyOrdinaryInstallPredecessor(ctx, root, &receipt, false); err != nil {
@@ -417,23 +407,49 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		return err
 	}
 	guard.OrdinaryInstallLeaseToken = admitted.Token
-	if err := installNative(ctx, admitted); err != nil {
-		if noReplaceCollision {
-			collisionCtx, cancel := ordinaryInstallSettlementContext(ctx)
-			defer cancel()
-			abortErr := settleOrdinaryInstall(collisionCtx, durable, guard, admitted, persistence.OrdinaryPublicationInstallAborted)
-			// Even after abort, the recorded payload belongs to the janitor.
-			return errors.Join(err, abortErr)
-		}
-		return err
+	if err := verifyNativeInputs(ctx, admitted); err != nil {
+		return filedecision.WithKind(errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending), filedecision.RecoveryRequired)
 	}
-	if err := finishVerifiedOrdinaryInstall(ctx, durable, guard, work, admitted); err != nil {
+	installNative := func() error {
+		if currentReplacer != nil {
+			return currentReplacer.AtomicReplaceExisting(ctx, candidateRoot, tempName, candidateInfo, targetName, currentInfo)
+		}
+		return mutation.RenameNoReplace(ctx, candidateRoot, tempName, targetParent, targetName)
+	}
+	if err := finishFreshOrdinaryInstall(ctx, durable, guard, work, admitted, currentReplacer == nil, installNative); err != nil {
 		return err
 	}
 	// The allocating River job is still running, so the fenced janitor
 	// cannot retire this workspace yet. Leave its marker as cleanup proof.
 	reportCompletedPublicationCleanup(ctx, "close committed publication staging", guard, work.close())
 	return nil
+}
+
+func unwindSimplePublicationStaging(ctx context.Context, work *simplePublicationStaging, commands *simplePublicationTrackingRunner,
+	retain bool, targetName string, resultErr error,
+) error {
+	var cleanupErr error
+	if !retain {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		cleanupErr = work.cleanupAfterDelivery(cleanupCtx, commands, false, targetName, nil)
+		resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(cleanupErr, deliverydiagnostic.ActionRemoveStaging))
+	}
+	closeErr := work.close()
+	resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(closeErr, deliverydiagnostic.ActionCloseStaging))
+	return requireSafePublicationUnwind(resultErr, errors.Join(cleanupErr, closeErr))
+}
+
+func ordinaryPublicationForeignEntry(err error) bool {
+	return errors.Is(err, sourcefs.ErrLink) || errors.Is(err, sourcefs.ErrNotRegular)
+}
+
+func ordinaryPublicationOpenFailure(action string, err error) error {
+	failure := fmt.Errorf("%s: %w", action, err)
+	if ordinaryPublicationForeignEntry(err) {
+		return filedecision.WithKind(failure, filedecision.RefusedBeforeMutation)
+	}
+	return failure
 }
 
 func requireDistinctSimplePublicationVersions(current fs.FileInfo, candidate persistence.PublicationFileIdentity) error {
