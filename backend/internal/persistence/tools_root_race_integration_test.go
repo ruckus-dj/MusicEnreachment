@@ -13,8 +13,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -485,6 +487,156 @@ func TestWorkDirectoryAndToolsMoveAdmissionSerializePostgreSQL(t *testing.T) {
 		}
 		if _, err := database.NewDelete().Model(move).WherePK().Exec(ctx); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestSourceRootsAndToolsMoveAdmissionPostgreSQL(t *testing.T) {
+	t.Parallel()
+	database := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	settingRepo := persistence.NewSettingsRepository(database)
+	setupRepo := persistence.NewSetupManagerRepository(database)
+	sourceRepo := persistence.NewSourceInventoryRepository(database)
+	client := openScanEnqueueRiver(t, database)
+	base := mustFixturePath(t, t.TempDir())
+	oldRoot := filepath.Join(base, "current-tools")
+	sourcePath := filepath.Join(base, "music")
+	target := filepath.Join(sourcePath, "not-created")
+	if err := settingRepo.Set(ctx, "tools_directory", oldRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sourcePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source := &persistence.SourceRoot{DisplayName: "Music", ConfiguredPath: sourcePath, ProcessingMode: "in_place"}
+	if err := sourceRepo.CreateSourceRoot(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	newMove := func(path string) *persistence.Operation {
+		return &persistence.Operation{ID: uuid.New(), Kind: "move_tools_root", State: "queued", Stage: "queued",
+			InputSnapshot: mustFixtureJSON(t, service.MoveSnapshot{SchemaVersion: 1, OldRoot: oldRoot, NewRoot: path})}
+	}
+	admit := func(ctx context.Context, move *persistence.Operation) error {
+		return setupRepo.CreateToolsMoveOperationAndEnqueue(ctx, move, client, service.OperationJobArgs{OperationID: move.ID}, nil)
+	}
+
+	moveService := service.NewMoveTools(setupRepo, settings.New(settingRepo, nil), tools.Platform{GOOS: "linux", GOARCH: "amd64"}, client)
+	if _, err := moveService.Preflight(ctx, target, false); err == nil || !strings.Contains(err.Error(), "overlaps with a source root") {
+		t.Fatalf("preflight error = %v, want source overlap", err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("rejected preflight changed target: %v", err)
+	}
+	rejected := newMove(target)
+	if err := admit(ctx, rejected); err == nil || !strings.Contains(err.Error(), "overlaps with a source root") {
+		t.Fatalf("admission error = %v, want source overlap", err)
+	}
+	assertNoMoveAdmission(t, ctx, database, rejected.ID)
+
+	offlineParent := filepath.Join(base, "Offline")
+	offlinePath := filepath.Join(offlineParent, "collection")
+	if err := os.MkdirAll(offlinePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourceRepo.CreateSourceRoot(ctx, &persistence.SourceRoot{
+		DisplayName: "Offline source", ConfiguredPath: offlinePath, ProcessingMode: "in_place",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{offlinePath, offlineParent} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ambiguousTarget := filepath.Join(base, "offline", "collection", "tools")
+	if _, err := moveService.Preflight(ctx, ambiguousTarget, false); err == nil ||
+		!strings.Contains(err.Error(), "prospective component resolution is ambiguous") {
+		t.Fatalf("preflight error = %v, want offline source alias ambiguity", err)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "offline")); !os.IsNotExist(err) {
+		t.Fatalf("ambiguous preflight created the alternate spelling: %v", err)
+	}
+
+	target = filepath.Join(base, "next", "tools")
+	plan, err := moveService.Preflight(ctx, target, false)
+	if err != nil {
+		t.Fatalf("preflight disjoint move: %v", err)
+	}
+	move, err := moveService.Start(ctx, plan, nil)
+	if err != nil {
+		t.Fatalf("admit disjoint move: %v", err)
+	}
+	for _, path := range []string{target, filepath.Dir(target), filepath.Join(target, "source")} {
+		root := &persistence.SourceRoot{DisplayName: "Competing source", ConfiguredPath: path, ProcessingMode: "in_place"}
+		if err := sourceRepo.CreateSourceRoot(ctx, root); err == nil || !strings.Contains(err.Error(), "active tools root move") {
+			t.Errorf("create source at %q: %v, want active move overlap", path, err)
+		}
+	}
+	if err := sourceRepo.UpdateSourceRoot(ctx, persistence.SourceRootPatch{ID: source.ID, ConfiguredPath: &target}); err == nil || !strings.Contains(err.Error(), "active tools root move") {
+		t.Fatalf("edit source into admitted target: %v, want active move overlap", err)
+	}
+
+	// Once a move has failed, the disjoint target may be registered. A retry
+	// must check that now-current registration before reclaiming the paths.
+	failure := "test move failure"
+	if err := setupRepo.TransitionOperation(ctx, move.ID, func(operation *persistence.Operation) error {
+		now := time.Now().UTC()
+		operation.State, operation.SafeError, operation.FinishedAt = "failed", &failure, &now
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := &persistence.SourceRoot{DisplayName: "Former move target", ConfiguredPath: target, ProcessingMode: "in_place"}
+	if err := sourceRepo.CreateSourceRoot(ctx, root); err != nil {
+		t.Fatalf("create source after move failed: %v", err)
+	}
+	if _, err := setupRepo.RetryOperationAndEnqueue(ctx, move.ID, client, service.OperationJobArgs{OperationID: move.ID}, nil); err == nil || !strings.Contains(err.Error(), "overlaps with a source root") {
+		t.Fatalf("retry move: %v, want source overlap", err)
+	}
+}
+
+func TestToolsMoveProbeKeepsSourceRegistrationFencedAfterCancellationPostgreSQL(t *testing.T) {
+	t.Parallel()
+	database := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	settingRepo := persistence.NewSettingsRepository(database)
+	setupRepo := persistence.NewSetupManagerRepository(database)
+	sourceRepo := persistence.NewSourceInventoryRepository(database)
+	base := mustFixturePath(t, t.TempDir())
+	oldRoot, target := filepath.Join(base, "tools"), filepath.Join(base, "next")
+	if err := settingRepo.Set(ctx, "tools_directory", oldRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	started, finish, probeDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	defer close(finish)
+	go func() {
+		probeDone <- setupRepo.WithToolsMoveTargetProbe(probeCtx, oldRoot, target, func(string) error {
+			close(started)
+			<-finish
+			return nil
+		})
+	}()
+	awaitSignal(t, started, "tools move probe to start")
+	cancel()
+	var acquired bool
+	if err := database.NewRaw("SELECT pg_try_advisory_xact_lock_shared(1297371734, 94017)").Scan(ctx, &acquired); err != nil {
+		t.Fatal(err)
+	}
+	if acquired {
+		t.Fatal("source registration gate was released before the probe finished")
+	}
+	// The deferred close releases the probe even if an assertion fails.
+	t.Cleanup(func() {
+		if err := awaitResult(t, probeDone, "tools move probe to finish"); err != nil {
+			t.Errorf("finish cancelled probe: %v", err)
+		}
+		root := &persistence.SourceRoot{DisplayName: "Next", ConfiguredPath: target, ProcessingMode: "in_place"}
+		if err := sourceRepo.CreateSourceRoot(context.Background(), root); err != nil {
+			t.Errorf("preflight reserved the target after probing: %v", err)
 		}
 	})
 }

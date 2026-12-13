@@ -5,10 +5,129 @@ package sourcefs
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestClassifyUnixOutputRenameError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		err         error
+		unavailable bool
+	}{
+		{name: "cross-device", err: unix.EXDEV, unavailable: true},
+		{name: "unimplemented", err: unix.ENOSYS, unavailable: true},
+		{name: "unsupported", err: unix.ENOTSUP, unavailable: true},
+		{name: "invalid argument", err: unix.EINVAL},
+		{name: "permission", err: unix.EACCES},
+		{name: "busy", err: unix.EBUSY},
+		{name: "IO", err: unix.EIO},
+		{name: "collision", err: unix.EEXIST},
+		{name: "success"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := classifyUnixOutputRenameError(tt.err)
+			if tt.unavailable {
+				if !errors.Is(got, ErrAtomicInstallUnavailable) || !errors.Is(got, tt.err) {
+					t.Fatalf("classified error = %v, want ErrAtomicInstallUnavailable and %v", got, tt.err)
+				}
+			} else if got != tt.err {
+				t.Fatalf("classified error = %v, want unchanged %v", got, tt.err)
+			}
+		})
+	}
+}
+
+func TestOutputRenameAcrossFilesystems(t *testing.T) {
+	t.Parallel()
+
+	sourcePath := outputRenameRoot(t)
+	// Linux commonly provides tmpfs at /dev/shm. Other environments can
+	// supply a writable directory on a second filesystem explicitly.
+	secondFS := os.Getenv("SOURCEFS_TEST_SECOND_FILESYSTEM")
+	if secondFS == "" {
+		secondFS = "/dev/shm"
+	}
+	dir, err := os.MkdirTemp(secondFS, "sourcefs-rename-")
+	if err != nil {
+		t.Skipf("second writable filesystem unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("clean second filesystem test directory: %v", err)
+		}
+	})
+	targetPath, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sourceStat, targetStat unix.Stat_t
+	if err := unix.Stat(sourcePath, &sourceStat); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(targetPath, &targetStat); err != nil {
+		t.Fatal(err)
+	}
+	if sourceStat.Dev == targetStat.Dev {
+		t.Skip("test directories are on the same filesystem")
+	}
+
+	ctx := t.Context()
+	source := openOutputRenameRoot(t, sourcePath)
+	defer func() { _ = source.Close() }()
+	target := openOutputRenameRoot(t, targetPath)
+	defer func() { _ = target.Close() }()
+	create := func(parent OutputDirectory, name, content string) fs.FileInfo {
+		t.Helper()
+		file, err := parent.CreateExclusive(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = file.Close() }()
+		if _, err := file.Write(ctx, []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		info, err := file.Stat(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	candidate := create(source, "candidate", "candidate bytes")
+	existing := create(target, "existing", "original target bytes")
+	assertCrossDevice := func(err error) {
+		t.Helper()
+		if !errors.Is(err, ErrAtomicInstallUnavailable) || !errors.Is(err, unix.EXDEV) {
+			t.Fatalf("cross-filesystem rename = %v, want ErrAtomicInstallUnavailable and EXDEV", err)
+		}
+	}
+
+	assertCrossDevice(source.(OutputMutation).RenameNoReplace(
+		ctx, source, "candidate", target, "new",
+	))
+	if _, err := os.Lstat(filepath.Join(targetPath, "new")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("failed no-replace rename created a target or target could not be inspected: %v", err)
+	}
+
+	assertCrossDevice(target.(OutputAtomicReplace).AtomicReplaceExisting(
+		ctx, source, "candidate", candidate, "existing", existing,
+	))
+	for path, want := range map[string]string{
+		filepath.Join(sourcePath, "candidate"): "candidate bytes",
+		filepath.Join(targetPath, "existing"):  "original target bytes",
+	} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s after rejected rename = %q, %v; want %q", path, got, err, want)
+		}
+	}
+}
 
 func TestOutputCapabilityRejectsSymlinkDirectoryAndFinal(t *testing.T) {
 	ctx := context.Background()

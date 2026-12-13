@@ -108,6 +108,10 @@
       "en": "Could not verify the file version",
       "ru": "Не удалось подтвердить версию файла"
     },
+    "atomic_install_unavailable": {
+      "en": "Atomic installation is unavailable. Check the output filesystem",
+      "ru": "Атомарная установка недоступна. Проверьте выходную файловую систему"
+    },
     "reason_unknown": {
       "en": "Reason not established",
       "ru": "Причина не установлена"

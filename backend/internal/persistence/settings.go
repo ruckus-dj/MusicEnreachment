@@ -870,7 +870,7 @@ func validateWorkDirectoryAgainstManagedRoots(ctx context.Context, database bun.
 	return nil
 }
 
-func validateSourceRootAgainstWorkDirectory(ctx context.Context, database bun.IDB, sourceRoot string) error {
+func validateSourceRootAgainstManagedDirectories(ctx context.Context, database bun.IDB, sourceRoot string) error {
 	var workRoot, toolsRoot, outputRoot, caseValue string
 	if err := database.NewRaw(`SELECT
 		COALESCE(MAX(setting_value) FILTER (WHERE setting_name='work_directory'), ''),
@@ -881,12 +881,79 @@ func validateSourceRootAgainstWorkDirectory(ctx context.Context, database bun.ID
 		return fmt.Errorf("read managed roots for source root: %w", err)
 	}
 	caseSensitive := caseValue != "false"
-	for _, managed := range []struct{ name, path string }{{"work", workRoot}, {"tools", toolsRoot}, {"output", outputRoot}} {
+	for _, managed := range []struct{ name, path string }{{"work", workRoot}, {"output", outputRoot}} {
 		if managed.path != "" && persistedPathsOverlap(sourceRoot, managed.path, caseSensitive) {
 			return fmt.Errorf("source root overlaps with %s directory", managed.name)
 		}
 	}
+	if toolsRoot != "" {
+		overlap, err := sourceAndMovePathsOverlap(sourceRoot, toolsRoot)
+		if err != nil {
+			return err
+		}
+		if overlap {
+			return fmt.Errorf("source root overlaps with tools directory")
+		}
+	}
+	// Keep both paths reserved through a switch, rollback, and any cleanup
+	// still owned by the move's durable filesystem claim after settlement.
+	var snapshots []struct {
+		InputSnapshot []byte `bun:"input_snapshot"`
+	}
+	if err := database.NewRaw(`SELECT input_snapshot FROM operation o WHERE kind = 'move_tools_root'
+		AND (state IN ('queued', 'running') OR EXISTS (
+			SELECT 1 FROM tools_execution_claim c WHERE c.operation_id = o.id))
+		ORDER BY o.id`).Scan(ctx, &snapshots); err != nil {
+		return fmt.Errorf("read active tools root moves: %w", err)
+	}
+	for _, row := range snapshots {
+		var snapshot struct {
+			OldRoot string `json:"old_root"`
+			NewRoot string `json:"new_root"`
+		}
+		if err := json.Unmarshal(row.InputSnapshot, &snapshot); err != nil || snapshot.OldRoot == "" || snapshot.NewRoot == "" {
+			return fmt.Errorf("active tools root move has an invalid snapshot")
+		}
+		for _, path := range []string{snapshot.OldRoot, snapshot.NewRoot} {
+			overlap, err := sourceAndMovePathsOverlap(sourceRoot, path)
+			if err != nil {
+				return err
+			}
+			if overlap {
+				return fmt.Errorf("source root overlaps with an active tools root move")
+			}
+		}
+	}
 	return nil
+}
+
+func validateToolsMoveRootsAgainstSources(ctx context.Context, tx bun.Tx, oldRoot, newRoot string) error {
+	var roots []string
+	if err := tx.NewRaw("SELECT configured_path FROM source_root ORDER BY id").Scan(ctx, &roots); err != nil {
+		return fmt.Errorf("read source roots for tools root move: %w", err)
+	}
+	for _, root := range roots {
+		for _, path := range []string{oldRoot, newRoot} {
+			overlap, err := sourceAndMovePathsOverlap(root, path)
+			if err != nil {
+				return err
+			}
+			if overlap {
+				return fmt.Errorf("tools root move overlaps with a source root")
+			}
+		}
+	}
+	return nil
+}
+
+func sourceAndMovePathsOverlap(source, managed string) (bool, error) {
+	// Offline sources are still registered. Ambiguous case or Unicode
+	// aliases must prevent writes instead of assuming disjoint paths.
+	overlap, err := appsettings.ProspectivePathsOverlap(source, managed)
+	if err != nil {
+		return false, fmt.Errorf("compare source root and tools root move: %w", err)
+	}
+	return overlap, nil
 }
 
 func validateOutputAgainstActiveMoves(ctx context.Context, tx bun.Tx, outputRoot string, caseSensitive bool) error {

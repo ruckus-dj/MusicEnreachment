@@ -16,7 +16,7 @@ func TestNativeCompareComponentsUnicodeAndCleanup(t *testing.T) {
 		{"музыка.flac", "音楽.flac"},
 		{"café.flac", "cafe\u0301.flac"},
 	} {
-		got, err := NativeCompareComponentsIn(context.Background(), root, root, pair[0], pair[1])
+		got, err := NativeCompareComponentsIn(context.Background(), root, pair[0], pair[1])
 		if err != nil {
 			t.Fatalf("NativeCompareComponentsIn(%q, %q): %v", pair[0], pair[1], err)
 		}
@@ -40,32 +40,67 @@ func TestNativeCompareComponentsUnicodeAndCleanup(t *testing.T) {
 	}
 }
 
-func TestNativeCompareComponentsInKeepsScratchInTechnicalParent(t *testing.T) {
+func TestNativeCompareComponentsInUsesPinnedNamespaceParent(t *testing.T) {
+	ctx := context.Background()
 	root, rootPath := openNamespaceProbeRoot(t)
-	technical, err := root.CreateDirExclusive(context.Background(), "analysis")
+	parent, err := root.CreateDirExclusive(ctx, "release")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = technical.Close() }()
+	defer func() { _ = parent.Close() }()
+	parentPath := filepath.Join(rootPath, "release")
+	livePath := filepath.Join(parentPath, "track.flac")
+	if err := os.WriteFile(livePath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parentHooks := &namespaceProbeHooks{rootPath: parentPath}
+	target := &namespaceProbeOutput{OutputDirectory: parent, hooks: parentHooks}
+	if equivalent, err := NativeCompareComponentsIn(ctx, target, "track.flac", "track.flac"); err != nil || !equivalent {
+		t.Fatalf("NativeCompareComponentsIn = (%t, %v)", equivalent, err)
+	}
+	if filepath.Dir(parentHooks.scratchPath) != parentPath || parentHooks.createCount != 3 {
+		t.Fatalf("probe scratch = %q, file creates = %d", parentHooks.scratchPath, parentHooks.createCount)
+	}
+	entries, err := os.ReadDir(parentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "track.flac" {
+		t.Fatalf("unexpected live namespace entries: %v", entries)
+	}
+	if data, err := os.ReadFile(livePath); err != nil || string(data) != "keep" {
+		t.Fatalf("existing track changed: data=%q err=%v", data, err)
+	}
+}
 
-	if _, err := NativeCompareComponentsIn(context.Background(), root, technical, "release.flac", "release.flac"); err != nil {
-		t.Fatalf("NativeCompareComponentsIn: %v", err)
-	}
-	rootEntries, err := os.ReadDir(rootPath)
-	if err != nil {
+func TestNativeComponentOccupiedUsesNativeLookupWithoutFollowingLinks(t *testing.T) {
+	root, rootPath := openNamespaceProbeRoot(t)
+	if err := os.WriteFile(filepath.Join(rootPath, "Track.ogg"), []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if len(rootEntries) != 1 || rootEntries[0].Name() != "analysis" || !rootEntries[0].IsDir() {
-		t.Fatalf("probe created entries outside technical area: %v", rootEntries)
-	}
-	technicalPath := filepath.Join(rootPath, "analysis")
-	technicalEntries, err := os.ReadDir(technicalPath)
-	if err != nil {
+	if err := os.Mkdir(filepath.Join(rootPath, "Release"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if len(technicalEntries) != 0 {
-		t.Fatalf("probe left scratch entries in technical area: %v", technicalEntries)
+	check := func(t *testing.T, name string, want bool) {
+		t.Helper()
+		if got, err := NativeComponentOccupied(context.Background(), root, name); err != nil || got != want {
+			t.Errorf("NativeComponentOccupied(%q) = (%t, %v), want (%t, nil)", name, got, err, want)
+		}
 	}
+	check(t, "Track.ogg", true)
+	check(t, "Release", true)
+	check(t, "missing", false)
+	_, aliasErr := os.Lstat(filepath.Join(rootPath, "TRACK.OGG"))
+	if aliasErr != nil && !errors.Is(aliasErr, os.ErrNotExist) {
+		t.Fatal(aliasErr)
+	}
+	check(t, "TRACK.OGG", aliasErr == nil)
+	t.Run("dangling link", func(t *testing.T) {
+		if err := os.Symlink(filepath.Join(rootPath, "missing"), filepath.Join(rootPath, "Link")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		check(t, "Link", true)
+	})
 }
 
 func nativeLookupEquivalent(t *testing.T, a, b string) bool {
@@ -90,7 +125,7 @@ func nativeLookupEquivalent(t *testing.T, a, b string) bool {
 func TestNativeCompareComponentsInvalidNames(t *testing.T) {
 	root, _ := openNamespaceProbeRoot(t)
 	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "a:b", "a\x00b", string([]byte{0xff})} {
-		if _, err := NativeCompareComponentsIn(context.Background(), root, root, name, "ok"); !errors.Is(err, ErrInvalidPath) {
+		if _, err := NativeCompareComponentsIn(context.Background(), root, name, "ok"); !errors.Is(err, ErrInvalidPath) {
 			t.Errorf("invalid component %q error = %v", name, err)
 		}
 	}
@@ -104,7 +139,7 @@ func TestNativeCompareComponentsCanceledContextCleansScratch(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := NativeCompareComponentsIn(ctx, root, root, "один", "два"); !errors.Is(err, context.Canceled) {
+	if _, err := NativeCompareComponentsIn(ctx, root, "один", "два"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled probe error = %v", err)
 	}
 	if data, err := os.ReadFile(foreign); err != nil || string(data) != "keep" {
@@ -147,7 +182,7 @@ func TestNativeCompareComponentsCancellationAndCreateFailureCleanup(t *testing.T
 				injectedCreateErr: injected,
 			}
 			wrapped := &namespaceProbeOutput{OutputDirectory: root, hooks: hooks}
-			_, err := NativeCompareComponentsIn(ctx, wrapped, wrapped, "A.flac", "Б.flac")
+			_, err := NativeCompareComponentsIn(ctx, wrapped, "A.flac", "Б.flac")
 			switch {
 			case test.wantCanceled && !errors.Is(err, context.Canceled):
 				t.Fatalf("expected cancellation, got %v", err)
@@ -171,7 +206,7 @@ func TestNativeCompareComponentsCleanupPreservesForeignScratchEntry(t *testing.T
 	root, path := openNamespaceProbeRoot(t)
 	hooks := &namespaceProbeHooks{rootPath: path, foreignName: "foreign"}
 	wrapped := &namespaceProbeOutput{OutputDirectory: root, hooks: hooks}
-	if equivalent, err := NativeCompareComponentsIn(context.Background(), wrapped, wrapped, "A.flac", "foreign"); equivalent || err == nil {
+	if equivalent, err := NativeCompareComponentsIn(context.Background(), wrapped, "A.flac", "foreign"); equivalent || err == nil {
 		t.Fatalf("unexpected second-name collision = (%t, %v), want no result and cleanup error", equivalent, err)
 	}
 	entries, err := os.ReadDir(path)
@@ -187,11 +222,43 @@ func TestNativeCompareComponentsCleanupPreservesForeignScratchEntry(t *testing.T
 	}
 }
 
+func TestNativeCompareComponentsCleanupPreservesScratchReplacement(t *testing.T) {
+	root, path := openNamespaceProbeRoot(t)
+	moved := filepath.Join(path, "moved-scratch")
+	injected := errors.New("injected second create failure")
+	hooks := &namespaceProbeHooks{
+		rootPath:          path,
+		failCreateAt:      2,
+		injectedCreateErr: injected,
+		afterScratchClose: func(scratchPath string) {
+			if err := os.Rename(scratchPath, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(scratchPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	wrapped := &namespaceProbeOutput{OutputDirectory: root, hooks: hooks}
+	equivalent, err := NativeCompareComponentsIn(context.Background(), wrapped, "A.flac", "B.flac")
+	if equivalent || !errors.Is(err, injected) || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("probe with replaced scratch = (%t, %v), want original and missing marker errors", equivalent, err)
+	}
+	entries, err := os.ReadDir(hooks.scratchPath)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("empty replacement not preserved: entries=%v err=%v", entries, err)
+	}
+	entries, err = os.ReadDir(moved)
+	if err != nil || len(entries) != 1 {
+		t.Errorf("moved scratch should retain only its marker: entries=%v err=%v", entries, err)
+	}
+}
+
 func TestNativeCompareComponentsDoesNotAdoptCollidingScratch(t *testing.T) {
 	root, path := openNamespaceProbeRoot(t)
 	hooks := &namespaceProbeHooks{rootPath: path, collideScratch: true}
 	wrapped := &namespaceProbeOutput{OutputDirectory: root, hooks: hooks}
-	if equivalent, err := NativeCompareComponentsIn(context.Background(), wrapped, wrapped, "A.flac", "A.flac"); !equivalent || err != nil {
+	if equivalent, err := NativeCompareComponentsIn(context.Background(), wrapped, "A.flac", "A.flac"); !equivalent || err != nil {
 		t.Fatalf("probe after directory collision = (%t, %v)", equivalent, err)
 	}
 	entries, err := os.ReadDir(path)
@@ -207,7 +274,7 @@ func TestNativeCompareComponentsDoesNotAdoptCollidingProbeSource(t *testing.T) {
 	root, path := openNamespaceProbeRoot(t)
 	hooks := &namespaceProbeHooks{rootPath: path, collideSource: true}
 	wrapped := &namespaceProbeOutput{OutputDirectory: root, hooks: hooks}
-	if equivalent, err := NativeCompareComponentsIn(context.Background(), wrapped, wrapped, "A.flac", "A.flac"); equivalent || !errors.Is(err, os.ErrExist) {
+	if equivalent, err := NativeCompareComponentsIn(context.Background(), wrapped, "A.flac", "A.flac"); equivalent || !errors.Is(err, os.ErrExist) {
 		t.Fatalf("unexpected first-name collision = (%t, %v), want no result and collision error", equivalent, err)
 	}
 	if data, err := os.ReadFile(filepath.Join(hooks.scratchPath, "A.flac")); err != nil || string(data) != "keep" {
@@ -227,6 +294,7 @@ type namespaceProbeHooks struct {
 	foreignName       string
 	collideScratch    bool
 	collideSource     bool
+	afterScratchClose func(string)
 }
 
 type namespaceProbeOutput struct {
@@ -279,6 +347,22 @@ func (d *namespaceProbeOutput) CreateExclusive(ctx context.Context, name string)
 		d.hooks.cancel()
 	}
 	return file, err
+}
+
+func (d *namespaceProbeOutput) OpenExistingDir(ctx context.Context, name string) (OutputDirectory, error) {
+	return d.OutputDirectory.(OutputDirectoryTraversal).OpenExistingDir(ctx, name)
+}
+
+func (d *namespaceProbeOutput) OpenExistingRegular(ctx context.Context, name string) (RegularFile, error) {
+	return d.OutputDirectory.(OutputMutation).OpenExistingRegular(ctx, name)
+}
+
+func (d *namespaceProbeOutput) Close() error {
+	err := d.OutputDirectory.Close()
+	if err == nil && d.hooks.afterScratchClose != nil {
+		d.hooks.afterScratchClose(d.hooks.scratchPath)
+	}
+	return err
 }
 
 func (d *namespaceProbeOutput) RemoveOwnedRegular(ctx context.Context, name string, expected os.FileInfo) error {

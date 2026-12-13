@@ -20,6 +20,7 @@ import (
 
 type MoveRepository interface {
 	ListInstallations(context.Context, string, string, string) ([]persistence.ToolInstallation, error)
+	WithToolsMoveTargetProbe(context.Context, string, string, func(string) error) error
 	CreateToolsMoveOperationAndEnqueue(context.Context, *persistence.Operation, persistence.RiverInserter, river.JobArgs, *river.InsertOpts) error
 }
 
@@ -94,7 +95,7 @@ func (service *MoveTools) Preflight(ctx context.Context, newRoot string, removeO
 	if hasOutput && settings.PathsOverlap(outputRoot, newRoot) {
 		return MovePreflight{}, fmt.Errorf("new tools directory overlaps output directory")
 	}
-	if err := settings.ProbeWritable(newRoot); err != nil {
+	if err := service.repository.WithToolsMoveTargetProbe(ctx, oldRoot, newRoot, settings.ProbeWritable); err != nil {
 		return MovePreflight{}, fmt.Errorf("new tools directory: %w", err)
 	}
 	installations, err := service.repository.ListInstallations(ctx, "", service.platform.GOOS, service.platform.GOARCH)

@@ -162,7 +162,7 @@ func (repository *SourceInventoryRepository) CreateSourceRoot(ctx context.Contex
 		if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
 			return fmt.Errorf("create source root: protect work directory configuration: %w", err)
 		}
-		if err := validateSourceRootAgainstWorkDirectory(ctx, tx, root.ConfiguredPath); err != nil {
+		if err := validateSourceRootAgainstManagedDirectories(ctx, tx, root.ConfiguredPath); err != nil {
 			return err
 		}
 		if _, err := tx.NewInsert().Model(root).Exec(ctx); err != nil {
@@ -247,7 +247,7 @@ func (repository *SourceInventoryRepository) UpdateSourceRoot(ctx context.Contex
 			}
 		}
 		if configuredPathChanged {
-			if err := validateSourceRootAgainstWorkDirectory(ctx, tx, *patch.ConfiguredPath); err != nil {
+			if err := validateSourceRootAgainstManagedDirectories(ctx, tx, *patch.ConfiguredPath); err != nil {
 				return err
 			}
 			held, err := sourceHoldExists(ctx, tx, current.ID, uuid.Nil, uuid.Nil)

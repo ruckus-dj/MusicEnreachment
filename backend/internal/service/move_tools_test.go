@@ -28,6 +28,10 @@ func (repository *moveRepositoryFixture) ListInstallations(context.Context, stri
 	return repository.installations, nil
 }
 
+func (repository *moveRepositoryFixture) WithToolsMoveTargetProbe(_ context.Context, _, target string, probe func(string) error) error {
+	return probe(target)
+}
+
 func (repository *moveRepositoryFixture) CreateToolsMoveOperationAndEnqueue(_ context.Context, operation *persistence.Operation, _ persistence.RiverInserter, _ river.JobArgs, _ *river.InsertOpts) error {
 	repository.operation = operation
 	return nil

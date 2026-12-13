@@ -34,6 +34,7 @@ export function renderCatalog({ reasons, parameters }) {
     ReasonUnknown: fallback,
     ReasonPermissionDenied: "permission_denied",
     ReasonFileVersionUnavailable: "file_version_unavailable",
+    ReasonAtomicInstallUnavailable: "atomic_install_unavailable",
   };
   if (!Object.values(reasonConstants).every((key) => Object.hasOwn(reasons, key)) || !reasonCodes.every((key) =>
     code.test(key) && ["en", "ru"].every((locale) =>

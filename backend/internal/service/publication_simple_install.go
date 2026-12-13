@@ -381,11 +381,11 @@ func (executor *PublicationExecutor) executeSimplePublication(
 				}
 			}
 			if err := currentReplacer.AtomicReplaceExisting(nativeCtx, candidateRoot, tempName, candidateInfo, targetName, currentInfo); err != nil {
-				return fmt.Errorf("atomically replace current publication: %w", err)
+				return publicationNativeInstallFailure("atomically replace current publication", err)
 			}
 		} else if err := mutation.RenameNoReplace(nativeCtx, candidateRoot, tempName, targetParent, targetName); err != nil {
 			noReplaceCollision = errors.Is(err, fs.ErrExist)
-			return fmt.Errorf("install publication without replacement: %w", err)
+			return publicationNativeInstallFailure("install publication without replacement", err)
 		}
 		if err := verifyInstalledSimplePublicationVersion(nativeCtx, targetParent, targetName, identity); err != nil {
 			if durable != nil {

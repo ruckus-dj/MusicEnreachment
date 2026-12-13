@@ -1,24 +1,28 @@
 package sourcefs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"os"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
 
-// NativeCompareComponentsIn compares names empirically in a private scratch
-// directory created and cleaned only beneath technicalParent. The application
-// uses a shared output root for technical and media data.
-func NativeCompareComponentsIn(ctx context.Context, namespaceParent, technicalParent OutputDirectory, a, b string) (bool, error) {
-	return nativeCompareComponentsIn(ctx, namespaceParent, technicalParent, a, b)
+type namespaceProbeParent interface {
+	OutputCleanup
+	OutputDirectoryTraversal
 }
 
-func nativeCompareComponentsIn(ctx context.Context, namespaceParent, technicalParent OutputDirectory, a, b string) (bool, error) {
+// NativeCompareComponentsIn compares names in the managed namespace parent's
+// fresh private scratch. It samples a new child's rules and cannot detect
+// parent-only rules that a new directory does not inherit.
+func NativeCompareComponentsIn(ctx context.Context, parent OutputDirectory, a, b string) (bool, error) {
 	if err := validateNamespaceProbeComponent(a); err != nil {
 		return false, err
 	}
@@ -28,25 +32,50 @@ func nativeCompareComponentsIn(ctx context.Context, namespaceParent, technicalPa
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if namespaceParent == nil || technicalParent == nil {
-		return false, errors.Join(ErrUnsupported, errors.New("sourcefs: output cleanup capabilities are unavailable"))
-	}
-	cleanup, ok := technicalParent.(OutputCleanup)
+	probeParent, ok := parent.(namespaceProbeParent)
 	if !ok {
 		return false, ErrUnsupported
 	}
 
 	for attempts := 0; attempts < 8; attempts++ {
-		scratchName := ".namespace-probe-" + uuid.NewString()
-		scratch, err := technicalParent.CreateDirExclusive(ctx, scratchName)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		// Keep the service component short even on filesystems with small name
+		// limits. Ownership comes from exclusive creation, not the random name.
+		scratchName := ".n" + uuid.NewString()[:12]
+		// Once allocation starts, retain the returned handle even if the
+		// caller cancels so the scratch can be cleaned.
+		scratch, err := parent.CreateDirExclusive(context.WithoutCancel(ctx), scratchName)
 		if err == nil {
-			return compareInOwnedScratch(ctx, cleanup, scratchName, scratch, a, b)
+			return compareInOwnedScratch(ctx, probeParent, scratchName, scratch, a, b)
 		}
 		if !errors.Is(err, fs.ErrExist) {
 			return false, err
 		}
 	}
 	return false, fmt.Errorf("sourcefs: unable to allocate private namespace probe directory")
+}
+
+// NativeComponentOccupied performs a native no-follow lookup under a pinned
+// managed parent. A directory, wrong-type entry, or link all occupy the name;
+// none is opened for file data or identified by a physical ID.
+func NativeComponentOccupied(ctx context.Context, parent OutputDirectory, name string) (bool, error) {
+	if err := validateNamespaceProbeComponent(name); err != nil {
+		return false, err
+	}
+	if parent == nil {
+		return false, ErrUnsupported
+	}
+	err := parent.VerifyChild(ctx, name)
+	switch {
+	case err == nil, errors.Is(err, ErrNotDirectory), errors.Is(err, ErrLink):
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 func validateNamespaceProbeComponent(name string) error {
@@ -56,7 +85,7 @@ func validateNamespaceProbeComponent(name string) error {
 	return nil
 }
 
-func compareInOwnedScratch(ctx context.Context, parentCleanup OutputCleanup, scratchName string, scratch OutputDirectory, a, b string) (equivalent bool, resultErr error) {
+func compareInOwnedScratch(ctx context.Context, parent namespaceProbeParent, scratchName string, scratch OutputDirectory, a, b string) (equivalent bool, resultErr error) {
 	cleanup, cleanupOK := scratch.(OutputCleanup)
 	type probeFile struct {
 		name string
@@ -66,13 +95,27 @@ func compareInOwnedScratch(ctx context.Context, parentCleanup OutputCleanup, scr
 	var owned []probeFile
 	workCtx := context.WithoutCancel(ctx)
 	defer func() {
+		canRemoveScratch := cleanupOK
 		for _, entry := range owned {
-			resultErr = errors.Join(resultErr, entry.file.Close())
-			if cleanupOK && entry.info != nil {
-				resultErr = errors.Join(resultErr, cleanup.RemoveOwnedRegular(workCtx, entry.name, entry.info))
+			closeErr := entry.file.Close()
+			resultErr = errors.Join(resultErr, closeErr)
+			if !cleanupOK || entry.info == nil || closeErr != nil {
+				canRemoveScratch = false
+				continue
+			}
+			removeErr := cleanup.RemoveOwnedRegular(workCtx, entry.name, entry.info)
+			resultErr = errors.Join(resultErr, removeErr)
+			if removeErr != nil {
+				canRemoveScratch = false
 			}
 		}
-		resultErr = errors.Join(resultErr, scratch.Close(), parentCleanup.RemoveEmptyChildDir(workCtx, scratchName))
+		if canRemoveScratch {
+			if err := removeNamespaceProbeScratch(workCtx, parent, scratchName, scratch); err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("sourcefs: clean namespace probe directory: %w", err))
+			}
+		} else {
+			resultErr = errors.Join(resultErr, scratch.Close())
+		}
 		if resultErr != nil {
 			equivalent = false
 		}
@@ -110,4 +153,103 @@ func compareInOwnedScratch(ctx context.Context, parentCleanup OutputCleanup, scr
 		return true, ctx.Err()
 	}
 	return false, err
+}
+
+func removeNamespaceProbeScratch(ctx context.Context, parent namespaceProbeParent, scratchName string, scratch OutputDirectory) error {
+	// Create the marker inside the original pinned scratch after probing, so
+	// its own native aliases cannot affect either of the probe creates.
+	markerName := ".m" + uuid.NewString()[:12]
+	markerContent := uuid.New()
+	expected, registerErr := registerNamespaceProbeMarker(ctx, scratch, markerName, markerContent[:])
+	if err := errors.Join(registerErr, scratch.Close()); err != nil {
+		return err
+	}
+
+	// Reopen the current name as a no-follow directory; an empty replacement
+	// at the old name is not ours to delete.
+	current, err := parent.OpenExistingDir(ctx, scratchName)
+	if err != nil {
+		return err
+	}
+	removeErr := removeNamespaceProbeMarker(ctx, current, markerName, markerContent[:], expected)
+	if err := errors.Join(removeErr, current.Close()); err != nil {
+		return err
+	}
+
+	// The proof is observational, not atomic with the final named unlink.
+	// Cleanup is nonrecursive and relies on the managed single-writer rule;
+	// it cannot exclude a swap after the last observation.
+	return parent.RemoveEmptyChildDir(ctx, scratchName)
+}
+
+func registerNamespaceProbeMarker(ctx context.Context, scratch OutputDirectory, name string, content []byte) (fs.FileInfo, error) {
+	if err := writeNamespaceProbeMarker(ctx, scratch, name, content); err != nil {
+		return nil, err
+	}
+	// Observe the authorized version in the original pinned scratch after
+	// closing the writable handle, when the modification time is final.
+	return verifyNamespaceProbeMarker(ctx, scratch, name, content)
+}
+
+func writeNamespaceProbeMarker(ctx context.Context, scratch OutputDirectory, name string, content []byte) (resultErr error) {
+	file, err := scratch.CreateExclusive(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	n, err := file.Write(ctx, content)
+	if err != nil {
+		return err
+	}
+	if n != len(content) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
+func removeNamespaceProbeMarker(ctx context.Context, current OutputDirectory, name string, content []byte, expected fs.FileInfo) error {
+	cleanup, ok := current.(OutputCleanup)
+	if !ok {
+		return ErrUnsupported
+	}
+	if _, err := verifyNamespaceProbeMarker(ctx, current, name, content); err != nil {
+		return err
+	}
+	return cleanup.RemoveOwnedRegular(ctx, name, expected)
+}
+
+func verifyNamespaceProbeMarker(ctx context.Context, current OutputDirectory, name string, content []byte) (_ fs.FileInfo, resultErr error) {
+	reader, ok := current.(interface {
+		OpenExistingRegular(context.Context, string) (RegularFile, error)
+	})
+	if !ok {
+		return nil, ErrUnsupported
+	}
+	file, err := reader.OpenExistingRegular(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	info, err := file.Stat(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Register only the version authorized by the exact marker bytes. Bound
+	// the read even if another writer grows the file after the stat.
+	if info == nil || !info.Mode().IsRegular() || info.Size() != int64(len(content)) {
+		return nil, ErrRegisteredArtifactChanged
+	}
+	if err := file.Borrow(ctx, func(f *os.File) error {
+		data, err := io.ReadAll(io.LimitReader(f, int64(len(content))+1))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(data, content) {
+			return ErrRegisteredArtifactChanged
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return info, nil
 }

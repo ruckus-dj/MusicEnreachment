@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
 
@@ -342,6 +343,47 @@ func (repository *SetupManagerRepository) createOperationAndEnqueueTx(ctx contex
 	return nil
 }
 
+// WithToolsMoveTargetProbe keeps source registration and managed-root changes
+// out of the interval between checking the paths and finishing the write probe.
+func (repository *SetupManagerRepository) WithToolsMoveTargetProbe(ctx context.Context, oldRoot, newRoot string, probe func(string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Request cancellation may interrupt the database checks, but must not
+	// release the gate while the synchronous filesystem probe is still running.
+	return repository.db.RunInTx(context.WithoutCancel(ctx), &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(_ context.Context, tx bun.Tx) error {
+		if err := lockWorkDirectoryGate(ctx, tx); err != nil {
+			return err
+		}
+		toolsRoot, outputRoot, caseSensitive, err := readRuntimeRoots(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if toolsRoot != oldRoot {
+			return fmt.Errorf("tools directory changed since preflight")
+		}
+		if appsettings.PathsOverlap(oldRoot, newRoot) {
+			return fmt.Errorf("new tools directory overlaps current tools directory")
+		}
+		if err := validateRuntimeRootPair(newRoot, outputRoot, caseSensitive); err != nil {
+			return err
+		}
+		if outputRoot != "" && appsettings.PathsOverlap(outputRoot, newRoot) {
+			return fmt.Errorf("new tools directory overlaps output directory")
+		}
+		if err := validateToolsMoveRootsAgainstWork(ctx, tx, oldRoot, newRoot); err != nil {
+			return err
+		}
+		if err := validateToolsMoveRootsAgainstSources(ctx, tx, oldRoot, newRoot); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return probe(newRoot)
+	})
+}
+
 // CreateToolsMoveOperationAndEnqueue records a tools root move and its River job
 // in one transaction, under the same operation table lock a scan or analysis
 // start takes. Holding that lock, it refuses the move while any active analysis
@@ -358,7 +400,7 @@ func (repository *SetupManagerRepository) CreateToolsMoveOperationAndEnqueue(ctx
 	if operation == nil || operation.Kind != "move_tools_root" {
 		return fmt.Errorf("enqueue tools move: operation must be a tools root move")
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockWorkDirectoryGate(ctx, tx); err != nil {
 			return fmt.Errorf("enqueue tools move: lock work directory gate: %w", err)
 		}
@@ -400,6 +442,9 @@ func (repository *SetupManagerRepository) CreateToolsMoveOperationAndEnqueue(ctx
 			return fmt.Errorf("enqueue tools move: %w", err)
 		}
 		if err := validateToolsMoveRootsAgainstWork(ctx, tx, snapshot.OldRoot, moveSnapshot.NewRoot); err != nil {
+			return fmt.Errorf("enqueue tools move: %w", err)
+		}
+		if err := validateToolsMoveRootsAgainstSources(ctx, tx, snapshot.OldRoot, moveSnapshot.NewRoot); err != nil {
 			return fmt.Errorf("enqueue tools move: %w", err)
 		}
 		held, err := activeAnalysisInstallationHold(ctx, tx)
@@ -1431,8 +1476,15 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		}
 	}
 	var operation *Operation
-	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	var txOptions *sql.TxOptions
+	if captured.Kind == "move_tools_root" {
+		txOptions = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	err = repository.db.RunInTx(ctx, txOptions, func(ctx context.Context, tx bun.Tx) error {
 		if captured.Kind == "move_tools_root" {
+			if err := lockWorkDirectoryGate(ctx, tx); err != nil {
+				return fmt.Errorf("retry operation: lock work directory gate: %w", err)
+			}
 			if err := lockOutputAdmissionGateExclusive(ctx, tx); err != nil {
 				return fmt.Errorf("retry operation: lock output admission gate: %w", err)
 			}
@@ -1880,6 +1932,12 @@ func verifyToolsOperationRootForRetry(ctx context.Context, tx bun.Tx, operation 
 			return fmt.Errorf("retry operation: tools directory no longer matches the move snapshot")
 		}
 		if err := validateToolsMoveRootsAgainstOutput(ctx, tx, snapshot.OldRoot, snapshot.NewRoot); err != nil {
+			return fmt.Errorf("retry operation: %w", err)
+		}
+		if err := validateToolsMoveRootsAgainstWork(ctx, tx, snapshot.OldRoot, snapshot.NewRoot); err != nil {
+			return fmt.Errorf("retry operation: %w", err)
+		}
+		if err := validateToolsMoveRootsAgainstSources(ctx, tx, snapshot.OldRoot, snapshot.NewRoot); err != nil {
 			return fmt.Errorf("retry operation: %w", err)
 		}
 	}

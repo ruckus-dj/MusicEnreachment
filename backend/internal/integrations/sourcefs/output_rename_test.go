@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -150,8 +151,12 @@ func TestOutputRenameNoReplacePreservesSourceAndCollisions(t *testing.T) {
 					t.Skipf("symlink creation unavailable: %v", err)
 				}
 			}
-			if err := root.(OutputMutation).RenameNoReplace(ctx, root, sourceName, target, targetName); err == nil {
+			renameErr := root.(OutputMutation).RenameNoReplace(ctx, root, sourceName, target, targetName)
+			if renameErr == nil {
 				t.Fatal("rename succeeded despite an existing target")
+			}
+			if kind == "file" && !errors.Is(renameErr, fs.ErrExist) {
+				t.Fatalf("rename over an existing file = %v, want fs.ErrExist", renameErr)
 			}
 			if _, err := os.Lstat(filepath.Join(rootPath, sourceName)); err != nil {
 				t.Fatalf("source was removed: %v", err)

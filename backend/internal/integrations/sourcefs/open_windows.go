@@ -108,6 +108,10 @@ func openNative(parent windows.Handle, name string, directory bool) (windows.Han
 }
 
 func openNativeWithClose(parent windows.Handle, name string, directory bool, closeHandle func(windows.Handle) error) (windows.Handle, error) {
+	return openNativeWithAccess(parent, name, directory, windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, closeHandle)
+}
+
+func openNativeWithAccess(parent windows.Handle, name string, directory bool, access uint32, closeHandle func(windows.Handle) error) (windows.Handle, error) {
 	var n *windows.NTUnicodeString
 	var err error
 	if parent == windows.InvalidHandle {
@@ -134,7 +138,7 @@ func openNativeWithClose(parent windows.Handle, name string, directory bool, clo
 	} else {
 		options |= windows.FILE_NON_DIRECTORY_FILE
 	}
-	status := windows.NtCreateFile(&h, windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &a, &iosb, nil, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, options, 0, 0)
+	status := windows.NtCreateFile(&h, access, &a, &iosb, nil, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, options, 0, 0)
 	runtime.KeepAlive(n)
 	if status != nil {
 		if ntstatus, ok := status.(windows.NTStatus); ok && (ntstatus == windows.STATUS_REPARSE_POINT_ENCOUNTERED || ntstatus == windows.STATUS_IO_REPARSE_TAG_NOT_HANDLED) {

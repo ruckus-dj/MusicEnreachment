@@ -87,18 +87,8 @@ func TestAutomaticAudioUpgradeNamespaceRejectsNativeAlias(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	traversal, ok := parent.(sourcefs.OutputDirectoryTraversal)
-	if !ok {
-		_ = parent.Close()
-		t.Fatal("output root does not support traversal")
-	}
-	technicalParent, err := traversal.OpenExistingDir(context.Background(), "analysis")
-	if err != nil {
-		_ = parent.Close()
-		t.Fatal(err)
-	}
-	equivalent, probeErr := sourcefs.NativeCompareComponentsIn(context.Background(), parent, technicalParent, "FOO.FLAC", "foo.flac")
-	closeErr := errors.Join(technicalParent.Close(), parent.Close())
+	equivalent, probeErr := sourcefs.NativeCompareComponentsIn(context.Background(), parent, "FOO.FLAC", "foo.flac")
+	closeErr := parent.Close()
 	if probeErr != nil || closeErr != nil {
 		t.Fatalf("probe native equivalence: %v", errors.Join(probeErr, closeErr))
 	}

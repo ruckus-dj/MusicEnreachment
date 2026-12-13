@@ -73,21 +73,6 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 	if err := root.Verify(ctx); err != nil {
 		return nil, fmt.Errorf("verify publication output root: %w", err)
 	}
-	// The output reset contract provisions analysis as the technical-data area.
-	// Native comparison probes belong there, never beside release artifacts.
-	traversal, ok := root.(sourcefs.OutputDirectoryTraversal)
-	if !ok {
-		return nil, sourcefs.ErrUnsupported
-	}
-	technicalParent, err := traversal.OpenExistingDir(ctx, "analysis")
-	if errors.Is(err, fs.ErrNotExist) {
-		technicalParent, err = root.OpenOrCreateDir(ctx, "analysis")
-	}
-	if err != nil {
-		return nil, fmt.Errorf("open publication technical-data area: %w", err)
-	}
-	defer func() { resultErr = errors.Join(resultErr, technicalParent.Close()) }()
-
 	// Keep every opened parent pinned until all comparisons and final verification
 	// complete. Missing path components are intentionally not created.
 	directories := map[string]sourcefs.OutputDirectory{"": root}
@@ -129,27 +114,28 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 	}
 
 	compare := func(ctx context.Context, parentRelative, a, b string) (bool, error) {
-		parent, err := openParent(parentRelative)
-		if errors.Is(err, fs.ErrNotExist) {
-			// A missing directory inherits the semantics of the nearest existing
-			// parent when it is created beneath that pinned directory.
-			for p := parentRelative; p != ""; p = path.Dir(p) {
-				if p == "." {
-					p = ""
+		for p := parentRelative; ; {
+			parent, err := openParent(p)
+			if err == nil {
+				if p == parentRelative && a == b {
+					// An existing name is already representable in this
+					// directory; no scratch is needed to validate it.
+					if occupied, lookupErr := sourcefs.NativeComponentOccupied(ctx, parent, a); lookupErr == nil && occupied {
+						return true, nil
+					}
 				}
-				parent, err = openParent(p)
-				if err == nil {
-					break
-				}
-				if !errors.Is(err, fs.ErrNotExist) {
-					return false, err
-				}
+				return sourcefs.NativeCompareComponentsIn(ctx, parent, a, b)
+			}
+			if p == "" || !errors.Is(err, fs.ErrNotExist) {
+				return false, err
+			}
+			// Sample a new child's rules beneath the closest pinned ancestor
+			// without creating any prospective publication directory.
+			p = path.Dir(p)
+			if p == "." {
+				p = ""
 			}
 		}
-		if err != nil {
-			return false, err
-		}
-		return sourcefs.NativeCompareComponentsIn(ctx, parent, technicalParent, a, b)
 	}
 
 	nativeClaims := make([]publication.NamespaceClaim, 0, len(claims))
@@ -211,17 +197,7 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 			parentPath, parentKey = node.RelativePath, node.CanonicalKey
 		}
 		parent, openErr := openParent(parentPath)
-		var diskEntries []sourcefs.Entry
-		if openErr == nil {
-			reader, ok := parent.(sourcefs.OutputDirectoryReader)
-			if !ok {
-				return nil, sourcefs.ErrUnsupported
-			}
-			diskEntries, err = reader.ReadDir(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("read publication namespace siblings: %w", err)
-			}
-		} else if !errors.Is(openErr, fs.ErrNotExist) {
+		if openErr != nil && !errors.Is(openErr, fs.ErrNotExist) {
 			return nil, openErr
 		}
 		base := path.Base(candidate.RelativePath)
@@ -279,19 +255,12 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 			continue
 		}
 		occupied := func(name string) (bool, error) {
-			for _, entry := range diskEntries {
-				equal, compareErr := compareExistingNamespaceComponent(ctx, parent, technicalParent, entry.Name, name)
-				if compareErr != nil {
-					return false, compareErr
-				}
-				if equal {
-					if currentClaimID != nil && candidate.RelativePath == currentPath && path.Join(parentPath, name) == currentPath && entry.Name == path.Base(currentPath) {
-						continue
-					}
-					if exactTarget && ownClaim && entry.Name == base && name == base {
-						continue
-					}
-					return true, nil
+			if parent != nil {
+				exemptExactName := exactTarget && ownClaim && name == base &&
+					(currentClaimID == nil || path.Join(parentPath, name) == currentPath)
+				onDisk, lookupErr := publicationNamespaceDiskOccupied(ctx, parent, name, exemptExactName)
+				if lookupErr != nil || onDisk {
+					return onDisk, lookupErr
 				}
 			}
 			for _, claim := range nativeClaims {
@@ -364,6 +333,9 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 		parts := strings.Split(candidate.RelativePath, "/")
 		for i, component := range parts {
 			parent := strings.Join(parts[:i], "/")
+			if node, ok := directoryByCandidate[parent]; ok {
+				parent = node.RelativePath
+			}
 			if _, err := compare(ctx, parent, component, component); err != nil {
 				return nil, fmt.Errorf("probe publication namespace component %q: %w", component, err)
 			}
@@ -449,14 +421,31 @@ func validatePredecessorNamespaceClaim(predecessor persistence.PublicationNamesp
 	return nil
 }
 
-func compareExistingNamespaceComponent(ctx context.Context, parent, technicalParent sourcefs.OutputDirectory, existing, candidate string) (bool, error) {
-	// Names that cannot be represented by the portable probe syntax cannot be
-	// equivalent to a portable candidate on supported filesystems (notably Unix
-	// permits colon, backslash, and arbitrary byte sequences in directory entries).
-	if !safeNamespaceProbeComponent(existing) {
-		return false, nil
+func publicationNamespaceDiskOccupied(ctx context.Context, parent sourcefs.OutputDirectory, name string, exemptExactName bool) (bool, error) {
+	occupied, lookupErr := sourcefs.NativeComponentOccupied(ctx, parent, name)
+	if lookupErr == nil && (!occupied || !exemptExactName) {
+		return occupied, nil
 	}
-	return sourcefs.NativeCompareComponentsIn(ctx, parent, technicalParent, existing, candidate)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// A native hit alone does not grant the exact-spelling owner exemption:
+	// the lookup may have succeeded through an alias. An exact listing also
+	// establishes occupancy if the entry itself could not be opened.
+	reader, ok := parent.(sourcefs.OutputDirectoryReader)
+	if !ok {
+		return false, errors.Join(lookupErr, sourcefs.ErrUnsupported)
+	}
+	entries, err := reader.ReadDir(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read publication namespace siblings: %w", errors.Join(lookupErr, err))
+	}
+	for _, entry := range entries {
+		if entry.Name == name {
+			return !exemptExactName || entry.Kind != sourcefs.KindRegular, nil
+		}
+	}
+	return occupied, lookupErr
 }
 
 func safeNamespaceProbeComponent(name string) bool {

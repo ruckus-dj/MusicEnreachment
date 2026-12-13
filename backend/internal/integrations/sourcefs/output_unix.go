@@ -380,7 +380,7 @@ func (d *unixOutputDir) RenameNoReplace(ctx context.Context, sourceParent Output
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return renameNoReplaceNative(sourceFD, sourceName, targetFD, targetName)
+	return classifyUnixOutputRenameError(renameNoReplaceNative(sourceFD, sourceName, targetFD, targetName))
 }
 
 // AtomicReplaceExisting uses renameat's same-filesystem atomic replacement.
@@ -446,7 +446,16 @@ func (d *unixOutputDir) AtomicReplaceExisting(ctx context.Context, sourceParent 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return unix.Renameat(sourceFD, sourceName, targetFD, targetName)
+	return classifyUnixOutputRenameError(unix.Renameat(sourceFD, sourceName, targetFD, targetName))
+}
+
+func classifyUnixOutputRenameError(err error) error {
+	switch {
+	case errors.Is(err, unix.EXDEV), errors.Is(err, unix.ENOSYS), errors.Is(err, unix.ENOTSUP):
+		return errors.Join(ErrAtomicInstallUnavailable, err)
+	default:
+		return err
+	}
 }
 
 // RemoveOwnedRegular checks the named entry without following links and then

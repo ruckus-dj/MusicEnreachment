@@ -554,10 +554,10 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 				return errors.New("native atomic publication replacement is unavailable")
 			}
 			if err := replacer.AtomicReplaceExisting(ctx, work.dir, receipt.FileName, info, targetName, oldInfo); err != nil {
-				return fmt.Errorf("replace current publication with prepared candidate: %w", err)
+				return publicationNativeInstallFailure("replace current publication with prepared candidate", err)
 			}
 		} else if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
-			return fmt.Errorf("install prepared publication without replacing the target: %w", err)
+			return publicationNativeInstallFailure("install prepared publication without replacing the target", err)
 		}
 		// Once the native mutation has happened, finish the version and
 		// durability checks even if River cancels this delivery. PostgreSQL may

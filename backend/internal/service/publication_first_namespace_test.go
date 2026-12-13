@@ -127,18 +127,8 @@ func TestPlanFirstPublicationNamespaceDetectsNativeEquivalentFilesystemCollision
 	if err != nil {
 		t.Fatal(err)
 	}
-	traversal, ok := parent.(sourcefs.OutputDirectoryTraversal)
-	if !ok {
-		_ = parent.Close()
-		t.Fatal("output root does not support traversal")
-	}
-	technicalParent, err := traversal.OpenExistingDir(context.Background(), "analysis")
-	if err != nil {
-		_ = parent.Close()
-		t.Fatal(err)
-	}
-	equivalent, probeErr := sourcefs.NativeCompareComponentsIn(context.Background(), parent, technicalParent, "TRACK.OGG", "track.ogg")
-	closeErr := errors.Join(technicalParent.Close(), parent.Close())
+	equivalent, probeErr := sourcefs.NativeCompareComponentsIn(context.Background(), parent, "TRACK.OGG", "track.ogg")
+	closeErr := parent.Close()
 	if probeErr != nil || closeErr != nil {
 		t.Fatalf("probe native equivalence: %v", errors.Join(probeErr, closeErr))
 	}
@@ -188,6 +178,121 @@ func TestPlanFirstPublicationNamespaceMapsRenderedParentToPinnedScopePath(t *tes
 	}
 	if len(nodes) != 2 || nodes[0].RelativePath != "Pinned/track.ogg" || nodes[1].RelativePath != "Pinned" {
 		t.Fatalf("scope-pinned paths = %#v", nodes)
+	}
+}
+
+func TestPlanFirstPublicationNamespaceProbesOnlyScopedParents(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neither the unrelated technical path nor the obsolete rendered spelling
+	// is a directory that the planner may use for this target.
+	for _, name := range []string{"analysis", "Rendered"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pinned := filepath.Join(root, "Pinned")
+	if err := os.Mkdir(pinned, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pinned, "track.ogg"), []byte("unmanaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	positionID := uuid.MustParse("12345678-1234-4234-8234-123456789abc")
+	scope := "release"
+	claims := []persistence.PublicationNamespaceClaim{{CanonicalKey: "root-dir", RelativePath: "Pinned", NodeKind: "dir", DirectoryScopeKey: &scope}}
+	release := publication.NamespaceCandidate{RelativePath: "Rendered", NodeKind: "directory", DirectoryScope: scope, PositionID: positionID}
+	for _, tt := range []struct {
+		name       string
+		candidates []publication.NamespaceCandidate
+		want       string
+	}{
+		{
+			name: "existing parent",
+			candidates: []publication.NamespaceCandidate{
+				release,
+				{RelativePath: "Rendered/track.ogg", NodeKind: "file", PositionID: positionID},
+			},
+			want: "Pinned/track [12345678].ogg",
+		},
+		{
+			name: "prospective parent",
+			candidates: []publication.NamespaceCandidate{
+				release,
+				{RelativePath: "Rendered/Disc 2", NodeKind: "directory", DirectoryScope: "disc2", PositionID: positionID},
+				{RelativePath: "Rendered/Disc 2/track.ogg", NodeKind: "file", PositionID: positionID},
+			},
+			want: "Pinned/Disc 2/track.ogg",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nodes, err := planFirstPublicationNamespace(context.Background(), root, positionID, tt.candidates, claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := nodes[len(nodes)-1].RelativePath; got != tt.want {
+				t.Fatalf("planned track path = %q, want %q", got, tt.want)
+			}
+			entries, err := os.ReadDir(pinned)
+			if err != nil || len(entries) != 1 || entries[0].Name() != "track.ogg" {
+				t.Fatalf("planning created live entries: %v, %v", entries, err)
+			}
+		})
+	}
+	for _, name := range []string{"analysis", "Rendered"} {
+		if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != "keep" {
+			t.Fatalf("unrelated path %q changed: data=%q, err=%v", name, data, err)
+		}
+	}
+}
+
+func TestPlanCurrentComparisonNamespaceExemptsOnlyExactDiskSpelling(t *testing.T) {
+	root := prepareFirstPublicationRoot(t)
+	positionID, claimID := uuid.New(), uuid.New()
+	const current = "track.ogg"
+	claims := []persistence.PublicationNamespaceClaim{{ID: claimID, CanonicalKey: "current", RelativePath: current, NodeKind: "file", OwnerPositionID: &positionID}}
+	candidates := []publication.NamespaceCandidate{{RelativePath: current, NodeKind: "file", PositionID: positionID}}
+	currentFile := filepath.Join(root, current)
+	if err := os.WriteFile(currentFile, []byte("owned"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planCurrentComparisonNamespace(context.Background(), root, positionID, candidates, claims, current, &claimID); err != nil {
+		t.Fatalf("exact CURRENT target lost its exemption: %v", err)
+	}
+	if _, err := planCurrentComparisonNamespace(context.Background(), root, positionID, candidates, nil, current, &claimID); err == nil {
+		t.Fatal("missing CURRENT claim granted an on-disk exemption")
+	}
+	if err := os.Remove(currentFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "TRACK.OGG"), []byte("unmanaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(currentFile); errors.Is(err, os.ErrNotExist) {
+		t.Skip("filesystem treats case variants as distinct")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planCurrentComparisonNamespace(context.Background(), root, positionID, candidates, claims, current, &claimID); err == nil {
+		t.Fatal("native alias of CURRENT target inherited the exact-spelling exemption")
+	}
+}
+
+func TestPublicationNamespaceExemptionRequiresRegularFile(t *testing.T) {
+	root := prepareFirstPublicationRoot(t)
+	const name = "current.ogg"
+	if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := sourcefs.NewOutputOpener().OpenRoot(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dir.Close() }()
+	if occupied, err := publicationNamespaceDiskOccupied(t.Context(), dir, name, true); err != nil || !occupied {
+		t.Fatalf("CURRENT path occupied by a directory: occupied=%t err=%v", occupied, err)
 	}
 }
 

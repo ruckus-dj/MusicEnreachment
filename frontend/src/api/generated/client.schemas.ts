@@ -291,6 +291,7 @@ export const OperationResponseDeliveryReason = {
   encode_failed: 'encode_failed',
   permission_denied: 'permission_denied',
   file_version_unavailable: 'file_version_unavailable',
+  atomic_install_unavailable: 'atomic_install_unavailable',
   reason_unknown: 'reason_unknown',
 } as const;
 
@@ -2434,6 +2435,7 @@ export const OperationsPipelineDeliveryFailureDeliveryReason = {
   encode_failed: 'encode_failed',
   permission_denied: 'permission_denied',
   file_version_unavailable: 'file_version_unavailable',
+  atomic_install_unavailable: 'atomic_install_unavailable',
   reason_unknown: 'reason_unknown',
 } as const;
 
@@ -2551,6 +2553,7 @@ export const OperationsPipelineScheduledRetryDeliveryReason = {
   encode_failed: 'encode_failed',
   permission_denied: 'permission_denied',
   file_version_unavailable: 'file_version_unavailable',
+  atomic_install_unavailable: 'atomic_install_unavailable',
   reason_unknown: 'reason_unknown',
 } as const;
 

@@ -3,9 +3,6 @@ package sourcefs
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
@@ -28,82 +25,85 @@ const (
 // helper does not authorize deletion: callers must complete permission,
 // borrower, and durable-claim checks first.
 //
-// The validation and os.Remove are intentionally sequential, not atomic. An
-// external rename between them may change the named object; that residual race
-// is accepted by the source-removal contract.
+// The registered path is resolved again before checking and removing the leaf.
+// That final walk and removal are not atomic: an ancestor moved after it was
+// reopened cannot redirect removal through a link, but may move the held parent
+// away from the registered path. On Unix the named leaf can also be replaced
+// between its metadata check and unlink.
 type SourceRemover struct{}
 
 // Remove checks the root and parent path without following links, validates the
 // current terminal object, then removes the named file. Missing files are
 // returned as os.ErrNotExist for the caller to classify.
-func (SourceRemover) Remove(ctx context.Context, rootPath, relativePath string, expectedSize int64, expectedMTime time.Time) error {
-	_, err := (SourceRemover{}).RemoveWithOutcome(ctx, rootPath, relativePath, expectedSize, expectedMTime)
+func (remover SourceRemover) Remove(ctx context.Context, rootPath, relativePath string, expectedSize int64, expectedMTime time.Time) error {
+	_, err := remover.RemoveWithOutcome(ctx, rootPath, relativePath, expectedSize, expectedMTime)
 	return err
 }
 
-// RemoveWithOutcome performs the same validated, sequential source removal as
-// Remove and reports whether os.Remove succeeded or the terminal leaf was
-// already absent at the initial Lstat. Missing roots and parents remain errors.
+// RemoveWithOutcome reports whether native removal succeeded or the terminal
+// leaf was absent at the first terminal observation after re-resolving the
+// registered parent path. Missing roots and parents remain unresolved errors.
 func (SourceRemover) RemoveWithOutcome(ctx context.Context, rootPath, relativePath string, expectedSize int64, expectedMTime time.Time) (SourceRemovalOutcome, error) {
+	return removeSourceWithOutcome(ctx, NewOpener(), rootPath, relativePath, fileversion.Stamp{
+		SizeBytes: expectedSize,
+		MTime:     expectedMTime,
+	})
+}
+
+// Keep removal off the public read-only Directory interface.
+type sourceRemovalDirectory interface {
+	removeSourceLeaf(context.Context, string, fileversion.Stamp) (SourceRemovalOutcome, error)
+}
+
+func removeSourceWithOutcome(ctx context.Context, opener Opener, rootPath, relativePath string, expected fileversion.Stamp) (SourceRemovalOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return SourceRemovalUnresolved, err
 	}
-	if expectedSize < 0 {
+	if expected.SizeBytes < 0 {
 		return SourceRemovalUnresolved, ErrInvalidPath
 	}
 	components, err := validateRelativePath(relativePath, true)
 	if err != nil {
 		return SourceRemovalUnresolved, err
 	}
-	root, err := NewOpener().OpenRoot(ctx, rootPath)
+	parentPath := components[:len(components)-1]
+	initial, err := openSourceRemovalParent(ctx, opener, rootPath, parentPath)
 	if err != nil {
 		return SourceRemovalUnresolved, err
 	}
-	defer func() { _ = root.Close() }()
-	current := root
-	owned := false
-	for _, component := range components[:len(components)-1] {
+	if err := initial.Close(); err != nil {
+		return SourceRemovalUnresolved, err
+	}
+
+	// Use a fresh capability, not the result of the initial walk: an earlier
+	// handle still works after a rename, but it no longer proves path authority.
+	current, err := openSourceRemovalParent(ctx, opener, rootPath, parentPath)
+	if err != nil {
+		return SourceRemovalUnresolved, err
+	}
+	defer func() { _ = current.Close() }()
+	parent, ok := current.(sourceRemovalDirectory)
+	if !ok {
+		return SourceRemovalUnresolved, ErrUnsupported
+	}
+	return parent.removeSourceLeaf(ctx, components[len(components)-1], expected)
+}
+
+func openSourceRemovalParent(ctx context.Context, opener Opener, rootPath string, parentPath []string) (Directory, error) {
+	current, err := opener.OpenRoot(ctx, rootPath)
+	if err != nil {
+		return nil, err
+	}
+	for _, component := range parentPath {
 		next, openErr := current.OpenDir(ctx, component)
-		if owned {
-			closeErr := current.Close()
-			if openErr == nil && closeErr != nil {
-				_ = next.Close()
-				return SourceRemovalUnresolved, closeErr
-			}
-		}
+		closeErr := current.Close()
 		if openErr != nil {
-			return SourceRemovalUnresolved, openErr
+			return nil, openErr
 		}
-		current, owned = next, true
-	}
-	if owned {
-		defer func() { _ = current.Close() }()
-	}
-	if err := ctx.Err(); err != nil {
-		return SourceRemovalUnresolved, err
-	}
-	fullPath := filepath.Join(rootPath, filepath.FromSlash(strings.Join(components, "/")))
-	info, err := os.Lstat(fullPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return SourceRemovalMissingLeaf, err
+		if closeErr != nil {
+			return nil, errors.Join(closeErr, next.Close())
 		}
-		return SourceRemovalUnresolved, err
+		current = next
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return SourceRemovalUnresolved, ErrLink
-	}
-	if !info.Mode().IsRegular() {
-		return SourceRemovalUnresolved, ErrNotRegular
-	}
-	if !fileversion.Same(info.Size(), info.ModTime(), expectedSize, expectedMTime) {
-		return SourceRemovalUnresolved, ErrSourceChanged
-	}
-	if err := ctx.Err(); err != nil {
-		return SourceRemovalUnresolved, err
-	}
-	if err := os.Remove(fullPath); err != nil {
-		return SourceRemovalUnresolved, err
-	}
-	return SourceRemovalRemoved, nil
+	return current, nil
 }

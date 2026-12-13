@@ -4,9 +4,10 @@ package deliverydiagnostic
 import "slices"
 
 const (
-	ReasonUnknown                = "reason_unknown"
-	ReasonPermissionDenied       = "permission_denied"
-	ReasonFileVersionUnavailable = "file_version_unavailable"
+	ReasonUnknown                  = "reason_unknown"
+	ReasonPermissionDenied         = "permission_denied"
+	ReasonFileVersionUnavailable   = "file_version_unavailable"
+	ReasonAtomicInstallUnavailable = "atomic_install_unavailable"
 )
 
 var knownReasons = [...]string{
@@ -37,6 +38,7 @@ var knownReasons = [...]string{
 	"encode_failed",
 	"permission_denied",
 	"file_version_unavailable",
+	"atomic_install_unavailable",
 	"reason_unknown",
 }
 

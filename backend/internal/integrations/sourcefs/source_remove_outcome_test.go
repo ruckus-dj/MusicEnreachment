@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 )
 
 func TestSourceRemoverRemoveWithOutcome(t *testing.T) {
@@ -89,4 +91,127 @@ func TestSourceRemoverRemoveWithOutcome(t *testing.T) {
 			t.Fatalf("RemoveWithOutcome() = (%v, %v), want (%v, context.Canceled)", outcome, err, SourceRemovalUnresolved)
 		}
 	})
+}
+
+func TestSourceRemoverRejectsObservableAncestorSwap(t *testing.T) {
+	root, source, info := sourceFixture(t)
+	parent := filepath.Join(root, "album")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const leaf = "track.flac"
+	if err := os.Rename(source, filepath.Join(parent, leaf)); err != nil {
+		t.Fatal(err)
+	}
+	otherDir := canonicalTempDir(t)
+	otherFile := filepath.Join(otherDir, leaf)
+	const otherContent = "other" // Same size as the source fixture.
+	if err := os.WriteFile(otherFile, []byte(otherContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(otherFile, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	otherInfo, err := os.Stat(otherFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := fileversion.Stamp{SizeBytes: info.Size(), MTime: info.ModTime()}
+	if !expected.Matches(otherInfo) {
+		t.Fatal("replacement fixture must match the source version")
+	}
+
+	replacement := filepath.Join(root, "replacement")
+	if err := os.Symlink(otherDir, replacement); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	movedParent := filepath.Join(root, "album-moved")
+	opener := &sourceAncestorSwapOpener{Opener: NewOpener(), swap: func() error {
+		if err := os.Rename(parent, movedParent); err != nil {
+			return err
+		}
+		return os.Rename(replacement, parent)
+	}}
+	outcome, err := removeSourceWithOutcome(context.Background(), opener, root, "album/"+leaf, expected)
+	if outcome != SourceRemovalUnresolved || (!errors.Is(err, ErrLink) && !errors.Is(err, ErrNotDirectory)) {
+		t.Fatalf("removal after ancestor swap = (%v, %v), want (%v, link or not-directory error)", outcome, err, SourceRemovalUnresolved)
+	}
+	if data, err := os.ReadFile(filepath.Join(movedParent, leaf)); err != nil || string(data) != "audio" {
+		t.Errorf("file in moved parent changed: contents %q, error %v", data, err)
+	}
+	if data, err := os.ReadFile(otherFile); err != nil || string(data) != otherContent {
+		t.Errorf("unrelated file changed: contents %q, error %v", data, err)
+	}
+}
+
+func TestSourceRemoverUsesCurrentParentNamespace(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		replacement bool
+		want        SourceRemovalOutcome
+	}{
+		{name: "missing parent", want: SourceRemovalUnresolved},
+		{name: "replacement parent missing leaf", replacement: true, want: SourceRemovalMissingLeaf},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root, source, info := sourceFixture(t)
+			parent := filepath.Join(root, "album")
+			if err := os.Mkdir(parent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const leaf = "track.flac"
+			if err := os.Rename(source, filepath.Join(parent, leaf)); err != nil {
+				t.Fatal(err)
+			}
+			movedParent := filepath.Join(root, "album-moved")
+			opener := &sourceAncestorSwapOpener{Opener: NewOpener(), swap: func() error {
+				if err := os.Rename(parent, movedParent); err != nil {
+					return err
+				}
+				if test.replacement {
+					return os.Mkdir(parent, 0o700)
+				}
+				return nil
+			}}
+			expected := fileversion.Stamp{SizeBytes: info.Size(), MTime: info.ModTime()}
+			outcome, err := removeSourceWithOutcome(context.Background(), opener, root, "album/"+leaf, expected)
+			if outcome != test.want || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("removal after parent rename = (%v, %v), want (%v, os.ErrNotExist)", outcome, err, test.want)
+			}
+			if data, err := os.ReadFile(filepath.Join(movedParent, leaf)); err != nil || string(data) != "audio" {
+				t.Errorf("file in moved parent changed: contents %q, error %v", data, err)
+			}
+		})
+	}
+}
+
+type sourceAncestorSwapOpener struct {
+	Opener
+	swap func() error
+}
+
+func (o *sourceAncestorSwapOpener) OpenRoot(ctx context.Context, path string) (Directory, error) {
+	root, err := o.Opener.OpenRoot(ctx, path)
+	if err != nil || o.swap == nil {
+		return root, err
+	}
+	swap := o.swap
+	o.swap = nil
+	return sourceAncestorSwapDirectory{Directory: root, swap: swap}, nil
+}
+
+type sourceAncestorSwapDirectory struct {
+	Directory
+	swap func() error
+}
+
+func (d sourceAncestorSwapDirectory) OpenDir(ctx context.Context, name string) (Directory, error) {
+	child, err := d.Directory.OpenDir(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.swap(); err != nil {
+		return nil, errors.Join(err, child.Close())
+	}
+	return child, nil
 }

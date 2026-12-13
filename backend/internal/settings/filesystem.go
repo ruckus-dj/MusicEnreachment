@@ -154,6 +154,21 @@ func SourcePathsOverlap(source, managed string) (bool, error) {
 	return sourcePathsOverlapNormalized(source, managed)
 }
 
+// ProspectivePathsOverlap compares paths that may currently be absent. It
+// never creates either path and reports an error if alternate spellings
+// cannot be resolved through existing components.
+func ProspectivePathsOverlap(first, second string) (bool, error) {
+	first, err := normalizeReadOnlyPath(first)
+	if err != nil {
+		return false, err
+	}
+	second, err = normalizeReadOnlyPath(second)
+	if err != nil {
+		return false, err
+	}
+	return comparePathComponents(first, second, false)
+}
+
 func sourcePathsOverlapNormalized(source, managed string) (bool, error) {
 	if pathContains(source, managed) || pathContains(managed, source) {
 		return true, nil

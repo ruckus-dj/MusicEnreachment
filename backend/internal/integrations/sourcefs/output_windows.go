@@ -466,7 +466,7 @@ func (d *windowsOutputDir) RenameNoReplace(ctx context.Context, sourceParent Out
 	}
 	var iosb windows.IO_STATUS_BLOCK
 	if err := windows.NtSetInformationFile(fileHandle, &iosb, &buffer[0], uint32(len(buffer)), 10); err != nil {
-		return err
+		return classifyWindowsOutputRenameError(err, false)
 	}
 	runtime.KeepAlive(buffer)
 	return nil
@@ -563,10 +563,23 @@ func (d *windowsOutputDir) AtomicReplaceExisting(ctx context.Context, sourcePare
 	// FileRenameInformationEx is FILE_INFO_BY_HANDLE_CLASS 65. Do not fall
 	// back to the legacy class: it cannot replace while the target is open.
 	if err := windows.NtSetInformationFile(fileHandle, &iosb, &buffer[0], uint32(len(buffer)), 65); err != nil {
-		return err
+		return classifyWindowsOutputRenameError(err, true)
 	}
 	runtime.KeepAlive(buffer)
 	return nil
+}
+
+func classifyWindowsOutputRenameError(err error, replace bool) error {
+	switch {
+	case errors.Is(err, windows.STATUS_NOT_SAME_DEVICE),
+		errors.Is(err, windows.STATUS_NOT_SUPPORTED),
+		errors.Is(err, windows.STATUS_INVALID_DEVICE_REQUEST):
+		return errors.Join(ErrAtomicInstallUnavailable, err)
+	case !replace && errors.Is(err, windows.STATUS_OBJECT_NAME_COLLISION):
+		return errors.Join(fs.ErrExist, err)
+	default:
+		return err
+	}
 }
 
 func duplicateOutputDirectoryHandle(d *windowsOutputDir) (windows.Handle, error) {

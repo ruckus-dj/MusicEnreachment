@@ -2,9 +2,14 @@ package sourcefs
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 )
+
+// ErrAtomicInstallUnavailable indicates that the native rename reported a
+// cross-volume operation or explicitly reported that the atomic API is unsupported.
+var ErrAtomicInstallUnavailable = errors.New("sourcefs: atomic install unavailable")
 
 // OutputOpener safely opens an existing managed output directory by absolute path.
 type OutputOpener interface {
@@ -49,6 +54,8 @@ type OutputDirectoryReader interface {
 // Keeping it separate avoids requiring test doubles and wrapped capabilities to
 // expose mutation primitives they cannot safely implement.
 type OutputMutation interface {
+	// RenameNoReplace returns an error matching fs.ErrExist when native rename
+	// reports a name collision. It may return ErrAtomicInstallUnavailable.
 	RenameNoReplace(context.Context, OutputDirectory, string, OutputDirectory, string) error
 	OpenExistingRegular(context.Context, string) (RegularFile, error)
 }
@@ -74,6 +81,7 @@ type OutputRegularFileSync interface {
 // The caller must have created and verified any required private backup first:
 // this operation is not by itself authority to discard the old contents.
 // Implementations provide atomic namespace replacement, not hostile-writer CAS.
+// Native rename may return an error matching ErrAtomicInstallUnavailable.
 type OutputAtomicReplace interface {
 	AtomicReplaceExisting(context.Context, OutputDirectory, string, fs.FileInfo, string, fs.FileInfo) error
 }

@@ -127,7 +127,10 @@ func TestSourceRemoverLeavesHardlinkAlias(t *testing.T) {
 	if err := (SourceRemover{}).Remove(context.Background(), root, "track.flac", info.Size(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(alias); err != nil {
-		t.Fatalf("hard-link alias was affected: %v", err)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("named hard link remains or unexpected error: %v", err)
+	}
+	if data, err := os.ReadFile(alias); err != nil || string(data) != "audio" {
+		t.Errorf("hard-link alias was affected: contents %q, error %v", data, err)
 	}
 }
