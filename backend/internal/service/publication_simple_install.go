@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -92,13 +93,11 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	}
 	tempDir, targetParent, chain := work.absolute, work.parent, work.chain
 	retain := false
-	issuedPermit := false
-	var cleanupCandidate *persistence.PublicationFileIdentity
 	defer func() {
 		if !retain {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			cleanupErr := work.cleanupAfterDelivery(cleanupCtx, commands, issuedPermit, targetName, cleanupCandidate)
+			cleanupErr := work.cleanupAfterDelivery(cleanupCtx, commands, false, targetName, nil)
 			resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(cleanupErr, deliverydiagnostic.ActionRemoveStaging))
 		}
 		resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(work.close(), deliverydiagnostic.ActionCloseStaging))
@@ -424,15 +423,13 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		if admitted == nil || admitted.Token == uuid.Nil {
 			return persistence.ErrOrdinaryPublicationInstallPending
 		}
-		issuedPermit = true
 		guard.OrdinaryInstallLeaseToken = admitted.Token
 		if err := installNative(ctx); err != nil {
 			if noReplaceCollision {
 				collisionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
 				abortErr := durable.AbortUnstartedOrdinaryPublicationInstall(collisionCtx, guard, admitted.Token)
-				retain = abortErr != nil
-				cleanupCandidate = &identity
+				// Even after abort, the recorded payload belongs to the janitor.
 				return errors.Join(err, abortErr)
 			}
 			return err
@@ -443,7 +440,12 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		if err != nil || !settled {
 			return errors.Join(err, errors.New("publication result was not committed"))
 		}
-		retain = false
+		// The allocating River job is still running, so the fenced janitor
+		// cannot retire this workspace yet. Leave its marker as cleanup proof.
+		if err := work.close(); err != nil {
+			slog.WarnContext(finishCtx, "close committed publication staging", "operation_id", guard.OperationID,
+				"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
+		}
 		return nil
 	}
 	installer, ok := executor.repository.(ordinaryPublicationInstaller)

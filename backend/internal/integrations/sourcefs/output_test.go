@@ -3,10 +3,12 @@ package sourcefs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -14,6 +16,41 @@ import (
 type ownedOutputHandle interface {
 	Stat(context.Context) (fs.FileInfo, error)
 	Close() error
+}
+
+func TestOutputDirectoryReadDirLimit(t *testing.T) {
+	t.Parallel()
+	path := canonicalTempDir(t)
+	root := openOutputRenameRoot(t, path)
+	t.Cleanup(func() { _ = root.Close() })
+	reader, ok := root.(OutputDirectoryLimitedReader)
+	if !ok {
+		t.Fatal("native output directory does not support bounded enumeration")
+	}
+	ctx := t.Context()
+	if got, err := reader.ReadDirLimit(ctx, 1); err != nil || len(got) != 0 {
+		t.Fatalf("read empty directory = %v, %v", got, err)
+	}
+	for i := range 32 {
+		name := filepath.Join(path, fmt.Sprintf("entry-%02d", i))
+		if err := os.WriteFile(name, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := reader.ReadDirLimit(ctx, 3)
+	if err != nil || len(first) != 3 {
+		t.Fatalf("limited read = %v, %v", first, err)
+	}
+	second, err := reader.ReadDirLimit(ctx, 3)
+	if err != nil || !slices.Equal(first, second) {
+		t.Fatalf("second read = %v, %v; want a fresh read of %v", second, err, first)
+	}
+	if got, err := reader.ReadDirLimit(ctx, 64); err != nil || len(got) != 32 {
+		t.Fatalf("read to exhaustion returned %d entries, %v", len(got), err)
+	}
+	if got, err := root.(OutputDirectoryReader).ReadDir(ctx); err != nil || len(got) != 32 {
+		t.Fatalf("unlimited read returned %d entries, %v", len(got), err)
+	}
 }
 
 func TestOwnedOutputCreation(t *testing.T) {

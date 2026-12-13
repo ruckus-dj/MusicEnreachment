@@ -1,10 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
@@ -14,40 +17,63 @@ import (
 )
 
 type artifactCleanupDrainFixture struct {
-	candidates []persistence.SourceAnalysisArtifactCleanupCandidate
-	operations []persistence.Operation
-	admissions [][]uuid.UUID
-	listLimit  int
-	listErr    error
-	admitErr   error
+	candidates         []persistence.SourceAnalysisArtifactCleanupCandidate
+	operations         []persistence.Operation
+	admissions         [][]uuid.UUID
+	blockedAtAdmission map[uuid.UUID]bool
+	listLimit          int
 }
 
-func (fixture *artifactCleanupDrainFixture) ListSourceAnalysisArtifactCleanupCandidates(_ context.Context, limit int) ([]persistence.SourceAnalysisArtifactCleanupCandidate, error) {
+func (*artifactCleanupDrainFixture) ListSourceAnalysisArtifactCleanupCandidates(context.Context, int) ([]persistence.SourceAnalysisArtifactCleanupCandidate, error) {
+	return nil, errors.New("unexpected manual cleanup listing")
+}
+
+func (*artifactCleanupDrainFixture) AdmitSourceAnalysisArtifactCleanupWithArgsFactory(context.Context, []uuid.UUID, persistence.RiverInserter, func(uuid.UUID) river.JobArgs, *river.InsertOpts) (*persistence.Operation, error) {
+	return nil, errors.New("unexpected manual cleanup admission")
+}
+
+func (fixture *artifactCleanupDrainFixture) ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(_ context.Context, after uuid.UUID, limit int) ([]persistence.SourceAnalysisArtifactCleanupCandidate, error) {
 	fixture.listLimit = limit
-	return append([]persistence.SourceAnalysisArtifactCleanupCandidate(nil), fixture.candidates...), nil
+	candidates := slices.Clone(fixture.candidates)
+	slices.SortFunc(candidates, func(a, b persistence.SourceAnalysisArtifactCleanupCandidate) int {
+		return bytes.Compare(a.ArtifactID[:], b.ArtifactID[:])
+	})
+	page := make([]persistence.SourceAnalysisArtifactCleanupCandidate, 0, limit)
+	for _, candidate := range candidates {
+		if bytes.Compare(candidate.ArtifactID[:], after[:]) > 0 {
+			page = append(page, candidate)
+			if len(page) == limit {
+				break
+			}
+		}
+	}
+	return page, nil
 }
 
-func (fixture *artifactCleanupDrainFixture) AdmitSourceAnalysisArtifactCleanupWithArgsFactory(_ context.Context, artifactIDs []uuid.UUID, _ persistence.RiverInserter, _ func(uuid.UUID) river.JobArgs, _ *river.InsertOpts) (*persistence.Operation, error) {
-	fixture.admissions = append(fixture.admissions, append([]uuid.UUID(nil), artifactIDs...))
-	if fixture.admitErr != nil {
-		return nil, fixture.admitErr
+func (fixture *artifactCleanupDrainFixture) AdmitAutomaticSourceAnalysisArtifactCleanup(_ context.Context, artifactIDs []uuid.UUID, _ persistence.RiverInserter, _ func(uuid.UUID) river.JobArgs) (int, error) {
+	eligible := make([]uuid.UUID, 0, len(artifactIDs))
+	for _, id := range artifactIDs {
+		if !fixture.blockedAtAdmission[id] {
+			eligible = append(eligible, id)
+		}
 	}
-	snapshot, err := json.Marshal(persistence.SourceAnalysisArtifactCleanupSnapshot{ArtifactIDs: artifactIDs})
+	if len(eligible) == 0 {
+		return 0, nil
+	}
+	snapshot, err := json.Marshal(persistence.SourceAnalysisArtifactCleanupSnapshot{ArtifactIDs: eligible})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
+	fixture.admissions = append(fixture.admissions, eligible)
 	operation := persistence.Operation{
 		ID: uuid.New(), Kind: persistence.SourceAnalysisArtifactCleanupOperationKind,
 		State: "queued", InputSnapshot: snapshot,
 	}
 	fixture.operations = append(fixture.operations, operation)
-	return &operation, nil
+	return len(eligible), nil
 }
 
 func (fixture *artifactCleanupDrainFixture) ListOperations(context.Context, ...string) ([]persistence.Operation, error) {
-	if fixture.listErr != nil {
-		return nil, fixture.listErr
-	}
 	return append([]persistence.Operation(nil), fixture.operations...), nil
 }
 
@@ -77,7 +103,7 @@ func queuedCleanupOperation(t *testing.T, artifactIDs ...uuid.UUID) persistence.
 }
 
 func TestSourceAnalysisArtifactCleanupDrainSkipsReservedAndFailedArtifacts(t *testing.T) {
-	first, second, fourth := uuid.New(), uuid.New(), uuid.New()
+	first, second, fourth := uuid.UUID{15: 1}, uuid.UUID{15: 2}, uuid.UUID{15: 3}
 	failed := uuid.New()
 	reservedQueued, reservedRunning := uuid.New(), uuid.New()
 	fixture, drain := newArtifactCleanupDrainFixture(
@@ -103,8 +129,8 @@ func TestSourceAnalysisArtifactCleanupDrainSkipsReservedAndFailedArtifacts(t *te
 	if admitted != 2 || len(fixture.admissions) != 1 || len(fixture.admissions[0]) != 2 || fixture.admissions[0][0] != first || fixture.admissions[0][1] != second {
 		t.Fatalf("first drain admitted %v (%d artifacts), want %s and %s", fixture.admissions, admitted, first, second)
 	}
-	if fixture.listLimit != sourceAnalysisArtifactCleanupDrainScan {
-		t.Fatalf("candidate limit=%d, want %d", fixture.listLimit, sourceAnalysisArtifactCleanupDrainScan)
+	if fixture.listLimit != SourceAnalysisArtifactCleanupDrainBatch {
+		t.Fatalf("candidate limit=%d, want %d", fixture.listLimit, SourceAnalysisArtifactCleanupDrainBatch)
 	}
 
 	// A second pass must not select artifacts already reserved by the queued
@@ -175,11 +201,13 @@ func TestSourceAnalysisArtifactCleanupDrainIsBoundedAndFailsClosed(t *testing.T)
 
 func TestSourceAnalysisArtifactCleanupRecoverAtStartup(t *testing.T) {
 	candidates := make([]persistence.SourceAnalysisArtifactCleanupCandidate, 0, SourceAnalysisArtifactCleanupDrainBatch+1)
-	for range SourceAnalysisArtifactCleanupDrainBatch + 1 {
-		candidates = append(candidates, eligibleCleanupCandidate(uuid.New()))
+	for index := range SourceAnalysisArtifactCleanupDrainBatch + 1 {
+		var id uuid.UUID
+		binary.BigEndian.PutUint64(id[8:], uint64(index+1))
+		candidates = append(candidates, eligibleCleanupCandidate(id))
 	}
 	candidates = append(candidates, persistence.SourceAnalysisArtifactCleanupCandidate{
-		ArtifactID: uuid.New(), State: persistence.SourceAnalysisArtifactCleanupFailed,
+		ArtifactID: uuid.UUID{0: 1}, State: persistence.SourceAnalysisArtifactCleanupFailed,
 	})
 	fixture, drain := newArtifactCleanupDrainFixture(candidates, nil)
 	count, err := drain.RecoverAtStartup(context.Background())
@@ -188,6 +216,63 @@ func TestSourceAnalysisArtifactCleanupRecoverAtStartup(t *testing.T) {
 	}
 	if len(fixture.admissions) != 2 || len(fixture.admissions[0]) != SourceAnalysisArtifactCleanupDrainBatch || len(fixture.admissions[1]) != 1 {
 		t.Fatalf("unexpected recovery admissions: %v", fixture.admissions)
+	}
+}
+
+func TestSourceAnalysisArtifactCleanupAdvancesPastBlockedPrefix(t *testing.T) {
+	for _, name := range []string{"reserved at listing", "raced at admission"} {
+		t.Run(name, func(t *testing.T) {
+			batch := SourceAnalysisArtifactCleanupDrainBatch
+			candidates := make([]persistence.SourceAnalysisArtifactCleanupCandidate, 0, batch+1)
+			prefix := make([]uuid.UUID, 0, batch)
+			for index := 1; index <= batch+1; index++ {
+				var id uuid.UUID
+				binary.BigEndian.PutUint64(id[8:], uint64(index))
+				candidates = append(candidates, eligibleCleanupCandidate(id))
+				if index <= batch {
+					prefix = append(prefix, id)
+				}
+			}
+			want := candidates[batch].ArtifactID
+			newFixture := func() (*artifactCleanupDrainFixture, *SourceAnalysisArtifactCleanupDrain) {
+				fixture, drain := newArtifactCleanupDrainFixture(candidates, nil)
+				if name == "reserved at listing" {
+					// The listing still sees a prefix reserved in the service's
+					// earlier snapshot, for example after those operations settle.
+					fixture.operations = []persistence.Operation{queuedCleanupOperation(t, prefix...)}
+				} else {
+					fixture.blockedAtAdmission = make(map[uuid.UUID]bool, len(prefix))
+					for _, id := range prefix {
+						fixture.blockedAtAdmission[id] = true
+					}
+				}
+				return fixture, drain
+			}
+
+			fixture, drain := newFixture()
+			if count, err := drain.RecoverAtStartup(t.Context()); count != 1 || err != nil {
+				t.Fatalf("recover past blocked prefix: admitted %d, err=%v", count, err)
+			}
+			if len(fixture.admissions) != 1 || !slices.Equal(fixture.admissions[0], []uuid.UUID{want}) {
+				t.Fatalf("startup admitted %v, want only %s", fixture.admissions, want)
+			}
+
+			fixture, drain = newFixture()
+			if count, err := drain.Drain(t.Context()); count != 0 || err != nil {
+				t.Fatalf("first pass over blocked prefix: admitted %d, err=%v", count, err)
+			}
+			if count, err := drain.Drain(t.Context()); count != 1 || err != nil {
+				t.Fatalf("second pass after blocked prefix: admitted %d, err=%v", count, err)
+			}
+			if len(fixture.admissions) != 1 || !slices.Equal(fixture.admissions[0], []uuid.UUID{want}) {
+				t.Fatalf("passes admitted %v, want only %s", fixture.admissions, want)
+			}
+			fixture.operations = fixture.operations[len(fixture.operations)-1:] // the newly admitted tail
+			fixture.blockedAtAdmission = nil
+			if count, err := drain.Drain(t.Context()); count != batch || err != nil {
+				t.Fatalf("wrap after earlier blockers clear: admitted %d, err=%v", count, err)
+			}
+		})
 	}
 }
 

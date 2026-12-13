@@ -519,6 +519,13 @@ func Run(ctx context.Context, config Config) error {
 	if err := matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("dispatch pending incoming matching reconciliations: %w", err)
 	}
+	workspaceSweeper := service.NewPublicationWorkspaceSweeper(setupManagerRepository, logger)
+	retiredWorkspaceSweeper := service.NewRetiredPublicationStagingSweeper(setupManagerRepository)
+	sweepPublicationWorkspaces := func(ctx context.Context) {
+		runPublicationWorkspaceCleanupPass(ctx, logger, workspaceSweeper.Sweep, "workspace_cleanup_failed")
+		runPublicationWorkspaceCleanupPass(ctx, logger, retiredWorkspaceSweeper.Sweep, "retired_workspace_cleanup_failed")
+	}
+	sweepPublicationWorkspaces(ctx)
 	started = time.Now()
 	if err := publicationExecutor.SweepPublicationStaging(ctx); err != nil {
 		logger.WarnContext(ctx, "recover publication staging at startup", "stage", "cleaning_up",
@@ -593,6 +600,23 @@ func Run(ctx context.Context, config Config) error {
 			publicationUpdateErr))
 	}
 	handoffContext, stopHandoff := context.WithCancel(ctx)
+	workspaceCleanupDone := make(chan struct{})
+	defer func() {
+		stopHandoff()
+		<-workspaceCleanupDone
+	}()
+	go func() {
+		defer close(workspaceCleanupDone)
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		runPublicationWorkspaceCleanup(handoffContext, ticker.C, func(ctx context.Context) {
+			sweepPublicationWorkspaces(ctx)
+			runPublicationWorkspaceCleanupPass(ctx, logger, func(ctx context.Context) error {
+				_, err := artifactCleanupDrain.Drain(ctx)
+				return err
+			}, "artifact_cleanup_failed")
+		})
+	}()
 	toolsRecoveryDone := make(chan struct{})
 	defer func() {
 		stopHandoff()

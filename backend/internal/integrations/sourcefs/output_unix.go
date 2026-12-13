@@ -5,6 +5,7 @@ package sourcefs
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -66,7 +67,18 @@ type unixOutputDir struct {
 	closed bool
 }
 
-func (d *unixOutputDir) ReadDir(ctx context.Context) (_ []Entry, resultErr error) {
+func (d *unixOutputDir) ReadDir(ctx context.Context) ([]Entry, error) {
+	return d.readDir(ctx, -1)
+}
+
+func (d *unixOutputDir) ReadDirLimit(ctx context.Context, limit int) ([]Entry, error) {
+	if limit <= 0 {
+		return nil, ErrInvalidPath
+	}
+	return d.readDir(ctx, limit)
+}
+
+func (d *unixOutputDir) readDir(ctx context.Context, limit int) (_ []Entry, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -82,8 +94,8 @@ func (d *unixOutputDir) ReadDir(ctx context.Context) (_ []Entry, resultErr error
 	}
 	file := os.NewFile(uintptr(fd), "sourcefs-output-enumeration")
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
-	items, err := file.ReadDir(-1)
-	if err != nil {
+	items, err := file.ReadDir(limit)
+	if err != nil && (limit <= 0 || !errors.Is(err, io.EOF)) {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {

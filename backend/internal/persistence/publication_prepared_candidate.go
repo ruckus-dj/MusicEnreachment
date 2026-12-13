@@ -305,7 +305,8 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 			RootPath:     candidate.OutputPath,
 			RelativePath: path.Join("analysis", ".publication-staging", candidate.DirectoryName),
 		}
-		if err := lockPublicationWorkspaceCustody(ctx, tx, guard, PublicationWorkspacePrepared, workspace); err != nil {
+		if err := retainPublicationWorkspacePayload(ctx, tx, guard, PublicationWorkspacePrepared, workspace,
+			candidate.FileName, candidate.Result.InstalledOwnership.Identity); err != nil {
 			return err
 		}
 		inserted, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: guard.OperationID}, nil)

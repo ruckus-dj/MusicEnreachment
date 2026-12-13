@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -131,12 +132,28 @@ func verifyWindowsOutputHandle(h windows.Handle, directory bool) (windows.Handle
 
 type windowsOutputDir struct {
 	mu           sync.Mutex
+	readMu       sync.Mutex
 	handle       windows.Handle
 	closed, root bool
 	path         string
 }
 
 func (d *windowsOutputDir) ReadDir(ctx context.Context) ([]Entry, error) {
+	return d.readDir(ctx, -1)
+}
+
+func (d *windowsOutputDir) ReadDirLimit(ctx context.Context, limit int) ([]Entry, error) {
+	if limit <= 0 {
+		return nil, ErrInvalidPath
+	}
+	return d.readDir(ctx, limit)
+}
+
+func (d *windowsOutputDir) readDir(ctx context.Context, limit int) ([]Entry, error) {
+	// Duplicated handles share a directory cursor, so serialize enumeration
+	// through this capability even though each call restarts the cursor.
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -145,7 +162,10 @@ func (d *windowsOutputDir) ReadDir(ctx context.Context) ([]Entry, error) {
 		return nil, err
 	}
 	reader := &windowsDirectory{handle: handle, first: true}
-	entries, readErr := reader.ReadDir(ctx, -1)
+	entries, readErr := reader.readDirEntries(ctx, limit, false)
+	if limit > 0 && errors.Is(readErr, io.EOF) {
+		readErr = nil
+	}
 	return entries, errors.Join(readErr, reader.Close())
 }
 

@@ -159,6 +159,9 @@ func (repository *SetupManagerRepository) WithOutputAdmissionSession(ctx context
 		}
 	}()
 	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock_shared($1, $2)", toolsCoordinationNamespace, outputAdmissionGateKey); err != nil {
+		// The server may have acquired the session lock before the error or
+		// cancelled reply reached us. Never return that connection to the pool.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		return fmt.Errorf("acquire output admission session gate: %w", err)
 	}
 	locked = true
@@ -175,39 +178,69 @@ func (repository *SetupManagerRepository) AdmitSourceAnalysisArtifactCleanupWith
 	argsFactory func(uuid.UUID) river.JobArgs,
 	options *river.InsertOpts,
 ) (*Operation, error) {
+	operation, _, err := repository.admitSourceAnalysisArtifactCleanup(ctx, artifactIDs, client, argsFactory, options, false)
+	return operation, err
+}
+
+// AdmitAutomaticSourceAnalysisArtifactCleanup rechecks the supplied IDs under
+// the admission gate. Only still-eligible IDs are committed to the snapshot;
+// unlike manual admission, a lost race is not an error and failed items cannot
+// be retried.
+func (repository *SetupManagerRepository) AdmitAutomaticSourceAnalysisArtifactCleanup(
+	ctx context.Context,
+	artifactIDs []uuid.UUID,
+	client RiverInserter,
+	argsFactory func(uuid.UUID) river.JobArgs,
+) (int, error) {
+	_, admitted, err := repository.admitSourceAnalysisArtifactCleanup(ctx, artifactIDs, client, argsFactory, nil, true)
+	return admitted, err
+}
+
+func (repository *SetupManagerRepository) admitSourceAnalysisArtifactCleanup(
+	ctx context.Context,
+	artifactIDs []uuid.UUID,
+	client RiverInserter,
+	argsFactory func(uuid.UUID) river.JobArgs,
+	options *river.InsertOpts,
+	automatic bool,
+) (*Operation, int, error) {
 	ids, err := strictArtifactIDs(artifactIDs)
 	if err != nil {
-		return nil, fmt.Errorf("admit source analysis artifact cleanup: %w", err)
+		return nil, 0, fmt.Errorf("admit source analysis artifact cleanup: %w", err)
 	}
 	if client == nil {
-		return nil, fmt.Errorf("admit source analysis artifact cleanup: River client is required")
+		return nil, 0, fmt.Errorf("admit source analysis artifact cleanup: River client is required")
 	}
 	if argsFactory == nil {
-		return nil, fmt.Errorf("admit source analysis artifact cleanup: cleanup River job arguments are required")
+		return nil, 0, fmt.Errorf("admit source analysis artifact cleanup: cleanup River job arguments are required")
 	}
 	operation := &Operation{ID: uuid.New(), Kind: SourceAnalysisArtifactCleanupOperationKind, State: "queued", Stage: "queued", Attempt: 1}
-	snapshot, err := json.Marshal(SourceAnalysisArtifactCleanupSnapshot{ArtifactIDs: ids})
-	if err != nil {
-		return nil, fmt.Errorf("marshal cleanup snapshot: %w", err)
-	}
-	operation.InputSnapshot = snapshot
 	insertOptions := &river.InsertOpts{MaxAttempts: 1}
 	if options != nil {
 		copyOptions := *options
 		copyOptions.MaxAttempts = 1
 		insertOptions = &copyOptions
 	}
+	admitted := 0
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		eligible, err := eligibleCleanupArtifactIDs(ctx, tx.Tx, ids)
+		eligible, err := selectEligibleCleanupArtifactIDs(ctx, tx.Tx, ids, automatic)
 		if err != nil {
 			return err
 		}
-		if len(eligible) != len(ids) {
+		if !automatic && len(eligible) != len(ids) {
 			return fmt.Errorf("selected cleanup artifact set is no longer fully eligible")
 		}
+		if len(eligible) == 0 {
+			return nil
+		}
+		snapshot, err := json.Marshal(SourceAnalysisArtifactCleanupSnapshot{ArtifactIDs: eligible})
+		if err != nil {
+			return fmt.Errorf("marshal cleanup snapshot: %w", err)
+		}
+		operation.InputSnapshot = snapshot
 		args := argsFactory(operation.ID)
 		if args == nil || args.Kind() != SourceAnalysisArtifactCleanupJobKind {
 			return fmt.Errorf("admit source analysis artifact cleanup: cleanup River job arguments are required")
@@ -227,12 +260,16 @@ func (repository *SetupManagerRepository) AdmitSourceAnalysisArtifactCleanupWith
 		if err != nil {
 			return fmt.Errorf("insert cleanup operation: %w", err)
 		}
+		admitted = len(eligible)
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return operation, nil
+	if admitted == 0 {
+		return nil, 0, nil
+	}
+	return operation, admitted, nil
 }
 
 func validateCleanupJobArgs(args river.JobArgs, operationID uuid.UUID) error {
@@ -386,14 +423,20 @@ func finishCleanupOperationFromOutcomes(ctx context.Context, tx *sql.Tx, fence S
 // relative to its source root. AdmitSourceAnalysisArtifactCleanup rechecks the
 // complete selected set under the output gate before committing it.
 func (repository *SetupManagerRepository) ListSourceAnalysisArtifactCleanupCandidates(ctx context.Context, limit int) ([]SourceAnalysisArtifactCleanupCandidate, error) {
-	return repository.listSourceAnalysisArtifactCleanupCandidates(ctx, limit, false)
+	return repository.listSourceAnalysisArtifactCleanupCandidates(ctx, uuid.Nil, limit, false)
 }
 
 func (repository *SetupManagerRepository) ListAutomaticSourceAnalysisArtifactCleanupCandidates(ctx context.Context, limit int) ([]SourceAnalysisArtifactCleanupCandidate, error) {
-	return repository.listSourceAnalysisArtifactCleanupCandidates(ctx, limit, true)
+	return repository.ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx, uuid.Nil, limit)
 }
 
-func (repository *SetupManagerRepository) listSourceAnalysisArtifactCleanupCandidates(ctx context.Context, limit int, automatic bool) ([]SourceAnalysisArtifactCleanupCandidate, error) {
+// ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter returns a bounded
+// UUID-ordered page; a zero cursor starts at the beginning.
+func (repository *SetupManagerRepository) ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx context.Context, after uuid.UUID, limit int) ([]SourceAnalysisArtifactCleanupCandidate, error) {
+	return repository.listSourceAnalysisArtifactCleanupCandidates(ctx, after, limit, true)
+}
+
+func (repository *SetupManagerRepository) listSourceAnalysisArtifactCleanupCandidates(ctx context.Context, after uuid.UUID, limit int, automatic bool) ([]SourceAnalysisArtifactCleanupCandidate, error) {
 	if limit <= 0 || limit > 1000 {
 		return nil, fmt.Errorf("list cleanup candidates: limit must be between 1 and 1000")
 	}
@@ -416,7 +459,8 @@ func (repository *SetupManagerRepository) listSourceAnalysisArtifactCleanupCandi
 			AND reservation.state IN ('queued','running')
 			AND reservation.input_snapshot->'artifact_ids' @> jsonb_build_array(artifact.id::text)
 		)
-		ORDER BY artifact.id LIMIT ?`, sourcefs.StagedArtifactExtensionPattern, automatic, sourcefs.MaxStagedArtifactExtensionBytes, limit).Scan(ctx, &candidates)
+		AND (NOT ? OR artifact.id > ?::uuid)
+		ORDER BY artifact.id LIMIT ?`, sourcefs.StagedArtifactExtensionPattern, automatic, sourcefs.MaxStagedArtifactExtensionBytes, after != uuid.Nil, after, limit).Scan(ctx, &candidates)
 	if err != nil {
 		return nil, fmt.Errorf("list cleanup candidates: %w", err)
 	}
@@ -715,6 +759,10 @@ func (repository *SetupManagerRepository) ListSourceAnalysisArtifactCleanupItems
 }
 
 func eligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID) ([]uuid.UUID, error) {
+	return selectEligibleCleanupArtifactIDs(ctx, tx, ids, false)
+}
+
+func selectEligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID, automatic bool) ([]uuid.UUID, error) {
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("at least one artifact identifier is required")
 	}
@@ -746,6 +794,7 @@ func eligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID
 	query := `SELECT artifact.id FROM source_analysis_artifact artifact
 		WHERE artifact.id = ANY($1::uuid[])
 		AND artifact.state IN ('cleanup_eligible','cleanup_failed')
+		AND (NOT $2 OR artifact.state='cleanup_eligible')
 		AND NOT EXISTS (SELECT 1 FROM source_analysis_work_artifact_binding binding WHERE binding.artifact_id=artifact.id)
 		AND NOT EXISTS (
 			SELECT 1 FROM operation_source_work_hold hold
@@ -761,7 +810,7 @@ func eligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID
 			AND reservation.input_snapshot->'artifact_ids' @> jsonb_build_array(artifact.id::text)
 		)
 		ORDER BY artifact.id`
-	rows, err = tx.QueryContext(ctx, query, uuidArray(locked))
+	rows, err = tx.QueryContext(ctx, query, uuidArray(locked), automatic)
 	if err != nil {
 		return nil, fmt.Errorf("select eligible cleanup artifacts: %w", err)
 	}

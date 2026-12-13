@@ -75,12 +75,13 @@ func (executor *PublicationExecutor) allocateSimplePublicationStaging(
 
 func createRegisteredSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string, registration publicationWorkspaceRegistration) (_ *simplePublicationStaging, resultErr error) {
 	workspaceName := registration.name()
-	if !validSimplePublicationStagingName(workspaceName) {
+	workspaceID := registration.workspace.ID
+	if workspaceID == uuid.Nil || workspaceName != simplePublicationStagingPrefix+workspaceID.String() {
 		return nil, errors.New("invalid publication delivery staging directory name")
 	}
 	work, err := pinSimplePublicationStagingParent(ctx, root, outputRoot, targetRelative, simplePublicationStagingLocator{
 		DirectoryName: workspaceName,
-		LeaseToken:    uuid.New(),
+		LeaseToken:    workspaceID,
 	})
 	if err != nil {
 		return nil, err

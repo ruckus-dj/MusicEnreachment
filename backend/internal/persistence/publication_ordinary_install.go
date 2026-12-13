@@ -210,7 +210,8 @@ func (record *ordinaryPublicationInstallRecord) admit(
 		RootPath:     receipt.OutputRoot,
 		RelativePath: path.Join(path.Dir(receipt.Result.Observation.RelativePath), ".publication-delivery-"+receipt.StagingName),
 	}
-	if err := lockPublicationWorkspaceCustody(ctx, tx, guard, PublicationWorkspaceOrdinary, workspace); err != nil {
+	if err := retainPublicationWorkspacePayload(ctx, tx, guard, PublicationWorkspaceOrdinary, workspace,
+		path.Base(receipt.Result.Observation.RelativePath), receipt.Result.InstalledOwnership.Identity); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO publication_ordinary_install_permit

@@ -99,6 +99,13 @@ type OutputDirectoryReader interface {
 	ReadDir(context.Context) ([]Entry, error)
 }
 
+// OutputDirectoryLimitedReader reads the first entries of a pinned output
+// directory without scanning the remainder. The limit must be positive.
+// Each call starts at the beginning; a short result indicates exhaustion.
+type OutputDirectoryLimitedReader interface {
+	ReadDirLimit(ctx context.Context, limit int) ([]Entry, error)
+}
+
 // OutputMutation is an optional capability implemented only by native output
 // directories that support handle-relative, no-replace publication operations.
 // Keeping it separate avoids requiring test doubles and wrapped capabilities to

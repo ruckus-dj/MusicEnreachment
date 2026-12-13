@@ -290,6 +290,10 @@ func (d *windowsDirectory) Stat(ctx context.Context) (fs.FileInfo, error) {
 }
 
 func (d *windowsDirectory) ReadDir(ctx context.Context, n int) ([]Entry, error) {
+	return d.readDirEntries(ctx, n, true)
+}
+
+func (d *windowsDirectory) readDirEntries(ctx context.Context, n int, keepPending bool) ([]Entry, error) {
 	if n < 0 {
 		n = 0
 	}
@@ -334,7 +338,13 @@ func (d *windowsDirectory) ReadDir(ctx context.Context, n int) ([]Entry, error) 
 				return e
 			}
 			d.first = false
-			records, parseErr := parseWindowsDirectoryEntries(buf)
+			parseLimit := 0
+			if n > 0 && !keepPending {
+				// A one-shot output read closes this handle rather than
+				// returning to consume the remainder of the native batch.
+				parseLimit = n - len(entries)
+			}
+			records, parseErr := parseWindowsDirectoryEntries(buf, parseLimit)
 			if parseErr != nil {
 				return parseErr
 			}
@@ -366,7 +376,7 @@ func (d *windowsDirectory) ReadDir(ctx context.Context, n int) ([]Entry, error) 
 	return entries, nil
 }
 
-func parseWindowsDirectoryEntries(buf []byte) ([]Entry, error) {
+func parseWindowsDirectoryEntries(buf []byte, limit int) ([]Entry, error) {
 	const nameOffset = 68 // FILE_FULL_DIR_INFO.FileName
 	var entries []Entry
 	for off := 0; ; {
@@ -397,6 +407,9 @@ func parseWindowsDirectoryEntries(buf []byte) ([]Entry, error) {
 				kind = KindRegular
 			}
 			entries = append(entries, Entry{Name: name, Kind: kind})
+			if limit > 0 && len(entries) >= limit {
+				return entries, nil
+			}
 		}
 		if next == 0 {
 			return entries, nil

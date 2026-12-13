@@ -18,27 +18,57 @@ import (
 
 type retiredPublicationStagingStore interface {
 	publicationStagingStore
-	ListRetiredPublicationStaging(context.Context) ([]persistence.RetiredPublicationStaging, error)
+	ListRetiredPublicationStagingPage(context.Context, *persistence.RetiredPublicationStagingCursor) ([]persistence.RetiredPublicationStaging, error)
 	FinishRetiredPublicationStaging(context.Context, uuid.UUID) error
 }
 
-func sweepRetiredPublicationStaging(ctx context.Context, repository publicationExecutorRepository) error {
-	store, ok := repository.(retiredPublicationStagingStore)
-	if !ok {
-		return nil
+// RetiredPublicationStagingSweeper revisits prepared-file evidence left by
+// committed output resets. Its owner runs startup and scheduled passes serially.
+type RetiredPublicationStagingSweeper struct {
+	store  retiredPublicationStagingStore
+	cursor *persistence.RetiredPublicationStagingCursor
+}
+
+func NewRetiredPublicationStagingSweeper(repository *persistence.SetupManagerRepository) *RetiredPublicationStagingSweeper {
+	return &RetiredPublicationStagingSweeper{store: repository}
+}
+
+// Sweep attempts at most one page, advancing past blocked journals and
+// returning to the beginning after reaching the end.
+func (sweeper *RetiredPublicationStagingSweeper) Sweep(ctx context.Context) error {
+	return sweeper.sweep(ctx, sweepRetiredPublicationStagingBatch)
+}
+
+func (sweeper *RetiredPublicationStagingSweeper) sweep(
+	ctx context.Context,
+	cleanBatch func(context.Context, publicationStagingStore, persistence.RetiredPublicationStaging) (bool, error),
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	retired, err := store.ListRetiredPublicationStaging(ctx)
+	retired, err := sweeper.store.ListRetiredPublicationStagingPage(ctx, sweeper.cursor)
 	if err != nil {
 		return err
 	}
+	var resultErr error
 	for _, batch := range retired {
-		finished, sweepErr := sweepRetiredPublicationStagingBatch(ctx, store, batch)
-		if sweepErr == nil && finished {
-			sweepErr = store.FinishRetiredPublicationStaging(ctx, batch.Token)
+		if err := ctx.Err(); err != nil {
+			return errors.Join(resultErr, err)
 		}
-		err = errors.Join(err, sweepErr)
+		sweeper.cursor = &persistence.RetiredPublicationStagingCursor{CreatedAt: batch.CreatedAt, Token: batch.Token}
+		finished, sweepErr := cleanBatch(ctx, sweeper.store, batch)
+		if sweepErr == nil && finished {
+			sweepErr = sweeper.store.FinishRetiredPublicationStaging(ctx, batch.Token)
+		}
+		resultErr = errors.Join(resultErr, sweepErr)
+		if err := ctx.Err(); err != nil {
+			return errors.Join(resultErr, err)
+		}
 	}
-	return err
+	if len(retired) < persistence.RetiredPublicationStagingPageSize {
+		sweeper.cursor = nil
+	}
+	return resultErr
 }
 
 func sweepRetiredPublicationStagingBatch(
@@ -50,9 +80,6 @@ func sweepRetiredPublicationStagingBatch(
 		return false, errors.New("retired publication staging root is invalid")
 	}
 	root, err := sourcefs.NewOutputOpener().OpenRoot(ctx, batch.OldRoot)
-	if errors.Is(err, fs.ErrNotExist) {
-		return true, nil
-	}
 	if err != nil {
 		return false, err
 	}

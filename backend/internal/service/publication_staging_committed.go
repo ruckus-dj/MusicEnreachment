@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"path"
 	"path/filepath"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// sweepCommittedPublication cleans the already-open private directory after
-// settlement. It never uses the destination as cleanup proof.
+// sweepCommittedPublication requests cleanup after settlement. It never uses
+// the destination as cleanup proof.
 func (work *publicationStagingCandidate) sweepCommittedPublication(ctx context.Context, store publicationStagingStore) error {
 	return work.sweepSettledPublication(ctx, store, "", persistence.PublicationFileIdentity{})
 }
@@ -23,6 +25,31 @@ func (work *publicationStagingCandidate) sweepSettledPublication(
 	unusedCandidate string,
 	expected persistence.PublicationFileIdentity,
 ) (resultErr error) {
+	if repository, ok := store.(publicationWorkspaceCleanupRepository); ok {
+		// The caller has released the install lease. Close this directory
+		// handle too so Windows can finish removing it before row retirement.
+		if err := work.dir.Close(); err != nil {
+			return err
+		}
+		id, err := uuid.Parse(work.name)
+		if err != nil {
+			return err
+		}
+		workspace := persistence.PublicationWorkspace{
+			ID:           id,
+			RootPath:     filepath.Dir(filepath.Dir(work.staging.absolute)),
+			RelativePath: path.Join(publicationStagingTechnicalDir, publicationStagingDir, work.name),
+		}
+		// If River, a receipt, or another cleanup still owns the row, leave
+		// it for the scheduled janitor. Never fall back to unjournaled unlink.
+		_, err = repository.WithPublicationWorkspaceCleanup(ctx, workspace, func(
+			ctx context.Context, row persistence.PublicationWorkspaceCleanupRow, journal persistence.PublicationWorkspaceCleanupJournal,
+		) error {
+			return cleanRegisteredPublicationWorkspace(ctx, row, journal, sourcefs.NewOutputOpener())
+		})
+		return err
+	}
+	// In-memory staging fixtures have no durable registration to fence.
 	if err := work.verify(ctx); err != nil {
 		return err
 	}

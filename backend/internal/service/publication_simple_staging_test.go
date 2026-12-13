@@ -23,6 +23,9 @@ func TestSimplePublicationStagingCreatesVersionedLeaseMarker(t *testing.T) {
 	t.Parallel()
 	_, _, work := makeSimpleStagingTestWork(t)
 	marker := filepath.Join(work.absolute, publicationStagingWriterLock)
+	if simplePublicationStagingPrefix+work.locator.LeaseToken.String() != filepath.Base(work.absolute) {
+		t.Fatal("lease token does not match the registered workspace ID")
+	}
 	info, err := os.Stat(marker)
 	if err != nil || !work.locator.LeaseVersion.Matches(info) {
 		t.Fatalf("marker does not match registered version: %v", err)
@@ -321,8 +324,11 @@ func makeSimpleStagingTestWork(t *testing.T) (string, sourcefs.OutputDirectory, 
 		t.Fatal(err)
 	}
 	root := openSimpleStagingTestRoot(t, output)
+	id := uuid.New()
 	registration := publicationWorkspaceRegistration{workspace: persistence.PublicationWorkspace{
-		RelativePath: simplePublicationStagingPrefix + uuid.NewString(),
+		ID:           id,
+		RootPath:     output,
+		RelativePath: "album/" + simplePublicationStagingPrefix + id.String(),
 	}}
 	work, err := createRegisteredSimplePublicationStaging(t.Context(), root, output, simpleStagingTestTarget, registration)
 	if err != nil {

@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"path"
 	"strings"
@@ -140,7 +139,9 @@ func recoverOrdinaryInstall(
 		if err != nil || !settled {
 			return false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
 		}
-		return true, cleanupRecoveredOrdinaryInstall(ctx, work, name, nil)
+		// The receipt's payload evidence remains in the workspace journal.
+		// Release the lease on return; cleanup must not bypass that journal.
+		return true, nil
 	}
 	previous := receipt.PreviousTarget
 	unchanged := previous == nil && errors.Is(targetErr, errSimplePublicationCandidateAbsent) ||
@@ -151,14 +152,5 @@ func recoverOrdinaryInstall(
 	if err := installer.AbortUnstartedOrdinaryPublicationInstall(ctx, guard, receipt.Token); err != nil {
 		return false, err
 	}
-	return false, cleanupRecoveredOrdinaryInstall(ctx, work, name, &want)
-}
-
-func cleanupRecoveredOrdinaryInstall(ctx context.Context, work *simplePublicationStaging, name string, expected *persistence.PublicationFileIdentity) error {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := work.cleanup(cleanupCtx, name, expected); err != nil {
-		return fmt.Errorf("clean resolved publication staging: %w", err)
-	}
-	return nil
+	return false, nil
 }

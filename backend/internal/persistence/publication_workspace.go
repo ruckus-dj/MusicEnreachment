@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -106,26 +109,37 @@ func (repository *SetupManagerRepository) RegisterPublicationWorkspace(
 	return workspace, nil
 }
 
-// lockPublicationWorkspaceCustody binds a new durable write to the workspace
-// registered by this delivery and prevents retirement until it commits.
-func lockPublicationWorkspaceCustody(
+// retainPublicationWorkspacePayload binds a new durable handoff to the exact
+// workspace. Its independent receipt outlives the permit or attempt.
+func retainPublicationWorkspacePayload(
 	ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, kind PublicationWorkspaceKind, workspace PublicationWorkspace,
+	fileName string, identity PublicationFileIdentity,
 ) error {
-	var found int
-	err := tx.NewRaw(`SELECT 1 FROM publication_workspace WHERE `+publicationWorkspaceCustodyPredicate+` FOR SHARE`,
-		publicationWorkspaceCustodyArgs(guard, kind, workspace)...).Scan(ctx, &found)
-	if errors.Is(err, sql.ErrNoRows) {
+	if identity.SizeBytes == nil || identity.MTime == nil {
 		return ErrPublicationAdmissionConflict
 	}
-	if err != nil {
-		return fmt.Errorf("lock publication workspace custody: %w", err)
+	stamp := fileversion.Stamp{SizeBytes: *identity.SizeBytes, MTime: time.UnixMicro(*identity.MTime)}
+	if !stamp.Valid() || !validPublicationWorkspacePayloadLeaf(fileName) || !validSHA256(identity.SHA256) {
+		return ErrPublicationAdmissionConflict
 	}
-	return nil
+	args := append([]any{fileName, stamp.SizeBytes, fileversion.NormalizeMTime(stamp.MTime), identity.SHA256},
+		publicationWorkspaceCustodyArgs(guard, kind, workspace)...)
+	result, err := tx.ExecContext(ctx, `UPDATE publication_workspace
+		SET payload_file_name=?,payload_size_bytes=?,payload_mtime=?,payload_sha256=?
+		WHERE payload_file_name IS NULL AND `+publicationWorkspaceCustodyPredicate, args...)
+	if err != nil {
+		return fmt.Errorf("retain publication workspace payload: %w", err)
+	}
+	return publicationWorkspaceRequireChange(result, "retain publication workspace payload")
+}
+
+func validPublicationWorkspacePayloadLeaf(name string) bool {
+	return validPublicationCandidateLeaf(name) && !strings.EqualFold(name, ".writer") && !strings.ContainsRune(name, ':')
 }
 
 const publicationWorkspaceCustodyPredicate = `id=? AND root_path=? AND relative_path=? AND kind=?
 	AND operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=?
-	AND claim_uuid=? AND epoch=? AND position_id=? AND candidate_generation=?`
+	AND claim_uuid=? AND epoch=? AND position_id=? AND candidate_generation=? AND cleanup_phase='pending'`
 
 func publicationWorkspaceCustodyArgs(guard PublicationDeliveryGuard, kind PublicationWorkspaceKind, workspace PublicationWorkspace) []any {
 	return []any{workspace.ID, workspace.RootPath, workspace.RelativePath, kind,
@@ -133,11 +147,13 @@ func publicationWorkspaceCustodyArgs(guard PublicationDeliveryGuard, kind Public
 		guard.ClaimUUID, guard.Epoch, guard.ExpectedPositionID, guard.CandidateGeneration}
 }
 
-// RetirePublicationWorkspace removes a live registration after the caller
-// has established safe absence and finished all work on it. It is idempotent.
+// RetirePublicationWorkspace closes a bootstrap-only registration after the
+// allocating delivery establishes safe absence. It cannot consume a payload
+// receipt or an in-progress janitor row.
 func (repository *SetupManagerRepository) RetirePublicationWorkspace(ctx context.Context, workspace PublicationWorkspace) error {
-	if _, err := repository.db.ExecContext(ctx, `DELETE FROM publication_workspace WHERE id=? AND root_path=? AND relative_path=?`,
-		workspace.ID, workspace.RootPath, workspace.RelativePath); err != nil {
+	if _, err := repository.db.ExecContext(ctx, `DELETE FROM publication_workspace WHERE id=? AND root_path=? AND relative_path=?
+		AND cleanup_phase='pending' AND payload_file_name IS NULL AND pg_try_advisory_xact_lock(?)`,
+		workspace.ID, workspace.RootPath, workspace.RelativePath, publicationWorkspaceCleanupLockKey(workspace.ID)); err != nil {
 		return fmt.Errorf("retire publication workspace: %w", err)
 	}
 	return nil

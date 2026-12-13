@@ -17,6 +17,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	integrationtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -347,6 +348,7 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err != nil || len(firstOutput.Tags["COMMENT"]) != 1 || firstOutput.Tags["COMMENT"][0] != "current on retry" {
 			t.Fatalf("native before-move recovery output = %#v, %v", firstOutput.Tags, err)
 		}
+		testSettledOrdinaryWorkspaceCleanupReplay(t, ctx, db, manager, beforeMoveJobID)
 
 		updateComment("after-move recovery")
 		afterMoveAttempt, afterMoveJobID := admitRepublish()
@@ -631,6 +633,68 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatalf("writer calls after completed redelivery = %d, want 5", writer.calls)
 		}
 	}})
+}
+
+type interruptedWorkspaceRetirement struct {
+	persistence.PublicationWorkspaceCleanupJournal
+	failure error
+}
+
+func (journal interruptedWorkspaceRetirement) Retire(context.Context) error { return journal.failure }
+
+func testSettledOrdinaryWorkspaceCleanupReplay(
+	t *testing.T, ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, riverJobID int64,
+) {
+	t.Helper()
+	var workspace persistence.PublicationWorkspace
+	// The simulated pre-move interruption can leave an earlier bootstrap row.
+	// Select the workspace that reached the durable install permit.
+	if err := db.NewRaw(`SELECT id,root_path,relative_path FROM publication_workspace
+		WHERE river_job_id=? AND kind='ordinary' AND payload_file_name IS NOT NULL`, riverJobID).
+		Scan(ctx, &workspace); err != nil {
+		t.Fatal(err)
+	}
+	staging := filepath.Join(workspace.RootPath, filepath.FromSlash(workspace.RelativePath))
+	marker, err := os.ReadFile(filepath.Join(staging, publicationStagingWriterLock))
+	if err != nil || string(marker) != workspace.ID.String() {
+		t.Fatalf("settled workspace marker = %q, %v; want registration id", marker, err)
+	}
+	cleanup := func(
+		ctx context.Context, row persistence.PublicationWorkspaceCleanupRow, journal persistence.PublicationWorkspaceCleanupJournal,
+	) error {
+		return cleanRegisteredPublicationWorkspace(ctx, row, journal, sourcefs.NewOutputOpener())
+	}
+	if invoked, err := manager.WithPublicationWorkspaceCleanup(ctx, workspace, cleanup); err != nil || invoked {
+		t.Fatalf("running delivery permitted cleanup: invoked=%t, err=%v", invoked, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, riverJobID); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := errors.New("stop after native removal, before retirement")
+	invoked, err := manager.WithPublicationWorkspaceCleanup(ctx, workspace, func(
+		ctx context.Context, row persistence.PublicationWorkspaceCleanupRow, journal persistence.PublicationWorkspaceCleanupJournal,
+	) error {
+		return cleanup(ctx, row, interruptedWorkspaceRetirement{PublicationWorkspaceCleanupJournal: journal, failure: interrupted})
+	})
+	if !invoked || !errors.Is(err, interrupted) {
+		t.Fatalf("interrupted cleanup = invoked %t, %v", invoked, err)
+	}
+	var phase string
+	if err := db.NewRaw(`SELECT cleanup_phase FROM publication_workspace WHERE id=?`, workspace.ID).
+		Scan(ctx, &phase); err != nil || phase != "marker_unlink" {
+		t.Fatalf("durable phase after unlink = %q, %v; want marker_unlink", phase, err)
+	}
+	if _, err := os.Stat(staging); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("native cleanup before interrupted retirement = %v; want absent", err)
+	}
+	if err := NewPublicationWorkspaceSweeper(manager, nil).Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var retained bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_workspace WHERE id=?)`, workspace.ID).
+		Scan(ctx, &retained); err != nil || retained {
+		t.Fatalf("registration after cleanup replay = retained %t, %v; want retired", retained, err)
+	}
 }
 
 type countingPublicationMetadataWriter struct {

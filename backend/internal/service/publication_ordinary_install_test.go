@@ -204,9 +204,9 @@ func TestRecoverOrdinaryInstallRequiresExactRootAndPermit(t *testing.T) {
 		!installer.aborted || installer.finished {
 		t.Fatalf("proven unstarted permit could not be aborted: settled=%v, err=%v, installer=%+v", settled, err, installer)
 	}
-	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("proven unstarted candidate was not removed: %v", err)
-	}
+	// Recovery releases the lease but does not unlink outside the janitor's
+	// durable phases. The proven candidate remains available for cleanup.
+	assertOrdinaryVersionTestBytes(t, private, "candidate")
 }
 
 func writeOrdinaryVersionTestFile(t *testing.T, path, content string, stamp time.Time) {

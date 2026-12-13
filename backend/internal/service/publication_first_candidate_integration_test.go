@@ -546,8 +546,14 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 		}
 
 		// Model a remount by replacing the tree while preserving the configured
-		// path, staged bytes, size and observed modification time.
+		// path, staged bytes, size and observed modification time. The new
+		// writer marker does not inherit cleanup authority from the receipt.
 		original, err := os.Stat(candidatePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		markerPath := filepath.Join(filepath.Dir(candidatePath), publicationStagingWriterLock)
+		originalMarker, err := os.Stat(markerPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -558,7 +564,14 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 		if err := os.MkdirAll(filepath.Dir(candidatePath), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(filepath.Dir(candidatePath), publicationStagingWriterLock), nil, 0o600); err != nil {
+		if err := os.WriteFile(markerPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		replacementTime := originalMarker.ModTime().Add(-time.Hour)
+		if err := os.Chtimes(markerPath, replacementTime, replacementTime); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(filepath.Dir(filepath.Dir(candidatePath)), publicationStagingQuotaLock), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(candidatePath, candidateBytes, 0o600); err != nil {
@@ -572,6 +585,10 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 			t.Fatalf("replacement candidate does not match the recorded version: %v", err)
 		}
 
+		if _, err := fixture.db.ExecContext(fixture.ctx,
+			`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, fixture.riverJobID); err != nil {
+			t.Fatal(err)
+		}
 		installJobID := fixture.startInstall(t, 1)
 		restarted := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
 		if err := restarted.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 1); err != nil {
@@ -588,10 +605,57 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 		if err != nil || !bytes.Equal(installed, candidateBytes) {
 			t.Fatalf("installed bytes after restart = %d, %v; want %d", len(installed), err, len(candidateBytes))
 		}
-		stageDir := fixture.stagingDirectory(t, attempt)
-		if _, err := os.Stat(stageDir); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("staging directory after committed install = %v, want removed", err)
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("installed candidate is not authority to delete the replacement marker: %v", err)
 		}
+		sweeper := NewPublicationWorkspaceSweeper(fixture.manager, nil)
+		if err := sweeper.Sweep(fixture.ctx); publicationWorkspaceCleanupReason(err) != "unknown_contents" {
+			t.Fatalf("sweep remounted workspace = %v, want a mismatched-marker refusal", err)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("sweep removed the replacement marker: %v", err)
+		}
+		var phase string
+		if err := fixture.db.NewRaw(`SELECT cleanup_phase FROM publication_workspace WHERE id=?`, receipt.DirectoryName).
+			Scan(fixture.ctx, &phase); err != nil || phase != "pending" {
+			t.Fatalf("remounted workspace cleanup phase = %q, %v; want pending", phase, err)
+		}
+	})
+}
+
+func TestCommittedPreparedPublicationDefersCleanupUntilPreparationJobCompletes(t *testing.T) {
+	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+		executor := fixture.newExecutor(publication.NewCoordinator(), audioDeliveryTestCommands{}, uuid.New())
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatal(err)
+		}
+		attempt := fixture.readAttempt(t)
+		installJobID := fixture.startInstall(t, 1)
+		if err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 1); err != nil {
+			t.Fatal(err)
+		}
+		fixture.assertCurrent(t, attempt)
+		staged := fixture.stagingDirectory(t, attempt)
+		if _, err := os.Stat(filepath.Join(staged, publicationStagingWriterLock)); err != nil {
+			t.Fatalf("install removed the writer marker before the allocating job was terminal: %v", err)
+		}
+		if _, err := fixture.db.ExecContext(fixture.ctx,
+			`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, fixture.riverJobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := NewPublicationWorkspaceSweeper(fixture.manager, nil).Sweep(fixture.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("settled workspace after fenced sweep = %v; want absent", err)
+		}
+		var retained bool
+		if err := fixture.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_workspace WHERE id=?)`, attempt.PreparedCandidate.DirectoryName).
+			Scan(fixture.ctx, &retained); err != nil || retained {
+			t.Fatalf("settled workspace registration retained = %t, %v; want retired", retained, err)
+		}
+		fixture.assertCurrent(t, attempt)
 	})
 }
 
@@ -757,6 +821,12 @@ func TestPublicationPreparedCandidateRenameBeforeCommitSettlesMatchingTuplePostg
 		if _, err := fixture.db.NewRaw(`UPDATE track_source SET selected=true WHERE track_id=? AND media_variant_id=?`, fixture.trackID, fixture.variantID).Exec(fixture.ctx); err != nil {
 			t.Fatal(err)
 		}
+		// The allocating preparation job is terminal before inline cleanup
+		// can take over, even though installation itself is still running.
+		if _, err := fixture.db.ExecContext(fixture.ctx,
+			`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, fixture.riverJobID); err != nil {
+			t.Fatal(err)
+		}
 		installJobID = fixture.startInstall(t, 3)
 		if err := restarted.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 3); err != nil {
 			t.Fatalf("recover rename-before-commit install: %v", err)
@@ -770,6 +840,11 @@ func TestPublicationPreparedCandidateRenameBeforeCommitSettlesMatchingTuplePostg
 		fixture.assertCurrent(t, attempt)
 		if _, err := os.Stat(fixture.stagingDirectory(t, attempt)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("settled recovery left its authorized private staging behind: %v", err)
+		}
+		var retained bool
+		if err := fixture.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_workspace WHERE id=?)`, attempt.PreparedCandidate.DirectoryName).
+			Scan(fixture.ctx, &retained); err != nil || retained {
+			t.Fatalf("settled recovery registration retained = %t, %v; want retired", retained, err)
 		}
 		recovered, err := os.ReadFile(installedPath)
 		if err != nil || !bytes.Equal(recovered, candidateBytes) {

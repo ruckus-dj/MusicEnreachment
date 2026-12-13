@@ -776,15 +776,26 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 				AND job.state IN ('available','pending','retryable','scheduled')`); err != nil {
 		return fmt.Errorf("cancel untouched publication deliveries: %w", err)
 	}
-	// Reset never removes published output. Transfer only the app-owned,
-	// private staging directories of untouched installers to the janitor.
+	// Reset never removes published output. A prepared workspace with its own
+	// registered cleanup evidence keeps that authority when the attempt is
+	// removed. Transfer only the remaining private candidates to the reset
+	// journal, so the two janitors never own the same path.
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_object(
 		'output_path', prepared_candidate->'output_path',
 		'directory_name', prepared_candidate->'directory_name',
 		'file_name', prepared_candidate->'file_name',
 		'mtime', prepared_candidate#>'{result,InstalledOwnership,identity,mtime}',
 		'size_bytes', prepared_candidate#>'{result,InstalledOwnership,identity,size_bytes}')), '[]'::jsonb)
-		FROM track_publication_attempt WHERE phase='queued' AND prepared_candidate IS NOT NULL`).Scan(&outcomes.PublicationStaging); err != nil {
+		FROM track_publication_attempt attempt WHERE phase='queued' AND prepared_candidate IS NOT NULL
+		AND NOT EXISTS (
+			SELECT 1 FROM publication_workspace workspace
+			WHERE workspace.kind='prepared' AND workspace.operation_id=attempt.operation_id AND workspace.epoch=attempt.epoch
+			AND workspace.root_path=attempt.prepared_candidate->>'output_path'
+			AND workspace.relative_path='analysis/.publication-staging/' || (attempt.prepared_candidate->>'directory_name')
+			AND workspace.directory_created AND workspace.marker_mtime IS NOT NULL
+			AND workspace.payload_file_name=attempt.prepared_candidate->>'file_name'
+			AND workspace.payload_sha256=attempt.prepared_candidate#>>'{result,InstalledOwnership,identity,sha256}'
+		)`).Scan(&outcomes.PublicationStaging); err != nil {
 		return fmt.Errorf("record retired publication staging during output reset: %w", err)
 	}
 	if string(outcomes.PublicationStaging) == "[]" {

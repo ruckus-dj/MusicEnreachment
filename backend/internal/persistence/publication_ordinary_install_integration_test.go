@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"errors"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,30 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 		assertWorkspaceRejected(t, receipt)
 	})
 	if _, err := f.db.ExecContext(ctx, `UPDATE publication_workspace SET claim_uuid=? WHERE id=?`, guard.ClaimUUID, workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE publication_workspace SET cleanup_phase='marker_unlink' WHERE id=?`, workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkspaceRejected(t, receipt)
+	if err := repository.ConfirmPublicationWorkspaceDirectory(ctx, guard, PublicationWorkspaceOrdinary, workspace); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("checkpoint after cleanup intent = %v; want admission conflict", err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE publication_workspace SET cleanup_phase='pending' WHERE id=?`, workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `CREATE FUNCTION reject_ordinary_handoff() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'injected handoff failure'; END $$;
+		CREATE TRIGGER reject_ordinary_handoff BEFORE INSERT ON publication_ordinary_install_permit
+			FOR EACH ROW EXECUTE FUNCTION reject_ordinary_handoff()`); err != nil {
+		t.Fatal(err)
+	}
+	if admitted, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt); admitted != nil ||
+		err == nil || !strings.Contains(err.Error(), "injected handoff failure") {
+		t.Fatalf("injected permit failure = %#v, %v", admitted, err)
+	}
+	assertNoPublicationWorkspacePayload(t, f.db, workspace)
+	if _, err := f.db.ExecContext(ctx, `DROP TRIGGER reject_ordinary_handoff ON publication_ordinary_install_permit`); err != nil {
 		t.Fatal(err)
 	}
 	stale := receipt
@@ -110,6 +135,7 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, successor); pending != nil || err != nil {
 		t.Fatalf("permit remained after finish: %#v, %v", pending, err)
 	}
+	assertPublicationWorkspacePayload(t, f.db, workspace, path.Base(receipt.Result.Observation.RelativePath), receipt.Result.InstalledOwnership.Identity)
 }
 
 func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAbort(t *testing.T) {

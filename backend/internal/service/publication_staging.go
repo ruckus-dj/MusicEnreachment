@@ -234,8 +234,8 @@ func (staging *publicationStaging) reserveWithQuota(ctx context.Context, store p
 	}, nil
 }
 
-// SweepPublicationStaging accounts for work in the live staging tree and cleans
-// retired work with recorded authority. A scan alone cannot authorize deletion.
+// SweepPublicationStaging accounts for work in the live staging tree.
+// A scan alone cannot authorize deletion.
 func (executor *PublicationExecutor) SweepPublicationStaging(ctx context.Context) (resultErr error) {
 	store, ok := executor.repository.(publicationStagingStore)
 	if !ok {
@@ -245,7 +245,7 @@ func (executor *PublicationExecutor) SweepPublicationStaging(ctx context.Context
 	if err == nil && configured {
 		err = sweepPublicationStagingAt(ctx, store, outputPath)
 	}
-	return errors.Join(err, sweepRetiredPublicationStaging(ctx, executor.repository))
+	return err
 }
 
 func sweepPublicationStagingAt(ctx context.Context, store publicationStagingStore, outputPath string) (resultErr error) {

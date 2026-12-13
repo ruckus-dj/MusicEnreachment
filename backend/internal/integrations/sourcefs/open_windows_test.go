@@ -383,6 +383,23 @@ func TestWindowsAdapterReadDirBoundsBatchAfterPendingEntries(t *testing.T) {
 	}
 }
 
+func TestWindowsOutputEnumerationStopsAtRequestedRecord(t *testing.T) {
+	dir := &windowsDirectory{
+		handle: 1,
+		first:  true,
+		readDir: func(_ windows.Handle, _ uint32, buf []byte) error {
+			// The last record is intentionally malformed and must not be
+			// parsed by a one-shot read that already has enough entries.
+			copy(buf, windowsDirectoryRecords(".", "..", "one", ""))
+			return nil
+		},
+	}
+	entries, err := dir.readDirEntries(t.Context(), 1, false)
+	if err != nil || len(entries) != 1 || entries[0].Name != "one" || len(dir.pending) != 0 {
+		t.Fatalf("one-shot read = %v, %v; pending = %v", entries, err, dir.pending)
+	}
+}
+
 func TestWindowsAdapterReadDirCancellationWinsOverNativeErrorWithPendingEntries(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

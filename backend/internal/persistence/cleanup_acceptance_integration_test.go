@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -93,6 +94,91 @@ func runCleanupAcceptanceAdmissionAndAtomicRollback(t *testing.T, db *bun.DB) {
 	}
 	if operations != 0 || jobs != 0 {
 		t.Fatalf("failed admission left operation/job rows: %d/%d", operations, jobs)
+	}
+}
+
+func TestAutomaticSourceAnalysisArtifactCleanupPagingAndAdmission(t *testing.T) {
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	repo := NewSetupManagerRepository(db)
+	for range 3 {
+		insertCleanupAcceptanceArtifactAtRoot(t, ctx, db, SourceAnalysisArtifactCleanupEligible, t.TempDir())
+	}
+	var ids []uuid.UUID
+	var after uuid.UUID
+	for range 3 {
+		page, err := repo.ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx, after, 1)
+		if err != nil || len(page) != 1 {
+			t.Fatalf("list after %s: %v, %v", after, page, err)
+		}
+		after = page[0].ArtifactID
+		ids = append(ids, after)
+	}
+	if page, err := repo.ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx, after, 1); err != nil || len(page) != 0 {
+		t.Fatalf("list after final ID %s: %v, %v", after, page, err)
+	}
+
+	// Reserve the prefix and fail another artifact between listing and
+	// automatic admission. Neither may enter the exact automatic snapshot.
+	manual := &cleanupAcceptanceInserter{jobID: 765410}
+	if _, err := repo.AdmitSourceAnalysisArtifactCleanupWithArgsFactory(ctx, ids[:1], manual, cleanupAcceptanceArgsFactory, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_artifact SET state='cleanup_failed',cleanup_error='failed',cleanup_at=now() WHERE id=?`, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.AdmitSourceAnalysisArtifactCleanupWithArgsFactory(ctx, ids, manual, cleanupAcceptanceArgsFactory, nil); err == nil || manual.called != 1 {
+		t.Fatalf("manual admission did not reject stale selection: err=%v inserts=%d", err, manual.called)
+	}
+	page, err := repo.ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx, uuid.Nil, 3)
+	if err != nil || len(page) != 1 || page[0].ArtifactID != ids[2] {
+		t.Fatalf("list with reserved and failed prefix: %v, %v", page, err)
+	}
+	automatic := &cleanupAcceptanceInserter{jobID: 765411}
+	if count, err := repo.AdmitAutomaticSourceAnalysisArtifactCleanup(ctx, ids, automatic, cleanupAcceptanceArgsFactory); err != nil || count != 1 || automatic.called != 1 {
+		t.Fatalf("automatic admission: count=%d err=%v inserts=%d", count, err, automatic.called)
+	}
+	var snapshot []byte
+	if err := db.NewRaw(`SELECT input_snapshot FROM operation WHERE river_job_id=?`, automatic.jobID).Scan(ctx, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := decodeCleanupArtifactIDs(snapshot)
+	if err != nil || len(actual) != 1 || actual[0] != ids[2] {
+		t.Fatalf("automatic snapshot: %s (%v), want only %s", snapshot, err, ids[2])
+	}
+	if count, err := repo.AdmitAutomaticSourceAnalysisArtifactCleanup(ctx, ids, automatic, cleanupAcceptanceArgsFactory); err != nil || count != 0 || automatic.called != 1 {
+		t.Fatalf("fully blocked admission: count=%d err=%v inserts=%d", count, err, automatic.called)
+	}
+	manualRetry := &cleanupAcceptanceInserter{jobID: 765412}
+	if _, err := repo.AdmitSourceAnalysisArtifactCleanupWithArgsFactory(ctx, ids[1:2], manualRetry, cleanupAcceptanceArgsFactory, nil); err != nil || manualRetry.called != 1 {
+		t.Fatalf("explicit retry of failed item: err=%v inserts=%d", err, manualRetry.called)
+	}
+}
+
+func TestRetireIdleSourceAnalysisArtifactsSkipsNonReadyPrefix(t *testing.T) {
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	repo := NewSetupManagerRepository(db)
+	for range 2 {
+		insertCleanupAcceptanceArtifactAtRoot(t, ctx, db, SourceAnalysisArtifactAcquiring, t.TempDir())
+	}
+	var ordered []uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM source_analysis_artifact ORDER BY work_id`).Scan(ctx, &ordered); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_work_artifact_binding (work_id,artifact_id)
+		SELECT work_id,id FROM source_analysis_artifact`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_artifact SET state='ready',staged_size_bytes=5,staged_mtime=now() WHERE id=?`, ordered[1]); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := repo.RetireIdleSourceAnalysisArtifacts(ctx, 1); err != nil || count != 1 {
+		t.Fatalf("retire past acquiring prefix: count=%d err=%v", count, err)
+	}
+	page, err := repo.ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx, uuid.Nil, 2)
+	if err != nil || len(page) != 1 || page[0].ArtifactID != ordered[1] {
+		t.Fatalf("retired candidates: %v, %v", page, err)
 	}
 }
 

@@ -127,6 +127,27 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE publication_workspace SET claim_uuid=? WHERE id=?`, guard.ClaimUUID, workspace.ID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE publication_workspace SET cleanup_phase='marker_unlink' WHERE id=?`, workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected(t, candidate)
+	if _, err := db.ExecContext(ctx, `UPDATE publication_workspace SET cleanup_phase='pending' WHERE id=?`, workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION reject_prepared_handoff() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'injected handoff failure'; END $$;
+		CREATE TRIGGER reject_prepared_handoff BEFORE INSERT ON river_job
+			FOR EACH ROW EXECUTE FUNCTION reject_prepared_handoff()`); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := base.repo.CommitPublicationPreparedCandidate(ctx, client, guard, candidate); ok || err == nil ||
+		!strings.Contains(err.Error(), "injected handoff failure") {
+		t.Fatalf("injected prepared handoff failure = %v, %v", ok, err)
+	}
+	assertNoPublicationWorkspacePayload(t, db, workspace)
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_prepared_handoff ON river_job`); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name   string
 		mutate func(*PublicationStageObservation)
@@ -153,6 +174,7 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if ok, err := base.repo.CommitPublicationPreparedCandidate(ctx, client, guard, candidate); err != nil || !ok {
 		t.Fatalf("valid upgrade handoff = %v, %v", ok, err)
 	}
+	assertPublicationWorkspacePayload(t, db, workspace, candidate.FileName, candidate.Result.InstalledOwnership.Identity)
 	if err := db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, operation).Scan(ctx, &job); err != nil {
 		t.Fatal(err)
 	}

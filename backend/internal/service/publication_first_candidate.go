@@ -592,8 +592,8 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		}
 		return errors.Join(err, errors.New("prepared publication result was not committed"))
 	}
-	// The receipt is consumed only after a successful commit. Cleanup is
-	// best-effort and must not turn a committed publication into a failure.
+	// Release the install lease before requesting fenced cleanup. A blocked
+	// workspace is left for the janitor; cleanup cannot fail this publication.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := work.releaseInstallLease(); err != nil {

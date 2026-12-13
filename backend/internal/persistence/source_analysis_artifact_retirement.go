@@ -92,18 +92,21 @@ func (repository *SourceInventoryRepository) RetireSourceAnalysisWorkArtifact(
 }
 
 // RetireIdleSourceAnalysisArtifacts detaches temporary inputs left behind by
-// settled or recovered work. The cleanup worker performs the actual unlink.
-func (repository *SetupManagerRepository) RetireIdleSourceAnalysisArtifacts(ctx context.Context, limit int) error {
+// settled or recovered work and returns the number detached. The cleanup
+// worker performs the actual unlink.
+func (repository *SetupManagerRepository) RetireIdleSourceAnalysisArtifacts(ctx context.Context, limit int) (int64, error) {
 	if limit < 1 || limit > 500 {
-		return errors.New("retire idle staged artifacts: invalid limit")
+		return 0, errors.New("retire idle staged artifacts: invalid limit")
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	var retired int64
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
 		var workIDs []uuid.UUID
 		if err := tx.NewRaw(`SELECT work.id FROM source_analysis_work work
 			JOIN source_analysis_work_artifact_binding binding ON binding.work_id=work.id
+			JOIN source_analysis_artifact artifact ON artifact.id=binding.artifact_id AND artifact.state='ready'
 			WHERE binding.borrower_operation_id IS NULL
 			AND NOT EXISTS (SELECT 1 FROM operation_source_work_hold hold JOIN operation owner ON owner.id=hold.operation_id
 				WHERE hold.work_id=work.id AND owner.state IN ('queued','running'))
@@ -113,7 +116,7 @@ func (repository *SetupManagerRepository) RetireIdleSourceAnalysisArtifacts(ctx 
 		if len(workIDs) == 0 {
 			return nil
 		}
-		if _, err := tx.NewRaw(`WITH retired AS (
+		result, err := tx.NewRaw(`WITH retired AS (
 			UPDATE source_analysis_artifact artifact SET state='cleanup_eligible', updated_at=now()
 			FROM source_analysis_work_artifact_binding binding
 			WHERE binding.work_id IN (?) AND binding.borrower_operation_id IS NULL
@@ -122,9 +125,18 @@ func (repository *SetupManagerRepository) RetireIdleSourceAnalysisArtifacts(ctx 
 				WHERE hold.work_id=binding.work_id AND owner.state IN ('queued','running'))
 			RETURNING artifact.id
 		) DELETE FROM source_analysis_work_artifact_binding binding USING retired
-			WHERE binding.artifact_id=retired.id AND binding.borrower_operation_id IS NULL`, bun.List(workIDs)).Exec(ctx); err != nil {
+			WHERE binding.artifact_id=retired.id AND binding.borrower_operation_id IS NULL`, bun.List(workIDs)).Exec(ctx)
+		if err != nil {
 			return fmt.Errorf("retire idle staged analysis work: %w", err)
+		}
+		retired, err = result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count retired staged analysis work: %w", err)
 		}
 		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	return retired, nil
 }

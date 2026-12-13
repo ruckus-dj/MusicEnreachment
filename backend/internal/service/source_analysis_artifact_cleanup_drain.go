@@ -4,29 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-const (
-	// SourceAnalysisArtifactCleanupDrainBatch bounds one automatic admission so a
-	// large backlog is drained through several fenced deliveries instead of one
-	// unbounded operation.
-	SourceAnalysisArtifactCleanupDrainBatch = 500
-	// sourceAnalysisArtifactCleanupDrainScan is the largest candidate listing the
-	// repository supports. Failed artifacts can be interleaved with eligible ones,
-	// so the scan is wider than the admitted batch.
-	sourceAnalysisArtifactCleanupDrainScan = 1000
-)
+// SourceAnalysisArtifactCleanupDrainBatch bounds one automatic admission so a
+// large backlog is drained through several fenced deliveries instead of one
+// unbounded operation.
+const SourceAnalysisArtifactCleanupDrainBatch = 500
 
-// SourceAnalysisArtifactCleanupDrainOperations lists active operations so the
-// drain can avoid selecting artifacts already reserved by a queued or running
-// cleanup delivery. Admission creates the operation before its first claim, so
-// the candidate listing alone cannot detect that reservation window.
+// SourceAnalysisArtifactCleanupDrainOperations pages candidates and reserves
+// exact artifacts for automatic cleanup without retrying failed removals.
 type SourceAnalysisArtifactCleanupDrainOperations interface {
 	ListOperations(context.Context, ...string) ([]persistence.Operation, error)
+	ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(context.Context, uuid.UUID, int) ([]persistence.SourceAnalysisArtifactCleanupCandidate, error)
+	AdmitAutomaticSourceAnalysisArtifactCleanup(context.Context, []uuid.UUID, persistence.RiverInserter, func(uuid.UUID) river.JobArgs) (int, error)
 }
 
 // SourceAnalysisArtifactCleanupDrain admits bounded automatic cleanup batches
@@ -36,6 +32,8 @@ type SourceAnalysisArtifactCleanupDrainOperations interface {
 type SourceAnalysisArtifactCleanupDrain struct {
 	cleanup    *SourceAnalysisArtifactCleanup
 	operations SourceAnalysisArtifactCleanupDrainOperations
+	mu         sync.Mutex
+	after      uuid.UUID
 }
 
 func NewSourceAnalysisArtifactCleanupDrain(cleanup *SourceAnalysisArtifactCleanup, operations SourceAnalysisArtifactCleanupDrainOperations) *SourceAnalysisArtifactCleanupDrain {
@@ -43,89 +41,109 @@ func NewSourceAnalysisArtifactCleanupDrain(cleanup *SourceAnalysisArtifactCleanu
 }
 
 // RecoverAtStartup admits eligible artifacts in bounded deliveries until a
-// pass makes no progress. Call after interrupted-operation recovery and before
-// starting workers; it does not wait for cleanup deliveries to execute.
+// complete sweep makes no progress. Call after interrupted-operation recovery
+// and before starting workers; it does not wait for deliveries to execute.
 func (drain *SourceAnalysisArtifactCleanupDrain) RecoverAtStartup(ctx context.Context) (int, error) {
 	total := 0
+	var after uuid.UUID
+	progress := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		admitted, err := drain.Drain(ctx)
-		total += admitted
+		page, err := drain.drainPage(ctx, after)
 		if err != nil {
 			return total, fmt.Errorf("recover source analysis artifact cleanup: %w", err)
 		}
-		if admitted == 0 {
+		total += page.admitted
+		// Retirement can make lower IDs eligible after the cursor passed them.
+		progress = progress || page.admitted > 0 || page.retired > 0
+		after = page.after
+		if after != uuid.Nil {
+			continue
+		}
+		if !progress {
 			return total, nil
 		}
+		progress = false
 	}
 }
 
 // Drain admits at most one bounded batch and reports how many artifacts were
-// admitted. Artifacts whose removal previously failed are left to the explicit
-// retry endpoint so a permanent filesystem failure cannot become a periodic
-// retry loop.
+// admitted. Each pass advances the scan even if its entire page is reserved
+// or raced, and wraps at the end so skipped IDs can be reconsidered.
 func (drain *SourceAnalysisArtifactCleanupDrain) Drain(ctx context.Context) (int, error) {
-	if drain == nil || drain.cleanup == nil {
+	if drain == nil {
 		return 0, fmt.Errorf("drain source analysis artifact cleanup: cleanup service is required")
 	}
-	if drain.operations == nil {
-		return 0, fmt.Errorf("drain source analysis artifact cleanup: operation repository is required")
-	}
-	if retirement, ok := drain.operations.(interface {
-		RetireIdleSourceAnalysisArtifacts(context.Context, int) error
-	}); ok {
-		if err := retirement.RetireIdleSourceAnalysisArtifacts(ctx, SourceAnalysisArtifactCleanupDrainBatch); err != nil {
-			return 0, err
-		}
-	}
-	reserved, err := drain.reservedArtifactIDs(ctx)
+	drain.mu.Lock()
+	defer drain.mu.Unlock()
+	page, err := drain.drainPage(ctx, drain.after)
 	if err != nil {
 		return 0, err
 	}
-	var candidates []SourceAnalysisArtifactCleanupCandidate
-	if repository, ok := drain.operations.(interface {
-		ListAutomaticSourceAnalysisArtifactCleanupCandidates(context.Context, int) ([]persistence.SourceAnalysisArtifactCleanupCandidate, error)
-	}); ok {
-		eligible, listErr := repository.ListAutomaticSourceAnalysisArtifactCleanupCandidates(ctx, SourceAnalysisArtifactCleanupDrainBatch)
-		if listErr != nil {
-			return 0, listErr
-		}
-		for _, item := range eligible {
-			candidates = append(candidates, SourceAnalysisArtifactCleanupCandidate{ArtifactID: item.ArtifactID, State: item.State})
-		}
-	} else {
-		candidates, err = drain.cleanup.Candidates(ctx, sourceAnalysisArtifactCleanupDrainScan)
-		if err != nil {
-			return 0, fmt.Errorf("drain source analysis artifact cleanup: %w", err)
-		}
+	drain.after = page.after
+	return page.admitted, nil
+}
+
+type sourceAnalysisArtifactCleanupDrainPage struct {
+	admitted int
+	retired  int64
+	after    uuid.UUID
+}
+
+func (drain *SourceAnalysisArtifactCleanupDrain) drainPage(ctx context.Context, after uuid.UUID) (sourceAnalysisArtifactCleanupDrainPage, error) {
+	var page sourceAnalysisArtifactCleanupDrainPage
+	if drain == nil || drain.cleanup == nil {
+		return page, fmt.Errorf("drain source analysis artifact cleanup: cleanup service is required")
 	}
-	selected := make([]uuid.UUID, 0, SourceAnalysisArtifactCleanupDrainBatch)
-	seen := make(map[uuid.UUID]struct{}, len(candidates))
-	for _, candidate := range candidates {
-		if len(selected) == SourceAnalysisArtifactCleanupDrainBatch {
-			break
+	if drain.operations == nil {
+		return page, fmt.Errorf("drain source analysis artifact cleanup: operation repository is required")
+	}
+	if retirement, ok := drain.operations.(interface {
+		RetireIdleSourceAnalysisArtifacts(context.Context, int) (int64, error)
+	}); ok {
+		retired, err := retirement.RetireIdleSourceAnalysisArtifacts(ctx, SourceAnalysisArtifactCleanupDrainBatch)
+		if err != nil {
+			return page, err
 		}
+		page.retired = retired
+	}
+	reserved, err := drain.reservedArtifactIDs(ctx)
+	if err != nil {
+		return page, err
+	}
+	candidates, err := drain.operations.ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx, after, SourceAnalysisArtifactCleanupDrainBatch)
+	if err != nil {
+		return page, fmt.Errorf("drain source analysis artifact cleanup: %w", err)
+	}
+	if len(candidates) == SourceAnalysisArtifactCleanupDrainBatch {
+		// Advance past every inspected row, not just those selected or admitted.
+		page.after = candidates[len(candidates)-1].ArtifactID
+	}
+	selected := make([]uuid.UUID, 0, len(candidates))
+	for _, candidate := range candidates {
 		if candidate.State != persistence.SourceAnalysisArtifactCleanupEligible {
 			continue
 		}
 		if _, isReserved := reserved[candidate.ArtifactID]; isReserved {
 			continue
 		}
-		if _, duplicate := seen[candidate.ArtifactID]; duplicate {
-			continue
-		}
-		seen[candidate.ArtifactID] = struct{}{}
 		selected = append(selected, candidate.ArtifactID)
 	}
 	if len(selected) == 0 {
-		return 0, nil
+		return page, nil
 	}
-	if _, err := drain.cleanup.Admit(ctx, selected); err != nil {
-		return 0, fmt.Errorf("drain source analysis artifact cleanup: %w", err)
+	if drain.cleanup.river == nil {
+		return page, fmt.Errorf("drain source analysis artifact cleanup: River client is required")
 	}
-	return len(selected), nil
+	page.admitted, err = drain.operations.AdmitAutomaticSourceAnalysisArtifactCleanup(ctx, selected, drain.cleanup.river, func(operationID uuid.UUID) river.JobArgs {
+		return SourceAnalysisArtifactCleanupJobArgs{OperationID: operationID}
+	})
+	if err != nil {
+		return page, fmt.Errorf("drain source analysis artifact cleanup: %w", err)
+	}
+	return page, nil
 }
 
 // reservedArtifactIDs reads the exact artifact set of every non-terminal cleanup
