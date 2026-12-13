@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -28,6 +29,22 @@ type scriptedPublicationExecutorRepository struct {
 	publicationToolsForDelivery func(context.Context, persistence.PublicationDeliveryGuard) ([]persistence.SourceAnalysisToolSelection, *persistence.ToolInstallation, string, bool, error)
 	checkDelivery               func(context.Context, persistence.PublicationDeliveryGuard) (bool, error)
 	registerWorkspace           func(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationWorkspaceKind, string) (persistence.PublicationWorkspace, error)
+	confirmWorkspaceDirectory   func(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationWorkspaceKind, persistence.PublicationWorkspace) error
+	confirmWorkspaceMarker      func(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationWorkspaceKind, persistence.PublicationWorkspace, fileversion.Stamp) error
+}
+
+func (repository *scriptedPublicationExecutorRepository) ConfirmPublicationWorkspaceDirectory(ctx context.Context, guard persistence.PublicationDeliveryGuard, kind persistence.PublicationWorkspaceKind, workspace persistence.PublicationWorkspace) error {
+	if repository.confirmWorkspaceDirectory == nil {
+		return errUnexpectedPublicationRepositoryCall
+	}
+	return repository.confirmWorkspaceDirectory(ctx, guard, kind, workspace)
+}
+
+func (repository *scriptedPublicationExecutorRepository) ConfirmPublicationWorkspaceMarker(ctx context.Context, guard persistence.PublicationDeliveryGuard, kind persistence.PublicationWorkspaceKind, workspace persistence.PublicationWorkspace, version fileversion.Stamp) error {
+	if repository.confirmWorkspaceMarker == nil {
+		return errUnexpectedPublicationRepositoryCall
+	}
+	return repository.confirmWorkspaceMarker(ctx, guard, kind, workspace, version)
 }
 
 var errUnexpectedPublicationRepositoryCall = errors.New("unexpected publication repository call")

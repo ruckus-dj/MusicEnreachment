@@ -12,50 +12,12 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 const simpleStagingTestTarget = "album/track.flac"
-
-// This baseline captures the pre-return ownership gap; update it when staging
-// creation owns and safely removes its partial directory on failure.
-func TestSimplePublicationStagingWriterCreationFailureBaseline(t *testing.T) {
-	t.Parallel()
-	output, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := openSimpleStagingTestRoot(t, output)
-	primary := &os.PathError{Op: "open", Path: "private-staging-path", Err: fs.ErrPermission}
-	closing := errors.New("injected staging close failure")
-	wrapped := &failingSimpleStagingRoot{OutputDirectory: root, primary: primary, closing: closing}
-	work, err := createSimplePublicationStaging(t.Context(), wrapped, output, "track.flac", simplePublicationStagingPrefix+uuid.NewString())
-	if work != nil || !errors.Is(err, primary) || !errors.Is(err, closing) {
-		t.Fatalf("work=%v error=%v; want both creation and close failures", work, err)
-	}
-	mainErr, cleanupErr := deliverydiagnostic.SplitCleanup(err)
-	if facts := deliverydiagnostic.FactsOf(mainErr); facts.Action != deliverydiagnostic.ActionCreateWriterMarker ||
-		facts.Role != deliverydiagnostic.RoleWriterMarker || facts.Reason != deliverydiagnostic.ReasonPermissionDenied ||
-		facts.NextStep != deliverydiagnostic.NextCheckPermissions {
-		t.Fatalf("primary diagnostic = %+v", facts)
-	}
-	if facts := deliverydiagnostic.FactsOf(cleanupErr); facts.Action != deliverydiagnostic.ActionCloseStaging || facts.Stage != deliverydiagnostic.StageCleaningUp {
-		t.Fatalf("cleanup diagnostic = %+v", facts)
-	}
-	entries, err := os.ReadDir(output)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || !entries[0].IsDir() || entries[0].Name() != wrapped.createdName {
-		t.Fatalf("unexpected remaining staging entries: %v", entries)
-	}
-	children, err := os.ReadDir(filepath.Join(output, wrapped.createdName))
-	if err != nil || len(children) != 0 {
-		t.Fatalf("expected empty abandoned staging directory; entries=%v error=%v", children, err)
-	}
-}
 
 func TestSimplePublicationStagingCreatesVersionedLeaseMarker(t *testing.T) {
 	t.Parallel()
@@ -68,34 +30,6 @@ func TestSimplePublicationStagingCreatesVersionedLeaseMarker(t *testing.T) {
 	if data, err := os.ReadFile(marker); err != nil || string(data) != work.locator.LeaseToken.String() {
 		t.Fatalf("marker does not contain registered token: %v", err)
 	}
-}
-
-type failingSimpleStagingRoot struct {
-	sourcefs.OutputDirectory
-	primary, closing error
-	createdName      string
-}
-
-func (root *failingSimpleStagingRoot) CreateDirExclusiveWithMode(ctx context.Context, name string, mode fs.FileMode) (sourcefs.OutputDirectory, error) {
-	dir, err := root.OutputDirectory.(sourcefs.OutputDirectoryModeCreator).CreateDirExclusiveWithMode(ctx, name, mode)
-	if err != nil {
-		return nil, err
-	}
-	root.createdName = name
-	return &failingSimpleStagingDir{OutputDirectory: dir, primary: root.primary, closing: root.closing}, nil
-}
-
-type failingSimpleStagingDir struct {
-	sourcefs.OutputDirectory
-	primary, closing error
-}
-
-func (dir *failingSimpleStagingDir) CreateExclusive(ctx context.Context, name string) (sourcefs.OutputFile, error) {
-	return nil, dir.primary
-}
-
-func (dir *failingSimpleStagingDir) Close() error {
-	return errors.Join(dir.OutputDirectory.Close(), dir.closing)
 }
 
 func TestSimplePublicationStagingCrossProcessLease(t *testing.T) {
@@ -387,7 +321,10 @@ func makeSimpleStagingTestWork(t *testing.T) (string, sourcefs.OutputDirectory, 
 		t.Fatal(err)
 	}
 	root := openSimpleStagingTestRoot(t, output)
-	work, err := createSimplePublicationStaging(t.Context(), root, output, simpleStagingTestTarget, simplePublicationStagingPrefix+uuid.NewString())
+	registration := publicationWorkspaceRegistration{workspace: persistence.PublicationWorkspace{
+		RelativePath: simplePublicationStagingPrefix + uuid.NewString(),
+	}}
+	work, err := createRegisteredSimplePublicationStaging(t.Context(), root, output, simpleStagingTestTarget, registration)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -78,12 +78,13 @@ func (input *SourceAnalysisPreparedInput) Close() error {
 // SourceAnalysisInputPreparer makes a single sequential, fenced copy of the
 // authoritative inventory input into the configured work directory.
 type SourceAnalysisInputPreparer struct {
-	repository sourceAnalysisInputRepository
-	artifacts  sourceAnalysisArtifactRepository
-	settings   sourceAnalysisOutputDirectoryReader
-	sourceOpen sourcefs.Opener
-	outputOpen sourcefs.OutputOpener
-	newID      func() uuid.UUID
+	repository   sourceAnalysisInputRepository
+	artifacts    sourceAnalysisArtifactRepository
+	settings     sourceAnalysisOutputDirectoryReader
+	sourceOpen   sourcefs.Opener
+	outputOpen   sourcefs.OutputOpener
+	newID        func() uuid.UUID
+	createOutput func(context.Context, sourcefs.OutputDirectory, string) (sourcefs.OutputFile, sourcefs.CreationOutcome, error)
 }
 
 func NewSourceAnalysisInputPreparer(repository sourceAnalysisInputRepository, artifacts sourceAnalysisArtifactRepository, settings sourceAnalysisOutputDirectoryReader, sourceOpen sourcefs.Opener, outputOpen sourcefs.OutputOpener) *SourceAnalysisInputPreparer {
@@ -93,7 +94,8 @@ func NewSourceAnalysisInputPreparer(repository sourceAnalysisInputRepository, ar
 	if outputOpen == nil {
 		outputOpen = sourcefs.NewOutputOpener()
 	}
-	return &SourceAnalysisInputPreparer{repository: repository, artifacts: artifacts, settings: settings, sourceOpen: sourceOpen, outputOpen: outputOpen, newID: uuid.New}
+	return &SourceAnalysisInputPreparer{repository: repository, artifacts: artifacts, settings: settings,
+		sourceOpen: sourceOpen, outputOpen: outputOpen, newID: uuid.New, createOutput: sourcefs.CreateOwnedRegular}
 }
 
 // Prepare resolves all input paths from current persistence/settings state. The
@@ -178,14 +180,17 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	}
 
 	forgetUncreated := func(primary error) error {
-		if forgetErr := preparer.artifacts.ForgetUncreated(ctx, artifactID, fence); forgetErr != nil {
-			return errors.Join(primary, fmt.Errorf("forget uncreated source analysis artifact: %w", forgetErr))
-		}
-		return primary
+		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return sourceAnalysisAcquisitionError(primary, "forget uncreated source analysis artifact", preparer.artifacts.ForgetUncreated(settleCtx, artifactID, fence))
 	}
 	outputRoot, err := preparer.outputOpen.OpenRoot(ctx, outputPath)
 	if err != nil {
-		return nil, forgetUncreated(fmt.Errorf("open managed output directory: %w", err))
+		primary := fmt.Errorf("open managed output directory: %w", err)
+		if outputRoot != nil {
+			primary = sourceAnalysisAcquisitionError(primary, "close managed output directory", outputRoot.Close())
+		}
+		return nil, forgetUncreated(primary)
 	}
 	ownedDirs := []sourcefs.OutputDirectory{outputRoot}
 	closeDirs := func() error {
@@ -199,26 +204,17 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	outputComponents := []string{"analysis", "staging", root.ID.String(), work.ID.String()}
 	for _, part := range outputComponents {
 		next, openErr := currentDir.OpenOrCreateDir(ctx, part)
-		if openErr != nil {
-			_ = closeDirs()
-			return nil, forgetUncreated(fmt.Errorf("create staged output directory: %w", openErr))
+		if next != nil {
+			ownedDirs = append(ownedDirs, next)
 		}
-		ownedDirs = append(ownedDirs, next)
+		if openErr != nil {
+			primary := fmt.Errorf("create staged output directory: %w", openErr)
+			return nil, forgetUncreated(sourceAnalysisAcquisitionError(primary, "close staged output directories", closeDirs()))
+		}
 		currentDir = next
 	}
 	leaf := filepath.Base(filepath.FromSlash(artifact.RelativeOutputPath))
-	outputFile, err := currentDir.CreateExclusive(ctx, leaf)
-	if err != nil {
-		_ = closeDirs()
-		createErr := fmt.Errorf("create staged output file exclusively: %w", err)
-		if errors.Is(err, fs.ErrExist) || os.IsExist(err) {
-			return nil, forgetUncreated(createErr)
-		}
-		// A platform adapter can fail after the exclusive create has taken effect
-		// (for example while validating the new handle). Without a returned handle
-		// we cannot prove the path is absent, so preserve its ownership row.
-		return nil, createErr
-	}
+	outputFile, creation, err := preparer.createOutput(ctx, currentDir, leaf)
 	var sourceRoot sourcefs.Directory
 	var sourceFile sourcefs.RegularFile
 	closeEverything := func() error {
@@ -249,87 +245,91 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		return nil
 	}
 	readyAttempted := false
-	failCreated := func(primary error) (*SourceAnalysisPreparedInput, error) {
+	failAcquisition := func(primary error) (*SourceAnalysisPreparedInput, error) {
 		// Only the live exclusive creator can clean up before a staged version
 		// is committed. A failed ready transaction may have committed; let the
 		// registry reconcile it instead of removing a potentially ready copy.
-		if !readyAttempted {
-			if cleanup, ok := currentDir.(sourcefs.OutputCleanup); ok {
-				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				configuredPath, configured, settingsErr := preparer.settings.GetWorkDirectory(cleanCtx)
-				if info, err := outputFile.Stat(cleanCtx); err == nil && settingsErr == nil && configured && configuredPath == outputPath {
-					version, observed := fileversion.Observe(info)
-					if observed && verifyOutputFileNamespace(cleanCtx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, version) == nil {
-						if err := cleanup.RemoveOwnedRegular(cleanCtx, leaf, info); err != nil {
-							primary = errors.Join(primary, fmt.Errorf("remove exclusively created staged file: %w", err))
-						}
-					}
-				}
-			}
+		if !readyAttempted && creation == sourcefs.CreationCreated && outputFile != nil {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			cleanupErr := preparer.removeFailedStagedCopy(cleanCtx, outputPath, artifact.RelativeOutputPath, outputFile)
+			primary = sourceAnalysisAcquisitionError(primary, "remove exclusively created staged file", cleanupErr)
 		}
-		return nil, errors.Join(primary, closeEverything())
+		primary = sourceAnalysisAcquisitionError(primary, "close staged acquisition", closeEverything())
+		if creation == sourcefs.CreationNotCreated && outputFile == nil {
+			primary = forgetUncreated(primary)
+		}
+		return nil, primary
+	}
+	if err != nil {
+		return failAcquisition(fmt.Errorf("create staged output file exclusively: %w", err))
+	}
+	if creation != sourcefs.CreationCreated || outputFile == nil {
+		return failAcquisition(fmt.Errorf("create staged output file exclusively: no proven created handle"))
 	}
 
 	sourceRoot, err = preparer.sourceOpen.OpenRoot(ctx, work.InventoryPath)
 	if err != nil {
-		return failCreated(fmt.Errorf("open pinned inventory root: %w", err))
+		return failAcquisition(fmt.Errorf("open pinned inventory root: %w", err))
 	}
 	sourceFile, err = sourcefs.OpenRegularAt(ctx, sourceRoot, work.RelativePath)
 	if err != nil {
-		return failCreated(fmt.Errorf("open pinned inventory file: %w", err))
+		return failAcquisition(fmt.Errorf("open pinned inventory file: %w", err))
 	}
 	if err := preparer.verifySourceFileVersion(ctx, work, sourceFile); err != nil {
-		return failCreated(fmt.Errorf("verify inventory namespace before copy: %w", err))
+		return failAcquisition(fmt.Errorf("verify inventory namespace before copy: %w", err))
 	}
 	copied, err := copySourceOnce(ctx, sourceFile, outputFile, work.SizeBytes)
 	if err != nil {
 		if ctx.Err() == nil && errors.Is(preparer.verifySourceFileVersion(ctx, work, sourceFile), ErrSourceAnalysisInputChanged) {
 			err = errors.Join(err, ErrSourceAnalysisInputChanged)
 		}
-		return failCreated(fmt.Errorf("copy source into staged artifact: %w", err))
+		return failAcquisition(fmt.Errorf("copy source into staged artifact: %w", err))
 	}
 	if err := outputFile.Sync(ctx); err != nil {
-		return failCreated(fmt.Errorf("sync staged source artifact: %w", err))
+		return failAcquisition(fmt.Errorf("sync staged source artifact: %w", err))
 	}
 	if copied != work.SizeBytes {
-		return failCreated(fmt.Errorf("staged source copy has an unexpected size"))
+		return failAcquisition(fmt.Errorf("staged source copy has an unexpected size"))
 	}
 	destinationInfo, err := outputFile.Stat(ctx)
 	if err != nil {
-		return failCreated(fmt.Errorf("stat staged source artifact: %w", err))
+		return failAcquisition(fmt.Errorf("stat staged source artifact: %w", err))
 	}
 	staged, observed := fileversion.Observe(destinationInfo)
 	if !observed || staged.SizeBytes != copied {
-		return failCreated(fmt.Errorf("staged source artifact has an unexpected size or type"))
+		return failAcquisition(fmt.Errorf("staged source artifact has an unexpected size or type"))
 	}
 	if err := preparer.verifySourceFileVersion(ctx, work, sourceFile); err != nil {
-		return failCreated(fmt.Errorf("verify inventory namespace after copy: %w", err))
+		return failAcquisition(fmt.Errorf("verify inventory namespace after copy: %w", err))
 	}
 	currentOutput, hasOutput, err := preparer.settings.GetWorkDirectory(ctx)
 	if err != nil {
-		return failCreated(fmt.Errorf("re-read managed output directory: %w", err))
+		return failAcquisition(fmt.Errorf("re-read managed output directory: %w", err))
 	}
 	if !hasOutput || currentOutput != outputPath {
-		return failCreated(fmt.Errorf("managed output directory changed during staged copy"))
+		return failAcquisition(fmt.Errorf("managed output directory changed during staged copy"))
 	}
 	if err := verifyOutputDirectories(ctx); err != nil {
-		return failCreated(fmt.Errorf("verify managed output path after copy: %w", err))
+		return failAcquisition(fmt.Errorf("verify managed output path after copy: %w", err))
 	}
 	if err := verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, staged); err != nil {
-		return failCreated(fmt.Errorf("verify staged artifact namespace after copy: %w", err))
+		return failAcquisition(fmt.Errorf("verify staged artifact namespace after copy: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return failAcquisition(fmt.Errorf("publish staged source artifact: %w", err))
 	}
 	readyAttempted = true
 	readyArtifact, err := preparer.artifacts.MarkReady(ctx, artifactID, fence, staged)
 	if err != nil {
-		return failCreated(fmt.Errorf("mark staged source artifact ready: %w", err))
+		return failAcquisition(fmt.Errorf("mark staged source artifact ready: %w", err))
 	}
 	if readyArtifact == nil || readyArtifact.ID != artifactID || readyArtifact.WorkID != work.ID || readyArtifact.State != persistence.SourceAnalysisArtifactReady ||
 		readyArtifact.RelativeOutputPath != artifact.RelativeOutputPath ||
 		!readyArtifact.StagedVersion().Matches(destinationInfo) ||
 		!fileversion.Same(readyArtifact.SourceSizeBytes, readyArtifact.SourceMtime, work.SizeBytes, work.Mtime) ||
 		readyArtifact.OwnerOperationID != fence.OperationID || readyArtifact.OwnerOperationAttempt != fence.OperationAttempt || readyArtifact.OwnerJobID != fence.JobID {
-		return failCreated(fmt.Errorf("mark staged source artifact ready returned an invalid owner"))
+		return failAcquisition(fmt.Errorf("mark staged source artifact ready returned an invalid owner"))
 	}
 	input := &SourceAnalysisPreparedInput{File: outputReadAdapter{OutputFile: outputFile}, ServerPath: filepath.Join(outputPath, filepath.FromSlash(artifact.RelativeOutputPath)), ArtifactID: &artifactID, ArtifactVersion: staged, close: closeEverything}
 	input.validate = func(ctx context.Context) error {
@@ -349,6 +349,38 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		return verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, staged)
 	}
 	return input, nil
+}
+
+func sourceAnalysisAcquisitionError(primary error, action string, secondary error) error {
+	if secondary == nil {
+		return primary
+	}
+	// Report cleanup/settlement diagnostics without making them the typed reason
+	// for the original acquisition failure (for example, cleanup timing out).
+	return fmt.Errorf("%w; %s: %v", primary, action, secondary)
+}
+
+func (preparer *SourceAnalysisInputPreparer) removeFailedStagedCopy(ctx context.Context, outputPath, relativePath string, file sourcefs.OutputFile) error {
+	currentOutput, configured, err := preparer.settings.GetWorkDirectory(ctx)
+	if err != nil {
+		return fmt.Errorf("read managed output directory: %w", err)
+	}
+	if !configured || currentOutput != outputPath {
+		return fmt.Errorf("managed output directory changed")
+	}
+	info, err := file.Stat(ctx)
+	if err != nil {
+		return fmt.Errorf("stat created staged file: %w", err)
+	}
+	version, observed := fileversion.Observe(info)
+	if !observed {
+		return fmt.Errorf("created staged file has no regular-file version")
+	}
+	// Resolve the registered path anew so an old pinned parent cannot redirect
+	// removal into a renamed directory. Keep the acquiring row: after restart
+	// it can settle absence, but cannot remove any present unversioned file.
+	_, err = sourcefs.NewCleaner().RemoveRegisteredVersion(ctx, outputPath, relativePath, version)
+	return err
 }
 
 // readInputSnapshot must perform no file IO and take no write lock. The source

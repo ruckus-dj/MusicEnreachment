@@ -12,7 +12,66 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
+
+func (staging *publicationStaging) reserve(ctx context.Context, store publicationStagingStore, name string) (*publicationStagingCandidate, error) {
+	return staging.reserveRegistered(ctx, store, publicationWorkspaceRegistration{workspace: persistence.PublicationWorkspace{RelativePath: name}})
+}
+
+func TestPreparedStagingQuotaCloseFailureRollsBackSuccessfulBootstrap(t *testing.T) {
+	t.Parallel()
+	output, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := openSimpleStagingTestRoot(t, output)
+	ctx := t.Context()
+	staging, err := openPublicationStaging(ctx, root, output, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := staging.close(); err != nil {
+			t.Error(err)
+		}
+	})
+	quotaPath := filepath.Join(staging.absolute, publicationStagingQuotaLock)
+	lock, acquired, err := tools.TryPublicationStagingLeasePath(quotaPath)
+	if err != nil || !acquired {
+		t.Fatalf("acquire quota: %v / %v", acquired, err)
+	}
+	closeFailure := errors.New("injected quota close failure")
+	quota := &failingPublicationQuotaClose{File: lock, err: closeFailure}
+	name := uuid.NewString()
+	reg := publicationWorkspaceRegistration{workspace: persistence.PublicationWorkspace{RelativePath: name}}
+	work, err := staging.reserveWithQuota(ctx, publicationStagingReceipts{}, reg, quota)
+	if work != nil || !errors.Is(err, closeFailure) || quota.closes != 1 {
+		t.Fatalf("reservation = %v, %v; quota close calls = %d", work, err, quota.closes)
+	}
+	if _, err := os.Lstat(filepath.Join(staging.absolute, name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("quota close failure left allocated workspace: %v", err)
+	}
+	lock, acquired, err = tools.TryPublicationStagingLeasePath(quotaPath)
+	if err != nil || !acquired {
+		t.Fatalf("quota unavailable after failed reservation: %v / %v", acquired, err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type failingPublicationQuotaClose struct {
+	*os.File
+	err    error
+	closes int
+}
+
+func (quota *failingPublicationQuotaClose) Close() error {
+	quota.closes++
+	return errors.Join(quota.File.Close(), quota.err)
+}
 
 type publicationStagingReceipts map[string]bool
 

@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -154,6 +155,12 @@ func newQuiescenceExecutorFixture(t *testing.T, commands PublicationCommandRunne
 		}
 		id := uuid.New()
 		return persistence.PublicationWorkspace{ID: id, RootPath: output, RelativePath: simplePublicationStagingPrefix + id.String()}, nil
+	}
+	repository.confirmWorkspaceDirectory = func(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationWorkspaceKind, persistence.PublicationWorkspace) error {
+		return nil
+	}
+	repository.confirmWorkspaceMarker = func(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationWorkspaceKind, persistence.PublicationWorkspace, fileversion.Stamp) error {
+		return nil
 	}
 	coordinator := publication.NewCoordinator()
 	executor := newPublicationExecutor(repository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, coordinator, uuid.New(), commands)

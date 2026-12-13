@@ -30,6 +30,56 @@ type OutputDirectory interface {
 	Close() error
 }
 
+// CreationOutcome describes the exclusive create operation, not the current
+// identity or existence of the entry at that name.
+type CreationOutcome uint8
+
+const (
+	CreationUnknown    CreationOutcome = iota // The adapter could not determine whether it created the entry.
+	CreationNotCreated                        // This call did not create an entry.
+	CreationCreated                           // This call created an entry, even if a later step failed.
+)
+
+type ownedOutputCreator interface {
+	createOwnedDirectory(context.Context, string) (OutputDirectory, CreationOutcome, error)
+	createOwnedRegular(context.Context, string) (OutputFile, CreationOutcome, error)
+}
+
+// CreateOwnedDirectory exclusively creates a directory under the pinned parent.
+// The caller must close any non-nil handle, including on error. A Created
+// outcome without a handle does not authorize reopening the name as proof of
+// ownership. On Unix mkdir and opening the new directory are separate calls:
+// the result relies on the managed single-writer rule and does not prove that
+// an external writer did not substitute another directory between them.
+func CreateOwnedDirectory(ctx context.Context, parent OutputDirectory, name string) (OutputDirectory, CreationOutcome, error) {
+	if creator, ok := parent.(ownedOutputCreator); ok {
+		return creator.createOwnedDirectory(ctx, name)
+	}
+	dir, err := parent.CreateDirExclusive(ctx, name)
+	return dir, legacyCreationOutcome(err), err
+}
+
+// CreateOwnedRegular exclusively creates a regular file under the pinned
+// parent, with the same handle and outcome contract as CreateOwnedDirectory.
+func CreateOwnedRegular(ctx context.Context, parent OutputDirectory, name string) (OutputFile, CreationOutcome, error) {
+	if creator, ok := parent.(ownedOutputCreator); ok {
+		return creator.createOwnedRegular(ctx, name)
+	}
+	file, err := parent.CreateExclusive(ctx, name)
+	return file, legacyCreationOutcome(err), err
+}
+
+func legacyCreationOutcome(err error) CreationOutcome {
+	switch {
+	case err == nil:
+		return CreationCreated
+	case errors.Is(err, fs.ErrExist):
+		return CreationNotCreated
+	default:
+		return CreationUnknown
+	}
+}
+
 // OutputDirectoryModeCreator creates a child directory exclusively, relative
 // to the pinned parent and without following links. Unix applies the umask to
 // perm; Windows uses its normal inherited directory permissions.

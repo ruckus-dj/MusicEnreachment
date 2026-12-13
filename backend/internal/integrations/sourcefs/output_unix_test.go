@@ -13,6 +13,29 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestOwnedDirectoryCreationReportsFailedOpenAfterMkdir(t *testing.T) {
+	t.Parallel()
+
+	path := canonicalTempDir(t)
+	root := openOutputRenameRoot(t, path).(*unixOutputDir)
+	t.Cleanup(func() { _ = root.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	root.open = func(int, string, int) (int, error) {
+		cancel()
+		return -1, unix.EACCES
+	}
+
+	dir, outcome, err := CreateOwnedDirectory(ctx, root, "stage")
+	if dir != nil || outcome != CreationCreated || !errors.Is(err, unix.EACCES) {
+		t.Fatalf("directory creation with failed open = %v, %v, %v", dir, outcome, err)
+	}
+	info, err := os.Stat(filepath.Join(path, "stage"))
+	if err != nil || !info.IsDir() {
+		t.Fatalf("mkdir result = %v, %v", info, err)
+	}
+}
+
 func TestClassifyUnixOutputRenameError(t *testing.T) {
 	t.Parallel()
 
@@ -178,6 +201,9 @@ func TestOutputCreateDirExclusiveDoesNotAdoptSymlink(t *testing.T) {
 	if child, err := root.CreateDirExclusive(ctx, "directory-link"); err == nil {
 		_ = child.Close()
 		t.Fatal("CreateDirExclusive adopted a symlink")
+	}
+	if child, outcome, err := CreateOwnedDirectory(ctx, root, "directory-link"); child != nil || outcome != CreationNotCreated || !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("owned directory creation on link = %v, %v, %v", child, outcome, err)
 	}
 	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
 		t.Fatalf("outside directory changed: entries=%v error=%v", entries, err)

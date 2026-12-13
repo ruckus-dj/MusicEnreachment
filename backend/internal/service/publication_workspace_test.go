@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -19,7 +20,7 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 	for _, kind := range []persistence.PublicationWorkspaceKind{persistence.PublicationWorkspaceOrdinary, persistence.PublicationWorkspacePrepared} {
 		t.Run(string(kind), func(t *testing.T) {
 			t.Parallel()
-			for _, scenario := range []string{"registered", "database rejects", "different root", "wrong kind path", "different ID", "collision"} {
+			for _, scenario := range []string{"registered", "database rejects", "different root", "wrong kind path", "different ID", "collision", "directory checkpoint fails", "marker checkpoint fails"} {
 				t.Run(scenario, func(t *testing.T) {
 					t.Parallel()
 					output, err := filepath.EvalSymlinks(t.TempDir())
@@ -45,7 +46,9 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					calls := 0
+					calls, directories, markers := 0, 0, 0
+					workspace := persistence.PublicationWorkspace{ID: id, RootPath: output, RelativePath: relative}
+					checkpointErr := errors.New("checkpoint failure")
 					repository := &scriptedPublicationExecutorRepository{
 						registerWorkspace: func(_ context.Context, gotGuard persistence.PublicationDeliveryGuard, gotKind persistence.PublicationWorkspaceKind, gotRoot string) (persistence.PublicationWorkspace, error) {
 							calls++
@@ -55,7 +58,7 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 							if scenario != "collision" {
 								requireEmptyPublicationWorkspaceRoot(t, output)
 							}
-							workspace := persistence.PublicationWorkspace{ID: id, RootPath: output, RelativePath: relative}
+							workspace := workspace
 							switch scenario {
 							case "database rejects":
 								return workspace, persistence.ErrPublicationAdmissionConflict
@@ -67,6 +70,34 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 								workspace.ID = uuid.New()
 							}
 							return workspace, nil
+						},
+						confirmWorkspaceDirectory: func(_ context.Context, gotGuard persistence.PublicationDeliveryGuard, gotKind persistence.PublicationWorkspaceKind, gotWorkspace persistence.PublicationWorkspace) error {
+							directories++
+							if calls != 1 || gotGuard != guard || gotKind != kind || gotWorkspace != workspace {
+								t.Fatalf("directory checkpoint used different registration: %+v", gotWorkspace)
+							}
+							entries, err := os.ReadDir(dir)
+							if err != nil || len(entries) != 0 {
+								t.Fatalf("directory checkpoint did not precede marker creation: %v, %v", entries, err)
+							}
+							if scenario == "directory checkpoint fails" {
+								return checkpointErr
+							}
+							return nil
+						},
+						confirmWorkspaceMarker: func(_ context.Context, gotGuard persistence.PublicationDeliveryGuard, gotKind persistence.PublicationWorkspaceKind, gotWorkspace persistence.PublicationWorkspace, stamp fileversion.Stamp) error {
+							markers++
+							if directories != 1 || gotGuard != guard || gotKind != kind || gotWorkspace != workspace {
+								t.Fatalf("marker checkpoint used different registration: %+v", gotWorkspace)
+							}
+							info, err := os.Stat(filepath.Join(dir, publicationStagingWriterLock))
+							if err != nil || !stamp.Valid() || !stamp.Matches(info) {
+								t.Fatalf("marker checkpoint did not measure marker: %v, %v", stamp, err)
+							}
+							if scenario == "marker checkpoint fails" {
+								return checkpointErr
+							}
+							return nil
 						},
 					}
 					executor := &PublicationExecutor{repository: repository}
@@ -97,14 +128,14 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 					}
 					switch scenario {
 					case "registered":
-						if err != nil {
-							t.Fatal(err)
+						if err != nil || directories != 1 || markers != 1 {
+							t.Fatalf("allocation: %v; checkpoints: %d / %d", err, directories, markers)
 						}
 						if _, err := os.Stat(filepath.Join(dir, publicationStagingWriterLock)); err != nil {
 							t.Fatalf("writer marker not created at registered path: %v", err)
 						}
 					case "collision":
-						if !errors.Is(err, os.ErrExist) {
+						if !errors.Is(err, os.ErrExist) || directories != 0 || markers != 0 {
 							t.Fatalf("allocation error = %v, want collision", err)
 						}
 						entries, err := os.ReadDir(dir)
@@ -115,9 +146,23 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 						if err != nil || string(data) != "keep" {
 							t.Fatalf("colliding file changed: %q, %v", data, err)
 						}
+					case "directory checkpoint fails", "marker checkpoint fails":
+						wantMarkers := 0
+						if scenario == "marker checkpoint fails" {
+							wantMarkers = 1
+						}
+						if !errors.Is(err, checkpointErr) || directories != 1 || markers != wantMarkers {
+							t.Fatalf("allocation: %v; checkpoints: %d / %d", err, directories, markers)
+						}
+						if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("failed allocation left private workspace: %v", err)
+						}
 					default:
 						if err == nil || scenario == "database rejects" && !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 							t.Fatalf("allocation unexpectedly handled registration failure: %v", err)
+						}
+						if directories != 0 || markers != 0 {
+							t.Fatalf("invalid registration got checkpoints: %d / %d", directories, markers)
 						}
 						requireEmptyPublicationWorkspaceRoot(t, output)
 					}

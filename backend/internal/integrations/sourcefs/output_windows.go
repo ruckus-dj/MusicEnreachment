@@ -70,6 +70,14 @@ func outputWindowsOpen(parent windows.Handle, name string, access, disposition u
 }
 
 func outputWindowsOpenWithShare(parent windows.Handle, name string, access, share, disposition uint32, directory bool) (windows.Handle, error) {
+	h, err := outputWindowsOpenHandle(parent, name, access, share, disposition, directory)
+	if err != nil {
+		return windows.InvalidHandle, classifyWindowsOutputOpenError(err, true)
+	}
+	return verifyWindowsOutputHandle(h, directory)
+}
+
+func outputWindowsOpenHandle(parent windows.Handle, name string, access, share, disposition uint32, directory bool) (windows.Handle, error) {
 	n, err := windows.NewNTUnicodeString(name)
 	if err != nil {
 		return windows.InvalidHandle, ErrInvalidPath
@@ -92,19 +100,28 @@ func outputWindowsOpenWithShare(parent windows.Handle, name string, access, shar
 	status := windows.NtCreateFile(&h, access, &a, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL, share, disposition, opts, 0, 0)
 	runtime.KeepAlive(n)
 	if status != nil {
-		if nt, ok := status.(windows.NTStatus); ok {
-			if nt == windows.STATUS_REPARSE_POINT_ENCOUNTERED || nt == windows.STATUS_IO_REPARSE_TAG_NOT_HANDLED {
-				return windows.InvalidHandle, ErrLink
-			}
-			if nt == windows.STATUS_NOT_A_DIRECTORY {
-				return windows.InvalidHandle, errors.Join(ErrNotDirectory, status)
-			}
-			if nt == windows.STATUS_FILE_IS_A_DIRECTORY {
-				return windows.InvalidHandle, errors.Join(ErrNotRegular, status)
-			}
-		}
 		return windows.InvalidHandle, status
 	}
+	return h, nil
+}
+
+func classifyWindowsOutputOpenError(err error, legacy bool) error {
+	switch {
+	case errors.Is(err, windows.STATUS_REPARSE_POINT_ENCOUNTERED), errors.Is(err, windows.STATUS_IO_REPARSE_TAG_NOT_HANDLED):
+		if legacy {
+			return ErrLink
+		}
+		return errors.Join(ErrLink, err)
+	case errors.Is(err, windows.STATUS_NOT_A_DIRECTORY):
+		return errors.Join(ErrNotDirectory, err)
+	case errors.Is(err, windows.STATUS_FILE_IS_A_DIRECTORY):
+		return errors.Join(ErrNotRegular, err)
+	default:
+		return err
+	}
+}
+
+func verifyWindowsOutputHandle(h windows.Handle, directory bool) (windows.Handle, error) {
 	if err := verifyHandle(h, directory); err != nil {
 		_ = windows.CloseHandle(h)
 		return windows.InvalidHandle, err
@@ -228,32 +245,19 @@ func (d *windowsOutputDir) OpenExistingDir(ctx context.Context, name string) (Ou
 }
 
 func (d *windowsOutputDir) CreateDirExclusive(ctx context.Context, name string) (OutputDirectory, error) {
-	if invalidWindowsName(name) {
-		return nil, ErrInvalidPath
-	}
-	if err := ctx.Err(); err != nil {
+	h, _, err := d.createExclusiveHandle(ctx, name, windowsDirAccess, true, true)
+	if h == windows.InvalidHandle {
 		return nil, err
 	}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return nil, os.ErrClosed
+	return &windowsOutputDir{handle: h}, err
+}
+
+func (d *windowsOutputDir) createOwnedDirectory(ctx context.Context, name string) (OutputDirectory, CreationOutcome, error) {
+	h, outcome, err := d.createExclusiveHandle(ctx, name, windowsDirAccess, true, false)
+	if h == windows.InvalidHandle {
+		return nil, outcome, err
 	}
-	h, err := outputWindowsOpen(d.handle, name, windowsDirAccess, windows.FILE_CREATE, true)
-	d.mu.Unlock()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		if h != windows.InvalidHandle {
-			_ = windows.CloseHandle(h)
-		}
-		return nil, ctxErr
-	}
-	if err != nil {
-		if nt, ok := err.(windows.NTStatus); ok && nt == windows.STATUS_OBJECT_NAME_COLLISION {
-			return nil, errors.Join(fs.ErrExist, err)
-		}
-		return nil, err
-	}
-	return &windowsOutputDir{handle: h}, nil
+	return &windowsOutputDir{handle: h}, outcome, err
 }
 
 func (d *windowsOutputDir) CreateDirExclusiveWithMode(ctx context.Context, name string, _ fs.FileMode) (OutputDirectory, error) {
@@ -283,37 +287,64 @@ func (d *windowsOutputDir) VerifyChild(ctx context.Context, name string) error {
 }
 
 func (d *windowsOutputDir) CreateExclusive(ctx context.Context, name string) (OutputFile, error) {
-	if invalidWindowsName(name) {
-		return nil, ErrInvalidPath
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return nil, os.ErrClosed
-	}
-	h, err := outputWindowsOpen(d.handle, name, windows.GENERIC_WRITE|windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_CREATE, false)
-	d.mu.Unlock()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		if h != windows.InvalidHandle {
-			_ = windows.CloseHandle(h)
-		}
-		return nil, ctxErr
-	}
-	if err != nil {
-		if nt, ok := err.(windows.NTStatus); ok && nt == windows.STATUS_OBJECT_NAME_COLLISION {
-			err = errors.Join(fs.ErrExist, err)
-		}
-		return nil, err
+	file, _, err := d.createExclusiveRegular(ctx, name, true)
+	return file, err
+}
+
+func (d *windowsOutputDir) createOwnedRegular(ctx context.Context, name string) (OutputFile, CreationOutcome, error) {
+	return d.createExclusiveRegular(ctx, name, false)
+}
+
+func (d *windowsOutputDir) createExclusiveRegular(ctx context.Context, name string, legacy bool) (OutputFile, CreationOutcome, error) {
+	h, outcome, err := d.createExclusiveHandle(ctx, name, windows.GENERIC_WRITE|windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, false, legacy)
+	if h == windows.InvalidHandle {
+		return nil, outcome, err
 	}
 	f := os.NewFile(uintptr(h), name)
 	if f == nil {
 		_ = windows.CloseHandle(h)
-		return nil, ErrNotRegular
+		return nil, outcome, ErrNotRegular
 	}
-	return &windowsOutputFile{file: f}, nil
+	return &windowsOutputFile{file: f}, outcome, err
+}
+
+func (d *windowsOutputDir) createExclusiveHandle(ctx context.Context, name string, access uint32, directory, legacy bool) (windows.Handle, CreationOutcome, error) {
+	if invalidWindowsName(name) {
+		return windows.InvalidHandle, CreationNotCreated, ErrInvalidPath
+	}
+	if err := ctx.Err(); err != nil {
+		return windows.InvalidHandle, CreationNotCreated, err
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return windows.InvalidHandle, CreationNotCreated, os.ErrClosed
+	}
+	h, err := outputWindowsOpenHandle(d.handle, name, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_CREATE, directory)
+	outcome := CreationNotCreated
+	if err == nil {
+		// FILE_CREATE is exclusive. A later handle check may fail without
+		// changing the result of NtCreateFile.
+		outcome = CreationCreated
+		h, err = verifyWindowsOutputHandle(h, directory)
+	} else {
+		err = classifyWindowsOutputOpenError(err, legacy)
+	}
+	d.mu.Unlock()
+	ctxErr := ctx.Err()
+	if legacy && ctxErr != nil {
+		if h != windows.InvalidHandle {
+			_ = windows.CloseHandle(h)
+		}
+		return windows.InvalidHandle, outcome, ctxErr
+	}
+	if err != nil {
+		if errors.Is(err, windows.STATUS_OBJECT_NAME_COLLISION) {
+			err = errors.Join(fs.ErrExist, err)
+		}
+		return windows.InvalidHandle, outcome, err
+	}
+	return h, outcome, ctxErr
 }
 
 func (d *windowsOutputDir) OpenExistingRegular(ctx context.Context, name string) (RegularFile, error) {

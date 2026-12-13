@@ -44,6 +44,7 @@ type PublicationExecutor struct {
 
 type publicationExecutorRepository interface {
 	publicationPinnedToolsRepository
+	publicationWorkspaceCheckpoints
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
 	ReadPublicationAttempt(context.Context, uuid.UUID) (*persistence.TrackPublicationAttempt, error)
 	ClaimPublicationDelivery(context.Context, persistence.PublicationDeliveryGuard) (persistence.PublicationDeliveryClaimOutcome, error)

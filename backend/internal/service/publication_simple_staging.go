@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -60,7 +59,7 @@ func (executor *PublicationExecutor) allocateSimplePublicationStaging(
 	outputRoot, targetRelative string,
 	nodes []persistence.PublicationNamespaceNode,
 ) (*simplePublicationStaging, error) {
-	name, err := executor.registerPublicationWorkspace(ctx, guard, persistence.PublicationWorkspaceOrdinary, outputRoot, targetRelative)
+	registration, err := executor.registerPublicationWorkspace(ctx, guard, persistence.PublicationWorkspaceOrdinary, outputRoot, targetRelative)
 	if err != nil {
 		return nil, err
 	}
@@ -71,10 +70,11 @@ func (executor *PublicationExecutor) allocateSimplePublicationStaging(
 	if parent != root {
 		defer func() { _ = parent.Close() }()
 	}
-	return createSimplePublicationStaging(ctx, root, outputRoot, targetRelative, name)
+	return createRegisteredSimplePublicationStaging(ctx, root, outputRoot, targetRelative, registration)
 }
 
-func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative, workspaceName string) (_ *simplePublicationStaging, resultErr error) {
+func createRegisteredSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string, registration publicationWorkspaceRegistration) (_ *simplePublicationStaging, resultErr error) {
+	workspaceName := registration.name()
 	if !validSimplePublicationStagingName(workspaceName) {
 		return nil, errors.New("invalid publication delivery staging directory name")
 	}
@@ -87,43 +87,27 @@ func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDir
 	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(work.close(), deliverydiagnostic.ActionCloseStaging))
+			resultErr = withPublicationBootstrapCleanup(resultErr, stagingCleanupFailure(work.close(), deliverydiagnostic.ActionCloseStaging))
 		}
 	}()
-	creator, ok := work.parent.(sourcefs.OutputDirectoryModeCreator)
-	if !ok {
-		return nil, sourcefs.ErrUnsupported
+	boot := publicationWorkspaceBootstrap{
+		parent:       work.parent,
+		name:         workspaceName,
+		registration: registration,
+		verifyParent: func(ctx context.Context) error { return verifyPublicationParentChain(ctx, work.root, work.chain) },
 	}
-	work.dir, err = creator.CreateDirExclusiveWithMode(ctx, work.locator.DirectoryName, 0o700)
-	if err != nil {
-		return nil, stagingFailure(fmt.Errorf("create private publication staging: %w", err), deliverydiagnostic.ActionCreateStagingDirectory, deliverydiagnostic.RolePublicationStaging)
-	}
-	work.created = true
-	work.files = make(map[string]fs.FileInfo)
-	if err := work.verifyDirectory(ctx); err != nil {
+	defer boot.rollbackOnError(ctx, &resultErr)
+	if err := boot.create(ctx, work.locator.LeaseToken.String(), publicationWorkspaceCreator{sourcefs.CreateOwnedDirectory, sourcefs.CreateOwnedRegular}); err != nil {
 		return nil, err
 	}
-	lock, err := work.dir.CreateExclusive(ctx, publicationStagingWriterLock)
+	work.locator.LeaseVersion = boot.markerVersion
+	work.leaseInfo, err = work.verifyLeaseMarker(ctx, boot.lease)
 	if err != nil {
-		return nil, stagingFailure(fmt.Errorf("create publication delivery lease: %w", err), deliverydiagnostic.ActionCreateWriterMarker, deliverydiagnostic.RoleWriterMarker)
-	}
-	marker := []byte(work.locator.LeaseToken.String())
-	n, err := lock.Write(ctx, marker)
-	if err == nil && n != len(marker) {
-		err = io.ErrShortWrite
-	}
-	if err == nil {
-		err = lock.Sync(ctx)
-	}
-	if err := deliverydiagnostic.WithCleanup(
-		stagingFailure(err, deliverydiagnostic.ActionInitializeWriterMarker, deliverydiagnostic.RoleWriterMarker),
-		stagingCleanupFailure(lock.Close(), deliverydiagnostic.ActionCloseWriterMarker),
-	); err != nil {
-		return nil, fmt.Errorf("initialize publication delivery lease: %w", err)
-	}
-	if err := work.acquireLease(ctx); err != nil {
 		return nil, stagingFailure(err, deliverydiagnostic.ActionAcquireWriterMarker, deliverydiagnostic.RoleWriterMarker)
 	}
+	work.dir, work.lease = boot.dir, boot.lease
+	work.created = true
+	work.files = make(map[string]fs.FileInfo)
 	return work, nil
 }
 
@@ -248,19 +232,6 @@ func (work *simplePublicationStaging) acquireLease(ctx context.Context) error {
 		return err
 	}); err != nil {
 		return fmt.Errorf("acquire publication delivery lease: %w", err)
-	}
-	if work.created {
-		// Record the marker's version once the writer has closed it and the
-		// existing-only lock is held. Recovery may never issue a new version.
-		info, err := lease.Stat(ctx)
-		if err != nil {
-			return err
-		}
-		var ok bool
-		work.locator.LeaseVersion, ok = fileversion.Observe(info)
-		if !ok {
-			return errSimplePublicationVersionUnavailable
-		}
 	}
 	work.leaseInfo, err = work.verifyLeaseMarker(ctx, lease)
 	if err != nil {

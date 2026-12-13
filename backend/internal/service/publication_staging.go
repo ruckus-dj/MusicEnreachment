@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -49,7 +50,7 @@ type publicationStagingCandidate struct {
 	staging        *publicationStaging
 	dir            sourcefs.OutputDirectory
 	name, absolute string
-	lease          *os.File
+	lease          sourcefs.RegularFile
 	installLease   sourcefs.RegularFile
 }
 
@@ -57,7 +58,7 @@ type publicationStagingCandidate struct {
 // native child lease also survives a backend crash until the child exits.
 var retainedPublicationStagingLeases sync.Map
 
-func retainPublicationStagingLease(lease *os.File) {
+func retainPublicationStagingLease(lease sourcefs.RegularFile) {
 	retainedPublicationStagingLeases.Store(lease, struct{}{})
 }
 
@@ -162,7 +163,7 @@ func (executor *PublicationExecutor) allocatePreparedPublicationStaging(
 	root sourcefs.OutputDirectory,
 	outputPath string,
 ) (*publicationStagingCandidate, error) {
-	name, err := executor.registerPublicationWorkspace(ctx, guard, persistence.PublicationWorkspacePrepared, outputPath, "")
+	registration, err := executor.registerPublicationWorkspace(ctx, guard, persistence.PublicationWorkspacePrepared, outputPath, "")
 	if err != nil {
 		return nil, err
 	}
@@ -170,15 +171,15 @@ func (executor *PublicationExecutor) allocatePreparedPublicationStaging(
 	if err != nil {
 		return nil, err
 	}
-	work, err := staging.reserve(ctx, store, name)
+	work, err := staging.reserveRegistered(ctx, store, registration)
 	if err != nil {
-		return nil, errors.Join(err, staging.close())
+		return nil, withPublicationBootstrapCleanup(err, stagingCleanupFailure(staging.close(), deliverydiagnostic.ActionCloseStaging))
 	}
 	return work, nil
 }
 
-func (staging *publicationStaging) reserve(ctx context.Context, store publicationStagingStore, name string) (_ *publicationStagingCandidate, resultErr error) {
-	if !validPublicationStagingName(name) {
+func (staging *publicationStaging) reserveRegistered(ctx context.Context, store publicationStagingStore, registration publicationWorkspaceRegistration) (*publicationStagingCandidate, error) {
+	if !validPublicationStagingName(registration.name()) {
 		return nil, errors.New("publication staging directory name is invalid")
 	}
 	if err := staging.verify(ctx); err != nil {
@@ -191,7 +192,15 @@ func (staging *publicationStaging) reserve(ctx context.Context, store publicatio
 	if !acquired {
 		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second))
 	}
-	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
+	return staging.reserveWithQuota(ctx, store, registration, lock)
+}
+
+func (staging *publicationStaging) reserveWithQuota(ctx context.Context, store publicationStagingStore, registration publicationWorkspaceRegistration, quota io.Closer) (_ *publicationStagingCandidate, resultErr error) {
+	defer func() {
+		if quota != nil {
+			resultErr = withPublicationBootstrapCleanup(resultErr, stagingCleanupFailure(quota.Close(), deliverydiagnostic.ActionCloseStaging))
+		}
+	}()
 	count, reserved, err := staging.sweep(ctx, store)
 	if err != nil {
 		return nil, err
@@ -199,22 +208,30 @@ func (staging *publicationStaging) reserve(ctx context.Context, store publicatio
 	if count >= publicationStagingMaxDirs || reserved > publicationStagingByteBudget-publicationStagingReservation {
 		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(5*time.Second))
 	}
-	dir, err := staging.dir.CreateDirExclusive(ctx, name)
-	if err != nil {
+	boot := publicationWorkspaceBootstrap{
+		parent:       staging.dir,
+		verifyParent: staging.verify,
+		name:         registration.name(),
+		registration: registration,
+	}
+	defer boot.rollbackOnError(ctx, &resultErr)
+	if err := boot.create(ctx, "", publicationWorkspaceCreator{sourcefs.CreateOwnedDirectory, sourcefs.CreateOwnedRegular}); err != nil {
 		return nil, err
 	}
-	work, err := staging.candidate(ctx, dir, name)
+	// Deal with a failed quota close before returning work. Bootstrap still
+	// owns the directory and its writer lease and can undo the allocation.
+	err = quota.Close()
+	quota = nil
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("close publication staging quota lease: %w", err)
 	}
-	work.lease, acquired, err = tools.TryPublicationStagingLeasePath(filepath.Join(work.absolute, publicationStagingWriterLock))
-	if err != nil || !acquired {
-		return nil, errors.Join(err, work.dir.Close(), errors.New("cannot establish publication staging writer lease"))
-	}
-	if err := work.verify(ctx); err != nil {
-		return nil, errors.Join(err, work.lease.Close(), work.dir.Close())
-	}
-	return work, nil
+	return &publicationStagingCandidate{
+		staging:  staging,
+		dir:      boot.dir,
+		name:     boot.name,
+		absolute: filepath.Join(staging.absolute, boot.name),
+		lease:    boot.lease,
+	}, nil
 }
 
 // SweepPublicationStaging accounts for work in the live staging tree and cleans

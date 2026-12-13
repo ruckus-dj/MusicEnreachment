@@ -166,39 +166,49 @@ func (d *unixOutputDir) CreateDirExclusive(ctx context.Context, name string) (Ou
 }
 
 func (d *unixOutputDir) CreateDirExclusiveWithMode(ctx context.Context, name string, perm fs.FileMode) (OutputDirectory, error) {
+	dir, _, err := d.createExclusiveDir(ctx, name, perm, true)
+	return dir, err
+}
+
+func (d *unixOutputDir) createOwnedDirectory(ctx context.Context, name string) (OutputDirectory, CreationOutcome, error) {
+	return d.createExclusiveDir(ctx, name, 0o700, false)
+}
+
+func (d *unixOutputDir) createExclusiveDir(ctx context.Context, name string, perm fs.FileMode, legacy bool) (OutputDirectory, CreationOutcome, error) {
 	if err := validateOutputComponent(name); err != nil {
-		return nil, err
+		return nil, CreationNotCreated, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, CreationNotCreated, err
 	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
-		return nil, os.ErrClosed
+		return nil, CreationNotCreated, os.ErrClosed
 	}
 	parent := int(d.file.Fd())
 	if err := unix.Mkdirat(parent, name, uint32(perm.Perm())); err != nil {
 		d.mu.Unlock()
 		if errors.Is(err, unix.EEXIST) {
-			return nil, errors.Join(fs.ErrExist, err)
+			return nil, CreationNotCreated, errors.Join(fs.ErrExist, err)
 		}
-		return nil, err
+		return nil, CreationNotCreated, err
 	}
+	// Only mkdirat proves creation. The no-follow open obtains a capability
+	// but cannot detect a directory swapped in between the two calls.
 	fd, err := d.open(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW)
 	d.mu.Unlock()
-	// Once mkdirat succeeds, cancellation or a later open failure must not
-	// remove the created entry: ownership is not established by pathname.
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	ctxErr := ctx.Err()
+	if legacy && ctxErr != nil {
 		if fd >= 0 {
 			_ = unix.Close(fd)
 		}
-		return nil, ctxErr
+		return nil, CreationCreated, ctxErr
 	}
 	if err != nil {
-		return nil, classifyUnixError(err, true)
+		return nil, CreationCreated, classifyUnixError(err, true)
 	}
-	return &unixOutputDir{file: os.NewFile(uintptr(fd), "sourcefs-output-child"), open: d.open}, nil
+	return &unixOutputDir{file: os.NewFile(uintptr(fd), "sourcefs-output-child"), open: d.open}, CreationCreated, ctxErr
 }
 
 // SyncDirectory flushes entry changes through this pinned directory descriptor.
@@ -218,38 +228,57 @@ func (d *unixOutputDir) SyncDirectory(ctx context.Context) error {
 }
 
 func (d *unixOutputDir) CreateExclusive(ctx context.Context, name string) (OutputFile, error) {
+	file, _, err := d.createExclusiveRegular(ctx, name, true)
+	return file, err
+}
+
+func (d *unixOutputDir) createOwnedRegular(ctx context.Context, name string) (OutputFile, CreationOutcome, error) {
+	return d.createExclusiveRegular(ctx, name, false)
+}
+
+func (d *unixOutputDir) createExclusiveRegular(ctx context.Context, name string, legacy bool) (OutputFile, CreationOutcome, error) {
 	if err := validateComponent(name); err != nil {
-		return nil, err
+		return nil, CreationNotCreated, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, CreationNotCreated, err
 	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
-		return nil, os.ErrClosed
+		return nil, CreationNotCreated, os.ErrClosed
 	}
 	fd, err := outputOpenAt(int(d.file.Fd()), name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
 	d.mu.Unlock()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		if fd >= 0 {
-			_ = unix.Close(fd)
+	outcome := CreationNotCreated
+	if err == nil {
+		outcome = CreationCreated
+	}
+	if legacy {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+			return nil, outcome, ctxErr
 		}
-		return nil, ctxErr
 	}
 	if err != nil {
-		return nil, classifyUnixError(err, false)
+		return nil, outcome, classifyUnixError(err, false)
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		_ = unix.Close(fd)
-		return nil, err
+		return nil, outcome, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		_ = unix.Close(fd)
-		return nil, ErrNotRegular
+		return nil, outcome, ErrNotRegular
 	}
-	return &unixOutputFile{file: os.NewFile(uintptr(fd), "sourcefs-output-file")}, nil
+	file := &unixOutputFile{file: os.NewFile(uintptr(fd), "sourcefs-output-file")}
+	if !legacy {
+		return file, outcome, ctx.Err()
+	}
+	return file, outcome, nil
 }
 
 func (d *unixOutputDir) OpenExistingRegular(ctx context.Context, name string) (RegularFile, error) {

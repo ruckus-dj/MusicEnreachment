@@ -386,7 +386,7 @@ func TestSourceAnalysisInputPreparerUsesExecutionModeInsteadOfCurrentRootMode(t 
 	}
 }
 
-func TestSourceAnalysisInputPreparerRetainsPartialArtifactAfterWriteFailure(t *testing.T) {
+func TestSourceAnalysisInputPreparerRemovesPartialArtifactAfterWriteFailure(t *testing.T) {
 	writeErr := errors.New("no space left on device")
 	fixture := newInputPreparerFixture(t, func(file sourcefs.OutputFile) sourcefs.OutputFile {
 		return &failingOutputFile{OutputFile: file, after: 37, err: writeErr}
@@ -397,12 +397,12 @@ func TestSourceAnalysisInputPreparerRetainsPartialArtifactAfterWriteFailure(t *t
 	if fixture.artifacts.readyCalls != 0 || fixture.artifacts.forgetCalls != 0 {
 		t.Fatalf("partial copy transitions: ready=%d forget=%d", fixture.artifacts.readyCalls, fixture.artifacts.forgetCalls)
 	}
-	if got, err := os.Stat(fixture.finalPath()); err != nil || got.Size() == 0 {
-		t.Fatalf("partial owned artifact not retained: stat=%v error=%v", got, err)
+	if _, err := os.Stat(fixture.finalPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial owned artifact was not removed: %v", err)
 	}
 }
 
-func TestSourceAnalysisInputPreparerRetainsArtifactAfterSyncFailure(t *testing.T) {
+func TestSourceAnalysisInputPreparerRemovesArtifactAfterSyncFailure(t *testing.T) {
 	syncErr := errors.New("sync failed")
 	fixture := newInputPreparerFixture(t, func(file sourcefs.OutputFile) sourcefs.OutputFile {
 		return &syncFailingOutputFile{OutputFile: file, err: syncErr}
@@ -413,12 +413,12 @@ func TestSourceAnalysisInputPreparerRetainsArtifactAfterSyncFailure(t *testing.T
 	if fixture.artifacts.readyCalls != 0 || fixture.artifacts.forgetCalls != 0 {
 		t.Fatalf("sync failure transitions: ready=%d forget=%d", fixture.artifacts.readyCalls, fixture.artifacts.forgetCalls)
 	}
-	if _, err := os.Stat(fixture.finalPath()); err != nil {
-		t.Fatalf("artifact not retained after sync failure: %v", err)
+	if _, err := os.Stat(fixture.finalPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("artifact was not removed after sync failure: %v", err)
 	}
 }
 
-func TestSourceAnalysisInputPreparerCancellationDuringCopyRetainsArtifact(t *testing.T) {
+func TestSourceAnalysisInputPreparerCancellationDuringCopyRemovesOwnedArtifact(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	fixture.preparer.outputOpen = wrappingOutputOpener{OutputOpener: sourcefs.NewOutputOpener(), wrap: func(file sourcefs.OutputFile) sourcefs.OutputFile {
@@ -430,8 +430,49 @@ func TestSourceAnalysisInputPreparerCancellationDuringCopyRetainsArtifact(t *tes
 	if fixture.artifacts.readyCalls != 0 || fixture.artifacts.forgetCalls != 0 {
 		t.Fatalf("canceled copy transitions: ready=%d forget=%d", fixture.artifacts.readyCalls, fixture.artifacts.forgetCalls)
 	}
-	if _, err := os.Stat(fixture.finalPath()); err != nil {
-		t.Fatalf("artifact not retained after cancellation: %v", err)
+	if _, err := os.Stat(fixture.finalPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("artifact was not removed after cancellation: %v", err)
+	}
+}
+
+func TestSourceAnalysisInputPreparerCancellationDuringCopyPreservesReplacement(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	path := fixture.finalPath()
+	moved := path + ".moved"
+	const foreign = "foreign replacement bytes"
+	fixture.preparer.outputOpen = wrappingOutputOpener{OutputOpener: sourcefs.NewOutputOpener(), wrap: func(file sourcefs.OutputFile) sourcefs.OutputFile {
+		return &mutatingOutputFile{OutputFile: file, mutate: func() error {
+			// Give the moved partial copy the same length as the replacement.
+			if _, err := file.Write(ctx, make([]byte, len(foreign))); err != nil {
+				return err
+			}
+			if err := os.Rename(path, moved); err != nil {
+				return err
+			}
+			if err := os.WriteFile(path, []byte(foreign), 0o600); err != nil {
+				return err
+			}
+			changed := time.Unix(1_000_000, 0)
+			if err := os.Chtimes(path, changed, changed); err != nil {
+				return err
+			}
+			cancel()
+			return nil
+		}}
+	}}
+	if _, err := fixture.preparer.Prepare(ctx, fixture.fence); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Prepare error = %v, want context cancellation", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != foreign {
+		t.Fatalf("replacement bytes changed: %q, error=%v", got, err)
+	}
+	if _, err := os.Stat(moved); err != nil {
+		t.Fatalf("cleanup touched the moved copy outside the registered path: %v", err)
+	}
+	if fixture.artifacts.readyCalls != 0 || fixture.artifacts.forgetCalls != 0 {
+		t.Fatalf("canceled copy transitions: ready=%d forget=%d", fixture.artifacts.readyCalls, fixture.artifacts.forgetCalls)
 	}
 }
 
@@ -513,6 +554,128 @@ func TestSourceAnalysisInputPreparerForgetsRowButPreservesCollisionBytes(t *test
 	}
 }
 
+func TestSourceAnalysisInputPreparerCancellationDuringDirectorySetupPreservesSharedPath(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	staging := filepath.Join(fixture.workPath, "analysis", "staging")
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(staging, "unrelated")
+	if err := os.WriteFile(sibling, []byte("unrelated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.preparer.outputOpen = wrappingOutputOpener{OutputOpener: sourcefs.NewOutputOpener(), afterOpenDir: func(name string) error {
+		if name == "staging" {
+			cancel()
+		}
+		return nil
+	}}
+	if _, err := fixture.preparer.Prepare(ctx, fixture.fence); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Prepare error = %v, want context cancellation", err)
+	}
+	if got, err := os.ReadFile(sibling); err != nil || string(got) != "unrelated" {
+		t.Fatalf("shared directory or sibling changed: %q, error=%v", got, err)
+	}
+	if _, err := os.Stat(fixture.finalPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("directory setup created a leaf: %v", err)
+	}
+	if fixture.artifacts.forgetCalls != 1 || fixture.artifacts.readyCalls != 0 {
+		t.Fatalf("directory setup transitions: forget=%d ready=%d", fixture.artifacts.forgetCalls, fixture.artifacts.readyCalls)
+	}
+}
+
+func TestSourceAnalysisInputPreparerSettlesOnlyProvenCreationOutcome(t *testing.T) {
+	tests := []struct {
+		name        string
+		outcome     sourcefs.CreationOutcome
+		createErr   error
+		hasLeaf     bool
+		giveHandle  bool
+		wantLeaf    bool
+		wantForgets int
+	}{
+		{"definite noncreation", sourcefs.CreationNotCreated, os.ErrPermission, false, false, false, 1},
+		{"ambiguous collision", sourcefs.CreationUnknown, os.ErrExist, true, true, true, 0},
+		{"proven creation without handle", sourcefs.CreationCreated, os.ErrPermission, true, false, true, 0},
+		{"cancelled after exclusive create", sourcefs.CreationCreated, context.Canceled, true, true, false, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := newInputPreparerFixture(t, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sibling := filepath.Join(filepath.Dir(fixture.finalPath()), "other")
+			if err := os.MkdirAll(filepath.Dir(sibling), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sibling, []byte("unrelated"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var tracked *closingAnalysisOutputFile
+			fixture.preparer.createOutput = func(ctx context.Context, parent sourcefs.OutputDirectory, name string) (sourcefs.OutputFile, sourcefs.CreationOutcome, error) {
+				if !tt.hasLeaf {
+					return nil, tt.outcome, tt.createErr
+				}
+				file, outcome, err := sourcefs.CreateOwnedRegular(ctx, parent, name)
+				if err != nil || outcome != sourcefs.CreationCreated {
+					t.Fatalf("create fixture leaf: outcome=%v error=%v", outcome, err)
+				}
+				if !tt.giveHandle {
+					if err := file.Close(); err != nil {
+						t.Fatal(err)
+					}
+					return nil, tt.outcome, tt.createErr
+				}
+				if errors.Is(tt.createErr, context.Canceled) {
+					cancel()
+				}
+				tracked = &closingAnalysisOutputFile{OutputFile: file}
+				return tracked, tt.outcome, tt.createErr
+			}
+			if _, err := fixture.preparer.Prepare(ctx, fixture.fence); !errors.Is(err, tt.createErr) {
+				t.Fatalf("Prepare error = %v, want %v", err, tt.createErr)
+			}
+			_, err := os.Stat(fixture.finalPath())
+			if (tt.wantLeaf && err != nil) || (!tt.wantLeaf && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("leaf stat = %v, want present: %v", err, tt.wantLeaf)
+			}
+			if got, err := os.ReadFile(sibling); err != nil || string(got) != "unrelated" {
+				t.Fatalf("shared directory or sibling changed: %q, error=%v", got, err)
+			}
+			if tt.giveHandle && tracked.closes != 1 {
+				t.Fatalf("created handle closed %d times, want 1", tracked.closes)
+			}
+			if fixture.artifacts.forgetCalls != tt.wantForgets || fixture.artifacts.readyCalls != 0 {
+				t.Fatalf("creation transitions: forget=%d ready=%d", fixture.artifacts.forgetCalls, fixture.artifacts.readyCalls)
+			}
+		})
+	}
+}
+
+func TestSourceAnalysisInputPreparerForgetFailurePreservesPrimaryAndCollision(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	fixture.artifacts.forgetErr = context.DeadlineExceeded
+	path := fixture.finalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("foreign"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := fixture.preparer.Prepare(t.Context(), fixture.fence)
+	if !errors.Is(err, os.ErrExist) || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "forget uncreated source analysis artifact") {
+		t.Fatalf("Prepare error = %v, want primary collision with secondary settlement diagnostic", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "foreign" {
+		t.Fatalf("collision bytes changed: %q, error=%v", got, err)
+	}
+	if fixture.artifacts.forgetCalls != 1 || fixture.artifacts.readyCalls != 0 {
+		t.Fatalf("settlement transitions: forget=%d ready=%d", fixture.artifacts.forgetCalls, fixture.artifacts.readyCalls)
+	}
+}
+
 func TestSourceAnalysisInputPreparerRejectsMismatchedSourceBeforeAcquiring(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
 	future := time.Now().Add(2 * time.Second)
@@ -532,7 +695,7 @@ func TestSourceAnalysisInputPreparerRejectsMismatchedSourceBeforeAcquiring(t *te
 	}
 }
 
-func TestSourceAnalysisInputPreparerRetainsArtifactWhenSourceChangesDuringCopy(t *testing.T) {
+func TestSourceAnalysisInputPreparerRemovesArtifactWhenSourceChangesDuringCopy(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
 	fixture.preparer.outputOpen = wrappingOutputOpener{OutputOpener: sourcefs.NewOutputOpener(), wrap: func(file sourcefs.OutputFile) sourcefs.OutputFile {
 		return &mutatingOutputFile{OutputFile: file, mutate: func() error {
@@ -550,8 +713,8 @@ func TestSourceAnalysisInputPreparerRetainsArtifactWhenSourceChangesDuringCopy(t
 	if fixture.artifacts.readyCalls != 0 || fixture.artifacts.forgetCalls != 0 {
 		t.Fatalf("post-copy mismatch transitions: ready=%d forget=%d", fixture.artifacts.readyCalls, fixture.artifacts.forgetCalls)
 	}
-	if _, err := os.Stat(fixture.finalPath()); err != nil {
-		t.Fatalf("changed-source artifact was not retained: %v", err)
+	if _, err := os.Stat(fixture.finalPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("changed-source artifact was not removed: %v", err)
 	}
 }
 
@@ -696,8 +859,9 @@ func TestSourceAnalysisInputPreparerRejectsReplacedOutputDescendant(t *testing.T
 
 func TestSourceAnalysisInputPreparerBoundsCopyWhenSourceGrows(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
+	var output *mutatingOutputFile
 	fixture.preparer.outputOpen = wrappingOutputOpener{OutputOpener: sourcefs.NewOutputOpener(), wrap: func(file sourcefs.OutputFile) sourcefs.OutputFile {
-		return &mutatingOutputFile{OutputFile: file, mutate: func() error {
+		output = &mutatingOutputFile{OutputFile: file, mutate: func() error {
 			input, err := os.OpenFile(filepath.Join(fixture.sourcePath, "audio.bin"), os.O_APPEND|os.O_WRONLY, 0)
 			if err != nil {
 				return err
@@ -708,6 +872,7 @@ func TestSourceAnalysisInputPreparerBoundsCopyWhenSourceGrows(t *testing.T) {
 			}
 			return input.Close()
 		}}
+		return output
 	}}
 	if _, err := fixture.preparer.Prepare(context.Background(), fixture.fence); err == nil {
 		t.Fatal("Prepare accepted a source that grew during copy")
@@ -715,12 +880,11 @@ func TestSourceAnalysisInputPreparerBoundsCopyWhenSourceGrows(t *testing.T) {
 	if fixture.artifacts.readyCalls != 0 || fixture.artifacts.forgetCalls != 0 {
 		t.Fatalf("growing source transitions: ready=%d forget=%d", fixture.artifacts.readyCalls, fixture.artifacts.forgetCalls)
 	}
-	info, err := os.Stat(fixture.finalPath())
-	if err != nil {
-		t.Fatal(err)
+	if output == nil || output.written != fixture.work.SizeBytes {
+		t.Fatalf("expected a bounded copy of %d bytes, got %+v", fixture.work.SizeBytes, output)
 	}
-	if info.Size() != fixture.work.SizeBytes {
-		t.Fatalf("copied %d bytes, want bounded artifact size %d", info.Size(), fixture.work.SizeBytes)
+	if _, err := os.Stat(fixture.finalPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed artifact was not removed: %v", err)
 	}
 }
 
@@ -861,6 +1025,7 @@ type inputArtifactRepository struct {
 	mtime           time.Time
 	readyCalls      int
 	forgetCalls     int
+	forgetErr       error
 	readyErr        error
 	acquireCalls    int
 	bindCalls       int
@@ -922,12 +1087,12 @@ type syncFailingOutputFile struct {
 }
 
 func (file *syncFailingOutputFile) Sync(context.Context) error { return file.err }
-func (repository *inputArtifactRepository) ForgetUncreated(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence) error {
+func (repository *inputArtifactRepository) ForgetUncreated(ctx context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence) error {
 	repository.forgetCalls++
 	if id != repository.artifactID || fence != repository.fence {
 		return errors.New("unexpected forget")
 	}
-	return nil
+	return errors.Join(ctx.Err(), repository.forgetErr)
 }
 
 type inputOutputSettings struct {
@@ -1052,8 +1217,9 @@ type failingOutputFile struct {
 
 type mutatingOutputFile struct {
 	sourcefs.OutputFile
-	mutate func() error
-	done   bool
+	mutate  func() error
+	done    bool
+	written int64
 }
 
 func (file *mutatingOutputFile) Write(ctx context.Context, content []byte) (int, error) {
@@ -1063,7 +1229,19 @@ func (file *mutatingOutputFile) Write(ctx context.Context, content []byte) (int,
 			return 0, err
 		}
 	}
-	return file.OutputFile.Write(ctx, content)
+	n, err := file.OutputFile.Write(ctx, content)
+	file.written += int64(n)
+	return n, err
+}
+
+type closingAnalysisOutputFile struct {
+	sourcefs.OutputFile
+	closes int
+}
+
+func (file *closingAnalysisOutputFile) Close() error {
+	file.closes++
+	return file.OutputFile.Close()
 }
 
 func (file *failingOutputFile) Write(ctx context.Context, content []byte) (int, error) {

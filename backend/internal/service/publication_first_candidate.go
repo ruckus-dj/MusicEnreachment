@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -119,7 +120,15 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		}
 		resultErr = errors.Join(resultErr, work.lease.Close())
 	}()
-	ctx = tools.WithPublicationStagingLease(ctx, work.lease)
+	withLease := func(run func(context.Context) (PublicationSimplePreparationResult, error)) (PublicationSimplePreparationResult, error) {
+		var prepared PublicationSimplePreparationResult
+		err := work.lease.Borrow(ctx, func(file *os.File) error {
+			result, err := run(tools.WithPublicationStagingLease(ctx, file))
+			prepared = result
+			return err
+		})
+		return prepared, err
+	}
 	fileName := "candidate" + path.Ext(manifest.RelativePath)
 	privateSource := filepath.Join(work.absolute, simplePublicationPrivateInputName)
 	scratch := make(map[string]fs.FileInfo)
@@ -171,9 +180,13 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		if err := preparation.rememberScratch(ctx, inspection); err != nil {
 			return err
 		}
-		prepared, err = preparation.PrepareProviderTags(ctx, input, inspection, work.absolute, filepath.Join(work.absolute, fileName))
+		prepared, err = withLease(func(ctx context.Context) (PublicationSimplePreparationResult, error) {
+			return preparation.PrepareProviderTags(ctx, input, inspection, work.absolute, filepath.Join(work.absolute, fileName))
+		})
 	} else if input.AudioUpgrade == nil {
-		prepared, err = preparation.Prepare(ctx, input, privateSource, work.absolute, filepath.Join(work.absolute, fileName))
+		prepared, err = withLease(func(ctx context.Context) (PublicationSimplePreparationResult, error) {
+			return preparation.Prepare(ctx, input, privateSource, work.absolute, filepath.Join(work.absolute, fileName))
+		})
 	} else {
 		current := input.AudioUpgrade.Current
 		parent, chain, openErr := openExistingPublicationParent(ctx, root, current.RelativePath)
@@ -197,7 +210,9 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		if err := preparation.rememberScratch(ctx, inspection); err != nil {
 			return err
 		}
-		prepared, err = preparation.PrepareAudioUpgrade(ctx, input, privateSource, inspection, work.absolute, filepath.Join(work.absolute, fileName))
+		prepared, err = withLease(func(ctx context.Context) (PublicationSimplePreparationResult, error) {
+			return preparation.PrepareAudioUpgrade(ctx, input, privateSource, inspection, work.absolute, filepath.Join(work.absolute, fileName))
+		})
 	}
 	if err != nil {
 		return err
