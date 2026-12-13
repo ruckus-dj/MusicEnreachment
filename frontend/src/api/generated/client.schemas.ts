@@ -205,6 +205,196 @@ export const DeliveryDiagnosticAction = {
   move_tools: 'move_tools',
 } as const;
 
+export type DeliveryFailureCauseAction = typeof DeliveryFailureCauseAction[keyof typeof DeliveryFailureCauseAction];
+
+
+export const DeliveryFailureCauseAction = {
+  create_staging_directory: 'create_staging_directory',
+  create_writer_marker: 'create_writer_marker',
+  initialize_writer_marker: 'initialize_writer_marker',
+  acquire_writer_marker: 'acquire_writer_marker',
+  close_staging: 'close_staging',
+  remove_staging: 'remove_staging',
+  close_writer_marker: 'close_writer_marker',
+  remove_source_file: 'remove_source_file',
+  read_cover_body: 'read_cover_body',
+  write_cover_body: 'write_cover_body',
+  analyze_source: 'analyze_source',
+  prepare_file: 'prepare_file',
+  install_file: 'install_file',
+  cleanup: 'cleanup',
+  release_claim: 'release_claim',
+  provider_request: 'provider_request',
+  decode_response: 'decode_response',
+  read_response_body: 'read_response_body',
+  persist_result: 'persist_result',
+  acquire_position: 'acquire_position',
+  reconcile_matching: 'reconcile_matching',
+  install_tool: 'install_tool',
+  move_tools: 'move_tools',
+} as const;
+
+export type DeliveryFailureCauseDatabaseAction = typeof DeliveryFailureCauseDatabaseAction[keyof typeof DeliveryFailureCauseDatabaseAction];
+
+
+export const DeliveryFailureCauseDatabaseAction = {
+  lock_publication_binding_owner: 'lock_publication_binding_owner',
+  lock_publication_binding_rows: 'lock_publication_binding_rows',
+  lock_publication_artist_owners: 'lock_publication_artist_owners',
+  lock_publication_return_album: 'lock_publication_return_album',
+} as const;
+
+/**
+ * Recorded effect on this execution, not the current operation state.
+ */
+export type DeliveryFailureCauseImpact = typeof DeliveryFailureCauseImpact[keyof typeof DeliveryFailureCauseImpact];
+
+
+export const DeliveryFailureCauseImpact = {
+  failed: 'failed',
+  waiting: 'waiting',
+  deferred: 'deferred',
+  cancelled: 'cancelled',
+  fallback: 'fallback',
+} as const;
+
+/**
+ * Recorded guidance, not an available command.
+ */
+export type DeliveryFailureCauseNextStep = typeof DeliveryFailureCauseNextStep[keyof typeof DeliveryFailureCauseNextStep];
+
+
+export const DeliveryFailureCauseNextStep = {
+  wait: 'wait',
+  inspect_logs: 'inspect_logs',
+  check_inputs: 'check_inputs',
+  check_permissions: 'check_permissions',
+  use_fallback: 'use_fallback',
+} as const;
+
+export type DeliveryFailureCauseReason = typeof DeliveryFailureCauseReason[keyof typeof DeliveryFailureCauseReason];
+
+
+export const DeliveryFailureCauseReason = {
+  cancelled: 'cancelled',
+  deadline_exceeded: 'deadline_exceeded',
+  database_error: 'database_error',
+  database_contention: 'database_contention',
+  filesystem_error: 'filesystem_error',
+  network_error: 'network_error',
+  provider_cooldown: 'provider_cooldown',
+  provider_unavailable: 'provider_unavailable',
+  admission_deadline: 'admission_deadline',
+  http_slot_deadline: 'http_slot_deadline',
+  rate_limit_deadline: 'rate_limit_deadline',
+  http_deadline: 'http_deadline',
+  http_status: 'http_status',
+  inputs_changed: 'inputs_changed',
+  resource_busy: 'resource_busy',
+  dependency_pending: 'dependency_pending',
+  provider_result_missing: 'provider_result_missing',
+  provider_result_replaced: 'provider_result_replaced',
+  invalid_response: 'invalid_response',
+  empty_response: 'empty_response',
+  retry_window_expired: 'retry_window_expired',
+  worker_panic: 'worker_panic',
+  invalid_command: 'invalid_command',
+  invalid_input: 'invalid_input',
+  encode_failed: 'encode_failed',
+  permission_denied: 'permission_denied',
+  file_version_unavailable: 'file_version_unavailable',
+  atomic_install_unavailable: 'atomic_install_unavailable',
+  source_path_unavailable: 'source_path_unavailable',
+  reason_unknown: 'reason_unknown',
+} as const;
+
+/**
+ * Recorded condition affecting another attempt, not a planned retry.
+ */
+export type DeliveryFailureCauseRetryCondition = typeof DeliveryFailureCauseRetryCondition[keyof typeof DeliveryFailureCauseRetryCondition];
+
+
+export const DeliveryFailureCauseRetryCondition = {
+  resource_available: 'resource_available',
+  dependency_ready: 'dependency_ready',
+  provider_available: 'provider_available',
+  inputs_refreshed: 'inputs_refreshed',
+  not_applicable: 'not_applicable',
+} as const;
+
+/**
+ * Kind of affected object, not its identity, location or contents.
+ */
+export type DeliveryFailureCauseRole = typeof DeliveryFailureCauseRole[keyof typeof DeliveryFailureCauseRole];
+
+
+export const DeliveryFailureCauseRole = {
+  source: 'source',
+  publication_staging: 'publication_staging',
+  writer_marker: 'writer_marker',
+  cover_original: 'cover_original',
+  source_file: 'source_file',
+  staged_output: 'staged_output',
+  installed_output: 'installed_output',
+  provider_response: 'provider_response',
+  provider_cache: 'provider_cache',
+  album_position: 'album_position',
+  reconciliation: 'reconciliation',
+  analysis_artifact: 'analysis_artifact',
+  tool: 'tool',
+} as const;
+
+export type DeliveryFailureCauseStage = typeof DeliveryFailureCauseStage[keyof typeof DeliveryFailureCauseStage];
+
+
+export const DeliveryFailureCauseStage = {
+  reading_state: 'reading_state',
+  scanning_source: 'scanning_source',
+  analyzing_source: 'analyzing_source',
+  preparing_file: 'preparing_file',
+  installing_file: 'installing_file',
+  cleaning_up: 'cleaning_up',
+  installing_tool: 'installing_tool',
+  moving_tools: 'moving_tools',
+  matching: 'matching',
+  dispatching: 'dispatching',
+  preparing_assets: 'preparing_assets',
+  reading_cache: 'reading_cache',
+  waiting_http_slot: 'waiting_http_slot',
+  waiting_rate_limit: 'waiting_rate_limit',
+  http_request: 'http_request',
+  processing_response: 'processing_response',
+  saving_result: 'saving_result',
+  deferred_retry: 'deferred_retry',
+} as const;
+
+export interface DeliveryFailureCause {
+  action?: DeliveryFailureCauseAction;
+  database_action?: DeliveryFailureCauseDatabaseAction;
+  /**
+     * @minimum 100
+     * @maximum 599
+     */
+  http_status?: number;
+  /** Recorded effect on this execution, not the current operation state. */
+  impact?: DeliveryFailureCauseImpact;
+  /** Recorded guidance, not an available command. */
+  next_step?: DeliveryFailureCauseNextStep;
+  /**
+     * @minimum 1
+     * @maximum 4095
+     */
+  os_code?: number;
+  reason?: DeliveryFailureCauseReason;
+  /** Recorded condition affecting another attempt, not a planned retry. */
+  retry_condition?: DeliveryFailureCauseRetryCondition;
+  /** Kind of affected object, not its identity, location or contents. */
+  role?: DeliveryFailureCauseRole;
+  /** @pattern ^[0-9A-Z]{5}$ */
+  sqlstate?: string;
+  stage?: DeliveryFailureCauseStage;
+}
+
 export type DeliveryDiagnosticDatabaseAction = typeof DeliveryDiagnosticDatabaseAction[keyof typeof DeliveryDiagnosticDatabaseAction];
 
 
@@ -213,6 +403,70 @@ export const DeliveryDiagnosticDatabaseAction = {
   lock_publication_binding_rows: 'lock_publication_binding_rows',
   lock_publication_artist_owners: 'lock_publication_artist_owners',
   lock_publication_return_album: 'lock_publication_return_album',
+} as const;
+
+/**
+ * Recorded effect on this execution, not the current operation state.
+ */
+export type DeliveryDiagnosticImpact = typeof DeliveryDiagnosticImpact[keyof typeof DeliveryDiagnosticImpact];
+
+
+export const DeliveryDiagnosticImpact = {
+  failed: 'failed',
+  waiting: 'waiting',
+  deferred: 'deferred',
+  cancelled: 'cancelled',
+  fallback: 'fallback',
+} as const;
+
+/**
+ * Recorded guidance, not an available command.
+ */
+export type DeliveryDiagnosticNextStep = typeof DeliveryDiagnosticNextStep[keyof typeof DeliveryDiagnosticNextStep];
+
+
+export const DeliveryDiagnosticNextStep = {
+  wait: 'wait',
+  inspect_logs: 'inspect_logs',
+  check_inputs: 'check_inputs',
+  check_permissions: 'check_permissions',
+  use_fallback: 'use_fallback',
+} as const;
+
+/**
+ * Recorded condition affecting another attempt, not a planned retry.
+ */
+export type DeliveryDiagnosticRetryCondition = typeof DeliveryDiagnosticRetryCondition[keyof typeof DeliveryDiagnosticRetryCondition];
+
+
+export const DeliveryDiagnosticRetryCondition = {
+  resource_available: 'resource_available',
+  dependency_ready: 'dependency_ready',
+  provider_available: 'provider_available',
+  inputs_refreshed: 'inputs_refreshed',
+  not_applicable: 'not_applicable',
+} as const;
+
+/**
+ * Kind of affected object, not its identity, location or contents.
+ */
+export type DeliveryDiagnosticRole = typeof DeliveryDiagnosticRole[keyof typeof DeliveryDiagnosticRole];
+
+
+export const DeliveryDiagnosticRole = {
+  source: 'source',
+  publication_staging: 'publication_staging',
+  writer_marker: 'writer_marker',
+  cover_original: 'cover_original',
+  source_file: 'source_file',
+  staged_output: 'staged_output',
+  installed_output: 'installed_output',
+  provider_response: 'provider_response',
+  provider_cache: 'provider_cache',
+  album_position: 'album_position',
+  reconciliation: 'reconciliation',
+  analysis_artifact: 'analysis_artifact',
+  tool: 'tool',
 } as const;
 
 export type DeliveryDiagnosticStage = typeof DeliveryDiagnosticStage[keyof typeof DeliveryDiagnosticStage];
@@ -241,7 +495,13 @@ export const DeliveryDiagnosticStage = {
 
 export interface DeliveryDiagnostic {
   action?: DeliveryDiagnosticAction;
+  /** Secondary failure from cleanup of the same execution, if recorded. */
+  cleanup?: DeliveryFailureCause;
   database_action?: DeliveryDiagnosticDatabaseAction;
+  /** Recorded effect on this execution, not the current operation state. */
+  impact?: DeliveryDiagnosticImpact;
+  /** Recorded guidance, not an available command. */
+  next_step?: DeliveryDiagnosticNextStep;
   /**
      * @minimum 1
      * @maximum 4095
@@ -252,6 +512,10 @@ export interface DeliveryDiagnostic {
      * @pattern ^d1_[0-9a-f]{32}$
      */
   reference: string;
+  /** Recorded condition affecting another attempt, not a planned retry. */
+  retry_condition?: DeliveryDiagnosticRetryCondition;
+  /** Kind of affected object, not its identity, location or contents. */
+  role?: DeliveryDiagnosticRole;
   /** @pattern ^[0-9A-Z]{5}$ */
   sqlstate?: string;
   stage?: DeliveryDiagnosticStage;
@@ -311,6 +575,85 @@ export const OperationResponseDisplayState = {
   unconfirmed: 'unconfirmed',
 } as const;
 
+export interface MandatoryArtistSearchProgress {
+  /**
+     * Maximum upstream request reservations for this search.
+     * @minimum 1
+     */
+  max_attempts: number;
+  /**
+     * Durably reserved sends, not a count of completed HTTP calls.
+     * @minimum 0
+     */
+  reserved_attempts: number;
+}
+
+export type ProviderFailureDiagnosticDeliveryReason = typeof ProviderFailureDiagnosticDeliveryReason[keyof typeof ProviderFailureDiagnosticDeliveryReason];
+
+
+export const ProviderFailureDiagnosticDeliveryReason = {
+  cancelled: 'cancelled',
+  deadline_exceeded: 'deadline_exceeded',
+  database_error: 'database_error',
+  database_contention: 'database_contention',
+  filesystem_error: 'filesystem_error',
+  network_error: 'network_error',
+  provider_cooldown: 'provider_cooldown',
+  provider_unavailable: 'provider_unavailable',
+  admission_deadline: 'admission_deadline',
+  http_slot_deadline: 'http_slot_deadline',
+  rate_limit_deadline: 'rate_limit_deadline',
+  http_deadline: 'http_deadline',
+  http_status: 'http_status',
+  inputs_changed: 'inputs_changed',
+  resource_busy: 'resource_busy',
+  dependency_pending: 'dependency_pending',
+  provider_result_missing: 'provider_result_missing',
+  provider_result_replaced: 'provider_result_replaced',
+  invalid_response: 'invalid_response',
+  empty_response: 'empty_response',
+  retry_window_expired: 'retry_window_expired',
+  worker_panic: 'worker_panic',
+  invalid_command: 'invalid_command',
+  invalid_input: 'invalid_input',
+  encode_failed: 'encode_failed',
+  permission_denied: 'permission_denied',
+  file_version_unavailable: 'file_version_unavailable',
+  atomic_install_unavailable: 'atomic_install_unavailable',
+  source_path_unavailable: 'source_path_unavailable',
+  reason_unknown: 'reason_unknown',
+} as const;
+
+export interface ProviderFailureDiagnostic {
+  /** Validated detail from the attributed child delivery, if recorded. */
+  delivery_diagnostic?: DeliveryDiagnostic;
+  /**
+     * @minimum 100
+     * @maximum 599
+     */
+  delivery_http_status?: number;
+  delivery_reason?: ProviderFailureDiagnosticDeliveryReason;
+  /** Durable upstream request budget, only for the mandatory artist search. */
+  mandatory_artist_search?: MandatoryArtistSearchProgress;
+  /**
+     * Durable application operation attempt, not a delivery or upstream request count.
+     * @minimum 1
+     */
+  operation_attempt?: number;
+  /** Exact provider operation attributed to the parent failure. */
+  operation_id: string;
+  /**
+     * Confirmed River attempt for the selected delivery, if available.
+     * @minimum 1
+     */
+  river_attempt?: number;
+  /**
+     * Exact River job ID for the attributed execution, if confirmed. Encoded as a decimal string to preserve 64-bit precision.
+     * @pattern ^[1-9][0-9]{0,18}$
+     */
+  river_job_id?: string;
+}
+
 export interface OperationTargetRef {
   artist_id?: string;
   group_id?: string;
@@ -344,14 +687,28 @@ export interface OperationResponse {
   finished_at?: string;
   id: string;
   kind: string;
+  /** Durable upstream request budget, only for the mandatory artist search. */
+  mandatory_artist_search?: MandatoryArtistSearchProgress;
   matching_recheck_member?: boolean;
+  /**
+     * Durable application operation attempt, not a delivery or upstream request count.
+     * @minimum 1
+     */
+  operation_attempt?: number;
   /** Safe reason of an attributed provider failure, shown under the matching issue rather than as another issue. */
   provider_failure?: string;
+  /** Validated attribution to a provider child, separate from the operation's own delivery diagnostic. Only populated by the current list. */
+  provider_failure_diagnostic?: ProviderFailureDiagnostic;
   /**
      * Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume.
      * @nullable
      */
   retry_scheduled_at?: string | null;
+  /**
+     * Confirmed River attempt for the selected delivery, if available.
+     * @minimum 1
+     */
+  river_attempt?: number;
   safe_error?: string;
   stage: string;
   started_at?: string;
@@ -2468,6 +2825,7 @@ export const OperationsPipelineDeliveryFailureDeliveryReason = {
 } as const;
 
 export interface OperationsPipelineDeliveryFailure {
+  /** Legacy attempt value; use river_attempt when a confirmed count is required. */
   attempt: number;
   delivery_diagnostic?: DeliveryDiagnostic;
   /**
@@ -2480,6 +2838,11 @@ export interface OperationsPipelineDeliveryFailure {
   job_id: number;
   kind: string;
   queue: string;
+  /**
+     * Confirmed River attempt for this delivery, if available.
+     * @minimum 1
+     */
+  river_attempt?: number;
 }
 
 export type OperationsPipelineLyricsFailureReason = typeof OperationsPipelineLyricsFailureReason[keyof typeof OperationsPipelineLyricsFailureReason];
@@ -2587,6 +2950,7 @@ export const OperationsPipelineScheduledRetryDeliveryReason = {
 } as const;
 
 export interface OperationsPipelineScheduledRetry {
+  /** Legacy attempt value; use river_attempt when a confirmed count is required. */
   attempt: number;
   delivery_diagnostic?: DeliveryDiagnostic;
   /**
@@ -2599,6 +2963,11 @@ export interface OperationsPipelineScheduledRetry {
   kind: string;
   queue: string;
   retry_scheduled_at: string;
+  /**
+     * Confirmed River attempt for this delivery, if available.
+     * @minimum 1
+     */
+  river_attempt?: number;
 }
 
 export interface OperationsPipelineSubprocesses {

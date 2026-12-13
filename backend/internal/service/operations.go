@@ -66,24 +66,38 @@ type OperationSnapshot struct {
 	TargetSourceRootID     *uuid.UUID
 	TargetSourceLocationID *uuid.UUID
 	TargetIdentity         string
-	// TargetLabel through DisplayState are populated only by the current list.
-	// Dispatch facts do not override the durable State or Stage.
-	TargetLabel           string
-	TargetRef             *OperationTargetRef
-	MatchingRecheckMember bool
-	RetryScheduledAt      *time.Time
-	DeliveryReason        *string
-	DeliveryHTTPStatus    *int
-	DeliveryDiagnostic    *persistence.DeliveryDiagnostic
-	DisplayState          string
-	ProviderFailure       *string
-	BytesCompleted        int64
-	BytesTotal            *int64
-	SafeError             *string
-	CreatedAt             time.Time
-	StartedAt             *time.Time
-	FinishedAt            *time.Time
-	UpdatedAt             time.Time
+	// Dispatch and attribution facts are populated only by the current list.
+	// They do not override the durable State, Stage or SafeError.
+	TargetLabel               string
+	TargetRef                 *OperationTargetRef
+	MatchingRecheckMember     bool
+	RetryScheduledAt          *time.Time
+	DeliveryReason            *string
+	DeliveryHTTPStatus        *int
+	DeliveryDiagnostic        *persistence.DeliveryDiagnostic
+	DisplayState              string
+	OperationAttempt          *int
+	RiverAttempt              *int
+	MandatoryArtistSearch     *persistence.MandatoryArtistSearchProgress
+	ProviderFailure           *string
+	ProviderFailureDiagnostic *OperationProviderFailure
+
+	BytesCompleted int64
+	BytesTotal     *int64
+	SafeError      *string
+	CreatedAt      time.Time
+	StartedAt      *time.Time
+	FinishedAt     *time.Time
+	UpdatedAt      time.Time
+}
+
+// OperationProviderFailure attributes evidence to the exact failed child,
+// independently of the parent operation's own delivery.
+type OperationProviderFailure struct {
+	Child          persistence.ProviderFailureChild
+	Diagnostic     *persistence.DeliveryDiagnostic
+	DeliveryReason *string
+	HTTPStatus     *int
 }
 
 // OperationTargetRef is the JSON shape of a current-operation target identity.
@@ -333,16 +347,26 @@ func (s *Operations) ListCurrentSnapshots(ctx context.Context, query CurrentOper
 	}
 	snapshots := make([]OperationSnapshot, 0, len(rows))
 	for index := range rows {
-		snapshot := operationSnapshot(&rows[index].Operation)
-		snapshot.TargetLabel = rows[index].TargetLabel
-		snapshot.TargetRef = operationTargetRef(rows[index].TargetRef)
-		snapshot.MatchingRecheckMember = rows[index].MatchingRecheckMember
-		snapshot.RetryScheduledAt = rows[index].RetryScheduledAt
-		snapshot.DeliveryReason = rows[index].DeliveryReason
-		snapshot.DeliveryHTTPStatus = rows[index].DeliveryHTTPStatus
-		snapshot.DeliveryDiagnostic = rows[index].DeliveryDiagnostic
-		snapshot.DisplayState = rows[index].DisplayState
-		snapshot.ProviderFailure = rows[index].ProviderFailure
+		row := &rows[index]
+		snapshot := operationSnapshot(&row.Operation)
+		snapshot.TargetLabel = row.TargetLabel
+		snapshot.TargetRef = operationTargetRef(row.TargetRef)
+		snapshot.MatchingRecheckMember = row.MatchingRecheckMember
+		snapshot.RetryScheduledAt = row.RetryScheduledAt
+		snapshot.DeliveryReason = row.DeliveryReason
+		snapshot.DeliveryHTTPStatus = row.DeliveryHTTPStatus
+		snapshot.DeliveryDiagnostic = row.DeliveryDiagnostic
+		snapshot.DisplayState = row.DisplayState
+		snapshot.OperationAttempt = row.ApplicationAttempt
+		snapshot.RiverAttempt = row.RiverAttempt
+		snapshot.MandatoryArtistSearch = row.MandatoryArtistSearch
+		snapshot.ProviderFailure = row.ProviderFailure
+		if row.ProviderFailureChild != nil {
+			snapshot.ProviderFailureDiagnostic = &OperationProviderFailure{
+				Child: *row.ProviderFailureChild, Diagnostic: row.ProviderFailureDiagnostic,
+				DeliveryReason: row.ProviderFailureReason, HTTPStatus: row.ProviderFailureHTTPStatus,
+			}
+		}
 		snapshots = append(snapshots, snapshot)
 	}
 	return snapshots, total, issueCount, nil

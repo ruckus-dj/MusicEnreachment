@@ -32,7 +32,7 @@ const currentDeliveryRetry = `(
 	))
 )`
 
-const currentOperationExecutionColumns = "execution.display_state, execution.retry_scheduled_at, execution.delivery_reason, execution.delivery_evidence"
+const currentOperationExecutionColumns = "execution.display_state, execution.retry_scheduled_at, execution.delivery_reason, execution.delivery_evidence, execution.river_attempt"
 
 // Do not reuse the previous attempt's diagnostic when a snooze restores its
 // attempt number. Match its timestamp and allow only exact reason codes.
@@ -54,6 +54,14 @@ const currentDeliveryCancelledByWorker = `(` + currentDeliveryOutputMatches + `
 	AND job.metadata @> '{"output":{"delivery_cancelled":true}}'::jsonb)`
 const currentDeliveryFailedAcknowledged = `(job.state='completed' AND ` + currentDeliveryOutputMatches + `
 	AND job.metadata @> '{"output":{"delivery_failed":true}}'::jsonb)`
+
+// On a snoozed job the stored counter can precede the actual execution
+// attempt. Only the exact diagnostic stamp can resolve that ambiguity.
+func currentRiverAttemptSQL(job string) string {
+	return `CASE WHEN ` + job + `.attempted_at IS NOT NULL
+		AND NOT (` + job + `.state IN ('available','scheduled') AND jsonb_exists(` + job + `.metadata, 'snoozes'))
+		THEN NULLIF(` + job + `.attempt, 0) END`
+}
 
 const currentOperationDeliveryMatch = `op.kind<>'matching_evaluation_v1' AND delivery.id=op.river_job_id
 		AND delivery.args->>'operation_id'=op.id::text
@@ -85,6 +93,7 @@ var currentMatchingDeliveryJoin = `
 		AND delivery_run.quiesced_at IS NULL
 	LEFT JOIN LATERAL (
 		SELECT job.id, job.state, ` + currentRiverDiagnosticEvidenceSQL("job.id") + ` AS evidence,
+			` + currentRiverAttemptSQL("job") + ` AS river_attempt,
 			CASE WHEN ` + currentDeliveryRetry + ` THEN job.scheduled_at END AS retry_at,
 			COALESCE(job.state='running' AND job.attempt>0 AND delivery_run.state='running'
 				AND job.id=op.river_job_id AND job.id=delivery_run.current_river_job_id
@@ -103,6 +112,22 @@ var currentMatchingDeliveryJoin = `
 			job.scheduled_at,job.id LIMIT 1
 	) AS matching_delivery ON true`
 
+const currentOperationDiagnosticIdentity = `diagnostic.operation_id=op.id
+	AND diagnostic.operation_attempt=op.attempt AND diagnostic.river_job_id=op.river_job_id
+	AND (diagnostic.provider_execution_epoch IS NULL OR diagnostic.provider_execution_epoch=op.provider_execution_epoch)`
+
+// A committed domain failure belongs to the current application attempt even
+// after a no-work acknowledgement or River pruning. A retained job that no
+// longer matches ownership is not pruning.
+const currentOperationTerminalDiagnostic = `op.state='failed' AND diagnostic.terminal_failure
+	AND ((` + operationDiagnosticDeliveryMatch + `) OR (` + currentMatchingTerminalDiagnosticMatch + `) OR (delivery.id IS NULL
+		AND NOT EXISTS (SELECT 1 FROM river_job retained WHERE retained.id=op.river_job_id)))`
+
+var currentOperationPersistedEvidence = deliveryDiagnosticEvidenceSQL(
+	"diagnostic.facts", "diagnostic.river_job_id", "diagnostic.river_attempt",
+	"diagnostic.river_attempted_at", "diagnostic.river_attempted_at",
+)
+
 // currentOperationExecution projects dispatch facts, not workflow state. A
 // matching wake can be registered before it becomes the run's current claimed
 // job; only the fenced claim is execution. A track installation likewise must
@@ -117,14 +142,15 @@ var currentOperationExecution = `
 		AND publication_claim.river_job_id=delivery.id AND publication_claim.river_attempt=delivery.attempt
 		AND publication_claim.epoch=publication_attempt.epoch AND publication_claim.state='executing'` + currentMatchingDeliveryJoin + `
 	LEFT JOIN LATERAL (
-		SELECT CASE WHEN ` + currentDeliveryRetry + ` THEN job.scheduled_at END AS retry_at
+		SELECT CASE WHEN ` + currentDeliveryRetry + ` THEN job.scheduled_at END AS retry_at,
+			CASE WHEN ` + currentDeliveryRetry + ` AND (` + operationDiagnosticDeliveryMatch + `) THEN
+				` + currentRiverDiagnosticEvidenceSQL("job.id") + `
+			END AS evidence
 		FROM (SELECT delivery.*) AS job
 		WHERE job.state IN ('available','scheduled','retryable','discarded','cancelled','completed')
 	) AS delivery_retry ON (op.kind<>'publish_track_v1' OR publication_attempt.operation_id IS NOT NULL
 		OR delivery.state IN ('discarded','cancelled'))
-	LEFT JOIN operation_delivery_diagnostic AS diagnostic ON diagnostic.operation_id=op.id
-		AND diagnostic.operation_attempt=op.attempt AND diagnostic.river_job_id=op.river_job_id
-		AND (diagnostic.provider_execution_epoch IS NULL OR diagnostic.provider_execution_epoch=op.provider_execution_epoch)
+	LEFT JOIN operation_delivery_diagnostic AS diagnostic ON ` + currentOperationDiagnosticIdentity + `
 		AND (
 			((` + operationDiagnosticDeliveryMatch + `) AND diagnostic.river_attempted_at=delivery.attempted_at
 				AND (diagnostic.river_attempt=delivery.attempt OR (delivery_retry.retry_at IS NOT NULL
@@ -132,12 +158,7 @@ var currentOperationExecution = `
 					AND diagnostic.river_attempt=delivery.attempt+1))
 				AND (delivery.state='discarded' OR delivery_retry.retry_at IS NOT NULL
 					OR (delivery.state='completed' AND diagnostic.business_failed)))
-			-- A committed domain failure belongs to the current application
-			-- attempt even when River redelivers for a no-work acknowledgement,
-			-- or prunes the row. Retry-only observations still require the stamp.
-			OR (op.state='failed' AND diagnostic.terminal_failure AND
-				((` + operationDiagnosticDeliveryMatch + `) OR (` + currentMatchingTerminalDiagnosticMatch + `) OR (delivery.id IS NULL
-					AND NOT EXISTS (SELECT 1 FROM river_job retained WHERE retained.id=op.river_job_id))))
+			OR (` + currentOperationTerminalDiagnostic + `)
 		)
 	CROSS JOIN LATERAL (
 		SELECT CASE
@@ -173,8 +194,14 @@ var currentOperationExecution = `
 			WHEN op.state='succeeded' THEN NULL
 			WHEN matching_delivery.retry_at IS NOT NULL THEN matching_delivery.evidence
 			WHEN diagnostic.operation_id IS NOT NULL AND (delivery.state IS DISTINCT FROM 'cancelled'
-				OR (op.state='failed' AND diagnostic.terminal_failure)) THEN ` +
-	deliveryDiagnosticEvidenceSQL("diagnostic.facts", "diagnostic.river_job_id", "diagnostic.river_attempt",
-		"diagnostic.river_attempted_at", "diagnostic.river_attempted_at") + `
-		END AS delivery_evidence
+				OR (op.state='failed' AND diagnostic.terminal_failure)) THEN ` + currentOperationPersistedEvidence + `
+			WHEN op.state IN ('queued','running') THEN delivery_retry.evidence
+		END AS delivery_evidence,
+		CASE WHEN op.state IN ('queued','running') THEN
+			CASE WHEN matching_delivery.id IS NOT NULL THEN matching_delivery.river_attempt
+				WHEN (` + operationDiagnosticDeliveryMatch + `)
+					AND (op.kind<>'publish_track_v1' OR publication_attempt.operation_id IS NOT NULL)
+					THEN ` + currentRiverAttemptSQL("delivery") + `
+			END
+		END AS river_attempt
 	) AS execution`

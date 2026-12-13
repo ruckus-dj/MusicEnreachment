@@ -126,3 +126,85 @@ func TestPipelineDetachedDeliversOnlyAttemptScopedSafeDiagnostics(t *testing.T) 
 		t.Fatalf("current worker cancellation lost its diagnostic: %+v", row)
 	}
 }
+
+func TestCurrentOrdinaryRetryUsesExactRiverOutputWithoutDetachedDuplicate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	started := time.Now().UTC().Truncate(time.Microsecond)
+	retryAt := started.Add(time.Hour)
+	operationID := uuid.New()
+	var jobID int64
+	if err := db.NewRaw(`INSERT INTO river_job(kind,queue,args,attempt,attempted_at,scheduled_at,state,metadata)
+		VALUES ('genre_catalog_refresh_v1','provider-musicbrainz',jsonb_build_object('operation_id',?::text),
+			1,?,?,'scheduled',jsonb_build_object('snoozes',1,'output',jsonb_build_object(
+				'delivery_attempted_at',?::timestamptz,'delivery_attempt',2,'delivery_reason','http_status',
+				'delivery_http_status',503,'delivery_action','provider_request','delivery_stage','http_request',
+				'delivery_impact','waiting','delivery_next_step','wait','raw_error','unapproved secret',
+				'delivery_cleanup',jsonb_build_object('delivery_reason','permission_denied','delivery_os_code',13,
+					'delivery_stage','cleaning_up','delivery_cleanup',jsonb_build_object('delivery_os_code',25)))))
+		RETURNING id`, operationID, started, retryAt, started).Scan(ctx, &jobID); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,safe_error,river_job_id)
+		VALUES (?,'refresh_genre_catalog_v1','running','refreshing','{}',4,'Known safe error.',?)`, operationID, jobID)
+	read := func() CurrentOperationRow {
+		t.Helper()
+		rows, total, err := NewSetupManagerRepository(db).ListCurrentOperations(ctx, CurrentOperationsFilter{Status: "all"})
+		if err != nil || len(rows) != 1 || total != 1 {
+			t.Fatalf("read after reopening projection: rows=%+v total=%d err=%v", rows, total, err)
+		}
+		detached, err := listPipelineDetachedDeliveries(ctx, db)
+		if err != nil || len(detached) != 0 {
+			t.Fatalf("owned retry doubled as detached: rows=%+v err=%v", detached, err)
+		}
+		if rows[0].SafeError == nil || *rows[0].SafeError != "Known safe error." ||
+			rows[0].ApplicationAttempt == nil || *rows[0].ApplicationAttempt != 4 {
+			t.Fatalf("known safe error or distinct operation attempt was lost: %+v", rows[0])
+		}
+		return rows[0]
+	}
+
+	for range 2 {
+		row := read()
+		detail := row.DeliveryDiagnostic
+		wantReference := (deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: 2, AttemptedAt: started}).Reference()
+		if row.DisplayState != "waiting_retry" || row.RetryScheduledAt == nil || !row.RetryScheduledAt.Equal(retryAt) ||
+			row.DeliveryReason == nil || *row.DeliveryReason != "http_status" ||
+			row.DeliveryHTTPStatus == nil || *row.DeliveryHTTPStatus != 503 || row.RiverAttempt == nil || *row.RiverAttempt != 2 ||
+			detail == nil || detail.Reference != wantReference || detail.Action != deliverydiagnostic.ActionProviderRequest ||
+			detail.Impact != "waiting" || detail.NextStep != "wait" ||
+			detail.Cleanup == nil || detail.Cleanup.OSCode != 13 || detail.Cleanup.Cleanup != nil {
+			t.Fatalf("known snoozed retry lost its stamped evidence: row=%+v detail=%+v", row, detail)
+		}
+	}
+	exec(`UPDATE river_job SET state='retryable',metadata=metadata-'snoozes' WHERE id=?`, jobID)
+	row := read()
+	if row.DisplayState != "waiting_retry" || row.RetryScheduledAt == nil || row.DeliveryDiagnostic != nil ||
+		row.DeliveryReason != nil {
+		t.Fatalf("ordinary retry reused mismatched attempt: %+v", row)
+	}
+	exec(`UPDATE river_job SET attempt=2 WHERE id=?`, jobID)
+	row = read()
+	if row.DisplayState != "waiting_retry" || row.DeliveryReason == nil || *row.DeliveryReason != "http_status" {
+		t.Fatalf("ordinary retry lost exact reason: %+v", row)
+	}
+	exec(`UPDATE river_job SET state='scheduled',attempt=1,metadata=metadata||'{"snoozes":2}'::jsonb WHERE id=?`, jobID)
+	exec(`UPDATE river_job SET attempted_at=? WHERE id=?`, started.Add(time.Minute), jobID)
+	row = read()
+	if row.DisplayState != "waiting_retry" || row.RetryScheduledAt == nil || row.DeliveryReason != nil ||
+		row.DeliveryDiagnostic != nil || row.DeliveryHTTPStatus != nil || row.RiverAttempt != nil {
+		t.Fatalf("snooze reused stale attempt output: %+v", row)
+	}
+	exec(`UPDATE river_job SET state='running',attempt=2 WHERE id=?`, jobID)
+	row = read()
+	if row.DisplayState != "running" || row.RetryScheduledAt != nil || row.DeliveryReason != nil || row.DeliveryDiagnostic != nil {
+		t.Fatalf("uncommitted schedule or stale evidence leaked to running attempt: %+v", row)
+	}
+}

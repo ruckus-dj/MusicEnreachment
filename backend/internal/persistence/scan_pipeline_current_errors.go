@@ -108,7 +108,7 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 					AND parent.kind='matching_evaluation_v1'
 					AND (
 						(dependency.parent_failure_at=parent.finished_at AND parent.state='failed'
-						 AND GREATEST(dependency.settled_at,child.finished_at)<=parent.finished_at)
+						 AND child.finished_at<=dependency.settled_at AND dependency.settled_at<=parent.finished_at)
 						OR (child.kind='provider_recording_lookup' AND dependency.current_calculation_recording_used
 							AND child.finished_at<=dependency.settled_at)
 					)

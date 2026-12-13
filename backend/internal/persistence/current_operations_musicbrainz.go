@@ -1,5 +1,39 @@
 package persistence
 
+const currentMusicBrainzOperationKinds = `('provider_artist_lookup','provider_release_lookup','provider_recording_lookup',
+	'provider_artist_search','provider_release_search','provider_recording_search','provider_artist_release_browse')`
+
+// Select one exact cause for the parent generation without adding a child row
+// to the result or letting a later child failure overwrite its attribution.
+var currentMatchingProviderFailure = `
+	LEFT JOIN LATERAL (
+		SELECT COALESCE(cause.safe_error, 'A required MusicBrainz request failed.') AS provider_failure,
+			cause.id AS provider_child_id, cause.attempt AS provider_child_attempt,
+			cause.reservations AS provider_child_reservations, cause.evidence AS provider_failure_evidence
+		FROM matching_run run
+		JOIN matching_provider_dependency dependency ON dependency.parent_run_id=run.id
+		LEFT JOIN LATERAL (
+			SELECT op.id, op.attempt, op.safe_error,
+				CASE WHEN op.mandatory_artist_search THEN op.mandatory_artist_search_attempts END AS reservations,
+				CASE WHEN diagnostic.operation_id IS NOT NULL THEN ` + currentOperationPersistedEvidence + ` END AS evidence
+			FROM operation op
+			JOIN provider_source source ON source.id=op.provider_source_id
+			JOIN provider ON provider.id=source.provider_id AND provider.code='musicbrainz'
+			LEFT JOIN river_job delivery ON ` + operationDiagnosticDeliveryMatch + `
+			LEFT JOIN operation_delivery_diagnostic diagnostic ON ` + currentOperationDiagnosticIdentity + `
+				AND (` + currentOperationTerminalDiagnostic + `)
+				AND diagnostic.provider_execution_epoch=op.provider_execution_epoch
+				AND diagnostic.river_attempted_at<=op.finished_at
+			WHERE op.id=dependency.request_id AND op.state='failed' AND op.kind IN ` + currentMusicBrainzOperationKinds + `
+				AND op.finished_at<=dependency.settled_at
+				AND dependency.settled_at<=dependency.parent_failure_at
+		) cause ON true
+		WHERE op.kind='matching_evaluation_v1' AND op.state='failed' AND run.operation_id=op.id
+			AND dependency.terminal_outcome='failed' AND dependency.parent_failure_at=op.finished_at
+		ORDER BY (cause.id IS NULL), dependency.settled_at, dependency.request_id
+		LIMIT 1
+	) attributed_failure ON true`
+
 // Keep the parent visibility test identical for the matching row and for its
 // attributed dependency. A superseded evaluation does not own a current error.
 const currentMatchingFailureSuperseded = `EXISTS (
@@ -16,8 +50,7 @@ const currentMatchingFailureSuperseded = `EXISTS (
 )`
 
 const currentMusicBrainzFailureVisible = `NOT (op.state='failed'
-		AND op.kind IN ('provider_artist_lookup','provider_release_lookup','provider_recording_lookup',
-			'provider_artist_search','provider_release_search','provider_recording_search','provider_artist_release_browse')
+		AND op.kind IN ` + currentMusicBrainzOperationKinds + `
 		AND EXISTS (
 			SELECT 1 FROM provider_source source
 			JOIN provider ON provider.id=source.provider_id AND provider.code='musicbrainz'
@@ -25,8 +58,8 @@ const currentMusicBrainzFailureVisible = `NOT (op.state='failed'
 	currentMusicBrainzFailureOwnedByMatching + ` OR ` + currentMusicBrainzExactFailureSuperseded + `)
 		))`
 
-// The timestamp proves which failure was attributed. A reused provider
-// operation may since have failed again; that later attempt is not covered.
+// The edge's settlement bounds the child attempt it observed. A reused
+// provider operation can fail again before the parent failure is committed.
 // When the parent retries, the previous failure stays covered once the parent
 // has registered a newer pending or successful dependency for the same work.
 const currentMusicBrainzFailureOwnedByMatching = `EXISTS (
@@ -36,7 +69,8 @@ const currentMusicBrainzFailureOwnedByMatching = `EXISTS (
 	WHERE dependency.request_id=op.id AND dependency.terminal_outcome='failed'
 		AND run.quiesced_at IS NULL AND parent.kind='matching_evaluation_v1'
 		AND dependency.parent_failure_at IS NOT NULL
-		AND GREATEST(dependency.settled_at,op.finished_at)<=dependency.parent_failure_at
+		AND op.finished_at<=dependency.settled_at
+		AND dependency.settled_at<=dependency.parent_failure_at
 		AND (
 			(parent.state='failed' AND parent.finished_at=dependency.parent_failure_at
 				AND NOT ` + currentMatchingFailureSuperseded + `)

@@ -86,7 +86,7 @@ func (f currentMusicBrainzTestFixture) assertCurrent(status string, want ...uuid
 func TestCurrentOperationsMusicBrainzAttributedFailure(t *testing.T) {
 	t.Parallel()
 	f := newCurrentMusicBrainzTestFixture(t)
-	const kind, key = "provider_release_search", "release-search:0:10:example"
+	const kind, key = "provider_artist_search", "artist-search:0:10:example"
 	child := f.providerOp(kind, key, currentMusicBrainzTestConfig, "failed", false, f.now)
 	independent := f.providerOp(kind, key, currentMusicBrainzTestConfig, "failed", false, f.now)
 	parent, parentFinished := uuid.New(), f.now.Add(2*time.Second)
@@ -102,6 +102,124 @@ func TestCurrentOperationsMusicBrainzAttributedFailure(t *testing.T) {
 		parent, independent, key, f.now.Add(time.Second))
 	f.assertCurrent("failed", parent, independent)
 	f.assertCurrent("all", parent, independent)
+
+	var jobID int64
+	started := f.now
+	if err := f.db.NewRaw(`INSERT INTO river_job
+		(kind, queue, args, state, attempt, attempted_at, finalized_at)
+		VALUES ('provider_fetch_v1','provider-musicbrainz',jsonb_build_object('operation_id',?::text),
+			'discarded',2,?,?) RETURNING id`, child, started, f.now.Add(time.Second)).
+		Scan(t.Context(), &jobID); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE operation SET river_job_id=?,provider_execution_epoch=3,mandatory_artist_search=true,
+		mandatory_artist_search_attempts=3,mandatory_artist_search_last_charged_epoch=3 WHERE id=?`, jobID, child)
+	f.exec(`INSERT INTO operation_delivery_diagnostic
+		(operation_id,operation_attempt,river_job_id,river_attempt,river_attempted_at,
+		provider_execution_epoch,business_failed,terminal_failure,facts)
+		VALUES (?,1,?,2,?,3,true,true,
+			'{"delivery_reason":"http_status","delivery_http_status":503,"delivery_stage":"http_request",
+			"delivery_action":"password=secret","delivery_role":"provider_response","raw_error":"secret"}')`,
+		child, jobID, started)
+	checkProjection := func(wantCause, wantDiagnostic bool) {
+		t.Helper()
+		// A new reader has no worker memory, including after River has pruned
+		// the job. The independently failed child is still its own issue.
+		rows, total, issues, err := persistence.NewSetupManagerRepository(f.db).
+			ListCurrentOperationsWithIssueCount(t.Context(), persistence.CurrentOperationsFilter{Status: "failed"})
+		wantTotal := 2
+		if !wantCause {
+			wantTotal++
+		}
+		if err != nil || len(rows) != wantTotal || total != wantTotal || issues != wantTotal {
+			t.Fatalf("issue rows=%+v total=%d issues=%d err=%v", rows, total, issues, err)
+		}
+		for _, row := range rows {
+			if row.ID != parent {
+				if row.ID == independent && (row.ProviderFailure != nil || row.ProviderFailureChild != nil) {
+					t.Fatalf("unrelated child has inherited failure: %+v", row)
+				}
+				continue
+			}
+			if row.ProviderFailure == nil {
+				t.Fatal("attributed edge lost safe text fallback")
+			}
+			if !wantCause {
+				if row.ProviderFailureChild != nil || row.ProviderFailureDiagnostic != nil ||
+					row.ProviderFailureReason != nil || row.ProviderFailureHTTPStatus != nil ||
+					*row.ProviderFailure != "A required MusicBrainz request failed." {
+					t.Fatalf("later failure inherited by older parent: %+v", row)
+				}
+				return
+			}
+			ref := row.ProviderFailureChild
+			if ref == nil || ref.OperationID != child || ref.OperationAttempt != 1 || *row.ProviderFailure != "provider lookup failed" {
+				t.Fatalf("incorrect causal child reference: %+v", row)
+			}
+			if budget := ref.MandatoryArtistSearch; budget == nil || budget.ReservedAttempts != 3 ||
+				budget.MaxAttempts != persistence.MandatoryArtistSearchMaxAttempts {
+				t.Fatalf("mandatory search budget missing or confused with delivery attempts: %+v", budget)
+			}
+			detail := row.ProviderFailureDiagnostic
+			if !wantDiagnostic {
+				if detail != nil || ref.RiverAttempt != nil || ref.RiverJobID != 0 ||
+					row.ProviderFailureReason != nil || row.ProviderFailureHTTPStatus != nil {
+					t.Fatalf("stale diagnostic facts survived: %+v", row)
+				}
+				return
+			}
+			if detail == nil || detail.Reference == "" || detail.Stage != "http_request" ||
+				detail.Action != "" || detail.Role != "provider_response" ||
+				ref.RiverJobID != jobID || ref.RiverAttempt == nil || *ref.RiverAttempt != 2 ||
+				row.ProviderFailureReason == nil || *row.ProviderFailureReason != "http_status" ||
+				row.ProviderFailureHTTPStatus == nil || *row.ProviderFailureHTTPStatus != 503 {
+				t.Fatalf("verified diagnostic not projected safely: row=%+v reference=%+v detail=%+v", row, ref, detail)
+			}
+			return
+		}
+		t.Fatal("missing parent")
+	}
+	checkProjection(true, true)
+	f.exec(`UPDATE operation_delivery_diagnostic SET provider_execution_epoch=NULL WHERE operation_id=?`, child)
+	checkProjection(true, false)
+	f.exec(`UPDATE operation_delivery_diagnostic SET provider_execution_epoch=2 WHERE operation_id=?`, child)
+	checkProjection(true, false)
+	f.exec(`UPDATE operation_delivery_diagnostic SET provider_execution_epoch=3,operation_attempt=2 WHERE operation_id=?`, child)
+	checkProjection(true, false)
+	f.exec(`UPDATE operation_delivery_diagnostic SET operation_attempt=1 WHERE operation_id=?`, child)
+	f.exec(`UPDATE river_job SET queue='maintenance' WHERE id=?`, jobID)
+	checkProjection(true, false)
+	f.exec(`UPDATE river_job SET queue='provider-musicbrainz',state='completed',attempt=3,attempted_at=? WHERE id=?`,
+		parentFinished.Add(time.Second), jobID)
+	checkProjection(true, true) // A no-work acknowledgement did not replace the cause.
+	f.exec(`DELETE FROM river_job WHERE id=?`, jobID)
+	checkProjection(true, true)
+	// The same operation ID has a new attempt and exact diagnostic after its
+	// old dependency settled, but still before the parent failure.
+	laterStarted := f.now.Add(1250 * time.Millisecond)
+	laterFinished := f.now.Add(1500 * time.Millisecond)
+	var laterJobID int64
+	if err := f.db.NewRaw(`INSERT INTO river_job
+		(kind, queue, args, state, attempt, attempted_at, finalized_at)
+		VALUES ('provider_fetch_v1','provider-musicbrainz',jsonb_build_object('operation_id',?::text),
+			'discarded',1,?,?) RETURNING id`, child, laterStarted, laterFinished).
+		Scan(t.Context(), &laterJobID); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE operation SET attempt=2,river_job_id=?,provider_execution_epoch=4,finished_at=?,
+		safe_error='new failure text' WHERE id=?`, laterJobID, laterFinished, child)
+	f.exec(`UPDATE operation_delivery_diagnostic SET operation_attempt=2,river_job_id=?,river_attempt=1,
+		river_attempted_at=?,provider_execution_epoch=4 WHERE operation_id=?`, laterJobID, laterStarted, child)
+	checkProjection(false, false)
+	f.assertCurrent("failed", parent, child, independent)
+	f.exec(`UPDATE operation SET attempt=1,river_job_id=?,provider_execution_epoch=3,finished_at=?,
+		safe_error='provider lookup failed' WHERE id=?`, jobID, f.now.Add(time.Second), child)
+	f.exec(`UPDATE operation_delivery_diagnostic SET operation_attempt=1,river_job_id=?,river_attempt=2,
+		river_attempted_at=?,provider_execution_epoch=3 WHERE operation_id=?`, jobID, started, child)
+	checkProjection(true, true)
+	f.exec(`UPDATE operation SET finished_at=? WHERE id=?`, parentFinished.Add(time.Second), child)
+	checkProjection(false, false)
+	f.exec(`UPDATE operation SET finished_at=? WHERE id=?`, f.now.Add(time.Second), child)
 
 	f.exec(`UPDATE matching_run SET state='running' WHERE id=?`, parent)
 	f.exec(`UPDATE operation SET state='running',stage='running',finished_at=NULL,safe_error=NULL,attempt=2 WHERE id=?`, parent)

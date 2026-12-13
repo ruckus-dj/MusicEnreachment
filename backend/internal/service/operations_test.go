@@ -85,6 +85,47 @@ type memoryOperations struct {
 	transitions int
 }
 
+type currentMemoryOperations struct {
+	*memoryOperations
+	rows []persistence.CurrentOperationRow
+}
+
+func (repository *currentMemoryOperations) ListCurrentOperationsWithIssueCount(
+	context.Context, persistence.CurrentOperationsFilter,
+) ([]persistence.CurrentOperationRow, int, int, error) {
+	return repository.rows, len(repository.rows), 0, nil
+}
+
+func TestCurrentOperationSnapshotDoesNotInferRetryOrChildEvidence(t *testing.T) {
+	t.Parallel()
+	safeError := "Matching is not complete."
+	operation := persistence.Operation{
+		ID: uuid.New(), Kind: "matching_evaluation_v1", State: "running",
+		Stage: "matching", Attempt: 7, SafeError: &safeError,
+	}
+	staleChildDetail := &persistence.DeliveryDiagnostic{Reference: "d1_00000000000000000000000000000003"}
+	repository := &currentMemoryOperations{
+		memoryOperations: &memoryOperations{},
+		rows: []persistence.CurrentOperationRow{{
+			Operation: operation, DisplayState: "waiting_retry",
+			ProviderFailureDiagnostic: staleChildDetail,
+		}},
+	}
+	snapshots, total, _, err := NewOperations(repository).ListCurrentSnapshots(t.Context(), CurrentOperationsQuery{})
+	if err != nil || len(snapshots) != 1 || total != 1 {
+		t.Fatalf("list current operations: snapshots=%+v total=%d err=%v", snapshots, total, err)
+	}
+	got := snapshots[0]
+	if got.State != operation.State || got.Stage != operation.Stage || got.DisplayState != "waiting_retry" ||
+		got.SafeError == nil || *got.SafeError != safeError {
+		t.Fatalf("display retry lost independent workflow facts: %+v", got)
+	}
+	if got.RetryScheduledAt != nil || got.OperationAttempt != nil || got.RiverAttempt != nil ||
+		got.MandatoryArtistSearch != nil || got.ProviderFailureDiagnostic != nil {
+		t.Fatalf("snapshot gained unconfirmed retry or attribution facts: %+v", got)
+	}
+}
+
 func TestMatchingRetryWithoutRiverPreservesOperation(t *testing.T) {
 	jobID := int64(42)
 	existing := &persistence.Operation{ID: uuid.New(), Kind: "matching_evaluation_v1", State: "failed", Stage: "failed", Attempt: 3, RiverJobID: &jobID}

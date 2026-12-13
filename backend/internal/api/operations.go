@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -75,7 +76,8 @@ type OperationsPipelineDelivery struct {
 	JobID              int64               `json:"job_id"`
 	Queue              string              `json:"queue"`
 	Kind               string              `json:"kind"`
-	Attempt            int                 `json:"attempt"`
+	Attempt            int                 `json:"attempt" doc:"Legacy attempt value; use river_attempt when a confirmed count is required."`
+	RiverAttempt       *int                `json:"river_attempt,omitempty" minimum:"1" doc:"Confirmed River attempt for this delivery, if available."`
 	DeliveryReason     string              `json:"delivery_reason" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,worker_panic,invalid_command,invalid_input,encode_failed,permission_denied,file_version_unavailable,atomic_install_unavailable,source_path_unavailable,reason_unknown"`
 	DeliveryHTTPStatus *int                `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599"`
 	DeliveryDiagnostic *DeliveryDiagnostic `json:"delivery_diagnostic,omitempty"`
@@ -84,21 +86,63 @@ type OperationsPipelineDelivery struct {
 // DeliveryDiagnostic exposes only validated facts from the same execution as
 // the delivery reason and HTTP status.
 type DeliveryDiagnostic struct {
-	Reference      string                            `json:"reference" pattern:"^d1_[0-9a-f]{32}$" doc:"Opaque lookup key for the execution in structured logs."`
+	Reference string `json:"reference" pattern:"^d1_[0-9a-f]{32}$" doc:"Opaque lookup key for the execution in structured logs."`
+	DeliveryDiagnosticContext
+	Cleanup *DeliveryFailureCause `json:"cleanup,omitempty" doc:"Secondary failure from cleanup of the same execution, if recorded."`
+}
+
+// DeliveryDiagnosticContext describes an observed failure or wait; none of
+// these fields is authority to retry or evidence that a retry was scheduled.
+type DeliveryDiagnosticContext struct {
 	Action         deliverydiagnostic.Action         `json:"action,omitempty" enum:"create_staging_directory,create_writer_marker,initialize_writer_marker,acquire_writer_marker,close_staging,remove_staging,close_writer_marker,remove_source_file,read_cover_body,write_cover_body,analyze_source,prepare_file,install_file,cleanup,release_claim,provider_request,decode_response,read_response_body,persist_result,acquire_position,reconcile_matching,install_tool,move_tools"`
 	Stage          deliverydiagnostic.Stage          `json:"stage,omitempty" enum:"reading_state,scanning_source,analyzing_source,preparing_file,installing_file,cleaning_up,installing_tool,moving_tools,matching,dispatching,preparing_assets,reading_cache,waiting_http_slot,waiting_rate_limit,http_request,processing_response,saving_result,deferred_retry"`
+	Role           deliverydiagnostic.Role           `json:"role,omitempty" enum:"source,publication_staging,writer_marker,cover_original,source_file,staged_output,installed_output,provider_response,provider_cache,album_position,reconciliation,analysis_artifact,tool" doc:"Kind of affected object, not its identity, location or contents."`
 	OSCode         int                               `json:"os_code,omitempty" minimum:"1" maximum:"4095"`
 	SQLState       string                            `json:"sqlstate,omitempty" pattern:"^[0-9A-Z]{5}$"`
 	DatabaseAction deliverydiagnostic.DatabaseAction `json:"database_action,omitempty" enum:"lock_publication_binding_owner,lock_publication_binding_rows,lock_publication_artist_owners,lock_publication_return_album"`
+	Impact         deliverydiagnostic.Impact         `json:"impact,omitempty" enum:"failed,waiting,deferred,cancelled,fallback" doc:"Recorded effect on this execution, not the current operation state."`
+	RetryCondition deliverydiagnostic.RetryCondition `json:"retry_condition,omitempty" enum:"resource_available,dependency_ready,provider_available,inputs_refreshed,not_applicable" doc:"Recorded condition affecting another attempt, not a planned retry."`
+	NextStep       deliverydiagnostic.NextStep       `json:"next_step,omitempty" enum:"wait,inspect_logs,check_inputs,check_permissions,use_fallback" doc:"Recorded guidance, not an available command."`
+}
+
+// DeliveryFailureCause has no execution identity of its own.
+type DeliveryFailureCause struct {
+	Reason     string `json:"reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,worker_panic,invalid_command,invalid_input,encode_failed,permission_denied,file_version_unavailable,atomic_install_unavailable,source_path_unavailable,reason_unknown"`
+	HTTPStatus int    `json:"http_status,omitempty" minimum:"100" maximum:"599"`
+	DeliveryDiagnosticContext
+}
+
+func deliveryDiagnosticContext(facts deliverydiagnostic.Facts) DeliveryDiagnosticContext {
+	return DeliveryDiagnosticContext{
+		Action: facts.Action, Stage: facts.Stage, Role: facts.Role,
+		OSCode: facts.OSCode, SQLState: facts.SQLState, DatabaseAction: facts.DatabaseAction,
+		Impact: facts.Impact, RetryCondition: facts.RetryCondition, NextStep: facts.NextStep,
+	}
+}
+
+func deliveryFailureCause(facts *deliverydiagnostic.Facts) *DeliveryFailureCause {
+	if facts == nil {
+		return nil
+	}
+	return &DeliveryFailureCause{
+		Reason: facts.Reason, HTTPStatus: facts.HTTPStatus,
+		DeliveryDiagnosticContext: deliveryDiagnosticContext(*facts),
+	}
 }
 
 func deliveryDiagnosticResponse(detail *persistence.DeliveryDiagnostic) *DeliveryDiagnostic {
 	if detail == nil {
 		return nil
 	}
-	return &DeliveryDiagnostic{
-		Reference: detail.Reference, Action: detail.Action, Stage: detail.Stage,
+	facts := (deliverydiagnostic.Facts{
+		Action: detail.Action, Stage: detail.Stage,
 		OSCode: detail.OSCode, SQLState: detail.SQLState, DatabaseAction: detail.DatabaseAction,
+		Role: detail.Role, Impact: detail.Impact, RetryCondition: detail.RetryCondition,
+		NextStep: detail.NextStep, Cleanup: detail.Cleanup,
+	}).Safe()
+	return &DeliveryDiagnostic{
+		Reference: detail.Reference, DeliveryDiagnosticContext: deliveryDiagnosticContext(facts),
+		Cleanup: deliveryFailureCause(facts.Cleanup),
 	}
 }
 
@@ -115,6 +159,7 @@ type OperationsPipelineDeliveryFailure struct {
 func operationsPipelineDelivery(job persistence.PipelineDetachedDelivery) OperationsPipelineDelivery {
 	return OperationsPipelineDelivery{
 		JobID: job.JobID, Queue: job.Queue, Kind: job.Kind, Attempt: job.Attempt,
+		RiverAttempt:   job.RiverAttempt,
 		DeliveryReason: job.DeliveryReason, DeliveryHTTPStatus: job.DeliveryHTTPStatus,
 		DeliveryDiagnostic: deliveryDiagnosticResponse(job.DeliveryDiagnostic),
 	}
@@ -190,32 +235,91 @@ type OperationOutput struct {
 	Body OperationResponse `json:"body"`
 }
 
+// OperationAttemptMetadata keeps independent counts separate. A missing
+// count is not evidence that no work took place.
+type OperationAttemptMetadata struct {
+	OperationAttempt      *int                           `json:"operation_attempt,omitempty" minimum:"1" doc:"Durable application operation attempt, not a delivery or upstream request count."`
+	RiverAttempt          *int                           `json:"river_attempt,omitempty" minimum:"1" doc:"Confirmed River attempt for the selected delivery, if available."`
+	MandatoryArtistSearch *MandatoryArtistSearchProgress `json:"mandatory_artist_search,omitempty" doc:"Durable upstream request budget, only for the mandatory artist search."`
+}
+
+type MandatoryArtistSearchProgress struct {
+	ReservedAttempts int `json:"reserved_attempts" minimum:"0" doc:"Durably reserved sends, not a count of completed HTTP calls."`
+	MaxAttempts      int `json:"max_attempts" minimum:"1" doc:"Maximum upstream request reservations for this search."`
+}
+
+func operationAttemptMetadata(applicationAttempt, riverAttempt *int, progress *persistence.MandatoryArtistSearchProgress) OperationAttemptMetadata {
+	result := OperationAttemptMetadata{OperationAttempt: applicationAttempt, RiverAttempt: riverAttempt}
+	if progress != nil {
+		result.MandatoryArtistSearch = &MandatoryArtistSearchProgress{
+			ReservedAttempts: progress.ReservedAttempts,
+			MaxAttempts:      progress.MaxAttempts,
+		}
+	}
+	return result
+}
+
+// ProviderFailureDiagnostic describes the exact failed child behind a matching issue.
+type ProviderFailureDiagnostic struct {
+	OperationID uuid.UUID `json:"operation_id" doc:"Exact provider operation attributed to the parent failure."`
+	RiverJobID  string    `json:"river_job_id,omitempty" pattern:"^[1-9][0-9]{0,18}$" doc:"Exact River job ID for the attributed execution, if confirmed. Encoded as a decimal string to preserve 64-bit precision."`
+	OperationAttemptMetadata
+	DeliveryReason     *string             `json:"delivery_reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,worker_panic,invalid_command,invalid_input,encode_failed,permission_denied,file_version_unavailable,atomic_install_unavailable,source_path_unavailable,reason_unknown"`
+	DeliveryHTTPStatus *int                `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599"`
+	DeliveryDiagnostic *DeliveryDiagnostic `json:"delivery_diagnostic,omitempty" doc:"Validated detail from the attributed child delivery, if recorded."`
+}
+
+func providerFailureDiagnosticResponse(failure *service.OperationProviderFailure) *ProviderFailureDiagnostic {
+	if failure == nil {
+		return nil
+	}
+	child := failure.Child
+	var operationAttempt *int
+	if child.OperationAttempt > 0 {
+		operationAttempt = &child.OperationAttempt
+	}
+	var riverJobID string
+	if child.RiverJobID > 0 {
+		riverJobID = strconv.FormatInt(child.RiverJobID, 10)
+	}
+	return &ProviderFailureDiagnostic{
+		OperationID:              child.OperationID,
+		RiverJobID:               riverJobID,
+		OperationAttemptMetadata: operationAttemptMetadata(operationAttempt, child.RiverAttempt, child.MandatoryArtistSearch),
+		DeliveryReason:           failure.DeliveryReason,
+		DeliveryHTTPStatus:       failure.HTTPStatus,
+		DeliveryDiagnostic:       deliveryDiagnosticResponse(failure.Diagnostic),
+	}
+}
+
 type OperationResponse struct {
-	ID                     uuid.UUID                                         `json:"id"`
-	Kind                   string                                            `json:"kind"`
-	State                  string                                            `json:"state"`
-	Stage                  string                                            `json:"stage"`
-	TargetInstallationID   *uuid.UUID                                        `json:"target_installation_id,omitempty"`
-	TargetSourceRootID     *uuid.UUID                                        `json:"target_source_root_id,omitempty"`
-	TargetSourceLocationID *uuid.UUID                                        `json:"target_source_location_id,omitempty"`
-	TargetIdentity         string                                            `json:"target_identity,omitempty"`
-	TargetLabel            string                                            `json:"target_label,omitempty"`
-	TargetRef              *service.OperationTargetRef                       `json:"target_ref,omitempty"`
-	MatchingRecheckMember  bool                                              `json:"matching_recheck_member,omitempty"`
-	RetryScheduledAt       *time.Time                                        `json:"retry_scheduled_at,omitempty" nullable:"true" doc:"Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume."`
-	DeliveryReason         *string                                           `json:"delivery_reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,worker_panic,invalid_command,invalid_input,encode_failed,permission_denied,file_version_unavailable,atomic_install_unavailable,source_path_unavailable,reason_unknown" doc:"Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry."`
-	DeliveryHTTPStatus     *int                                              `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599" doc:"HTTP status of the current delivery's recorded HTTP failure, if known. Only populated by the current list."`
-	DeliveryDiagnostic     *DeliveryDiagnostic                               `json:"delivery_diagnostic,omitempty" doc:"Validated detail for the current delivery, if recorded. Only populated by the current list."`
-	DisplayState           string                                            `json:"display_state,omitempty" enum:"failed,running,queued,waiting_retry,waiting_dependency,unconfirmed" doc:"Current list presentation and filter state, not the durable operation state."`
-	BytesCompleted         int64                                             `json:"bytes_completed"`
-	BytesTotal             *int64                                            `json:"bytes_total,omitempty"`
-	SafeError              *string                                           `json:"safe_error,omitempty"`
-	ProviderFailure        *string                                           `json:"provider_failure,omitempty" doc:"Safe reason of an attributed provider failure, shown under the matching issue rather than as another issue."`
-	CreatedAt              time.Time                                         `json:"created_at"`
-	StartedAt              *time.Time                                        `json:"started_at,omitempty"`
-	FinishedAt             *time.Time                                        `json:"finished_at,omitempty"`
-	UpdatedAt              time.Time                                         `json:"updated_at"`
-	CleanupResults         []service.SourceAnalysisArtifactCleanupItemResult `json:"cleanup_results,omitempty"`
+	OperationAttemptMetadata
+	ID                        uuid.UUID                                         `json:"id"`
+	Kind                      string                                            `json:"kind"`
+	State                     string                                            `json:"state"`
+	Stage                     string                                            `json:"stage"`
+	TargetInstallationID      *uuid.UUID                                        `json:"target_installation_id,omitempty"`
+	TargetSourceRootID        *uuid.UUID                                        `json:"target_source_root_id,omitempty"`
+	TargetSourceLocationID    *uuid.UUID                                        `json:"target_source_location_id,omitempty"`
+	TargetIdentity            string                                            `json:"target_identity,omitempty"`
+	TargetLabel               string                                            `json:"target_label,omitempty"`
+	TargetRef                 *service.OperationTargetRef                       `json:"target_ref,omitempty"`
+	MatchingRecheckMember     bool                                              `json:"matching_recheck_member,omitempty"`
+	RetryScheduledAt          *time.Time                                        `json:"retry_scheduled_at,omitempty" nullable:"true" doc:"Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume."`
+	DeliveryReason            *string                                           `json:"delivery_reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,worker_panic,invalid_command,invalid_input,encode_failed,permission_denied,file_version_unavailable,atomic_install_unavailable,source_path_unavailable,reason_unknown" doc:"Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry."`
+	DeliveryHTTPStatus        *int                                              `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599" doc:"HTTP status of the current delivery's recorded HTTP failure, if known. Only populated by the current list."`
+	DeliveryDiagnostic        *DeliveryDiagnostic                               `json:"delivery_diagnostic,omitempty" doc:"Validated detail for the current delivery, if recorded. Only populated by the current list."`
+	DisplayState              string                                            `json:"display_state,omitempty" enum:"failed,running,queued,waiting_retry,waiting_dependency,unconfirmed" doc:"Current list presentation and filter state, not the durable operation state."`
+	BytesCompleted            int64                                             `json:"bytes_completed"`
+	BytesTotal                *int64                                            `json:"bytes_total,omitempty"`
+	SafeError                 *string                                           `json:"safe_error,omitempty"`
+	ProviderFailure           *string                                           `json:"provider_failure,omitempty" doc:"Safe reason of an attributed provider failure, shown under the matching issue rather than as another issue."`
+	ProviderFailureDiagnostic *ProviderFailureDiagnostic                        `json:"provider_failure_diagnostic,omitempty" doc:"Validated attribution to a provider child, separate from the operation's own delivery diagnostic. Only populated by the current list."`
+	CreatedAt                 time.Time                                         `json:"created_at"`
+	StartedAt                 *time.Time                                        `json:"started_at,omitempty"`
+	FinishedAt                *time.Time                                        `json:"finished_at,omitempty"`
+	UpdatedAt                 time.Time                                         `json:"updated_at"`
+	CleanupResults            []service.SourceAnalysisArtifactCleanupItemResult `json:"cleanup_results,omitempty"`
 }
 
 // operationReadAdmission bounds both active reads and requests waiting for one.
@@ -517,7 +621,9 @@ func operationResponse(snapshot service.OperationSnapshot) OperationResponse {
 		SafeError: snapshot.SafeError, CreatedAt: snapshot.CreatedAt,
 		StartedAt: snapshot.StartedAt, FinishedAt: snapshot.FinishedAt, UpdatedAt: snapshot.UpdatedAt,
 
-		ProviderFailure: snapshot.ProviderFailure,
+		OperationAttemptMetadata:  operationAttemptMetadata(snapshot.OperationAttempt, snapshot.RiverAttempt, snapshot.MandatoryArtistSearch),
+		ProviderFailure:           snapshot.ProviderFailure,
+		ProviderFailureDiagnostic: providerFailureDiagnosticResponse(snapshot.ProviderFailureDiagnostic),
 	}
 }
 

@@ -20,6 +20,7 @@ func TestScanPipelineMatchingErrorsCountProviderFailureOnce(t *testing.T) {
 		causal             bool
 		laterFailureStamp  bool
 		late               bool
+		refailed           bool
 		retried            bool
 		unsettled          bool
 		quiesced           bool
@@ -34,6 +35,8 @@ func TestScanPipelineMatchingErrorsCountProviderFailureOnce(t *testing.T) {
 			want: persistence.ScanPipelineStageStatus{TerminalErrors: 1}},
 		{name: "failed evaluation covers its causal but not its independent child", parentState: "failed", outcome: "failed",
 			causal: true, independentFailure: true, want: persistence.ScanPipelineStageStatus{TerminalErrors: 2}},
+		{name: "child refailed after edge settlement but before parent failure", parentState: "failed", outcome: "failed",
+			causal: true, refailed: true, want: persistence.ScanPipelineStageStatus{TerminalErrors: 2}},
 		{name: "failed evaluation without causal proof does not cover the child", parentState: "failed", outcome: "failed",
 			want: persistence.ScanPipelineStageStatus{TerminalErrors: 2}},
 		{name: "explicit retries retain historical failure", parentState: "failed", outcome: "failed", retried: true, causal: true,
@@ -203,6 +206,19 @@ func TestScanPipelineMatchingErrorsCountProviderFailureOnce(t *testing.T) {
 				exec(`INSERT INTO scan_pipeline_match_followup VALUES(?,?,2)`, parent, group)
 				exec(`INSERT INTO scan_pipeline_match_review VALUES(?,?)`, replacement, group)
 				dependency(admit(3, "failed", "failed")) // No follow-up to this generation from the scan.
+			}
+			if tc.refailed {
+				refs := []persistence.PipelineScanRunRef{{ScanID: scan, Attempt: 1}}
+				current, err := inventory.ReadScanPipelineCurrentErrors(ctx, refs)
+				if err != nil || len(current) != 1 || current[0].Matching == nil || *current[0].Matching != 1 {
+					t.Fatalf("current matching counts duplicated its exact provider failure: rows=%+v err=%v", current, err)
+				}
+				exec(`UPDATE operation SET attempt=2,finished_at=? WHERE id=?`, childFinished.Add(time.Second), child)
+				current, err = inventory.ReadScanPipelineCurrentErrors(ctx, refs)
+				if err != nil || len(current) != 1 || current[0].Matching == nil ||
+					*current[0].Matching != tc.want.TerminalErrors {
+					t.Fatalf("current matching counts lost independent provider failure: rows=%+v err=%v", current, err)
+				}
 			}
 			status, err := inventory.ReadScanPipelineStatus(ctx, scan, 1)
 			if err != nil || status.Matching != tc.want || (status.FinishedAt != nil) != (tc.want.Pending == 0) {

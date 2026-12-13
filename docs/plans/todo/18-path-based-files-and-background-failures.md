@@ -127,7 +127,7 @@ UTC, 12 декабря 2026 г. Это срез, а не утверждение 
 
 ### D2. Конкретный вывод и проверка безопасности
 
-- [ ] Обновить `persistence/current_operations*.go`, `pipeline_delivery_diagnostics.go`,
+- [x] Обновить `persistence/current_operations*.go`, `pipeline_delivery_diagnostics.go`,
   `service/operations*.go`, `api/operations.go`, OpenAPI и сгенерированный клиент.
   Проверить `provider_failure` через `matching_provider_dependency`: родитель
   показывает точную причину дочернего запроса, один сбой не считается дважды.

@@ -322,13 +322,15 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 						WHERE dependency.request_id=child.id AND dependency.terminal_outcome='failed'
 						  AND parent.kind='matching_evaluation_v1' AND parent.state='failed'
 						  AND dependency.parent_failure_at=parent.finished_at
-						  AND GREATEST(dependency.settled_at,child.finished_at)<=parent.finished_at
+						  AND child.finished_at<=dependency.settled_at
+						  AND dependency.settled_at<=parent.finished_at
 					  )
 					  AND NOT (child.kind='provider_recording_lookup' AND EXISTS (
 						SELECT 1 FROM matching_provider_dependency dependency
 						JOIN ops parent ON parent.id=dependency.parent_run_id
 						WHERE dependency.request_id=child.id AND dependency.terminal_outcome='failed'
 						  AND parent.kind='matching_evaluation_v1' AND dependency.current_calculation_recording_used
+						  AND child.finished_at<=dependency.settled_at
 					  ))
 				) AS matching_failed,
 			(SELECT count(*) FROM manual_groups) AS matching_manual,

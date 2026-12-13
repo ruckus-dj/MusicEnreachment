@@ -44,28 +44,54 @@ type OperationTargetRef struct {
 	ArtistID   *uuid.UUID
 }
 
+// MandatoryArtistSearchProgress counts durable send reservations, not River
+// deliveries or confirmed HTTP responses.
+type MandatoryArtistSearchProgress struct {
+	ReservedAttempts int
+	MaxAttempts      int
+}
+
+type ProviderFailureChild struct {
+	OperationID           uuid.UUID
+	OperationAttempt      int
+	RiverJobID            int64
+	RiverAttempt          *int
+	MandatoryArtistSearch *MandatoryArtistSearchProgress
+}
+
 type CurrentOperationRow struct {
-	Operation             `bun:",extend"`
-	TargetLabel           string              `bun:"target_label"`
-	TargetRef             *OperationTargetRef `bun:"-"`
-	MatchingRecheckMember bool                `bun:"matching_recheck_member"`
-	RetryScheduledAt      *time.Time          `bun:"retry_scheduled_at"`
-	DeliveryReason        *string             `bun:"delivery_reason"`
-	DeliveryHTTPStatus    *int                `bun:"-"`
-	DeliveryDiagnostic    *DeliveryDiagnostic `bun:"-"`
-	DisplayState          string              `bun:"display_state"`
-	ProviderFailure       *string             `bun:"provider_failure"`
+	Operation                 `bun:",extend"`
+	TargetLabel               string                         `bun:"target_label"`
+	TargetRef                 *OperationTargetRef            `bun:"-"`
+	MatchingRecheckMember     bool                           `bun:"matching_recheck_member"`
+	RetryScheduledAt          *time.Time                     `bun:"retry_scheduled_at"`
+	DeliveryReason            *string                        `bun:"delivery_reason"`
+	DeliveryHTTPStatus        *int                           `bun:"-"`
+	DeliveryDiagnostic        *DeliveryDiagnostic            `bun:"-"`
+	DisplayState              string                         `bun:"display_state"`
+	ProviderFailure           *string                        `bun:"provider_failure"`
+	ApplicationAttempt        *int                           `bun:"-"`
+	RiverAttempt              *int                           `bun:"river_attempt"`
+	MandatoryArtistSearch     *MandatoryArtistSearchProgress `bun:"-"`
+	ProviderFailureChild      *ProviderFailureChild          `bun:"-"`
+	ProviderFailureDiagnostic *DeliveryDiagnostic            `bun:"-"`
+	ProviderFailureReason     *string                        `bun:"-"`
+	ProviderFailureHTTPStatus *int                           `bun:"-"`
 }
 
 type currentOperationTargetRow struct {
-	CurrentOperationRow `bun:",extend"`
-	DeliveryEvidence    *deliveryDiagnosticEvidence `bun:"delivery_evidence,type:jsonb"`
-	RootID              *uuid.UUID                  `bun:"resolved_root_id"`
-	LocationID          *uuid.UUID                  `bun:"resolved_location_id"`
-	ReleaseID           *uuid.UUID                  `bun:"resolved_release_id"`
-	PositionID          *uuid.UUID                  `bun:"resolved_position_id"`
-	GroupID             *uuid.UUID                  `bun:"resolved_group_id"`
-	ArtistID            *uuid.UUID                  `bun:"resolved_artist_id"`
+	CurrentOperationRow       `bun:",extend"`
+	DeliveryEvidence          *deliveryDiagnosticEvidence `bun:"delivery_evidence,type:jsonb"`
+	ProviderFailureEvidence   *deliveryDiagnosticEvidence `bun:"provider_failure_evidence,type:jsonb"`
+	ProviderChildID           *uuid.UUID                  `bun:"provider_child_id"`
+	ProviderChildAttempt      int                         `bun:"provider_child_attempt"`
+	ProviderChildReservations *int                        `bun:"provider_child_reservations"`
+	RootID                    *uuid.UUID                  `bun:"resolved_root_id"`
+	LocationID                *uuid.UUID                  `bun:"resolved_location_id"`
+	ReleaseID                 *uuid.UUID                  `bun:"resolved_release_id"`
+	PositionID                *uuid.UUID                  `bun:"resolved_position_id"`
+	GroupID                   *uuid.UUID                  `bun:"resolved_group_id"`
+	ArtistID                  *uuid.UUID                  `bun:"resolved_artist_id"`
 }
 
 // ListCurrentOperations is a read-only, bounded list for the Operations screen.
@@ -201,15 +227,8 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 				Limit(currentOperationsPageSize).Offset(offset)
 		}
 		selectPage := tx.NewSelect().TableExpr("(?) AS op", page).ColumnExpr("op.*").
-			ColumnExpr(`CASE WHEN op.kind='matching_evaluation_v1' AND op.state='failed' THEN (
-				SELECT COALESCE(CASE WHEN child.state='failed' AND child.finished_at<=op.finished_at
-					THEN child.safe_error END, 'A required MusicBrainz request failed.')
-				FROM matching_provider_dependency dependency
-				JOIN operation child ON child.id=dependency.request_id
-				WHERE dependency.parent_run_id=op.id AND dependency.terminal_outcome='failed'
-					AND dependency.parent_failure_at=op.finished_at
-				ORDER BY dependency.settled_at, dependency.request_id LIMIT 1
-			) END AS provider_failure`).
+			Join(currentMatchingProviderFailure).
+			ColumnExpr("attributed_failure.*").
 			ColumnExpr(`op.state='failed' AND EXISTS (SELECT 1 FROM matching_local_recheck_publication m
 				WHERE m.operation_id=op.id AND m.committed_at IS NULL AND EXISTS (
 					SELECT 1 FROM matching_local_recheck_publication done
@@ -235,14 +254,39 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 	for _, row := range rows {
 		projected := row.CurrentOperationRow
 		projected.TargetRef = row.targetRef()
+		if row.Kind != currentArtworkIssueKind && row.Attempt > 0 {
+			projected.ApplicationAttempt = &row.Attempt
+		}
+		if row.Operation.MandatoryArtistSearch {
+			projected.MandatoryArtistSearch = mandatoryArtistSearchProgress(row.MandatoryArtistSearchAttempts)
+		}
 		if detail, output := row.DeliveryEvidence.decode(); detail != nil {
 			projected.DeliveryDiagnostic = detail
 			projected.DeliveryReason = &output.Reason
 			projected.DeliveryHTTPStatus = deliveryHTTPStatusPointer(output.HTTPStatus)
+			projected.RiverAttempt = &output.Attempt
+		}
+		if row.ProviderChildID != nil {
+			child := &ProviderFailureChild{OperationID: *row.ProviderChildID, OperationAttempt: row.ProviderChildAttempt}
+			if row.ProviderChildReservations != nil {
+				child.MandatoryArtistSearch = mandatoryArtistSearchProgress(*row.ProviderChildReservations)
+			}
+			if detail, output := row.ProviderFailureEvidence.decode(); detail != nil {
+				projected.ProviderFailureDiagnostic = detail
+				projected.ProviderFailureReason = &output.Reason
+				projected.ProviderFailureHTTPStatus = deliveryHTTPStatusPointer(output.HTTPStatus)
+				child.RiverJobID = row.ProviderFailureEvidence.JobID
+				child.RiverAttempt = &output.Attempt
+			}
+			projected.ProviderFailureChild = child
 		}
 		result = append(result, projected)
 	}
 	return result, int(total), int(issueCount), nil
+}
+
+func mandatoryArtistSearchProgress(reservations int) *MandatoryArtistSearchProgress {
+	return &MandatoryArtistSearchProgress{ReservedAttempts: reservations, MaxAttempts: MandatoryArtistSearchMaxAttempts}
 }
 
 // Artwork blockers have no operation record to retry or dismiss. Project their

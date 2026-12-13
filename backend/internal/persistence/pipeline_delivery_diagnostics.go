@@ -18,6 +18,7 @@ type PipelineDetachedDelivery struct {
 	Queue              string              `bun:"queue"`
 	Kind               string              `bun:"kind"`
 	Attempt            int                 `bun:"attempt"`
+	RiverAttempt       *int                `bun:"river_attempt"`
 	DeliveryReason     string              `bun:"delivery_reason"`
 	DeliveryHTTPStatus *int                `bun:"-"`
 	DeliveryDiagnostic *DeliveryDiagnostic `bun:"-"`
@@ -43,8 +44,7 @@ var pipelineDeliveryNotRepresented = `NOT EXISTS (
 	)) OR (matching_delivery.id=job.id AND matching_delivery.retry_at IS NOT NULL)
 		OR (op.state='failed' AND op.river_job_id=job.id AND (` + currentMatchingTerminalDiagnosticMatch + `)
 			AND EXISTS (SELECT 1 FROM operation_delivery_diagnostic diagnostic
-				WHERE diagnostic.operation_id=op.id AND diagnostic.operation_attempt=op.attempt
-				AND diagnostic.river_job_id=job.id AND diagnostic.terminal_failure)))
+					WHERE ` + currentOperationDiagnosticIdentity + ` AND diagnostic.terminal_failure)))
 )`
 
 func listPipelineDetachedDeliveries(ctx context.Context, db bun.IDB) ([]PipelineDetachedDelivery, error) {
@@ -67,6 +67,7 @@ func listPipelineDetachedDeliveries(ctx context.Context, db bun.IDB) ([]Pipeline
 		ORDER BY job.finalized_at DESC, job.id DESC LIMIT ?
 	)
 	SELECT job.job_id, job.queue, job.kind, GREATEST(job.attempt,1) AS attempt,
+		`+currentRiverAttemptSQL("job")+` AS river_attempt,
 		CASE WHEN job.state='cancelled' THEN 'cancelled' ELSE 'reason_unknown' END AS delivery_reason,
 		CASE WHEN job.state<>'cancelled' OR `+currentDeliveryCancelledByWorker+` THEN
 			`+currentRiverDiagnosticEvidenceSQL("job.job_id")+`
@@ -87,6 +88,7 @@ func listPipelineDetachedDeliveries(ctx context.Context, db bun.IDB) ([]Pipeline
 			}
 			projected.DeliveryHTTPStatus = deliveryHTTPStatusPointer(output.HTTPStatus)
 			projected.Attempt = output.Attempt
+			projected.RiverAttempt = &output.Attempt
 		}
 		result = append(result, projected)
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -96,7 +97,7 @@ func (f operationDiagnosticFixture) assertCurrent(t *testing.T, display, reason 
 			t.Fatalf("delivery HTTP status = %v; want %d", got, httpStatus)
 		}
 		if got := row.DeliveryDiagnostic; (len(diagnostic) == 0 && got != nil) ||
-			(len(diagnostic) != 0 && (got == nil || *got != diagnostic[0])) {
+			(len(diagnostic) != 0 && !reflect.DeepEqual(got, &diagnostic[0])) {
 			t.Fatalf("delivery diagnostic = %+v; want %v", got, diagnostic)
 		}
 	}
@@ -154,6 +155,7 @@ func TestOperationDiagnosticSameAttemptNewStart(t *testing.T) {
 	f.exec(t, `UPDATE river_job SET state='retryable' WHERE id=?`, next.JobID)
 	f.assertCurrent(t, "waiting_retry", "reason_unknown", 429, retryAt, DeliveryDiagnostic{
 		Reference: next.Reference(), Stage: deliverydiagnostic.StageHTTPRequest,
+		Cleanup: &deliverydiagnostic.Facts{Reason: "reason_unknown", OSCode: 13},
 	})
 	// Even a malformed stored projection value must not escape or raise SQL errors.
 	f.exec(t, `UPDATE operation_delivery_diagnostic SET facts='{
