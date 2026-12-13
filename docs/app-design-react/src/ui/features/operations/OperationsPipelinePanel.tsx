@@ -6,6 +6,7 @@ import {
 } from "../library/libraryDetailRoute";
 import { AutomaticPublicationIssues } from "./AutomaticPublicationIssues";
 import { formatDeliveryDiagnostic } from "./deliveryDiagnostic";
+import { OperationDiagnosticDetails } from "./OperationDiagnosticDetails";
 import {
   isOperationsPipelinePool,
   operationsPipelineCopy,
@@ -408,20 +409,24 @@ function DetachedDeliveryList({
                 {label === delivery.kind ? copy.backgroundTask : label}
               </span>
               <span className="text-[var(--ink)]">{diagnostic.label}</span>
-              <span className="text-[var(--muted)]">
-                {copy.runAttempt(delivery.attempt)}
-              </span>
+              {delivery.riverAttempt !== undefined &&
+                Number.isSafeInteger(delivery.riverAttempt) &&
+                delivery.riverAttempt > 0 && (
+                  <span className="text-[var(--muted)]">
+                    {copy.riverAttempt(delivery.riverAttempt)}
+                  </span>
+                )}
               <time
                 className="text-[var(--muted)] [font-variant-numeric:tabular-nums]"
                 dateTime={delivery.at}
               >
                 {formatOperationTimestamp(delivery.at, locale)}
               </time>
-              {diagnostic.detail && (
-                <span className="basis-full [overflow-wrap:anywhere] text-[var(--muted)]">
-                  {diagnostic.detail}
-                </span>
-              )}
+              <OperationDiagnosticDetails
+                className="basis-full"
+                diagnostic={diagnostic}
+                locale={locale}
+              />
             </li>
           );
         })}

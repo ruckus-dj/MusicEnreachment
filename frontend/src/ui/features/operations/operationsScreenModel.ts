@@ -1,4 +1,4 @@
-import type { DeliveryDiagnostic } from "./deliveryDiagnostic";
+import type { DeliveryFailure } from "./deliveryDiagnostic";
 
 /** A committed removal can resolve before the host's background refresh. */
 export type OperationsCommand = () =>
@@ -48,16 +48,29 @@ export type OperationsDisplayState =
   | "unconfirmed"
   | "succeeded";
 
-export interface OperationsScreenRow {
+export interface OperationAttemptMetadata {
+  operationAttempt?: number;
+  riverAttempt?: number;
+  mandatoryArtistSearch?: { reservedAttempts: number; maxAttempts: number };
+}
+
+export interface ProviderFailureDiagnostic
+  extends OperationAttemptMetadata,
+    DeliveryFailure {
+  operationId: string;
+  riverJobId?: string;
+}
+
+export interface OperationsScreenRow
+  extends OperationAttemptMetadata,
+    DeliveryFailure {
   id: string;
   kind: string;
   state: string;
   displayState?: OperationsDisplayState;
   stage?: string;
   retryScheduledAt?: string | number | null;
-  deliveryReason?: string;
-  deliveryHTTPStatus?: number;
-  deliveryDiagnostic?: DeliveryDiagnostic;
+  providerFailureDiagnostic?: ProviderFailureDiagnostic;
   targetLabel?: string;
   targetHref?: string;
   targetDetail?: string;

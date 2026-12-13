@@ -14,6 +14,7 @@ import {
   useListCurrentOperations,
 } from "../../api/generated/client";
 import type {
+  CurrentOperationsBody,
   ListCurrentOperationsParams,
   OperationResponse,
   OperationsPipelineBody,
@@ -68,7 +69,56 @@ function operationDeliveryDiagnostic(
     osCode: detail.os_code,
     sqlState: detail.sqlstate,
     databaseAction: detail.database_action,
+    role: detail.role,
+    impact: detail.impact,
+    retryCondition: detail.retry_condition,
+    nextStep: detail.next_step,
+    cleanup: detail.cleanup && {
+      reason: detail.cleanup.reason,
+      httpStatus: detail.cleanup.http_status,
+      action: detail.cleanup.action,
+      stage: detail.cleanup.stage,
+      osCode: detail.cleanup.os_code,
+      sqlState: detail.cleanup.sqlstate,
+      databaseAction: detail.cleanup.database_action,
+      role: detail.cleanup.role,
+      impact: detail.cleanup.impact,
+      retryCondition: detail.cleanup.retry_condition,
+      nextStep: detail.cleanup.next_step,
+    },
   };
+}
+
+function mandatoryArtistSearch(
+  progress: OperationResponse["mandatory_artist_search"],
+) {
+  return (
+    progress && {
+      reservedAttempts: progress.reserved_attempts,
+      maxAttempts: progress.max_attempts,
+    }
+  );
+}
+
+function providerFailureDiagnostic(
+  detail: OperationResponse["provider_failure_diagnostic"],
+) {
+  return (
+    detail && {
+      operationId: detail.operation_id,
+      operationAttempt: detail.operation_attempt,
+      riverAttempt: detail.river_attempt,
+      riverJobId: detail.river_job_id,
+      mandatoryArtistSearch: mandatoryArtistSearch(
+        detail.mandatory_artist_search,
+      ),
+      deliveryReason: detail.delivery_reason,
+      deliveryHTTPStatus: detail.delivery_http_status,
+      deliveryDiagnostic: operationDeliveryDiagnostic(
+        detail.delivery_diagnostic,
+      ),
+    }
+  );
 }
 
 function automaticPublicationIssues(
@@ -159,22 +209,21 @@ function retryDisplayState(operation: OperationResponse) {
 }
 
 function reconcilePage(
-  current: listCurrentOperationsResponse | undefined,
+  current: CurrentOperationsBody,
   id: string,
   next: OperationResponse | null,
   page: ListCurrentOperationsParams,
-): listCurrentOperationsResponse | undefined {
-  if (current?.status !== 200) return current;
-  const operations = current.data.operations ?? [];
+): CurrentOperationsBody {
+  const operations = current.operations ?? [];
   const previous = operations.find((operation) => operation.id === id);
   if (!previous) return current;
   const nextDisplayState = next ? retryDisplayState(next) : undefined;
   const issueCount =
-    typeof current.data.issue_count === "number" &&
+    typeof current.issue_count === "number" &&
     (previous.display_state ?? previous.state) === "failed" &&
     nextDisplayState !== "failed"
-      ? Math.max(0, current.data.issue_count - 1)
-      : current.data.issue_count;
+      ? Math.max(0, current.issue_count - 1)
+      : current.issue_count;
   const staysInResult =
     next?.id === id &&
     nextDisplayState !== undefined &&
@@ -186,35 +235,27 @@ function reconcilePage(
   ) {
     return {
       ...current,
-      data: {
-        ...current.data,
-        issue_count: issueCount,
-        operations: operations.map((operation) =>
-          operation.id === id
-            ? {
-                ...next,
-                ...(next.display_state === undefined && next.state === "running"
-                  ? { display_state: "unconfirmed" as const }
-                  : {}),
-                target_label: next.target_label ?? operation.target_label,
-                target_ref: next.target_ref ?? operation.target_ref,
-              }
-            : operation,
-        ),
-      },
+      issue_count: issueCount,
+      operations: operations.map((operation) =>
+        operation.id === id
+          ? {
+              ...next,
+              ...(next.display_state === undefined && next.state === "running"
+                ? { display_state: "unconfirmed" as const }
+                : {}),
+              target_label: next.target_label ?? operation.target_label,
+              target_ref: next.target_ref ?? operation.target_ref,
+            }
+          : operation,
+      ),
     };
   }
   return {
     ...current,
-    data: {
-      ...current.data,
-      issue_count: issueCount,
-      operations: operations.filter((operation) => operation.id !== id),
-      // The row may still count, but only the server can place it on a page.
-      total: staysInResult
-        ? current.data.total
-        : Math.max(0, current.data.total - 1),
-    },
+    issue_count: issueCount,
+    operations: operations.filter((operation) => operation.id !== id),
+    // The row may still count, but only the server can place it on a page.
+    total: staysInResult ? current.total : Math.max(0, current.total - 1),
   };
 }
 
@@ -353,6 +394,11 @@ function operationRow(
     deliveryDiagnostic: operationDeliveryDiagnostic(
       operation.delivery_diagnostic,
     ),
+    operationAttempt: operation.operation_attempt,
+    riverAttempt: operation.river_attempt,
+    mandatoryArtistSearch: mandatoryArtistSearch(
+      operation.mandatory_artist_search,
+    ),
     progress: {
       completed: operation.bytes_completed,
       total: operation.bytes_total,
@@ -360,6 +406,9 @@ function operationRow(
     createdAt: operation.created_at,
     safeError: operation.safe_error || undefined,
     providerFailure: operation.provider_failure || undefined,
+    providerFailureDiagnostic: providerFailureDiagnostic(
+      operation.provider_failure_diagnostic,
+    ),
     actions: actions.length > 0 ? actions : undefined,
   };
 }
@@ -373,13 +422,7 @@ export function useOperationsModel({
   const pendingGuard = useRef(false);
   const manualRefreshGuard = useRef(false);
   const lastGood = useRef<
-    | {
-        key: string;
-        operations: OperationResponse[];
-        total: number;
-        issue_count?: number;
-      }
-    | undefined
+    { key: string; body: CurrentOperationsBody } | undefined
   >(undefined);
   const [pending, setPending] = useState<OperationsPendingAction>();
   const [notice, setNotice] = useState<OperationsNotice>();
@@ -456,7 +499,7 @@ export function useOperationsModel({
         scheduledRetries: pipelineData.scheduled_retries?.map((job) => ({
           id: job.job_id,
           kind: job.kind,
-          attempt: job.attempt,
+          riverAttempt: job.river_attempt,
           deliveryReason: job.delivery_reason,
           deliveryHTTPStatus: job.delivery_http_status,
           deliveryDiagnostic: operationDeliveryDiagnostic(
@@ -468,7 +511,7 @@ export function useOperationsModel({
           (job) => ({
             id: job.job_id,
             kind: job.kind,
-            attempt: job.attempt,
+            riverAttempt: job.river_attempt,
             deliveryReason: job.delivery_reason,
             deliveryHTTPStatus: job.delivery_http_status,
             deliveryDiagnostic: operationDeliveryDiagnostic(
@@ -523,16 +566,11 @@ export function useOperationsModel({
 
   useEffect(() => {
     if (!currentData) return;
-    lastGood.current = {
-      key: paramsKey,
-      operations: currentData.operations ?? [],
-      total: currentData.total,
-      issue_count: currentData.issue_count,
-    };
+    lastGood.current = { key: paramsKey, body: currentData };
   }, [currentData, paramsKey]);
 
   const cached =
-    lastGood.current?.key === paramsKey ? lastGood.current : undefined;
+    lastGood.current?.key === paramsKey ? lastGood.current.body : undefined;
   const body = currentData ?? cached;
   const operations = body?.operations ?? [];
   const total = body?.total ?? 0;
@@ -564,15 +602,18 @@ export function useOperationsModel({
       const pageKey = JSON.stringify(page);
       const updated = queryClient.setQueryData<listCurrentOperationsResponse>(
         query.queryKey,
-        (current) => reconcilePage(current, id, next, page),
+        (current) =>
+          current?.status === 200
+            ? { ...current, data: reconcilePage(current.data, id, next, page) }
+            : current,
       );
-      if (updated?.status === 200 && lastGood.current?.key === pageKey) {
-        lastGood.current = {
-          key: pageKey,
-          operations: updated.data.operations ?? [],
-          total: updated.data.total,
-          issue_count: updated.data.issue_count,
-        };
+      if (lastGood.current?.key === pageKey) {
+        // A refresh can fail while a write is in flight. Its fallback must not
+        // resurrect the operation or delivery evidence the write replaced.
+        lastGood.current.body =
+          updated?.status === 200
+            ? updated.data
+            : reconcilePage(lastGood.current.body, id, next, page);
       }
     }
   }

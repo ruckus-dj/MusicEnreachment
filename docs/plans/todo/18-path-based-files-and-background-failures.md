@@ -132,7 +132,7 @@ UTC, 12 декабря 2026 г. Это срез, а не утверждение 
   Проверить `provider_failure` через `matching_provider_dependency`: родитель
   показывает точную причину дочернего запроса, один сбой не считается дважды.
   Для формата «ожидает повтора» не терять подробности, если известен `safe_error`.
-- [ ] В `OperationsScreen.tsx`, `operationsRowPresentation.ts`,
+- [x] В `OperationsScreen.tsx`, `operationsRowPresentation.ts`,
   `OperationsPipelinePanel.tsx`, `operationsPipelineCopy.ts` и моделях
   синхронизировать приложение и прототип точечными изменениями, без полного
   переноса UI. Примеры **с проверенными фактами**, не шаблоны для всех сбоев:

@@ -98,7 +98,7 @@ it("shows detached retries and failures outside the running queue", () => {
           {
             id: 8,
             kind: "library_edition_artwork_v1",
-            attempt: 2,
+            riverAttempt: 2,
             deliveryReason: "http_status",
             deliveryHTTPStatus: 503,
             at,
@@ -108,7 +108,7 @@ it("shows detached retries and failures outside the running queue", () => {
           {
             id: 5,
             kind: "library_artist_photo_v1",
-            attempt: 5,
+            riverAttempt: 5,
             deliveryReason: "untrusted-string",
             at,
           },
@@ -118,12 +118,14 @@ it("shows detached retries and failures outside the running queue", () => {
   );
   const retries = screen.getByText("Scheduled retries (1)").closest("details");
   expect(retries).toHaveTextContent("Edition artwork");
+  expect(retries).toHaveTextContent("River attempt 2");
   expect(retries).toHaveTextContent("Provider returned HTTP 503");
   expect(retries?.querySelector("time")).toHaveAttribute("datetime", at);
   const failures = screen
     .getByText("Recent background failures (1)")
     .closest("details");
   expect(failures).toHaveTextContent("Artist photo");
+  expect(failures).toHaveTextContent("River attempt 5");
   expect(failures).toHaveTextContent("Reason not established");
   expect(failures).not.toHaveTextContent("untrusted-string");
   expect(screen.getByRole("table", { name: "Queues" })).not.toHaveTextContent(

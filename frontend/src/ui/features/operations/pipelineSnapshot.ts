@@ -43,7 +43,8 @@ export interface OperationsPipelineRunningOperation {
 export interface OperationsPipelineDetachedDelivery {
   id: number;
   kind: string;
-  attempt: number;
+  /** Confirmed worker delivery count, not the legacy attempt estimate. */
+  riverAttempt?: number;
   deliveryReason: string;
   deliveryHTTPStatus?: number;
   deliveryDiagnostic?: DeliveryDiagnostic;

@@ -1,6 +1,12 @@
 import type { Locale } from "../../i18n/types";
 import { formatDeliveryDiagnostic } from "./deliveryDiagnostic";
+import { deliveryDiagnosticCopy } from "./deliveryDiagnosticCopy";
 import type { OperationsListRow } from "./OperationsList";
+import {
+  mandatoryArtistSearchTimeout,
+  operationAttemptFacts,
+  providerFailureFacts,
+} from "./operationDiagnosticFacts";
 import operationKinds from "./operationKindLabels.json";
 import { operationMessages } from "./operationMessages";
 import {
@@ -288,6 +294,7 @@ function hasOperationRetry(
 ) {
   return (
     row.retryScheduledAt != null &&
+    Number.isFinite(new Date(row.retryScheduledAt).getTime()) &&
     (row.state === "running" || row.state === "queued")
   );
 }
@@ -342,25 +349,61 @@ export function presentOperationRow(
   const displayState = operationPresentationState(row);
   const state = operationDisplayLabel(displayState, locale);
   const failed = row.state === "failed";
+  const succeeded = row.state === "succeeded" || displayState === "succeeded";
+  const showFailure =
+    !succeeded && (failed || displayState === "waiting_retry");
   const hasDelivery = Boolean(
     row.deliveryReason || row.deliveryDiagnostic || row.deliveryHTTPStatus,
   );
   const showDeliveryStage =
-    displayState === "waiting_retry" ||
-    (displayState === "unconfirmed" && hasDelivery);
+    !succeeded &&
+    (displayState === "waiting_retry" ||
+      (displayState === "unconfirmed" && hasDelivery));
   const delivery =
-    failed || showDeliveryStage
+    showFailure || showDeliveryStage
       ? formatDeliveryDiagnostic(row, locale)
       : undefined;
-  const stage = showDeliveryStage
-    ? delivery?.label
-    : operationDisplayDetail(row, displayState, locale);
+  const child =
+    !succeeded &&
+    row.providerFailureDiagnostic &&
+    (showFailure || showDeliveryStage)
+      ? providerFailureFacts(row.providerFailureDiagnostic, locale)
+      : undefined;
+  const specificSummary =
+    child?.label ??
+    (delivery && mandatoryArtistSearchTimeout(row, locale)) ??
+    (delivery?.settingsLabel ? delivery.label : undefined);
+  const stage =
+    showDeliveryStage && !specificSummary
+      ? delivery?.label
+      : operationDisplayDetail(row, displayState, locale);
   const safeFailureText =
-    row.kind === "prepare_publication_cover"
+    [
+      row.safeError,
+      row.providerFailure?.trim() === child?.label
+        ? undefined
+        : row.providerFailure,
+    ]
+      .filter(Boolean)
+      .join(" ") ||
+    (failed && row.kind === "prepare_publication_cover"
       ? locale === "ru"
         ? "Откройте релиз и проверьте обложку. При необходимости обновите её и запустите публикацию вручную."
         : "Open the release and check its cover. If needed, update it and publish manually."
-      : [row.safeError, row.providerFailure].filter(Boolean).join(" ");
+      : "");
+  const summary =
+    specificSummary ??
+    (failed && hasDelivery ? delivery?.label : undefined) ??
+    (displayState === "waiting_retry" && showFailure
+      ? safeFailureText
+      : undefined);
+  const facts = operationAttemptFacts(row, locale);
+  if (child && hasDelivery && delivery) {
+    facts.push({
+      label: deliveryDiagnosticCopy[locale].deliveryReason,
+      value: delivery.label,
+    });
+  }
   return {
     id: row.id,
     target: operationTargetLabel(row, locale),
@@ -380,18 +423,33 @@ export function presentOperationRow(
         ? measuredProgressLabel(row, locale)
         : undefined,
     created: formatOperationTimestamp(row.createdAt, locale),
-    error: failed ? safeFailureText || delivery?.label : undefined,
+    summary: summary || undefined,
+    guidance: delivery?.settingsLabel
+      ? deliveryDiagnosticCopy[locale].checkOutputPermissions
+      : undefined,
+    error: showFailure
+      ? safeFailureText ||
+        (failed && !specificSummary ? delivery?.label : undefined)
+      : undefined,
     failureReason:
-      failed &&
-      hasDelivery &&
-      safeFailureText &&
-      safeFailureText !== delivery?.label
-        ? delivery?.label
-        : undefined,
-    deliveryDetail:
-      showDeliveryStage || hasDelivery || (failed && !safeFailureText)
-        ? delivery?.detail
-        : undefined,
+      showFailure && specificSummary && specificSummary !== safeFailureText
+        ? specificSummary
+        : failed &&
+            hasDelivery &&
+            safeFailureText &&
+            safeFailureText !== delivery?.label
+          ? delivery?.label
+          : undefined,
+    diagnostic: {
+      facts: [...facts, ...(delivery?.facts ?? [])],
+      guidance:
+        hasDelivery || (failed && !safeFailureText)
+          ? delivery?.guidance
+          : undefined,
+      settingsLabel: delivery?.settingsLabel,
+      cleanup: delivery?.cleanup,
+      child,
+    },
     actions: failed
       ? row.actions?.map((action) => {
           if (action.kind === "reviewRemoval") {

@@ -386,7 +386,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         id: 8,
         kind: "library_edition_artwork_v1",
-        attempt: 2,
+        riverAttempt: 2,
         deliveryReason: "http_status",
         deliveryHTTPStatus: 503,
         at: "2026-11-30T19:44:00Z",
@@ -396,7 +396,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         id: 5,
         kind: "library_artist_photo_v1",
-        attempt: 5,
+        riverAttempt: 5,
         deliveryReason: "network_error",
         at: settledAt,
       },
@@ -573,6 +573,7 @@ interface OperationsDemoProviderOptions {
 export interface OperationsDemoProvider {
   signals: DemoOperationStatus;
   recovery: DemoOperationStatus;
+  mandatoryArtistSearchWaiting?: boolean;
   deletionStates: ReadonlyMap<DeletionOperation, DemoDeletionState>;
   /** Present after publication scheduling starts; tests may build providers without it. */
   publicationStates?: ReadonlyMap<string, DemoOperationStatus>;
@@ -889,6 +890,7 @@ export function useOperationsDemoProvider({
   return {
     signals,
     recovery,
+    mandatoryArtistSearchWaiting: pipelineStep === 2,
     deletionStates,
     publicationStates,
     publicationJobs,

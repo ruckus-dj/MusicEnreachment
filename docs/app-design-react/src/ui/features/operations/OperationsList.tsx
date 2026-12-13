@@ -38,6 +38,10 @@ import {
 } from "../../components/RowActionMenu";
 import { ui } from "../../components/uiStyles";
 import type { Locale } from "../../i18n/types";
+import {
+	OperationDiagnosticDetails,
+	type OperationDiagnosticDisclosure,
+} from "./OperationDiagnosticDetails";
 import { OperationsPipelinePanel } from "./OperationsPipelinePanel";
 import type { OperationsCommand } from "./operationsScreenModel";
 import type { OperationsPipelineSnapshot } from "./pipelineSnapshot";
@@ -124,8 +128,10 @@ export interface OperationsListRow {
 	created?: string;
 	/** Safe, user-facing failure text. Never raw diagnostics. */
 	error?: string;
+	summary?: string;
+	guidance?: string;
 	failureReason?: string;
-	deliveryDetail?: string;
+	diagnostic?: OperationDiagnosticDisclosure;
 	actions?: OperationsListAction[];
 }
 
@@ -449,12 +455,14 @@ function OperationActionAlert({ message }: { message: string }) {
 
 function OperationDetails({
 	copy,
+	locale,
 	row,
 	actionError,
 	pressAction,
 	onClose,
 }: {
 	copy: OperationsListCopy;
+	locale: Locale;
 	row: OperationsListRow;
 	actionError?: string;
 	pressAction: PressAction;
@@ -510,11 +518,6 @@ function OperationDetails({
 									{row.retrySchedule}
 								</span>
 							)}
-							{row.deliveryDetail && !row.error && (
-								<span className="mt-0.5 block text-[var(--muted)]">
-									{row.deliveryDetail}
-								</span>
-							)}
 						</DetailField>
 						{row.progress && (
 							<DetailField label={copy.progress}>{row.progress}</DetailField>
@@ -526,17 +529,16 @@ function OperationDetails({
 									{row.failureReason}
 								</span>
 							)}
-							{row.error ? (
-								<>
-									<span className="text-[var(--error)]">{row.error}</span>
-									{row.deliveryDetail && (
-										<span className="mt-0.5 block text-[var(--muted)]">
-											{row.deliveryDetail}
-										</span>
-									)}
-								</>
-							) : (
+							{row.error && row.error !== row.failureReason && (
+								<span className="text-[var(--error)]">{row.error}</span>
+							)}
+							{!row.error && !row.failureReason && (
 								<span className="text-[var(--muted)]">—</span>
+							)}
+							{row.guidance && (
+								<span className="mt-0.5 block text-[var(--muted)]">
+									{row.guidance}
+								</span>
 							)}
 						</DetailField>
 						<DetailField label={copy.actions}>
@@ -553,6 +555,13 @@ function OperationDetails({
 							)}
 						</DetailField>
 					</dl>
+					{row.diagnostic && (
+						<OperationDiagnosticDetails
+							className="mt-3"
+							diagnostic={row.diagnostic}
+							locale={locale}
+						/>
+					)}
 					{actionError && (
 						<div className="mt-3 text-xs">
 							<OperationActionAlert message={actionError} />
@@ -846,6 +855,16 @@ export function OperationsList({
 															</span>
 														)}
 													</div>
+													{row.summary && row.summary !== row.stage && (
+														<span className="mt-0.5 block wrap-anywhere text-xs">
+															{row.summary}
+														</span>
+													)}
+													{row.guidance && (
+														<span className="mt-0.5 block wrap-anywhere text-xs text-[var(--muted)]">
+															{row.guidance}
+														</span>
+													)}
 													{row.retrySchedule && (
 														<span className="mt-0.5 block text-xs text-[var(--muted)]">
 															{row.retrySchedule}
@@ -934,6 +953,7 @@ export function OperationsList({
 			{selectedRow && (
 				<OperationDetails
 					copy={copy}
+					locale={locale}
 					row={selectedRow}
 					actionError={detailError}
 					pressAction={pressAction}

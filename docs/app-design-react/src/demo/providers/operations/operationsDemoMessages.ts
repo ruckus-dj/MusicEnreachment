@@ -5,6 +5,8 @@ export const operationsDemoMessages = createNamespace({
     signalsTrack: "Signals · position 06",
     recoveryTrack: "Northern Lines · position 01",
     writeAccessFailure: "EACCES: no write access to the temporary directory",
+    mandatoryArtistSearchTimeout:
+      "The MusicBrainz artist search required for matching timed out.",
     prepareAgain:
       "A retry prepares the result again. It does not force a republish.",
     knownTargetMissingResult:
@@ -25,6 +27,8 @@ export const operationsDemoMessages = createNamespace({
     signalsTrack: "Signals · позиция 06",
     recoveryTrack: "Northern Lines · позиция 01",
     writeAccessFailure: "EACCES: нет записи во временном каталоге",
+    mandatoryArtistSearchTimeout:
+      "Истекло время ожидания поиска исполнителя в MusicBrainz, необходимого для сопоставления.",
     prepareAgain:
       "Повтор заново подготавливает результат и не является принудительной перепубликацией.",
     knownTargetMissingResult:

@@ -1,26 +1,56 @@
 import type { Locale } from "../../i18n/types";
 import catalog from "./deliveryDiagnosticCatalog.json";
+import {
+  deliveryDiagnosticCopy,
+  deliveryFactLabels,
+} from "./deliveryDiagnosticCopy";
 
-export interface DeliveryDiagnostic {
-  referenceId?: string;
+interface DeliveryDiagnosticContext {
   action?: string;
   stage?: string;
   osCode?: number;
   sqlState?: string;
   databaseAction?: string;
+  role?: string;
+  impact?: string;
+  retryCondition?: string;
+  nextStep?: string;
 }
 
-interface DeliveryFailure {
+export interface DeliveryFailureCause extends DeliveryDiagnosticContext {
+  reason?: string;
+  httpStatus?: number;
+}
+
+export interface DeliveryDiagnostic extends DeliveryDiagnosticContext {
+  referenceId?: string;
+  cleanup?: DeliveryFailureCause;
+}
+
+export interface DeliveryFailure {
   deliveryReason?: string;
   deliveryHTTPStatus?: number;
   deliveryDiagnostic?: DeliveryDiagnostic;
 }
 
+export interface DiagnosticFact {
+  label: string;
+  value: string;
+}
+
+export interface FormattedDeliveryDiagnostic {
+  label: string;
+  facts: DiagnosticFact[];
+  guidance?: string;
+  settingsLabel?: string;
+  cleanup?: Omit<FormattedDeliveryDiagnostic, "cleanup" | "settingsLabel">;
+}
+
 const unknownReason = "reason_unknown";
 const reasons: Record<string, Record<Locale, string>> = catalog.reasons;
-const { action, stage, httpStatus, databaseAction, sqlState, osCode } =
-  catalog.parameters;
+const { httpStatus, sqlState, osCode } = catalog.parameters;
 const sqlStatePattern = new RegExp(sqlState.pattern);
+const referencePattern = new RegExp(catalog.reference.pattern);
 
 function boundedInteger(value: number | undefined, min: number, max: number) {
   return value !== undefined &&
@@ -31,96 +61,129 @@ function boundedInteger(value: number | undefined, min: number, max: number) {
     : undefined;
 }
 
-const copy = {
-  en: {
-    httpError: (status: number) => `Provider returned HTTP ${status}`,
-    action: "Last confirmed action",
-    stage: "Stage",
-    osCode: "OS code",
-    databaseAction: "Database action",
-    reference: "Diagnostic ID",
-    inspectLogs: "Check the logs.",
-    findReference: "Search the logs for this ID.",
-  },
-  ru: {
-    httpError: (status: number) => `Провайдер вернул HTTP ${status}`,
-    action: "Последнее подтверждённое действие",
-    stage: "Этап",
-    osCode: "Код ОС",
-    databaseAction: "Действие в БД",
-    reference: "ID диагностики",
-    inspectLogs: "Проверьте журнал.",
-    findReference: "Найдите этот ID в журнале.",
-  },
-};
-
-/** Present only catalogued reasons and independently confirmed, bounded facts. */
-export function formatDeliveryDiagnostic(
-  { deliveryReason, deliveryHTTPStatus, deliveryDiagnostic }: DeliveryFailure,
+function formatCause(
+  reasonInput: string | undefined,
+  statusInput: number | undefined,
+  diagnostic: DeliveryDiagnosticContext | undefined,
   locale: Locale,
+  kind: string | undefined,
 ) {
   const reason =
-    typeof deliveryReason === "string" && Object.hasOwn(reasons, deliveryReason)
-      ? deliveryReason
+    typeof reasonInput === "string" && Object.hasOwn(reasons, reasonInput)
+      ? reasonInput
       : unknownReason;
   const status = boundedInteger(
-    deliveryHTTPStatus,
+    statusInput,
     httpStatus.minimum,
     httpStatus.maximum,
   );
-  const labels = copy[locale];
-  if (reason !== unknownReason) {
-    return {
-      label:
-        reason === "http_status" && status !== undefined
-          ? labels.httpError(status)
-          : reasons[reason][locale],
-    };
-  }
-
-  const facts: string[] = [];
-  if (
-    deliveryDiagnostic?.action &&
-    action.values.includes(deliveryDiagnostic.action)
-  ) {
-    facts.push(`${labels.action}: ${deliveryDiagnostic.action}`);
-  }
-  if (
-    deliveryDiagnostic?.stage &&
-    stage.values.includes(deliveryDiagnostic.stage)
-  ) {
-    facts.push(`${labels.stage}: ${deliveryDiagnostic.stage}`);
-  }
-  if (status !== undefined) facts.push(`HTTP ${status}`);
   const errno = boundedInteger(
-    deliveryDiagnostic?.osCode,
+    diagnostic?.osCode,
     osCode.minimum,
     osCode.maximum,
   );
-  if (errno !== undefined) facts.push(`${labels.osCode}: ${errno}`);
-  if (
-    typeof deliveryDiagnostic?.sqlState === "string" &&
-    sqlStatePattern.test(deliveryDiagnostic.sqlState)
-  ) {
-    facts.push(`SQLSTATE: ${deliveryDiagnostic.sqlState}`);
+  const copy = deliveryDiagnosticCopy[locale];
+  const isStaging =
+    diagnostic?.action === "create_staging_directory" &&
+    diagnostic.role === "publication_staging";
+  const isWriterMarker =
+    diagnostic?.action === "create_writer_marker" &&
+    diagnostic.role === "writer_marker";
+  const exactPermissionFailure =
+    kind === "publish_track_v1" &&
+    reason === "permission_denied" &&
+    errno === 13 &&
+    (isStaging || isWriterMarker);
+  const label = exactPermissionFailure
+    ? isStaging
+      ? copy.stagingAccess
+      : copy.writerAccess
+    : reason === "http_status" && status !== undefined
+      ? copy.httpError(status)
+      : reasons[reason][locale];
+
+  const facts: DiagnosticFact[] = [];
+  for (const [field, values] of Object.entries(deliveryFactLabels)) {
+    const key = field as keyof typeof deliveryFactLabels;
+    const code = diagnostic?.[key];
+    if (typeof code === "string" && Object.hasOwn(values, code)) {
+      facts.push({
+        label: copy[key],
+        value: (values as Record<string, Record<Locale, string>>)[code][locale],
+      });
+    }
+  }
+  if (status !== undefined)
+    facts.push({ label: "HTTP", value: String(status) });
+  if (errno !== undefined) {
+    facts.push({
+      label: copy.osCode,
+      value: exactPermissionFailure ? "EACCES (13)" : String(errno),
+    });
   }
   if (
-    deliveryDiagnostic?.databaseAction &&
-    databaseAction.values.includes(deliveryDiagnostic.databaseAction)
+    typeof diagnostic?.sqlState === "string" &&
+    sqlStatePattern.test(diagnostic.sqlState)
   ) {
-    facts.push(
-      `${labels.databaseAction}: ${deliveryDiagnostic.databaseAction}`,
-    );
+    facts.push({ label: "SQLSTATE", value: diagnostic.sqlState });
   }
+  return {
+    label,
+    facts,
+    exactPermissionFailure,
+    unknown: reason === unknownReason,
+  };
+}
+
+/** Present only catalogued reasons and independently confirmed, bounded facts. */
+export function formatDeliveryDiagnostic(
+  {
+    kind,
+    deliveryReason,
+    deliveryHTTPStatus,
+    deliveryDiagnostic,
+  }: DeliveryFailure & {
+    kind?: string;
+  },
+  locale: Locale,
+): FormattedDeliveryDiagnostic {
+  const copy = deliveryDiagnosticCopy[locale];
+  const primary = formatCause(
+    deliveryReason,
+    deliveryHTTPStatus,
+    deliveryDiagnostic,
+    locale,
+    kind,
+  );
   const reference = deliveryDiagnostic?.referenceId;
   const hasReference =
-    typeof reference === "string" && /^d1_[0-9a-f]{32}$/.test(reference);
-  if (hasReference) {
-    facts.push(`${labels.reference}: ${reference}`);
-  }
-  const nextStep = hasReference ? labels.findReference : labels.inspectLogs;
+    typeof reference === "string" && referencePattern.test(reference);
+  if (hasReference)
+    primary.facts.push({ label: copy.reference, value: reference });
+  const secondary = deliveryDiagnostic?.cleanup;
+  const cleanup = secondary
+    ? formatCause(
+        secondary.reason,
+        secondary.httpStatus,
+        secondary,
+        locale,
+        kind,
+      )
+    : undefined;
   return {
-    label: reasons[unknownReason][locale],
-    detail: facts.length > 0 ? `${facts.join(" · ")}. ${nextStep}` : nextStep,
+    label: primary.label,
+    facts: primary.facts,
+    guidance: hasReference
+      ? copy.findReference
+      : primary.unknown
+        ? copy.inspectLogs
+        : undefined,
+    settingsLabel: primary.exactPermissionFailure
+      ? copy.openSettings
+      : undefined,
+    cleanup:
+      cleanup && (cleanup.facts.length > 0 || !cleanup.unknown)
+        ? { label: cleanup.label, facts: cleanup.facts }
+        : undefined,
   };
 }

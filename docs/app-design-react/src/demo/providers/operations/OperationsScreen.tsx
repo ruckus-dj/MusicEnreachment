@@ -39,6 +39,10 @@ import type {
   DemoScanAttempt,
   DemoScanState,
 } from "../sources/useSourceScanDemoProvider";
+import {
+  mandatoryArtistSearchRetry,
+  publicationPermissionFailure,
+} from "./operationDiagnosticFixtures";
 import { operationsDemoMessages } from "./operationsDemoMessages";
 import type {
   DemoOperationStatus,
@@ -57,7 +61,9 @@ const queueOperationKinds = {
   matchIncoming: "match_incoming_files",
 } as const satisfies Record<QueuedOperationFixture["operation"], string>;
 
-type VisibleOperationStatus = Exclude<DemoOperationStatus, "succeeded">;
+type VisibleOperationStatus =
+  | Exclude<DemoOperationStatus, "succeeded">
+  | "waiting_retry";
 type OperationsKindFilter = Exclude<OperationsKindSelection, "all">;
 
 interface ScreenRow {
@@ -82,11 +88,14 @@ function toolActions(
 const statusOrder: Record<VisibleOperationStatus, number> = {
   failed: 0,
   running: 1,
-  queued: 2,
+  waiting_retry: 2,
+  queued: 3,
 };
 
 function matchesStatus(row: ScreenRow, filter: OperationsStatusFilter) {
   if (filter === "all") return true;
+  if (row.status === "waiting_retry")
+    return filter === "attention" || filter === "queued";
   if (filter === "attention")
     return row.status === "failed" || row.status === "running";
   return row.status === filter;
@@ -179,7 +188,8 @@ export function useDemoOperationsModel(
     ) {
       if (rowStatus === "succeeded") return;
       result.push({
-        status: rowStatus,
+        status:
+          row.displayState === "waiting_retry" ? "waiting_retry" : rowStatus,
         category,
         createdAt,
         row: {
@@ -196,7 +206,12 @@ export function useDemoOperationsModel(
       targetLabel: copy.signalsTrack,
       targetHref: matchingRecheckAbandonFixture.targetHref,
       kind: "publish_track_v1",
-      safeError: `${copy.writeAccessFailure} ${copy.prepareAgain}`,
+      ...(provider.signals === "failed"
+        ? {
+            ...publicationPermissionFailure,
+            safeError: `${copy.writeAccessFailure}. ${copy.prepareAgain}`,
+          }
+        : {}),
       actions: [
         { kind: "retry", onPress: provider.retrySignals },
         {
@@ -222,6 +237,17 @@ export function useDemoOperationsModel(
       safeError: copy.knownTargetMissingResult,
       actions: [{ kind: "retry", onPress: provider.retryRecovery }],
     });
+    if (provider.mandatoryArtistSearchWaiting) {
+      addRow(
+        "running",
+        "matching",
+        {
+          ...mandatoryArtistSearchRetry,
+          safeError: copy.mandatoryArtistSearchTimeout,
+        },
+        mandatoryArtistSearchRetry.createdAt,
+      );
+    }
 
     for (const operation of deletions) {
       let identity = deletionRows.current.get(operation);
@@ -436,6 +462,7 @@ export function useDemoOperationsModel(
     toolDownloads,
     toolMoves,
     provider.deletionStates,
+    provider.mandatoryArtistSearchWaiting,
     provider.publicationJobs,
     provider.publicationStates,
     provider.recovery,

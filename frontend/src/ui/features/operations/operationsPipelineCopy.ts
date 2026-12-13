@@ -52,6 +52,7 @@ interface OperationsPipelineCopy {
   providerState: Record<OperationsPipelineProviderState, string>;
   subprocessUsage: (busy: number, limit: number) => string;
   runAttempt: (attempt: number) => string;
+  riverAttempt: (attempt: number) => string;
   runScanId: (id: string) => string;
   runFinished: (time: string) => string;
   stagePending: (count: number) => string;
@@ -108,6 +109,7 @@ export const operationsPipelineCopy = {
     subprocessUsage: (busy, limit) =>
       `${formatNumber("en", busy)} / ${formatNumber("en", limit)} in use`,
     runAttempt: (attempt) => `Attempt ${formatNumber("en", attempt)}`,
+    riverAttempt: (attempt) => `River attempt ${formatNumber("en", attempt)}`,
     runScanId: (id) => `Scan ${id}`,
     runFinished: (time) => `Finished ${time}`,
     stagePending: (count) => `${formatNumber("en", count)} pending`,
@@ -169,6 +171,7 @@ export const operationsPipelineCopy = {
     subprocessUsage: (busy, limit) =>
       `${formatNumber("ru", busy)} / ${formatNumber("ru", limit)} используется`,
     runAttempt: (attempt) => `Попытка ${formatNumber("ru", attempt)}`,
+    riverAttempt: (attempt) => `Попытка River ${formatNumber("ru", attempt)}`,
     runScanId: (id) => `Прогон ${id}`,
     runFinished: (time) => `Завершён ${time}`,
     stagePending: (count) => `${formatNumber("ru", count)} в ожидании`,

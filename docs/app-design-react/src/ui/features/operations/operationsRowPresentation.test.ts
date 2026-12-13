@@ -72,7 +72,7 @@ it("keeps delivery reasons separate from durable and attributed failures", () =>
   ).toMatchObject({
     error: "Required response unavailable. MusicBrainz returned HTTP 503.",
     failureReason: "Database error",
-    deliveryDetail: undefined,
+    diagnostic: { facts: [] },
   });
   expect(
     presentOperationRow(
@@ -82,6 +82,136 @@ it("keeps delivery reasons separate from durable and attributed failures", () =>
   ).toMatchObject({
     stage: "Reason not established",
     actions: undefined,
+  });
+});
+
+it("attributes the verified MusicBrainz timeout without inferring retry timing or HTTP", () => {
+  const childId = "064329d2-e593-4aea-adf7-b562b2b9676d";
+  const row: OperationsScreenRow = {
+    ...download,
+    kind: "match_release",
+    state: "failed",
+    displayState: "failed",
+    operationAttempt: 1,
+    deliveryReason: "dependency_pending",
+    safeError: "Matching needs attention.",
+    providerFailureDiagnostic: {
+      operationId: childId,
+      riverJobId: "9007199254740993",
+      operationAttempt: 2,
+      riverAttempt: 4,
+      mandatoryArtistSearch: { reservedAttempts: 1, maxAttempts: 3 },
+      deliveryReason: "http_deadline",
+      deliveryDiagnostic: {
+        stage: "http_request",
+        retryCondition: "provider_available",
+      },
+    },
+  };
+  const presentation = presentOperationRow(row, "en");
+  expect(presentation).toMatchObject({
+    summary: "Required MusicBrainz artist search timed out.",
+    error: "Matching needs attention.",
+    retrySchedule: undefined,
+    diagnostic: {
+      facts: expect.arrayContaining([
+        { label: "Operation attempt", value: "1" },
+      ]),
+      child: {
+        facts: expect.arrayContaining([
+          { label: "Provider operation ID", value: childId },
+          { label: "River job ID", value: "9007199254740993" },
+          { label: "Operation attempt", value: "2" },
+          { label: "River attempt", value: "4" },
+          {
+            label: "MusicBrainz artist-search requests reserved",
+            value: "1 / 3",
+          },
+          {
+            label: "Condition for another attempt",
+            value: "Provider becomes available",
+          },
+        ]),
+      },
+    },
+  });
+  expect(JSON.stringify(presentation)).not.toMatch(
+    /60 seconds|401|Retry scheduled/,
+  );
+  expect(presentation.diagnostic?.child?.facts).not.toContainEqual(
+    expect.objectContaining({ label: "HTTP" }),
+  );
+});
+
+it("keeps an attributed provider's safe error unless the child explanation repeats it", () => {
+  const operationId = "064329d2-e593-4aea-adf7-b562b2b9676d";
+  const row: OperationsScreenRow = {
+    id: "matching",
+    kind: "matching_evaluation_v1",
+    state: "failed",
+    safeError: "Matching needs attention.",
+    providerFailure: "A required provider request did not finish.",
+    providerFailureDiagnostic: { operationId },
+  };
+  expect(presentOperationRow(row, "en")).toMatchObject({
+    error:
+      "Matching needs attention. A required provider request did not finish.",
+    diagnostic: {
+      child: {
+        label: undefined,
+        facts: [{ label: "Provider operation ID", value: operationId }],
+      },
+    },
+  });
+  const timedOut: OperationsScreenRow = {
+    ...row,
+    providerFailureDiagnostic: {
+      operationId,
+      deliveryReason: "http_deadline",
+    },
+  };
+  expect(presentOperationRow(timedOut, "en")).toMatchObject({
+    failureReason: "HTTP request timed out",
+    error:
+      "Matching needs attention. A required provider request did not finish.",
+  });
+  expect(
+    presentOperationRow(
+      {
+        ...timedOut,
+        providerFailure: "HTTP request timed out",
+      },
+      "en",
+    ),
+  ).toMatchObject({
+    failureReason: "HTTP request timed out",
+    error: "Matching needs attention.",
+  });
+});
+
+it("keeps safe retry text but drops failure evidence after success", () => {
+  const retrying: OperationsScreenRow = {
+    ...download,
+    displayState: "waiting_retry",
+    safeError: "The result could not be saved.",
+    deliveryReason: "database_error",
+    deliveryDiagnostic: { sqlState: "55P03" },
+  };
+  expect(presentOperationRow(retrying, "en")).toMatchObject({
+    summary: retrying.safeError,
+    error: retrying.safeError,
+    retrySchedule: undefined,
+  });
+  expect(
+    presentOperationRow(
+      { ...retrying, state: "succeeded", displayState: "succeeded" },
+      "en",
+    ),
+  ).toMatchObject({
+    summary: undefined,
+    error: undefined,
+    retrySchedule: undefined,
+    diagnostic: { facts: [] },
   });
 });
 

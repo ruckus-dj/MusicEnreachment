@@ -80,6 +80,74 @@ function syncLocation() {
   act(() => window.dispatchEvent(new HashChangeEvent("hashchange")));
 }
 
+it("shows permission evidence only for the failed execution, then removes the successful retry", () => {
+  window.location.hash = "#/operations?status=all";
+  render(
+    <I18nProvider>
+      <OperationsHarness
+        deletions={[]}
+        queue={[]}
+        settleDeletion={() => "completed"}
+        recover={() => false}
+        initialState={{ signals: "failed", recovery: "succeeded" }}
+      />
+    </I18nProvider>,
+  );
+  const row = screen.getByRole("row", { name: /Signals/ });
+  fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+  const failureDetails = screen.getByRole("dialog");
+  fireEvent.click(within(failureDetails).getByText("Execution details"));
+  expect(failureDetails).toHaveTextContent("EACCES");
+  expect(failureDetails).toHaveTextContent(/writer marker/i);
+  expect(failureDetails).toHaveTextContent("55P03");
+  expect(failureDetails).not.toHaveTextContent(/previous publication/i);
+  expect(failureDetails).toHaveTextContent(/check write permissions/i);
+  expect(
+    within(failureDetails).getByRole("link", { name: /settings/i }),
+  ).toHaveAttribute("href", "#/settings");
+  fireEvent.click(
+    within(failureDetails).getByRole("button", { name: "Retry" }),
+  );
+  expect(screen.queryByText(/EACCES/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/55P03/)).not.toBeInTheDocument();
+  advance(demoOperationStartDelayMs);
+  expect(row).toHaveTextContent("Running");
+  advance(demoOperationSettleDelayMs);
+  expect(row).not.toBeInTheDocument();
+});
+
+it("shows the demonstrated mandatory search retry without a made-up HTTP status or duration", () => {
+  render(
+    <I18nProvider>
+      <OperationsHarness
+        deletions={[]}
+        queue={[]}
+        settleDeletion={() => "completed"}
+        recover={() => false}
+        initialState={{ signals: "succeeded", recovery: "succeeded" }}
+      />
+    </I18nProvider>,
+  );
+  advance(demoPipelineLoadingDelayMs);
+  advance(demoPipelineStepDelayMs);
+  advance(demoPipelineStepDelayMs);
+  const row = screen.getByRole("row", { name: /Kultur Shock/ });
+  expect(row).toHaveTextContent("Waiting for retry");
+  fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+  const dialog = screen.getByRole("dialog");
+  fireEvent.click(within(dialog).getByText("Execution details"));
+  expect(dialog).toHaveTextContent(
+    /MusicBrainz artist search required for matching timed out/i,
+  );
+  expect(dialog).toHaveTextContent(/(?:1\s*\/\s*3|1 of 3)/i);
+  expect(dialog).toHaveTextContent(/retry scheduled for/i);
+  expect(dialog).not.toHaveTextContent(/HTTP \d{3}|60\s*s(ec)?\b/i);
+  expect(within(dialog).queryByRole("button", { name: "Retry" })).toBeNull();
+  advance(demoPipelineStepDelayMs);
+  expect(row).not.toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
 it("settles removal automatically and keeps failed attempts retryable until completion", () => {
   const track = originalReleases
     .flatMap((release) => release.tracks)

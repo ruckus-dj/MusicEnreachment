@@ -43,10 +43,47 @@ it("adds unknown delivery facts to the existing details without replacing the sa
   expect(
     within(details).getByText("Publication needs attention."),
   ).toBeVisible();
-  expect(details).toHaveTextContent(
-    "Last confirmed action: create_writer_marker · Diagnostic ID: d1_124f6ad549cb1a87488ebcfae58b7030. Search the logs for this ID.",
-  );
+  const disclosure = within(details).getByText("Execution details");
+  const action = within(details).getByText("Create writer marker");
+  expect(action).not.toBeVisible();
+  fireEvent.click(disclosure);
+  expect(action).toBeVisible();
+  expect(
+    within(details).getByText("d1_124f6ad549cb1a87488ebcfae58b7030"),
+  ).toBeVisible();
+  expect(
+    within(details).getByText("Search the logs for this ID."),
+  ).toBeVisible();
   expect(details).not.toHaveTextContent(secret);
+});
+
+it("labels detached deliveries as River attempts and only shows reported HTTP", () => {
+  window.history.replaceState(null, "", "#/operations");
+  const useModel: OperationsModelSource = ({ location }) => ({
+    locale: "en",
+    rows: [],
+    pipeline: {
+      status: "ready",
+      scheduledRetries: [
+        {
+          id: 8,
+          kind: "library_edition_artwork_v1",
+          riverAttempt: 2,
+          deliveryReason: "http_deadline",
+          at: "2026-11-30T19:44:00Z",
+        },
+      ],
+    },
+    page: { offset: location.offset, total: 0, canClamp: true },
+  });
+  render(<OperationsScreenView useModel={useModel} />);
+  const scheduledRetries = screen.getByText("Scheduled retries (1)");
+  fireEvent.click(scheduledRetries);
+  expect(screen.getByText("River attempt 2")).toBeVisible();
+  expect(scheduledRetries.closest("details")).toHaveTextContent(
+    "HTTP request timed out",
+  );
+  expect(scheduledRetries.closest("details")).not.toHaveTextContent(/HTTP \d/);
 });
 
 function renderOperations(

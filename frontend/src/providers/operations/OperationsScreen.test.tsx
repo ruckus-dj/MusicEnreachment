@@ -159,6 +159,7 @@ it("shows a localized scheduled retry instead of active preparation in the row a
             updated_at: "2026-12-08T12:01:00Z",
             retry_scheduled_at: retryAt,
             delivery_reason: "database_error",
+            safe_error: "Publication could not prepare the source file.",
           },
           {
             id: "active-publication",
@@ -197,6 +198,9 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   const englishSchedule = `Retry scheduled for ${new Date(retryAt).toLocaleString("en")}`;
   expect(waiting).toHaveTextContent("Waiting for retry");
   expect(waiting).toHaveTextContent("Database error");
+  expect(waiting).toHaveTextContent(
+    "Publication could not prepare the source file.",
+  );
   expect(waiting).toHaveTextContent(englishSchedule);
   expect(waiting).not.toHaveTextContent("Preparing publication");
   expect(
@@ -209,6 +213,9 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   const dialog = screen.getByRole("dialog");
   expect(dialog).toHaveTextContent(englishSchedule);
   expect(dialog).toHaveTextContent("Database error");
+  expect(dialog).toHaveTextContent(
+    "Publication could not prepare the source file.",
+  );
   expect(within(dialog).queryByRole("button", { name: "Retry" })).toBeNull();
   fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
 
@@ -222,6 +229,224 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   expect(translated).toHaveTextContent(
     `Повтор запланирован на ${new Date(retryAt).toLocaleString("ru")}`,
   );
+});
+
+it("renders a confirmed EACCES and secondary cleanup without exposing raw error data", async () => {
+  const reference = "d1_124f6ad549cb1a87488ebcfae58b7030";
+  const secret = "/private/publication/temporary-marker";
+  server.use(
+    http.get("/api/operations/current", () =>
+      HttpResponse.json({
+        operations: [
+          {
+            id: "publication-permissions",
+            target_label: "Failed acoustic publication",
+            kind: "publish_track_v1",
+            state: "failed",
+            stage: "preparing",
+            bytes_completed: 0,
+            created_at: "2026-12-08T12:00:00Z",
+            updated_at: "2026-12-08T12:01:00Z",
+            safe_error: "The previous publication was not replaced.",
+            delivery_reason: "permission_denied",
+            delivery_diagnostic: {
+              action: "create_writer_marker",
+              stage: "preparing_file",
+              role: "writer_marker",
+              impact: "failed",
+              next_step: "check_permissions",
+              os_code: 13,
+              reference,
+              cleanup: {
+                reason: "database_contention",
+                sqlstate: "55P03",
+                raw_error: secret,
+              },
+              raw_error: secret,
+            },
+          },
+        ],
+        total: 1,
+        issue_count: 1,
+      }),
+    ),
+  );
+
+  renderScreen(true);
+  const row = await screen.findByRole("row", {
+    name: /Failed acoustic publication/,
+  });
+  expect(row).toHaveTextContent(/could not create the writer marker/i);
+  fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+  const dialog = screen.getByRole("dialog");
+  fireEvent.click(within(dialog).getByText("Execution details"));
+  expect(dialog).toHaveTextContent("EACCES");
+  expect(dialog).toHaveTextContent(/writer marker/i);
+  expect(dialog).toHaveTextContent(
+    "The previous publication was not replaced.",
+  );
+  expect(dialog).toHaveTextContent("55P03");
+  expect(dialog).toHaveTextContent(reference);
+  expect(dialog).not.toHaveTextContent(secret);
+  expect(
+    within(dialog).getByRole("link", { name: /settings/i }),
+  ).toHaveAttribute("href", "#/settings");
+  expect(within(dialog).getByRole("button", { name: "Retry" })).toBeVisible();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+  fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
+  fireEvent.click(
+    await within(row).findByRole("button", { name: "Подробности" }),
+  );
+  const translated = screen.getByRole("dialog");
+  expect(translated).toHaveTextContent("Не удалось создать маркер записи");
+  expect(translated).toHaveTextContent("EACCES");
+  expect(translated).toHaveTextContent("55P03");
+});
+
+it("keeps an exact MusicBrainz child separate from its matching parent and clears only resolved diagnostics", async () => {
+  const now = "2026-12-08T12:15:00Z";
+  const retryAt = "2026-12-08T12:15:05Z";
+  const parentReference = "d1_00000000000000000000000000000002";
+  const childReference = "d1_00000000000000000000000000000001";
+  const childId = "064329d2-e593-4aea-adf7-b562b2b9676d";
+  const childJobId = "9007199254740993";
+  const base = {
+    stage: "failed",
+    bytes_completed: 0,
+    created_at: now,
+    updated_at: now,
+  };
+  const retryingArtistSearch = {
+    ...base,
+    id: "retrying-artist-search",
+    kind: "provider_artist_search",
+    target_label: "Kultur Shock (USA)",
+    state: "running",
+    display_state: "waiting_retry",
+    stage: "fetching_provider",
+    safe_error: "Required MusicBrainz artist search timed out.",
+    delivery_reason: "http_deadline",
+    retry_scheduled_at: retryAt,
+    mandatory_artist_search: { reserved_attempts: 1, max_attempts: 3 },
+    operation_attempt: 1,
+    river_attempt: 2,
+  };
+  const failedMatching = {
+    ...base,
+    id: "failed-matching",
+    kind: "matching_evaluation_v1",
+    target_label: "Matching damaged recording",
+    state: "failed",
+    safe_error: "Matching could not finish.",
+    operation_attempt: 5,
+    river_attempt: 7,
+    delivery_reason: "dependency_pending",
+    delivery_diagnostic: { reference: parentReference },
+    provider_failure: "A required MusicBrainz request failed.",
+    provider_failure_diagnostic: {
+      operation_id: childId,
+      river_job_id: childJobId,
+      operation_attempt: 2,
+      river_attempt: 4,
+      mandatory_artist_search: { reserved_attempts: 3, max_attempts: 3 },
+      delivery_reason: "http_deadline",
+      delivery_diagnostic: {
+        reference: childReference,
+        action: "provider_request",
+        stage: "http_request",
+        role: "provider_response",
+        impact: "failed",
+        retry_condition: "provider_available",
+        next_step: "inspect_logs",
+      },
+    },
+  };
+  let operations = [failedMatching, retryingArtistSearch];
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  server.use(
+    http.get("/api/operations/current", () =>
+      HttpResponse.json({
+        operations,
+        total: operations.length,
+        issue_count: operations.includes(failedMatching) ? 1 : 0,
+      }),
+    ),
+  );
+  renderScreen(false, client);
+
+  const matching = await screen.findByRole("row", {
+    name: /Matching damaged recording/,
+  });
+  expect(screen.getByText(/Unresolved issues: 1/)).toBeVisible();
+  fireEvent.click(within(matching).getByRole("button", { name: "Details" }));
+  const matchingDetails = screen.getByRole("dialog");
+  fireEvent.click(within(matchingDetails).getByText("Execution details"));
+  for (const fact of [
+    parentReference,
+    childReference,
+    childId,
+    childJobId,
+    "Matching could not finish.",
+  ]) {
+    expect(matchingDetails).toHaveTextContent(fact);
+  }
+  for (const attempt of ["2", "4", "5", "7"]) {
+    expect(within(matchingDetails).getByText(attempt)).toBeVisible();
+  }
+  for (const fact of [
+    "Provider response",
+    "Effect on this execution",
+    "Provider becomes available",
+    "Check the logs",
+  ]) {
+    expect(within(matchingDetails).getByText(fact)).toBeVisible();
+  }
+  expect(matchingDetails).toHaveTextContent(/(?:3\s*\/\s*3|3 of 3)/i);
+  expect(matchingDetails).not.toHaveTextContent("9007199254740992");
+  expect(matchingDetails).not.toHaveTextContent(
+    /retry scheduled for|HTTP \d{3}/i,
+  );
+  fireEvent.click(
+    within(matchingDetails).getByRole("button", { name: "Close" }),
+  );
+
+  const lookup = screen.getByRole("row", { name: /Kultur Shock/ });
+  expect(lookup).toHaveTextContent("Waiting for retry");
+  expect(lookup).toHaveTextContent(/MusicBrainz artist search timed out/i);
+  fireEvent.click(within(lookup).getByRole("button", { name: "Details" }));
+  const lookupDetails = screen.getByRole("dialog");
+  fireEvent.click(within(lookupDetails).getByText("Execution details"));
+  expect(lookupDetails).toHaveTextContent(
+    "Required MusicBrainz artist search timed out.",
+  );
+  expect(lookupDetails).toHaveTextContent(/(?:1\s*\/\s*3|1 of 3)/i);
+  expect(lookupDetails).toHaveTextContent(
+    `Retry scheduled for ${new Date(retryAt).toLocaleString("en")}`,
+  );
+  expect(lookupDetails).not.toHaveTextContent(/HTTP \d{3}|60\s*s(ec)?\b/i);
+  expect(
+    within(lookupDetails).queryByRole("button", { name: "Retry" }),
+  ).toBeNull();
+  fireEvent.click(within(lookupDetails).getByRole("button", { name: "Close" }));
+
+  await act(async () => {
+    operations = [retryingArtistSearch];
+    await client.invalidateQueries({
+      queryKey: getListCurrentOperationsQueryKey(),
+    });
+  });
+  await waitFor(() => expect(matching).not.toBeInTheDocument());
+  expect(lookup).toBeVisible();
+  await act(async () => {
+    operations = [];
+    await client.invalidateQueries({
+      queryKey: getListCurrentOperationsQueryKey(),
+    });
+  });
+  await waitFor(() => expect(lookup).not.toBeInTheDocument());
 });
 
 it("maps bounded unknown diagnostics for the current list and both detached delivery lists", async () => {
@@ -274,7 +499,9 @@ it("maps bounded unknown diagnostics for the current list and both detached deli
         subprocesses: { busy: 0, limit: 1 },
         runs: [],
         scheduled_retries: [{ ...job, retry_scheduled_at: now }],
-        recent_delivery_failures: [{ ...job, job_id: 9, finished_at: now }],
+        recent_delivery_failures: [
+          { ...job, job_id: 9, river_attempt: 7, finished_at: now },
+        ],
       }),
     ),
   );
@@ -283,13 +510,23 @@ it("maps bounded unknown diagnostics for the current list and both detached deli
   const row = await screen.findByRole("row", { name: /Failed track/ });
   fireEvent.click(within(row).getByRole("button", { name: "Details" }));
   const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByText("Execution details"));
   expect(within(dialog).getByText("Reason not established")).toBeVisible();
   expect(
     within(dialog).getByText("Publication needs attention."),
   ).toBeVisible();
-  expect(dialog).toHaveTextContent(
-    `Last confirmed action: persist_result · Stage: saving_result · HTTP 503 · OS code: 13 · SQLSTATE: 55P03 · Database action: lock_publication_binding_rows · Diagnostic ID: ${reference}. Search the logs for this ID.`,
-  );
+  for (const fact of [
+    "Save result",
+    "Saving result",
+    "503",
+    "13",
+    "55P03",
+    "Lock publication bindings",
+    reference,
+    "Search the logs for this ID.",
+  ]) {
+    expect(within(dialog).getByText(fact)).toBeVisible();
+  }
   expect(dialog).not.toHaveTextContent(secret);
   fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
 
@@ -300,8 +537,13 @@ it("maps bounded unknown diagnostics for the current list and both detached deli
     const heading = await screen.findByText(title);
     const deliveryList = heading.closest("details");
     expect(deliveryList).toHaveTextContent("Reason not established");
-    expect(deliveryList).toHaveTextContent(`Diagnostic ID: ${reference}`);
+    expect(deliveryList).toHaveTextContent(reference);
     expect(deliveryList).not.toHaveTextContent(secret);
+    if (title.startsWith("Recent")) {
+      expect(deliveryList).toHaveTextContent("River attempt 7");
+    } else {
+      expect(deliveryList).not.toHaveTextContent(/river attempt/i);
+    }
   }
 
   fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
@@ -309,12 +551,18 @@ it("maps bounded unknown diagnostics for the current list and both detached deli
     await within(row).findByRole("button", { name: "Подробности" }),
   );
   const translatedDialog = await screen.findByRole("dialog");
+  const disclosure = within(translatedDialog).getByText(
+    "Подробности выполнения",
+  );
+  if (!disclosure.closest("details")?.open) fireEvent.click(disclosure);
   expect(
     within(translatedDialog).getByText("Причина не установлена"),
   ).toBeVisible();
-  expect(translatedDialog).toHaveTextContent(
-    `ID диагностики: ${reference}. Найдите этот ID в журнале.`,
-  );
+  expect(within(translatedDialog).getByText("ID диагностики")).toBeVisible();
+  expect(within(translatedDialog).getByText(reference)).toBeVisible();
+  expect(
+    within(translatedDialog).getByText("Найдите этот ID в журнале."),
+  ).toBeVisible();
   expect(translatedDialog).not.toHaveTextContent(secret);
 });
 
@@ -347,8 +595,17 @@ it("renders server-projected handoffs and provider waits as non-running work", a
             display_state: "waiting_dependency",
             target_label: "Waiting group",
           },
+          {
+            ...base,
+            id: "waiting-search",
+            kind: "provider_artist_search",
+            stage: "fetching_provider",
+            display_state: "queued",
+            target_label: "First artist search",
+            mandatory_artist_search: { reserved_attempts: 0, max_attempts: 3 },
+          },
         ],
-        total: 2,
+        total: 3,
       });
     }),
   );
@@ -361,6 +618,14 @@ it("renders server-projected handoffs and provider waits as non-running work", a
   expect(matching).toHaveTextContent("Waiting for provider data");
   expect(handoff).not.toHaveTextContent("Running");
   expect(matching).not.toHaveTextContent("Running");
+  const search = screen.getByRole("row", { name: /First artist search/ });
+  fireEvent.click(within(search).getByRole("button", { name: "Details" }));
+  const searchDetails = screen.getByRole("dialog");
+  fireEvent.click(within(searchDetails).getByText("Execution details"));
+  expect(within(searchDetails).getByText("0 / 3")).toBeVisible();
+  expect(searchDetails).not.toHaveTextContent(
+    /River attempt|retry scheduled for/i,
+  );
 });
 
 it("follows River retry transitions after operation wakes without a durable operation change", async () => {
@@ -576,6 +841,7 @@ it("shows automatic publication blockers and one cover warning per release", asy
   ).toHaveAttribute("href", expect.stringContaining(releaseId));
   expect(within(issues).getAllByText(/fallback or proceed/)).toHaveLength(1);
   expect(within(issues).queryByText(/^published$/i)).not.toBeInTheDocument();
+  expect(issues).not.toHaveTextContent(/continue download|gallery progress/i);
   fireEvent.click(
     within(issues).getByRole("button", { name: "Retry cover download" }),
   );
@@ -1192,7 +1458,21 @@ it("keeps an unprojected running retry unconfirmed until the authoritative refre
     http.get("/api/operations/current", async () => {
       reads += 1;
       if (reads === 1) {
-        return HttpResponse.json({ operations: [operation], total: 1 });
+        return HttpResponse.json({
+          operations: [
+            {
+              ...operation,
+              safe_error: "Previous scan could not access the source.",
+              delivery_reason: "permission_denied",
+              river_attempt: 5,
+              delivery_diagnostic: {
+                reference: "d1_124f6ad549cb1a87488ebcfae58b7030",
+                os_code: 13,
+              },
+            },
+          ],
+          total: 1,
+        });
       }
       await refreshed.promise;
       return HttpResponse.json({
@@ -1221,6 +1501,10 @@ it("keeps an unprojected running retry unconfirmed until the authoritative refre
   expect(
     screen.getByRole("row", { name: /Music library/ }),
   ).not.toHaveTextContent("Running");
+  fireEvent.click(screen.getByRole("button", { name: "Details" }));
+  const details = screen.getByRole("dialog");
+  expect(details).not.toHaveTextContent(/Previous scan|River attempt|EACCES/i);
+  fireEvent.click(within(details).getByRole("button", { name: "Close" }));
 
   refreshed.resolve();
   await waitFor(() =>
@@ -1337,6 +1621,77 @@ it.each([
       screen.getByRole("heading", { level: 1, name: "Current operations" }),
     ),
   );
+});
+
+it("does not resurrect a dismissed diagnostic from a list that failed during dismissal", async () => {
+  const finishDismissal = deferred();
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  let dismissing = false;
+  const failedTool = {
+    id: "dismissed-tool",
+    kind: "install",
+    state: "failed",
+    stage: "download",
+    bytes_completed: 0,
+    target_label: "FFmpeg 7.1",
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:01:00Z",
+    delivery_reason: "http_status",
+    delivery_http_status: 503,
+    operation_attempt: 2,
+    river_attempt: 3,
+  };
+  server.use(
+    http.get("/api/operations/current", () =>
+      dismissing
+        ? HttpResponse.json({ detail: "List unavailable" }, { status: 500 })
+        : HttpResponse.json({
+            operations: [
+              failedTool,
+              {
+                ...failedTool,
+                id: "other-tool",
+                target_label: "fpcalc 1.5",
+                delivery_http_status: 429,
+              },
+            ],
+            issue_count: 2,
+            total: 2,
+          }),
+    ),
+    http.delete("/api/operations/dismissed-tool", async () => {
+      dismissing = true;
+      await finishDismissal.promise;
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  renderScreen(false, client);
+  try {
+    const row = await screen.findByRole("row", { name: /FFmpeg 7\.1/i });
+    fireEvent.click(
+      within(row).getByRole("button", { name: "Actions: FFmpeg 7.1" }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Dismiss" }));
+    await waitFor(() => expect(dismissing).toBe(true));
+    await act(async () => {
+      await client.invalidateQueries({
+        queryKey: getListCurrentOperationsQueryKey(),
+      });
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "List unavailable",
+    );
+    expect(row).toBeVisible();
+    finishDismissal.resolve();
+    expect(await screen.findByText("Operation dismissed.")).toBeVisible();
+    expect(row).not.toBeInTheDocument();
+    expect(screen.getByText(/Unresolved issues: 1/)).toBeVisible();
+    expect(screen.getByRole("row", { name: /fpcalc 1\.5/i })).toBeVisible();
+  } finally {
+    finishDismissal.resolve();
+  }
 });
 
 it.each([
