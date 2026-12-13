@@ -18,25 +18,13 @@ func musicBrainzMergeLockError(err error) error {
 	return err
 }
 
-// Provider-only artist credits cannot be enumerated from a frozen tag digest.
-// Artist bindings are provider-wide. Take the same provider lock at tag
-// admission, before validating that digest, regardless of its source.
-// Neither side waits: a bridged admission can already hold position locks.
-func tryMusicBrainzArtistTagFence(ctx context.Context, tx bun.Tx, providerID uuid.UUID, shared bool) (bool, error) {
-	function := "pg_try_advisory_xact_lock"
-	if shared {
-		function = "pg_try_advisory_xact_lock_shared"
-	}
-	var locked bool
-	err := tx.NewRaw(`SELECT `+function+`(hashtextextended('musicbrainz-artist-tags-provider:' || ?,0))`, providerID.String()).Scan(ctx, &locked)
-	return locked, err
-}
-
 // Lock each edge from the protected graph outward before discovering its
 // children in a new READ COMMITTED statement. FOR UPDATE on a parent excludes
 // absent FK children; the locks on existing children also prevent removal and
 // retargeting. Use NOWAIT because matching, publication and provider refresh
 // can already hold some of the rows in the opposite order.
+// Retained generic attempts do not require these locks. Local recheck holds
+// and catalog edge writers still use the corresponding rows to coordinate.
 func lockMusicBrainzMergePublicationScope(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) error {
 	// Flattening an inbound alias must not wait on a release proof or a
 	// provider refresh already holding the edge. The terminal graph keys
@@ -71,8 +59,8 @@ func lockMusicBrainzMergePublicationScope(ctx context.Context, tx bun.Tx, merge 
 		return fmt.Errorf("fence new affected MusicBrainz positions: %w", err)
 	}
 
-	// Generic publication admission locks its position; a matching bridge
-	// also locks its predecessor position before creating the receipt.
+	// Match the Local recheck bridge's position and predecessor fences before
+	// checking for its independent receipt.
 	var positions []struct {
 		ID          uuid.UUID
 		TrackID     uuid.UUID
@@ -188,13 +176,6 @@ func lockMusicBrainzMergeProviderEdges(ctx context.Context, tx bun.Tx, merge mus
 }
 
 func lockMusicBrainzMergeArtistEdges(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) ([]uuid.UUID, error) {
-	locked, err := tryMusicBrainzArtistTagFence(ctx, tx, merge.ProviderID, false)
-	if err != nil {
-		return nil, err
-	}
-	if !locked {
-		return nil, fmt.Errorf("provider tag admission in progress: %w", errMusicBrainzMergeStale)
-	}
 	owners := []any{merge.OldOwnerID, merge.TargetOwnerID}
 	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_artist WHERE id IN (?,?) ORDER BY id FOR UPDATE NOWAIT`, owners...); err != nil {
 		return nil, err

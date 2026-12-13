@@ -15,7 +15,7 @@ import (
 // frozen into the manual proposal. Database reads here resolve provider
 // identities and existing local mappings; mutable provider-source projections
 // are deliberately not consulted.
-func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, providerID, sourceID, parentID uuid.UUID, relation string, credits []FrozenArtistCredit, projectionRevision string) error {
+func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, providerID, sourceID, parentID uuid.UUID, relation string, credits []FrozenArtistCredit, projectionRevision string, bindings matchingBindingChanges) error {
 	parentColumn := map[string]string{"release_artist": "release_id", "recording_artist": "recording_id", "track_artist": "track_id"}[relation]
 	if parentColumn == "" {
 		return fmt.Errorf("manual matching: invalid frozen artist relation")
@@ -89,6 +89,7 @@ func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, provid
 			if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES (?,?,?,'manual',NULL)`, providerID, providerArtistID, localArtistID).Exec(ctx); err != nil {
 				return fmt.Errorf("manual matching: map frozen artist: %w", err)
 			}
+			bindings.add("artist", providerID, localArtistID, providerArtistID)
 		} else if err != nil {
 			return fmt.Errorf("manual matching: read frozen artist mapping: %w", err)
 		}

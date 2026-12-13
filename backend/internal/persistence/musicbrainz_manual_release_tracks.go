@@ -25,6 +25,7 @@ type musicBrainzManualReleaseTrackPlan struct {
 	OldReleaseID            *uuid.UUID      `json:"-" bun:"old_release_id"`
 	OldRecordingKey         string          `json:"-" bun:"old_recording_key"`
 	LocalRecordingKey       string          `json:"-" bun:"local_recording_key"`
+	LocalRecordingID        *uuid.UUID      `json:"-" bun:"local_recording_id"`
 	Shared                  bool            `json:"-" bun:"shared"`
 }
 
@@ -41,7 +42,7 @@ func planMusicBrainzManualReleaseTracks(ctx context.Context, tx bun.Tx,
 	if err := tx.NewRaw(`SELECT p.id AS position_id,p.track_id AS local_track_id,
 		b.provider_track_id AS old_track_id, old_track.release_id AS old_release_id,
 		COALESCE(old_recording.provider_key,'') AS old_recording_key,
-		COALESCE(local_recording.provider_key,'') AS local_recording_key,
+		p.recording_id AS local_recording_id,COALESCE(local_recording.provider_key,'') AS local_recording_key,
 		p.medium,p.position,p.metadata_revision,pub.generation AS current_generation,
 		authority.revision AS source_authority_revision,
 		COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM track_source s WHERE s.track_id=p.track_id),'[]'::jsonb) AS source_associations,

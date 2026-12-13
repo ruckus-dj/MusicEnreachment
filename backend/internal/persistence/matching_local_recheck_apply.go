@@ -234,7 +234,8 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 				return err
 			}
 		}
-		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision, guardRelease)
+		bindings := make(matchingBindingChanges)
+		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision, guardRelease, bindings)
 		if err != nil {
 			return fmt.Errorf("materialize matching recheck positions: %w", err)
 		}
@@ -288,6 +289,11 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 			if err := admitMatchingRecheckMoveTx(ctx, tx, manager, target.ID, move, plan.PrepareMove, client); err != nil {
 				return err
 			}
+		}
+		// The recovery plan already handles incumbent and destination
+		// positions. Other consumers get a binding-only request.
+		if err := bindings.request(ctx, tx, positions); err != nil {
+			return err
 		}
 		if len(prepared) > 0 || len(moves) > 0 {
 			if err := admitMatchingRecheckPublicationsTx(ctx, tx, manager, target.ID, target.Next, epoch, prepared, client); err != nil {
@@ -347,7 +353,7 @@ func prepareMatchingRecheckMoveCoverGuard(ctx context.Context, tx bun.Tx, epoch 
 }
 
 func materializeMatchingRecheckPositions(
-	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision, guardRelease func(uuid.UUID, bool) error,
+	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision, guardRelease func(uuid.UUID, bool) error, bindings matchingBindingChanges,
 ) (map[uuid.UUID]uuid.UUID, error) {
 	evaluation, err := BuildFrozenMatchingLayoutEvaluation(&decision, FrozenMatchingReviewReleases(snapshot.Releases))
 	if err != nil {
@@ -376,7 +382,7 @@ func materializeMatchingRecheckPositions(
 			}
 			destinations[member.FileMemberID] = id
 			return nil
-		})
+		}, bindings)
 	return destinations, err
 }
 

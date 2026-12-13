@@ -43,11 +43,11 @@ func (repository *IncomingMatchCandidateRepository) CaptureMatchingLayoutTarget(
 	return target, nil
 }
 
-func applyAutomaticLocalFallbackTx(ctx context.Context, tx bun.Tx, operationID uuid.UUID, preview MatchingLocalPreview, captures []IncomingGroupingCapture) (uuid.UUID, uuid.UUID, matchingLocalRecheckSnapshot, error) {
+func applyAutomaticLocalFallbackTx(ctx context.Context, tx bun.Tx, operationID uuid.UUID, preview MatchingLocalPreview, captures []IncomingGroupingCapture, bindings matchingBindingChanges) (uuid.UUID, uuid.UUID, matchingLocalRecheckSnapshot, error) {
 	if operationID == uuid.Nil || len(captures) == 0 {
 		return uuid.Nil, uuid.Nil, matchingLocalRecheckSnapshot{}, ErrIncomingMatchConflict
 	}
-	localReleaseID, sources, err := materializeAutomaticMatchingLocalTx(ctx, tx, preview)
+	localReleaseID, sources, err := materializeAutomaticMatchingLocalTx(ctx, tx, preview, bindings)
 	if err != nil {
 		return uuid.Nil, uuid.Nil, matchingLocalRecheckSnapshot{}, err
 	}
@@ -217,7 +217,8 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if _, err := tx.NewRaw(`INSERT INTO operation (id,kind,state,stage,input_snapshot,finished_at) VALUES (?, 'matching_evaluation_v1','succeeded','local_fallback_applied',?::jsonb,now())`, operationID, string(snapshot)).Exec(ctx); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: create apply operation: %w", err)
 		}
-		localReleaseID, recheckID, incumbent, err := applyAutomaticLocalFallbackTx(ctx, tx, operationID, preview, captures)
+		bindings := make(matchingBindingChanges)
+		localReleaseID, recheckID, incumbent, err := applyAutomaticLocalFallbackTx(ctx, tx, operationID, preview, captures, bindings)
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: materialize layout and source veto: %w", err)
 		}
@@ -233,6 +234,13 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		}
 		if err := repository.requestLocalAutoAlbumPublication(ctx, tx, operationID, commit, generation, incumbent, decisionDigest); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: request automatic album publication: %w", err)
+		}
+		positions := make([]uuid.UUID, 0, len(incumbent.Sources))
+		for _, source := range incumbent.Sources {
+			positions = append(positions, source.ReleaseTrackID)
+		}
+		if err := bindings.request(ctx, tx, positions); err != nil {
+			return err
 		}
 		if err := recordScanPipelineMatchingAdmission(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration, operationID); err != nil {
 			return err

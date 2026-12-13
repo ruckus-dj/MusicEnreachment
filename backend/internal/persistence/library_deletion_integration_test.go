@@ -454,6 +454,26 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			retainedPositions, retainedTrackArtists, retainedReleaseArtists)
 	}
 
+	providerOnlyArtist, guestEntity, providerOnlyEntity := uuid.New(), uuid.New(), uuid.New()
+	_, artistSource := seedMusicBrainzMergeSource(t, ctx, db)
+	exec := musicBrainzMergeTestExec(t, ctx, db)
+	exec(`INSERT INTO local_artist(id,name) VALUES (?,'artist with only a provider credit')`, providerOnlyArtist)
+	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name)
+		VALUES (?,?,?,'retained artist'),(?,?,?,'artist with only a provider credit')`,
+		guestEntity, artistSource.ProviderID, uuid.NewString(), providerOnlyEntity, artistSource.ProviderID, uuid.NewString())
+	exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
+		VALUES (?,?,?,'manual'),(?,?,?,'manual')`,
+		artistSource.ProviderID, guestEntity, artistID, artistSource.ProviderID, providerOnlyEntity, providerOnlyArtist)
+	creditedRelease := uuid.New()
+	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'credited foreign release')`,
+		creditedRelease, artistSource.ProviderID, uuid.NewString())
+	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
+		VALUES (?,?,?,'manual')`, artistSource.ProviderID, creditedRelease, foreignRelease)
+	exec(`INSERT INTO provider_source_release_artist_credit
+		(provider_source_id,provider_id,release_id,position,artist_id,authority,fetch_order)
+		VALUES (?,?,?,0,?,3,1),(?,?,?,1,?,3,1)`,
+		artistSource.ID, artistSource.ProviderID, creditedRelease, guestEntity,
+		artistSource.ID, artistSource.ProviderID, creditedRelease, providerOnlyEntity)
 	artistTargetRelease, artistTargetPosition, artistTargetPosition2 := uuid.New(), uuid.New(), uuid.New()
 	artistTargetGeneration, artistTargetGeneration2 := uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -693,11 +713,17 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			artistExists, artistVisible, artistTargetReleases, retainedForeignReleases, retainedForeignPositions)
 	}
 
-	emptyArtist := uuid.New()
-	if _, err := db.NewRaw(`INSERT INTO local_artist(id,name) VALUES (?,'unreferenced artist')`, emptyArtist).Exec(ctx); err != nil {
-		t.Fatalf("seed unreferenced artist: %v", err)
+	var guestBindings, foreignRequests int
+	if err := db.NewRaw(`SELECT count(*) FROM provider_local_artist
+		WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`,
+		artistSource.ProviderID, guestEntity, artistID).Scan(ctx, &guestBindings); err != nil || guestBindings != 1 {
+		t.Fatalf("hiding the guest retained %d provider bindings, want one (error %v)", guestBindings, err)
 	}
-	emptyPreview, err := repository.PreviewLibraryDeletion(ctx, "artist", emptyArtist, uuid.Nil)
+	if err := db.NewRaw(`SELECT count(*) FROM publication_reconciliation_request
+		WHERE position_id=?`, foreignPosition).Scan(ctx, &foreignRequests); err != nil || foreignRequests != 0 {
+		t.Fatalf("hiding the guest requested %d survivor checks, want none (error %v)", foreignRequests, err)
+	}
+	emptyPreview, err := repository.PreviewLibraryDeletion(ctx, "artist", providerOnlyArtist, uuid.Nil)
 	if err != nil {
 		t.Fatalf("preview unreferenced artist deletion: %v", err)
 	}
@@ -706,8 +732,41 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		t.Fatalf("unreferenced artist scope arrays = targets:%v references:%v warnings:%v, want present empty arrays",
 			emptyPreview.Scope.ArtistReleaseIDs, emptyPreview.Scope.ArtistReferenceReleaseIDs, emptyPreview.Scope.WarningReleaseIDs)
 	}
-	emptyArtistGuard := admitAndClaim("artist", emptyArtist, uuid.Nil, false)
-	if finalized, err := repository.FinalizeLibraryDeletion(ctx, emptyArtistGuard); err != nil || !finalized {
-		t.Fatalf("finalize unreferenced artist deletion: finalized=%t err=%v", finalized, err)
+	removedRelease, removedPosition := uuid.New(), uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO local_release(id,title,primary_artist_id)
+			VALUES (?,'release owned by deleted artist',?)`, removedRelease, providerOnlyArtist); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO release_artist(release_id,position,artist_id,name)
+			VALUES (?,0,?,'artist to delete')`, removedRelease, providerOnlyArtist); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,position,track_id,recording_id)
+			VALUES (?,?,0,?,?)`, removedPosition, removedRelease, foreignTrack, sharedRecording)
+		return err
+	}); err != nil {
+		t.Fatalf("seed release owned by deleted artist: %v", err)
+	}
+	providerOnlyGuard := admitAndClaim("artist", providerOnlyArtist, uuid.Nil, false)
+	if finalized, err := repository.FinalizeLibraryDeletion(ctx, providerOnlyGuard); err != nil || !finalized {
+		t.Fatalf("finalize deletion of artist with provider-only surviving credits: finalized=%t err=%v", finalized, err)
+	}
+	var artistBindings int
+	if err := db.NewRaw(`SELECT count(*) FROM provider_local_artist
+		WHERE provider_id=? AND provider_artist_id=?`, artistSource.ProviderID, providerOnlyEntity).
+		Scan(ctx, &artistBindings); err != nil || artistBindings != 0 {
+		t.Fatalf("artist deletion retained %d provider bindings, want none (error %v)", artistBindings, err)
+	}
+	var checks []string
+	if err := db.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope
+		WHERE output_epoch=? AND position_id=? ORDER BY generation,scope`, epoch, foreignPosition).
+		Scan(ctx, &checks); err != nil || !slices.Equal(checks, []string{publicationBindingChangeScope}) {
+		t.Fatalf("surviving provider-only credit checks = %v, want one binding-only check (error %v)", checks, err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FROM publication_reconciliation_request
+		WHERE position_id IN (?,?)`, writer.guard.ExpectedPositionID, removedPosition).
+		Scan(ctx, &reconciliationRequests); err != nil || reconciliationRequests != 0 {
+		t.Fatalf("unrelated and deleted positions got %d checks, want none (error %v)", reconciliationRequests, err)
 	}
 }

@@ -159,6 +159,7 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 		if err := lockStandaloneReleaseCatalogParents(ctx, tx, request, recordingParents); err != nil {
 			return err
 		}
+		bindings := make(matchingBindingChanges)
 		recordings := make(map[string]uuid.UUID, len(request.NewRecordings))
 		for _, recording := range request.NewRecordings {
 			rid := uuid.New()
@@ -187,7 +188,7 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 				var recordingPtr *uuid.UUID
 				if pos.RecordingRef != nil {
 					var err error
-					recordingID, err = resolveCreateRecording(ctx, tx, recordings, recordingParents, *pos.RecordingRef)
+					recordingID, err = resolveCreateRecording(ctx, tx, recordings, recordingParents, *pos.RecordingRef, bindings)
 					if err != nil {
 						return err
 					}
@@ -224,6 +225,17 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 		if request.Cover != nil {
 			if err := saveStandaloneCover(ctx, tx, id, *request.Cover); err != nil {
 				return err
+			}
+		}
+		if len(bindings) != 0 {
+			// A binding change invalidates other positions, not positions being
+			// created in this transaction with the new binding already in effect.
+			newPositions := make([]uuid.UUID, 0, len(result.Positions))
+			for _, position := range result.Positions {
+				newPositions = append(newPositions, position.PositionID)
+			}
+			if err := bindings.request(ctx, tx, newPositions); err != nil {
+				return fmt.Errorf("request publication recheck for changed bindings: %w", err)
 			}
 		}
 		return enqueueLibraryReleaseArtworkTx(ctx, tx, repository.artistPhotoJobs, id)
@@ -475,7 +487,7 @@ func resolveCreateArtist(ctx context.Context, tx bun.Tx, created map[string]rele
 	}
 	return a, nil
 }
-func resolveCreateRecording(ctx context.Context, tx bun.Tx, created map[string]uuid.UUID, recordingParents map[uuid.UUID]struct{}, ref LibraryReleaseCreateRecordingRef) (uuid.UUID, error) {
+func resolveCreateRecording(ctx context.Context, tx bun.Tx, created map[string]uuid.UUID, recordingParents map[uuid.UUID]struct{}, ref LibraryReleaseCreateRecordingRef, bindings matchingBindingChanges) (uuid.UUID, error) {
 	switch ref.Kind {
 	case "new":
 		id, ok := created[ref.Key]
@@ -497,7 +509,7 @@ func resolveCreateRecording(ctx context.Context, tx bun.Tx, created map[string]u
 		}
 		return id, nil
 	case "provider":
-		return resolveCreateProviderRecording(ctx, tx, recordingParents, ref)
+		return resolveCreateProviderRecording(ctx, tx, recordingParents, ref, bindings)
 	default:
 		return uuid.Nil, errors.New("recording reference kind is invalid")
 	}
@@ -514,7 +526,7 @@ func libraryReleaseCreateUsesProviderRecording(request LibraryReleaseCreateReque
 	return false
 }
 
-func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, recordingParents map[uuid.UUID]struct{}, ref LibraryReleaseCreateRecordingRef) (uuid.UUID, error) {
+func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, recordingParents map[uuid.UUID]struct{}, ref LibraryReleaseCreateRecordingRef, bindings matchingBindingChanges) (uuid.UUID, error) {
 	if ref.ProviderID == uuid.Nil || ref.ProviderSourceID == uuid.Nil || ref.ProviderRecordingID == uuid.Nil || ref.ConfigurationIdentity == "" {
 		return uuid.Nil, errors.New("provider recording authority is incomplete")
 	}
@@ -543,12 +555,13 @@ func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, recordingPar
 		return uuid.Nil, fmt.Errorf("read accepted provider recording: %w", err)
 	}
 	var mapped uuid.UUID
+	authority := materializationAuthority{method: "manual", bindings: bindings}
 	err = tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, ref.ProviderID, ref.ProviderRecordingID).Scan(ctx, &mapped)
 	if err == nil {
 		if _, locked := recordingParents[mapped]; !locked {
 			return uuid.Nil, ErrLibraryReleaseCreateProviderConflict
 		}
-		if err := ensureManualRecordingAuthority(ctx, tx, ref.ProviderID, ref.ProviderRecordingID, materializationAuthority{method: "manual"}); err != nil {
+		if err := ensureManualRecordingAuthority(ctx, tx, ref.ProviderID, ref.ProviderRecordingID, authority); err != nil {
 			return uuid.Nil, err
 		}
 		return mapped, nil
@@ -557,7 +570,7 @@ func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, recordingPar
 		return uuid.Nil, fmt.Errorf("read provider recording mapping: %w", err)
 	}
 	// Configuration and accepted source are fenced before mapping authority is read.
-	mapped, created, err := ensureManualLocalRecording(ctx, tx, ref.ProviderID, ref.ProviderRecordingID, title, recordingParents)
+	mapped, created, err := ensureMatchingManualLocalRecording(ctx, tx, ref.ProviderID, ref.ProviderRecordingID, title, authority, recordingParents)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -581,7 +594,7 @@ func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, recordingPar
 		return uuid.Nil, err
 	}
 	if len(credits) > 0 {
-		if err := materializeArtistCredits(ctx, tx, ref.ProviderID, ref.ProviderSourceID, mapped, "recording_artist", credits, "", projectionRevision, true); err != nil {
+		if err := materializeMatchingArtistCredits(ctx, tx, ref.ProviderID, ref.ProviderSourceID, mapped, "recording_artist", credits, "", projectionRevision, true, bindings); err != nil {
 			return uuid.Nil, err
 		}
 	}

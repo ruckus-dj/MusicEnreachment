@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
@@ -15,27 +16,12 @@ func mergeFreshAfter(t time.Time) any {
 	return t
 }
 
-// The caller holds either the automatic merge's bounded publication scope or
-// the manual rematch's locks. Defer without recording a conflict.
+// Local rechecks own separate matching receipts and source holds. A generic
+// publication attempt only owns its frozen output, not the live bindings.
 func musicBrainzMergePublicationBlocked(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (bool, error) {
 	var blocked bool
-	if merge.Kind == "artist" {
-		// A provider-tag attempt can depend on provider-only artist credits
-		// not materialized in local credit rows. Its digest does not expose
-		// those artist keys, so defer provider-wide artist binding writes
-		// until the retained attempt settles, even for an inactive source.
-		err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM track_publication_attempt a
-			JOIN provider_source s ON s.id::text=(a.frozen_inputs#>>'{provider_tags,provider_source_id}')
-			WHERE s.provider_id=?
-		)`, merge.ProviderID).Scan(ctx, &blocked)
-		if err != nil || blocked {
-			return blocked, err
-		}
-	}
 	err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM release_track p WHERE `+musicBrainzMergeAffectedPositions+` AND (
-			EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=p.id)
-			OR EXISTS (SELECT 1 FROM matching_local_recheck_publication r
+			EXISTS (SELECT 1 FROM matching_local_recheck_publication r
 				WHERE (r.position_id=p.id OR r.predecessor_position_id=p.id) AND r.committed_at IS NULL)
 			OR EXISTS (SELECT 1 FROM track_source src
 				JOIN matching_local_recheck_source held ON held.media_variant_id=src.media_variant_id
@@ -43,9 +29,15 @@ func musicBrainzMergePublicationBlocked(ctx context.Context, tx bun.Tx, merge mu
 		)
 	)`, musicBrainzMergeAffectedPositionArgs(merge)...).Scan(ctx, &blocked)
 	if err != nil {
-		return false, fmt.Errorf("check retained publication authority for MusicBrainz merge: %w", err)
+		return false, fmt.Errorf("check Local recheck authority for MusicBrainz merge: %w", err)
 	}
 	return blocked, nil
+}
+
+func readMusicBrainzMergeBindingPositions(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) ([]uuid.UUID, error) {
+	return readPublicationBindingPositions(ctx, tx, merge.Kind, merge.ProviderID,
+		[]uuid.UUID{merge.OldOwnerID, merge.TargetOwnerID},
+		[]uuid.UUID{merge.OldProviderEntityID, merge.TargetProviderEntityID})
 }
 
 const musicBrainzMergeAffectedPositions = `(

@@ -150,9 +150,9 @@ func (service *LibraryPublications) reconcileCurrentPublication(ctx context.Cont
 			return fmt.Errorf("reconcile current publication: audio-upgrade admission returned no operation")
 		}
 		return nil
-	case persistence.AllNoop:
+	case persistence.AllNoop, persistence.BindingCheckedWithoutAutomaticAction:
 		if decision.Noop == nil {
-			return fmt.Errorf("reconcile current publication: all-noop decision has no witness")
+			return fmt.Errorf("reconcile current publication: no-op decision has no witness")
 		}
 		unlock, err := service.acquireReconciliationPosition(ctx, guard)
 		if err != nil {

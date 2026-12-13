@@ -37,8 +37,8 @@ const musicBrainzManualRematchSourceSQL = `SELECT s.id FROM provider_source s JO
 
 const musicBrainzManualRematchOutputEpochSQL = `SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`
 
-// Preview reads the same identities confirmation locks, but uses one MVCC
-// snapshot instead of taking any admission, source, graph, or row locks.
+// Preview and confirmation read the same source and epoch identities.
+// Confirmation holds the output admission gate to keep the epoch stable.
 func readMusicBrainzManualRematchScope(ctx context.Context, tx bun.Tx, source AutomaticFallbackProviderSource, localID uuid.UUID) (musicBrainzManualReleaseState, error) {
 	state := musicBrainzManualReleaseState{Configuration: source.ConfigurationIdentity, LocalID: localID}
 	err := tx.NewRaw(musicBrainzManualRematchSourceSQL, source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity).

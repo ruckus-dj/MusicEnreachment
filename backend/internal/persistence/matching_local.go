@@ -156,7 +156,8 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 		if result.PreviewDigest != previewDigest {
 			return ErrIncomingMatchConflict
 		}
-		localReleaseID, err := materializeMatchingProviderRelease(ctx, tx, result, intent)
+		bindings := make(matchingBindingChanges)
+		localReleaseID, err := materializeMatchingLocalRelease(ctx, tx, result, intent, materializationAuthority{method: "manual", bindings: bindings}, nil)
 		if err != nil {
 			return err
 		}
@@ -184,6 +185,9 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 		}
 		if err := NewSetupManagerRepository(repository.db).RequestPublicationReconciliationWith(ctx, tx, outputEpoch, positions, []string{"local_confirmation"}); err != nil {
 			return fmt.Errorf("confirm local matching: request publication reconciliation: %w", err)
+		}
+		if err := bindings.request(ctx, tx, positions); err != nil {
+			return err
 		}
 		encoded, err := json.Marshal(result)
 		if err != nil {
@@ -405,10 +409,6 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 	return result, nil
 }
 
-func materializeMatchingProviderRelease(ctx context.Context, tx bun.Tx, preview MatchingLocalPreview, intent MatchingLocalIntent) (uuid.UUID, error) {
-	return materializeMatchingLocalRelease(ctx, tx, preview, intent, materializationAuthority{method: "manual"}, nil)
-}
-
 // matchingLocalMaterializedSource identifies the exact association and its
 // library position. Only an inserted association belongs to the new apply.
 type matchingLocalMaterializedSource struct {
@@ -421,7 +421,7 @@ type matchingLocalMaterializedSource struct {
 	Inserted        bool
 }
 
-func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview MatchingLocalPreview) (uuid.UUID, []matchingLocalMaterializedSource, error) {
+func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview MatchingLocalPreview, bindings matchingBindingChanges) (uuid.UUID, []matchingLocalMaterializedSource, error) {
 	if len(preview.Sources) == 0 || len(preview.Sources) != len(preview.Assignments) || len(preview.OmittedFileMemberIDs) != 0 {
 		return uuid.Nil, nil, ErrIncomingMatchConflict
 	}
@@ -439,7 +439,7 @@ func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview
 		delete(members, assignment.FileMemberID)
 	}
 	policyVersion := MatchingLayoutPolicyVersion
-	authority := materializationAuthority{method: "automatic", policyVersion: &policyVersion, reuseManualLocalCatalog: true}
+	authority := materializationAuthority{method: "automatic", policyVersion: &policyVersion, reuseManualLocalCatalog: true, bindings: bindings}
 	intent := MatchingLocalIntent{ProviderReleaseID: preview.ProviderReleaseID, Assignments: preview.Assignments}
 	var sources []matchingLocalMaterializedSource
 	release, err := materializeMatchingLocalRelease(ctx, tx, preview, intent, authority, &sources)
@@ -576,9 +576,12 @@ func ensureMatchingLocalRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	err = tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
-			_, err = tx.NewRaw(`UPDATE provider_local_recording SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_recording_id=?`, providerID, providerRecordingID).Exec(ctx)
+			if _, err := tx.NewRaw(`UPDATE provider_local_recording SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_recording_id=?`, providerID, providerRecordingID).Exec(ctx); err != nil {
+				return uuid.Nil, false, err
+			}
+			authority.bindings.add("recording", providerID, localID, providerRecordingID)
 		}
-		return localID, false, err
+		return localID, false, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, false, err
@@ -594,6 +597,7 @@ func ensureMatchingLocalRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	if _, err := tx.NewRaw(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES(?,?,?,?,?)`, providerID, providerRecordingID, localID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
 		return uuid.Nil, false, err
 	}
+	authority.bindings.add("recording", providerID, localID, providerRecordingID)
 	return localID, true, nil
 }
 
@@ -631,12 +635,14 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 			if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES(?,?,?,?,?)`, credit.ProviderID, credit.ProviderArtistID, artistID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
 				return err
 			}
+			authority.bindings.add("artist", credit.ProviderID, artistID, credit.ProviderArtistID)
 		} else if err != nil {
 			return err
 		} else if method == "automatic" && authority.method == "manual" {
 			if _, err := tx.NewRaw(`UPDATE provider_local_artist SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_artist_id=?`, credit.ProviderID, credit.ProviderArtistID).Exec(ctx); err != nil {
 				return err
 			}
+			authority.bindings.add("artist", credit.ProviderID, artistID, credit.ProviderArtistID)
 		}
 		if _, err := tx.NewRaw(`UPDATE local_artist SET catalog_visible=true WHERE id=? AND catalog_visible IS FALSE`, artistID).Exec(ctx); err != nil {
 			return err

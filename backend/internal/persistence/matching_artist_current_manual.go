@@ -303,7 +303,7 @@ func manualCurrentArtistDigest(preview MatchingManualPreview, plan manualCurrent
 	}{preview, plan.source.ID, plan.source.ProviderID, plan.source.ConfigurationIdentity, mode, authorityRevision, currentArtistCreditValues(plan.release.Credits), values, output})
 }
 
-func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualCurrentArtistPlan, preview MatchingManualPreview, touched *[]uuid.UUID, confirmed *[]manualConfirmedLink) error {
+func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualCurrentArtistPlan, preview MatchingManualPreview, touched *[]uuid.UUID, confirmed *[]manualConfirmedLink, authority materializationAuthority) error {
 	providerID, sourceID := plan.source.ProviderID, plan.source.ID
 	revision := preview.PreviewDigest
 	writeTitle := func(table string, id uuid.UUID, key string, provenance *FrozenFieldSource) error {
@@ -318,7 +318,7 @@ func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualC
 	}
 	writeCredits := func(created bool, id uuid.UUID, relation string, credits []FrozenArtistCredit) error {
 		if created {
-			return materializeFrozenManualArtistCredits(ctx, tx, providerID, sourceID, id, relation, credits, revision)
+			return materializeFrozenManualArtistCredits(ctx, tx, providerID, sourceID, id, relation, credits, revision, authority.bindings)
 		}
 		keys := make([]string, 0, len(credits))
 		for _, credit := range credits {
@@ -326,7 +326,7 @@ func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualC
 		}
 		return reactivateProviderArtistKeys(ctx, tx, providerID, keys)
 	}
-	localRelease, created, err := ensureLocalRelease(ctx, tx, providerID, plan.release.ID, plan.release.Title, materializationAuthority{method: "manual"})
+	localRelease, created, err := ensureLocalRelease(ctx, tx, providerID, plan.release.ID, plan.release.Title, authority)
 	if err != nil {
 		return err
 	}
@@ -350,7 +350,7 @@ func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualC
 	applied := make(map[uuid.UUID]bool)
 	for _, assignment := range plan.assignments {
 		track := assignment.track
-		localRecording, recordingCreated, err := ensureManualLocalRecording(ctx, tx, providerID, assignment.recordingID, track.RecordingTitle)
+		localRecording, recordingCreated, err := ensureMatchingManualLocalRecording(ctx, tx, providerID, assignment.recordingID, track.RecordingTitle, authority)
 		if err != nil {
 			return err
 		}
@@ -365,7 +365,7 @@ func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualC
 		localTrack, mappedRecording, _, trackCreated, err := ensureLocalTrack(ctx, tx, providerID, track.ProviderTrackID, assignment.recordingID,
 			localRelease, track.Medium, track.Position, track.Title, track.RecordingTitle,
 			matchingPositionValues{DisplayedNumber: track.DisplayedNumber, DurationMS: track.TrackLengthMS, MediumTitle: track.MediumTitle, MediumFormat: track.MediumFormat},
-			materializationAuthority{method: "manual"})
+			authority)
 		if err != nil {
 			return err
 		}

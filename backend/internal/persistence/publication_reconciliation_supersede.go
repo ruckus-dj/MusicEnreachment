@@ -80,9 +80,12 @@ func releaseSupersededPublicationRefresh(ctx context.Context, tx bun.Tx, guard P
 		return false, err
 	}
 	var pending bool
-	if err := tx.NewRaw(`SELECT requested_generation=? AND requested_generation>reconciled_generation
-		FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`,
-		guard.ObservedGeneration, epoch, position).Scan(ctx, &pending); err != nil || !pending {
+	if err := tx.NewRaw(`SELECT r.requested_generation=? AND r.requested_generation>r.reconciled_generation
+		AND `+publicationRefreshSupersedingDemand+`
+		FROM publication_reconciliation_request r
+		JOIN track_publication_attempt a ON a.operation_id=? AND a.position_id=r.position_id
+		WHERE r.output_epoch=? AND r.position_id=?`,
+		guard.ObservedGeneration, attempt.OperationID, epoch, position).Scan(ctx, &pending); err != nil || !pending {
 		return false, err
 	}
 	for _, query := range []string{

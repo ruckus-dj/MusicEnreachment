@@ -123,13 +123,14 @@ func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.
 	mergeRepo, mergeSource := seedMusicBrainzMergeSource(t, ctx, db)
 	merge := seedMusicBrainzRecordingMerge(t, ctx, db, mergeSource, recordingID)
 	first := FirstPublicationAdmission{PublicationAdmission: request, PreviewDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PrepareFirst: func(_ context.Context, _ FirstPublicationAdmissionSnapshot, _ PublicationAdmission) ([]PublicationNamespaceNode, error) {
-		// FIRST has locked the position but does not yet have a retained
-		// attempt. A merge must defer before trying to move the binding.
+		// P3 baseline: FIRST has locked the position but does not yet have a
+		// retained attempt. A merge must defer before trying to move the binding.
 		mergeCtx, stop := context.WithTimeout(ctx, 3*time.Second)
 		defer stop()
 		if conflict, err := mergeRepo.acceptMusicBrainzMerge(mergeCtx, merge, moveMusicBrainzRecordingBinding); !errors.Is(err, errMusicBrainzMergeStale) || conflict != "" {
 			return nil, fmt.Errorf("merge with FIRST preparing: conflict=%q, err=%w", conflict, err)
 		}
+		// P3 baseline: the uncommitted admission still fences source changes.
 		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, insertSource, newAssociationID, trackID, newVariantID))
 		if err := publicationGuardWriteWithTimeout(ctx, db, `INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order)
 			VALUES (?,?,'release','release-key',0,1)`, providerSourceID, providerID); err != nil {
@@ -140,8 +141,43 @@ func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.
 	if _, err := repo.AdmitFirstPublicationFromPreview(ctx, first, new(publicationAdmissionInserter)); err != nil {
 		t.Fatal(err)
 	}
-	if conflict, err := mergeRepo.acceptMusicBrainzMerge(ctx, merge, moveMusicBrainzRecordingBinding); !errors.Is(err, errMusicBrainzMergeStale) || conflict != "" {
+	var retainedOperation uuid.UUID
+	if err := db.NewRaw(`SELECT operation_id FROM track_publication_attempt WHERE position_id=? AND epoch=?`, positionID, epoch).Scan(ctx, &retainedOperation); err != nil {
+		t.Fatalf("read retained FIRST operation: %v", err)
+	}
+	var retainedAttemptBefore, retainedOperationBefore string
+	if err := db.NewRaw(`SELECT to_jsonb(a)::text FROM track_publication_attempt a WHERE a.position_id=? AND a.epoch=?`, positionID, epoch).Scan(ctx, &retainedAttemptBefore); err != nil {
+		t.Fatalf("read retained FIRST attempt: %v", err)
+	}
+	if err := db.NewRaw(`SELECT to_jsonb(o)::text FROM operation o WHERE o.id=?`, retainedOperation).Scan(ctx, &retainedOperationBefore); err != nil {
+		t.Fatalf("read retained FIRST operation snapshot: %v", err)
+	}
+	// A retained FIRST attempt owns its frozen output, not the underlying
+	// binding. The merge must succeed and persist catch-up demand atomically.
+	if conflict, err := mergeRepo.acceptMusicBrainzMerge(ctx, merge, moveMusicBrainzRecordingBinding); err != nil || conflict != "" {
 		t.Fatalf("merge with retained FIRST: conflict=%q, err=%v", conflict, err)
+	}
+	var requestedGeneration, dirtyGeneration int64
+	var requiresCurrent bool
+	if err := db.NewRaw(`SELECT r.requested_generation,r.requires_current,d.generation
+		FROM publication_reconciliation_request r JOIN publication_reconciliation_dirty_scope d
+		ON d.output_epoch=r.output_epoch AND d.position_id=r.position_id AND d.scope='binding_change'
+		WHERE r.output_epoch=? AND r.position_id=?`, epoch, positionID).
+		Scan(ctx, &requestedGeneration, &requiresCurrent, &dirtyGeneration); err != nil ||
+		requestedGeneration != 1 || dirtyGeneration != requestedGeneration || requiresCurrent {
+		t.Fatalf("merge did not persist visible binding demand: generation=%d dirty=%d requires_current=%v err=%v",
+			requestedGeneration, dirtyGeneration, requiresCurrent, err)
+	}
+	var retainedAttemptAfter, retainedOperationAfter string
+	if err := db.NewRaw(`SELECT to_jsonb(a)::text FROM track_publication_attempt a WHERE a.position_id=? AND a.epoch=?`, positionID, epoch).Scan(ctx, &retainedAttemptAfter); err != nil {
+		t.Fatalf("merge changed retained FIRST attempt: %v", err)
+	}
+	if err := db.NewRaw(`SELECT to_jsonb(o)::text FROM operation o WHERE o.id=?`, retainedOperation).Scan(ctx, &retainedOperationAfter); err != nil {
+		t.Fatalf("read retained FIRST operation after merge: %v", err)
+	}
+	if retainedAttemptAfter != retainedAttemptBefore || retainedOperationAfter != retainedOperationBefore {
+		t.Fatalf("merge changed retained FIRST: operation unchanged=%v attempt unchanged=%v",
+			retainedOperationAfter == retainedOperationBefore, retainedAttemptAfter == retainedAttemptBefore)
 	}
 	if err := publicationGuardWriteWithTimeout(ctx, db, insertSource, newAssociationID, trackID, newVariantID); err != nil {
 		t.Fatalf("association insert remained blocked after admission commit: %v", err)

@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -58,7 +57,6 @@ func recordPublicationReconciliationRequests(ctx context.Context, tx bun.Tx, epo
 	for scope := range scopeSet {
 		scopes = append(scopes, scope)
 	}
-	sort.Strings(scopes)
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return nil, fmt.Errorf("request publication reconciliation: acquire output admission gate: %w", err)
 	}
@@ -71,8 +69,8 @@ func recordPublicationReconciliationRequests(ctx context.Context, tx bun.Tx, epo
 	}
 	var requests []struct {
 		PositionID           uuid.UUID `bun:"position_id"`
-		Generation           int64     `bun:"requested_generation"`
 		EventRequiresCurrent bool      `bun:"event_requires_current"`
+		DirtyScopeCount      int64     `bun:"dirty_scope_count"`
 	}
 	// Classify both kinds of ownership in one snapshot, including queued or
 	// failed first attempts. Upsert in position order; a latent event cannot
@@ -90,34 +88,42 @@ func recordPublicationReconciliationRequests(ctx context.Context, tx bun.Tx, epo
 		SET requested_generation=r.requested_generation+1,
 			requires_current=EXCLUDED.requires_current AND
 				(r.requires_current OR r.reconciled_generation=r.requested_generation)
-		RETURNING position_id,requested_generation
+		RETURNING output_epoch,position_id,requested_generation
+	), dirty_scopes AS (
+		INSERT INTO publication_reconciliation_dirty_scope(output_epoch,position_id,scope,generation)
+		SELECT output_epoch,position_id,scope,requested_generation
+		FROM requests CROSS JOIN unnest(ARRAY[?]::text[]) AS scopes(scope)
+		ORDER BY position_id,scope COLLATE "C"
+		ON CONFLICT (output_epoch,position_id,scope) DO UPDATE SET generation=EXCLUDED.generation
+		RETURNING 1
 	)
-	SELECT position_id,requested_generation,event_requires_current FROM requests
+	SELECT position_id,event_requires_current,(SELECT count(*) FROM dirty_scopes) AS dirty_scope_count FROM requests
 	JOIN targets USING(position_id) ORDER BY position_id`,
-		epoch, epoch, bun.List(positions), epoch).Scan(ctx, &requests); err != nil {
-		return nil, fmt.Errorf("request publication reconciliation generation: %w", err)
+		epoch, epoch, bun.List(positions), epoch, bun.List(scopes)).Scan(ctx, &requests); err != nil {
+		return nil, fmt.Errorf("request publication reconciliation generation and dirty scopes: %w", err)
 	}
 	visible := make([]uuid.UUID, 0, len(requests))
+	if len(requests) == 0 {
+		return visible, nil
+	}
+	if count, expected := requests[0].DirtyScopeCount, int64(len(requests))*int64(len(scopes)); count != expected {
+		return nil, fmt.Errorf("mark publication reconciliation scope dirty affected %d rows, expected %d", count, expected)
+	}
+	wakePositions := make([]uuid.UUID, 0, len(requests))
 	for _, request := range requests {
-		position, generation := request.PositionID, request.Generation
-		for _, scope := range scopes {
-			dirty, err := tx.NewRaw(`INSERT INTO publication_reconciliation_dirty_scope(output_epoch,position_id,scope,generation)
-				VALUES (?,?,?,?) ON CONFLICT (output_epoch,position_id,scope) DO UPDATE SET generation=EXCLUDED.generation`, epoch, position, scope, generation).Exec(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("mark publication reconciliation scope dirty: %w", err)
-			}
-			if err := requireRowsAffected(dirty, 1, "mark publication reconciliation scope dirty"); err != nil {
-				return nil, err
-			}
-		}
-		if err := NotifyPublicationReconciliationPosition(ctx, tx, epoch, position); err != nil {
-			return nil, err
-		}
+		wakePositions = append(wakePositions, request.PositionID)
 		// Attribute only this event's visible targets to the scan, not
 		// latent events merged into already ordinary demand.
 		if !request.EventRequiresCurrent {
-			visible = append(visible, position)
+			visible = append(visible, request.PositionID)
 		}
+	}
+	// Keep pg_notify in the result projection so it runs for every target,
+	// including latent ones. Like the writes, these wakeups depend on commit.
+	if _, err := tx.NewRaw(`SELECT pg_notify(?, ? || position_id::text)
+		FROM unnest(ARRAY[?]::uuid[]) AS targets(position_id) ORDER BY position_id`,
+		PublicationReconciliationWakeChannel, epoch.String()+":", bun.List(wakePositions)).Exec(ctx); err != nil {
+		return nil, fmt.Errorf("notify publication reconciliation: %w", err)
 	}
 	return visible, nil
 }

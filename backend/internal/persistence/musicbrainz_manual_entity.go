@@ -106,13 +106,13 @@ func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent Lib
 		return state, fmt.Errorf("lock manual musicbrainz entity bindings: %w", err)
 	}
 	state.Configuration, state.LocalID = source.ConfigurationIdentity, intent.LocalID
-	if err := tx.NewRaw(musicBrainzManualRematchOutputEpochSQL+` FOR SHARE NOWAIT`).Scan(ctx, &state.OutputEpoch); err != nil {
-		return state, fmt.Errorf("lock publication namespace for manual musicbrainz entity rematch: %w", err)
+	if err := tx.NewRaw(musicBrainzManualRematchOutputEpochSQL).Scan(ctx, &state.OutputEpoch); err != nil {
+		return state, fmt.Errorf("read publication namespace for manual musicbrainz entity rematch: %w", err)
 	}
 	return state, nil
 }
 
-func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent LibraryMusicBrainzRematchIntent, scope musicBrainzManualReleaseState, mode musicBrainzManualReadMode) (musicBrainzManualEntityState, error) {
+func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent LibraryMusicBrainzRematchIntent, scope musicBrainzManualReleaseState) (musicBrainzManualEntityState, error) {
 	state := musicBrainzManualEntityState{Intent: intent, Scope: scope}
 	entity, binding, localColumn, providerColumn, label, ok := manualEntityTables(intent.Kind)
 	if !ok {
@@ -124,7 +124,7 @@ func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent Lib
 		WHERE source.id=? AND issue.configuration_identity=? AND issue.entity_kind=? AND issue.mbid=?
 		AND b.provider_id=? AND b.%s=? AND %s`,
 		libraryMusicBrainzIssueSource, entity, binding, providerColumn, localColumn, libraryMusicBrainzRematchAllowed)
-	err := tx.NewRaw(query+mode.lockClause(` FOR UPDATE OF b`), intent.Source.ID, intent.Source.ConfigurationIdentity, intent.Kind, intent.OldMBID,
+	err := tx.NewRaw(query, intent.Source.ID, intent.Source.ConfigurationIdentity, intent.Kind, intent.OldMBID,
 		intent.Source.ProviderID, intent.LocalID).Scan(ctx, &state.OldProviderID, &state.IssueFetchOrder)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, ErrLibraryReleaseRematchConflict
@@ -156,11 +156,7 @@ func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent Lib
 	if err != nil {
 		return state, fmt.Errorf("read target for manual musicbrainz entity rematch: %w", err)
 	}
-	move := musicBrainzMergeContext{
-		ProviderID: intent.Source.ProviderID, ProviderSourceID: intent.Source.ID, Kind: intent.Kind,
-		OldMBID: intent.OldMBID.String(), TargetMBID: intent.TargetMBID.String(),
-		OldOwnerID: intent.LocalID, OldProviderEntityID: state.OldProviderID, TargetProviderEntityID: state.TargetProviderID,
-	}
+	move := state.bindingScope()
 	if intent.Kind == "recording" {
 		incompatible, err := musicBrainzRecordingBindingIncompatible(ctx, tx, move)
 		if err != nil || incompatible {
@@ -171,6 +167,15 @@ func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent Lib
 		return state, errors.Join(err, ErrLibraryReleaseRematchConflict)
 	}
 	return state, nil
+}
+
+func (state musicBrainzManualEntityState) bindingScope() musicBrainzMergeContext {
+	intent := state.Intent
+	return musicBrainzMergeContext{
+		ProviderID: intent.Source.ProviderID, ProviderSourceID: intent.Source.ID, Kind: intent.Kind,
+		OldMBID: intent.OldMBID.String(), TargetMBID: intent.TargetMBID.String(),
+		OldOwnerID: intent.LocalID, OldProviderEntityID: state.OldProviderID, TargetProviderEntityID: state.TargetProviderID,
+	}
 }
 
 func (repository *LibraryRepository) ReadLibraryMusicBrainzRematchCandidate(ctx context.Context, intent LibraryMusicBrainzRematchIntent) (LibraryMusicBrainzRematchCandidate, error) {
@@ -184,7 +189,7 @@ func (repository *LibraryRepository) ReadLibraryMusicBrainzRematchCandidate(ctx 
 		if err != nil {
 			return err
 		}
-		state, err := readMusicBrainzManualEntityState(ctx, tx, intent, scope, musicBrainzManualSnapshot)
+		state, err := readMusicBrainzManualEntityState(ctx, tx, intent, scope)
 		if err != nil {
 			return err
 		}
@@ -243,7 +248,7 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 		if done, err := replay(); done || err != nil {
 			return err
 		}
-		state, err := readMusicBrainzManualEntityState(ctx, tx, intent, scope, musicBrainzManualConfirmation)
+		state, err := readMusicBrainzManualEntityState(ctx, tx, intent, scope)
 		if err != nil {
 			return err
 		}
@@ -254,6 +259,10 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 		if actual != digest {
 			return ErrLibraryReleaseRematchConflict
 		}
+		before, err := readMusicBrainzMergeBindingPositions(ctx, tx, state.bindingScope())
+		if err != nil {
+			return err
+		}
 		_, binding, localColumn, providerColumn, _, _ := manualEntityTables(intent.Kind)
 		query := fmt.Sprintf(`UPDATE %s SET %s=?, method='manual', policy_version=NULL
 			WHERE provider_id=? AND %s=? AND %s=?`, binding, providerColumn, providerColumn, localColumn)
@@ -263,6 +272,13 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 		}
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return errors.Join(err, ErrLibraryReleaseRematchConflict)
+		}
+		after, err := readMusicBrainzMergeBindingPositions(ctx, tx, state.bindingScope())
+		if err != nil {
+			return err
+		}
+		if err := requestPublicationBindingChanges(ctx, tx, append(before, after...), nil); err != nil {
+			return err
 		}
 		if intent.Kind == "artist" {
 			if err := enqueueRematchedArtistPhotoTx(ctx, tx, repository.artistPhotoJobs, intent.LocalID, intent.TargetMBID.String()); err != nil {

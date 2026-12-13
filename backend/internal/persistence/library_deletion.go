@@ -1731,6 +1731,41 @@ func deleteLibraryDeletionOrphans(ctx context.Context, tx bun.IDB, dependency li
 	return nil
 }
 
+func deleteLibraryDeletionArtistBindings(ctx context.Context, tx bun.Tx, artistID uuid.UUID) error {
+	var bindings []struct {
+		ProviderID uuid.UUID `bun:"provider_id"`
+		ArtistID   uuid.UUID `bun:"provider_artist_id"`
+	}
+	if err := tx.NewRaw(`SELECT provider_id,provider_artist_id FROM provider_local_artist
+		WHERE local_artist_id=? ORDER BY provider_id,provider_artist_id`, artistID).Scan(ctx, &bindings); err != nil {
+		return fmt.Errorf("finalize library deletion: read artist provider bindings: %w", err)
+	}
+	var affected []uuid.UUID
+	for _, binding := range bindings {
+		// Target releases and positions are already gone. Provider-only credits
+		// on surviving positions may still resolve through this artist binding.
+		positions, err := readPublicationBindingPositions(
+			ctx,
+			tx,
+			"artist",
+			binding.ProviderID,
+			[]uuid.UUID{artistID},
+			[]uuid.UUID{binding.ArtistID},
+		)
+		if err != nil {
+			return fmt.Errorf("finalize library deletion: inspect artist binding dependencies: %w", err)
+		}
+		affected = append(affected, positions...)
+	}
+	if _, err := tx.NewRaw(`DELETE FROM provider_local_artist WHERE local_artist_id=?`, artistID).Exec(ctx); err != nil {
+		return fmt.Errorf("finalize library deletion: remove artist provider bindings: %w", err)
+	}
+	if err := requestPublicationBindingChanges(ctx, tx, affected, nil); err != nil {
+		return fmt.Errorf("finalize library deletion: request artist binding reconciliation: %w", err)
+	}
+	return nil
+}
+
 func requireLibraryDeletionClaim(ctx context.Context, tx bun.IDB, guard LibraryDeletionDeliveryGuard) error {
 	var claim PublicationExecutionClaim
 	err := tx.NewSelect().Model(&claim).Where("operation_id=? AND application_attempt=?", guard.OperationID, guard.ApplicationAttempt).For("UPDATE").Scan(ctx)
@@ -1862,6 +1897,9 @@ func (repository *SetupManagerRepository) FinalizeLibraryDeletion(ctx context.Co
 				return err
 			}
 		}
+		// Publication reads bind releases, tracks and recordings through the
+		// position's own local IDs. The target releases and proven orphan
+		// tracks/recordings have no surviving position using those bindings.
 		for _, releaseID := range targetReleaseIDs {
 			if _, err := tx.NewRaw(`DELETE FROM release_publication_cover WHERE release_id=?`, releaseID).Exec(ctx); err != nil {
 				return fmt.Errorf("finalize library deletion: delete release cover: %w", err)
@@ -1908,8 +1946,8 @@ func (repository *SetupManagerRepository) FinalizeLibraryDeletion(ctx context.Co
 					return fmt.Errorf("finalize library deletion: hide retained artist identity: %w", err)
 				}
 			} else {
-				if _, err := tx.NewRaw(`DELETE FROM provider_local_artist WHERE local_artist_id=?`, snapshot.Scope.ArtistID).Exec(ctx); err != nil {
-					return fmt.Errorf("finalize library deletion: remove artist provider bindings: %w", err)
+				if err := deleteLibraryDeletionArtistBindings(ctx, tx, snapshot.Scope.ArtistID); err != nil {
+					return err
 				}
 				result, err := tx.NewRaw(`DELETE FROM local_artist WHERE id=? AND catalog_visible IS TRUE`, snapshot.Scope.ArtistID).Exec(ctx)
 				if err != nil {

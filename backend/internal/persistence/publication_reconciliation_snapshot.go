@@ -55,14 +55,6 @@ func readPublicationReconciliationSnapshotTx(
 	if err != nil {
 		return nil, fmt.Errorf("read publication reconciliation provider delta: %w", err)
 	}
-	values, err := readMusicBrainzConfigValues(ctx, tx)
-	if err != nil {
-		return nil, fmt.Errorf("read MusicBrainz configuration for publication reconciliation: %w", err)
-	}
-	snapshot.MusicBrainz, err = settings.ParseMusicBrainzConfigValues(values)
-	if err != nil {
-		return nil, fmt.Errorf("validate MusicBrainz configuration for publication reconciliation: %w", err)
-	}
 	snapshot.CurrentDecision, err = evaluatePublicationReconciliationCurrentTx(ctx, tx, facts.ReleaseID, guard, false)
 	if err != nil {
 		decisionErr := fmt.Errorf("evaluate current publication reconciliation: %w", err)
@@ -74,6 +66,17 @@ func readPublicationReconciliationSnapshotTx(
 			return nil, decisionErr
 		}
 		snapshot.CurrentDecisionErr = decisionErr
+	}
+	if snapshot.ProviderDelta == nil && snapshot.CurrentDecision.Action == BindingCheckedWithoutAutomaticAction {
+		return snapshot, nil
+	}
+	values, err := readMusicBrainzConfigValues(ctx, tx)
+	if err != nil {
+		return nil, fmt.Errorf("read MusicBrainz configuration for publication reconciliation: %w", err)
+	}
+	snapshot.MusicBrainz, err = settings.ParseMusicBrainzConfigValues(values)
+	if err != nil {
+		return nil, fmt.Errorf("validate MusicBrainz configuration for publication reconciliation: %w", err)
 	}
 	return snapshot, nil
 }

@@ -203,7 +203,8 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 		var touchedTrackIDs []uuid.UUID
 		state.touchedTrackIDs = &touchedTrackIDs
 		var confirmedLinks []manualConfirmedLink
-		if err := materializeManualMatching(ctx, tx, state, result, explicitAssignments, &confirmedLinks); err != nil {
+		bindings := make(matchingBindingChanges)
+		if err := materializeManualMatching(ctx, tx, state, result, explicitAssignments, &confirmedLinks, bindings); err != nil {
 			return err
 		}
 		if _, err := promoteIncomingGroupMatchingManual(ctx, tx, groupID); err != nil {
@@ -239,6 +240,9 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 			if err := NewSetupManagerRepository(repository.db).RequestPublicationReconciliationWith(ctx, tx, outputEpoch, positions, []string{"manual_confirmation"}); err != nil {
 				return fmt.Errorf("confirm manual matching: request publication reconciliation: %w", err)
 			}
+		}
+		if err := bindings.request(ctx, tx, positions); err != nil {
+			return err
 		}
 		encoded, err := json.Marshal(result)
 		if err != nil {
@@ -663,11 +667,12 @@ func resolveManualConfirmedSources(ctx context.Context, tx bun.Tx, releaseID uui
 	return result, nil
 }
 
-func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatchingTxState, preview MatchingManualPreview, assignments []MatchingManualAssignment, confirmed *[]manualConfirmedLink) error {
+func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatchingTxState, preview MatchingManualPreview, assignments []MatchingManualAssignment, confirmed *[]manualConfirmedLink, bindings matchingBindingChanges) error {
+	authority := materializationAuthority{method: "manual", bindings: bindings}
 	if state.currentArtist != nil {
-		return materializeManualCurrentArtist(ctx, tx, *state.currentArtist, preview, state.touchedTrackIDs, confirmed)
+		return materializeManualCurrentArtist(ctx, tx, *state.currentArtist, preview, state.touchedTrackIDs, confirmed, authority)
 	}
-	localReleaseID, created, err := ensureLocalRelease(ctx, tx, state.fence.ProviderID, preview.ProviderReleaseID, state.release.Name, materializationAuthority{method: "manual"})
+	localReleaseID, created, err := ensureLocalRelease(ctx, tx, state.fence.ProviderID, preview.ProviderReleaseID, state.release.Name, authority)
 	if err != nil {
 		return err
 	}
@@ -680,7 +685,7 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 		if err != nil {
 			return err
 		}
-		if err := materializeArtistCredits(ctx, tx, state.fence.ProviderID, state.fence.ProviderSourceID, localReleaseID, "release_artist", credits, "", state.fence.AcceptedProjectionRevision, true); err != nil {
+		if err := materializeMatchingArtistCredits(ctx, tx, state.fence.ProviderID, state.fence.ProviderSourceID, localReleaseID, "release_artist", credits, "", state.fence.AcceptedProjectionRevision, true, bindings); err != nil {
 			return err
 		}
 	} else {
@@ -730,7 +735,7 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 			trackTitleEvidence = json.RawMessage(recordingEvidence)
 		}
 		localTrackID, localRecordingID, recordingCreated, trackCreated, err := ensureLocalTrack(
-			ctx, tx, state.fence.ProviderID, assignment.ProviderTrackID, recordingID, localReleaseID, medium, position, trackTitle, recordingTitle, positionValues, materializationAuthority{method: "manual"},
+			ctx, tx, state.fence.ProviderID, assignment.ProviderTrackID, recordingID, localReleaseID, medium, position, trackTitle, recordingTitle, positionValues, authority,
 		)
 		if err != nil {
 			return err
@@ -746,7 +751,7 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 			if err := writeManualMetadata(ctx, tx, "local_recording", localRecordingID, "title", recordingKey, state.fence.ProviderSourceID, state.fence.ProviderID, state.fence.AcceptedProjectionRevision, json.RawMessage(recordingEvidence)); err != nil {
 				return err
 			}
-			if err := materializeArtistCredits(ctx, tx, state.fence.ProviderID, state.fence.ProviderSourceID, localRecordingID, "recording_artist", recordingCredits, "", state.fence.AcceptedProjectionRevision, true); err != nil {
+			if err := materializeMatchingArtistCredits(ctx, tx, state.fence.ProviderID, state.fence.ProviderSourceID, localRecordingID, "recording_artist", recordingCredits, "", state.fence.AcceptedProjectionRevision, true, bindings); err != nil {
 				return err
 			}
 		} else if err := reactivateProviderArtistCredits(ctx, tx, state.fence.ProviderID, recordingCredits); err != nil {
@@ -768,7 +773,7 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 			if err := writeManualMetadata(ctx, tx, "local_track", localTrackID, trackTitleField, trackTitleKey, state.fence.ProviderSourceID, state.fence.ProviderID, state.fence.AcceptedProjectionRevision, trackTitleEvidence); err != nil {
 				return err
 			}
-			if err := materializeArtistCredits(ctx, tx, state.fence.ProviderID, state.fence.ProviderSourceID, localTrackID, "track_artist", credits, "", state.fence.AcceptedProjectionRevision, true); err != nil {
+			if err := materializeMatchingArtistCredits(ctx, tx, state.fence.ProviderID, state.fence.ProviderSourceID, localTrackID, "track_artist", credits, "", state.fence.AcceptedProjectionRevision, true, bindings); err != nil {
 				return err
 			}
 			origin := artistCreditOriginRecordingFallback

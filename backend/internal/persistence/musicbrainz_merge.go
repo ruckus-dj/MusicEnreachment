@@ -163,6 +163,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			WHERE provider_id=? AND entity_kind=? AND old_mbid=?)`, source.ProviderID, input.Kind, input.TargetMBID).Scan(ctx, &valid); err != nil {
 			return err
 		}
+		var before []uuid.UUID
 		if valid {
 			conflict = "target_is_alias_or_cycle"
 		} else {
@@ -189,11 +190,15 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 				return err
 			}
 			if blocked {
-				return fmt.Errorf("retained publication authority: %w", errMusicBrainzMergeStale)
+				return fmt.Errorf("retained Local recheck authority: %w", errMusicBrainzMergeStale)
 			}
 			if merge.OldOwnerID != uuid.Nil && merge.TargetOwnerID != uuid.Nil && merge.OldOwnerID != merge.TargetOwnerID {
 				conflict = "distinct_local_" + input.Kind + "_owners"
 			} else {
+				before, err = readMusicBrainzMergeBindingPositions(ctx, tx, merge)
+				if err != nil {
+					return err
+				}
 				if _, err := tx.ExecContext(ctx, `SAVEPOINT musicbrainz_merge_move`); err != nil {
 					return err
 				}
@@ -222,13 +227,23 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			}
 		}
 		if conflict != "" {
-			_, err := tx.ExecContext(ctx, `UPDATE musicbrainz_lookup_issue SET merge_conflict_reason=?, merge_conflict_fetch_order=?
+			result, err := tx.ExecContext(ctx, `UPDATE musicbrainz_lookup_issue SET merge_conflict_reason=?, merge_conflict_fetch_order=?
 				WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=? AND fetch_order=?`,
 				conflict, input.IssueFetchOrder, source.ID, source.ConfigurationIdentity, input.Kind, input.OldMBID, input.IssueFetchOrder)
 			if err != nil {
 				return err
 			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				return errors.Join(err, errMusicBrainzMergeStale)
+			}
 			return notifyMusicBrainzLookupIssueChange(ctx, tx, source.ProviderID, input.Kind, input.OldMBID)
+		}
+		merged, err := readMusicBrainzMergeBindings(ctx, tx, input)
+		if err != nil {
+			return err
+		}
+		if merged.OldOwnerID != uuid.Nil {
+			return fmt.Errorf("binding still owns the retiring MusicBrainz key: %w", errMusicBrainzMergeStale)
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE musicbrainz_accepted_alias SET target_mbid=?
 			WHERE provider_id=? AND entity_kind=? AND target_mbid=?`, input.TargetMBID, source.ProviderID, input.Kind, input.OldMBID); err != nil {
@@ -240,10 +255,20 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			input.TargetMBID, source.ID, source.ConfigurationIdentity, input.IssueFetchOrder); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM musicbrainz_lookup_issue
+		result, err := tx.ExecContext(ctx, `DELETE FROM musicbrainz_lookup_issue
 			WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=? AND fetch_order=?`,
 			source.ID, source.ConfigurationIdentity, input.Kind, input.OldMBID, input.IssueFetchOrder)
 		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return errors.Join(err, errMusicBrainzMergeStale)
+		}
+		after, err := readMusicBrainzMergeBindingPositions(ctx, tx, merged)
+		if err != nil {
+			return err
+		}
+		if err := requestPublicationBindingChanges(ctx, tx, append(before, after...), nil); err != nil {
 			return err
 		}
 		return notifyMusicBrainzLookupIssueChange(ctx, tx, source.ProviderID, input.Kind, input.TargetMBID)
@@ -259,16 +284,24 @@ func moveMusicBrainzArtistBinding(ctx context.Context, tx bun.Tx, merge musicBra
 	if merge.OldOwnerID == uuid.Nil {
 		return "", nil
 	}
+	var result sql.Result
+	var err error
 	if merge.TargetOwnerID == merge.OldOwnerID {
-		_, err := tx.ExecContext(ctx, `DELETE FROM provider_local_artist
+		result, err = tx.ExecContext(ctx, `DELETE FROM provider_local_artist
 			WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`,
 			merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
+	} else {
+		result, err = tx.ExecContext(ctx, `UPDATE provider_local_artist SET provider_artist_id=?
+			WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`,
+			merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
+	}
+	if err != nil {
 		return "", err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE provider_local_artist SET provider_artist_id=?
-		WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`,
-		merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
-	return "", err
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return "", errors.Join(err, errMusicBrainzMergeStale)
+	}
+	return "", nil
 }
 
 func readMusicBrainzMergeBindings(ctx context.Context, tx bun.Tx, input musicBrainzMerge) (musicBrainzMergeContext, error) {

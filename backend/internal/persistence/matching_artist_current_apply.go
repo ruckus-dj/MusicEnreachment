@@ -56,14 +56,18 @@ func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluation
 	if err != nil {
 		return err
 	}
-	positions, err := materializeCurrentArtistApply(ctx, tx, repository.riverInserter, plan, header.PolicyVersion, input.Witness.EffectiveGraphSHA256)
+	bindings := make(matchingBindingChanges)
+	positions, err := materializeCurrentArtistApply(ctx, tx, repository.riverInserter, plan, header.PolicyVersion, input.Witness.EffectiveGraphSHA256, bindings)
 	if err != nil {
 		return err
 	}
 	if err := persistMatchingLeftoverGroup(ctx, tx, header.GroupID, header.EvaluationRevision, plan.omitted, plan.leftoverLocations); err != nil {
 		return err
 	}
-	return requestMatchingApplyPublicationReconciliation(ctx, tx, header.TargetRunID, positions)
+	if err := requestMatchingApplyPublicationReconciliation(ctx, tx, header.TargetRunID, positions); err != nil {
+		return err
+	}
+	return bindings.request(ctx, tx, positions)
 }
 
 // Lock order matches the publisher: the live target/authority and provider
@@ -229,8 +233,9 @@ func planCurrentArtistApply(input CurrentArtistCalculationInput, evaluated []uui
 	return plan, nil
 }
 
-func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverInserter, plan currentArtistApplyPlan, policy, projectionRevision string) ([]uuid.UUID, error) {
+func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverInserter, plan currentArtistApplyPlan, policy, projectionRevision string, bindings matchingBindingChanges) ([]uuid.UUID, error) {
 	source, release := plan.source, plan.release
+	authority := materializationAuthority{method: "automatic", policyVersion: &policy, bindings: bindings}
 	writeTitle := func(table string, id uuid.UUID, key string, provenance *FrozenFieldSource) error {
 		field := "title"
 		value := FrozenFieldSource{Field: field, ProviderKey: key}
@@ -241,7 +246,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 	}
 	writeCredits := func(created bool, id uuid.UUID, relation string, credits []FrozenArtistCredit) error {
 		if created {
-			return materializeProjectedMatchingCredits(ctx, tx, source.ID, source.ProviderID, id, relation, credits, policy, projectionRevision)
+			return materializeProjectedMatchingCredits(ctx, tx, source.ID, source.ProviderID, id, relation, credits, policy, projectionRevision, bindings)
 		}
 		keys := make([]string, 0, len(credits))
 		for _, credit := range credits {
@@ -249,7 +254,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 		}
 		return reactivateProviderArtistKeys(ctx, tx, source.ProviderID, keys)
 	}
-	localRelease, created, err := ensureAutomaticLocalRelease(ctx, tx, source.ProviderID, release.ID, release.Title, policy)
+	localRelease, created, err := ensureLocalRelease(ctx, tx, source.ProviderID, release.ID, release.Title, authority)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +273,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 	trackIDs := make([]uuid.UUID, 0, len(plan.assignments))
 	for _, assignment := range plan.assignments {
 		track := assignment.track
-		localRecording, recordingCreated, err := ensureAutomaticLocalRecording(ctx, tx, source.ProviderID, assignment.recordingID, track.RecordingTitle, policy)
+		localRecording, recordingCreated, err := ensureAutomaticLocalRecording(ctx, tx, source.ProviderID, assignment.recordingID, track.RecordingTitle, policy, bindings)
 		if err != nil {
 			return nil, err
 		}
@@ -280,9 +285,9 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 		if err := writeCredits(recordingCreated, localRecording, "recording_artist", track.RecordingCredits); err != nil {
 			return nil, err
 		}
-		localTrack, mappedRecording, _, trackCreated, err := ensureAutomaticLocalTrack(ctx, tx, source.ProviderID, track.ProviderTrackID,
+		localTrack, mappedRecording, _, trackCreated, err := ensureLocalTrack(ctx, tx, source.ProviderID, track.ProviderTrackID,
 			assignment.recordingID, localRelease, track.Medium, track.Position, track.Title, track.RecordingTitle,
-			matchingPositionValues{DisplayedNumber: track.DisplayedNumber, DurationMS: track.TrackLengthMS, MediumTitle: track.MediumTitle, MediumFormat: track.MediumFormat}, policy)
+			matchingPositionValues{DisplayedNumber: track.DisplayedNumber, DurationMS: track.TrackLengthMS, MediumTitle: track.MediumTitle, MediumFormat: track.MediumFormat}, authority)
 		if err != nil {
 			return nil, err
 		}

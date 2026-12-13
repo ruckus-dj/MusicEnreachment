@@ -278,6 +278,10 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 		if actual != previewDigest {
 			return errMusicBrainzManualReleaseConflict
 		}
+		before, err := readMusicBrainzManualReleaseBindingPositions(ctx, tx, input, state)
+		if err != nil {
+			return err
+		}
 		if err := applyMusicBrainzManualReleaseBindings(ctx, tx, input.Source.ProviderID, state); err != nil {
 			return err
 		}
@@ -290,8 +294,42 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 			input.LocalID, input.OldMBID, input.TargetMBID, previewDigest, string(intent)); err != nil {
 			return fmt.Errorf("save musicbrainz manual release rematch receipt: %w", err)
 		}
+		after, err := readMusicBrainzManualReleaseBindingPositions(ctx, tx, input, state)
+		if err != nil {
+			return err
+		}
+		if err := requestPublicationBindingChanges(ctx, tx, append(before, after...), nil); err != nil {
+			return err
+		}
 		return notifyMusicBrainzLookupIssueChange(ctx, tx, input.Source.ProviderID, "release", input.TargetMBID.String())
 	})
+}
+
+func readMusicBrainzManualReleaseBindingPositions(ctx context.Context, tx bun.Tx,
+	input musicBrainzManualReleaseInput, state musicBrainzManualReleaseState,
+) ([]uuid.UUID, error) {
+	positions, err := readMusicBrainzMergeBindingPositions(ctx, tx, musicBrainzMergeContext{
+		Kind: "release", ProviderID: input.Source.ProviderID, OldOwnerID: state.LocalID,
+		OldMBID: input.OldMBID.String(), TargetMBID: input.TargetMBID.String(),
+		OldProviderEntityID: state.OldProviderID, TargetProviderEntityID: state.TargetProviderID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	localIDs := make([]uuid.UUID, 0, len(state.Tracks))
+	trackIDs := make([]uuid.UUID, 0, 2*len(state.Tracks))
+	for _, track := range state.Tracks {
+		localIDs = append(localIDs, track.LocalTrackID)
+		if track.OldTrackID != nil {
+			trackIDs = append(trackIDs, *track.OldTrackID)
+		}
+		trackIDs = append(trackIDs, track.TargetTrackID)
+	}
+	tracks, err := readPublicationBindingPositions(ctx, tx, "track", input.Source.ProviderID, localIDs, trackIDs)
+	if err != nil {
+		return nil, err
+	}
+	return append(positions, tracks...), nil
 }
 
 func readMusicBrainzManualReleaseReplay(ctx context.Context, tx bun.Tx, id uuid.UUID, digest string, intent []byte) (bool, error) {
@@ -339,9 +377,8 @@ func lockMusicBrainzManualReleaseScope(
 	if err := lockMusicBrainzBindingScope(ctx, tx, source.ProviderID, "release", input.OldMBID.String(), input.TargetMBID.String()); err != nil {
 		return state, fmt.Errorf("lock bindings for manual musicbrainz release rematch: %w", err)
 	}
-	if err := tx.NewRaw(musicBrainzManualRematchOutputEpochSQL+` FOR SHARE NOWAIT`).
-		Scan(ctx, &state.OutputEpoch); err != nil {
-		return state, fmt.Errorf("lock publication namespace for manual musicbrainz release rematch: %w", err)
+	if err := tx.NewRaw(musicBrainzManualRematchOutputEpochSQL).Scan(ctx, &state.OutputEpoch); err != nil {
+		return state, fmt.Errorf("read publication namespace for manual musicbrainz release rematch: %w", err)
 	}
 	return state, nil
 }
@@ -352,7 +389,7 @@ func readMusicBrainzManualReleaseState(ctx context.Context, tx bun.Tx, input mus
 	source := input.Source
 	err := tx.NewRaw(`SELECT old.id,issue.fetch_order `+libraryMusicBrainzIssueSource+libraryMusicBrainzRematchBinding+`
 		WHERE source.id=? AND issue.configuration_identity=? AND issue.mbid=?
-			AND b.provider_id=? AND b.local_release_id=? AND `+libraryMusicBrainzRematchAllowed+mode.lockClause(` FOR UPDATE OF b`),
+			AND b.provider_id=? AND b.local_release_id=? AND `+libraryMusicBrainzRematchAllowed,
 		source.ID, source.ConfigurationIdentity, input.OldMBID,
 		source.ProviderID, input.LocalID).Scan(ctx, &state.OldProviderID, &state.IssueFetchOrder)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -387,15 +424,14 @@ func readMusicBrainzManualReleaseState(ctx context.Context, tx bun.Tx, input mus
 	var blocked bool
 	if err := tx.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM release_track p WHERE p.release_id=? AND (
-			EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=p.id)
-			OR EXISTS (SELECT 1 FROM matching_local_recheck_publication r
+			EXISTS (SELECT 1 FROM matching_local_recheck_publication r
 				WHERE (r.position_id=p.id OR r.predecessor_position_id=p.id) AND r.committed_at IS NULL)
 			OR EXISTS (SELECT 1 FROM track_source src
 				JOIN matching_local_recheck_source held ON held.media_variant_id=src.media_variant_id
 				WHERE src.track_id=p.track_id)
 		)
 	)`, input.LocalID).Scan(ctx, &blocked); err != nil {
-		return state, fmt.Errorf("check retained publication authority for manual musicbrainz release rematch: %w", err)
+		return state, fmt.Errorf("check Local recheck authority for manual musicbrainz release rematch: %w", err)
 	}
 	if blocked {
 		return state, errMusicBrainzManualReleaseConflict
@@ -433,15 +469,16 @@ func applyMusicBrainzManualReleaseBindings(ctx context.Context, tx bun.Tx, provi
 		if track.OldTrackID == nil {
 			return errMusicBrainzManualReleaseConflict
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE provider_local_track
-			SET provider_track_id=?, method='manual', policy_version=NULL
-			WHERE provider_id=? AND provider_track_id=? AND local_track_id=?`,
-			track.TargetTrackID, providerID, *track.OldTrackID, track.LocalTrackID)
+		moved, err := moveMusicBrainzReleaseTrackBinding(ctx, tx, providerID, musicBrainzReleaseTrackBindingMove{
+			ReleaseID: state.LocalID, PositionID: track.PositionID, LocalTrackID: track.LocalTrackID,
+			OldTrackID: *track.OldTrackID, TargetTrackID: track.TargetTrackID, Medium: track.Medium,
+			Position: track.Position, LocalRecordingID: track.LocalRecordingID, LocalRecordingKey: track.LocalRecordingKey,
+		}, true)
 		if err != nil {
-			return fmt.Errorf("move explicit musicbrainz track binding: %w", err)
+			return err
 		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, errMusicBrainzManualReleaseConflict)
+		if !moved {
+			return errMusicBrainzManualReleaseConflict
 		}
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE provider_local_release

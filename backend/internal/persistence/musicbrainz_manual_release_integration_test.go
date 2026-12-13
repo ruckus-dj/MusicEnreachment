@@ -263,6 +263,24 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	confirmation.PreviewDigest = digest
+	// A retained first attempt remains the owner of its frozen output; rematch
+	// should commit new binding debt rather than waiting for its worker.
+	var epoch uuid.UUID
+	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
+		t.Fatal(err)
+	}
+	operation, candidateGeneration := uuid.New(), uuid.New()
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,safe_error,finished_at)
+		VALUES (?,'publish_track_v1','failed','failed',
+		jsonb_build_object('version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','audio'),'fixture',now())`,
+		operation, position, epoch)
+	exec(`INSERT INTO track_publication_attempt(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
+		VALUES (?,?,?,?,'audio','queued','{"fixture":"frozen"}','{"fixture":"path"}')`, operation, position, epoch, candidateGeneration)
+	digest, err = repo.PreviewLibraryReleaseRematch(ctx, intent)
+	if err != nil {
+		t.Fatalf("preview with retained first attempt: %v", err)
+	}
+	confirmation.PreviewDigest = digest
 	client := newSourceRepublishRiverClient(t, ctx, db)
 	injected := errors.New("injected edition artwork enqueue failure")
 	repo.WithArtistPhotoJobs(failAfterArtistPhotoInsert{RiverInserter: client, err: injected})
@@ -274,12 +292,41 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		Scan(ctx, &rolledBackBinding); err != nil || rolledBackBinding != oldRelease {
 		t.Fatalf("failed artwork handoff committed release binding=%s: %v", rolledBackBinding, err)
 	}
+	var requests int
+	if err := db.NewRaw(`SELECT count(*) FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`,
+		epoch, position).Scan(ctx, &requests); err != nil || requests != 0 {
+		t.Fatalf("failed rematch committed reconciliation demand: requests=%d err=%v", requests, err)
+	}
 	repo.WithArtistPhotoJobs(client)
-	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); err != nil {
+	writerCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if err := repo.ConfirmLibraryReleaseRematch(writerCtx, intent, confirmation); err != nil {
 		t.Fatal(err)
+	}
+	var generation, dirtyGeneration int64
+	var requiresCurrent bool
+	if err := db.NewRaw(`SELECT r.requested_generation,r.requires_current,d.generation
+		FROM publication_reconciliation_request r JOIN publication_reconciliation_dirty_scope d
+		ON (d.output_epoch,d.position_id)=(r.output_epoch,r.position_id) AND d.scope='binding_change'
+		WHERE r.output_epoch=? AND r.position_id=?`, epoch, position).
+		Scan(ctx, &generation, &requiresCurrent, &dirtyGeneration); err != nil || generation != 1 || dirtyGeneration != generation || requiresCurrent {
+		t.Fatalf("rematch binding debt: generation=%d dirty=%d requires_current=%v err=%v", generation, dirtyGeneration, requiresCurrent, err)
 	}
 	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); err != nil {
 		t.Fatalf("replay: %v", err)
+	}
+	var replayGeneration int64
+	var operations, attempts int
+	var unchanged bool
+	if err := db.NewRaw(`SELECT r.requested_generation,(SELECT count(*) FROM operation),
+		(SELECT count(*) FROM track_publication_attempt),
+		EXISTS (SELECT 1 FROM track_publication_attempt WHERE operation_id=? AND position_id=? AND epoch=?
+		AND candidate_generation=? AND frozen_inputs='{"fixture":"frozen"}'::jsonb AND namespace_manifest='{"fixture":"path"}'::jsonb)
+		FROM publication_reconciliation_request r WHERE r.output_epoch=? AND r.position_id=?`,
+		operation, position, epoch, candidateGeneration, epoch, position).
+		Scan(ctx, &replayGeneration, &operations, &attempts, &unchanged); err != nil || replayGeneration != generation || operations != 1 || attempts != 1 || !unchanged {
+		t.Fatalf("replay or rematch altered retained operation: generation=%d operations=%d attempts=%d unchanged=%v err=%v",
+			replayGeneration, operations, attempts, unchanged, err)
 	}
 	var artworkJobs int
 	if err := db.NewRaw(`SELECT count(*) FROM river_job j JOIN library_artwork_delivery d ON d.river_job_id=j.id

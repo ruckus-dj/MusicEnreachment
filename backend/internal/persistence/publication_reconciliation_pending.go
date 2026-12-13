@@ -27,6 +27,18 @@ const publicationRefreshObservedGeneration = `GREATEST(
 	a.frozen_inputs #> '{provider_tags,refresh,observed_generation}',
 	a.execution_start #> '{inputs,provider_tags,refresh,observed_generation}')`
 
+// Only these scopes authorize considering a different source. In particular,
+// recognizing a new scope must not implicitly grant it audio authority.
+const publicationAudioReconciliationScopes = `('source_selection','automatic_matching','local_confirmation','manual_confirmation','audio')`
+
+const publicationRefreshSupersedingDemand = `EXISTS (
+	SELECT 1 FROM publication_reconciliation_dirty_scope d
+	WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id
+	AND to_jsonb(d.generation) > ` + publicationRefreshObservedGeneration + `
+	AND d.generation <= r.requested_generation
+	AND (d.scope IN ` + publicationAudioReconciliationScopes + `
+		OR d.scope IN ('` + musicbrainzMetadataReconciliationScope + `','` + providerRefreshReconciliationScope + `')))`
+
 // Latent-only demand can run once this epoch has CURRENT. Ordinary demand can
 // still be acknowledged if its visible first attempt was abandoned.
 const publicationReconciliationCurrentSatisfied = `(NOT r.requires_current OR EXISTS (
@@ -48,7 +60,7 @@ const selectPendingPublicationUpdates = `
 		AND o.kind='publish_track_v1' AND o.state='failed'
 		AND (j.id IS NULL OR j.state IN ('cancelled','discarded','completed'))
 		AND a.frozen_inputs #> '{provider_tags,refresh,observed_generation}' > '0'::jsonb
-		AND ` + publicationRefreshObservedGeneration + ` < to_jsonb(r.requested_generation)
+		AND ` + publicationRefreshSupersedingDemand + `
 		AND NOT EXISTS (SELECT 1 FROM publication_execution_claim claim
 			WHERE claim.operation_id=a.operation_id AND claim.state<>'quiescent')
 	  ))`

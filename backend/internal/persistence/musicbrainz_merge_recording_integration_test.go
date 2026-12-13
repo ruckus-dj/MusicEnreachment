@@ -143,6 +143,21 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		positions, err := readMusicBrainzMergeBindingPositions(ctx, tx, merge)
+		if err != nil {
+			return err
+		}
+		for _, got := range positions {
+			if got == position {
+				return nil
+			}
+		}
+		t.Errorf("secondary provider predecessor position %s missing from affected positions %v", position, positions)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	operation := uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot)
@@ -157,21 +172,20 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 			return err
 		}
 		blocked, err := musicBrainzMergePublicationBlocked(ctx, tx, merge)
-		if err == nil && !blocked {
-			t.Error("retained publication backed only by a secondary source did not block merge")
+		if err == nil && blocked {
+			t.Error("retained publication backed only by a secondary source blocked merge")
 		}
 		if err != nil {
 			return err
 		}
-		// No local artist ownership connects this position to the merge. The
-		// old source ID in the retained tag intent is the only artist veto.
+		// Provider-only frozen tags must not veto an unrelated artist binding.
 		artistMerge := musicBrainzMergeContext{
 			Kind: "artist", ProviderID: provider.ID, ProviderSourceID: source.ID,
 			OldMBID: uuid.NewString(), TargetMBID: uuid.NewString(),
 		}
 		blocked, err = musicBrainzMergePublicationBlocked(ctx, tx, artistMerge)
-		if err == nil && !blocked {
-			t.Error("provider-only tags from the secondary source did not block artist merge")
+		if err == nil && blocked {
+			t.Error("provider-only tags from the secondary source blocked artist merge")
 		}
 		if err != nil {
 			return err

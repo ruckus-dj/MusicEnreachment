@@ -88,25 +88,27 @@ func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
 		}
 		exec(`DELETE FROM musicbrainz_manual_entity_receipt WHERE preview_digest=repeat('a',64)`)
 	}
+	// The historical provider-wide artist-tag advisory fence is retired. Hold
+	// its exact shared resource to prove it can no longer block an artist
+	// merge or its replay.
 	tagAdmission, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tagAdmission.Rollback() }()
-	if locked, err := tryMusicBrainzArtistTagFence(ctx, tagAdmission, source.ProviderID, true); !locked || err != nil {
-		t.Fatalf("reserve provider-tag authority: locked=%v, err=%v", locked, err)
-	}
-	if conflict, err := repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding); conflict != "" || !errors.Is(err, errMusicBrainzMergeStale) {
-		t.Fatalf("artist merge before provider-tag attempt insert: conflict=%q, err=%v", conflict, err)
-	}
-	if err := tagAdmission.Rollback(); err != nil {
-		t.Fatal(err)
+	var held bool
+	if err := tagAdmission.NewRaw(`SELECT pg_try_advisory_xact_lock_shared(hashtextextended('musicbrainz-artist-tags-provider:' || ?,0))`,
+		source.ProviderID.String()).Scan(ctx, &held); err != nil || !held {
+		t.Fatalf("hold historical provider-tag advisory: held=%v err=%v", held, err)
 	}
 	if conflict, err := repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding); err != nil || conflict != "" {
-		t.Fatalf("accept: conflict=%q err=%v", conflict, err)
+		t.Fatalf("accept while historical provider-tag advisory held: conflict=%q err=%v", conflict, err)
 	}
 	if conflict, err := repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding); err != nil || conflict != "" {
 		t.Fatalf("replay: conflict=%q err=%v", conflict, err)
+	}
+	if err := tagAdmission.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 	var owner uuid.UUID
 	if err := db.NewRaw(`SELECT local_artist_id FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`,

@@ -345,23 +345,6 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		if request.ExpectedReleaseID == uuid.Nil || request.ExpectedGeneration == nil || input.ProviderTags == nil {
 			return uuid.Nil, fmt.Errorf("admit provider tag publication: missing current identity: %w", ErrPublicationAdmissionConflict)
 		}
-		// The strict tag authority read below only accepts the MusicBrainz
-		// projection. Resolve its provider (not the configured source) before
-		// reading artist bindings, which are shared by all sources.
-		var providerID uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM provider WHERE code='musicbrainz'`).Scan(ctx, &providerID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return uuid.Nil, fmt.Errorf("admit provider tag publication: MusicBrainz provider missing: %w", ErrPublicationAdmissionConflict)
-			}
-			return uuid.Nil, fmt.Errorf("admit provider tag publication: resolve artist authority: %w", err)
-		}
-		locked, err := tryMusicBrainzArtistTagFence(ctx, tx, providerID, true)
-		if err != nil {
-			return uuid.Nil, fmt.Errorf("admit provider tag publication: fence artist authority: %w", err)
-		}
-		if !locked {
-			return uuid.Nil, fmt.Errorf("admit provider tag publication: artist authority changing: %w", ErrPublicationAdmissionConflict)
-		}
 		if err := validatePublicationProviderTagAuthorityTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, input); err != nil {
 			return uuid.Nil, err
 		}

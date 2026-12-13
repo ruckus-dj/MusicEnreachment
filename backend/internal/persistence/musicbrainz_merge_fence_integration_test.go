@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -114,6 +115,129 @@ func TestMusicBrainzMergeFencesAffectedPublicationAndVariantsPostgreSQL(t *testi
 		t.Fatal(err)
 	}
 	exec(insertSource, uuid.New(), track, otherVariant)
+}
+
+// A retained first attempt owns its frozen output, not the underlying binding.
+// The merge must leave that attempt alone and persist catch-up demand atomically.
+func TestMusicBrainzRecordingMergeWithRetainedFirstAttemptPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	repo, source := seedMusicBrainzMergeSource(t, ctx, db)
+	release, track, position := uuid.New(), uuid.New(), uuid.New()
+	var owner uuid.UUID
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		for _, stmt := range []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{release}},
+			{`INSERT INTO local_track(id,title) VALUES (?,'track')`, []any{track}},
+			{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{position, release, track}},
+		} {
+			if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
+				return err
+			}
+		}
+		if err := seedRecordingCreditBaselineTx(ctx, tx, position, track, "Recording", "Artist"); err != nil {
+			return err
+		}
+		return tx.NewRaw(`SELECT recording_id FROM release_track WHERE id=?`, position).Scan(ctx, &owner)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	merge := seedMusicBrainzRecordingMerge(t, ctx, db, source, owner)
+	var epoch uuid.UUID
+	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
+		t.Fatal(err)
+	}
+	operation, candidate := uuid.New(), uuid.New()
+	client := newSourceRepublishRiverClient(t, ctx, db)
+	var jobID int64
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		job, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: operation}, nil)
+		if err != nil {
+			return err
+		}
+		jobID = job.Job.ID
+		if _, err := tx.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, jobID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,river_job_id,attempt,input_snapshot)
+			VALUES (?,'publish_track_v1','running','running',?,1,
+			jsonb_build_object('version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','audio'))`,
+			operation, jobID, position, epoch); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO track_publication_attempt(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
+			VALUES (?,?,?,?,'audio','queued','{}','{}')`, operation, position, epoch, candidate)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var operationBefore, jobBefore string
+	if err := db.NewRaw(`SELECT to_jsonb(o)::text,to_jsonb(j)::text FROM operation o JOIN river_job j ON j.id=o.river_job_id WHERE o.id=?`,
+		operation).Scan(ctx, &operationBefore, &jobBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force failure after the binding move, and verify that neither the binding
+	// nor reconciliation demand escapes its transaction.
+	injected := errors.New("rollback after binding move")
+	_, err := repo.acceptMusicBrainzMerge(ctx, merge, func(ctx context.Context, tx bun.Tx, state musicBrainzMergeContext) (string, error) {
+		conflict, err := moveMusicBrainzRecordingBinding(ctx, tx, state)
+		if err != nil || conflict != "" {
+			return conflict, err
+		}
+		return "", injected
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("merge with retained attempt did not reach binding move: %v", err)
+	}
+	var oldBound bool
+	var requests int
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_local_recording b JOIN provider_recording r ON r.id=b.provider_recording_id
+		WHERE b.provider_id=? AND b.local_recording_id=? AND r.provider_key=?),
+		(SELECT count(*) FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?)`,
+		source.ProviderID, owner, merge.OldMBID, epoch, position).Scan(ctx, &oldBound, &requests); err != nil || !oldBound || requests != 0 {
+		t.Fatalf("failed merge escaped transaction: old binding=%v requests=%d err=%v", oldBound, requests, err)
+	}
+
+	writerCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if conflict, err := repo.acceptMusicBrainzMerge(writerCtx, merge, moveMusicBrainzRecordingBinding); err != nil || conflict != "" {
+		t.Fatalf("merge while first attempt is retained: conflict=%q err=%v", conflict, err)
+	}
+	var generation, dirtyGeneration int64
+	var requiresCurrent bool
+	if err := db.NewRaw(`SELECT r.requested_generation,r.requires_current,d.generation
+		FROM publication_reconciliation_request r JOIN publication_reconciliation_dirty_scope d
+		ON d.output_epoch=r.output_epoch AND d.position_id=r.position_id AND d.scope='binding_change'
+		WHERE r.output_epoch=? AND r.position_id=?`, epoch, position).
+		Scan(ctx, &generation, &requiresCurrent, &dirtyGeneration); err != nil || generation != 1 || dirtyGeneration != generation || requiresCurrent {
+		t.Fatalf("missing visible binding demand: generation=%d dirty=%d requires_current=%v err=%v", generation, dirtyGeneration, requiresCurrent, err)
+	}
+	var operations, attempts int
+	var retainedCandidate uuid.UUID
+	if err := db.NewRaw(`SELECT (SELECT count(*) FROM operation), count(*), min(candidate_generation::text)::uuid
+		FROM track_publication_attempt WHERE operation_id=? AND position_id=? AND epoch=?`,
+		operation, position, epoch).Scan(ctx, &operations, &attempts, &retainedCandidate); err != nil || operations != 1 || attempts != 1 || retainedCandidate != candidate {
+		t.Fatalf("merge changed retained operation: operations=%d attempts=%d candidate=%s err=%v", operations, attempts, retainedCandidate, err)
+	}
+	var operationAfter, jobAfter string
+	if err := db.NewRaw(`SELECT to_jsonb(o)::text,to_jsonb(j)::text FROM operation o JOIN river_job j ON j.id=o.river_job_id WHERE o.id=?`,
+		operation).Scan(ctx, &operationAfter, &jobAfter); err != nil || operationAfter != operationBefore || jobAfter != jobBefore {
+		t.Fatalf("merge changed running operation or River delivery: operation unchanged=%v job unchanged=%v err=%v",
+			operationAfter == operationBefore, jobAfter == jobBefore, err)
+	}
+	// An already accepted merge must not signal the same change a second time.
+	_, _ = repo.acceptMusicBrainzMerge(ctx, merge, moveMusicBrainzRecordingBinding)
+	var replayGeneration int64
+	if err := db.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`,
+		epoch, position).Scan(ctx, &replayGeneration); err != nil || replayGeneration != generation {
+		t.Fatalf("unchanged replay signaled work: generation=%d err=%v", replayGeneration, err)
+	}
 }
 
 func musicBrainzMergeTestExec(t *testing.T, ctx context.Context, db *bun.DB) func(string, ...any) {
