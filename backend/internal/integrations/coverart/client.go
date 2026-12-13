@@ -48,6 +48,7 @@ const (
 // release MBIDs.
 type Client struct {
 	httpClient *http.Client
+	base       http.RoundTripper
 	endpoint   string
 }
 
@@ -63,8 +64,9 @@ type Image struct {
 	ThumbnailURL string
 }
 
-// Result describes a complete original written to the caller's writer, or an
-// already verified original accepted by the cache callback.
+// Result describes an original written to the caller's writer, or an already
+// verified original accepted by the cache callback. On error it may report
+// partial progress and still carry the terminal request reservation.
 type Result struct {
 	Found      bool
 	MIME       string
@@ -74,6 +76,9 @@ type Result struct {
 	ETag       string // Set from a strong response validator when one is present.
 	Total      int64  // Complete original size when a response or resume proves it.
 	Reused     bool   // No image bytes were written.
+	// OriginalRequest is the final reservation, if any, even on failure. The
+	// caller settles it after deciding the durable outcome of the download.
+	OriginalRequest OriginalRequest `json:"-"`
 }
 
 // Resume is a verified prefix of one canonical archive.org original. It is only
@@ -94,11 +99,23 @@ type ResumeHooks struct {
 	Discard func(context.Context, string, string) error
 }
 
-// Options carries optional cache and resume behavior. Zero value means a plain
-// download with no cache lookup and no durable progress.
+// Options carries optional cache, resume and request-budget behavior.
 type Options struct {
 	Reuse  func(context.Context, string, string) (bool, error)
 	Resume ResumeHooks
+	// ReserveOriginal runs after slot admission and before each original GET.
+	// It receives the requested gallery ID, or the proven front original ID
+	// (empty when unproven). Only a non-nil reservation and nil error authorize
+	// dispatch.
+	ReserveOriginal func(ctx context.Context, originalID string) (OriginalRequest, error)
+}
+
+// OriginalRequest is a provisional debit for one provider exchange. Refund
+// releases a redirect-only or undispatched debit; Consume settles a dispatched
+// debit without any verified original outcome.
+type OriginalRequest interface {
+	Refund(context.Context) error
+	Consume(context.Context) error
 }
 
 type releaseListing struct {
@@ -131,7 +148,11 @@ func newClient(client *http.Client, endpoint, testHost string) *Client {
 		clone := *client
 		client = &clone
 	}
-	client.Transport = requestPool.Transport(provideractivity.ObserveTransport(client.Transport))
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	client.Transport = requestPool.Transport(provideractivity.ObserveTransport(base))
 	previousRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || !allowedRedirect(req.URL, testHost) {
@@ -142,7 +163,7 @@ func newClient(client *http.Client, endpoint, testHost string) *Client {
 		}
 		return nil
 	}
-	return &Client{httpClient: client, endpoint: endpoint}
+	return &Client{httpClient: client, base: base, endpoint: endpoint}
 }
 
 // ListImages returns the approved images for a validated release MBID in
@@ -315,6 +336,11 @@ func (c *Client) download(
 	if errors.Is(err, errResumeRejected) {
 		// A malformed 206 must never be stitched onto the saved prefix. Drop it
 		// and give the provider one unconditional chance to return a full 200.
+		if result.OriginalRequest != nil {
+			if err := settleOriginalRequest(ctx, result.OriginalRequest.Consume); err != nil {
+				return result, fmt.Errorf("consume rejected cover art range request: %w", err)
+			}
+		}
 		return c.downloadAttempt(ctx, &client, mbid, name, destination, options, false)
 	}
 	return result, err
@@ -327,7 +353,7 @@ func (c *Client) downloadAttempt(
 	destination io.Writer,
 	options Options,
 	allowResume bool,
-) (Result, error) {
+) (result Result, _ error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/release/"+mbid+"/"+name, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -341,6 +367,15 @@ func (c *Client) downloadAttempt(
 		// Disable transparent compression in the opt-in resume path.
 		request.Header.Set("Accept-Encoding", "identity")
 	}
+	var budget *originalRequestTransport
+	if options.ReserveOriginal != nil {
+		budget = &originalRequestTransport{base: c.base, reserve: options.ReserveOriginal}
+		if name != "front" {
+			budget.originalID = name
+		}
+		client.Transport = requestPool.Transport(budget)
+		defer func() { result.OriginalRequest = budget.pending }()
+	}
 	var originalID, originalMIME string
 	var reused bool
 	var reuseErr, resumeErr error
@@ -348,6 +383,16 @@ func (c *Client) downloadAttempt(
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if err := c.httpClient.CheckRedirect(next, via); err != nil {
 			return err
+		}
+		if budget != nil {
+			// A valid redirect that would be followed, including a canonical
+			// redirect short-circuited by reuse, cannot supply the original.
+			if err := budget.refund(ctx); err != nil {
+				return err
+			}
+			if name == "front" {
+				defer func() { budget.originalID = originalID }()
+			}
 		}
 		// Only the first response to the exact CAA endpoint can establish
 		// identity. Later redirects must keep naming the same file.
@@ -402,6 +447,11 @@ func (c *Client) downloadAttempt(
 	}
 	response, err := client.Do(request)
 	if err != nil {
+		if budget != nil && budget.err != nil {
+			// Preserve the callback error (e.g. budget denied) without returning
+			// the provider URL that http.Client attaches to its errors.
+			return Result{}, budget.err
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Result{}, ctxErr
 		}

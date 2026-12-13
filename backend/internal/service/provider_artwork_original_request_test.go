@@ -1,0 +1,146 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"image"
+	"image/png"
+	"io"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+)
+
+func TestProviderArtworkOriginalWorkExpiresBeforeClaimLease(t *testing.T) {
+	var pngData bytes.Buffer
+	if err := png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, artwork.MaxOriginalDimension+1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name        string
+		front       bool
+		duringFetch bool
+	}{
+		{name: "front write", front: true},
+		{name: "gallery write"},
+		{name: "expired before front write", front: true, duringFetch: true},
+		{name: "expired before gallery write", duringFetch: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				waitForDeadline := func(ctx context.Context) error {
+					deadline, ok := ctx.Deadline()
+					if !ok || !deadline.Before(started.Add(persistence.CoverArtOriginalRequestLease)) {
+						t.Fatalf("original work deadline = %v, present=%v", deadline, ok)
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+
+				mbid := uuid.NewString()
+				client := newProviderArtworkClientFixture()
+				client.list = []coverart.Image{{ID: "1"}, {ID: "2"}}
+				store := &originalDeadlineStore{
+					providerArtworkStoreFixture: newProviderArtworkStoreFixture(),
+					write:                       waitForDeadline,
+					t:                           t,
+				}
+				store.eligible[mbid] = true
+				provider := newProviderArtwork(store, originalDeadlineClient{
+					providerArtworkClientFixture: client,
+					body:                         pngData.Bytes(),
+					beforeReturn: func(ctx context.Context) {
+						if test.duringFetch {
+							_ = waitForDeadline(ctx)
+						}
+					},
+				})
+				provider.originals = store
+
+				run := provider.EnsureGallery
+				if test.front {
+					run = provider.EnsureFront
+				}
+				if err := run(t.Context(), mbid); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("original work error = %v, want deadline exceeded", err)
+				}
+				wantWrites := 1
+				if test.duringFetch {
+					wantWrites = 0
+				}
+				if store.writes != wantWrites || len(store.completeCalls) != 0 || store.reserved != 1 {
+					t.Fatalf("cache writes=%d, completions=%v, reservations=%d", store.writes, store.completeCalls, store.reserved)
+				}
+				if store.settled != persistence.CoverArtOriginalRequestConsumed {
+					t.Fatalf("expired request settled as %q, want consumed", store.settled)
+				}
+			})
+		})
+	}
+}
+
+type originalDeadlineStore struct {
+	*providerArtworkStoreFixture
+	write    func(context.Context) error
+	t        *testing.T
+	writes   int
+	reserved int
+	claimed  time.Time
+	settled  persistence.CoverArtOriginalRequestDisposition
+}
+
+func (store *originalDeadlineStore) ReserveCoverArtOriginalRequest(context.Context, uuid.UUID, string, uuid.UUID) error {
+	store.reserved++
+	store.claimed = time.Now()
+	return nil
+}
+
+func (store *originalDeadlineStore) FinishCoverArtOriginalRequest(ctx context.Context, _ uuid.UUID, _ string, _ uuid.UUID, disposition persistence.CoverArtOriginalRequestDisposition) error {
+	deadline, ok := ctx.Deadline()
+	if !ok || !deadline.Before(store.claimed.Add(persistence.CoverArtOriginalRequestLease)) || ctx.Err() != nil {
+		store.t.Fatalf("settlement deadline = %v, present=%v, error=%v", deadline, ok, ctx.Err())
+	}
+	store.settled = disposition
+	return nil
+}
+
+func (store *originalDeadlineStore) SaveCoverArtArchiveFront(ctx context.Context, _, _ string, _ []byte, _ string) error {
+	store.writes++
+	return store.write(ctx)
+}
+
+func (store *originalDeadlineStore) SaveCoverArtArchiveImageData(ctx context.Context, _, _ string, _ []byte, _ string, _ bool) error {
+	store.writes++
+	return store.write(ctx)
+}
+
+type originalDeadlineClient struct {
+	*providerArtworkClientFixture
+	body         []byte
+	beforeReturn func(context.Context)
+}
+
+func (client originalDeadlineClient) DownloadFrontWithOptions(ctx context.Context, _ string, destination io.Writer, options coverart.Options) (coverart.Result, error) {
+	return client.download(ctx, "", destination, options)
+}
+
+func (client originalDeadlineClient) DownloadImageWithOptions(ctx context.Context, _, id string, destination io.Writer, options coverart.Options) (coverart.Result, error) {
+	return client.download(ctx, id, destination, options)
+}
+
+func (client originalDeadlineClient) download(ctx context.Context, id string, destination io.Writer, options coverart.Options) (coverart.Result, error) {
+	claim, err := options.ReserveOriginal(ctx, id)
+	if err != nil {
+		return coverart.Result{}, err
+	}
+	size, err := destination.Write(client.body)
+	client.beforeReturn(ctx)
+	return coverart.Result{Found: true, OriginalID: id, MIME: "image/png", Size: int64(size), OriginalRequest: claim}, err
+}

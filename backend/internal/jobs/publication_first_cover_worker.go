@@ -53,6 +53,9 @@ func (worker *AutomaticAlbumFirstCoverWorker) Work(ctx context.Context, job *riv
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if deferred := snoozeArtworkOriginalClaim(err); deferred != nil {
+		return deferred
+	}
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) {
 		if worker.groups != nil {
 			if refreshErr := worker.groups.RefreshIfNeeded(ctx); refreshErr != nil && ctx.Err() != nil {

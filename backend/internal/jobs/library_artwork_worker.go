@@ -114,7 +114,13 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if job.Args.FrontOnly {
 		frontCtx, cancel := context.WithTimeout(ctx, libraryEditionArtworkFrontTimeout)
 		defer cancel()
-		return worker.artwork.EnsureFront(frontCtx, releaseMBID)
+		err := worker.artwork.EnsureFront(frontCtx, releaseMBID)
+		if ctx.Err() == nil {
+			if deferred := snoozeArtworkOriginalClaim(err); deferred != nil {
+				return deferred
+			}
+		}
+		return err
 	}
 	frontErr := worker.prepareFront(ctx, releaseMBID)
 	if ctx.Err() != nil {
@@ -130,7 +136,26 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if galleryErr != nil {
 		galleryErr = fmt.Errorf("ensure edition %s gallery: %w", releaseMBID, galleryErr)
 	}
+	if deferred := snoozeArtworkOriginalClaim(frontErr, galleryErr); deferred != nil {
+		return deferred
+	}
 	return errors.Join(frontErr, galleryErr)
+}
+
+// A lost claimant has already spent its debit. Wait for the persisted lease
+// on this same job rather than burning River's ordinary delivery attempts.
+func snoozeArtworkOriginalClaim(causes ...error) error {
+	const expiryBuffer = time.Second
+	var latest persistence.CoverArtOriginalRequestBusyError
+	for _, cause := range causes {
+		if busy, ok := errors.AsType[persistence.CoverArtOriginalRequestBusyError](cause); ok && busy.ExpiresAt.After(latest.ExpiresAt) {
+			latest = busy
+		}
+	}
+	if latest.ExpiresAt.IsZero() {
+		return nil
+	}
+	return snoozeDelivery(max(expiryBuffer, time.Until(latest.ExpiresAt)+expiryBuffer), latest)
 }
 
 func (worker *LibraryEditionArtworkWorker) prepareFront(ctx context.Context, releaseMBID string) error {

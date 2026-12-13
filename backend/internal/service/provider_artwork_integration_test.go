@@ -247,7 +247,8 @@ func TestProviderArtworkKeepsUnprovenGalleryOriginalSeparateWithPostgreSQL(t *te
 	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
 	repository := persistence.NewLibraryRepository(db)
-	mbid := uuid.NewString()
+	releaseID := uuid.New()
+	mbid := releaseID.String()
 	seedProviderArtworkIntegrationRelease(t, t.Context(), db, mbid)
 	const imageID = "1001"
 	front := providerArtworkPNG(t, color.RGBA{R: 255, A: 255})
@@ -268,6 +269,7 @@ func TestProviderArtworkKeepsUnprovenGalleryOriginalSeparateWithPostgreSQL(t *te
 	}
 	assertProviderArtworkRead(t, t.Context(), artwork, mbid, "", front)
 	assertProviderArtworkRead(t, t.Context(), artwork, mbid, imageID, numeric)
+	assertArtworkOriginalRequestBudget(t, t.Context(), db, releaseID, imageID, 2, "succeeded")
 }
 
 func assertProviderArtworkRead(t *testing.T, ctx context.Context, service *ProviderArtwork, mbid, imageID string, want []byte) {
@@ -288,7 +290,7 @@ func assertProviderArtworkRead(t *testing.T, ctx context.Context, service *Provi
 	}
 }
 
-func seedProviderArtworkIntegrationRelease(t *testing.T, ctx context.Context, db *bun.DB, releaseMBID string) {
+func seedProviderArtworkIntegrationRelease(t *testing.T, ctx context.Context, db *bun.DB, releaseMBID string) uuid.UUID {
 	t.Helper()
 	providerID := uuid.New()
 	providerReleaseID := uuid.New()
@@ -342,6 +344,7 @@ func seedProviderArtworkIntegrationRelease(t *testing.T, ctx context.Context, db
 	if err != nil || !eligible {
 		t.Fatalf("seeded release eligibility = %v, %v", eligible, err)
 	}
+	return localReleaseID
 }
 
 type providerArtworkIntegrationArchive struct {

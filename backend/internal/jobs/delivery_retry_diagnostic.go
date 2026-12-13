@@ -119,6 +119,7 @@ func deliveryDomainReason(err error) string {
 	case errors.Is(err, persistence.ErrPublicationProjectionBusy):
 		return "database_contention"
 	case errors.Is(err, errDeliveryResourceBusy),
+		errors.Is(err, persistence.ErrCoverArtOriginalRequestBusy),
 		errors.Is(err, persistence.ErrPreparedPublicationInstallPending),
 		errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending),
 		errors.Is(err, service.ErrPublicationStagingBusy),
