@@ -138,12 +138,39 @@ func TestFirstPublicationReturnWakesConcurrentReconciliationDemand(t *testing.T)
 	if pending, err := repo.ReadPendingPublicationUpdate(ctx, guard.Epoch, guard.ExpectedPositionID); err != nil || pending != nil {
 		t.Fatalf("uncommitted return exposed pending work: %+v, %v", pending, err)
 	}
+	if pending, err := repo.ListPendingPublicationUpdates(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("catch-up exposed work behind retained attempt: %+v, %v", pending, err)
+	}
 	if err := returnTx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	assertWake()
-	if pending, err := repo.ReadPendingPublicationUpdate(ctx, guard.Epoch, guard.ExpectedPositionID); err != nil || pending == nil {
+	pending, err := repo.ReadPendingPublicationUpdate(ctx, guard.Epoch, guard.ExpectedPositionID)
+	if err != nil || pending == nil {
 		t.Fatalf("settled return did not release pending work: %+v, %v", pending, err)
+	}
+	// A new repository instance models the durable part of startup catch-up:
+	// neither the consumed notification nor the original reader owns the work.
+	restarted := NewSetupManagerRepository(db)
+	catchup, err := restarted.ListPendingPublicationUpdates(ctx)
+	if err != nil || len(catchup) != 1 || catchup[0] != *pending {
+		t.Fatalf("restart catch-up lost released work: %+v, %v", catchup, err)
+	}
+	var releaseID uuid.UUID
+	if err := db.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, guard.ExpectedPositionID).Scan(ctx, &releaseID); err != nil {
+		t.Fatal(err)
+	}
+	if acknowledged, err := restarted.AcknowledgePublicationReconciliationUnpublished(ctx, releaseID, catchup[0]); err != nil || !acknowledged {
+		t.Fatalf("acknowledge unpublished catch-up: %t, %v", acknowledged, err)
+	}
+	var publications, attempts, operations, jobs int
+	if err := db.NewRaw(`SELECT (SELECT count(*) FROM track_publication),
+		(SELECT count(*) FROM track_publication_attempt),
+		(SELECT count(*) FROM operation), (SELECT count(*) FROM river_job)`).
+		Scan(ctx, &publications, &attempts, &operations, &jobs); err != nil ||
+		publications != 0 || attempts != 0 || operations != 1 || jobs != 1 {
+		t.Fatalf("unpublished catch-up created publication work: publications=%d attempts=%d operations=%d jobs=%d err=%v",
+			publications, attempts, operations, jobs, err)
 	}
 }
 
@@ -201,15 +228,26 @@ func TestScanPipelineAttributesReconciliationForCurrentAndFirstAttempt(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var positions []uuid.UUID
-	if err := fixture.db.NewRaw(`SELECT position_id FROM publication_reconciliation_request`).Scan(ctx, &positions); err != nil {
+	var requests []struct {
+		PositionID      uuid.UUID `bun:"position_id"`
+		RequiresCurrent bool      `bun:"requires_current"`
+	}
+	if err := fixture.db.NewRaw(`SELECT position_id,requires_current FROM publication_reconciliation_request`).Scan(ctx, &requests); err != nil {
 		t.Fatal(err)
+	}
+	expected := map[uuid.UUID]bool{first: false, published: false, stale: true, unpublished: true}
+	if len(requests) != len(expected) {
+		t.Fatalf("reconciliation requests = %+v, want exactly four positions", requests)
+	}
+	for _, request := range requests {
+		want, ok := expected[request.PositionID]
+		if !ok || request.RequiresCurrent != want {
+			t.Fatalf("unexpected reconciliation request %+v, expected requires_current by position %v", request, expected)
+		}
+		delete(expected, request.PositionID)
 	}
 	hasExpectedPositions := func(ids []uuid.UUID) bool {
 		return len(ids) == 2 && ((ids[0] == published && ids[1] == first) || (ids[0] == first && ids[1] == published))
-	}
-	if !hasExpectedPositions(positions) {
-		t.Fatalf("reconciliation requested for %v, want CURRENT %s and first attempt %s", positions, published, first)
 	}
 	for _, parent := range []uuid.UUID{sourceParent, matchingParent} {
 		var attributed []uuid.UUID

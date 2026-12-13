@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type reconciliationProviderRepository interface {
@@ -25,14 +26,11 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	releaseID uuid.UUID,
 	guard persistence.PendingPublicationUpdate,
 	delta *persistence.PublicationMusicBrainzDelta,
+	config settings.MusicBrainzConfig,
 ) (bool, error) {
 	repository, ok := service.repository.(reconciliationProviderRepository)
 	if !ok || service.coordinator == nil {
 		return false, errors.New("provider reconciliation dependencies are unavailable")
-	}
-	configReader, ok := service.settings.(matchingConfigurationReader)
-	if !ok {
-		return false, errors.New("provider reconciliation configuration is unavailable")
 	}
 	planningReader, ok := service.settings.(firstPublicationFormatSettings)
 	if !ok {
@@ -57,10 +55,6 @@ func (service *LibraryPublications) reconcileProviderDelta(
 		snapshot.ActiveAttempt != nil || snapshot.Current == nil || snapshot.ActiveEpoch != guard.OutputEpoch ||
 		snapshot.Current.Record.Epoch != guard.OutputEpoch {
 		return false, persistence.ErrPublicationAdmissionConflict
-	}
-	config, err := configReader.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		return false, err
 	}
 	if delta.Endpoint != musicBrainzEndpoint(config) || delta.ConfigurationIdentity != config.Identity {
 		return false, nil

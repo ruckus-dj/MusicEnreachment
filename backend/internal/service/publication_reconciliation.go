@@ -11,8 +11,7 @@ import (
 )
 
 type publicationReconciliationRepository interface {
-	ResolvePublicationReconciliationContext(context.Context, persistence.PendingPublicationUpdate) (*persistence.PublicationReconciliationContext, error)
-	EvaluatePublicationReconciliationCurrent(context.Context, uuid.UUID, persistence.PendingPublicationUpdate, string, string) (persistence.PublicationReconciliationDecision, error)
+	ReadPublicationReconciliationSnapshot(context.Context, persistence.PendingPublicationUpdate) (*persistence.PublicationReconciliationSnapshot, error)
 	AcknowledgePublicationReconciliationNoop(context.Context, persistence.PendingPublicationUpdate, *persistence.PublicationReconciliationNoop) (bool, error)
 	AcknowledgePublicationReconciliationUnpublished(context.Context, uuid.UUID, persistence.PendingPublicationUpdate) (bool, error)
 }
@@ -85,9 +84,9 @@ func (service *LibraryPublications) ReconcilePublication(ctx context.Context, gu
 	if !ok {
 		return fmt.Errorf("reconcile publication: reconciliation repository is unavailable")
 	}
-	facts, err := repository.ResolvePublicationReconciliationContext(ctx, guard)
+	facts, err := repository.ReadPublicationReconciliationSnapshot(ctx, guard)
 	if err != nil {
-		return fmt.Errorf("resolve publication reconciliation context: %w", err)
+		return fmt.Errorf("read publication reconciliation snapshot: %w", err)
 	}
 	if facts == nil {
 		// The generation was superseded, settled, or blocked by a retained
@@ -98,24 +97,19 @@ func (service *LibraryPublications) ReconcilePublication(ctx context.Context, gu
 		return fmt.Errorf("reconcile publication: reconciliation context is incomplete")
 	}
 	if facts.HasCurrentPublication {
-		if reader, ok := service.repository.(interface {
-			ReadPublicationMusicBrainzDelta(context.Context, persistence.PendingPublicationUpdate) (*persistence.PublicationMusicBrainzDelta, error)
-		}); ok {
-			delta, err := reader.ReadPublicationMusicBrainzDelta(ctx, guard)
+		if facts.ProviderDelta != nil {
+			admitted, err := service.reconcileProviderDelta(ctx, facts.ReleaseID, guard, facts.ProviderDelta, facts.MusicBrainz)
 			if err != nil {
-				return fmt.Errorf("read publication reconciliation provider delta: %w", err)
+				return err
 			}
-			if delta != nil {
-				admitted, err := service.reconcileProviderDelta(ctx, facts.ReleaseID, guard, delta)
-				if err != nil {
-					return err
-				}
-				if admitted {
-					return nil
-				}
+			if admitted {
+				return nil
 			}
 		}
-		return service.reconcileCurrentPublication(ctx, repository, facts.ReleaseID, guard)
+		if facts.CurrentDecisionErr != nil {
+			return facts.CurrentDecisionErr
+		}
+		return service.reconcileCurrentPublication(ctx, repository, facts.ReleaseID, guard, facts.CurrentDecision)
 	}
 
 	return service.acknowledgeUnpublishedPublication(ctx, repository, facts.ReleaseID, guard)
@@ -142,28 +136,9 @@ func (service *LibraryPublications) acknowledgeUnpublishedPublication(ctx contex
 	return nil
 }
 
-func (service *LibraryPublications) reconcileCurrentPublication(ctx context.Context, repository publicationReconciliationRepository, releaseID uuid.UUID, guard persistence.PendingPublicationUpdate) error {
-	endpoint, configuration := "", ""
-	if reader, ok := service.settings.(matchingConfigurationReader); ok {
-		config, err := reader.GetMusicBrainzConfig(ctx)
-		if err != nil {
-			return fmt.Errorf("read MusicBrainz configuration for publication reconciliation: %w", err)
-		}
-		endpoint, configuration = musicBrainzEndpoint(config), config.Identity
-	}
+func (service *LibraryPublications) reconcileCurrentPublication(ctx context.Context, repository publicationReconciliationRepository, releaseID uuid.UUID, guard persistence.PendingPublicationUpdate, decision persistence.PublicationReconciliationDecision) error {
 	if service.coordinator == nil {
 		return fmt.Errorf("reconcile current publication: publication coordinator is unavailable")
-	}
-	// Reconciliation only observes authority here. The position resource pairs
-	// with native writers; the transaction fences the inputs and pending work.
-	unlock, err := service.acquireReconciliationPosition(ctx, guard)
-	if err != nil {
-		return fmt.Errorf("acquire publication reconciliation coordinator: %w", err)
-	}
-	decision, err := repository.EvaluatePublicationReconciliationCurrent(ctx, releaseID, guard, endpoint, configuration)
-	unlock()
-	if err != nil {
-		return fmt.Errorf("evaluate current publication reconciliation: %w", err)
 	}
 	switch decision.Action {
 	case persistence.AudioUpgradeRequired:

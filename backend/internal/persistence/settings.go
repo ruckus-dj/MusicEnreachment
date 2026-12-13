@@ -509,33 +509,41 @@ func musicBrainzProviderTarget(mode, baseURL string) string {
 // GetMusicBrainzConfigValues returns the configuration keys under the same
 // advisory lock used by configuration writes and provider-source synchronization.
 func (r *SettingsRepository) GetMusicBrainzConfigValues(ctx context.Context) (map[string]string, error) {
-	values := make(map[string]string, 4)
+	var values map[string]string
 	err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 			return fmt.Errorf("lock MusicBrainz configuration snapshot: %w", err)
 		}
-		var rows []AppSetting
-		if err := tx.NewSelect().Model(&rows).Where("setting_name IN (?)", bun.List([]string{
-			"musicbrainz_mode", "musicbrainz_base_url", "musicbrainz_config_identity", "musicbrainz_verified_at",
-		})).Scan(ctx); err != nil {
-			return fmt.Errorf("read MusicBrainz configuration snapshot: %w", err)
-		}
-		for _, row := range rows {
-			values[row.Name] = row.Value
-		}
-		var count int
-		if err := tx.NewRaw("SELECT count(*) FROM app_setting WHERE setting_name IN (?, ?)", appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey).Scan(ctx, &count); err != nil {
-			return err
-		}
-		if count != 0 && count != 2 {
-			return fmt.Errorf("invalid stored MusicBrainz credentials")
-		}
-		if count == 2 {
-			values["musicbrainz_basic_auth_configured"] = "true"
-		}
-		return nil
+		var err error
+		values, err = readMusicBrainzConfigValues(ctx, tx)
+		return err
 	})
 	return values, err
+}
+
+// The caller ensures coherence using the configuration lock or an MVCC snapshot.
+func readMusicBrainzConfigValues(ctx context.Context, tx bun.Tx) (map[string]string, error) {
+	var rows []AppSetting
+	if err := tx.NewSelect().Model(&rows).Where("setting_name IN (?)", bun.List([]string{
+		"musicbrainz_mode", "musicbrainz_base_url", "musicbrainz_config_identity", "musicbrainz_verified_at",
+	})).Scan(ctx); err != nil {
+		return nil, fmt.Errorf("read MusicBrainz configuration snapshot: %w", err)
+	}
+	values := make(map[string]string, len(rows)+1)
+	for _, row := range rows {
+		values[row.Name] = row.Value
+	}
+	var count int
+	if err := tx.NewRaw("SELECT count(*) FROM app_setting WHERE setting_name IN (?, ?)", appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey).Scan(ctx, &count); err != nil {
+		return nil, err
+	}
+	if count != 0 && count != 2 {
+		return nil, fmt.Errorf("invalid stored MusicBrainz credentials")
+	}
+	if count == 2 {
+		values["musicbrainz_basic_auth_configured"] = "true"
+	}
+	return values, nil
 }
 
 // GetRuntimeSettingsValues reads every runtime setting in one coherent

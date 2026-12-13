@@ -534,6 +534,20 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	insertReservation(artistFileClaim, artistTargetPosition, artistTargetGeneration)
 	insertNamespaceClaim(artistFileClaim2, "artist-root/two.flac", "artist-root/two.flac", "file", &artistTargetPosition2, nil)
 	insertReservation(artistFileClaim2, artistTargetPosition2, artistTargetGeneration2)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return repository.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{artistTargetPosition}, []string{"deletion_regression"})
+	}); err != nil {
+		t.Fatalf("request latent reconciliation for deletion target: %v", err)
+	}
+	var requiresCurrent bool
+	if err := db.NewRaw(`SELECT requires_current FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`,
+		epoch, artistTargetPosition).Scan(ctx, &requiresCurrent); err != nil || !requiresCurrent {
+		t.Fatalf("latent reconciliation requires CURRENT=%t err=%v", requiresCurrent, err)
+	}
+	blocked, err := libraryDeletionPositionBlocked(ctx, db, artistTargetPosition, epoch, artistTargetGeneration)
+	if err != nil || blocked {
+		t.Fatalf("latent reconciliation without CURRENT blocked deletion=%t err=%v", blocked, err)
+	}
 	for _, publication := range []struct {
 		positionID uuid.UUID
 		generation uuid.UUID
@@ -549,12 +563,25 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			t.Fatalf("seed artist CURRENT publication %s: %v", publication.positionID, err)
 		}
 	}
+	latentGuard, err := repository.ReadPendingPublicationUpdate(ctx, epoch, artistTargetPosition)
+	if err != nil || latentGuard == nil {
+		t.Fatalf("read reconciliation after CURRENT appears: %+v err=%v", latentGuard, err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		acknowledged, err := repository.AcknowledgePendingPublicationUpdateWith(ctx, tx, *latentGuard)
+		if err == nil && !acknowledged {
+			return errors.New("latent reconciliation was not acknowledged")
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("acknowledge reconciliation after CURRENT appears: %v", err)
+	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return repository.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{artistTargetPosition2}, []string{"deletion_regression"})
 	}); err != nil {
 		t.Fatalf("request reconciliation for deletion target: %v", err)
 	}
-	blocked, err := libraryDeletionPositionBlocked(ctx, db, artistTargetPosition2, epoch, artistTargetGeneration2)
+	blocked, err = libraryDeletionPositionBlocked(ctx, db, artistTargetPosition2, epoch, artistTargetGeneration2)
 	if err != nil || !blocked {
 		t.Fatalf("outstanding reconciliation blocked deletion=%t err=%v", blocked, err)
 	}

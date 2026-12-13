@@ -35,6 +35,7 @@ func TestNewGenerationSupersedesOnlyUninstalledFailedProviderRefresh(t *testing.
 	exec(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,
 		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
 		VALUES (?,?,?,?,'{}','{}','{}','{}',1,now())`, position, epoch, old.Generation, old.RelativePath)
+	seedLocalNoopAuthority(t, ctx, repo.db, epoch, position, old.Generation)
 	request := func() {
 		t.Helper()
 		if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -84,7 +85,7 @@ func TestNewGenerationSupersedesOnlyUninstalledFailedProviderRefresh(t *testing.
 	if pending := read(); pending != nil {
 		t.Fatalf("generation already attempted at worker start must not replenish the retry budget: %+v", pending)
 	}
-	if facts, err := repo.ResolvePublicationReconciliationContext(ctx, *guard); facts != nil || err != nil {
+	if facts, err := repo.ReadPublicationReconciliationSnapshot(ctx, *guard); facts != nil || err != nil {
 		t.Fatalf("stale hint retired a refresh that already attempted this generation: %+v, %v", facts, err)
 	}
 	request()
@@ -98,13 +99,13 @@ func TestNewGenerationSupersedesOnlyUninstalledFailedProviderRefresh(t *testing.
 	if pending := read(); pending != nil {
 		t.Fatalf("a receipt with possible filesystem effects must block new admission: %+v", pending)
 	}
-	if facts, err := repo.ResolvePublicationReconciliationContext(ctx, *guard); facts != nil || err != nil {
+	if facts, err := repo.ReadPublicationReconciliationSnapshot(ctx, *guard); facts != nil || err != nil {
 		t.Fatalf("stale hint retired a prepared receipt: %+v, %v", facts, err)
 	}
 
 	// Restore the no-handoff case, e.g. a preparation that exhausted retries.
 	exec(`UPDATE track_publication_attempt SET prepared_candidate=NULL WHERE operation_id=?`, operation)
-	facts, err := repo.ResolvePublicationReconciliationContext(ctx, *guard)
+	facts, err := repo.ReadPublicationReconciliationSnapshot(ctx, *guard)
 	if err != nil || facts == nil || !facts.HasCurrentPublication || facts.RequestedGeneration != 3 {
 		t.Fatalf("supersession did not expose current facts: %+v, %v", facts, err)
 	}

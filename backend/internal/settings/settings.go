@@ -847,7 +847,7 @@ func (r *Registry) GetMusicBrainzConfig(ctx context.Context) (MusicBrainzConfig,
 		if err != nil {
 			return MusicBrainzConfig{}, err
 		}
-		return parseMusicBrainzConfigValues(values)
+		return ParseMusicBrainzConfigValues(values)
 	}
 	mode, _, err := readSetting(ctx, r.store, musicBrainzModeSetting)
 	if err != nil {
@@ -876,7 +876,8 @@ func (r *Registry) GetMusicBrainzConfig(ctx context.Context) (MusicBrainzConfig,
 	return MusicBrainzConfig{Mode: mode, BaseURL: baseURL, Identity: identity, VerifiedAt: verifiedAt}, nil
 }
 
-func parseMusicBrainzConfigValues(values map[string]string) (MusicBrainzConfig, error) {
+// ParseMusicBrainzConfigValues decodes a coherent configuration snapshot.
+func ParseMusicBrainzConfigValues(values map[string]string) (MusicBrainzConfig, error) {
 	mode, err := parseSnapshotSetting(values, musicBrainzModeSetting)
 	if err != nil {
 		return MusicBrainzConfig{}, err
@@ -1315,7 +1316,7 @@ func parseRuntimeSettingsValues(snapshot RuntimeSettingsValues) (RuntimeSettings
 	if err != nil {
 		return RuntimeSettings{}, err
 	}
-	musicBrainz, err := parseMusicBrainzConfigValues(values)
+	musicBrainz, err := ParseMusicBrainzConfigValues(values)
 	if err != nil {
 		return RuntimeSettings{}, err
 	}

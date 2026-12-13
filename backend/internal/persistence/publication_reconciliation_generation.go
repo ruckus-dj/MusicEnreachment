@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -21,39 +22,45 @@ type PublicationReconciliationDirtyScope struct {
 	Generation int64
 }
 
-// ResolvePublicationReconciliationContext reads facts for an actionable
-// generation, or returns nil if the scheduling hint is no longer actionable.
-func (repository *SetupManagerRepository) ResolvePublicationReconciliationContext(ctx context.Context, guard PendingPublicationUpdate) (*PublicationReconciliationContext, error) {
-	var result *PublicationReconciliationContext
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if guard.SupersededRefreshID != uuid.Nil {
-			released, err := releaseSupersededPublicationRefresh(ctx, tx, guard)
-			if err != nil || !released {
-				return err
-			}
-		}
-		current, err := lockPendingPublicationUpdate(ctx, tx, guard)
-		if err != nil || !current {
-			return err
-		}
-		var snapshot PublicationReconciliationContext
-		if err := tx.NewRaw(`SELECT rt.release_id,r.requested_generation,
-			EXISTS (SELECT 1 FROM track_publication p WHERE p.position_id=r.position_id) AS has_current_publication
-			FROM publication_reconciliation_request r JOIN release_track rt ON rt.id=r.position_id
-			WHERE r.output_epoch=? AND r.position_id=?`, guard.OutputEpoch, guard.PositionID).Scan(ctx, &snapshot); err != nil {
-			return fmt.Errorf("read publication reconciliation facts: %w", err)
-		}
-		if err := tx.NewRaw(`SELECT scope,generation FROM publication_reconciliation_dirty_scope
-			WHERE output_epoch=? AND position_id=? ORDER BY scope`, guard.OutputEpoch, guard.PositionID).Scan(ctx, &snapshot.DirtyScopes); err != nil {
-			return fmt.Errorf("read publication reconciliation dirty scopes: %w", err)
-		}
-		result = &snapshot
-		return nil
-	})
-	if err != nil {
-		return nil, err
+func (repository *SetupManagerRepository) retireSupersededPublicationRefresh(ctx context.Context, guard PendingPublicationUpdate) (bool, error) {
+	if guard.SupersededRefreshID == uuid.Nil {
+		return true, nil
 	}
-	return result, nil
+	var released bool
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		released, err = releaseSupersededPublicationRefresh(ctx, tx, guard)
+		return err
+	})
+	return released && err == nil, err
+}
+
+func readPublicationReconciliationContextTx(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate) (*PublicationReconciliationContext, error) {
+	if !guard.validPendingUpdate() {
+		return nil, fmt.Errorf("publication reconciliation requires a valid pending generation fence")
+	}
+	var snapshot PublicationReconciliationContext
+	err := tx.NewRaw(`SELECT rt.release_id,r.requested_generation,
+		EXISTS (SELECT 1 FROM track_publication p WHERE p.position_id=r.position_id) AS has_current_publication
+		FROM publication_reconciliation_request r JOIN release_track rt ON rt.id=r.position_id
+		JOIN publication_namespace_state ns ON ns.singleton=true AND ns.output_epoch=r.output_epoch
+		WHERE r.output_epoch=? AND r.position_id=? AND r.requested_generation=?
+		AND r.requested_generation>r.reconciled_generation
+		AND `+publicationReconciliationCurrentSatisfied+`
+		AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)`,
+		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Scan(ctx, &snapshot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read publication reconciliation facts: %w", err)
+	}
+	if err := tx.NewRaw(`SELECT scope,generation FROM publication_reconciliation_dirty_scope
+		WHERE output_epoch=? AND position_id=? AND generation<=? ORDER BY scope`,
+		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Scan(ctx, &snapshot.DirtyScopes); err != nil {
+		return nil, fmt.Errorf("read publication reconciliation dirty scopes: %w", err)
+	}
+	return &snapshot, nil
 }
 
 // AcknowledgePendingPublicationUpdateWith belongs in the transaction
@@ -76,6 +83,7 @@ func (repository *SetupManagerRepository) AcknowledgePendingPublicationUpdateWit
 		  AND r.reconciled_generation<r.requested_generation
 		  AND EXISTS (SELECT 1 FROM publication_namespace_state ns
 			WHERE ns.singleton=true AND ns.output_epoch=r.output_epoch)
+		  AND `+publicationReconciliationCurrentSatisfied+`
 		  AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)`,
 		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Exec(ctx)
 	if err != nil {

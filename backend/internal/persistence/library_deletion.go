@@ -847,11 +847,12 @@ func libraryDeletionPositionBlocked(ctx context.Context, tx bun.IDB, positionID,
 			OR EXISTS(SELECT 1 FROM source_cleanup_explicit_retry_item r JOIN source_cleanup_item i ON i.id=r.item_id, target t WHERE i.position_id=t.position_id)
 			OR EXISTS(SELECT 1 FROM source_cleanup_recovery_item r JOIN source_cleanup_item i ON i.id=r.item_id, target t WHERE i.position_id=t.position_id)
 			OR EXISTS(SELECT 1 FROM publication_source_cleanup_request r, target t WHERE r.position_id=t.position_id)
-			OR EXISTS(SELECT 1 FROM publication_reconciliation_request r, target t WHERE r.position_id=t.position_id AND (
-				r.requested_generation>r.reconciled_generation
-				OR EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id))
-			)
-			OR EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope r, target t WHERE r.position_id=t.position_id)`,
+			OR EXISTS(SELECT 1 FROM publication_reconciliation_request r, target t
+				WHERE r.position_id=t.position_id AND r.requested_generation>r.reconciled_generation
+				AND `+publicationReconciliationCurrentSatisfied+`)
+			OR EXISTS(SELECT 1 FROM target t JOIN publication_reconciliation_dirty_scope d ON d.position_id=t.position_id
+				LEFT JOIN publication_reconciliation_request r ON r.output_epoch=d.output_epoch AND r.position_id=d.position_id
+				WHERE r.position_id IS NULL OR `+publicationReconciliationCurrentSatisfied+`)`,
 		positionID, epoch, generation).Scan(ctx, &blocked)
 	if err != nil {
 		return false, fmt.Errorf("check library deletion publication authority: %w", err)
@@ -859,8 +860,8 @@ func libraryDeletionPositionBlocked(ctx context.Context, tx bun.IDB, positionID,
 	return blocked, nil
 }
 
-// retireSettledLibraryDeletionReconciliation removes only bookkeeping whose
-// generation is durably reconciled. The caller has validated the
+// retireSettledLibraryDeletionReconciliation removes reconciled bookkeeping
+// and latent-only demand without CURRENT. The caller has validated the
 // exclusive deletion scope, including its epoch, releases, positions, and lack
 // of CURRENT outputs, while holding the exclusive source-mutation gate. The
 // shared output-admission gate alone does not serialize reconciliation producers.
@@ -870,7 +871,8 @@ func retireSettledLibraryDeletionReconciliation(ctx context.Context, tx bun.IDB,
 	}
 	var outstanding bool
 	if err := tx.NewRaw(`SELECT EXISTS(
-		SELECT 1 FROM publication_reconciliation_request r WHERE r.position_id IN (?) AND (
+		SELECT 1 FROM publication_reconciliation_request r WHERE r.position_id IN (?)
+			AND `+publicationReconciliationCurrentSatisfied+` AND (
 			r.requested_generation>r.reconciled_generation
 			OR EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id))
 		)`, bun.List(positionIDs)).Scan(ctx, &outstanding); err != nil {
@@ -880,7 +882,7 @@ func retireSettledLibraryDeletionReconciliation(ctx context.Context, tx bun.IDB,
 		return ErrLibraryDeletionConflict
 	}
 	if _, err := tx.NewRaw(`DELETE FROM publication_reconciliation_request WHERE position_id IN (?)`, bun.List(positionIDs)).Exec(ctx); err != nil {
-		return fmt.Errorf("finalize library deletion: retire settled reconciliation requests: %w", err)
+		return fmt.Errorf("finalize library deletion: retire reconciliation requests: %w", err)
 	}
 	return nil
 }

@@ -27,13 +27,18 @@ type publicationReconciliationServiceRepository struct {
 	unpublishedCalls int
 }
 
-func (repository *publicationReconciliationServiceRepository) ResolvePublicationReconciliationContext(context.Context, persistence.PendingPublicationUpdate) (*persistence.PublicationReconciliationContext, error) {
-	return repository.facts, nil
-}
-
-func (repository *publicationReconciliationServiceRepository) EvaluatePublicationReconciliationCurrent(context.Context, uuid.UUID, persistence.PendingPublicationUpdate, string, string) (persistence.PublicationReconciliationDecision, error) {
-	repository.evaluateCalls++
-	return repository.decision, repository.evaluateErr
+func (repository *publicationReconciliationServiceRepository) ReadPublicationReconciliationSnapshot(context.Context, persistence.PendingPublicationUpdate) (*persistence.PublicationReconciliationSnapshot, error) {
+	if repository.facts == nil {
+		return nil, nil
+	}
+	if repository.facts.HasCurrentPublication {
+		repository.evaluateCalls++
+	}
+	return &persistence.PublicationReconciliationSnapshot{
+		PublicationReconciliationContext: *repository.facts,
+		CurrentDecision:                  repository.decision,
+		CurrentDecisionErr:               repository.evaluateErr,
+	}, nil
 }
 
 func (repository *publicationReconciliationServiceRepository) AcknowledgePublicationReconciliationNoop(_ context.Context, _ persistence.PendingPublicationUpdate, _ *persistence.PublicationReconciliationNoop) (bool, error) {
@@ -74,11 +79,11 @@ func (repository *pendingPublicationUpdatesTestRepository) ListPendingPublicatio
 	return repository.pending, nil
 }
 
-func (repository *pendingPublicationUpdatesTestRepository) ResolvePublicationReconciliationContext(
-	_ context.Context, guard persistence.PendingPublicationUpdate,
-) (*persistence.PublicationReconciliationContext, error) {
+func (repository *pendingPublicationUpdatesTestRepository) ReadPublicationReconciliationSnapshot(
+	ctx context.Context, guard persistence.PendingPublicationUpdate,
+) (*persistence.PublicationReconciliationSnapshot, error) {
 	repository.resolved = append(repository.resolved, guard)
-	return repository.facts, nil
+	return repository.publicationReconciliationServiceRepository.ReadPublicationReconciliationSnapshot(ctx, guard)
 }
 
 func TestApplyPendingPublicationChanges(t *testing.T) {
@@ -217,7 +222,7 @@ func TestReconciliationOfIndependentPositionDoesNotWaitForPlanner(t *testing.T) 
 					t.Fatalf("acknowledgements: no-op=%d unpublished=%d", repository.ackCalls, repository.unpublishedCalls)
 				}
 
-				// A lock on this position must stop both evaluation and acknowledgement.
+				// A lock on this position must stop acknowledgement, not the snapshot.
 				unlockSamePosition, err := coordinator.Acquire(t.Context(), publicationWriterResources(guard.OutputEpoch, guard.PositionID, ""))
 				if err != nil {
 					t.Fatal(err)

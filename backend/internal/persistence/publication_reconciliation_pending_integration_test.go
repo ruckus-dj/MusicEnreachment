@@ -36,6 +36,12 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 	if err := repo.db.RunInTx(ctx, nil, request); err != nil || read() != nil {
 		t.Fatalf("unpublished position must not be queued: %v", err)
 	}
+	var latentGeneration int64
+	var requiresCurrent bool
+	if err := repo.db.NewRaw(`SELECT requested_generation,requires_current FROM publication_reconciliation_request
+		WHERE output_epoch=? AND position_id=?`, epoch, position).Scan(ctx, &latentGeneration, &requiresCurrent); err != nil || latentGeneration != 1 || !requiresCurrent {
+		t.Fatalf("unpublished input must persist latent demand: generation=%d requires_current=%v err=%v", latentGeneration, requiresCurrent, err)
+	}
 	currentGeneration := uuid.New()
 	exec(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,
 		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
@@ -46,22 +52,28 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 			return err
 		}
 		return rollback
-	}); !errors.Is(err, rollback) || read() != nil {
-		t.Fatalf("rolled-back request became actionable: %v", err)
+	}); !errors.Is(err, rollback) {
+		t.Fatalf("request did not roll back: %v", err)
+	}
+	if pending := read(); pending == nil || pending.ObservedGeneration != 1 {
+		t.Fatalf("rollback changed the prior latent generation after CURRENT: %+v", pending)
 	}
 	if err := repo.db.RunInTx(ctx, nil, request); err != nil {
 		t.Fatal(err)
 	}
 	first := read()
-	if first == nil || !first.validPendingUpdate() || first.ObservedGeneration != 1 {
+	if first == nil || !first.validPendingUpdate() || first.ObservedGeneration != 2 {
 		t.Fatalf("invalid first guard: %+v", first)
 	}
 	if err := repo.db.RunInTx(ctx, nil, request); err != nil {
 		t.Fatal(err)
 	}
 	latest := read()
-	if latest == nil || latest.ObservedGeneration != 2 {
+	if latest == nil || latest.ObservedGeneration != 3 {
 		t.Fatalf("invalid coalesced guard: %+v", latest)
+	}
+	if err := repo.db.NewRaw(`SELECT requires_current FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`, epoch, position).Scan(ctx, &requiresCurrent); err != nil || requiresCurrent {
+		t.Fatalf("visible target did not clear latent fence: requires_current=%v err=%v", requiresCurrent, err)
 	}
 	list, err := repo.ListPendingPublicationUpdates(ctx)
 	if err != nil || len(list) != 1 || list[0] != *latest {
@@ -316,11 +328,19 @@ func TestReconciliationDemandSurvivesFirstPublicationSettlementPostgreSQL(t *tes
 			if err := settlement.Commit(); err != nil {
 				t.Fatal(err)
 			}
+			var requiresCurrent bool
+			if err := f.db.NewRaw(`SELECT requires_current FROM publication_reconciliation_request
+				WHERE output_epoch=? AND position_id=?`, epoch, position).Scan(ctx, &requiresCurrent); err != nil || requiresCurrent {
+				t.Fatalf("ordinary FIRST demand must not require CURRENT after %s: requires_current=%v err=%v", outcome, requiresCurrent, err)
+			}
 			pending, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position)
 			if err != nil || pending == nil || *pending != guard {
 				t.Fatalf("latest generation lost across first settlement: %+v, %v", pending, err)
 			}
-			facts, err := repo.ResolvePublicationReconciliationContext(ctx, guard)
+			if outcome == "installed" {
+				seedLocalNoopAuthority(t, ctx, f.db, epoch, position, f.guard.CandidateGeneration)
+			}
+			facts, err := repo.ReadPublicationReconciliationSnapshot(ctx, guard)
 			if err != nil || facts == nil || facts.HasCurrentPublication != (outcome == "installed") ||
 				len(facts.DirtyScopes) != 1 || facts.DirtyScopes[0].Generation != 2 {
 				t.Fatalf("wrong reconciliation facts after first settlement: %+v, %v", facts, err)
@@ -330,6 +350,167 @@ func TestReconciliationDemandSurvivesFirstPublicationSettlementPostgreSQL(t *tes
 			}
 			if err := f.db.NewRaw(`SELECT (SELECT count(*) FROM operation) + (SELECT count(*) FROM river_job)`).Scan(ctx, &rows); err != nil || rows != 2 {
 				t.Fatalf("pending reconciliation created work outside first admission: rows=%d, error=%v", rows, err)
+			}
+		})
+	}
+}
+
+func TestLatentEventDoesNotHideOrdinaryAbandonedFirstDemandPostgreSQL(t *testing.T) {
+	ctx := t.Context()
+	f := newPublicationExecutionFixture(t)
+	repo := NewSetupManagerRepository(f.db)
+	epoch, position := f.guard.Epoch, f.guard.ExpectedPositionID
+	request := func(scope string) {
+		t.Helper()
+		if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{scope})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request("source_selection")
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE operation SET state='succeeded',stage='succeeded',finished_at=now() WHERE id=?`, f.guard.OperationID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request("metadata")
+	var requiresCurrent bool
+	var generation int64
+	if err := f.db.NewRaw(`SELECT requested_generation,requires_current FROM publication_reconciliation_request
+		WHERE output_epoch=? AND position_id=?`, epoch, position).Scan(ctx, &generation, &requiresCurrent); err != nil || generation != 2 || requiresCurrent {
+		t.Fatalf("latent event hid ordinary demand: generation=%d requires_current=%v err=%v", generation, requiresCurrent, err)
+	}
+	pending, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position)
+	if err != nil || pending == nil || pending.ObservedGeneration != 2 {
+		t.Fatalf("ordinary demand disappeared after latent event: %+v, %v", pending, err)
+	}
+	var releaseID uuid.UUID
+	if err := f.db.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, position).Scan(ctx, &releaseID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := repo.AcknowledgePublicationReconciliationUnpublished(ctx, releaseID, *pending); err != nil || !ok {
+		t.Fatalf("abandoned FIRST demand was not acknowledged: %v, %v", ok, err)
+	}
+	if pending, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position); err != nil || pending != nil {
+		t.Fatalf("acknowledged demand remained pending: %+v, %v", pending, err)
+	}
+}
+
+func TestLatentDemandRemainsHiddenAfterAbandonedFirstPostgreSQL(t *testing.T) {
+	repo, ctx, epoch, position := pendingPublicationFixture(t)
+	request := func() {
+		t.Helper()
+		if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"metadata"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request()
+	operation := uuid.New()
+	if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,safe_error,finished_at)
+			VALUES (?,'publish_track_v1','failed','failed',
+			jsonb_build_object('version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','audio'),'fixture',now())`, operation, position, epoch); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO track_publication_attempt(operation_id,position_id,epoch,expected_generation,
+			candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
+			VALUES (?,?,?,NULL,?,'audio','queued','{}','{}')`, operation, position, epoch, uuid.New())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.db.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, operation); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position); err != nil || pending != nil {
+		t.Fatalf("abandoned FIRST exposed latent demand: %+v, %v", pending, err)
+	}
+	if pending, err := repo.ListPendingPublicationUpdates(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("startup exposed latent demand: %+v, %v", pending, err)
+	}
+	var releaseID uuid.UUID
+	if err := repo.db.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, position).Scan(ctx, &releaseID); err != nil {
+		t.Fatal(err)
+	}
+	guard := PendingPublicationUpdate{OutputEpoch: epoch, PositionID: position, ObservedGeneration: 1}
+	if ok, err := repo.AcknowledgePublicationReconciliationUnpublished(ctx, releaseID, guard); err != nil || ok {
+		t.Fatalf("latent demand acknowledged without CURRENT: %v, %v", ok, err)
+	}
+}
+
+func TestLatentDemandCrossesFirstPublicationCommitPostgreSQL(t *testing.T) {
+	for _, scenario := range []string{"writer-first", "current-first", "writer-rollback"} {
+		t.Run(scenario, func(t *testing.T) {
+			repo, ctx, epoch, position := pendingPublicationFixture(t)
+			writer, err := repo.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = writer.Rollback() }()
+			request := func() {
+				t.Helper()
+				if err := repo.RequestPublicationReconciliationWith(ctx, writer, epoch, []uuid.UUID{position}, []string{"source_selection"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario != "current-first" {
+				request()
+			}
+			// The producer's request statement has completed before FIRST is
+			// inserted; its transaction remains uncommitted across settlement.
+			operation, generation := uuid.New(), uuid.New()
+			if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot)
+					VALUES (?,'publish_track_v1','running','running',
+					jsonb_build_object('version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','audio'))`, operation, position, epoch); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication_attempt(operation_id,position_id,epoch,expected_generation,
+					candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
+					VALUES (?,?,?,NULL,?,'audio','queued','{}','{}')`, operation, position, epoch, generation); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
+					ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+					VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, generation); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, operation); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `UPDATE operation SET state='succeeded',stage='succeeded',finished_at=now() WHERE id=?`, operation)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "current-first" {
+				request()
+			}
+			if scenario == "writer-rollback" {
+				err = writer.Rollback()
+			} else {
+				err = writer.Commit()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "writer-rollback" {
+				if pending != nil {
+					t.Fatalf("rolled-back demand became visible: %+v", pending)
+				}
+			} else if pending == nil || pending.ObservedGeneration != 1 {
+				t.Fatalf("committed demand lost across FIRST: %+v", pending)
 			}
 		})
 	}

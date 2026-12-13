@@ -27,6 +27,11 @@ const publicationRefreshObservedGeneration = `GREATEST(
 	a.frozen_inputs #> '{provider_tags,refresh,observed_generation}',
 	a.execution_start #> '{inputs,provider_tags,refresh,observed_generation}')`
 
+// Latent-only demand can run once this epoch has CURRENT. Ordinary demand can
+// still be acknowledged if its visible first attempt was abandoned.
+const publicationReconciliationCurrentSatisfied = `(NOT r.requires_current OR EXISTS (
+	SELECT 1 FROM track_publication p WHERE p.position_id=r.position_id AND p.epoch=r.output_epoch))`
+
 const selectPendingPublicationUpdates = `
 	SELECT r.output_epoch,r.position_id,r.requested_generation AS observed_generation,
 		COALESCE(a.operation_id,'00000000-0000-0000-0000-000000000000'::uuid) AS superseded_refresh_id
@@ -36,6 +41,7 @@ const selectPendingPublicationUpdates = `
 	LEFT JOIN operation o ON o.id=a.operation_id
 	LEFT JOIN river_job j ON j.id=o.river_job_id
 	WHERE r.requested_generation>r.reconciled_generation
+	  AND ` + publicationReconciliationCurrentSatisfied + `
 	  AND (a.operation_id IS NULL OR (
 		a.epoch=r.output_epoch AND a.expected_generation IS NOT NULL AND a.prepared_candidate IS NULL
 		AND a.execution_start->'native_result' IS NULL
@@ -48,7 +54,7 @@ const selectPendingPublicationUpdates = `
 	  ))`
 
 // ReadPendingPublicationUpdate returns the currently actionable generation for
-// this position, or nil if the request is absent or blocked by a retained attempt.
+// this position, or nil if it is absent, waiting for CURRENT, or blocked by an attempt.
 func (repository *SetupManagerRepository) ReadPendingPublicationUpdate(
 	ctx context.Context, epoch, position uuid.UUID,
 ) (*PendingPublicationUpdate, error) {
@@ -90,6 +96,7 @@ func lockPendingPublicationUpdate(ctx context.Context, tx bun.Tx, guard PendingP
 	}
 	var actionable bool
 	err = tx.NewRaw(`SELECT r.requested_generation=? AND r.reconciled_generation<r.requested_generation
+		AND `+publicationReconciliationCurrentSatisfied+`
 		AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)
 		FROM publication_reconciliation_request r WHERE r.output_epoch=? AND r.position_id=?`,
 		guard.ObservedGeneration, guard.OutputEpoch, guard.PositionID).Scan(ctx, &actionable)

@@ -13,7 +13,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-const pendingGraphTestIdentity = "publication-reconciliation-pending-graph"
+const pendingGraphTestIdentity = "ecea501d-97b9-4bab-9eb3-a77dffe87c23"
 const pendingGraphMusicBrainzWebsite = "https://musicbrainz.example"
 const pendingGraphTestReleaseKey = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
@@ -71,11 +71,11 @@ func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 	if err != nil || guard == nil {
 		t.Fatalf("read initial pending publication update = %+v, %v", guard, err)
 	}
-	decision, err := repo.EvaluatePublicationReconciliationCurrent(ctx, fixture.release, *guard, fixture.source.Endpoint, pendingGraphTestIdentity)
-	if err != nil || decision.Action != AllNoop || decision.Noop == nil {
-		t.Fatalf("metadata-only missing-evidence baseline = %+v, %v", decision, err)
+	snapshot, err := repo.ReadPublicationReconciliationSnapshot(ctx, *guard)
+	if err != nil || snapshot == nil || snapshot.CurrentDecision.Action != AllNoop || snapshot.CurrentDecision.Noop == nil {
+		t.Fatalf("metadata-only missing-evidence baseline = %+v, %v", snapshot, err)
 	}
-	fixture.guard, fixture.witness = *guard, decision.Noop
+	fixture.guard, fixture.witness = *guard, snapshot.CurrentDecision.Noop
 	return fixture
 }
 
@@ -240,10 +240,14 @@ func TestMusicBrainzRefreshPersistsDeltaDuringFirstPublicationPostgreSQL(t *test
 	if err != nil || guard == nil || guard.ObservedGeneration != 1 {
 		t.Fatalf("settlement did not release provider update: %+v, %v", guard, err)
 	}
-	delta, err := fixture.repo.ReadPublicationMusicBrainzDelta(ctx, *guard)
-	if err != nil || delta == nil || len(delta.AfterTags["ALBUM"]) != 1 ||
+	snapshot, err := fixture.repo.ReadPublicationReconciliationSnapshot(ctx, *guard)
+	if err != nil || snapshot == nil {
+		t.Fatalf("read reconciliation snapshot: %+v, %v", snapshot, err)
+	}
+	delta := snapshot.ProviderDelta
+	if delta == nil || len(delta.AfterTags["ALBUM"]) != 1 ||
 		delta.AfterTags["ALBUM"][0] != title || delta.AfterPathTokens["ALBUM_NAME"] != title {
-		t.Fatalf("first publication lost accepted MusicBrainz tag/path diff: %+v, %v", delta, err)
+		t.Fatalf("first publication lost accepted MusicBrainz tag/path diff: %+v", delta)
 	}
 }
 
@@ -363,9 +367,13 @@ func assertConcurrentFirstProviderRefresh(t *testing.T, ctx context.Context, fix
 	if err != nil || guard == nil {
 		t.Fatalf("first publication lost concurrent refresh: %+v, %v", guard, err)
 	}
-	delta, err := fixture.repo.ReadPublicationMusicBrainzDelta(ctx, *guard)
-	if err != nil || delta == nil || len(delta.AfterTags["ALBUM"]) != 1 || delta.AfterTags["ALBUM"][0] != title {
-		t.Fatalf("first publication lost accepted MusicBrainz tag diff: %+v, %v", delta, err)
+	snapshot, err := fixture.repo.ReadPublicationReconciliationSnapshot(ctx, *guard)
+	if err != nil || snapshot == nil {
+		t.Fatalf("read reconciliation snapshot: %+v, %v", snapshot, err)
+	}
+	delta := snapshot.ProviderDelta
+	if delta == nil || len(delta.AfterTags["ALBUM"]) != 1 || delta.AfterTags["ALBUM"][0] != title {
+		t.Fatalf("first publication lost accepted MusicBrainz tag diff: %+v", delta)
 	}
 }
 
