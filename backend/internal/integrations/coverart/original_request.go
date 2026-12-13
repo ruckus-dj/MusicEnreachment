@@ -15,11 +15,12 @@ import (
 // originalRequestTransport belongs to one download attempt. Client.Do runs
 // each RoundTrip and redirect callback in order; no response body mutates it.
 type originalRequestTransport struct {
-	base       http.RoundTripper
-	reserve    func(context.Context, string) (OriginalRequest, error)
-	originalID string
-	pending    OriginalRequest
-	err        error
+	base        http.RoundTripper
+	reserve     func(context.Context, string) (OriginalRequest, error)
+	originalID  string
+	pending     OriginalRequest
+	err         error
+	bodyCapable bool // terminal hop could have supplied original bytes
 }
 
 func (t *originalRequestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -74,11 +75,16 @@ func (t *originalRequestTransport) RoundTrip(req *http.Request) (*http.Response,
 		if refundErr := t.refund(ctx); refundErr != nil {
 			return nil, refundErr
 		}
+		return response, err
 	}
+	// No response headers can mean a deadline after dispatch. If we did get
+	// headers, only full and partial image responses can carry the original.
+	t.bodyCapable = response == nil || response.StatusCode == http.StatusOK || response.StatusCode == http.StatusPartialContent
 	return response, err
 }
 
 func (t *originalRequestTransport) refund(ctx context.Context) error {
+	t.bodyCapable = false
 	if t.pending != nil {
 		if err := settleOriginalRequest(ctx, t.pending.Refund); err != nil {
 			t.err = fmt.Errorf("refund cover art original request: %w", err)

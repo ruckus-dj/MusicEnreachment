@@ -155,6 +155,26 @@ func (service *ProviderArtwork) WithPublicationCoverDerivatives(derivatives publ
 
 // EnsureFront stores the exact edition's original front or explicit absence.
 func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) error {
+	return service.ensureFront(ctx, mbid, nil)
+}
+
+// EditionArtworkFrontAttempts carries proof only from the front phase of one
+// edition artwork delivery. It is not a cache or a durable resume checkpoint.
+type EditionArtworkFrontAttempts struct {
+	originals []coverart.CanonicalOriginal
+}
+
+// EnsureEditionFront returns the body attempts made by this delivery's front
+// phase. Waiters on another delivery's front receive no witness.
+func (service *ProviderArtwork) EnsureEditionFront(ctx context.Context, mbid string) (EditionArtworkFrontAttempts, error) {
+	var attempts EditionArtworkFrontAttempts
+	err := service.ensureFront(ctx, mbid, func(original coverart.CanonicalOriginal) {
+		attempts.originals = append(attempts.originals, original)
+	})
+	return attempts, err
+}
+
+func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, observe func(coverart.CanonicalOriginal)) error {
 	mbid, err := artworkReleaseID(mbid)
 	if err != nil {
 		return err
@@ -175,7 +195,7 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 		ctx, cancel := artworkOriginalWorkContext(ctx)
 		defer cancel()
 		data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
-			return service.downloadFront(ctx, mbid, destination, func(ctx context.Context, imageID, mime string) (bool, error) {
+			reuse := func(ctx context.Context, imageID, mime string) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
@@ -184,7 +204,8 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 					return false, nil
 				}
 				return err == nil, err
-			})
+			}
+			return service.downloadFront(ctx, mbid, destination, reuse, observe)
 		})
 		if err == nil {
 			err = ctx.Err()
@@ -255,6 +276,12 @@ func shouldCheckProviderFront(state persistence.CoverArtArchiveRelease, now time
 // EnsureGallery caches originals only for source-linked editions. Successfully
 // downloaded images survive a failed or interrupted gallery attempt.
 func (service *ProviderArtwork) EnsureGallery(ctx context.Context, mbid string) error {
+	return service.EnsureEditionGallery(ctx, mbid, EditionArtworkFrontAttempts{})
+}
+
+// EnsureEditionGallery defers originals already attempted by the front phase
+// of this delivery, but continues to download other gallery originals.
+func (service *ProviderArtwork) EnsureEditionGallery(ctx context.Context, mbid string, attempts EditionArtworkFrontAttempts) error {
 	mbid, err := artworkReleaseID(mbid)
 	if err != nil {
 		return err
@@ -271,18 +298,26 @@ func (service *ProviderArtwork) EnsureGallery(ctx context.Context, mbid string) 
 		if err != nil || state.GalleryStatus == persistence.CoverArtArchiveGalleryComplete {
 			return err
 		}
-		return service.downloadGallery(ctx, mbid)
+		return service.downloadGallery(ctx, mbid, attempts)
 	})
 }
 
-func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string) (failure error) {
+func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string, attempts EditionArtworkFrontAttempts) (failure error) {
 	var deferred persistence.CoverArtOriginalRequestBusyError
+	var deferredOriginal bool
 	defer func() {
 		if failure != nil && ctx.Err() == nil && !errors.Is(failure, errArtworkOriginalNotApplied) {
 			failure = errors.Join(failure, service.store.RecordCoverArtArchiveGalleryError(ctx, mbid, "Cover Art Archive gallery download failed"))
 		}
 		if !deferred.ExpiresAt.IsZero() {
 			failure = errors.Join(failure, deferred)
+		}
+		if deferredOriginal {
+			if failure == nil {
+				failure = coverart.ErrOriginalDeferred
+				return
+			}
+			failure = errors.Join(failure, coverart.ErrOriginalDeferred)
 		}
 	}()
 	if err := service.takeTransfer(ctx); err != nil {
@@ -330,8 +365,12 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 			return err
 		}
 		data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
-			return service.downloadImage(ctx, mbid, entry.ID, destination)
+			return service.downloadImage(ctx, mbid, entry.ID, destination, attempts)
 		})
+		if errors.Is(err, coverart.ErrOriginalDeferred) {
+			deferredOriginal = true
+			continue
+		}
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -390,7 +429,7 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 			return err
 		}
 	}
-	if firstFailure != nil || !deferred.ExpiresAt.IsZero() {
+	if firstFailure != nil || deferredOriginal || !deferred.ExpiresAt.IsZero() {
 		return firstFailure
 	}
 	eligible, err = service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
@@ -651,22 +690,31 @@ func (service *ProviderArtwork) Thumbnail(ctx context.Context, mbid, imageID str
 }
 
 func (service *ProviderArtwork) once(ctx context.Context, key string, run func() error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	service.mu.Lock()
-	if existing := service.flights[key]; existing != nil {
+	var flight *providerArtworkFlight
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		service.mu.Lock()
+		existing := service.flights[key]
+		if existing == nil {
+			flight = &providerArtworkFlight{done: make(chan struct{})}
+			service.flights[key] = flight
+			service.mu.Unlock()
+			break
+		}
 		service.mu.Unlock()
 		select {
 		case <-existing.done:
-			return existing.err
+			// Only a standalone deferral is local to the other delivery.
+			// A joined failure must not replay failing originals for waiters.
+			if existing.err != coverart.ErrOriginalDeferred {
+				return existing.err
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	flight := &providerArtworkFlight{done: make(chan struct{})}
-	service.flights[key] = flight
-	service.mu.Unlock()
 	flight.err = run()
 	service.mu.Lock()
 	delete(service.flights, key)
@@ -684,9 +732,16 @@ func (service *ProviderArtwork) takeTransfer(ctx context.Context) error {
 	}
 }
 
-func (service *ProviderArtwork) downloadFront(ctx context.Context, mbid string, destination io.Writer, reuse func(context.Context, string, string) (bool, error)) (coverart.Result, error) {
+func (service *ProviderArtwork) downloadFront(
+	ctx context.Context,
+	mbid string,
+	destination io.Writer,
+	reuse func(context.Context, string, string) (bool, error),
+	observe func(coverart.CanonicalOriginal),
+) (coverart.Result, error) {
 	options := service.artworkOptions(mbid)
 	options.Reuse = reuse
+	options.ObserveOriginalAttempt = observe
 	if client, ok := service.client.(providerArtworkOptionsClient); ok {
 		if options.ReserveOriginal == nil {
 			return client.DownloadFrontWithOptions(ctx, mbid, destination, options)
@@ -729,8 +784,18 @@ func (service *ProviderArtwork) downloadBudgetedFront(ctx context.Context, mbid 
 	return result, err
 }
 
-func (service *ProviderArtwork) downloadImage(ctx context.Context, mbid, imageID string, destination io.Writer) (coverart.Result, error) {
+func (service *ProviderArtwork) downloadImage(
+	ctx context.Context,
+	mbid, imageID string,
+	destination io.Writer,
+	attempts EditionArtworkFrontAttempts,
+) (coverart.Result, error) {
 	options := service.artworkOptions(mbid)
+	if len(attempts.originals) != 0 {
+		options.DeferOriginal = func(original coverart.CanonicalOriginal) bool {
+			return slices.Contains(attempts.originals, original)
+		}
+	}
 	if client, ok := service.client.(providerArtworkOptionsClient); ok {
 		return service.checkArtworkOriginalReservation(client.DownloadImageWithOptions(ctx, mbid, imageID, destination, options))
 	}

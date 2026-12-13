@@ -216,6 +216,140 @@ func TestProviderArtworkGalleryResumesInterruptedFrontAndNextFrontReusesIt(t *te
 	transport.assertResumedRequest(t, split, `"archive-resume"`)
 }
 
+func TestProviderArtworkEditionDeliveryDefersOnlyProvenFrontOriginal(t *testing.T) {
+	t.Parallel()
+	body := providerArtworkResumePNG(t)
+	split := len(body) / 2
+	for _, mode := range []string{
+		"partial", "complete", "misleading gallery redirect", "lost front proof", "contradicted front MIME", "header timeout",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			db := testpostgres.OpenMigrated(t)
+			repository := persistence.NewLibraryRepository(db)
+			ctx := t.Context()
+			release := uuid.New()
+			mbid := release.String()
+			seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
+
+			base := newProviderArtworkResumeTransport(t, mbid, `{"images":[{"id":1001,"front":true},{"id":2002}]}`, "1001", body, split)
+			sibling := newProviderArtworkResumeTransport(t, mbid, "", "2002", body, split)
+			frontCtx, cancelFront := context.WithCancel(ctx)
+			defer cancelFront()
+			if mode == "partial" {
+				base.onInterrupt = cancelFront
+			}
+			otherURL := "https://node.archive.org/other.png"
+			var frontEndpoint, galleryEndpoint, frontBody, otherBody, siblingBody int
+			later := false
+			transport := claimedArtworkRoundTripper(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case req.URL.Path == "/release/"+mbid+"/front":
+					frontEndpoint++
+				case req.URL.Path == "/release/"+mbid+"/1001":
+					galleryEndpoint++
+					if mode == "misleading gallery redirect" {
+						return providerArtworkIntegrationRedirect(req, otherURL), nil
+					}
+				case req.URL.Path == "/release/"+mbid+"/2002":
+					return providerArtworkIntegrationRedirect(req, sibling.archiveURL()), nil
+				case req.URL.String() == sibling.archiveURL():
+					siblingBody++
+					return providerArtworkIntegrationResponse(req, http.StatusOK, "image/png", body), nil
+				case req.URL.String() == base.archiveURL():
+					frontBody++
+					switch mode {
+					case "complete":
+						return providerArtworkIntegrationResponse(req, http.StatusOK, "image/png", body), nil
+					case "lost front proof":
+						if galleryEndpoint == 0 {
+							return providerArtworkIntegrationRedirect(req, otherURL), nil
+						}
+						return providerArtworkIntegrationResponse(req, http.StatusOK, "image/png", body), nil
+					case "contradicted front MIME":
+						if galleryEndpoint == 0 {
+							return providerArtworkIntegrationResponse(req, http.StatusOK, "image/jpeg", body), nil
+						}
+						return providerArtworkIntegrationResponse(req, http.StatusOK, "image/png", body), nil
+					case "header timeout":
+						return nil, context.DeadlineExceeded
+					}
+					base.interrupt = !later
+				case req.URL.String() == otherURL:
+					otherBody++
+					if mode == "lost front proof" {
+						response := providerArtworkIntegrationResponse(req, http.StatusOK, "image/png", nil)
+						response.ContentLength = int64(len(body))
+						response.Body = &providerArtworkInterruptedBody{data: body[:split]}
+						return response, nil
+					}
+					return providerArtworkIntegrationResponse(req, http.StatusOK, "image/png", body), nil
+				}
+				return base.RoundTrip(req)
+			})
+			provider := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
+			attempts, frontErr := provider.EnsureEditionFront(frontCtx, mbid)
+			if (frontErr == nil) != (mode == "complete") {
+				t.Fatalf("front error = %v", frontErr)
+			}
+			if mode == "partial" && !errors.Is(frontErr, context.Canceled) {
+				t.Fatalf("front phase cancellation was lost: %v", frontErr)
+			}
+			galleryErr := provider.EnsureEditionGallery(ctx, mbid, attempts)
+			state, err := repository.ReadCoverArtArchiveRelease(ctx, mbid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if frontEndpoint != 1 || siblingBody != 1 {
+				t.Fatalf("front endpoint requests = %d, sibling bodies = %d", frontEndpoint, siblingBody)
+			}
+			if mode == "partial" || mode == "header timeout" {
+				if !errors.Is(galleryErr, coverart.ErrOriginalDeferred) ||
+					state.GalleryStatus == persistence.CoverArtArchiveGalleryComplete || state.GalleryError != nil {
+					t.Fatalf("gallery should be pending without an error marker: state=%+v err=%v", state, galleryErr)
+				}
+				if galleryEndpoint != 1 || frontBody != 1 {
+					t.Fatalf("numeric endpoints = %d, original body-capable GETs = %d", galleryEndpoint, frontBody)
+				}
+				assertArtworkOriginalRequestBudget(t, ctx, db, release, "1001", 1, "pending")
+				if mode == "header timeout" {
+					return
+				}
+				later = true
+				// A later gallery phase without a front witness may use the saved Range.
+				if err := provider.EnsureEditionGallery(ctx, mbid, EditionArtworkFrontAttempts{}); err != nil {
+					t.Fatalf("separate delivery failed to resume: %v", err)
+				}
+				base.assertResumedRequest(t, split, `"archive-resume"`)
+				assertArtworkOriginalRequestBudget(t, ctx, db, release, "1001", 2, "succeeded")
+				return
+			}
+			if galleryErr != nil || state.GalleryStatus != persistence.CoverArtArchiveGalleryComplete {
+				t.Fatalf("gallery should complete: state=%+v err=%v", state, galleryErr)
+			}
+			switch mode {
+			case "complete":
+				if galleryEndpoint != 0 || frontBody != 1 {
+					t.Fatalf("completed original revisited: numeric endpoint=%d original=%d", galleryEndpoint, frontBody)
+				}
+				assertArtworkOriginalRequestBudget(t, ctx, db, release, "1001", 1, "succeeded")
+			case "misleading gallery redirect":
+				if galleryEndpoint != 1 || otherBody != 1 {
+					t.Fatalf("unproven gallery image skipped: numeric endpoint=%d original=%d", galleryEndpoint, otherBody)
+				}
+			case "lost front proof":
+				if galleryEndpoint != 1 || frontBody != 2 || otherBody != 1 {
+					t.Fatalf("lost front proof suppressed gallery: numeric endpoint=%d canonical=%d other=%d", galleryEndpoint, frontBody, otherBody)
+				}
+			case "contradicted front MIME":
+				if galleryEndpoint != 1 || frontBody != 2 {
+					t.Fatalf("contradicted MIME suppressed gallery: numeric endpoint=%d canonical=%d", galleryEndpoint, frontBody)
+				}
+			}
+		})
+	}
+}
+
 func providerArtworkResumePNG(t *testing.T) []byte {
 	t.Helper()
 	source := image.NewRGBA(image.Rect(0, 0, 128, 128))

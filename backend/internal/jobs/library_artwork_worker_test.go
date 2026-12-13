@@ -38,6 +38,22 @@ type libraryArtworkProviderFixture struct {
 	err      error
 }
 
+type editionArtworkDeliveryFixture struct {
+	libraryArtworkProviderFixture
+	deliveryFront, deliveryGallery []string
+	galleryErr                     error
+}
+
+func (fixture *editionArtworkDeliveryFixture) EnsureEditionFront(_ context.Context, mbid string) (service.EditionArtworkFrontAttempts, error) {
+	fixture.deliveryFront = append(fixture.deliveryFront, mbid)
+	return service.EditionArtworkFrontAttempts{}, fixture.err
+}
+
+func (fixture *editionArtworkDeliveryFixture) EnsureEditionGallery(_ context.Context, mbid string, _ service.EditionArtworkFrontAttempts) error {
+	fixture.deliveryGallery = append(fixture.deliveryGallery, mbid)
+	return fixture.galleryErr
+}
+
 func (fixture *libraryArtworkProviderFixture) EnsureFront(_ context.Context, mbid string) error {
 	fixture.front = append(fixture.front, mbid)
 	return fixture.err
@@ -179,6 +195,26 @@ func TestLibraryEditionArtworkWorkerStillCachesGalleryAfterFrontFailure(t *testi
 	}
 	if !reflect.DeepEqual(artwork.front, []string{releaseMBID}) || !reflect.DeepEqual(artwork.gallery, []string{releaseMBID}) {
 		t.Fatalf("provider work front=%v gallery=%v, want independent attempts", artwork.front, artwork.gallery)
+	}
+}
+
+func TestLibraryEditionArtworkWorkerUsesDeliveryPhasesWithoutHidingFrontFailure(t *testing.T) {
+	t.Parallel()
+	frontErr, galleryErr := errors.New("front timed out"), errors.New("original deferred")
+	artwork := &editionArtworkDeliveryFixture{
+		libraryArtworkProviderFixture: libraryArtworkProviderFixture{err: frontErr},
+		galleryErr:                    galleryErr,
+	}
+	mbid := uuid.NewString()
+	worker := NewLibraryEditionArtworkWorker(artwork)
+	job := &river.Job[service.LibraryEditionArtworkArgs]{Args: service.LibraryEditionArtworkArgs{ReleaseMBID: mbid}}
+	if err := worker.Work(t.Context(), job); !errors.Is(err, frontErr) || !errors.Is(err, galleryErr) {
+		t.Fatalf("Work() error = %v, want both phase errors", err)
+	}
+	if !reflect.DeepEqual(artwork.deliveryFront, []string{mbid}) ||
+		!reflect.DeepEqual(artwork.deliveryGallery, []string{mbid}) ||
+		len(artwork.front)+len(artwork.gallery)+len(artwork.defaults) != 0 {
+		t.Fatalf("wrong provider phases: %+v", artwork)
 	}
 }
 

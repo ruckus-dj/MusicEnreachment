@@ -27,6 +27,11 @@ type libraryArtworkEditionProvider interface {
 	EnsureGallery(context.Context, string) error
 }
 
+type libraryArtworkEditionDeliveryProvider interface {
+	EnsureEditionFront(context.Context, string) (service.EditionArtworkFrontAttempts, error)
+	EnsureEditionGallery(context.Context, string, service.EditionArtworkFrontAttempts) error
+}
+
 // libraryArtworkEditionDefaultSelector optionally applies automatic cover
 // selection and embedding preparation once the front is definitive. It is an
 // optional interface so narrow fixtures keep testing front/gallery fan-out only.
@@ -122,13 +127,25 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 		}
 		return err
 	}
-	frontErr := worker.prepareFront(ctx, releaseMBID)
+	ensureFront, ensureGallery := worker.artwork.EnsureFront, worker.artwork.EnsureGallery
+	if delivery, ok := worker.artwork.(libraryArtworkEditionDeliveryProvider); ok {
+		var attempts service.EditionArtworkFrontAttempts
+		ensureFront = func(ctx context.Context, mbid string) error {
+			var err error
+			attempts, err = delivery.EnsureEditionFront(ctx, mbid)
+			return err
+		}
+		ensureGallery = func(ctx context.Context, mbid string) error {
+			return delivery.EnsureEditionGallery(ctx, mbid, attempts)
+		}
+	}
+	frontErr := worker.prepareFront(ctx, releaseMBID, ensureFront)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	galleryCtx, cancel := context.WithTimeout(ctx, libraryEditionArtworkGalleryTimeout)
 	defer cancel()
-	galleryErr := worker.artwork.EnsureGallery(galleryCtx, releaseMBID)
+	galleryErr := ensureGallery(galleryCtx, releaseMBID)
 	galleryErr = errors.Join(galleryErr, galleryCtx.Err())
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -158,10 +175,14 @@ func snoozeArtworkOriginalClaim(causes ...error) error {
 	return snoozeDelivery(max(expiryBuffer, time.Until(latest.ExpiresAt)+expiryBuffer), latest)
 }
 
-func (worker *LibraryEditionArtworkWorker) prepareFront(ctx context.Context, releaseMBID string) error {
+func (worker *LibraryEditionArtworkWorker) prepareFront(
+	ctx context.Context,
+	releaseMBID string,
+	ensureFront func(context.Context, string) error,
+) error {
 	frontCtx, cancel := context.WithTimeout(ctx, libraryEditionArtworkFrontTimeout)
 	defer cancel()
-	if err := worker.artwork.EnsureFront(frontCtx, releaseMBID); err != nil || frontCtx.Err() != nil {
+	if err := ensureFront(frontCtx, releaseMBID); err != nil || frontCtx.Err() != nil {
 		return fmt.Errorf("ensure edition %s front: %w", releaseMBID, errors.Join(err, frontCtx.Err()))
 	}
 	if selector, ok := worker.artwork.(libraryArtworkEditionDefaultSelector); ok {

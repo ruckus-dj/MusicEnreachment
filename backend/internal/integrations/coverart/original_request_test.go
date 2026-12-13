@@ -119,7 +119,11 @@ func TestOriginalRequestIdentityAndRedirectRefunds(t *testing.T) {
 				}
 				return budgetResponse(req, http.StatusOK, ""), nil
 			})})
-			options := Options{ReserveOriginal: log.reserve}
+			var observed []CanonicalOriginal
+			options := Options{
+				ReserveOriginal:        log.reserve,
+				ObserveOriginalAttempt: func(original CanonicalOriginal) { observed = append(observed, original) },
+			}
 			if tc.reuse {
 				options.Reuse = func(context.Context, string, string) (bool, error) {
 					return true, nil
@@ -140,6 +144,75 @@ func TestOriginalRequestIdentityAndRedirectRefunds(t *testing.T) {
 			}
 			if !slices.Equal(log.events, tc.wantEvents) {
 				t.Fatalf("events %q, want %q", log.events, tc.wantEvents)
+			}
+			var want []CanonicalOriginal
+			if tc.wantProof != "" && !tc.reuse {
+				want = []CanonicalOriginal{{ReleaseMBID: testMBID, ID: tc.wantProof, MIME: "image/png"}}
+			}
+			if !slices.Equal(observed, want) {
+				t.Fatalf("observed originals = %+v, want %+v", observed, want)
+			}
+		})
+	}
+}
+
+func TestDeferOriginalRequiresExactGalleryRedirect(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		location    string
+		status      int
+		releaseMBID string
+		deferGET    bool
+	}{
+		{name: "exact", location: budgetCanonical, deferGET: true},
+		{name: "different MIME", location: budgetCanonical[:len(budgetCanonical)-3] + "jpg"},
+		{name: "different ID", location: budgetCanonical[:len(budgetCanonical)-7] + "789.png"},
+		{name: "different release witness", location: budgetCanonical, releaseMBID: "01010101-0101-4101-8101-010101010101"},
+		{name: "other release redirect", location: "https://archive.org/download/mbid-01010101-0101-4101-8101-010101010101/mbid-01010101-0101-4101-8101-010101010101-456.png"},
+		{name: "direct"},
+		{name: "unproven status", location: budgetCanonical, status: http.StatusFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := testMBID
+			if tc.releaseMBID != "" {
+				release = tc.releaseMBID
+			}
+			var log originalRequestLog
+			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				log.events = append(log.events, "wire")
+				if tc.location != "" && req.URL.Host == "coverartarchive.org" {
+					status := tc.status
+					if status == 0 {
+						status = http.StatusTemporaryRedirect
+					}
+					return budgetResponse(req, status, tc.location), nil
+				}
+				return budgetResponse(req, http.StatusOK, ""), nil
+			})})
+			options := Options{
+				ReserveOriginal: log.reserve,
+				DeferOriginal: func(original CanonicalOriginal) bool {
+					return original == (CanonicalOriginal{ReleaseMBID: release, ID: "456", MIME: "image/png"})
+				},
+				Resume: ResumeHooks{Load: func(context.Context, string, string) (Resume, bool, error) {
+					if tc.deferGET {
+						t.Error("loaded a checkpoint for a deferred original")
+					}
+					return Resume{}, false, nil
+				}},
+			}
+			result, err := client.DownloadImageWithOptions(t.Context(), testMBID, "456", io.Discard, options)
+			if !tc.deferGET {
+				if errors.Is(err, ErrOriginalDeferred) || result.OriginalRequest == nil {
+					t.Fatalf("did not dispatch original: result=%+v err=%v events=%v", result, err, log.events)
+				}
+				return
+			}
+			if !errors.Is(err, ErrOriginalDeferred) || result.Found || result.Reused || result.OriginalRequest != nil {
+				t.Fatalf("defer must not report a cache hit, absence, or debit: result=%+v err=%v", result, err)
+			}
+			if want := []string{"reserve:456", "wire", "refund:456"}; !slices.Equal(log.events, want) {
+				t.Fatalf("events = %v, want %v", log.events, want)
 			}
 		})
 	}
@@ -310,30 +383,44 @@ func TestOriginalRequestDeniedOrCancelledAfterAdmission(t *testing.T) {
 		wantErr    error
 		wantEvents []string
 	}{
-		{name: "denied", refuse: true, wantErr: denied},
-		{name: "cancelled after reserving", wantErr: context.Canceled, wantEvents: []string{"reserve:", "refund:"}},
+		{name: "denied", refuse: true, wantErr: denied, wantEvents: []string{"reserve:", "refund:"}},
+		{name: "cancelled after reserving", wantErr: context.Canceled,
+			wantEvents: []string{"reserve:", "refund:", "reserve:456", "refund:456"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var log originalRequestLog
-			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(*http.Request) (*http.Response, error) {
-				t.Fatal("unexpected dispatch")
+			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "coverartarchive.org" {
+					return budgetResponse(req, http.StatusTemporaryRedirect, budgetCanonical), nil
+				}
+				t.Fatal("unexpected original dispatch")
 				return nil, nil
 			})})
+			var loaded bool
 			result, err := client.DownloadFrontWithOptions(ctx, testMBID, io.Discard, Options{
 				ReserveOriginal: func(ctx context.Context, id string) (OriginalRequest, error) {
 					if busy, _, _ := RequestPoolUsage(); busy != 1 {
 						t.Fatalf("reservation outside admitted slot: busy=%d", busy)
 					}
-					if tc.refuse {
-						return nil, denied
+					if id != "" {
+						if tc.refuse {
+							return nil, denied
+						}
+						cancel()
 					}
-					cancel()
 					return log.reserve(ctx, id)
 				},
+				ObserveOriginalAttempt: func(original CanonicalOriginal) {
+					t.Errorf("undispatched original was reported: %+v", original)
+				},
+				Resume: ResumeHooks{Load: func(context.Context, string, string) (Resume, bool, error) {
+					loaded = true
+					return savedTestResume("456", "image/png", "loaded", 700), true, nil
+				}},
 			})
-			if !errors.Is(err, tc.wantErr) || result.OriginalRequest != nil || !slices.Equal(log.events, tc.wantEvents) {
+			if !loaded || !errors.Is(err, tc.wantErr) || result.OriginalRequest != nil || !slices.Equal(log.events, tc.wantEvents) {
 				t.Fatalf("result=%+v events=%q err=%v", result, log.events, err)
 			}
 		})
@@ -440,6 +527,45 @@ func TestOriginalRequestRefundsNativeDialFailure(t *testing.T) {
 				t.Fatalf("wrong terminal reservation: %v", result.OriginalRequest)
 			}
 		})
+	}
+}
+
+func TestCanonicalOriginalNotObservedWhenNativeDialCannotSend(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", budgetCanonical)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	dialer := &net.Dialer{}
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == server.Listener.Addr().String() {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		return nil, errors.New("original dial failed without sending")
+	}}
+	client, err := newClientWithEndpoint(&http.Client{Transport: transport}, server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even an uncertain refund keeps a claim without making it evidence of dispatch.
+	refundErr := errors.New("original refund acknowledgment lost")
+	var log originalRequestLog
+	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, io.Discard, Options{
+		ReserveOriginal: func(ctx context.Context, id string) (OriginalRequest, error) {
+			if id == "456" {
+				log.refundErr = refundErr
+			}
+			return log.reserve(ctx, id)
+		},
+		ObserveOriginalAttempt: func(original CanonicalOriginal) {
+			t.Errorf("undispatched original was reported: %+v", original)
+		},
+	})
+	if !errors.Is(err, refundErr) || result.OriginalRequest != log.last {
+		t.Fatalf("result=%+v events=%v err=%v", result, log.events, err)
+	}
+	if want := []string{"reserve:", "refund:", "reserve:456", "refund:456"}; !slices.Equal(log.events, want) {
+		t.Fatalf("events = %v, want %v", log.events, want)
 	}
 }
 

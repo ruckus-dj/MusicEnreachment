@@ -110,6 +110,17 @@ type ResumeHooks struct {
 	Load func(context.Context, string, string) (Resume, bool, error)
 }
 
+// CanonicalOriginal is the identity proved by an exact CAA endpoint redirect.
+type CanonicalOriginal struct {
+	ReleaseMBID string
+	ID          string
+	MIME        string
+}
+
+// ErrOriginalDeferred is neither an absence nor a cache hit: the caller chose
+// not to send the original GET after the endpoint proved its identity.
+var ErrOriginalDeferred = errors.New("cover art original deferred after canonical redirect")
+
 // Options carries optional cache, resume and request-budget behavior.
 type Options struct {
 	Reuse  func(context.Context, string, string) (bool, error)
@@ -119,6 +130,12 @@ type Options struct {
 	// (empty when unproven). Only a non-nil reservation and nil error authorize
 	// dispatch.
 	ReserveOriginal func(ctx context.Context, originalID string) (OriginalRequest, error)
+	// ObserveOriginalAttempt reports a body-capable, budgeted exchange that
+	// retained proof, even if it timed out or only produced partial bytes.
+	ObserveOriginalAttempt func(CanonicalOriginal)
+	// DeferOriginal can stop at the canonical redirect, before loading a
+	// checkpoint or requesting the original. Cache reuse takes precedence.
+	DeferOriginal func(CanonicalOriginal) bool
 }
 
 // OriginalRequest is a provisional debit for one provider exchange. Refund
@@ -411,11 +428,21 @@ func (c *Client) downloadAttempt(
 		defer func() { result.OriginalRequest = budget.pending }()
 	}
 	var originalID, originalMIME string
-	var reused bool
+	var reused, deferred bool
+	var mimeContradicted bool
 	var reuseErr, resumeErr error
 	var resume *Resume
 	var witness ResumeWitness
-	defer func() { result.Witness = witness }()
+	canonical := func() CanonicalOriginal {
+		return CanonicalOriginal{ReleaseMBID: mbid, ID: originalID, MIME: originalMIME}
+	}
+	defer func() {
+		result.Witness = witness
+		proven := originalID != "" && !mimeContradicted
+		if options.ObserveOriginalAttempt != nil && proven && budget != nil && budget.bodyCapable {
+			options.ObserveOriginalAttempt(canonical())
+		}
+	}()
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		redirectErr := c.httpClient.CheckRedirect(next, via)
 		// Only the first response to the exact CAA endpoint can establish
@@ -463,6 +490,10 @@ func (c *Client) downloadAttempt(
 				return http.ErrUseLastResponse
 			}
 		}
+		if options.DeferOriginal != nil && options.DeferOriginal(canonical()) {
+			deferred = true
+			return http.ErrUseLastResponse
+		}
 		if options.Resume.Load != nil {
 			loaded, found, err := options.Resume.Load(ctx, id, mime)
 			if err != nil {
@@ -500,6 +531,9 @@ func (c *Client) downloadAttempt(
 		return Result{}, errors.New("cover art request failed")
 	}
 	defer func() { _ = response.Body.Close() }()
+	if originalID != "" && (response.StatusCode == http.StatusOK || response.StatusCode == http.StatusPartialContent) {
+		mimeContradicted = responseMIME(response) != originalMIME
+	}
 	if resumeErr != nil {
 		return Result{}, fmt.Errorf("load cover art resume: %w", resumeErr)
 	}
@@ -508,6 +542,9 @@ func (c *Client) downloadAttempt(
 	}
 	if reused {
 		return Result{Found: true, OriginalID: originalID, MIME: originalMIME, Reused: true}, nil
+	}
+	if deferred {
+		return Result{}, ErrOriginalDeferred
 	}
 	if response.StatusCode == http.StatusNotFound {
 		if !definitiveNotFound(request, response) {

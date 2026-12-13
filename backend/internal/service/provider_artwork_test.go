@@ -11,14 +11,18 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 type artworkDeadlineStore struct {
@@ -1376,5 +1380,98 @@ func TestProviderArtworkEnsureFrontCoalescesConcurrentAttempts(t *testing.T) {
 	}
 	if saved := store.savedFront(); len(saved) != 1 {
 		t.Fatalf("concurrent saved fronts = %v, want one", saved)
+	}
+}
+
+type galleryFlightTransport func(*http.Request) (*http.Response, error)
+
+func (transport galleryFlightTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
+func TestProviderArtworkGalleryFlightSharesOnlySubstantiveFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		siblingFails bool
+	}{
+		{name: "deferral only"},
+		{name: "deferral and sibling failure", siblingFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mbid := uuid.NewString()
+				endpoint := "/release/" + mbid
+				canonical := "https://archive.org/download/mbid-" + mbid + "/mbid-" + mbid + "-1.png"
+				png := providerArtworkPNG(t, color.White)
+				listing := `{"images":[{"id":1}]}`
+				if tc.siblingFails {
+					listing = `{"images":[{"id":1},{"id":2}]}`
+				}
+				var duplicateProbes, duplicateBodies, siblingGETs int
+				unblock := make(chan struct{})
+				transport := galleryFlightTransport(func(req *http.Request) (*http.Response, error) {
+					resp := &http.Response{Request: req, Header: make(http.Header), StatusCode: http.StatusOK, Body: http.NoBody}
+					switch {
+					case req.URL.String() == canonical:
+						duplicateBodies++
+						resp.Header.Set("Content-Type", "image/png")
+						resp.Body = io.NopCloser(bytes.NewReader(png))
+					case req.URL.Host == "coverartarchive.org" && req.URL.Path == endpoint:
+						resp.Header.Set("Content-Type", "application/json")
+						resp.Body = io.NopCloser(strings.NewReader(listing))
+					case req.URL.Host == "coverartarchive.org" && req.URL.Path == endpoint+"/1":
+						duplicateProbes++
+						if !tc.siblingFails && duplicateProbes == 1 {
+							<-unblock
+						}
+						resp.StatusCode = http.StatusTemporaryRedirect
+						resp.Header.Set("Location", canonical)
+					case req.URL.Host == "coverartarchive.org" && req.URL.Path == endpoint+"/2":
+						siblingGETs++
+						<-unblock
+						resp.StatusCode = http.StatusBadGateway
+					default:
+						t.Errorf("unexpected artwork request: %s", req.URL)
+						resp.StatusCode = http.StatusNotFound
+					}
+					return resp, nil
+				})
+				store := newProviderArtworkStoreFixture()
+				store.eligible[mbid] = true
+				provider := newProviderArtwork(store, coverart.NewClient(&http.Client{Transport: transport}))
+				attempts := EditionArtworkFrontAttempts{originals: []coverart.CanonicalOriginal{
+					{ReleaseMBID: mbid, ID: "1", MIME: "image/png"},
+				}}
+				first, second := make(chan error, 1), make(chan error, 1)
+				go func() { first <- provider.EnsureEditionGallery(t.Context(), mbid, attempts) }()
+				synctest.Wait()
+				go func() { second <- provider.EnsureGallery(t.Context(), mbid) }()
+				synctest.Wait()
+				if len(second) != 0 {
+					t.Error("second delivery did not wait for the in-flight gallery")
+				}
+				close(unblock)
+
+				leaderErr, waiterErr := <-first, <-second
+				if !errors.Is(leaderErr, coverart.ErrOriginalDeferred) {
+					t.Errorf("first delivery lost its deferral: %v", leaderErr)
+				}
+				if tc.siblingFails {
+					for _, err := range []error{leaderErr, waiterErr} {
+						status, ok := errors.AsType[provideractivity.HTTPStatusError](err)
+						if !ok || status.Status != http.StatusBadGateway {
+							t.Errorf("delivery lost the sibling failure: %v", err)
+						}
+					}
+					if siblingGETs != 1 || duplicateProbes != 1 || duplicateBodies != 0 {
+						t.Errorf("waiter replayed the gallery: sibling GETs=%d, duplicate probes=%d, duplicate bodies=%d",
+							siblingGETs, duplicateProbes, duplicateBodies)
+					}
+				} else if waiterErr != nil || duplicateProbes != 2 || duplicateBodies != 1 {
+					t.Errorf("waiter did not complete its own gallery: err=%v, duplicate probes=%d, bodies=%d",
+						waiterErr, duplicateProbes, duplicateBodies)
+				}
+			})
+		})
 	}
 }
