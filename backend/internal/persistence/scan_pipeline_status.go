@@ -40,9 +40,18 @@ type ScanPipelineLyricsFailure struct {
 const maxScanPipelineLyricsFailures = 10
 const maxScanPipelinePublicationManualFailures = 10
 
+type ScanPipelineCompletionState string
+
+const (
+	ScanPipelineCompletionPending  ScanPipelineCompletionState = "pending"
+	ScanPipelineCompletionBlocked  ScanPipelineCompletionState = "blocked"
+	ScanPipelineCompletionUnproven ScanPipelineCompletionState = "unproven"
+	ScanPipelineCompletionComplete ScanPipelineCompletionState = "complete"
+)
+
 // ScanPipelineStatus reports automatic work for one scan attempt, rather than
-// everything currently queued on its source root. FinishedAt is immutable once
-// observed and excludes waits for manual review.
+// everything currently queued on its source root. ScanFinishedAt is the
+// enumeration receipt; FinishedAt requires separate automatic settlement.
 type ScanPipelineStatus struct {
 	ScanPipelineAnalysisStatus
 	Matching                 ScanPipelineStageStatus
@@ -54,6 +63,11 @@ type ScanPipelineStatus struct {
 	ManualFailures           []ScanPipelinePublicationManualFailure `json:",omitempty"`
 	ManualFailuresTruncated  bool                                   `json:",omitempty"`
 	FinishedAt               *time.Time
+	LastNewPublicationAt     *time.Time                  `json:",omitempty"`
+	CompletionState          ScanPipelineCompletionState `json:",omitempty"`
+	// Frozen reports the presence of a durable ledger, even if a legacy
+	// ledger's automatic finish could not be corroborated.
+	Frozen bool `json:"-"`
 }
 
 // ReadScanPipelineStatus reads a consistent snapshot and freezes the first
@@ -83,6 +97,12 @@ func (repository *SourceInventoryRepository) readScanPipelineStatus(ctx context.
 }
 
 func readScanPipelineStatusTx(ctx context.Context, tx bun.Tx, scanID uuid.UUID, attempt int, freeze bool) (ScanPipelineStatus, error) {
+	return readScanPipelineStatusWithWorkload(ctx, tx, scanID, attempt, freeze, nil)
+}
+
+func readScanPipelineStatusWithWorkload(
+	ctx context.Context, tx bun.Tx, scanID uuid.UUID, attempt int, freeze bool, workload *scanPipelineWorkloadEvidence,
+) (ScanPipelineStatus, error) {
 	var status ScanPipelineStatus
 	var stored sql.NullString
 	if err := tx.NewRaw(`SELECT result::text FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=?`,
@@ -90,15 +110,47 @@ func readScanPipelineStatusTx(ctx context.Context, tx bun.Tx, scanID uuid.UUID, 
 		return status, err
 	}
 	if stored.Valid {
-		err := json.Unmarshal([]byte(stored.String), &status)
-		return status, err
+		if err := json.Unmarshal([]byte(stored.String), &status); err != nil {
+			return status, err
+		}
+		status.Frozen = true
+		if status.CompletionState == ScanPipelineCompletionComplete && status.FinishedAt != nil {
+			return status, nil
+		}
 	}
-	var err error
-	status.ScanPipelineAnalysisStatus, err = readScanPipelineAnalysisStatus(ctx, tx, scanID, attempt)
+	analysis, err := readScanPipelineAnalysisStatus(ctx, tx, scanID, attempt)
 	if err != nil {
 		return status, err
 	}
 	next, err := readScanPipelineSuccessors(ctx, tx, scanID, attempt)
+	if err != nil {
+		return status, err
+	}
+	if workload == nil {
+		evidence, err := readScanPipelineSettlementWorkload(ctx, tx, scanID, attempt)
+		if err != nil {
+			return status, err
+		}
+		workload = &evidence
+	}
+	state := scanPipelineCompletion(analysis, next, *workload)
+	if status.Frozen {
+		// Old ledgers froze without checking blocked and unattributable scope.
+		// Keep their bytes and counts, but require independent evidence for
+		// their original completion time; never replace it with a later one.
+		if state == ScanPipelineCompletionComplete &&
+			(status.FinishedAt == nil || next.LastSettlement.After(*status.FinishedAt)) {
+			state = ScanPipelineCompletionUnproven
+		}
+		status.CompletionState = state
+		if state != ScanPipelineCompletionComplete {
+			status.FinishedAt = nil
+		}
+		return status, nil
+	}
+	status.ScanPipelineAnalysisStatus = analysis
+	status.CompletionState = state
+	status.LastNewPublicationAt, err = readScanPipelinePublicationResultTx(ctx, tx, scanID, attempt)
 	if err != nil {
 		return status, err
 	}
@@ -119,13 +171,15 @@ func readScanPipelineStatusTx(ctx context.Context, tx bun.Tx, scanID uuid.UUID, 
 		status.ManualFailures = status.ManualFailures[:maxScanPipelinePublicationManualFailures]
 		status.ManualFailuresTruncated = true
 	}
-	// Unmapped automatic work does not contribute to the displayed position
-	// count, but it can still affect settlement.
-	if status.ScanFinishedAt == nil || status.GroupingPending || status.Pending != 0 ||
-		status.ActiveAnalysisOperations != 0 || status.Matching.Pending != 0 || next.PublicationWorkPending {
+	if state != ScanPipelineCompletionComplete {
 		return status, nil
 	}
 	status.FinishedAt = next.LastSettlement
+	// A publish operation can use its transaction's start time as its finish;
+	// actual generation settlement cannot precede the durable receipt.
+	if status.LastNewPublicationAt != nil && status.LastNewPublicationAt.After(*status.FinishedAt) {
+		status.FinishedAt = status.LastNewPublicationAt
+	}
 	if !freeze {
 		return status, nil
 	}
@@ -133,9 +187,53 @@ func readScanPipelineStatusTx(ctx context.Context, tx bun.Tx, scanID uuid.UUID, 
 	if err != nil {
 		return status, err
 	}
-	_, err = tx.NewRaw(`UPDATE scan_pipeline_run SET result=?::jsonb WHERE scan_operation_id=? AND scan_attempt=? AND result IS NULL`,
+	updated, err := tx.NewRaw(`UPDATE scan_pipeline_run SET result=?::jsonb WHERE scan_operation_id=? AND scan_attempt=? AND result IS NULL`,
 		string(result), scanID, attempt).Exec(ctx)
+	if err != nil {
+		return status, err
+	}
+	rows, err := updated.RowsAffected()
+	status.Frozen = rows == 1
 	return status, err
+}
+
+func readScanPipelineSettlementWorkload(ctx context.Context, tx bun.Tx, scanID uuid.UUID, attempt int) (scanPipelineWorkloadEvidence, error) {
+	var asOf time.Time
+	if err := tx.NewRaw("SELECT statement_timestamp()").Scan(ctx, &asOf); err != nil {
+		return scanPipelineWorkloadEvidence{}, fmt.Errorf("read scan pipeline settlement clock: %w", err)
+	}
+	// Settlement is independent of historical-only error projections. Read
+	// the same exact workload facts without deriving those error counters.
+	return readScanPipelineWorkload(ctx, tx, scanID, attempt, asOf, ScanPipelineCurrentErrors{})
+}
+
+func scanPipelineCompletion(analysis ScanPipelineAnalysisStatus, next scanPipelineSuccessorStatus, workload scanPipelineWorkloadEvidence) ScanPipelineCompletionState {
+	for _, stage := range workload.stages {
+		if stage.Blocked != 0 {
+			return ScanPipelineCompletionBlocked
+		}
+	}
+	// Unknown automatic obligations can be omitted from the workload
+	// entirely. An older scan's enumeration and historical analysis errors
+	// without evidence of an ongoing retry have independent receipts.
+	if workload.automaticScopeUnknown {
+		return ScanPipelineCompletionUnproven
+	}
+	for _, stage := range workload.stages {
+		if stage.Active != 0 || stage.Ready != 0 || stage.WaitingDependency != 0 || stage.Delayed != 0 {
+			return ScanPipelineCompletionPending
+		}
+	}
+	// Unmapped automatic work does not contribute to the displayed position
+	// count, but still requires a terminal receipt before settlement.
+	if analysis.ScanFinishedAt == nil || analysis.GroupingPending || analysis.Pending != 0 ||
+		analysis.ActiveAnalysisOperations != 0 || next.MatchingPending != 0 || next.PublicationWorkPending {
+		return ScanPipelineCompletionPending
+	}
+	if next.LastSettlement == nil {
+		return ScanPipelineCompletionUnproven
+	}
+	return ScanPipelineCompletionComplete
 }
 
 type scanPipelineSuccessorStatus struct {

@@ -90,11 +90,6 @@ func (repository *SourceInventoryRepository) ReadScanPipelineAttemptSnapshot(
 		if _, err := tx.NewRaw("SET LOCAL jit = off").Exec(ctx); err != nil {
 			return fmt.Errorf("disable jit for scan pipeline snapshot: %w", err)
 		}
-		var err error
-		snapshot.Status, err = readScanPipelineStatusTx(ctx, tx, scanID, attempt, false)
-		if err != nil {
-			return err
-		}
 		rows, err := readScanPipelineCurrentErrorsTx(ctx, tx, []PipelineScanRunRef{{ScanID: scanID, Attempt: attempt}})
 		if err != nil {
 			return err
@@ -103,7 +98,12 @@ func (repository *SourceInventoryRepository) ReadScanPipelineAttemptSnapshot(
 			return sql.ErrNoRows
 		}
 		snapshot.CurrentErrors = rows[0]
-		snapshot.Workload, err = readScanPipelineWorkload(ctx, tx, scanID, attempt, snapshot.AsOf, snapshot.CurrentErrors)
+		workload, err := readScanPipelineWorkload(ctx, tx, scanID, attempt, snapshot.AsOf, snapshot.CurrentErrors)
+		if err != nil {
+			return err
+		}
+		snapshot.Workload = workload.stages
+		snapshot.Status, err = readScanPipelineStatusWithWorkload(ctx, tx, scanID, attempt, false, &workload)
 		if err != nil {
 			return err
 		}

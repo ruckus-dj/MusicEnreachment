@@ -222,6 +222,97 @@ func TestOperationsPipelineReportsMeasuredStageWorkload(t *testing.T) {
 	}
 }
 
+func TestOperationsPipelinePreservesOutcomeAcrossRestartAndRefreshesUnresolvedWork(t *testing.T) {
+	t.Parallel()
+	scanID := uuid.New()
+	completed := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
+	generated := completed.Add(-time.Hour)
+	one, zero := 1, 0
+	runs := &apiExactPipelineRuns{
+		apiPipelineRuns: apiPipelineRuns{refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}}},
+		snapshot: persistence.ScanPipelineAttemptSnapshot{
+			Status: persistence.ScanPipelineStatus{
+				FinishedAt: &completed, CompletionState: persistence.ScanPipelineCompletionComplete, Frozen: true,
+				LastNewPublicationAt: &generated,
+				Publication:          persistence.ScanPipelineStageStatus{TerminalErrors: 2, ManualRequired: 3},
+			},
+			CurrentErrors: persistence.ScanPipelineCurrentErrors{Publication: &one},
+		},
+	}
+	start := func() http.Handler {
+		pipeline := service.NewOperationsPipeline(&apiPipelineQueues{}, runs, apiPipelineLimits{}, nil)
+		router := chi.NewRouter()
+		api.RegisterAll(api.New(router), api.Dependencies{OperationsPipeline: pipeline})
+		return router
+	}
+	read := func(router http.Handler) (api.OperationsPipelineRun, string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/operations/pipeline", nil))
+		var out api.OperationsPipelineBody
+		if err := json.Unmarshal(response.Body.Bytes(), &out); response.Code != http.StatusOK || err != nil {
+			t.Fatalf("pipeline status = %d, decode: %v, body = %s", response.Code, err, response.Body)
+		}
+		if len(out.Runs) != 1 || out.Runs[0].ScanID != scanID || len(out.Runs[0].Stages) != 5 {
+			t.Fatalf("unexpected snapshot: %+v", out)
+		}
+		return out.Runs[0], response.Body.String()
+	}
+
+	router := start()
+	before, body := read(router)
+	publication := before.Stages[4]
+	if publication.CurrentErrors == nil || *publication.CurrentErrors != one ||
+		publication.CurrentManual != nil || strings.Contains(body, `"current_manual":`) {
+		t.Fatalf("expected known errors but unknown manual count: %s", body)
+	}
+
+	runs.snapshot.CurrentErrors.Publication = &zero
+	runs.snapshot.CurrentErrors.PublicationManual = &one
+	runs.snapshot.CurrentErrors.MatchingManual = &zero
+	refreshed, refreshedJSON := read(router)
+	restarted, restartedJSON := read(start())
+	if refreshedJSON != restartedJSON || !reflect.DeepEqual(refreshed, restarted) {
+		t.Fatalf("restart changed same-fixture snapshot: before %s after %s", refreshedJSON, restartedJSON)
+	}
+	for _, row := range []api.OperationsPipelineRun{before, restarted} {
+		if row.FinishedAt == nil || !row.FinishedAt.Equal(completed) ||
+			row.AutomaticCompletedAt == nil || !row.AutomaticCompletedAt.Equal(completed) ||
+			row.LastOutputGeneratedAt == nil || !row.LastOutputGeneratedAt.Equal(generated) {
+			t.Fatalf("completion and generation times must be independent: %+v", row)
+		}
+	}
+	publication = restarted.Stages[4]
+	matching := restarted.Stages[3]
+	if publication.Errors != 2 || publication.Manual != 3 ||
+		publication.CurrentErrors == nil || *publication.CurrentErrors != zero ||
+		publication.CurrentManual == nil || *publication.CurrentManual != one ||
+		matching.CurrentManual == nil || *matching.CurrentManual != zero {
+		t.Fatalf("historical outcome and current unresolved counts must be independent: %s", restartedJSON)
+	}
+
+	runs.refs[0].Attempt++
+	runs.snapshot = persistence.ScanPipelineAttemptSnapshot{
+		Status: persistence.ScanPipelineStatus{
+			FinishedAt: &completed, CompletionState: persistence.ScanPipelineCompletionComplete, Frozen: true,
+		},
+	}
+	next, withoutReceipt := read(router)
+	if next.Attempt != 2 || next.AutomaticCompletedAt == nil || strings.Contains(withoutReceipt, `"last_output_generated_at":`) {
+		t.Fatalf("completion without a receipt must not imply new output: %s", withoutReceipt)
+	}
+
+	runs.refs[0].Attempt++
+	runs.snapshot.Status = persistence.ScanPipelineStatus{
+		FinishedAt: &completed, CompletionState: persistence.ScanPipelineCompletionUnproven, Frozen: true,
+	}
+	legacy, unconfirmed := read(router)
+	if legacy.FinishedAt == nil || !legacy.FinishedAt.Equal(completed) ||
+		strings.Contains(unconfirmed, `"automatic_completed_at":`) {
+		t.Fatalf("legacy finish must not be presented as confirmed automatic completion: %s", unconfirmed)
+	}
+}
+
 func TestOperationsPipelineReportsExactStageRetryWithoutChangingDetachedJobID(t *testing.T) {
 	t.Parallel()
 	const jobID = 9007199254740993
@@ -398,6 +489,10 @@ func TestGetOperationsPipelineReturnsTheBoundedSnapshot(t *testing.T) {
 	if len(body.Runs) != 1 || body.Runs[0].ScanID != scanID || body.Runs[0].Target != "/music" ||
 		body.Runs[0].FinishedAt == nil || len(body.Runs[0].Stages) != 5 {
 		t.Fatalf("runs = %#v", body.Runs)
+	}
+	if strings.Contains(response.Body.String(), `"automatic_completed_at":`) ||
+		strings.Contains(response.Body.String(), `"last_output_generated_at":`) {
+		t.Fatalf("legacy finish without proof must not imply automatic completion or new output: %s", response.Body)
 	}
 	if body.Runs[0].Stages[0].Name != "scan" || body.Runs[0].Stages[0].Pending != 0 ||
 		body.Runs[0].Stages[1].Name != "analysis" || body.Runs[0].Stages[1].Errors != 1 ||

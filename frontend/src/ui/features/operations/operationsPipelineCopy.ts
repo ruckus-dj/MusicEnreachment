@@ -11,18 +11,9 @@ const numberFormats = {
   en: new Intl.NumberFormat("en"),
   ru: new Intl.NumberFormat("ru"),
 };
-const russianPlurals = new Intl.PluralRules("ru");
 
 function formatNumber(locale: Locale, value: number) {
   return numberFormats[locale].format(value);
-}
-
-function russianErrors(count: number) {
-  const formatted = formatNumber("ru", count);
-  const category = russianPlurals.select(count);
-  if (category === "one") return `${formatted} ошибка`;
-  if (category === "few") return `${formatted} ошибки`;
-  return `${formatted} ошибок`;
 }
 
 /**
@@ -43,7 +34,7 @@ interface OperationsPipelineCopy {
   subprocessesHelp: string;
   runsHeading: string;
   runsEmpty: string;
-  runInProgress: string;
+  runUnconfirmed: string;
   noStages: string;
   poolBusy: (busy: number, limit: number) => string;
   poolReady: (ready: number) => string;
@@ -57,7 +48,8 @@ interface OperationsPipelineCopy {
   runAttempt: (attempt: number) => string;
   riverAttempt: (attempt: number) => string;
   runScanId: (id: string) => string;
-  runFinished: (time: string) => string;
+  runAutomaticCompleted: string;
+  runLastOutputGenerated: string;
   stageRecordedPending: (count: number) => string;
   stageWorkloadUnknown: string;
   stageWorkloadPartial: string;
@@ -77,9 +69,12 @@ interface OperationsPipelineCopy {
     operationId: string;
     reason: string;
   };
-  stageErrors: (count: number) => string;
-  stageIssues: (count: number) => string;
-  stageManual: (count: number) => string;
+  stageRecordedErrors: (count: number) => string;
+  stageUnresolvedErrors: (count: number) => string;
+  stageUnresolvedErrorsUnknown: string;
+  stageManualDecisions: (count: number) => string;
+  stageManualDecisionsUnknown: string;
+  stageHistoricalManual: (count: number) => string;
   artworkUnavailable: string;
   openRelease: (id: string) => string;
   artworkNextStep: string;
@@ -87,9 +82,10 @@ interface OperationsPipelineCopy {
   lyricsUnavailable: string;
   lyricsNextStep: string;
   lyricsFailuresTruncated: string;
-  manualSourceNextStep: string;
-  manualLyricsNextStep: string;
-  openPosition: (id: string) => string;
+  manualFailureHistory: string;
+  manualSourceRecorded: string;
+  manualLyricsRecorded: string;
+  manualFailureTrack: (id: string) => string;
   manualFailuresTruncated: string;
 }
 
@@ -105,7 +101,7 @@ export const operationsPipelineCopy = {
     subprocessesHelp: "Shared limit for ffmpeg, ffprobe and fpcalc.",
     runsHeading: "Scan runs",
     runsEmpty: "No scan runs to report.",
-    runInProgress: "In progress",
+    runUnconfirmed: "Automatic completion not confirmed",
     noStages: "No stage details.",
     poolBusy: (busy, limit) =>
       busy > limit
@@ -133,7 +129,8 @@ export const operationsPipelineCopy = {
     runAttempt: (attempt) => `Attempt ${formatNumber("en", attempt)}`,
     riverAttempt: (attempt) => `River attempt ${formatNumber("en", attempt)}`,
     runScanId: (id) => `Scan ${id}`,
-    runFinished: (time) => `Finished ${time}`,
+    runAutomaticCompleted: "Automatic processing finished",
+    runLastOutputGenerated: "Last confirmed new file generation",
     stageRecordedPending: (count) =>
       `Recorded pending: ${formatNumber("en", count)}`,
     stageWorkloadUnknown: "Current workload unknown",
@@ -162,10 +159,16 @@ export const operationsPipelineCopy = {
       operationId: "Operation ID",
       reason: "Retry reason",
     },
-    stageErrors: (count) =>
-      `${formatNumber("en", count)} ${count === 1 ? "error" : "errors"}`,
-    stageIssues: (count) => `Reported issues: ${formatNumber("en", count)}`,
-    stageManual: (count) => `${formatNumber("en", count)} manual`,
+    stageRecordedErrors: (count) =>
+      `Recorded errors: ${formatNumber("en", count)}`,
+    stageUnresolvedErrors: (count) =>
+      `Unresolved errors: ${formatNumber("en", count)}`,
+    stageUnresolvedErrorsUnknown: "Unresolved error count unknown",
+    stageManualDecisions: (count) =>
+      `Manual decisions needed: ${formatNumber("en", count)}`,
+    stageManualDecisionsUnknown: "Manual decision count unknown",
+    stageHistoricalManual: (count) =>
+      `Recorded manual decisions: ${formatNumber("en", count)}`,
     artworkUnavailable:
       "Automatic publication could not prepare the album cover.",
     openRelease: (id) => `Open release ${id}`,
@@ -176,12 +179,11 @@ export const operationsPipelineCopy = {
     lyricsNextStep:
       "Open the release, review the affected tracks’ lyrics, then publish manually.",
     lyricsFailuresTruncated: "Additional releases had lyrics failures.",
-    manualSourceNextStep:
-      "Choose a usable source and audio stream, or add another file, then publish the track manually.",
-    manualLyricsNextStep:
-      "Review the track’s lyrics, then publish it manually.",
-    openPosition: (id) => `Open track ${id}`,
-    manualFailuresTruncated: "Additional tracks need manual review.",
+    manualFailureHistory: "Recorded manual decisions (not current status)",
+    manualSourceRecorded: "A usable source or audio stream had to be selected.",
+    manualLyricsRecorded: "The lyrics needed review.",
+    manualFailureTrack: (id) => `Track ${id}`,
+    manualFailuresTruncated: "More tracks were recorded.",
   },
   ru: {
     title: "Фоновая обработка",
@@ -195,7 +197,7 @@ export const operationsPipelineCopy = {
     subprocessesHelp: "Общий лимит для ffmpeg, ffprobe и fpcalc.",
     runsHeading: "Прогоны сканирования",
     runsEmpty: "Прогонов сканирования для отображения нет.",
-    runInProgress: "Выполняется",
+    runUnconfirmed: "Завершение автоматической обработки не подтверждено",
     noStages: "Нет данных об этапах.",
     poolBusy: (busy, limit) =>
       busy > limit
@@ -223,7 +225,9 @@ export const operationsPipelineCopy = {
     runAttempt: (attempt) => `Попытка ${formatNumber("ru", attempt)}`,
     riverAttempt: (attempt) => `Попытка River ${formatNumber("ru", attempt)}`,
     runScanId: (id) => `Прогон ${id}`,
-    runFinished: (time) => `Завершён ${time}`,
+    runAutomaticCompleted: "Автоматическая обработка завершена",
+    runLastOutputGenerated:
+      "Последняя подтверждённая запись нового поколения файлов",
     stageRecordedPending: (count) =>
       `В ожидании по журналу: ${formatNumber("ru", count)}`,
     stageWorkloadUnknown: "Текущая нагрузка неизвестна",
@@ -252,9 +256,16 @@ export const operationsPipelineCopy = {
       operationId: "ID операции",
       reason: "Причина повтора",
     },
-    stageErrors: russianErrors,
-    stageIssues: (count) => `Отмечено проблем: ${formatNumber("ru", count)}`,
-    stageManual: (count) => `${formatNumber("ru", count)} вручную`,
+    stageRecordedErrors: (count) =>
+      `Ошибок по журналу: ${formatNumber("ru", count)}`,
+    stageUnresolvedErrors: (count) =>
+      `Нерешённых ошибок: ${formatNumber("ru", count)}`,
+    stageUnresolvedErrorsUnknown: "Число нерешённых ошибок неизвестно",
+    stageManualDecisions: (count) =>
+      `Требуется ручных решений: ${formatNumber("ru", count)}`,
+    stageManualDecisionsUnknown: "Число ручных решений неизвестно",
+    stageHistoricalManual: (count) =>
+      `Ручных решений по журналу: ${formatNumber("ru", count)}`,
     artworkUnavailable:
       "Не удалось подготовить обложку альбома для автоматической публикации.",
     openRelease: (id) => `Открыть релиз ${id}`,
@@ -267,12 +278,12 @@ export const operationsPipelineCopy = {
       "Откройте релиз, проверьте тексты нужных треков и опубликуйте их вручную.",
     lyricsFailuresTruncated:
       "Не удалось загрузить тексты и для других релизов.",
-    manualSourceNextStep:
-      "Выберите пригодный исходник и аудиодорожку или добавьте другой файл. Затем опубликуйте трек вручную.",
-    manualLyricsNextStep:
-      "Проверьте текст трека, затем опубликуйте его вручную.",
-    openPosition: (id) => `Открыть трек ${id}`,
-    manualFailuresTruncated: "Другие треки тоже требуют ручной проверки.",
+    manualFailureHistory: "Ручные решения по журналу (не текущий статус)",
+    manualSourceRecorded:
+      "Требовалось выбрать пригодный исходник или аудиодорожку.",
+    manualLyricsRecorded: "Требовалось проверить текст трека.",
+    manualFailureTrack: (id) => `Трек ${id}`,
+    manualFailuresTruncated: "В журнале есть и другие треки.",
   },
 } as const satisfies Record<Locale, OperationsPipelineCopy>;
 

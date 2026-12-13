@@ -48,7 +48,7 @@ func (fixture *pipelineRunFixture) ReadScanPipelineStatusReadOnly(_ context.Cont
 	return fixture.statuses[scanID], nil
 }
 
-func TestOperationsPipelineReusesOnlyCompletedRunStatus(t *testing.T) {
+func TestOperationsPipelineDoesNotFreezeLegacyDerivedStatus(t *testing.T) {
 	completed, active := uuid.New(), uuid.New()
 	finished := time.Now()
 	runs := &pipelineRunFixture{
@@ -64,20 +64,14 @@ func TestOperationsPipelineReusesOnlyCompletedRunStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs.refs[0].Target = "updated name"
+	runs.statuses[completed] = persistence.ScanPipelineStatus{}
 	snapshot, err := pipeline.Read(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runs.readCount[completed] != 1 || runs.readCount[active] != 2 || snapshot.Runs[0].Target != "updated name" {
+	if runs.readCount[completed] != 2 || runs.readCount[active] != 2 ||
+		snapshot.Runs[0].Target != "updated name" || snapshot.Runs[0].FinishedAt != nil {
 		t.Fatalf("run reads = %v, runs = %+v", runs.readCount, snapshot.Runs)
-	}
-	// A retry is a distinct scan run even when its operation ID is reused.
-	runs.refs[0].Attempt = 2
-	if _, err := pipeline.Read(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if runs.readCount[completed] != 2 {
-		t.Fatalf("retry reused terminal status of a different attempt: %v", runs.readCount)
 	}
 }
 
@@ -134,7 +128,7 @@ func TestOperationsPipelineRefreshesCurrentErrorsWithoutRewritingHistory(t *test
 		t.Fatal(err)
 	}
 	active = after.Runs[1].Stages[4]
-	if runs.reads != 2 || runs.readCount[scanID] != 2 || active.CurrentErrors == nil || *active.CurrentErrors != 0 ||
+	if runs.reads != 2 || runs.readCount[scanID] != 4 || active.CurrentErrors == nil || *active.CurrentErrors != 0 ||
 		len(active.CurrentArtworkFailures) != 0 || active.Errors != 1 ||
 		!reflect.DeepEqual(active.ArtworkFailures, []persistence.ScanPipelineArtworkFailure{detail}) ||
 		!after.Runs[1].FinishedAt.Equal(finished) {
@@ -163,6 +157,7 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *t
 	first := pipelineRunKey{scanID: scanID, attempt: 1}
 	second := pipelineRunKey{scanID: scanID, attempt: 2}
 	finished := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+	generated := finished.Add(-time.Hour)
 	one, zero := 1, 0
 	partial := persistence.ScanPipelineWorkload{Active: 1, WaitingDependency: 2, Delayed: 3, Partial: true}
 	retry := persistence.ScanPipelineRetrySummary{
@@ -179,11 +174,15 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *t
 		},
 		snapshots: map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot{
 			first: {
-				Status: persistence.ScanPipelineStatus{FinishedAt: &finished},
+				Status: persistence.ScanPipelineStatus{
+					FinishedAt: &finished, CompletionState: persistence.ScanPipelineCompletionComplete,
+					LastNewPublicationAt: &generated,
+				},
 			},
 			second: {
 				Status: persistence.ScanPipelineStatus{
-					FinishedAt: &finished, Matching: persistence.ScanPipelineStageStatus{TerminalErrors: 3},
+					FinishedAt: &finished, CompletionState: persistence.ScanPipelineCompletionComplete, Frozen: true,
+					Matching: persistence.ScanPipelineStageStatus{TerminalErrors: 3},
 				},
 				CurrentErrors: persistence.ScanPipelineCurrentErrors{Matching: &one},
 				Workload:      map[string]persistence.ScanPipelineWorkload{"matching": partial},
@@ -208,9 +207,17 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *t
 		t.Fatalf("exact attempt's live overlays missing: %+v", matching)
 	}
 
-	runs.snapshots[second] = persistence.ScanPipelineAttemptSnapshot{
-		CurrentErrors: persistence.ScanPipelineCurrentErrors{Matching: &zero},
-		Workload:      map[string]persistence.ScanPipelineWorkload{"matching": {}},
+	updated := runs.snapshots[second]
+	updated.CurrentErrors = persistence.ScanPipelineCurrentErrors{Matching: &zero}
+	updated.Workload = map[string]persistence.ScanPipelineWorkload{"matching": {}}
+	updated.Retries = nil
+	runs.snapshots[second] = updated
+	// Unlike the second attempt's durable history, the first attempt's
+	// derived finish can disappear when its state is re-evaluated.
+	runs.snapshots[first] = persistence.ScanPipelineAttemptSnapshot{
+		Status: persistence.ScanPipelineStatus{
+			CompletionState: persistence.ScanPipelineCompletionPending, LastNewPublicationAt: &generated,
+		},
 	}
 	after, err := pipeline.Read(t.Context())
 	if err != nil {
@@ -219,8 +226,15 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *t
 	matching = after.Runs[1].Stages[3]
 	if matching.Workload == nil || *matching.Workload != (persistence.ScanPipelineWorkload{}) ||
 		matching.CurrentErrors == nil || *matching.CurrentErrors != 0 || matching.Retry != nil || matching.Errors != 3 ||
-		after.Runs[1].FinishedAt == nil || !after.Runs[1].FinishedAt.Equal(finished) {
+		after.Runs[1].AutomaticCompletedAt == nil || !after.Runs[1].AutomaticCompletedAt.Equal(finished) {
 		t.Fatalf("live read did not refresh separately from completed history: %+v", after.Runs[1])
+	}
+	if before.Runs[0].AutomaticCompletedAt == nil || after.Runs[0].AutomaticCompletedAt != nil {
+		t.Fatalf("derived finish was frozen by the service: before=%+v after=%+v", before.Runs[0], after.Runs[0])
+	}
+	if after.Runs[0].LastOutputGeneratedAt == nil || !after.Runs[0].LastOutputGeneratedAt.Equal(generated) ||
+		after.Runs[1].LastOutputGeneratedAt != nil {
+		t.Fatalf("generation receipt must be independent of completion and keyed by attempt: %+v", after.Runs)
 	}
 	if !reflect.DeepEqual(runs.calls, []pipelineRunKey{first, second, first, second}) || runs.readOnly || runs.reads != 0 {
 		t.Fatalf("expected one combined read per attempt per request: calls %v, separate status %t, separate errors %d",

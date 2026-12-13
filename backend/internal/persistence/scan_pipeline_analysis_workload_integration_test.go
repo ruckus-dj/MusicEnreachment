@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"testing"
 	"time"
@@ -161,13 +162,67 @@ func TestScanPipelineAnalysisWorkloadSeparatesFailedReceiptFromRetry(t *testing.
 		t.Fatal(err)
 	}
 	exec(`UPDATE river_job SET state='completed',finalized_at=CURRENT_TIMESTAMP WHERE id=?`, *op.RiverJobID)
+
+	// Re-admit the step independently, leaving the old failed scan receipt
+	// attached to the original operation.
+	exec(`UPDATE source_analysis_step SET state='pending',safe_error=NULL,last_operation_id=NULL,input_snapshot=NULL
+		WHERE work_id=? AND step='sha256'`, f.work.ID)
+	unowned := f.batchOperation(t)
+	if err := f.admit(t, ctx, unowned); err != nil {
+		t.Fatal(err)
+	}
+	readLedger := func(t *testing.T) sql.NullString {
+		t.Helper()
+		var raw sql.NullString
+		if err := db.NewRaw(`SELECT result::text FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=?`,
+			run.ID, run.Attempt).Scan(ctx, &raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for _, state := range []string{"queued", "running"} {
+		if state == "running" {
+			claim(unowned, 1)
+		}
+		t.Run("unproven "+state+" retry", func(t *testing.T) {
+			check := func(status persistence.ScanPipelineStatus, err error) {
+				t.Helper()
+				if err != nil || status.CompletionState != persistence.ScanPipelineCompletionUnproven ||
+					status.FinishedAt != nil || status.Frozen || status.Failed != 1 || status.ScanFinishedAt == nil {
+					t.Fatalf("unproven retry status = %+v, %v", status, err)
+				}
+			}
+			snapshot, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, run.Attempt)
+			check(snapshot.Status, err)
+			if workload, ok := snapshot.Workload["analysis"]; ok {
+				t.Fatalf("unowned execution leaked into analysis counts: %+v", workload)
+			}
+			check(f.repository.ReadScanPipelineStatus(ctx, run.ID, run.Attempt))
+			if raw := readLedger(t); raw.Valid {
+				t.Fatalf("unproven retry froze result: %s", raw.String)
+			}
+		})
+	}
+	// Historical-only ambiguity is different: nothing is executing now.
+	if err := f.repository.SettleNormalizedSourceAnalysisDelivery(ctx, unowned.ID,
+		persistence.SourceAnalysisOperationDelivery{Attempt: unowned.Attempt, JobID: *unowned.RiverJobID},
+		"failed", "failed", "unowned failure"); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, run.Attempt)
+	if err != nil || terminal.Status.CompletionState != persistence.ScanPipelineCompletionComplete ||
+		terminal.Status.FinishedAt == nil || terminal.Status.Frozen || readLedger(t).Valid {
+		t.Fatalf("historical error should not hold the scan open: %+v, %v", terminal.Status, err)
+	}
 	frozen, err := f.repository.ReadScanPipelineStatus(ctx, run.ID, run.Attempt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if frozen.FinishedAt == nil || frozen.Failed != 1 {
+	frozenBytes := readLedger(t)
+	if frozen.FinishedAt == nil || frozen.Failed != 1 || !frozen.Frozen || !frozenBytes.Valid {
 		t.Fatalf("expected a frozen scan result with one analysis failure: %+v", frozen)
 	}
+	exec(`UPDATE source_analysis_step SET last_operation_id=? WHERE work_id=? AND step='sha256'`, op.ID, f.work.ID)
 	assertWorkload := func(want persistence.ScanPipelineWorkload, wantCurrentFailures int) {
 		t.Helper()
 		snapshot, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, run.Attempt)
@@ -232,6 +287,9 @@ func TestScanPipelineAnalysisWorkloadSeparatesFailedReceiptFromRetry(t *testing.
 		t.Fatal(err)
 	}
 	assertWorkload(persistence.ScanPipelineWorkload{}, 0)
+	if got := readLedger(t); got != frozenBytes {
+		t.Fatalf("later retry rewrote frozen result: got %s, want %s", got.String, frozenBytes.String)
+	}
 }
 
 func TestScanPipelineGroupingWorkloadRequiresExactPendingObligation(t *testing.T) {

@@ -46,8 +46,8 @@ type PipelineRunRepository interface {
 	ReadScanPipelineStatusReadOnly(context.Context, uuid.UUID, int) (persistence.ScanPipelineStatus, error)
 }
 
-// PipelineCurrentErrorsRepository overlays live errors without using the
-// completed run cache. A historical-only reader need not implement it.
+// PipelineCurrentErrorsRepository overlays live errors. A historical-only
+// reader need not implement it.
 type PipelineCurrentErrorsRepository interface {
 	ReadScanPipelineCurrentErrors(context.Context, []persistence.PipelineScanRunRef) ([]persistence.ScanPipelineCurrentErrors, error)
 }
@@ -93,6 +93,7 @@ type PipelineStage struct {
 	Workload                        *persistence.ScanPipelineWorkload
 	Retry                           *persistence.ScanPipelineRetrySummary
 	Manual                          int
+	CurrentManual                   *int
 	ArtworkFailures                 []persistence.ScanPipelineArtworkFailure
 	ArtworkFailuresTruncated        bool
 	CurrentArtworkFailures          []persistence.ScanPipelineArtworkFailure
@@ -103,14 +104,16 @@ type PipelineStage struct {
 	ManualFailuresTruncated         bool
 }
 
-// PipelineRun is one recent scan attempt. FinishedAt is set only after the
-// automatic work has settled.
+// PipelineRun is one recent scan attempt. Its completion and output times are
+// distinct from the current workload and unresolved issues.
 type PipelineRun struct {
-	ScanID     uuid.UUID
-	Attempt    int
-	Target     string
-	FinishedAt *time.Time
-	Stages     []PipelineStage
+	ScanID                uuid.UUID
+	Attempt               int
+	Target                string
+	FinishedAt            *time.Time
+	AutomaticCompletedAt  *time.Time
+	LastOutputGeneratedAt *time.Time
+	Stages                []PipelineStage
 }
 
 // OperationsPipelineSnapshot is the read-only Operations dashboard payload.
@@ -139,9 +142,6 @@ type OperationsPipeline struct {
 	coordinatorPools func() []PipelinePool
 	recentRuns       int
 	events           *pipelineEvents
-
-	completedMu   sync.Mutex
-	completedRuns map[pipelineRunKey]persistence.ScanPipelineStatus
 }
 
 // WithCoordinatorPools includes the process-local pools alongside River
@@ -165,7 +165,6 @@ func NewOperationsPipeline(
 	return &OperationsPipeline{
 		queues: queues, runs: runs, limits: limits, subprocesses: subprocesses,
 		recentRuns: pipelineRecentRuns, events: newPipelineEvents(),
-		completedRuns: make(map[pipelineRunKey]persistence.ScanPipelineStatus),
 	}
 }
 
@@ -268,13 +267,11 @@ func (pipeline *OperationsPipeline) readRuns(ctx context.Context) ([]PipelineRun
 		var row persistence.ScanPipelineAttemptSnapshot
 		var err error
 		if exact {
+			// A derived finish is not a frozen outcome. Refresh both the
+			// ledger and live overlays from this committed snapshot.
 			row, err = reader.ReadScanPipelineAttemptSnapshot(ctx, ref.ScanID, ref.Attempt)
-			if err == nil {
-				// Cache only completed historical status, never the live overlays.
-				row.Status = pipeline.rememberCompletedStatus(key, row.Status)
-			}
 		} else {
-			row.Status, err = pipeline.readRunStatus(ctx, ref.ScanID, ref.Attempt)
+			row.Status, err = pipeline.runs.ReadScanPipelineStatusReadOnly(ctx, ref.ScanID, ref.Attempt)
 			row.CurrentErrors = currentByRun[key]
 		}
 		if errors.Is(err, sql.ErrNoRows) {
@@ -285,50 +282,18 @@ func (pipeline *OperationsPipeline) readRuns(ctx context.Context) ([]PipelineRun
 		if err != nil {
 			return nil, err
 		}
-		runs = append(runs, PipelineRun{
+		run := PipelineRun{
 			ScanID: ref.ScanID, Attempt: ref.Attempt, Target: ref.Target,
-			FinishedAt: row.Status.FinishedAt,
-			Stages:     pipelineRunStages(row),
-		})
+			FinishedAt:            row.Status.FinishedAt,
+			LastOutputGeneratedAt: row.Status.LastNewPublicationAt,
+			Stages:                pipelineRunStages(row),
+		}
+		if row.Status.CompletionState == persistence.ScanPipelineCompletionComplete {
+			run.AutomaticCompletedAt = row.Status.FinishedAt
+		}
+		runs = append(runs, run)
 	}
 	return runs, nil
-}
-
-func (pipeline *OperationsPipeline) readRunStatus(ctx context.Context, scanID uuid.UUID, attempt int) (persistence.ScanPipelineStatus, error) {
-	key := pipelineRunKey{scanID: scanID, attempt: attempt}
-	pipeline.completedMu.Lock()
-	cached, ok := pipeline.completedRuns[key]
-	pipeline.completedMu.Unlock()
-	if ok {
-		return cached, nil
-	}
-
-	status, err := pipeline.runs.ReadScanPipelineStatusReadOnly(ctx, scanID, attempt)
-	if err != nil || status.FinishedAt == nil {
-		return status, err
-	}
-	return pipeline.rememberCompletedStatus(key, status), nil
-}
-
-func (pipeline *OperationsPipeline) rememberCompletedStatus(key pipelineRunKey, status persistence.ScanPipelineStatus) persistence.ScanPipelineStatus {
-	// Preserve the historical projection of a settled run. The current
-	// workload, current errors, retry summary, and target label are never cached here.
-	pipeline.completedMu.Lock()
-	defer pipeline.completedMu.Unlock()
-	if cached, ok := pipeline.completedRuns[key]; ok {
-		return cached
-	}
-	if status.FinishedAt == nil {
-		return status
-	}
-	if len(pipeline.completedRuns) >= 2*pipeline.recentRuns {
-		for evicted := range pipeline.completedRuns {
-			delete(pipeline.completedRuns, evicted)
-			break
-		}
-	}
-	pipeline.completedRuns[key] = status
-	return status
 }
 
 func pipelineRunStages(row persistence.ScanPipelineAttemptSnapshot) []PipelineStage {
@@ -350,11 +315,11 @@ func pipelineRunStages(row persistence.ScanPipelineAttemptSnapshot) []PipelineSt
 		{Name: "grouping", Pending: groupingPending, CurrentErrors: current.Grouping},
 		{
 			Name: "matching", Pending: status.Matching.Pending, Errors: status.Matching.TerminalErrors,
-			CurrentErrors: current.Matching, Manual: status.Matching.ManualRequired,
+			CurrentErrors: current.Matching, Manual: status.Matching.ManualRequired, CurrentManual: current.MatchingManual,
 		},
 		{
 			Name: "publication", Pending: status.Publication.Pending, Errors: status.Publication.TerminalErrors,
-			CurrentErrors: current.Publication, Manual: status.Publication.ManualRequired,
+			CurrentErrors: current.Publication, Manual: status.Publication.ManualRequired, CurrentManual: current.PublicationManual,
 			ArtworkFailures: status.ArtworkFailures, ArtworkFailuresTruncated: status.ArtworkFailuresTruncated,
 			CurrentArtworkFailures: current.ArtworkFailures, CurrentArtworkFailuresTruncated: current.ArtworkFailuresTruncated,
 			LyricsFailures: status.LyricsFailures, LyricsFailuresTruncated: status.LyricsFailuresTruncated,

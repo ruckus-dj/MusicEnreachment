@@ -9,9 +9,16 @@ import (
 	"github.com/uptrace/bun"
 )
 
+type scanPipelineWorkloadEvidence struct {
+	stages map[string]ScanPipelineWorkload
+	// An unattributable scope can disappear entirely from the displayed map.
+	// Keep it for settlement, independently of historical-only error counts.
+	automaticScopeUnknown bool
+}
+
 func readScanPipelineWorkload(
 	ctx context.Context, tx bun.Tx, scanID uuid.UUID, attempt int, asOf time.Time, current ScanPipelineCurrentErrors,
-) (map[string]ScanPipelineWorkload, error) {
+) (scanPipelineWorkloadEvidence, error) {
 	const query = `WITH RECURSIVE
 		snapshot_clock(as_of) AS (VALUES (?::timestamptz)),
 		scan AS (SELECT * FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=?),
@@ -25,7 +32,7 @@ func readScanPipelineWorkload(
 		Count  int
 	}
 	if err := tx.NewRaw(query, asOf, scanID, attempt, SourceScanSnapshotVersion).Scan(ctx, &rows); err != nil {
-		return nil, fmt.Errorf("read scan pipeline workload: %w", err)
+		return scanPipelineWorkloadEvidence{}, fmt.Errorf("read scan pipeline workload: %w", err)
 	}
 
 	displayErrors := map[string]*int{
@@ -58,29 +65,29 @@ func readScanPipelineWorkload(
 			unknown[row.Stage] = true
 			continue
 		default:
-			return nil, fmt.Errorf("unknown scan pipeline workload bucket %q", row.Bucket)
+			return scanPipelineWorkloadEvidence{}, fmt.Errorf("unknown scan pipeline workload bucket %q", row.Bucket)
 		}
 		workload[row.Stage] = entry
 	}
-	analysis, analysisUnknown, err := readScanPipelineAnalysisWorkload(ctx, tx, scanID, attempt, asOf)
+	analysis, err := readScanPipelineAnalysisWorkload(ctx, tx, scanID, attempt, asOf)
 	if err != nil {
-		return nil, err
+		return scanPipelineWorkloadEvidence{}, err
 	}
 	grouping, err := readScanPipelineGroupingWorkload(ctx, tx, scanID, attempt)
 	if err != nil {
-		return nil, err
+		return scanPipelineWorkloadEvidence{}, err
 	}
 	publication, publicationUnknown, err := readScanPipelinePublicationWorkload(ctx, tx, scanID, attempt, asOf)
 	if err != nil {
-		return nil, err
+		return scanPipelineWorkloadEvidence{}, err
 	}
-	grouped := map[string]ScanPipelineWorkload{"analysis": analysis, "grouping": grouping, "publication": publication}
+	grouped := map[string]ScanPipelineWorkload{"analysis": analysis.ScanPipelineWorkload, "grouping": grouping, "publication": publication}
 	for stage, entry := range grouped {
 		if entry != (ScanPipelineWorkload{}) || displayErrors[stage] != nil {
 			workload[stage] = entry
 		}
 	}
-	unknown["analysis"] = analysisUnknown
+	unknown["analysis"] = analysis.UnknownScope
 	unknown["publication"] = publicationUnknown
 	for stage, entry := range workload {
 		// For scan and matching, terminal River evidence belongs to unsettled
@@ -100,7 +107,10 @@ func readScanPipelineWorkload(
 		}
 		workload[stage] = entry
 	}
-	return workload, nil
+	return scanPipelineWorkloadEvidence{
+		stages:                workload,
+		automaticScopeUnknown: analysis.UnknownRetry || publicationUnknown || unknown["matching"],
+	}, nil
 }
 
 const scanPipelineScanMatchingWorkloadSQL = `
@@ -202,6 +212,15 @@ const scanPipelineScanMatchingWorkloadSQL = `
 		FROM matching_runs JOIN matching_local_recheck r ON r.local_apply_operation_id=matching_runs.run_id
 		CROSS JOIN snapshot_clock
 		LEFT JOIN LATERAL (` + scanPipelineMatchingRecheckDelivery + `) route ON r.state='waiting'
+		-- A terminal member has already taken this recheck out of
+		-- the automatic pipeline and into manual review.
+		WHERE NOT EXISTS (
+			SELECT 1 FROM matching_local_recheck_publication member JOIN work ON work.id=member.operation_id
+			JOIN operation op ON op.id=member.operation_id
+			LEFT JOIN scan_pipeline_operation_end ending ON ending.operation_id=op.id
+			WHERE member.recheck_id=r.id AND member.committed_at IS NULL
+				AND (op.state='failed' OR ending.operation_id IS NOT NULL)
+		)
 	),
 	scan_pipeline_scan_matching_buckets(stage,bucket) AS (
 		SELECT 'scan',bucket FROM scan_workload_bucket
@@ -209,6 +228,8 @@ const scanPipelineScanMatchingWorkloadSQL = `
 		UNION ALL SELECT 'matching',bucket FROM matching_workload_delivery_buckets
 		UNION ALL SELECT 'matching',bucket FROM matching_workload_request_buckets
 		UNION ALL SELECT 'matching',bucket FROM matching_workload_recheck_buckets
+		UNION ALL SELECT 'matching','unknown' FROM matching_runs run
+			WHERE NOT EXISTS (SELECT 1 FROM operation op WHERE op.id=run.run_id)
 	)`
 
 const scanPipelineScanWorkloadJoins = `

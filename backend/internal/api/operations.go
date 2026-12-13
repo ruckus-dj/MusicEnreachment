@@ -193,19 +193,20 @@ type OperationsPipelineSubprocesses struct {
 
 type OperationsPipelineStage struct {
 	Name                            string                             `json:"name"`
-	Pending                         int                                `json:"pending"`
-	Errors                          int                                `json:"errors"`
-	CurrentErrors                   *int                               `json:"current_errors,omitempty" doc:"Current unresolved errors attributed to this stage. Omitted where only historical counts are available."`
+	Pending                         int                                `json:"pending" doc:"Pending work in the recorded stage outcome; use workload for live counts."`
+	Errors                          int                                `json:"errors" doc:"Errors in the recorded stage outcome, not the current unresolved count."`
+	CurrentErrors                   *int                               `json:"current_errors,omitempty" doc:"Current unresolved errors attributed to this stage. Omitted when the count is unknown."`
 	Workload                        *OperationsPipelineStageWorkload   `json:"workload,omitempty" doc:"Current workload attributed to this stage of this scan attempt. Omitted when unmeasured."`
 	Retry                           *OperationsPipelineStageRetry      `json:"retry,omitempty" doc:"Live retry summary for this exact scan attempt. Omitted when no committed retry is attributable to the stage."`
-	Manual                          int                                `json:"manual"`
+	Manual                          int                                `json:"manual" doc:"Manual actions in the recorded stage outcome, not the current unresolved count."`
+	CurrentManual                   *int                               `json:"current_manual,omitempty" minimum:"0" doc:"Current unresolved manual actions attributed to this stage. Omitted when the count is unknown."`
 	ArtworkFailures                 []OperationsPipelineArtworkFailure `json:"artwork_failures,omitempty" maxItems:"10"`
 	ArtworkFailuresTruncated        bool                               `json:"artwork_failures_truncated,omitempty"`
 	CurrentArtworkFailures          []OperationsPipelineArtworkFailure `json:"current_artwork_failures,omitempty" maxItems:"10"`
 	CurrentArtworkFailuresTruncated bool                               `json:"current_artwork_failures_truncated,omitempty"`
 	LyricsFailures                  []OperationsPipelineLyricsFailure  `json:"lyrics_failures,omitempty" maxItems:"10"`
 	LyricsFailuresTruncated         bool                               `json:"lyrics_failures_truncated,omitempty"`
-	ManualFailures                  []OperationsPipelineManualFailure  `json:"manual_failures,omitempty" maxItems:"10"`
+	ManualFailures                  []OperationsPipelineManualFailure  `json:"manual_failures,omitempty" maxItems:"10" doc:"Manual action details from the recorded outcome; these do not establish that the actions are still unresolved."`
 	ManualFailuresTruncated         bool                               `json:"manual_failures_truncated,omitempty"`
 }
 
@@ -270,11 +271,13 @@ type OperationsPipelineManualFailure struct {
 }
 
 type OperationsPipelineRun struct {
-	ScanID     uuid.UUID                 `json:"scan_id"`
-	Attempt    int                       `json:"attempt"`
-	Target     string                    `json:"target,omitempty"`
-	FinishedAt *time.Time                `json:"finished_at,omitempty"`
-	Stages     []OperationsPipelineStage `json:"stages"`
+	ScanID                uuid.UUID                 `json:"scan_id"`
+	Attempt               int                       `json:"attempt"`
+	Target                string                    `json:"target,omitempty"`
+	FinishedAt            *time.Time                `json:"finished_at,omitempty" doc:"Legacy settlement timestamp. Use automatic_completed_at for confirmed automatic completion."`
+	AutomaticCompletedAt  *time.Time                `json:"automatic_completed_at,omitempty" doc:"When automatic work for this attempt was confirmed settled, regardless of terminal errors or unresolved manual actions. Does not indicate success or new output."`
+	LastOutputGeneratedAt *time.Time                `json:"last_output_generated_at,omitempty" doc:"Latest confirmed new output generation attributed to this attempt. Reuse does not count; omitted when there is no confirming receipt."`
+	Stages                []OperationsPipelineStage `json:"stages"`
 }
 
 type OperationInput struct {
@@ -542,7 +545,8 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 					}
 				}
 				stages = append(stages, OperationsPipelineStage{
-					Name: stage.Name, Pending: stage.Pending, Errors: stage.Errors, CurrentErrors: stage.CurrentErrors, Manual: stage.Manual,
+					Name: stage.Name, Pending: stage.Pending, Errors: stage.Errors, CurrentErrors: stage.CurrentErrors,
+					Manual: stage.Manual, CurrentManual: stage.CurrentManual,
 					Workload: workload, Retry: operationsPipelineStageRetry(stage.Retry),
 					ArtworkFailures: failures, ArtworkFailuresTruncated: stage.ArtworkFailuresTruncated,
 					CurrentArtworkFailures: currentFailures, CurrentArtworkFailuresTruncated: stage.CurrentArtworkFailuresTruncated,
@@ -552,7 +556,8 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 			}
 			runs = append(runs, OperationsPipelineRun{
 				ScanID: run.ScanID, Attempt: run.Attempt, Target: run.Target,
-				FinishedAt: run.FinishedAt, Stages: stages,
+				FinishedAt: run.FinishedAt, AutomaticCompletedAt: run.AutomaticCompletedAt,
+				LastOutputGeneratedAt: run.LastOutputGeneratedAt, Stages: stages,
 			})
 		}
 		retries := make([]OperationsPipelineScheduledRetry, 0, len(snapshot.ScheduledRetries))

@@ -23,7 +23,14 @@ it.each([
     delay: "10 delayed",
     positions: "Affected positions: 5",
     blocked: "6 blocked",
-    manual: "1 manual",
+    manual: "Manual decisions needed: 1",
+    recordedErrors: "Recorded errors: 4",
+    unknownErrors: "Unresolved error count unknown",
+    recordedManual: "Recorded manual decisions: 3",
+    unknownManual: "Manual decision count unknown",
+    manualHistory: "Recorded manual decisions (not current status)",
+    historicalTracks: ["Track position-1", "Track position-2"],
+    historicalReason: "The lyrics needed review.",
     next: "Next retry:",
     earliest: "Earliest known retry:",
     unknown: "Affected position count unknown",
@@ -32,7 +39,7 @@ it.each([
     operation: "Operation ID",
     reason: "Provider returned HTTP 503",
     evidence: "Request provider data",
-    inProgress: "In progress",
+    completionUnconfirmed: "Automatic completion not confirmed",
   },
   {
     locale: "ru" as const,
@@ -42,7 +49,14 @@ it.each([
     delay: "10 отложено",
     positions: "Затронуто позиций: 5",
     blocked: "6 заблокировано",
-    manual: "1 вручную",
+    manual: "Требуется ручных решений: 1",
+    recordedErrors: "Ошибок по журналу: 4",
+    unknownErrors: "Число нерешённых ошибок неизвестно",
+    recordedManual: "Ручных решений по журналу: 3",
+    unknownManual: "Число ручных решений неизвестно",
+    manualHistory: "Ручные решения по журналу (не текущий статус)",
+    historicalTracks: ["Трек position-1", "Трек position-2"],
+    historicalReason: "Требовалось проверить текст трека.",
     next: "Следующий повтор:",
     earliest: "Самый ранний из известных повторов:",
     unknown: "Число затронутых позиций неизвестно",
@@ -51,7 +65,8 @@ it.each([
     operation: "ID операции",
     reason: "Провайдер вернул HTTP 503",
     evidence: "Запрос данных у провайдера",
-    inProgress: "Выполняется",
+    completionUnconfirmed:
+      "Завершение автоматической обработки не подтверждено",
   },
 ])("distinguishes confirmed stage retries and opens exact snapshot details ($locale)", (copy) => {
   window.history.replaceState(null, "", "#/operations");
@@ -94,15 +109,26 @@ it.each([
               name: "publication",
               pending: 10,
               errors: 0,
-              manual: 1,
+              manual: 2,
+              currentManual: 1,
+              manualFailures: [
+                {
+                  reason: "automatic_album_manual_source_required",
+                  positionId: "position-1",
+                },
+                {
+                  reason: "automatic_album_manual_lyrics_required",
+                  positionId: "position-2",
+                },
+              ],
               workload: { ...workload, delayed: 10, blocked: 6 },
               retry: { ...retry, positions: 5, riverJobId: "91", operationId },
             },
             {
               name: "matching",
               pending: 3,
-              errors: 0,
-              manual: 0,
+              errors: 4,
+              manual: 3,
               retry: { ...retry, partial: true, riverJobId: detachedJobId },
             },
             {
@@ -124,13 +150,19 @@ it.each([
   const ordinary = runs.getByText(copy.ordinaryDelay).closest("li");
   expect(ordinary).not.toHaveTextContent(copy.waiting);
   expect(ordinary?.querySelector("time")).toBeNull();
-  expect(runs.getByText(copy.inProgress)).toBeVisible();
+  expect(runs.getByText(copy.completionUnconfirmed)).toBeVisible();
   expect(runs.getAllByText(copy.waiting)).toHaveLength(3);
 
   const publication = runs.getByText(copy.delay).closest("li");
   expect(publication).toHaveTextContent(copy.positions);
   expect(publication).toHaveTextContent(copy.blocked);
   expect(publication).toHaveTextContent(copy.manual);
+  expect(publication).toHaveTextContent(copy.manualHistory);
+  for (const track of copy.historicalTracks) {
+    expect(publication).toHaveTextContent(track);
+  }
+  expect(publication).toHaveTextContent(copy.historicalReason);
+  expect(runs.queryByRole("link", { name: /position-[12]/ })).toBeNull();
   expect(publication).toHaveTextContent(copy.next);
   expect(runs.getByText(copy.zero)).toBeVisible();
 
@@ -145,6 +177,11 @@ it.each([
 
   const detachedSummary = runs.getByText(`${copy.details} ${detachedJobId}`);
   const detachedStage = detachedSummary.closest("li");
+  expect(detachedStage).toHaveTextContent(copy.recordedErrors);
+  expect(detachedStage).toHaveTextContent(copy.unknownErrors);
+  expect(detachedStage).toHaveTextContent(copy.recordedManual);
+  expect(detachedStage).toHaveTextContent(copy.unknownManual);
+  expect(detachedStage).not.toHaveTextContent(copy.manual);
   expect(detachedStage).toHaveTextContent(copy.unknown);
   expect(detachedStage).toHaveTextContent(copy.earliest);
   expect(detachedStage?.querySelector("time")).toHaveAttribute(

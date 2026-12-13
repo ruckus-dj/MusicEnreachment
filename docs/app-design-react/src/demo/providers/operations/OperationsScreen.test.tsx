@@ -523,13 +523,14 @@ it("shows the background pipeline loading and advancing through live queue and r
   expect(activeRun).toHaveTextContent("Recorded pending: 18");
   expect(activeRun).toHaveTextContent("Current workload unknown");
   expect(activeRun).toHaveTextContent("Partial counts");
-  expect(activeRun).toHaveTextContent("In progress");
+  expect(activeRun).toHaveTextContent("Automatic completion not confirmed");
   const finishedRun = within(runs)
     .getByText("Музыкальная библиотека")
     .closest("li");
   if (!finishedRun) throw new Error("Missing finished pipeline run");
-  expect(finishedRun).toHaveTextContent("Finished");
-  expect(finishedRun).toHaveTextContent("1 error");
+  expect(finishedRun).toHaveTextContent("Automatic processing finished");
+  expect(finishedRun).toHaveTextContent("Last confirmed new file generation");
+  expect(finishedRun).toHaveTextContent("Unresolved errors: 1");
 
   advance(demoPipelineStepDelayMs);
   expect(musicBrainzPool).toHaveTextContent("HTTP request in progress");
@@ -538,12 +539,12 @@ it("shows the background pipeline loading and advancing through live queue and r
   const nextActiveRun = within(runs).getByText("Входящие").closest("li");
   if (!nextActiveRun) throw new Error("Missing next pipeline run");
   expect(nextActiveRun).toHaveTextContent("Recorded pending: 9");
-  expect(nextActiveRun).toHaveTextContent("1 error");
+  expect(nextActiveRun).toHaveTextContent("Recorded errors: 1");
   expect(nextActiveRun).toHaveTextContent("1 active");
   expect(nextActiveRun).toHaveTextContent("1 blocked");
   expect(nextActiveRun).toHaveTextContent("1 failed");
-  expect(nextActiveRun).toHaveTextContent("Reported issues: 1");
-  expect(nextActiveRun).toHaveTextContent("In progress");
+  expect(nextActiveRun).toHaveTextContent("Unresolved errors: 1");
+  expect(nextActiveRun).toHaveTextContent("Automatic completion not confirmed");
 
   advance(demoPipelineStepDelayMs);
   expect(musicBrainzPool).toHaveTextContent("Saving result");
@@ -552,9 +553,12 @@ it("shows the background pipeline loading and advancing through live queue and r
   advance(demoPipelineStepDelayMs);
   const settledRun = within(runs).getByText("Входящие").closest("li");
   if (!settledRun) throw new Error("Missing settled pipeline run");
-  expect(settledRun).toHaveTextContent("Finished");
+  expect(settledRun).toHaveTextContent("Automatic processing finished");
+  expect(settledRun).toHaveTextContent("Manual decisions needed: 1");
   expect(settledRun).toHaveTextContent("0 active");
-  expect(settledRun).not.toHaveTextContent("In progress");
+  expect(settledRun).not.toHaveTextContent(
+    "Automatic completion not confirmed",
+  );
   expect(region).toHaveTextContent("0 / 4 in use");
 });
 
@@ -580,7 +584,9 @@ it("localizes pipeline headings, queue and stage copy and provider steps", () =>
   expect(within(region).getByText("Ожидание слота HTTP")).toBeVisible();
   expect(within(region).getByText("Чтение кеша")).toBeVisible();
   expect(within(region).getByText("Прогоны сканирования")).toBeVisible();
-  expect(within(region).getAllByText(/^Завершён/).length).toBeGreaterThan(0);
+  expect(
+    within(region).getByText(/^Автоматическая обработка завершена/),
+  ).toBeVisible();
 
   advance(demoPipelineStepDelayMs);
   expect(within(region).getByText("Выполняется HTTP-запрос")).toBeVisible();

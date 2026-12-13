@@ -528,14 +528,15 @@ export function useOperationsModel({
           scanId: run.scan_id,
           attempt: run.attempt,
           target: run.target,
-          finishedAt: run.finished_at,
+          automaticCompletedAt: run.automatic_completed_at,
+          lastOutputGeneratedAt: run.last_output_generated_at,
           stages: (run.stages ?? []).map((stage) => ({
             name: stage.name,
             pending: stage.pending,
-            errors: stage.current_errors ?? stage.errors,
-            historicalErrors:
-              stage.current_errors == null && Boolean(run.finished_at),
+            errors: stage.errors,
+            currentErrors: stage.current_errors,
             manual: stage.manual,
+            currentManual: stage.current_manual,
             workload: stage.workload
               ? {
                   active: stage.workload.active,
@@ -579,7 +580,6 @@ export function useOperationsModel({
             lyricsFailuresTruncated: stage.lyrics_failures_truncated,
             manualFailures: stage.manual_failures?.map((failure) => ({
               reason: failure.reason,
-              releaseId: failure.release_id,
               positionId: failure.position_id,
             })),
             manualFailuresTruncated: stage.manual_failures_truncated,

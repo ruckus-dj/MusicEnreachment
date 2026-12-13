@@ -444,6 +444,7 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if committed || !errors.Is(err, nativeErr) {
 		t.Fatalf("prepared install under native failure = %v, %v", committed, err)
 	}
+	requireNoPublicationResultReceipt(t, db)
 	committed, err = base.repo.installPreparedPublicationCandidate(ctx, guard, recovery, func(context.Context) error {
 		calls++
 		return nil
@@ -451,6 +452,7 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if !committed || err != nil || calls != 1 {
 		t.Fatalf("settle exact retained prepared permit despite lost acknowledgment = %v, %v; callbacks=%d", committed, err, calls)
 	}
+	requirePublicationResultReceipt(t, db, guard)
 	if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending != uuid.Nil {
 		t.Fatalf("settlement did not consume the exact permit = %s, %v", pending, err)
 	}

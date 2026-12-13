@@ -969,6 +969,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		if _, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage='succeeded',finished_at=now(),updated_at=now(),tools_read_required=false WHERE id=?`, attempt.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: finish operation: %w", err)
 		}
+		if previous == nil || previous.Epoch != publication.Epoch || previous.Generation != publication.Generation {
+			if err := recordPublicationResultReceiptTx(ctx, tx, attempt, guard.ApplicationAttempt); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.NewRaw(`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=?`, guard.OperationID, guard.ApplicationAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: delete delivery claim: %w", err)
 		}

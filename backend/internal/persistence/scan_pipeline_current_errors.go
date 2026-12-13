@@ -11,7 +11,7 @@ import (
 )
 
 // ScanPipelineCurrentErrors overlays one scan attempt on the Operations
-// dashboard. Nil counts mean that the stage only has historical data.
+// dashboard. Nil counts mean that the stage cannot be measured exactly.
 type ScanPipelineCurrentErrors struct {
 	ScanID                   uuid.UUID `bun:"scan_operation_id"`
 	Attempt                  int       `bun:"scan_attempt"`
@@ -20,6 +20,8 @@ type ScanPipelineCurrentErrors struct {
 	Grouping                 *int
 	Matching                 *int
 	Publication              *int
+	MatchingManual           *int                         // Incoming groups with an exact unresolved manual disposition.
+	PublicationManual        *int                         // Output positions with an exact unresolved manual disposition.
 	ArtworkFailures          []ScanPipelineArtworkFailure `bun:"artwork_failures,type:jsonb"`
 	ArtworkFailuresTruncated bool                         `bun:"-"`
 }
@@ -163,7 +165,7 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 		SELECT DISTINCT album.scan_operation_id,album.scan_attempt,issue.release_id,issue.reason
 		FROM albums album JOIN current_artwork issue
 			ON issue.apply_operation_id=album.apply_operation_id AND issue.release_id=album.artwork_failure_release_id
-	)
+	),` + scanPipelineCurrentManualSQL + `
 	SELECT scan.scan_operation_id,scan.scan_attempt,
 		(CASE WHEN source.attempt=scan.scan_attempt AND source.state='failed' THEN 1 ELSE 0 END) AS scan,
 		CASE WHEN (COALESCE((scan.result->>'Failed')::int,0)>0 AND analysis.recorded=0) OR analysis.missing
@@ -177,6 +179,8 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 		END AS matching,
 		CASE WHEN publication.failed=0 AND publication.history_only THEN NULL ELSE publication.failed
 		END AS publication,
+		CASE WHEN matching_manual.unmeasured THEN NULL ELSE matching_manual.total END AS matching_manual,
+		CASE WHEN lineage.missing OR publication_manual.unmeasured THEN NULL ELSE publication_manual.total END AS publication_manual,
 		(
 			SELECT jsonb_agg(jsonb_build_object('release_id',details.release_id,'reason',details.reason)
 				ORDER BY details.release_id,details.reason)
@@ -217,4 +221,105 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 					AND op.scan_attempt=scan.scan_attempt AND op.publication)
 				AND NOT EXISTS (SELECT 1 FROM albums album WHERE album.scan_operation_id=scan.scan_operation_id
 					AND album.scan_attempt=scan.scan_attempt)) AS history_only
-	) publication`
+	) publication
+	CROSS JOIN LATERAL (
+		SELECT count(*) AS total,
+			EXISTS (SELECT 1 FROM matching_runs run WHERE run.scan_operation_id=scan.scan_operation_id AND run.scan_attempt=scan.scan_attempt
+				AND NOT EXISTS (SELECT 1 FROM operation op WHERE op.id=run.run_id))
+			OR (COALESCE((scan.result->'Matching'->>'ManualRequired')::int,0)>0 AND NOT EXISTS (
+				SELECT 1 FROM matching_manual_origins origin
+				WHERE origin.scan_operation_id=scan.scan_operation_id AND origin.scan_attempt=scan.scan_attempt)) AS unmeasured
+		FROM matching_manual_groups manual
+		WHERE manual.scan_operation_id=scan.scan_operation_id AND manual.scan_attempt=scan.scan_attempt
+	) matching_manual
+	CROSS JOIN LATERAL (
+		SELECT count(*) AS total,
+			(COALESCE((scan.result->'Publication'->>'ManualRequired')::int,0)>0
+				AND NOT EXISTS (SELECT 1 FROM publication_manual_origins origin
+					WHERE origin.scan_operation_id=scan.scan_operation_id AND origin.scan_attempt=scan.scan_attempt
+						AND origin.position_id IS NOT NULL))
+			OR EXISTS (
+				SELECT 1 FROM work JOIN scan_pipeline_album album ON album.apply_operation_id=work.id
+				WHERE work.scan_operation_id=scan.scan_operation_id AND work.scan_attempt=scan.scan_attempt
+					AND album.manual_failure_reason IS NOT NULL AND NOT EXISTS (
+						SELECT 1 FROM automatic_publication_outcome outcome WHERE outcome.apply_operation_id=album.apply_operation_id
+							AND outcome.position_id=album.manual_failure_position_id)) AS unmeasured
+		FROM publication_manual_positions manual
+		WHERE manual.scan_operation_id=scan.scan_operation_id AND manual.scan_attempt=scan.scan_attempt
+	) publication_manual`
+
+// These Inbox facts carry the scan lineage keys before joining current
+// authorities. Neither a newer evaluation on the same group nor an unrelated
+// publication at the same position can contribute manual work to this attempt.
+const scanPipelineCurrentManualSQL = `
+	matching_manual_origins(scan_operation_id,scan_attempt,group_id,generation,run_id,manual_authority) AS (
+		SELECT link.scan_operation_id,link.scan_attempt,link.group_id,link.generation,NULL::uuid,true
+		FROM scan JOIN scan_pipeline_match_request link USING(scan_operation_id,scan_attempt) WHERE link.manual
+		UNION ALL SELECT scan_operation_id,scan_attempt,group_id,acknowledged_generation,NULL::uuid,false FROM dispositions WHERE manual
+		UNION ALL SELECT run.scan_operation_id,run.scan_attempt,review.group_id,NULL::bigint,run.run_id,false
+			FROM matching_runs run JOIN scan_pipeline_match_review review USING(run_id)
+		UNION ALL SELECT op.scan_operation_id,op.scan_attempt,target.group_id,NULL::bigint,op.id,false
+			FROM ops op JOIN matching_run_target target ON target.run_id=op.id WHERE op.stage='manual_review' AND NOT op.superseded
+		UNION ALL SELECT op.scan_operation_id,op.scan_attempt,request.group_id,NULL::bigint,request.parent_run_id,false
+			FROM ops op JOIN matching_apply_request request ON request.apply_operation_id=op.id
+			WHERE op.stage='review_required' AND NOT op.superseded
+	),
+	matching_manual_groups AS (
+		SELECT DISTINCT origin.scan_operation_id,origin.scan_attempt,origin.group_id
+		FROM matching_manual_origins origin
+		JOIN incoming_group groups ON groups.id=origin.group_id
+		LEFT JOIN incoming_matching_generation generation ON generation.group_id=groups.id
+		LEFT JOIN incoming_match_evaluation review ON review.group_id=groups.id AND review.target_run_id=origin.run_id
+		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
+		WHERE (
+			(origin.run_id IS NULL AND origin.generation=COALESCE(generation.requested_generation,0)
+				AND (NOT origin.manual_authority OR groups.manual OR authority.mode='manual')) OR
+			(review.target_run_id IS NOT NULL AND review.group_revision=groups.revision AND NOT review.canonical_review_stale
+				AND review.matching_authority_revision=COALESCE(authority.revision,0))
+		) AND EXISTS (
+			SELECT 1 FROM incoming_group_member member WHERE member.group_id=groups.id AND NOT EXISTS (
+				SELECT 1 FROM incoming_group_member_location witness
+				JOIN source_work_variant_identity identity ON identity.work_id=witness.work_id
+				JOIN track_source link ON link.media_variant_id=identity.media_variant_id
+				WHERE witness.group_id=member.group_id AND witness.variant_id=member.variant_id))
+	),
+	publication_manual_origins(scan_operation_id,scan_attempt,output_epoch,position_id,unresolved) AS (
+		SELECT work.scan_operation_id,work.scan_attempt,outcome.output_epoch,outcome.position_id,
+			outcome.state='blocked' AND outcome.reason IN ('automatic_album_manual_source_required','automatic_album_manual_lyrics_required')
+				AND EXISTS (SELECT 1 FROM release_track position WHERE position.id=outcome.position_id AND position.release_id=outcome.release_id)
+				AND NOT EXISTS (SELECT 1 FROM track_publication current
+				WHERE current.epoch=outcome.output_epoch AND current.position_id=outcome.position_id)
+				AND NOT EXISTS (SELECT 1 FROM track_publication_attempt successor JOIN operation op ON op.id=successor.operation_id
+					WHERE successor.epoch=outcome.output_epoch AND successor.position_id=outcome.position_id
+						AND op.state IN ('queued','running'))
+		FROM work JOIN automatic_publication_outcome outcome ON outcome.apply_operation_id=work.id
+		WHERE outcome.reason IN ('automatic_album_manual_source_required','automatic_album_manual_lyrics_required')
+			OR EXISTS (SELECT 1 FROM scan_pipeline_album album WHERE album.apply_operation_id=outcome.apply_operation_id
+				AND album.manual_failure_position_id=outcome.position_id)
+		UNION ALL
+		SELECT work.scan_operation_id,work.scan_attempt,request.output_epoch,request.position_id,
+			current.requested_generation=request.generation AND current.reconciled_generation<request.generation
+				AND op.state='failed' AND op.finished_at<=request.settled_at
+		FROM work JOIN scan_pipeline_publication_request request ON request.parent_operation_id=work.id
+		LEFT JOIN publication_reconciliation_request current USING(output_epoch,position_id)
+		LEFT JOIN track_publication_attempt owner ON owner.epoch=request.output_epoch AND owner.position_id=request.position_id
+		LEFT JOIN operation op ON op.id=owner.operation_id
+		WHERE request.manual AND request.settled_at IS NOT NULL
+		UNION ALL
+		SELECT op.scan_operation_id,op.scan_attempt,member.output_epoch,member.position_id,
+			op.state='failed' AND member.committed_at IS NULL
+		FROM ops op JOIN matching_local_recheck_publication member ON member.operation_id=op.id
+		UNION ALL
+		SELECT op.scan_operation_id,op.scan_attempt,owner.epoch,owner.position_id,
+			op.state='failed' AND ending.settled_at=op.finished_at
+		FROM ops op JOIN scan_pipeline_operation_end ending ON ending.operation_id=op.id AND ending.manual
+		LEFT JOIN track_publication_attempt owner ON owner.operation_id=op.id
+		WHERE op.publication
+	),
+	publication_manual_positions AS (
+		SELECT DISTINCT origin.scan_operation_id,origin.scan_attempt,origin.position_id
+		FROM publication_manual_origins origin
+		JOIN publication_namespace_state namespace ON namespace.singleton AND namespace.output_epoch=origin.output_epoch
+		JOIN release_track position ON position.id=origin.position_id
+		WHERE origin.unresolved
+	)`

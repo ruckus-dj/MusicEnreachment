@@ -82,9 +82,9 @@ it("reports pool capacity, provider steps, subprocesses and identifiable runs", 
   const runs = within(region).getByRole("list", { name: "Scan runs" });
   expect(runs).toHaveTextContent("Attempt 2");
   expect(runs).toHaveTextContent("Recorded pending: 18");
-  expect(runs).toHaveTextContent("1 error");
-  expect(runs).toHaveTextContent("1 manual");
-  expect(runs).toHaveTextContent("In progress");
+  expect(runs).toHaveTextContent("Recorded errors: 1");
+  expect(runs).toHaveTextContent("Recorded manual decisions: 1");
+  expect(runs).toHaveTextContent("Automatic completion not confirmed");
 });
 
 const zeroWorkload = {
@@ -95,6 +95,48 @@ const zeroWorkload = {
   blocked: 0,
   failed: 0,
 };
+
+it("shows an automatic finish without inventing a file generation or marking manual review active", () => {
+  const completedAt = "2026-12-08T14:15:00+02:00";
+  render(
+    <OperationsPipelinePanel
+      locale="ru"
+      pipeline={{
+        status: "ready",
+        runs: [
+          {
+            scanId: "settled-scan",
+            attempt: 1,
+            automaticCompletedAt: completedAt,
+            stages: [
+              {
+                name: "matching",
+                pending: 0,
+                errors: 0,
+                currentErrors: 0,
+                manual: 2,
+                currentManual: 1,
+                workload: zeroWorkload,
+              },
+            ],
+          },
+        ],
+      }}
+    />,
+  );
+  const runs = within(
+    screen.getByRole("list", { name: "Прогоны сканирования" }),
+  );
+  expect(runs.getByText(/Автоматическая обработка завершена/)).toBeVisible();
+  expect(runs.getByText(/12:15:00 UTC/)).toHaveAttribute(
+    "dateTime",
+    completedAt,
+  );
+  expect(runs.getByText("Нерешённых ошибок: 0")).toBeVisible();
+  expect(runs.getByText("Требуется ручных решений: 1")).toBeVisible();
+  expect(runs.getByText("0 в работе")).toBeVisible();
+  expect(runs.queryByText(/нового поколения файлов/)).toBeNull();
+});
 
 const workloadFixture: OperationsPipelineSnapshot = {
   ...snapshot,
@@ -122,7 +164,9 @@ const workloadFixture: OperationsPipelineSnapshot = {
           name: "matching",
           pending: 17,
           errors: 5,
+          currentErrors: 5,
           manual: 1,
+          currentManual: 1,
           workload: {
             active: 3,
             ready: 4,
@@ -136,6 +180,7 @@ const workloadFixture: OperationsPipelineSnapshot = {
           name: "publication",
           pending: 0,
           errors: 1,
+          currentErrors: 1,
           manual: 0,
           workload: { ...zeroWorkload, active: 6 },
           artworkFailures: [
@@ -149,7 +194,6 @@ const workloadFixture: OperationsPipelineSnapshot = {
           name: "dispatch",
           pending: 0,
           errors: 5,
-          historicalErrors: true,
           manual: 0,
           workload: { ...zeroWorkload, failed: 5 },
         },
@@ -188,14 +232,14 @@ it.each([
     partialStage: "Scan",
     partial: "Partial counts",
     partialActive: "8 active",
-    manual: "1 manual",
+    manual: "Manual decisions needed: 1",
     unqualifiedError: "5 errors",
-    equalIssueCount: "Reported issues: 5",
+    equalIssueCount: "Unresolved errors: 5",
     publication: "Publication",
     publicationActive: "6 active",
-    publicationIssues: "Reported issues: 1",
+    publicationIssues: "Unresolved errors: 1",
     publicationLink: "Open release album-1",
-    historic: "5 errors at completion",
+    historic: "Recorded errors: 5",
   },
   {
     locale: "ru" as const,
@@ -226,14 +270,14 @@ it.each([
     partialStage: "Сканирование",
     partial: "Неполные данные",
     partialActive: "8 в работе",
-    manual: "1 вручную",
+    manual: "Требуется ручных решений: 1",
     unqualifiedError: "5 ошибок",
-    equalIssueCount: "Отмечено проблем: 5",
+    equalIssueCount: "Нерешённых ошибок: 5",
     publication: "Публикация",
     publicationActive: "6 в работе",
-    publicationIssues: "Отмечено проблем: 1",
+    publicationIssues: "Нерешённых ошибок: 1",
     publicationLink: "Открыть релиз album-1",
-    historic: "5 ошибок при завершении",
+    historic: "Ошибок по журналу: 5",
   },
 ])("separates mixed, zero and unknown stage workloads in $locale", (copy) => {
   render(
@@ -380,7 +424,11 @@ it("uses Russian product copy for headings, waits and runs", () => {
   expect(within(region).getByText("2 / 4 используется")).toBeVisible();
   expect(within(region).getByText("Ожидание слота HTTP")).toBeVisible();
   expect(within(region).getByText("Прогоны сканирования")).toBeVisible();
-  expect(within(region).getByText("Выполняется")).toBeVisible();
+  expect(
+    within(region).getByText(
+      "Завершение автоматической обработки не подтверждено",
+    ),
+  ).toBeVisible();
   expect(within(region).getByText("В ожидании по журналу: 18")).toBeVisible();
 });
 

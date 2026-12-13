@@ -3052,8 +3052,14 @@ export interface OperationsPipelineStage {
      */
   current_artwork_failures?: OperationsPipelineArtworkFailure[] | null;
   current_artwork_failures_truncated?: boolean;
-  /** Current unresolved errors attributed to this stage. Omitted where only historical counts are available. */
+  /** Current unresolved errors attributed to this stage. Omitted when the count is unknown. */
   current_errors?: number;
+  /**
+     * Current unresolved manual actions attributed to this stage. Omitted when the count is unknown.
+     * @minimum 0
+     */
+  current_manual?: number;
+  /** Errors in the recorded stage outcome, not the current unresolved count. */
   errors: number;
   /**
      * @maxItems 10
@@ -3061,14 +3067,17 @@ export interface OperationsPipelineStage {
      */
   lyrics_failures?: OperationsPipelineLyricsFailure[] | null;
   lyrics_failures_truncated?: boolean;
+  /** Manual actions in the recorded stage outcome, not the current unresolved count. */
   manual: number;
   /**
+     * Manual action details from the recorded outcome; these do not establish that the actions are still unresolved.
      * @maxItems 10
      * @nullable
      */
   manual_failures?: OperationsPipelineManualFailure[] | null;
   manual_failures_truncated?: boolean;
   name: string;
+  /** Pending work in the recorded stage outcome; use workload for live counts. */
   pending: number;
   /** Live retry summary for this exact scan attempt. Omitted when no committed retry is attributable to the stage. */
   retry?: OperationsPipelineStageRetry;
@@ -3078,7 +3087,12 @@ export interface OperationsPipelineStage {
 
 export interface OperationsPipelineRun {
   attempt: number;
+  /** When automatic work for this attempt was confirmed settled, regardless of terminal errors or unresolved manual actions. Does not indicate success or new output. */
+  automatic_completed_at?: string;
+  /** Legacy settlement timestamp. Use automatic_completed_at for confirmed automatic completion. */
   finished_at?: string;
+  /** Latest confirmed new output generation attributed to this attempt. Reuse does not count; omitted when there is no confirming receipt. */
+  last_output_generated_at?: string;
   scan_id: string;
   /** @nullable */
   stages: OperationsPipelineStage[] | null;

@@ -1045,6 +1045,7 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
                 errors: 1,
                 current_errors: 1,
                 manual: 2,
+                current_manual: 2,
                 workload: {
                   active: 3,
                   ready: 4,
@@ -1074,7 +1075,9 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
                 name: "publication",
                 pending: 8,
                 errors: 1,
-                ...(coverRecovered ? { current_errors: 0 } : {}),
+                ...(coverRecovered
+                  ? { current_errors: 0, current_manual: 1 }
+                  : {}),
                 manual: 2,
                 artwork_failures: [
                   {
@@ -1138,18 +1141,22 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
   expect(pipeline.queryByText("Recorded pending: 1")).not.toBeInTheDocument();
   const matchingStage = pipeline.getByText("2 failed").closest("li");
   expect(matchingStage).not.toHaveTextContent(/1 error|0 delayed/);
-  expect(matchingStage).toHaveTextContent("Reported issues: 1");
+  expect(matchingStage).toHaveTextContent("Unresolved errors: 1");
   const groupingStage = pipeline.getByText("0 delayed").closest("li");
   expect(groupingStage).toHaveTextContent("6 active");
   expect(groupingStage).toHaveTextContent("0 failed");
-  expect(groupingStage).toHaveTextContent("Reported issues: 1");
+  expect(groupingStage).toHaveTextContent("Unresolved errors: 1");
   expect(groupingStage).not.toHaveTextContent("Partial counts");
   const publicationStage = pipeline
     .getByText("Current workload unknown")
     .closest("li");
   expect(publicationStage).toHaveTextContent("Recorded pending: 8");
   expect(publicationStage).not.toHaveTextContent("0 active");
-  expect(pipeline.getAllByText("2 manual")).toHaveLength(2);
+  expect(matchingStage).toHaveTextContent("Manual decisions needed: 2");
+  expect(publicationStage).toHaveTextContent("Unresolved error count unknown");
+  expect(publicationStage).toHaveTextContent("Recorded errors: 1");
+  expect(publicationStage).toHaveTextContent("Manual decision count unknown");
+  expect(publicationStage).toHaveTextContent("Recorded manual decisions: 2");
   expect(
     pipeline.getByText(
       "Automatic publication could not prepare the album cover.",
@@ -1184,28 +1191,19 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
     pipeline.getByText("Additional releases had lyrics failures."),
   ).toBeInTheDocument();
   expect(
-    pipeline.getByText(
-      "Choose a usable source and audio stream, or add another file, then publish the track manually.",
-    ),
+    pipeline.getByText("A usable source or audio stream had to be selected."),
   ).toBeInTheDocument();
-  expect(
-    pipeline.getByText("Review the track’s lyrics, then publish it manually."),
-  ).toBeInTheDocument();
-  expect(
-    pipeline.getByRole("link", { name: "Open track 849b68e1…" }),
-  ).toHaveAttribute(
-    "href",
-    "#/library/releases/b5a61a37-9cfd-4c12-9955-a4a0b69999ad/positions/849b68e1-cb3f-4f20-8787-364a9e31edda?tab=publication",
+  expect(pipeline.getByText("The lyrics needed review.")).toBeInTheDocument();
+  expect(pipeline.getByText("Track 849b68e1…")).toHaveAttribute(
+    "title",
+    "849b68e1-cb3f-4f20-8787-364a9e31edda",
   );
-  expect(
-    pipeline.getByRole("link", { name: "Open track 94297c19…" }),
-  ).toHaveAttribute(
-    "href",
-    "#/library/releases/b5a61a37-9cfd-4c12-9955-a4a0b69999ad/positions/94297c19-8754-48cc-8b5a-b28e15ed6ae7?tab=publication",
+  expect(pipeline.getByText("Track 94297c19…")).toHaveAttribute(
+    "title",
+    "94297c19-8754-48cc-8b5a-b28e15ed6ae7",
   );
-  expect(
-    pipeline.getByText("Additional tracks need manual review."),
-  ).toBeInTheDocument();
+  expect(pipeline.queryByRole("link", { name: /track/i })).toBeNull();
+  expect(pipeline.getByText("More tracks were recorded.")).toBeVisible();
   expect(pipelineReads).toBe(1);
   expect(visiblePages).toHaveLength(1);
 
@@ -1277,7 +1275,209 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
     ).not.toBeInTheDocument();
     expect(visiblePages).toHaveLength(8);
   });
+  const updatedPublication = pipeline
+    .getByText("Manual decisions needed: 1")
+    .closest("li");
+  expect(updatedPublication).toHaveTextContent(
+    "Recorded manual decisions (not current status)",
+  );
+  expect(updatedPublication).toHaveTextContent("Track 849b68e1…");
+  expect(updatedPublication).toHaveTextContent("Track 94297c19…");
+  expect(pipeline.queryByRole("link", { name: /track/i })).toBeNull();
   view.unmount();
+});
+
+it("refreshes proven completion of the same attempt from an SSE wake and matches a fresh load", async () => {
+  const stream = new EventTarget();
+  vi.stubGlobal(
+    "EventSource",
+    class {
+      addEventListener = stream.addEventListener.bind(stream);
+      removeEventListener = stream.removeEventListener.bind(stream);
+      close() {}
+    },
+  );
+  const output = "2026-12-08T14:10:30+02:00";
+  const completion = "2026-12-08T12:15:00Z";
+  let published = false;
+  let completed = false;
+  server.use(
+    http.get("/api/operations/pipeline", () =>
+      HttpResponse.json({
+        pools: [
+          {
+            name: "provider-cover-art-archive",
+            busy: 1,
+            limit: 1,
+            ready: 0,
+            running: [{ kind: "library_edition_artwork_v1" }],
+          },
+        ],
+        subprocesses: { busy: 0, limit: 1 },
+        runs: [
+          {
+            scan_id: "same-scan",
+            target: "Music folder",
+            attempt: 2,
+            finished_at: "2026-12-08T12:05:00Z",
+            automatic_completed_at: completed ? completion : undefined,
+            last_output_generated_at: published ? output : undefined,
+            stages: [
+              {
+                name: "matching",
+                pending: 0,
+                errors: 9,
+                current_errors: 2,
+                manual: 8,
+                current_manual: 3,
+                workload: {
+                  active: 0,
+                  ready: 0,
+                  blocked: 0,
+                  delayed: 0,
+                  failed: 0,
+                  waiting_dependency: 0,
+                },
+              },
+              { name: "publication", pending: 0, errors: 5, manual: 1 },
+            ],
+          },
+        ],
+      }),
+    ),
+  );
+
+  const view = renderScreen();
+  const runList = () => screen.getByRole("list", { name: "Scan runs" });
+  const runs = within(await screen.findByRole("list", { name: "Scan runs" }));
+  expect(runs.getByText("Automatic completion not confirmed")).toBeVisible();
+  expect(runs.queryByText(/Last confirmed new file generation/)).toBeNull();
+
+  published = true;
+  act(() => stream.dispatchEvent(new Event("pipeline-changed")));
+  expect(
+    await runs.findByText(/Last confirmed new file generation/),
+  ).toBeVisible();
+  expect(runs.getByText("12:10:30 UTC", { exact: false })).toHaveAttribute(
+    "dateTime",
+    output,
+  );
+  expect(runs.getByText("Automatic completion not confirmed")).toBeVisible();
+
+  completed = true;
+  act(() => stream.dispatchEvent(new Event("pipeline-changed")));
+  expect(await runs.findByText(/Automatic processing finished/)).toBeVisible();
+  expect(runs.getByText("12:15:00 UTC", { exact: false })).toHaveAttribute(
+    "dateTime",
+    completion,
+  );
+  expect(runs.getByText("Attempt 2", { exact: false })).toBeVisible();
+  expect(runs.getByText("Unresolved errors: 2")).toBeVisible();
+  expect(runs.getByText("Manual decisions needed: 3")).toBeVisible();
+  expect(runs.getByText("Unresolved error count unknown")).toBeVisible();
+  expect(runs.getByText("Recorded errors: 5")).toBeVisible();
+  expect(runs.getByText("Recorded manual decisions: 1")).toBeVisible();
+  expect(runs.queryByText(/^[1-9]\d* active$/)).toBeNull();
+  expect(
+    screen.getByRole("row", { name: /^Cover Art Archive requests/ }),
+  ).toHaveTextContent("Edition artwork");
+  expect(runList()).not.toHaveTextContent("Edition artwork");
+
+  const liveRun = runList().textContent;
+  view.unmount();
+  renderScreen();
+  expect(
+    (await screen.findByRole("list", { name: "Scan runs" })).textContent,
+  ).toBe(liveRun);
+});
+
+it("does not copy completion or the last file generation to a retried attempt or restore a stale response", async () => {
+  const stream = new EventTarget();
+  vi.stubGlobal(
+    "EventSource",
+    class {
+      addEventListener = stream.addEventListener.bind(stream);
+      removeEventListener = stream.removeEventListener.bind(stream);
+      close() {}
+    },
+  );
+  const staleStarted = deferred();
+  const staleResponse = deferred();
+  const completedRun = {
+    scan_id: "retry-scan",
+    attempt: 1,
+    target: "Music folder",
+    automatic_completed_at: "2026-12-08T12:15:00Z",
+    last_output_generated_at: "2026-12-08T12:10:00Z",
+    stages: [],
+  };
+  const failedScan = {
+    id: completedRun.scan_id,
+    kind: "scan_source",
+    state: "failed",
+    stage: "scan_files",
+    target_label: "Music folder",
+    bytes_completed: 0,
+    created_at: "2026-12-08T12:00:00Z",
+    updated_at: "2026-12-08T12:15:00Z",
+  };
+  let retried = false;
+  let holdNextRead = false;
+  let staleSignal: AbortSignal | undefined;
+  server.use(
+    http.get("/api/operations/current", () =>
+      HttpResponse.json({
+        operations: retried ? [] : [failedScan],
+        total: retried ? 0 : 1,
+      }),
+    ),
+    http.get("/api/operations/pipeline", async ({ request }) => {
+      if (holdNextRead) {
+        holdNextRead = false;
+        staleSignal = request.signal;
+        staleStarted.resolve();
+        await staleResponse.promise;
+        return HttpResponse.json({ runs: [completedRun] });
+      }
+      return HttpResponse.json({
+        runs: retried
+          ? [
+              { scan_id: completedRun.scan_id, attempt: 2, stages: [] },
+              completedRun,
+            ]
+          : [completedRun],
+      });
+    }),
+    http.post("/api/operations/retry-scan/retry", () => {
+      retried = true;
+      return HttpResponse.json({
+        ...failedScan,
+        state: "queued",
+        stage: "queued",
+      });
+    }),
+  );
+  renderScreen();
+  const runs = within(await screen.findByRole("list", { name: "Scan runs" }));
+  expect(runs.getByText(/Last confirmed new file generation/)).toBeVisible();
+
+  holdNextRead = true;
+  act(() => stream.dispatchEvent(new Event("pipeline-changed")));
+  await staleStarted.promise;
+  try {
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    const newAttempt = (await runs.findByText(/Attempt 2/)).closest("li");
+    const oldAttempt = runs.getByText(/Attempt 1/).closest("li");
+    expect(newAttempt).toHaveTextContent("Automatic completion not confirmed");
+    expect(newAttempt).not.toHaveTextContent(
+      /Automatic processing finished|Last confirmed new file generation/,
+    );
+    expect(oldAttempt).toHaveTextContent("Automatic processing finished");
+    expect(oldAttempt).toHaveTextContent("Last confirmed new file generation");
+    expect(staleSignal?.aborted).toBe(true);
+  } finally {
+    staleResponse.resolve();
+  }
 });
 
 it("shows loading then current operations with target links, diagnostics and failed retry", async () => {

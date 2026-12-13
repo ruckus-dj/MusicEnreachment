@@ -69,6 +69,7 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	if err != nil || !committed {
 		t.Fatalf("commit publication result = %v, %v", committed, err)
 	}
+	recordedAt := requirePublicationResultReceipt(t, f.db, f.guard)
 	var current TrackPublication
 	if err := f.db.NewSelect().Model(&current).Where("position_id=?", f.guard.ExpectedPositionID).Scan(ctx); err != nil {
 		t.Fatal(err)
@@ -102,6 +103,9 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	if err != nil || committed {
 		t.Fatalf("retry without attempt = %v, %v", committed, err)
 	}
+	if afterReplay := requirePublicationResultReceipt(t, f.db, f.guard); !afterReplay.Equal(recordedAt) {
+		t.Fatalf("replay rewrote receipt time from %v to %v", recordedAt, afterReplay)
+	}
 }
 
 func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing.T) {
@@ -122,6 +126,7 @@ func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing
 	if err == nil {
 		t.Fatal("expected injected SQL failure")
 	}
+	requireNoPublicationResultReceipt(t, f.db)
 	var count int
 	if err := f.db.NewRaw(`SELECT count(*) FROM track_publication WHERE position_id=?`, f.guard.ExpectedPositionID).Scan(ctx, &count); err != nil || count != 0 {
 		t.Fatalf("projection survived rollback: count=%d err=%v", count, err)

@@ -9,6 +9,12 @@ import (
 	"github.com/uptrace/bun"
 )
 
+type scanPipelineAnalysisWorkloadEvidence struct {
+	ScanPipelineWorkload `bun:",extend"`
+	UnknownScope         bool
+	UnknownRetry         bool
+}
+
 // Each analysis unit is one linked work/step pair, not an operation or a root.
 // Terminal receipts are historical. A failed receipt can follow its exact
 // operation's retry; a different operation on the same step is not attributed.
@@ -16,22 +22,22 @@ import (
 // work start and step claim must also belong to the current River execution.
 func readScanPipelineAnalysisWorkload(
 	ctx context.Context, tx bun.Tx, scanID uuid.UUID, attempt int, asOf time.Time,
-) (ScanPipelineWorkload, bool, error) {
-	var workload struct {
-		ScanPipelineWorkload `bun:",extend"`
-		UnknownScope         bool
-	}
+) (scanPipelineAnalysisWorkloadEvidence, error) {
+	var workload scanPipelineAnalysisWorkloadEvidence
 	err := tx.NewRaw(`WITH snapshot_clock AS (SELECT ?::timestamptz AS as_of),
 	dispositions AS (
 		SELECT CASE
 			WHEN link.outcome IN ('succeeded','skipped','superseded') THEN NULL
 			WHEN step.state IN ('succeeded','skipped') THEN NULL
+			-- The step is ongoing but its execution cannot be attributed
+			-- exactly. The historic failed receipt cannot settle it.
+			WHEN link.outcome='failed' AND step.state IN ('queued','running') AND op.id IS NULL
+				THEN 'unknown_retry'
 			WHEN link.outcome='failed' AND (
 				step.state IS NULL OR step.state='not_requested'
 				OR (step.state='failed' AND step.last_operation_id IS DISTINCT FROM link.operation_id)
 				OR (step.state='pending' AND (link.operation_id IS NULL
 					OR step.last_operation_id IS DISTINCT FROM link.operation_id))
-				OR (step.state IN ('queued','running') AND op.id IS NULL)
 			) THEN 'unknown'
 			WHEN step.state='failed' THEN 'failed'
 			WHEN step.state='running' AND claim.is_current AND step.step_attempt>0
@@ -59,12 +65,13 @@ func readScanPipelineAnalysisWorkload(
 		count(*) FILTER (WHERE disposition='delayed') AS delayed,
 		count(*) FILTER (WHERE disposition='blocked') AS blocked,
 		count(*) FILTER (WHERE disposition='failed') AS failed,
-		COALESCE(bool_or(disposition='unknown'),false) AS unknown_scope
+		COALESCE(bool_or(disposition IN ('unknown','unknown_retry')),false) AS unknown_scope,
+		COALESCE(bool_or(disposition='unknown_retry'),false) AS unknown_retry
 	FROM dispositions`, asOf, scanID, attempt).Scan(ctx, &workload)
 	if err != nil {
-		return ScanPipelineWorkload{}, false, fmt.Errorf("read scan pipeline analysis workload: %w", err)
+		return scanPipelineAnalysisWorkloadEvidence{}, fmt.Errorf("read scan pipeline analysis workload: %w", err)
 	}
-	return workload.ScanPipelineWorkload, workload.UnknownScope, nil
+	return workload, nil
 }
 
 const scanPipelineAnalysisWorkloadJoins = `

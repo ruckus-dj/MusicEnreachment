@@ -38,8 +38,9 @@ const coverArtOriginalRequestProgressMigration = "20261213001200"
 const coverArtArchiveResumeGenerationMigration = "20261213001300"
 const releaseArtworkContinuationMigration = "20261213001400"
 const coverArtOriginalLastFailureMigration = "20261213001500"
+const publicationResultReceiptMigration = "20261213001600"
 
-var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration, operationDeliveryDiagnosticMigration, sourceAnalysisArtifactVersionMigration, publicationWorkspaceMigration, publicationWorkspaceBootstrapMigration, publicationWorkspaceCleanupMigration, sourceCleanupRetryNoMutationMigration, publicationInstallEndpointsMigration, publicationNativeRecoveryRearmMigration, mandatoryArtistSearchBudgetMigration, mandatoryArtistSearchReceiptMigration, coverArtOriginalRequestBudgetMigration, coverArtOriginalRequestProgressMigration, coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration}
+var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration, operationDeliveryDiagnosticMigration, sourceAnalysisArtifactVersionMigration, publicationWorkspaceMigration, publicationWorkspaceBootstrapMigration, publicationWorkspaceCleanupMigration, sourceCleanupRetryNoMutationMigration, publicationInstallEndpointsMigration, publicationNativeRecoveryRearmMigration, mandatoryArtistSearchBudgetMigration, mandatoryArtistSearchReceiptMigration, coverArtOriginalRequestBudgetMigration, coverArtOriginalRequestProgressMigration, coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration, publicationResultReceiptMigration}
 
 func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	t.Parallel()
@@ -76,7 +77,7 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
 	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request",
 		"automatic_publication_outcome", "publication_automatic_album_position", "matching_local_recheck_handoff", "library_artwork_delivery",
-		"operation_delivery_diagnostic", "publication_workspace"} {
+		"operation_delivery_diagnostic", "publication_workspace", "publication_result_receipt"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after rollback", table)
 		}
@@ -403,6 +404,9 @@ func assertMigrationGroup(t *testing.T, group *migrate.MigrationGroup, want []st
 
 func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	t.Helper()
+	if relationName(t, database, "publication_result_receipt") == nil {
+		t.Fatal("publication result receipt migration did not create its table")
+	}
 	if relationName(t, database, "operation_delivery_diagnostic") == nil {
 		t.Fatal("operation delivery diagnostic table missing after migration")
 	}

@@ -56,6 +56,34 @@ const musicBrainzOperationId = "6a3c8e15-5d2b-4a97-9c04-7f1e6b2d8806";
 const musicBrainzRetryOperationId = "ae3c8e15-5d2b-4a97-9c04-7f1e6b2d8806";
 const acoustIdOperationId = "b7e2f4d1-0c6a-4b83-95e7-3a8d1c5f7707";
 const settledAt = "2026-11-30T19:42:00Z";
+const settledScanRun = {
+  scanId: settledScanId,
+  attempt: 1,
+  target: "Музыкальная библиотека",
+  automaticCompletedAt: settledAt,
+  lastOutputGeneratedAt: "2026-11-30T19:39:28Z",
+  stages: [
+    { name: "scan", pending: 0, errors: 0, currentErrors: 0, manual: 0 },
+    { name: "analysis", pending: 0, errors: 1, currentErrors: 1, manual: 0 },
+    { name: "grouping", pending: 0, errors: 0, currentErrors: 0, manual: 0 },
+    {
+      name: "matching",
+      pending: 0,
+      errors: 0,
+      currentErrors: 0,
+      manual: 1,
+      currentManual: 1,
+    },
+    {
+      name: "publication",
+      pending: 0,
+      errors: 0,
+      currentErrors: 0,
+      manual: 0,
+      currentManual: 0,
+    },
+  ],
+};
 
 const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
   {
@@ -173,19 +201,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
           { name: "publication", pending: 3, errors: 0, manual: 0 },
         ],
       },
-      {
-        scanId: settledScanId,
-        attempt: 1,
-        target: "Музыкальная библиотека",
-        finishedAt: settledAt,
-        stages: [
-          { name: "scan", pending: 0, errors: 0, manual: 0 },
-          { name: "analysis", pending: 0, errors: 1, manual: 0 },
-          { name: "grouping", pending: 0, errors: 0, manual: 0 },
-          { name: "matching", pending: 0, errors: 0, manual: 1 },
-          { name: "publication", pending: 0, errors: 0, manual: 0 },
-        ],
-      },
+      settledScanRun,
     ],
   },
   {
@@ -292,6 +308,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
             name: "matching",
             pending: 4,
             errors: 1,
+            currentErrors: 1,
             manual: 0,
             workload: {
               active: 1,
@@ -318,19 +335,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
           },
         ],
       },
-      {
-        scanId: settledScanId,
-        attempt: 1,
-        target: "Музыкальная библиотека",
-        finishedAt: settledAt,
-        stages: [
-          { name: "scan", pending: 0, errors: 0, manual: 0 },
-          { name: "analysis", pending: 0, errors: 1, manual: 0 },
-          { name: "grouping", pending: 0, errors: 0, manual: 0 },
-          { name: "matching", pending: 0, errors: 0, manual: 1 },
-          { name: "publication", pending: 0, errors: 0, manual: 0 },
-        ],
-      },
+      settledScanRun,
     ],
   },
   {
@@ -467,19 +472,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
           { name: "publication", pending: 1, errors: 0, manual: 0 },
         ],
       },
-      {
-        scanId: settledScanId,
-        attempt: 1,
-        target: "Музыкальная библиотека",
-        finishedAt: settledAt,
-        stages: [
-          { name: "scan", pending: 0, errors: 0, manual: 0 },
-          { name: "analysis", pending: 0, errors: 1, manual: 0 },
-          { name: "grouping", pending: 0, errors: 0, manual: 0 },
-          { name: "matching", pending: 0, errors: 0, manual: 1 },
-          { name: "publication", pending: 0, errors: 0, manual: 0 },
-        ],
-      },
+      settledScanRun,
     ],
   },
   {
@@ -555,16 +548,27 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         scanId: activeScanId,
         attempt: 2,
         target: "Входящие",
-        finishedAt: settledAt,
+        automaticCompletedAt: settledAt,
         stages: [
           { name: "scan", pending: 0, errors: 0, manual: 0 },
-          { name: "analysis", pending: 0, errors: 0, manual: 0 },
-          { name: "grouping", pending: 0, errors: 0, manual: 0 },
+          {
+            name: "analysis",
+            pending: 0,
+            errors: 0,
+            manual: 0,
+          },
+          {
+            name: "grouping",
+            pending: 0,
+            errors: 0,
+            manual: 0,
+          },
           {
             name: "matching",
             pending: 0,
             errors: 0,
             manual: 1,
+            currentManual: 1,
             workload: {
               active: 0,
               ready: 0,
@@ -574,22 +578,16 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
               failed: 0,
             },
           },
-          { name: "publication", pending: 0, errors: 0, manual: 0 },
+          {
+            name: "publication",
+            pending: 0,
+            errors: 0,
+            manual: 0,
+            currentManual: 0,
+          },
         ],
       },
-      {
-        scanId: settledScanId,
-        attempt: 1,
-        target: "Музыкальная библиотека",
-        finishedAt: settledAt,
-        stages: [
-          { name: "scan", pending: 0, errors: 0, manual: 0 },
-          { name: "analysis", pending: 0, errors: 1, manual: 0 },
-          { name: "grouping", pending: 0, errors: 0, manual: 0 },
-          { name: "matching", pending: 0, errors: 0, manual: 1 },
-          { name: "publication", pending: 0, errors: 0, manual: 0 },
-        ],
-      },
+      settledScanRun,
     ],
   },
 ];

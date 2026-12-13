@@ -124,6 +124,7 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 		parent, epoch, position, latest.ObservedGeneration).Scan(ctx, &settled); err != nil || !settled {
 		t.Fatalf("no-op did not settle the scan generation: %v, %v", settled, err)
 	}
+	requireNoPublicationResultReceipt(t, repo.db)
 }
 
 func TestReconciliationDemandSurvivesFirstPublicationSettlementPostgreSQL(t *testing.T) {

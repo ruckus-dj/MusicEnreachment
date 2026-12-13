@@ -267,7 +267,8 @@ func TestFallbackProofRetirementPreservesOutstandingScanFailurePostgreSQL(t *tes
 	// an older admission; settling the direct scan alone is not enough.
 	followupScan, earlierGroup, earlierRun, otherPendingGroup := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
-		VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp())`, followupScan)
+		VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp()),
+		       (?,'matching_evaluation_v1','succeeded','finished','{}',clock_timestamp())`, followupScan, earlierRun)
 	exec(`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
 		VALUES (?,1,clock_timestamp(),clock_timestamp())`, followupScan)
 	exec(`INSERT INTO scan_pipeline_match_request VALUES (?,1,?,1,false),(?,1,?,1,false)`,

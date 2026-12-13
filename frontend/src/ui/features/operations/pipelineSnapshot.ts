@@ -100,9 +100,14 @@ export interface OperationsPipelineStage {
   /** Stage name from the API, for example `analysis` or `publication`. */
   name: string;
   pending: number;
+  /** Recorded stage errors, not the current unresolved count. */
   errors: number;
-  historicalErrors?: boolean;
+  /** Current unresolved stage errors, absent when unknown. */
+  currentErrors?: number;
+  /** Recorded manual decisions, not the current unresolved count. */
   manual: number;
+  /** Current manual decisions, when measured separately from the recorded outcome. */
+  currentManual?: number;
   /** Current stage counts may overlap; absent when the workload is unknown. */
   workload?: OperationsPipelineStageWorkload;
   retry?: OperationsPipelineStageRetry;
@@ -110,6 +115,7 @@ export interface OperationsPipelineStage {
   artworkFailuresTruncated?: boolean;
   lyricsFailureReleaseIds?: readonly string[];
   lyricsFailuresTruncated?: boolean;
+  /** Historical position details, not a census of current manual decisions. */
   manualFailures?: readonly OperationsPipelineManualFailure[];
   manualFailuresTruncated?: boolean;
 }
@@ -118,7 +124,6 @@ export interface OperationsPipelineManualFailure {
   reason:
     | "automatic_album_manual_source_required"
     | "automatic_album_manual_lyrics_required";
-  releaseId: string;
   positionId: string;
 }
 
@@ -132,8 +137,10 @@ export interface OperationsPipelineRun {
   attempt: number;
   /** User-facing source target when the API resolved one. */
   target?: string;
-  /** RFC3339 finish time. Absent while automatic work is unfinished. */
-  finishedAt?: string;
+  /** RFC3339 time when automatic work for this attempt was confirmed complete. */
+  automaticCompletedAt?: string;
+  /** RFC3339 time of the last confirmed new output generation for this attempt. */
+  lastOutputGeneratedAt?: string;
   stages: OperationsPipelineStage[];
 }
 

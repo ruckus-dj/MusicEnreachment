@@ -1,9 +1,6 @@
 import { useId } from "react";
 import type { Locale } from "../../i18n/types";
-import {
-  libraryPositionHref,
-  libraryReleaseHref,
-} from "../library/libraryDetailRoute";
+import { libraryReleaseHref } from "../library/libraryDetailRoute";
 import { AutomaticPublicationIssues } from "./AutomaticPublicationIssues";
 import { formatDeliveryDiagnostic } from "./deliveryDiagnostic";
 import { OperationDiagnosticDetails } from "./OperationDiagnosticDetails";
@@ -232,7 +229,7 @@ const stageCountTone = (
   return "text-[var(--ink)]";
 };
 
-const retryTimestampOptions = {
+const utcTimestampOptions = {
   year: "numeric",
   month: "short",
   day: "numeric",
@@ -241,7 +238,6 @@ const retryTimestampOptions = {
   second: "2-digit",
   hourCycle: "h23",
   timeZone: "UTC",
-  timeZoneName: "short",
 } as const;
 
 function StageRetry({
@@ -288,7 +284,10 @@ function StageRetry({
           <>
             {partial ? copy.earliestKnown : copy.next}{" "}
             <time dateTime={scheduledAt}>
-              {scheduledDate.toLocaleString(locale, retryTimestampOptions)}
+              {scheduledDate.toLocaleString(locale, {
+                ...utcTimestampOptions,
+                timeZoneName: "short",
+              })}
             </time>
           </>
         )}
@@ -340,14 +339,20 @@ function StageRow({
     name,
     pending,
     errors,
+    currentErrors,
     manual,
+    currentManual,
     workload,
     artworkFailures,
     lyricsFailureReleaseIds,
   } = stage;
   // Stage issues can have different units from workload failures, so equal
   // counts do not prove that they describe the same work.
-  const showErrors = !workload || errors > 0;
+  const showManual =
+    currentManual !== undefined ||
+    manual > 0 ||
+    name === "matching" ||
+    name === "publication";
   return (
     <li className="grid min-w-0 grid-cols-[minmax(0,7.5rem)_minmax(0,1fr)] items-baseline gap-x-2 gap-y-0.5 max-[380px]:grid-cols-1">
       <span className="text-[var(--muted)] [overflow-wrap:anywhere]">
@@ -373,29 +378,40 @@ function StageRow({
                 {copy.stageRecordedPending(pending)}
               </span>
             )}
-        {showErrors && (
+        <span
+          className={
+            (currentErrors ?? 0) > 0
+              ? "text-[var(--error)]"
+              : "text-[var(--muted)]"
+          }
+        >
+          {currentErrors === undefined
+            ? copy.stageUnresolvedErrorsUnknown
+            : copy.stageUnresolvedErrors(currentErrors)}
+        </span>
+        {currentErrors === undefined && errors > 0 && (
+          <span className="text-[var(--muted)]">
+            {copy.stageRecordedErrors(errors)}
+          </span>
+        )}
+        {showManual && (
           <span
             className={
-              errors > 0 && !stage.historicalErrors
-                ? "text-[var(--error)]"
+              (currentManual ?? 0) > 0
+                ? "text-[var(--warning)]"
                 : "text-[var(--muted)]"
             }
           >
-            {workload && !stage.historicalErrors
-              ? copy.stageIssues(errors)
-              : copy.stageErrors(errors)}
-            {errors > 0 &&
-              stage.historicalErrors &&
-              (locale === "ru" ? " при завершении" : " at completion")}
+            {currentManual === undefined
+              ? copy.stageManualDecisionsUnknown
+              : copy.stageManualDecisions(currentManual)}
           </span>
         )}
-        <span
-          className={
-            manual > 0 ? "text-[var(--warning)]" : "text-[var(--muted)]"
-          }
-        >
-          {copy.stageManual(manual)}
-        </span>
+        {currentManual === undefined && manual > 0 && (
+          <span className="text-[var(--muted)]">
+            {copy.stageHistoricalManual(manual)}
+          </span>
+        )}
       </div>
       {stage.retry && <StageRetry locale={locale} retry={stage.retry} />}
       {name === "publication" &&
@@ -432,25 +448,22 @@ function StageRow({
         stage.manualFailures &&
         stage.manualFailures.length > 0 && (
           <div className="col-span-full w-full space-y-0.5 pt-1">
+            <p className="m-0 font-medium text-[var(--muted)]">
+              {copy.manualFailureHistory}
+            </p>
             <ul className="m-0 list-none space-y-0.5 p-0">
-              {stage.manualFailures.map(({ reason, releaseId, positionId }) => (
+              {stage.manualFailures.map(({ reason, positionId }) => (
                 <li
                   key={`${reason}:${positionId}`}
                   className="flex flex-wrap gap-x-2 gap-y-0.5"
                 >
-                  <a
-                    className={failureLinkClass}
-                    href={libraryPositionHref(releaseId, positionId, {
-                      tab: "publication",
-                    })}
-                    title={positionId}
-                  >
-                    {copy.openPosition(shortIdentifier(positionId))}
-                  </a>
+                  <span title={positionId}>
+                    {copy.manualFailureTrack(shortIdentifier(positionId))}
+                  </span>
                   <span className="text-[var(--muted)]">
                     {reason === "automatic_album_manual_source_required"
-                      ? copy.manualSourceNextStep
-                      : copy.manualLyricsNextStep}
+                      ? copy.manualSourceRecorded
+                      : copy.manualLyricsRecorded}
                   </span>
                 </li>
               ))}
@@ -466,6 +479,14 @@ function StageRow({
   );
 }
 
+function RunTimestamp({ value, locale }: { value: string; locale: Locale }) {
+  return (
+    <time dateTime={value} className="[font-variant-numeric:tabular-nums]">
+      {new Date(value).toLocaleString(locale, utcTimestampOptions)} UTC
+    </time>
+  );
+}
+
 function RunRow({
   locale,
   run,
@@ -475,8 +496,9 @@ function RunRow({
 }) {
   const copy = operationsPipelineCopy[locale];
   const target = run.target || copy.runScanId(shortIdentifier(run.scanId));
+  const { automaticCompletedAt, lastOutputGeneratedAt } = run;
   return (
-    <li className="grid gap-1.5 border-t border-[var(--line)] py-2 first:border-t-0 first:pt-0 last:pb-0">
+    <li className="grid min-w-0 gap-1.5 border-t border-[var(--line)] py-2 first:border-t-0 first:pt-0 last:pb-0">
       <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <div className="min-w-0">
           <p
@@ -495,13 +517,24 @@ function RunRow({
           </p>
         </div>
         <span
-          className={`${badgeClass} ${run.finishedAt ? neutralBadgeClass : infoBadgeClass}`}
+          className={`${badgeClass} ${automaticCompletedAt ? neutralBadgeClass : infoBadgeClass}`}
         >
-          {run.finishedAt
-            ? copy.runFinished(formatOperationTimestamp(run.finishedAt, locale))
-            : copy.runInProgress}
+          {automaticCompletedAt ? (
+            <span>
+              {copy.runAutomaticCompleted}:{" "}
+              <RunTimestamp value={automaticCompletedAt} locale={locale} />
+            </span>
+          ) : (
+            copy.runUnconfirmed
+          )}
         </span>
       </div>
+      {lastOutputGeneratedAt && (
+        <p className="m-0 text-xs text-[var(--muted)]">
+          {copy.runLastOutputGenerated}:{" "}
+          <RunTimestamp value={lastOutputGeneratedAt} locale={locale} />
+        </p>
+      )}
       {run.stages.length > 0 ? (
         <ul className="m-0 grid list-none gap-0.5 p-0 text-xs max-[380px]:gap-1.5">
           {run.stages.map((stage) => (
