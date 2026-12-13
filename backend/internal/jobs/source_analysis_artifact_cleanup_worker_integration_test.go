@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivermigrate"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -24,6 +26,19 @@ import (
 
 func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 	t.Parallel()
+	t.Run("success without a River execution stamp", func(t *testing.T) {
+		testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t, false, false)
+	})
+	t.Run("witness failure settles with its terminal diagnostic", func(t *testing.T) {
+		testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t, true, false)
+	})
+	t.Run("stale River execution cannot commit terminal failure", func(t *testing.T) {
+		testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t, true, true)
+	})
+}
+
+func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFailure, staleStamp bool) {
+	t.Helper()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	riverClient := openCleanupWorkerRiver(t, db.DB)
@@ -127,18 +142,87 @@ func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 	}); !errors.Is(err, errCleanupDeliveryFence) {
 		t.Fatalf("old cleanup job was not fenced: %v", err)
 	}
-	if err := worker.Work(ctx, &river.Job[service.SourceAnalysisArtifactCleanupJobArgs]{
-		JobRow: &rivertype.JobRow{ID: *operation.RiverJobID}, Args: service.SourceAnalysisArtifactCleanupJobArgs{OperationID: operation.ID},
-	}); err != nil {
-		t.Fatalf("run cleanup worker against PostgreSQL: %v", err)
+	job := &rivertype.JobRow{ID: *operation.RiverJobID}
+	deliveryCtx, settled := deliverydiagnostic.WithOutcome(ctx)
+	if witnessFailure {
+		// Cleanup sorts IDs, so make the earlier failure a missing witness
+		// and the later failure a changed file with a valid witness.
+		first, second := 0, 1
+		if artifactIDs[second].String() < artifactIDs[first].String() {
+			first, second = second, first
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE source_analysis_artifact SET file_witness=NULL WHERE id=?`, artifactIDs[first]); err != nil {
+			t.Fatal(err)
+		}
+		replaced := filepath.Join(outputRoot, paths[second])
+		if err := os.Rename(replaced, replaced+".original"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(replaced, []byte("changed staged artifact"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		attemptedAt := time.Now().UTC().Truncate(time.Microsecond)
+		job.Attempt, job.AttemptedAt = 1, &attemptedAt
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=?,attempted_at=? WHERE id=?`, job.Attempt, attemptedAt, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: job.ID, Attempt: job.Attempt, AttemptedAt: attemptedAt}
+		if staleStamp {
+			stamp.AttemptedAt = stamp.AttemptedAt.Add(-time.Second)
+		}
+		deliveryCtx = deliverydiagnostic.WithExecutionStamp(deliveryCtx, stamp)
+	}
+	err = worker.Work(deliveryCtx, &river.Job[service.SourceAnalysisArtifactCleanupJobArgs]{
+		JobRow: job, Args: service.SourceAnalysisArtifactCleanupJobArgs{OperationID: operation.ID},
+	})
+	if (err != nil) != staleStamp {
+		t.Fatalf("run cleanup worker against PostgreSQL: err=%v, stale execution=%v", err, staleStamp)
 	}
 
 	stored, err := repository.GetOperation(ctx, operation.ID)
 	if err != nil {
 		t.Fatalf("read cleanup operation: %v", err)
 	}
-	if stored.State != "succeeded" || stored.Stage != "finished" || stored.StartedAt == nil || stored.FinishedAt == nil {
+	wantState := "succeeded"
+	if witnessFailure {
+		wantState = "failed"
+	}
+	if staleStamp {
+		if stored.State != "running" || stored.FinishedAt != nil {
+			t.Fatalf("stale terminal settlement did not roll back: %+v", stored)
+		}
+	} else if stored.State != wantState || stored.Stage != "finished" || stored.StartedAt == nil || stored.FinishedAt == nil {
 		t.Fatalf("cleanup operation terminal fields = state %q stage %q started %v finished %v", stored.State, stored.Stage, stored.StartedAt, stored.FinishedAt)
+	}
+	outcome, reported := settled()
+	if witnessFailure && !staleStamp {
+		want := deliverydiagnostic.Facts{
+			Reason: deliverydiagnostic.ReasonFileWitnessUnavailable, Stage: deliverydiagnostic.StageCleaningUp,
+			Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleAnalysisArtifact, Impact: deliverydiagnostic.ImpactFailed,
+		}
+		if !reported || !deliverydiagnostic.FailureWasPersisted(deliveryCtx) || outcome != want {
+			t.Fatalf("settled cleanup outcome = %+v, reported=%v, want committed %+v", outcome, reported, want)
+		}
+		var payload string
+		err := db.NewRaw(`SELECT facts::text FROM operation_delivery_diagnostic WHERE operation_id=? AND operation_attempt=?
+			AND river_job_id=? AND river_attempt=? AND river_attempted_at=? AND business_failed AND terminal_failure`,
+			operation.ID, operation.Attempt, job.ID, job.Attempt, *job.AttemptedAt).Scan(ctx, &payload)
+		if err != nil {
+			t.Fatalf("read terminal cleanup diagnostic: %v", err)
+		}
+		var durable deliverydiagnostic.Facts
+		if err := json.Unmarshal([]byte(payload), &durable); err != nil || durable != want {
+			t.Fatalf("durable cleanup facts = %+v, err=%v, want %+v", durable, err, want)
+		}
+	} else {
+		var count int
+		err := db.NewRaw(`SELECT count(*) FROM operation_delivery_diagnostic WHERE operation_id=?`, operation.ID).Scan(ctx, &count)
+		if err != nil || count != 0 || reported {
+			t.Fatalf("unexpected diagnostics: durable count=%d, reported=%v, err=%v", count, reported, err)
+		}
+	}
+	if staleStamp {
+		return // Only terminal operation settlement is fenced by this execution check.
 	}
 	var riverJobCount int
 	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE id=? AND kind=? AND args->>'operation_id'=?`, *operation.RiverJobID, service.SourceAnalysisArtifactCleanupJobKind, operation.ID.String()).Scan(ctx, &riverJobCount); err != nil {
@@ -155,7 +239,11 @@ func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 		t.Fatalf("cleanup outcome count = %d, want %d", len(items), len(artifactIDs))
 	}
 	for _, item := range items {
-		if item.State != "succeeded" || item.SafeError != nil {
+		if witnessFailure && (item.ArtifactID == artifactIDs[0] || item.ArtifactID == artifactIDs[1]) {
+			if item.State != "failed" || item.SafeError == nil || *item.SafeError != "The staged file no longer has a verifiable identity. No file was removed." {
+				t.Errorf("cleanup outcome for unverifiable witness = state %q safe error %v", item.State, item.SafeError)
+			}
+		} else if item.State != "succeeded" || item.SafeError != nil {
 			t.Errorf("cleanup outcome for %s = state %q safe error %v", item.ArtifactID, item.State, item.SafeError)
 		}
 		if want := wantRelativePaths[item.ArtifactID]; item.RelativePath != want {
@@ -164,12 +252,12 @@ func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 	}
 	for index, relativePath := range paths {
 		_, err := os.Lstat(filepath.Join(outputRoot, relativePath))
-		if index < len(artifactIDs) {
+		if index < len(artifactIDs) && (!witnessFailure || index > 1) {
 			if !os.IsNotExist(err) {
 				t.Errorf("selected artifact %d remains or returned unexpected stat error: %v", index, err)
 			}
 		} else if err != nil {
-			t.Errorf("unselected artifact was removed or returned stat error: %v", err)
+			t.Errorf("retained artifact %d was removed or returned stat error: %v", index, err)
 		}
 	}
 	var unselectedCount int

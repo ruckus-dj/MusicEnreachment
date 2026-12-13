@@ -42,6 +42,20 @@ func providerOutcomeAtStage(outcome deliverydiagnostic.Outcome, stage deliverydi
 	return outcome
 }
 
+func providerFailureOutcome(ctx context.Context, outcome deliverydiagnostic.Outcome) deliverydiagnostic.Outcome {
+	outcome = outcome.Safe()
+	if outcome.Reason == "" {
+		outcome.Reason = "reason_unknown"
+	}
+	if outcome.Stage == "" {
+		outcome.Stage = deliverydiagnostic.LastStage(ctx)
+	}
+	if outcome.Impact == "" {
+		outcome.Impact = deliverydiagnostic.ImpactFailed
+	}
+	return outcome
+}
+
 func providerReason(code string) string {
 	switch code {
 	case "network_failure":

@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -182,8 +183,29 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 					t.Fatal("lost or terminal cover delivery did not wake live recovery")
 				}
 			default:
-				if err := manager.FinishAutomaticAlbumFirstCover(ctx, args, execution, true, client); err != nil {
+				deliveryCtx, settled := deliverydiagnostic.WithOutcome(ctx)
+				deliveryCtx = deliverydiagnostic.WithExecutionStamp(deliveryCtx, deliverydiagnostic.ExecutionStamp{
+					JobID: execution.ID, Attempt: execution.Attempt, AttemptedAt: *execution.AttemptedAt,
+				})
+				facts := deliverydiagnostic.Facts{Reason: "http_deadline", Impact: deliverydiagnostic.ImpactFallback}
+				outputToCommit := deliverydiagnostic.DeliveryOutput{Facts: facts}
+				if err := manager.FinishAutomaticAlbumFirstCover(deliveryCtx, args, execution, true, client, &outputToCommit); err != nil {
 					t.Fatal(err)
+				}
+				if result, ok := settled(); !ok || result.Reason != facts.Reason || !deliverydiagnostic.FailureWasPersisted(deliveryCtx) {
+					t.Fatalf("committed cover diagnostic not reported: %+v, %t", result, ok)
+				}
+				var output struct {
+					Reason   string
+					Position string
+					Failed   bool
+				}
+				if err := db.NewRaw(`SELECT metadata->'output'->>'delivery_reason' AS reason,
+					metadata->'output'->'delivery_object'->>'id' AS position,
+					(metadata->'output'->>'delivery_failed')::boolean AS failed FROM river_job WHERE id=?`,
+					execution.ID).Scan(ctx, &output); err != nil ||
+					output.Reason != facts.Reason || output.Position != positionID.String() || !output.Failed {
+					t.Fatalf("cover evidence not stored with the settled demand: %+v, %v", output, err)
 				}
 			}
 			if scenario.orphan != "" && !scenario.local {

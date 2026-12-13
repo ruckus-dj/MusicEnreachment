@@ -1,0 +1,231 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/uptrace/bun"
+)
+
+// OperationDiagnosticOwner captures the application attempt before delivery work.
+type OperationDiagnosticOwner struct {
+	OperationID      uuid.UUID
+	OperationAttempt int
+}
+
+type OperationDiagnosticStore struct {
+	db *sql.DB
+}
+
+func NewOperationDiagnosticStore(database *sql.DB) *OperationDiagnosticStore {
+	return &OperationDiagnosticStore{db: database}
+}
+
+// RecordOutput updates the one bounded River diagnostic while the exact
+// execution still owns the job. River's ordinary output merge is not fenced
+// by attempt or start time, so a rescued worker must not use it to overwrite
+// a later execution's diagnostic.
+func (store *OperationDiagnosticStore) RecordOutput(ctx context.Context, stamp deliverydiagnostic.ExecutionStamp, output deliverydiagnostic.DeliveryOutput) error {
+	_, err := recordRiverDiagnosticOutput(ctx, store.db, stamp, output)
+	return err
+}
+
+type riverDiagnosticExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func recordRiverDiagnosticOutput(ctx context.Context, db riverDiagnosticExecer, stamp deliverydiagnostic.ExecutionStamp, output deliverydiagnostic.DeliveryOutput) (bool, error) {
+	if !stamp.Valid() {
+		return false, nil
+	}
+	raw, err := json.Marshal(output.SafeFor(stamp))
+	if err != nil {
+		return false, fmt.Errorf("encode River diagnostic output: %w", err)
+	}
+	result, err := db.ExecContext(ctx, `UPDATE river_job SET metadata=jsonb_set(metadata,'{output}',$4::jsonb,true)
+		WHERE id=$1 AND attempt=$2 AND attempted_at=$3 AND state='running'`,
+		stamp.JobID, stamp.Attempt, stamp.AttemptedAt, string(raw))
+	if err != nil {
+		return false, fmt.Errorf("record fenced River diagnostic output: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("confirm River diagnostic output write: %w", err)
+	}
+	return rows == 1, nil
+}
+
+// A job argument alone is not ownership. Check the stored binding and explicit
+// route. A matching evaluation wake instead belongs to its registered run and
+// cannot be promoted to direct operation ownership by this store.
+const operationDiagnosticDeliveryMatch = `delivery.id=op.river_job_id
+	AND delivery.args->>'operation_id'=op.id::text
+	AND CASE
+		WHEN op.kind='publish_track_v1' THEN
+			(delivery.kind='publish_track_v1' AND delivery.queue IN ('publication','publication-preparation'))
+			OR (delivery.kind='prepare_publication_assets_v1' AND delivery.queue='provider-lrclib')
+		WHEN op.kind='prepare_publication_lyrics_v1' THEN delivery.kind=op.kind AND delivery.queue='provider-lrclib'
+		WHEN op.kind IN ('install','activate','delete','move_tools_root') THEN delivery.kind='operation_v1' AND delivery.queue='tools'
+		WHEN op.kind='scan_source' THEN delivery.kind='scan_source_v1' AND delivery.queue='source-scan'
+		WHEN op.kind='analyze_source' THEN delivery.kind='analyze_source_v1' AND delivery.queue='source_analysis'
+		WHEN op.kind='cleanup_source_analysis_artifacts' THEN delivery.kind='cleanup_source_analysis_artifacts_v1' AND delivery.queue='maintenance'
+		WHEN op.kind='refresh_genre_catalog_v1' THEN delivery.kind='genre_catalog_refresh_v1' AND delivery.queue='provider-musicbrainz'
+		WHEN op.kind IN ('delete_library_v1','cleanup_publication_sources_v1','retry_publication_sources_v1',
+			'obsolete_publication_output_cleanup_v1') THEN delivery.kind=op.kind AND delivery.queue='maintenance'
+		WHEN op.kind='matching_apply_v1' THEN delivery.kind=op.kind AND delivery.queue='matching-local'
+		WHEN op.kind='provider_acoustid_lookup' THEN delivery.kind='provider_fetch_v1' AND delivery.queue='provider-acoustid'
+		WHEN op.kind IN ('provider_release_lookup','provider_recording_lookup','provider_release_search',
+			'provider_recording_search','provider_artist_search','provider_artist_lookup','provider_artist_release_browse')
+			THEN (delivery.kind='provider_fetch_v1'
+				OR (delivery.kind='musicbrainz_ttl_fetch_v1'
+					AND op.kind IN ('provider_release_lookup','provider_recording_lookup','provider_artist_lookup','provider_artist_release_browse')
+					AND op.input_snapshot @> '{"ttl_refresh":true}'::jsonb))
+			AND delivery.queue='provider-musicbrainz'
+		ELSE FALSE
+	END`
+
+const operationDiagnosticRunningStamp = `delivery.id=$2 AND delivery.attempt=$3
+	AND delivery.attempted_at=$4 AND delivery.state='running'`
+
+// FindOwner snapshots verified ownership before invoking the worker. Record
+// repeats verification under locks; this lookup alone authorizes no write.
+func (store *OperationDiagnosticStore) FindOwner(ctx context.Context, stamp deliverydiagnostic.ExecutionStamp, operationID uuid.UUID) (OperationDiagnosticOwner, bool, error) {
+	if operationID == uuid.Nil || !stamp.Valid() {
+		return OperationDiagnosticOwner{}, false, nil
+	}
+	owner := OperationDiagnosticOwner{OperationID: operationID}
+	err := store.db.QueryRowContext(ctx, `SELECT op.attempt FROM operation op JOIN river_job delivery ON `+
+		operationDiagnosticDeliveryMatch+` WHERE op.id=$1 AND op.state IN ('queued','running') AND `+
+		operationDiagnosticRunningStamp, operationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(&owner.OperationAttempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OperationDiagnosticOwner{}, false, nil
+	}
+	if err != nil {
+		return OperationDiagnosticOwner{}, false, fmt.Errorf("find operation diagnostic owner: %w", err)
+	}
+	return owner, true, nil
+}
+
+// Record saves safe facts before River acknowledges the execution. Empty facts
+// clear the slot only for a durable success, not for a no-work acknowledgement.
+// The result indicates a changed slot, not merely that the owner still exists.
+func (store *OperationDiagnosticStore) Record(ctx context.Context, owner OperationDiagnosticOwner, stamp deliverydiagnostic.ExecutionStamp, facts deliverydiagnostic.Facts, businessFailed bool) (bool, error) {
+	if owner.OperationID == uuid.Nil || owner.OperationAttempt < 1 || !stamp.Valid() {
+		return false, nil
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin operation diagnostic: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var state string
+	err = tx.QueryRowContext(ctx, `SELECT state FROM operation WHERE id=$1 AND attempt=$2 AND river_job_id=$3 FOR UPDATE`,
+		owner.OperationID, owner.OperationAttempt, stamp.JobID).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock operation diagnostic owner: %w", err)
+	}
+
+	// Other paths may already hold River before the operation. Don't wait for
+	// that lock while holding the operation, and don't mask contention as stale.
+	var jobID int64
+	err = tx.QueryRowContext(ctx, `SELECT delivery.id FROM operation op JOIN river_job delivery ON `+
+		operationDiagnosticDeliveryMatch+` WHERE op.id=$1 AND `+operationDiagnosticRunningStamp+` FOR UPDATE OF delivery NOWAIT`,
+		owner.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(&jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock River execution for operation diagnostic: %w", err)
+	}
+
+	facts = facts.Safe()
+	var changed bool
+	switch {
+	case state == "succeeded" && facts == (deliverydiagnostic.Facts{}) && !businessFailed:
+		changed, err = clearOperationDiagnostic(ctx, tx, owner.OperationID)
+	case state != "succeeded" && (facts != (deliverydiagnostic.Facts{}) || businessFailed):
+		changed, err = saveOperationDiagnostic(ctx, tx, owner, stamp, facts, businessFailed, state == "failed", nil)
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit operation diagnostic: %w", err)
+	}
+	return changed, nil
+}
+
+// writeProviderOperationDiagnosticTx saves a confirmed provider failure in
+// the same transaction. The caller holds the operation lock and has checked
+// the provider epoch and exact running River stamp under lock.
+func writeProviderOperationDiagnosticTx(ctx context.Context, tx bun.Tx, op *Operation, stamp deliverydiagnostic.ExecutionStamp, outcome deliverydiagnostic.Outcome) error {
+	if op == nil || op.State != "failed" || op.RiverJobID == nil || *op.RiverJobID != stamp.JobID ||
+		op.ProviderExecutionEpoch < 1 || !stamp.Valid() {
+		return nil
+	}
+	_, err := saveOperationDiagnostic(ctx, tx.Tx, OperationDiagnosticOwner{OperationID: op.ID, OperationAttempt: op.Attempt},
+		stamp, outcome.Safe(), true, true, &op.ProviderExecutionEpoch)
+	return err
+}
+
+func saveOperationDiagnostic(ctx context.Context, tx *sql.Tx, owner OperationDiagnosticOwner, stamp deliverydiagnostic.ExecutionStamp,
+	facts deliverydiagnostic.Facts, businessFailed, terminalFailure bool, providerEpoch *int64,
+) (bool, error) {
+	if facts.Stage == "" {
+		facts.Stage = deliverydiagnostic.LastStage(ctx)
+	}
+	if facts.Reason == "" {
+		facts.Reason = "reason_unknown"
+	}
+	payload, err := json.Marshal(facts)
+	if err != nil {
+		return false, fmt.Errorf("encode operation diagnostic facts: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO operation_delivery_diagnostic AS old
+		(operation_id, operation_attempt, river_job_id, river_attempt, river_attempted_at, provider_execution_epoch, business_failed, terminal_failure, facts)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+		ON CONFLICT (operation_id) DO UPDATE SET
+			operation_attempt=excluded.operation_attempt, river_job_id=excluded.river_job_id,
+			river_attempt=excluded.river_attempt, river_attempted_at=excluded.river_attempted_at,
+			provider_execution_epoch=excluded.provider_execution_epoch, business_failed=excluded.business_failed,
+			terminal_failure=excluded.terminal_failure, facts=excluded.facts
+		WHERE (excluded.provider_execution_epoch IS NOT NULL OR
+			(old.provider_execution_epoch IS NULL AND NOT (old.business_failed AND old.terminal_failure)) OR
+			(old.operation_attempt,old.river_job_id,old.river_attempt,old.river_attempted_at) <>
+				(excluded.operation_attempt,excluded.river_job_id,excluded.river_attempt,excluded.river_attempted_at))
+			AND old IS DISTINCT FROM excluded`,
+		owner.OperationID, owner.OperationAttempt, stamp.JobID, stamp.Attempt, stamp.AttemptedAt,
+		providerEpoch, businessFailed, terminalFailure, string(payload))
+	return notifyOperationDiagnostic(ctx, tx, owner.OperationID, result, err)
+}
+
+func clearOperationDiagnostic(ctx context.Context, tx *sql.Tx, operationID uuid.UUID) (bool, error) {
+	result, err := tx.ExecContext(ctx, `DELETE FROM operation_delivery_diagnostic WHERE operation_id=$1`, operationID)
+	return notifyOperationDiagnostic(ctx, tx, operationID, result, err)
+}
+
+func notifyOperationDiagnostic(ctx context.Context, tx *sql.Tx, id uuid.UUID, result sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, fmt.Errorf("write operation diagnostic: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("count changed operation diagnostics: %w", err)
+	}
+	if count == 0 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_notify($1, $2)`, OperationChangeChannel, id.String()); err != nil {
+		return false, fmt.Errorf("notify operation diagnostic change: %w", err)
+	}
+	return true, nil
+}

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
@@ -34,6 +35,10 @@ type MatchingRunFenceSnapshot struct {
 
 func (repository *SetupManagerRepository) GetMatchingRunFence(ctx context.Context, runID uuid.UUID) (MatchingRunFenceSnapshot, bool, error) {
 	var result MatchingRunFenceSnapshot
+	invalidPlan := func(detail string) (MatchingRunFenceSnapshot, bool, error) {
+		return result, false, deliverydiagnostic.WithFacts(fmt.Errorf("read matching run fence: %s", detail),
+			deliverydiagnostic.Facts{Reason: "invalid_input", NextStep: deliverydiagnostic.NextCheckInputs})
+	}
 	if runID == uuid.Nil {
 		return result, false, fmt.Errorf("read matching run fence: run id is required")
 	}
@@ -58,7 +63,7 @@ func (repository *SetupManagerRepository) GetMatchingRunFence(ctx context.Contex
 	}
 	canonicalPlan, err := canonicalMatchingJSON(row.Plan)
 	if err != nil || json.Unmarshal(row.Plan, &plan) != nil {
-		return result, false, fmt.Errorf("read matching run fence: immutable run is not a supported version-2 automatic target")
+		return invalidPlan("immutable run is not a supported version-2 automatic target")
 	}
 	if plan.SchemaVersion == 2 || plan.SchemaVersion == 3 {
 		return result, false, nil
@@ -66,20 +71,20 @@ func (repository *SetupManagerRepository) GetMatchingRunFence(ctx context.Contex
 	switch row.IntentVersion {
 	case matchingAutomaticAcquisitionIntentVersion:
 		if json.Unmarshal(row.Intent, &intent) != nil || intent.SchemaVersion != matchingAutomaticAcquisitionIntentVersion || intent.FenceVersion != 2 {
-			return result, false, fmt.Errorf("read matching run fence: version-2 acquisition intent is invalid")
+			return invalidPlan("version-2 acquisition intent is invalid")
 		}
 		if plan.SchemaVersion != 4 {
-			return result, false, fmt.Errorf("read matching run fence: version-2 immutable plan is invalid")
+			return invalidPlan("version-2 immutable plan is invalid")
 		}
 	case matchingAutomaticFallbackAcquisitionIntentVersion:
 		if json.Unmarshal(row.Intent, &intent) != nil || intent.SchemaVersion != matchingAutomaticFallbackAcquisitionIntentVersion || intent.FenceVersion != 2 || plan.SchemaVersion != 5 {
-			return result, false, fmt.Errorf("read matching run fence: version-3 fallback acquisition intent is invalid")
+			return invalidPlan("version-3 fallback acquisition intent is invalid")
 		}
 	default:
-		return result, false, fmt.Errorf("read matching run fence: immutable plan version is unsupported")
+		return invalidPlan("immutable plan version is unsupported")
 	}
 	if plan.Mode != "automatic" {
-		return result, false, fmt.Errorf("read matching run fence: version-2 acquisition intent is invalid or missing")
+		return invalidPlan("version-2 acquisition intent is invalid or missing")
 	}
 	if plan.SchemaVersion == 5 {
 		var immutable struct {
@@ -93,16 +98,16 @@ func (repository *SetupManagerRepository) GetMatchingRunFence(ctx context.Contex
 		if immutableErr != nil || json.Unmarshal(immutableJSON, &immutable) != nil || intentErr != nil ||
 			immutable.Intent != "automatic_fallback_acquisition" || immutable.PolicyVersion != intent.PolicyVersion ||
 			immutable.TargetCaptureDigest != intent.TargetCaptureDigest || len(immutable.FallbackQueryPlan) == 0 {
-			return result, false, fmt.Errorf("read matching run fence: fallback plan binding is invalid")
+			return invalidPlan("fallback plan binding is invalid")
 		}
 		planBytes, planErr := policy.CanonicalFallbackQueryPlan(immutable.FallbackQueryPlan)
 		if planErr != nil || !equalDigest(intentPlan, planBytes) {
-			return result, false, fmt.Errorf("read matching run fence: fallback plan binding changed")
+			return invalidPlan("fallback plan binding changed")
 		}
 	}
 	planDigest := sha256.Sum256(canonicalPlan)
 	if !equalDigest(row.PlanDigest, planDigest[:]) {
-		return result, false, fmt.Errorf("read matching run fence: immutable plan digest changed")
+		return invalidPlan("immutable plan digest changed")
 	}
 	var targets []struct {
 		GroupID  uuid.UUID       `bun:"group_id"`
@@ -114,18 +119,18 @@ func (repository *SetupManagerRepository) GetMatchingRunFence(ctx context.Contex
 		return result, false, fmt.Errorf("read matching run fence: %w", err)
 	}
 	if len(targets) != 1 {
-		return result, false, fmt.Errorf("read matching run fence: version-2 target cardinality is invalid")
+		return invalidPlan("version-2 target cardinality is invalid")
 	}
 	canonicalCapture, digest, err := automaticArtistTargetCaptureDigest(targets[0].Capture)
 	if err != nil || !equalDigest(digest[:], targets[0].Digest) || hex.EncodeToString(digest[:]) != plan.TargetCaptureDigest {
-		return result, false, fmt.Errorf("read matching run fence: target capture digest changed")
+		return invalidPlan("target capture digest changed")
 	}
 	var frozen struct {
 		SchemaVersion       int    `json:"schema_version"`
 		ActiveGroupRevision string `json:"active_group_revision"`
 	}
 	if err := json.Unmarshal(canonicalCapture, &frozen); err != nil || frozen.SchemaVersion != 2 || frozen.ActiveGroupRevision == "" {
-		return result, false, fmt.Errorf("read matching run fence: automatic target has no valid active group revision")
+		return invalidPlan("automatic target has no valid active group revision")
 	}
 	result = MatchingRunFenceSnapshot{
 		Version: 2, GroupID: targets[0].GroupID, GroupRevision: targets[0].Revision,

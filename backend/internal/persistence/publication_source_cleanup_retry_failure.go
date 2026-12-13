@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -20,7 +21,8 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 		return false, fmt.Errorf("fail explicit publication source cleanup retry delivery: valid guard and safe error are required")
 	}
 	safeError = strings.TrimSpace(safeError)
-	failed := false
+	facts := publicationSourceCleanupFailureFacts(ctx)
+	var failed, diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var retry Operation
 		if err := tx.NewSelect().Model(&retry).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
@@ -152,13 +154,49 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 		if err := requireRowsAffected(operationResult, 1, "fail explicit publication source cleanup retry operation"); err != nil {
 			return err
 		}
+		diagnosticWritten, err = writeExplicitRetryFailureDiagnosticTx(ctx, tx, guard, facts)
+		if err != nil {
+			return fmt.Errorf("fail explicit publication source cleanup retry delivery: save diagnostic: %w", err)
+		}
 		failed = true
 		return nil
 	})
 	if err != nil {
 		return false, err
 	}
+	if diagnosticWritten {
+		deliverydiagnostic.ReportCommittedRiverFailure(ctx, facts)
+	}
 	return failed, nil
+}
+
+func writeExplicitRetryFailureDiagnosticTx(ctx context.Context, tx bun.Tx, guard PublicationSourceCleanupDeliveryGuard, facts deliverydiagnostic.Facts) (bool, error) {
+	stamp, tracked := deliverydiagnostic.ExecutionStampFromContext(ctx)
+	if !tracked || stamp.JobID != guard.RiverJobID || stamp.Attempt != guard.RiverAttempt {
+		return false, nil
+	}
+	var jobID int64
+	err := tx.Tx.QueryRowContext(ctx, `SELECT delivery.id FROM operation op JOIN river_job delivery ON `+
+		operationDiagnosticDeliveryMatch+` WHERE op.id=$1 AND op.attempt=$5 AND `+
+		operationDiagnosticRunningStamp+` FOR UPDATE OF delivery NOWAIT`,
+		guard.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, guard.ApplicationAttempt).Scan(&jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Owner-returned recovery is also valid after River has rescued or
+		// removed the job. That does not authorize either diagnostic write.
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock exact explicit retry delivery: %w", err)
+	}
+	owner := OperationDiagnosticOwner{OperationID: guard.OperationID, OperationAttempt: guard.ApplicationAttempt}
+	if _, err := saveOperationDiagnostic(ctx, tx.Tx, owner, stamp, facts, true, true, nil); err != nil {
+		return false, err
+	}
+	// Replacement can delete this failed operation before River acknowledges
+	// the delivery. Keep its one bounded output in the same commit.
+	return writeDetachedFailureDiagnosticTx(ctx, tx.Tx, jobID, deliverydiagnostic.DeliveryOutput{
+		Facts: facts, Object: &deliverydiagnostic.WorkObject{Kind: "cleanup_retry", ID: guard.OperationID},
+	})
 }
 
 func grantBindingOriginalClaimState(raw json.RawMessage) string {

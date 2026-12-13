@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -249,7 +250,10 @@ func TestInstallationSettlementWakesPendingAnalysisWhileClaimBorrowed(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running' WHERE id=?`, *install.RiverJobID); err != nil {
+			delivery := deliverydiagnostic.ExecutionStamp{
+				JobID: *install.RiverJobID, Attempt: 1, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond),
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running', attempt=?, attempted_at=? WHERE id=?`, delivery.Attempt, delivery.AttemptedAt, delivery.JobID); err != nil {
 				t.Fatal(err)
 			}
 			claimed, err := claimTestToolsExecution(ctx, repo, install, *install.RiverJobID)
@@ -285,29 +289,46 @@ func TestInstallationSettlementWakesPendingAnalysisWhileClaimBorrowed(t *testing
 			if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name, setting_value) VALUES ('setup_completed_at', 'fixture') ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
 				t.Fatal(err)
 			}
-			settle := func() (bool, error) {
+			settle := func() (bool, bool, error) {
 				if outcome == "failed" {
-					return repo.FailInstallationDelivery(ctx, install.ID, install.Attempt, *install.RiverJobID, *install.TargetInstallationID, "verify", "fixture")
+					stamped := deliverydiagnostic.WithExecutionStamp(ctx, delivery)
+					return repo.FailInstallationDeliveryWithDiagnostic(stamped, install.ID, install.Attempt, delivery.JobID, *install.TargetInstallationID, "verify", "fixture",
+						deliverydiagnostic.Facts{Reason: "deadline_exceeded", Action: deliverydiagnostic.ActionInstallTool, Stage: deliverydiagnostic.StageInstallingTool})
 				}
-				return repo.FinalizeInstallation(ctx, install.ID, install.Attempt, *install.RiverJobID, *install.TargetInstallationID, "ffmpeg", "linux", "amd64", "active_ffmpeg_installation_id", tools.VerificationResult{Version: "synthetic", Evidence: map[string]string{"ffmpeg": "synthetic"}}, time.Now().UTC())
+				changed, err := repo.FinalizeInstallation(ctx, install.ID, install.Attempt, *install.RiverJobID, *install.TargetInstallationID, "ffmpeg", "linux", "amd64", "active_ffmpeg_installation_id", tools.VerificationResult{Version: "synthetic", Evidence: map[string]string{"ffmpeg": "synthetic"}}, time.Now().UTC())
+				return changed, false, err
 			}
 			repo.SetRiverInserter(persistence.NewWorkEnqueuer(db.DB, &failingWakeAdmissionClient{Client: rawClient}))
-			if _, err := settle(); !errors.Is(err, errAdmissionWakeInsert) {
-				t.Fatalf("settle with failed wake: %v", err)
+			if changed, committed, err := settle(); changed || committed || !errors.Is(err, errAdmissionWakeInsert) {
+				t.Fatalf("settle with failed wake: changed=%v committed=%v err=%v", changed, committed, err)
 			}
 			var state string
 			if err := db.NewRaw("SELECT state FROM operation WHERE id=?", install.ID).Scan(ctx, &state); err != nil || state != "running" {
 				t.Fatalf("operation after rollback = %q, %v", state, err)
 			}
+			if target, err := repo.GetInstallation(ctx, *install.TargetInstallationID); err != nil || target.State != "preparing" {
+				t.Fatalf("installation after rollback = %+v, %v", target, err)
+			}
+			var count int
+			if err := db.NewRaw(`SELECT count(*) FROM operation_delivery_diagnostic WHERE operation_id=?`, install.ID).Scan(ctx, &count); err != nil || count != 0 {
+				t.Fatalf("diagnostic after rollback: count=%d err=%v", count, err)
+			}
 			repo.SetRiverInserter(work)
-			changed, err := settle()
-			if err != nil || !changed {
-				t.Fatalf("settle installation: %v, %v", changed, err)
+			changed, committed, err := settle()
+			if err != nil || !changed || committed != (outcome == "failed") {
+				t.Fatalf("settle installation: changed=%v committed=%v err=%v", changed, committed, err)
 			}
 			if err := db.NewRaw("SELECT state FROM operation WHERE id=?", install.ID).Scan(ctx, &state); err != nil || state != outcome {
 				t.Fatalf("operation state = %q, %v", state, err)
 			}
-			var count int
+			if outcome == "failed" {
+				var reason string
+				if err := db.NewRaw(`SELECT facts->>'delivery_reason' FROM operation_delivery_diagnostic
+					WHERE operation_id=? AND operation_attempt=? AND river_job_id=? AND river_attempt=? AND river_attempted_at=? AND business_failed AND terminal_failure`,
+					install.ID, install.Attempt, delivery.JobID, delivery.Attempt, delivery.AttemptedAt).Scan(ctx, &reason); err != nil || reason != "deadline_exceeded" {
+					t.Fatalf("terminal installation diagnostic = %q, %v", reason, err)
+				}
+			}
 			if err := db.NewRaw("SELECT count(*) FROM river_job WHERE kind=? AND args->>'root_id'=?", persistence.SourceAnalysisRootWakeJobKind, root.ID.String()).Scan(ctx, &count); err != nil || count != 1 {
 				t.Fatalf("wake count = %d, %v", count, err)
 			}

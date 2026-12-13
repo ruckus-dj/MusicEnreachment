@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -20,7 +21,7 @@ type matchingWorkerRepository interface {
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
 	ClaimMatchingDelivery(context.Context, uuid.UUID, int, int64, int) (persistence.MatchingDeliveryClaim, persistence.MatchingDeliveryClaimOutcome, error)
 	ConsumePendingMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim) (bool, error)
-	FailMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, string) (bool, error)
+	FailMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, string, deliverydiagnostic.Facts) (bool, error)
 	PublishMatchingEvaluationForDelivery(context.Context, uuid.UUID, int, int64, int64, persistence.IncomingMatchEvaluation, map[uuid.UUID]*string) (bool, error)
 }
 
@@ -149,11 +150,11 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 		var fenceErr error
 		runFence, hasRunFence, fenceErr = reader.GetMatchingRunFence(ctx, operation.ID)
 		if fenceErr != nil {
-			return worker.failInvalidPlan(ctx, operation, claim, job.ID)
+			return worker.failSavedPlan(ctx, operation, claim, job.ID, deliverydiagnostic.FactsOf(fenceErr))
 		}
 	}
 	if hasRunFence && runFence.Version == 2 && worker.acquisition == nil {
-		return worker.failInvalidPlan(ctx, operation, claim, job.ID)
+		return worker.failSavedPlan(ctx, operation, claim, job.ID, deliverydiagnostic.Facts{})
 	}
 	if hasRunFence && runFence.Version == 2 {
 		if consumed, err := worker.repository.ConsumePendingMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim); err != nil {
@@ -196,10 +197,17 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			var safeError string
 			switch {
 			case errors.Is(err, service.ErrMatchingAcquisitionReceiptMissing):
+				err = deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
+					Reason: "provider_result_missing", Role: deliverydiagnostic.RoleProviderResponse,
+					RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
+				})
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale):
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict):
+				err = deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
+					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
+				})
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case errors.Is(err, service.ErrInvalidMatchingAcquisitionResponse):
 				slog.WarnContext(ctx, "accepted matching acquisition response is invalid", "operation_id", operation.ID,
@@ -208,7 +216,8 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			default:
 				return err
 			}
-			changed, err = worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, safeError)
+			changed, err = worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, safeError,
+				deliverydiagnostic.Facts{Reason: "invalid_response", Role: deliverydiagnostic.RoleProviderResponse})
 			if err != nil {
 				return err
 			}
@@ -261,8 +270,9 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 		SourceContext json.RawMessage `json:"source_context"`
 		LookupID      uuid.UUID       `json:"lookup_operation_id"`
 	}
-	fail := func() error {
-		changed, err := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim, "The saved manual matching lookup is invalid or no longer current.")
+	fail := func(facts deliverydiagnostic.Facts) error {
+		changed, err := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim,
+			"The saved manual matching lookup is invalid or no longer current.", facts)
 		if err != nil {
 			return err
 		}
@@ -274,20 +284,20 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 	if decodeMatchingJSON(operation.InputSnapshot, &input) != nil || input.SchemaVersion != 1 || input.Mode != "manual_review" ||
 		input.RequestID == uuid.Nil || input.GroupID == uuid.Nil || input.GroupRevision == "" || input.Evaluation != nil && *input.Evaluation == "" ||
 		input.ReleaseMBID == uuid.Nil || input.LookupID == uuid.Nil || !json.Valid(input.Plan) || !json.Valid(input.GroupContext) || !json.Valid(input.SourceContext) {
-		return fail()
+		return fail(deliverydiagnostic.Facts{Reason: "invalid_input", NextStep: deliverydiagnostic.NextCheckInputs})
 	}
 	getter, ok := worker.repository.(interface {
 		GetManualReleaseMatchingRun(context.Context, uuid.UUID) (persistence.ManualMatchingRunSnapshot, bool, error)
 	})
 	if !ok {
-		return fail()
+		return fail(deliverydiagnostic.Facts{})
 	}
 	snapshot, exists, err := getter.GetManualReleaseMatchingRun(ctx, input.RequestID)
 	if err != nil {
 		return err
 	}
 	if !exists || snapshot.RunID != operation.ID || snapshot.GroupID != input.GroupID || snapshot.LookupOperationID != input.LookupID || snapshot.SelectedReleaseMBID != input.ReleaseMBID || snapshot.GroupRevision != input.GroupRevision || !manualRevisionMatches(snapshot.ExpectedEvaluationRevision, input.Evaluation) {
-		return fail()
+		return fail(deliverydiagnostic.Facts{Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
 	}
 	if snapshot.Pending {
 		consumed, err := worker.repository.ConsumePendingMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim)
@@ -304,12 +314,12 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 		if errors.Is(err, service.ErrMatchingGroupingDirty) {
 			return worker.snoozeDirtyGrouping(ctx, operation, claim, jobID)
 		}
-		return fail()
+		return fail(deliverydiagnostic.FactsOf(err))
 	}
 	changed, err := worker.evaluator.PublishForDelivery(ctx, worker.repository, prepared, operation.ID, operation.Attempt, jobID, claim.ExecutionEpoch)
 	if err != nil {
 		if errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) {
-			return fail()
+			return fail(deliverydiagnostic.Facts{Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
 		}
 		return err
 	}
@@ -341,7 +351,12 @@ func manualRevisionMatches(left, right *string) bool {
 }
 
 func (worker *MatchingEvaluationWorker) failInvalidPlan(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64) error {
-	changed, err := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim, "The saved matching evaluation plan is invalid or unsupported.")
+	return worker.failSavedPlan(ctx, operation, claim, jobID, deliverydiagnostic.Facts{Reason: "invalid_input", NextStep: deliverydiagnostic.NextCheckInputs})
+}
+
+func (worker *MatchingEvaluationWorker) failSavedPlan(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64, facts deliverydiagnostic.Facts) error {
+	changed, err := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim,
+		"The saved matching evaluation plan is invalid or unsupported.", facts)
 	if err != nil {
 		return err
 	}
@@ -356,7 +371,8 @@ func (worker *MatchingEvaluationWorker) handleLegacyMatchingPublicationError(ctx
 		return cause
 	}
 	changed, err := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim,
-		"The saved matching evidence is unavailable. Matching must be planned again.")
+		"The saved matching evidence is unavailable. Matching must be planned again.",
+		deliverydiagnostic.Facts{Reason: "invalid_input", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
 	if err != nil {
 		return err
 	}

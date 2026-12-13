@@ -13,10 +13,12 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 var errCurrentArtistTestPublication = errors.New("persistent test publication failure")
@@ -50,8 +52,10 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 		empty       bool
 		failedState string
 		inputDrift  bool
+		expiredWait bool
 	}{
 		{name: "missing inputs park and recover using the same operation"},
+		{name: "expired input wait records a terminal matching diagnostic", expiredWait: true},
 		{name: "explicit empty shortlist computes without cards", empty: true},
 		{name: "discarded compute settles until explicit retry", empty: true, failedState: "discarded"},
 		{name: "cancelled compute settles until explicit retry", empty: true, failedState: "cancelled"},
@@ -174,6 +178,36 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 			}
 			if !tt.empty {
 				wakeID := jobFor(wakeKind, "waiting_provider")
+				if tt.expiredWait {
+					// Move the persisted deadline into the past without sleeping.
+					if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						if _, err := tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase DISABLE TRIGGER matching_acquisition_phase_append_only`); err != nil {
+							return err
+						}
+						if _, err := tx.ExecContext(ctx, `UPDATE matching_acquisition_phase phase
+							SET output=phase.output || jsonb_build_object('reconsider_until', now()-interval '1 minute')
+							FROM matching_acquisition acquisition WHERE phase.run_id=acquisition.run_id
+							AND phase.revision=acquisition.revision AND acquisition.run_id=?`, runID); err != nil {
+							return err
+						}
+						_, err := tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase ENABLE TRIGGER matching_acquisition_phase_append_only`)
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					stamp := deliverydiagnostic.ExecutionStamp{JobID: wakeID, Attempt: 1}
+					if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+						WHERE id=? RETURNING attempted_at`, wakeID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+						t.Fatal(err)
+					}
+					handled, changed, err := repository.ContinueCurrentArtistCalculationForWake(
+						deliverydiagnostic.WithExecutionStamp(ctx, stamp), client, runID, wakeID, 1)
+					if err != nil || !handled || !changed {
+						t.Fatalf("expire artist wake: handled=%t changed=%t err=%v", handled, changed, err)
+					}
+					assertMatchingTerminalDiagnostic(t, ctx, db, runID, wakeID, stamp.AttemptedAt, "retry_window_expired")
+					return
+				}
 				writeCard("before first dispatch", 2)
 				// Lost wake: process catch-up rediscovers the registration even
 				// after River prunes its row, and dispatches from current cards.

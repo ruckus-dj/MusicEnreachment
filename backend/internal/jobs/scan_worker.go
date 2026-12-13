@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
@@ -55,6 +57,7 @@ type scanDeliveryRepository interface {
 	StartSourceScanDelivery(context.Context, uuid.UUID, int, int64) error
 	SetSourceScanDeliveryStage(context.Context, uuid.UUID, int, int64, string) error
 	FinishSourceScanDelivery(context.Context, uuid.UUID, int, int64, string, string, string) error
+	FailSourceScanDelivery(context.Context, uuid.UUID, int, int64, string, string, deliverydiagnostic.Facts) error
 }
 
 type scanAnalysisDeliveryRepository interface {
@@ -118,7 +121,9 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	snapshot, err := scanSourceSnapshot(operation)
 	if err != nil {
 		logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "invalid_intent", started)
-		return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeInvalidInput)
+		return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeInvalidInput, deliverydiagnostic.Facts{
+			Reason: "invalid_input", Stage: deliverydiagnostic.StageReadingState, NextStep: deliverydiagnostic.NextCheckInputs,
+		})
 	}
 	root, sha256Enabled, err := worker.repository.ReadSourceScanInputs(ctx, persistence.SourceScanIdentityFence{
 		OperationID: operation.ID, RootID: snapshot.SourceRootID, ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID,
@@ -127,7 +132,9 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "root_missing", started)
-			return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeRootGone)
+			return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeRootGone, deliverydiagnostic.Facts{
+				Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState, NextStep: deliverydiagnostic.NextCheckInputs,
+			})
 		}
 		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
 			return nil
@@ -139,11 +146,11 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	// operation's durable root target is sufficient to finish the delivery.
 	if root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operation.ID {
 		logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "inventory_already_applied", started)
-		return worker.finishApplied(ctx, operation)
+		return worker.finishApplied(ctx, operation, deliverydiagnostic.Facts{})
 	}
 	if errors.Is(sourcefs.ValidateRootPathSupport(root.ConfiguredPath), service.ErrUnsupportedSourceRoot) {
 		logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "unsupported_root", started)
-		return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeUnsupported)
+		return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeUnsupported, unsupportedScanRootFacts(deliverydiagnostic.StageReadingState))
 	}
 	logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "ok", started)
 	if err := delivery.SetSourceScanDeliveryStage(ctx, operation.ID, operation.Attempt, job.ID, service.SourceScanStageTraversing); err != nil {
@@ -156,7 +163,19 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 		ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID,
 	}
 	stopScan := provideractivity.ObserveExecution(ctx, provideractivity.StageScanningSource)
-	scopes, err := scan.EnumerateObserved(ctx, request)
+	var traversalFacts deliverydiagnostic.Facts
+	var observedScope string
+	scopes, err := scan.EnumerateObserved(ctx, request, func(scope service.SourceEnumerationScope, cause error) {
+		// Prefer a root-level observation, matching the scan's availability
+		// decision. Otherwise retain the first unreadable scope encountered.
+		if observedScope == "" || (scope.Kind == "root" && observedScope != "root") {
+			observedScope = scope.Kind
+			traversalFacts = describeScanTraversalCause(cause, true)
+			if scope.Kind == "file" {
+				traversalFacts.Role = deliverydiagnostic.RoleSourceFile
+			}
+		}
+	})
 	stopScan(err)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -168,14 +187,14 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 			if markErr := worker.recordUnavailableRoot(ctx, operation); markErr != nil {
 				return markErr
 			}
-			return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafePath)
+			return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafePath, describeScanTraversalCause(err, true))
 		}
 		if errors.Is(err, service.ErrUnsupportedSourceRoot) {
 			logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageTraversing, "unsupported_root", started)
-			return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafeUnsupported)
+			return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafeUnsupported, unsupportedScanRootFacts(deliverydiagnostic.StageScanningSource))
 		}
 		logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageTraversing, "enumeration_failed", started)
-		return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafeTraversal)
+		return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafeTraversal, describeScanTraversalCause(err, false))
 	}
 	failureSafeError := ""
 	reason := "ok"
@@ -208,10 +227,34 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 			return ctx.Err()
 		}
 		logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageApplying, "inventory_commit_failed", started)
-		return worker.fail(ctx, operation, service.SourceScanStageApplying, scanSafeApply)
+		facts := describeDeliveryCause(err)
+		facts.FillMissing(deliverydiagnostic.Facts{
+			Stage: deliverydiagnostic.StageSavingResult, Action: deliverydiagnostic.ActionPersistResult,
+		})
+		return worker.fail(ctx, operation, service.SourceScanStageApplying, scanSafeApply, facts)
 	}
 	logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageApplying, reason, started)
-	return worker.finishApplied(ctx, operation)
+	return worker.finishApplied(ctx, operation, traversalFacts)
+}
+
+func describeScanTraversalCause(err error, filesystemRead bool) deliverydiagnostic.Facts {
+	facts := describeDeliveryCause(err)
+	facts.FillMissing(deliverydiagnostic.Facts{Stage: deliverydiagnostic.StageScanningSource})
+	switch {
+	case errors.Is(err, fs.ErrPermission):
+		facts.Reason = deliverydiagnostic.ReasonPermissionDenied
+		facts.NextStep = deliverydiagnostic.NextCheckPermissions
+	case errors.Is(err, fs.ErrNotExist):
+		facts.NextStep = deliverydiagnostic.NextCheckInputs
+	}
+	if filesystemRead && facts.Reason == "reason_unknown" {
+		facts.Reason = "filesystem_error"
+	}
+	return facts
+}
+
+func unsupportedScanRootFacts(stage deliverydiagnostic.Stage) deliverydiagnostic.Facts {
+	return deliverydiagnostic.Facts{Reason: "invalid_input", Stage: stage, NextStep: deliverydiagnostic.NextCheckInputs}
 }
 
 func logSourceScanStage(ctx context.Context, operation *persistence.Operation, riverAttempt int, stage, reason string, started time.Time) {
@@ -228,7 +271,7 @@ func logSourceScanStage(ctx context.Context, operation *persistence.Operation, r
 // finishApplied reloads the outcome committed with the enumeration. An
 // incomplete traversal records its failure without publishing inventory, so
 // recovery must not infer success from that outcome alone.
-func (worker *SourceScanWorker) finishApplied(ctx context.Context, delivery *persistence.Operation) error {
+func (worker *SourceScanWorker) finishApplied(ctx context.Context, delivery *persistence.Operation, traversalFacts deliverydiagnostic.Facts) error {
 	operation, err := worker.repository.GetOperation(ctx, delivery.ID)
 	if err != nil {
 		return err
@@ -237,7 +280,10 @@ func (worker *SourceScanWorker) finishApplied(ctx context.Context, delivery *per
 		return fmt.Errorf("finish applied source scan: %w", persistence.ErrSourceAnalysisStale)
 	}
 	if operation.SafeError != nil && *operation.SafeError != "" {
-		return worker.fail(ctx, operation, service.SourceScanStageTraversing, *operation.SafeError)
+		// Recovery or direct fixtures may have only the durable failure text.
+		// That text establishes failure, but cannot classify its cause.
+		traversalFacts.FillMissing(deliverydiagnostic.Facts{Stage: deliverydiagnostic.StageScanningSource})
+		return worker.fail(ctx, operation, service.SourceScanStageTraversing, *operation.SafeError, traversalFacts)
 	}
 	if worker.analysis == nil {
 		return worker.repository.FinishSourceScanDelivery(
@@ -274,12 +320,12 @@ func scanSourceSnapshot(operation *persistence.Operation) (service.ScanSourceSna
 // the operation. The cleanup ignores a cancellation that outlived the failure;
 // the operation transition needs a live context, so a canceled scan leaves the
 // operation for the River retry instead of marking it failed.
-func (worker *SourceScanWorker) fail(ctx context.Context, operation *persistence.Operation, stage, safe string) error {
-	delivery, ok := worker.repository.(scanDeliveryRepository)
-	if !ok {
-		return fmt.Errorf("source scan delivery fencing repository is unavailable")
-	}
-	return delivery.FinishSourceScanDelivery(context.WithoutCancel(ctx), operation.ID, operation.Attempt, scanOperationJobID(operation), "failed", stage, safe)
+func (worker *SourceScanWorker) fail(ctx context.Context, operation *persistence.Operation, stage, safe string, facts deliverydiagnostic.Facts) error {
+	facts.FillMissing(deliverydiagnostic.Facts{
+		Reason: "reason_unknown", Role: deliverydiagnostic.RoleSource,
+		Impact: deliverydiagnostic.ImpactFailed, NextStep: deliverydiagnostic.NextInspectLogs,
+	})
+	return worker.repository.FailSourceScanDelivery(context.WithoutCancel(ctx), operation.ID, operation.Attempt, scanOperationJobID(operation), stage, safe, facts)
 }
 
 // recordUnavailableRoot records a root-level traversal observation without

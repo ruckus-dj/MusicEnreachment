@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -660,7 +661,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			if err != nil || !claimed {
 				t.Fatalf("claim header operation %s: claimed=%t err=%v", id, claimed, err)
 			}
-			if err := operations.FailForProviderDelivery(ctx, op, epoch, persistence.MusicBrainzUnavailableStage, "Provider is unavailable."); err != nil {
+			if err := operations.FailForProviderDelivery(ctx, op, epoch, persistence.MusicBrainzUnavailableStage, "Provider is unavailable.", deliverydiagnostic.NewOutcome("provider_unavailable", 0)); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -155,7 +156,7 @@ func lockRunningAutomaticAlbumPosition(ctx context.Context, tx bun.Tx, args Auto
 	}
 	return row, nil
 }
-func (repository *SetupManagerRepository) CompleteAutomaticAlbumReadyPosition(ctx context.Context, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, failed bool) error {
+func (repository *SetupManagerRepository) CompleteAutomaticAlbumReadyPosition(ctx context.Context, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, failed bool, diagnostic *deliverydiagnostic.Facts) error {
 	if repository == nil || repository.db == nil || execution.ID <= 0 || execution.Attempt <= 0 {
 		return errors.New("complete automatic album position: invalid input")
 	}
@@ -163,10 +164,26 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumReadyPosition(ct
 	if failed {
 		reason = "automatic_publication_admission_failed"
 	}
+	var diagnosticSaved bool
 	if err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return completeAutomaticAlbumReadyPositionTx(ctx, tx, args, execution, reason, nil)
+		row, err := lockRunningAutomaticAlbumPosition(ctx, tx, args, execution)
+		if err != nil || row == nil {
+			return err
+		}
+		if err := completeLockedAutomaticAlbumReadyPosition(ctx, tx, row, args, execution.ID, reason, nil); err != nil {
+			return err
+		}
+		if failed && diagnostic != nil {
+			diagnosticSaved, err = writeDetachedFailureDiagnosticTx(ctx, tx.Tx, execution.ID, deliverydiagnostic.DeliveryOutput{
+				Facts: *diagnostic, Object: &deliverydiagnostic.WorkObject{Kind: "position", ID: args.PositionID},
+			})
+		}
+		return err
 	}); err != nil {
 		return err
+	}
+	if diagnosticSaved {
+		deliverydiagnostic.ReportCommittedRiverFailure(ctx, *diagnostic)
 	}
 	return repository.finishCurrentAutomaticAlbumPositions(ctx, args.ApplyOperationID, args.Delivery)
 }
@@ -182,8 +199,12 @@ func completeAutomaticAlbumReadyPositionTx(ctx context.Context, tx bun.Tx, args 
 		}
 		return nil
 	}
+	return completeLockedAutomaticAlbumReadyPosition(ctx, tx, row, args, execution.ID, reason, operationID)
+}
+
+func completeLockedAutomaticAlbumReadyPosition(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, args AutomaticAlbumPositionArgs, jobID int64, reason string, operationID *uuid.UUID) error {
 	failed := reason != ""
-	if err := completeAutomaticAlbumPosition(ctx, tx, args, execution.ID, failed); err != nil {
+	if err := completeAutomaticAlbumPosition(ctx, tx, args, jobID, failed); err != nil {
 		return err
 	}
 	state := automaticPositionSuperseded

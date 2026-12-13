@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -273,8 +274,9 @@ func settleCurrentFirstCoverFailure(ctx context.Context, tx bun.Tx, row *automat
 
 // FinishAutomaticAlbumFirstCover changes only exact delivery bookkeeping. The
 // dispatcher re-reads current cover facts even on a terminal notification.
-func (repository *SetupManagerRepository) FinishAutomaticAlbumFirstCover(ctx context.Context, args AutomaticAlbumFirstCoverArgs, execution AutomaticAlbumJobExecution, exhausted bool, client RiverInserter) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+func (repository *SetupManagerRepository) FinishAutomaticAlbumFirstCover(ctx context.Context, args AutomaticAlbumFirstCoverArgs, execution AutomaticAlbumJobExecution, exhausted bool, client RiverInserter, diagnostic *deliverydiagnostic.DeliveryOutput) error {
+	var diagnosticSaved bool
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		row := &automaticAlbumPrerequisiteRow{ApplyOperationID: args.ApplyOperationID, Delivery: args.Delivery, ReleaseID: args.ReleaseID}
 		var id uuid.UUID
 		err := tx.NewRaw(`SELECT apply_operation_id FROM publication_automatic_album
@@ -320,10 +322,22 @@ func (repository *SetupManagerRepository) FinishAutomaticAlbumFirstCover(ctx con
 		if err := saveAutomaticFirstCoverDemand(ctx, tx, row, *demand); err != nil {
 			return err
 		}
+		if diagnostic != nil {
+			output := *diagnostic
+			output.Object = &deliverydiagnostic.WorkObject{Kind: "position", ID: demand.PositionID}
+			diagnosticSaved, err = writeDetachedFailureDiagnosticTx(ctx, tx.Tx, execution.ID, output)
+			if err != nil {
+				return err
+			}
+		}
 		return enqueueAutomaticAlbumDispatcherWake(ctx, tx, PublicationAutoAlbumArgs{
 			ApplyOperationID: row.ApplyOperationID, Delivery: row.Delivery,
 		}, client)
 	})
+	if err == nil && diagnosticSaved {
+		deliverydiagnostic.ReportCommittedRiverFailure(ctx, diagnostic.Facts)
+	}
+	return err
 }
 
 func enqueueAutomaticAlbumDispatcherWake(ctx context.Context, tx bun.Tx, args PublicationAutoAlbumArgs, client RiverInserter) error {

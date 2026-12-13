@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -18,6 +19,8 @@ import (
 type SourceAnalysisOperationDelivery struct {
 	Attempt int
 	JobID   int64
+	// Failure carries transient facts into delivery settlement or recovery.
+	Failure deliverydiagnostic.Facts
 }
 
 // SettleNormalizedSourceAnalysisOperation moves a normalized technical
@@ -56,7 +59,8 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 	if operationID == uuid.Nil || (state != "succeeded" && state != "failed") || stage == "" || (state == "failed" && safeError == "") {
 		return fmt.Errorf("settle source analysis: valid terminal state, stage, and safe error are required")
 	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	var diagnostic sourceAnalysisTerminalDiagnostic
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("settle source analysis: lock output admission gate: %w", err)
 		}
@@ -236,8 +240,72 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 		if state == "succeeded" {
 			return insertSourceMatchingHandoff(ctx, tx, operation, "analysis_success", repository.riverInserter)
 		}
+		if delivery != nil {
+			diagnostic.facts = delivery.Failure
+			switch stage {
+			case "source_changed":
+				if diagnostic.facts.Reason != "inputs_changed" || diagnostic.facts.Role != deliverydiagnostic.RoleSourceFile {
+					diagnostic.facts = sourceAnalysisChangedDiagnostic()
+				}
+			case "incomplete":
+				diagnostic.facts = deliverydiagnostic.Facts{
+					Action: deliverydiagnostic.ActionPersistResult,
+					Stage:  deliverydiagnostic.StageSavingResult,
+				}
+			}
+			if err := diagnostic.write(ctx, tx.Tx, operationID, *delivery); err != nil {
+				return err
+			}
+		}
 		// A delivery may have committed successful steps before it failed.
 		// Let reconciliation observe the terminal block without waiting for a snooze.
 		return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
 	})
+	if err == nil {
+		diagnostic.report(ctx)
+	}
+	return err
+}
+
+type sourceAnalysisTerminalDiagnostic struct {
+	facts     deliverydiagnostic.Facts
+	persisted bool
+}
+
+func (diagnostic *sourceAnalysisTerminalDiagnostic) write(
+	ctx context.Context, tx *sql.Tx, operationID uuid.UUID, delivery SourceAnalysisOperationDelivery,
+) error {
+	diagnostic.facts.FillMissing(deliverydiagnostic.Facts{
+		Reason: "reason_unknown",
+		Action: deliverydiagnostic.ActionAnalyzeSource,
+		Stage:  deliverydiagnostic.StageAnalyzingSource,
+		Impact: deliverydiagnostic.ImpactFailed,
+	})
+	owner := OperationDiagnosticOwner{OperationID: operationID, OperationAttempt: delivery.Attempt}
+	persisted, err := writeTerminalOperationDiagnosticTx(ctx, tx, owner, delivery.JobID, diagnostic.facts)
+	if err != nil {
+		return fmt.Errorf("record terminal source analysis diagnostic: %w", err)
+	}
+	diagnostic.persisted = persisted
+	return nil
+}
+
+func (diagnostic sourceAnalysisTerminalDiagnostic) report(ctx context.Context) {
+	switch {
+	case diagnostic.persisted:
+		deliverydiagnostic.ReportCommittedFailure(ctx, diagnostic.facts)
+	case diagnostic.facts.Reason != "":
+		deliverydiagnostic.ReportFailure(ctx, diagnostic.facts)
+	}
+}
+
+func sourceAnalysisChangedDiagnostic() deliverydiagnostic.Facts {
+	return deliverydiagnostic.Facts{
+		Reason:         "inputs_changed",
+		Action:         deliverydiagnostic.ActionAnalyzeSource,
+		Stage:          deliverydiagnostic.StageAnalyzingSource,
+		Role:           deliverydiagnostic.RoleSourceFile,
+		RetryCondition: deliverydiagnostic.RetryInputsRefreshed,
+		NextStep:       deliverydiagnostic.NextCheckInputs,
+	}
 }

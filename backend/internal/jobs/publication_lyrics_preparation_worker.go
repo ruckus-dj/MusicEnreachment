@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
@@ -22,7 +23,7 @@ type PublicationLyricsPreparationWorker struct {
 
 type publicationLyricsPreparer interface {
 	PreparePublicationLyricsDelivery(context.Context, uuid.UUID, int64, int) error
-	FailPublicationLyrics(context.Context, uuid.UUID, int64, int, string) error
+	FailPublicationLyrics(context.Context, uuid.UUID, int64, int, string, deliverydiagnostic.Facts) error
 }
 
 func NewPublicationLyricsPreparationWorker(preparer publicationLyricsPreparer, operations publicationOperationNotifier) *PublicationLyricsPreparationWorker {
@@ -54,10 +55,13 @@ func (worker *PublicationLyricsPreparationWorker) Work(ctx context.Context, job 
 	if !finalAttempt {
 		return fmt.Errorf("prepare publication lyrics: %w", err)
 	}
-	if failErr := worker.preparer.FailPublicationLyrics(ctx, job.Args.OperationID, job.ID, job.Attempt, "lyrics_lookup_failed"); failErr != nil {
+	facts := executionFacts(ctx, describeDeliveryCause(err))
+	if facts.Impact == "" {
+		facts.Impact = deliverydiagnostic.ImpactFailed
+	}
+	if failErr := worker.preparer.FailPublicationLyrics(ctx, job.Args.OperationID, job.ID, job.Attempt, "lyrics_lookup_failed", facts); failErr != nil {
 		return errors.Join(err, fmt.Errorf("settle publication lyrics preparation: %w", failErr))
 	}
-	acknowledgeChildFailure(ctx, err)
 	if worker.operations != nil {
 		worker.operations.Notify(job.Args.OperationID)
 	}

@@ -16,6 +16,18 @@ import (
 
 const CurrentFirstPublicationReturnedStage = "returned_to_dispatcher"
 
+var publicationReturnDiagnostic = deliverydiagnostic.Facts{
+	Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
+	Impact: deliverydiagnostic.ImpactFailed, RetryCondition: deliverydiagnostic.RetryInputsRefreshed,
+	NextStep: deliverydiagnostic.NextCheckInputs,
+}
+
+func writePublicationReturnDiagnosticTx(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard) (bool, error) {
+	return writeTerminalOperationDiagnosticTx(ctx, tx.Tx,
+		OperationDiagnosticOwner{OperationID: guard.OperationID, OperationAttempt: guard.ApplicationAttempt},
+		guard.RiverJobID, publicationReturnDiagnostic)
+}
+
 func lockCurrentFirstReturnAlbum(ctx context.Context, tx bun.Tx, operationID uuid.UUID) error {
 	var applyID uuid.UUID
 	err := tx.NewRaw(`SELECT album.apply_operation_id FROM publication_automatic_album album

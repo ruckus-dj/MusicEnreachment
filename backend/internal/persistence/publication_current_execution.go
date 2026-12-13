@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -47,6 +48,7 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 		return nil, ErrPublicationAdmissionConflict
 	}
 	var result *TrackPublicationAttempt
+	diagnosticSaved := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
@@ -97,6 +99,10 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 			if errors.Is(err, errCurrentProviderRefreshPathChanged) {
 				// This delivery has not installed anything. Release only its
 				// reservation and let reconciliation plan the new canonical path.
+				diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
+				if err != nil {
+					return err
+				}
 				return finishUnpreparedProviderRefresh(ctx, tx, attempt, false)
 			}
 			if err != nil {
@@ -161,6 +167,9 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 		result = attempt
 		return nil
 	})
+	if err == nil && diagnosticSaved {
+		deliverydiagnostic.ReportCommittedFailure(ctx, publicationReturnDiagnostic)
+	}
 	return result, err
 }
 

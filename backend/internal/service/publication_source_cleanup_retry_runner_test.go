@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -169,6 +170,12 @@ func TestExplicitRetryRunnerMissingLeafOutcomeIsPassedWithExactError(t *testing.
 	}
 	if fake.native != persistence.PublicationSourceCleanupNativeMissingLeaf || !errors.Is(fake.nativeErr, fs.ErrNotExist) {
 		t.Fatalf("native outcome/error = %q,%v", fake.native, fake.nativeErr)
+	}
+	facts := describePublicationSourceCleanupFailure(err)
+	if facts.Reason != "inputs_changed" || facts.Action != deliverydiagnostic.ActionRemoveSourceFile ||
+		facts.Stage != deliverydiagnostic.StageCleaningUp || facts.Role != deliverydiagnostic.RoleSourceFile ||
+		facts.NextStep != deliverydiagnostic.NextCheckInputs {
+		t.Fatalf("missing leaf diagnostic = %+v", facts)
 	}
 }
 

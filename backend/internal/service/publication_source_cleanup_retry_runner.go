@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -77,12 +78,12 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 			case outcome == sourcefs.SourceRemovalRemoved && err == nil:
 				return persistence.PublicationSourceCleanupNativeRemoved, nil
 			case outcome == sourcefs.SourceRemovalMissingLeaf && errors.Is(err, fs.ErrNotExist):
-				return persistence.PublicationSourceCleanupNativeMissingLeaf, err
+				return persistence.PublicationSourceCleanupNativeMissingLeaf, describeExplicitRetryRemovalError(err, true)
 			default:
 				if err == nil {
 					err = fmt.Errorf("native source remover returned inconsistent outcome %d", outcome)
 				}
-				return persistence.PublicationSourceCleanupNativeUnresolved, err
+				return persistence.PublicationSourceCleanupNativeUnresolved, describeExplicitRetryRemovalError(err, false)
 			}
 		})
 		if resolveErr != nil {
@@ -102,10 +103,26 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 	return PublicationSourceCleanupCompleted, nil
 }
 
+func describeExplicitRetryRemovalError(err error, missingLeaf bool) error {
+	facts := deliverydiagnostic.Facts{
+		Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionRemoveSourceFile,
+		Role: deliverydiagnostic.RoleSourceFile,
+	}
+	switch {
+	case missingLeaf, errors.Is(err, sourcefs.ErrSourceChanged):
+		facts.Reason, facts.NextStep = "inputs_changed", deliverydiagnostic.NextCheckInputs
+	case errors.Is(err, fs.ErrPermission):
+		facts.Reason, facts.NextStep = deliverydiagnostic.ReasonPermissionDenied, deliverydiagnostic.NextCheckPermissions
+	}
+	return deliverydiagnostic.WithFacts(err, facts)
+}
+
 func (runner *PublicationSourceCleanupExplicitRetryRunner) failAfterStop(ctx context.Context, guard persistence.PublicationSourceCleanupDeliveryGuard, cause error) (PublicationSourceCleanupRunOutcome, error) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	failed, err := runner.repository.FailPublicationSourceCleanupExplicitRetryDelivery(cleanupCtx, guard, publicationSourceCleanupSafeError)
+	facts := describePublicationSourceCleanupFailure(cause)
+	failed, err := runner.repository.FailPublicationSourceCleanupExplicitRetryDelivery(
+		persistence.WithPublicationSourceCleanupFailureFacts(cleanupCtx, facts), guard, publicationSourceCleanupSafeError)
 	if err != nil {
 		return PublicationSourceCleanupBlocked, errors.Join(cause, fmt.Errorf("record explicit publication source cleanup retry failure: %w", err))
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -206,6 +207,11 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		}
 		changed = rows == 1
 		if changed {
+			if riverState != "missing" {
+				if err := snapshotTerminalPublicationDiagnosticTx(ctx, tx, candidate, riverState); err != nil {
+					return err
+				}
+			}
 			// A newer reconciliation request may have arrived while this
 			// delivery was still active and therefore not yet supersedable.
 			return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
@@ -216,4 +222,42 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		return false, err
 	}
 	return changed, nil
+}
+
+// The terminal job is already locked. Never borrow output from an earlier
+// execution of the same job, or lock/snapshot a job on an unverified route.
+func snapshotTerminalPublicationDiagnosticTx(ctx context.Context, tx bun.Tx, candidate TerminalPublicationCandidate, riverState string) error {
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: candidate.RiverJobID}
+	var attemptedAt sql.NullTime
+	var raw []byte
+	err := tx.Tx.QueryRowContext(ctx, `SELECT delivery.attempt, delivery.attempted_at,
+		COALESCE(delivery.metadata->'output','null'::jsonb)::text
+		FROM operation op JOIN river_job delivery ON `+operationDiagnosticDeliveryMatch+`
+		WHERE op.id=$1 AND op.attempt=$2 AND delivery.id=$3`,
+		candidate.OperationID, candidate.ApplicationAttempt, candidate.RiverJobID).
+		Scan(&stamp.Attempt, &attemptedAt, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read terminal publication diagnostic: %w", err)
+	}
+	stamp.AttemptedAt = attemptedAt.Time
+	if !stamp.Valid() {
+		return nil
+	}
+	output, exact := deliverydiagnostic.DecodeOutput(raw, stamp.AttemptedAt, stamp.Attempt)
+	facts := output.Facts
+	switch {
+	case riverState == "cancelled" && (!exact || !output.Cancelled):
+		facts = deliverydiagnostic.Facts{Reason: "cancelled", Impact: deliverydiagnostic.ImpactCancelled}
+	case riverState == "cancelled" && facts.Reason == "reason_unknown":
+		facts.Reason = "cancelled"
+	case !exact:
+		return nil
+	}
+	_, err = saveOperationDiagnostic(ctx, tx.Tx,
+		OperationDiagnosticOwner{OperationID: candidate.OperationID, OperationAttempt: candidate.ApplicationAttempt},
+		stamp, facts, true, true, nil)
+	return err
 }

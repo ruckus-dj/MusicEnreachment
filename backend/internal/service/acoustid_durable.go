@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
@@ -108,11 +107,7 @@ func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Contex
 			attrs = append(attrs, "http_status", outcome.HTTPStatus)
 		}
 		slog.WarnContext(ctx, "AcoustID lookup failed", attrs...)
-		if err := operations.FailForProviderDelivery(ctx, operation, epoch, "provider_fetch_failed", safe+" Cached data was retained."); err != nil {
-			return err
-		}
-		deliverydiagnostic.ReportFailure(ctx, outcome)
-		return nil
+		return operations.FailForProviderDelivery(ctx, operation, epoch, "provider_fetch_failed", safe+" Cached data was retained.", outcome)
 	}
 	readFailure := func(cause error, safe string) error {
 		if providerDatabaseFailure(cause) {

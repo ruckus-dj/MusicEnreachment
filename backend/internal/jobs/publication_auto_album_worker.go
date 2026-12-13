@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -87,7 +88,7 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	if err == nil {
 		// A nil exact delivery read is either already settled or no longer
 		// eligible. Settling is idempotent and closes the scan attribution.
-		return worker.settle(ctx, id, job.Args.Delivery, false)
+		return worker.settle(ctx, id, job.Args.Delivery, nil)
 	}
 	if errors.Is(err, service.ErrAutomaticAlbumPrerequisitesPending) {
 		return nil
@@ -140,7 +141,8 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	}
 	// Exhausted attempts are an explicit failure, including real artwork or
 	// provider errors. This is never converted into a coverless success.
-	return errors.Join(err, worker.settle(ctx, id, job.Args.Delivery, true))
+	facts, _ := safeDeliveryError(ctx, err)
+	return errors.Join(err, worker.settle(ctx, id, job.Args.Delivery, &facts))
 }
 
 func (worker *PublicationAutoAlbumWorker) deliver(ctx context.Context, id, delivery uuid.UUID) error {
@@ -197,15 +199,15 @@ func (worker *PublicationAutoAlbumWorker) refreshGroups(ctx context.Context) err
 	return nil
 }
 
-func (worker *PublicationAutoAlbumWorker) settle(ctx context.Context, id, delivery uuid.UUID, failed bool) error {
+func (worker *PublicationAutoAlbumWorker) settle(ctx context.Context, id, delivery uuid.UUID, diagnostic *deliverydiagnostic.Facts) error {
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if settler, ok := worker.repository.(interface {
-		SettleAutomaticAlbumPlanner(context.Context, uuid.UUID, uuid.UUID, bool) error
+		SettleAutomaticAlbumPlanner(context.Context, uuid.UUID, uuid.UUID, bool, *deliverydiagnostic.Facts) error
 	}); ok {
-		return settler.SettleAutomaticAlbumPlanner(settleCtx, id, delivery, failed)
+		return settler.SettleAutomaticAlbumPlanner(settleCtx, id, delivery, diagnostic != nil, diagnostic)
 	}
-	return worker.repository.CompletePublicationAutoAlbumDelivery(settleCtx, id, delivery, failed)
+	return worker.repository.CompletePublicationAutoAlbumDelivery(settleCtx, id, delivery, diagnostic != nil)
 }
 
 func transientPublicationAutoAlbum(err error) bool {

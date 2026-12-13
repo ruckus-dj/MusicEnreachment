@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/uptrace/bun"
 )
@@ -129,7 +130,7 @@ func prepareAutomaticLocalFallbackSettlement(t *testing.T) (*automaticArtistRevi
 	run := prepareAutomaticArtistOutageDelivery(t)
 	groupID := run.source.group.ID
 	changed, err := run.repository.FailMatchingDelivery(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim,
-		"MusicBrainz is temporarily unavailable.")
+		"MusicBrainz is temporarily unavailable.", deliverydiagnostic.Facts{})
 	if err != nil || !changed {
 		t.Fatalf("fail terminal artist delivery: changed=%t err=%v", changed, err)
 	}

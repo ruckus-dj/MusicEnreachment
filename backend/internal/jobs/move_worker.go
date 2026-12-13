@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -1009,7 +1010,8 @@ func (worker *MoveWorker) fail(ctx context.Context, operation *persistence.Opera
 	if ctx.Err() != nil {
 		return cause
 	}
-	if err := worker.operations.FailForDelivery(ctx, operation, "move", "The tools directory move failed. The current tools directory is unchanged."); err != nil {
+	facts := toolOperationFailureFacts(cause, deliverydiagnostic.ActionMoveTools, deliverydiagnostic.StageMovingTools)
+	if err := worker.operations.FailForDelivery(ctx, operation, "move", "The tools directory move failed. The current tools directory is unchanged.", facts); err != nil {
 		return fmt.Errorf("%v; mark move failed: %w", cause, err)
 	}
 	worker.dispatchPending(ctx, operation.ID)

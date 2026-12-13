@@ -61,6 +61,9 @@ func (worker *PublicationSourceCleanupWorker) Work(ctx context.Context, job *riv
 		}
 		return nil
 	case service.PublicationSourceCleanupFailed, service.PublicationSourceCleanupRecoveryRequired:
+		if deliverydiagnostic.FailureWasPersisted(ctx) {
+			return nil
+		}
 		if executeErr == nil {
 			// A fenced business failure can be reported without a Go error.
 			// This fallback does not overwrite more specific facts from the runner.

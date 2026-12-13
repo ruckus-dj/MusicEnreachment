@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -223,10 +224,13 @@ func (worker *InstallationWorker) resumeInstallPublication(ctx context.Context, 
 			return err
 		}
 		publication.Mode = "rollback"
-		if err := saveInstallPublication(staging, publication); err != nil {
-			return err
+		if journalErr := saveInstallPublication(staging, publication); journalErr != nil {
+			return journalErr
 		}
-		return worker.rollbackInstallPublication(ctx, operation, installation, root, staging, publication)
+		cause := deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
+			Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
+		})
+		return worker.rollbackInstallPublicationForFailure(ctx, operation, installation, root, staging, publication, cause)
 	}
 	verified, err := worker.lifecycle.VerifyInstallationVerified(ctx, root, installation.RelativePath, snapshot.PackageKind, snapshot.ReleaseIdentity, worker.platform.GOOS)
 	if err != nil {
@@ -237,7 +241,7 @@ func (worker *InstallationWorker) resumeInstallPublication(ctx context.Context, 
 		if journalErr := saveInstallPublication(staging, publication); journalErr != nil {
 			return journalErr
 		}
-		return worker.rollbackInstallPublication(ctx, operation, installation, root, staging, publication)
+		return worker.rollbackInstallPublicationForFailure(ctx, operation, installation, root, staging, publication, err)
 	}
 	if err := worker.operations.RunningForDelivery(ctx, operation, "files_materialized"); err != nil {
 		return err
@@ -317,6 +321,10 @@ func (worker *InstallationWorker) publishInstallFiles(ctx context.Context, stagi
 }
 
 func (worker *InstallationWorker) rollbackInstallPublication(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, root, staging string, publication *installPublication) error {
+	return worker.rollbackInstallPublicationForFailure(ctx, operation, installation, root, staging, publication, nil)
+}
+
+func (worker *InstallationWorker) rollbackInstallPublicationForFailure(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, root, staging string, publication *installPublication, cause error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -329,8 +337,8 @@ func (worker *InstallationWorker) rollbackInstallPublication(ctx context.Context
 	if operation.RiverJobID == nil || operation.TargetInstallationID == nil || *operation.TargetInstallationID != installation.ID {
 		return fmt.Errorf("rollback installation publication: delivery identity is unavailable")
 	}
-	changed, err := worker.repository.FailInstallationDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID,
-		installation.ID, "materialize", safeInstallationError("materialize"))
+	facts := toolOperationFailureFacts(cause, deliverydiagnostic.ActionInstallTool, deliverydiagnostic.StageInstallingTool)
+	changed, err := worker.failInstallationDelivery(ctx, operation, installation, "materialize", safeInstallationError("materialize"), facts)
 	if err != nil {
 		return err
 	}

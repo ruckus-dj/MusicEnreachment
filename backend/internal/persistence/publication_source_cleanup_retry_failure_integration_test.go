@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -200,6 +202,23 @@ func TestPublicationSourceCleanupExplicitRetryFailureFencesPostgreSQL(t *testing
 			},
 		},
 		{
+			name: "superseded start at the same attempt",
+			run: func(t *testing.T, f *retryResolutionFixture) {
+				stamp := stampCleanupRetryDelivery(t, f)
+				if _, err := f.fixture.db.NewRaw(`UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=?`, stamp.JobID).Exec(f.ctx); err != nil {
+					t.Fatal(err)
+				}
+				ctx, outcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(f.ctx, stamp))
+				if failed, err := f.repository.FailPublicationSourceCleanupExplicitRetryDelivery(ctx, f.newGuard, "safe failure"); err != nil || !failed {
+					t.Fatalf("superseded start owner return=%t,%v", failed, err)
+				}
+				if _, ok := outcome(); ok {
+					t.Fatal("superseded start reported a diagnostic")
+				}
+				assertNoCleanupRetryDiagnostic(t, f)
+			},
+		},
+		{
 			name: "deferred commit rollback",
 			run: func(t *testing.T, f *retryResolutionFixture) {
 				if _, err := f.fixture.db.ExecContext(f.ctx, `CREATE FUNCTION reject_retry_failure_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state='failed' THEN RAISE EXCEPTION 'injected retry failure commit'; END IF; RETURN NEW; END $$`); err != nil {
@@ -216,9 +235,15 @@ func TestPublicationSourceCleanupExplicitRetryFailureFencesPostgreSQL(t *testing
 				if _, err := f.fixture.db.ExecContext(f.ctx, `CREATE CONSTRAINT TRIGGER reject_retry_failure_commit AFTER UPDATE ON operation DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_retry_failure_commit()`); err != nil {
 					t.Fatal(err)
 				}
-				if failed, err := f.repository.FailPublicationSourceCleanupExplicitRetryDelivery(f.ctx, f.newGuard, "safe failure"); err == nil || failed {
+				stamp := stampCleanupRetryDelivery(t, f)
+				ctx, outcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(f.ctx, stamp))
+				if failed, err := f.repository.FailPublicationSourceCleanupExplicitRetryDelivery(ctx, f.newGuard, "safe failure"); err == nil || failed {
 					t.Fatalf("deferred commit failure=%t,%v", failed, err)
 				}
+				if _, ok := outcome(); ok {
+					t.Fatal("rolled-back transaction reported a diagnostic")
+				}
+				assertNoCleanupRetryDiagnostic(t, f)
 				var state, claimState string
 				if err := f.fixture.db.NewRaw(`SELECT state FROM operation WHERE id=?`, f.newGuard.OperationID).Scan(f.ctx, &state); err != nil {
 					t.Fatal(err)
@@ -238,6 +263,28 @@ func TestPublicationSourceCleanupExplicitRetryFailureFencesPostgreSQL(t *testing
 			f := newRetryResolutionFixtureWithDatabase(t, db, uuid.NewString())
 			scenario.run(t, &f)
 		})
+	}
+}
+
+func stampCleanupRetryDelivery(t *testing.T, f *retryResolutionFixture) deliverydiagnostic.ExecutionStamp {
+	t.Helper()
+	var start time.Time
+	if err := f.fixture.db.NewRaw(`UPDATE river_job SET attempted_at=clock_timestamp(),queue=? WHERE id=? RETURNING attempted_at`,
+		MaintenanceQueue, f.newGuard.RiverJobID).Scan(f.ctx, &start); err != nil {
+		t.Fatal(err)
+	}
+	return deliverydiagnostic.ExecutionStamp{JobID: f.newGuard.RiverJobID, Attempt: f.newGuard.RiverAttempt, AttemptedAt: start}
+}
+
+func assertNoCleanupRetryDiagnostic(t *testing.T, f *retryResolutionFixture) {
+	t.Helper()
+	var slot, output bool
+	if err := f.fixture.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=?),
+		EXISTS(SELECT 1 FROM river_job WHERE id=? AND metadata->'output' IS NOT NULL)`, f.newGuard.OperationID, f.newGuard.RiverJobID).Scan(f.ctx, &slot, &output); err != nil {
+		t.Fatal(err)
+	}
+	if slot || output {
+		t.Fatalf("unexpected retry diagnostic: operation=%t River=%t", slot, output)
 	}
 }
 

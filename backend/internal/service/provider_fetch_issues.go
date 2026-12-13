@@ -68,7 +68,8 @@ func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Cont
 		safe = "MusicBrainz reports a replacement. Local links and files have not changed."
 		outcome = deliverydiagnostic.NewOutcome("provider_result_replaced", http.StatusMovedPermanently)
 	}
-	if err := operations.failForProviderDeliveryWithLookupIssue(ctx, operation, epoch, stage, safe, ticket, issue); err != nil {
+	outcome = providerOutcomeAtStage(outcome, providerObservedStage(ctx))
+	if err := operations.failForProviderDeliveryWithLookupIssue(ctx, operation, epoch, stage, safe, ticket, issue, outcome); err != nil {
 		cause := fmt.Errorf("save MusicBrainz lookup status and fail operation: %w", err)
 		if operation.RiverJobID != nil {
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -79,6 +80,5 @@ func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Cont
 		}
 		return true, cause
 	}
-	deliverydiagnostic.ReportFailure(ctx, providerOutcomeAtStage(outcome, providerObservedStage(ctx)))
 	return true, nil
 }

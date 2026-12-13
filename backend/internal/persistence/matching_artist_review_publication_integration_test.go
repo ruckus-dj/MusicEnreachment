@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -54,9 +55,20 @@ func TestArtistMatchingReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
 
 func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing.T) {
 	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"artists":[]}`))
-	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: run.jobID, Attempt: run.claim.RiverAttempt}
+	if err := run.db.NewRaw(`UPDATE river_job SET attempted_at=clock_timestamp() WHERE id=? RETURNING attempted_at`, run.jobID).
+		Scan(run.ctx, &stamp.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	ctx := deliverydiagnostic.WithExecutionStamp(run.ctx, stamp)
+	changed, acquired, err := run.acquisition.Advance(ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
 	if err != nil || !changed || !acquired {
 		t.Fatalf("park empty search: changed=%t acquired=%t err=%v", changed, acquired, err)
+	}
+	var hasDiagnostic bool
+	if err := run.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=?)`,
+		run.admission.OriginalRunID).Scan(ctx, &hasDiagnostic); err != nil || hasDiagnostic {
+		t.Fatalf("policy review recorded a failure diagnostic: persisted=%t err=%v", hasDiagnostic, err)
 	}
 	var deps persistence.MatchingCanonicalDependencies
 	var encoded []byte
@@ -173,7 +185,7 @@ func TestAutomaticArtistTerminalOutageWakesOnlyAdmittedGeneration(t *testing.T) 
 	}
 
 	changed, err := run.repository.FailMatchingDelivery(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim,
-		"MusicBrainz is temporarily unavailable.")
+		"MusicBrainz is temporarily unavailable.", deliverydiagnostic.Facts{})
 	if err != nil || !changed {
 		t.Fatalf("fail terminal artist delivery: changed=%t err=%v", changed, err)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -54,7 +55,10 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			return nil
 		}
 		if root.ConfiguredPath != apply.ExpectedConfiguredPath {
-			return fmt.Errorf("apply source enumeration: configured path changed since traversal")
+			return deliverydiagnostic.WithFacts(fmt.Errorf("apply source enumeration: configured path changed since traversal"),
+				deliverydiagnostic.Facts{
+					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
+				})
 		}
 		rootUnavailable := false
 		for _, scope := range apply.Scopes {

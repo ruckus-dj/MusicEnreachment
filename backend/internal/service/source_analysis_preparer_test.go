@@ -554,7 +554,7 @@ func TestSourceAnalysisPreparerCacheLookupFailureIsStepLocal(t *testing.T) {
 	digest := sha256.Sum256([]byte("existing"))
 	cache := &preparerCache{
 		probeLookup: func(context.Context, [sha256.Size]byte, string, int) (*persistence.SourceMediaVariant, bool, error) {
-			return nil, false, errors.New("private database detail")
+			return nil, false, testSQLStateError("55P03")
 		},
 	}
 	var probeRuns, fingerprintRuns atomic.Int32
@@ -577,6 +577,9 @@ func TestSourceAnalysisPreparerCacheLookupFailureIsStepLocal(t *testing.T) {
 	})
 	if result.Probe.State != SourceAnalysisFailed || result.Probe.SafeError != "source technical-result cache could not be read" || result.Fingerprint.State != SourceAnalysisSucceeded {
 		t.Fatalf("cache read failure escaped its step: %#v", result)
+	}
+	if facts := result.Probe.Diagnostic; facts.Reason != "database_contention" || facts.SQLState != "55P03" {
+		t.Fatalf("cache diagnostic lost lock contention: %+v", facts)
 	}
 	if probeRuns.Load() != 0 || fingerprintRuns.Load() != 1 {
 		t.Fatalf("wrong tool execution after cache failure: probe=%d fingerprint=%d", probeRuns.Load(), fingerprintRuns.Load())

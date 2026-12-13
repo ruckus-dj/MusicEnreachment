@@ -3,11 +3,15 @@ package service
 import (
 	"context"
 	"errors"
+	"os"
 	"reflect"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -201,7 +205,7 @@ func TestPublicationSourceCleanupRunnerFalseTransitionsAndCancelErrors(t *testin
 		fake := validPublicationSourceCleanupFake()
 		fake.removeResult = persistence.PublicationSourceCleanupRemovalBlocked
 		outcome, err := newPublicationSourceCleanupRunner(t, fake, new(publicationSourceCleanupFakeRemover)).ExecutePublicationSourceCleanupDelivery(context.Background(), uuid.New(), 91, 1)
-		if outcome != PublicationSourceCleanupBlocked || err != nil || !reflect.DeepEqual(fake.trace, []string{"load", "claim", "start", "remove", "fail:" + publicationSourceCleanupSafeError, "cancel:Publication source removal is disabled.", "retire:Source cleanup inputs changed before source removal could start."}) {
+		if outcome != PublicationSourceCleanupBlocked || err != nil || !reflect.DeepEqual(fake.trace, []string{"load", "claim", "start", "remove", "fail:" + publicationSourceCleanupSafeError, "cancel:Publication source removal is disabled.", "retire:" + publicationSourceCleanupSafeError}) {
 			t.Fatalf("= %q, %v, %v", outcome, err, fake.trace)
 		}
 	})
@@ -244,6 +248,40 @@ func TestPublicationSourceCleanupRunnerNativeRemovalErrorFailsDelivery(t *testin
 	}
 	if !reflect.DeepEqual(fake.trace, []string{"load", "claim", "start", "remove", "fail:" + publicationSourceCleanupSafeError}) {
 		t.Fatalf("trace = %v", fake.trace)
+	}
+}
+
+func TestPublicationSourceCleanupFailureFacts(t *testing.T) {
+	for _, tt := range []struct {
+		name, reason string
+		err          error
+		action       deliverydiagnostic.Action
+		next         deliverydiagnostic.NextStep
+		osCode       int
+	}{
+		{name: "unknown blocked removal", reason: "reason_unknown", action: deliverydiagnostic.ActionCleanup},
+		{name: "changed source", err: sourcefs.ErrSourceChanged, reason: "inputs_changed",
+			action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckInputs},
+		{name: "typed native failure", err: &os.PathError{Op: "remove", Path: "/private/source", Err: syscall.EACCES},
+			reason: "filesystem_error", action: deliverydiagnostic.ActionRemoveSourceFile, osCode: int(syscall.EACCES)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := validPublicationSourceCleanupFake()
+			fake.removeResult = persistence.PublicationSourceCleanupRemovalBlocked
+			fake.retire = true
+			ctx, reported := deliverydiagnostic.WithOutcome(t.Context())
+			remover := &publicationSourceCleanupFakeRemover{err: tt.err}
+			outcome, err := newPublicationSourceCleanupRunner(t, fake, remover).ExecutePublicationSourceCleanupDelivery(ctx, uuid.New(), 91, 1)
+			if outcome != PublicationSourceCleanupFailed || !errors.Is(err, tt.err) {
+				t.Fatalf("Execute() = %q, %v", outcome, err)
+			}
+			facts, ok := reported()
+			if !ok || deliverydiagnostic.FailureWasPersisted(ctx) ||
+				facts.Reason != tt.reason || facts.Action != tt.action || facts.NextStep != tt.next || facts.OSCode != tt.osCode ||
+				facts.Role != deliverydiagnostic.RoleSourceFile || facts.Stage != deliverydiagnostic.StageCleaningUp {
+				t.Fatalf("reported facts = %+v, %v", facts, ok)
+			}
+		})
 	}
 }
 

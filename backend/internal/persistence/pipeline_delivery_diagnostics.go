@@ -38,7 +38,11 @@ const pipelineDeliveryNotRepresented = `NOT EXISTS (
 				ON ns.singleton AND ns.output_epoch=attempt.epoch WHERE attempt.operation_id=op.id
 			))
 		)
-	)) OR (matching_delivery.id=job.id AND matching_delivery.retry_at IS NOT NULL))
+	)) OR (matching_delivery.id=job.id AND matching_delivery.retry_at IS NOT NULL)
+		OR (op.state='failed' AND op.river_job_id=job.id AND (` + currentMatchingTerminalDiagnosticMatch + `)
+			AND EXISTS (SELECT 1 FROM operation_delivery_diagnostic diagnostic
+				WHERE diagnostic.operation_id=op.id AND diagnostic.operation_attempt=op.attempt
+				AND diagnostic.river_job_id=job.id AND diagnostic.terminal_failure)))
 )`
 
 func listPipelineDetachedDeliveries(ctx context.Context, db bun.IDB) ([]PipelineDetachedDelivery, error) {

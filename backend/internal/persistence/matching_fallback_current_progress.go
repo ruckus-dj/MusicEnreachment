@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
@@ -433,8 +434,9 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 		owns := authority.Mode == "automatic" && generation.Owned && (order < 1 || order > generation.Committed)
 		if owns && recheck && !scopeChanged {
 			if op.StartedAt != nil && time.Since(*op.StartedAt) > matchingRecordingHydrationTimeout {
-				return failCurrentArtistDelivery(ctx, tx, op, delivery.JobID,
-					"Matching inputs did not stabilize; retry matching or review the incoming group.")
+				return failLiveCurrentMatchingDelivery(ctx, tx, op, delivery.JobID,
+					"Matching inputs did not stabilize; retry matching or review the incoming group.",
+					deliverydiagnostic.Facts{Reason: "retry_window_expired", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
 			}
 			var selection currentFallbackSelection
 			if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {

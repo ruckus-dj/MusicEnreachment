@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -1029,7 +1030,16 @@ func (repository *SetupManagerRepository) ClaimLibraryDeletionDelivery(
 		return LibraryDeletionDeliveryBlocked, err
 	}
 	outcome := LibraryDeletionDeliveryStale
+	var terminalFacts deliverydiagnostic.Facts
+	var diagnosticSaved bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		saveTerminalDiagnostic := func(facts deliverydiagnostic.Facts) error {
+			terminalFacts = facts
+			owner := OperationDiagnosticOwner{OperationID: guard.OperationID, OperationAttempt: guard.ApplicationAttempt}
+			var err error
+			diagnosticSaved, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, owner, guard.RiverJobID, facts)
+			return err
+		}
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("claim library deletion delivery: acquire output gate: %w", err)
 		}
@@ -1115,7 +1125,11 @@ func (repository *SetupManagerRepository) ClaimLibraryDeletionDelivery(
 				return err
 			}
 			outcome = LibraryDeletionDeliveryInterrupted
-			return nil
+			return saveTerminalDiagnostic(deliverydiagnostic.Facts{
+				Reason: "reason_unknown", Stage: deliverydiagnostic.StageReadingState,
+				Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleInstalledOutput,
+				NextStep: deliverydiagnostic.NextInspectLogs,
+			})
 		}
 		if len(claims) == 1 {
 			claim := claims[0]
@@ -1197,7 +1211,15 @@ func (repository *SetupManagerRepository) ClaimLibraryDeletionDelivery(
 					return err
 				}
 				outcome = LibraryDeletionDeliveryRecoveryRequired
-				return nil
+				facts := deliverydiagnostic.Facts{
+					Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
+					Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleInstalledOutput,
+					NextStep: deliverydiagnostic.NextCheckInputs,
+				}
+				if errors.Is(err, ErrLibraryDeletionBlocked) {
+					facts.Reason = "resource_busy"
+				}
+				return saveTerminalDiagnostic(facts)
 			}
 		}
 		outcome = LibraryDeletionDeliveryAcquired
@@ -1205,6 +1227,9 @@ func (repository *SetupManagerRepository) ClaimLibraryDeletionDelivery(
 	})
 	if err != nil {
 		return LibraryDeletionDeliveryBlocked, err
+	}
+	if diagnosticSaved {
+		deliverydiagnostic.ReportCommittedFailure(ctx, terminalFacts)
 	}
 	return outcome, nil
 }

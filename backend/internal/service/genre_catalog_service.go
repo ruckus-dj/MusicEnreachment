@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -385,15 +386,28 @@ func (catalog *GenreCatalogService) publishDelivery(ctx context.Context, operati
 
 func (catalog *GenreCatalogService) failDelivery(ctx context.Context, operationID uuid.UUID, jobID int64, token, identity string, cause error) error {
 	safeMessage := "MusicBrainz genre catalog refresh failed"
-	if _, _, safe := musicbrainz.FailureDiagnostic(cause); safe != "" {
+	code, status, safe := musicbrainz.FailureDiagnostic(cause)
+	if safe != "" {
 		safeMessage += ": " + safe
 	}
+	if code == "" {
+		switch {
+		case errors.Is(cause, context.DeadlineExceeded):
+			code = "deadline_exceeded"
+		case providerDatabaseFailure(cause):
+			code = "database_error"
+		}
+	}
+	facts := deliverydiagnostic.FactsOf(cause)
+	facts.FillMissing(providerOutcomeAtStage(providerOutcomeWithCause(code, status, cause), providerObservedStage(ctx)))
+	facts = providerFailureOutcome(ctx, facts)
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	store, ok := catalog.store.(genreCatalogDeliveryStore)
 	if !ok {
 		return errors.Join(cause, fmt.Errorf("genre catalog delivery store is unavailable"))
 	}
+	recordCtx = persistence.WithGenreCatalogFailureFacts(recordCtx, facts)
 	recorded, recordErr := store.RecordFailureFenced(recordCtx, jobID, token, identity, time.Now().UTC(), safeMessage)
 	if recorded && catalog.operations != nil && operationID != uuid.Nil {
 		catalog.operations.Notify(operationID)

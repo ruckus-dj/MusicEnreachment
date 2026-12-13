@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -61,9 +62,12 @@ func NewSourceScan(repository SourceScanRepository) *SourceScan {
 }
 
 // EnumerateObserved prepares stat-only candidates and returns unreadable scopes
-// so the worker can reject an incomplete inventory transactionally. The worker
-// applies a complete enumeration before admitting per-file analysis.
-func (s *SourceScan) EnumerateObserved(ctx context.Context, request SourceScanRequest) ([]SourceEnumerationScope, error) {
+// so the worker can reject an incomplete inventory transactionally. The
+// optional observer sees each scope's cause without putting raw errors in the
+// inventory apply.
+func (s *SourceScan) EnumerateObserved(
+	ctx context.Context, request SourceScanRequest, onUnreadable func(SourceEnumerationScope, error),
+) ([]SourceEnumerationScope, error) {
 	if request.ExpectedAttempt <= 0 || request.ExpectedJobID <= 0 {
 		return nil, fmt.Errorf("enumerate source root: delivery identity is required")
 	}
@@ -72,7 +76,7 @@ func (s *SourceScan) EnumerateObserved(ctx context.Context, request SourceScanRe
 		return nil, fmt.Errorf("enumerate source root: %w", err)
 	}
 	if request.ExpectedConfiguredPath != "" && request.ExpectedConfiguredPath != root.ConfiguredPath {
-		return nil, fmt.Errorf("enumerate source root: its configured path changed")
+		return nil, deliverydiagnostic.WithFacts(fmt.Errorf("enumerate source root: its configured path changed"), sourceScanInputsChangedFacts())
 	}
 	if err := sourcefs.ValidateRootPathSupport(root.ConfiguredPath); err != nil {
 		return nil, fmt.Errorf("enumerate source root: %w", err)
@@ -93,7 +97,7 @@ func (s *SourceScan) EnumerateObserved(ctx context.Context, request SourceScanRe
 		return nil, fmt.Errorf("enumerate source root: clear earlier candidates: %w", err)
 	}
 	candidates := make([]persistence.SourceScanCandidateInput, 0)
-	scopes, err := enumerateSourceTree(ctx, s.opener, root.ConfiguredPath, func(entry SourceWalkEntry) error {
+	scopes, err := enumerateSourceTree(ctx, s.opener, root.ConfiguredPath, onUnreadable, func(entry SourceWalkEntry) error {
 		relativePath := filepath.ToSlash(entry.RelativePath)
 		observedMtime := sourceScanMtime(entry.Mtime)
 		if target, known := targetsByPath[relativePath]; known &&
@@ -151,9 +155,15 @@ func sourceScanConfirmRootNamespace(ctx context.Context, rootPath string, root s
 		return fmt.Errorf("stat current source root namespace: %w", err)
 	}
 	if !currentInfo.IsDir() || !os.SameFile(pinnedInfo, currentInfo) {
-		return fmt.Errorf("source root namespace changed while it was being scanned")
+		return deliverydiagnostic.WithFacts(fmt.Errorf("source root namespace changed while it was being scanned"), sourceScanInputsChangedFacts())
 	}
 	return nil
+}
+
+func sourceScanInputsChangedFacts() deliverydiagnostic.Facts {
+	return deliverydiagnostic.Facts{
+		Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
+	}
 }
 
 // sourceScanMtime is the mtime as the inventory stores it. PostgreSQL keeps

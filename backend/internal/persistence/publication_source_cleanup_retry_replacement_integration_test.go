@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -33,8 +34,29 @@ func retryReplacementOwnerReturnedScenario(t *testing.T, db *bun.DB, scope strin
 	}
 	// River can have completed/retried independently. Persist the actual owner
 	// return before requesting replacement, which is the authority being tested.
-	if failed, err := f.repository.FailPublicationSourceCleanupExplicitRetryDelivery(f.ctx, oldGuard, "retry removal result is unknown"); err != nil || !failed {
+	stamp := stampCleanupRetryDelivery(t, &f)
+	want := deliverydiagnostic.Facts{
+		Reason: "inputs_changed", Stage: deliverydiagnostic.StageCleaningUp,
+		Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
+		Impact: deliverydiagnostic.ImpactFailed, NextStep: deliverydiagnostic.NextCheckInputs,
+	}
+	ctx, outcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(f.ctx, stamp))
+	ctx = WithPublicationSourceCleanupFailureFacts(ctx, want)
+	if failed, err := f.repository.FailPublicationSourceCleanupExplicitRetryDelivery(ctx, oldGuard, "retry removal result is unknown"); err != nil || !failed {
 		t.Fatalf("return failed recovery=%t,%v", failed, err)
+	}
+	if facts, ok := outcome(); !ok || facts != want || !deliverydiagnostic.RiverFailureWasPersisted(ctx) {
+		t.Fatalf("committed recovery diagnostic=%+v reported=%t", facts, ok)
+	}
+	var rawFacts []byte
+	if err := db.NewRaw(`SELECT facts FROM operation_delivery_diagnostic WHERE operation_id=? AND operation_attempt=?
+		AND river_job_id=? AND river_attempt=? AND river_attempted_at=? AND business_failed AND terminal_failure`,
+		oldRecoveryID, oldGuard.ApplicationAttempt, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(f.ctx, &rawFacts); err != nil {
+		t.Fatal(err)
+	}
+	var stored deliverydiagnostic.Facts
+	if err := json.Unmarshal(rawFacts, &stored); err != nil || stored != want {
+		t.Fatalf("stored recovery diagnostic=%+v err=%v", stored, err)
 	}
 
 	// A wrong expected recovery must not consume the real grant/frontier.
@@ -89,6 +111,16 @@ func retryReplacementOwnerReturnedScenario(t *testing.T, db *bun.DB, scope strin
 	}
 	if oldGrant != 0 || oldClaim != 0 || oldOperation != 0 || oldResolution != 0 {
 		t.Fatalf("old recovery artifacts remain: grant=%d claim=%d operation=%d resolutions=%d", oldGrant, oldClaim, oldOperation, oldResolution)
+	}
+	var rawOutput []byte
+	if err := db.NewRaw(`SELECT metadata->'output' FROM river_job WHERE id=?`, stamp.JobID).Scan(f.ctx, &rawOutput); err != nil {
+		t.Fatal(err)
+	}
+	var output deliverydiagnostic.DeliveryOutput
+	if err := json.Unmarshal(rawOutput, &output); err != nil || !output.Failed || output.Facts != want ||
+		output.Attempt != stamp.Attempt || !output.AttemptedAt.Equal(stamp.AttemptedAt) ||
+		output.Object == nil || *output.Object != (deliverydiagnostic.WorkObject{Kind: "cleanup_retry", ID: oldRecoveryID}) {
+		t.Fatalf("River diagnostic after operation removal=%+v err=%v", output, err)
 	}
 	if got := cleanupRetryRetainedEvidence(t, f.ctx, f.fixture, f.originalID); got != baseline {
 		t.Fatalf("replacement changed original cleanup evidence: before %s after %s", baseline, got)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -46,7 +47,7 @@ type publicationLyricsPreparationRepository interface {
 type publicationLyricsDeliveryRepository interface {
 	ClaimPublicationLyricsLookupDelivery(context.Context, uuid.UUID, int64, int) (*persistence.PublicationLyricsLookup, error)
 	CompletePublicationLyricsLookup(context.Context, uuid.UUID, int64, int, persistence.PublicationPreparedLyrics) (bool, error)
-	FailPublicationLyricsLookup(context.Context, uuid.UUID, int64, int, string) (bool, error)
+	FailPublicationLyricsLookup(context.Context, uuid.UUID, int64, int, string, deliverydiagnostic.Facts) (bool, error)
 }
 
 // publicationLyricsLookupIntent binds one provider request to the exact
@@ -168,7 +169,7 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 	}
 	metadata, sourceTags, err := service.currentPublicationLyricsPreviewInput(ctx, lookup)
 	if errors.Is(err, persistence.ErrPublicationAdmissionConflict) || errors.Is(err, persistence.ErrPublicationPositionNotFound) {
-		return service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, "lyrics_input_changed")
+		return service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, "lyrics_input_changed", deliverydiagnostic.Facts{})
 	}
 	if err != nil {
 		return err
@@ -184,7 +185,7 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 		if publicationLyricsLookupRetryable(resolution.WarningCode) {
 			return fmt.Errorf("publication lyrics lookup warning: %s", resolution.WarningCode)
 		}
-		if err := service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, resolution.WarningCode); err != nil {
+		if err := service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, resolution.WarningCode, deliverydiagnostic.Facts{}); err != nil {
 			return err
 		}
 		return nil
@@ -197,7 +198,7 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 	}
 	if _, _, err := service.currentPublicationLyricsPreviewInput(ctx, lookup); err != nil {
 		if errors.Is(err, persistence.ErrPublicationAdmissionConflict) || errors.Is(err, persistence.ErrPublicationPositionNotFound) {
-			return service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, "lyrics_input_changed")
+			return service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, "lyrics_input_changed", deliverydiagnostic.Facts{})
 		}
 		return err
 	}
@@ -251,12 +252,12 @@ func (service *LibraryPublications) currentPublicationLyricsPreviewInput(ctx con
 }
 
 // FailPublicationLyrics settles a lookup that exhausted its delivery attempts.
-func (service *LibraryPublications) FailPublicationLyrics(ctx context.Context, operationID uuid.UUID, jobID int64, riverAttempt int, safe string) error {
+func (service *LibraryPublications) FailPublicationLyrics(ctx context.Context, operationID uuid.UUID, jobID int64, riverAttempt int, safe string, facts deliverydiagnostic.Facts) error {
 	repository, ok := service.repository.(publicationLyricsDeliveryRepository)
 	if !ok {
 		return errors.New("publication lyrics preparation delivery is unavailable")
 	}
-	_, err := repository.FailPublicationLyricsLookup(ctx, operationID, jobID, riverAttempt, safe)
+	_, err := repository.FailPublicationLyricsLookup(ctx, operationID, jobID, riverAttempt, safe, facts)
 	return err
 }
 

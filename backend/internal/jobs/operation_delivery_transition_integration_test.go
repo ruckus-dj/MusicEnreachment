@@ -5,10 +5,13 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -115,6 +118,84 @@ func TestCleanupOperationDeliveryTransitionUsesPostgreSQLFences(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMoveTerminalDiagnosticCommitsOnlyForExactDelivery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	repository := persistence.NewSetupManagerRepository(db)
+	store := persistence.NewOperationDiagnosticStore(db.DB)
+	worker := &MoveWorker{operations: service.NewOperations(repository)}
+	operation := &persistence.Operation{
+		ID: uuid.New(), Kind: "move_tools_root", State: "running", Stage: "rolled_back",
+		Attempt: 1, InputSnapshot: json.RawMessage(`{}`),
+	}
+	stamp := deliverydiagnostic.ExecutionStamp{Attempt: 2, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	if err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt,attempted_at)
+		VALUES ('operation_v1',jsonb_build_object('operation_id',?::text),'running','tools',?,?) RETURNING id`,
+		operation.ID, stamp.Attempt, stamp.AttemptedAt).Scan(ctx, &stamp.JobID); err != nil {
+		t.Fatal(err)
+	}
+	operation.RiverJobID = &stamp.JobID
+	if _, err := db.NewInsert().Model(operation).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	owner, found, err := store.FindOwner(ctx, stamp, operation.ID)
+	if !found || err != nil {
+		t.Fatalf("diagnostic owner: found=%v err=%v", found, err)
+	}
+	cause := fmt.Errorf("private tool directory: %w", context.DeadlineExceeded)
+	stale := stamp
+	stale.AttemptedAt = stale.AttemptedAt.Add(-time.Microsecond)
+	staleCtx, staleOutcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(ctx, stale))
+	if err := worker.fail(staleCtx, operation, cause); err == nil {
+		t.Fatal("stale execution acknowledged a terminal failure")
+	}
+	if _, settled := staleOutcome(); settled {
+		t.Fatal("stale execution reported a committed failure")
+	}
+	stored, err := repository.GetOperation(ctx, operation.ID)
+	if err != nil || stored.State != "running" || stored.Stage != "rolled_back" {
+		t.Fatalf("stale execution changed move: %+v, %v", stored, err)
+	}
+	var count int
+	if err := db.NewRaw(`SELECT count(*) FROM operation_delivery_diagnostic WHERE operation_id=?`, operation.ID).Scan(ctx, &count); err != nil || count != 0 {
+		t.Fatalf("stale execution diagnostic: count=%d err=%v", count, err)
+	}
+
+	stamped, outcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(ctx, stamp))
+	if err := worker.fail(stamped, operation, cause); err != nil {
+		t.Fatal(err)
+	}
+	if facts, settled := outcome(); !settled || !deliverydiagnostic.FailureWasPersisted(stamped) || facts.Reason != "deadline_exceeded" {
+		t.Fatalf("move terminal report: facts=%+v settled=%v", facts, settled)
+	}
+	stored, err = repository.GetOperation(ctx, operation.ID)
+	if err != nil || stored.State != "failed" || stored.Stage != "move" || stored.FinishedAt == nil || stored.SafeError == nil {
+		t.Fatalf("settled move: %+v, %v", stored, err)
+	}
+	if changed, err := store.Record(ctx, owner, stamp, deliverydiagnostic.Facts{Reason: "filesystem_error"}, false); err != nil || changed {
+		t.Fatalf("late cleanup overwrote terminal facts: changed=%v err=%v", changed, err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, stamp.JobID); err != nil {
+		t.Fatal(err)
+	}
+	var payload string
+	if err := db.NewRaw(`SELECT facts::text FROM operation_delivery_diagnostic
+		WHERE operation_id=? AND operation_attempt=? AND river_job_id=? AND river_attempt=? AND river_attempted_at=? AND business_failed AND terminal_failure`,
+		operation.ID, operation.Attempt, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(ctx, &payload); err != nil {
+		t.Fatal(err)
+	}
+	var facts deliverydiagnostic.Facts
+	if err := json.Unmarshal([]byte(payload), &facts); err != nil {
+		t.Fatal(err)
+	}
+	if facts.Reason != "deadline_exceeded" || facts.Action != deliverydiagnostic.ActionMoveTools ||
+		facts.Stage != deliverydiagnostic.StageMovingTools || facts.Role != deliverydiagnostic.RoleTool ||
+		facts.Impact != deliverydiagnostic.ImpactFailed || strings.Contains(payload, "private tool directory") {
+		t.Fatalf("persisted terminal move facts = %s", payload)
 	}
 }
 

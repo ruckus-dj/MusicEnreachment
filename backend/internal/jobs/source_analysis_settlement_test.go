@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -45,7 +46,7 @@ func TestSourceAnalysisWorkerWakesPendingAfterSettlement(t *testing.T) {
 			if state == "failed" {
 				safeError = "analysis failed"
 			}
-			if err := worker.settleDelivery(t.Context(), operation, 17, state, "applying", safeError); err != nil {
+			if err := worker.settleDelivery(t.Context(), operation, 17, state, "applying", safeError, deliverydiagnostic.Facts{}); err != nil {
 				t.Fatalf("settleDelivery: %v", err)
 			}
 			if !reflect.DeepEqual(events, []string{"settle", "admit_pending"}) {
@@ -64,7 +65,7 @@ func TestSourceAnalysisWorkerDoesNotWakePendingAfterFailedSettlement(t *testing.
 
 	rootID := uuid.New()
 	operation := &persistence.Operation{ID: uuid.New(), Attempt: 1, TargetSourceRootID: &rootID}
-	err := worker.settleDelivery(t.Context(), operation, 3, "failed", "queued", "analysis failed")
+	err := worker.settleDelivery(t.Context(), operation, 3, "failed", "queued", "analysis failed", deliverydiagnostic.Facts{})
 	if !errors.Is(err, settleErr) {
 		t.Fatalf("settleDelivery = %v, want %v", err, settleErr)
 	}

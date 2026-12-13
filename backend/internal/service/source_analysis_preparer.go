@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -70,8 +71,9 @@ const (
 )
 
 type SourceAnalysisStepOutcome struct {
-	State     SourceAnalysisOutcomeState
-	SafeError string
+	State      SourceAnalysisOutcomeState
+	SafeError  string
+	Diagnostic deliverydiagnostic.Facts
 }
 
 type SourceAnalysisSHA256Outcome struct {
@@ -173,10 +175,12 @@ func (preparer *SourceAnalysisPreparer) Prepare(ctx context.Context, request Sou
 	if request.Targets&SourceAnalysisTargetProbe != 0 && hasDigest && preparer.config.Cache != nil && preparer.config.FFProbeVersion != "" && preparer.config.AnalysisPolicy > 0 {
 		cached, hit, err := preparer.config.Cache.LookupSourceProbe(ctx, digest, preparer.config.FFProbeVersion, preparer.config.AnalysisPolicy)
 		if err != nil {
-			probeCache.failed = &cacheFailure{message: safeProbeCacheError(err)}
+			failure := failedAnalysisStep(safeProbeCacheError(err), err, "database_error", deliverydiagnostic.RoleSource)
+			probeCache.failed = &failure
 		} else if hit {
 			if cached == nil || cached.FFProbeVersion == nil || *cached.FFProbeVersion != preparer.config.FFProbeVersion || cached.AnalysisPolicyVersion == nil || *cached.AnalysisPolicyVersion != preparer.config.AnalysisPolicy {
-				probeCache.failed = &cacheFailure{message: "source technical-result cache returned invalid provenance"}
+				failure := failedAnalysisStep("source technical-result cache returned invalid provenance", nil, "invalid_response", deliverydiagnostic.RoleSource)
+				probeCache.failed = &failure
 			} else {
 				probeCache.result = cached
 			}
@@ -186,10 +190,12 @@ func (preparer *SourceAnalysisPreparer) Prepare(ctx context.Context, request Sou
 	if request.Targets&SourceAnalysisTargetFingerprint != 0 && hasDigest && preparer.config.Cache != nil && !request.BypassFingerprintCache {
 		cached, hit, err := preparer.config.Cache.LookupSourceFingerprint(ctx, digest)
 		if err != nil {
-			fingerprintCache.failed = &cacheFailure{message: safeFingerprintCacheError(err)}
+			failure := failedAnalysisStep(safeFingerprintCacheError(err), err, "database_error", deliverydiagnostic.RoleSource)
+			fingerprintCache.failed = &failure
 		} else if hit {
 			if cached == nil || !bytes.Equal(cached.SourceSHA256, digest[:]) || cached.FPCalcVersion == "" || cached.Fingerprint == "" || cached.VersionBanner == "" || cached.AlgorithmNamespace == "" {
-				fingerprintCache.failed = &cacheFailure{message: "source fingerprint cache returned invalid provenance"}
+				failure := failedAnalysisStep("source fingerprint cache returned invalid provenance", nil, "invalid_response", deliverydiagnostic.RoleSource)
+				fingerprintCache.failed = &failure
 			} else {
 				fingerprintCache.result = cached
 			}
@@ -226,7 +232,8 @@ func (preparer *SourceAnalysisPreparer) Prepare(ctx context.Context, request Sou
 			// mask; no stage, provider, or tool default is applied here.
 			capture, err := reader.Read(ctx, request.ServerPath, metadata.ReadRequest{Properties: true, CoverInspection: true, LimitSourceCover: true})
 			if err != nil {
-				metadataChannel <- metadataResult{outcome: SourceAnalysisMetadataOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "source metadata could not be read"}}}
+				failure := failedAnalysisStep("source metadata could not be read", err, "", deliverydiagnostic.RoleSourceFile)
+				metadataChannel <- metadataResult{outcome: SourceAnalysisMetadataOutcome{SourceAnalysisStepOutcome: failure}}
 				return
 			}
 			metadataChannel <- metadataResult{outcome: SourceAnalysisMetadataOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisSucceeded}, Capture: &capture}}
@@ -244,19 +251,18 @@ func (preparer *SourceAnalysisPreparer) Prepare(ctx context.Context, request Sou
 	return result
 }
 
-type cacheFailure struct{ message string }
 type cacheProbeResult struct {
 	result *persistence.SourceMediaVariant
-	failed *cacheFailure
+	failed *SourceAnalysisStepOutcome
 }
 type cacheFingerprintResult struct {
 	result *persistence.SourceFingerprintResult
-	failed *cacheFailure
+	failed *SourceAnalysisStepOutcome
 }
 
 func (preparer *SourceAnalysisPreparer) runProbe(ctx context.Context, file sourcefs.RegularFile, cached cacheProbeResult) SourceAnalysisProbeOutcome {
 	if cached.failed != nil {
-		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: cached.failed.message}}
+		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: *cached.failed}
 	}
 	if cached.result != nil {
 		count := 0
@@ -266,7 +272,7 @@ func (preparer *SourceAnalysisPreparer) runProbe(ctx context.Context, file sourc
 			var err error
 			count, err = countAudioStreams(cached.result.FFProbeJSON)
 			if err != nil {
-				return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "cached technical result has invalid audio-stream metadata"}}
+				return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: failedAnalysisStep("cached technical result has invalid audio-stream metadata", err, "invalid_response", deliverydiagnostic.RoleSource)}
 			}
 		}
 		return SourceAnalysisProbeOutcome{
@@ -276,34 +282,34 @@ func (preparer *SourceAnalysisPreparer) runProbe(ctx context.Context, file sourc
 		}
 	}
 	if preparer.config.FFProbeVersion == "" || preparer.config.AnalysisPolicy < 1 {
-		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "verified ffprobe provenance is unavailable"}}
+		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: failedAnalysisStep("verified ffprobe provenance is unavailable", nil, "dependency_pending", deliverydiagnostic.RoleTool)}
 	}
 	release, err := preparer.acquireHold(ctx, SourceAnalysisProbeStep)
 	if err != nil {
 		if errors.Is(err, persistence.ErrToolsRootMoveActive) {
 			return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisDeferred}}
 		}
-		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: safeHoldError(err)}}
+		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: failedAnalysisStep(safeHoldError(err), err, "", deliverydiagnostic.RoleTool)}
 	}
 	if release != nil {
 		defer release()
 	}
 	probe, err := preparer.config.ProbeFactory(preparer.config.ProbeExecutable)
 	if err != nil {
-		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "managed ffprobe is unavailable"}}
+		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: failedAnalysisStep("managed ffprobe is unavailable", err, "", deliverydiagnostic.RoleTool)}
 	}
 	raw, err := probe.ProbeMediaFile(ctx, file)
 	if err != nil {
-		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: safeProbeError(err)}}
+		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: failedAnalysisStep(safeProbeError(err), err, "", deliverydiagnostic.RoleTool)}
 	}
 	analysis, err := ParseSourceTechnicalAnalysis(raw)
 	if err != nil {
-		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "managed ffprobe returned invalid technical metadata"}}
+		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: failedAnalysisStep("managed ffprobe returned invalid technical metadata", err, "invalid_response", deliverydiagnostic.RoleTool)}
 	}
 	count := len(analysis.Streams)
 	observedTags, err := json.Marshal(analysis.Tags)
 	if err != nil {
-		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "managed ffprobe returned invalid technical metadata"}}
+		return SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: failedAnalysisStep("managed ffprobe returned invalid technical metadata", err, "encode_failed", deliverydiagnostic.RoleSource)}
 	}
 	completed := preparer.config.ProbeResult
 	version := preparer.config.FFProbeVersion
@@ -324,34 +330,34 @@ func (preparer *SourceAnalysisPreparer) runProbe(ctx context.Context, file sourc
 
 func (preparer *SourceAnalysisPreparer) runFingerprint(ctx context.Context, serverPath string, bypassCache bool, cached cacheFingerprintResult) SourceAnalysisFingerprintOutcome {
 	if cached.failed != nil {
-		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: cached.failed.message}}
+		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: *cached.failed}
 	}
 	if !bypassCache && cached.result != nil {
 		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisCacheHit}, Result: cached.result}
 	}
 	if serverPath == "" {
-		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "server source path is unavailable for fingerprint analysis"}}
+		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: failedAnalysisStep("server source path is unavailable for fingerprint analysis", nil, "invalid_input", deliverydiagnostic.RoleSourceFile)}
 	}
 	if preparer.config.FPCalcVersion.Version == "" || preparer.config.FPCalcVersion.Banner == "" {
-		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "verified fpcalc provenance is unavailable"}}
+		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: failedAnalysisStep("verified fpcalc provenance is unavailable", nil, "dependency_pending", deliverydiagnostic.RoleTool)}
 	}
 	release, err := preparer.acquireHold(ctx, SourceAnalysisFingerprintStep)
 	if err != nil {
 		if errors.Is(err, persistence.ErrToolsRootMoveActive) {
 			return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisDeferred}}
 		}
-		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: safeHoldError(err)}}
+		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: failedAnalysisStep(safeHoldError(err), err, "", deliverydiagnostic.RoleTool)}
 	}
 	if release != nil {
 		defer release()
 	}
 	fingerprinter, err := preparer.config.FingerprinterFactory(preparer.config.FPCalcExecutable)
 	if err != nil {
-		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "managed fpcalc is unavailable"}}
+		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: failedAnalysisStep("managed fpcalc is unavailable", err, "", deliverydiagnostic.RoleTool)}
 	}
 	calculated, err := fingerprinter.Fingerprint(ctx, serverPath)
 	if err != nil {
-		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: safeFingerprintError(err)}}
+		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: failedAnalysisStep(safeFingerprintError(err), err, "", deliverydiagnostic.RoleTool)}
 	}
 	completed := preparer.config.FingerprintResult
 	completed.FPCalcVersion = preparer.config.FPCalcVersion.Version
@@ -388,7 +394,37 @@ func failedSHA256(err error) SourceAnalysisSHA256Outcome {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		message = "source content digest calculation was canceled"
 	}
-	return SourceAnalysisSHA256Outcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: message}}
+	return SourceAnalysisSHA256Outcome{SourceAnalysisStepOutcome: failedAnalysisStep(message, err, "", deliverydiagnostic.RoleSourceFile)}
+}
+
+func failedAnalysisStep(message string, err error, fallback string, role deliverydiagnostic.Role) SourceAnalysisStepOutcome {
+	facts := deliverydiagnostic.FactsOf(err)
+	facts.FillMissing(deliverydiagnostic.Facts{
+		Role: role, SQLState: deliverydiagnostic.SQLStateOf(err), OSCode: deliverydiagnostic.OSCodeOf(err),
+		DatabaseAction: deliverydiagnostic.DatabaseActionOf(err),
+	})
+	if facts.Reason == "" {
+		switch {
+		case errors.Is(err, context.Canceled):
+			facts.Reason = "cancelled"
+		case errors.Is(err, context.DeadlineExceeded):
+			facts.Reason = "deadline_exceeded"
+		case errors.Is(err, persistence.ErrSourceAnalysisStale):
+			facts.Reason = "inputs_changed"
+		case errors.Is(err, fs.ErrPermission):
+			facts.Reason = deliverydiagnostic.ReasonPermissionDenied
+			facts.NextStep = deliverydiagnostic.NextCheckPermissions
+		case deliverydiagnostic.IsContentionSQLState(facts.SQLState):
+			facts.Reason = "database_contention"
+		case facts.SQLState != "":
+			facts.Reason = "database_error"
+		case errors.Is(err, fs.ErrNotExist), facts.OSCode != 0:
+			facts.Reason = "filesystem_error"
+		default:
+			facts.Reason = fallback
+		}
+	}
+	return SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: message, Diagnostic: facts.Safe()}
 }
 
 func safeProbeCacheError(err error) string {

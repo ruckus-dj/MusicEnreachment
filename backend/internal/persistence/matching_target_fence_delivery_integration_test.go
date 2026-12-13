@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -45,8 +46,84 @@ func TestMatchingDeliveryClaimAndFailureDoNotLockOtherSourcesPostgreSQL(t *testi
 	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
 		t.Fatalf("claim blocked by unrelated source: outcome=%v err=%v", outcome, err)
 	}
-	if changed, err := f.repository.FailMatchingDelivery(ctx, f.runID, 1, f.jobID, claim, "test failure"); err != nil || !changed {
+	if changed, err := f.repository.FailMatchingDelivery(ctx, f.runID, 1, f.jobID, claim, "test failure", deliverydiagnostic.Facts{}); err != nil || !changed {
 		t.Fatalf("failure settlement blocked by unrelated source: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestMatchingDeliveryFailurePersistsExactRegisteredWakePostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := newAutomaticMatchingTargetFenceFixture(t)
+	var stamp deliverydiagnostic.ExecutionStamp
+	stamp.Attempt = 1
+	if err := f.db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
+		VALUES ('matching_evaluation_v1',?,jsonb_build_object('operation_id',?::text),'running',?,clock_timestamp())
+		RETURNING id,attempted_at`, persistence.MatchingLocalQueue, f.runID, stamp.Attempt).
+		Scan(f.ctx, &stamp.JobID, &stamp.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(f.ctx, `INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, f.runID, stamp.JobID); err != nil {
+		t.Fatal(err)
+	}
+	store := persistence.NewOperationDiagnosticStore(f.db.DB)
+	if _, owned, err := store.FindOwner(f.ctx, stamp, f.runID); err != nil || owned {
+		t.Fatalf("direct middleware ownership = %t, %v", owned, err)
+	}
+	ctx := deliverydiagnostic.WithExecutionStamp(f.ctx, stamp)
+	claim, outcome, err := f.repository.ClaimMatchingDelivery(ctx, f.runID, 1, stamp.JobID, stamp.Attempt)
+	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+		t.Fatalf("claim registered wake: outcome=%v err=%v", outcome, err)
+	}
+	staleStamp := stamp
+	staleStamp.AttemptedAt = stamp.AttemptedAt.Add(-time.Second)
+	staleCtx := deliverydiagnostic.WithExecutionStamp(f.ctx, staleStamp)
+	testFacts := deliverydiagnostic.Facts{Reason: "invalid_input", NextStep: deliverydiagnostic.NextCheckInputs}
+	if changed, err := f.repository.FailMatchingDelivery(staleCtx, f.runID, 1, stamp.JobID, claim, "invalid saved plan", testFacts); err == nil || changed {
+		t.Fatalf("stale execution changed matching failure: changed=%t err=%v", changed, err)
+	}
+	var persisted bool
+	if err := f.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=?)`, f.runID).
+		Scan(ctx, &persisted); err != nil || persisted {
+		t.Fatalf("stale execution persisted diagnostics: persisted=%t err=%v", persisted, err)
+	}
+	if changed, err := f.repository.FailMatchingDelivery(ctx, f.runID, 1, stamp.JobID, claim, "invalid saved plan", testFacts); err != nil || !changed {
+		t.Fatalf("settle registered wake: changed=%t err=%v", changed, err)
+	}
+	assertMatchingTerminalDiagnostic(t, ctx, f.db, f.runID, stamp.JobID, stamp.AttemptedAt, "invalid_input")
+	assertProjectedReason := func(phase string) {
+		t.Helper()
+		rows, total, err := f.repository.ListCurrentOperations(ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "failed"})
+		if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != f.runID ||
+			rows[0].DeliveryReason == nil || *rows[0].DeliveryReason != "invalid_input" {
+			t.Fatalf("%s: failed matching projection = %+v, total=%d err=%v", phase, rows, total, err)
+		}
+	}
+	assertProjectedReason("before acknowledgment")
+	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, stamp.JobID); err != nil {
+		t.Fatal(err)
+	}
+	assertProjectedReason("after acknowledgment")
+	if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, stamp.JobID); err != nil {
+		t.Fatal(err)
+	}
+	assertProjectedReason("after pruning")
+}
+
+func assertMatchingTerminalDiagnostic(t *testing.T, ctx context.Context, db *bun.DB, runID uuid.UUID, jobID int64, attemptedAt time.Time, reason string) {
+	t.Helper()
+	var exact bool
+	if err := db.NewRaw(`SELECT op.state='failed' AND run.state='failed' AND registration.consumed_at=op.finished_at
+			AND op.river_job_id=d.river_job_id AND run.current_river_job_id=d.river_job_id
+			AND d.operation_attempt=op.attempt AND d.river_attempt=1 AND d.river_attempted_at=?
+			AND d.business_failed AND d.terminal_failure AND d.provider_execution_epoch IS NULL
+			AND d.facts->>'delivery_reason'=? AND d.facts->>'delivery_stage'='matching'
+			AND d.facts->>'delivery_impact'='failed'
+		FROM operation_delivery_diagnostic d JOIN operation op ON op.id=d.operation_id
+		JOIN matching_run run ON run.operation_id=op.id
+		JOIN matching_delivery registration ON registration.run_id=run.id
+			AND registration.river_job_id=d.river_job_id AND registration.operation_attempt=d.operation_attempt
+		WHERE d.operation_id=? AND d.river_job_id=?`, attemptedAt, reason, runID, jobID).Scan(ctx, &exact); err != nil || !exact {
+		t.Fatalf("exact matching terminal diagnostic persisted=%t err=%v", exact, err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -108,7 +109,15 @@ func (repository *SourceInventoryRepository) SetSourceScanDeliveryStage(ctx cont
 // records its terminal state. The attempt/job fence is checked under the same
 // operation lock, so an old delivery cannot affect a retry.
 func (repository *SourceInventoryRepository) FinishSourceScanDelivery(ctx context.Context, operationID uuid.UUID, attempt int, jobID int64, state, stage, safeError string) error {
-	return repository.finishSourceScanDelivery(ctx, operationID, attempt, jobID, state, stage, safeError, nil)
+	return repository.finishSourceScanDelivery(ctx, operationID, attempt, jobID, state, stage, safeError, nil, nil)
+}
+
+// FailSourceScanDelivery commits the observed diagnosis with the failed scan
+// and reports it only after the terminal transaction commits.
+func (repository *SourceInventoryRepository) FailSourceScanDelivery(
+	ctx context.Context, operationID uuid.UUID, attempt int, jobID int64, stage, safeError string, facts deliverydiagnostic.Facts,
+) error {
+	return repository.finishSourceScanDelivery(ctx, operationID, attempt, jobID, "failed", stage, safeError, nil, &facts)
 }
 
 // FinishSourceScanDeliveryWithAnalysis commits a successful scan and the jobs
@@ -125,7 +134,7 @@ func (repository *SourceInventoryRepository) FinishSourceScanDeliveryWithAnalysi
 	if client == nil {
 		return fmt.Errorf("finish source scan delivery: River batch client is required")
 	}
-	return repository.finishSourceScanDelivery(ctx, operationID, attempt, jobID, "succeeded", stage, "", client)
+	return repository.finishSourceScanDelivery(ctx, operationID, attempt, jobID, "succeeded", stage, "", client, nil)
 }
 
 func (repository *SourceInventoryRepository) finishSourceScanDelivery(
@@ -135,6 +144,7 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 	jobID int64,
 	state, stage, safeError string,
 	analysis RiverBatchInserter,
+	failure *deliverydiagnostic.Facts,
 ) error {
 	if state != "failed" && state != "succeeded" {
 		return fmt.Errorf("finish source scan delivery: invalid terminal state")
@@ -142,7 +152,8 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 	if state == "failed" && safeError == "" {
 		return fmt.Errorf("finish source scan delivery: a safe error is required")
 	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	var diagnosticSaved bool
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var rootID uuid.UUID
 		if analysis != nil {
 			if err := lockSourceAnalysisAdmissionEnvironment(ctx, tx); err != nil {
@@ -174,6 +185,13 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 		if analysis != nil && (operation.State != "running" || operation.SafeError != nil ||
 			operation.TargetSourceRootID == nil || *operation.TargetSourceRootID != rootID) {
 			return fmt.Errorf("finish source scan delivery: %w", ErrSourceAnalysisStale)
+		}
+		if failure != nil {
+			owner := OperationDiagnosticOwner{OperationID: operationID, OperationAttempt: attempt}
+			diagnosticSaved, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, owner, jobID, *failure)
+			if err != nil {
+				return fmt.Errorf("finish source scan delivery: %w", err)
+			}
 		}
 		if operation.TargetSourceRootID != nil {
 			rootID = *operation.TargetSourceRootID
@@ -218,6 +236,14 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 		}
 		return recordScanPipelineScanFinished(ctx, tx, operation)
 	})
+	if err == nil && failure != nil {
+		if diagnosticSaved {
+			deliverydiagnostic.ReportCommittedFailure(ctx, *failure)
+		} else {
+			deliverydiagnostic.ReportFailure(ctx, *failure)
+		}
+	}
+	return err
 }
 
 // DeleteSourceScanCandidatesForRootDelivery validates the root captured by a

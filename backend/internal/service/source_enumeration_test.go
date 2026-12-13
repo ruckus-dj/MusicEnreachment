@@ -106,7 +106,7 @@ func TestEnumerateSourceTreeSkipsOnlyConfirmedAppleDoubleSidecars(t *testing.T) 
 		}
 	}
 	var got []string
-	scopes, err := enumerateSourceTree(context.Background(), sourcefs.NewOpener(), root, func(entry SourceWalkEntry) error {
+	scopes, err := enumerateSourceTree(context.Background(), sourcefs.NewOpener(), root, nil, func(entry SourceWalkEntry) error {
 		got = append(got, entry.RelativePath)
 		return nil
 	})
@@ -121,7 +121,7 @@ func TestEnumerateSourceTreeSkipsOnlyConfirmedAppleDoubleSidecars(t *testing.T) 
 
 func TestEnumerateSourceTreeCollectsRootScope(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
-	scopes, err := enumerateSourceTree(context.Background(), sourcefs.NewOpener(), missing, func(SourceWalkEntry) error {
+	scopes, err := enumerateSourceTree(context.Background(), sourcefs.NewOpener(), missing, nil, func(SourceWalkEntry) error {
 		t.Fatal("visitor called for a root that could not be opened")
 		return nil
 	})
@@ -143,7 +143,13 @@ func TestEnumerateSourceTreeClassifiesUnreadableRootReadAsRootScope(t *testing.T
 		t.Fatal(err)
 	}
 	root := &sourceWalkFakeDirectory{readErr: os.ErrPermission, info: rootInfo}
-	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, func(SourceWalkEntry) error {
+	var observed []SourceEnumerationScope
+	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, func(scope SourceEnumerationScope, cause error) {
+		if !errors.Is(cause, os.ErrPermission) {
+			t.Errorf("unreadable scope cause = %v, want permission error", cause)
+		}
+		observed = append(observed, scope)
+	}, func(SourceWalkEntry) error {
 		t.Fatal("visitor called after root directory read failed")
 		return nil
 	})
@@ -152,6 +158,9 @@ func TestEnumerateSourceTreeClassifiesUnreadableRootReadAsRootScope(t *testing.T
 	}
 	if len(scopes) != 1 || scopes[0] != (SourceEnumerationScope{Kind: "root"}) {
 		t.Fatalf("unreadable scopes = %#v, want the root scope", scopes)
+	}
+	if !slices.Equal(observed, scopes) {
+		t.Fatalf("observed unreadable scopes = %#v, want %#v", observed, scopes)
 	}
 	if root.closed != 1 {
 		t.Fatalf("root close count = %d, want 1", root.closed)
@@ -167,11 +176,11 @@ func TestEnumerateSourceTreeAbortsOnVisitorErrorAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := errors.New("visitor failed")
-	if _, err := enumerateSourceTree(context.Background(), sourcefs.NewOpener(), root, func(SourceWalkEntry) error { return want }); !errors.Is(err, want) {
+	if _, err := enumerateSourceTree(context.Background(), sourcefs.NewOpener(), root, nil, func(SourceWalkEntry) error { return want }); !errors.Is(err, want) {
 		t.Fatalf("visitor error = %v, want %v", err, want)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err = enumerateSourceTree(ctx, sourcefs.NewOpener(), root, func(SourceWalkEntry) error {
+	_, err = enumerateSourceTree(ctx, sourcefs.NewOpener(), root, nil, func(SourceWalkEntry) error {
 		cancel()
 		return nil
 	})
@@ -202,7 +211,7 @@ func TestEnumerateSourceTreeClosesOpenedHandles(t *testing.T) {
 		entries: []sourcefs.Entry{{Name: "track.flac", Kind: sourcefs.KindRegular}},
 		files:   map[string]*sourceWalkFakeFile{"track.flac": file}, info: rootInfo,
 	}
-	if _, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, func(SourceWalkEntry) error { return nil }); err != nil {
+	if _, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, nil, func(SourceWalkEntry) error { return nil }); err != nil {
 		t.Fatalf("enumerate fake tree: %v", err)
 	}
 	if root.closed != 1 || file.closed != 1 {
@@ -233,7 +242,7 @@ func TestEnumerateSourceTreeClosesHandlesAfterVisitorError(t *testing.T) {
 		files:   map[string]*sourceWalkFakeFile{"track.flac": file}, info: rootInfo,
 	}
 	wantErr := errors.New("visitor failed")
-	if _, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, func(SourceWalkEntry) error { return wantErr }); !errors.Is(err, wantErr) {
+	if _, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, nil, func(SourceWalkEntry) error { return wantErr }); !errors.Is(err, wantErr) {
 		t.Fatalf("enumeration error = %v, want %v", err, wantErr)
 	}
 	if root.closed != 1 || file.closed != 1 {
@@ -261,7 +270,7 @@ func TestEnumerateSourceTreeCollectsSubtreeAndFileScopes(t *testing.T) {
 		info:    rootInfo,
 	}
 	var visited []string
-	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, func(entry SourceWalkEntry) error {
+	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, nil, func(entry SourceWalkEntry) error {
 		visited = append(visited, entry.RelativePath)
 		return nil
 	})
@@ -318,7 +327,7 @@ func TestEnumerateSourceTreeClassifiesUnknownEntriesWithoutFollowingLinks(t *tes
 		info:  rootInfo,
 	}
 	var visited []string
-	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, func(entry SourceWalkEntry) error {
+	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, nil, func(entry SourceWalkEntry) error {
 		visited = append(visited, entry.RelativePath)
 		return nil
 	})
@@ -376,7 +385,7 @@ func TestEnumerateSourceTreeClassifiesUnknownEntryStatOutcomes(t *testing.T) {
 		info:  rootInfo,
 	}
 	var visited []string
-	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, func(entry SourceWalkEntry) error {
+	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, nil, func(entry SourceWalkEntry) error {
 		visited = append(visited, entry.RelativePath)
 		return nil
 	})

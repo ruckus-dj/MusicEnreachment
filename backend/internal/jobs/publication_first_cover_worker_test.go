@@ -7,6 +7,7 @@ import (
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -20,7 +21,7 @@ func (f *firstCoverWorkerFixture) PrepareAutomaticAlbumFirstCover(context.Contex
 	return f.err
 }
 
-func (f *firstCoverWorkerFixture) FinishAutomaticAlbumFirstCover(_ context.Context, _ persistence.AutomaticAlbumFirstCoverArgs, _ persistence.AutomaticAlbumJobExecution, exhausted bool, _ persistence.RiverInserter) error {
+func (f *firstCoverWorkerFixture) FinishAutomaticAlbumFirstCover(_ context.Context, _ persistence.AutomaticAlbumFirstCoverArgs, _ persistence.AutomaticAlbumJobExecution, exhausted bool, _ persistence.RiverInserter, _ *deliverydiagnostic.DeliveryOutput) error {
 	f.finished = append(f.finished, exhausted)
 	return nil
 }
@@ -74,7 +75,7 @@ func (fixture *firstCoverAttemptFixture) FallbackAutomaticAlbumFirstCover(ctx co
 	return ctx.Err()
 }
 
-func (fixture *firstCoverAttemptFixture) FinishAutomaticAlbumFirstCover(_ context.Context, _ persistence.AutomaticAlbumFirstCoverArgs, _ persistence.AutomaticAlbumJobExecution, exhausted bool, _ persistence.RiverInserter) error {
+func (fixture *firstCoverAttemptFixture) FinishAutomaticAlbumFirstCover(_ context.Context, _ persistence.AutomaticAlbumFirstCoverArgs, _ persistence.AutomaticAlbumJobExecution, exhausted bool, _ persistence.RiverInserter, _ *deliverydiagnostic.DeliveryOutput) error {
 	fixture.settlements++
 	fixture.exhausted = exhausted
 	return nil

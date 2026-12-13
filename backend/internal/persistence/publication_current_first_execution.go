@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -147,6 +148,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 	}
 	var result *TrackPublicationAttempt
 	returned := false
+	diagnosticSaved := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
@@ -216,7 +218,14 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 				// authorize a different source or destination.
 				return ErrPublicationAdmissionConflict
 			}
-			if err := returnCurrentFirstPublicationTx(ctx, tx, attempt, client, errors.Is(err, ErrCurrentFirstPublicationManualTakeover)); err != nil {
+			// Snapshot the returning track's still-bound delivery before
+			// rearming dispatcher work and releasing the track's claim.
+			manualTakeover := errors.Is(err, ErrCurrentFirstPublicationManualTakeover)
+			diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
+			if err != nil {
+				return err
+			}
+			if err := returnCurrentFirstPublicationTx(ctx, tx, attempt, client, manualTakeover); err != nil {
 				return err
 			}
 			returned = true
@@ -236,6 +245,9 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 	})
 	if err != nil {
 		return nil, false, currentFirstPublicationStartError(err)
+	}
+	if diagnosticSaved {
+		deliverydiagnostic.ReportCommittedFailure(ctx, publicationReturnDiagnostic)
 	}
 	return result, returned, nil
 }

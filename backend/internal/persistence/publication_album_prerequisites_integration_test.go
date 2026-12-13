@@ -4,12 +4,14 @@ package persistence
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -29,15 +31,7 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 		scope[i] = PublicationAutoAlbumPosition{PositionID: positions[i]}
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
-			VALUES (?,'matching_evaluation_v1','succeeded','local_fallback_applied','{}',clock_timestamp())`, row.ApplyOperationID).Exec(ctx); err != nil {
-			return err
-		}
-		if _, err := tx.NewRaw(`INSERT INTO publication_automatic_album(apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
-			VALUES (?,?,?,?,?::jsonb,jsonb_build_object(
-				'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
-				'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb))`,
-			row.ApplyOperationID, row.Delivery, row.OutputEpoch, row.ReleaseID, string(mustJSON(scope))).Exec(ctx); err != nil {
+		if err := seedAutomaticAlbumDiagnosticGrant(ctx, tx, row, scope); err != nil {
 			return err
 		}
 		for i, arg := range args {
@@ -69,13 +63,16 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 	}
 	stale := executions[1]
 	stale.Attempt++
-	if err := repo.CompleteAutomaticAlbumReadyPosition(siblingCtx, args[1], stale, true); err != nil {
+	facts := deliverydiagnostic.Facts{Reason: "database_unavailable", Impact: deliverydiagnostic.ImpactFailed, SQLState: "08006"}
+	staleCtx, _ := automaticAlbumDiagnosticContext(siblingCtx, stale)
+	if err := repo.CompleteAutomaticAlbumReadyPosition(staleCtx, args[1], stale, true, &facts); err != nil {
 		t.Fatal(err)
 	}
+	assertAutomaticAlbumDiagnostic(t, siblingCtx, db, executions[1], nil)
 	if ready, err := repo.ReadAutomaticAlbumReadyPosition(siblingCtx, args[1], executions[1]); err != nil || ready == nil {
 		t.Fatalf("stale attempt changed sibling ownership: %v, %v", ready, err)
 	}
-	if err := repo.CompleteAutomaticAlbumReadyPosition(siblingCtx, args[1], executions[1], false); err != nil {
+	if err := repo.CompleteAutomaticAlbumReadyPosition(siblingCtx, args[1], executions[1], false, nil); err != nil {
 		t.Fatalf("sibling completion waited on the first child: %v", err)
 	}
 	var onlySecondDone bool
@@ -89,11 +86,121 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 	if err := blocker.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.CompleteAutomaticAlbumReadyPosition(ctx, args[0], executions[0], false); err != nil {
+	deliveryCtx, stamp := automaticAlbumDiagnosticContext(ctx, executions[0])
+	if err := repo.CompleteAutomaticAlbumReadyPosition(deliveryCtx, args[0], executions[0], true, &facts); err != nil {
 		t.Fatal(err)
 	}
+	if !deliverydiagnostic.RiverFailureWasPersisted(deliveryCtx) {
+		t.Fatal("position completion did not report the committed diagnostic")
+	}
+	want := deliverydiagnostic.DeliveryOutput{
+		Facts: facts, Failed: true, Object: &deliverydiagnostic.WorkObject{Kind: "position", ID: args[0].PositionID},
+	}.SafeFor(stamp)
+	assertAutomaticAlbumDiagnostic(t, ctx, db, executions[0], &want)
 	if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, args[0], executions[0]); err != nil || ready != nil {
 		t.Fatalf("finished child retains dispatch authority: %v, %v", ready, err)
+	}
+}
+
+func TestAutomaticAlbumPlannerTerminalDiagnosticPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	releaseID, positions, epoch := seedPublicationNamespaceConcurrency(t, ctx, db)
+	row := automaticAlbumPrerequisiteRow{ApplyOperationID: uuid.New(), Delivery: uuid.New(), ReleaseID: releaseID, OutputEpoch: epoch}
+	args := PublicationAutoAlbumArgs{ApplyOperationID: row.ApplyOperationID, Delivery: row.Delivery}
+	var execution AutomaticAlbumJobExecution
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := seedAutomaticAlbumDiagnosticGrant(ctx, tx, row, []PublicationAutoAlbumPosition{{PositionID: positions[0]}}); err != nil {
+			return err
+		}
+		return tx.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
+			VALUES (?,?,?::jsonb,'running',2,clock_timestamp()) RETURNING id,attempt,attempted_at`,
+			args.Kind(), PublicationAutoAlbumQueue, string(mustJSON(args))).Scan(ctx, &execution.ID, &execution.Attempt, &execution.AttemptedAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewSetupManagerRepository(db)
+	facts := deliverydiagnostic.Facts{Reason: "database_unavailable", Impact: deliverydiagnostic.ImpactFailed, SQLState: "08006"}
+	stale := execution
+	stale.Attempt--
+	staleCtx, _ := automaticAlbumDiagnosticContext(ctx, stale)
+	if err := repo.SettleAutomaticAlbumPlanner(staleCtx, args.ApplyOperationID, args.Delivery, true, &facts); err != nil {
+		t.Fatal(err)
+	}
+	assertAutomaticAlbumDiagnostic(t, ctx, db, execution, nil)
+	deliveryCtx, stamp := automaticAlbumDiagnosticContext(ctx, execution)
+	blocker, _ := beginPublicationNamespaceBlocker(t, ctx, db)
+	defer func() { _ = blocker.Rollback() }()
+	if _, err := blocker.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, execution.ID); err != nil {
+		t.Fatal(err)
+	}
+	var pgErr *pgconn.PgError
+	if err := repo.SettleAutomaticAlbumPlanner(deliveryCtx, args.ApplyOperationID, args.Delivery, true, &facts); !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+		t.Fatalf("planner settlement on a locked job = %v, want NOWAIT contention", err)
+	}
+	if deliverydiagnostic.RiverFailureWasPersisted(deliveryCtx) {
+		t.Fatal("rolled back settlement reported a committed diagnostic")
+	}
+	if err := blocker.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SettleAutomaticAlbumPlanner(deliveryCtx, args.ApplyOperationID, args.Delivery, true, &facts); err != nil {
+		t.Fatal(err)
+	}
+	if !deliverydiagnostic.RiverFailureWasPersisted(deliveryCtx) {
+		t.Fatal("planner settlement did not report the committed diagnostic")
+	}
+	want := deliverydiagnostic.DeliveryOutput{
+		Facts: facts, Failed: true, Object: &deliverydiagnostic.WorkObject{Kind: "album_delivery", ID: args.Delivery},
+	}.SafeFor(stamp)
+	assertAutomaticAlbumDiagnostic(t, ctx, db, execution, &want)
+	var state string
+	if err := db.NewRaw(`SELECT state FROM automatic_publication_outcome WHERE apply_operation_id=? AND position_id=?`,
+		args.ApplyOperationID, positions[0]).Scan(ctx, &state); err != nil || state != string(automaticPositionBlocked) {
+		t.Fatalf("planner failure outcome = %q, %v", state, err)
+	}
+}
+
+func seedAutomaticAlbumDiagnosticGrant(ctx context.Context, tx bun.Tx, row automaticAlbumPrerequisiteRow, scope []PublicationAutoAlbumPosition) error {
+	if _, err := tx.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+		VALUES (?,'matching_evaluation_v1','succeeded','local_fallback_applied','{}',clock_timestamp())`, row.ApplyOperationID).Exec(ctx); err != nil {
+		return err
+	}
+	_, err := tx.NewRaw(`INSERT INTO publication_automatic_album(apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
+		VALUES (?,?,?,?,?::jsonb,jsonb_build_object(
+			'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
+			'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb))`,
+		row.ApplyOperationID, row.Delivery, row.OutputEpoch, row.ReleaseID, string(mustJSON(scope))).Exec(ctx)
+	return err
+}
+
+func automaticAlbumDiagnosticContext(ctx context.Context, execution AutomaticAlbumJobExecution) (context.Context, deliverydiagnostic.ExecutionStamp) {
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: execution.ID, Attempt: execution.Attempt, AttemptedAt: *execution.AttemptedAt}
+	ctx, _ = deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(ctx, stamp))
+	return ctx, stamp
+}
+
+func assertAutomaticAlbumDiagnostic(t *testing.T, ctx context.Context, db *bun.DB, execution AutomaticAlbumJobExecution, want *deliverydiagnostic.DeliveryOutput) {
+	t.Helper()
+	var raw []byte
+	if err := db.NewRaw(`SELECT COALESCE(metadata->'output','null'::jsonb) FROM river_job WHERE id=?`, execution.ID).Scan(ctx, &raw); err != nil {
+		t.Fatal(err)
+	}
+	var got *deliverydiagnostic.DeliveryOutput
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want == nil {
+		if got != nil {
+			t.Fatalf("unexpected River output: %s", raw)
+		}
+		return
+	}
+	if got == nil || got.Object == nil || *got.Object != *want.Object || !got.Failed || got.Attempt != want.Attempt ||
+		!got.AttemptedAt.Equal(want.AttemptedAt) || got.Reason != want.Reason || got.Impact != want.Impact || got.SQLState != want.SQLState {
+		t.Fatalf("River output = %s; want %+v", raw, want)
 	}
 }
 

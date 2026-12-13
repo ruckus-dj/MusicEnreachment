@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -319,11 +320,12 @@ func (repository *SetupManagerRepository) CompletePublicationLyricsLookup(ctx co
 
 // FailPublicationLyricsLookup records a terminal preparation failure so the
 // preview keeps reporting pending only for a retryable/active preparation.
-func (repository *SetupManagerRepository) FailPublicationLyricsLookup(ctx context.Context, operationID uuid.UUID, jobID int64, riverAttempt int, safe string) (bool, error) {
+// Diagnostic facts are supplied only for exhausted delivery attempts.
+func (repository *SetupManagerRepository) FailPublicationLyricsLookup(ctx context.Context, operationID uuid.UUID, jobID int64, riverAttempt int, safe string, facts deliverydiagnostic.Facts) (bool, error) {
 	if repository == nil || repository.db == nil || operationID == uuid.Nil || jobID <= 0 || riverAttempt <= 0 || safe == "" {
 		return false, errors.New("fail publication lyrics lookup: invalid identity or empty error")
 	}
-	changed := false
+	var changed, diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
 		if err != nil {
@@ -350,10 +352,24 @@ func (repository *SetupManagerRepository) FailPublicationLyricsLookup(ctx contex
 			WHERE id=? AND state IN ('queued','running') AND river_job_id=?`, safe, operationID, jobID).Exec(ctx); err != nil {
 			return fmt.Errorf("fail publication lyrics lookup: settle operation: %w", err)
 		}
+		if facts != (deliverydiagnostic.Facts{}) {
+			diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, OperationDiagnosticOwner{
+				OperationID: operation.ID, OperationAttempt: operation.Attempt,
+			}, jobID, facts)
+			if err != nil {
+				return fmt.Errorf("fail publication lyrics lookup: save diagnostic: %w", err)
+			}
+		}
 		changed = true
 		return nil
 	})
-	return changed, err
+	if err != nil {
+		return false, err
+	}
+	if diagnosticWritten {
+		deliverydiagnostic.ReportCommittedFailure(ctx, facts)
+	}
+	return changed, nil
 }
 
 func publicationLyricsRiverAttemptCurrent(ctx context.Context, tx bun.Tx, jobID int64, riverAttempt int) (bool, error) {

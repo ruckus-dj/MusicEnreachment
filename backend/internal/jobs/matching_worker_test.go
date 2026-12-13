@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -18,6 +19,7 @@ type matchingWorkerTestRepository struct {
 	outcome                  persistence.MatchingDeliveryClaimOutcome
 	claimCalls, consumeCalls int
 	failCalls                int
+	failFacts                deliverydiagnostic.Facts
 	consume                  bool
 }
 
@@ -74,8 +76,9 @@ func (r *matchingWorkerTestRepository) ConsumePendingMatchingDelivery(context.Co
 	r.consumeCalls++
 	return r.consume, nil
 }
-func (r *matchingWorkerTestRepository) FailMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, string) (bool, error) {
+func (r *matchingWorkerTestRepository) FailMatchingDelivery(_ context.Context, _ uuid.UUID, _ int, _ int64, _ persistence.MatchingDeliveryClaim, _ string, facts deliverydiagnostic.Facts) (bool, error) {
 	r.failCalls++
+	r.failFacts = facts
 	return true, nil
 }
 func (*matchingWorkerTestRepository) PublishMatchingEvaluationForDelivery(context.Context, uuid.UUID, int, int64, int64, persistence.IncomingMatchEvaluation, map[uuid.UUID]*string) (bool, error) {
@@ -184,5 +187,8 @@ func TestMatchingWorkerRejectsLegacyPlanBeforeEvaluation(t *testing.T) {
 	}
 	if repo.failCalls != 1 || repo.consumeCalls != 0 {
 		t.Fatalf("fail=%d consume=%d; legacy plan must fail before consuming/evaluating", repo.failCalls, repo.consumeCalls)
+	}
+	if repo.failFacts.Reason != "invalid_input" {
+		t.Fatalf("invalid plan diagnostic: %+v", repo.failFacts)
 	}
 }

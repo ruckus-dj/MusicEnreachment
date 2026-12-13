@@ -4,11 +4,15 @@ package service
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -126,7 +130,7 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		if changed, err := manager.CompletePublicationLyricsLookup(ctx, lookup.OperationID, *operation.RiverJobID, 1, stale); err != nil || changed {
 			t.Fatalf("stale completion changed=%t err=%v", changed, err)
 		}
-		if changed, err := manager.FailPublicationLyricsLookup(ctx, lookup.OperationID, *operation.RiverJobID, 1, "lyrics_lookup_failed"); err != nil || changed {
+		if changed, err := manager.FailPublicationLyricsLookup(ctx, lookup.OperationID, *operation.RiverJobID, 1, "lyrics_lookup_failed", deliverydiagnostic.Facts{}); err != nil || changed {
 			t.Fatalf("stale failure changed=%t err=%v", changed, err)
 		}
 		var beforeAttempt string
@@ -161,6 +165,17 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		operation, err = manager.GetOperation(ctx, lookup.OperationID)
 		if err != nil || operation == nil || operation.RiverJobID == nil {
 			t.Fatalf("read replacement lyrics operation: %+v, %v", operation, err)
+		}
+		testPublicationLyricsFailureDiagnostic(t, ctx, db, publications, operation)
+		_, err = publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, confirmation)
+		replacement = nil
+		if !errors.As(err, &replacement) || replacement.OperationID == lookup.OperationID {
+			t.Fatalf("replace exhausted lyrics preparation: %v", err)
+		}
+		lookup.OperationID = replacement.OperationID
+		operation, err = manager.GetOperation(ctx, lookup.OperationID)
+		if err != nil || operation == nil || operation.RiverJobID == nil {
+			t.Fatalf("read new lyrics operation: %+v, %v", operation, err)
 		}
 		missingJobID := *operation.RiverJobID
 		if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, missingJobID); err != nil {
@@ -225,4 +240,57 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 			t.Fatalf("frozen resolved lyrics = %+v, %v", input.SourceRepublish, err)
 		}
 	}})
+}
+
+func testPublicationLyricsFailureDiagnostic(t *testing.T, ctx context.Context, db *bun.DB, publications *LibraryPublications, operation *persistence.Operation) {
+	t.Helper()
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: *operation.RiverJobID, Attempt: 1}
+	if err := db.DB.QueryRowContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=$1
+		RETURNING attempted_at`, stamp.JobID).Scan(&stamp.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	ctx, reported := deliverydiagnostic.WithOutcome(ctx)
+	facts := deliverydiagnostic.Facts{Reason: "http_status", HTTPStatus: 503, Impact: deliverydiagnostic.ImpactFailed}
+	const safe = "lyrics_lookup_failed"
+	stale := stamp
+	stale.AttemptedAt = stale.AttemptedAt.Add(-time.Second)
+	if err := publications.FailPublicationLyrics(deliverydiagnostic.WithExecutionStamp(ctx, stale), operation.ID, stamp.JobID, stamp.Attempt, safe, facts); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("same-attempt stale execution failure = %v; want stamp rejection", err)
+	}
+	var opState, lookupState, stage, opSafe, warning string
+	if err := db.DB.QueryRowContext(ctx, `SELECT op.state,l.state FROM operation op JOIN publication_lyrics_lookup l ON l.operation_id=op.id
+		WHERE op.id=$1`, operation.ID).Scan(&opState, &lookupState); err != nil || opState != "queued" || lookupState != "queued" {
+		t.Fatalf("stale failure did not roll back: operation=%q lookup=%q err=%v", opState, lookupState, err)
+	}
+	if outcome, ok := reported(); ok {
+		t.Fatalf("reported rolled-back diagnostic: %+v", outcome)
+	}
+
+	ctx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
+	if err := publications.FailPublicationLyrics(ctx, operation.ID, stamp.JobID, stamp.Attempt, safe, facts); err != nil {
+		t.Fatalf("settle exhausted lyrics preparation: %v", err)
+	}
+	var saved deliverydiagnostic.ExecutionStamp
+	var applicationAttempt int
+	var businessFailed, terminalFailure bool
+	var payload []byte
+	err := db.DB.QueryRowContext(ctx, `SELECT op.state,l.state,op.stage,op.safe_error,l.warning_code,d.operation_attempt,
+		d.river_job_id,d.river_attempt,d.river_attempted_at,d.business_failed,d.terminal_failure,d.facts
+		FROM operation op JOIN publication_lyrics_lookup l ON l.operation_id=op.id
+		JOIN operation_delivery_diagnostic d ON d.operation_id=op.id WHERE op.id=$1`, operation.ID).
+		Scan(&opState, &lookupState, &stage, &opSafe, &warning, &applicationAttempt,
+			&saved.JobID, &saved.Attempt, &saved.AttemptedAt, &businessFailed, &terminalFailure, &payload)
+	if err != nil || opState != "failed" || lookupState != "failed" || stage != "lyrics_preparation_failed" ||
+		opSafe != safe || warning != safe || !businessFailed || !terminalFailure || applicationAttempt != operation.Attempt ||
+		saved.JobID != stamp.JobID || saved.Attempt != stamp.Attempt || !saved.AttemptedAt.Equal(stamp.AttemptedAt) {
+		t.Fatalf("invalid terminal settlement: %s/%s stage=%q safe=%q warning=%q attempt=%d stamp=%+v business=%v terminal=%v err=%v",
+			opState, lookupState, stage, opSafe, warning, applicationAttempt, saved, businessFailed, terminalFailure, err)
+	}
+	var actual deliverydiagnostic.Facts
+	if err := json.Unmarshal(payload, &actual); err != nil || actual != facts {
+		t.Fatalf("stored diagnostic = %s, %v; want %+v", payload, err, facts)
+	}
+	if outcome, ok := reported(); !ok || !deliverydiagnostic.FailureWasPersisted(ctx) || outcome != facts {
+		t.Fatalf("reported diagnostic = %+v, %v; want committed %+v", outcome, ok, facts)
+	}
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
@@ -26,6 +27,10 @@ type installRepository interface {
 	GetInstallation(context.Context, uuid.UUID) (*persistence.ToolInstallation, error)
 	FinalizeInstallation(context.Context, uuid.UUID, int, int64, uuid.UUID, string, string, string, string, tools.VerificationResult, time.Time) (bool, error)
 	FailInstallationDelivery(context.Context, uuid.UUID, int, int64, uuid.UUID, string, string) (bool, error)
+}
+
+type installFailureDiagnosticRepository interface {
+	FailInstallationDeliveryWithDiagnostic(context.Context, uuid.UUID, int, int64, uuid.UUID, string, string, deliverydiagnostic.Facts) (bool, bool, error)
 }
 
 type installCatalog interface {
@@ -414,7 +419,12 @@ func (worker *InstallationWorker) failWithStaleRoot(ctx context.Context, operati
 	if err := refuseUnjournaledInstallBackups(staging); err != nil {
 		return err
 	}
-	changed, err := worker.repository.FailInstallationDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, installation.ID, "read_state", safe)
+	facts := deliverydiagnostic.Facts{
+		Reason: "inputs_changed", Action: deliverydiagnostic.ActionInstallTool, Stage: deliverydiagnostic.StageReadingState,
+		Role: deliverydiagnostic.RoleTool, Impact: deliverydiagnostic.ImpactFailed,
+		RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
+	}
+	changed, err := worker.failInstallationDelivery(ctx, operation, installation, "read_state", safe, facts)
 	if changed {
 		worker.operations.Notify(operation.ID)
 		return tools.CleanupOperationStaging(pinnedRoot, operation.ID)
@@ -466,7 +476,8 @@ func (worker *InstallationWorker) failWithStaging(ctx context.Context, operation
 	if errors.Is(cause, context.DeadlineExceeded) {
 		reason, safe = "stage_deadline", "The tool installation step timed out. Retry the operation."
 	}
-	changed, err := worker.repository.FailInstallationDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, installation.ID, stage, safe)
+	facts := toolOperationFailureFacts(cause, deliverydiagnostic.ActionInstallTool, deliverydiagnostic.StageInstallingTool)
+	changed, err := worker.failInstallationDelivery(ctx, operation, installation, stage, safe, facts)
 	if err != nil {
 		return fmt.Errorf("mark installation delivery failed: %w", err)
 	}
@@ -481,6 +492,38 @@ func (worker *InstallationWorker) failWithStaging(ctx context.Context, operation
 		}
 	}
 	return nil
+}
+
+func (worker *InstallationWorker) failInstallationDelivery(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, stage, safe string, facts deliverydiagnostic.Facts) (bool, error) {
+	if operation.RiverJobID == nil || operation.TargetInstallationID == nil || *operation.TargetInstallationID != installation.ID {
+		return false, fmt.Errorf("fail installation delivery: immutable delivery target is unavailable")
+	}
+	jobID := *operation.RiverJobID
+	if _, stamped := deliverydiagnostic.ExecutionStampFromContext(ctx); !stamped {
+		return worker.repository.FailInstallationDelivery(ctx, operation.ID, operation.Attempt, jobID, installation.ID, stage, safe)
+	}
+	repository, ok := worker.repository.(installFailureDiagnosticRepository)
+	if !ok {
+		return false, fmt.Errorf("terminal installation diagnostic settlement is unavailable")
+	}
+	changed, diagnosticCommitted, err := repository.FailInstallationDeliveryWithDiagnostic(ctx, operation.ID, operation.Attempt, jobID, installation.ID, stage, safe, facts)
+	if err != nil {
+		return false, err
+	}
+	if changed && diagnosticCommitted {
+		deliverydiagnostic.ReportCommittedFailure(ctx, facts)
+	}
+	return changed, nil
+}
+
+func toolOperationFailureFacts(cause error, action deliverydiagnostic.Action, stage deliverydiagnostic.Stage) deliverydiagnostic.Facts {
+	facts := describeDeliveryCause(cause)
+	facts.Impact = deliverydiagnostic.ImpactFailed
+	facts.FillMissing(deliverydiagnostic.Facts{
+		Action: action, Stage: stage, Role: deliverydiagnostic.RoleTool,
+		NextStep: deliverydiagnostic.NextInspectLogs,
+	})
+	return facts.Safe()
 }
 
 func (worker *InstallationWorker) cleanupTerminalInstallation(ctx context.Context, operation *persistence.Operation) error {

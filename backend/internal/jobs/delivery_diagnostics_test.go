@@ -51,7 +51,7 @@ func TestDeliveryDiagnosticsRedactWorkerErrorsAndArguments(t *testing.T) {
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 			job := base
-			err := diagnoseDelivery(logger)(t.Context(), &job, func(context.Context) error { return tt.err })
+			err := diagnoseDelivery(logger, nil)(t.Context(), &job, func(context.Context) error { return tt.err })
 			if err == nil || strings.Contains(err.Error(), secret) {
 				t.Fatalf("unsafe or lost worker error: %v", err)
 			}
@@ -95,7 +95,7 @@ func TestDeliveryDiagnosticsRedactPanic(t *testing.T) {
 			t.Errorf("panic leaked: %s", &logs)
 		}
 	}()
-	_ = diagnoseDelivery(logger)(t.Context(), job, func(context.Context) error { panic("secret-panic") })
+	_ = diagnoseDelivery(logger, nil)(t.Context(), job, func(context.Context) error { panic("secret-panic") })
 }
 
 func TestFailedDeliveryDiagnosticsAreVisibleAtInfoLevel(t *testing.T) {
@@ -118,7 +118,7 @@ func TestFailedDeliveryDiagnosticsAreVisibleAtInfoLevel(t *testing.T) {
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewJSONHandler(&logs, nil))
 			job := &rivertype.JobRow{ID: 82, Attempt: 3}
-			_ = diagnoseDelivery(logger)(t.Context(), job, func(context.Context) error { return tt.err })
+			_ = diagnoseDelivery(logger, nil)(t.Context(), job, func(context.Context) error { return tt.err })
 			output := logs.String()
 			if !strings.Contains(output, tt.want) || strings.Contains(output, secret) || strings.Contains(output, `"stage":"worker_queue"`) {
 				t.Fatalf("unexpected diagnostics: %s", output)
@@ -133,7 +133,7 @@ func TestDeliveryDiagnosticsTracksTransportWithoutOperation(t *testing.T) {
 	job := &rivertype.JobRow{ID: 73, Attempt: 2, AttemptedAt: &started, ScheduledAt: started}
 	delivery := provideractivity.JobDelivery(job.ID, job.Attempt, started)
 	var endWait func(error)
-	if err := diagnoseDelivery(slog.Default())(t.Context(), job, func(ctx context.Context) error {
+	if err := diagnoseDelivery(slog.Default(), nil)(t.Context(), job, func(ctx context.Context) error {
 		if observed, ok := provideractivity.DeliveryFromContext(ctx); !ok || observed != delivery {
 			t.Fatalf("unexpected delivery: %+v, %v", observed, ok)
 		}
@@ -158,7 +158,7 @@ func TestUnknownDeliveryFailureKeepsLastConfirmedStage(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	started := time.Now()
 	job := &rivertype.JobRow{ID: 73, Attempt: 2, AttemptedAt: &started}
-	err := diagnoseDelivery(logger)(t.Context(), job, func(ctx context.Context) error {
+	err := diagnoseDelivery(logger, nil)(t.Context(), job, func(ctx context.Context) error {
 		finish := provideractivity.ObserveExecution(ctx, provideractivity.StagePreparingFile)
 		cause := errors.New("private marker name")
 		finish(cause)
@@ -180,7 +180,7 @@ func TestSettledOutcomeRedactsUnrecognizedDiagnosticWithoutRetry(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	job := &rivertype.JobRow{ID: 73, Attempt: 2}
-	err := diagnoseDelivery(logger)(t.Context(), job, func(ctx context.Context) error {
+	err := diagnoseDelivery(logger, nil)(t.Context(), job, func(ctx context.Context) error {
 		deliverydiagnostic.ReportFailure(ctx, deliverydiagnostic.Outcome{Reason: secret, HTTPStatus: 503})
 		return nil
 	})

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -397,13 +398,13 @@ type StaleArtistMatchingFailure struct {
 	Cause       error
 }
 
-// FailMatchingDelivery marks an invalid admitted plan failed only while this
+// FailMatchingDelivery marks an admitted delivery failed only while this
 // River attempt still owns the matching execution fence.
-func (repository *SetupManagerRepository) FailMatchingDelivery(ctx context.Context, operationID uuid.UUID, operationAttempt int, riverJobID int64, claim MatchingDeliveryClaim, safeMessage string) (bool, error) {
+func (repository *SetupManagerRepository) FailMatchingDelivery(ctx context.Context, operationID uuid.UUID, operationAttempt int, riverJobID int64, claim MatchingDeliveryClaim, safeMessage string, facts deliverydiagnostic.Facts) (bool, error) {
 	if safeMessage == "" {
 		return false, fmt.Errorf("fail matching delivery: safe message is required")
 	}
-	return repository.finishMatchingDelivery(ctx, operationID, operationAttempt, riverJobID, claim, safeMessage, nil, false, uuid.Nil)
+	return repository.finishMatchingDelivery(ctx, operationID, operationAttempt, riverJobID, claim, safeMessage, facts, nil, false, uuid.Nil)
 }
 
 // FailMatchingDeliveryForProviderDependency records the exact failed request
@@ -413,7 +414,9 @@ func (repository *SetupManagerRepository) FailMatchingDeliveryForProviderDepende
 		return false, fmt.Errorf("fail matching delivery for provider dependency: request ID is required")
 	}
 	const safeMessage = "A required provider response failed, so matching cannot continue."
-	return repository.finishMatchingDelivery(ctx, operationID, operationAttempt, riverJobID, claim, safeMessage, nil, recordingFailure, requestID)
+	// The receipt establishes which provider request failed, not why it failed.
+	facts := deliverydiagnostic.Facts{Role: deliverydiagnostic.RoleProviderResponse}
+	return repository.finishMatchingDelivery(ctx, operationID, operationAttempt, riverJobID, claim, safeMessage, facts, nil, recordingFailure, requestID)
 }
 
 // RefreshStaleArtistMatchingDelivery follows or requests fresh automatic
@@ -423,10 +426,10 @@ func (repository *SetupManagerRepository) RefreshStaleArtistMatchingDelivery(ctx
 	if failure.SafeMessage == "" {
 		return false, fmt.Errorf("refresh stale artist matching delivery: safe message is required")
 	}
-	return repository.finishMatchingDelivery(ctx, operationID, operationAttempt, riverJobID, claim, failure.SafeMessage, &failure, false, uuid.Nil)
+	return repository.finishMatchingDelivery(ctx, operationID, operationAttempt, riverJobID, claim, failure.SafeMessage, deliverydiagnostic.FactsOf(failure.Cause), &failure, false, uuid.Nil)
 }
 
-func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Context, operationID uuid.UUID, operationAttempt int, riverJobID int64, claim MatchingDeliveryClaim, safeMessage string, refresh *StaleArtistMatchingFailure, recordingFailure bool, failedRequestID uuid.UUID) (bool, error) {
+func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Context, operationID uuid.UUID, operationAttempt int, riverJobID int64, claim MatchingDeliveryClaim, safeMessage string, facts deliverydiagnostic.Facts, refresh *StaleArtistMatchingFailure, recordingFailure bool, failedRequestID uuid.UUID) (bool, error) {
 	refreshArtist := refresh != nil
 	canonicalStale := refreshArtist && errors.Is(refresh.Cause, ErrMatchingCanonicalDependenciesStale)
 	recordingRetry := refreshArtist && errors.Is(refresh.Cause, errMatchingRecordingRetry)
@@ -551,21 +554,20 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 			active_execution_epoch, current_river_job_id, quiesced_at FROM matching_run WHERE id=? FOR UPDATE`, operationID).Scan(ctx, &run); err != nil {
 			return fmt.Errorf("fail matching delivery: lock run: %w", err)
 		}
-		if run.State != "running" || run.ExecutionEpoch != claim.ExecutionEpoch || run.ActiveRiverJobID == nil || *run.ActiveRiverJobID != riverJobID || run.ActiveRiverAttempt == nil || *run.ActiveRiverAttempt != claim.RiverAttempt {
+		if !currentArtistClaimMatches(run, riverJobID, claim) || run.QuiescedAt != nil ||
+			run.CurrentRiverJobID == nil || *run.CurrentRiverJobID != riverJobID {
 			return nil
 		}
-		var registered bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_delivery WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL)`, operationID, riverJobID, operationAttempt).Scan(ctx, &registered); err != nil {
-			return fmt.Errorf("fail matching delivery: validate registration: %w", err)
-		}
-		if !registered {
+		var registrationID int64
+		err = tx.NewRaw(`SELECT id FROM matching_delivery WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL FOR UPDATE`,
+			operationID, riverJobID, operationAttempt).Scan(ctx, &registrationID)
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("fail matching delivery: lock registration: %w", err)
 		}
 		if canonicalStale || recordingRetry {
-			if run.QuiescedAt != nil || run.CurrentRiverJobID == nil || *run.CurrentRiverJobID != riverJobID ||
-				run.ActiveEpoch == nil || *run.ActiveEpoch != claim.ExecutionEpoch {
-				return nil
-			}
 			if recordingRetry && operation.Stage != MatchingRecordingRetryStage {
 				return nil
 			}
@@ -589,16 +591,15 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 		now := time.Now().UTC()
 		stage := "failed"
 		if recordingFailure {
-			if run.QuiescedAt != nil || run.CurrentRiverJobID == nil || *run.CurrentRiverJobID != riverJobID ||
-				run.ActiveEpoch == nil || *run.ActiveEpoch != claim.ExecutionEpoch {
-				return nil
-			}
 			stage = MatchingRecordingFailureStage
 			reason, err := requiredRecordingFailureReason(ctx, tx, operationID, failedRequestID)
 			if err != nil {
 				return err
 			}
 			safeMessage = reason
+		}
+		if err := writeMatchingFailureDiagnosticTx(ctx, tx, operation, riverJobID, facts); err != nil {
+			return err
 		}
 		operation.State, operation.Stage, operation.SafeError = "failed", stage, &safeMessage
 		operation.FinishedAt, operation.UpdatedAt = &now, now
@@ -651,13 +652,13 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 				}
 			}
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND consumed_at IS NULL`, now, operationID, riverJobID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE id=?`, now, registrationID).Exec(ctx); err != nil {
 			return fmt.Errorf("fail matching delivery: consume delivery: %w", err)
 		}
 		changed = true
 		return nil
 	})
-	return changed, err
+	return changed && err == nil, err
 }
 
 func requestMatchingRunRefresh(ctx context.Context, tx bun.Tx, parentRunID, groupID uuid.UUID) error {

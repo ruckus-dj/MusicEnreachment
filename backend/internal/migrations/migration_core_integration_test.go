@@ -23,8 +23,9 @@ const automaticAlbumCoordinationMigration = "20261212000400"
 const preparedPublicationInstallMigration = "20261212000500"
 const ordinaryPublicationInstallMigration = "20261212000600"
 const genreCatalogRefreshLifecycleMigration = "20261212000700"
+const operationDeliveryDiagnosticMigration = "20261213000100"
 
-var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration}
+var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration, operationDeliveryDiagnosticMigration}
 
 func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	t.Parallel()
@@ -60,7 +61,8 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	}
 	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
 	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request",
-		"automatic_publication_outcome", "publication_automatic_album_position", "matching_local_recheck_handoff", "library_artwork_delivery"} {
+		"automatic_publication_outcome", "publication_automatic_album_position", "matching_local_recheck_handoff", "library_artwork_delivery",
+		"operation_delivery_diagnostic"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after rollback", table)
 		}
@@ -387,6 +389,9 @@ func assertMigrationGroup(t *testing.T, group *migrate.MigrationGroup, want []st
 
 func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	t.Helper()
+	if relationName(t, database, "operation_delivery_diagnostic") == nil {
+		t.Fatal("operation delivery diagnostic table missing after migration")
+	}
 	var nativeColumns, nativeConstraints, identityColumns, identityConstraints, positionMetadataColumns, artistMetadataRevision, artistMetadataConstraint, coverObserved, coverConstraint, sourceMetadataReference, coverPreparationDiagnostic, publicationResumeMode, publicationResumeModeConstraint, publicationPreparedLyricsColumns int
 	var deletionShape, deletionTargetShape, manualReceiptOriginalRelease, manualReceiptRetirementShape, artistCatalogVisibility, artistDeletionScopeShape int
 	var deletionOperationKind, deletionMutationTarget, deletionTargetIdentity, deletionUUIDArrayValidator, manualReceiptRetirementGuard, manualReceiptDeleteGuard, manualReceiptWriteOnce int

@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -63,7 +64,7 @@ func (repo *libraryDeletionConfirmationRepoFake) FinalizeLibraryDeletion(context
 	return false, errors.New("unexpected finalization")
 }
 
-func (repo *libraryDeletionConfirmationRepoFake) FailLibraryDeletionDelivery(context.Context, persistence.LibraryDeletionDeliveryGuard, string) (bool, error) {
+func (repo *libraryDeletionConfirmationRepoFake) FailLibraryDeletionDelivery(context.Context, persistence.LibraryDeletionDeliveryGuard, string, deliverydiagnostic.Facts) (bool, error) {
 	return false, errors.New("unexpected failure")
 }
 

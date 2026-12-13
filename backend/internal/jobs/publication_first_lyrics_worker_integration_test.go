@@ -476,7 +476,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}
 	// This fixture has no position admission worker. Close the other positions
 	// as superseded and verify that the completed scan keeps the lyric error.
-	if err := repository.SettleAutomaticAlbumPlanner(ctx, applyID, delivery, false); err != nil {
+	if err := repository.SettleAutomaticAlbumPlanner(ctx, applyID, delivery, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	var terminal bool

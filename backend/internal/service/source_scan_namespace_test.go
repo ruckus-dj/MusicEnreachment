@@ -26,7 +26,7 @@ func TestEnumerateSourceTreeRejectsReplacedRootNamespace(t *testing.T) {
 		_ = os.RemoveAll(moved)
 	})
 	var replaced bool
-	_, err = enumerateSourceTree(context.Background(), sourcefs.NewOpener(), root, func(SourceWalkEntry) error {
+	_, err = enumerateSourceTree(context.Background(), sourcefs.NewOpener(), root, nil, func(SourceWalkEntry) error {
 		if replaced {
 			return nil
 		}

@@ -34,27 +34,28 @@ func TestPipelineDetachedDeliversOnlyAttemptScopedSafeDiagnostics(t *testing.T) 
 		}
 		return id
 	}
-	safe := func(at time.Time, reason, more string) string {
-		return fmt.Sprintf(`{"snoozes":1,"output":{"delivery_attempted_at":%q,"delivery_reason":%q,"delivery_attempt":2%s}}`,
-			at.Format(time.RFC3339Nano), reason, more)
+	safe := func(at time.Time, attempt int, reason, more string) string {
+		return fmt.Sprintf(`{"snoozes":1,"output":{"delivery_attempted_at":%q,"delivery_reason":%q,"delivery_attempt":%d%s}}`,
+			at.Format(time.RFC3339Nano), reason, attempt, more)
 	}
-	retry := insert("snoozed_child", "scheduled", `{}`, safe(started, "http_status", `,"delivery_http_status":503`), &started)
-	stale := insert("stale_child", "retryable", `{}`, safe(started.Add(-time.Hour), "http_status", `,"delivery_http_status":503`), &started)
+	retry := insert("snoozed_child", "scheduled", `{}`, safe(started, 2, "http_status", `,"delivery_http_status":503`), &started)
+	stale := insert("stale_child", "retryable", `{}`, safe(started.Add(-time.Hour), 1, "http_status", `,"delivery_http_status":503`), &started)
 	fallback := insert("completed_with_fallback", "completed", `{}`,
-		safe(started, "http_status", `,"delivery_http_status":503,"delivery_failed":true`), &started)
-	cancelled := insert("cancelled_after_retry", "cancelled", `{}`, safe(started, "http_status", `,"delivery_http_status":503`), &started)
-	unsafe := insert("unsafe_child", "discarded", `{}`, safe(started, "password=secret", `,"delivery_http_status":"503"`), &started)
+		safe(started, 1, "http_status", `,"delivery_http_status":503,"delivery_failed":true`), &started)
+	cancelled := insert("cancelled_after_retry", "cancelled", `{}`, safe(started, 2, "http_status", `,"delivery_http_status":503,"delivery_cancelled":true`), &started)
+	unsafe := insert("unsafe_child", "discarded", `{}`, safe(started, 1, "password=secret", `,"delivery_http_status":"503"`), &started)
+	unknownReason := insert("unknown_cause_child", "discarded", `{}`, safe(started, 1, "unsupported_reason", `,"delivery_http_status":429`), &started)
 	insert("ordinary_scheduled", "scheduled", `{}`, `{}`, nil)
-	insert("ordinary_completed", "completed", `{}`, safe(started, "reason_unknown", ""), &started)
+	insert("ordinary_completed", "completed", `{}`, safe(started, 2, "http_status", `,"delivery_failed":true`), &started)
 	parentArgs := fmt.Sprintf(`{"operation_id":%q}`, parent)
 	represented := insert("genre_catalog_refresh_v1", "retryable", parentArgs, `{}`, &started)
 	if _, err := db.NewRaw(`UPDATE operation SET river_job_id=? WHERE id=?`, represented, parent).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	child := insert("child_with_parent", "retryable", parentArgs, safe(started, "http_status", `,"delivery_http_status":503`), &started)
+	child := insert("child_with_parent", "retryable", parentArgs, safe(started, 1, "http_status", `,"delivery_http_status":503`), &started)
 
 	rows, err := listPipelineDetachedDeliveries(ctx, db)
-	if err != nil || len(rows) != 6 {
+	if err != nil || len(rows) != 7 {
 		t.Fatalf("detached deliveries = %+v, %v", rows, err)
 	}
 	index := map[int64]PipelineDetachedDelivery{}
@@ -80,6 +81,10 @@ func TestPipelineDetachedDeliversOnlyAttemptScopedSafeDiagnostics(t *testing.T) 
 		if row := index[id]; row.DeliveryReason != "reason_unknown" || row.DeliveryHTTPStatus != nil {
 			t.Fatalf("unsafe or stale diagnostic exposed: %+v", row)
 		}
+	}
+	if row := index[unknownReason]; row.DeliveryReason != "reason_unknown" ||
+		row.DeliveryHTTPStatus == nil || *row.DeliveryHTTPStatus != 429 {
+		t.Fatalf("valid HTTP status was discarded with unknown cause: %+v", row)
 	}
 	if row := index[cancelled]; row.DeliveryReason != "cancelled" || row.DeliveryHTTPStatus != nil {
 		t.Fatalf("cancellation reused an old failure: %+v", row)

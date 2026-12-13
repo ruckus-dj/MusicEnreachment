@@ -26,6 +26,11 @@ func safeDeliveryReasonSQL(reason string) string {
 		WHEN 'empty_response' THEN 'empty_response'
 		WHEN 'retry_window_expired' THEN 'retry_window_expired'
 		WHEN 'worker_panic' THEN 'worker_panic'
+		WHEN 'invalid_command' THEN 'invalid_command'
+		WHEN 'invalid_input' THEN 'invalid_input'
+		WHEN 'encode_failed' THEN 'encode_failed'
+		WHEN 'permission_denied' THEN 'permission_denied'
+		WHEN 'file_witness_unavailable' THEN 'file_witness_unavailable'
 		WHEN 'reason_unknown' THEN 'reason_unknown'
 	END`
 }
@@ -45,24 +50,31 @@ const currentOperationExecutionColumns = "execution.display_state, execution.ret
 
 // Do not reuse the previous attempt's diagnostic when a snooze restores its
 // attempt number. Match its timestamp and allow only exact reason codes.
-const currentDeliveryOutputMatches = `job.attempted_at=CASE
+const currentDeliveryRecordedAttempt = `CASE
+	WHEN jsonb_typeof(job.metadata->'output'->'delivery_attempt')='number'
+	AND (job.metadata->'output'->>'delivery_attempt') ~ '^[1-9][0-9]{0,4}$'
+	THEN (job.metadata->'output'->>'delivery_attempt')::integer END`
+
+const currentDeliveryOutputMatches = `(job.attempted_at=CASE
 	WHEN pg_input_is_valid(job.metadata->'output'->>'delivery_attempted_at', 'timestamp with time zone')
-	THEN (job.metadata->'output'->>'delivery_attempted_at')::timestamptz END`
+	THEN (job.metadata->'output'->>'delivery_attempted_at')::timestamptz END
+	AND ((` + currentDeliveryRecordedAttempt + `)=job.attempt OR (
+		job.state IN ('available','scheduled') AND jsonb_exists(job.metadata, 'snoozes')
+		AND (` + currentDeliveryRecordedAttempt + `)=job.attempt+1)))`
 
 const currentDeliveryReason = `CASE WHEN ` + currentDeliveryOutputMatches + `
 	THEN job.metadata->'output'->>'delivery_reason' END`
 
 const currentDeliveryAttempt = `CASE WHEN ` + currentDeliveryOutputMatches + `
-	AND jsonb_typeof(job.metadata->'output'->'delivery_attempt')='number'
-	AND (job.metadata->'output'->>'delivery_attempt') ~ '^[1-9][0-9]{0,4}$'
-	THEN (job.metadata->'output'->>'delivery_attempt')::integer END`
+	THEN ` + currentDeliveryRecordedAttempt + ` END`
 
-const currentDeliveryHTTPStatus = `CASE WHEN (` + currentDeliveryReason + `) IN ('http_status','provider_result_missing','provider_result_replaced')
+const currentDeliveryHTTPStatus = `CASE WHEN ` + currentDeliveryOutputMatches + `
 	AND jsonb_typeof(job.metadata->'output'->'delivery_http_status')='number'
 	AND (job.metadata->'output'->>'delivery_http_status') ~ '^[1-5][0-9]{2}$'
 	THEN (job.metadata->'output'->>'delivery_http_status')::integer END`
 
-const currentDeliveryCancelledByWorker = `(job.metadata->'output'->'delivery_cancelled')='true'::jsonb`
+const currentDeliveryCancelledByWorker = `(` + currentDeliveryOutputMatches + `
+	AND job.metadata @> '{"output":{"delivery_cancelled":true}}'::jsonb)`
 const currentDeliveryFailedAcknowledged = `(job.state='completed' AND ` + currentDeliveryOutputMatches + `
 	AND job.metadata @> '{"output":{"delivery_failed":true}}'::jsonb)`
 
@@ -79,6 +91,16 @@ const currentOperationDeliveryMatch = `op.kind<>'matching_evaluation_v1' AND del
 			WHEN left(op.kind,9)='provider_' THEN delivery.kind IN ('provider_fetch_v1','musicbrainz_ttl_fetch_v1','operation_v1')
 			ELSE delivery.kind=op.kind
 		END`
+
+const currentMatchingTerminalDiagnosticMatch = `op.kind='matching_evaluation_v1' AND EXISTS (
+	SELECT 1 FROM matching_delivery registered
+	JOIN river_job matching_job ON matching_job.id=registered.river_job_id
+		AND matching_job.queue='matching-local'
+		AND matching_job.kind IN ('matching_evaluation_v1','matching_artist_calculation_v1','matching_fallback_calculation_v1')
+		AND matching_job.args=jsonb_build_object('operation_id',op.id::text)
+	WHERE registered.run_id=op.id AND registered.operation_attempt=op.attempt
+		AND registered.river_job_id=op.river_job_id AND registered.consumed_at IS NOT NULL
+)`
 
 const currentMatchingDeliveryJoin = `
 	LEFT JOIN matching_run AS delivery_run ON op.kind='matching_evaluation_v1'
@@ -118,13 +140,28 @@ var currentOperationExecution = `
 		AND publication_claim.river_job_id=delivery.id AND publication_claim.river_attempt=delivery.attempt
 		AND publication_claim.epoch=publication_attempt.epoch AND publication_claim.state='executing'` + currentMatchingDeliveryJoin + `
 	LEFT JOIN LATERAL (
-		SELECT CASE WHEN ` + currentDeliveryRetry + ` THEN job.scheduled_at END AS retry_at,
-			` + currentDeliveryReason + ` AS reason, ` + currentDeliveryHTTPStatus + ` AS http_status,
-			` + currentDeliveryFailedAcknowledged + ` AS failure_acknowledged
+		SELECT CASE WHEN ` + currentDeliveryRetry + ` THEN job.scheduled_at END AS retry_at
 		FROM (SELECT delivery.*) AS job
 		WHERE job.state IN ('available','scheduled','retryable','discarded','cancelled','completed')
 	) AS delivery_retry ON (op.kind<>'publish_track_v1' OR publication_attempt.operation_id IS NOT NULL
 		OR delivery.state IN ('discarded','cancelled'))
+	LEFT JOIN operation_delivery_diagnostic AS diagnostic ON diagnostic.operation_id=op.id
+		AND diagnostic.operation_attempt=op.attempt AND diagnostic.river_job_id=op.river_job_id
+		AND (diagnostic.provider_execution_epoch IS NULL OR diagnostic.provider_execution_epoch=op.provider_execution_epoch)
+		AND (
+			((` + operationDiagnosticDeliveryMatch + `) AND diagnostic.river_attempted_at=delivery.attempted_at
+				AND (diagnostic.river_attempt=delivery.attempt OR (delivery_retry.retry_at IS NOT NULL
+					AND delivery.state IN ('available','scheduled') AND jsonb_exists(delivery.metadata, 'snoozes')
+					AND diagnostic.river_attempt=delivery.attempt+1))
+				AND (delivery.state='discarded' OR delivery_retry.retry_at IS NOT NULL
+					OR (delivery.state='completed' AND diagnostic.business_failed)))
+			-- A committed domain failure belongs to the current application
+			-- attempt even when River redelivers for a no-work acknowledgement,
+			-- or prunes the row. Retry-only observations still require the stamp.
+			OR (op.state='failed' AND diagnostic.terminal_failure AND
+				((` + operationDiagnosticDeliveryMatch + `) OR (` + currentMatchingTerminalDiagnosticMatch + `) OR (delivery.id IS NULL
+					AND NOT EXISTS (SELECT 1 FROM river_job retained WHERE retained.id=op.river_job_id))))
+		)
 	CROSS JOIN LATERAL (
 		SELECT CASE
 			WHEN op.state NOT IN ('queued','running') THEN op.state
@@ -150,16 +187,20 @@ var currentOperationExecution = `
 		END AS display_state,
 		CASE WHEN op.state IN ('queued','running')
 			THEN COALESCE(matching_delivery.retry_at, delivery_retry.retry_at) END AS retry_scheduled_at,
-		-- Never expose arbitrary River metadata. Match complete codes only.
+		-- Never expose arbitrary values from persisted diagnostics.
 		COALESCE(` + safeDeliveryReasonSQL(`CASE
+			WHEN op.state='succeeded' THEN NULL
 			WHEN matching_delivery.retry_at IS NOT NULL THEN matching_delivery.reason
+			WHEN op.state='failed' AND diagnostic.terminal_failure THEN diagnostic.facts->>'delivery_reason'
 			WHEN delivery.state='cancelled' THEN 'cancelled'
-			WHEN delivery.state='discarded' OR delivery_retry.retry_at IS NOT NULL OR delivery_retry.failure_acknowledged
-				THEN delivery_retry.reason
-		END`) + `, CASE WHEN delivery.state='discarded' THEN 'reason_unknown' END) AS delivery_reason,
+			ELSE diagnostic.facts->>'delivery_reason'
+		END`) + `, CASE WHEN op.state<>'succeeded' AND delivery.state='discarded' THEN 'reason_unknown' END) AS delivery_reason,
 		CASE
+			WHEN op.state='succeeded' OR (delivery.state='cancelled' AND
+				NOT COALESCE(op.state='failed' AND diagnostic.terminal_failure,false)) THEN NULL
 			WHEN matching_delivery.retry_at IS NOT NULL THEN matching_delivery.http_status
-			WHEN delivery.state='discarded' OR delivery_retry.retry_at IS NOT NULL OR delivery_retry.failure_acknowledged
-				THEN delivery_retry.http_status
+			WHEN jsonb_typeof(diagnostic.facts->'delivery_http_status')='number'
+				AND diagnostic.facts->>'delivery_http_status' ~ '^[1-5][0-9]{2}$'
+				THEN (diagnostic.facts->>'delivery_http_status')::integer
 		END AS delivery_http_status
 	) AS execution`

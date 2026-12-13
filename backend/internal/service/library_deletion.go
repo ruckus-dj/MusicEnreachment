@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -38,7 +40,7 @@ type libraryDeletionRepository interface {
 	ClaimLibraryDeletionDelivery(context.Context, persistence.LibraryDeletionDeliveryGuard) (persistence.LibraryDeletionDeliveryClaimOutcome, error)
 	SettleLibraryDeletionPublication(context.Context, persistence.LibraryDeletionDeliveryGuard, uuid.UUID, func(context.Context, json.RawMessage) error) (bool, error)
 	FinalizeLibraryDeletion(context.Context, persistence.LibraryDeletionDeliveryGuard) (bool, error)
-	FailLibraryDeletionDelivery(context.Context, persistence.LibraryDeletionDeliveryGuard, string) (bool, error)
+	FailLibraryDeletionDelivery(context.Context, persistence.LibraryDeletionDeliveryGuard, string, deliverydiagnostic.Facts) (bool, error)
 	RetryLibraryDeletionOperationAndEnqueue(context.Context, uuid.UUID, persistence.RiverInserter) (*persistence.Operation, error)
 }
 
@@ -400,20 +402,46 @@ func (service *LibraryDeletionService) DeliveryFailureWasRecorded(ctx context.Co
 
 func (service *LibraryDeletionService) fail(ctx context.Context, guard persistence.LibraryDeletionDeliveryGuard, cause error) error {
 	safe := libraryDeletionFailureMessage
+	facts := deliverydiagnostic.Facts{
+		Reason: "reason_unknown", Stage: deliverydiagnostic.StageCleaningUp,
+		Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleInstalledOutput,
+		Impact: deliverydiagnostic.ImpactFailed, OSCode: deliverydiagnostic.OSCodeOf(cause),
+		SQLState: deliverydiagnostic.SQLStateOf(cause), DatabaseAction: deliverydiagnostic.DatabaseActionOf(cause),
+	}
 	switch {
 	case errors.Is(cause, persistence.ErrRegisteredOutputChanged), errors.Is(cause, persistence.ErrLibraryDeletionConflict):
 		safe = "The confirmed deletion scope or file changed. No conflicting file was removed."
+		facts.Reason, facts.NextStep = "inputs_changed", deliverydiagnostic.NextCheckInputs
 	case errors.Is(cause, persistence.ErrRegisteredOutputPathChanged):
 		safe = "The confirmed output path changed. Deletion did not continue."
+		facts.Reason, facts.NextStep = "inputs_changed", deliverydiagnostic.NextCheckInputs
 	case errors.Is(cause, context.DeadlineExceeded):
 		safe = "Library deletion timed out. Retry explicitly to verify and continue the confirmed scope."
+		facts.Reason = "deadline_exceeded"
 	case errors.Is(cause, context.Canceled):
 		safe = "Library deletion was cancelled. Retry explicitly to verify and continue the confirmed scope."
+		facts.Reason = "cancelled"
+	case errors.Is(cause, os.ErrPermission):
+		facts.Reason, facts.NextStep = deliverydiagnostic.ReasonPermissionDenied, deliverydiagnostic.NextCheckPermissions
+	case deliverydiagnostic.IsContentionSQLState(facts.SQLState):
+		facts.Reason = "database_contention"
+	case facts.SQLState != "":
+		facts.Reason = "database_error"
+	case facts.OSCode != 0:
+		facts.Reason = "filesystem_error"
 	}
 	settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if _, err := service.repository.FailLibraryDeletionDelivery(settlementCtx, guard, safe); err != nil {
-		return errors.Join(fmt.Errorf("library deletion failed: %w", cause), fmt.Errorf("record deletion failure: %w", err))
+	failed, err := service.repository.FailLibraryDeletionDelivery(settlementCtx, guard, safe, facts)
+	if err != nil {
+		return deliverydiagnostic.WithCleanup(fmt.Errorf("library deletion failed: %w", cause), fmt.Errorf("record deletion failure: %w", err))
+	}
+	if failed {
+		if _, tracked := deliverydiagnostic.ExecutionStampFromContext(settlementCtx); tracked {
+			deliverydiagnostic.ReportCommittedFailure(ctx, facts)
+		} else {
+			deliverydiagnostic.ReportFailure(ctx, facts)
+		}
 	}
 	return fmt.Errorf("library deletion failed: %w", cause)
 }

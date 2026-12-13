@@ -96,7 +96,8 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		JOIN source_analysis_work w ON w.id=h.work_id WHERE h.operation_id=? ORDER BY h.work_id`, operationID).Scan(ctx, &held); err != nil {
 		return fmt.Errorf("recover source analysis: read held work: %w", err)
 	}
-	return db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	var diagnostic sourceAnalysisTerminalDiagnostic
+	err := db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("recover source analysis: lock output admission gate: %w", err)
 		}
@@ -241,6 +242,15 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		).WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("recover source analysis: mark operation recovered: %w", err)
 		}
+		if strictFence {
+			diagnostic.facts = delivery.Failure
+			if invalidated {
+				diagnostic.facts = sourceAnalysisChangedDiagnostic()
+			}
+			if err := diagnostic.write(ctx, tx.Tx, operationID, delivery); err != nil {
+				return err
+			}
+		}
 		if invalidated {
 			return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
 		}
@@ -249,6 +259,10 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		}
 		return nil
 	})
+	if err == nil {
+		diagnostic.report(ctx)
+	}
+	return err
 }
 
 // Restore only a vanished, never-started delivery. The caller already owns

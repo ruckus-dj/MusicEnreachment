@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
@@ -619,8 +620,17 @@ func (repository *GenreCatalogRepository) ReplaceFenced(ctx context.Context, job
 	return replaced, err
 }
 
+type genreCatalogFailureFactsKey struct{}
+
+// WithGenreCatalogFailureFacts carries bounded failure facts to the catalog transaction.
+func WithGenreCatalogFailureFacts(ctx context.Context, facts deliverydiagnostic.Facts) context.Context {
+	return context.WithValue(ctx, genreCatalogFailureFactsKey{}, facts.Safe())
+}
+
 func (repository *GenreCatalogRepository) RecordFailureFenced(ctx context.Context, jobID int64, token, identity string, at time.Time, message string) (bool, error) {
-	var recorded bool
+	facts, _ := ctx.Value(genreCatalogFailureFactsKey{}).(deliverydiagnostic.Facts)
+	facts.FillMissing(deliverydiagnostic.Facts{Reason: "reason_unknown", Impact: deliverydiagnostic.ImpactFailed})
+	var recorded, diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var operationID uuid.UUID
 		if err := tx.NewRaw(`SELECT refresh_operation_id FROM genre_catalog
@@ -650,8 +660,19 @@ func (repository *GenreCatalogRepository) RecordFailureFenced(ctx context.Contex
 		if err := requireGenreCatalogRefreshUpdate(result); err != nil {
 			return err
 		}
+		diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx,
+			OperationDiagnosticOwner{OperationID: operationID, OperationAttempt: 1}, jobID, facts)
+		if err != nil {
+			return err
+		}
 		recorded = true
 		return nil
 	})
-	return recorded, err
+	if err != nil {
+		return false, err
+	}
+	if diagnosticWritten {
+		deliverydiagnostic.ReportCommittedFailure(ctx, facts)
+	}
+	return recorded, nil
 }

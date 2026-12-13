@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -18,14 +19,18 @@ var errMatchingRecordingRetry = errors.New("required recording retry needs a fre
 // FailRequiredRecordingMatchingDelivery settles the exact claimed delivery
 // without treating a required recording failure as a general provider outage.
 func (repository *SetupManagerRepository) FailRequiredRecordingMatchingDelivery(ctx context.Context, runID uuid.UUID, attempt int, jobID int64, claim MatchingDeliveryClaim) (bool, error) {
-	return repository.finishMatchingDelivery(ctx, runID, attempt, jobID, claim, "", nil, true, uuid.Nil)
+	facts := deliverydiagnostic.Facts{
+		Reason: "provider_result_missing", Role: deliverydiagnostic.RoleProviderResponse,
+		RetryCondition: deliverydiagnostic.RetryDependencyReady, NextStep: deliverydiagnostic.NextCheckInputs,
+	}
+	return repository.finishMatchingDelivery(ctx, runID, attempt, jobID, claim, "", facts, nil, true, uuid.Nil)
 }
 
 // RestartRequiredRecordingMatchingDelivery only handles the explicit
 // Operations Retry stage. The old delivery dispatches a fresh acquisition
 // request; it never reopens the terminal recording manifest.
 func (repository *SetupManagerRepository) RestartRequiredRecordingMatchingDelivery(ctx context.Context, runID uuid.UUID, attempt int, jobID int64, claim MatchingDeliveryClaim) (bool, error) {
-	return repository.finishMatchingDelivery(ctx, runID, attempt, jobID, claim, "", &StaleArtistMatchingFailure{
+	return repository.finishMatchingDelivery(ctx, runID, attempt, jobID, claim, "", deliverydiagnostic.Facts{}, &StaleArtistMatchingFailure{
 		Cause: errMatchingRecordingRetry,
 	}, false, uuid.Nil)
 }

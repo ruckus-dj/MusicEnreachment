@@ -11,6 +11,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivermigrate"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 // BootstrapArgs keeps River startable before application jobs are introduced.
@@ -79,9 +80,12 @@ func PrepareWithWorkerLimits(
 	}
 	driver := &queueCapacityDriver{Driver: sqlDriver, limits: limits}
 	client, err := river.NewClient[*sql.Tx](driver, &river.Config{
-		Workers:      workers,
-		Queues:       queues,
-		Middleware:   []rivertype.Middleware{requireConfiguredQueue(queues), diagnoseDelivery(slog.Default())},
+		Workers: workers,
+		Queues:  queues,
+		Middleware: []rivertype.Middleware{
+			requireConfiguredQueue(queues),
+			diagnoseDelivery(slog.Default(), persistence.NewOperationDiagnosticStore(database)),
+		},
 		PeriodicJobs: periodicJobs,
 		// A failed operation may own a River job that River considers completed.
 		// Stock age-based pruning cannot see that ownership and would break Retry.

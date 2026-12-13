@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -15,7 +16,7 @@ type automaticAlbumPositionAdmitter interface {
 }
 
 type automaticAlbumPositionCompleter interface {
-	CompleteAutomaticAlbumReadyPosition(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution, bool) error
+	CompleteAutomaticAlbumReadyPosition(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution, bool, *deliverydiagnostic.Facts) error
 }
 
 type AutomaticAlbumPositionWorker struct {
@@ -61,7 +62,12 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 		errors.Is(err, service.ErrProviderArtworkPending) {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
-	if completeErr := worker.completer.CompleteAutomaticAlbumReadyPosition(ctx, job.Args, execution, err != nil); completeErr != nil {
+	var diagnostic *deliverydiagnostic.Facts
+	if err != nil {
+		facts, _ := safeDeliveryError(ctx, err)
+		diagnostic = &facts
+	}
+	if completeErr := worker.completer.CompleteAutomaticAlbumReadyPosition(ctx, job.Args, execution, err != nil, diagnostic); completeErr != nil {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, completeErr)
 	}
 	return err

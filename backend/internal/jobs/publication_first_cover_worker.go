@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -17,7 +18,7 @@ type automaticFirstCoverPreparer interface {
 }
 
 type automaticFirstCoverFinisher interface {
-	FinishAutomaticAlbumFirstCover(context.Context, persistence.AutomaticAlbumFirstCoverArgs, persistence.AutomaticAlbumJobExecution, bool, persistence.RiverInserter) error
+	FinishAutomaticAlbumFirstCover(context.Context, persistence.AutomaticAlbumFirstCoverArgs, persistence.AutomaticAlbumJobExecution, bool, persistence.RiverInserter, *deliverydiagnostic.DeliveryOutput) error
 }
 
 type AutomaticAlbumFirstCoverWorker struct {
@@ -86,12 +87,24 @@ func (worker *AutomaticAlbumFirstCoverWorker) Work(ctx context.Context, job *riv
 	execution := persistence.AutomaticAlbumJobExecution{ID: job.ID, Attempt: job.Attempt, AttemptedAt: job.AttemptedAt}
 	settleCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), automaticFirstCoverSettlementTimeout)
 	defer stop()
-	if finishErr := worker.finisher.FinishAutomaticAlbumFirstCover(settleCtx, job.Args, execution, exhausted, worker.river); finishErr != nil {
+	var diagnostic *deliverydiagnostic.DeliveryOutput
+	if recoveredProviderFailure != nil {
+		facts := executionFacts(ctx, describeDeliveryCause(recoveredProviderFailure))
+		facts.Impact = deliverydiagnostic.ImpactFallback
+		diagnostic = &deliverydiagnostic.DeliveryOutput{Facts: facts}
+	} else if exhausted {
+		facts := executionFacts(ctx, describeDeliveryCause(err))
+		facts.Impact = deliverydiagnostic.ImpactFailed
+		diagnostic = &deliverydiagnostic.DeliveryOutput{Facts: facts, Cancelled: permanent}
+	}
+	if finishErr := worker.finisher.FinishAutomaticAlbumFirstCover(settleCtx, job.Args, execution, exhausted, worker.river, diagnostic); finishErr != nil {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, finishErr)
 	}
 	if permanent {
 		return river.JobCancel(err)
 	}
-	acknowledgeChildFailure(ctx, recoveredProviderFailure)
+	if recoveredProviderFailure != nil {
+		deliverydiagnostic.ReportFailure(ctx, diagnostic.Facts)
+	}
 	return err
 }

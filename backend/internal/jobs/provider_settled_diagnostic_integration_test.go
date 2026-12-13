@@ -197,4 +197,23 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 			t.Fatalf("artist timeout safe error = %q", *row.SafeError)
 		}
 	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *artist.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err = repository.ListCurrentOperations(ctx, persistence.CurrentOperationsFilter{Status: "failed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.ID == artist.ID {
+			if row.DeliveryReason == nil {
+				t.Fatal("pruned artist delivery lost its failure reason")
+			}
+			if *row.DeliveryReason != "http_deadline" || row.DeliveryHTTPStatus != nil {
+				t.Fatalf("pruned artist delivery retained reason=%q, HTTP status present=%v", *row.DeliveryReason, row.DeliveryHTTPStatus != nil)
+			}
+			return
+		}
+	}
+	t.Fatal("pruning River removed the failed artist operation")
 }

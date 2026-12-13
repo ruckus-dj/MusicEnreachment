@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -19,9 +20,21 @@ type SourceEnumerationScope = persistence.SourceEnumerationScope
 // Cancellation, namespace changes and visitor failures abort rather than
 // yielding a partial result that could be mistaken for an authoritative
 // inventory.
-func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath string, visit SourceWalkVisitor) ([]SourceEnumerationScope, error) {
+func enumerateSourceTree(
+	ctx context.Context, opener sourcefs.Opener, rootPath string,
+	onUnreadable func(SourceEnumerationScope, error), visit SourceWalkVisitor,
+) ([]SourceEnumerationScope, error) {
+	scopes := make([]SourceEnumerationScope, 0)
+	recordUnreadable := func(relativePath, kind string, err error) {
+		scope := SourceEnumerationScope{RelativePath: filepath.ToSlash(relativePath), Kind: kind}
+		scopes = append(scopes, scope)
+		if onUnreadable != nil {
+			onUnreadable(scope, err)
+		}
+	}
 	if !filepath.IsAbs(rootPath) {
-		return nil, fmt.Errorf("enumerate source tree: root %q is not an absolute path", rootPath)
+		return nil, deliverydiagnostic.WithFacts(fmt.Errorf("enumerate source tree: root %q is not an absolute path", rootPath),
+			deliverydiagnostic.Facts{Reason: "invalid_input", NextStep: deliverydiagnostic.NextCheckInputs})
 	}
 	rootPath = filepath.Clean(rootPath)
 	if err := sourcefs.ValidateRootPathSupport(rootPath); err != nil {
@@ -32,11 +45,11 @@ func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath s
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("open source root: %w", ctx.Err())
 		}
-		return []SourceEnumerationScope{{Kind: "root"}}, nil
+		recordUnreadable("", "root", err)
+		return scopes, nil
 	}
 	defer func() { _ = root.Close() }()
 
-	scopes := make([]SourceEnumerationScope, 0)
 	var walk func(sourcefs.Directory, string, bool) error
 	walk = func(directory sourcefs.Directory, relative string, isRoot bool) error {
 		if !isRoot {
@@ -58,7 +71,7 @@ func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath s
 				if isRoot {
 					kind = "root"
 				}
-				scopes = append(scopes, SourceEnumerationScope{RelativePath: relative, Kind: kind})
+				recordUnreadable(relative, kind, readErr)
 				return nil
 			}
 			readFailed := readErr != nil && !errors.Is(readErr, io.EOF)
@@ -67,7 +80,7 @@ func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath s
 				if isRoot {
 					kind = "root"
 				}
-				scopes = append(scopes, SourceEnumerationScope{RelativePath: relative, Kind: kind})
+				recordUnreadable(relative, kind, readErr)
 			}
 			for _, item := range entries {
 				if err := ctx.Err(); err != nil {
@@ -90,7 +103,7 @@ func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath s
 								if ctx.Err() != nil {
 									return fmt.Errorf("enumerate source tree: %w", ctx.Err())
 								}
-								scopes = append(scopes, SourceEnumerationScope{RelativePath: child, Kind: "subtree"})
+								recordUnreadable(child, "subtree", statErr)
 								continue
 							}
 							if !info.IsDir() {
@@ -116,7 +129,7 @@ func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath s
 						if ctx.Err() != nil {
 							return fmt.Errorf("enumerate source tree: %w", ctx.Err())
 						}
-						scopes = append(scopes, SourceEnumerationScope{RelativePath: child, Kind: "subtree"})
+						recordUnreadable(child, "subtree", openErr)
 						continue
 					}
 				}
@@ -131,7 +144,7 @@ func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath s
 					if ctx.Err() != nil {
 						return fmt.Errorf("enumerate source tree: %w", ctx.Err())
 					}
-					scopes = append(scopes, SourceEnumerationScope{RelativePath: child, Kind: "file"})
+					recordUnreadable(child, "file", openErr)
 					continue
 				}
 				info, statErr := file.Stat(ctx)
@@ -142,7 +155,7 @@ func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath s
 					return fmt.Errorf("enumerate source tree: %w", ctx.Err())
 				}
 				if statErr != nil {
-					scopes = append(scopes, SourceEnumerationScope{RelativePath: child, Kind: "file"})
+					recordUnreadable(child, "file", statErr)
 					continue
 				}
 				if closeErr != nil {
@@ -171,9 +184,6 @@ func enumerateSourceTree(ctx context.Context, opener sourcefs.Opener, rootPath s
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("enumerate source tree: %w", err)
-	}
-	for i := range scopes {
-		scopes[i].RelativePath = filepath.ToSlash(scopes[i].RelativePath)
 	}
 	return scopes, nil
 }

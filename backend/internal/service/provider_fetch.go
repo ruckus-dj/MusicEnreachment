@@ -919,12 +919,7 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 		attrs = append(attrs, "http_status", outcome.HTTPStatus)
 	}
 	slog.WarnContext(ctx, "MusicBrainz operation failed", attrs...)
-	if err := operations.FailForProviderDelivery(ctx, operation, epoch, stage, safe); err != nil {
-		return err
-	}
-	deliverydiagnostic.ReportFailure(ctx, outcome)
-	// The safe user-facing failure is persisted; do not make River retry a settled operation.
-	return nil
+	return operations.FailForProviderDelivery(ctx, operation, epoch, stage, safe, outcome)
 }
 
 // This deadline is per durable attempt, not per River delivery. StartedAt is

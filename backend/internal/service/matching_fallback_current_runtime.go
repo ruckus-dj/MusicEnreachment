@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -20,7 +21,7 @@ type currentFallbackRuntimeRepository interface {
 	WaitForCurrentFallbackInputs(context.Context, persistence.RiverInserter, uuid.UUID, persistence.CurrentFallbackCalculationDelivery, persistence.CurrentFallbackCalculationStart, persistence.CurrentFallbackInputMissing, []persistence.MatchingProviderRequest) (bool, error)
 	AdvanceCurrentFallbackSearchForDelivery(context.Context, persistence.RiverInserter, uuid.UUID, persistence.CurrentFallbackCalculationDelivery, persistence.CurrentFallbackCalculationStart, persistence.MatchingProviderRequest) (bool, error)
 	ReconsiderCurrentFallbackDelivery(context.Context, persistence.RiverInserter, uuid.UUID, persistence.CurrentFallbackCalculationDelivery, int64, error) (bool, error)
-	FailMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, string) (bool, error)
+	FailMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, string, deliverydiagnostic.Facts) (bool, error)
 	FailMatchingDeliveryForProviderDependency(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, uuid.UUID, bool) (bool, error)
 }
 
@@ -90,7 +91,8 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	}
 	if layout.Layout.Decision.Status == MatchingLayoutSelectionIndeterminate {
 		return repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, jobID, delivery.Claim,
-			"The edition layout could not be calculated safely; review the incoming group.")
+			"The edition layout could not be calculated safely; review the incoming group.",
+			deliverydiagnostic.Facts{NextStep: deliverydiagnostic.NextCheckInputs})
 	}
 	var changed bool
 	if !start.Exhausted && !layout.Layout.Decision.FullEdition {
@@ -146,12 +148,16 @@ func (acquisition *MatchingAcquisitionService) handleCurrentFallbackFailure(ctx 
 		if provider.RequestID != uuid.Nil {
 			return repository.FailMatchingDeliveryForProviderDependency(ctx, runID, delivery.Attempt, delivery.JobID, delivery.Claim, provider.RequestID, provider.Recording)
 		}
+		facts := deliverydiagnostic.Facts{
+			Reason: "retry_window_expired", Role: deliverydiagnostic.RoleProviderResponse,
+			RetryCondition: deliverydiagnostic.RetryDependencyReady, NextStep: deliverydiagnostic.NextCheckInputs,
+		}
 		if provider.Recording {
 			return repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, delivery.JobID, delivery.Claim,
-				"Required MusicBrainz recording cards did not become available in time; retry matching or review the incoming group.")
+				"Required MusicBrainz recording cards did not become available in time; retry matching or review the incoming group.", facts)
 		}
 		return repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, delivery.JobID, delivery.Claim,
-			"Required MusicBrainz data did not become available in time; retry matching or review the incoming group.")
+			"Required MusicBrainz data did not become available in time; retry matching or review the incoming group.", facts)
 	}
 	return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, delivery, order, cause)
 }

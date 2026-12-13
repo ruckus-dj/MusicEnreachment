@@ -34,7 +34,7 @@ func TestPlan18CleanupErrorDoesNotMaskPrimaryFailure(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	job := &rivertype.JobRow{ID: 42, Kind: "publish_track_v1", Attempt: 1}
-	err := diagnoseDelivery(logger)(t.Context(), job, func(context.Context) error {
+	err := diagnoseDelivery(logger, nil)(t.Context(), job, func(context.Context) error {
 		return deliverydiagnostic.WithCleanup(primary, cleanup)
 	})
 	if err == nil || err.Error() != "delivery:permission_denied" ||
@@ -77,7 +77,7 @@ func TestPlan18OccupiedPositionKeepsSnoozeReasonWithoutOperation(t *testing.T) {
 		EncodedArgs: []byte(`{"position_id":"` + position + `"}`),
 	}
 	worker := NewAutomaticAlbumPositionWorker(busyPositionAdmitter{}, nil, nil)
-	err := diagnoseDelivery(logger)(t.Context(), job, func(ctx context.Context) error {
+	err := diagnoseDelivery(logger, nil)(t.Context(), job, func(ctx context.Context) error {
 		return worker.Work(ctx, &river.Job[persistence.AutomaticAlbumPositionArgs]{JobRow: job, Args: args})
 	})
 	var snooze *river.JobSnoozeError

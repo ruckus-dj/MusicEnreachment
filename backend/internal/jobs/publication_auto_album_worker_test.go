@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -36,6 +37,16 @@ func (repository *publicationAutoAlbumWorkerRepository) CompletePublicationAutoA
 	repository.completedID = id
 	repository.completedDelivery = delivery
 	return repository.completeErr
+}
+
+type publicationAutoAlbumPlannerRepository struct {
+	*publicationAutoAlbumWorkerRepository
+	diagnostic *deliverydiagnostic.Facts
+}
+
+func (repository *publicationAutoAlbumPlannerRepository) SettleAutomaticAlbumPlanner(ctx context.Context, id uuid.UUID, delivery uuid.UUID, failed bool, diagnostic *deliverydiagnostic.Facts) error {
+	repository.diagnostic = diagnostic
+	return repository.CompletePublicationAutoAlbumDelivery(ctx, id, delivery, failed)
 }
 
 type publicationAutoAlbumWorkerAdmitter struct {
@@ -187,8 +198,10 @@ func TestPublicationAutoAlbumWorkerKeepsTransientDependencyAtFinalAttempt(t *tes
 }
 
 func TestPublicationAutoAlbumWorkerSettlesRealArtworkFailureAtFinalAttempt(t *testing.T) {
-	repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
-		return &persistence.PublicationAutoAlbumRequest{}, nil
+	repository := &publicationAutoAlbumPlannerRepository{publicationAutoAlbumWorkerRepository: &publicationAutoAlbumWorkerRepository{
+		read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
+			return &persistence.PublicationAutoAlbumRequest{}, nil
+		},
 	}}
 	admitter := &publicationAutoAlbumWorkerAdmitter{admit: func(int) error {
 		return fmt.Errorf("%w: provider returned an invalid original", service.ErrPublicationArtwork)
@@ -196,8 +209,8 @@ func TestPublicationAutoAlbumWorkerSettlesRealArtworkFailureAtFinalAttempt(t *te
 	worker := NewPublicationAutoAlbumWorker(repository, admitter)
 
 	err := worker.Work(context.Background(), publicationAutoAlbumTestJob(5, 5))
-	if err == nil {
-		t.Fatal("Work() error = nil, want explicit artwork failure")
+	if !errors.Is(err, service.ErrPublicationArtwork) {
+		t.Fatalf("Work() error = %v, want explicit artwork failure", err)
 	}
 	var snooze *river.JobSnoozeError
 	if errors.As(err, &snooze) {
@@ -205,6 +218,9 @@ func TestPublicationAutoAlbumWorkerSettlesRealArtworkFailureAtFinalAttempt(t *te
 	}
 	if len(repository.completions) != 1 || !repository.completions[0] {
 		t.Fatalf("completions = %v, want one failed settlement", repository.completions)
+	}
+	if repository.diagnostic == nil || repository.diagnostic.Impact != deliverydiagnostic.ImpactFailed {
+		t.Fatalf("expected a safe terminal diagnostic, got %+v", repository.diagnostic)
 	}
 }
 

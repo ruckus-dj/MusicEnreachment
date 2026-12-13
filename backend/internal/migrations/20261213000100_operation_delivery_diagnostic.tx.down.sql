@@ -1,0 +1,1 @@
+DROP TABLE public.operation_delivery_diagnostic;

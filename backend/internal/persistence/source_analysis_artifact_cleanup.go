@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/uptrace/bun"
 )
@@ -48,8 +49,9 @@ type SourceAnalysisArtifactCleanupItem struct {
 }
 
 type SourceAnalysisArtifactCleanupOutcome struct {
-	Succeeded bool
-	SafeError string
+	Succeeded  bool
+	SafeError  string
+	Diagnostic deliverydiagnostic.Facts
 }
 
 // SourceAnalysisArtifactCleanupCandidate is the bounded listing projection for
@@ -284,6 +286,7 @@ func (repository *SetupManagerRepository) RunSourceAnalysisArtifactCleanupDelive
 		}); err != nil {
 			return err
 		}
+		var firstFailure *deliverydiagnostic.Facts
 		for _, artifactID := range ids {
 			artifact, err := claimCleanupArtifact(ctx, session, fence, artifactID)
 			if err != nil {
@@ -298,46 +301,62 @@ func (repository *SetupManagerRepository) RunSourceAnalysisArtifactCleanupDelive
 				if outcome.SafeError == "" {
 					outcome.SafeError = "The staged analysis artifact could not be cleaned up."
 				}
+				if firstFailure == nil {
+					facts := outcome.Diagnostic.Safe()
+					facts.FillMissing(deliverydiagnostic.Facts{
+						Reason: "reason_unknown", Stage: deliverydiagnostic.StageCleaningUp,
+						Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleAnalysisArtifact,
+						Impact: deliverydiagnostic.ImpactFailed,
+					})
+					firstFailure = &facts
+				}
 			}
 			if err := finishCleanupArtifact(ctx, session, fence, artifactID, outcome); err != nil {
 				return err
 			}
 		}
-		return finishCleanupOperation(ctx, session, fence)
+		return finishCleanupOperation(ctx, session, fence, firstFailure)
 	})
 }
 
-func finishCleanupOperation(ctx context.Context, session *OutputAdmissionSession, fence SourceAnalysisArtifactCleanupFence) error {
-	return session.RunInTx(ctx, func(tx *sql.Tx) error {
-		finished, err := finishCleanupOperationFromOutcomes(ctx, tx, fence)
+func finishCleanupOperation(ctx context.Context, session *OutputAdmissionSession, fence SourceAnalysisArtifactCleanupFence, firstFailure *deliverydiagnostic.Facts) error {
+	var diagnosticWritten bool
+	err := session.RunInTx(ctx, func(tx *sql.Tx) error {
+		finished, written, err := finishCleanupOperationFromOutcomes(ctx, tx, fence, firstFailure)
+		diagnosticWritten = written
 		if err == nil && !finished {
 			return fmt.Errorf("cleanup delivery does not have a complete durable outcome set")
 		}
 		return err
 	})
+	if err == nil && diagnosticWritten {
+		deliverydiagnostic.ReportCommittedFailure(ctx, *firstFailure)
+	}
+	return err
 }
 
 // A committed outcome for every selected artifact is sufficient to finish an
-// interrupted delivery without reopening the managed directory.
-func finishCleanupOperationFromOutcomes(ctx context.Context, tx *sql.Tx, fence SourceAnalysisArtifactCleanupFence) (bool, error) {
+// interrupted delivery without reopening the managed directory. Recovery has
+// no typed first cause: never infer a delivery diagnostic from item messages.
+func finishCleanupOperationFromOutcomes(ctx context.Context, tx *sql.Tx, fence SourceAnalysisArtifactCleanupFence, firstFailure *deliverydiagnostic.Facts) (finished, diagnosticWritten bool, err error) {
 	var snapshot []byte
 	if err := tx.QueryRowContext(ctx, `SELECT input_snapshot FROM operation
 		WHERE id=$1 AND kind=$2 AND state='running' AND attempt=$3 AND river_job_id=$4 FOR UPDATE`,
 		fence.OperationID, SourceAnalysisArtifactCleanupOperationKind, fence.OperationAttempt, fence.JobID).Scan(&snapshot); err != nil {
-		return false, fmt.Errorf("lock cleanup operation to finish: %w", err)
+		return false, false, fmt.Errorf("lock cleanup operation to finish: %w", err)
 	}
 	ids, err := decodeCleanupArtifactIDs(snapshot)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	var finished, failures int
+	var completed, failures int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state IN ('succeeded','failed')),count(*) FILTER (WHERE state='failed')
 		FROM source_analysis_artifact_cleanup_item WHERE operation_id=$1 AND operation_attempt=$2 AND job_id=$3
-		AND artifact_id=ANY($4::uuid[])`, fence.OperationID, fence.OperationAttempt, fence.JobID, uuidArray(ids)).Scan(&finished, &failures); err != nil {
-		return false, fmt.Errorf("read cleanup delivery outcomes: %w", err)
+		AND artifact_id=ANY($4::uuid[])`, fence.OperationID, fence.OperationAttempt, fence.JobID, uuidArray(ids)).Scan(&completed, &failures); err != nil {
+		return false, false, fmt.Errorf("read cleanup delivery outcomes: %w", err)
 	}
-	if len(ids) != finished {
-		return false, nil
+	if len(ids) != completed {
+		return false, false, nil
 	}
 	state, safe := "succeeded", ""
 	if failures > 0 {
@@ -347,12 +366,19 @@ func finishCleanupOperationFromOutcomes(ctx context.Context, tx *sql.Tx, fence S
 		WHERE id=$1 AND kind=$2 AND state='running' AND attempt=$3 AND river_job_id=$4`,
 		fence.OperationID, SourceAnalysisArtifactCleanupOperationKind, fence.OperationAttempt, fence.JobID, state, safe)
 	if err != nil {
-		return false, fmt.Errorf("finish cleanup operation: %w", err)
+		return false, false, fmt.Errorf("finish cleanup operation: %w", err)
 	}
 	if err := requireOneRow(result, "finish cleanup operation"); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return true, nil
+	if failures > 0 && firstFailure != nil {
+		owner := OperationDiagnosticOwner{OperationID: fence.OperationID, OperationAttempt: fence.OperationAttempt}
+		diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx, owner, fence.JobID, *firstFailure)
+		if err != nil {
+			return false, false, err
+		}
+	}
+	return true, diagnosticWritten, nil
 }
 
 // ListSourceAnalysisArtifactCleanupCandidates returns a stable, bounded selection
@@ -549,7 +575,7 @@ func (repository *SetupManagerRepository) recoverInterruptedSourceAnalysisArtifa
 				return fmt.Errorf("recover source analysis artifact cleanup: River delivery became live")
 			}
 			if state == "running" {
-				finished, err := finishCleanupOperationFromOutcomes(ctx, tx, fence)
+				finished, _, err := finishCleanupOperationFromOutcomes(ctx, tx, fence, nil)
 				if err != nil || finished {
 					return err
 				}

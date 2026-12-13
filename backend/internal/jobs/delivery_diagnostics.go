@@ -16,19 +16,32 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/uptrace/bun/driver/pgdriver"
 )
 
-const deliveryErrorPrefix = "delivery:"
+const (
+	deliveryErrorPrefix            = "delivery:"
+	deliveryDiagnosticWriteTimeout = 2 * time.Second
+)
+
+type operationDiagnosticStore interface {
+	FindOwner(context.Context, deliverydiagnostic.ExecutionStamp, uuid.UUID) (persistence.OperationDiagnosticOwner, bool, error)
+	Record(context.Context, persistence.OperationDiagnosticOwner, deliverydiagnostic.ExecutionStamp, deliverydiagnostic.Facts, bool) (bool, error)
+	RecordOutput(context.Context, deliverydiagnostic.ExecutionStamp, deliverydiagnostic.DeliveryOutput) error
+}
 
 // River logs and persists returned error strings. Replace them after the worker
 // has used the original error to settle any domain state. Preserve River's
 // cancellation, interruption, snooze, and retry behavior.
-func diagnoseDelivery(logger *slog.Logger) river.WorkerMiddlewareFunc {
+func diagnoseDelivery(logger *slog.Logger, operationDiagnostics operationDiagnosticStore) river.WorkerMiddlewareFunc {
 	return func(ctx context.Context, job *rivertype.JobRow, work func(context.Context) error) error {
 		start := time.Now()
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: job.ID, Attempt: job.Attempt}
 		if job.AttemptedAt != nil {
+			stamp.AttemptedAt = *job.AttemptedAt
+			ctx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
 			// A provider-operation worker can replace this context with its
 			// stronger execution-epoch identity after claiming the operation.
 			delivery := provideractivity.JobDelivery(job.ID, job.Attempt, *job.AttemptedAt)
@@ -43,13 +56,43 @@ func diagnoseDelivery(logger *slog.Logger) river.WorkerMiddlewareFunc {
 		queueWait := slog.Int64("duration_ms", max(start.Sub(job.ScheduledAt), 0).Milliseconds())
 		logger.LogAttrs(ctx, slog.LevelDebug, "background delivery", append(attrs,
 			slog.String("stage", "worker_queue"), queueWait)...)
+		recordOutput := func(diagnostic deliveryDiagnostic) error {
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryDiagnosticWriteTimeout)
+			defer cancel()
+			return recordDeliveryReason(writeCtx, logger, operationDiagnostics, job, stamp, diagnostic)
+		}
+		var owner persistence.OperationDiagnosticOwner
+		var owned bool
+		if id := diagnosticOperationID(job); operationDiagnostics != nil && stamp.Valid() && id != uuid.Nil {
+			var err error
+			owner, owned, err = operationDiagnostics.FindOwner(ctx, stamp, id)
+			if err != nil {
+				facts, safeErr := safeDeliveryError(ctx, err)
+				logDeliveryExecution(ctx, logger, attrs, start, facts)
+				_ = recordOutput(deliveryDiagnostic{Facts: facts})
+				return safeErr
+			}
+		}
+		persistOperation := func(facts deliverydiagnostic.Facts, failed bool) (bool, error) {
+			if !owned {
+				return false, nil
+			}
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryDiagnosticWriteTimeout)
+			defer cancel()
+			saved, err := operationDiagnostics.Record(writeCtx, owner, stamp, facts, failed)
+			if err != nil {
+				logger.LogAttrs(ctx, slog.LevelWarn, "operation diagnostic could not be saved", attrs...)
+			}
+			return saved, err
+		}
 		defer func() {
 			if recover() != nil {
 				// Let River retain its normal panic recovery, but not the value
 				// supplied by the worker (which could contain credentials).
 				facts := executionFacts(ctx, deliverydiagnostic.Facts{Reason: "worker_panic", Impact: deliverydiagnostic.ImpactFailed})
 				logDeliveryExecution(ctx, logger, attrs, start, facts)
-				recordDeliveryReason(ctx, job, deliveryDiagnostic{Facts: facts})
+				_, _ = persistOperation(facts, false) // The failure to persist is logged; it cannot replace the panic.
+				_ = recordOutput(deliveryDiagnostic{Facts: facts})
 				panic(deliveryErrorPrefix + "worker_panic")
 			}
 		}()
@@ -57,40 +100,78 @@ func diagnoseDelivery(logger *slog.Logger) river.WorkerMiddlewareFunc {
 		err := work(ctx)
 		finishAction(err)
 		facts, safeErr := safeDeliveryError(ctx, err)
-		if outcome, settled := settledOutcome(); err == nil && settled {
+		outcome, settled := settledOutcome()
+		if settled && (err == nil || deliverydiagnostic.FailureWasPersisted(ctx)) {
 			facts = executionFacts(ctx, outcome)
 			if facts.Impact == "" {
 				facts.Impact = deliverydiagnostic.ImpactFailed
 			}
-			recordDeliveryReason(ctx, job, deliveryDiagnostic{Facts: facts, Failed: true})
+		}
+		if err == nil && settled {
+			var outputErr error
+			if !deliverydiagnostic.RiverFailureWasPersisted(ctx) {
+				outputErr = recordOutput(deliveryDiagnostic{Facts: facts, Failed: true})
+			}
+			// A business failure must not be acknowledged if its diagnostic could
+			// not be saved. Redelivery re-enters the existing domain fences.
+			if !deliverydiagnostic.FailureWasPersisted(ctx) {
+				saved, saveErr := persistOperation(facts, true)
+				if !saved && saveErr == nil {
+					saveErr = outputErr
+				}
+				if saveErr != nil {
+					_, safeErr = safeDeliveryError(ctx, saveErr)
+				}
+			}
 		}
 		logDeliveryExecution(ctx, logger, attrs, start, facts)
 		if err != nil {
 			var cancelled *river.JobCancelError
-			recordDeliveryReason(ctx, job, deliveryDiagnostic{
-				Facts: facts, Cancelled: errors.As(safeErr, &cancelled),
-			})
+			if !deliverydiagnostic.FailureWasPersisted(ctx) {
+				_, _ = persistOperation(facts, false) // River still persists its original control outcome.
+			}
+			if !deliverydiagnostic.RiverFailureWasPersisted(ctx) {
+				_ = recordOutput(deliveryDiagnostic{
+					Facts: facts, Cancelled: errors.As(safeErr, &cancelled),
+				})
+			}
+		} else if !settled {
+			_, _ = persistOperation(deliverydiagnostic.Facts{}, false) // Only a confirmed domain success clears the slot.
 		}
 		return safeErr
 	}
 }
 
-type deliveryDiagnostic struct {
-	deliverydiagnostic.Facts
-	AttemptedAt time.Time `json:"delivery_attempted_at"`
-	Attempt     int       `json:"delivery_attempt"`
-	Cancelled   bool      `json:"delivery_cancelled,omitempty"`
-	Failed      bool      `json:"delivery_failed,omitempty"`
+type deliveryDiagnostic = deliverydiagnostic.DeliveryOutput
+
+func recordDeliveryReason(ctx context.Context, logger *slog.Logger, store operationDiagnosticStore, job *rivertype.JobRow, stamp deliverydiagnostic.ExecutionStamp, diagnostic deliveryDiagnostic) error {
+	if job.AttemptedAt == nil {
+		return nil
+	}
+	diagnostic.Object = diagnosticWorkObject(job)
+	var err error
+	if store == nil {
+		err = river.RecordOutput(ctx, diagnostic.SafeFor(stamp))
+	} else {
+		err = store.RecordOutput(ctx, stamp, diagnostic)
+	}
+	if err != nil {
+		logger.LogAttrs(ctx, slog.LevelWarn, "River delivery diagnostic could not be recorded", deliveryAttributes(job, job.Attempt)...)
+	}
+	if store == nil {
+		return nil // Middleware-only callers don't have a real River work context.
+	}
+	return err
 }
 
-func recordDeliveryReason(ctx context.Context, job *rivertype.JobRow, diagnostic deliveryDiagnostic) {
-	if job.AttemptedAt == nil {
-		return
+func diagnosticOperationID(job *rivertype.JobRow) uuid.UUID {
+	var args struct {
+		OperationID uuid.UUID `json:"operation_id"`
 	}
-	// River atomically persists the one current output with settlement. Tie it
-	// to the actual start, since snoozes can reuse the same attempt number.
-	diagnostic.AttemptedAt, diagnostic.Attempt = *job.AttemptedAt, job.Attempt
-	_ = river.RecordOutput(ctx, diagnostic)
+	if err := json.Unmarshal(job.EncodedArgs, &args); err != nil {
+		return uuid.Nil
+	}
+	return args.OperationID
 }
 
 // acknowledgeChildFailure is used only after the worker has durably handled

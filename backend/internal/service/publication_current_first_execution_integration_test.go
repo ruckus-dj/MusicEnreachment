@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -494,9 +495,20 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
 		fixture.startPreparation(t)
+		stamp := deliverydiagnostic.ExecutionStamp{
+			JobID: fixture.riverJobID, Attempt: 1, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond),
+		}
+		if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE river_job SET attempted_at=? WHERE id=?`, stamp.AttemptedAt, stamp.JobID); err != nil {
+			t.Fatal(err)
+		}
 		for i := 0; i < 2; i++ {
-			if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			ctx, outcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(fixture.ctx, stamp))
+			if err := executor.ExecutePublicationPreparationDelivery(ctx, fixture.operationID, stamp.JobID, stamp.Attempt); err != nil {
 				t.Fatalf("return superseded worker to dispatcher: %v", err)
+			}
+			if facts, ok := outcome(); i == 0 && (!ok || facts.Reason != "inputs_changed" || !deliverydiagnostic.FailureWasPersisted(ctx)) ||
+				i == 1 && ok {
+				t.Fatalf("delivery %d reported %+v (present %t, persisted %t)", i, facts, ok, deliverydiagnostic.FailureWasPersisted(ctx))
 			}
 		}
 		if runner.encodeCalls() != 0 || fixture.readAttempt(t) != nil {
@@ -526,6 +538,14 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 		old, err := fixture.manager.GetOperation(fixture.ctx, fixture.operationID)
 		if err != nil || old.State != "failed" || old.Stage != persistence.CurrentFirstPublicationReturnedStage {
 			t.Fatalf("returned publication reported wrong outcome: %+v, %v", old, err)
+		}
+		var saved bool
+		if err := fixture.db.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=? AND operation_attempt=?
+				AND river_job_id=? AND river_attempt=? AND river_attempted_at=? AND business_failed AND terminal_failure
+				AND facts->>'delivery_reason'='inputs_changed'
+		)`, old.ID, old.Attempt, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(fixture.ctx, &saved); err != nil || !saved {
+			t.Fatalf("returned publication diagnostic saved = %t, %v", saved, err)
 		}
 		var superseded bool
 		if err := fixture.db.NewRaw(`SELECT state='superseded' AND publication_operation_id IS NULL
@@ -572,7 +592,7 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 		if manual {
 			// The test uses synthetic accepted sources, so finish the
 			// returned slot as superseded and check the rebuilt scan summary.
-			if err := fixture.manager.SettleAutomaticAlbumPlanner(fixture.ctx, scope.Album.ApplyOperationID, delivery, false); err != nil {
+			if err := fixture.manager.SettleAutomaticAlbumPlanner(fixture.ctx, scope.Album.ApplyOperationID, delivery, false, nil); err != nil {
 				t.Fatal(err)
 			}
 			assertManualTerminal()

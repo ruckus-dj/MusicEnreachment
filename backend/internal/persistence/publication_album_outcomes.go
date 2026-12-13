@@ -2,10 +2,13 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -103,33 +106,62 @@ func recordUnconsumedAutomaticPositionOutcomes(ctx context.Context, tx bun.Tx, r
 	return nil
 }
 
-func (repository *SetupManagerRepository) SettleAutomaticAlbumPlanner(ctx context.Context, applyID, delivery uuid.UUID, failed bool) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return settleAutomaticAlbumPlannerTx(ctx, tx, applyID, delivery, failed)
+func (repository *SetupManagerRepository) SettleAutomaticAlbumPlanner(ctx context.Context, applyID, delivery uuid.UUID, failed bool, diagnostic *deliverydiagnostic.Facts) error {
+	var diagnosticSaved bool
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		diagnosticSaved, err = settleAutomaticAlbumPlannerTx(ctx, tx, applyID, delivery, failed, diagnostic)
+		return err
 	})
+	if err == nil && diagnosticSaved {
+		deliverydiagnostic.ReportCommittedRiverFailure(ctx, *diagnostic)
+	}
+	return err
 }
 
-func settleAutomaticAlbumPlannerTx(ctx context.Context, tx bun.Tx, applyID, delivery uuid.UUID, failed bool) error {
+func settleAutomaticAlbumPlannerTx(ctx context.Context, tx bun.Tx, applyID, delivery uuid.UUID, failed bool, diagnostic *deliverydiagnostic.Facts) (bool, error) {
 	row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, applyID, delivery)
 	if err != nil || row == nil {
-		return err
+		return false, err
 	}
 	active, allDone, childFailed := classifyCurrentAutomaticAlbumPositions(scope)
 	if active {
-		return nil
+		return false, nil
 	}
 	if allDone {
-		return closeAutomaticAlbumPositionsTx(ctx, tx, row, childFailed)
+		return false, closeAutomaticAlbumPositionsTx(ctx, tx, row, childFailed)
 	}
 	state, reason := automaticPositionSuperseded, ""
+	var diagnosticSaved bool
 	if failed {
 		state, reason = automaticPositionBlocked, "automatic_publication_preparation_failed"
+		stamp, tracked := deliverydiagnostic.ExecutionStampFromContext(ctx)
+		if diagnostic != nil && tracked {
+			// The grant is already locked; don't wait on a River row locked by a competing transaction.
+			var jobID int64
+			err := tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND kind=? AND queue=? AND state='running'
+				AND attempt=? AND attempted_at=? AND args->>'apply_operation_id'=? AND args->>'delivery'=? FOR UPDATE NOWAIT`,
+				stamp.JobID, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue,
+				stamp.Attempt, stamp.AttemptedAt, applyID.String(), delivery.String()).Scan(ctx, &jobID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			if err != nil {
+				return false, fmt.Errorf("lock automatic album planner job: %w", err)
+			}
+			diagnosticSaved, err = writeDetachedFailureDiagnosticTx(ctx, tx.Tx, jobID, deliverydiagnostic.DeliveryOutput{
+				Facts: *diagnostic, Object: &deliverydiagnostic.WorkObject{Kind: "album_delivery", ID: delivery},
+			})
+			if err != nil {
+				return false, err
+			}
+		}
 	}
 	if err := recordUnconsumedAutomaticPositionOutcomes(ctx, tx, row, scope, state, reason); err != nil {
-		return err
+		return false, err
 	}
 	for _, position := range scope {
 		failed = failed || position.Prerequisites != nil && position.Prerequisites.Failed
 	}
-	return closeAutomaticAlbumPositionsTx(ctx, tx, row, failed)
+	return diagnosticSaved, closeAutomaticAlbumPositionsTx(ctx, tx, row, failed)
 }

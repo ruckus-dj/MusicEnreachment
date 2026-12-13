@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -31,7 +32,8 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 	if guard.OperationID == uuid.Nil || guard.ApplicationAttempt <= 0 || guard.RiverJobID <= 0 || guard.RiverAttempt <= 0 || guard.ClaimUUID == uuid.Nil || guard.BootUUID == uuid.Nil || strings.TrimSpace(guard.DeliveryToken) == "" || guard.Epoch == uuid.Nil || guard.PositionID == uuid.Nil || strings.TrimSpace(reason) == "" {
 		return false, fmt.Errorf("retire publication source cleanup: valid delivery guard and reason are required")
 	}
-	cancelled := false
+	facts := publicationSourceCleanupFailureFacts(ctx)
+	var retired, diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("retire publication source cleanup: acquire output gate: %w", err)
@@ -183,11 +185,22 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 		if err := requireRowsAffected(operationUpdate, 1, "cancel publication source cleanup operation"); err != nil {
 			return err
 		}
-		cancelled = true
+		if mode == retirePublicationSourceCleanupUnstartedFailure {
+			diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, OperationDiagnosticOwner{
+				OperationID: guard.OperationID, OperationAttempt: guard.ApplicationAttempt,
+			}, guard.RiverJobID, facts)
+			if err != nil {
+				return fmt.Errorf("retire publication source cleanup: save diagnostic: %w", err)
+			}
+		}
+		retired = true
 		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	return cancelled, nil
+	if retired && diagnosticWritten {
+		deliverydiagnostic.ReportCommittedFailure(ctx, facts)
+	}
+	return retired, nil
 }

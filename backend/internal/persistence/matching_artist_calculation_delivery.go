@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -543,11 +544,13 @@ func reconsiderCurrentArtistDelivery(
 		wait.Deadline = &deadline
 	}
 	if !now.Before(*wait.Deadline) {
-		return failCurrentArtistDelivery(ctx, tx, operation, jobID, "Current matching inputs did not become available. Retry to reconsider them.")
+		return failLiveCurrentMatchingDelivery(ctx, tx, operation, jobID, "Current matching inputs did not become available. Retry to reconsider them.",
+			deliverydiagnostic.Facts{Reason: "retry_window_expired", RetryCondition: deliverydiagnostic.RetryDependencyReady, NextStep: deliverydiagnostic.NextCheckInputs})
 	}
 	if fromCompute {
 		if wait.InputDisplacements >= currentArtistMaxInputDisplacements {
-			return failCurrentArtistDelivery(ctx, tx, operation, jobID, "Current matching inputs kept changing. Retry to evaluate them again.")
+			return failLiveCurrentMatchingDelivery(ctx, tx, operation, jobID, "Current matching inputs kept changing. Retry to evaluate them again.",
+				deliverydiagnostic.Facts{Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
 		}
 		wait.InputDisplacements++
 	}
@@ -565,6 +568,14 @@ func reconsiderCurrentArtistDelivery(
 	}
 	return replaceCurrentArtistDelivery(ctx, tx, client, operation, jobID, MatchingEvaluationWakeArgs{OperationID: operation.ID},
 		&river.InsertOpts{Queue: MatchingLocalQueue, ScheduledAt: next}, "waiting_provider", "waiting_provider", now)
+}
+
+// Recovery has no live execution of this matching job to acknowledge.
+func failLiveCurrentMatchingDelivery(ctx context.Context, tx bun.Tx, operation *Operation, jobID int64, safeMessage string, facts deliverydiagnostic.Facts) error {
+	if err := writeMatchingFailureDiagnosticTx(ctx, tx, operation, jobID, facts); err != nil {
+		return err
+	}
+	return failCurrentArtistDelivery(ctx, tx, operation, jobID, safeMessage)
 }
 
 func failCurrentArtistDelivery(ctx context.Context, tx bun.Tx, operation *Operation, jobID int64, safeMessage string) error {

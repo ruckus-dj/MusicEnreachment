@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/uptrace/bun"
 )
@@ -593,11 +594,17 @@ func refuseAmbiguousReadyInstallationsTx(ctx context.Context, tx bun.Tx, package
 // FailInstallationDelivery atomically fails only the installation and operation
 // still owned by this delivery. A stale delivery must not fail a retried target.
 func (repository *SetupManagerRepository) FailInstallationDelivery(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, installationID uuid.UUID, stage, safe string) (bool, error) {
-	return repository.failInstallationDelivery(ctx, operationID, attempt, riverJobID, installationID, stage, safe)
+	changed, _, err := repository.failInstallationDelivery(ctx, operationID, attempt, riverJobID, installationID, stage, safe, nil)
+	return changed, err
 }
 
-func (repository *SetupManagerRepository) failInstallationDelivery(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, installationID uuid.UUID, stage, safe string) (bool, error) {
-	changed := false
+// FailInstallationDeliveryWithDiagnostic settles the failure and its diagnostic together.
+func (repository *SetupManagerRepository) FailInstallationDeliveryWithDiagnostic(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, installationID uuid.UUID, stage, safe string, facts deliverydiagnostic.Facts) (changed, diagnosticCommitted bool, err error) {
+	return repository.failInstallationDelivery(ctx, operationID, attempt, riverJobID, installationID, stage, safe, &facts)
+}
+
+func (repository *SetupManagerRepository) failInstallationDelivery(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, installationID uuid.UUID, stage, safe string, facts *deliverydiagnostic.Facts) (bool, bool, error) {
+	var changed, diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
 			return fmt.Errorf("fail installation delivery: lock tools move gate: %w", err)
@@ -627,6 +634,14 @@ func (repository *SetupManagerRepository) failInstallationDelivery(ctx context.C
 		if operation.RiverJobID == nil || *operation.RiverJobID != riverJobID {
 			return nil
 		}
+		if facts != nil {
+			diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, OperationDiagnosticOwner{
+				OperationID: operation.ID, OperationAttempt: operation.Attempt,
+			}, riverJobID, *facts)
+			if err != nil {
+				return err
+			}
+		}
 		if installation.State == "preparing" {
 			if _, err := tx.NewUpdate().Model((*ToolInstallation)(nil)).Set("state = 'failed'").Set("updated_at = now()").
 				Where("id = ?", installationID).Where("state = 'preparing'").Exec(ctx); err != nil {
@@ -648,7 +663,10 @@ func (repository *SetupManagerRepository) failInstallationDelivery(ctx context.C
 		changed = true
 		return nil
 	})
-	return changed, err
+	if err != nil {
+		return false, false, err
+	}
+	return changed, diagnosticWritten, nil
 }
 
 // checkInitialInstallationAdmission runs while the setup-completion and target
@@ -869,39 +887,57 @@ func (repository *ProviderCacheRepository) ReleaseBusyArtistDiscographyDelivery(
 // TransitionProviderOperationForDelivery applies a transition only for the
 // currently claimed execution, fencing work from an expired lease.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, false, nil, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, false, nil, nil, transition)
 }
 
 // TransitionProviderOperationForDeliveryWithMatchingWake also settles matching
 // dependencies and records durable parent wake deliveries in the same commit.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDeliveryWithMatchingWake(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, nil, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, nil, nil, transition)
 }
 
 // TransitionLibraryRecordingSearchReplay checks the owned result's current
 // MusicBrainz authority in the same transaction that commits the transition.
 func (repository *SetupManagerRepository) TransitionLibraryRecordingSearchReplay(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, true, nil, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, true, nil, nil, transition)
+}
+
+// FailProviderOperationForDelivery commits the failure and its diagnostic
+// together for the current provider delivery.
+func (repository *SetupManagerRepository) FailProviderOperationForDelivery(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
+	changed, err := repository.transitionProviderOperationForDelivery(ctx, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, client, false, &outcome, nil, transition)
+	if err != nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return false, deliverydiagnostic.WithCleanup(err, repository.releaseUnsettledProviderOperationFailure(releaseCtx, fence))
+	}
+	return changed, nil
+}
+
+func (repository *SetupManagerRepository) releaseUnsettledProviderOperationFailure(ctx context.Context, fence ProviderDeliveryFence) error {
+	// As with a direct MusicBrainz lookup retry, invalidate the old epoch. If
+	// the failed commit report was ambiguous, an already terminal operation
+	// cannot match this guard. A newer claim cannot match the old epoch.
+	_, err := repository.db.ExecContext(ctx, `UPDATE operation
+		SET provider_delivery_claimed_at=NULL, provider_execution_epoch=provider_execution_epoch+1
+		WHERE id=? AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
+		AND state IN ('queued','running') AND provider_delivery_claimed_at IS NOT NULL`,
+		fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch)
+	if err != nil {
+		return fmt.Errorf("release unsettled provider operation: %w", err)
+	}
+	return nil
 }
 
 // FailProviderOperationWithMusicBrainzLookupIssue records the observation and
 // settles the delivery, its cooldown, and matching dependencies in one commit.
-func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLookupIssue(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, ticket ProviderRefreshTicket, issue MusicBrainzLookupIssue, transition func(*Operation) error) (bool, error) {
-	fence := &ProviderDeliveryFence{OperationID: id, Attempt: attempt, RiverJobID: riverJobID, ExecutionEpoch: epoch}
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, func(ctx context.Context, tx bun.Tx) error {
-		return recordMusicBrainzLookupIssue(ctx, tx, ticket, fence, issue)
-	}, func(operation *Operation) error {
-		if err := transition(operation); err != nil {
-			return err
-		}
-		if operation.State != "failed" {
-			return fmt.Errorf("record MusicBrainz lookup issue: operation must fail")
-		}
-		return nil
-	})
+func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLookupIssue(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, ticket ProviderRefreshTicket, issue MusicBrainzLookupIssue, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
+	return repository.transitionProviderOperationForDelivery(ctx, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, client, false, &outcome, func(ctx context.Context, tx bun.Tx) error {
+		return recordMusicBrainzLookupIssue(ctx, tx, ticket, &fence, issue)
+	}, transition)
 }
 
-func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, beforeTransition func(context.Context, bun.Tx) error, transition func(*Operation) error) (bool, error) {
+func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, outcome *deliverydiagnostic.Outcome, beforeTransition func(context.Context, bun.Tx) error, transition func(*Operation) error) (bool, error) {
 	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		// Failure cooldowns and recording search replay share the configuration
@@ -929,6 +965,9 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 		wasActive := operation.State == "queued" || operation.State == "running"
 		if err := transition(operation); err != nil {
 			return err
+		}
+		if outcome != nil && (!wasActive || operation.State != "failed") {
+			return fmt.Errorf("record provider operation failure: operation must transition to failed")
 		}
 		if operation.State == "succeeded" && operation.Kind == "provider_release_lookup" {
 			var manual bool
@@ -972,10 +1011,44 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 				return err
 			}
 		}
+		if outcome != nil {
+			// A direct fixture still settles the operation but cannot claim
+			// an exact River identity. In a worker, lock River last (NOWAIT)
+			// so contention or a stale delivery rolls back the whole failure.
+			if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
+				if err := lockProviderFailureRiverExecution(ctx, tx, operation.ID, stamp); err != nil {
+					return err
+				}
+				if err := writeProviderOperationDiagnosticTx(ctx, tx, operation, stamp, *outcome); err != nil {
+					return fmt.Errorf("record provider operation diagnostic: %w", err)
+				}
+			}
+		}
 		changed = true
 		return nil
 	})
 	return changed, err
+}
+
+func lockProviderFailureRiverExecution(ctx context.Context, tx bun.Tx, operationID uuid.UUID, stamp deliverydiagnostic.ExecutionStamp) error {
+	if !stamp.Valid() {
+		return fmt.Errorf("record provider operation failure: invalid River execution stamp")
+	}
+	var jobID int64
+	err := tx.Tx.QueryRowContext(ctx, `SELECT delivery.id FROM operation op JOIN river_job delivery ON `+
+		operationDiagnosticDeliveryMatch+` WHERE op.id=$1 AND `+operationDiagnosticRunningStamp+`
+			AND delivery.args=jsonb_build_object('operation_id',op.id::text) ||
+				CASE WHEN op.kind='provider_artist_release_browse' AND op.input_snapshot @> '{"discography":true}'::jsonb
+				THEN '{"discography":true}'::jsonb ELSE '{}'::jsonb END
+			FOR UPDATE OF delivery NOWAIT`,
+		operationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(&jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("record provider operation failure: River execution is no longer current")
+	}
+	if err != nil {
+		return fmt.Errorf("lock River execution for provider operation failure: %w", err)
+	}
+	return nil
 }
 
 type matchingDependencyWake struct {
@@ -1284,7 +1357,17 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 // cleanup worker transition only while the operation still names that River job
 // and attempt.
 func (repository *SetupManagerRepository) TransitionOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, transition func(*Operation) error) (bool, error) {
-	changed := false
+	changed, _, err := repository.transitionOperationForDelivery(ctx, id, attempt, riverJobID, nil, transition)
+	return changed, err
+}
+
+// FailOperationForDeliveryWithDiagnostic settles the terminal transition with its diagnostic.
+func (repository *SetupManagerRepository) FailOperationForDeliveryWithDiagnostic(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, facts deliverydiagnostic.Facts, transition func(*Operation) error) (changed, diagnosticCommitted bool, err error) {
+	return repository.transitionOperationForDelivery(ctx, id, attempt, riverJobID, &facts, transition)
+}
+
+func (repository *SetupManagerRepository) transitionOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, facts *deliverydiagnostic.Facts, transition func(*Operation) error) (bool, bool, error) {
+	var changed, diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("transition operation delivery: lock output admission gate: %w", err)
@@ -1299,6 +1382,17 @@ func (repository *SetupManagerRepository) TransitionOperationForDelivery(ctx con
 		if err := transition(operation); err != nil {
 			return err
 		}
+		if facts != nil {
+			if operation.State != "failed" {
+				return fmt.Errorf("terminal diagnostic requires a failed operation")
+			}
+			diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, OperationDiagnosticOwner{
+				OperationID: id, OperationAttempt: attempt,
+			}, riverJobID, *facts)
+			if err != nil {
+				return err
+			}
+		}
 		operation.UpdatedAt = time.Now().UTC()
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "attempt", "started_at", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("transition operation delivery: %w", err)
@@ -1306,7 +1400,10 @@ func (repository *SetupManagerRepository) TransitionOperationForDelivery(ctx con
 		changed = true
 		return nil
 	})
-	return changed, err
+	if err != nil {
+		return false, false, err
+	}
+	return changed, diagnosticWritten, nil
 }
 
 // RetryOperationAndEnqueue locks the failed operation, preserves its immutable

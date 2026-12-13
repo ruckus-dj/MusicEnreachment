@@ -19,6 +19,7 @@ import (
 	"github.com/riverqueue/river"
 	riverdatabasesql "github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	rivermigrate "github.com/riverqueue/river/rivermigrate"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -274,6 +275,13 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 	}
 	thirdJobID := *persisted.RiverJobID
 	setJobRunning(thirdJobID)
+	attemptedAt := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET attempted_at=? WHERE id=?`, attemptedAt, thirdJobID); err != nil {
+		t.Fatal(err)
+	}
+	deliveryCtx := deliverydiagnostic.WithExecutionStamp(ctx, deliverydiagnostic.ExecutionStamp{
+		JobID: thirdJobID, Attempt: 1, AttemptedAt: attemptedAt,
+	})
 	opener.opens.Store(0)
 	if err := os.WriteFile(filepath.Join(outputRoot, outputTwo), []byte("replacement data!"), 0o600); err != nil {
 		t.Fatalf("replace second output after preview: %v", err)
@@ -282,7 +290,7 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 	if err := os.Chtimes(filepath.Join(outputRoot, outputTwo), changedMtime, changedMtime); err != nil {
 		t.Fatal(err)
 	}
-	if err := deletion.ExecuteDelivery(ctx, operation.ID, thirdJobID, 1); err == nil || !strings.Contains(err.Error(), "registered output metadata changed") {
+	if err := deletion.ExecuteDelivery(deliveryCtx, operation.ID, thirdJobID, 1); err == nil || !strings.Contains(err.Error(), "registered output metadata changed") {
 		t.Fatalf("native replacement failure = %v, want frozen publication version mismatch", err)
 	}
 	replacement := []byte("replacement data!")
@@ -301,6 +309,12 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 	}
 	if persisted.State != "failed" || len(partial.ResidualPublicationIDs) != 1 || partial.ResidualPublicationIDs[0] != positionTwoID {
 		t.Fatalf("partial native failure state=%s residual=%v; want only second witness retained", persisted.State, partial.ResidualPublicationIDs)
+	}
+	var reason string
+	if err := db.NewRaw(`SELECT facts->>'delivery_reason' FROM operation_delivery_diagnostic
+		WHERE operation_id=? AND operation_attempt=? AND river_job_id=? AND river_attempted_at=? AND terminal_failure`,
+		operation.ID, persisted.Attempt, thirdJobID, attemptedAt).Scan(ctx, &reason); err != nil || reason != "inputs_changed" {
+		t.Fatalf("native partial deletion did not commit its exact diagnostic: reason=%q err=%v", reason, err)
 	}
 	var retainedSecondWitness json.RawMessage
 	for _, raw := range partial.OwnershipWitnesses {

@@ -7,8 +7,27 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
+
+type publicationSourceCleanupFailureFactsKey struct{}
+
+// WithPublicationSourceCleanupFailureFacts carries bounded primary facts to the
+// guarded failure transaction without passing the original error to storage.
+func WithPublicationSourceCleanupFailureFacts(ctx context.Context, facts deliverydiagnostic.Facts) context.Context {
+	return context.WithValue(ctx, publicationSourceCleanupFailureFactsKey{}, facts.Safe())
+}
+
+func publicationSourceCleanupFailureFacts(ctx context.Context) deliverydiagnostic.Facts {
+	facts, _ := ctx.Value(publicationSourceCleanupFailureFactsKey{}).(deliverydiagnostic.Facts)
+	facts.FillMissing(deliverydiagnostic.Facts{
+		Reason: "reason_unknown", Stage: deliverydiagnostic.StageCleaningUp,
+		Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleSourceFile,
+		Impact: deliverydiagnostic.ImpactFailed,
+	})
+	return facts
+}
 
 // FailPublicationSourceCleanupDelivery records an ambiguous cleanup failure.
 // It retains all cleanup evidence and never retries or performs filesystem work.
@@ -21,7 +40,8 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 		return false, fmt.Errorf("fail publication source cleanup delivery: valid guard and safe error are required")
 	}
 	safeError = strings.TrimSpace(safeError)
-	failed := false
+	facts := publicationSourceCleanupFailureFacts(ctx)
+	var failed, diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("fail publication source cleanup delivery: acquire output gate: %w", err)
@@ -152,11 +172,20 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 		if err := requireRowsAffected(operationResult, 1, "fail publication source cleanup operation"); err != nil {
 			return err
 		}
+		diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, OperationDiagnosticOwner{
+			OperationID: guard.OperationID, OperationAttempt: guard.ApplicationAttempt,
+		}, guard.RiverJobID, facts)
+		if err != nil {
+			return fmt.Errorf("fail publication source cleanup delivery: save diagnostic: %w", err)
+		}
 		failed = true
 		return nil
 	})
 	if err != nil {
 		return false, err
+	}
+	if failed && diagnosticWritten {
+		deliverydiagnostic.ReportCommittedFailure(ctx, facts)
 	}
 	return failed, nil
 }

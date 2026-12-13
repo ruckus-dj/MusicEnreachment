@@ -95,7 +95,7 @@ func TestSourceScanEnumeratesStatOnlyApprovedCandidates(t *testing.T) {
 		writeSourceScanFile(t, repository.root.ConfiguredPath, "allowlist/track."+extension, extension)
 	}
 
-	_, err := scan.EnumerateObserved(context.Background(), request)
+	_, err := scan.EnumerateObserved(context.Background(), request, nil)
 	if err != nil {
 		t.Fatalf("enumerate source root: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestSourceScanRequiresDeliveryIdentityAndRefusesStaleRootBeforeWrites(t *te
 				test.mutate(&current)
 			}
 			before := len(repository.deletions)
-			if _, err := scan.EnumerateObserved(context.Background(), current); err == nil {
+			if _, err := scan.EnumerateObserved(context.Background(), current, nil); err == nil {
 				t.Fatal("invalid delivery or stale root was accepted")
 			}
 			if len(repository.deletions) != before {
@@ -161,7 +161,7 @@ func TestSourceScanReplacesCandidatesForTheFencedDelivery(t *testing.T) {
 	repository.candidates[request.OperationID] = []persistence.SourceScanCandidateInput{{RelativePath: "stale.flac"}}
 	request.ExpectedAttempt = 4
 	request.ExpectedJobID = 77
-	if _, err := scan.EnumerateObserved(context.Background(), request); err != nil {
+	if _, err := scan.EnumerateObserved(context.Background(), request, nil); err != nil {
 		t.Fatalf("enumerate retry: %v", err)
 	}
 	if got, want := repository.deletions, []sourceScanCandidateDeletion{{operationID: request.OperationID, rootID: request.RootID, path: request.ExpectedConfiguredPath, attempt: 4, jobID: 77}}; !slices.Equal(got, want) {
@@ -177,7 +177,7 @@ func TestSourceScanPersistsCandidatesInBoundedBatches(t *testing.T) {
 	for index := 0; index < sourceScanCandidateBatchSize+1; index++ {
 		writeSourceScanFile(t, repository.root.ConfiguredPath, filepath.Join("album", fmt.Sprintf("track-%03d.flac", index)), "audio")
 	}
-	if _, err := scan.EnumerateObserved(context.Background(), request); err != nil {
+	if _, err := scan.EnumerateObserved(context.Background(), request, nil); err != nil {
 		t.Fatalf("enumerate source root: %v", err)
 	}
 	if want := []int{sourceScanCandidateBatchSize, 1}; !slices.Equal(repository.batchSizes, want) {
@@ -190,7 +190,7 @@ func TestSourceScanStopsWhenCandidateCleanupFails(t *testing.T) {
 	writeSourceScanFile(t, repository.root.ConfiguredPath, "track.flac", "audio")
 	wantErr := errors.New("candidate cleanup failed")
 	repository.deleteErr = wantErr
-	if _, err := scan.EnumerateObserved(context.Background(), request); !errors.Is(err, wantErr) {
+	if _, err := scan.EnumerateObserved(context.Background(), request, nil); !errors.Is(err, wantErr) {
 		t.Fatalf("enumeration error = %v, want %v", err, wantErr)
 	}
 	if len(repository.batchSizes) != 0 {
@@ -217,7 +217,7 @@ func TestSourceScanObservesChangedKnownFileBeforeCancellationAndSkipsUnchanged(t
 		cancel()
 		return nil
 	}
-	if _, err := scan.EnumerateObserved(ctx, request); !errors.Is(err, context.Canceled) {
+	if _, err := scan.EnumerateObserved(ctx, request, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("enumeration error = %v, want cancellation after observation", err)
 	}
 	if len(repository.identityFences) != 1 {
@@ -250,7 +250,7 @@ func TestSourceScanObservesChangedKnownFileBeforeCancellationAndSkipsUnchanged(t
 	unchangedRepository.identityTargets = []persistence.SourceScanIdentityTarget{{
 		LocationID: uuid.New(), RelativePath: "track.flac", SizeBytes: unchangedInfo.Size(), Mtime: sourceScanMtime(unchangedInfo.ModTime()),
 	}}
-	if _, err := unchangedScan.EnumerateObserved(context.Background(), unchangedRequest); err != nil {
+	if _, err := unchangedScan.EnumerateObserved(context.Background(), unchangedRequest, nil); err != nil {
 		t.Fatalf("enumerate unchanged source root: %v", err)
 	}
 	if len(unchangedRepository.identityFences) != 1 || len(unchangedRepository.observations) != 0 {
@@ -265,7 +265,7 @@ func TestSourceScanStopsAfterCandidateAppendFailure(t *testing.T) {
 	}
 	wantErr := errors.New("candidate append failed")
 	repository.appendErr = wantErr
-	if _, err := scan.EnumerateObserved(context.Background(), request); !errors.Is(err, wantErr) {
+	if _, err := scan.EnumerateObserved(context.Background(), request, nil); !errors.Is(err, wantErr) {
 		t.Fatalf("enumeration error = %v, want %v", err, wantErr)
 	}
 	if want := []int{sourceScanCandidateBatchSize}; !slices.Equal(repository.batchSizes, want) {
@@ -281,7 +281,7 @@ func TestSourceScanSkipsSymlinksWithoutLeavingTheRoot(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, "outside.flac"), filepath.Join(repository.root.ConfiguredPath, "escape.flac")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if _, err := scan.EnumerateObserved(context.Background(), request); err != nil {
+	if _, err := scan.EnumerateObserved(context.Background(), request, nil); err != nil {
 		t.Fatalf("enumerate source root: %v", err)
 	}
 	if got := len(repository.candidates[request.OperationID]); got != 1 || repository.candidates[request.OperationID][0].RelativePath != "inside.flac" {
@@ -311,7 +311,7 @@ func TestSourceScanFiltersCandidatesCoveredByUnreadableScopes(t *testing.T) {
 	}
 	scan := NewSourceScan(repository)
 	scan.opener = sourceEnumerationTestOpener{root: fakeRoot}
-	scopes, err := scan.EnumerateObserved(context.Background(), request)
+	scopes, err := scan.EnumerateObserved(context.Background(), request, nil)
 	if err != nil {
 		t.Fatalf("enumerate partially unreadable root: %v", err)
 	}

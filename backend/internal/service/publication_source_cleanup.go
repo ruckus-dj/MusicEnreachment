@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -93,7 +94,11 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 		return PublicationSourceCleanupBlocked, fmt.Errorf("start publication source cleanup execution: %w", err)
 	}
 	if !started {
-		return runner.retireIfUnstarted(ctx, guard, "Source cleanup inputs changed before source removal could start.")
+		return runner.retireIfUnstarted(ctx, guard, "Source cleanup inputs changed before source removal could start.", deliverydiagnostic.Facts{
+			Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
+			Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
+			NextStep: deliverydiagnostic.NextCheckInputs,
+		})
 	}
 	for _, itemID := range input.ItemIDs {
 		result, removeErr := runner.repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(ctx context.Context, request persistence.PublicationSourceCleanupRemovalRequest) error {
@@ -108,23 +113,22 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 			return deliverydiagnostic.WithFacts(err, facts)
 		})
 		if removeErr != nil || result == persistence.PublicationSourceCleanupRemovalBlocked {
+			facts := describePublicationSourceCleanupFailure(removeErr)
 			// This runner has stopped invoking native removal. A cancellation
 			// must not prevent it from recording that fact before River returns.
 			settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			failed, failErr := runner.repository.FailPublicationSourceCleanupDelivery(settlementCtx, guard, publicationSourceCleanupSafeError)
+			failed, failErr := runner.repository.FailPublicationSourceCleanupDelivery(
+				persistence.WithPublicationSourceCleanupFailureFacts(settlementCtx, facts), guard, publicationSourceCleanupSafeError)
 			cancel()
 			if failErr != nil {
 				return PublicationSourceCleanupBlocked, errors.Join(wrapCleanupError("record publication source cleanup failure", failErr), wrapCleanupError("remove publication source cleanup item", removeErr))
 			}
 			if !failed {
-				outcome, retireErr := runner.retireIfUnstarted(ctx, guard, "Source cleanup inputs changed before source removal could start.")
+				outcome, retireErr := runner.retireIfUnstarted(ctx, guard, publicationSourceCleanupSafeError, facts)
 				if retireErr != nil {
 					return PublicationSourceCleanupBlocked, errors.Join(wrapCleanupError("remove publication source cleanup item", removeErr), retireErr)
 				}
-				if outcome == PublicationSourceCleanupFailed || outcome == PublicationSourceCleanupCancelled {
-					return outcome, wrapCleanupError("remove publication source cleanup item", removeErr)
-				}
-				return PublicationSourceCleanupBlocked, wrapCleanupError("remove publication source cleanup item", removeErr)
+				return outcome, wrapCleanupError("remove publication source cleanup item", removeErr)
 			}
 			return PublicationSourceCleanupRecoveryRequired, wrapCleanupError("remove publication source cleanup item", removeErr)
 		}
@@ -153,7 +157,7 @@ func (runner *PublicationSourceCleanupRunner) cancelIfUnstarted(ctx context.Cont
 	return PublicationSourceCleanupBlocked, nil
 }
 
-func (runner *PublicationSourceCleanupRunner) retireIfUnstarted(ctx context.Context, guard persistence.PublicationSourceCleanupDeliveryGuard, reason string) (PublicationSourceCleanupRunOutcome, error) {
+func (runner *PublicationSourceCleanupRunner) retireIfUnstarted(ctx context.Context, guard persistence.PublicationSourceCleanupDeliveryGuard, reason string, facts deliverydiagnostic.Facts) (PublicationSourceCleanupRunOutcome, error) {
 	cancelled, err := runner.repository.CancelUnstartedPublicationSourceCleanupDelivery(ctx, guard, "Publication source removal is disabled.")
 	if err != nil {
 		return PublicationSourceCleanupBlocked, fmt.Errorf("cancel unstarted publication source cleanup delivery: %w", err)
@@ -161,19 +165,47 @@ func (runner *PublicationSourceCleanupRunner) retireIfUnstarted(ctx context.Cont
 	if cancelled {
 		return PublicationSourceCleanupCancelled, nil
 	}
-	failed, failErr := runner.repository.FailUnstartedPublicationSourceCleanupDelivery(ctx, guard, reason)
+	failed, failErr := runner.repository.FailUnstartedPublicationSourceCleanupDelivery(
+		persistence.WithPublicationSourceCleanupFailureFacts(ctx, facts), guard, reason)
 	if failErr != nil {
 		return PublicationSourceCleanupBlocked, fmt.Errorf("fail unstarted publication source cleanup delivery: %w", failErr)
 	}
 	if failed {
-		deliverydiagnostic.ReportFailure(ctx, deliverydiagnostic.Outcome{
-			Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
-			Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
-			NextStep: deliverydiagnostic.NextCheckInputs,
-		})
+		if !deliverydiagnostic.FailureWasPersisted(ctx) {
+			deliverydiagnostic.ReportFailure(ctx, facts)
+		}
 		return PublicationSourceCleanupFailed, nil
 	}
 	return PublicationSourceCleanupBlocked, nil
+}
+
+func describePublicationSourceCleanupFailure(err error) deliverydiagnostic.Facts {
+	primary, _ := deliverydiagnostic.SplitCleanup(err)
+	facts := deliverydiagnostic.FactsOf(primary)
+	facts.FillMissing(deliverydiagnostic.Facts{
+		Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionCleanup,
+		Role: deliverydiagnostic.RoleSourceFile, OSCode: deliverydiagnostic.OSCodeOf(primary),
+		SQLState: deliverydiagnostic.SQLStateOf(primary), DatabaseAction: deliverydiagnostic.DatabaseActionOf(primary),
+	})
+	if facts.Reason == "" {
+		var pathError *os.PathError
+		var linkError *os.LinkError
+		switch {
+		case errors.Is(primary, context.Canceled):
+			facts.Reason = "cancelled"
+		case errors.Is(primary, context.DeadlineExceeded):
+			facts.Reason = "deadline_exceeded"
+		case deliverydiagnostic.IsContentionSQLState(facts.SQLState):
+			facts.Reason = "database_contention"
+		case facts.SQLState != "":
+			facts.Reason = "database_error"
+		case facts.OSCode != 0, errors.As(primary, &pathError), errors.As(primary, &linkError):
+			facts.Reason = "filesystem_error"
+		default:
+			facts.Reason = "reason_unknown"
+		}
+	}
+	return facts
 }
 
 func wrapCleanupError(action string, err error) error {

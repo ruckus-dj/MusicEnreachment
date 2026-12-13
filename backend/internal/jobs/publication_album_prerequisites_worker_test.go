@@ -1,0 +1,64 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+)
+
+type automaticAlbumPositionWorkerFixture struct {
+	err        error
+	completed  bool
+	failed     bool
+	diagnostic *deliverydiagnostic.Facts
+}
+
+func (fixture *automaticAlbumPositionWorkerFixture) AdmitAutomaticAlbumPosition(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution) error {
+	return fixture.err
+}
+
+func (fixture *automaticAlbumPositionWorkerFixture) CompleteAutomaticAlbumReadyPosition(_ context.Context, _ persistence.AutomaticAlbumPositionArgs, _ persistence.AutomaticAlbumJobExecution, failed bool, diagnostic *deliverydiagnostic.Facts) error {
+	fixture.completed, fixture.failed, fixture.diagnostic = true, failed, diagnostic
+	return nil
+}
+
+func TestAutomaticAlbumPositionWorkerReportsOnlyTerminalFailure(t *testing.T) {
+	t.Parallel()
+	failure := errors.New("private provider response")
+	stale := fmt.Errorf("private grant: %w", persistence.ErrPublicationAlbumDeliveryStale)
+	for _, tt := range []struct {
+		name        string
+		err         error
+		wantErr     error
+		attempt     int
+		complete    bool
+		wantFailure bool
+	}{
+		{name: "retry", err: failure, wantErr: failure, attempt: 1},
+		{name: "terminal", err: failure, wantErr: failure, attempt: 2, complete: true, wantFailure: true},
+		{name: "stale", err: stale, attempt: 2, complete: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := &automaticAlbumPositionWorkerFixture{err: tt.err}
+			worker := NewAutomaticAlbumPositionWorker(fixture, fixture, nil)
+			job := &river.Job[persistence.AutomaticAlbumPositionArgs]{
+				JobRow: &rivertype.JobRow{ID: 1, Attempt: tt.attempt, MaxAttempts: 2},
+			}
+			if err := worker.Work(t.Context(), job); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Work error = %v, want %v", err, tt.wantErr)
+			}
+			if fixture.completed != tt.complete || fixture.failed != tt.wantFailure || (fixture.diagnostic != nil) != tt.wantFailure {
+				t.Fatalf("completion = %t, failure = %t, diagnostic = %+v", fixture.completed, fixture.failed, fixture.diagnostic)
+			}
+			if fixture.diagnostic != nil && (fixture.diagnostic.Reason != "reason_unknown" || fixture.diagnostic.Impact != deliverydiagnostic.ImpactFailed) {
+				t.Fatalf("expected a safe terminal diagnostic, got %+v", fixture.diagnostic)
+			}
+		})
+	}
+}

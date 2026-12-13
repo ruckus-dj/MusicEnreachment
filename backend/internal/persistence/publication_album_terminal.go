@@ -127,7 +127,8 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumPlanner(ctx conte
 			_, err := repository.riverInserter.InsertTx(ctx, tx.Tx, args, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
 			return err
 		}
-		return settleAutomaticAlbumPlannerTx(ctx, tx, args.ApplyOperationID, args.Delivery, true)
+		_, err = settleAutomaticAlbumPlannerTx(ctx, tx, args.ApplyOperationID, args.Delivery, true, nil)
+		return err
 	})
 }
 

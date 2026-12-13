@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -39,8 +40,12 @@ type providerMatchingWakeTransitionRepository interface {
 	TransitionProviderOperationForDeliveryWithMatchingWake(context.Context, uuid.UUID, int, int64, int64, persistence.RiverInserter, func(*persistence.Operation) error) (bool, error)
 }
 
+type providerFailureTransitionRepository interface {
+	FailProviderOperationForDelivery(context.Context, persistence.ProviderDeliveryFence, persistence.RiverInserter, deliverydiagnostic.Outcome, func(*persistence.Operation) error) (bool, error)
+}
+
 type providerLookupIssueTransitionRepository interface {
-	FailProviderOperationWithMusicBrainzLookupIssue(context.Context, uuid.UUID, int, int64, int64, persistence.RiverInserter, persistence.ProviderRefreshTicket, persistence.MusicBrainzLookupIssue, func(*persistence.Operation) error) (bool, error)
+	FailProviderOperationWithMusicBrainzLookupIssue(context.Context, persistence.ProviderDeliveryFence, persistence.RiverInserter, persistence.ProviderRefreshTicket, persistence.MusicBrainzLookupIssue, deliverydiagnostic.Outcome, func(*persistence.Operation) error) (bool, error)
 }
 
 type libraryRecordingReplayTransitionRepository interface {
@@ -375,7 +380,7 @@ func (s *Operations) Running(ctx context.Context, id uuid.UUID, stage string) er
 // source-artifact cleanup workers, whose job args intentionally contain only
 // the operation ID.
 func (s *Operations) RunningForDelivery(ctx context.Context, operation *persistence.Operation, stage string) error {
-	return s.transitionForDelivery(ctx, operation, "running", stage, "", nil)
+	return s.transitionForDelivery(ctx, operation, "running", stage, "", nil, nil)
 }
 
 // ClaimToolsExecutionDelivery admits filesystem work only for the current
@@ -397,78 +402,100 @@ func (s *Operations) ReleaseToolsExecutionDelivery(ctx context.Context, operatio
 }
 
 func (s *Operations) ProgressForDelivery(ctx context.Context, operation *persistence.Operation, stage string, completed int64, total *int64) error {
-	return s.transitionForDelivery(ctx, operation, "running", stage, "", func(o *persistence.Operation) {
+	return s.transitionForDelivery(ctx, operation, "running", stage, "", nil, func(o *persistence.Operation) {
 		o.BytesCompleted, o.BytesTotal = completed, total
 	})
 }
 
-func (s *Operations) FailForDelivery(ctx context.Context, operation *persistence.Operation, stage, safe string) error {
+func (s *Operations) FailForDelivery(ctx context.Context, operation *persistence.Operation, stage, safe string, facts deliverydiagnostic.Facts) error {
 	if safe == "" {
 		return fmt.Errorf("operation failures require a safe error")
 	}
-	return s.transitionForDelivery(ctx, operation, "failed", stage, safe, nil)
+	return s.transitionForDelivery(ctx, operation, "failed", stage, safe, &facts, nil)
 }
 
 func (s *Operations) SucceedForDelivery(ctx context.Context, operation *persistence.Operation, stage string) error {
-	return s.transitionForDelivery(ctx, operation, "succeeded", stage, "", nil)
+	return s.transitionForDelivery(ctx, operation, "succeeded", stage, "", nil, nil)
 }
 
 // Provider delivery transitions are fenced by the claim's monotonically
 // increasing execution epoch in addition to the durable attempt and job.
 func (s *Operations) RunningForProviderDelivery(ctx context.Context, operation *persistence.Operation, epoch int64, stage string) error {
-	return s.transitionForProviderDelivery(ctx, operation, epoch, "running", stage, "")
+	return s.transitionForProviderDelivery(ctx, operation, epoch, "running", stage, false)
 }
 
-func (s *Operations) FailForProviderDelivery(ctx context.Context, operation *persistence.Operation, epoch int64, stage, safe string) error {
-	if safe == "" {
-		return fmt.Errorf("operation failures require a safe error")
+func (s *Operations) FailForProviderDelivery(ctx context.Context, expected *persistence.Operation, epoch int64, stage, safe string, outcome deliverydiagnostic.Outcome) error {
+	fence, transition, err := s.providerFailureTransition(expected, epoch, stage, safe)
+	if err != nil {
+		return err
 	}
-	return s.transitionForProviderDelivery(ctx, operation, epoch, "failed", stage, safe)
+	repository, ok := s.repository.(providerFailureTransitionRepository)
+	if !ok {
+		return fmt.Errorf("provider failure delivery fencing is unavailable")
+	}
+	outcome = providerFailureOutcome(ctx, outcome)
+	changed, err := repository.FailProviderOperationForDelivery(ctx, fence, s.river, outcome, transition)
+	return s.finishProviderFailure(ctx, fence.OperationID, outcome, changed, err)
 }
 
-func (s *Operations) failForProviderDeliveryWithLookupIssue(ctx context.Context, expected *persistence.Operation, epoch int64, stage, safe string, ticket persistence.ProviderRefreshTicket, issue persistence.MusicBrainzLookupIssue) error {
-	if expected == nil || expected.RiverJobID == nil || epoch < 1 {
-		return fmt.Errorf("provider operation delivery identity is unavailable")
-	}
-	if safe == "" {
-		return fmt.Errorf("operation failures require a safe error")
+func (s *Operations) failForProviderDeliveryWithLookupIssue(ctx context.Context, expected *persistence.Operation, epoch int64, stage, safe string, ticket persistence.ProviderRefreshTicket, issue persistence.MusicBrainzLookupIssue, outcome deliverydiagnostic.Outcome) error {
+	fence, transition, err := s.providerFailureTransition(expected, epoch, stage, safe)
+	if err != nil {
+		return err
 	}
 	repository, ok := s.repository.(providerLookupIssueTransitionRepository)
 	if !ok {
 		return fmt.Errorf("provider lookup issue delivery fencing is unavailable")
 	}
+	outcome = providerFailureOutcome(ctx, outcome)
+	changed, err := repository.FailProviderOperationWithMusicBrainzLookupIssue(ctx, fence, s.river, ticket, issue, outcome, transition)
+	return s.finishProviderFailure(ctx, fence.OperationID, outcome, changed, err)
+}
+
+func (s *Operations) providerFailureTransition(expected *persistence.Operation, epoch int64, stage, safe string) (persistence.ProviderDeliveryFence, func(*persistence.Operation) error, error) {
+	if expected == nil || expected.RiverJobID == nil || epoch < 1 {
+		return persistence.ProviderDeliveryFence{}, nil, fmt.Errorf("provider operation delivery identity is unavailable")
+	}
+	if safe == "" {
+		return persistence.ProviderDeliveryFence{}, nil, fmt.Errorf("operation failures require a safe error")
+	}
+	fence := persistence.ProviderDeliveryFence{OperationID: expected.ID, Attempt: expected.Attempt, RiverJobID: *expected.RiverJobID, ExecutionEpoch: epoch}
 	now := s.now()
-	changed, err := repository.FailProviderOperationWithMusicBrainzLookupIssue(ctx, expected.ID, expected.Attempt, *expected.RiverJobID, epoch, s.river, ticket, issue, func(operation *persistence.Operation) error {
+	return fence, func(operation *persistence.Operation) error {
 		if operation.State == "succeeded" || operation.State == "failed" {
 			return fmt.Errorf("operation is already final")
 		}
 		operation.State, operation.Stage = "failed", stage
 		operation.SafeError, operation.FinishedAt = &safe, &now
 		return nil
-	})
+	}, nil
+}
+
+func (s *Operations) finishProviderFailure(ctx context.Context, id uuid.UUID, outcome deliverydiagnostic.Outcome, changed bool, err error) error {
 	if err != nil {
 		return err
 	}
 	if !changed {
 		return fmt.Errorf("provider operation delivery is no longer current")
 	}
-	s.notify(expected.ID)
+	s.notify(id)
+	if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok && stamp.Valid() {
+		deliverydiagnostic.ReportCommittedFailure(ctx, outcome)
+	} else {
+		deliverydiagnostic.ReportFailure(ctx, outcome)
+	}
 	return nil
 }
 
 func (s *Operations) SucceedForProviderDelivery(ctx context.Context, operation *persistence.Operation, epoch int64, stage string) error {
-	return s.transitionForProviderDelivery(ctx, operation, epoch, "succeeded", stage, "")
-}
-
-func (s *Operations) transitionForProviderDelivery(ctx context.Context, expected *persistence.Operation, epoch int64, state, stage, safe string) error {
-	return s.transitionForProviderDeliveryChecked(ctx, expected, epoch, state, stage, safe, false)
+	return s.transitionForProviderDelivery(ctx, operation, epoch, "succeeded", stage, false)
 }
 
 func (s *Operations) succeedLibraryRecordingReplay(ctx context.Context, operation *persistence.Operation, epoch int64, stage string) error {
-	return s.transitionForProviderDeliveryChecked(ctx, operation, epoch, "succeeded", stage, "", true)
+	return s.transitionForProviderDelivery(ctx, operation, epoch, "succeeded", stage, true)
 }
 
-func (s *Operations) transitionForProviderDeliveryChecked(ctx context.Context, expected *persistence.Operation, epoch int64, state, stage, safe string, libraryReplay bool) error {
+func (s *Operations) transitionForProviderDelivery(ctx context.Context, expected *persistence.Operation, epoch int64, state, stage string, libraryReplay bool) error {
 	if expected == nil || expected.RiverJobID == nil || epoch < 1 {
 		return fmt.Errorf("provider operation delivery identity is unavailable")
 	}
@@ -484,10 +511,6 @@ func (s *Operations) transitionForProviderDeliveryChecked(ctx context.Context, e
 		operation.State, operation.Stage = state, stage
 		if state == "running" && operation.StartedAt == nil {
 			operation.StartedAt = &now
-		}
-		if state == "failed" {
-			operation.SafeError = &safe
-			operation.FinishedAt = &now
 		}
 		if state == "succeeded" {
 			operation.FinishedAt = &now
@@ -517,7 +540,7 @@ func (s *Operations) transitionForProviderDeliveryChecked(ctx context.Context, e
 	return nil
 }
 
-func (s *Operations) transitionForDelivery(ctx context.Context, expected *persistence.Operation, state, stage, safe string, modify func(*persistence.Operation)) error {
+func (s *Operations) transitionForDelivery(ctx context.Context, expected *persistence.Operation, state, stage, safe string, facts *deliverydiagnostic.Facts, modify func(*persistence.Operation)) error {
 	if expected == nil || expected.RiverJobID == nil {
 		return fmt.Errorf("operation delivery identity is unavailable")
 	}
@@ -526,7 +549,7 @@ func (s *Operations) transitionForDelivery(ctx context.Context, expected *persis
 		return fmt.Errorf("operation delivery fencing is unavailable")
 	}
 	now := s.now()
-	changed, err := repository.TransitionOperationForDelivery(ctx, expected.ID, expected.Attempt, *expected.RiverJobID, func(operation *persistence.Operation) error {
+	transition := func(operation *persistence.Operation) error {
 		if operation.State == "succeeded" || operation.State == "failed" {
 			return fmt.Errorf("operation is already final")
 		}
@@ -542,12 +565,28 @@ func (s *Operations) transitionForDelivery(ctx context.Context, expected *persis
 			modify(operation)
 		}
 		return nil
-	})
+	}
+	var changed, diagnosticCommitted bool
+	var err error
+	if _, stamped := deliverydiagnostic.ExecutionStampFromContext(ctx); stamped && facts != nil {
+		diagnosticRepository, ok := repository.(interface {
+			FailOperationForDeliveryWithDiagnostic(context.Context, uuid.UUID, int, int64, deliverydiagnostic.Facts, func(*persistence.Operation) error) (bool, bool, error)
+		})
+		if !ok {
+			return fmt.Errorf("terminal operation diagnostic settlement is unavailable")
+		}
+		changed, diagnosticCommitted, err = diagnosticRepository.FailOperationForDeliveryWithDiagnostic(ctx, expected.ID, expected.Attempt, *expected.RiverJobID, *facts, transition)
+	} else {
+		changed, err = repository.TransitionOperationForDelivery(ctx, expected.ID, expected.Attempt, *expected.RiverJobID, transition)
+	}
 	if err != nil {
 		return err
 	}
 	if !changed {
 		return fmt.Errorf("operation delivery is no longer current")
+	}
+	if diagnosticCommitted {
+		deliverydiagnostic.ReportCommittedFailure(ctx, *facts)
 	}
 	s.notify(expected.ID)
 	return nil

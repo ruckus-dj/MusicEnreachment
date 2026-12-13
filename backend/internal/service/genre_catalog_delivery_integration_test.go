@@ -4,15 +4,19 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -71,5 +75,100 @@ func TestGenreCatalogStopsObsoleteTraversalBeforeNextHTTP(t *testing.T) {
 	state, err = repository.State(ctx)
 	if err != nil || string(state.Items) != `["accepted"]` || requests.Load() != 1 {
 		t.Fatalf("cached catalog=%s requests=%d error=%v", state.Items, requests.Load(), err)
+	}
+}
+
+func TestGenreCatalogCommitsFailureDiagnosticOnlyForExactDelivery(t *testing.T) {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	operations := persistence.NewSetupManagerRepository(db)
+	repository := persistence.NewGenreCatalogRepository(db, operations)
+	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.EnqueueRefresh(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+	state, err := repository.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := state.RefreshRequest
+	attemptedAt := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := db.DB.ExecContext(ctx, `UPDATE river_job SET state='running', queue=$1, attempt=1, attempted_at=$2 WHERE id=$3`,
+		persistence.MusicBrainzFetchQueue, attemptedAt, request.JobID); err != nil {
+		t.Fatal(err)
+	}
+	catalog := NewGenreCatalogService(repository, registry, NewProviderFactory(registry, nil, nil, server.Client(), nil))
+
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: request.JobID, Attempt: 1, AttemptedAt: attemptedAt.Add(-time.Second)}
+	staleCtx, staleOutcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(ctx, stamp))
+	if err := catalog.RefreshDelivery(staleCtx, request.OperationID, request.JobID); !errors.Is(err, musicbrainz.ErrEmptyResponse) {
+		t.Fatalf("stale delivery did not return the original failure: %v", err)
+	}
+	if _, reported := staleOutcome(); reported {
+		t.Fatal("rolled-back failure was reported")
+	}
+	operation, err := operations.GetOperation(ctx, request.OperationID)
+	if err != nil || operation.State != "running" {
+		t.Fatalf("operation after stale delivery = %+v, err=%v", operation, err)
+	}
+	state, err = repository.State(ctx)
+	if err != nil || state.RefreshRequest.Status != "running" || state.LastError != nil {
+		t.Fatalf("catalog after stale delivery = %+v, err=%v", state, err)
+	}
+
+	stamp.AttemptedAt = attemptedAt
+	currentCtx, currentOutcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(ctx, stamp))
+	if err := catalog.RefreshDelivery(currentCtx, request.OperationID, request.JobID); !errors.Is(err, musicbrainz.ErrEmptyResponse) {
+		t.Fatalf("current delivery did not return the original failure: %v", err)
+	}
+	facts, reported := currentOutcome()
+	if !reported || !deliverydiagnostic.FailureWasPersisted(currentCtx) || facts.Reason != "empty_response" || facts.Impact != deliverydiagnostic.ImpactFailed {
+		t.Fatalf("committed outcome = %+v, reported=%v", facts, reported)
+	}
+	var persisted []byte
+	if err := db.DB.QueryRowContext(ctx, `SELECT facts FROM operation_delivery_diagnostic
+		WHERE operation_id=$1 AND operation_attempt=1 AND river_job_id=$2 AND river_attempt=1 AND river_attempted_at=$3
+			AND business_failed AND terminal_failure`, request.OperationID, request.JobID, attemptedAt).Scan(&persisted); err != nil {
+		t.Fatalf("read exact terminal diagnostic: %v", err)
+	}
+	var persistedFacts deliverydiagnostic.Facts
+	if err := json.Unmarshal(persisted, &persistedFacts); err != nil || persistedFacts != facts {
+		t.Fatalf("persisted outcome = %+v, want %+v, err=%v", persistedFacts, facts, err)
+	}
+	operation, err = operations.GetOperation(ctx, request.OperationID)
+	if err != nil || operation.State != "failed" {
+		t.Fatalf("operation after current delivery = %+v, err=%v", operation, err)
+	}
+	state, err = repository.State(ctx)
+	if err != nil || state.RefreshRequest.Status != "finished" || state.LastError == nil {
+		t.Fatalf("catalog after current delivery = %+v, err=%v", state, err)
+	}
+
+	stamp.Attempt++
+	stamp.AttemptedAt = attemptedAt.Add(time.Second)
+	if _, err := db.DB.ExecContext(ctx, `UPDATE river_job SET attempt=$1, attempted_at=$2 WHERE id=$3`,
+		stamp.Attempt, stamp.AttemptedAt, request.JobID); err != nil {
+		t.Fatal(err)
+	}
+	retryCtx, retryOutcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(ctx, stamp))
+	if err := catalog.RefreshDelivery(retryCtx, request.OperationID, request.JobID); err != nil {
+		t.Fatalf("retry was not a no-op: %v", err)
+	}
+	if _, reported := retryOutcome(); reported || requests.Load() != 2 {
+		t.Fatalf("retry reported=%v, total HTTP requests=%d", reported, requests.Load())
 	}
 }

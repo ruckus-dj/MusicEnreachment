@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -20,6 +21,7 @@ func (repository *SetupManagerRepository) FailLibraryDeletionDelivery(
 	ctx context.Context,
 	guard LibraryDeletionDeliveryGuard,
 	safeError string,
+	facts deliverydiagnostic.Facts,
 ) (bool, error) {
 	if err := validateLibraryDeletionDeliveryGuard(guard); err != nil {
 		return false, err
@@ -79,6 +81,10 @@ func (repository *SetupManagerRepository) FailLibraryDeletionDelivery(
 			return fmt.Errorf("fail library deletion delivery: fail operation: %w", err)
 		}
 		if err := requireRowsAffected(operationResult, 1, "fail library deletion operation"); err != nil {
+			return err
+		}
+		owner := OperationDiagnosticOwner{OperationID: guard.OperationID, OperationAttempt: guard.ApplicationAttempt}
+		if _, err := writeTerminalOperationDiagnosticTx(ctx, tx.Tx, owner, guard.RiverJobID, facts); err != nil {
 			return err
 		}
 		failed = true
