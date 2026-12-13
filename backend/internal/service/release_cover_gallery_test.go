@@ -34,13 +34,13 @@ func TestReleaseCoverGalleryStatusProjection(t *testing.T) {
 		},
 	})
 	want := []ReleaseCoverGalleryItem{
-		{ImageID: "8", Status: "available", SavedBytes: 78, TotalBytes: new(int64(78))},
-		{ImageID: "9", Status: "pending", SavedBytes: 56, TotalBytes: new(int64(78)), Reason: "claim_expired"},
-		{ImageID: "10", Status: "pending"},
-		{ImageID: "11", Status: "exhausted", Reason: "request_limit", ExhaustedEpoch: "9007199254740993"},
-		{ImageID: "12", Status: "exhausted", Reason: "no_progress_limit", ExhaustedEpoch: "8"},
-		{ImageID: "13", Status: "exhausted", ExhaustedEpoch: "9"},
-		{ImageID: "14", Status: "exhausted", Reason: "request_limit"},
+		{ImageID: "8", Status: "available", SavedBytes: 78, TotalBytes: new(int64(78)), MaxRequests: 30},
+		{ImageID: "9", Status: "pending", SavedBytes: 56, TotalBytes: new(int64(78)), Reason: "claim_expired", MaxRequests: 30},
+		{ImageID: "10", Status: "pending", MaxRequests: 30},
+		{ImageID: "11", Status: "exhausted", Reason: "request_limit", ExhaustedEpoch: "9007199254740993", MaxRequests: 30},
+		{ImageID: "12", Status: "exhausted", Reason: "no_progress_limit", ExhaustedEpoch: "8", MaxRequests: 30},
+		{ImageID: "13", Status: "exhausted", ExhaustedEpoch: "9", MaxRequests: 30},
+		{ImageID: "14", Status: "exhausted", Reason: "request_limit", MaxRequests: 30},
 	}
 	if !reflect.DeepEqual(got.Items, want) {
 		t.Fatalf("items = %+v, want %+v", got.Items, want)
@@ -54,7 +54,7 @@ func TestReleaseCoverGalleryStatusNoFalseRetry(t *testing.T) {
 			{ImageID: "1", State: "exhausted", Reason: new("no_progress_limit"), ExhaustedEpoch: new(int64(6))},
 		},
 	})
-	want := ReleaseCoverGalleryItem{ImageID: "1", Status: "exhausted", Reason: "no_progress_limit"}
+	want := ReleaseCoverGalleryItem{ImageID: "1", Status: "exhausted", Reason: "no_progress_limit", MaxRequests: 30}
 	if got.Items[0] != want {
 		t.Fatalf("ineligible item = %+v, want %+v", got.Items[0], want)
 	}

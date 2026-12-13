@@ -71,6 +71,7 @@ func TestEmbeddedMigrationInventoryHasUniquePrefixesAndUpDownPairs(t *testing.T)
 		"20261213001200": "cover_art_original_request_progress",
 		"20261213001300": "cover_art_archive_resume_generation",
 		"20261213001400": "release_artwork_continuation",
+		"20261213001500": "cover_art_original_last_failure",
 	}
 	if len(pairs) != len(expected) {
 		t.Fatalf("found %d embedded migrations; want %d", len(pairs), len(expected))

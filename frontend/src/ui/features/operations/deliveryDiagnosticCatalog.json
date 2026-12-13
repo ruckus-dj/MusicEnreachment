@@ -258,6 +258,20 @@
         "use_fallback"
       ]
     },
+    "durationMs": {
+      "wireKey": "delivery_duration_ms",
+      "kind": "integer",
+      "minimum": 0,
+      "maximum": 86400000
+    },
+    "durationBasis": {
+      "wireKey": "delivery_duration_basis",
+      "kind": "enum",
+      "values": [
+        "http_exchange",
+        "response_body"
+      ]
+    },
     "cleanup": {
       "wireKey": "delivery_cleanup",
       "kind": "cause",

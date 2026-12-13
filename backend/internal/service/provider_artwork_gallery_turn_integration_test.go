@@ -138,7 +138,7 @@ func TestProviderArtworkGalleryTurnYieldsRejectedRangeAndCompletes(t *testing.T)
 	repo := persistence.NewLibraryRepository(db)
 	edition := uuid.New()
 	mbid := edition.String()
-	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
+	local := seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
 	png := providerArtworkPNG(t, color.RGBA{R: 80, A: 255})
 	prefix := persistence.CoverArtArchiveResume{ImageID: "100", MIME: "image/png", ETag: `"original"`, TotalSizeBytes: int64(len(png)), Data: png[:24]}
 	if err := repo.SaveCoverArtArchiveResume(ctx, mbid, prefix); err != nil {
@@ -180,6 +180,11 @@ func TestProviderArtworkGalleryTurnYieldsRejectedRangeAndCompletes(t *testing.T)
 		t.Fatalf("rejected range did not yield with a persisted retry: %v, %+v", got, wait)
 	}
 	assertArtworkOriginalRequestBudget(t, ctx, db, edition, "100", 1, "pending")
+	view, err := NewReleaseCoverGallery(repo, nil).Read(ctx, local)
+	if err != nil || len(view.Items) != 2 || view.Items[0].LastFailure == nil ||
+		view.Items[0].LastFailure.HTTPStatus == nil || *view.Items[0].LastFailure.HTTPStatus != 416 {
+		t.Fatalf("rejected range did not retain the 416 from its own debit: %+v, %v", view, err)
+	}
 	archive.frontImageID = "100"
 	frontErr := service.EnsureFront(ctx, mbid)
 	notDue, ok := errors.AsType[persistence.CoverArtOriginalRequestNotDueError](frontErr)

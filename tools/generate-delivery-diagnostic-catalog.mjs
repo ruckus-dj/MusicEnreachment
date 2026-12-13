@@ -19,6 +19,8 @@ const fields = {
   impact: { name: "Impact", kind: "enum" },
   retryCondition: { name: "RetryCondition", kind: "enum", prefix: "Retry" },
   nextStep: { name: "NextStep", kind: "enum", prefix: "Next" },
+  durationMs: { name: "DurationMS", kind: "integer", optional: true },
+  durationBasis: { name: "DurationBasis", kind: "enum" },
   cleanup: { name: "Cleanup", kind: "cause" },
 };
 
@@ -54,7 +56,7 @@ export function renderCatalog({ reasons, parameters }) {
     'if facts.Reason != "" && !KnownReason(facts.Reason) { facts.Reason = ReasonUnknown }',
   ];
   const wireKeys = new Set(["delivery_reason"]);
-  for (const [key, { name, kind, prefix = name }] of Object.entries(fields)) {
+  for (const [key, { name, kind, prefix = name, optional = false }] of Object.entries(fields)) {
     const parameter = parameters[key];
     if (parameter?.kind !== kind || typeof parameter.wireKey !== "string" ||
       !parameter.wireKey.startsWith("delivery_") || !code.test(parameter.wireKey) || wireKeys.has(parameter.wireKey)) {
@@ -72,8 +74,10 @@ export function renderCatalog({ reasons, parameters }) {
       const constants = values.map((value) => prefix + goName(value));
       const groups = constants.flatMap((_, index) =>
         index % 4 === 0 ? [constants.slice(index, index + 4).join(", ")] : []);
-      const doc = name === "DatabaseAction"
-        ? "// DatabaseAction identifies a query site without disclosing SQL or inputs.\n" : "";
+      const doc = {
+        DatabaseAction: "// DatabaseAction identifies a query site without disclosing SQL or inputs.\n",
+        DurationBasis: "// DurationBasis names the span of a directly measured elapsed time.\n",
+      }[name] ?? "";
       types.push(`${doc}type ${name} string
 const (
 ${values.map((value, i) => `${constants[i]} ${name} = ${quote(value)}`).join("\n")}
@@ -87,16 +91,16 @@ func (value ${name}) safe() ${name} {
     return ""
   }
 }`);
-      validate.push(`facts.${name} = facts.${name}.safe()`);
+      if (key !== "durationBasis") validate.push(`facts.${name} = facts.${name}.safe()`);
     } else if (kind === "integer") {
       const { minimum, maximum } = parameter;
       if (!Number.isSafeInteger(minimum) || !Number.isSafeInteger(maximum) ||
-        minimum <= 0 || maximum < minimum || maximum > 2147483647) {
+        minimum < (optional ? 0 : 1) || maximum < minimum || maximum > 2147483647) {
         throw new Error(`Invalid integer bounds for ${key}`);
       }
-      type = "int";
+      type = optional ? "*int" : "int";
       types.push(`const (${name}Min = ${minimum}; ${name}Max = ${maximum})`);
-      validate.push(`facts.${name} = safeCode(facts.${name}, ${name}Min, ${name}Max)`);
+      if (!optional) validate.push(`facts.${name} = safeCode(facts.${name}, ${name}Min, ${name}Max)`);
     } else if (kind === "code") {
       // Only a fixed-length ASCII SQLSTATE is supported, never arbitrary text.
       if (parameter.pattern !== "^[0-9A-Z]{5}$") {
@@ -143,6 +147,7 @@ ${facts.join("\n")}
 
 func (facts Facts) safeCause() Facts {
 ${validate.join("\n")}
+facts.DurationMS, facts.DurationBasis = safeDuration(facts.DurationMS, facts.DurationBasis)
 return facts
 }
 

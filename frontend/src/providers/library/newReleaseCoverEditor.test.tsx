@@ -1263,14 +1263,30 @@ it("loads gallery and picker independently and downloads only observed exhausted
       reads.push("gallery");
       await galleryMayFinish.promise;
       if (admitted) await refreshMayFinish.promise;
-      return partialGallery(
-        admitted
-          ? { image_id: "34", status: "pending", saved_bytes: 4096 }
-          : exhaustedImage,
-        { image_id: "35", status: "pending", saved_bytes: 0 },
-        { image_id: "36", status: "available", saved_bytes: 100 },
-        { image_id: "37", status: "exhausted", saved_bytes: 0 },
-      );
+      return HttpResponse.json({
+        release_mbid: editionMBID,
+        status: "partial",
+        items: [
+          admitted
+            ? { image_id: "34", status: "pending", saved_bytes: 4096 }
+            : {
+                ...exhaustedImage,
+                request_count: 7,
+                max_requests: 30,
+                last_failure: {
+                  reason: "http_deadline",
+                  stage: "processing_response",
+                  http_status: 206,
+                  duration_ms: 412,
+                  duration_basis: "response_body",
+                  raw_error: "secret://token@example.com/private",
+                },
+              },
+          { image_id: "35", status: "pending", saved_bytes: 0 },
+          { image_id: "36", status: "available", saved_bytes: 100 },
+          { image_id: "37", status: "exhausted", saved_bytes: 0 },
+        ],
+      });
     }),
     http.post(retryGalleryPath, async ({ request }) => {
       bodies.push(await request.json());
@@ -1297,6 +1313,16 @@ it("loads gallery and picker independently and downloads only observed exhausted
   const retry = await screen.findByRole("button", {
     name: "Download missing artwork",
   });
+  expect(screen.queryByText("Front cover saved.")).toBeNull();
+  expect(
+    screen.getByText(/Download stopped making progress/),
+  ).toHaveTextContent("Request budget used: 7 of 30");
+  expect(screen.getByText("Last download failure")).toBeVisible();
+  expect(screen.getByText("Processing response")).toBeVisible();
+  expect(screen.getByText("206")).toBeVisible();
+  expect(screen.getByText("Response body read duration:")).toBeVisible();
+  expect(screen.getByText("412 ms")).toBeVisible();
+  expect(screen.queryByText(/secret:\/\/token/)).toBeNull();
   retry.focus();
   fireEvent.click(retry);
   fireEvent.click(retry);

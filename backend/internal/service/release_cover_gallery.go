@@ -26,12 +26,15 @@ type ReleaseCoverGalleryStatus struct {
 }
 
 type ReleaseCoverGalleryItem struct {
-	ImageID        string `json:"image_id"`
-	Status         string `json:"status" enum:"available,pending,exhausted"`
-	SavedBytes     int64  `json:"saved_bytes" minimum:"0"`
-	TotalBytes     *int64 `json:"total_bytes,omitempty" minimum:"1"`
-	Reason         string `json:"reason,omitempty" enum:"request_limit,no_progress_limit,claim_expired"`
-	ExhaustedEpoch string `json:"exhausted_epoch,omitempty" pattern:"^[1-9][0-9]{0,18}$"`
+	ImageID        string                               `json:"image_id"`
+	Status         string                               `json:"status" enum:"available,pending,exhausted"`
+	SavedBytes     int64                                `json:"saved_bytes" minimum:"0"`
+	TotalBytes     *int64                               `json:"total_bytes,omitempty" minimum:"1"`
+	Reason         string                               `json:"reason,omitempty" enum:"request_limit,no_progress_limit,claim_expired"`
+	ExhaustedEpoch string                               `json:"exhausted_epoch,omitempty" pattern:"^[1-9][0-9]{0,18}$"`
+	RequestCount   int                                  `json:"request_count" minimum:"0" maximum:"30"`
+	MaxRequests    int                                  `json:"max_requests" minimum:"30" maximum:"30"`
+	LastFailure    *persistence.CoverArtOriginalFailure `json:"last_failure,omitempty"`
 }
 
 type ReleaseCoverGalleryTarget struct {
@@ -77,6 +80,10 @@ func releaseCoverGalleryStatus(snapshot persistence.ReleaseArtworkGallery) Relea
 	for _, row := range snapshot.Images {
 		item := ReleaseCoverGalleryItem{
 			ImageID: row.ImageID, Status: row.State, SavedBytes: row.SavedBytes, TotalBytes: row.TotalBytes,
+			RequestCount: row.RequestCount, MaxRequests: persistence.CoverArtOriginalMaxRequests,
+		}
+		if row.State != "available" && row.LastFailure != nil {
+			item.LastFailure = row.LastFailure.Safe()
 		}
 		if row.State == "exhausted" && snapshot.CanRetry && row.ExhaustedEpoch != nil {
 			// A saturated bigint cannot be incremented to begin a new epoch.

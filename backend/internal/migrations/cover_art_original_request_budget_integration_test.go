@@ -57,7 +57,7 @@ func TestCoverArtOriginalRequestBudgetMigrationGuardsRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{coverArtOriginalRequestBudgetMigration, coverArtOriginalRequestProgressMigration, coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration}, "rolled back migrations")
+	assertMigrationGroup(t, group, []string{coverArtOriginalRequestBudgetMigration, coverArtOriginalRequestProgressMigration, coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration}, "rolled back migrations")
 }
 
 func TestCoverArtOriginalRequestProgressMigrationBackfillsOnlyEvidence(t *testing.T) {

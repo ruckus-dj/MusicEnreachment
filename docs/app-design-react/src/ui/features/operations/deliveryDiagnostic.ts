@@ -2,6 +2,7 @@ import type { Locale } from "../../i18n/types";
 import catalog from "./deliveryDiagnosticCatalog.json";
 import {
   deliveryDiagnosticCopy,
+  deliveryDurationLabels,
   deliveryFactLabels,
 } from "./deliveryDiagnosticCopy";
 
@@ -15,6 +16,8 @@ interface DeliveryDiagnosticContext {
   impact?: string;
   retryCondition?: string;
   nextStep?: string;
+  durationMs?: number;
+  durationBasis?: string;
 }
 
 export interface DeliveryFailureCause extends DeliveryDiagnosticContext {
@@ -48,7 +51,7 @@ export interface FormattedDeliveryDiagnostic {
 
 const unknownReason = "reason_unknown";
 const reasons: Record<string, Record<Locale, string>> = catalog.reasons;
-const { httpStatus, sqlState, osCode } = catalog.parameters;
+const { httpStatus, sqlState, osCode, durationMs } = catalog.parameters;
 const sqlStatePattern = new RegExp(sqlState.pattern);
 const referencePattern = new RegExp(catalog.reference.pattern);
 
@@ -127,11 +130,55 @@ function formatCause(
   ) {
     facts.push({ label: "SQLSTATE", value: diagnostic.sqlState });
   }
+  const duration = boundedInteger(
+    diagnostic?.durationMs,
+    durationMs.minimum,
+    durationMs.maximum,
+  );
+  const basis = diagnostic?.durationBasis;
+  if (
+    duration !== undefined &&
+    typeof basis === "string" &&
+    Object.hasOwn(deliveryDurationLabels, basis)
+  ) {
+    facts.push({
+      label:
+        deliveryDurationLabels[basis as keyof typeof deliveryDurationLabels][
+          locale
+        ],
+      value: new Intl.NumberFormat(locale, {
+        style: "unit",
+        unit: "millisecond",
+      }).format(duration),
+    });
+  }
   return {
     label,
     facts,
     exactPermissionFailure,
     unknown: reason === unknownReason,
+  };
+}
+
+/** A gallery item has no operation-level fallback reason or guidance. */
+export function formatRecordedFailure(
+  failure: Pick<
+    DeliveryFailureCause,
+    "reason" | "stage" | "httpStatus" | "durationMs" | "durationBasis"
+  >,
+  locale: Locale,
+) {
+  const { reason, stage, httpStatus, durationMs, durationBasis } = failure;
+  const { unknown, facts } = formatCause(
+    reason,
+    httpStatus,
+    { stage, durationMs, durationBasis },
+    locale,
+    undefined,
+  );
+  return {
+    reason: !unknown && reason ? reasons[reason][locale] : undefined,
+    facts,
   };
 }
 

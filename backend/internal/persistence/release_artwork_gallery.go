@@ -42,6 +42,13 @@ type ReleaseArtworkGalleryImage struct {
 	TotalBytes     *int64
 	Reason         *string
 	ExhaustedEpoch *int64
+	RequestCount   int
+	LastFailure    *CoverArtOriginalFailure `bun:"-"`
+}
+
+type releaseArtworkGalleryRow struct {
+	ReleaseArtworkGalleryImage `bun:"embed:"`
+	Failure                    CoverArtOriginalFailure `bun:"embed:last_failure_"`
 }
 
 // Unlike legacy consumers, explicit gallery actions accept only a canonical
@@ -73,6 +80,7 @@ func (repository *LibraryRepository) ReadReleaseArtworkGallery(ctx context.Conte
 			WHERE release_mbid=? AND gallery_listed_at IS NOT NULL)`, mbid).Scan(ctx, &listed); err != nil || !listed {
 			return err
 		}
+		var rows []releaseArtworkGalleryRow
 		if err := tx.NewRaw(`SELECT i.image_id,
 				CASE WHEN i.data IS NOT NULL THEN 'available'
 					WHEN b.state='exhausted' THEN 'exhausted' ELSE 'pending' END AS state,
@@ -80,9 +88,19 @@ func (repository *LibraryRepository) ReadReleaseArtworkGallery(ctx context.Conte
 				COALESCE(i.size_bytes, resume.total_size_bytes) AS total_bytes,
 				CASE WHEN i.data IS NULL AND b.reason IN ('request_limit','no_progress_limit','claim_expired')
 					THEN b.reason END AS reason,
-				CASE WHEN i.data IS NULL AND b.state='exhausted' THEN b.epoch END AS exhausted_epoch
+				CASE WHEN i.data IS NULL AND b.state='exhausted' THEN b.epoch END AS exhausted_epoch,
+				COALESCE(b.request_count, 0) AS request_count,
+				COALESCE(failure.last_failure_reason, '') AS last_failure_reason,
+				COALESCE(failure.last_failure_stage, '') AS last_failure_stage,
+				failure.last_failure_http_status, failure.last_failure_duration_ms,
+				COALESCE(failure.last_failure_duration_basis, '') AS last_failure_duration_basis
 			FROM cover_art_archive_image i
 			LEFT JOIN cover_art_original_request_budget b ON b.release_mbid=i.release_mbid AND b.original_id=i.image_id
+			LEFT JOIN LATERAL (
+				SELECT b.last_failure_reason, b.last_failure_stage, b.last_failure_http_status,
+					b.last_failure_duration_ms, b.last_failure_duration_basis
+				WHERE i.data IS NULL AND b.claim_expires_at IS NULL
+			) failure ON true
 			LEFT JOIN LATERAL (
 				SELECT octet_length(p.data) AS saved_bytes, p.total_size_bytes
 				FROM cover_art_archive_resume p
@@ -93,12 +111,15 @@ func (repository *LibraryRepository) ReadReleaseArtworkGallery(ctx context.Conte
 				ORDER BY saved_bytes DESC, p.updated_at DESC, p.mime LIMIT 1
 			) resume ON i.data IS NULL
 			WHERE i.release_mbid=? AND i.listed
-			ORDER BY i.position, i.image_id`, int64(CoverArtArchiveResumeTTL/time.Second), mbid).Scan(ctx, &gallery.Images); err != nil {
+			ORDER BY i.position, i.image_id`, int64(CoverArtArchiveResumeTTL/time.Second), mbid).Scan(ctx, &rows); err != nil {
 			return err
 		}
 		available, exhausted := 0, 0
 		retryable := false
-		for _, image := range gallery.Images {
+		for _, row := range rows {
+			image := row.ReleaseArtworkGalleryImage
+			image.LastFailure = row.Failure.Safe()
+			gallery.Images = append(gallery.Images, image)
 			switch image.State {
 			case "available":
 				available++
@@ -206,7 +227,9 @@ func (repository *LibraryRepository) RetryReleaseArtworkGallery(ctx context.Cont
 		if err := tx.NewRaw(`WITH reset AS (
 			UPDATE cover_art_original_request_budget b
 			SET epoch=b.epoch+1, request_count=0, no_progress_streak=0, retry_at=NULL,
-				reason=NULL, state='pending', claim_token=NULL, claim_expires_at=NULL
+				reason=NULL, state='pending', claim_token=NULL, claim_expires_at=NULL,
+				last_failure_reason=NULL, last_failure_stage=NULL, last_failure_http_status=NULL,
+				last_failure_duration_ms=NULL, last_failure_duration_basis=NULL
 			FROM jsonb_to_recordset(?::jsonb) AS target(image_id text, epoch bigint)
 			JOIN cover_art_archive_image i ON i.release_mbid=? AND i.image_id=target.image_id
 			WHERE b.release_mbid=i.release_mbid AND b.original_id=i.image_id

@@ -1,7 +1,10 @@
 import { expect, it } from "vitest";
 import { formatDeliveryDiagnostic } from "./deliveryDiagnostic";
 import catalog from "./deliveryDiagnosticCatalog.json";
-import { deliveryFactLabels } from "./deliveryDiagnosticCopy";
+import {
+  deliveryDurationLabels,
+  deliveryFactLabels,
+} from "./deliveryDiagnosticCopy";
 import { presentOperationRow } from "./operationsRowPresentation";
 
 const referenceId = "d1_124f6ad549cb1a87488ebcfae58b7030";
@@ -15,6 +18,9 @@ const diagnostic = {
 };
 
 it("localizes every supported diagnostic context value", () => {
+  expect(Object.keys(deliveryDurationLabels).sort()).toEqual(
+    [...catalog.parameters.durationBasis.values].sort(),
+  );
   for (const key of Object.keys(
     deliveryFactLabels,
   ) as (keyof typeof deliveryFactLabels)[]) {
@@ -192,4 +198,72 @@ it("does not echo unrecognized context or recurse into cleanup of cleanup", () =
     cleanup: { label: "Another task is changing the same data", facts: [] },
   });
   expect(JSON.stringify(presentation)).not.toMatch(/502|private|__proto__/);
+});
+
+it.each([
+  {
+    locale: "en",
+    exchange: "HTTP exchange duration",
+    body: "Response body read duration",
+    unit: "ms",
+  },
+  {
+    locale: "ru",
+    exchange: "Длительность HTTP-обмена",
+    body: "Длительность чтения тела ответа",
+    unit: "мс",
+  },
+] as const)("shows only measured spans in $locale", ({
+  locale,
+  exchange,
+  body,
+  unit,
+}) => {
+  const secret = "https://private.example/caa?signature=never-display";
+  const presentation = formatDeliveryDiagnostic(
+    {
+      deliveryReason: "http_status",
+      deliveryHTTPStatus: 503,
+      deliveryDiagnostic: {
+        durationMs: 412,
+        durationBasis: "http_exchange",
+        cleanup: { durationMs: 91, durationBasis: "response_body" },
+      },
+    },
+    locale,
+  );
+  expect(presentation.facts).toContainEqual({
+    label: exchange,
+    value: `412 ${unit}`,
+  });
+  expect(presentation.cleanup?.facts).toEqual([
+    { label: body, value: `91 ${unit}` },
+  ]);
+  // An explicitly measured sub-millisecond span may round down to zero.
+  expect(
+    formatDeliveryDiagnostic(
+      {
+        deliveryDiagnostic: { durationMs: 0, durationBasis: "http_exchange" },
+      },
+      locale,
+    ).facts,
+  ).toEqual([{ label: exchange, value: `0 ${unit}` }]);
+
+  for (const diagnostic of [
+    { durationMs: -1, durationBasis: "http_exchange" },
+    { durationMs: 86_400_001, durationBasis: "response_body" },
+    { durationMs: 412.5, durationBasis: "http_exchange" },
+    { durationMs: 412 },
+    { durationBasis: "response_body" },
+    { durationMs: 0, durationBasis: secret },
+    { durationMs: 412, durationBasis: "__proto__" },
+  ]) {
+    const invalid = formatDeliveryDiagnostic(
+      { deliveryDiagnostic: { ...diagnostic, cleanup: diagnostic } },
+      locale,
+    );
+    expect(invalid.facts).toEqual([]);
+    expect(invalid.cleanup).toBeUndefined();
+    expect(JSON.stringify(invalid)).not.toContain(secret);
+  }
 });

@@ -1,6 +1,10 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
+import {
+  type DeliveryFailureCause,
+  formatRecordedFailure,
+} from "../operations/deliveryDiagnostic";
 import {
   releaseControlAlertClass,
   releaseControlButtonClass,
@@ -32,9 +36,34 @@ export type ReleaseCoverCandidatesModel = {
   /** Candidate staged as the pending cover, when known. */
   stagedId?: string;
   disabled?: boolean;
+  gallery?: ReleaseCoverGalleryModel;
+  editionKey?: string;
   onReveal: () => void;
   onRetry: () => void;
   onSelect: (id: string) => void;
+};
+
+type ReleaseCoverGalleryModel = {
+  status: "loading" | "unlisted" | "empty" | "pending" | "partial" | "complete";
+  missing: readonly {
+    id: string;
+    number: number;
+    status: "pending" | "exhausted";
+    savedBytes: number;
+    totalBytes?: number;
+    reason?: string;
+    requestCount?: number;
+    maxRequests?: number;
+    lastFailure?: Pick<
+      DeliveryFailureCause,
+      "reason" | "stage" | "httpStatus" | "durationMs" | "durationBasis"
+    >;
+  }[];
+  readFailed?: boolean;
+  retryStatus?: "submitting" | "accepted" | "unchanged" | "error";
+  retryBusy?: boolean;
+  acceptedCount?: number;
+  onRetryMissing?: () => void;
 };
 
 export type ReleaseCoverEditorViewProps = {
@@ -77,6 +106,7 @@ const secondaryButtonClass =
   "min-h-9 cursor-pointer rounded-[var(--control-radius)] border border-[var(--line)] bg-[var(--surface)] px-3 text-sm font-medium text-[var(--ink)] hover:border-[var(--control)] hover:bg-[var(--raised)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2 pointer-coarse:min-h-10";
 const primaryButtonClass =
   "min-h-9 cursor-pointer rounded-[var(--control-radius)] border border-transparent bg-[var(--button)] px-3 text-sm font-medium text-[var(--button-text)] hover:bg-[var(--button-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2 pointer-coarse:min-h-10 disabled:cursor-not-allowed disabled:border-[var(--line)] disabled:bg-[var(--raised)] disabled:text-[var(--muted)]";
+const galleryButtonClass = `${secondaryButtonClass} justify-self-start disabled:cursor-not-allowed disabled:border-[var(--line)] disabled:bg-[var(--raised)] disabled:text-[var(--muted)]`;
 
 function candidateTypeLabel(type: string, text: CoverEditorCopy): string {
   const key = candidateTypeCopyKeys[type.trim().toLocaleLowerCase()];
@@ -123,7 +153,16 @@ function CoverCandidateList({
   const text = releaseCoverEditorCopy[locale];
   if (candidates.status === "idle" || candidates.status === "loading")
     return <p role="status">{text.candidatesLoading}</p>;
-  if (candidates.status === "pending")
+  if (candidates.status === "pending") {
+    if (
+      !candidates.gallery?.readFailed &&
+      (candidates.gallery?.status === "empty" ||
+        (candidates.gallery?.status === "partial" &&
+          candidates.gallery.missing.every(
+            (item) => item.status === "exhausted",
+          )))
+    )
+      return null;
     return (
       <div className="grid justify-items-start gap-2">
         <p role="status">{text.candidatesPending}</p>
@@ -136,6 +175,7 @@ function CoverCandidateList({
         </button>
       </div>
     );
+  }
   if (candidates.status === "error")
     return (
       <div className="grid justify-items-start gap-2">
@@ -152,7 +192,9 @@ function CoverCandidateList({
       </div>
     );
   if (!candidates.items.length)
-    return <p className="text-[var(--muted)]">{text.candidatesEmpty}</p>;
+    return candidates.gallery ? null : (
+      <p className="text-[var(--muted)]">{text.candidatesEmpty}</p>
+    );
   return (
     <ul
       className="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,220px),1fr))] gap-3 p-0"
@@ -222,6 +264,230 @@ function CoverCandidateList({
       })}
     </ul>
   );
+}
+
+function CoverGalleryStatus({
+  gallery,
+  locale,
+  onRefresh,
+}: {
+  gallery: ReleaseCoverGalleryModel;
+  locale: Locale;
+  onRefresh?: () => void;
+}) {
+  const text = releaseCoverEditorCopy[locale];
+  const statusRef = useRef<HTMLParagraphElement>(null);
+  const number = new Intl.NumberFormat(locale);
+  const bytes = new Intl.NumberFormat(locale, {
+    style: "unit",
+    unit: "byte",
+    unitDisplay: "long",
+  });
+  const status = {
+    loading: gallery.readFailed ? "" : text.galleryLoading,
+    unlisted: text.galleryUnlisted,
+    empty: text.candidatesEmpty,
+    pending: text.galleryIncomplete,
+    partial: text.galleryIncomplete,
+    complete: "",
+  }[gallery.status];
+  const feedback = gallery.retryStatus;
+  const retryMessage = {
+    submitting: text.galleryRetryPending,
+    accepted: text.galleryRetryAccepted.replace(
+      "{count}",
+      number.format(gallery.acceptedCount ?? 0),
+    ),
+    unchanged: text.galleryRetryUnchanged,
+    error: "",
+  }[feedback ?? "error"];
+  return (
+    <>
+      <p
+        ref={statusRef}
+        role="status"
+        tabIndex={-1}
+        className="m-0 text-sm text-[var(--muted)] empty:sr-only focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+      >
+        {retryMessage || status}
+      </p>
+      {retryMessage && status && status !== text.galleryLoading ? (
+        <p className="m-0 text-sm text-[var(--muted)]">{status}</p>
+      ) : null}
+      {gallery.readFailed ? (
+        <p role="alert" className={`m-0 text-sm ${releaseControlAlertClass}`}>
+          {gallery.status === "loading"
+            ? text.galleryReadFailed
+            : text.galleryReadStale}
+        </p>
+      ) : null}
+      {feedback === "error" ? (
+        <p role="alert" className={`m-0 text-sm ${releaseControlAlertClass}`}>
+          {text.galleryRetryFailed}
+        </p>
+      ) : null}
+      {gallery.missing.length ? (
+        <ul className="m-0 grid list-none gap-2 p-0 text-sm">
+          {gallery.missing.map((item) => {
+            const reason =
+              item.reason === "request_limit"
+                ? text.galleryRequestLimit
+                : item.reason === "no_progress_limit"
+                  ? text.galleryNoProgress
+                  : item.reason === "claim_expired"
+                    ? text.galleryClaimExpired
+                    : undefined;
+            const progress =
+              item.totalBytes === undefined
+                ? text.gallerySavedBytes.replace(
+                    "{saved}",
+                    bytes.format(item.savedBytes),
+                  )
+                : text.galleryTotalBytes
+                    .replace("{saved}", number.format(item.savedBytes))
+                    .replace("{total}", bytes.format(item.totalBytes));
+            const requestCount = knownRequestCount(item.requestCount, 0);
+            const maxRequests = knownRequestCount(item.maxRequests);
+            const requestProgress =
+              requestCount !== undefined && maxRequests !== undefined
+                ? text.galleryRequestProgress
+                    .replace("{count}", number.format(requestCount))
+                    .replace("{max}", number.format(maxRequests))
+                : requestCount !== undefined
+                  ? text.galleryRequestsMade.replace(
+                      "{count}",
+                      number.format(requestCount),
+                    )
+                  : maxRequests !== undefined
+                    ? text.galleryMaxRequests.replace(
+                        "{max}",
+                        number.format(maxRequests),
+                      )
+                    : undefined;
+            const facts = galleryFailureFacts(item.lastFailure, locale);
+            return (
+              <li key={item.id} className="grid min-w-0 gap-1">
+                <p className="m-0 flex flex-wrap gap-x-2">
+                  <span className="font-medium">
+                    {text.galleryImage.replace(
+                      "{number}",
+                      number.format(item.number),
+                    )}
+                  </span>
+                  <span className="text-[var(--muted)]">
+                    {[
+                      item.status === "pending"
+                        ? text.galleryPending
+                        : undefined,
+                      reason ??
+                        (item.status === "exhausted"
+                          ? text.galleryExhausted
+                          : undefined),
+                      progress,
+                      requestProgress,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                </p>
+                {facts.length ? (
+                  <div className="grid min-w-0 gap-1 pl-3">
+                    <p className="m-0 font-medium">{text.galleryLastFailure}</p>
+                    <dl className="m-0 grid gap-1 tabular-nums">
+                      {facts.map(({ label, value }) => (
+                        <div key={label} className="flex flex-wrap gap-x-2">
+                          <dt className="text-[var(--muted)]">{label}:</dt>
+                          <dd className="m-0 min-w-0 wrap-anywhere">{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+      {gallery.onRetryMissing ? (
+        <button
+          type="button"
+          className={galleryButtonClass}
+          disabled={gallery.retryBusy}
+          onClick={() => {
+            statusRef.current?.focus({ preventScroll: true });
+            gallery.onRetryMissing?.();
+          }}
+        >
+          {text.galleryRetryMissing}
+        </button>
+      ) : null}
+      {onRefresh &&
+      (gallery.readFailed ||
+        gallery.status === "pending" ||
+        (gallery.status === "partial" &&
+          gallery.missing.some((item) => item.status === "pending"))) ? (
+        <button
+          type="button"
+          className={galleryButtonClass}
+          disabled={gallery.retryBusy}
+          onClick={() => {
+            statusRef.current?.focus({ preventScroll: true });
+            onRefresh();
+          }}
+        >
+          {text.galleryRefresh}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+function knownRequestCount(value: number | undefined, minimum = 1) {
+  return value !== undefined && Number.isSafeInteger(value) && value >= minimum
+    ? value
+    : undefined;
+}
+
+function galleryFailureFacts(
+  failure: ReleaseCoverGalleryModel["missing"][number]["lastFailure"],
+  locale: Locale,
+) {
+  if (!failure) return [];
+  const { reason, stage, httpStatus, durationMs, durationBasis } = failure;
+  const recorded = formatRecordedFailure(
+    {
+      reason:
+        reason === "http_deadline" ||
+        reason === "http_status" ||
+        reason === "network_error" ||
+        reason === "cancelled" ||
+        reason === "invalid_response" ||
+        reason === "deadline_exceeded"
+          ? reason
+          : undefined,
+      stage:
+        stage === "http_request" || stage === "processing_response"
+          ? stage
+          : undefined,
+      httpStatus:
+        typeof httpStatus === "number" &&
+        ((httpStatus >= 200 && httpStatus < 300) || httpStatus >= 400)
+          ? httpStatus
+          : undefined,
+      durationMs,
+      durationBasis,
+    },
+    locale,
+  );
+  const text = releaseCoverEditorCopy[locale];
+  const reasonLabel =
+    reason === "write_error" ? text.galleryWriteError : recorded.reason;
+  return reasonLabel
+    ? [
+        { label: text.galleryFailureReason, value: reasonLabel },
+        ...recorded.facts,
+      ]
+    : recorded.facts;
 }
 
 function CoverPreview({
@@ -296,7 +562,10 @@ export function ReleaseCoverEditorView({
   const text = releaseCoverEditorCopy[locale];
   const descriptionId = useId();
   const availableHeadingId = useId();
-  const revealed = useRef(false);
+  const revealKey = candidates
+    ? (candidates.editionKey ?? releaseId)
+    : undefined;
+  const reveal = useEffectEvent(() => candidates?.onReveal());
   const fileInput = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState<{ releaseId: string; file: File }>();
   const upload = draft?.releaseId === releaseId ? draft.file : undefined;
@@ -313,10 +582,8 @@ export function ReleaseCoverEditorView({
   }
 
   useEffect(() => {
-    if (revealed.current) return;
-    revealed.current = true;
-    candidates?.onReveal();
-  }, [candidates?.onReveal]);
+    if (revealKey !== undefined) reveal();
+  }, [revealKey]);
 
   return (
     <section
@@ -371,6 +638,17 @@ export function ReleaseCoverEditorView({
                 {text.availableCovers}
               </h3>
               <CoverCandidateList candidates={candidates} locale={locale} />
+              {candidates.gallery ? (
+                <CoverGalleryStatus
+                  gallery={candidates.gallery}
+                  locale={locale}
+                  onRefresh={
+                    candidates.status === "loaded"
+                      ? candidates.onRetry
+                      : undefined
+                  }
+                />
+              ) : null}
             </section>
           )}
           <section className="grid min-w-0 justify-items-start gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3">

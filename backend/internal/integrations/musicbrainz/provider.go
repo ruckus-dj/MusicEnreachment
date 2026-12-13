@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	mb "go.uploadedlobster.com/musicbrainzws2"
 	"golang.org/x/time/rate"
 )
@@ -241,13 +242,16 @@ func (p *Provider) callContext(ctx context.Context, kind requestKind) (context.C
 	return context.WithValue(ctx, requestCollectorKey{}, collector), cancel, collector
 }
 
-func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, error) {
+func (p *Provider) LookupArtist(ctx context.Context, id string) (_ LookupResult, failure error) {
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz artist id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestArtistLookup)
 	defer cancel()
 	collector.directLookup = true
+	if durableLookupRetries(ctx) {
+		defer func() { failure = collector.withFailureDuration(ctx, failure) }()
+	}
 	if err := p.lookup(ctx, collector, "artist", id, "genres url-rels"); err != nil {
 		return LookupResult{}, err
 	}
@@ -279,13 +283,16 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, e
 	return LookupResult{Entity: projectEntity(raw, rawBody, string(artist.ID), "", artist.Name, artist.Score), Raw: cloneRaw(rawBody)}, nil
 }
 
-func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, error) {
+func (p *Provider) LookupRelease(ctx context.Context, id string) (_ LookupResult, failure error) {
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz release id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestReleaseLookup)
 	defer cancel()
 	collector.directLookup = true
+	if durableLookupRetries(ctx) {
+		defer func() { failure = collector.withFailureDuration(ctx, failure) }()
+	}
 	if err := p.lookup(ctx, collector, "release", id, "artists artist-credits recordings labels release-groups genres isrcs "+
 		"recording-level-rels work-level-rels work-rels artist-rels url-rels"); err != nil {
 		return LookupResult{}, err
@@ -316,13 +323,16 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	}, nil
 }
 
-func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult, error) {
+func (p *Provider) LookupRecording(ctx context.Context, id string) (_ LookupResult, failure error) {
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz recording id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestRecordingLookup)
 	defer cancel()
 	collector.directLookup = true
+	if durableLookupRetries(ctx) {
+		defer func() { failure = collector.withFailureDuration(ctx, failure) }()
+	}
 	if err := p.lookup(ctx, collector, "recording", id, "artists artist-credits releases genres isrcs work-level-rels work-rels artist-rels"); err != nil {
 		return LookupResult{}, err
 	}
@@ -390,10 +400,13 @@ func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, l
 
 // SearchArtists searches MusicBrainz artists while retaining each provider
 // entity's raw representation for downstream sparse normalization.
-func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limit int) (SearchResult, error) {
+func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limit int) (_ SearchResult, failure error) {
 	ctx, cancel, collector := p.callContext(ctx, requestArtistSearch)
 	defer cancel()
 	collector.mandatoryArtistSearch, _ = ctx.Value(mandatoryArtistSearchDispatchKey{}).(bool)
+	if collector.mandatoryArtistSearch {
+		defer func() { failure = collector.withFailureDuration(ctx, failure) }()
+	}
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
 	}
@@ -892,6 +905,29 @@ func FailureDiagnostic(err error) (code string, status int, safe string) {
 	default:
 		return "", 0, ""
 	}
+}
+
+func (c *responseCollector) withFailureDuration(ctx context.Context, err error) error {
+	// A caller cancellation can supersede an exchange result. Do not attach
+	// that exchange's duration to the replacement failure.
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	code, _, _ := FailureDiagnostic(err)
+	var replacement *EntityReplacementError
+	if code == "" && !errors.As(err, &replacement) {
+		return err
+	}
+	c.mu.Lock()
+	measured, duration := c.wireMeasured, c.wireDuration
+	c.mu.Unlock()
+	if !measured || duration < 0 || duration.Milliseconds() > int64(deliverydiagnostic.DurationMSMax) {
+		return err
+	}
+	ms := int(duration.Milliseconds())
+	return deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
+		DurationMS: &ms, DurationBasis: deliverydiagnostic.DurationBasisHTTPExchange,
+	})
 }
 
 // UnavailableReason returns a safe diagnostic without provider URLs, bodies,

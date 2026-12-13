@@ -30,6 +30,20 @@ func safeCode(code, minCode, maxCode int) int {
 	return code
 }
 
+// A duration and its measurement basis are a single fact. Copy the value so
+// the safe result cannot be changed through the producer's pointer.
+func safeDuration(ms *int, basis DurationBasis) (*int, DurationBasis) {
+	if !validDuration(ms, basis) {
+		return nil, ""
+	}
+	value := *ms
+	return &value, basis
+}
+
+func validDuration(ms *int, basis DurationBasis) bool {
+	return ms != nil && *ms >= DurationMSMin && *ms <= DurationMSMax && basis.safe() != ""
+}
+
 var sqlStatePattern = regexp.MustCompile(SQLStatePattern)
 
 // SafeSQLState accepts only the fixed five-character SQLSTATE format.
@@ -112,6 +126,9 @@ func (facts *Facts) FillMissing(other Facts) {
 	}
 	if facts.NextStep == "" {
 		facts.NextStep = other.NextStep
+	}
+	if !validDuration(facts.DurationMS, facts.DurationBasis) {
+		facts.DurationMS, facts.DurationBasis = safeDuration(other.DurationMS, other.DurationBasis)
 	}
 }
 

@@ -76,6 +76,55 @@ func budgetResponse(req *http.Request, status int, location string) *http.Respon
 	return resp
 }
 
+func TestOriginalRequestDoesNotObserveHeadersAfterContextEnds(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		want error
+	}{
+		{"cancelled", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent := t.Context()
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if test.want == context.DeadlineExceeded {
+					ctx, cancel = context.WithTimeout(parent, time.Second)
+				} else {
+					ctx, cancel = context.WithCancel(parent)
+				}
+				defer cancel()
+				var log originalRequestLog
+				var late *http.Response
+				transport := &originalRequestTransport{
+					originalID: "456",
+					reserve:    log.reserve,
+					base: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if test.want == context.Canceled {
+							cancel()
+						}
+						<-req.Context().Done()
+						late = budgetResponse(req, http.StatusPartialContent, "")
+						return late, nil
+					}),
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, budgetCanonical, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, err := transport.RoundTrip(req)
+				if err != nil || response == nil || response != late || !errors.Is(ctx.Err(), test.want) {
+					t.Fatalf("transport changed behavior: response = %v, error = %v, context = %v", response, err, ctx.Err())
+				}
+				if transport.httpStatus != 0 || transport.pending != log.last || !slices.Equal(log.events, []string{"reserve:456"}) {
+					t.Fatalf("late headers changed claim observation or debit: status = %d, events = %v", transport.httpStatus, log.events)
+				}
+			})
+		})
+	}
+}
+
 func TestOriginalRequestIdentityAndRedirectRefunds(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

@@ -108,6 +108,84 @@ func TestReleaseArtworkGalleryProjectionPostgreSQL(t *testing.T) {
 	}
 }
 
+func TestReleaseArtworkGalleryFailureIsScopedToCurrentClaimAndEpoch(t *testing.T) {
+	t.Parallel()
+	f := newReleaseArtworkContinuationFixture(t)
+	ctx := t.Context()
+	local, _ := f.bindGalleryRelease(f.mbid, true)
+	const id = "11"
+	f.initialize(f.start(f.job()), id)
+	f.exec(`INSERT INTO cover_art_original_request_budget(release_mbid,original_id,request_count)
+		VALUES (?,?,28)`, f.release, id)
+	read := func() ReleaseArtworkGalleryImage {
+		t.Helper()
+		view, err := f.repo.ReadReleaseArtworkGallery(ctx, local)
+		if err != nil || len(view.Images) != 1 {
+			t.Fatalf("read gallery = %+v, %v", view, err)
+		}
+		return view.Images[0]
+	}
+	observed := CoverArtOriginalFailure{Reason: "http_status", Stage: "http_request", HTTPStatus: new(503)}
+	settle := func(token uuid.UUID, wantApplied bool) {
+		t.Helper()
+		applied, err := f.repo.FinishCoverArtOriginalRequestObservedFailure(ctx, f.release, id, token, nil, false, nil, nil, &observed)
+		if err != nil || applied != wantApplied {
+			t.Fatalf("settled observation = %t, %v, want %t", applied, err, wantApplied)
+		}
+	}
+	// Nullable legacy rows do not turn an old charge into a wire observation.
+	if got := read(); got.RequestCount != 28 || got.LastFailure != nil {
+		t.Fatalf("legacy budget = %+v", got)
+	}
+	settle(f.reserve(id), true)
+	if got := read(); got.LastFailure == nil || *got.LastFailure.HTTPStatus != 503 || got.RequestCount != 29 {
+		t.Fatalf("live settlement = %+v", got)
+	}
+	redirect := f.reserve(id)
+	if got := read(); got.LastFailure != nil {
+		t.Fatalf("active claim borrowed an earlier observation: %+v", got)
+	}
+	if err := f.repo.FinishCoverArtOriginalRequest(ctx, f.release, id, redirect, CoverArtOriginalRequestRedirect); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.LastFailure == nil || got.RequestCount != 29 {
+		t.Fatalf("refund altered last consumed debit: %+v", got)
+	}
+	expired := f.reserve(id)
+	f.exec(`UPDATE cover_art_original_request_budget SET claim_expires_at = now()-interval '1 minute'
+		WHERE release_mbid=? AND original_id=?`, f.release, id)
+	settle(expired, false)
+	if got := read(); got.LastFailure != nil {
+		t.Fatalf("expired claim leaked earlier or late observation: %+v", got)
+	}
+	if err := f.repo.ReserveCoverArtOriginalRequest(ctx, f.release, id, uuid.New()); !errors.Is(err, ErrCoverArtOriginalRequestExhausted) {
+		t.Fatalf("ambiguous expiry was not charged: %v", err)
+	}
+	stopped := read()
+	if stopped.LastFailure != nil || stopped.Reason == nil || *stopped.Reason != "request_limit" || stopped.RequestCount != 30 {
+		t.Fatalf("expiry fabricated a failure or changed the stop reason: %+v", stopped)
+	}
+	accepted, err := f.repo.RetryReleaseArtworkGallery(ctx, f.client, local, f.mbid, []ReleaseArtworkRetryTarget{{id, 1}})
+	if err != nil || !slices.Equal(accepted, []ReleaseArtworkRetryTarget{{id, 2}}) {
+		t.Fatalf("retry admission = %+v, %v", accepted, err)
+	}
+	settle(expired, false)
+	if got := read(); got.LastFailure != nil || got.RequestCount != 0 || got.State != "pending" {
+		t.Fatalf("new epoch leaked a previous observation: %+v", got)
+	}
+	settle(f.reserve(id), true)
+	token := f.reserve(id)
+	applied, err := f.repo.SaveClaimedCoverArtArchiveImageData(ctx, f.release, id, token, []byte("valid image"), "image/png", nil)
+	if err != nil || !applied {
+		t.Fatalf("successful settlement = %t, %v", applied, err)
+	}
+	var cleared bool
+	if err := f.db.NewRaw(`SELECT last_failure_reason IS NULL FROM cover_art_original_request_budget WHERE release_mbid=? AND original_id=?`,
+		f.release, id).Scan(ctx, &cleared); err != nil || !cleared {
+		t.Fatalf("success retained an old observation: %t, %v", cleared, err)
+	}
+}
+
 func TestReleaseArtworkGalleryRetryAtomicPostgreSQL(t *testing.T) {
 	t.Parallel()
 	f := newReleaseArtworkContinuationFixture(t)
@@ -131,7 +209,9 @@ func TestReleaseArtworkGalleryRetryAtomicPostgreSQL(t *testing.T) {
 	f.exec(`UPDATE cover_art_original_request_budget SET state='exhausted', request_count=30, no_progress_streak=5,
 		claim_expires_at=NULL, retry_at=now()+interval '1 minute', reason='request_limit'
 		WHERE release_mbid=? AND original_id IN ('11','33')`, f.release)
-	f.exec(`UPDATE cover_art_original_request_budget SET epoch=? WHERE release_mbid=? AND original_id='11'`, observedEpoch, f.release)
+	f.exec(`UPDATE cover_art_original_request_budget SET epoch=?, last_failure_reason='http_deadline',
+		last_failure_stage='processing_response', last_failure_http_status=206
+		WHERE release_mbid=? AND original_id='11'`, observedEpoch, f.release)
 	if err := f.repo.UpsertCoverArtArchiveImage(ctx, f.mbid, "33", []byte("valid image"), "image/png"); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +223,8 @@ func TestReleaseArtworkGalleryRetryAtomicPostgreSQL(t *testing.T) {
 		var gotState string
 		var gotCleared bool
 		err := f.db.NewRaw(`SELECT b.epoch, b.request_count, b.no_progress_streak, b.state,
-			b.claim_token IS NULL AND b.claim_expires_at IS NULL AND b.retry_at IS NULL AND b.reason IS NULL,
+			b.claim_token IS NULL AND b.claim_expires_at IS NULL AND b.retry_at IS NULL AND b.reason IS NULL
+			AND b.last_failure_reason IS NULL AND b.last_failure_stage IS NULL AND b.last_failure_http_status IS NULL,
 			p.confirmed_prefix_bytes
 			FROM cover_art_original_request_budget b JOIN cover_art_original_request_progress p USING (release_mbid, original_id)
 			WHERE b.release_mbid=? AND b.original_id='11'`, f.release).

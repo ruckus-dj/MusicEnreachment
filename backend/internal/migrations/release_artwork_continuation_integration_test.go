@@ -44,5 +44,5 @@ func TestReleaseArtworkContinuationMigrationGuardsRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{releaseArtworkContinuationMigration}, "rolled back continuation migration")
+	assertMigrationGroup(t, group, []string{releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration}, "rolled back continuation migration")
 }

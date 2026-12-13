@@ -21,9 +21,13 @@ type originalRequestTransport struct {
 	pending     OriginalRequest
 	err         error
 	bodyCapable bool // terminal hop could have supplied original bytes
+	started     time.Time
+	httpStatus  int
+	failure     string
 }
 
 func (t *originalRequestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.started, t.httpStatus, t.failure = time.Time{}, 0, ""
 	ctx := req.Context()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -70,6 +74,7 @@ func (t *originalRequestTransport) RoundTrip(req *http.Request) (*http.Response,
 			GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
 		}))
 	}
+	t.started = time.Now()
 	response, err := provideractivity.ObserveTransport(base).RoundTrip(req)
 	if isolatedNative && err != nil && response == nil && !gotConn.Load() {
 		if refundErr := t.refund(ctx); refundErr != nil {
@@ -80,11 +85,21 @@ func (t *originalRequestTransport) RoundTrip(req *http.Request) (*http.Response,
 	// No response headers can mean a deadline after dispatch. If we did get
 	// headers, only full and partial image responses can carry the original.
 	t.bodyCapable = response == nil || response.StatusCode == http.StatusOK || response.StatusCode == http.StatusPartialContent
+	// A non-cooperative transport can return headers after the request
+	// ended. Do not attribute those to the claim. Headers observed here
+	// remain valid if the context expires later while reading the body.
+	if err == nil && response != nil && ctx.Err() == nil {
+		t.httpStatus = response.StatusCode
+	}
+	if err != nil {
+		t.failure = coverHTTPFailureReason(err)
+	}
 	return response, err
 }
 
 func (t *originalRequestTransport) refund(ctx context.Context) error {
 	t.bodyCapable = false
+	t.started, t.httpStatus, t.failure = time.Time{}, 0, ""
 	if t.pending != nil {
 		if err := settleOriginalRequest(ctx, t.pending.Refund); err != nil {
 			t.err = fmt.Errorf("refund cover art original request: %w", err)

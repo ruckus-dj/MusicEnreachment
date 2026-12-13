@@ -74,22 +74,23 @@ type probeExchange struct{ exchange *httpExchange }
 type probeExchangeKey struct{}
 
 type httpExchange struct {
-	id            uint64
-	started       time.Time
-	kind          requestKind
-	pool          exchangeWait
-	pacing        exchangeWait
-	dispatch      exchangeWait
-	rate          exchangeWait
-	wireStart     time.Time
-	wireEnd       time.Time
-	wireCtx       context.Context
-	wireReturnErr error
-	status        int
-	trace         exchangePhases
-	bodyStart     time.Time
-	bodyEnd       time.Time
-	bodyFailed    bool
+	id             uint64
+	started        time.Time
+	kind           requestKind
+	pool           exchangeWait
+	pacing         exchangeWait
+	dispatch       exchangeWait
+	rate           exchangeWait
+	wireStart      time.Time
+	wireEnd        time.Time
+	wireCtx        context.Context
+	wireReturnErr  error
+	responseUnseen bool
+	status         int
+	trace          exchangePhases
+	bodyStart      time.Time
+	bodyEnd        time.Time
+	bodyFailed     bool
 }
 
 // Measure the rate gate as a whole; a gate may serialize callers or use an
@@ -133,10 +134,24 @@ func (t exchangeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if resp != nil && e.wireReturnErr == nil {
 		e.status = resp.StatusCode
 	}
+	e.responseUnseen = resp != nil && (e.wireReturnErr != nil || err != nil)
 	e.trace = trace.freeze()
 	// Bound the duration by the snapshot so every included callback falls within it.
 	e.wireEnd = time.Now()
 	return resp, err
+}
+
+// wireDuration includes the bounded body read when it happened, but not
+// admission, decoding, or scheduling. Zero is a valid observation.
+func (e *httpExchange) wireDuration() (time.Duration, bool) {
+	if e.wireStart.IsZero() || e.wireEnd.IsZero() {
+		return 0, false
+	}
+	end := e.wireEnd
+	if !e.bodyEnd.IsZero() {
+		end = e.bodyEnd
+	}
+	return end.Sub(e.wireStart), true
 }
 
 func (e *httpExchange) log(ctx context.Context, err error) {
@@ -203,13 +218,11 @@ func (e *httpExchange) log(ctx context.Context, err error) {
 	if !e.wireStart.IsZero() {
 		attrs = append(attrs, "stage", string(provideractivity.StageHTTPRequest))
 	}
-	if !e.wireEnd.IsZero() {
-		end := e.wireEnd
+	if duration, observed := e.wireDuration(); observed {
 		if !e.bodyEnd.IsZero() {
-			end = e.bodyEnd
-			attrs = append(attrs, "body_read_us", end.Sub(e.bodyStart).Microseconds())
+			attrs = append(attrs, "body_read_us", e.bodyEnd.Sub(e.bodyStart).Microseconds())
 		}
-		attrs = append(attrs, "wire_duration_us", end.Sub(e.wireStart).Microseconds())
+		attrs = append(attrs, "wire_duration_us", duration.Microseconds())
 		attrs = e.trace.appendAttrs(attrs, e.wireStart)
 	}
 	slog.DebugContext(ctx, "musicbrainz HTTP exchange completed", attrs...)

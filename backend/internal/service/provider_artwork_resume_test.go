@@ -39,7 +39,7 @@ func TestArtworkFailureWithoutClaimCannotChangeCheckpoint(t *testing.T) {
 		Witness: coverart.ResumeWitness{ImageID: "42", MIME: "image/png", Generation: uuid.NewString()},
 	}
 	for _, invalid := range []bool{false, true} {
-		if err := service.finishArtworkDownloadFailure(t.Context(), "release", bytes.Repeat([]byte{0x42}, 600), result, invalid); err != nil {
+		if err := service.finishArtworkDownloadFailure(t.Context(), "release", bytes.Repeat([]byte{0x42}, 600), result, invalid, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,7 +115,7 @@ func TestFinishArtworkDownloadFailureBindsUsablePrefixToClaim(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if err := service.finishArtworkDownloadFailure(ctx, release.String(), data, result, tt.invalid); !errors.Is(err, tt.wantErr) {
+			if err := service.finishArtworkDownloadFailure(ctx, release.String(), data, result, tt.invalid, nil); !errors.Is(err, tt.wantErr) {
 				t.Fatalf("settlement error = %v, want %v", err, tt.wantErr)
 			}
 			if budget.joint != tt.wantJoint || len(resumes.saved) != 0 || len(resumes.deleted) != 0 {

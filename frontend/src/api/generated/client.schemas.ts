@@ -141,6 +141,51 @@ export interface ConfigurationHealthResponse {
   problems: string[] | null;
 }
 
+export type CoverArtOriginalFailureDurationBasis = typeof CoverArtOriginalFailureDurationBasis[keyof typeof CoverArtOriginalFailureDurationBasis];
+
+
+export const CoverArtOriginalFailureDurationBasis = {
+  http_exchange: 'http_exchange',
+  response_body: 'response_body',
+} as const;
+
+export type CoverArtOriginalFailureReason = typeof CoverArtOriginalFailureReason[keyof typeof CoverArtOriginalFailureReason];
+
+
+export const CoverArtOriginalFailureReason = {
+  http_deadline: 'http_deadline',
+  http_status: 'http_status',
+  network_error: 'network_error',
+  cancelled: 'cancelled',
+  invalid_response: 'invalid_response',
+  write_error: 'write_error',
+  deadline_exceeded: 'deadline_exceeded',
+} as const;
+
+export type CoverArtOriginalFailureStage = typeof CoverArtOriginalFailureStage[keyof typeof CoverArtOriginalFailureStage];
+
+
+export const CoverArtOriginalFailureStage = {
+  http_request: 'http_request',
+  processing_response: 'processing_response',
+} as const;
+
+export interface CoverArtOriginalFailure {
+  duration_basis?: CoverArtOriginalFailureDurationBasis;
+  /**
+     * @minimum 0
+     * @maximum 86400000
+     */
+  duration_ms?: number;
+  /**
+     * @minimum 200
+     * @maximum 599
+     */
+  http_status?: number;
+  reason: CoverArtOriginalFailureReason;
+  stage?: CoverArtOriginalFailureStage;
+}
+
 export interface CoverEmbeddingResponse {
   outcome: string;
   warning_code?: string;
@@ -242,6 +287,17 @@ export const DeliveryFailureCauseDatabaseAction = {
   lock_publication_binding_rows: 'lock_publication_binding_rows',
   lock_publication_artist_owners: 'lock_publication_artist_owners',
   lock_publication_return_album: 'lock_publication_return_album',
+} as const;
+
+/**
+ * Span for the measured duration. Present only with duration_ms.
+ */
+export type DeliveryFailureCauseDurationBasis = typeof DeliveryFailureCauseDurationBasis[keyof typeof DeliveryFailureCauseDurationBasis];
+
+
+export const DeliveryFailureCauseDurationBasis = {
+  http_exchange: 'http_exchange',
+  response_body: 'response_body',
 } as const;
 
 /**
@@ -371,6 +427,14 @@ export const DeliveryFailureCauseStage = {
 export interface DeliveryFailureCause {
   action?: DeliveryFailureCauseAction;
   database_action?: DeliveryFailureCauseDatabaseAction;
+  /** Span for the measured duration. Present only with duration_ms. */
+  duration_basis?: DeliveryFailureCauseDurationBasis;
+  /**
+     * Measured elapsed milliseconds for the named span, if observed. Not a timeout or planned wait.
+     * @minimum 0
+     * @maximum 86400000
+     */
+  duration_ms?: number;
   /**
      * @minimum 100
      * @maximum 599
@@ -403,6 +467,17 @@ export const DeliveryDiagnosticDatabaseAction = {
   lock_publication_binding_rows: 'lock_publication_binding_rows',
   lock_publication_artist_owners: 'lock_publication_artist_owners',
   lock_publication_return_album: 'lock_publication_return_album',
+} as const;
+
+/**
+ * Span for the measured duration. Present only with duration_ms.
+ */
+export type DeliveryDiagnosticDurationBasis = typeof DeliveryDiagnosticDurationBasis[keyof typeof DeliveryDiagnosticDurationBasis];
+
+
+export const DeliveryDiagnosticDurationBasis = {
+  http_exchange: 'http_exchange',
+  response_body: 'response_body',
 } as const;
 
 /**
@@ -498,6 +573,14 @@ export interface DeliveryDiagnostic {
   /** Secondary failure from cleanup of the same execution, if recorded. */
   cleanup?: DeliveryFailureCause;
   database_action?: DeliveryDiagnosticDatabaseAction;
+  /** Span for the measured duration. Present only with duration_ms. */
+  duration_basis?: DeliveryDiagnosticDurationBasis;
+  /**
+     * Measured elapsed milliseconds for the named span, if observed. Not a timeout or planned wait.
+     * @minimum 0
+     * @maximum 86400000
+     */
+  duration_ms?: number;
   /** Recorded effect on this execution, not the current operation state. */
   impact?: DeliveryDiagnosticImpact;
   /** Recorded guidance, not an available command. */
@@ -3040,7 +3123,18 @@ export interface ReleaseCoverGalleryItem {
   /** @pattern ^[1-9][0-9]{0,18}$ */
   exhausted_epoch?: string;
   image_id: string;
+  last_failure?: CoverArtOriginalFailure;
+  /**
+     * @minimum 30
+     * @maximum 30
+     */
+  max_requests: number;
   reason?: ReleaseCoverGalleryItemReason;
+  /**
+     * @minimum 0
+     * @maximum 30
+     */
+  request_count: number;
   /** @minimum 0 */
   saved_bytes: number;
   status: ReleaseCoverGalleryItemStatus;

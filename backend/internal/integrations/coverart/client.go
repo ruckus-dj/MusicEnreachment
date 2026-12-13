@@ -90,6 +90,16 @@ type Result struct {
 	// OriginalRequest is the final reservation, if any, even on failure. The
 	// caller settles it after deciding the durable outcome of the download.
 	OriginalRequest OriginalRequest `json:"-"`
+	// OriginalExchange belongs only to OriginalRequest, never a refunded
+	// redirect. Zero status means no eligible terminal headers were observed.
+	OriginalExchange *OriginalExchange `json:"-"`
+}
+
+// OriginalExchange measures the terminal hop separately from earlier
+// redirects, admission, and database settlement.
+type OriginalExchange struct {
+	HTTPStatus int
+	Elapsed    time.Duration
 }
 
 // ResumeWitness identifies one loaded checkpoint generation without its bytes.
@@ -189,6 +199,12 @@ type OriginalRequest interface {
 // checkpoint. Only a confirmed live settlement authorizes a fallback.
 type OriginalRequestInvalidator interface {
 	ConsumeWithInvalidation(context.Context, ResumeWitness) (settled bool, err error)
+}
+
+// originalRequestRangeObserver lets a durable caller settle the rejected
+// range with its own observation before any separate fallback claim.
+type originalRequestRangeObserver interface {
+	ConsumeRejectedRange(context.Context, ResumeWitness, *OriginalExchange) (bool, error)
 }
 
 type releaseListing struct {
@@ -423,11 +439,16 @@ func (c *Client) download(
 	var settled bool
 	settleErr := settleOriginalRequest(ctx, func(ctx context.Context) error {
 		var err error
-		settled, err = invalidator.ConsumeWithInvalidation(ctx, result.Witness)
+		if observer, ok := invalidator.(originalRequestRangeObserver); ok {
+			settled, err = observer.ConsumeRejectedRange(ctx, result.Witness, result.OriginalExchange)
+		} else {
+			settled, err = invalidator.ConsumeWithInvalidation(ctx, result.Witness)
+		}
 		return err
 	})
 	// Do not retry an uncertain settlement or take action on a stale claim.
 	result.OriginalRequest = nil
+	result.OriginalExchange = nil
 	if settleErr != nil {
 		return result, fmt.Errorf("consume rejected cover art range request: %w", settleErr)
 	}
@@ -451,7 +472,7 @@ func (c *Client) downloadAttempt(
 	destination io.Writer,
 	options Options,
 	allowResume bool,
-) (result Result, _ error) {
+) (result Result, failure error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/release/"+mbid+"/"+name, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -466,13 +487,34 @@ func (c *Client) downloadAttempt(
 		request.Header.Set("Accept-Encoding", "identity")
 	}
 	var budget *originalRequestTransport
+	var responseBodyElapsed *time.Duration
+	defer func() {
+		facts := deliverydiagnostic.FactsOf(failure)
+		switch facts.Action {
+		case deliverydiagnostic.ActionReadCoverBody, deliverydiagnostic.ActionWriteCoverBody:
+			if responseBodyElapsed != nil {
+				failure = deliverydiagnostic.WithFacts(failure, deliverydiagnostic.Facts{
+					DurationMS: new(int(responseBodyElapsed.Milliseconds())), DurationBasis: deliverydiagnostic.DurationBasisResponseBody,
+				})
+			}
+		}
+	}()
 	if options.ReserveOriginal != nil {
 		budget = &originalRequestTransport{base: c.base, reserve: options.ReserveOriginal}
 		if name != "front" {
 			budget.originalID = name
 		}
 		client.Transport = requestPool.Transport(budget)
-		defer func() { result.OriginalRequest = budget.pending }()
+		defer func() {
+			result.OriginalRequest = budget.pending
+			if budget.pending != nil && !budget.started.IsZero() {
+				status := budget.httpStatus
+				if status < 200 || status >= 600 || status >= 300 && status < 400 {
+					status = 0
+				}
+				result.OriginalExchange = &OriginalExchange{HTTPStatus: status, Elapsed: time.Since(budget.started)}
+			}
+		}()
 	}
 	var originalID, originalMIME string
 	var reused, deferred bool
@@ -582,10 +624,23 @@ func (c *Client) downloadAttempt(
 			// the provider URL that http.Client attaches to its errors.
 			return Result{}, budget.err
 		}
+		cause := errors.New("cover art request failed")
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Result{}, ctxErr
+			cause = ctxErr
 		}
-		return Result{}, errors.New("cover art request failed")
+		reason := "invalid_response" // e.g. a rejected redirect, not its HTTP status.
+		switch {
+		case budget != nil && budget.failure != "":
+			reason = budget.failure
+		case ctx.Err() != nil:
+			reason = coverHTTPFailureReason(ctx.Err())
+		case response == nil:
+			reason = coverHTTPFailureReason(err)
+		}
+		return Result{}, deliverydiagnostic.WithFacts(cause, deliverydiagnostic.Facts{
+			Reason: reason, Stage: deliverydiagnostic.StageHTTPRequest,
+			Action: deliverydiagnostic.ActionProviderRequest, Role: deliverydiagnostic.RoleCoverOriginal,
+		})
 	}
 	defer func() { _ = response.Body.Close() }()
 	if originalID != "" && (response.StatusCode == http.StatusOK || response.StatusCode == http.StatusPartialContent) {
@@ -605,7 +660,9 @@ func (c *Client) downloadAttempt(
 	}
 	if response.StatusCode == http.StatusNotFound {
 		if !definitiveNotFound(request, response) {
-			return Result{}, errors.New("cover art original not found after redirect")
+			return Result{}, deliverydiagnostic.WithFacts(errors.New("cover art original not found after redirect"),
+				deliverydiagnostic.Facts{Reason: "http_status", Stage: deliverydiagnostic.StageHTTPRequest,
+					Action: deliverydiagnostic.ActionProviderRequest, Role: deliverydiagnostic.RoleCoverOriginal, HTTPStatus: http.StatusNotFound})
 		}
 		return Result{Found: false}, nil
 	}
@@ -618,7 +675,9 @@ func (c *Client) downloadAttempt(
 			return Result{OriginalID: originalID, MIME: originalMIME, InvalidateResume: resume != nil},
 				errors.New("cover art provider returned an invalid full response")
 		}
+		started := time.Now()
 		result, err := c.finishCompleteResponse(ctx, destination, response, originalID, originalMIME)
+		responseBodyElapsed = new(time.Since(started))
 		result.InvalidateResume = resume != nil && (!sameCompleteRepresentation(response, *resume) ||
 			errors.Is(err, errInvalidImagePrefix))
 		return result, err
@@ -626,7 +685,9 @@ func (c *Client) downloadAttempt(
 		if resume == nil || !allowResume {
 			return Result{}, errors.New("cover art provider returned an unrequested partial response")
 		}
+		started := time.Now()
 		result, err := c.finishResumedResponse(ctx, destination, response, *resume, originalID, originalMIME)
+		responseBodyElapsed = new(time.Since(started))
 		if errors.Is(err, errResumeRejected) {
 			result.InvalidateResume = true
 		}
@@ -712,7 +773,7 @@ func (c *Client) finishCompleteResponse(ctx context.Context, destination io.Writ
 		return partial(count), err
 	}
 	if err := ctx.Err(); err != nil {
-		return partial(count), err
+		return partial(count), coverBodyFailure(ctx, err, response.StatusCode, deliverydiagnostic.ActionReadCoverBody)
 	}
 	if total > 0 && (count != total || overflow) {
 		if overflow {
@@ -766,7 +827,7 @@ func (c *Client) finishResumedResponse(ctx context.Context, destination io.Write
 		return partial(count), err
 	}
 	if err := ctx.Err(); err != nil {
-		return partial(count), err
+		return partial(count), coverBodyFailure(ctx, err, response.StatusCode, deliverydiagnostic.ActionReadCoverBody)
 	}
 	if overflow {
 		// If bytes were already written, the caller must discard this output;
@@ -985,7 +1046,7 @@ func archiveOriginalURL(target *url.URL) bool {
 
 func copyTo(ctx context.Context, dst io.Writer, hash io.Writer, prefix []byte, body io.Reader, status int) (int64, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, coverBodyFailure(ctx, err, status, deliverydiagnostic.ActionReadCoverBody)
 	}
 	writer := coverBodyWriter{ctx: ctx, writer: io.MultiWriter(dst, hash), status: status}
 	written, err := io.Copy(writer, bytes.NewReader(prefix))
@@ -993,7 +1054,7 @@ func copyTo(ctx context.Context, dst io.Writer, hash io.Writer, prefix []byte, b
 		return written, err
 	}
 	if err := ctx.Err(); err != nil {
-		return written, err
+		return written, coverBodyFailure(ctx, err, status, deliverydiagnostic.ActionReadCoverBody)
 	}
 	rest, err := io.Copy(writer, coverBodyReader{ctx: ctx, reader: body, status: status})
 	return written + rest, err
@@ -1028,7 +1089,7 @@ type coverBodyReader struct {
 
 func (r coverBodyReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
-		return 0, err
+		return 0, coverBodyFailure(r.ctx, err, r.status, deliverydiagnostic.ActionReadCoverBody)
 	}
 	n, err := r.reader.Read(p)
 	if err != nil && err != io.EOF {
@@ -1058,13 +1119,24 @@ func coverBodyFailure(ctx context.Context, err error, status int, action deliver
 	facts := deliverydiagnostic.Facts{
 		Stage: deliverydiagnostic.StageProcessingResponse, Action: action, Role: deliverydiagnostic.RoleCoverOriginal, HTTPStatus: status,
 	}
-	if action == deliverydiagnostic.ActionReadCoverBody && !errors.Is(err, context.Canceled) {
-		facts.Reason = "network_error"
-		if errors.Is(err, context.DeadlineExceeded) {
-			facts.Reason = "http_deadline"
-		}
+	if action == deliverydiagnostic.ActionReadCoverBody {
+		facts.Reason = coverHTTPFailureReason(err)
+	} else if errors.Is(err, context.Canceled) {
+		facts.Reason = "cancelled"
 	}
 	return deliverydiagnostic.WithFacts(err, facts)
+}
+
+func coverHTTPFailureReason(err error) string {
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "http_deadline"
+	default:
+		return "network_error"
+	}
 }
 
 func incompleteCoverBody(status int, count, total int64) error {

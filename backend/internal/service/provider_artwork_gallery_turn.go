@@ -249,7 +249,7 @@ func (service *ProviderArtwork) downloadGalleryTurnOriginal(ctx context.Context,
 		if policy.retryStore == nil {
 			eligible, err := service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
 			if err != nil || !eligible {
-				return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false))
+				return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false, nil))
 			}
 		}
 		return service.commitArtworkDownload(ctx, mbid, imageID, data, result)
@@ -274,7 +274,7 @@ func (service *ProviderArtwork) downloadGalleryTurnOriginal(ctx context.Context,
 		}
 	}
 	if err := service.finishArtworkDownloadFailureWithRetry(ctx, mbid, data, result,
-		errors.Is(failure, errProviderArtworkInvalidOriginal), artworkRetryAfter(failure)); err != nil {
+		errors.Is(failure, errProviderArtworkInvalidOriginal), artworkRetryAfter(failure), failure); err != nil {
 		if errors.Is(err, persistence.ErrReleaseArtworkExecutionStale) {
 			return err
 		}

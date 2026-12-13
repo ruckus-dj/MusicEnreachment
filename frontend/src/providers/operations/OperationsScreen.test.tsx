@@ -463,6 +463,8 @@ it("maps bounded unknown diagnostics for the current list and both detached deli
       os_code: 13,
       sqlstate: "55P03",
       database_action: "lock_publication_binding_rows",
+      duration_ms: 412,
+      duration_basis: "http_exchange",
       raw_error: secret,
     },
   };
@@ -522,6 +524,8 @@ it("maps bounded unknown diagnostics for the current list and both detached deli
     "13",
     "55P03",
     "Lock publication bindings",
+    "HTTP exchange duration",
+    "412 ms",
     reference,
     "Search the logs for this ID.",
   ]) {
@@ -537,6 +541,8 @@ it("maps bounded unknown diagnostics for the current list and both detached deli
     const heading = await screen.findByText(title);
     const deliveryList = heading.closest("details");
     expect(deliveryList).toHaveTextContent("Reason not established");
+    expect(deliveryList).toHaveTextContent("HTTP exchange duration");
+    expect(deliveryList).toHaveTextContent("412 ms");
     expect(deliveryList).toHaveTextContent(reference);
     expect(deliveryList).not.toHaveTextContent(secret);
     if (title.startsWith("Recent")) {
@@ -559,6 +565,10 @@ it("maps bounded unknown diagnostics for the current list and both detached deli
     within(translatedDialog).getByText("Причина не установлена"),
   ).toBeVisible();
   expect(within(translatedDialog).getByText("ID диагностики")).toBeVisible();
+  expect(
+    within(translatedDialog).getByText("Длительность HTTP-обмена"),
+  ).toBeVisible();
+  expect(within(translatedDialog).getByText("412 мс")).toBeVisible();
   expect(within(translatedDialog).getByText(reference)).toBeVisible();
   expect(
     within(translatedDialog).getByText("Найдите этот ID в журнале."),

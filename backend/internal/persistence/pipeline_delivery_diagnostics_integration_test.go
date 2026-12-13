@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -40,8 +41,10 @@ func TestPipelineDetachedDeliversOnlyAttemptScopedSafeDiagnostics(t *testing.T) 
 			at.Format(time.RFC3339Nano), reason, attempt, more)
 	}
 	retry := insert("snoozed_child", "scheduled", `{}`, safe(started, 2, "http_status",
-		`,"delivery_http_status":503,"delivery_action":"provider_request","delivery_stage":"http_request"`), &started)
-	stale := insert("stale_child", "retryable", `{}`, safe(started.Add(-time.Hour), 1, "http_status", `,"delivery_http_status":503`), &started)
+		`,"delivery_http_status":503,"delivery_action":"provider_request","delivery_stage":"http_request",
+		"delivery_duration_ms":0,"delivery_duration_basis":"http_exchange"`), &started)
+	stale := insert("stale_child", "retryable", `{}`, safe(started.Add(-time.Hour), 1, "http_status",
+		`,"delivery_http_status":503,"delivery_duration_ms":123,"delivery_duration_basis":"http_exchange"`), &started)
 	fallback := insert("completed_with_fallback", "completed", `{}`,
 		safe(started, 1, "http_status", `,"delivery_http_status":503,"delivery_failed":true`), &started)
 	cancelled := insert("cancelled_after_retry", "cancelled", `{}`, safe(started, 2, "http_status", `,"delivery_http_status":503,"delivery_cancelled":true`), &started)
@@ -82,11 +85,13 @@ func TestPipelineDetachedDeliversOnlyAttemptScopedSafeDiagnostics(t *testing.T) 
 		row.DeliveryHTTPStatus == nil || *row.DeliveryHTTPStatus != 503 {
 		t.Fatalf("confirmed scheduled retry = %+v", row)
 	}
+	ms := 0
 	wantRetry := DeliveryDiagnostic{
 		Reference: (deliverydiagnostic.ExecutionStamp{JobID: retry, Attempt: 2, AttemptedAt: started}).Reference(),
 		Action:    deliverydiagnostic.ActionProviderRequest, Stage: deliverydiagnostic.StageHTTPRequest,
+		DurationMS: &ms, DurationBasis: deliverydiagnostic.DurationBasisHTTPExchange,
 	}
-	if got := index[retry].DeliveryDiagnostic; got == nil || *got != wantRetry {
+	if got := index[retry].DeliveryDiagnostic; !reflect.DeepEqual(got, &wantRetry) {
 		t.Fatalf("snoozed retry detail = %+v; want %+v", got, wantRetry)
 	}
 	if row := index[fallback]; row.FinishedAt == nil || row.RetryScheduledAt != nil || row.DeliveryReason != "http_status" ||
@@ -142,7 +147,8 @@ func TestCurrentOrdinaryRetryUsesExactRiverOutputWithoutDetachedDuplicate(t *tes
 				'delivery_http_status',503,'delivery_action','provider_request','delivery_stage','http_request',
 				'delivery_impact','waiting','delivery_next_step','wait','raw_error','unapproved secret',
 				'delivery_cleanup',jsonb_build_object('delivery_reason','permission_denied','delivery_os_code',13,
-					'delivery_stage','cleaning_up','delivery_cleanup',jsonb_build_object('delivery_os_code',25)))))
+					'delivery_stage','cleaning_up','delivery_duration_ms',15,'delivery_duration_basis','response_body',
+					'delivery_cleanup',jsonb_build_object('delivery_os_code',25)))))
 		RETURNING id`, operationID, started, retryAt, started).Scan(ctx, &jobID); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +186,9 @@ func TestCurrentOrdinaryRetryUsesExactRiverOutputWithoutDetachedDuplicate(t *tes
 			row.DeliveryHTTPStatus == nil || *row.DeliveryHTTPStatus != 503 || row.RiverAttempt == nil || *row.RiverAttempt != 2 ||
 			detail == nil || detail.Reference != wantReference || detail.Action != deliverydiagnostic.ActionProviderRequest ||
 			detail.Impact != "waiting" || detail.NextStep != "wait" ||
-			detail.Cleanup == nil || detail.Cleanup.OSCode != 13 || detail.Cleanup.Cleanup != nil {
+			detail.Cleanup == nil || detail.Cleanup.OSCode != 13 || detail.Cleanup.Cleanup != nil ||
+			detail.Cleanup.DurationMS == nil || *detail.Cleanup.DurationMS != 15 ||
+			detail.Cleanup.DurationBasis != deliverydiagnostic.DurationBasisResponseBody {
 			t.Fatalf("known snoozed retry lost its stamped evidence: row=%+v detail=%+v", row, detail)
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -201,9 +202,17 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 					if reason, httpStatus := service.ProviderRetryDiagnostic(err); reason != wantReason || httpStatus != wantHTTP {
 						t.Fatalf("provider retry diagnostic = %q, HTTP %d; want %q, HTTP %d", reason, httpStatus, wantReason, wantHTTP)
 					}
-					if facts, safeErr := safeDeliveryError(ctx, err); facts.Reason != wantReason || safeErr == nil ||
+					facts, safeErr := safeDeliveryError(ctx, err)
+					if facts.Reason != wantReason || safeErr == nil ||
 						strings.Contains(safeErr.Error(), secret) || errors.As(safeErr, &snooze) != isSnooze {
 						t.Fatalf("River retry diagnostic = %q, %v; want %q (snooze=%v)", facts.Reason, safeErr, wantReason, isSnooze)
+					}
+					if isSnooze {
+						if facts.DurationMS != nil || facts.DurationBasis != "" {
+							t.Fatalf("pre-wire lookup deferral retained an exchange duration: %+v", facts)
+						}
+					} else if facts.DurationMS == nil || facts.DurationBasis != deliverydiagnostic.DurationBasisHTTPExchange {
+						t.Fatalf("lookup retry did not retain the measured exchange: %+v", facts)
 					}
 					if isSnooze {
 						if snooze.Duration <= musicbrainz.RequestTimeout ||

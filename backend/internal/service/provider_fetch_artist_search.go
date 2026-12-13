@@ -233,10 +233,10 @@ func (service *ProviderFetchService) deferMandatoryArtistSearch(ctx context.Cont
 		diagnostic := musicBrainzRetryError(ctx, cause, "")
 		code, status = ProviderRetryDiagnostic(diagnostic)
 	}
-	return providerRetryError{
+	return deliverydiagnostic.WithFacts(providerRetryError{
 		cause: river.JobSnooze(max(time.Second, retryAt.Sub(service.now()))),
 		code:  code, status: status, safe: "The MusicBrainz artist search will retry when the provider is available.",
-	}
+	}, deliverydiagnostic.FactsOf(cause))
 }
 
 // If the database did not confirm the reservation or release, keep matching

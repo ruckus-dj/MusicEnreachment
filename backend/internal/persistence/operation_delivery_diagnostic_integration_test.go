@@ -108,7 +108,10 @@ func TestOperationDiagnosticSameAttemptNewStart(t *testing.T) {
 	f := newOperationDiagnosticFixture(t)
 	owner := f.find(t, f.stamp, true)
 	retryAt := f.stamp.AttemptedAt.Add(time.Hour)
-	httpFailure := deliverydiagnostic.Facts{Reason: "http_status", HTTPStatus: 503}
+	ms := 0
+	httpFailure := deliverydiagnostic.Facts{
+		Reason: "http_status", HTTPStatus: 503, DurationMS: &ms, DurationBasis: deliverydiagnostic.DurationBasisHTTPExchange,
+	}
 	f.record(t, owner, f.stamp, httpFailure, false, true)
 	f.record(t, owner, f.stamp, deliverydiagnostic.Facts{}, false, false) // no-work ack
 	f.assertCurrent(t, "running", "", 0, time.Time{})
@@ -116,7 +119,9 @@ func TestOperationDiagnosticSameAttemptNewStart(t *testing.T) {
 	// Snoozing restores the counter but not the last execution timestamp.
 	f.exec(t, `UPDATE river_job SET state='available',attempt=attempt-1,metadata='{"snoozes":1}',scheduled_at=? WHERE id=?`,
 		retryAt, f.stamp.JobID)
-	f.assertCurrent(t, "waiting_retry", "http_status", 503, retryAt, DeliveryDiagnostic{Reference: f.stamp.Reference()})
+	f.assertCurrent(t, "waiting_retry", "http_status", 503, retryAt, DeliveryDiagnostic{
+		Reference: f.stamp.Reference(), DurationMS: &ms, DurationBasis: deliverydiagnostic.DurationBasisHTTPExchange,
+	})
 	f.record(t, owner, f.stamp, httpFailure, false, false)
 
 	// The next pickup reuses the actual attempt number. The old stamp can no
@@ -166,7 +171,13 @@ func TestOperationDiagnosticSameAttemptNewStart(t *testing.T) {
 		"delivery_sqlstate":"55P03",
 		"delivery_database_action":"lock_publication_binding_rows",
 		"delivery_os_code":13,
-		"delivery_cleanup":{"delivery_reason":"secret-argument"}
+		"delivery_duration_ms":9999999999,
+		"delivery_duration_basis":"http_exchange",
+		"delivery_cleanup":{
+			"delivery_reason":"secret-argument",
+			"delivery_duration_ms":0,
+			"delivery_duration_basis":"secret-basis"
+		}
 	}' WHERE operation_id=?`, f.id)
 	detail := DeliveryDiagnostic{
 		Reference: next.Reference(), Stage: deliverydiagnostic.StageSavingResult, OSCode: 13,
@@ -259,6 +270,7 @@ func TestOperationDiagnosticProviderSettlementSurvivesRiverPrune(t *testing.T) {
 	f.exec(t, `UPDATE operation SET input_snapshot='{"ttl_refresh":true}' WHERE id=?`, f.id)
 	owner := f.find(t, f.stamp, true)
 	repo := NewSetupManagerRepository(f.db)
+	elapsedMS := 1502
 	if err := f.db.RunInTx(ctx, nil, func(_ context.Context, tx bun.Tx) error {
 		op, err := repo.GetOperationForUpdate(ctx, tx, f.id)
 		if err != nil {
@@ -276,6 +288,7 @@ func TestOperationDiagnosticProviderSettlementSurvivesRiverPrune(t *testing.T) {
 		}
 		return writeProviderOperationDiagnosticTx(ctx, tx, op, f.stamp, deliverydiagnostic.Outcome{
 			Reason: "http_deadline", Stage: deliverydiagnostic.StageHTTPRequest,
+			DurationMS: &elapsedMS, DurationBasis: deliverydiagnostic.DurationBasisHTTPExchange,
 		})
 	}); err != nil {
 		t.Fatal(err)
@@ -284,7 +297,10 @@ func TestOperationDiagnosticProviderSettlementSurvivesRiverPrune(t *testing.T) {
 	f.record(t, owner, f.stamp, deliverydiagnostic.Facts{}, false, false)
 	f.exec(t, `UPDATE river_job SET attempt=attempt+1,attempted_at=? WHERE id=?`,
 		f.stamp.AttemptedAt.Add(time.Second), f.stamp.JobID)
-	detail := DeliveryDiagnostic{Reference: f.stamp.Reference(), Stage: deliverydiagnostic.StageHTTPRequest}
+	detail := DeliveryDiagnostic{
+		Reference: f.stamp.Reference(), Stage: deliverydiagnostic.StageHTTPRequest,
+		DurationMS: &elapsedMS, DurationBasis: deliverydiagnostic.DurationBasisHTTPExchange,
+	}
 	f.assertCurrent(t, "failed", "http_deadline", 0, time.Time{}, detail)
 	f.exec(t, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, f.stamp.JobID)
 	f.assertCurrent(t, "failed", "http_deadline", 0, time.Time{}, detail)

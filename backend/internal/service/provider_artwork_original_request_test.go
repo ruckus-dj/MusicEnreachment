@@ -7,11 +7,13 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -188,4 +190,31 @@ func (client originalDeadlineClient) download(ctx context.Context, id string, de
 	size, err := destination.Write(client.body)
 	client.beforeReturn(ctx)
 	return coverart.Result{Found: true, OriginalID: id, MIME: "image/png", Size: int64(size), OriginalRequest: claim}, err
+}
+
+func TestArtworkOriginalFailureDistinguishesBodyWriteFromRead(t *testing.T) {
+	t.Parallel()
+	exchange := &coverart.OriginalExchange{HTTPStatus: http.StatusPartialContent, Elapsed: time.Second}
+	for _, test := range []struct {
+		name   string
+		err    error
+		action deliverydiagnostic.Action
+		reason string
+	}{
+		{"destination write", errors.New("private writer error"), deliverydiagnostic.ActionWriteCoverBody, "write_error"},
+		{"cancelled read", context.Canceled, deliverydiagnostic.ActionReadCoverBody, "cancelled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			failure := artworkOriginalFailure(exchange, deliverydiagnostic.WithFacts(test.err, deliverydiagnostic.Facts{
+				Stage: deliverydiagnostic.StageProcessingResponse, Action: test.action,
+			}))
+			if failure == nil || failure.Reason != test.reason || failure.Stage != "processing_response" ||
+				failure.HTTPStatus == nil || *failure.HTTPStatus != http.StatusPartialContent {
+				t.Fatalf("failure = %+v, want %s during partial response processing", failure, test.reason)
+			}
+		})
+	}
+	if failure := artworkOriginalFailure(nil, context.DeadlineExceeded); failure != nil {
+		t.Fatalf("unobserved request produced a failure: %+v", failure)
+	}
 }

@@ -229,7 +229,7 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, ob
 			if errors.Is(err, errArtworkOriginalNotApplied) {
 				return err
 			}
-			finishErr := service.finishArtworkDownloadFailure(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal))
+			finishErr := service.finishArtworkDownloadFailure(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal), err)
 			if errors.Is(finishErr, errArtworkOriginalNotApplied) {
 				return errors.Join(err, finishErr)
 			}
@@ -241,7 +241,7 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, ob
 		if !result.Found || result.Reused {
 			// A negative result or cache reuse doesn't authorize changing any
 			// checkpoint. Settle only a debit if one is still attached.
-			if err := service.finishArtworkDownloadFailure(ctx, mbid, nil, coverart.Result{OriginalRequest: result.OriginalRequest}, false); err != nil {
+			if err := service.finishArtworkDownloadFailure(ctx, mbid, nil, coverart.Result{OriginalRequest: result.OriginalRequest}, false, nil); err != nil {
 				return err
 			}
 			if result.Reused {
@@ -256,7 +256,7 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, ob
 			return service.store.MarkCoverArtArchiveFrontAbsent(ctx, mbid)
 		}
 		if err := ctx.Err(); err != nil {
-			return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false))
+			return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false, err))
 		}
 		return service.commitArtworkDownload(ctx, mbid, "", data, result)
 	})
@@ -390,7 +390,7 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 			if errors.Is(err, errArtworkOriginalNotApplied) {
 				return err
 			}
-			finishErr := service.finishArtworkDownloadFailure(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal))
+			finishErr := service.finishArtworkDownloadFailure(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal), err)
 			if errors.Is(finishErr, errArtworkOriginalNotApplied) {
 				return errors.Join(err, finishErr)
 			}
@@ -410,10 +410,10 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 		}
 		eligible, err = service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
 		if err != nil || !eligible {
-			return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false))
+			return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false, nil))
 		}
 		if err := ctx.Err(); err != nil {
-			return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false))
+			return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false, err))
 		}
 		if err := service.commitArtworkDownload(ctx, mbid, entry.ID, data, result); err != nil {
 			return err

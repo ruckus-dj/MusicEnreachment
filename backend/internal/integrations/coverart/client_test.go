@@ -617,7 +617,8 @@ func TestDownloadFrontInterruptedPartialResponse(t *testing.T) {
 	}
 	facts := deliverydiagnostic.FactsOf(err)
 	if facts.HTTPStatus != http.StatusPartialContent || facts.Reason != "http_deadline" ||
-		facts.Action != deliverydiagnostic.ActionReadCoverBody || facts.Role != deliverydiagnostic.RoleCoverOriginal {
+		facts.Action != deliverydiagnostic.ActionReadCoverBody || facts.Role != deliverydiagnostic.RoleCoverOriginal ||
+		facts.DurationMS == nil || facts.DurationBasis != deliverydiagnostic.DurationBasisResponseBody {
 		t.Fatalf("interrupted body diagnostic = %+v", facts)
 	}
 }

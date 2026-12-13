@@ -63,3 +63,17 @@ test("the public diagnostic detail matches the canonical enumerations, bounds, a
   assert.equal(fields[reference.wireKey].pattern, reference.pattern);
   assert.deepEqual(schema.required, [reference.wireKey]);
 });
+
+test("the public duration pair is optional and bounded on both diagnostic causes", () => {
+  const { durationMs, durationBasis } = catalog.parameters;
+  for (const name of ["DeliveryDiagnostic", "DeliveryFailureCause"]) {
+    const { properties, required = [] } = schemas[name];
+    assert.equal(required.includes("duration_ms"), false);
+    assert.equal(required.includes("duration_basis"), false);
+    assert.equal(properties.duration_ms.type, "integer");
+    assert.equal(properties.duration_ms.minimum, durationMs.minimum);
+    assert.equal(properties.duration_ms.maximum, durationMs.maximum);
+    assert.deepEqual(properties.duration_basis.enum, durationBasis.values);
+    assert.deepEqual(Object.values(client[`${name}DurationBasis`]), durationBasis.values);
+  }
+});

@@ -249,6 +249,28 @@ func (value NextStep) safe() NextStep {
 	}
 }
 
+const (
+	DurationMSMin = 0
+	DurationMSMax = 86400000
+)
+
+// DurationBasis names the span of a directly measured elapsed time.
+type DurationBasis string
+
+const (
+	DurationBasisHTTPExchange DurationBasis = "http_exchange"
+	DurationBasisResponseBody DurationBasis = "response_body"
+)
+
+func (value DurationBasis) safe() DurationBasis {
+	switch value {
+	case DurationBasisHTTPExchange, DurationBasisResponseBody:
+		return value
+	default:
+		return ""
+	}
+}
+
 const cleanupWireKey = "delivery_cleanup"
 
 // Facts is a bounded diagnostic for one failure or wait. Role identifies the
@@ -265,6 +287,8 @@ type Facts struct {
 	Impact         Impact         `json:"delivery_impact,omitempty"`
 	RetryCondition RetryCondition `json:"delivery_retry_condition,omitempty"`
 	NextStep       NextStep       `json:"delivery_next_step,omitempty"`
+	DurationMS     *int           `json:"delivery_duration_ms,omitempty"`
+	DurationBasis  DurationBasis  `json:"delivery_duration_basis,omitempty"`
 	Cleanup        *Facts         `json:"delivery_cleanup,omitempty"`
 }
 
@@ -283,6 +307,7 @@ func (facts Facts) safeCause() Facts {
 	facts.Impact = facts.Impact.safe()
 	facts.RetryCondition = facts.RetryCondition.safe()
 	facts.NextStep = facts.NextStep.safe()
+	facts.DurationMS, facts.DurationBasis = safeDuration(facts.DurationMS, facts.DurationBasis)
 	return facts
 }
 
@@ -299,5 +324,7 @@ func decodeDiagnosticCause(fields diagnosticFields) Facts {
 		Impact:         diagnosticField[Impact](fields, "delivery_impact"),
 		RetryCondition: diagnosticField[RetryCondition](fields, "delivery_retry_condition"),
 		NextStep:       diagnosticField[NextStep](fields, "delivery_next_step"),
+		DurationMS:     diagnosticField[*int](fields, "delivery_duration_ms"),
+		DurationBasis:  diagnosticField[DurationBasis](fields, "delivery_duration_basis"),
 	}
 }

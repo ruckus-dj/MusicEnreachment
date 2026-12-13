@@ -2,6 +2,10 @@ import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
 import {
+  type DeliveryFailureCause,
+  formatRecordedFailure,
+} from "../operations/deliveryDiagnostic";
+import {
   releaseControlAlertClass,
   releaseControlButtonClass,
 } from "./libraryReleaseControlStyles";
@@ -48,6 +52,12 @@ type ReleaseCoverGalleryModel = {
     savedBytes: number;
     totalBytes?: number;
     reason?: string;
+    requestCount?: number;
+    maxRequests?: number;
+    lastFailure?: Pick<
+      DeliveryFailureCause,
+      "reason" | "stage" | "httpStatus" | "durationMs" | "durationBasis"
+    >;
   }[];
   readFailed?: boolean;
   retryStatus?: "submitting" | "accepted" | "unchanged" | "error";
@@ -268,7 +278,11 @@ function CoverGalleryStatus({
   const text = releaseCoverEditorCopy[locale];
   const statusRef = useRef<HTMLParagraphElement>(null);
   const number = new Intl.NumberFormat(locale);
-  const bytes = new Intl.NumberFormat(locale, { style: "unit", unit: "byte" });
+  const bytes = new Intl.NumberFormat(locale, {
+    style: "unit",
+    unit: "byte",
+    unitDisplay: "long",
+  });
   const status = {
     loading: gallery.readFailed ? "" : text.galleryLoading,
     unlisted: text.galleryUnlisted,
@@ -313,7 +327,7 @@ function CoverGalleryStatus({
         </p>
       ) : null}
       {gallery.missing.length ? (
-        <ul className="m-0 grid list-none gap-1 p-0 text-sm">
+        <ul className="m-0 grid list-none gap-2 p-0 text-sm">
           {gallery.missing.map((item) => {
             const reason =
               item.reason === "request_limit"
@@ -332,26 +346,63 @@ function CoverGalleryStatus({
                 : text.galleryTotalBytes
                     .replace("{saved}", number.format(item.savedBytes))
                     .replace("{total}", bytes.format(item.totalBytes));
+            const requestCount = knownRequestCount(item.requestCount, 0);
+            const maxRequests = knownRequestCount(item.maxRequests);
+            const requestProgress =
+              requestCount !== undefined && maxRequests !== undefined
+                ? text.galleryRequestProgress
+                    .replace("{count}", number.format(requestCount))
+                    .replace("{max}", number.format(maxRequests))
+                : requestCount !== undefined
+                  ? text.galleryRequestsMade.replace(
+                      "{count}",
+                      number.format(requestCount),
+                    )
+                  : maxRequests !== undefined
+                    ? text.galleryMaxRequests.replace(
+                        "{max}",
+                        number.format(maxRequests),
+                      )
+                    : undefined;
+            const facts = galleryFailureFacts(item.lastFailure, locale);
             return (
-              <li key={item.id} className="flex flex-wrap gap-x-2">
-                <span className="font-medium">
-                  {text.galleryImage.replace(
-                    "{number}",
-                    number.format(item.number),
-                  )}
-                </span>
-                <span className="text-[var(--muted)]">
-                  {[
-                    item.status === "pending" ? text.galleryPending : undefined,
-                    reason ??
-                      (item.status === "exhausted"
-                        ? text.galleryExhausted
-                        : undefined),
-                    progress,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </span>
+              <li key={item.id} className="grid min-w-0 gap-1">
+                <p className="m-0 flex flex-wrap gap-x-2">
+                  <span className="font-medium">
+                    {text.galleryImage.replace(
+                      "{number}",
+                      number.format(item.number),
+                    )}
+                  </span>
+                  <span className="text-[var(--muted)]">
+                    {[
+                      item.status === "pending"
+                        ? text.galleryPending
+                        : undefined,
+                      reason ??
+                        (item.status === "exhausted"
+                          ? text.galleryExhausted
+                          : undefined),
+                      progress,
+                      requestProgress,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                </p>
+                {facts.length ? (
+                  <div className="grid min-w-0 gap-1 pl-3">
+                    <p className="m-0 font-medium">{text.galleryLastFailure}</p>
+                    <dl className="m-0 grid gap-1 tabular-nums">
+                      {facts.map(({ label, value }) => (
+                        <div key={label} className="flex flex-wrap gap-x-2">
+                          <dt className="text-[var(--muted)]">{label}:</dt>
+                          <dd className="m-0 min-w-0 wrap-anywhere">{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+                ) : null}
               </li>
             );
           })}
@@ -389,6 +440,54 @@ function CoverGalleryStatus({
       ) : null}
     </>
   );
+}
+
+function knownRequestCount(value: number | undefined, minimum = 1) {
+  return value !== undefined && Number.isSafeInteger(value) && value >= minimum
+    ? value
+    : undefined;
+}
+
+function galleryFailureFacts(
+  failure: ReleaseCoverGalleryModel["missing"][number]["lastFailure"],
+  locale: Locale,
+) {
+  if (!failure) return [];
+  const { reason, stage, httpStatus, durationMs, durationBasis } = failure;
+  const recorded = formatRecordedFailure(
+    {
+      reason:
+        reason === "http_deadline" ||
+        reason === "http_status" ||
+        reason === "network_error" ||
+        reason === "cancelled" ||
+        reason === "invalid_response" ||
+        reason === "deadline_exceeded"
+          ? reason
+          : undefined,
+      stage:
+        stage === "http_request" || stage === "processing_response"
+          ? stage
+          : undefined,
+      httpStatus:
+        typeof httpStatus === "number" &&
+        ((httpStatus >= 200 && httpStatus < 300) || httpStatus >= 400)
+          ? httpStatus
+          : undefined,
+      durationMs,
+      durationBasis,
+    },
+    locale,
+  );
+  const text = releaseCoverEditorCopy[locale];
+  const reasonLabel =
+    reason === "write_error" ? text.galleryWriteError : recorded.reason;
+  return reasonLabel
+    ? [
+        { label: text.galleryFailureReason, value: reasonLabel },
+        ...recorded.facts,
+      ]
+    : recorded.facts;
 }
 
 function CoverPreview({

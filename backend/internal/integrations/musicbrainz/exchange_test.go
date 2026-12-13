@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 )
 
@@ -276,6 +277,188 @@ func TestExchangeStatusObservationAtWireDeadline(t *testing.T) {
 					requireExchangeFields(t, event, map[string]any{"status": float64(200), "body_read_us": float64(RequestTimeout.Microseconds())})
 				} else {
 					requireExchangeFields(t, event, nil, "status")
+				}
+			})
+		})
+	}
+}
+
+func TestFailureDurationUsesObservedExchange(t *testing.T) {
+	const networkDelay = 23 * time.Millisecond
+	for _, tt := range []struct {
+		name        string
+		lookup      bool
+		cancelFirst bool
+		transport   musicBrainzTestRoundTripper
+		wantReason  string
+		wantStatus  int
+		wantMillis  *int
+	}{
+		{
+			name: "mandatory search transport deadline",
+			transport: func(req *http.Request) (*http.Response, error) {
+				ctx, cancel := context.WithTimeout(req.Context(), networkDelay)
+				defer cancel()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			wantReason: "http_deadline", wantMillis: new(int(networkDelay.Milliseconds())),
+		},
+		{
+			name: "mandatory search measured zero",
+			transport: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody}, nil
+			},
+			wantReason: "http_status", wantStatus: http.StatusUnauthorized, wantMillis: new(0),
+		},
+		{
+			name: "mandatory search unseen response",
+			transport: func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			},
+		},
+		{
+			name: "mandatory search cancelled before wire", cancelFirst: true,
+			wantReason: "cancelled",
+		},
+		{
+			name: "mandatory search transport cancellation with active context",
+			transport: func(req *http.Request) (*http.Response, error) {
+				time.Sleep(networkDelay)
+				if err := req.Context().Err(); err != nil {
+					return nil, err
+				}
+				return nil, context.Canceled
+			},
+			wantReason: "cancelled",
+		},
+		{
+			name: "mandatory search deadline reported as cancellation",
+			transport: func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, context.Canceled
+			},
+			wantReason: "http_deadline",
+		},
+		{
+			name: "exact lookup transport cancellation with active context", lookup: true,
+			transport: func(req *http.Request) (*http.Response, error) {
+				time.Sleep(networkDelay)
+				if err := req.Context().Err(); err != nil {
+					return nil, err
+				}
+				return nil, context.Canceled
+			},
+			wantReason: "network_failure",
+		},
+		{
+			name: "exact lookup deadline while reading observed response", lookup: true,
+			transport: func(req *http.Request) (*http.Response, error) {
+				time.Sleep(11 * time.Millisecond)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(readFunc(func([]byte) (int, error) {
+					time.Sleep(networkDelay - 11*time.Millisecond)
+					return 0, context.DeadlineExceeded
+				}))}, nil
+			},
+			wantReason: "http_deadline", wantMillis: new(int(networkDelay.Milliseconds())),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				provider, err := NewProvider(ProviderOptions{
+					BaseURL: "https://self-hosted.example",
+					HTTPClient: &http.Client{Transport: musicBrainzTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+						if tt.transport == nil {
+							t.Fatal("cancellation during the pre-wire check allowed a dispatch")
+						}
+						return tt.transport(req)
+					})},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ctx = WithPreWireCheck(ctx, func(context.Context) error {
+					time.Sleep(3 * time.Second) // Not part of the HTTP exchange.
+					if tt.cancelFirst {
+						cancel()
+					}
+					return nil
+				})
+				if tt.lookup {
+					_, err = provider.LookupArtist(WithDurableLookupRetries(ctx), "6a097417-63d6-4bdb-b52c-0f559c53c6b8")
+				} else {
+					_, err = provider.SearchArtists(WithMandatoryArtistSearchDispatch(ctx), "fixture artist", 0, 1)
+				}
+				reason, status, _ := FailureDiagnostic(err)
+				if err == nil || (tt.wantReason != "" && (reason != tt.wantReason || status != tt.wantStatus)) {
+					t.Fatalf("diagnostic = %s/%d; want %s/%d", reason, status, tt.wantReason, tt.wantStatus)
+				}
+				facts := deliverydiagnostic.FactsOf(err)
+				if tt.wantMillis == nil {
+					if facts.DurationMS != nil || facts.DurationBasis != "" {
+						t.Fatalf("unexpected duration in %+v", facts)
+					}
+				} else if facts.DurationMS == nil || *facts.DurationMS != *tt.wantMillis ||
+					facts.DurationBasis != deliverydiagnostic.DurationBasisHTTPExchange {
+					t.Fatalf("duration = %v/%s; want %d ms/http_exchange", facts.DurationMS, facts.DurationBasis, *tt.wantMillis)
+				}
+			})
+		})
+	}
+}
+
+func TestLookupFailureDurationIncludesInvalidOrEmptyResponses(t *testing.T) {
+	const id = "6a097417-63d6-4bdb-b52c-0f559c53c6b8"
+	const bodyDuration = 19 * time.Millisecond
+	for _, tt := range []struct {
+		name    string
+		lookup  func(*Provider, context.Context, string) (LookupResult, error)
+		body    string
+		durable bool
+		wantErr error
+	}{
+		{"empty artist", (*Provider).LookupArtist, "", true, ErrEmptyResponse},
+		{"invalid release", (*Provider).LookupRelease, `{"id":"` + id + `"}`, true, ErrInvalidResponse},
+		{"malformed recording", (*Provider).LookupRecording, `{malformed`, true, ErrInvalidResponse},
+		{"non-durable lookup", (*Provider).LookupArtist, "", false, ErrEmptyResponse},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				provider, err := NewProvider(ProviderOptions{
+					BaseURL: "https://self-hosted.example",
+					HTTPClient: &http.Client{Transport: musicBrainzTestRoundTripper(func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body: io.NopCloser(readFunc(func(p []byte) (int, error) {
+								time.Sleep(bodyDuration)
+								return copy(p, tt.body), io.EOF
+							})),
+						}, nil
+					})},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := t.Context()
+				if tt.durable {
+					ctx = WithDurableLookupRetries(ctx)
+				}
+				_, err = tt.lookup(provider, ctx, id)
+				if !errors.Is(err, tt.wantErr) || err.Error() != tt.wantErr.Error() {
+					t.Fatalf("lookup error = %v; want unchanged safe error %v", err, tt.wantErr)
+				}
+				facts := deliverydiagnostic.FactsOf(err)
+				if !tt.durable {
+					if facts.DurationMS != nil || facts.DurationBasis != "" {
+						t.Fatalf("non-durable lookup attached duration: %+v", facts)
+					}
+				} else if facts.DurationMS == nil || *facts.DurationMS != int(bodyDuration.Milliseconds()) ||
+					facts.DurationBasis != deliverydiagnostic.DurationBasisHTTPExchange {
+					t.Fatalf("lookup did not retain the %s exchange duration: %+v", bodyDuration, facts)
 				}
 			})
 		})

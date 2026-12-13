@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -23,6 +24,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
+
+const artistSearchFakeDeadline = 15 * time.Millisecond
 
 func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 	for _, tt := range []struct {
@@ -38,6 +41,7 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 		{name: "retry after then accepted empty", statuses: []int{http.StatusTooManyRequests, http.StatusOK}},
 		{name: "DNS then accepted empty", statuses: []int{0, http.StatusOK}},
 		{name: "HTTP deadline then accepted empty", statuses: []int{-1, http.StatusOK}},
+		{name: "three HTTP deadlines", statuses: []int{-1, -1, -1}},
 		{name: "unauthorized", statuses: []int{http.StatusUnauthorized}},
 		{name: "forbidden", statuses: []int{http.StatusForbidden}},
 		{name: "cancelled dispatch", statuses: []int{-2}},
@@ -100,7 +104,10 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 				case 0:
 					return nil, &net.DNSError{Err: "untrusted upstream diagnostic", Name: "provider.invalid", IsTemporary: true}
 				case -1:
-					return nil, context.DeadlineExceeded
+					deadline, cancel := context.WithTimeout(req.Context(), artistSearchFakeDeadline)
+					defer cancel()
+					<-deadline.Done()
+					return nil, deadline.Err()
 				case -2:
 					return nil, context.Canceled
 				}
@@ -392,6 +399,18 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 		if facts.Reason != wantReason || facts.HTTPStatus != status || !errors.As(safeErr, &snooze) {
 			t.Fatalf("River retry diagnostic=%+v, %v; want %q/%d with snooze", facts, safeErr, wantReason, status)
 		}
+		switch wantReason {
+		case "http_deadline":
+			if facts.DurationMS == nil || *facts.DurationMS < int(artistSearchFakeDeadline.Milliseconds()) ||
+				*facts.DurationMS >= int(musicbrainz.RequestTimeout.Milliseconds()) ||
+				facts.DurationBasis != deliverydiagnostic.DurationBasisHTTPExchange {
+				t.Fatalf("River timeout diagnostic did not retain the measured exchange: %+v", facts)
+			}
+		case "provider_cooldown", "database_error":
+			if facts.DurationMS != nil || facts.DurationBasis != "" {
+				t.Fatalf("unrelated deferral retained an exchange duration: %+v", facts)
+			}
+		}
 	}
 
 	makeRetryDue := func() {
@@ -433,7 +452,21 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 	}
 	for i, status := range statuses {
 		before := time.Now()
-		err := worker.Work(ctx, job)
+		workCtx := ctx
+		var stamp deliverydiagnostic.ExecutionStamp
+		if i == len(statuses)-1 && status == -1 {
+			// Run the final timeout with an exact River identity so settlement
+			// must commit the diagnostic together with the failed operation.
+			stamp = deliverydiagnostic.ExecutionStamp{
+				JobID: job.ID, Attempt: job.Attempt, AttemptedAt: before.UTC().Truncate(time.Microsecond),
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running', attempt=?, attempted_at=? WHERE id=?`,
+				stamp.Attempt, stamp.AttemptedAt, stamp.JobID); err != nil {
+				t.Fatal(err)
+			}
+			workCtx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
+		}
+		err := worker.Work(workCtx, job)
 		if i == 0 && deferFailures > 0 {
 			var writes int
 			if err := db.NewRaw(`SELECT last_value FROM test_artist_journal_writes`).Scan(ctx, &writes); err != nil || writes != 2 {
@@ -453,6 +486,25 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 				outcome = "succeeded"
 			}
 			assertState(i+1, outcome, 1)
+			if stamp.Valid() {
+				var payload string
+				if err := db.NewRaw(`SELECT facts::text FROM operation_delivery_diagnostic
+					WHERE operation_id=? AND operation_attempt=? AND river_job_id=? AND river_attempt=? AND river_attempted_at=?
+					AND business_failed AND terminal_failure`, op.ID, op.Attempt, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(ctx, &payload); err != nil {
+					t.Fatal(err)
+				}
+				var facts deliverydiagnostic.Facts
+				if err := json.Unmarshal([]byte(payload), &facts); err != nil {
+					t.Fatal(err)
+				}
+				if facts.Reason != "http_deadline" || facts.HTTPStatus != 0 ||
+					facts.DurationMS == nil || *facts.DurationMS < int(artistSearchFakeDeadline.Milliseconds()) ||
+					*facts.DurationMS >= int(musicbrainz.RequestTimeout.Milliseconds()) ||
+					facts.DurationBasis != deliverydiagnostic.DurationBasisHTTPExchange ||
+					strings.Contains(payload, "provider.invalid") {
+					t.Fatalf("unexpected stored terminal timeout diagnostic: %s", payload)
+				}
+			}
 			if status == http.StatusOK {
 				response, err := repository.GetMatchingArtistResponse(ctx, runID, op.ID)
 				var payload struct{ Artists []json.RawMessage }

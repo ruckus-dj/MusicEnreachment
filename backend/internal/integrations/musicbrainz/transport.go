@@ -87,6 +87,8 @@ type responseCollector struct {
 	preWireError  error
 	lastStatus    int
 	networkFailed bool
+	wireDuration  time.Duration
+	wireMeasured  bool
 
 	mandatoryArtistSearch bool
 	retryAfter            time.Time
@@ -487,6 +489,8 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 	collector, _ := parent.Value(requestCollectorKey{}).(*responseCollector)
 	probe, _ := parent.Value(probeExchangeKey{}).(*probeExchange)
 	exchange := &httpExchange{id: nextExchangeID.Add(1), started: time.Now()}
+	mandatory := collector != nil && collector.mandatoryArtistSearch
+	durable := collector != nil && collector.directLookup && durableLookupRetries(parent)
 	if collector != nil {
 		exchange.kind = collector.kind
 	} else if probe != nil {
@@ -515,10 +519,18 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 		collector.retryAfter = time.Time{}
 		collector.status, collector.lastStatus = 0, 0
 		collector.body, collector.contentType = nil, ""
+		collector.wireDuration, collector.wireMeasured = 0, false
 		collector.mu.Unlock()
 	}
 	admissionCtx := req.Context()
 	defer func() {
+		// Keep no duration for cancellation (which exact lookups can redact
+		// to a generic network error) or for a response the client never saw.
+		if (mandatory || durable) && !exchange.responseUnseen && !errors.Is(resultErr, context.Canceled) {
+			collector.mu.Lock()
+			collector.wireDuration, collector.wireMeasured = exchange.wireDuration()
+			collector.mu.Unlock()
+		}
 		if collector == nil && probe != nil && resultErr == nil && result != nil &&
 			result.StatusCode == http.StatusOK && result.Body != nil {
 			probe.exchange = exchange
@@ -530,7 +542,6 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	mandatory := collector != nil && collector.mandatoryArtistSearch
 	if native, ok := base.(*http.Transport); mandatory && ok {
 		// Native HTTP/1 can replay a GET on a reused connection, and HTTP/2
 		// has its own retry loop. Use an empty, one-request HTTP/1 pool
@@ -614,7 +625,6 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 	} else {
 		resp, err = roundTrip()
 	}
-	durable := collector != nil && collector.directLookup && durableLookupRetries(req.Context())
 	if err != nil {
 		if !dispatched {
 			closeRequestBody(req)

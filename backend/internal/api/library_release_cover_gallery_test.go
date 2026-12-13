@@ -74,13 +74,16 @@ func TestLibraryReleaseCoverGalleryHTTP(t *testing.T) {
 		{
 			name: "pending and exhausted bytes",
 			preset: persistence.ReleaseArtworkGallery{ReleaseMBID: galleryTestMBID, State: "partial", CanRetry: true, Images: []persistence.ReleaseArtworkGalleryImage{
-				{ImageID: "1", State: "exhausted", SavedBytes: 32, TotalBytes: new(int64(100)), Reason: new("request_limit"), ExhaustedEpoch: new(int64(9007199254740993))},
-				{ImageID: "2", State: "pending", Reason: new("unexpected upstream detail")},
+				{ImageID: "1", State: "exhausted", SavedBytes: 32, TotalBytes: new(int64(100)), Reason: new("request_limit"), ExhaustedEpoch: new(int64(9007199254740993)), RequestCount: 30,
+					LastFailure: &persistence.CoverArtOriginalFailure{Reason: "http_deadline", Stage: "processing_response", HTTPStatus: new(206), DurationMS: new(413), DurationBasis: "response_body"}},
+				{ImageID: "2", State: "pending", Reason: new("unexpected upstream detail"),
+					LastFailure: &persistence.CoverArtOriginalFailure{Reason: "unexpected upstream detail", HTTPStatus: new(307)}},
 			}},
 			wantCode: http.StatusOK,
 			wantBody: `{"status":"partial","release_mbid":"` + galleryTestMBID + `","items":[` +
-				`{"image_id":"1","status":"exhausted","saved_bytes":32,"total_bytes":100,"reason":"request_limit","exhausted_epoch":"9007199254740993"},` +
-				`{"image_id":"2","status":"pending","saved_bytes":0}]}`,
+				`{"image_id":"1","status":"exhausted","saved_bytes":32,"total_bytes":100,"reason":"request_limit","exhausted_epoch":"9007199254740993",` +
+				`"request_count":30,"max_requests":30,"last_failure":{"reason":"http_deadline","stage":"processing_response","http_status":206,"duration_ms":413,"duration_basis":"response_body"}},` +
+				`{"image_id":"2","status":"pending","saved_bytes":0,"request_count":0,"max_requests":30}]}`,
 		},
 		{name: "missing", err: persistence.ErrLibraryReleaseNotFound, wantCode: http.StatusNotFound},
 		{name: "read failure", err: errors.New("unexpected upstream detail"), wantCode: http.StatusInternalServerError},

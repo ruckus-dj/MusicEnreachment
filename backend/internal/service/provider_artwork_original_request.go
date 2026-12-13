@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -41,8 +42,13 @@ type providerArtworkOriginalRetryStore interface {
 	FinishCoverArtOriginalRequestFailureWithRetry(context.Context, uuid.UUID, string, uuid.UUID, *persistence.CoverArtArchiveResumeWitness, bool, *persistence.CoverArtArchiveResume, time.Duration) (bool, error)
 }
 
+type providerArtworkOriginalObservationStore interface {
+	FinishCoverArtOriginalRequestObservedFailure(context.Context, uuid.UUID, string, uuid.UUID, *persistence.CoverArtArchiveResumeWitness, bool, *persistence.CoverArtArchiveResume, *time.Duration, *persistence.CoverArtOriginalFailure) (bool, error)
+}
+
 var _ providerArtworkOriginalStore = (*persistence.LibraryRepository)(nil)
 var _ providerArtworkOriginalRetryStore = (*persistence.LibraryRepository)(nil)
+var _ providerArtworkOriginalObservationStore = (*persistence.LibraryRepository)(nil)
 var _ coverart.OriginalRequestInvalidator = (*artworkOriginalRequest)(nil)
 
 type artworkOriginalRequest struct {
@@ -83,6 +89,10 @@ func (request *artworkOriginalRequest) Consume(ctx context.Context) error {
 }
 
 func (request *artworkOriginalRequest) ConsumeWithInvalidation(ctx context.Context, loaded coverart.ResumeWitness) (bool, error) {
+	return request.ConsumeRejectedRange(ctx, loaded, nil)
+}
+
+func (request *artworkOriginalRequest) ConsumeRejectedRange(ctx context.Context, loaded coverart.ResumeWitness, exchange *coverart.OriginalExchange) (bool, error) {
 	witness, err := request.resumeWitness(loaded)
 	if err != nil {
 		return false, err
@@ -90,7 +100,8 @@ func (request *artworkOriginalRequest) ConsumeWithInvalidation(ctx context.Conte
 	if witness == nil {
 		return false, errArtworkOriginalNotApplied
 	}
-	applied, err := request.finishFailure(ctx, witness, true, nil, 0)
+	failure := artworkOriginalFailure(exchange, coverart.ErrOriginalRestartRequired)
+	applied, err := request.finishFailure(ctx, witness, true, nil, 0, failure)
 	if err == nil && !applied {
 		return false, errArtworkOriginalNotApplied
 	}
@@ -117,11 +128,18 @@ func (request *artworkOriginalRequest) finish(ctx context.Context, disposition p
 	return request.store.FinishCoverArtOriginalRequest(ctx, request.releaseID, request.originalID, request.token, disposition)
 }
 
-func (request *artworkOriginalRequest) finishFailure(ctx context.Context, observed *persistence.CoverArtArchiveResumeWitness, invalidate bool, prefix *persistence.CoverArtArchiveResume, retryAfter time.Duration) (bool, error) {
+func (request *artworkOriginalRequest) finishFailure(ctx context.Context, observed *persistence.CoverArtArchiveResumeWitness, invalidate bool, prefix *persistence.CoverArtArchiveResume, retryAfter time.Duration, failure *persistence.CoverArtOriginalFailure) (bool, error) {
 	ctx, cancel := context.WithDeadline(ctx, request.settleBy)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if store, ok := request.store.(providerArtworkOriginalObservationStore); ok {
+		var hint *time.Duration
+		if request.retryStore != nil {
+			hint = &retryAfter
+		}
+		return store.FinishCoverArtOriginalRequestObservedFailure(ctx, request.releaseID, request.originalID, request.token, observed, invalidate, prefix, hint, failure)
 	}
 	if request.retryStore != nil {
 		return request.retryStore.FinishCoverArtOriginalRequestFailureWithRetry(ctx, request.releaseID, request.originalID, request.token, observed, invalidate, prefix, retryAfter)
@@ -146,11 +164,11 @@ func (service *ProviderArtwork) checkArtworkOriginalReservation(result coverart.
 // finishArtworkDownloadFailure never changes a checkpoint without the claim
 // that received the response. Invalidation and verified new bytes are settled
 // together, so neither can overwrite a superseding checkpoint.
-func (service *ProviderArtwork) finishArtworkDownloadFailure(ctx context.Context, mbid string, data []byte, result coverart.Result, invalidOriginal bool) error {
-	return service.finishArtworkDownloadFailureWithRetry(ctx, mbid, data, result, invalidOriginal, 0)
+func (service *ProviderArtwork) finishArtworkDownloadFailure(ctx context.Context, mbid string, data []byte, result coverart.Result, invalidOriginal bool, cause error) error {
+	return service.finishArtworkDownloadFailureWithRetry(ctx, mbid, data, result, invalidOriginal, 0, cause)
 }
 
-func (service *ProviderArtwork) finishArtworkDownloadFailureWithRetry(ctx context.Context, mbid string, data []byte, result coverart.Result, invalidOriginal bool, retryAfter time.Duration) error {
+func (service *ProviderArtwork) finishArtworkDownloadFailureWithRetry(ctx context.Context, mbid string, data []byte, result coverart.Result, invalidOriginal bool, retryAfter time.Duration, cause error) error {
 	if result.OriginalRequest == nil {
 		return nil
 	}
@@ -176,7 +194,8 @@ func (service *ProviderArtwork) finishArtworkDownloadFailureWithRetry(ctx contex
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	applied, err := request.finishFailure(saveCtx, observed, result.InvalidateResume || invalidOriginal, prefix, retryAfter)
+	failure := artworkOriginalFailure(result.OriginalExchange, cause)
+	applied, err := request.finishFailure(saveCtx, observed, result.InvalidateResume || invalidOriginal, prefix, retryAfter, failure)
 	if err != nil {
 		// Don't settle a second time after an unconfirmed transaction.
 		return fmt.Errorf("finish failed cover art original request: %w", err)
@@ -185,6 +204,43 @@ func (service *ProviderArtwork) finishArtworkDownloadFailureWithRetry(ctx contex
 		return errArtworkOriginalNotApplied
 	}
 	return nil
+}
+
+func artworkOriginalFailure(exchange *coverart.OriginalExchange, cause error) *persistence.CoverArtOriginalFailure {
+	if exchange == nil || cause == nil {
+		return nil
+	}
+	facts := deliverydiagnostic.FactsOf(cause)
+	reason, stage := facts.Reason, facts.Stage
+	if reason == "" {
+		switch {
+		case errors.Is(cause, context.Canceled):
+			reason = "cancelled"
+		case facts.Action == deliverydiagnostic.ActionWriteCoverBody:
+			reason = "write_error"
+		case errors.Is(cause, context.DeadlineExceeded):
+			reason = "deadline_exceeded"
+		case exchange.HTTPStatus >= 400:
+			reason = "http_status"
+		default:
+			reason = "invalid_response"
+		}
+	}
+	if stage == "" && exchange.HTTPStatus != 0 {
+		stage = deliverydiagnostic.StageProcessingResponse
+		if reason == "http_status" {
+			stage = deliverydiagnostic.StageHTTPRequest
+		}
+	}
+	duration, basis := facts.DurationMS, facts.DurationBasis
+	if duration == nil {
+		duration = new(int(exchange.Elapsed.Milliseconds()))
+		basis = deliverydiagnostic.DurationBasisHTTPExchange
+	}
+	return (persistence.CoverArtOriginalFailure{
+		Reason: reason, Stage: string(stage), HTTPStatus: &exchange.HTTPStatus,
+		DurationMS: duration, DurationBasis: string(basis),
+	}).Safe()
 }
 
 func (service *ProviderArtwork) commitArtworkDownload(ctx context.Context, mbid, galleryID string, data []byte, result coverart.Result) error {

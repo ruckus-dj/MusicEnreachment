@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
@@ -40,7 +41,7 @@ func musicBrainzRetryError(ctx context.Context, cause error, safe string) error 
 	case "":
 		code = "provider_unavailable"
 	}
-	return providerRetryError{code: code, status: status, safe: safe}
+	return deliverydiagnostic.WithFacts(providerRetryError{code: code, status: status, safe: safe}, deliverydiagnostic.FactsOf(cause))
 }
 
 func musicBrainzAdmissionDiagnostic(stage provideractivity.Stage) (code, safe string) {

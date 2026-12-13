@@ -103,6 +103,8 @@ type DeliveryDiagnosticContext struct {
 	Impact         deliverydiagnostic.Impact         `json:"impact,omitempty" enum:"failed,waiting,deferred,cancelled,fallback" doc:"Recorded effect on this execution, not the current operation state."`
 	RetryCondition deliverydiagnostic.RetryCondition `json:"retry_condition,omitempty" enum:"resource_available,dependency_ready,provider_available,inputs_refreshed,not_applicable" doc:"Recorded condition affecting another attempt, not a planned retry."`
 	NextStep       deliverydiagnostic.NextStep       `json:"next_step,omitempty" enum:"wait,inspect_logs,check_inputs,check_permissions,use_fallback" doc:"Recorded guidance, not an available command."`
+	DurationMS     *int                              `json:"duration_ms,omitempty" minimum:"0" maximum:"86400000" doc:"Measured elapsed milliseconds for the named span, if observed. Not a timeout or planned wait."`
+	DurationBasis  deliverydiagnostic.DurationBasis  `json:"duration_basis,omitempty" enum:"http_exchange,response_body" doc:"Span for the measured duration. Present only with duration_ms."`
 }
 
 // DeliveryFailureCause has no execution identity of its own.
@@ -117,6 +119,7 @@ func deliveryDiagnosticContext(facts deliverydiagnostic.Facts) DeliveryDiagnosti
 		Action: facts.Action, Stage: facts.Stage, Role: facts.Role,
 		OSCode: facts.OSCode, SQLState: facts.SQLState, DatabaseAction: facts.DatabaseAction,
 		Impact: facts.Impact, RetryCondition: facts.RetryCondition, NextStep: facts.NextStep,
+		DurationMS: facts.DurationMS, DurationBasis: facts.DurationBasis,
 	}
 }
 
@@ -138,7 +141,8 @@ func deliveryDiagnosticResponse(detail *persistence.DeliveryDiagnostic) *Deliver
 		Action: detail.Action, Stage: detail.Stage,
 		OSCode: detail.OSCode, SQLState: detail.SQLState, DatabaseAction: detail.DatabaseAction,
 		Role: detail.Role, Impact: detail.Impact, RetryCondition: detail.RetryCondition,
-		NextStep: detail.NextStep, Cleanup: detail.Cleanup,
+		NextStep: detail.NextStep, DurationMS: detail.DurationMS,
+		DurationBasis: detail.DurationBasis, Cleanup: detail.Cleanup,
 	}).Safe()
 	return &DeliveryDiagnostic{
 		Reference: detail.Reference, DeliveryDiagnosticContext: deliveryDiagnosticContext(facts),

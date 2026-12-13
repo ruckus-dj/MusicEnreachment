@@ -11,11 +11,13 @@ import (
 	"github.com/uptrace/bun/driver/pgdriver"
 )
 
-// providerOutcomeWithCause keeps facts known at the failure site (SQLSTATE and
-// database action) before the reason is reduced to a safe allowlisted code.
+// providerOutcomeWithCause keeps facts known at the failure site before the
+// reason is reduced to a safe allowlisted code.
 func providerOutcomeWithCause(code string, status int, cause error) deliverydiagnostic.Outcome {
 	outcome := deliverydiagnostic.NewOutcome(providerReason(code), status)
 	if cause != nil {
+		facts := deliverydiagnostic.FactsOf(cause)
+		outcome.DurationMS, outcome.DurationBasis = facts.DurationMS, facts.DurationBasis
 		outcome.SQLState = deliverydiagnostic.SQLStateOf(cause)
 		outcome.DatabaseAction = deliverydiagnostic.DatabaseActionOf(cause)
 		if outcome.Reason == "database_error" && deliverydiagnostic.IsContentionSQLState(outcome.SQLState) {

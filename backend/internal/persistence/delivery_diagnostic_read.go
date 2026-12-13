@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
@@ -20,6 +21,8 @@ type DeliveryDiagnostic struct {
 	Impact         deliverydiagnostic.Impact
 	RetryCondition deliverydiagnostic.RetryCondition
 	NextStep       deliverydiagnostic.NextStep
+	DurationMS     *int
+	DurationBasis  deliverydiagnostic.DurationBasis
 	Cleanup        *deliverydiagnostic.Facts
 }
 
@@ -50,7 +53,8 @@ func (evidence *deliveryDiagnosticEvidence) decode() (*DeliveryDiagnostic, deliv
 		Reference: stamp.Reference(), Action: output.Action, Stage: output.Stage,
 		OSCode: output.OSCode, SQLState: output.SQLState, DatabaseAction: output.DatabaseAction,
 		Role: output.Role, Impact: output.Impact, RetryCondition: output.RetryCondition,
-		NextStep: output.NextStep, Cleanup: output.Cleanup,
+		NextStep: output.NextStep, DurationMS: output.DurationMS,
+		DurationBasis: output.DurationBasis, Cleanup: output.Cleanup,
 	}, output
 }
 
@@ -84,6 +88,16 @@ func deliveryDiagnosticFieldsSQL(facts string) string {
 		text := facts + "->>'" + key + "'"
 		return "CASE WHEN jsonb_typeof(" + value + ")='" + kind + "' AND octet_length(" + text + ")<=" + bound + " THEN " + value + " END"
 	}
+	duration := facts + "->'delivery_duration_ms'"
+	durationText := facts + "->>'delivery_duration_ms'"
+	basis := facts + "->>'delivery_duration_basis'"
+	// The guarded cast only receives at most ten decimal digits. The decoder
+	// independently enforces the pair for this and other diagnostic readers.
+	durationSQL := fmt.Sprintf(`CASE WHEN jsonb_typeof(%s)='number' AND %s ~ '^[0-9]{1,10}$'
+		THEN CASE WHEN (%s)::bigint BETWEEN %d AND %d THEN %s END END`,
+		duration, durationText, durationText, deliverydiagnostic.DurationMSMin, deliverydiagnostic.DurationMSMax, duration)
+	basisSQL := fmt.Sprintf(`CASE WHEN %s IN ('%s','%s') THEN %s END`,
+		basis, deliverydiagnostic.DurationBasisHTTPExchange, deliverydiagnostic.DurationBasisResponseBody, basis)
 	return `'delivery_reason', ` + safeDeliveryReasonSQL("CASE WHEN jsonb_typeof("+facts+"->'delivery_reason')='string' AND octet_length("+facts+"->>'delivery_reason')<=64 THEN "+facts+"->>'delivery_reason' END") + `,
 			'delivery_action', ` + scalar("delivery_action", "string", "64") + `,
 			'delivery_stage', ` + scalar("delivery_stage", "string", "64") + `,
@@ -94,6 +108,8 @@ func deliveryDiagnosticFieldsSQL(facts string) string {
 			'delivery_impact', ` + scalar("delivery_impact", "string", "64") + `,
 			'delivery_retry_condition', ` + scalar("delivery_retry_condition", "string", "64") + `,
 			'delivery_next_step', ` + scalar("delivery_next_step", "string", "64") + `,
+			'delivery_duration_ms', ` + durationSQL + `,
+			'delivery_duration_basis', ` + basisSQL + `,
 			'delivery_http_status', ` + scalar("delivery_http_status", "number", "3")
 }
 

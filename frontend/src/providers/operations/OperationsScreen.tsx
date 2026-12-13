@@ -73,6 +73,8 @@ function operationDeliveryDiagnostic(
     impact: detail.impact,
     retryCondition: detail.retry_condition,
     nextStep: detail.next_step,
+    durationMs: detail.duration_ms,
+    durationBasis: detail.duration_basis,
     cleanup: detail.cleanup && {
       reason: detail.cleanup.reason,
       httpStatus: detail.cleanup.http_status,
@@ -85,6 +87,8 @@ function operationDeliveryDiagnostic(
       impact: detail.cleanup.impact,
       retryCondition: detail.cleanup.retry_condition,
       nextStep: detail.cleanup.next_step,
+      durationMs: detail.cleanup.duration_ms,
+      durationBasis: detail.cleanup.duration_basis,
     },
   };
 }

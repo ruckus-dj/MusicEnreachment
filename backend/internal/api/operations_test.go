@@ -144,6 +144,7 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 	scheduledAt := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC)
 	reason, status := "http_status", http.StatusServiceUnavailable
 	operationAttempt, riverAttempt := 1, 5
+	durationMS := 0
 	repository := &currentOperationsAPIRepository{
 		transitionOperationsRepository: &transitionOperationsRepository{
 			rows: map[uuid.UUID]*persistence.Operation{retrying.ID: &retrying, active.ID: &active},
@@ -155,6 +156,7 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 				DeliveryDiagnostic: &persistence.DeliveryDiagnostic{
 					Reference: "d1_00000000000000000000000000000000", Stage: "http_request",
 					Action: "provider_request", OSCode: 13, SQLState: "55P03", DatabaseAction: "lock_publication_binding_rows",
+					DurationMS: &durationMS, DurationBasis: deliverydiagnostic.DurationBasisHTTPExchange,
 				}},
 			{Operation: active, DisplayState: "running"},
 		},
@@ -198,10 +200,11 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 		t.Fatalf("retrying row lost its distinct attempt counters: %v", page.Operations[0])
 	}
 	diagnostic, ok := page.Operations[0]["delivery_diagnostic"].(map[string]any)
-	if !ok || len(diagnostic) != 6 || diagnostic["reference"] != "d1_00000000000000000000000000000000" ||
+	if !ok || len(diagnostic) != 8 || diagnostic["reference"] != "d1_00000000000000000000000000000000" ||
 		diagnostic["stage"] != "http_request" || diagnostic["action"] != "provider_request" ||
 		diagnostic["os_code"] != float64(13) || diagnostic["sqlstate"] != "55P03" ||
-		diagnostic["database_action"] != "lock_publication_binding_rows" {
+		diagnostic["database_action"] != "lock_publication_binding_rows" ||
+		diagnostic["duration_ms"] != float64(0) || diagnostic["duration_basis"] != "http_exchange" {
 		t.Fatalf("retrying row has unexpected diagnostic detail: %v", diagnostic)
 	}
 	if _, present := page.Operations[1]["delivery_diagnostic"]; present {
@@ -244,6 +247,7 @@ func TestCurrentOperationsKeepAttributedProviderEvidenceSeparate(t *testing.T) {
 	childReference := "d1_00000000000000000000000000000001"
 	parentReference := "d1_00000000000000000000000000000002"
 	private := "PRIVATE_SQL_OR_PROVIDER_MESSAGE"
+	parentDuration, cleanupDuration := 157, 2
 	repository := &currentOperationsAPIRepository{
 		transitionOperationsRepository: &transitionOperationsRepository{},
 		rows: []persistence.CurrentOperationRow{
@@ -254,8 +258,10 @@ func TestCurrentOperationsKeepAttributedProviderEvidenceSeparate(t *testing.T) {
 				},
 				DisplayState: "failed", ApplicationAttempt: &parentOperationAttempt,
 				RiverAttempt: &parentRiverAttempt, DeliveryReason: &parentReason,
-				DeliveryDiagnostic: &persistence.DeliveryDiagnostic{Reference: parentReference},
-				ProviderFailure:    &providerFailure,
+				DeliveryDiagnostic: &persistence.DeliveryDiagnostic{
+					Reference: parentReference, DurationMS: &parentDuration, DurationBasis: deliverydiagnostic.DurationBasis(private),
+				},
+				ProviderFailure: &providerFailure,
 				ProviderFailureChild: &persistence.ProviderFailureChild{
 					OperationID: childID, OperationAttempt: 1, RiverJobID: childJobID, RiverAttempt: &childRiverAttempt,
 					MandatoryArtistSearch: &persistence.MandatoryArtistSearchProgress{
@@ -272,6 +278,7 @@ func TestCurrentOperationsKeepAttributedProviderEvidenceSeparate(t *testing.T) {
 					Cleanup: &deliverydiagnostic.Facts{
 						Reason: "filesystem_error", Stage: deliverydiagnostic.StageCleaningUp,
 						Action: deliverydiagnostic.ActionCleanup, OSCode: 13, SQLState: private,
+						DurationMS: &cleanupDuration, DurationBasis: deliverydiagnostic.DurationBasisResponseBody,
 						Role:    deliverydiagnostic.Role(private),
 						Cleanup: &deliverydiagnostic.Facts{Reason: private},
 					},
@@ -332,8 +339,9 @@ func TestCurrentOperationsKeepAttributedProviderEvidenceSeparate(t *testing.T) {
 		t.Fatalf("incorrect provider child diagnostic: %+v", detail)
 	}
 	cleanup, ok := detail["cleanup"].(map[string]any)
-	if !ok || len(cleanup) != 4 || cleanup["reason"] != "filesystem_error" ||
-		cleanup["stage"] != "cleaning_up" || cleanup["action"] != "cleanup" || cleanup["os_code"] != float64(13) {
+	if !ok || len(cleanup) != 6 || cleanup["reason"] != "filesystem_error" ||
+		cleanup["stage"] != "cleaning_up" || cleanup["action"] != "cleanup" || cleanup["os_code"] != float64(13) ||
+		cleanup["duration_ms"] != float64(2) || cleanup["duration_basis"] != "response_body" {
 		t.Fatalf("incorrect secondary cleanup diagnostic: %+v", cleanup)
 	}
 	legacyChild, ok := legacy["provider_failure_diagnostic"].(map[string]any)

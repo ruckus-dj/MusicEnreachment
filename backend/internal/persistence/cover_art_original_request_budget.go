@@ -149,7 +149,9 @@ func (repository *LibraryRepository) ReserveCoverArtOriginalRequest(ctx context.
 				retryAt = &at
 			}
 			if _, err := tx.NewRaw(`UPDATE cover_art_original_request_budget
-				SET claim_expires_at=NULL, no_progress_streak=?, state=?, reason=?, retry_at=?
+				SET claim_expires_at=NULL, no_progress_streak=?, state=?, reason=?, retry_at=?,
+					last_failure_reason=NULL, last_failure_stage=NULL, last_failure_http_status=NULL,
+					last_failure_duration_ms=NULL, last_failure_duration_basis=NULL
 				WHERE release_mbid=? AND original_id=?`, misses, state, reason, retryAt, release, originalID).Exec(ctx); err != nil {
 				return fmt.Errorf("expire claim: %w", err)
 			}
@@ -235,16 +237,18 @@ func (repository *LibraryRepository) FinishCoverArtOriginalRequestWithPrefix(ctx
 // any exact invalidation and verified partial save. A superseding checkpoint
 // is neither deleted nor written over.
 func (repository *LibraryRepository) FinishCoverArtOriginalRequestFailure(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, observed *CoverArtArchiveResumeWitness, invalidate bool, prefix *CoverArtArchiveResume) (bool, error) {
-	return repository.finishCoverArtOriginalRequestFailure(ctx, release, originalID, token, observed, invalidate, prefix, nil)
+	return repository.FinishCoverArtOriginalRequestObservedFailure(ctx, release, originalID, token, observed, invalidate, prefix, nil, nil)
 }
 
 // FinishCoverArtOriginalRequestFailureWithRetry settles the same exact claim
 // and derives its cooldown from durable progress and a bounded Retry-After.
 func (repository *LibraryRepository) FinishCoverArtOriginalRequestFailureWithRetry(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, observed *CoverArtArchiveResumeWitness, invalidate bool, prefix *CoverArtArchiveResume, retryAfter time.Duration) (bool, error) {
-	return repository.finishCoverArtOriginalRequestFailure(ctx, release, originalID, token, observed, invalidate, prefix, &retryAfter)
+	return repository.FinishCoverArtOriginalRequestObservedFailure(ctx, release, originalID, token, observed, invalidate, prefix, &retryAfter, nil)
 }
 
-func (repository *LibraryRepository) finishCoverArtOriginalRequestFailure(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, observed *CoverArtArchiveResumeWitness, invalidate bool, prefix *CoverArtArchiveResume, retryAfter *time.Duration) (bool, error) {
+// FinishCoverArtOriginalRequestObservedFailure persists only evidence for the
+// exact consumed claim. A nil retry hint retains the legacy cooldown behavior.
+func (repository *LibraryRepository) FinishCoverArtOriginalRequestObservedFailure(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, observed *CoverArtArchiveResumeWitness, invalidate bool, prefix *CoverArtArchiveResume, retryAfter *time.Duration, failure *CoverArtOriginalFailure) (bool, error) {
 	var partial CoverArtArchiveResume
 	if prefix != nil {
 		var err error
@@ -260,7 +264,7 @@ func (repository *LibraryRepository) finishCoverArtOriginalRequestFailure(ctx co
 		return false, fmt.Errorf("finish cover art original request: %w", err)
 	}
 	if prefix == nil && (!invalidate || observed == nil) {
-		return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, nil, retryAfter)
+		return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, nil, retryAfter, failure)
 	}
 	return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, func(ctx context.Context, tx bun.Tx) (bool, error) {
 		if invalidate {
@@ -285,7 +289,7 @@ func (repository *LibraryRepository) finishCoverArtOriginalRequestFailure(ctx co
 			return false, nil
 		}
 		return recordCoverArtOriginalRequestPrefix(ctx, tx, release, partial)
-	}, retryAfter)
+	}, retryAfter, failure)
 }
 
 var errCoverArtOriginalNotApplied = errors.New("cover art original was not applied")
@@ -293,10 +297,10 @@ var errCoverArtOriginalNotApplied = errors.New("cover art original was not appli
 // A payload callback runs only with a live claim, under release → budget →
 // payload locks. The claim is checked again after all writes.
 func (repository *LibraryRepository) finishCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, payload func(context.Context, bun.Tx) (bool, error)) (bool, error) {
-	return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, disposition, payload, nil)
+	return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, disposition, payload, nil, nil)
 }
 
-func (repository *LibraryRepository) settleCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, payload func(context.Context, bun.Tx) (bool, error), retryAfter *time.Duration) (bool, error) {
+func (repository *LibraryRepository) settleCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, payload func(context.Context, bun.Tx) (bool, error), retryAfter *time.Duration, failure *CoverArtOriginalFailure) (bool, error) {
 	if err := validateCoverArtOriginalRequestKey(release, originalID, token); err != nil {
 		return false, fmt.Errorf("finish cover art original request: %w", err)
 	}
@@ -307,6 +311,12 @@ func (repository *LibraryRepository) settleCoverArtOriginalRequest(ctx context.C
 		refund = true
 	default:
 		return false, errors.New("finish cover art original request: invalid disposition")
+	}
+	var observation CoverArtOriginalFailure
+	if failure != nil && originalID != CoverArtOriginalUnresolvedFront && disposition == CoverArtOriginalRequestConsumed {
+		if safe := failure.Safe(); safe != nil {
+			observation = *safe
+		}
 	}
 
 	applied := false
@@ -382,11 +392,17 @@ func (repository *LibraryRepository) settleCoverArtOriginalRequest(ctx context.C
 			SET claim_expires_at=NULL, request_count=?, no_progress_streak=?, state=?,
 			    retry_at=CASE WHEN NOT ? THEN retry_at WHEN ?>0
 			        THEN clock_timestamp() + (? * interval '1 millisecond') END,
-			    reason=CASE WHEN ? = 'succeeded' THEN NULL ELSE COALESCE(NULLIF(?, ''), reason) END
+			    reason=CASE WHEN ? = 'succeeded' THEN NULL ELSE COALESCE(NULLIF(?, ''), reason) END,
+			    last_failure_reason=CASE WHEN ? THEN last_failure_reason ELSE NULLIF(?, '') END,
+			    last_failure_stage=CASE WHEN ? THEN last_failure_stage ELSE NULLIF(?, '') END,
+			    last_failure_http_status=CASE WHEN ? THEN last_failure_http_status ELSE ? END,
+			    last_failure_duration_ms=CASE WHEN ? THEN last_failure_duration_ms ELSE ? END,
+			    last_failure_duration_basis=CASE WHEN ? THEN last_failure_duration_basis ELSE NULLIF(?, '') END
 			WHERE release_mbid=? AND original_id=? AND claim_token=? AND claim_expires_at > clock_timestamp()
 			RETURNING 1`,
 			count, misses, state, setRetry, delay.Milliseconds(), delay.Milliseconds(),
-			state, reason, release, originalID, token).Scan(ctx, &settled)
+			state, reason, refund, observation.Reason, refund, observation.Stage, refund, observation.HTTPStatus,
+			refund, observation.DurationMS, refund, observation.DurationBasis, release, originalID, token).Scan(ctx, &settled)
 		if errors.Is(err, sql.ErrNoRows) {
 			// Expiry during the payload write must roll back that write too.
 			return errCoverArtOriginalClaimExpired

@@ -153,6 +153,14 @@ export const deliveryFactLabels = {
   },
 } satisfies Record<string, FactLabels>;
 
+export const deliveryDurationLabels = {
+  http_exchange: label("HTTP exchange duration", "Длительность HTTP-обмена"),
+  response_body: label(
+    "Response body read duration",
+    "Длительность чтения тела ответа",
+  ),
+} satisfies FactLabels;
+
 export const deliveryDiagnosticCopy = {
   en: {
     httpError: (status: number) => `Provider returned HTTP ${status}`,
