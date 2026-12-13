@@ -567,9 +567,12 @@ func (repository *SetupManagerRepository) IsMatchingRuntimeScannerOwnedOperation
 	err := repository.db.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM matching_run run
 		LEFT JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
+		JOIN operation parent ON parent.id=run.operation_id
 		WHERE run.operation_id=? AND (run.quiesced_at IS NOT NULL OR
-			acquisition.current_phase IN ('artist_current_calculation','fallback_current_wait','fallback_current_calculation'))
-	)`, operationID).Scan(ctx, &owned)
+			acquisition.current_phase IN ('artist_current_calculation','fallback_current_wait','fallback_current_calculation')
+			OR (run.state='waiting_provider' AND parent.state='queued' AND parent.stage=?
+				AND acquisition.current_phase='admitted'))
+	)`, operationID, matchingArtistSearchRetryWaitStage).Scan(ctx, &owned)
 	if err != nil {
 		return false, fmt.Errorf("check scanner-owned matching operation: %w", err)
 	}

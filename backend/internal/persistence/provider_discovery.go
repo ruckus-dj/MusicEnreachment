@@ -99,6 +99,22 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 		return err
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		var mandatory *mandatoryArtistSearchScope
+		if kind == "provider_artist_search" && response.Delivery != nil {
+			var err error
+			mandatory, err = lockMandatoryArtistSearchScope(ctx, tx, response.Delivery.OperationID)
+			if err != nil {
+				return err
+			}
+			if mandatory != nil {
+				if err := mandatory.validateDelivery(*response.Delivery); err != nil {
+					return err
+				}
+				if epoch := mandatory.Operation.MandatoryArtistSearchLastChargedEpoch; epoch == nil || *epoch != response.Delivery.ExecutionEpoch {
+					return ErrMandatoryArtistSearchStale
+				}
+			}
+		}
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply successful discovery: acquire output admission gate: %w", err)
 		}
@@ -170,7 +186,11 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 				return err
 			}
 		}
-		if response.Delivery != nil {
+		if mandatory != nil {
+			if err := captureMandatoryArtistSearch(ctx, tx, mandatory, response.Payload, nullablePointer(response.Revision)); err != nil {
+				return fmt.Errorf("apply successful discovery: capture mandatory artist search: %w", err)
+			}
+		} else if response.Delivery != nil {
 			fence := *response.Delivery
 			if err := captureMatchingArtistResponse(ctx, tx, fence, source, ticket.CacheKey, response.Payload, nullablePointer(response.Revision)); err != nil {
 				return fmt.Errorf("apply successful discovery: capture artist response: %w", err)

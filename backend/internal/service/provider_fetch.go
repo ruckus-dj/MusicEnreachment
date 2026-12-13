@@ -462,6 +462,9 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	if operation.RiverJobID == nil || *operation.RiverJobID != jobID || operation.State == "succeeded" || operation.State == "failed" {
 		return nil
 	}
+	if operation.MandatoryArtistSearch {
+		return service.executeMandatoryArtistSearch(ctx, operations, operation, jobID, riverAttempt)
+	}
 	boundedLookup := isDirectMusicBrainzLookupKind(operation.Kind) && riverAttempt > 0 && riverMaxAttempts > 0
 	if operation.Kind != acoustIDLookupOperationKind && operation.ProviderSourceID != nil && operation.ProviderConfigurationIdentity != nil &&
 		operation.ProviderCacheKey != nil && !isDiscoveryKey(*operation.ProviderCacheKey) && !isCompoundDiscographyOperation(operation) {
@@ -779,11 +782,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			graph, err = NormalizeMusicBrainzRecordingSearch(result)
 		}
 	case "provider_artist_search":
-		result, fetchErr := service.searchArtistsForDelivery(ctx, provider, intent, artistDelivery)
-		var snooze *river.JobSnoozeError
-		if errors.As(fetchErr, &snooze) {
-			return fetchErr
-		}
+		result, fetchErr := provider.SearchArtists(ctx, intent.Query, intent.Offset, intent.Limit)
 		err = fetchErr
 		if err == nil {
 			provideractivity.MarkStage(ctx, provideractivity.StageProcessingResponse)
@@ -921,6 +920,14 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 	}
 	if outcome.HTTPStatus != 0 {
 		attrs = append(attrs, "http_status", outcome.HTTPStatus)
+	}
+	if operation.MandatoryArtistSearch {
+		err := operations.failMandatoryArtistSearchDelivery(ctx, operation, epoch, stage, safe, outcome)
+		if err != nil {
+			return service.handleMandatoryArtistSearchJournalError(ctx, err, time.Time{})
+		}
+		slog.WarnContext(ctx, "MusicBrainz operation failed", attrs...)
+		return nil
 	}
 	slog.WarnContext(ctx, "MusicBrainz operation failed", attrs...)
 	return operations.FailForProviderDelivery(ctx, operation, epoch, stage, safe, outcome)

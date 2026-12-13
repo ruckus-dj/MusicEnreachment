@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -461,6 +462,9 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 		}
 		retried, err := operations.Retry(ctx, input.ID)
 		if err != nil {
+			if errors.Is(err, persistence.ErrMandatoryArtistSearchParentRetry) {
+				return nil, huma.Error409Conflict("Retry the parent matching evaluation instead of its required artist search.")
+			}
 			return nil, huma.Error409Conflict("operation could not be retried")
 		}
 		snapshot, err := operations.Snapshot(ctx, retried.ID)

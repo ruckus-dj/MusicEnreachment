@@ -875,7 +875,7 @@ func (repository *SetupManagerRepository) FinishToolsRootMove(ctx context.Contex
 
 func (repository *SetupManagerRepository) GetOperation(ctx context.Context, id uuid.UUID) (*Operation, error) {
 	operation := new(Operation)
-	if err := repository.db.NewSelect().Model(operation).Where("id = ?", id).Scan(ctx); err != nil {
+	if err := repository.db.NewSelect().Model(operation).ColumnExpr("operation.*").Where("id = ?", id).Scan(ctx); err != nil {
 		return nil, fmt.Errorf("get operation: %w", err)
 	}
 	return operation, nil
@@ -883,7 +883,7 @@ func (repository *SetupManagerRepository) GetOperation(ctx context.Context, id u
 
 func (repository *SetupManagerRepository) GetOperationForUpdate(ctx context.Context, tx bun.Tx, id uuid.UUID) (*Operation, error) {
 	operation := new(Operation)
-	if err := tx.NewSelect().Model(operation).Where("id = ?", id).For("UPDATE").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(operation).ColumnExpr("operation.*").Where("id = ?", id).For("UPDATE").Scan(ctx); err != nil {
 		return nil, fmt.Errorf("lock operation: %w", err)
 	}
 	return operation, nil
@@ -990,14 +990,25 @@ func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLo
 func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, outcome *deliverydiagnostic.Outcome, beforeTransition func(context.Context, bun.Tx) error, transition func(*Operation) error) (bool, error) {
 	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// Mandatory settlements need the ordered target/configuration/row
+		// locks before the generic provider path acquires any of them.
+		scope, err := lockMandatoryArtistSearchScope(ctx, tx, id)
+		if err != nil && !errors.Is(err, ErrMandatoryArtistSearchStale) {
+			return err
+		}
 		// Failure cooldowns and recording search replay share the configuration
 		// fence, which precedes the operation row lock.
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return fmt.Errorf("lock provider operation configuration: %w", err)
-		}
-		operation, err := repository.GetOperationForUpdate(ctx, tx, id)
-		if err != nil {
-			return err
+		var operation *Operation
+		if scope != nil {
+			operation = scope.Operation
+		} else {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+				return fmt.Errorf("lock provider operation configuration: %w", err)
+			}
+			operation, err = repository.GetOperationForUpdate(ctx, tx, id)
+			if err != nil {
+				return err
+			}
 		}
 		if !isProviderOperationKind(operation.Kind) || operation.Attempt != attempt || operation.RiverJobID == nil || *operation.RiverJobID != riverJobID || operation.ProviderExecutionEpoch != epoch {
 			return nil
@@ -1057,7 +1068,12 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 					return fmt.Errorf("seal accepted manual lookup response: %w", err)
 				}
 			}
-			if err := settleMatchingProviderDependencies(ctx, tx, client, operation); err != nil {
+			if operation.MandatoryArtistSearch {
+				err = settleMandatoryArtistSearchDependency(ctx, tx, client, operation, scope)
+			} else {
+				err = settleMatchingProviderDependencies(ctx, tx, client, operation)
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -1107,6 +1123,9 @@ type matchingDependencyWake struct {
 }
 
 func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation) error {
+	if operation.MandatoryArtistSearch {
+		return errors.New("mandatory artist search requires exact dependency settlement")
+	}
 	// Coordinate with obsolete-run classification before settling dependency rows.
 	// The classifier locks matching_run before writing quiesced_at; taking the same
 	// row lock here fences a fresh wake when the parent is quiesced or has
@@ -1545,6 +1564,9 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 			(locked.TargetInstallationID == nil) != (captured.TargetInstallationID == nil) ||
 			(locked.TargetInstallationID != nil && *locked.TargetInstallationID != *captured.TargetInstallationID) {
 			return fmt.Errorf("retry operation: operation target changed")
+		}
+		if locked.MandatoryArtistSearch {
+			return ErrMandatoryArtistSearchParentRetry
 		}
 		if locked.State != "failed" {
 			return fmt.Errorf("only failed operations can be retried")

@@ -403,10 +403,24 @@ func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limi
 	if err := p.getPage(ctx, collector, "/artist/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
+	return projectArtistSearch(collector.last(), offset, result)
+}
+
+// ValidateArtistSearchPayload verifies the saved page without provider I/O.
+func ValidateArtistSearchPayload(payload []byte, offset int) error {
+	var result mb.SearchArtistsResult
+	if len(payload) > ResponseBodyLimit || json.Unmarshal(payload, &result) != nil {
+		return ErrInvalidResponse
+	}
+	_, err := projectArtistSearch(payload, offset, result)
+	return err
+}
+
+func projectArtistSearch(payload []byte, offset int, result mb.SearchArtistsResult) (SearchResult, error) {
 	if result.Offset != offset {
 		return SearchResult{}, errors.New("invalid musicbrainz search offset")
 	}
-	projected, err := projectSearch(collector.last(), "artists", result.Count, result.Offset, result.Created, result.Artists)
+	projected, err := projectSearch(payload, "artists", result.Count, result.Offset, result.Created, result.Artists)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -415,7 +429,7 @@ func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limi
 			return SearchResult{}, errors.New("musicbrainz search response projection mismatch")
 		}
 	}
-	projected.Raw = cloneRaw(collector.last())
+	projected.Raw = cloneRaw(payload)
 	return projected, nil
 }
 

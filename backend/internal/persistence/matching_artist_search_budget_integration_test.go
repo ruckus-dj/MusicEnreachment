@@ -3,6 +3,7 @@
 package persistence_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/uptrace/bun"
 )
 
 func TestMandatoryArtistSearchBudgetOwnsOnlyFrozenInitialRequestPostgreSQL(t *testing.T) {
@@ -184,7 +186,14 @@ func TestMandatoryArtistSearchBudgetRetainsCountAndDeadlinePostgreSQL(t *testing
 
 func prepareMandatoryArtistSearchBudget(t *testing.T) pendingAutomaticArtistDelivery {
 	t.Helper()
-	run := preparePendingAutomaticArtistDelivery(t, nil)
+	run := preparePendingAutomaticArtistDelivery(t, func(ctx context.Context, db *bun.DB, fixture *incomingMatchFixture) {
+		identity := uuid.NewString()
+		if _, err := db.NewRaw(`UPDATE provider_source SET configuration_identity=? WHERE id=?;
+			UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`,
+			identity, fixture.source, identity).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
 	run.exec(t, `INSERT INTO app_setting(setting_name,setting_value)
 		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)

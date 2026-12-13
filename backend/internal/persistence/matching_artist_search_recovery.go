@@ -1,0 +1,144 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/uptrace/bun"
+)
+
+const mandatoryArtistSearchJobKind = "provider_fetch_v1"
+
+type mandatoryArtistSearchRecoveryArgs struct {
+	OperationID uuid.UUID `json:"operation_id"`
+}
+
+func (mandatoryArtistSearchRecoveryArgs) Kind() string { return mandatoryArtistSearchJobKind }
+
+// RecoverMandatoryMatchingProviderDeliveries runs before workers at startup.
+// Only a genuinely missing River row can be replaced without a new application
+// attempt. A present terminal row is left to the ordinary terminal listener.
+func (repository *SetupManagerRepository) RecoverMandatoryMatchingProviderDeliveries(ctx context.Context, client RiverInserter) error {
+	var candidates []Operation
+	if err := repository.db.NewSelect().Model(&candidates).ColumnExpr("operation.*").
+		Join("LEFT JOIN river_job AS j ON j.id=operation.river_job_id").
+		Where("operation.mandatory_artist_search AND operation.state IN ('queued','running')").
+		Where("operation.river_job_id > 0 AND j.id IS NULL").
+		OrderExpr("operation.id").Scan(ctx); err != nil {
+		return fmt.Errorf("list missing mandatory artist search deliveries: %w", err)
+	}
+	var recoveryErr error
+	for i := range candidates {
+		if _, err := repository.recoverMandatoryArtistSearchDelivery(ctx, &candidates[i], client, true); err != nil {
+			recoveryErr = errors.Join(recoveryErr, err)
+		}
+	}
+	return recoveryErr
+}
+
+func (repository *SetupManagerRepository) recoverMandatoryArtistSearchDelivery(
+	ctx context.Context, expected *Operation, client RiverInserter, startup bool,
+) (bool, error) {
+	if expected.RiverJobID == nil || *expected.RiverJobID < 1 || expected.Attempt < 1 {
+		return false, nil
+	}
+	settled := false
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// Share the worker and explicit retry lock order. Stale scope cannot
+		// authorize a send or replay, but an exact terminal delivery still
+		// needs to release its dependency.
+		scope, err := lockMandatoryArtistSearchScope(ctx, tx, expected.ID)
+		if err != nil && !errors.Is(err, ErrMandatoryArtistSearchStale) {
+			return err
+		}
+		var operation *Operation
+		if scope != nil {
+			operation = scope.Operation
+		} else {
+			operation = new(Operation)
+			if err := tx.NewRaw(`SELECT operation.* FROM operation WHERE id=? FOR UPDATE`, expected.ID).Scan(ctx, operation); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return fmt.Errorf("lock mandatory artist search recovery operation: %w", err)
+			}
+		}
+		if !operation.MandatoryArtistSearch || operation.Kind != "provider_artist_search" ||
+			(operation.State != "queued" && operation.State != "running") ||
+			operation.Attempt != expected.Attempt || operation.ProviderExecutionEpoch != expected.ProviderExecutionEpoch ||
+			operation.RiverJobID == nil || *operation.RiverJobID != *expected.RiverJobID {
+			return nil
+		}
+		var state string
+		var exact bool
+		err = tx.NewRaw(`SELECT state, (kind=? AND queue=? AND args=jsonb_build_object('operation_id',?::text))
+			FROM river_job WHERE id=? FOR UPDATE`,
+			mandatoryArtistSearchJobKind, MusicBrainzFetchQueue, operation.ID.String(), *operation.RiverJobID).Scan(ctx, &state, &exact)
+		missing := errors.Is(err, sql.ErrNoRows)
+		if err != nil && !missing {
+			return fmt.Errorf("lock mandatory artist search River delivery: %w", err)
+		}
+		// Looking up by ID alone distinguishes a foreign job from an absent job.
+		if !missing && (startup || !exact || (state != "completed" && state != "cancelled" && state != "discarded")) {
+			return nil
+		}
+
+		if scope != nil && scope.parentActive() && !scope.Outcome.Valid {
+			settled, err = settleAcceptedMandatoryArtistSearch(ctx, tx, scope, client, "provider_result_reused")
+			if err != nil || settled {
+				return err
+			}
+			if startup && operation.MandatoryArtistSearchAttempts < MandatoryArtistSearchMaxAttempts {
+				return replaceMissingMandatoryArtistSearchDelivery(ctx, tx, client, operation)
+			}
+		}
+
+		// A terminal River row or a lost delivery does not prove a provider
+		// outage, even with no sends left in the saved budget.
+		now := time.Now().UTC()
+		safe := "The operation was interrupted. Retry the operation."
+		operation.State, operation.Stage, operation.SafeError = "failed", "provider_fetch_failed", &safe
+		operation.FinishedAt, operation.UpdatedAt = &now, now
+		operation.ProviderDeliveryClaimedAt = nil
+		operation.ProviderExecutionEpoch++
+		if _, err := tx.NewUpdate().Model(operation).
+			Column("state", "stage", "safe_error", "finished_at", "updated_at", "provider_delivery_claimed_at", "provider_execution_epoch").
+			WherePK().Exec(ctx); err != nil {
+			return fmt.Errorf("settle mandatory artist search delivery: %w", err)
+		}
+		if err := settleMandatoryArtistSearchDependency(ctx, tx, client, operation, scope); err != nil {
+			return err
+		}
+		settled = true
+		return nil
+	})
+	return settled && err == nil, err
+}
+
+func replaceMissingMandatoryArtistSearchDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation) error {
+	if client == nil {
+		return errors.New("replace missing mandatory artist search delivery: River client is required")
+	}
+	opts := &river.InsertOpts{Queue: MusicBrainzFetchQueue}
+	if operation.MandatoryArtistSearchRetryAt != nil {
+		opts.ScheduledAt = *operation.MandatoryArtistSearchRetryAt
+	}
+	inserted, err := client.InsertTx(ctx, tx.Tx, mandatoryArtistSearchRecoveryArgs{OperationID: operation.ID}, opts)
+	if err != nil {
+		return fmt.Errorf("replace missing mandatory artist search delivery: %w", err)
+	}
+	if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 || inserted.Job.ID == *operation.RiverJobID {
+		return errors.New("replace missing mandatory artist search delivery: invalid replacement River identity")
+	}
+	if _, err := tx.NewRaw(`UPDATE operation SET river_job_id=?,provider_delivery_claimed_at=NULL,
+		provider_execution_epoch=provider_execution_epoch+1,updated_at=clock_timestamp() WHERE id=?`,
+		inserted.Job.ID, operation.ID).Exec(ctx); err != nil {
+		return fmt.Errorf("record replacement mandatory artist search delivery: %w", err)
+	}
+	return nil
+}

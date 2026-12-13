@@ -5,15 +5,19 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -27,8 +31,154 @@ func (transport *rejectDiscographyHTTP) RoundTrip(*http.Request) (*http.Response
 	return nil, fmt.Errorf("unexpected provider HTTP request")
 }
 
+func TestMandatoryArtistSearchReplayPrecedesRetryAndExhaustionPostgreSQL(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	ctx := run.ctx
+	if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, run.fence); err != nil {
+		t.Fatal(err)
+	}
+	payload := json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
+	if err := run.cache.ApplySuccessfulDiscovery(ctx, acceptedMandatorySearchFixture(run, payload)); err != nil {
+		t.Fatal(err)
+	}
+	if replayed, err := run.cache.ReplayMatchingArtistResponse(ctx, run.fence); replayed || err != nil {
+		t.Fatalf("mandatory receipt fell through to legacy replay: replayed=%v, err=%v", replayed, err)
+	}
+	if _, err := migrations.RollbackLastGroup(ctx, run.db); err == nil ||
+		!strings.Contains(err.Error(), "cannot discard pending mandatory artist search receipt authority") {
+		t.Fatalf("rollback refused pending receipt incorrectly: %v", err)
+	}
+	run.exec(t, `UPDATE operation SET mandatory_artist_search_attempts=3,
+		mandatory_artist_search_retry_at=clock_timestamp()+interval '1 hour',
+		provider_delivery_claimed_at=clock_timestamp()-interval '6 minutes' WHERE id=?`, run.operation.ID)
+	registry := settings.New(persistence.NewSettingsRepository(run.db), nil)
+	transport := &rejectDiscographyHTTP{}
+	factory := service.NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil)
+	fetch := service.NewProviderFetchService(registry, factory, run.cache).WithDurableOperations(run.repository, run.client)
+	worker := jobs.NewProviderFetchWorker(fetch, service.NewOperationsWithRiver(run.repository, run.client))
+	job := &river.Job[service.ProviderFetchOperationArgs]{
+		JobRow: &rivertype.JobRow{ID: run.fence.RiverJobID, Attempt: 2},
+		Args:   service.ProviderFetchOperationArgs{OperationID: run.operation.ID},
+	}
+
+	// Force the final wake registration to fail. Neither success write can
+	// survive the aborted transaction, and the already accepted payload must.
+	run.exec(t, `CREATE FUNCTION refuse_matching_wake() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'injected wake registration failure'; END; $$;
+		CREATE TRIGGER refuse_matching_wake BEFORE INSERT ON matching_delivery
+		FOR EACH ROW EXECUTE FUNCTION refuse_matching_wake()`)
+	var snooze *river.JobSnoozeError
+	if err := worker.Work(ctx, job); !errors.As(err, &snooze) {
+		t.Fatalf("interrupted settlement returned %v; want snooze", err)
+	}
+	var pending bool
+	if err := run.db.NewRaw(`SELECT child.state='running' AND dependency.terminal_outcome IS NULL
+			AND dependency.accepted_artist_response IS NOT NULL
+		FROM operation child JOIN matching_provider_dependency dependency ON dependency.request_id=child.id
+		WHERE child.id=?`, run.operation.ID).Scan(ctx, &pending); err != nil || !pending {
+		t.Fatalf("aborted wake left partial settlement: pending=%v, err=%v", pending, err)
+	}
+	run.exec(t, `DROP TRIGGER refuse_matching_wake ON matching_delivery`)
+	run.exec(t, `UPDATE operation SET provider_delivery_claimed_at=clock_timestamp()-interval '6 minutes' WHERE id=?`, run.operation.ID)
+	for range 2 {
+		if err := worker.Work(ctx, job); err != nil {
+			t.Fatalf("redeliver captured search: %v", err)
+		}
+	}
+	settled, err := run.repository.GetOperation(ctx, run.operation.ID)
+	if err != nil || settled.State != "succeeded" || settled.Stage != "provider_result_reused" || transport.calls.Load() != 0 {
+		t.Fatalf("redelivered operation=%+v HTTP=%d err=%v", settled, transport.calls.Load(), err)
+	}
+	receipt, err := run.repository.GetMatchingArtistResponse(ctx, run.admission.OriginalRunID, run.operation.ID)
+	if err != nil || receipt == nil || !sameJSON(receipt.Payload, payload) {
+		t.Fatalf("empty page receipt=%+v err=%v", receipt, err)
+	}
+	var wakes, attempts int
+	if err := run.db.NewRaw(`SELECT (SELECT count(*) FROM matching_delivery WHERE run_id=?),
+		mandatory_artist_search_attempts FROM operation WHERE id=?`, run.admission.OriginalRunID, run.operation.ID).
+		Scan(ctx, &wakes, &attempts); err != nil || wakes != 2 || attempts != 3 {
+		t.Fatalf("registered wakes=%d (including admission), attempts=%d, err=%v", wakes, attempts, err)
+	}
+}
+
+func TestMandatoryArtistSearchRejectsForeignAndOlderReceiptsPostgreSQL(t *testing.T) {
+	for _, name := range []string{"foreign operation", "older attempt", "unattributed legacy"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			run := prepareMandatoryArtistSearchBudget(t)
+			ctx := run.ctx
+			payload := json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
+			receiptID := run.operation.ID
+			if name == "foreign operation" {
+				receiptID = uuid.New()
+			}
+			if name == "older attempt" {
+				run.exec(t, `UPDATE operation SET attempt=2 WHERE id=?`, run.operation.ID)
+				run.fence.Attempt = 2
+			}
+			receipt := map[string]any{"kind": run.operation.Kind, "cache_key": run.operation.ProviderCacheKey, "payload": payload}
+			if name != "unattributed legacy" {
+				receipt["search_delivery"] = map[string]any{"operation_id": receiptID, "attempt": 1}
+			}
+			raw, err := json.Marshal(receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run.exec(t, `UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb WHERE request_id=?`,
+				string(raw), run.operation.ID)
+			settled, err := run.cache.SettleAcceptedMandatoryArtistSearch(ctx, run.fence, run.client, "provider_result_reused")
+			if err != nil || settled {
+				t.Fatalf("non-owning receipt settled=%v err=%v", settled, err)
+			}
+			if attempts, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, run.fence); err != nil || attempts != 1 {
+				t.Fatalf("reserve actual dispatch: attempts=%d err=%v", attempts, err)
+			}
+			if err := run.cache.ApplySuccessfulDiscovery(ctx, acceptedMandatorySearchFixture(run, payload)); err != nil {
+				t.Fatalf("capture actual response: %v", err)
+			}
+			if settled, err := run.cache.SettleAcceptedMandatoryArtistSearch(ctx, run.fence, run.client, "provider_response_saved"); err != nil || !settled {
+				t.Fatalf("actual response settled=%v err=%v", settled, err)
+			}
+		})
+	}
+}
+
+func TestMandatoryArtistSearchReplayRequiresCurrentTargetPostgreSQL(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	ctx := run.ctx
+	if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, run.fence); err != nil {
+		t.Fatal(err)
+	}
+	payload := json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
+	if err := run.cache.ApplySuccessfulDiscovery(ctx, acceptedMandatorySearchFixture(run, payload)); err != nil {
+		t.Fatal(err)
+	}
+	run.exec(t, `UPDATE incoming_matching_generation SET high_water=high_water+1 WHERE current_run_id=?`, run.admission.OriginalRunID)
+	settled, err := run.cache.SettleAcceptedMandatoryArtistSearch(ctx, run.fence, run.client, "provider_result_reused")
+	if settled || !errors.Is(err, persistence.ErrMandatoryArtistSearchStale) {
+		t.Fatalf("replayed against a superseding target generation: settled=%v, err=%v", settled, err)
+	}
+	var pending bool
+	if err := run.db.NewRaw(`SELECT terminal_outcome IS NULL FROM matching_provider_dependency WHERE request_id=?`,
+		run.operation.ID).Scan(ctx, &pending); err != nil || !pending {
+		t.Fatalf("stale replay changed dependency: pending=%v, err=%v", pending, err)
+	}
+}
+
+func acceptedMandatorySearchFixture(run pendingAutomaticArtistDelivery, payload json.RawMessage) persistence.ProviderSuccessfulResponse {
+	return persistence.ProviderSuccessfulResponse{
+		Ticket: persistence.ProviderRefreshTicket{
+			ProviderSourceID: *run.operation.ProviderSourceID, ProviderID: *run.operation.ProviderID,
+			CacheKey: *run.operation.ProviderCacheKey, ConfigurationIdentity: *run.operation.ProviderConfigurationIdentity,
+		},
+		FetchedAt: time.Now().UTC(), Payload: payload, Delivery: &run.fence,
+	}
+}
+
 func TestMatchingDiscographyRedeliveryReplaysCapturedReceiptPostgreSQL(t *testing.T) {
-	run := prepareAutomaticArtistDeliveryWithSetup(t, json.RawMessage(`{"count":0,"offset":0,"artists":[]}`), false,
+	run := prepareAutomaticArtistDeliveryWithSetup(t, json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`), false,
 		func(ctx context.Context, db *bun.DB, fixture *incomingMatchFixture) {
 			identity := uuid.NewString()
 			if _, err := db.NewRaw(`UPDATE provider_source SET configuration_identity=? WHERE id=?`, identity, fixture.source).Exec(ctx); err != nil {

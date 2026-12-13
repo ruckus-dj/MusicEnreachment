@@ -177,6 +177,14 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 	}
 	var operation *Operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		childID, candidate, err := readMandatoryArtistSearchRetryCandidate(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if candidate {
+			operation, err = repository.retryMandatoryArtistSearch(ctx, tx, client, id, childID)
+			return err
+		}
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("retry matching evaluation: lock output gate: %w", err)
 		}
@@ -211,6 +219,14 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		}
 		if run.QuiescedAt != nil {
 			return fmt.Errorf("retry matching evaluation: matching run is quiesced")
+		}
+		// If failure raced candidate discovery, do not acquire a child row
+		// after the parent and run. The next explicit retry takes that path
+		// in child-first order.
+		if _, candidate, err := readMandatoryArtistSearchRetryCandidate(ctx, tx, id); err != nil {
+			return err
+		} else if candidate {
+			return fmt.Errorf("retry matching evaluation: provider failure changed; retry matching again")
 		}
 		phase, err := readCurrentArtistDeliveryPhase(ctx, tx, id)
 		if err != nil && err != sql.ErrNoRows {

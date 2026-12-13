@@ -54,7 +54,7 @@ func TestArtistMatchingReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
 }
 
 func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing.T) {
-	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"artists":[]}`))
+	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`))
 	stamp := deliverydiagnostic.ExecutionStamp{JobID: run.jobID, Attempt: run.claim.RiverAttempt}
 	if err := run.db.NewRaw(`UPDATE river_job SET attempted_at=clock_timestamp() WHERE id=? RETURNING attempted_at`, run.jobID).
 		Scan(run.ctx, &stamp.AttemptedAt); err != nil {
@@ -96,7 +96,7 @@ func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing
 
 func TestArtistMatchingRejectsHistoricalUnmarkedAdmission(t *testing.T) {
 	t.Parallel()
-	accepted := json.RawMessage(`{"count":1,"offset":0,"artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Completely Different Performer"}]}`)
+	accepted := json.RawMessage(`{"count":1,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Completely Different Performer"}]}`)
 	run := prepareAutomaticArtistReviewDelivery(t, accepted)
 	// Reproduce a retained admission from before the canonical artist marker:
 	// new admissions must instead fetch the selected artist card before fit.
@@ -135,7 +135,7 @@ func TestArtistMatchingRejectsHistoricalUnmarkedAdmission(t *testing.T) {
 
 func TestArtistMatchingReviewRejectsChangedRequestAuthority(t *testing.T) {
 	t.Parallel()
-	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"artists":[]}`))
+	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`))
 	snapshot, found, err := run.repository.GetMatchingAcquisition(run.ctx, run.admission.OriginalRunID)
 	if err != nil || !found || len(snapshot.Intent.InitialProviderInputs) != 1 {
 		t.Fatalf("read acquisition: found=%t err=%v", found, err)
@@ -413,6 +413,12 @@ func prepareAutomaticArtistDeliveryWithSetup(t *testing.T, payload json.RawMessa
 			t.Fatalf("settle provider outage and wake matching: changed=%v err=%v", changed, err)
 		}
 	} else {
+		pending.exec(t, `INSERT INTO app_setting(setting_name,setting_value)
+			VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+			ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+		if _, err := cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); err != nil {
+			t.Fatalf("reserve accepted artist-search response: %v", err)
+		}
 		if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
 			Ticket: persistence.ProviderRefreshTicket{
 				ProviderSourceID: *providerOperation.ProviderSourceID, ProviderID: *providerOperation.ProviderID,
@@ -423,12 +429,7 @@ func prepareAutomaticArtistDeliveryWithSetup(t *testing.T, payload json.RawMessa
 		}); err != nil {
 			t.Fatalf("persist accepted artist-search response: %v", err)
 		}
-		if changed, err := repository.TransitionProviderOperationForDeliveryWithMatchingWake(ctx, providerOperation.ID, 1, providerJobID, providerEpoch, client, func(operation *persistence.Operation) error {
-			operation.State, operation.Stage = "succeeded", "complete"
-			finished := time.Now().UTC()
-			operation.FinishedAt = &finished
-			return nil
-		}); err != nil || !changed {
+		if changed, err := cache.SettleAcceptedMandatoryArtistSearch(ctx, fence, client, "complete"); err != nil || !changed {
 			t.Fatalf("settle accepted provider delivery and wake matching: changed=%v err=%v", changed, err)
 		}
 		accepted, err := repository.GetMatchingArtistResponse(ctx, admission.OriginalRunID, providerOperation.ID)

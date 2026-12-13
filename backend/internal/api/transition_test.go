@@ -23,10 +23,12 @@ import (
 // are performed by service.Operations.
 func TestOperationTransitionHTTPResponses(t *testing.T) {
 	failedID, dismissID, queuedID := uuid.New(), uuid.New(), uuid.New()
+	childID := uuid.New()
 	repository := &transitionOperationsRepository{rows: map[uuid.UUID]*persistence.Operation{
 		failedID:  {ID: failedID, Kind: "install", State: "failed", Stage: "verify", SafeError: transitionStringPointer("installation failed safely")},
 		dismissID: {ID: dismissID, Kind: "install", State: "failed", Stage: "download", SafeError: transitionStringPointer("download failed safely")},
 		queuedID:  {ID: queuedID, Kind: "install", State: "queued", Stage: "queued"},
+		childID:   {ID: childID, Kind: "provider_artist_search", State: "failed", Stage: "failed", MandatoryArtistSearch: true},
 	}}
 	operations := service.NewOperations(repository)
 	store := apiSettingsStore{}
@@ -56,6 +58,14 @@ func TestOperationTransitionHTTPResponses(t *testing.T) {
 	current, err := operations.Snapshot(context.Background(), queuedID)
 	if err != nil || current.State != "queued" {
 		t.Fatalf("rejected retry changed operation: snapshot=%#v err=%v", current, err)
+	}
+	response = transitionRequest(t, router, http.MethodPost, "/operations/"+childID.String()+"/retry", "")
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "Retry the parent matching evaluation") {
+		t.Fatalf("retry required artist search: status=%d body=%s", response.Code, response.Body.String())
+	}
+	current, err = operations.Snapshot(context.Background(), childID)
+	if err != nil || current.State != "failed" {
+		t.Fatalf("rejected child retry changed operation: snapshot=%#v err=%v", current, err)
 	}
 
 	response = transitionRequest(t, router, http.MethodDelete, "/operations/"+queuedID.String(), "")

@@ -1,0 +1,155 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/uptrace/bun"
+)
+
+// FailMandatoryArtistSearchDelivery commits a live failure only while the
+// same lease still owns the current frozen dependency.
+func (repository *SetupManagerRepository) FailMandatoryArtistSearchDelivery(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
+	settled := false
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		scope, err := lockMandatoryArtistSearchScope(ctx, tx, fence.OperationID)
+		if err != nil {
+			return err
+		}
+		if scope == nil {
+			return ErrMandatoryArtistSearchStale
+		}
+		if err := scope.validateDelivery(fence); err != nil {
+			return err
+		}
+		if receipt, err := acceptedMandatoryArtistSearch(scope); err != nil {
+			return err
+		} else if receipt != nil {
+			return ErrMandatoryArtistSearchDeliveryChanged
+		}
+		child := scope.Operation
+		if err := transition(child); err != nil {
+			return err
+		}
+		if child.State != "failed" {
+			return errors.New("mandatory artist search operation must transition to failed")
+		}
+		child.UpdatedAt = scope.Now
+		child.ProviderDeliveryClaimedAt = nil
+		if _, err := tx.NewUpdate().Model(child).
+			Column("state", "stage", "safe_error", "finished_at", "updated_at", "provider_delivery_claimed_at").
+			WherePK().Exec(ctx); err != nil {
+			return fmt.Errorf("fail mandatory artist search operation: %w", err)
+		}
+		if err := settleMandatoryArtistSearchDependency(ctx, tx, client, child, scope); err != nil {
+			return err
+		}
+		if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
+			if err := lockProviderFailureRiverExecution(ctx, tx, child.ID, stamp); err != nil {
+				return err
+			}
+			if err := writeProviderOperationDiagnosticTx(ctx, tx, child, stamp, outcome); err != nil {
+				return fmt.Errorf("record mandatory artist search diagnostic: %w", err)
+			}
+		}
+		settled = true
+		return nil
+	})
+	return settled && err == nil, err
+}
+
+// settleMandatoryArtistSearchDependency never fans out by request ID. The
+// current scope authorizes a wake; frozen identity alone only permits retiring
+// the original edge. The caller holds the child row lock in either case.
+func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, client RiverInserter, child *Operation, scope *mandatoryArtistSearchScope) error {
+	if child.ProviderCacheKey == nil {
+		return nil
+	}
+	var runID uuid.UUID
+	if scope != nil {
+		runID = scope.RunID
+	} else {
+		var err error
+		runID, err = lockFrozenMandatoryArtistSearchOwner(ctx, tx, child)
+		if err != nil || runID == uuid.Nil {
+			return err
+		}
+	}
+	result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now()
+		WHERE parent_run_id=? AND request_id=? AND cache_key=? AND terminal_outcome IS NULL`,
+		child.State, runID, child.ID, *child.ProviderCacheKey).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("settle mandatory artist search dependency: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read mandatory artist search settlement result: %w", err)
+	}
+	if changed == 0 || scope == nil || !scope.parentActive() {
+		return nil
+	}
+	if client == nil {
+		return errors.New("mandatory artist search settlement requires a River client")
+	}
+	inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: scope.ParentID}, nil)
+	if err != nil {
+		return fmt.Errorf("enqueue mandatory artist search wake: %w", err)
+	}
+	if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
+		return errors.New("enqueue mandatory artist search wake: River returned an invalid delivery")
+	}
+	result, err = tx.NewRaw(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt)
+		SELECT ?, ?, attempt FROM operation WHERE id=?`, runID, inserted.Job.ID, scope.ParentID).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("register mandatory artist search wake: %w", err)
+	}
+	if err := requireRowsAffected(result, 1, "register mandatory artist search wake"); err != nil {
+		return err
+	}
+	return bindMandatoryArtistSearchRetryWake(ctx, tx, runID, scope.ParentID, inserted.Job.ID)
+}
+
+// Stale configuration, target or parent state do not erase the saved owner.
+// If the immutable registration itself is ambiguous or has drifted, don't
+// mutate an edge based on the child ID alone.
+func lockFrozenMandatoryArtistSearchOwner(ctx context.Context, tx bun.Tx, child *Operation) (uuid.UUID, error) {
+	var runID uuid.UUID
+	var plan, planDigest, intent, intentDigest []byte
+	err := tx.NewRaw(`WITH owners AS (
+		SELECT run_id FROM matching_acquisition
+		WHERE intent->'initial_provider_inputs'->0->>'operation_id'=?::text
+	)
+	SELECT run.id,run.immutable_plan,run.plan_digest,acquisition.intent,acquisition.intent_digest FROM matching_run run
+	JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
+	WHERE run.id=(SELECT run_id FROM owners LIMIT 1) AND (SELECT count(*) FROM owners)=1
+		AND run.immutable_plan->>'intent'='automatic_artist_acquisition'
+		AND run.immutable_plan->>'mode'='automatic'
+		AND run.provider_source_id=? AND run.provider_configuration_identity=?
+		AND run.immutable_plan->'query_descriptor'=?::jsonb
+		AND acquisition.intent_version=2 AND jsonb_typeof(acquisition.intent->'layout_target')='object'
+		AND acquisition.intent->'query_descriptor'=?::jsonb
+		AND acquisition.intent->'initial_provider_inputs'=jsonb_build_array(jsonb_build_object(
+			'operation_id',?::text,'kind',?::text,'cache_key',?::text,'input',?::jsonb))
+		AND EXISTS (SELECT 1 FROM matching_acquisition_phase phase
+			WHERE phase.run_id=run.id AND phase.revision=0 AND phase.phase='admitted'
+				AND phase.output->>'canonical_mode'='canonical_artist_v1')
+	FOR UPDATE OF run, acquisition`, child.ID.String(), child.ProviderSourceID, child.ProviderConfigurationIdentity,
+		string(child.InputSnapshot), string(child.InputSnapshot), child.ID.String(), child.Kind,
+		child.ProviderCacheKey, string(child.InputSnapshot)).Scan(ctx, &runID, &plan, &planDigest, &intent, &intentDigest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return uuid.Nil, nil
+	}
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("lock frozen mandatory artist search owner: %w", err)
+	}
+	var frozen MatchingAcquisitionIntent
+	if json.Unmarshal(intent, &frozen) != nil || validateCanonicalMatchingAcquisitionIntent(frozen, intentDigest, planDigest, plan) != nil {
+		return uuid.Nil, nil
+	}
+	return runID, nil
+}

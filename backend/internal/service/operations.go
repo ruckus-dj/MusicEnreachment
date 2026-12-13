@@ -645,6 +645,9 @@ func (s *Operations) Retry(ctx context.Context, id uuid.UUID) (*persistence.Oper
 	if err := publicationSourceCleanupRetryError(existing.Kind); err != nil {
 		return nil, err
 	}
+	if existing.MandatoryArtistSearch {
+		return nil, persistence.ErrMandatoryArtistSearchParentRetry
+	}
 	if existing.Kind == "publish_track_v1" {
 		return nil, fmt.Errorf("retry operation: publication retry requires a River client")
 	}
@@ -710,6 +713,9 @@ func (s *Operations) retryEnqueued(ctx context.Context, id uuid.UUID) (*persiste
 // cleanup retries require the dedicated explicit recovery flow. Any other kind
 // fails closed before the attempt changes or a River job is inserted.
 func (s *Operations) enqueueRetry(ctx context.Context, existing *persistence.Operation) (*persistence.Operation, error) {
+	if existing.MandatoryArtistSearch {
+		return nil, persistence.ErrMandatoryArtistSearchParentRetry
+	}
 	if existing.Kind == "refresh_genre_catalog_v1" {
 		return nil, fmt.Errorf("genre catalog refreshes must be started as new operations")
 	}

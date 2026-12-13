@@ -504,6 +504,9 @@ func Run(ctx context.Context, config Config) error {
 	if err := setupManagerRepository.RecoverMatchingRuntime(ctx, riverSlot); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("recover matching runtime: %w", err)
 	}
+	if err := setupManagerRepository.RecoverMandatoryMatchingProviderDeliveries(ctx, riverSlot); err != nil && !onlyDeferredByToolInstallation(err) {
+		return fmt.Errorf("recover mandatory matching provider deliveries: %w", err)
+	}
 	if err := jobs.ReconcileInterruptedOperations(ctx, setupManagerRepository, operationService,
 		setupManagerRepository.RiverJobLiveness, registry); err != nil {
 		return fmt.Errorf("reconcile interrupted operations: %w", err)

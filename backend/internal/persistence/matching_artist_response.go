@@ -200,13 +200,22 @@ func validateAcceptedMatchingArtistResponse(
 // MatchingArtistResponse preserves one accepted search, browse, or release
 // lookup. The dependency key owns it; cache replacement cannot change it.
 type MatchingArtistResponse struct {
-	Kind       string                         `json:"kind"`
-	CacheKey   string                         `json:"cache_key"`
-	Role       string                         `json:"role,omitempty"`
-	Payload    json.RawMessage                `json:"payload,omitempty"`
-	Revision   *string                        `json:"revision,omitempty"`
-	Projection *ProviderMatchingSnapshot      `json:"projection,omitempty"`
-	Canonical  *MatchingCanonicalDependencies `json:"canonical,omitempty"`
+	// SearchDelivery is only set for the mandatory initial artist search.
+	// Older receipts without provenance remain readable after settlement but
+	// cannot finish an active attempt.
+	SearchDelivery *matchingArtistSearchDelivery  `json:"search_delivery,omitempty"`
+	Kind           string                         `json:"kind"`
+	CacheKey       string                         `json:"cache_key"`
+	Role           string                         `json:"role,omitempty"`
+	Payload        json.RawMessage                `json:"payload,omitempty"`
+	Revision       *string                        `json:"revision,omitempty"`
+	Projection     *ProviderMatchingSnapshot      `json:"projection,omitempty"`
+	Canonical      *MatchingCanonicalDependencies `json:"canonical,omitempty"`
+}
+
+type matchingArtistSearchDelivery struct {
+	OperationID uuid.UUID `json:"operation_id"`
+	Attempt     int       `json:"attempt"`
 }
 
 const artistResponseScope = `
@@ -239,7 +248,8 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 		args = append(args, runID)
 	}
 	if fence != nil {
-		query += ` AND child.state='running' AND child.attempt=? AND child.river_job_id=? AND child.provider_execution_epoch=?`
+		query += ` AND NOT child.mandatory_artist_search
+			AND child.state='running' AND child.attempt=? AND child.river_job_id=? AND child.provider_execution_epoch=?`
 		args = append(args, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch)
 	}
 	if cacheKey != "" {
@@ -297,6 +307,130 @@ func (repository *ProviderCacheRepository) ReplayMatchingArtistResponse(ctx cont
 		}
 	}
 	return receipt != nil, err
+}
+
+// SettleAcceptedMandatoryArtistSearch replays a receipt from this application
+// attempt without a network request or another budget charge.
+func (repository *ProviderCacheRepository) SettleAcceptedMandatoryArtistSearch(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, stage string) (bool, error) {
+	var settled bool
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		scope, err := lockMandatoryArtistSearchScope(ctx, tx, fence.OperationID)
+		if err != nil {
+			return err
+		}
+		if scope == nil {
+			return ErrMandatoryArtistSearchStale
+		}
+		if err := scope.validateDelivery(fence); err != nil {
+			return err
+		}
+		settled, err = settleAcceptedMandatoryArtistSearch(ctx, tx, scope, client, stage)
+		return err
+	})
+	return settled && err == nil, err
+}
+
+func acceptedMandatoryArtistSearch(scope *mandatoryArtistSearchScope) (*MatchingArtistResponse, error) {
+	if !scope.Receipt.Valid {
+		return nil, nil
+	}
+	var receipt MatchingArtistResponse
+	if err := json.Unmarshal([]byte(scope.Receipt.String), &receipt); err != nil {
+		return nil, fmt.Errorf("decode mandatory artist search receipt: %w", err)
+	}
+	child := scope.Operation
+	if receipt.SearchDelivery == nil || receipt.SearchDelivery.OperationID != child.ID || receipt.SearchDelivery.Attempt != child.Attempt {
+		return nil, nil
+	}
+	if child.MandatoryArtistSearchAttempts < 1 || receipt.Kind != child.Kind || receipt.CacheKey != *child.ProviderCacheKey || receipt.Role != "" ||
+		receipt.Projection != nil || receipt.Canonical != nil || musicbrainz.ValidateArtistSearchPayload(receipt.Payload, 0) != nil {
+		return nil, errors.New("mandatory artist search receipt does not match the saved request")
+	}
+	return &receipt, nil
+}
+
+func captureMandatoryArtistSearch(ctx context.Context, tx bun.Tx, scope *mandatoryArtistSearchScope, payload []byte, revision *string) error {
+	if err := musicbrainz.ValidateArtistSearchPayload(payload, 0); err != nil {
+		return fmt.Errorf("validate mandatory artist search page: %w", err)
+	}
+	child := scope.Operation
+	saved, err := acceptedMandatoryArtistSearch(scope)
+	if err != nil {
+		return err
+	}
+	if saved != nil {
+		if !matchingJSONEqual(saved.Payload, payload) || !equalOptionalString(saved.Revision, revision) {
+			return errors.New("mandatory artist search response conflicts with saved receipt")
+		}
+		return nil
+	}
+	raw, err := json.Marshal(MatchingArtistResponse{
+		SearchDelivery: &matchingArtistSearchDelivery{OperationID: child.ID, Attempt: child.Attempt},
+		Kind:           child.Kind, CacheKey: *child.ProviderCacheKey,
+		Payload: payload, Revision: revision,
+	})
+	if err != nil {
+		return err
+	}
+	result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
+		WHERE parent_run_id=? AND request_id=? AND terminal_outcome IS NULL`,
+		string(raw), scope.RunID, child.ID).Exec(ctx)
+	if err != nil {
+		return err
+	}
+	return requireRowsAffected(result, 1, "capture mandatory artist search receipt")
+}
+
+// settleAcceptedMandatoryArtistSearch requires a locked current scope. The
+// caller establishes worker or terminal River authority in the same tx.
+func settleAcceptedMandatoryArtistSearch(ctx context.Context, tx bun.Tx, scope *mandatoryArtistSearchScope, client RiverInserter, stage string) (bool, error) {
+	child := scope.Operation
+	if scope.Outcome.Valid || !scope.parentActive() || (child.State != "queued" && child.State != "running") {
+		return false, ErrMandatoryArtistSearchStale
+	}
+	receipt, err := acceptedMandatoryArtistSearch(scope)
+	if err != nil || receipt == nil {
+		return false, err
+	}
+	if client == nil {
+		return false, errors.New("mandatory artist search settlement requires a River client")
+	}
+	result, err := tx.NewRaw(`UPDATE operation SET state='succeeded', stage=?, safe_error=NULL,
+		finished_at=now(), updated_at=now(), provider_delivery_claimed_at=NULL
+		WHERE id=?`, stage, child.ID).Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("settle mandatory artist search operation: %w", err)
+	}
+	if err := requireRowsAffected(result, 1, "settle mandatory artist search operation"); err != nil {
+		return false, err
+	}
+	result, err = tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome='succeeded', settled_at=now()
+		WHERE parent_run_id=? AND request_id=? AND terminal_outcome IS NULL`, scope.RunID, child.ID).Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("settle mandatory artist search dependency: %w", err)
+	}
+	if err := requireRowsAffected(result, 1, "settle mandatory artist search dependency"); err != nil {
+		return false, err
+	}
+	inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: scope.ParentID}, nil)
+	if err != nil {
+		return false, fmt.Errorf("enqueue mandatory artist search wake: %w", err)
+	}
+	if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
+		return false, errors.New("enqueue mandatory artist search wake: River returned an invalid delivery")
+	}
+	result, err = tx.NewRaw(`INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt)
+		SELECT ?, ?, attempt FROM operation WHERE id=?`, scope.RunID, inserted.Job.ID, scope.ParentID).Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("register mandatory artist search wake: %w", err)
+	}
+	if err := requireRowsAffected(result, 1, "register mandatory artist search wake"); err != nil {
+		return false, err
+	}
+	if err := bindMandatoryArtistSearchRetryWake(ctx, tx, scope.RunID, scope.ParentID, inserted.Job.ID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // canonicalArtistLookupRole derives authority from committed phase manifests,
@@ -371,6 +505,7 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 	}
 	if err := tx.NewRaw(`SELECT dependency.parent_run_id,child.kind,dependency.accepted_artist_response::text AS accepted_artist_response `+artistResponseScope+`
 		AND dependency.request_id=? AND dependency.cache_key=? AND dependency.terminal_outcome IS NULL
+		AND NOT child.mandatory_artist_search
 		AND child.state='running' AND child.attempt=? AND child.river_job_id=? AND child.provider_execution_epoch=?
 		AND run.provider_source_id=? AND run.provider_configuration_identity=?
 		FOR UPDATE OF dependency`, fence.OperationID, key, fence.Attempt, fence.RiverJobID,
@@ -523,7 +658,7 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ctx context.Context, fence ProviderDeliveryFence, expected *ProviderCachedResponse) (bool, error) {
 	var needed bool
 	if err := repository.db.NewRaw(`SELECT EXISTS(SELECT 1 `+artistResponseScope+`
-		AND dependency.request_id=?)`, fence.OperationID).Scan(ctx, &needed); err != nil || !needed {
+		AND dependency.request_id=? AND NOT child.mandatory_artist_search)`, fence.OperationID).Scan(ctx, &needed); err != nil || !needed {
 		return false, err
 	}
 	var captured bool
