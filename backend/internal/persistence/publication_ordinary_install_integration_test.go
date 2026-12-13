@@ -17,7 +17,38 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	ctx := t.Context()
 	f, repository, input, observation := prepareManualLyricsCommitFixture(t)
 	guard := f.guard
-	receipt := ordinaryPublicationInstallFixture(input, observation, t.TempDir())
+	root := t.TempDir()
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('output_directory',?)`, root); err != nil {
+		t.Fatal(err)
+	}
+	receipt := ordinaryPublicationInstallFixture(input, observation, root)
+	assertWorkspaceRejected := func(t *testing.T, receipt OrdinaryPublicationInstallReceipt) {
+		t.Helper()
+		if admitted, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt); admitted != nil ||
+			!errors.Is(err, ErrPublicationAdmissionConflict) || !errors.Is(err, ErrOrdinaryPublicationInstallNotAdmitted) {
+			t.Fatalf("begin without workspace custody = %#v, %v", admitted, err)
+		}
+		if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, guard); pending != nil || err != nil {
+			t.Fatalf("permit after rejected begin = %#v, %v", pending, err)
+		}
+	}
+	t.Run("unregistered workspace", func(t *testing.T) {
+		assertWorkspaceRejected(t, receipt)
+	})
+	workspace, err := repository.RegisterPublicationWorkspace(ctx, guard, PublicationWorkspaceOrdinary, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.StagingName = workspace.ID.String()
+	t.Run("foreign workspace", func(t *testing.T) {
+		if _, err := f.db.ExecContext(ctx, `UPDATE publication_workspace SET claim_uuid=? WHERE id=?`, uuid.New(), workspace.ID); err != nil {
+			t.Fatal(err)
+		}
+		assertWorkspaceRejected(t, receipt)
+	})
+	if _, err := f.db.ExecContext(ctx, `UPDATE publication_workspace SET claim_uuid=? WHERE id=?`, guard.ClaimUUID, workspace.ID); err != nil {
+		t.Fatal(err)
+	}
 	stale := receipt
 	stale.PreviousTarget = &OrdinaryPublicationFileMeasurement{
 		RelativePath: receipt.PreviousTarget.RelativePath,
@@ -86,7 +117,16 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 	ctx := t.Context()
 	f, repository, input, observation := prepareManualLyricsCommitFixture(t)
 	guard := f.guard
-	receipt := ordinaryPublicationInstallFixture(input, observation, t.TempDir())
+	root := t.TempDir()
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('output_directory',?)`, root); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := repository.RegisterPublicationWorkspace(ctx, guard, PublicationWorkspaceOrdinary, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := ordinaryPublicationInstallFixture(input, observation, root)
+	receipt.StagingName = workspace.ID.String()
 	admitted, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
 	if err != nil || admitted == nil {
 		t.Fatalf("begin = %#v, %v", admitted, err)

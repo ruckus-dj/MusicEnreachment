@@ -93,6 +93,40 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	candidate.Result.Observation.ActualAudio = mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: facts})
 	candidate.Result.Observation.ActualMetadata = mustPublicationJSON(PublicationCommitMetadata{Version: 1, Tags: input.DesiredTags})
 	candidate.Result.Observation.ActualAssets = mustPublicationJSON(input.AudioUpgrade.Current.Assets)
+	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('output_directory',?)`, candidate.OutputPath); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected := func(t *testing.T, candidate PublicationPreparedCandidate) {
+		t.Helper()
+		if ok, err := base.repo.CommitPublicationPreparedCandidate(ctx, client, guard, candidate); ok || !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("rejected handoff = %v, %v; want admission conflict", ok, err)
+		}
+		attempt, err := base.repo.ReadPublicationAttempt(ctx, operation)
+		if err != nil || attempt == nil || attempt.PreparedCandidate != nil || attempt.Phase != "preparing" {
+			t.Fatalf("attempt after rejected handoff = %#v, %v", attempt, err)
+		}
+		var count int
+		if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='publish_track_v1' AND args->>'operation_id'=?`, operation.String()).Scan(ctx, &count); err != nil || count != 1 {
+			t.Fatalf("jobs after rejected handoff = %d, %v", count, err)
+		}
+	}
+	t.Run("unregistered workspace", func(t *testing.T) {
+		assertRejected(t, candidate)
+	})
+	workspace, err := base.repo.RegisterPublicationWorkspace(ctx, guard, PublicationWorkspacePrepared, candidate.OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate.DirectoryName = workspace.ID.String()
+	t.Run("foreign workspace", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `UPDATE publication_workspace SET claim_uuid=? WHERE id=?`, uuid.New(), workspace.ID); err != nil {
+			t.Fatal(err)
+		}
+		assertRejected(t, candidate)
+	})
+	if _, err := db.ExecContext(ctx, `UPDATE publication_workspace SET claim_uuid=? WHERE id=?`, guard.ClaimUUID, workspace.ID); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name   string
 		mutate func(*PublicationStageObservation)
@@ -113,13 +147,7 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			bad := candidate
 			test.mutate(&bad.Result.Observation)
-			if ok, err := base.repo.CommitPublicationPreparedCandidate(ctx, client, guard, bad); ok || !errors.Is(err, ErrPublicationAdmissionConflict) {
-				t.Fatalf("invalid handoff = %v, %v", ok, err)
-			}
-			var count int
-			if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='publish_track_v1' AND args->>'operation_id'=?`, operation.String()).Scan(ctx, &count); err != nil || count != 1 {
-				t.Fatalf("jobs after rejected handoff = %d, %v", count, err)
-			}
+			assertRejected(t, bad)
 		})
 	}
 	if ok, err := base.repo.CommitPublicationPreparedCandidate(ctx, client, guard, candidate); err != nil || !ok {

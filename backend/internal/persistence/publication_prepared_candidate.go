@@ -300,6 +300,14 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 				return nil
 			}
 		}
+		workspace := PublicationWorkspace{
+			ID:           uuid.MustParse(candidate.DirectoryName),
+			RootPath:     candidate.OutputPath,
+			RelativePath: path.Join("analysis", ".publication-staging", candidate.DirectoryName),
+		}
+		if err := lockPublicationWorkspaceCustody(ctx, tx, guard, PublicationWorkspacePrepared, workspace); err != nil {
+			return err
+		}
 		inserted, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: guard.OperationID}, nil)
 		if err != nil {
 			return fmt.Errorf("commit publication prepared candidate: insert River job: %w", err)

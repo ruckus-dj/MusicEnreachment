@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 
 	"github.com/google/uuid"
@@ -202,6 +203,15 @@ func (record *ordinaryPublicationInstallRecord) admit(
 	var previousPath *string
 	if predecessor != nil {
 		previousPosition, previousPath = &predecessor.PositionID, &predecessor.RelativePath
+	}
+	receipt := record.Receipt
+	workspace := PublicationWorkspace{
+		ID:           uuid.MustParse(receipt.StagingName),
+		RootPath:     receipt.OutputRoot,
+		RelativePath: path.Join(path.Dir(receipt.Result.Observation.RelativePath), ".publication-delivery-"+receipt.StagingName),
+	}
+	if err := lockPublicationWorkspaceCustody(ctx, tx, guard, PublicationWorkspaceOrdinary, workspace); err != nil {
+		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO publication_ordinary_install_permit
 		(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,river_attempt,

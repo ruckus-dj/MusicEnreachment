@@ -106,6 +106,28 @@ func (repository *SetupManagerRepository) RegisterPublicationWorkspace(
 	return workspace, nil
 }
 
+// lockPublicationWorkspaceCustody binds a new durable write to the workspace
+// registered by this delivery and prevents retirement until it commits.
+func lockPublicationWorkspaceCustody(
+	ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, kind PublicationWorkspaceKind, workspace PublicationWorkspace,
+) error {
+	var found int
+	err := tx.NewRaw(`SELECT 1 FROM publication_workspace
+		WHERE id=? AND root_path=? AND relative_path=? AND kind=?
+		AND operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=?
+		AND claim_uuid=? AND epoch=? AND position_id=? AND candidate_generation=?
+		FOR SHARE`, workspace.ID, workspace.RootPath, workspace.RelativePath, kind,
+		guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt,
+		guard.ClaimUUID, guard.Epoch, guard.ExpectedPositionID, guard.CandidateGeneration).Scan(ctx, &found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrPublicationAdmissionConflict
+	}
+	if err != nil {
+		return fmt.Errorf("lock publication workspace custody: %w", err)
+	}
+	return nil
+}
+
 // RetirePublicationWorkspace removes a live registration after the caller
 // has established safe absence and finished all work on it. It is idempotent.
 func (repository *SetupManagerRepository) RetirePublicationWorkspace(ctx context.Context, workspace PublicationWorkspace) error {

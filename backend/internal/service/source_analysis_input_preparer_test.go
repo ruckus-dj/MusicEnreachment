@@ -129,6 +129,40 @@ func TestSourceAnalysisInputPreparerReusesReadyArtifactWithoutBorrowingSource(t 
 	}
 }
 
+func TestSourceAnalysisInputPreparerDoesNotOpenRetainedArtifactAfterBindRejection(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	if err := os.MkdirAll(filepath.Dir(fixture.finalPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fixture.finalPath(), []byte(fixture.contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staged := observeAnalysisTestArtifact(t, fixture.finalPath())
+	fixture.artifacts.binding = &persistence.SourceAnalysisArtifact{
+		ID: fixture.artifactID, WorkID: fixture.work.ID,
+		RelativeOutputPath: fixture.artifactPath(fixture.artifactID),
+		SourceSizeBytes:    fixture.work.SizeBytes, SourceMtime: fixture.work.Mtime,
+		StagedSizeBytes: &staged.SizeBytes, StagedMtime: &staged.MTime,
+		State: persistence.SourceAnalysisArtifactReady,
+	}
+	// Reject the bind as if the configured work directory changed while the
+	// delivery was being prepared. Source validation may open the source first.
+	fixture.artifacts.workDirectory = filepath.Join(fixture.temp, "changed-work-root")
+	input, err := fixture.preparer.Prepare(t.Context(), fixture.fence)
+	if input != nil {
+		_ = input.Close()
+		t.Fatal("Prepare returned an input after retained binding rejection")
+	}
+	if err == nil || !strings.Contains(err.Error(), "bind retained artifact") {
+		t.Fatalf("Prepare error = %v, want retained binding rejection", err)
+	}
+	if fixture.artifacts.bindCalls != 1 || fixture.source.otherRootOpens != 0 ||
+		fixture.artifacts.acquireCalls != 0 || fixture.artifacts.invalidateCalls != 0 {
+		t.Fatalf("rejected bind: bind=%d non-source root opens=%d acquire=%d invalidate=%d",
+			fixture.artifacts.bindCalls, fixture.source.otherRootOpens, fixture.artifacts.acquireCalls, fixture.artifacts.invalidateCalls)
+	}
+}
+
 func TestSourceAnalysisInputPreparerInvalidatesUnversionedBindingAndAcquiresFreshArtifact(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
 	old := &persistence.SourceAnalysisArtifact{
@@ -916,11 +950,15 @@ func (settings *inputOutputSettings) GetWorkDirectory(ctx context.Context) (stri
 
 type countBorrowOpener struct {
 	sourcefs.Opener
-	sourcePath  string
-	borrowCount int
+	sourcePath     string
+	borrowCount    int
+	otherRootOpens int
 }
 
 func (opener *countBorrowOpener) OpenRoot(ctx context.Context, path string) (sourcefs.Directory, error) {
+	if path != opener.sourcePath {
+		opener.otherRootOpens++
+	}
 	directory, err := opener.Opener.OpenRoot(ctx, path)
 	if err != nil {
 		return nil, err
