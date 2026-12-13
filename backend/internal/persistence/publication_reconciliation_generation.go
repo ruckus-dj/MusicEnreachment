@@ -58,25 +58,44 @@ func (repository *SetupManagerRepository) ResolvePublicationReconciliationContex
 
 // AcknowledgePendingPublicationUpdateWith belongs in the transaction
 // which records the successful reconciliation decision. Callers acquire their
-// domain/admission resources before locking the generation.
+// domain/admission resources, including the position fence against concurrent
+// attempt admission, before updating the generation.
 func (repository *SetupManagerRepository) AcknowledgePendingPublicationUpdateWith(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate) (bool, error) {
 	if tx.Tx == nil {
 		return false, fmt.Errorf("acknowledge publication reconciliation: transaction is required")
 	}
-	current, err := lockPendingPublicationUpdate(ctx, tx, guard)
-	if err != nil || !current {
-		return false, err
+	if !guard.validPendingUpdate() {
+		return false, fmt.Errorf("publication reconciliation requires a valid pending generation fence")
 	}
+	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+		return false, fmt.Errorf("acknowledge publication reconciliation: acquire output admission gate: %w", err)
+	}
+	result, err := tx.NewRaw(`UPDATE publication_reconciliation_request r
+		SET reconciled_generation=r.requested_generation
+		WHERE r.output_epoch=? AND r.position_id=? AND r.requested_generation=?
+		  AND r.reconciled_generation<r.requested_generation
+		  AND EXISTS (SELECT 1 FROM publication_namespace_state ns
+			WHERE ns.singleton=true AND ns.output_epoch=r.output_epoch)
+		  AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)`,
+		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("acknowledge publication reconciliation generation: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("count acknowledged publication reconciliation requests: %w", err)
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	if affected != 1 {
+		return false, fmt.Errorf("acknowledge publication reconciliation: expected one request, updated %d", affected)
+	}
+
 	if _, err := tx.NewRaw(`DELETE FROM publication_reconciliation_dirty_scope
 		WHERE output_epoch=? AND position_id=? AND generation<=?`,
 		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Exec(ctx); err != nil {
-		return false, err
-	}
-	if _, err := tx.NewRaw(`UPDATE publication_reconciliation_request
-		SET reconciled_generation=GREATEST(reconciled_generation,?)
-		WHERE output_epoch=? AND position_id=?`,
-		guard.ObservedGeneration, guard.OutputEpoch, guard.PositionID).Exec(ctx); err != nil {
-		return false, err
+		return false, fmt.Errorf("clear acknowledged publication reconciliation dirty scopes: %w", err)
 	}
 	err = settleScanPipelinePublicationReconciliation(ctx, tx, guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration)
 	return err == nil, err

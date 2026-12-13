@@ -5,7 +5,9 @@ package persistence
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -125,6 +127,128 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 		t.Fatalf("no-op did not settle the scan generation: %v, %v", settled, err)
 	}
 	requireNoPublicationResultReceipt(t, repo.db)
+}
+
+// A producer holds the request row while a late acknowledgement runs. The
+// blocked statement must be the conditional write, not a preliminary locking
+// read; once the producer commits, the old fence must lose without side effects.
+func TestPendingPublicationAcknowledgementConflictingWriterPostgreSQL(t *testing.T) {
+	t.Parallel()
+	repo, _, epoch, position := pendingPublicationFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := repo.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,
+		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+		VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New())
+	parent := uuid.New()
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+		VALUES (?,'scan_source','succeeded','succeeded','{}',now())`, parent)
+	request := func(ctx context.Context, tx bun.Tx, scope string) error {
+		return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{scope})
+	}
+	if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := request(ctx, tx, "source_selection"); err != nil {
+			return err
+		}
+		return recordScanPipelinePublicationEvents(ctx, tx, parent, epoch, []uuid.UUID{position})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	guard := PendingPublicationUpdate{OutputEpoch: epoch, PositionID: position, ObservedGeneration: 1}
+	writer, err := repo.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	var writerPID int
+	if err := writer.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &writerPID); err != nil {
+		t.Fatal(err)
+	}
+	if err := request(ctx, writer, "metadata"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordScanPipelinePublicationEvents(ctx, writer, parent, epoch, []uuid.UUID{position}); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		ok  bool
+		err error
+	}
+	done := make(chan result, 1)
+	go func(observed PendingPublicationUpdate) {
+		defer close(done)
+		var ok bool
+		err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			var err error
+			ok, err = repo.AcknowledgePendingPublicationUpdateWith(ctx, tx, observed)
+			return err
+		})
+		done <- result{ok, err}
+	}(guard)
+	defer func() {
+		cancel()
+		_ = writer.Rollback()
+		<-done
+	}()
+	var query string
+	for query == "" {
+		if err := repo.db.NewRaw(`SELECT COALESCE((SELECT query FROM pg_stat_activity
+			WHERE ? = ANY(pg_blocking_pids(pid)) LIMIT 1),'')`, writerPID).Scan(ctx, &query); err != nil {
+			t.Fatal(err)
+		}
+		if query == "" {
+			select {
+			case outcome := <-done:
+				t.Fatalf("acknowledgement returned before blocking on the producer: %+v", outcome)
+			case <-ctx.Done():
+				t.Fatal("acknowledgement never blocked on the producer")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "UPDATE") {
+		t.Fatalf("acknowledgement blocked on %q; want conditional UPDATE, not locking SELECT", query)
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	outcome := <-done
+	if outcome.err != nil || outcome.ok {
+		t.Fatalf("late acknowledgement = %v, %v; want false, nil", outcome.ok, outcome.err)
+	}
+	assertState := func(wantReconciled, wantScopes, wantUnsettled int) {
+		t.Helper()
+		var requested, reconciled, scopes, unsettled int
+		if err := repo.db.NewRaw(`SELECT requested_generation,reconciled_generation,
+			(SELECT count(*) FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=?),
+			(SELECT count(*) FROM scan_pipeline_publication_request WHERE output_epoch=? AND position_id=? AND settled_at IS NULL)
+			FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`,
+			epoch, position, epoch, position, epoch, position).Scan(ctx, &requested, &reconciled, &scopes, &unsettled); err != nil {
+			t.Fatal(err)
+		}
+		if requested != 2 || reconciled != wantReconciled || scopes != wantScopes || unsettled != wantUnsettled {
+			t.Fatalf("obligations: requested=%d reconciled=%d scopes=%d unsettled=%d; want 2, %d, %d, %d",
+				requested, reconciled, scopes, unsettled, wantReconciled, wantScopes, wantUnsettled)
+		}
+	}
+	assertState(0, 2, 2)
+	guard.ObservedGeneration = 2
+	if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		ok, err := repo.AcknowledgePendingPublicationUpdateWith(ctx, tx, guard)
+		if err == nil && !ok {
+			return errors.New("winning generation was not acknowledged")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertState(2, 0, 0)
 }
 
 func TestReconciliationDemandSurvivesFirstPublicationSettlementPostgreSQL(t *testing.T) {
