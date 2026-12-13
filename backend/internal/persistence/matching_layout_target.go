@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -398,8 +399,7 @@ func matchingLayoutTargetLocationMatches(location IncomingGroupingMemberLocation
 		location.ConfiguredPath == capture.ConfiguredPath &&
 		location.InventoryPath == capture.InventoryPath &&
 		location.RelativePath == capture.RelativePath &&
-		location.SizeBytes == capture.SizeBytes &&
-		location.Mtime.Equal(capture.Mtime)
+		fileversion.Same(location.SizeBytes, location.Mtime, capture.SizeBytes, capture.Mtime)
 }
 
 func matchingLayoutTargetTagEncodings(target automaticArtistTargetCapture) []matchingLayoutTargetCapture {

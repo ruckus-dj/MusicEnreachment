@@ -211,6 +211,10 @@ func runSourceAnalysisArtifactAcquireAndReadyFencingWithPostgreSQL(t *testing.T,
 	if err != nil || bound == nil || bound.ID != artifactID {
 		t.Fatalf("binding after acquisition = %+v, %v; want artifact %s", bound, err, artifactID)
 	}
+	if bound.SourceSizeBytes != fixture.work.SizeBytes || !bound.SourceMtime.Equal(fixture.work.Mtime) {
+		t.Fatalf("bound artifact version = (%d, %s), want work version (%d, %s)",
+			bound.SourceSizeBytes, bound.SourceMtime, fixture.work.SizeBytes, fixture.work.Mtime)
+	}
 
 	// A registered path collision owned by another artifact ID must make the
 	// insert fail; Acquire never adopts or overwrites that row.

@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
@@ -57,7 +58,7 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 		values.Locations = append(values.Locations, locationValue{
 			VariantID: location.VariantID, RootID: location.RootID, WorkID: location.WorkID, LocationID: location.LocationID,
 			ConfiguredPath: location.ConfiguredPath, RelativePath: location.RelativePath,
-			SizeBytes: location.SizeBytes, Mtime: location.Mtime.UTC().Truncate(time.Microsecond),
+			SizeBytes: location.SizeBytes, Mtime: fileversion.NormalizeMTime(location.Mtime),
 		})
 	}
 	first := make(map[uuid.UUID]int)

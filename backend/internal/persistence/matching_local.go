@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -685,7 +686,8 @@ func validateMatchingLocalCaptures(group IncomingGroupingGroup, captures []Incom
 		key := fmt.Sprintf("%s/%s/%s", capture.VariantID, capture.RootID, capture.LocationID)
 		fence, exists := expected[key]
 		if !exists || fence.WorkID != capture.WorkID || fence.ConfiguredPath != capture.ConfiguredPath || fence.InventoryPath != capture.InventoryPath ||
-			fence.RelativePath != capture.RelativePath || fence.SizeBytes != capture.SizeBytes || !fence.Mtime.Equal(capture.Mtime) {
+			fence.RelativePath != capture.RelativePath ||
+			!fileversion.Same(fence.SizeBytes, fence.Mtime, capture.SizeBytes, capture.Mtime) {
 			return nil, ErrIncomingMatchConflict
 		}
 		actual = append(actual, capture)

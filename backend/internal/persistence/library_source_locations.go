@@ -30,7 +30,6 @@ func readLibrarySourceLocations(ctx context.Context, tx bun.IDB, variantIDs, obs
 	if err := tx.NewRaw(`SELECT location.media_variant_id,root.id AS root_id,location.id AS location_id,
 		location.relative_path,location.size_bytes,location.mtime,location.probe_status,root.status AS root_status,
 		root.configured_path AS root_configured_path,root.inventory_path AS root_inventory_path,
-		COALESCE((EXTRACT(EPOCH FROM location.mtime)::numeric*1000000000)::bigint,0) AS mtime_ns,
 		observation.ffprobe_json AS observation_json
 		FROM source_location location JOIN source_root root ON root.id=location.source_root_id
 		LEFT JOIN source_analysis_work work ON work.current_location_id=location.id

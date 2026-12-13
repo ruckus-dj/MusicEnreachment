@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 )
@@ -82,6 +83,10 @@ type sourceEnumerationModeFileInfo struct {
 }
 
 func (info sourceEnumerationModeFileInfo) Mode() fs.FileMode { return info.mode }
+
+type sourceEnumerationMissingVersionFileInfo struct{ fs.FileInfo }
+
+func (sourceEnumerationMissingVersionFileInfo) ModTime() time.Time { return time.Time{} }
 
 type sourceEnumerationTestOpener struct{ root *sourceWalkFakeDirectory }
 
@@ -365,6 +370,7 @@ func TestEnumerateSourceTreeClassifiesUnknownEntryStatOutcomes(t *testing.T) {
 	regular := &sourceWalkFakeFile{info: trackInfo}
 	special := &sourceWalkFakeFile{info: sourceEnumerationModeFileInfo{FileInfo: trackInfo, mode: fs.ModeNamedPipe | 0o600}}
 	statFailedFile := &sourceWalkFakeFile{statErr: errors.New("file stat failed")}
+	missingVersion := &sourceWalkFakeFile{info: sourceEnumerationMissingVersionFileInfo{trackInfo}}
 	child := &sourceWalkFakeDirectory{info: rootInfo}
 	statFailedDirectory := &sourceWalkFakeDirectory{statErr: errors.New("directory stat failed")}
 	root := &sourceWalkFakeDirectory{
@@ -373,16 +379,20 @@ func TestEnumerateSourceTreeClassifiesUnknownEntryStatOutcomes(t *testing.T) {
 			{Name: "album", Kind: sourcefs.KindUnknown},
 			{Name: "pipe.flac", Kind: sourcefs.KindUnknown},
 			{Name: "stat-failed.flac", Kind: sourcefs.KindUnknown},
+			{Name: "missing-version.flac", Kind: sourcefs.KindUnknown},
 			{Name: "unstatable-directory", Kind: sourcefs.KindUnknown},
 		},
 		dirs: map[string]*sourceWalkFakeDirectory{"album": child, "unstatable-directory": statFailedDirectory},
 		dirErr: map[string]error{
-			"track.flac":       sourcefs.ErrNotDirectory,
-			"pipe.flac":        sourcefs.ErrNotDirectory,
-			"stat-failed.flac": sourcefs.ErrNotDirectory,
+			"track.flac":           sourcefs.ErrNotDirectory,
+			"pipe.flac":            sourcefs.ErrNotDirectory,
+			"stat-failed.flac":     sourcefs.ErrNotDirectory,
+			"missing-version.flac": sourcefs.ErrNotDirectory,
 		},
-		files: map[string]*sourceWalkFakeFile{"track.flac": regular, "pipe.flac": special, "stat-failed.flac": statFailedFile},
-		info:  rootInfo,
+		files: map[string]*sourceWalkFakeFile{
+			"track.flac": regular, "pipe.flac": special, "stat-failed.flac": statFailedFile, "missing-version.flac": missingVersion,
+		},
+		info: rootInfo,
 	}
 	var visited []string
 	scopes, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, nil, func(entry SourceWalkEntry) error {
@@ -397,10 +407,14 @@ func TestEnumerateSourceTreeClassifiesUnknownEntryStatOutcomes(t *testing.T) {
 	}
 	wantScopes := []SourceEnumerationScope{
 		{RelativePath: "stat-failed.flac", Kind: "file"},
+		{RelativePath: "missing-version.flac", Kind: "file"},
 		{RelativePath: "unstatable-directory", Kind: "subtree"},
 	}
 	if !slices.Equal(scopes, wantScopes) {
 		t.Fatalf("unreadable scopes = %#v, want %#v", scopes, wantScopes)
+	}
+	if missingVersion.closed != 1 {
+		t.Errorf("missing-version file close count = %d, want one", missingVersion.closed)
 	}
 	if regular.closed != 1 || special.closed != 1 || statFailedFile.closed != 1 || child.closed != 1 || statFailedDirectory.closed != 1 || root.closed != 1 {
 		t.Fatalf("unknown-entry handle close counts are not exactly one: file=%d special=%d failed-file=%d child=%d failed-dir=%d root=%d", regular.closed, special.closed, statFailedFile.closed, child.closed, statFailedDirectory.closed, root.closed)

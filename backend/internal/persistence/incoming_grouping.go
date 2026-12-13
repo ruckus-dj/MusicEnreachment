@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -331,7 +332,8 @@ func currentIncomingGroupingWitness(location IncomingGroupingMemberLocation, cap
 	return sameMember && !capture.RootStale &&
 		location.LocationID == capture.LocationID && location.RootID == capture.RootID && location.WorkID == capture.WorkID &&
 		location.ConfiguredPath == capture.ConfiguredPath && location.InventoryPath == capture.InventoryPath &&
-		location.RelativePath == capture.RelativePath && location.SizeBytes == capture.SizeBytes && location.Mtime.Equal(capture.Mtime)
+		location.RelativePath == capture.RelativePath &&
+		fileversion.Same(location.SizeBytes, location.Mtime, capture.SizeBytes, capture.Mtime)
 }
 
 func loadIncomingGroupingCaptures(ctx context.Context, database bun.IDB) ([]IncomingGroupingCapture, error) {
@@ -416,6 +418,9 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 	err := database.NewRaw(query, args...).Scan(ctx, &captures)
 	if err != nil {
 		return nil, fmt.Errorf("read current incoming grouping captures: %w", err)
+	}
+	for i := range captures {
+		captures[i].Mtime = fileversion.NormalizeMTime(captures[i].Mtime)
 	}
 	return captures, nil
 }
@@ -740,7 +745,7 @@ func incomingGroupingLocationKeyOf(location IncomingGroupingMemberLocation) inco
 	return incomingGroupingLocationKey{
 		VariantID: location.VariantID, RootID: location.RootID, WorkID: location.WorkID, LocationID: location.LocationID,
 		ConfiguredPath: location.ConfiguredPath, InventoryPath: location.InventoryPath, RelativePath: location.RelativePath,
-		SizeBytes: location.SizeBytes, MtimeMicro: location.Mtime.UTC().Truncate(time.Microsecond).UnixMicro(),
+		SizeBytes: location.SizeBytes, MtimeMicro: fileversion.NormalizeMTime(location.Mtime).UnixMicro(),
 	}
 }
 

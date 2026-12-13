@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -130,7 +131,8 @@ func (repository *SourceInventoryRepository) readPendingSourceAnalysisWork(ctx c
 			if !exists {
 				continue
 			}
-			if location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+			if location.RelativePath != work.RelativePath ||
+				!fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime) {
 				continue
 			}
 			workSteps := stepsByWork[work.ID]
@@ -200,7 +202,11 @@ func (repository *SourceInventoryRepository) FailPendingSourceAnalysisStep(ctx c
 		if err := tx.NewRaw(`SELECT * FROM source_analysis_work WHERE id=? AND source_root_id=? FOR UPDATE`, workID, rootID).Scan(ctx, work); err != nil {
 			return fmt.Errorf("fail pending source analysis step: lock work: %w", err)
 		}
-		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != work.InventoryPath || root.ConfiguredPath != work.ConfiguredPath || work.InvalidatedAt != nil || work.CurrentLocationID == nil || *work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID || location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != work.InventoryPath ||
+			root.ConfiguredPath != work.ConfiguredPath || work.InvalidatedAt != nil || work.CurrentLocationID == nil ||
+			*work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID ||
+			location.RelativePath != work.RelativePath ||
+			!fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime) {
 			return nil
 		}
 		reserved, err := sourceAnalysisWorkReserved(ctx, tx, work.ID, location.ID)

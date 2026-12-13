@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -17,7 +18,8 @@ func recordSourceCleanupCompletion(ctx context.Context, tx bun.IDB, source publi
 		return fmt.Errorf("record source cleanup completion: invalid outcome")
 	}
 	mtime, err := time.Parse(time.RFC3339Nano, source.Mtime)
-	if err != nil || source.WorkID == uuid.Nil || source.SourceRootID == uuid.Nil || source.SourceLocationID == uuid.Nil || source.MediaVariantID == uuid.Nil || source.ConfiguredPath == "" || source.InventoryPath == "" || source.RelativePath == "" || source.SizeBytes < 0 {
+	mtime = fileversion.NormalizeMTime(mtime)
+	if err != nil || mtime.IsZero() || source.WorkID == uuid.Nil || source.SourceRootID == uuid.Nil || source.SourceLocationID == uuid.Nil || source.MediaVariantID == uuid.Nil || source.ConfiguredPath == "" || source.InventoryPath == "" || source.RelativePath == "" || source.SizeBytes < 0 {
 		return fmt.Errorf("record source cleanup completion: invalid source identity")
 	}
 	_, err = tx.NewRaw(`INSERT INTO source_cleanup_completion
@@ -25,7 +27,7 @@ func recordSourceCleanupCompletion(ctx context.Context, tx bun.IDB, source publi
 		VALUES (?,?,?,?,?,?,?,?,?,?,clock_timestamp())
 		ON CONFLICT (work_id) DO NOTHING`,
 		source.WorkID, source.SourceRootID, source.SourceLocationID, source.MediaVariantID, source.ConfiguredPath,
-		source.InventoryPath, source.RelativePath, source.SizeBytes, sourceAnalysisMtime(mtime), kind).Exec(ctx)
+		source.InventoryPath, source.RelativePath, source.SizeBytes, mtime, kind).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("record source cleanup completion: %w", err)
 	}
@@ -47,8 +49,7 @@ func filterHandledSourceCleanupCandidates(ctx context.Context, tx bun.IDB, candi
 			WHERE c.work_id=? AND c.source_root_id=? AND c.source_location_id=? AND c.media_variant_id=?
 			AND c.configured_path=r.configured_path AND c.inventory_path=r.inventory_path
 			AND c.relative_path=w.relative_path AND c.relative_path=l.relative_path AND c.size_bytes=w.size_bytes AND c.size_bytes=l.size_bytes
-			AND date_trunc('microseconds',c.mtime)=date_trunc('microseconds',w.mtime)
-			AND date_trunc('microseconds',c.mtime)=date_trunc('microseconds',l.mtime)
+			AND c.mtime=w.mtime AND c.mtime=l.mtime
 			AND w.source_root_id=c.source_root_id AND w.current_location_id=c.source_location_id
 			AND l.source_root_id=c.source_root_id AND l.media_variant_id=c.media_variant_id AND i.media_variant_id=c.media_variant_id
 		)`, candidate.WorkID, candidate.SourceRootID, candidate.SourceLocationID, candidate.MediaVariantID).Scan(ctx, &handled)

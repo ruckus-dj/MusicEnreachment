@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -76,11 +75,4 @@ func sameOptionalUUID(left, right *uuid.UUID) bool {
 		return left == nil && right == nil
 	}
 	return *left == *right
-}
-
-// sourceAnalysisMtime is the mtime at the precision the inventory stores it.
-// PostgreSQL keeps microseconds, so the snapshot identity is compared at that
-// precision instead of the nanosecond reading of a filesystem.
-func sourceAnalysisMtime(value time.Time) time.Time {
-	return value.Truncate(time.Microsecond)
 }

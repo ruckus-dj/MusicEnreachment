@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 )
 
@@ -131,7 +133,11 @@ func (f *ResetFilesystem) createMissing(ctx context.Context, path string, record
 	if err != nil {
 		return fmt.Errorf("verify created logical output directory: %w", err)
 	}
-	mtime, size := info.ModTime().UnixNano(), info.Size()
+	observedMTime := info.ModTime()
+	if observedMTime.IsZero() {
+		return errors.New("created logical output directory modification time is unavailable")
+	}
+	mtime, size := fileversion.NormalizeMTime(observedMTime).UnixNano(), info.Size()
 	if err := record(ResetDirectoryRecord{Path: path, Phase: "created", MTime: &mtime, SizeBytes: &size}); err != nil {
 		return fmt.Errorf("record created output directory metadata: %w", err)
 	}
@@ -222,7 +228,7 @@ func removeResetDirectory(ctx context.Context, r ResetDirectoryRecord, touched b
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.ModTime().UnixNano() != *r.MTime || info.Size() != *r.SizeBytes {
+	if !info.IsDir() || !fileversion.Same(info.Size(), info.ModTime(), *r.SizeBytes, time.Unix(0, *r.MTime)) {
 		return errors.New("directory metadata changed since creation")
 	}
 	// The IDs are from the currently pinned handles, not the journal. Removal

@@ -22,11 +22,12 @@ func TestPrepareIncomingGroupingRowsNormalizesAndOrders(t *testing.T) {
 	groupID := uuid.MustParse("00000000-0000-4000-8000-000000000010")
 	ready := uuid.MustParse("00000000-0000-4000-8000-000000000002")
 	unready := uuid.MustParse("00000000-0000-4000-8000-000000000001")
-	mtime := time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC)
+	mtime := time.Date(2026, time.December, 1, 12, 0, 0, 123456000, time.UTC)
+	observedMtime := mtime.Add(999 * time.Nanosecond).In(time.FixedZone("inventory", -5*60*60))
 	location := IncomingGroupingMemberLocation{
 		VariantID: ready, RootID: uuid.New(), WorkID: uuid.New(), LocationID: uuid.New(),
 		ConfiguredPath: "/music", InventoryPath: "/inventory", RelativePath: "album/track.flac",
-		SizeBytes: 7, Mtime: mtime,
+		SizeBytes: 7, Mtime: observedMtime,
 	}
 	emptyGroupID := uuid.MustParse("00000000-0000-4000-8000-000000000011")
 
@@ -76,8 +77,8 @@ func TestPrepareIncomingGroupingRowsNormalizesAndOrders(t *testing.T) {
 	if got.GroupID != groupID || got.VariantID != ready || got.SourceRootID != location.RootID ||
 		got.WorkID != location.WorkID || got.LocationID != location.LocationID ||
 		got.ConfiguredPath != location.ConfiguredPath || got.InventoryPath != location.InventoryPath ||
-		got.RelativePath != location.RelativePath || got.SizeBytes != location.SizeBytes || !got.Mtime.Equal(mtime) {
-		t.Errorf("location payload = %+v; want %+v", got, location)
+		got.RelativePath != location.RelativePath || got.SizeBytes != location.SizeBytes || got.Mtime != mtime {
+		t.Errorf("location payload = %+v; want %+v with mtime %s", got, location, mtime)
 	}
 }
 

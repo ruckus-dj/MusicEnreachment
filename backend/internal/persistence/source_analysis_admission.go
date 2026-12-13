@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	managedtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/uptrace/bun"
 )
@@ -169,8 +170,8 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return fmt.Errorf("admit source analysis: %w", ErrSourceRootActiveAnalysis)
 			}
 			if work.InvalidatedAt != nil || work.CurrentLocationID == nil || *work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID || work.ConfiguredPath != root.ConfiguredPath || work.InventoryPath != *root.InventoryPath ||
-				location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes ||
-				!sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+				location.RelativePath != work.RelativePath ||
+				!fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime) {
 				return fmt.Errorf("admit source analysis: %w", ErrSourceAnalysisStale)
 			}
 			query := tx.NewSelect().Model((*SourceAnalysisStep)(nil)).Column("work_id", "step", "state", "last_operation_id", "input_snapshot").Where("work_id = ?", item.ID).Order("step ASC")

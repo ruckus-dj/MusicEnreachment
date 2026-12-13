@@ -15,6 +15,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"golang.org/x/sys/windows"
 )
 
@@ -707,7 +708,7 @@ func (d *windowsOutputDir) RemoveOwnedRegular(ctx context.Context, name string, 
 		return err
 	}
 	if !info.Mode().IsRegular() || !os.SameFile(expected, info) ||
-		expected.Size() != info.Size() || !expected.ModTime().Equal(info.ModTime()) {
+		!fileversion.Same(expected.Size(), expected.ModTime(), info.Size(), info.ModTime()) {
 		return errors.New("sourcefs: output namespace changed")
 	}
 	if err := ctx.Err(); err != nil {

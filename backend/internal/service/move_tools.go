@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -148,7 +149,7 @@ func (service *MoveTools) Preflight(ctx context.Context, newRoot string, removeO
 			if err != nil {
 				return MovePreflight{}, fmt.Errorf("hash managed source executable: %w", err)
 			}
-			mtime := info.ModTime().UnixNano()
+			mtime := fileversion.NormalizeMTime(info.ModTime()).UnixNano()
 			snapshot.Files = append(snapshot.Files, MoveFileIdentity{
 				InstallationID: installation.ID,
 				PackageKind:    kind, ReleaseIdentity: installation.ReleaseIdentity,

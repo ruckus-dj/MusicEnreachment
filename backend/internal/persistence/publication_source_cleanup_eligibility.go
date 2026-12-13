@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -157,7 +158,8 @@ func readPublicationSourceCleanupAssessmentTx(ctx context.Context, tx bun.IDB, p
 			if row.LocationVariantID == nil || *row.LocationVariantID != row.VariantID {
 				candidate.Blockers = append(candidate.Blockers, "source location variant does not match source association")
 			}
-			if row.WorkSizeBytes == nil || row.LocationSizeBytes == nil || *row.WorkSizeBytes != *row.LocationSizeBytes || row.WorkMtime == nil || row.LocationMtime == nil || !sourceAnalysisMtime(*row.WorkMtime).Equal(sourceAnalysisMtime(*row.LocationMtime)) {
+			if row.WorkSizeBytes == nil || row.LocationSizeBytes == nil || row.WorkMtime == nil || row.LocationMtime == nil ||
+				!fileversion.Same(*row.WorkSizeBytes, *row.WorkMtime, *row.LocationSizeBytes, *row.LocationMtime) {
 				candidate.Blockers = append(candidate.Blockers, "source work file facts do not match current inventory location")
 			}
 			if row.RootID == nil || row.RootConfiguredPath == nil || row.RootInventoryPath == nil {

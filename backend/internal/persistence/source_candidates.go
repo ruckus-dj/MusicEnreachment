@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -21,7 +22,7 @@ func sourceLocationRows(rootID uuid.UUID, generation int64, candidates []SourceS
 	for _, candidate := range candidates {
 		rows = append(rows, SourceLocation{
 			ID: uuid.New(), SourceRootID: rootID, RelativePath: candidate.RelativePath,
-			SizeBytes: candidate.SizeBytes, Mtime: candidate.Mtime,
+			SizeBytes: candidate.SizeBytes, Mtime: fileversion.NormalizeMTime(candidate.Mtime),
 			LastSeenScanGeneration: generation, ProbeStatus: candidate.ProbeStatus, SafeError: candidate.SafeError,
 		})
 	}
@@ -56,6 +57,10 @@ func storeSourceScanCandidates(ctx context.Context, database bun.IDB, operationI
 func marshalSourceScanCandidates(candidates []SourceScanCandidateInput) (json.RawMessage, error) {
 	marshalled := make([]json.RawMessage, 0, len(candidates))
 	for _, candidate := range candidates {
+		mtime := fileversion.NormalizeMTime(candidate.Mtime)
+		if candidate.SizeBytes < 0 || mtime.IsZero() {
+			return nil, fmt.Errorf("prepare scan candidate %q: file version is unavailable", candidate.RelativePath)
+		}
 		var digestHex *string
 		if len(candidate.SourceSHA256) > 0 {
 			encoded := hex.EncodeToString(candidate.SourceSHA256)
@@ -79,7 +84,7 @@ func marshalSourceScanCandidates(candidates []SourceScanCandidateInput) (json.Ra
 			ProbeAppliedOperationID  *uuid.UUID                  `json:"probe_applied_operation_id"`
 			PreparedAnalysis         *SourceScanPreparedAnalysis `json:"prepared_analysis"`
 		}{
-			RelativePath: candidate.RelativePath, SizeBytes: candidate.SizeBytes, Mtime: candidate.Mtime,
+			RelativePath: candidate.RelativePath, SizeBytes: candidate.SizeBytes, Mtime: mtime,
 			ProbeStatus: candidate.ProbeStatus, SafeError: candidate.SafeError,
 			SourceSHA256: digestHex, SHA256CalculatedAt: candidate.SHA256CalculatedAt,
 			SHA256AppliedOperationID: candidate.SHA256AppliedOperationID, AudioStreamCount: candidate.AudioStreamCount,
@@ -114,6 +119,12 @@ func loadSourceScanCandidates(ctx context.Context, database bun.IDB, operationID
 		operationID,
 	).Scan(ctx, &candidates); err != nil {
 		return nil, fmt.Errorf("load scan candidates: %w", err)
+	}
+	for i := range candidates {
+		candidate := &candidates[i]
+		if candidate.SizeBytes < 0 || candidate.Mtime.IsZero() {
+			return nil, fmt.Errorf("load scan candidate %q: file version is unavailable", candidate.RelativePath)
+		}
 	}
 	return candidates, nil
 }
@@ -190,7 +201,7 @@ func validateHeldSourceLocations(ctx context.Context, tx bun.IDB, root SourceRoo
 			continue
 		}
 		candidate, seen := candidateByPath[location.RelativePath]
-		unchanged := seen && !root.Stale() && location.SizeBytes == candidate.SizeBytes && sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime))
+		unchanged := seen && !root.Stale() && fileversion.Same(location.SizeBytes, location.Mtime, candidate.SizeBytes, candidate.Mtime)
 		if !unchanged {
 			return fmt.Errorf("source location %q is pinned by a publication hold", location.RelativePath)
 		}

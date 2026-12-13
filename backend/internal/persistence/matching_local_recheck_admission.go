@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -796,6 +797,11 @@ func matchingLocalRecheckCaptureIdentityOf(capture IncomingGroupingCapture) (mat
 }
 
 func matchingLocalRecheckCaptureEqual(left, right IncomingGroupingCapture) bool {
+	if !fileversion.Same(left.SizeBytes, left.Mtime, right.SizeBytes, right.Mtime) {
+		return false
+	}
+	left.Mtime = fileversion.NormalizeMTime(left.Mtime)
+	right.Mtime = fileversion.NormalizeMTime(right.Mtime)
 	leftJSON, err := json.Marshal(left)
 	if err != nil {
 		return false

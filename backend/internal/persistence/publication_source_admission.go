@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -57,14 +58,20 @@ func validateAndLockPublicationSourceIdentity(ctx context.Context, tx bun.IDB, s
 	if err := tx.NewSelect().Model(&location).Where("id=? AND source_root_id=?", source.LocationID, source.RootID).For("UPDATE").Scan(ctx); err != nil {
 		return fmt.Errorf("admit publication: lock source location: %w", err)
 	}
-	if location.RelativePath != frozen.RelativePath || location.SizeBytes != frozen.SizeBytes || !location.Mtime.Equal(frozen.MTime) || location.MediaVariantID == nil || *location.MediaVariantID != frozen.MediaVariantID {
+	if location.RelativePath != frozen.RelativePath ||
+		!fileversion.Same(location.SizeBytes, location.Mtime, frozen.SizeBytes, frozen.MTime) ||
+		location.MediaVariantID == nil || *location.MediaVariantID != frozen.MediaVariantID {
 		return fmt.Errorf("admit publication: source location changed: %w", ErrPublicationAdmissionConflict)
 	}
 	var work SourceAnalysisWork
 	if err := tx.NewSelect().Model(&work).Where("id=?", source.WorkID).For("UPDATE").Scan(ctx); err != nil {
 		return fmt.Errorf("admit publication: lock source work: %w", err)
 	}
-	if work.InvalidatedAt != nil || work.CurrentLocationID == nil || *work.CurrentLocationID != source.LocationID || work.LocationID != source.LocationID || work.SourceRootID != source.RootID || work.ConfiguredPath != frozen.ConfiguredRootPath || work.InventoryPath != frozen.InventoryRootPath || work.RelativePath != frozen.RelativePath || work.SizeBytes != frozen.SizeBytes || !work.Mtime.Equal(frozen.MTime) {
+	if work.InvalidatedAt != nil || work.CurrentLocationID == nil || *work.CurrentLocationID != source.LocationID ||
+		work.LocationID != source.LocationID || work.SourceRootID != source.RootID ||
+		work.ConfiguredPath != frozen.ConfiguredRootPath || work.InventoryPath != frozen.InventoryRootPath ||
+		work.RelativePath != frozen.RelativePath ||
+		!fileversion.Same(work.SizeBytes, work.Mtime, frozen.SizeBytes, frozen.MTime) {
 		return fmt.Errorf("admit publication: source work changed")
 	}
 	// Cleanup writers hold both of these exact identities before inserting an

@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -43,11 +44,12 @@ func (repo *matchingInstallAdmissionProbe) BeginOrdinaryPublicationInstall(
 }
 
 func TestMatchingRecheckNativeInstallAndRecoveryPostgreSQL(t *testing.T) {
-	t.Run("same path", func(t *testing.T) { testMatchingRecheckNativeInstall(t, true) })
-	t.Run("different path", func(t *testing.T) { testMatchingRecheckNativeInstall(t, false) })
+	t.Run("same path", func(t *testing.T) { testMatchingRecheckNativeInstall(t, true, false) })
+	t.Run("different path", func(t *testing.T) { testMatchingRecheckNativeInstall(t, false, false) })
+	t.Run("ambiguous legacy same-path permit", func(t *testing.T) { testMatchingRecheckNativeInstall(t, true, true) })
 }
 
-func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
+func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPermit bool) {
 	t.Helper()
 	testPublicationSourceExecution(t, "Track.flac", true, publicationDeliveryScenario{
 		skipStagedPreparation: true,
@@ -190,9 +192,11 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 			const freshAlbum = "Updated after the move was admitted"
 			exec(`UPDATE local_release SET title=? WHERE id=(SELECT release_id FROM release_track WHERE id=?)`, freshAlbum, attempt.PositionID)
 			if samePath {
+				var permit *persistence.OrdinaryPublicationInstallReceipt
 				executor.repository = &matchingInstallAdmissionProbe{
 					SetupManagerRepository: manager,
 					probe: func(admitted *persistence.OrdinaryPublicationInstallReceipt) {
+						permit = admitted
 						if admitted == nil {
 							t.Error("native admission returned no permit")
 						}
@@ -221,6 +225,10 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 				executor.repository = manager
 				delivery++
 				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+				if legacyAmbiguousPermit {
+					assertMatchingAmbiguousPermitRemainsPending(t, ctx, db, executor, operationID, jobID, delivery, destination, permit)
+					return
+				}
 				var snooze *river.JobSnoozeError
 				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.As(err, &snooze) {
 					t.Fatalf("unmoved permit was not retired for fresh admission: %v", err)
@@ -324,4 +332,73 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 			}
 		},
 	})
+}
+
+func assertMatchingAmbiguousPermitRemainsPending(t *testing.T, ctx context.Context, db *bun.DB, executor *PublicationExecutor,
+	operationID uuid.UUID, jobID int64, delivery int, destination string, permit *persistence.OrdinaryPublicationInstallReceipt,
+) {
+	t.Helper()
+	if permit == nil || permit.Token == uuid.Nil || permit.PreviousTarget == nil {
+		t.Fatal("expected a durable same-path permit")
+	}
+	private := filepath.Join(filepath.Dir(destination), simplePublicationStagingPrefix+permit.StagingName, filepath.Base(destination))
+	staged, err := os.ReadFile(private)
+	if err != nil || len(staged) == 0 {
+		t.Fatalf("read private candidate: %v", err)
+	}
+	info, err := os.Stat(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := bytes.Clone(staged)
+	previous[0] ^= 0xff
+	writeOrdinaryVersionTestFile(t, destination, string(previous), info.ModTime())
+	previousInfo, err := os.Stat(destination)
+	if err != nil || !matchesOrdinaryPublicationVersion(previousInfo, permit.Result.InstalledOwnership.Identity) {
+		t.Fatalf("predecessor and candidate differ in file version: %v", err)
+	}
+	digest := sha256.Sum256(previous)
+	identity, err := json.Marshal(ordinaryFileMeasurement(permit.PreviousTarget.RelativePath, previousInfo,
+		hex.EncodeToString(digest[:]), permit.PreviousTarget.Witness).Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Emulate a receipt admitted by an older worker. The fixture changes only
+	// that row and restores the immutability trigger before running recovery.
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE publication_ordinary_install_permit DISABLE TRIGGER protect_ordinary_publication_install_receipt`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE publication_ordinary_install_permit
+			SET receipt=jsonb_set(receipt,'{Receipt,PreviousTarget,Identity}',?::jsonb)
+			WHERE operation_id=? AND token=?`, string(identity), operationID, permit.Token); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `ALTER TABLE publication_ordinary_install_permit ENABLE TRIGGER protect_ordinary_publication_install_receipt`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readPermit := func() (uuid.UUID, string) {
+		t.Helper()
+		var token uuid.UUID
+		var receipt string
+		if err := db.NewRaw(`SELECT token,receipt::text FROM publication_ordinary_install_permit WHERE operation_id=?`, operationID).
+			Scan(ctx, &token, &receipt); err != nil {
+			t.Fatalf("read durable permit: %v", err)
+		}
+		return token, receipt
+	}
+	token, receipt := readPermit()
+	if token != permit.Token || !strings.Contains(receipt, hex.EncodeToString(digest[:])) {
+		t.Fatal("legacy receipt fixture was not saved")
+	}
+	if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) || deliverydiagnostic.FactsOf(err).Action != deliverydiagnostic.ActionInstallFile {
+		t.Fatalf("legacy same-path permit did not reach ambiguous recovery: %v", err)
+	}
+	if gotToken, gotReceipt := readPermit(); gotToken != token || gotReceipt != receipt {
+		t.Fatal("ambiguous recovery changed the durable permit ID or receipt")
+	}
+	assertOrdinaryVersionTestBytes(t, private, string(staged))
+	assertOrdinaryVersionTestBytes(t, destination, string(previous))
 }

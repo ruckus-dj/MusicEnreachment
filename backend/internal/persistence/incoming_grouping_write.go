@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -100,7 +101,7 @@ func prepareIncomingGroupingRows(groups []IncomingGroupingGroup) (incomingGroupi
 				WorkID: location.WorkID, LocationID: location.LocationID,
 				ConfiguredPath: location.ConfiguredPath, InventoryPath: location.InventoryPath,
 				RelativePath: location.RelativePath, SizeBytes: location.SizeBytes,
-				Mtime: location.Mtime.UTC().Truncate(time.Microsecond),
+				Mtime: fileversion.NormalizeMTime(location.Mtime),
 			})
 		}
 	}

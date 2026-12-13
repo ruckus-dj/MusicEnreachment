@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -113,7 +114,8 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(ctx
 			return fmt.Errorf("remove publication source cleanup item: decode frozen source: %w", err)
 		}
 		mtime, err := time.Parse(time.RFC3339Nano, frozen.Mtime)
-		if err != nil || frozen.Version != 1 || frozen.ConfiguredPath == "" || frozen.RelativePath == "" || frozen.SizeBytes < 0 {
+		mtime = fileversion.NormalizeMTime(mtime)
+		if err != nil || mtime.IsZero() || frozen.Version != 1 || frozen.ConfiguredPath == "" || frozen.RelativePath == "" || frozen.SizeBytes < 0 {
 			return nil
 		}
 		request = PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: frozen.ConfiguredPath, RelativePath: frozen.RelativePath, SizeBytes: frozen.SizeBytes, MTime: mtime}

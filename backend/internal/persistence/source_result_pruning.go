@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -42,8 +43,8 @@ func (pruning *sourceResultPruning) collectScanResults(ctx context.Context, tx b
 		// Prepared analysis may relink even unchanged files. Otherwise match
 		// insertSourceLocations' rules for retaining the previous link.
 		sameStatus := candidate.ProbeStatus == location.ProbeStatus || (location.ProbeStatus == "probe_error" && candidate.ProbeStatus == "audio")
-		if !seen || root.Stale() || candidate.PreparedAnalysis != nil || candidate.SizeBytes != location.SizeBytes ||
-			!candidate.Mtime.Equal(location.Mtime) || !sameStatus {
+		if !seen || root.Stale() || candidate.PreparedAnalysis != nil || !sameStatus ||
+			!fileversion.Same(candidate.SizeBytes, candidate.Mtime, location.SizeBytes, location.Mtime) {
 			pruning.variants = append(pruning.variants, location.MediaVariantID)
 		}
 	}

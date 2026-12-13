@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -148,7 +149,7 @@ func enumerateSourceTree(
 					continue
 				}
 				info, statErr := file.Stat(ctx)
-				sidecar := statErr == nil && info.Mode().IsRegular() && strings.HasPrefix(item.Name, "._") &&
+				sidecar := statErr == nil && info != nil && info.Mode().IsRegular() && strings.HasPrefix(item.Name, "._") &&
 					isAppleDoubleSourceFile(ctx, file)
 				closeErr := file.Close()
 				if ctx.Err() != nil {
@@ -161,10 +162,19 @@ func enumerateSourceTree(
 				if closeErr != nil {
 					return fmt.Errorf("close source file %q: %w", child, closeErr)
 				}
+				if info == nil {
+					recordUnreadable(child, "file", fmt.Errorf("source file information is unavailable"))
+					continue
+				}
 				if !info.Mode().IsRegular() || sidecar {
 					continue
 				}
-				if err := visit(SourceWalkEntry{RelativePath: child, SizeBytes: info.Size(), Mtime: info.ModTime()}); err != nil {
+				mtime := fileversion.NormalizeMTime(info.ModTime())
+				if mtime.IsZero() || info.Size() < 0 {
+					recordUnreadable(child, "file", fmt.Errorf("source file version is unavailable"))
+					continue
+				}
+				if err := visit(SourceWalkEntry{RelativePath: child, SizeBytes: info.Size(), Mtime: mtime}); err != nil {
 					return fmt.Errorf("visit source file %q: %w", child, err)
 				}
 				if err := ctx.Err(); err != nil {

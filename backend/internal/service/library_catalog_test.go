@@ -205,7 +205,7 @@ func TestLibraryCatalogAvailabilityFiltersForwardObservedIDs(t *testing.T) {
 	releaseID := uuid.New()
 	repository := &libraryCatalogRepositoryFixture{artist: artist, audio: []persistence.LibraryCatalogAudioCandidate{
 		{PositionID: id, RootPath: root, RelativePath: "audio", Kind: "publication"},
-		{PositionID: id, VariantID: variantID, RootPath: root, RelativePath: "audio", Kind: "source", SizeBytes: info.Size(), MTimeNS: sourceScanMtime(info.ModTime()).UnixNano()},
+		{PositionID: id, VariantID: variantID, RootPath: root, RelativePath: "audio", Kind: "source", SizeBytes: info.Size(), MTime: info.ModTime()},
 	}}
 	catalog := NewLibraryCatalog(repository)
 	// The general catalogue only needs position-level availability and keeps the

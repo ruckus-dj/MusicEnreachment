@@ -6,10 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -99,17 +99,16 @@ func (s *SourceScan) EnumerateObserved(
 	candidates := make([]persistence.SourceScanCandidateInput, 0)
 	scopes, err := enumerateSourceTree(ctx, s.opener, root.ConfiguredPath, onUnreadable, func(entry SourceWalkEntry) error {
 		relativePath := filepath.ToSlash(entry.RelativePath)
-		observedMtime := sourceScanMtime(entry.Mtime)
 		if target, known := targetsByPath[relativePath]; known &&
-			(target.SizeBytes != entry.SizeBytes || !sourceScanMtime(target.Mtime).Equal(observedMtime)) {
+			!fileversion.Same(target.SizeBytes, target.Mtime, entry.SizeBytes, entry.Mtime) {
 			if err := s.repository.ObserveChangedSourceFile(ctx, persistence.SourceChangedFileObservation{
-				Fence: fence, Target: target, SizeBytes: entry.SizeBytes, Mtime: observedMtime,
+				Fence: fence, Target: target, SizeBytes: entry.SizeBytes, Mtime: entry.Mtime,
 			}); err != nil {
 				return fmt.Errorf("observe changed source file: %w", err)
 			}
 		}
 		candidates = append(candidates, persistence.SourceScanCandidateInput{
-			RelativePath: relativePath, SizeBytes: entry.SizeBytes, Mtime: observedMtime,
+			RelativePath: relativePath, SizeBytes: entry.SizeBytes, Mtime: entry.Mtime,
 			ProbeStatus: persistence.SourceProbeStatusNotAnalyzed,
 		})
 		return nil
@@ -164,10 +163,4 @@ func sourceScanInputsChangedFacts() deliverydiagnostic.Facts {
 	return deliverydiagnostic.Facts{
 		Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
 	}
-}
-
-// sourceScanMtime is the mtime as the inventory stores it. PostgreSQL keeps
-// microseconds, so truncate filesystem readings to the same precision.
-func sourceScanMtime(value time.Time) time.Time {
-	return value.Truncate(time.Microsecond)
 }

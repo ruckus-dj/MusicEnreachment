@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -222,7 +223,7 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	} else if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
 		return err
 	}
-	size, mtime := info.Size(), info.ModTime().UnixMicro()
+	size, mtime := info.Size(), fileversion.NormalizeMTime(info.ModTime()).UnixMicro()
 	prepared.Observation.RelativePath = manifest.RelativePath
 	if prepared.CoverEmbedding != nil {
 		prepared.CoverEmbedding.Generation = guard.CandidateGeneration
@@ -307,10 +308,8 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	}
 	samePath := predecessorPath != "" && predecessorPath == manifest.RelativePath
 	recorded := receipt.Result.InstalledOwnership.Identity
-	if samePath && recorded.SizeBytes != nil && predecessorOwnership.SizeBytes != nil &&
-		*recorded.SizeBytes == *predecessorOwnership.SizeBytes && recorded.MTime != nil && predecessorOwnership.MTime != nil &&
-		*recorded.MTime == *predecessorOwnership.MTime {
-		return river.JobCancel(errors.New("cannot distinguish the prepared file from CURRENT by size and modification time; prepare a new candidate before retrying"))
+	if samePath && sameRecordedPublicationVersion(recorded, predecessorOwnership) {
+		return river.JobCancel(errors.New("cannot distinguish the prepared file from CURRENT by size and modification time; inspect the target and retained candidate"))
 	}
 	if err := work.verify(ctx); err != nil {
 		return err
@@ -384,8 +383,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 					if err != nil {
 						return err
 					}
-					if recorded.SizeBytes == nil || recorded.MTime == nil || privateInfo.Size() != *recorded.SizeBytes ||
-						privateInfo.ModTime().UnixMicro() != *recorded.MTime || digest != recorded.SHA256 {
+					if !matchesPreparedPublicationStamp(privateInfo, recorded) || digest != recorded.SHA256 {
 						return river.JobCancel(errors.New("stale publication candidate no longer matches its private receipt"))
 					}
 					restarted, err := restarter.RestartCurrentFirstCandidate(ctx, guard, receipt.InputsDigest, executor.candidateJobs)
@@ -560,10 +558,11 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		// tuple from this receipt if the private candidate is gone.
 		nativeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if err := verifyPublicationCandidateMeasurement(nativeCtx, parent, targetName, info); err != nil {
+		if err := syncPublicationChangedDirectories(nativeCtx, work.dir, chain); err != nil {
 			return err
 		}
-		if err := syncPublicationChangedDirectories(nativeCtx, work.dir, chain); err != nil {
+		// Read back the reserved target before committing the recorded version.
+		if err := verifyPublicationCandidateMeasurement(nativeCtx, chain[len(chain)-1].dir, targetName, info); err != nil {
 			return err
 		}
 		return verifyPublicationParentChain(nativeCtx, root, chain)
@@ -716,8 +715,15 @@ func observePublicationCandidate(ctx context.Context, dir sourcefs.OutputDirecto
 }
 
 func matchesPreparedPublicationStamp(info fs.FileInfo, stamp persistence.PublicationFileIdentity) bool {
-	return info != nil && info.Mode().IsRegular() && stamp.SizeBytes != nil && info.Size() == *stamp.SizeBytes &&
-		stamp.MTime != nil && info.ModTime().UnixMicro() == *stamp.MTime
+	return info != nil && info.Mode().IsRegular() && stamp.SizeBytes != nil && stamp.MTime != nil &&
+		fileversion.Same(info.Size(), info.ModTime(), *stamp.SizeBytes, time.UnixMicro(*stamp.MTime))
+}
+
+// Equal versions cannot distinguish a same-path candidate from its predecessor,
+// even if the receipts also record different digests.
+func sameRecordedPublicationVersion(a, b persistence.PublicationFileIdentity) bool {
+	return a.SizeBytes != nil && a.MTime != nil && b.SizeBytes != nil && b.MTime != nil &&
+		fileversion.Same(*a.SizeBytes, time.UnixMicro(*a.MTime), *b.SizeBytes, time.UnixMicro(*b.MTime))
 }
 
 func readPreparedPublicationPredecessor(ctx context.Context, parent sourcefs.OutputDirectory, name string, ownership persistence.PublicationFileIdentity) (fs.FileInfo, error) {
@@ -741,7 +747,7 @@ func verifyPublicationCandidateMeasurement(ctx context.Context, dir sourcefs.Out
 
 func samePublicationCandidateMeasurement(a, b fs.FileInfo) bool {
 	return a != nil && b != nil && b.Mode().IsRegular() &&
-		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+		fileversion.Same(a.Size(), a.ModTime(), b.Size(), b.ModTime()) && os.SameFile(a, b)
 }
 
 // syncPublicationPinnedAncestors flushes the pinned destination ancestors that a

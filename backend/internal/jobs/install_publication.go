@@ -312,6 +312,13 @@ func (worker *InstallationWorker) publishInstallFiles(ctx context.Context, stagi
 			}
 			return fmt.Errorf("%w: cannot link verified executable: %v", errInstallConflict, err)
 		}
+		published, err := inspectToolFile(publication.Root, target, false)
+		if err != nil {
+			return fmt.Errorf("inspect newly published executable: %w", err)
+		}
+		if !file.File.matches(published) {
+			return fmt.Errorf("%w: published executable metadata changed", errInstallConflict)
+		}
 		file.Linked = true
 		if err := saveInstallPublication(staging, publication); err != nil {
 			return err

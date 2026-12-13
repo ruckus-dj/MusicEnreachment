@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -244,7 +245,7 @@ func publicationLocalAlbumSource(source matchingLocalRecheckSnapshotSource) publ
 		InventoryPath:       source.Capture.InventoryPath,
 		RelativePath:        source.Capture.RelativePath,
 		SizeBytes:           source.Capture.SizeBytes,
-		MTime:               source.Capture.Mtime.UTC(),
+		MTime:               fileversion.NormalizeMTime(source.Capture.Mtime),
 		SourceSHA256:        append([]byte(nil), source.Capture.SourceSHA256...),
 		TagEncoding:         append(json.RawMessage(nil), source.TagEncoding...),
 	}
@@ -363,7 +364,7 @@ func publicationLocalSourceMatchesSelection(source publicationAutoAlbumLocalSour
 		selection.LocationID == source.SourceLocationID && selection.MediaVariantID == source.MediaVariantID &&
 		selection.WorkID == source.WorkID && selection.ConfiguredPath == source.ConfiguredPath &&
 		selection.InventoryPath == source.InventoryPath && selection.RelativePath == source.RelativePath &&
-		selection.SizeBytes == source.SizeBytes && selection.MTime.UTC().Equal(source.MTime.UTC())
+		fileversion.Same(selection.SizeBytes, selection.MTime, source.SizeBytes, source.MTime)
 }
 
 func publicationLocalSourceMatchesCapture(source publicationAutoAlbumLocalSource, capture IncomingGroupingCapture) bool {
@@ -371,7 +372,7 @@ func publicationLocalSourceMatchesCapture(source publicationAutoAlbumLocalSource
 		capture.LocationID == source.SourceLocationID && capture.MediaVariantID != nil &&
 		*capture.MediaVariantID == source.MediaVariantID && capture.ConfiguredPath == source.ConfiguredPath &&
 		capture.InventoryPath == source.InventoryPath && capture.RelativePath == source.RelativePath &&
-		capture.SizeBytes == source.SizeBytes && capture.Mtime.UTC().Equal(source.MTime.UTC()) &&
+		fileversion.Same(capture.SizeBytes, capture.Mtime, source.SizeBytes, source.MTime) &&
 		bytes.Equal(capture.SourceSHA256, source.SourceSHA256)
 }
 

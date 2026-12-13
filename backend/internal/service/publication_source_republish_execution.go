@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -193,7 +194,7 @@ func completeUnchangedSourceRepublish(ctx context.Context, starter currentSource
 	if err := errors.Join(verifyErr, file.Close()); err != nil {
 		return false, err
 	}
-	size, mtime := after.Size(), after.ModTime().UnixMicro()
+	size, mtime := after.Size(), fileversion.NormalizeMTime(after.ModTime()).UnixMicro()
 	observed := persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest}
 	if !samePublicationFileIdentity(observed, witness.Ownership) {
 		return false, nil

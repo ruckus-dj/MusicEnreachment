@@ -11,6 +11,7 @@ import (
 	"os"
 	"unicode/utf8"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"go.senan.xyz/taglib"
 )
 
@@ -322,7 +323,7 @@ func sameFlacArtworkContents(a, b FlacArtworkSnapshot) bool {
 }
 
 func sameFileSnapshot(a, b os.FileInfo) bool {
-	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+	return a != nil && b != nil && os.SameFile(a, b) && fileversion.Same(a.Size(), a.ModTime(), b.Size(), b.ModTime())
 }
 
 func flacPictureTypeName(t uint32) string {

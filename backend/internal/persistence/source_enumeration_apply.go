@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -117,8 +118,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		var missingLocations, affectedLocations []SourceLocation
 		for _, location := range oldLocations {
 			candidate, seen := candidateByPath[location.RelativePath]
-			if !seen || root.Stale() || candidate.SizeBytes != location.SizeBytes ||
-				!sourceAnalysisMtime(candidate.Mtime).Equal(sourceAnalysisMtime(location.Mtime)) {
+			if !seen || root.Stale() || !fileversion.Same(candidate.SizeBytes, candidate.Mtime, location.SizeBytes, location.Mtime) {
 				inventoryChanged = true
 				affectedLocations = append(affectedLocations, location)
 				if location.MediaVariantID != nil {
@@ -164,8 +164,9 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			if err != nil {
 				return fmt.Errorf("apply source enumeration: read old analysis work: %w", err)
 			}
-			unchanged := seen && !root.Stale() && location.SizeBytes == candidate.SizeBytes && sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime)) &&
-				old.SourceRootID == root.ID && old.ConfiguredPath == root.ConfiguredPath && old.InventoryPath == root.ConfiguredPath && old.RelativePath == candidate.RelativePath && old.SizeBytes == candidate.SizeBytes && sourceAnalysisMtime(old.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime))
+			unchanged := seen && !root.Stale() && fileversion.Same(location.SizeBytes, location.Mtime, candidate.SizeBytes, candidate.Mtime) &&
+				old.SourceRootID == root.ID && old.ConfiguredPath == root.ConfiguredPath && old.InventoryPath == root.ConfiguredPath &&
+				old.RelativePath == candidate.RelativePath && fileversion.Same(old.SizeBytes, old.Mtime, candidate.SizeBytes, candidate.Mtime)
 			if unchanged {
 				continue
 			}
@@ -186,7 +187,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			if err != nil && !isNew {
 				return fmt.Errorf("apply source enumeration: lock candidate location: %w", err)
 			}
-			unchanged := !isNew && !root.Stale() && current.SizeBytes == candidate.SizeBytes && sourceAnalysisMtime(current.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime))
+			unchanged := !isNew && !root.Stale() && fileversion.Same(current.SizeBytes, current.Mtime, candidate.SizeBytes, candidate.Mtime)
 			if isNew {
 				current = SourceLocation{ID: uuid.New(), SourceRootID: root.ID, RelativePath: candidate.RelativePath}
 			}
@@ -200,7 +201,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 				size_bytes=EXCLUDED.size_bytes,mtime=EXCLUDED.mtime,last_seen_scan_generation=EXCLUDED.last_seen_scan_generation,
 				probe_status=EXCLUDED.probe_status,safe_error=EXCLUDED.safe_error,media_variant_id=EXCLUDED.media_variant_id,updated_at=now()
 				RETURNING id`,
-				current.ID, root.ID, candidate.RelativePath, candidate.SizeBytes, sourceAnalysisMtime(candidate.Mtime), generation, status, safeError, mediaVariant).Scan(ctx, &locationID); err != nil {
+				current.ID, root.ID, candidate.RelativePath, candidate.SizeBytes, fileversion.NormalizeMTime(candidate.Mtime), generation, status, safeError, mediaVariant).Scan(ctx, &locationID); err != nil {
 				return fmt.Errorf("apply source enumeration: upsert location %q: %w", candidate.RelativePath, err)
 			}
 			if _, err := tx.NewRaw(`DELETE FROM source_cleanup_completion WHERE source_root_id=? AND (relative_path=? OR source_location_id=?)`, root.ID, candidate.RelativePath, locationID).Exec(ctx); err != nil {
@@ -208,7 +209,9 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			}
 			var existing SourceAnalysisWork
 			workErr := tx.NewRaw(`SELECT * FROM source_analysis_work WHERE current_location_id=?`, locationID).Scan(ctx, &existing)
-			if workErr == nil && existing.SourceRootID == root.ID && existing.ConfiguredPath == root.ConfiguredPath && existing.InventoryPath == root.ConfiguredPath && existing.RelativePath == candidate.RelativePath && existing.SizeBytes == candidate.SizeBytes && sourceAnalysisMtime(existing.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime)) {
+			if workErr == nil && existing.SourceRootID == root.ID && existing.ConfiguredPath == root.ConfiguredPath &&
+				existing.InventoryPath == root.ConfiguredPath && existing.RelativePath == candidate.RelativePath &&
+				fileversion.Same(existing.SizeBytes, existing.Mtime, candidate.SizeBytes, candidate.Mtime) {
 				continue
 			}
 			if workErr != nil && workErr != sql.ErrNoRows {
@@ -217,7 +220,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			inventoryChanged = true
 			work := SourceAnalysisWork{ID: uuid.New(), LocationID: locationID, SourceRootID: root.ID,
 				ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath, RelativePath: candidate.RelativePath,
-				SizeBytes: candidate.SizeBytes, Mtime: sourceAnalysisMtime(candidate.Mtime), SHA256Enabled: apply.SHA256Enabled,
+				SizeBytes: candidate.SizeBytes, Mtime: fileversion.NormalizeMTime(candidate.Mtime), SHA256Enabled: apply.SHA256Enabled,
 				OriginScanOperationID: operation.ID}
 			if _, err := tx.NewInsert().Model(&work).Exec(ctx); err != nil {
 				return fmt.Errorf("apply source enumeration: create work for %q: %w", candidate.RelativePath, err)

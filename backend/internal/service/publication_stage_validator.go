@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -323,7 +324,8 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 	}
 	after, err := os.Lstat(stagePath)
 	openedAfter, statErr := file.Stat()
-	if err != nil || statErr != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) || !os.SameFile(openedAfter, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+	if err != nil || statErr != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) || !os.SameFile(openedAfter, after) ||
+		!fileversion.Same(before.Size(), before.ModTime(), after.Size(), after.ModTime()) {
 		return PublicationStageObservation{}, errors.New("publication stage changed during validation")
 	}
 	if err := ctx.Err(); err != nil {
@@ -353,7 +355,7 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 		return PublicationStageObservation{}, fmt.Errorf("encode publication stage audio facts: %w", err)
 	}
 	actualMetadata, _ := json.Marshal(map[string]any{"version": 1, "tags": capture.Tags})
-	size, mtime := after.Size(), after.ModTime().UnixMicro()
+	size, mtime := after.Size(), fileversion.NormalizeMTime(after.ModTime()).UnixMicro()
 	result = PublicationStageObservation{Ownership: persistence.ArtifactOwnership{ExpectedSize: &size, ExpectedMTime: &mtime}, Audio: actualAudio, Metadata: actualMetadata, SHA256: hex.EncodeToString(hash.Sum(nil))}
 	assets, err := ObservePublicationAssets(capture)
 	if err != nil {

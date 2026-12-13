@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -339,6 +340,10 @@ func capturePublicationSourceCleanupSnapshot(ctx context.Context, tx bun.IDB, c 
 	if err := tx.NewRaw(`SELECT size_bytes,mtime FROM source_location WHERE id=?`, c.SourceLocationID).Scan(ctx, &facts); err != nil {
 		return snapshot, err
 	}
+	mtime := fileversion.NormalizeMTime(facts.Mtime)
+	if facts.Size < 0 || mtime.IsZero() {
+		return snapshot, errCleanupCandidateConflict
+	}
 	var links []publicationSourceCleanupLink
 	if err := tx.NewRaw(`SELECT id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,updated_at FROM track_source WHERE media_variant_id=? ORDER BY track_id,id`, c.MediaVariantID).Scan(ctx, &links); err != nil {
 		return snapshot, err
@@ -352,7 +357,7 @@ func capturePublicationSourceCleanupSnapshot(ctx context.Context, tx bun.IDB, c 
 	}
 	// The source snapshot is a frozen fact set; its token is intentionally not a
 	// maintained borrower revision and must be revalidated by the executor.
-	snapshot = publicationSourceCleanupSnapshot{Version: 1, WorkID: c.WorkID, SourceRootID: c.SourceRootID, SourceLocationID: c.SourceLocationID, MediaVariantID: c.MediaVariantID, ConfiguredPath: root.ConfiguredPath, InventoryPath: root.InventoryPath, RelativePath: c.RelativePath, SizeBytes: facts.Size, Mtime: facts.Mtime.UTC().Format(time.RFC3339Nano), SourceLinks: links, Borrowers: borrowers}
+	snapshot = publicationSourceCleanupSnapshot{Version: 1, WorkID: c.WorkID, SourceRootID: c.SourceRootID, SourceLocationID: c.SourceLocationID, MediaVariantID: c.MediaVariantID, ConfiguredPath: root.ConfiguredPath, InventoryPath: root.InventoryPath, RelativePath: c.RelativePath, SizeBytes: facts.Size, Mtime: mtime.Format(time.RFC3339Nano), SourceLinks: links, Borrowers: borrowers}
 	return snapshot, nil
 }
 

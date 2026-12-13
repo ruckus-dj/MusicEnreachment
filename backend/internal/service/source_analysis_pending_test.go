@@ -93,6 +93,24 @@ func TestPendingSourceAnalysisCurrentPopulationIncludesBothPolicies(t *testing.T
 	}
 }
 
+func TestSamePendingSourceIdentityRequiresObservedVersion(t *testing.T) {
+	stamp := time.Date(2026, 9, 2, 8, 30, 0, 123456000, time.UTC)
+	before := pendingWork(uuid.New(), "/music", "track.flac", 5, stamp, true)
+	after := before
+	after.Work.Mtime = stamp.Add(789 * time.Nanosecond)
+	if !samePendingSourceIdentity(before, after) {
+		t.Fatal("sub-microsecond difference changed the pending work identity")
+	}
+	after.Location.Mtime = stamp.Add(time.Microsecond)
+	if samePendingSourceIdentity(before, after) {
+		t.Fatal("whole-microsecond difference matched the pending identity")
+	}
+	before.Location.Mtime, after.Location.Mtime = time.Time{}, time.Time{}
+	if samePendingSourceIdentity(before, after) {
+		t.Fatal("two unavailable versions matched the pending identity")
+	}
+}
+
 func pendingWork(rootID uuid.UUID, rootPath, relativePath string, size int64, mtime time.Time, shaEnabled bool) persistence.SourceAnalysisPendingWork {
 	return persistence.SourceAnalysisPendingWork{
 		Root:     persistence.SourceRoot{ID: rootID, ConfiguredPath: rootPath, InventoryPath: &rootPath},

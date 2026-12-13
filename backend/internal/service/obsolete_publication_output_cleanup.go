@@ -7,8 +7,10 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -207,7 +209,7 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() != size || info.ModTime().UnixMicro() != mtime {
+	if !info.Mode().IsRegular() || !fileversion.Same(info.Size(), info.ModTime(), size, time.UnixMicro(mtime)) {
 		return persistence.ErrRegisteredOutputChanged
 	}
 	return cleanup.RemoveOwnedRegular(ctx, leaf, parentIdentity, info)

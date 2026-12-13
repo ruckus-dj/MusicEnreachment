@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -53,9 +54,14 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 		return false, nil
 	}
 	start := attempt.ManualRewriteStart
-	if start != nil && start.Candidate == nil {
-		// New deliveries without a recorded candidate could not have renamed.
-		return false, nil
+	if start != nil {
+		if start.Candidate == nil {
+			// New deliveries without a recorded candidate could not have renamed.
+			return false, nil
+		}
+		if sameRecordedPublicationVersion(*start.Candidate, input.Rewrite.Ownership) {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
 	}
 	if automaticLyricsRetry && (input.ManualLyrics != nil || input.ManualCover != nil || input.AudioUpgrade != nil ||
 		input.ProviderTags != nil || input.SourceRepublish != nil || input.InitialLyrics != nil) {
@@ -136,7 +142,7 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 		}
 	}()
 	if start != nil {
-		size, mtime := before.Size(), before.ModTime().UnixMicro()
+		size, mtime := before.Size(), fileversion.NormalizeMTime(before.ModTime()).UnixMicro()
 		observed := persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest}
 		if !samePublicationFileIdentity(observed, *start.Candidate) {
 			// A crash before rename leaves the original intact. A different
@@ -306,7 +312,7 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 	if err != nil {
 		return false, err
 	}
-	size, mtime := finalInfo.Size(), finalInfo.ModTime().UnixMicro()
+	size, mtime := finalInfo.Size(), fileversion.NormalizeMTime(finalInfo.ModTime()).UnixMicro()
 	actual := persistence.PublicationStageObservation{
 		Version: 1, RelativePath: target.RelativePath,
 		Ownership:     persistence.ArtifactOwnership{ExpectedSize: &size, ExpectedMTime: &mtime},
@@ -687,7 +693,7 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 		return false, err
 	}
 	after, err := file.Stat(ctx)
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+	if err != nil || !samePublicationCandidateMeasurement(before, after) {
 		return false, errors.Join(err, errors.New("interrupted publication target changed during inspection"))
 	}
 	reopened, err := mutation.OpenExistingRegular(ctx, name)
@@ -696,7 +702,7 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 	}
 	reopenedInfo, statErr := reopened.Stat(ctx)
 	closeErr := reopened.Close()
-	if err := errors.Join(statErr, closeErr); err != nil || !os.SameFile(before, reopenedInfo) || before.Size() != reopenedInfo.Size() || !before.ModTime().Equal(reopenedInfo.ModTime()) {
+	if err := errors.Join(statErr, closeErr); err != nil || !samePublicationCandidateMeasurement(before, reopenedInfo) {
 		return false, errors.Join(err, errors.New("interrupted publication target was replaced during inspection"))
 	}
 	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
@@ -710,7 +716,7 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 	if err != nil || !replaceAllowed {
 		return false, errors.Join(err, errors.New("publication namespace authority changed during interrupted recovery"))
 	}
-	size, mtime := before.Size(), before.ModTime().UnixMicro()
+	size, mtime := reopenedInfo.Size(), fileversion.NormalizeMTime(reopenedInfo.ModTime()).UnixMicro()
 	actual := persistence.PublicationStageObservation{
 		Version: 1, RelativePath: target.RelativePath,
 		Ownership:     persistence.ArtifactOwnership{ExpectedSize: &size, ExpectedMTime: &mtime},
@@ -766,6 +772,11 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	}
 	if !publicationTargetIsExactlyReserved(target, nodes) {
 		return false, false, errors.New("source-republish recovery target is not exactly reserved by its frozen namespace")
+	}
+	start := attempt.SourceRepublishStart
+	if start != nil && start.Candidate != nil && target.RelativePath == current.RelativePath &&
+		sameRecordedPublicationVersion(*start.Candidate, current.Ownership) {
+		return false, false, persistence.ErrPublicationAdmissionConflict
 	}
 	parent, chain, err := openExistingPublicationParent(ctx, root, target.RelativePath)
 	if err != nil {
@@ -847,7 +858,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 		return false, false, fmt.Errorf("snapshot interrupted source-republish target: %w", copyErr)
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
-	size, mtime := before.Size(), before.ModTime().UnixMicro()
+	size, mtime := before.Size(), fileversion.NormalizeMTime(before.ModTime()).UnixMicro()
 	observedIdentity := persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest}
 	resumeFromObservedTarget := func() (bool, bool, error) {
 		identity, err := executor.resumeObservedSourceRepublishPreparation(ctx, guard, input, target.RelativePath, observedIdentity)
@@ -858,7 +869,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 		return false, true, nil
 	}
 	var exactRecordedCandidate bool
-	if start := attempt.SourceRepublishStart; start != nil && start.Candidate != nil {
+	if start != nil && start.Candidate != nil {
 		exactRecordedCandidate = samePublicationFileIdentity(observedIdentity, *start.Candidate)
 	}
 	if target.RelativePath == current.RelativePath && digest == current.Ownership.SHA256 &&
@@ -1004,7 +1015,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	} else if input.SourceRepublish.Cover.Derivation != "ready" {
 		return false, false, errors.New("interrupted source-republish frozen cover derivation is invalid")
 	}
-	size, mtime = finalInfo.Size(), finalInfo.ModTime().UnixMicro()
+	size, mtime = finalInfo.Size(), fileversion.NormalizeMTime(finalInfo.ModTime()).UnixMicro()
 	observedIdentity.SizeBytes = &size
 	observedIdentity.MTime = &mtime
 	actual := persistence.PublicationStageObservation{
@@ -1049,8 +1060,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 }
 
 func samePublicationFileIdentity(actual, expected persistence.PublicationFileIdentity) bool {
-	return actual.SizeBytes != nil && expected.SizeBytes != nil && *actual.SizeBytes == *expected.SizeBytes &&
-		actual.MTime != nil && expected.MTime != nil && *actual.MTime == *expected.MTime && actual.SHA256 != "" && actual.SHA256 == expected.SHA256
+	return sameRecordedPublicationVersion(actual, expected) && actual.SHA256 != "" && actual.SHA256 == expected.SHA256
 }
 
 func (executor *PublicationExecutor) resumeMissingSourceRepublishPreparation(
@@ -1100,7 +1110,7 @@ func verifySimpleSourceRepublishTarget(
 	before os.FileInfo,
 ) (os.FileInfo, error) {
 	after, err := file.Stat(ctx)
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+	if err != nil || !samePublicationCandidateMeasurement(before, after) {
 		return nil, errors.Join(err, errors.New("source-republish target changed during retry inspection"))
 	}
 	reopened, err := mutation.OpenExistingRegular(ctx, name)
@@ -1109,10 +1119,10 @@ func verifySimpleSourceRepublishTarget(
 	}
 	reopenedInfo, statErr := reopened.Stat(ctx)
 	closeErr := reopened.Close()
-	if err := errors.Join(statErr, closeErr); err != nil || !os.SameFile(before, reopenedInfo) || before.Size() != reopenedInfo.Size() || !before.ModTime().Equal(reopenedInfo.ModTime()) {
+	if err := errors.Join(statErr, closeErr); err != nil || !samePublicationCandidateMeasurement(before, reopenedInfo) {
 		return nil, errors.Join(err, errors.New("source-republish target was replaced during retry inspection"))
 	}
-	return after, nil
+	return reopenedInfo, nil
 }
 
 func verifyInterruptedSourceRepublishTarget(
@@ -1128,7 +1138,7 @@ func verifyInterruptedSourceRepublishTarget(
 		return nil, fmt.Errorf("verify interrupted source-republish parent chain: %w", err)
 	}
 	after, err := file.Stat(ctx)
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+	if err != nil || !samePublicationCandidateMeasurement(before, after) {
 		return nil, errors.Join(err, errors.New("interrupted source-republish target changed during inspection"))
 	}
 	reopened, err := mutation.OpenExistingRegular(ctx, name)
@@ -1137,10 +1147,10 @@ func verifyInterruptedSourceRepublishTarget(
 	}
 	reopenedInfo, statErr := reopened.Stat(ctx)
 	closeErr := reopened.Close()
-	if err := errors.Join(statErr, closeErr); err != nil || !os.SameFile(before, reopenedInfo) || before.Size() != reopenedInfo.Size() || !before.ModTime().Equal(reopenedInfo.ModTime()) {
+	if err := errors.Join(statErr, closeErr); err != nil || !samePublicationCandidateMeasurement(before, reopenedInfo) {
 		return nil, errors.Join(err, errors.New("interrupted source-republish target was replaced during inspection"))
 	}
-	return after, nil
+	return reopenedInfo, nil
 }
 
 func sourceRepublishRecoveryCoverResult(

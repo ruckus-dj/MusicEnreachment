@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -216,7 +217,7 @@ func publicationExecutableIdentity(root string, selection persistence.SourceAnal
 
 func samePublicationFileInfo(current, expected os.FileInfo) bool {
 	return current != nil && expected != nil && os.SameFile(current, expected) &&
-		current.Size() == expected.Size() && current.ModTime().Equal(expected.ModTime()) && current.Mode() == expected.Mode()
+		fileversion.Same(current.Size(), current.ModTime(), expected.Size(), expected.ModTime()) && current.Mode() == expected.Mode()
 }
 
 func samePublicationToolSelections(left, right []persistence.SourceAnalysisToolSelection) bool {

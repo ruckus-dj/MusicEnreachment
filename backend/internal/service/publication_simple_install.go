@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -260,9 +261,9 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	if digest != observation.PayloadSHA256 {
 		return errors.New("publication candidate does not match the validated payload")
 	}
-	size, mtime := candidateInfo.Size(), candidateInfo.ModTime().UnixMicro()
+	size, mtime := candidateInfo.Size(), fileversion.NormalizeMTime(candidateInfo.ModTime()).UnixMicro()
 	identity := persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest}
-	if !matchesPreparedPublicationStamp(candidateInfo, persistence.PublicationFileIdentity{
+	if !matchesOrdinaryPublicationVersion(candidateInfo, persistence.PublicationFileIdentity{
 		SizeBytes: observation.Ownership.ExpectedSize, MTime: observation.Ownership.ExpectedMTime,
 	}) {
 		return errors.New("publication candidate does not match the validated file version")
@@ -314,6 +315,10 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		currentInfo, err = verifySimplePublicationReplacement(ctx, input, manifest.RelativePath,
 			currentFile, authorizedObservedSourceRepublishTarget, matchingMove)
 		if err := errors.Join(err, currentFile.Close()); err != nil {
+			return err
+		}
+		// Record no candidate or permit for a replacement whose two versions tie.
+		if err := requireDistinctSimplePublicationVersions(currentInfo, identity); err != nil {
 			return err
 		}
 		currentReplacer, ok = targetParent.(sourcefs.OutputAtomicReplace)
@@ -428,7 +433,10 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			noReplaceCollision = errors.Is(err, fs.ErrExist)
 			return fmt.Errorf("install publication without replacement: %w", err)
 		}
-		if err := verifyPublicationCandidateMeasurement(nativeCtx, targetParent, targetName, candidateInfo); err != nil {
+		if err := verifyInstalledSimplePublicationVersion(nativeCtx, targetParent, targetName, candidateInfo, identity); err != nil {
+			if durable != nil {
+				err = errors.Join(persistence.ErrOrdinaryPublicationInstallPending, err)
+			}
 			return err
 		}
 		if err := syncPublicationChangedDirectories(nativeCtx, candidateRoot, chain); err != nil {
@@ -501,6 +509,34 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	return nil
 }
 
+func requireDistinctSimplePublicationVersions(current fs.FileInfo, candidate persistence.PublicationFileIdentity) error {
+	if matchesOrdinaryPublicationVersion(current, candidate) {
+		return ordinaryInstallVersionFailure(fmt.Errorf("publication destination and candidate have the same file version: %w",
+			persistence.ErrPublicationAdmissionConflict))
+	}
+	return nil
+}
+
+func verifyInstalledSimplePublicationVersion(ctx context.Context, parent sourcefs.OutputDirectory, name string,
+	candidate fs.FileInfo, expected persistence.PublicationFileIdentity,
+) error {
+	// The receipt stores the staged measurement. Settlement can use it only
+	// after confirming that the actual destination has the same stored version.
+	installed, _, err := observePublicationCandidate(ctx, parent, name, false)
+	if err != nil || !matchesOrdinaryPublicationVersion(installed, expected) || !os.SameFile(candidate, installed) {
+		return ordinaryInstallVersionFailure(fmt.Errorf("installed publication does not match the saved candidate version: %w",
+			persistence.ErrPublicationAdmissionConflict))
+	}
+	return nil
+}
+
+func ordinaryInstallVersionFailure(err error) error {
+	return deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
+		Action: deliverydiagnostic.ActionInstallFile, Stage: deliverydiagnostic.StageInstallingFile,
+		Role: deliverydiagnostic.RoleInstalledOutput,
+	})
+}
+
 func verifySimplePublicationReplacement(
 	ctx context.Context, input persistence.PublicationInputs, relativePath string, file sourcefs.RegularFile,
 	observedSourceRepublish persistence.PublicationFileIdentity,
@@ -529,7 +565,7 @@ func verifySimplePublicationReplacement(
 		return nil, persistence.ErrPublicationAdmissionConflict
 	}
 	matches := (expected.SizeBytes == nil || before.Size() == *expected.SizeBytes) &&
-		(expected.MTime == nil || before.ModTime().UnixMicro() == *expected.MTime)
+		(expected.MTime == nil || fileversion.SameMTime(before.ModTime(), time.UnixMicro(*expected.MTime)))
 	if matches && expected.SHA256 != "" {
 		digest, err := digestRegular(ctx, file)
 		if err != nil {
@@ -607,7 +643,7 @@ func (executor *PublicationExecutor) openSimpleAudioSource(ctx context.Context, 
 	if err != nil || !valid || hold.SourceRootID != input.RootID || hold.SourceLocationID != input.LocationID ||
 		hold.WorkID != input.WorkID || hold.MediaVariantID != input.MediaVariantID ||
 		hold.ConfiguredPath != input.ConfiguredRootPath || hold.InventoryPath != input.InventoryRootPath ||
-		hold.RelativePath != input.RelativePath || hold.SizeBytes != input.SizeBytes || !hold.Mtime.Equal(input.MTime) {
+		hold.RelativePath != input.RelativePath || !fileversion.Same(hold.SizeBytes, hold.Mtime, input.SizeBytes, input.MTime) {
 		return "", errors.Join(err, errors.New("publication source hold does not match frozen audio input"))
 	}
 	inputPath, err := resolveSimpleAudioSourcePath(ctx, hold.ConfiguredPath, hold.RelativePath, hold.SizeBytes, hold.Mtime)
@@ -634,7 +670,7 @@ func resolveSimpleAudioSourcePath(ctx context.Context, rootPath, relativePath st
 	if err := errors.Join(statErr, closeErr); err != nil {
 		return "", fmt.Errorf("inspect held publication source: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Size() != size || !info.ModTime().UTC().Truncate(time.Microsecond).Equal(mtime) {
+	if !info.Mode().IsRegular() || !fileversion.Same(info.Size(), info.ModTime(), size, mtime) {
 		return "", errHeldPublicationSourceStamp
 	}
 	return filepath.Join(rootPath, filepath.FromSlash(relativePath)), nil
@@ -665,7 +701,7 @@ func copyHeldPublicationSource(ctx context.Context, input *persistence.Publicati
 		if err != nil {
 			return fmt.Errorf("inspect held publication source for private copy: %w", err)
 		}
-		if !info.Mode().IsRegular() || info.Size() != input.SizeBytes || !sourceScanMtime(info.ModTime()).Equal(input.MTime) {
+		if !info.Mode().IsRegular() || !fileversion.Same(info.Size(), info.ModTime(), input.SizeBytes, input.MTime) {
 			return errors.New("held publication source changed before or during private copy")
 		}
 		return nil
@@ -880,7 +916,7 @@ func copyFrozenAudioUpgradeInspection(ctx context.Context, file sourcefs.Regular
 	if err != nil {
 		return fmt.Errorf("inspect current audio-upgrade publication: %w", err)
 	}
-	if !before.Mode().IsRegular() || before.Size() != *ownership.SizeBytes || before.ModTime().UnixMicro() != *ownership.MTime {
+	if !matchesOrdinaryPublicationVersion(before, ownership) {
 		return errors.New("current audio-upgrade publication changed before inspection copy")
 	}
 	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -909,7 +945,7 @@ func copyFrozenAudioUpgradeInspection(ctx context.Context, file sourcefs.Regular
 	after, statErr := file.Stat(ctx)
 	if copyErr == nil && statErr == nil {
 		switch {
-		case !os.SameFile(before, after) || before.Size() != after.Size() || before.ModTime().UnixMicro() != after.ModTime().UnixMicro():
+		case !os.SameFile(before, after) || !fileversion.Same(before.Size(), before.ModTime(), after.Size(), after.ModTime()):
 			copyErr = errors.New("current audio-upgrade publication changed during inspection copy")
 		case hex.EncodeToString(hash.Sum(nil)) != ownership.SHA256:
 			copyErr = errors.New("current audio-upgrade publication does not match the frozen witness")
@@ -932,7 +968,7 @@ func verifyAudioUpgradePredecessor(ctx context.Context, file sourcefs.RegularFil
 	if before == nil || !before.Mode().IsRegular() || ownership.SizeBytes == nil || *ownership.SizeBytes < 0 || ownership.MTime == nil {
 		return nil, errors.New("current audio-upgrade publication witness is incomplete")
 	}
-	if before.Size() != *ownership.SizeBytes || before.ModTime().UnixMicro() != *ownership.MTime {
+	if !matchesOrdinaryPublicationVersion(before, ownership) {
 		return nil, errors.New("current audio-upgrade publication changed before replacement")
 	}
 	digest, err := digestRegular(ctx, file)
@@ -943,7 +979,7 @@ func verifyAudioUpgradePredecessor(ctx context.Context, file sourcefs.RegularFil
 	if err != nil {
 		return nil, fmt.Errorf("inspect current audio-upgrade publication: %w", err)
 	}
-	if !os.SameFile(before, after) || before.Size() != after.Size() || before.ModTime().UnixMicro() != after.ModTime().UnixMicro() || digest != ownership.SHA256 {
+	if !os.SameFile(before, after) || !fileversion.Same(before.Size(), before.ModTime(), after.Size(), after.ModTime()) || digest != ownership.SHA256 {
 		return nil, errors.New("current audio-upgrade publication changed before replacement")
 	}
 	return after, nil

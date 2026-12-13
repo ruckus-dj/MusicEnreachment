@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -820,11 +821,13 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 	for _, test := range []struct {
 		name                string
 		afterRename         bool
+		changeSize          bool
 		changeBytesNotStamp bool
 	}{
 		{name: "exact-byte foreign destination"},
 		{name: "exact-byte destination with changed mtime after rename", afterRename: true},
 		{name: "different bytes with matching stamp after rename", afterRename: true, changeBytesNotStamp: true},
+		{name: "different size with matching mtime after rename", afterRename: true, changeSize: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			runT11FirstPublication(t, func(fixture *t11FirstPublication) {
@@ -860,11 +863,14 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 				if test.changeBytesNotStamp {
 					candidateBytes[0] ^= 0xff
 				}
+				if test.changeSize {
+					candidateBytes = append(candidateBytes, 0)
+				}
 				if err := os.WriteFile(targetPath, candidateBytes, 0o600); err != nil {
 					t.Fatalf("write foreign target: %v", err)
 				}
 				mtime := original.ModTime()
-				if test.afterRename && !test.changeBytesNotStamp {
+				if test.afterRename && !test.changeBytesNotStamp && !test.changeSize {
 					mtime = mtime.Add(2 * time.Second)
 				}
 				if err := os.Chtimes(targetPath, mtime, mtime); err != nil {
@@ -873,6 +879,14 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 				before, err := os.Stat(targetPath)
 				if err != nil {
 					t.Fatalf("inspect foreign target: %v", err)
+				}
+				if test.changeBytesNotStamp && !fileversion.Same(
+					original.Size(),
+					original.ModTime(),
+					before.Size(),
+					before.ModTime(),
+				) {
+					t.Fatal("tampered target fixture does not match the recorded file version")
 				}
 				installJobID := fixture.startInstall(t, 1)
 				err = executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 1)

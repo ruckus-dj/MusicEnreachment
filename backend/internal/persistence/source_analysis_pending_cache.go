@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -79,7 +80,7 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 		if root.Stale() || root.InventoryPath == nil || root.ConfiguredPath != work.ConfiguredPath ||
 			*root.InventoryPath != work.InventoryPath || work.InvalidatedAt != nil ||
 			work.CurrentLocationID == nil || *work.CurrentLocationID != locationID || location.RelativePath != work.RelativePath ||
-			location.SizeBytes != work.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+			!fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime) {
 			return nil
 		}
 		_, active, err := activeSourceRootMutationExists(ctx, tx, rootID)

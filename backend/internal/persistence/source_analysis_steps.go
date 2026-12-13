@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -146,9 +147,12 @@ func (repository *SourceInventoryRepository) StoreSourceAnalysisWork(ctx context
 		if err := tx.NewRaw(`SELECT * FROM source_location WHERE id=? AND source_root_id=? FOR UPDATE`, work.LocationID, work.SourceRootID).Scan(ctx, location); err != nil {
 			return fmt.Errorf("store source analysis work: lock location: %w", err)
 		}
-		if root.Stale() || root.ConfiguredPath != work.ConfiguredPath || root.InventoryPath == nil || *root.InventoryPath != work.InventoryPath || location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+		if root.Stale() || root.ConfiguredPath != work.ConfiguredPath || root.InventoryPath == nil ||
+			*root.InventoryPath != work.InventoryPath || location.RelativePath != work.RelativePath ||
+			!fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime) {
 			return fmt.Errorf("store source analysis work: %w", ErrSourceAnalysisStale)
 		}
+		work.Mtime = fileversion.NormalizeMTime(work.Mtime)
 		if _, err := tx.NewInsert().Model(work).Exec(ctx); err != nil {
 			return fmt.Errorf("store source analysis work: insert work: %w", err)
 		}
@@ -868,7 +872,9 @@ func lockSourceAnalysisStep(ctx context.Context, tx bun.Tx, workID, operationID 
 		return nil, ErrSourceAnalysisStale
 	}
 	if locked.Work.InvalidatedAt != nil || locked.Work.CurrentLocationID == nil || *locked.Work.CurrentLocationID != locked.Work.LocationID || *locked.Work.CurrentLocationID != locked.Location.ID ||
-		locked.Root.Stale() || locked.Root.ConfiguredPath != locked.Work.ConfiguredPath || locked.Root.InventoryPath == nil || *locked.Root.InventoryPath != locked.Work.InventoryPath || locked.Location.RelativePath != locked.Work.RelativePath || locked.Location.SizeBytes != locked.Work.SizeBytes || !sourceAnalysisMtime(locked.Location.Mtime).Equal(sourceAnalysisMtime(locked.Work.Mtime)) {
+		locked.Root.Stale() || locked.Root.ConfiguredPath != locked.Work.ConfiguredPath || locked.Root.InventoryPath == nil ||
+		*locked.Root.InventoryPath != locked.Work.InventoryPath || locked.Location.RelativePath != locked.Work.RelativePath ||
+		!fileversion.Same(locked.Location.SizeBytes, locked.Location.Mtime, locked.Work.SizeBytes, locked.Work.Mtime) {
 		return nil, ErrSourceAnalysisStale
 	}
 	// Operation and step are fenced only after the root/work identity. This
@@ -1031,5 +1037,5 @@ func repairReplayedSourceProbe(ctx context.Context, tx bun.Tx, locked *lockedSou
 }
 
 func sameFingerprintResult(left *SourceFingerprintResult, right SourceFingerprintResult) bool {
-	return left.ID == right.ID && left.FPCalcVersion == right.FPCalcVersion && left.VersionBanner == right.VersionBanner && left.AlgorithmNamespace == right.AlgorithmNamespace && left.AlgorithmID == right.AlgorithmID && left.Fingerprint == right.Fingerprint && left.ReportedDuration == right.ReportedDuration && sourceAnalysisMtime(left.CalculatedAt).Equal(sourceAnalysisMtime(right.CalculatedAt)) && left.ParserContractVersion == right.ParserContractVersion && left.AppliedOperationID == right.AppliedOperationID
+	return left.ID == right.ID && left.FPCalcVersion == right.FPCalcVersion && left.VersionBanner == right.VersionBanner && left.AlgorithmNamespace == right.AlgorithmNamespace && left.AlgorithmID == right.AlgorithmID && left.Fingerprint == right.Fingerprint && left.ReportedDuration == right.ReportedDuration && left.CalculatedAt.Truncate(time.Microsecond).Equal(right.CalculatedAt.Truncate(time.Microsecond)) && left.ParserContractVersion == right.ParserContractVersion && left.AppliedOperationID == right.AppliedOperationID
 }

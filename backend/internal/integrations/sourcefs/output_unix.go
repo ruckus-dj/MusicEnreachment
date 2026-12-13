@@ -13,7 +13,9 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"golang.org/x/sys/unix"
 )
 
@@ -500,9 +502,8 @@ func (d *unixOutputDir) RemoveOwnedRegular(ctx context.Context, name string, exp
 	if child.Mode&unix.S_IFMT != unix.S_IFREG {
 		return ErrNotRegular
 	}
-	mtime := expected.ModTime()
-	if !sameUnixFileInfo(expected, &child) || expected.Size() != child.Size ||
-		mtime.Unix() != int64(child.Mtim.Sec) || int64(mtime.Nanosecond()) != int64(child.Mtim.Nsec) {
+	childMTime := time.Unix(int64(child.Mtim.Sec), int64(child.Mtim.Nsec))
+	if !sameUnixFileInfo(expected, &child) || !fileversion.Same(expected.Size(), expected.ModTime(), child.Size, childMTime) {
 		return errors.New("sourcefs: output namespace changed")
 	}
 	if err := ctx.Err(); err != nil {

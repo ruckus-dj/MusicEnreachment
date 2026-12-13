@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -119,7 +120,8 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	if root.Stale() || root.InventoryPath == nil ||
 		*root.InventoryPath != root.ConfiguredPath || work.ConfiguredPath != root.ConfiguredPath || work.InventoryPath != *root.InventoryPath ||
 		work.SourceRootID != root.ID || location.SourceRootID != root.ID ||
-		location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !sameSourceMtime(location.Mtime, work.Mtime) {
+		location.RelativePath != work.RelativePath ||
+		!fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime) {
 		return nil, fmt.Errorf("prepare source analysis input: source work identity is stale: %w", persistence.ErrSourceAnalysisStale)
 	}
 	if mode == "in_place" {
@@ -194,7 +196,7 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	}
 	if artifact == nil || artifact.ID != artifactID || artifact.WorkID != work.ID ||
 		artifact.RelativeOutputPath != sourcefs.StagedArtifactPath(root.ID, work.ID, artifactID, work.RelativePath) ||
-		artifact.SourceSizeBytes != work.SizeBytes || !sameSourceMtime(artifact.SourceMtime, work.Mtime) ||
+		!fileversion.Same(artifact.SourceSizeBytes, artifact.SourceMtime, work.SizeBytes, work.Mtime) ||
 		artifact.OwnerOperationID != fence.OperationID || artifact.OwnerOperationAttempt != fence.OperationAttempt || artifact.OwnerJobID != fence.JobID ||
 		artifact.State != persistence.SourceAnalysisArtifactAcquiring {
 		return nil, fmt.Errorf("prepare source analysis input: artifact acquisition returned an invalid owner")
@@ -329,8 +331,12 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	if err != nil {
 		return failCreated(fmt.Errorf("stat staged source artifact: %w", err))
 	}
-	if !destinationInfo.Mode().IsRegular() || destinationInfo.Size() != work.SizeBytes {
+	if destinationInfo == nil || !destinationInfo.Mode().IsRegular() || destinationInfo.Size() != work.SizeBytes {
 		return failCreated(fmt.Errorf("staged source artifact has an unexpected size or type"))
+	}
+	destinationMtime := fileversion.NormalizeMTime(destinationInfo.ModTime())
+	if destinationMtime.IsZero() {
+		return failCreated(fmt.Errorf("staged source artifact version is unavailable"))
 	}
 	if err := verifySourceNamespace(ctx, preparer.sourceOpen, sourceRoot, work.InventoryPath); err != nil {
 		return failCreated(fmt.Errorf("verify inventory namespace after copy: %w", err))
@@ -367,6 +373,7 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	}
 	if readyArtifact == nil || readyArtifact.ID != artifactID || readyArtifact.WorkID != work.ID || readyArtifact.State != persistence.SourceAnalysisArtifactReady ||
 		readyArtifact.RelativeOutputPath != artifact.RelativeOutputPath ||
+		!fileversion.Same(readyArtifact.SourceSizeBytes, readyArtifact.SourceMtime, work.SizeBytes, work.Mtime) ||
 		readyArtifact.OwnerOperationID != fence.OperationID || readyArtifact.OwnerOperationAttempt != fence.OperationAttempt || readyArtifact.OwnerJobID != fence.JobID {
 		return failCreated(fmt.Errorf("mark staged source artifact ready returned an invalid owner"))
 	}
@@ -393,7 +400,8 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		if err != nil {
 			return err
 		}
-		if !outputInfo.Mode().IsRegular() || outputInfo.Size() != work.SizeBytes || !os.SameFile(destinationInfo, outputInfo) {
+		if sourceIdentityMismatch(outputInfo, work.SizeBytes, destinationMtime) ||
+			!outputInfo.Mode().IsRegular() || !os.SameFile(destinationInfo, outputInfo) {
 			return fmt.Errorf("staged source artifact changed")
 		}
 		if err := outputRoot.Verify(ctx); err != nil {
@@ -468,7 +476,7 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 		return nil, false, fmt.Errorf("prepare source analysis input: retained artifact binding returned an invalid owner")
 	}
 	if !sourcefs.MatchesStagedArtifactPath(bound.RelativeOutputPath, root.ID, work.ID, artifact.ID, work.RelativePath) ||
-		bound.SourceSizeBytes != work.SizeBytes || !sameSourceMtime(bound.SourceMtime, work.Mtime) {
+		!fileversion.Same(bound.SourceSizeBytes, bound.SourceMtime, work.SizeBytes, work.Mtime) {
 		return nil, false, fmt.Errorf("prepare source analysis input: retained artifact identity does not match current work")
 	}
 	if bound.FileWitness == nil || !bound.FileWitness.Valid() {
@@ -500,6 +508,12 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 		_ = file.Close()
 		_ = pinnedRoot.Close()
 		return preparer.invalidateMissingRetained(ctx, repository, artifact.ID, fence)
+	}
+	stagedMtime := fileversion.NormalizeMTime(info.ModTime())
+	if stagedMtime.IsZero() {
+		_ = file.Close()
+		_ = pinnedRoot.Close()
+		return nil, false, fmt.Errorf("retained staged artifact version is unavailable")
 	}
 	if err := file.Borrow(ctx, func(opened *os.File) error {
 		actual, err := sourcefs.ReadStagedFileWitness(opened)
@@ -536,7 +550,8 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 		if err != nil {
 			return err
 		}
-		if current == nil || !current.Mode().IsRegular() || current.Size() != work.SizeBytes || !os.SameFile(info, current) {
+		if sourceIdentityMismatch(current, work.SizeBytes, stagedMtime) ||
+			!current.Mode().IsRegular() || !os.SameFile(info, current) {
 			return fmt.Errorf("retained staged artifact changed")
 		}
 		return verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, bound.RelativeOutputPath, info)
@@ -649,11 +664,7 @@ func copySourceOnce(ctx context.Context, source sourcefs.RegularFile, destinatio
 }
 
 func sourceIdentityMismatch(info os.FileInfo, size int64, mtime time.Time) bool {
-	return info != nil && (info.Size() != size || !sameSourceMtime(mtime, info.ModTime()))
-}
-
-func sameSourceMtime(left, right time.Time) bool {
-	return left.Truncate(time.Microsecond).Equal(right.Truncate(time.Microsecond))
+	return info == nil || !fileversion.Same(info.Size(), info.ModTime(), size, mtime)
 }
 
 func verifySourceNamespace(ctx context.Context, opener sourcefs.Opener, pinned sourcefs.Directory, path string) error {
@@ -713,7 +724,8 @@ func verifyOutputFileNamespace(ctx context.Context, opener sourcefs.Opener, root
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(expected, currentInfo) {
+	if sourceIdentityMismatch(currentInfo, expected.Size(), expected.ModTime()) ||
+		!currentInfo.Mode().IsRegular() || !os.SameFile(expected, currentInfo) {
 		return fmt.Errorf("staged artifact namespace changed")
 	}
 	return nil

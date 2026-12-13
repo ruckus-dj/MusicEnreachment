@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -21,7 +22,8 @@ import (
 
 // recoverInterruptedAudioUpgrade adopts only a suitable, already-installed v2
 // automatic audio-upgrade target. Its private snapshot is inspection input and
-// is never transcoded, tagged, or installed.
+// is never transcoded, tagged, or installed. The executor checks any saved
+// native result before reaching this older frozen-target recovery path.
 func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 	ctx context.Context,
 	attempt *persistence.TrackPublicationAttempt,
@@ -186,7 +188,7 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 	if err != nil {
 		return false, err
 	}
-	size, mtime := finalInfo.Size(), finalInfo.ModTime().UnixMicro()
+	size, mtime := finalInfo.Size(), fileversion.NormalizeMTime(finalInfo.ModTime()).UnixMicro()
 	actualObservation := persistence.PublicationStageObservation{
 		Version: 1, RelativePath: target.RelativePath,
 		Ownership:     persistence.ArtifactOwnership{ExpectedSize: &size, ExpectedMTime: &mtime},

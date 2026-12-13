@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -174,7 +175,8 @@ func (repository *SourceInventoryRepository) ObserveChangedSourceFile(ctx contex
 		if err := tx.NewRaw(`SELECT * FROM source_location WHERE id=? AND source_root_id=? FOR UPDATE`, target.LocationID, fence.RootID).Scan(ctx, location); err != nil {
 			return fmt.Errorf("observe changed source file: lock location: %w", err)
 		}
-		if location.RelativePath != target.RelativePath || location.SizeBytes != target.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(target.Mtime)) {
+		if location.RelativePath != target.RelativePath ||
+			!fileversion.Same(location.SizeBytes, location.Mtime, target.SizeBytes, target.Mtime) {
 			return ErrSourceAnalysisStale
 		}
 		work := new(SourceAnalysisWork)
@@ -190,7 +192,7 @@ func (repository *SourceInventoryRepository) ObserveChangedSourceFile(ctx contex
 			if err := tx.NewRaw(`SELECT * FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, operation); err != nil || !validSourceScanOperation(operation, fence) {
 				return ErrSourceAnalysisStale
 			}
-			if location.SizeBytes != observation.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(observation.Mtime)) {
+			if !fileversion.Same(location.SizeBytes, location.Mtime, observation.SizeBytes, observation.Mtime) {
 				if err := clearChangedSourceLocation(ctx, tx, target.LocationID); err != nil {
 					return err
 				}
@@ -217,8 +219,8 @@ func (repository *SourceInventoryRepository) ObserveChangedSourceFile(ctx contex
 		if work.ConfiguredPath != root.ConfiguredPath || work.InventoryPath != *root.InventoryPath {
 			return ErrSourceAnalysisStale
 		}
-		if location.SizeBytes == observation.SizeBytes && sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(observation.Mtime)) &&
-			work.SizeBytes == observation.SizeBytes && sourceAnalysisMtime(work.Mtime).Equal(sourceAnalysisMtime(observation.Mtime)) {
+		if fileversion.Same(location.SizeBytes, location.Mtime, observation.SizeBytes, observation.Mtime) &&
+			fileversion.Same(work.SizeBytes, work.Mtime, observation.SizeBytes, observation.Mtime) {
 			return nil
 		}
 		return invalidateCurrentSourceAnalysisWork(ctx, tx, work.ID, target.LocationID)

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/uptrace/bun"
 )
@@ -128,7 +129,7 @@ func (repository *SourceAnalysisArtifactRepository) Acquire(ctx context.Context,
 		readErr := tx.NewRaw(`SELECT * FROM source_analysis_artifact WHERE id=? FOR UPDATE`, artifactID).Scan(ctx, artifact)
 		if readErr == nil {
 			if artifact.WorkID != work.ID || !sourcefs.MatchesStagedArtifactPath(artifact.RelativeOutputPath, root.ID, work.ID, artifactID, work.RelativePath) ||
-				artifact.SourceSizeBytes != work.SizeBytes || !sourceAnalysisMtime(artifact.SourceMtime).Equal(sourceAnalysisMtime(work.Mtime)) ||
+				!fileversion.Same(artifact.SourceSizeBytes, artifact.SourceMtime, work.SizeBytes, work.Mtime) ||
 				!artifactOwnedByFence(artifact, fence) || (artifact.State != SourceAnalysisArtifactAcquiring && artifact.State != SourceAnalysisArtifactReady) {
 				return fmt.Errorf("acquire source analysis artifact: artifact identity is already owned or incompatible")
 			}
@@ -141,7 +142,7 @@ func (repository *SourceAnalysisArtifactRepository) Acquire(ctx context.Context,
 		artifact = &SourceAnalysisArtifact{
 			ID: artifactID, WorkID: work.ID,
 			RelativeOutputPath: sourcefs.StagedArtifactPath(root.ID, work.ID, artifactID, work.RelativePath),
-			SourceSizeBytes:    work.SizeBytes, SourceMtime: work.Mtime,
+			SourceSizeBytes:    work.SizeBytes, SourceMtime: fileversion.NormalizeMTime(work.Mtime),
 			OwnerOperationID: fence.OperationID, OwnerOperationAttempt: fence.OperationAttempt,
 			OwnerJobID: fence.JobID, State: SourceAnalysisArtifactAcquiring,
 			RequestedSteps: []string{}, RequestedStepsKnown: false,
@@ -188,7 +189,7 @@ func (repository *SourceAnalysisArtifactRepository) MarkReady(ctx context.Contex
 		}
 		if artifact.WorkID != work.ID || !artifactOwnedByFence(artifact, fence) ||
 			!sourcefs.MatchesStagedArtifactPath(artifact.RelativeOutputPath, root.ID, work.ID, artifactID, work.RelativePath) ||
-			artifact.SourceSizeBytes != work.SizeBytes || !sourceAnalysisMtime(artifact.SourceMtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+			!fileversion.Same(artifact.SourceSizeBytes, artifact.SourceMtime, work.SizeBytes, work.Mtime) {
 			return fmt.Errorf("mark source analysis artifact ready: artifact ownership or source identity mismatch")
 		}
 		if err := requireCurrentArtifactBinding(ctx, tx, artifactID, fence); err != nil {
@@ -275,8 +276,8 @@ func artifactOwnedByFence(artifact *SourceAnalysisArtifact, fence SourceAnalysis
 func sourceAnalysisArtifactOwnerCurrent(work *SourceAnalysisWork, root *SourceRoot, location *SourceLocation) bool {
 	return work.InvalidatedAt == nil && !root.Stale() && root.InventoryPath != nil && *root.InventoryPath == root.ConfiguredPath &&
 		work.SourceRootID == root.ID && work.ConfiguredPath == root.ConfiguredPath && work.InventoryPath == *root.InventoryPath && work.CurrentLocationID != nil && *work.CurrentLocationID == work.LocationID && *work.CurrentLocationID == location.ID &&
-		location.SourceRootID == root.ID && location.RelativePath == work.RelativePath && location.SizeBytes == work.SizeBytes &&
-		sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime))
+		location.SourceRootID == root.ID && location.RelativePath == work.RelativePath &&
+		fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime)
 }
 
 // Lock order is root, location, work, operation, artifact. The initial work

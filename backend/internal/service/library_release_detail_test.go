@@ -178,7 +178,7 @@ func TestLibraryReleaseDetailsCountsCurrentlyAvailableSourceVariants(t *testing.
 			},
 		}},
 		AudioCandidates: []persistence.LibraryCatalogAudioCandidate{
-			{PositionID: positionID, VariantID: availableVariantID, RootPath: root, RelativePath: "song.flac", SizeBytes: info.Size(), MTimeNS: sourceScanMtime(info.ModTime()).UnixNano(), Kind: "source"},
+			{PositionID: positionID, VariantID: availableVariantID, RootPath: root, RelativePath: "song.flac", SizeBytes: info.Size(), MTime: info.ModTime(), Kind: "source"},
 			{PositionID: positionID, VariantID: missingVariantID, RootPath: root, RelativePath: "absent.flac", Kind: "source"},
 		},
 	}}

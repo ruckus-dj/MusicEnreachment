@@ -54,6 +54,31 @@ func TestSourceAnalysisInputPreparerCopiesOneBorrowedSourceAndClosesWithoutDelet
 	}
 }
 
+func TestSourceAnalysisInputPreparerRejectsSameSizeArtifactWithChangedMtime(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	ctx := t.Context()
+	input, err := fixture.preparer.Prepare(ctx, fixture.fence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := input.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	info, err := os.Stat(input.ServerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := info.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(input.ServerPath, changed, changed); err != nil {
+		t.Fatal(err)
+	}
+	if err := input.Validate(ctx); err == nil || !strings.Contains(err.Error(), "staged source artifact changed") {
+		t.Fatalf("Validate with changed artifact mtime = %v", err)
+	}
+}
+
 func TestSourceAnalysisInputPreparerReusesReadyArtifactWithoutBorrowingSource(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
 	artifact := &persistence.SourceAnalysisArtifact{
@@ -793,7 +818,8 @@ func (repository *inputArtifactRepository) MarkReady(_ context.Context, id uuid.
 	}
 	return &persistence.SourceAnalysisArtifact{ID: id, WorkID: repository.workID, State: persistence.SourceAnalysisArtifactReady,
 		RelativeOutputPath: sourcefs.StagedArtifactPath(repository.rootID, repository.workID, id, "audio.bin"),
-		OwnerOperationID:   fence.OperationID, OwnerOperationAttempt: fence.OperationAttempt, OwnerJobID: fence.JobID}, nil
+		SourceSizeBytes:    repository.size, SourceMtime: repository.mtime,
+		OwnerOperationID: fence.OperationID, OwnerOperationAttempt: fence.OperationAttempt, OwnerJobID: fence.JobID}, nil
 }
 
 type syncFailingOutputFile struct {

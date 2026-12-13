@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -288,8 +289,9 @@ func matchingLocalRecheckSameHeldFile(current, incumbent IncomingGroupingCapture
 	incumbentID, incumbentOK := matchingLocalRecheckCaptureIdentityOf(incumbent)
 	return currentOK && incumbentOK && currentID == incumbentID &&
 		current.ConfiguredPath == incumbent.ConfiguredPath && current.InventoryPath == incumbent.InventoryPath &&
-		current.RelativePath == incumbent.RelativePath && current.SizeBytes == incumbent.SizeBytes &&
-		current.Mtime.Equal(incumbent.Mtime) && bytes.Equal(current.SourceSHA256, incumbent.SourceSHA256)
+		current.RelativePath == incumbent.RelativePath &&
+		fileversion.Same(current.SizeBytes, current.Mtime, incumbent.SizeBytes, incumbent.Mtime) &&
+		bytes.Equal(current.SourceSHA256, incumbent.SourceSHA256)
 }
 
 func matchingLocalRecheckCaptureDigest(captures []IncomingGroupingCapture) (string, error) {
@@ -299,6 +301,7 @@ func matchingLocalRecheckCaptureDigest(captures []IncomingGroupingCapture) (stri
 	}
 	inputs := make([]input, 0, len(captures))
 	for _, capture := range captures {
+		capture.Mtime = fileversion.NormalizeMTime(capture.Mtime)
 		inputs = append(inputs, input{Capture: capture, TagEncoding: capture.TagEncoding})
 	}
 	encoded, err := json.Marshal(inputs)

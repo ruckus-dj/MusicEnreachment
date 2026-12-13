@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/uptrace/bun"
 )
@@ -463,8 +464,9 @@ func readAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID
 		return capture, fmt.Errorf("load automatic artist target locations: %w", err)
 	}
 	locationIDs := make([]uuid.UUID, 0, len(locations))
-	for _, location := range locations {
-		locationIDs = append(locationIDs, location.LocationID)
+	for i := range locations {
+		locations[i].Mtime = fileversion.NormalizeMTime(locations[i].Mtime)
+		locationIDs = append(locationIDs, locations[i].LocationID)
 	}
 	if len(locationIDs) == 0 {
 		return capture, fmt.Errorf("automatic artist matching target capture has no persisted location")

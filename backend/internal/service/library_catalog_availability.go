@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -66,7 +68,8 @@ func observeCatalogAudioAvailability(
 	}()
 	type observationKey struct {
 		root, relative, kind string
-		size, mtime          int64
+		size                 int64
+		mtime                time.Time
 	}
 	observed := make(map[observationKey]bool)
 	available := make(map[uuid.UUID]bool)
@@ -96,7 +99,7 @@ func observeCatalogAudioAvailability(
 		}
 		key := observationKey{
 			root: candidate.RootPath, relative: candidate.RelativePath, kind: candidate.Kind,
-			size: candidate.SizeBytes, mtime: candidate.MTimeNS,
+			size: candidate.SizeBytes, mtime: fileversion.NormalizeMTime(candidate.MTime),
 		}
 		present, known := observed[key]
 		if !known {
@@ -149,11 +152,11 @@ func catalogAudioPresent(
 	}
 	info, statErr := file.Stat(ctx)
 	closeErr := file.Close()
-	if statErr != nil || closeErr != nil || !info.Mode().IsRegular() {
+	if statErr != nil || closeErr != nil || info == nil || !info.Mode().IsRegular() {
 		return false
 	}
 	if candidate.Kind == "publication" {
 		return true
 	}
-	return info.Size() == candidate.SizeBytes && sourceScanMtime(info.ModTime()).UnixNano() == candidate.MTimeNS
+	return fileversion.Same(info.Size(), info.ModTime(), candidate.SizeBytes, candidate.MTime)
 }

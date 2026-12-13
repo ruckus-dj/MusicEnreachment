@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -413,7 +414,7 @@ func moveSourceStamp(file service.MoveFileIdentity) *toolFileStamp {
 	if file.MTime == nil {
 		return nil
 	}
-	return &toolFileStamp{Size: file.Size, MTime: *file.MTime}
+	return &toolFileStamp{Size: file.Size, MTime: fileversion.NormalizeMTime(time.Unix(0, *file.MTime)).UnixNano()}
 }
 
 func copyMovePayload(oldRoot, staging string, file service.MoveFileIdentity, destination string, progress func(int64)) error {
@@ -564,7 +565,7 @@ type moveRestoreRecord struct {
 func (record *moveRestoreRecord) matchesSource(file service.MoveFileIdentity) bool {
 	expected := moveSourceStamp(file)
 	return record != nil && record.Token != uuid.Nil && record.Lease != uuid.Nil && record.SourcePath == file.SourcePath &&
-		record.Source != nil && expected != nil && *record.Source == *expected
+		record.Source.sameVersion(expected)
 }
 
 func oldSourceRestoreJournal(staging string, index int) string {
@@ -699,6 +700,9 @@ func prepareOldSourceRestore(root string, file service.MoveFileIdentity, journal
 	info, err = output.Stat()
 	if err != nil {
 		return err
+	}
+	if info.ModTime().IsZero() {
+		return fmt.Errorf("old source recovery copy modification time is unavailable")
 	}
 	if err := output.Close(); err != nil {
 		return err

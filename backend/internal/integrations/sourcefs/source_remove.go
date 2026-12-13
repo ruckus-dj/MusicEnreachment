@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 )
 
 var ErrSourceChanged = errors.New("sourcefs: source file changed")
@@ -22,7 +24,7 @@ const (
 )
 
 // SourceRemover removes one regular source file only when its current size and
-// microsecond-resolution mtime still match the recorded source identity. This
+// microsecond-resolution mtime still match the recorded source version. This
 // helper does not authorize deletion: callers must complete permission,
 // borrower, and durable-claim checks first.
 //
@@ -94,7 +96,7 @@ func (SourceRemover) RemoveWithOutcome(ctx context.Context, rootPath, relativePa
 	if !info.Mode().IsRegular() {
 		return SourceRemovalUnresolved, ErrNotRegular
 	}
-	if info.Size() != expectedSize || !info.ModTime().Truncate(time.Microsecond).Equal(expectedMTime.Truncate(time.Microsecond)) {
+	if !fileversion.Same(info.Size(), info.ModTime(), expectedSize, expectedMTime) {
 		return SourceRemovalUnresolved, ErrSourceChanged
 	}
 	if err := ctx.Err(); err != nil {

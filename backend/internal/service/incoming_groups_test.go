@@ -335,6 +335,36 @@ func TestManualCorrectionPhysicalFenceIncludesConfiguredInventoryNamespace(t *te
 	}
 }
 
+func TestManualCorrectionPhysicalFenceUsesStoragePrecision(t *testing.T) {
+	t.Parallel()
+
+	member := uuid.New()
+	location := IncomingLocation{
+		RootID: uuid.New(), LocationID: uuid.New(), RelativePath: "album/a.flac",
+		SizeBytes: 10, Mtime: "2026-10-09T11:00:00.123456Z",
+	}
+	old := incomingMemberLocations(member, []IncomingLocation{location})
+	for _, tt := range []struct {
+		name  string
+		mtime string
+		size  int64
+		want  bool
+	}{
+		{name: "same microsecond", mtime: "2026-10-09T06:00:00.123456999-05:00", size: 10, want: true},
+		{name: "next microsecond", mtime: "2026-10-09T11:00:00.123457Z", size: 10},
+		{name: "different size", mtime: location.Mtime, size: 11},
+		{name: "missing mtime", size: 10},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			observed := location
+			observed.Mtime, observed.SizeBytes = tt.mtime, tt.size
+			if got := hasSurvivingLocation(member, old, []IncomingLocation{observed}); got != tt.want {
+				t.Fatalf("hasSurvivingLocation = %t; want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 func incomingTestLocation(root, relative string) IncomingLocation {
 	return IncomingLocation{RootID: uuid.MustParse(root), RelativePath: relative, SizeBytes: 10, Mtime: "2026-10-09T11:00:00Z"}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -44,7 +45,7 @@ func publishPreparedSourceScanAnalysis(ctx context.Context, tx bun.Tx, root Sour
 		if err := tx.NewRaw(`SELECT * FROM source_location WHERE source_root_id=? AND relative_path=? FOR UPDATE`, root.ID, candidate.RelativePath).Scan(ctx, location); err != nil {
 			return fmt.Errorf("publish prepared analysis for %q: read applied location: %w", candidate.RelativePath, err)
 		}
-		if location.SizeBytes != candidate.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime)) {
+		if !fileversion.Same(location.SizeBytes, location.Mtime, candidate.SizeBytes, candidate.Mtime) {
 			return fmt.Errorf("publish prepared analysis for %q: %w", candidate.RelativePath, ErrSourceAnalysisStale)
 		}
 		if prepared.OriginalLocationID != nil && *prepared.OriginalLocationID != location.ID {
@@ -66,7 +67,9 @@ func publishPreparedSourceScanAnalysis(ctx context.Context, tx bun.Tx, root Sour
 		if err != nil && err != sql.ErrNoRows {
 			return fmt.Errorf("publish prepared analysis for %q: read current work: %w", candidate.RelativePath, err)
 		}
-		unchanged := hasOld && old.SourceRootID == root.ID && old.ConfiguredPath == root.ConfiguredPath && old.InventoryPath == root.ConfiguredPath && old.RelativePath == candidate.RelativePath && old.SizeBytes == candidate.SizeBytes && sourceAnalysisMtime(old.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime))
+		unchanged := hasOld && old.SourceRootID == root.ID && old.ConfiguredPath == root.ConfiguredPath &&
+			old.InventoryPath == root.ConfiguredPath && old.RelativePath == candidate.RelativePath &&
+			fileversion.Same(old.SizeBytes, old.Mtime, candidate.SizeBytes, candidate.Mtime)
 		if prepared.RetainedSHA256Variant != nil {
 			if prepared.OriginalMediaVariantID == nil || *prepared.OriginalMediaVariantID != prepared.RetainedSHA256Variant.ID || !unchanged {
 				return fmt.Errorf("publish prepared analysis for %q: retained SHA-256 is not attached to the unchanged work identity", candidate.RelativePath)
@@ -95,7 +98,7 @@ func publishPreparedSourceScanAnalysis(ctx context.Context, tx bun.Tx, root Sour
 			ID: uuid.New(), LocationID: location.ID, SourceRootID: root.ID,
 			ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath,
 			RelativePath: candidate.RelativePath, SizeBytes: candidate.SizeBytes,
-			Mtime: sourceAnalysisMtime(candidate.Mtime), SHA256Enabled: sha256Enabled,
+			Mtime: fileversion.NormalizeMTime(candidate.Mtime), SHA256Enabled: sha256Enabled,
 			OriginScanOperationID: scanOperation.ID,
 		}
 		var canonicalSHA *SourceMediaVariant
@@ -156,7 +159,9 @@ func lockPreparedScanSHAs(ctx context.Context, tx bun.Tx, root SourceRoot, opera
 		if err := tx.NewRaw(`SELECT * FROM source_location WHERE source_root_id=? AND relative_path=? FOR UPDATE`, root.ID, candidate.RelativePath).Scan(ctx, location); err != nil {
 			return nil, fmt.Errorf("lock applied location %q: %w", candidate.RelativePath, err)
 		}
-		if location.SizeBytes != candidate.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime)) || prepared.OriginalLocationID != nil && *prepared.OriginalLocationID != location.ID || prepared.SuccessorLocationID != nil && *prepared.SuccessorLocationID != location.ID {
+		if !fileversion.Same(location.SizeBytes, location.Mtime, candidate.SizeBytes, candidate.Mtime) ||
+			prepared.OriginalLocationID != nil && *prepared.OriginalLocationID != location.ID ||
+			prepared.SuccessorLocationID != nil && *prepared.SuccessorLocationID != location.ID {
 			return nil, fmt.Errorf("prepared identity for %q no longer matches the applied location", candidate.RelativePath)
 		}
 		var old SourceAnalysisWork
@@ -164,7 +169,9 @@ func lockPreparedScanSHAs(ctx context.Context, tx bun.Tx, root SourceRoot, opera
 		if err != nil && err != sql.ErrNoRows {
 			return nil, fmt.Errorf("lock current work for %q: %w", candidate.RelativePath, err)
 		}
-		unchanged := err == nil && old.SourceRootID == root.ID && old.ConfiguredPath == root.ConfiguredPath && old.InventoryPath == root.ConfiguredPath && old.RelativePath == candidate.RelativePath && old.SizeBytes == candidate.SizeBytes && sourceAnalysisMtime(old.Mtime).Equal(sourceAnalysisMtime(candidate.Mtime))
+		unchanged := err == nil && old.SourceRootID == root.ID && old.ConfiguredPath == root.ConfiguredPath &&
+			old.InventoryPath == root.ConfiguredPath && old.RelativePath == candidate.RelativePath &&
+			fileversion.Same(old.SizeBytes, old.Mtime, candidate.SizeBytes, candidate.Mtime)
 		if prepared.RetainedSHA256Variant != nil && (prepared.OriginalMediaVariantID == nil || *prepared.OriginalMediaVariantID != prepared.RetainedSHA256Variant.ID || !unchanged) {
 			return nil, fmt.Errorf("retained SHA-256 for %q is not attached to unchanged work", candidate.RelativePath)
 		}

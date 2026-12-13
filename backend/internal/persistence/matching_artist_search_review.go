@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -231,7 +232,7 @@ func persistAutomaticArtistSearchReview(
 			if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_location
 				(group_id,file_member_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
 				VALUES (?,?,?,?,?,?,?,?,?)`, target.GroupID, member.VariantID, location.RootID, location.LocationID,
-				location.ConfiguredPath, location.InventoryPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
+				location.ConfiguredPath, location.InventoryPath, location.RelativePath, location.SizeBytes, fileversion.NormalizeMTime(location.Mtime)).Exec(ctx); err != nil {
 				return fmt.Errorf("copy evaluated review location: %w", err)
 			}
 		}

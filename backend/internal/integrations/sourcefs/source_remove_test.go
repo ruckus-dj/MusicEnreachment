@@ -56,14 +56,17 @@ func TestSourceRemoverRemovesOnlyNamedFile(t *testing.T) {
 }
 
 func TestSourceRemoverRejectsChangedFile(t *testing.T) {
-	for _, change := range []string{"size", "mtime"} {
+	for _, change := range []string{"size", "mtime", "missing mtime"} {
 		t.Run(change, func(t *testing.T) {
 			root, path, info := sourceFixture(t)
 			size, mtime := info.Size(), info.ModTime().Truncate(time.Microsecond)
-			if change == "size" {
+			switch change {
+			case "size":
 				size++
-			} else {
-				mtime = mtime.Add(time.Second)
+			case "mtime":
+				mtime = mtime.Add(time.Microsecond)
+			case "missing mtime":
+				mtime = time.Time{}
 			}
 			if err := (SourceRemover{}).Remove(context.Background(), root, "track.flac", size, mtime); !errors.Is(err, ErrSourceChanged) {
 				t.Fatalf("Remove() error = %v, want ErrSourceChanged", err)

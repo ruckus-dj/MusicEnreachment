@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -137,7 +138,7 @@ func captureObsoletePublicationOutputAtParent(ctx context.Context, root sourcefs
 	if err != nil {
 		return nil, err
 	}
-	if !before.Mode().IsRegular() || before.Size() != *ownership.Identity.SizeBytes || before.ModTime().UnixMicro() != *ownership.Identity.MTime {
+	if !before.Mode().IsRegular() || !fileversion.Same(before.Size(), before.ModTime(), *ownership.Identity.SizeBytes, time.UnixMicro(*ownership.Identity.MTime)) {
 		return nil, errors.New("obsolete output does not match current publication metadata")
 	}
 	// Reopen the leaf by name so an open descriptor alone cannot vouch for
@@ -151,7 +152,7 @@ func captureObsoletePublicationOutputAtParent(ctx context.Context, root sourcefs
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+	if !os.SameFile(before, after) || !fileversion.Same(before.Size(), before.ModTime(), after.Size(), after.ModTime()) {
 		return nil, errors.New("obsolete output changed during observation")
 	}
 	if err := verifyChain(); err != nil {
@@ -160,7 +161,7 @@ func captureObsoletePublicationOutputAtParent(ctx context.Context, root sourcefs
 	return &persistence.ObsoletePublicationOutputCleanupAdmission{
 		Epoch: previous.Epoch, PositionID: previous.PositionID, Generation: previous.Generation,
 		RelativePath: previous.RelativePath, NativePath: nativePath, NamespaceClaimID: namespaceClaimID,
-		FileSize: after.Size(), ModifiedAt: time.UnixMicro(after.ModTime().UnixMicro()).UTC(),
+		FileSize: after.Size(), ModifiedAt: fileversion.NormalizeMTime(after.ModTime()),
 	}, nil
 }
 

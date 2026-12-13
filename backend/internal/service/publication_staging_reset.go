@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -212,7 +214,7 @@ func sweepRetiredPublicationCandidate(
 	if err := errors.Join(err, file.Close()); err != nil {
 		return false, err
 	}
-	if !info.Mode().IsRegular() || info.Size() != *evidence.SizeBytes || info.ModTime().UnixMicro() != *evidence.MTime {
+	if !info.Mode().IsRegular() || !fileversion.Same(info.Size(), info.ModTime(), *evidence.SizeBytes, time.UnixMicro(*evidence.MTime)) {
 		return false, errors.New("prepared publication file metadata changed")
 	}
 	if err := cleanup.RemoveOwnedRegular(ctx, evidence.FileName, work.identity, info); err != nil {

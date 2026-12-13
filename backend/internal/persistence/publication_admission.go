@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -689,7 +690,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 			receiptTrackSourceID = marker
 			receiptTrackID = &positionTrackID
 		}
-		if _, err := tx.NewRaw(`INSERT INTO publication_source_hold(operation_id,application_attempt,river_job_id,epoch,hold_uuid,source_root_id,source_location_id,work_id,media_variant_id,configured_path,inventory_path,relative_path,size_bytes,mtime,receipt_track_source_id,receipt_track_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, operationID, 1, result.Job.ID, epoch, source.HoldUUID, source.RootID, source.LocationID, source.WorkID, source.MediaVariantID, source.ConfiguredPath, source.InventoryPath, source.RelativePath, source.SizeBytes, source.MTime, receiptTrackSourceID, receiptTrackID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO publication_source_hold(operation_id,application_attempt,river_job_id,epoch,hold_uuid,source_root_id,source_location_id,work_id,media_variant_id,configured_path,inventory_path,relative_path,size_bytes,mtime,receipt_track_source_id,receipt_track_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, operationID, 1, result.Job.ID, epoch, source.HoldUUID, source.RootID, source.LocationID, source.WorkID, source.MediaVariantID, source.ConfiguredPath, source.InventoryPath, source.RelativePath, source.SizeBytes, fileversion.NormalizeMTime(source.MTime), receiptTrackSourceID, receiptTrackID).Exec(ctx); err != nil {
 			return uuid.Nil, fmt.Errorf("admit publication: create source hold: %w", err)
 		}
 	}
@@ -775,7 +776,7 @@ func publicationSourceMatchesInput(source PublicationSourceSelection, input Publ
 	return source.RootID == input.RootID && source.LocationID == input.LocationID && source.WorkID == input.WorkID &&
 		source.MediaVariantID == input.MediaVariantID && source.ConfiguredPath == input.ConfiguredRootPath &&
 		source.InventoryPath == input.InventoryRootPath && source.RelativePath == input.RelativePath &&
-		source.SizeBytes == input.SizeBytes && source.MTime.Equal(input.MTime)
+		fileversion.Same(source.SizeBytes, source.MTime, input.SizeBytes, input.MTime)
 }
 
 func validatePublicationToolSelections(selections []SourceAnalysisToolSelection) error {

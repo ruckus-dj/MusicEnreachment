@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
@@ -581,11 +582,11 @@ func incomingTimeValue(value *time.Time) string {
 	if value == nil {
 		return ""
 	}
-	return normalizedIncomingMtime(*value)
+	return value.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 }
 
 func normalizedIncomingMtime(value time.Time) string {
-	return value.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	return fileversion.NormalizeMTime(value).Format(time.RFC3339Nano)
 }
 
 func reconcileIncomingGroups(view incomingCaptureView, persisted []persistence.IncomingGroupingGroup) ([]IncomingGroup, error) {
@@ -772,9 +773,11 @@ func hasSurvivingLocation(member uuid.UUID, old []persistence.IncomingGroupingMe
 		for _, location := range current {
 			if prior.LocationID == location.LocationID && prior.RootID == location.RootID &&
 				prior.ConfiguredPath == location.ConfiguredPath && prior.InventoryPath == location.InventoryPath &&
-				prior.RelativePath == location.RelativePath && prior.SizeBytes == location.SizeBytes &&
-				normalizedIncomingMtime(prior.Mtime) == location.Mtime {
-				return true
+				prior.RelativePath == location.RelativePath {
+				stamp, err := time.Parse(time.RFC3339Nano, location.Mtime)
+				if err == nil && fileversion.Same(prior.SizeBytes, prior.Mtime, location.SizeBytes, stamp) {
+					return true
+				}
 			}
 		}
 	}
@@ -788,7 +791,7 @@ func incomingMemberLocations(member uuid.UUID, locations []IncomingLocation) []p
 		result = append(result, persistence.IncomingGroupingMemberLocation{
 			VariantID: member, RootID: location.RootID, WorkID: location.WorkID, LocationID: location.LocationID,
 			ConfiguredPath: location.ConfiguredPath, InventoryPath: location.InventoryPath,
-			RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: stamp,
+			RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: fileversion.NormalizeMTime(stamp),
 		})
 	}
 	return result

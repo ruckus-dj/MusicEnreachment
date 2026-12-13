@@ -12,9 +12,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
+
+// sourceScanMtime keeps existing publication test fixtures on inventory precision.
+func sourceScanMtime(value time.Time) time.Time {
+	return fileversion.NormalizeMTime(value)
+}
 
 type sourceScanRepositoryFixture struct {
 	root            *persistence.SourceRoot

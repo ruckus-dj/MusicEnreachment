@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	managedtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/uptrace/bun"
 )
@@ -125,7 +126,10 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 			if err := tx.NewRaw(`SELECT * FROM source_analysis_work WHERE id=? AND source_root_id=? FOR UPDATE`, work.WorkID, root.ID).Scan(ctx, lockedWork); err != nil {
 				return fmt.Errorf("start source analysis delivery: lock source work: %w", err)
 			}
-			if lockedWork.CurrentLocationID == nil || *lockedWork.CurrentLocationID != lockedWork.LocationID || *lockedWork.CurrentLocationID != location.ID || lockedWork.ConfiguredPath != root.ConfiguredPath || lockedWork.InventoryPath != *root.InventoryPath || lockedWork.RelativePath != location.RelativePath || lockedWork.SizeBytes != location.SizeBytes || !sourceAnalysisMtime(lockedWork.Mtime).Equal(sourceAnalysisMtime(location.Mtime)) {
+			if lockedWork.CurrentLocationID == nil || *lockedWork.CurrentLocationID != lockedWork.LocationID ||
+				*lockedWork.CurrentLocationID != location.ID || lockedWork.ConfiguredPath != root.ConfiguredPath ||
+				lockedWork.InventoryPath != *root.InventoryPath || lockedWork.RelativePath != location.RelativePath ||
+				!fileversion.Same(lockedWork.SizeBytes, lockedWork.Mtime, location.SizeBytes, location.Mtime) {
 				return fmt.Errorf("start source analysis delivery: %w", ErrSourceAnalysisStale)
 			}
 		}

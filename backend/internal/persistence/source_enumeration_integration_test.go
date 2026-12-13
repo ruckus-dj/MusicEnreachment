@@ -9,9 +9,74 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
+
+func TestSourceVersionRoundTripPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	database := testpostgres.OpenMigratedWithRiver(t)
+	inventory := persistence.NewSourceInventoryRepository(database)
+	root := createInventoryRoot(t, ctx, inventory, t.TempDir())
+	const path = "track.flac"
+	base := time.Date(2026, 9, 2, 8, 30, 0, 123456000, time.UTC)
+
+	var locationID, workID uuid.UUID
+	for _, step := range []struct {
+		name        string
+		stamp       time.Time
+		wantMtime   time.Time
+		size        int64
+		wantNewWork bool
+	}{
+		{"initial", base.Add(789 * time.Nanosecond).In(time.FixedZone("fixture", 3600)), base, 5, true},
+		{"same microsecond", base.Add(100 * time.Nanosecond), base, 5, false},
+		{"next microsecond", base.Add(1789 * time.Nanosecond), base.Add(time.Microsecond), 5, true},
+		{"different size", base.Add(1100 * time.Nanosecond), base.Add(time.Microsecond), 6, true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			scan := newSourceScanOperation(t, ctx, database, root, "running")
+			if err := inventory.ReplaceSourceScanCandidates(ctx, scan.ID, []persistence.SourceScanCandidateInput{
+				enumerationCandidate(path, step.size, step.stamp),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var stored time.Time
+			if err := database.NewRaw(`SELECT mtime FROM source_scan_candidate WHERE operation_id=? AND relative_path=?`,
+				scan.ID, path).Scan(ctx, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if !stored.Equal(step.wantMtime) {
+				t.Fatalf("candidate mtime = %s, want truncated %s", stored, step.wantMtime)
+			}
+			if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(scan, root, nil)); err != nil {
+				t.Fatal(err)
+			}
+			location := readLocation(t, ctx, database, root.ID, path)
+			if locationID != uuid.Nil && location.ID != locationID {
+				t.Fatalf("same path changed location ID: %s -> %s", locationID, location.ID)
+			}
+			var work persistence.SourceAnalysisWork
+			if err := database.NewRaw(`SELECT * FROM source_analysis_work WHERE current_location_id=?`,
+				location.ID).Scan(ctx, &work); err != nil {
+				t.Fatal(err)
+			}
+			if !location.Mtime.Equal(step.wantMtime) || !work.Mtime.Equal(step.wantMtime) ||
+				!fileversion.Same(step.size, step.stamp, location.SizeBytes, location.Mtime) ||
+				!fileversion.Same(step.size, step.stamp, work.SizeBytes, work.Mtime) {
+				t.Fatalf("versions differ: observed=(%d, %s), location=(%d, %s), work=(%d, %s)",
+					step.size, step.stamp, location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime)
+			}
+			if (work.ID != workID) != step.wantNewWork {
+				t.Fatalf("work ID = %s, previous %s, expected replacement %t", work.ID, workID, step.wantNewWork)
+			}
+			locationID, workID = location.ID, work.ID
+			setOperationState(t, ctx, database, scan.ID, "succeeded")
+		})
+	}
+}
 
 func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocationsPostgreSQL(t *testing.T) {
 	t.Parallel()

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 )
 
@@ -21,11 +23,21 @@ type toolFileStamp struct {
 }
 
 func observeToolFile(info os.FileInfo) toolFileStamp {
-	return toolFileStamp{Size: info.Size(), MTime: info.ModTime().UnixNano(), Type: info.Mode().Type()}
+	return toolFileStamp{
+		Size:  info.Size(),
+		MTime: fileversion.NormalizeMTime(info.ModTime()).UnixNano(),
+		Type:  info.Mode().Type(),
+	}
 }
 
 func (stamp *toolFileStamp) matches(info os.FileInfo) bool {
-	return stamp != nil && info != nil && *stamp == observeToolFile(info)
+	return stamp != nil && info != nil && stamp.Type == info.Mode().Type() &&
+		fileversion.Same(stamp.Size, time.Unix(0, stamp.MTime), info.Size(), info.ModTime())
+}
+
+func (stamp *toolFileStamp) sameVersion(other *toolFileStamp) bool {
+	return stamp != nil && other != nil && stamp.Type == other.Type &&
+		fileversion.Same(stamp.Size, time.Unix(0, stamp.MTime), other.Size, time.Unix(0, other.MTime))
 }
 
 func ambiguousToolTarget(path string) error {
@@ -42,6 +54,9 @@ func inspectToolFile(root, path string, allowSymlink bool) (os.FileInfo, error) 
 	}
 	if !info.Mode().IsRegular() && (!allowSymlink || info.Mode()&os.ModeSymlink == 0) {
 		return nil, fmt.Errorf("unsupported tool file type at %s", path)
+	}
+	if info.ModTime().IsZero() {
+		return nil, fmt.Errorf("tool file modification time is unavailable at %s", path)
 	}
 	return info, nil
 }

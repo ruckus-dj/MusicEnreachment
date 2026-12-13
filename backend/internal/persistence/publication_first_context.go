@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -1458,7 +1459,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 	}
 	hasEligibleCandidate := false
 	for _, row := range rows {
-		row.MTime = row.MTime.UTC()
+		row.MTime = fileversion.NormalizeMTime(row.MTime)
 		blocker := func(message string) {
 			if row.Selected {
 				selectedBlockers = append(selectedBlockers, message)

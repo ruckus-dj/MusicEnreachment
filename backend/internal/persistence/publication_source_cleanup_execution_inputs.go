@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -342,7 +343,7 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 			WHERE w.id=? AND l.id=? AND r.id=? AND identity.media_variant_id=?
 			AND l.media_variant_id=identity.media_variant_id AND l.source_root_id=r.id
 			AND w.location_id=l.id AND w.relative_path=l.relative_path
-			AND w.size_bytes=l.size_bytes AND date_trunc('microseconds',w.mtime)=date_trunc('microseconds',l.mtime)
+			AND w.size_bytes=l.size_bytes AND w.mtime=l.mtime
 			AND r.status=? AND r.inventory_path=r.configured_path
 			AND w.configured_path=r.configured_path AND w.inventory_path=r.inventory_path
 		)`, candidate.WorkID, candidate.SourceLocationID, candidate.SourceRootID, candidate.MediaVariantID, SourceRootStatusAvailable).Scan(ctx, &consistent); err != nil {
@@ -397,12 +398,13 @@ func cleanupSnapshotIdentityKey(s publicationSourceCleanupSnapshot) string {
 }
 
 func cleanupSnapshotEqual(a, b publicationSourceCleanupSnapshot) bool {
-	if a.Version != b.Version || a.WorkID != b.WorkID || a.SourceRootID != b.SourceRootID || a.SourceLocationID != b.SourceLocationID || a.MediaVariantID != b.MediaVariantID || a.ConfiguredPath != b.ConfiguredPath || a.InventoryPath != b.InventoryPath || a.RelativePath != b.RelativePath || a.SizeBytes != b.SizeBytes {
+	if a.Version != b.Version || a.WorkID != b.WorkID || a.SourceRootID != b.SourceRootID || a.SourceLocationID != b.SourceLocationID || a.MediaVariantID != b.MediaVariantID || a.ConfiguredPath != b.ConfiguredPath || a.InventoryPath != b.InventoryPath || a.RelativePath != b.RelativePath {
 		return false
 	}
 	at, errA := time.Parse(time.RFC3339Nano, a.Mtime)
 	bt, errB := time.Parse(time.RFC3339Nano, b.Mtime)
-	if errA != nil || errB != nil || !at.UTC().Truncate(time.Microsecond).Equal(bt.UTC().Truncate(time.Microsecond)) || len(a.SourceLinks) != len(b.SourceLinks) || len(a.Borrowers) != len(b.Borrowers) {
+	if errA != nil || errB != nil || !fileversion.Same(a.SizeBytes, at, b.SizeBytes, bt) ||
+		len(a.SourceLinks) != len(b.SourceLinks) || len(a.Borrowers) != len(b.Borrowers) {
 		return false
 	}
 	links := func(in []publicationSourceCleanupLink) []publicationSourceCleanupLink {

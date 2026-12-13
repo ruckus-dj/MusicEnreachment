@@ -112,8 +112,8 @@ func TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL(t *testing.T) 
 			t.Fatalf("selected location %s has no fresh probe observation", location.LocationID)
 		}
 		assertJSONEqual(t, location.Observation, string(probeJSON))
-		if location.MTimeNS != now.UnixNano() {
-			t.Fatalf("selected location mtime precision = %d, want %d", location.MTimeNS, now.UnixNano())
+		if !location.Mtime.Valid || !location.Mtime.Time.Equal(now) {
+			t.Fatalf("selected location mtime = %v, want %v", location.Mtime, now)
 		}
 	}
 	for _, source := range track.Sources {
@@ -183,7 +183,7 @@ func TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL(t *testing.T) 
 	}
 	candidate, ok := candidates["a/song.flac"]
 	if !ok || candidate.PositionID != positionID || candidate.VariantID != selectedVariantID || candidate.RootPath != rootAvailable ||
-		candidate.SizeBytes != 42 || candidate.MTimeNS != now.UnixNano() || candidate.Kind != "source" {
+		candidate.SizeBytes != 42 || !candidate.MTime.Equal(now) || candidate.Kind != "source" {
 		t.Fatalf("availability candidate = %+v", candidate)
 	}
 	if staleCandidate, ok := candidates["d/stale.flac"]; !ok || staleCandidate.PositionID != stalePositionID || staleCandidate.VariantID != staleVariantID {

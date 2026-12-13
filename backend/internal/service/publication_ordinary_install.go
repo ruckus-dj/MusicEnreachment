@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -62,7 +63,7 @@ func makeOrdinaryInstallReceipt(
 }
 
 func ordinaryFileMeasurement(relative string, info fs.FileInfo, digest string, witness sourcefs.StagedFileWitness) *persistence.OrdinaryPublicationFileMeasurement {
-	size, modified := info.Size(), info.ModTime().UnixMicro()
+	size, modified := info.Size(), fileversion.NormalizeMTime(info.ModTime()).UnixMicro()
 	return &persistence.OrdinaryPublicationFileMeasurement{
 		RelativePath: relative, Witness: witness,
 		Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified, SHA256: digest},
@@ -70,7 +71,24 @@ func ordinaryFileMeasurement(relative string, info fs.FileInfo, digest string, w
 }
 
 func ordinaryFileMatches(info fs.FileInfo, digest string, witness sourcefs.StagedFileWitness, expected persistence.PublicationFileIdentity, expectedWitness sourcefs.StagedFileWitness) bool {
-	return info != nil && witness == expectedWitness && matchesPreparedPublicationStamp(info, expected) && digest == expected.SHA256
+	return witness == expectedWitness && matchesOrdinaryPublicationVersion(info, expected) && digest == expected.SHA256
+}
+
+func matchesOrdinaryPublicationVersion(info fs.FileInfo, expected persistence.PublicationFileIdentity) bool {
+	return info != nil && info.Mode().IsRegular() && expected.SizeBytes != nil && expected.MTime != nil &&
+		fileversion.Same(info.Size(), info.ModTime(), *expected.SizeBytes, time.UnixMicro(*expected.MTime))
+}
+
+func indistinguishableOrdinaryInstall(receipt *persistence.OrdinaryPublicationInstallReceipt) bool {
+	// PreviousOutput lives at another path and cannot be the old occupant of
+	// the target. Neither a digest nor a physical witness breaks a version tie.
+	if receipt.PreviousTarget == nil {
+		return false
+	}
+	previous := receipt.PreviousTarget.Identity
+	candidate := receipt.Result.InstalledOwnership.Identity
+	return previous.SizeBytes != nil && previous.MTime != nil && candidate.SizeBytes != nil && candidate.MTime != nil &&
+		fileversion.Same(*previous.SizeBytes, time.UnixMicro(*previous.MTime), *candidate.SizeBytes, time.UnixMicro(*candidate.MTime))
 }
 
 func openOrdinaryInstallRecovery(
@@ -96,6 +114,9 @@ func recoverOrdinaryInstall(
 	ctx context.Context, installer durableOrdinaryPublicationInstaller, guard persistence.PublicationDeliveryGuard,
 	work *simplePublicationStaging, receipt *persistence.OrdinaryPublicationInstallReceipt,
 ) (bool, error) {
+	if indistinguishableOrdinaryInstall(receipt) {
+		return false, ordinaryInstallVersionFailure(persistence.ErrOrdinaryPublicationInstallPending)
+	}
 	name := path.Base(receipt.Result.Observation.RelativePath)
 	if err := work.verify(ctx); err != nil {
 		return false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)

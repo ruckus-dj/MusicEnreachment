@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -443,10 +443,10 @@ func hasPendingStep(work persistence.SourceAnalysisPendingWork, step string) boo
 func samePendingSourceIdentity(expected, actual persistence.SourceAnalysisPendingWork) bool {
 	return expected.Work.ID == actual.Work.ID && expected.Work.LocationID == actual.Work.LocationID &&
 		expected.Work.ConfiguredPath == actual.Work.ConfiguredPath && expected.Work.InventoryPath == actual.Work.InventoryPath &&
-		expected.Work.RelativePath == actual.Work.RelativePath && expected.Work.SizeBytes == actual.Work.SizeBytes &&
-		expected.Work.Mtime.Equal(actual.Work.Mtime) && expected.Location.ID == actual.Location.ID &&
-		expected.Location.RelativePath == actual.Location.RelativePath && expected.Location.SizeBytes == actual.Location.SizeBytes &&
-		expected.Location.Mtime.Equal(actual.Location.Mtime)
+		expected.Work.RelativePath == actual.Work.RelativePath &&
+		fileversion.Same(expected.Work.SizeBytes, expected.Work.Mtime, actual.Work.SizeBytes, actual.Work.Mtime) &&
+		expected.Location.ID == actual.Location.ID && expected.Location.RelativePath == actual.Location.RelativePath &&
+		fileversion.Same(expected.Location.SizeBytes, expected.Location.Mtime, actual.Location.SizeBytes, actual.Location.Mtime)
 }
 
 func filterPendingPolicy(works []persistence.SourceAnalysisPendingWork, enabled bool) []persistence.SourceAnalysisPendingWork {
@@ -585,9 +585,10 @@ func pendingSourceFileCurrent(ctx context.Context, pending persistence.SourceAna
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat(ctx)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != pending.Work.SizeBytes || info.Size() != pending.Location.SizeBytes {
+	if err != nil || info == nil || !info.Mode().IsRegular() {
 		return false
 	}
-	mtime := func(value time.Time) time.Time { return value.UTC().Truncate(time.Microsecond) }
-	return mtime(info.ModTime()).Equal(mtime(pending.Work.Mtime)) && mtime(info.ModTime()).Equal(mtime(pending.Location.Mtime))
+	mtime := fileversion.NormalizeMTime(info.ModTime())
+	return fileversion.Same(info.Size(), mtime, pending.Work.SizeBytes, pending.Work.Mtime) &&
+		fileversion.Same(info.Size(), mtime, pending.Location.SizeBytes, pending.Location.Mtime)
 }

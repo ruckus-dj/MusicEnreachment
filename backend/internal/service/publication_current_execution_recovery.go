@@ -37,6 +37,10 @@ func (executor *PublicationExecutor) recoverCurrentPublicationNativeResult(ctx c
 		return false, persistence.ErrPublicationAdmissionConflict
 	}
 	samePath := predecessor.RelativePath == target.RelativePath
+	identity := result.InstalledOwnership.Identity
+	if samePath && sameRecordedPublicationVersion(identity, predecessor.Ownership) {
+		return false, persistence.ErrPublicationAdmissionConflict
+	}
 	parent, chain, err := openExistingPublicationParent(ctx, root, target.RelativePath)
 	if errors.Is(err, fs.ErrNotExist) && !samePath {
 		return false, nil
@@ -56,7 +60,6 @@ func (executor *PublicationExecutor) recoverCurrentPublicationNativeResult(ctx c
 	if samePath && matchesPreparedPublicationStamp(info, predecessor.Ownership) && digest == predecessor.Ownership.SHA256 {
 		return false, nil
 	}
-	identity := result.InstalledOwnership.Identity
 	if !matchesPreparedPublicationStamp(info, identity) || digest != identity.SHA256 {
 		return false, persistence.ErrPublicationAdmissionConflict
 	}

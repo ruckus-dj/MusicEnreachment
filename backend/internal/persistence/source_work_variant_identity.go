@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -15,6 +16,9 @@ import (
 func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAnalysisWork, location SourceLocation) error {
 	if work.ID == uuid.Nil || location.ID == uuid.Nil {
 		return fmt.Errorf("ensure source work variant identity: work and location are required")
+	}
+	if !fileversion.Same(work.SizeBytes, work.Mtime, location.SizeBytes, location.Mtime) {
+		return nil
 	}
 	var ready bool
 	err := tx.NewRaw(`SELECT COALESCE(
@@ -44,7 +48,7 @@ func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAn
 		AND root.inventory_path=root.configured_path AND work.configured_path=root.configured_path
 		AND work.inventory_path=root.inventory_path`, work.ID, location.ID, work.SourceRootID, location.SourceRootID,
 		work.RelativePath, location.RelativePath, work.SizeBytes, location.SizeBytes,
-		sourceAnalysisMtime(work.Mtime), sourceAnalysisMtime(location.Mtime)).Scan(ctx, &ready)
+		fileversion.NormalizeMTime(work.Mtime), fileversion.NormalizeMTime(location.Mtime)).Scan(ctx, &ready)
 	if err != nil {
 		return fmt.Errorf("ensure source work variant identity: check durable readiness: %w", err)
 	}
@@ -100,8 +104,8 @@ func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAn
 		AND root.inventory_path IS NOT NULL AND root.inventory_path=root.configured_path
 		AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path`,
 		anchorID, location.ID, location.SourceRootID, location.RelativePath, location.SizeBytes,
-		sourceAnalysisMtime(location.Mtime), work.ID, work.SourceRootID, work.RelativePath,
-		work.SizeBytes, sourceAnalysisMtime(work.Mtime), work.ConfiguredPath, work.InventoryPath).Exec(ctx)
+		fileversion.NormalizeMTime(location.Mtime), work.ID, work.SourceRootID, work.RelativePath,
+		work.SizeBytes, fileversion.NormalizeMTime(work.Mtime), work.ConfiguredPath, work.InventoryPath).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("ensure source work variant identity: link current location: %w", err)
 	}

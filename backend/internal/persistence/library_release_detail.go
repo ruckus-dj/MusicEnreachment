@@ -107,9 +107,6 @@ type LibrarySourceLocationDetail struct {
 	// candidates. They are never mapped to the API.
 	RootConfiguredPath string
 	RootInventoryPath  string
-	// MTimeNS is the inventory mtime at nanosecond precision. The filesystem
-	// observation compares it with a truncated current mtime.
-	MTimeNS int64 `bun:"mtime_ns"`
 	// Observation is the successful probe result of the fresh work item that
 	// currently binds this exact inventory location. A canonical identity
 	// variant is not a substitute: only success_probe_variant_id proves the
@@ -387,7 +384,7 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 					result.AudioCandidates = append(result.AudioCandidates, LibraryCatalogAudioCandidate{
 						PositionID: track.ID, VariantID: source.MediaVariantID,
 						RootPath: location.RootConfiguredPath, RelativePath: location.RelativePath,
-						SizeBytes: location.SizeBytes, MTimeNS: location.MTimeNS, Kind: "source",
+						SizeBytes: location.SizeBytes, MTime: location.Mtime.Time, Kind: "source",
 					})
 				}
 			}

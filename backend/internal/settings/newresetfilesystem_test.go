@@ -37,6 +37,9 @@ func TestResetFilesystemPrepareAndRollbackOnlyOwnedEmptyDirectories(t *testing.T
 	if len(manifest) != 2 || manifest[0].Path != path || manifest[0].Phase != "intent" || manifest[1].Path != path || manifest[1].Phase != "created" || manifest[1].MTime == nil || manifest[1].SizeBytes == nil {
 		t.Fatalf("unexpected durable manifest: %#v", manifest)
 	}
+	if mtime := *manifest[1].MTime; mtime%int64(time.Microsecond) != 0 {
+		t.Fatalf("journaled mtime %d was not normalized to microseconds in nanosecond units", mtime)
+	}
 	encoded, err := json.Marshal(manifest[1])
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +51,8 @@ func TestResetFilesystemPrepareAndRollbackOnlyOwnedEmptyDirectories(t *testing.T
 	if len(fields) != 4 || fields["path"] == nil || fields["phase"] == nil || fields["mtime"] == nil || fields["size_bytes"] == nil {
 		t.Fatalf("unexpected journal fields: %s", encoded)
 	}
+	// A sub-microsecond difference is not a different directory version.
+	*manifest[1].MTime += int64(time.Microsecond - time.Nanosecond)
 	if err := NewResetFilesystem().RollbackManifest(context.Background(), manifest); err != nil {
 		t.Fatal(err)
 	}

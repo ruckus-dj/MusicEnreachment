@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -218,6 +219,7 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 	// lookup data for that exact file version; never pick a different source.
 	var metadata PublicationAnalysedMetadata
 	var tags, probe json.RawMessage
+	sourceMtime := fileversion.NormalizeMTime(input.Audio.MTime)
 	if scope := attempt.CurrentFirstScope; scope != nil && scope.ExplicitReleaseID != uuid.Nil {
 		err = tx.NewRaw(`SELECT m.id,m.winning_result_id,m.observed_tags,v.ffprobe_json
 			FROM release_track position
@@ -230,7 +232,7 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 			WHERE position.id=? AND position.release_id=? AND a.id=? AND a.media_variant_id=?
 				AND w.id=? AND w.current_location_id=? AND w.source_root_id=? AND w.invalidated_at IS NULL
 				AND w.size_bytes=? AND w.mtime=?`, attempt.PositionID, scope.ExplicitReleaseID, scope.AssociationID,
-			input.Audio.MediaVariantID, input.Audio.WorkID, input.Audio.LocationID, input.Audio.RootID, input.Audio.SizeBytes, input.Audio.MTime).
+			input.Audio.MediaVariantID, input.Audio.WorkID, input.Audio.LocationID, input.Audio.RootID, input.Audio.SizeBytes, sourceMtime).
 			Scan(ctx, &metadata.MetadataResultID, &metadata.WinningResultID, &tags, &probe)
 	} else {
 		err = tx.NewRaw(`SELECT m.id AS metadata_result_id,m.winning_result_id,m.observed_tags AS tags,
@@ -241,7 +243,7 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 		LEFT JOIN source_analysis_step p ON p.work_id=w.id AND p.step='probe' AND p.state='succeeded'
 		LEFT JOIN media_variant v ON v.id=p.success_probe_variant_id
 		WHERE w.id=? AND w.current_location_id=? AND w.source_root_id=? AND w.invalidated_at IS NULL
-			AND w.size_bytes=? AND w.mtime=?`, input.Audio.WorkID, input.Audio.LocationID, input.Audio.RootID, input.Audio.SizeBytes, input.Audio.MTime).
+			AND w.size_bytes=? AND w.mtime=?`, input.Audio.WorkID, input.Audio.LocationID, input.Audio.RootID, input.Audio.SizeBytes, sourceMtime).
 			Scan(ctx, &metadata.MetadataResultID, &metadata.WinningResultID, &tags, &probe)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -462,8 +464,8 @@ func publicationSourceHoldMatchesFrozenAudio(hold PublicationSourceHold, audio P
 	return hold.SourceRootID == audio.RootID && hold.SourceLocationID == audio.LocationID &&
 		hold.WorkID == audio.WorkID && hold.MediaVariantID == audio.MediaVariantID &&
 		hold.ConfiguredPath == audio.ConfiguredRootPath && hold.InventoryPath == audio.InventoryRootPath &&
-		hold.RelativePath == audio.RelativePath && hold.SizeBytes == audio.SizeBytes &&
-		hold.Mtime.Equal(audio.MTime)
+		hold.RelativePath == audio.RelativePath &&
+		fileversion.Same(hold.SizeBytes, hold.Mtime, audio.SizeBytes, audio.MTime)
 }
 
 // publicationAttemptNeedsPreparedLyrics reports whether the frozen contract

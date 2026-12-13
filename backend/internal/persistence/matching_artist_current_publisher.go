@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/uptrace/bun"
 )
@@ -385,7 +386,7 @@ func persistCurrentMatchingResult(ctx context.Context, tx bun.Tx, runID uuid.UUI
 		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_location
 			(group_id,file_member_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
 			VALUES (?,?,?,?,?,?,?,?,?)`, groupID, location.VariantID, location.RootID, location.LocationID, location.ConfiguredPath,
-			location.InventoryPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
+			location.InventoryPath, location.RelativePath, location.SizeBytes, fileversion.NormalizeMTime(location.Mtime)).Exec(ctx); err != nil {
 			return fmt.Errorf("publish current artist calculation: insert evaluated location: %w", err)
 		}
 	}

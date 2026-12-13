@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -17,7 +18,7 @@ type LibraryCatalogAudioCandidate struct {
 	RootPath     string
 	RelativePath string
 	SizeBytes    int64
-	MTimeNS      int64 `bun:"mtime_ns"`
+	MTime        time.Time `bun:"mtime"`
 	Kind         string
 }
 
@@ -41,7 +42,7 @@ func (repository *LibraryRepository) ReadLibraryAudioCandidates(ctx context.Cont
 	rows := make([]LibraryCatalogAudioCandidate, 0)
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		query := `SELECT rt.id AS position_id,ts.media_variant_id AS variant_id,sr.configured_path AS root_path,sl.relative_path,sl.size_bytes,
-			(EXTRACT(EPOCH FROM sl.mtime)::numeric*1000000000)::bigint AS mtime_ns,'source' AS kind
+			sl.mtime,'source' AS kind
 			FROM release_track rt
 			JOIN track_source ts ON ts.track_id=rt.track_id
 			JOIN source_location sl ON sl.media_variant_id=ts.media_variant_id AND sl.probe_status='audio'
@@ -51,7 +52,7 @@ func (repository *LibraryRepository) ReadLibraryAudioCandidates(ctx context.Cont
 			WHERE (?::uuid IS NULL OR r.id=?)
 			AND (?::uuid IS NULL OR (EXISTS(SELECT 1 FROM release_artist ra WHERE ra.release_id=r.id AND ra.artist_id=?) AND EXISTS(SELECT 1 FROM local_artist requested_artist WHERE requested_artist.id=? AND requested_artist.catalog_visible IS TRUE)))
 			UNION ALL
-			SELECT rt.id AS position_id,NULL::uuid AS variant_id,setting.setting_value AS root_path,tp.relative_path,0::bigint AS size_bytes,0::bigint AS mtime_ns,'publication' AS kind
+			SELECT rt.id AS position_id,NULL::uuid AS variant_id,setting.setting_value AS root_path,tp.relative_path,0::bigint AS size_bytes,NULL::timestamptz AS mtime,'publication' AS kind
 			FROM track_publication tp
 			JOIN publication_namespace_state ns ON ns.singleton=true AND tp.epoch=ns.output_epoch
 			JOIN app_setting setting ON setting.setting_name='output_directory' AND setting.setting_value<>''

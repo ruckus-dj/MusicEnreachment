@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -252,7 +253,8 @@ func (s *SourceAnalysisOperations) currentRetryWork(ctx context.Context, targetW
 		return nil, nil, fmt.Errorf("read normalized work: %w", err)
 	}
 	if work == nil || work.InvalidatedAt != nil || location == nil || work.ID != targetWorkID || location.ID != work.LocationID || location.SourceRootID != work.SourceRootID ||
-		location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !analysisMtime(location.Mtime).Equal(analysisMtime(work.Mtime)) {
+		location.RelativePath != work.RelativePath ||
+		!fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime) {
 		return nil, nil, fmt.Errorf("normalized work identity is stale: %w", ErrSourceAnalysisStale)
 	}
 	detail, err := s.repository.ReadSourceLocationDetail(ctx, work.SourceRootID, work.LocationID)
@@ -417,8 +419,9 @@ func validateCurrentAnalysisWork(detail *persistence.SourceLocationDetailSnapsho
 		return nil, ErrSourceAnalysisStale
 	}
 	work, root, location := detail.Work, detail.Root, detail.Location
-	if work.InvalidatedAt != nil || location.SizeBytes != expectedSize || !analysisMtime(location.Mtime).Equal(analysisMtime(expectedMtime)) ||
-		work.SizeBytes != expectedSize || !analysisMtime(work.Mtime).Equal(analysisMtime(expectedMtime)) ||
+	if work.InvalidatedAt != nil ||
+		!fileversion.Same(location.SizeBytes, location.Mtime, expectedSize, expectedMtime) ||
+		!fileversion.Same(work.SizeBytes, work.Mtime, expectedSize, expectedMtime) ||
 		work.CurrentLocationID == nil || *work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID ||
 		work.LocationID != location.ID || work.SourceRootID != root.ID || work.RelativePath != location.RelativePath ||
 		work.ConfiguredPath != root.ConfiguredPath || work.InventoryPath != *root.InventoryPath ||
@@ -426,10 +429,6 @@ func validateCurrentAnalysisWork(detail *persistence.SourceLocationDetailSnapsho
 		return nil, ErrSourceAnalysisStale
 	}
 	return work, nil
-}
-
-func analysisMtime(value time.Time) time.Time {
-	return value.UTC().Truncate(time.Microsecond)
 }
 
 func findAnalysisStep(steps []persistence.SourceAnalysisStep, target persistence.SourceStepName) (*persistence.SourceAnalysisStep, bool) {

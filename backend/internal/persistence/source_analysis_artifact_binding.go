@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/pgdialect"
@@ -99,7 +100,7 @@ func (repository *SourceAnalysisArtifactRepository) BindRetained(ctx context.Con
 		}
 		if artifact.WorkID != work.ID || artifact.State != SourceAnalysisArtifactReady ||
 			!sourcefs.MatchesStagedArtifactPath(artifact.RelativeOutputPath, root.ID, work.ID, artifactID, work.RelativePath) ||
-			artifact.SourceSizeBytes != work.SizeBytes || !sourceAnalysisMtime(artifact.SourceMtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+			!fileversion.Same(artifact.SourceSizeBytes, artifact.SourceMtime, work.SizeBytes, work.Mtime) {
 			return fmt.Errorf("bind retained source analysis artifact: artifact is not a ready canonical match")
 		}
 		binding := new(sourceAnalysisArtifactBinding)
