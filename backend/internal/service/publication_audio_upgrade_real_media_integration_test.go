@@ -643,7 +643,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				t.Fatalf("interrupted-target adoption changed transcode/metadata-write callbacks: before=%+v after=%+v", callbacksBeforeRecovery, callbacks)
 			}
 			recoveredInfo, err := os.Stat(interruptedTarget)
-			if err != nil || !os.SameFile(interruptedInfo, recoveredInfo) || interruptedInfo.Size() != recoveredInfo.Size() || !interruptedInfo.ModTime().Equal(recoveredInfo.ModTime()) {
+			if err != nil || !samePublicationCandidateMeasurement(interruptedInfo, recoveredInfo) {
 				t.Fatalf("interrupted-target adoption installed or changed the target: before=%v after=%v err=%v", interruptedInfo, recoveredInfo, err)
 			}
 			recoveredBytes, err := os.ReadFile(interruptedTarget)

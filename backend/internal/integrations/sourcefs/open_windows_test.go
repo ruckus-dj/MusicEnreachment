@@ -412,7 +412,7 @@ func windowsDirectoryRecords(names ...string) []byte {
 	var records []byte
 	for i, name := range names {
 		nameBytes := utf16.Encode([]rune(name))
-		recordSize := 104 + len(nameBytes)*2
+		recordSize := 68 + len(nameBytes)*2
 		if i < len(names)-1 {
 			recordSize = (recordSize + 7) &^ 7
 		}
@@ -422,7 +422,7 @@ func windowsDirectoryRecords(names ...string) []byte {
 		}
 		*(*uint32)(unsafe.Pointer(&record[60])) = uint32(len(nameBytes) * 2)
 		for index, unit := range nameBytes {
-			*(*uint16)(unsafe.Pointer(&record[104+index*2])) = unit
+			*(*uint16)(unsafe.Pointer(&record[68+index*2])) = unit
 		}
 		records = append(records, record...)
 	}

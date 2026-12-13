@@ -8,6 +8,16 @@ import (
 	"time"
 )
 
+func ProbeFilesystemSemantics(path string) (FilesystemSemantics, error) {
+	var semantics FilesystemSemantics
+	err := withProbeDirectory(path, true, func(normalized string) error {
+		var err error
+		semantics, err = probeFilesystemSemantics(normalized)
+		return err
+	})
+	return semantics, err
+}
+
 func TestUnicodeNormalizationClassification(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -24,6 +34,33 @@ func TestUnicodeNormalizationClassification(t *testing.T) {
 				t.Fatalf("normalization = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestProbeOutputDirectoryDoesNotSweepUnknownScratchEntries(t *testing.T) {
+	output := t.TempDir()
+	var foreign string
+	restore := SetProbeFilesystemSemanticsHook(func() {
+		entries, err := os.ReadDir(output)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("semantics scratch was not isolated: %v, %v", entries, err)
+		}
+		foreign = filepath.Join(output, entries[0].Name(), "foreign")
+		if err := os.WriteFile(foreign, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	defer restore()
+	if _, err := ProbeOutputDirectory(output, true); err == nil {
+		t.Fatal("expected nonempty scratch cleanup to fail")
+	}
+	data, err := os.ReadFile(foreign)
+	if err != nil || string(data) != "keep" {
+		t.Fatalf("unknown scratch entry changed: %q, %v", data, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(foreign))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("known scratch entries were not removed: %v, %v", entries, err)
 	}
 }
 

@@ -262,17 +262,6 @@ func TestSourceValidationNeverAttemptsFilesystemCreates(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	sourceInfo, err := os.Stat(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	managedInfo, err := os.Stat(managed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.SameFile(sourceInfo, managedInfo) {
-		t.Skip("requires a case-sensitive filesystem")
-	}
 	nested := filepath.Join(source, "nested")
 	if err := os.Mkdir(nested, 0o755); err != nil {
 		t.Fatal(err)

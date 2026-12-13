@@ -2,7 +2,35 @@
 // Callers must verify the path, file type and authority separately.
 package fileversion
 
-import "time"
+import (
+	"io/fs"
+	"time"
+)
+
+// Stamp is a persistable observation of a regular file. It has no authority
+// outside the one registered path that it describes.
+type Stamp struct {
+	SizeBytes int64     `json:"size_bytes"`
+	MTime     time.Time `json:"mtime"`
+}
+
+// Observe records the version of an already checked, open regular file.
+func Observe(info fs.FileInfo) (Stamp, bool) {
+	if info == nil || !info.Mode().IsRegular() {
+		return Stamp{}, false
+	}
+	stamp := Stamp{SizeBytes: info.Size(), MTime: NormalizeMTime(info.ModTime())}
+	return stamp, stamp.Valid()
+}
+
+func (stamp Stamp) Valid() bool {
+	return stamp.SizeBytes >= 0 && !NormalizeMTime(stamp.MTime).IsZero()
+}
+
+func (stamp Stamp) Matches(info fs.FileInfo) bool {
+	actual, ok := Observe(info)
+	return ok && Same(stamp.SizeBytes, stamp.MTime, actual.SizeBytes, actual.MTime)
+}
 
 // NormalizeMTime converts a filesystem observation to the precision used by
 // persisted file versions. It does not round to the nearest microsecond.

@@ -144,7 +144,7 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 		if _, err := artifactRepository.Acquire(ctx, artifactID, fence); err != nil {
 			t.Fatalf("acquire staged metadata artifact: %v", err)
 		}
-		if _, err := artifactRepository.MarkReady(ctx, artifactID, fence, location.SizeBytes); err != nil {
+		if _, err := artifactRepository.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(location.SizeBytes)); err != nil {
 			t.Fatalf("mark staged metadata artifact ready: %v", err)
 		}
 		if _, err := inventory.ApplySourceMetadata(ctx, persistence.SourceMetadataApply{

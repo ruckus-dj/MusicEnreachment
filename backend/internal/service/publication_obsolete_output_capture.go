@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,13 +21,7 @@ import (
 
 // captureObsoletePublicationOutput freezes cleanup authority only when the
 // existing output still matches its registered path, mtime and size.
-func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputDirectory, outputRoot string, previous persistence.TrackPublication, namespaceClaimID uuid.UUID) (*persistence.ObsoletePublicationOutputCleanupAdmission, error) {
-	return captureObsoletePublicationOutputAtParent(ctx, root, outputRoot, previous, namespaceClaimID, nil)
-}
-
-// expectedParent, when supplied, is a live handle held by the caller. It
-// ensures the path still traverses that same directory during this operation.
-func captureObsoletePublicationOutputAtParent(ctx context.Context, root sourcefs.OutputDirectory, outputRoot string, previous persistence.TrackPublication, namespaceClaimID uuid.UUID, expectedParent sourcefs.OutputDirectory) (_ *persistence.ObsoletePublicationOutputCleanupAdmission, resultErr error) {
+func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputDirectory, outputRoot string, previous persistence.TrackPublication, namespaceClaimID uuid.UUID) (_ *persistence.ObsoletePublicationOutputCleanupAdmission, resultErr error) {
 	if ctx == nil || root == nil || namespaceClaimID == uuid.Nil || previous.Epoch == uuid.Nil || previous.PositionID == uuid.Nil || previous.Generation == uuid.Nil {
 		return nil, errors.New("obsolete publication output identity is incomplete")
 	}
@@ -61,74 +55,19 @@ func captureObsoletePublicationOutputAtParent(ctx context.Context, root sourcefs
 	if err := root.Verify(ctx); err != nil {
 		return nil, fmt.Errorf("verify output root: %w", err)
 	}
-	parent := root
-	opened := make([]sourcefs.OutputDirectory, 0)
-	type childIdentity struct {
-		name     string
-		identity sourcefs.DirectoryIdentity
+	parent, chain, err := openExistingPublicationParent(ctx, root, previous.RelativePath)
+	if err != nil {
+		return nil, fmt.Errorf("open existing output parent: %w", err)
 	}
-	chain := make([]childIdentity, 0)
-	defer func() {
-		for i := len(opened) - 1; i >= 0; i-- {
-			resultErr = errors.Join(resultErr, opened[i].Close())
-		}
-	}()
-	components := strings.Split(cleanRelative, string(filepath.Separator))
-	traversal, ok := parent.(sourcefs.OutputDirectoryTraversal)
-	if !ok {
-		return nil, errors.New("output filesystem does not support safe traversal")
-	}
-	for _, component := range components[:len(components)-1] {
-		child, openErr := traversal.OpenExistingDir(ctx, component)
-		if openErr != nil {
-			return nil, fmt.Errorf("open existing output parent: %w", openErr)
-		}
-		opened = append(opened, child)
-		id, idErr := child.Identity(ctx)
-		if idErr != nil {
-			return nil, idErr
-		}
-		if verifyErr := parent.VerifyChild(ctx, component, id); verifyErr != nil {
-			return nil, verifyErr
-		}
-		chain = append(chain, childIdentity{name: component, identity: id})
-		parent = child
-		traversal, ok = parent.(sourcefs.OutputDirectoryTraversal)
-		if !ok {
-			return nil, errors.New("output filesystem does not support safe traversal")
-		}
-	}
-	if expectedParent != nil {
-		actualID, err := parent.Identity(ctx)
-		if err != nil {
-			return nil, err
-		}
-		expectedID, err := expectedParent.Identity(ctx)
-		if err != nil || actualID != expectedID {
-			return nil, errors.Join(err, errors.New("obsolete output parent changed"))
-		}
-	}
-	verifyChain := func() error {
-		if err := root.Verify(ctx); err != nil {
-			return err
-		}
-		ancestor := root
-		for index, item := range chain {
-			if err := ancestor.VerifyChild(ctx, item.name, item.identity); err != nil {
-				return err
-			}
-			ancestor = opened[index]
-		}
-		return nil
-	}
-	if err := verifyChain(); err != nil {
+	defer func() { resultErr = errors.Join(resultErr, closePublicationParentChain(chain)) }()
+	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 		return nil, err
 	}
 	mutation, ok := parent.(sourcefs.OutputMutation)
 	if !ok {
 		return nil, errors.New("output filesystem does not support safe file access")
 	}
-	leaf := components[len(components)-1]
+	leaf := path.Base(previous.RelativePath)
 	file, err := mutation.OpenExistingRegular(ctx, leaf)
 	if err != nil {
 		return nil, fmt.Errorf("open existing obsolete output: %w", err)
@@ -152,10 +91,10 @@ func captureObsoletePublicationOutputAtParent(ctx context.Context, root sourcefs
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(before, after) || !fileversion.Same(before.Size(), before.ModTime(), after.Size(), after.ModTime()) {
+	if !samePublicationCandidateMeasurement(before, after) {
 		return nil, errors.New("obsolete output changed during observation")
 	}
-	if err := verifyChain(); err != nil {
+	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 		return nil, err
 	}
 	return &persistence.ObsoletePublicationOutputCleanupAdmission{
@@ -211,33 +150,15 @@ func captureSourceRepublishObsoleteOutput(
 		return nil, nil, fmt.Errorf("verify output root: %w", err)
 	}
 	parent := root
-	opened := make([]sourcefs.OutputDirectory, 0)
-	type childIdentity struct {
-		name     string
-		identity sourcefs.DirectoryIdentity
-	}
-	chain := make([]childIdentity, 0)
+	chain := []recoveryDirectory{{dir: root}}
 	closeOpened := func() error {
-		var closeErr error
-		for i := len(opened) - 1; i >= 0; i-- {
-			closeErr = errors.Join(closeErr, opened[i].Close())
-		}
-		opened = nil
-		return closeErr
+		err := closePublicationParentChain(chain)
+		chain = nil
+		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, closeOpened()) }()
 	verifyChain := func() error {
-		if err := root.Verify(ctx); err != nil {
-			return err
-		}
-		ancestor := root
-		for index, item := range chain {
-			if err := ancestor.VerifyChild(ctx, item.name, item.identity); err != nil {
-				return err
-			}
-			ancestor = opened[index]
-		}
-		return ctx.Err()
+		return verifyPublicationParentChain(ctx, root, chain)
 	}
 	components := strings.Split(cleanRelative, string(filepath.Separator))
 	for _, component := range components[:len(components)-1] {
@@ -262,15 +183,10 @@ func captureSourceRepublishObsoleteOutput(
 			}
 			return nil, nil, fmt.Errorf("open existing obsolete source-republish parent: %w", openErr)
 		}
-		opened = append(opened, child)
-		id, idErr := child.Identity(ctx)
-		if idErr != nil {
-			return nil, nil, idErr
-		}
-		if verifyErr := parent.VerifyChild(ctx, component, id); verifyErr != nil {
+		chain = append(chain, recoveryDirectory{dir: child, name: component})
+		if verifyErr := parent.VerifyChild(ctx, component); verifyErr != nil {
 			return nil, nil, verifyErr
 		}
-		chain = append(chain, childIdentity{name: component, identity: id})
 		parent = child
 	}
 	if err := verifyChain(); err != nil {

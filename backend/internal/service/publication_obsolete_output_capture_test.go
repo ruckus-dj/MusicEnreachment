@@ -16,8 +16,8 @@ import (
 
 type obsoleteCaptureWrongParent struct{ sourcefs.OutputDirectory }
 
-func (directory obsoleteCaptureWrongParent) VerifyChild(context.Context, string, sourcefs.DirectoryIdentity) error {
-	return errors.New("parent identity changed")
+func (directory obsoleteCaptureWrongParent) VerifyChild(context.Context, string) error {
+	return errors.New("parent path changed")
 }
 
 func (directory obsoleteCaptureWrongParent) OpenExistingDir(ctx context.Context, name string) (sourcefs.OutputDirectory, error) {
@@ -115,6 +115,6 @@ func TestCaptureObsoletePublicationOutputRejectsWrongParent(t *testing.T) {
 	}
 	previous := persistence.TrackPublication{PositionID: uuid.New(), Epoch: uuid.New(), Generation: uuid.New(), RelativePath: "Album/track.mp3", Ownership: ownership}
 	if got, err := captureObsoletePublicationOutput(context.Background(), obsoleteCaptureWrongParent{OutputDirectory: root}, rootPath, previous, uuid.New()); err == nil || got != nil {
-		t.Fatalf("capture = (%v, %v), want parent-identity failure", got, err)
+		t.Fatalf("capture = (%v, %v), want parent-path failure", got, err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -12,36 +13,50 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 const simplePublicationStagingPrefix = ".publication-delivery-"
 
 var errSimplePublicationStagingBusy = errors.New("publication delivery staging lease is held")
+var errSimplePublicationVersionUnavailable = errors.New("publication file has no observed version")
+var errSimplePublicationCandidateAbsent = errors.New("publication candidate was absent at open")
 
 // The directory is relative to the reserved target's parent, never an
-// independently resolved path. The reclaimable native object is the lease,
-// not the directory name (which another process could reuse).
+// independently resolved path. Reopening requires the existing marker with
+// the registered token and version, under an exclusive writer lock.
 type simplePublicationStagingLocator struct {
 	DirectoryName string
-	LeaseWitness  sourcefs.StagedFileWitness
+	LeaseToken    uuid.UUID
+	LeaseVersion  fileversion.Stamp
 }
 
 type simplePublicationStaging struct {
 	root, parent, dir sourcefs.OutputDirectory
 	chain             []recoveryDirectory
-	parentID, dirID   sourcefs.DirectoryIdentity
+	outputRoot        string
 	absolute          string
 	locator           simplePublicationStagingLocator
 	lease             sourcefs.RegularFile
 	leaseInfo         fs.FileInfo
 	created           bool
+	files             map[string]fs.FileInfo
+	inspection        *simplePublicationInspection
+}
+
+type simplePublicationInspection struct {
+	name  string
+	dir   sourcefs.OutputDirectory
+	files map[string]fs.FileInfo
 }
 
 func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string) (_ *simplePublicationStaging, resultErr error) {
 	work, err := pinSimplePublicationStagingParent(ctx, root, outputRoot, targetRelative, simplePublicationStagingLocator{
 		DirectoryName: simplePublicationStagingPrefix + uuid.NewString(),
+		LeaseToken:    uuid.New(),
 	})
 	if err != nil {
 		return nil, err
@@ -60,18 +75,19 @@ func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDir
 		return nil, stagingFailure(fmt.Errorf("create private publication staging: %w", err), deliverydiagnostic.ActionCreateStagingDirectory, deliverydiagnostic.RolePublicationStaging)
 	}
 	work.created = true
-	if err := work.identifyDirectory(ctx); err != nil {
+	work.files = make(map[string]fs.FileInfo)
+	if err := work.verifyDirectory(ctx); err != nil {
 		return nil, err
 	}
 	lock, err := work.dir.CreateExclusive(ctx, publicationStagingWriterLock)
 	if err != nil {
 		return nil, stagingFailure(fmt.Errorf("create publication delivery lease: %w", err), deliverydiagnostic.ActionCreateWriterMarker, deliverydiagnostic.RoleWriterMarker)
 	}
-	err = lock.BorrowRead(ctx, func(file *os.File) error {
-		var err error
-		work.locator.LeaseWitness, err = sourcefs.ReadStagedFileWitness(file)
-		return err
-	})
+	marker := []byte(work.locator.LeaseToken.String())
+	n, err := lock.Write(ctx, marker)
+	if err == nil && n != len(marker) {
+		err = io.ErrShortWrite
+	}
 	if err == nil {
 		err = lock.Sync(ctx)
 	}
@@ -90,8 +106,8 @@ func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDir
 func stagingFailure(err error, action deliverydiagnostic.Action, role deliverydiagnostic.Role) error {
 	facts := deliverydiagnostic.Facts{Stage: deliverydiagnostic.StagePreparingFile, Action: action, Role: role}
 	switch {
-	case errors.Is(err, sourcefs.ErrStagedWitnessUnavailable):
-		facts.Reason = deliverydiagnostic.ReasonFileWitnessUnavailable
+	case errors.Is(err, errSimplePublicationVersionUnavailable):
+		facts.Reason = deliverydiagnostic.ReasonFileVersionUnavailable
 	case errors.Is(err, errSimplePublicationStagingBusy):
 		facts.Reason = "resource_busy"
 	case errors.Is(err, fs.ErrPermission):
@@ -113,7 +129,7 @@ func stagingCleanupFailure(err error, action deliverydiagnostic.Action) error {
 
 func openSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string, locator simplePublicationStagingLocator) (_ *simplePublicationStaging, resultErr error) {
 	name, hasPrefix := strings.CutPrefix(locator.DirectoryName, simplePublicationStagingPrefix)
-	if !hasPrefix || !validPublicationStagingName(name) || !locator.LeaseWitness.Valid() {
+	if !hasPrefix || !validPublicationStagingName(name) || locator.LeaseToken == uuid.Nil || !locator.LeaseVersion.Valid() {
 		return nil, errors.New("invalid publication delivery staging locator")
 	}
 	work, err := pinSimplePublicationStagingParent(ctx, root, outputRoot, targetRelative, locator)
@@ -129,15 +145,13 @@ func openSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirec
 	if err != nil {
 		return nil, fmt.Errorf("open private publication staging: %w", err)
 	}
-	if err := work.identifyDirectory(ctx); err != nil {
+	if err := work.verifyDirectory(ctx); err != nil {
 		return nil, err
 	}
 	if err := work.acquireLease(ctx); err != nil {
 		facts := deliverydiagnostic.Facts{Action: deliverydiagnostic.ActionAcquireWriterMarker, Role: deliverydiagnostic.RoleWriterMarker}
 		if errors.Is(err, errSimplePublicationStagingBusy) {
 			facts.Reason = "resource_busy"
-		} else if errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
-			facts.Reason = deliverydiagnostic.ReasonFileWitnessUnavailable
 		}
 		return nil, deliverydiagnostic.WithFacts(err, facts)
 	}
@@ -146,23 +160,9 @@ func openSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirec
 
 func pinSimplePublicationStagingParent(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string, locator simplePublicationStagingLocator) (_ *simplePublicationStaging, resultErr error) {
 	if root == nil || !filepath.IsAbs(outputRoot) || filepath.Clean(outputRoot) != outputRoot ||
-		!fs.ValidPath(targetRelative) || targetRelative == "." || strings.ContainsAny(targetRelative, "\\:\x00") {
+		!fs.ValidPath(targetRelative) || strings.ContainsAny(targetRelative, "\\:\x00") ||
+		!validSimpleStagingCandidateName(path.Base(targetRelative)) {
 		return nil, errors.New("invalid publication delivery target or output root")
-	}
-	rootID, err := root.Identity(ctx)
-	if err != nil {
-		return nil, err
-	}
-	named, err := sourcefs.NewOutputOpener().OpenRoot(ctx, outputRoot)
-	if err != nil {
-		return nil, err
-	}
-	namedID, err := named.Identity(ctx)
-	if err := errors.Join(err, named.Close()); err != nil {
-		return nil, err
-	}
-	if namedID != rootID {
-		return nil, errors.New("publication delivery output root changed")
 	}
 	parent, chain, err := openExistingPublicationParent(ctx, root, targetRelative)
 	if err != nil {
@@ -173,37 +173,20 @@ func pinSimplePublicationStagingParent(ctx context.Context, root sourcefs.Output
 			closeOutputChain(chain)
 		}
 	}()
-	parentID, err := parent.Identity(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 		return nil, err
 	}
 	return &simplePublicationStaging{
-		root: root, parent: parent, parentID: parentID, chain: chain,
-		locator:  locator,
-		absolute: filepath.Join(outputRoot, filepath.FromSlash(path.Dir(targetRelative)), locator.DirectoryName),
+		root: root, parent: parent, chain: chain, outputRoot: outputRoot,
+		locator: locator, absolute: filepath.Join(outputRoot, filepath.FromSlash(path.Dir(targetRelative)), locator.DirectoryName),
 	}, nil
-}
-
-func (work *simplePublicationStaging) identifyDirectory(ctx context.Context) error {
-	var err error
-	work.dirID, err = work.dir.Identity(ctx)
-	if err != nil {
-		return err
-	}
-	if work.dirID.Platform != work.parentID.Platform || work.dirID.Volume != work.parentID.Volume {
-		return errors.New("private publication staging is not on the destination filesystem")
-	}
-	return work.verifyDirectory(ctx)
 }
 
 func (work *simplePublicationStaging) verifyDirectory(ctx context.Context) error {
 	if err := verifyPublicationParentChain(ctx, work.root, work.chain); err != nil {
 		return err
 	}
-	return work.parent.VerifyChild(ctx, work.locator.DirectoryName, work.dirID)
+	return work.parent.VerifyChild(ctx, work.locator.DirectoryName)
 }
 
 func (work *simplePublicationStaging) acquireLease(ctx context.Context) error {
@@ -227,13 +210,6 @@ func (work *simplePublicationStaging) acquireLease(ctx context.Context) error {
 	}
 	work.lease = lease
 	if err := lease.Borrow(ctx, func(file *os.File) error {
-		witness, err := sourcefs.ReadStagedFileWitness(file)
-		if err != nil {
-			return err
-		}
-		if witness != work.locator.LeaseWitness {
-			return errors.New("publication delivery lease was replaced")
-		}
 		if lockOnOpen {
 			return nil
 		}
@@ -245,11 +221,53 @@ func (work *simplePublicationStaging) acquireLease(ctx context.Context) error {
 	}); err != nil {
 		return fmt.Errorf("acquire publication delivery lease: %w", err)
 	}
-	work.leaseInfo, err = lease.Stat(ctx)
+	if work.created {
+		// Record the marker's version once the writer has closed it and the
+		// existing-only lock is held. Recovery may never issue a new version.
+		info, err := lease.Stat(ctx)
+		if err != nil {
+			return err
+		}
+		var ok bool
+		work.locator.LeaseVersion, ok = fileversion.Observe(info)
+		if !ok {
+			return errSimplePublicationVersionUnavailable
+		}
+	}
+	work.leaseInfo, err = work.verifyLeaseMarker(ctx, lease)
 	if err != nil {
 		return err
 	}
 	return work.verify(ctx)
+}
+
+func (work *simplePublicationStaging) verifyLeaseMarker(ctx context.Context, marker sourcefs.RegularFile) (fs.FileInfo, error) {
+	token := work.locator.LeaseToken.String()
+	info, err := marker.Stat(ctx)
+	if err != nil {
+		return nil, err
+	}
+	changed := errors.New("publication delivery lease entry changed")
+	if !work.locator.LeaseVersion.Matches(info) || info.Size() != int64(len(token)) {
+		return nil, changed
+	}
+	if err := marker.Borrow(ctx, func(file *os.File) error {
+		var actual [36]byte // canonical UUID string
+		if _, err := file.ReadAt(actual[:], 0); err != nil {
+			return err
+		}
+		if string(actual[:]) != token {
+			return changed
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	after, err := marker.Stat(ctx)
+	if err != nil || !work.locator.LeaseVersion.Matches(after) {
+		return nil, errors.Join(err, changed)
+	}
+	return after, nil
 }
 
 func (work *simplePublicationStaging) verify(ctx context.Context) error {
@@ -264,14 +282,8 @@ func (work *simplePublicationStaging) verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	info, err := named.Stat(ctx)
-	if err := errors.Join(err, named.Close()); err != nil {
-		return err
-	}
-	if !samePublicationCandidateMeasurement(work.leaseInfo, info) || info.Size() != 0 {
-		return errors.New("publication delivery lease entry changed")
-	}
-	return nil
+	_, err = work.verifyLeaseMarker(ctx, named)
+	return errors.Join(err, named.Close())
 }
 
 // withLease lets the command runner transfer the native lease to its child
@@ -308,44 +320,41 @@ func (work *simplePublicationStaging) syncCandidate(ctx context.Context, name st
 	return work.verify(ctx)
 }
 
-// observeSimplePublicationCandidate measures the held object, not just its
-// bytes. Ordinary publication intentionally has no prepared-staging size limit.
+// Ordinary publication intentionally has no prepared-staging size limit.
 func observeSimplePublicationCandidate(ctx context.Context, dir sourcefs.OutputDirectory, name string) (
-	_ fs.FileInfo, _ string, _ sourcefs.StagedFileWitness, resultErr error,
+	_ fs.FileInfo, _ string, resultErr error,
 ) {
 	mutation, ok := dir.(sourcefs.OutputMutation)
 	if !ok {
-		return nil, "", sourcefs.StagedFileWitness{}, sourcefs.ErrUnsupported
+		return nil, "", sourcefs.ErrUnsupported
 	}
 	file, err := mutation.OpenExistingRegular(ctx, name)
 	if err != nil {
-		return nil, "", sourcefs.StagedFileWitness{}, err
+		if errors.Is(err, fs.ErrNotExist) {
+			err = errors.Join(errSimplePublicationCandidateAbsent, err)
+		}
+		return nil, "", err
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	before, err := file.Stat(ctx)
 	if err != nil {
-		return nil, "", sourcefs.StagedFileWitness{}, err
+		return nil, "", err
 	}
-	var witness sourcefs.StagedFileWitness
-	if err := file.Borrow(ctx, func(open *os.File) error {
-		var err error
-		witness, err = sourcefs.ReadStagedFileWitness(open)
-		return err
-	}); err != nil {
-		return nil, "", sourcefs.StagedFileWitness{}, err
+	if _, ok := fileversion.Observe(before); !ok {
+		return nil, "", errSimplePublicationVersionUnavailable
 	}
 	digest, err := digestRegular(ctx, file)
 	if err != nil {
-		return nil, "", sourcefs.StagedFileWitness{}, err
+		return nil, "", err
 	}
 	after, err := file.Stat(ctx)
 	if err != nil || !samePublicationCandidateMeasurement(before, after) {
-		return nil, "", sourcefs.StagedFileWitness{}, errors.Join(err, errors.New("publication candidate changed during checksum verification"))
+		return nil, "", errors.Join(err, errors.New("publication candidate changed during checksum verification"))
 	}
 	if err := verifyPublicationCandidateMeasurement(ctx, dir, name, after); err != nil {
-		return nil, "", sourcefs.StagedFileWitness{}, err
+		return nil, "", err
 	}
-	return after, digest, witness, nil
+	return after, digest, nil
 }
 
 func validSimpleStagingCandidateName(name string) bool {
@@ -353,24 +362,103 @@ func validSimpleStagingCandidateName(name string) bool {
 		!strings.ContainsAny(name, "/\\:\x00")
 }
 
-// prunePreparation is only for the delivery that created this private
-// directory, after all its writers have stopped and before issuing a permit.
-// The stricter cleanup method is used for reopening persisted staging.
-func (work *simplePublicationStaging) prunePreparation(ctx context.Context, keepCandidateName string) error {
-	if !work.created || keepCandidateName != "" && !validSimpleStagingCandidateName(keepCandidateName) {
+func (work *simplePublicationStaging) createInspection(ctx context.Context) (string, error) {
+	if !work.created || work.inspection != nil {
+		return "", errors.New("publication inspection directory is unavailable")
+	}
+	if err := work.verify(ctx); err != nil {
+		return "", err
+	}
+	creator, ok := work.dir.(sourcefs.OutputDirectoryModeCreator)
+	if !ok {
+		return "", sourcefs.ErrUnsupported
+	}
+	name := ".current-inspection-" + uuid.NewString()
+	dir, err := creator.CreateDirExclusiveWithMode(ctx, name, 0o700)
+	if err != nil {
+		return "", err
+	}
+	work.inspection = &simplePublicationInspection{name: name, dir: dir, files: make(map[string]fs.FileInfo)}
+	return filepath.Join(work.absolute, name), nil
+}
+
+// rememberScratch is called immediately after preparation creates a known
+// file. Cleanup never registers files or opens newly discovered directories.
+func (work *simplePublicationStaging) rememberScratch(ctx context.Context, filename string) error {
+	if !work.created {
 		return errors.New("publication preparation scratch is not owned by this delivery")
 	}
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	return pruneSimplePublicationDirectory(ctx, work.dir, work.dirID, work.verify, keepCandidateName, publicationStagingWriterLock)
+	dir, files := work.dir, work.files
+	name := filepath.Base(filename)
+	if inspection := work.inspection; inspection != nil && inspection.dir != nil &&
+		filepath.Dir(filename) == filepath.Join(work.absolute, inspection.name) {
+		dir, files = inspection.dir, inspection.files
+	} else if filepath.Dir(filename) != work.absolute {
+		return errors.New("publication preparation scratch is outside its registered directory")
+	}
+	if !validSimpleStagingCandidateName(name) {
+		return errors.New("invalid publication preparation scratch filename")
+	}
+	mutation, ok := dir.(sourcefs.OutputMutation)
+	if !ok {
+		return sourcefs.ErrUnsupported
+	}
+	file, err := mutation.OpenExistingRegular(ctx, name)
+	if err != nil {
+		return err
+	}
+	info, err := file.Stat(ctx)
+	if err := errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	if _, ok := fileversion.Observe(info); !ok {
+		return errSimplePublicationVersionUnavailable
+	}
+	files[name] = info
+	return nil
 }
 
-func pruneSimplePublicationDirectory(ctx context.Context, dir sourcefs.OutputDirectory, id sourcefs.DirectoryIdentity, verify func(context.Context) error, keepCandidate, keepLease string) error {
-	reader, readable := dir.(sourcefs.OutputDirectoryReader)
-	cleanup, cleanable := dir.(sourcefs.OutputCleanup)
-	mutation, openable := dir.(sourcefs.OutputMutation)
-	if !readable || !cleanable || !openable {
+// prunePreparation removes only scratch registered by this live delivery,
+// after its writers have stopped and before issuing a permit.
+func (work *simplePublicationStaging) prunePreparation(ctx context.Context, keepCandidateName string) error {
+	if !work.created || keepCandidateName != "" && work.files[keepCandidateName] == nil {
+		return errors.New("publication preparation scratch is not owned by this delivery")
+	}
+	if err := work.verify(ctx); err != nil {
+		return err
+	}
+	cleanup, ok := work.dir.(sourcefs.OutputCleanup)
+	if !ok {
+		return sourcefs.ErrUnsupported
+	}
+	if err := work.removePreparationFiles(ctx, work.dir, work.files, keepCandidateName); err != nil {
+		return err
+	}
+	if inspection := work.inspection; inspection != nil {
+		if inspection.dir != nil {
+			// Use the original handle, never open a directory found at the name.
+			if err := work.removePreparationFiles(ctx, inspection.dir, inspection.files, ""); err != nil {
+				return err
+			}
+			err := inspection.dir.Close()
+			inspection.dir = nil
+			if err != nil {
+				return err
+			}
+		}
+		if err := work.verify(ctx); err != nil {
+			return err
+		}
+		if err := cleanup.RemoveEmptyChildDir(ctx, inspection.name); err != nil {
+			return err
+		}
+		work.inspection = nil
+	}
+	reader, ok := work.dir.(sourcefs.OutputDirectoryReader)
+	if !ok {
 		return sourcefs.ErrUnsupported
 	}
 	entries, err := reader.ReadDir(ctx)
@@ -378,67 +466,52 @@ func pruneSimplePublicationDirectory(ctx context.Context, dir sourcefs.OutputDir
 		return err
 	}
 	for _, entry := range entries {
-		if entry.Name == keepCandidate || entry.Name == keepLease {
-			continue
-		}
-		switch entry.Kind {
-		case sourcefs.KindRegular:
-			file, err := mutation.OpenExistingRegular(ctx, entry.Name)
-			if err != nil {
-				return err
-			}
-			info, err := file.Stat(ctx)
-			if err := errors.Join(err, file.Close()); err != nil {
-				return err
-			}
-			if err := verify(ctx); err != nil {
-				return err
-			}
-			if err := cleanup.RemoveOwnedRegular(ctx, entry.Name, id, info); err != nil {
-				return err
-			}
-		case sourcefs.KindDir:
-			child, err := openExistingPublicationStagingDir(ctx, dir, entry.Name)
-			if err != nil {
-				return err
-			}
-			childID, err := child.Identity(ctx)
-			if err == nil && (childID.Platform != id.Platform || childID.Volume != id.Volume) {
-				err = errors.New("publication preparation scratch crosses filesystems")
-			}
-			verifyChild := func(ctx context.Context) error {
-				if err := verify(ctx); err != nil {
-					return err
-				}
-				return dir.VerifyChild(ctx, entry.Name, childID)
-			}
-			if err == nil {
-				err = verifyChild(ctx)
-			}
-			if err == nil {
-				err = pruneSimplePublicationDirectory(ctx, child, childID, verifyChild, "", "")
-			}
-			if err := errors.Join(err, child.Close()); err != nil {
-				return err
-			}
-			if err := verifyChild(ctx); err != nil {
-				return err
-			}
-			if err := cleanup.RemoveEmptyChildDir(ctx, entry.Name, id, childID); err != nil {
-				return err
-			}
-		default:
+		if entry.Kind != sourcefs.KindRegular || entry.Name != publicationStagingWriterLock && entry.Name != keepCandidateName {
 			return errors.New("unexpected entry in publication preparation scratch")
 		}
 	}
 	return nil
 }
 
+func (work *simplePublicationStaging) removePreparationFiles(ctx context.Context, dir sourcefs.OutputDirectory, files map[string]fs.FileInfo, keep string) error {
+	cleanup, ok := dir.(sourcefs.OutputCleanup)
+	if !ok {
+		return sourcefs.ErrUnsupported
+	}
+	for name, info := range files {
+		if name == keep {
+			continue
+		}
+		if err := work.verify(ctx); err != nil {
+			return err
+		}
+		if err := cleanup.RemoveOwnedRegular(ctx, name, info); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		delete(files, name)
+	}
+	return nil
+}
+
+func (work *simplePublicationStaging) cleanupAfterDelivery(ctx context.Context, commands *simplePublicationTrackingRunner,
+	issuedPermit bool, candidateName string, expected *persistence.PublicationFileIdentity,
+) error {
+	if commands.QuiescenceUnknown() {
+		return nil
+	}
+	if !issuedPermit {
+		if err := work.prunePreparation(ctx, ""); err != nil {
+			return err
+		}
+	}
+	return work.cleanup(ctx, candidateName, expected)
+}
+
 // cleanup is only for settled or definitively unstarted work. In recovery it
 // cannot sweep any scratch, foreign regular file, link, or replacement entry.
-// info is nil only when candidateName is known absent.
-func (work *simplePublicationStaging) cleanup(ctx context.Context, candidateName string, info fs.FileInfo) error {
-	if (candidateName != "" || info != nil) && !validSimpleStagingCandidateName(candidateName) {
+// expected is nil only when candidateName is known absent.
+func (work *simplePublicationStaging) cleanup(ctx context.Context, candidateName string, expected *persistence.PublicationFileIdentity) error {
+	if (candidateName != "" || expected != nil) && !validSimpleStagingCandidateName(candidateName) {
 		return errors.New("invalid publication delivery cleanup candidate")
 	}
 	if err := work.verify(ctx); err != nil {
@@ -461,29 +534,36 @@ func (work *simplePublicationStaging) cleanup(ctx context.Context, candidateName
 		}
 		switch {
 		case entry.Name == publicationStagingWriterLock:
-		case entry.Name == candidateName && info != nil:
+		case entry.Name == candidateName && expected != nil:
 			candidateFound = true
 		default:
 			return errors.New("unexpected file in private publication staging")
 		}
 	}
-	if info != nil {
+	if expected != nil {
 		if !candidateFound {
 			return errors.New("expected publication candidate is no longer staged")
 		}
-		if err := cleanup.RemoveOwnedRegular(ctx, candidateName, work.dirID, info); err != nil {
+		info, digest, err := observeSimplePublicationCandidate(ctx, work.dir, candidateName)
+		if err != nil || !ordinaryFileMatches(info, digest, *expected) {
+			return errors.Join(err, errors.New("publication cleanup candidate version changed"))
+		}
+		if err := work.verify(ctx); err != nil {
+			return err
+		}
+		if err := cleanup.RemoveOwnedRegular(ctx, candidateName, info); err != nil {
 			return err
 		}
 	}
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	if err := cleanup.RemoveOwnedRegular(ctx, publicationStagingWriterLock, work.dirID, work.leaseInfo); err != nil {
+	if err := cleanup.RemoveOwnedRegular(ctx, publicationStagingWriterLock, work.leaseInfo); err != nil {
 		return err
 	}
 	// Windows finalizes the deletion only once the remaining handle closes.
 	// Mark the exact marker for deletion while leased, then close it before
-	// removing the identity-matched empty directory.
+	// removing the registered empty directory.
 	if err := work.lease.Close(); err != nil {
 		return err
 	}
@@ -492,7 +572,10 @@ func (work *simplePublicationStaging) cleanup(ctx context.Context, candidateName
 		return err
 	}
 	work.dir = nil
-	if err := parentCleanup.RemoveEmptyChildDir(ctx, work.locator.DirectoryName, work.parentID, work.dirID); err != nil {
+	if err := verifyPublicationParentChain(ctx, work.root, work.chain); err != nil {
+		return err
+	}
+	if err := parentCleanup.RemoveEmptyChildDir(ctx, work.locator.DirectoryName); err != nil {
 		return err
 	}
 	return syncPublicationDirectories(ctx, work.parent)
@@ -501,8 +584,12 @@ func (work *simplePublicationStaging) cleanup(ctx context.Context, candidateName
 // Closing is deliberately non-destructive; use it for an ambiguous install.
 func (work *simplePublicationStaging) close() error {
 	var err error
+	if work.inspection != nil && work.inspection.dir != nil {
+		err = work.inspection.dir.Close()
+		work.inspection.dir = nil
+	}
 	if work.lease != nil {
-		err = work.lease.Close()
+		err = errors.Join(err, work.lease.Close())
 		work.lease = nil
 	}
 	if work.dir != nil {

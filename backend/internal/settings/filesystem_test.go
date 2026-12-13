@@ -38,7 +38,7 @@ func TestPathsOverlapWhenExistingDirectoryHasDifferentCase(t *testing.T) {
 	}
 }
 
-func TestSourcePathsOverlapUsesReadOnlyContainmentAndIdentity(t *testing.T) {
+func TestSourcePathsOverlapUsesReadOnlyContainment(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
 	nestedManaged := filepath.Join(source, "managed", "absent")
@@ -58,6 +58,7 @@ func TestSourcePathsOverlapUsesReadOnlyContainmentAndIdentity(t *testing.T) {
 		{name: "managed absent beneath source", first: source, second: nestedManaged, want: true},
 		{name: "source beneath managed", first: nestedSource, second: source, want: true},
 		{name: "disjoint", first: source, second: filepath.Join(root, "other"), want: false},
+		{name: "shared string prefix is not containment", first: source, second: filepath.Join(root, "sources"), want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := settings.SourcePathsOverlap(test.first, test.second)
@@ -79,17 +80,6 @@ func TestSourcePathsOverlapAllowsDistinctCaseDirectories(t *testing.T) {
 			t.Skip("requires a case-sensitive filesystem")
 		}
 		t.Fatal(err)
-	}
-	upperInfo, err := os.Stat(upper)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lowerInfo, err := os.Stat(lower)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.SameFile(upperInfo, lowerInfo) {
-		t.Skip("requires a case-sensitive filesystem")
 	}
 	got, err := settings.SourcePathsOverlap(upper, lower)
 	if err != nil || got {

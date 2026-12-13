@@ -37,7 +37,7 @@ func TestRealPublicationStageValidatorCapturesCurrentAssetEvidence(t *testing.T)
 	input.DesiredTags = map[string][]string{"TITLE": {"Track"}, "ARTIST": {"Artist"}}
 	_, input.Tools, _ = pinnedToolFixture(t, true)
 
-	stage := filepath.Join(t.TempDir(), "stage.flac")
+	stage := filepath.Join(publicationValidationTempDir(t), "stage.flac")
 	if err := os.WriteFile(stage, []byte("staged payload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +66,38 @@ func TestRealPublicationStageValidatorCapturesCurrentAssetEvidence(t *testing.T)
 	}
 	if got.QualityPolicyVersion != publication.QualityPolicyVersion {
 		t.Fatalf("quality policy = %d", got.QualityPolicyVersion)
+	}
+}
+
+func publicationValidationTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestRealPublicationStageValidatorRejectsLinkedParent(t *testing.T) {
+	t.Parallel()
+	input := makeRewriteFixture(t).input
+	_, input.Tools, _ = pinnedToolFixture(t, true)
+	root := publicationValidationTempDir(t)
+	parent := filepath.Join(root, "actual")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "stage.flac"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "linked")
+	if err := os.Symlink(parent, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	validator := RealPublicationStageValidator{Tools: panicPublicationValidatorTools{}}
+	_, err := validator.Validate(t.Context(), filepath.Join(link, "stage.flac"), input)
+	if err == nil || !strings.Contains(err.Error(), "open publication stage") {
+		t.Fatalf("validation with linked parent: %v", err)
 	}
 }
 

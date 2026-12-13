@@ -4,7 +4,6 @@ package persistence_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -164,24 +164,24 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if err := os.MkdirAll(filepath.Dir(artifactPath), 0o755); err != nil {
 		t.Fatalf("create staged artifact directory: %v", err)
 	}
-	if err := os.WriteFile(artifactPath, []byte("staged analysis copy"), 0o600); err != nil {
+	if err := os.WriteFile(artifactPath, []byte("audio"), 0o600); err != nil {
 		t.Fatalf("write staged analysis copy: %v", err)
 	}
 	staged, err := os.Open(artifactPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	witness, err := sourcefs.ReadStagedFileWitness(staged)
+	info, err := staged.Stat()
 	_ = staged.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload, err := json.Marshal(witness)
-	if err != nil {
-		t.Fatal(err)
+	version, ok := fileversion.Observe(info)
+	if !ok {
+		t.Fatal("missing staged test file version")
 	}
-	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_artifact SET file_witness=?::jsonb WHERE id=?`,
-		string(payload), artifactID); err != nil {
+	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_artifact SET state='ready',staged_size_bytes=?,staged_mtime=? WHERE id=?`,
+		version.SizeBytes, version.MTime, artifactID); err != nil {
 		t.Fatal(err)
 	}
 	insertStagedAnalysisArtifact(t, ctx, database, unreadableID, first.ID, first.Attempt, *first.RiverJobID, "", 9, mtime)
@@ -237,11 +237,15 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if err := os.Rename(artifactPath, artifactPath+".original"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(artifactPath, []byte("staged analysis copy"), 0o600); err != nil {
+	if err := os.WriteFile(artifactPath, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed := version.MTime.Add(2 * time.Second)
+	if err := os.Chtimes(artifactPath, changed, changed); err != nil {
 		t.Fatal(err)
 	}
 	if err := roots.Delete(ctx, root.ID, root.ConfiguredPath, 2); !errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) {
-		t.Fatalf("delete root with an unowned same-content replica: %v", err)
+		t.Fatalf("delete root with a different staged version: %v", err)
 	}
 	if _, err := os.Stat(artifactPath); err != nil {
 		t.Fatalf("root deletion removed the unowned replica: %v", err)

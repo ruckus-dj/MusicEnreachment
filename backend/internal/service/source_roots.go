@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -96,7 +97,7 @@ type SourceRoots struct {
 }
 
 type sourceArtifactRootCleaner interface {
-	RemoveRegisteredWitness(context.Context, string, string, *sourcefs.StagedFileWitness) (sourcefs.CleanupOutcome, error)
+	RemoveRegisteredVersion(context.Context, string, string, fileversion.Stamp) (sourcefs.CleanupOutcome, error)
 }
 
 func NewSourceRoots(repository SourceRootRepository, managedPaths ManagedPathsReader) *SourceRoots {
@@ -227,7 +228,7 @@ func (s *SourceRoots) Delete(ctx context.Context, id uuid.UUID, confirmedPath st
 			return fmt.Errorf("work directory is unavailable for staged artifact cleanup")
 		}
 		for _, artifact := range artifacts {
-			if _, err := s.cleaner.RemoveRegisteredWitness(ctx, workRoot, artifact.RelativeOutputPath, artifact.FileWitness); err != nil {
+			if _, err := s.cleaner.RemoveRegisteredVersion(ctx, workRoot, artifact.RelativeOutputPath, artifact.StagedVersion()); err != nil {
 				return fmt.Errorf("remove registered staged analysis artifact %s: %w", artifact.ID, err)
 			}
 		}

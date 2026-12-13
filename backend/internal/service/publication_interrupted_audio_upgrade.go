@@ -170,7 +170,7 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 	if commands.QuiescenceUnknown() {
 		return false, errors.New("publication command quiescence is unknown")
 	}
-	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
+	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 		return false, err
 	}
 	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
@@ -184,7 +184,7 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 	if err != nil || !replaceAllowed {
 		return false, errors.Join(err, errors.New("audio-upgrade namespace authority changed during interruption recovery"))
 	}
-	finalInfo, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before)
+	finalInfo, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest)
 	if err != nil {
 		return false, err
 	}
@@ -212,7 +212,7 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 			}
 			result.ObsoleteOutputCleanup = cleanup
 		}
-		if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
+		if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 			return false, err
 		}
 	}

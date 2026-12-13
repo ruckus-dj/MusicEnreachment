@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -349,16 +350,12 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 		// Every step reader has been joined by the loop below. Close the shared
 		// input before its staged copy is retired, and keep both inside this
 		// group's limiter permit so no sibling release races the removal.
-		var identity os.FileInfo
-		if input.ArtifactID != nil {
-			identity, _ = input.File.Stat(context.WithoutCancel(ctx))
-		}
 		if closeErr := input.Close(); closeErr != nil {
 			slog.WarnContext(ctx, "close prepared source analysis input", "work_id", workID, "operation_id", operation.ID, "reason", classifyBackgroundError(closeErr))
 			return
 		}
 		if input.ArtifactID != nil {
-			worker.retireStagedArtifact(ctx, fence, *input.ArtifactID, identity)
+			worker.retireStagedArtifact(ctx, fence, *input.ArtifactID, input.ArtifactVersion)
 		}
 	}()
 	steps := make([]persistence.SourceStepName, 0, len(ordered))
@@ -502,7 +499,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 // after all of its readers have finished. In-place work owns no copy and stays
 // untouched. Removal is fenced by the repository and best-effort here: a failed
 // or unavailable retirement is logged and never changes the analysis outcome.
-func (worker *SourceAnalysisWorker) retireStagedArtifact(ctx context.Context, fence persistence.SourceAnalysisArtifactFence, artifactID uuid.UUID, identity os.FileInfo) {
+func (worker *SourceAnalysisWorker) retireStagedArtifact(ctx context.Context, fence persistence.SourceAnalysisArtifactFence, artifactID uuid.UUID, version fileversion.Stamp) {
 	retirer, ok := any(worker.repository).(sourceAnalysisArtifactRetirer)
 	if !ok {
 		return
@@ -515,10 +512,11 @@ func (worker *SourceAnalysisWorker) retireStagedArtifact(ctx context.Context, fe
 	err := retirer.RetireSourceAnalysisWorkArtifact(retireCtx, fence.WorkID,
 		persistence.SourceAnalysisOperationDelivery{Attempt: fence.OperationAttempt, JobID: fence.JobID}, fence.OperationID,
 		func(workDirectory string, artifact persistence.SourceAnalysisArtifact) error {
-			if artifact.ID != artifactID || identity == nil {
-				return errors.New("staged audio identity could not be verified")
+			recorded := artifact.StagedVersion()
+			if artifact.ID != artifactID || !fileversion.Same(version.SizeBytes, version.MTime, recorded.SizeBytes, recorded.MTime) {
+				return errors.New("staged audio version could not be verified")
 			}
-			_, removeErr := cleaner.RemoveRegisteredMatching(retireCtx, workDirectory, artifact.RelativeOutputPath, identity)
+			_, removeErr := cleaner.RemoveRegisteredVersion(retireCtx, workDirectory, artifact.RelativeOutputPath, recorded)
 			return removeErr
 		})
 	if err != nil {

@@ -225,43 +225,58 @@ func mustReadFile(t *testing.T, path string) []byte {
 	return data
 }
 
-func TestWriteFlacTagsPreservingArtworkRejectsReplacedIdenticalFile(t *testing.T) {
+func TestWriteFlacTagsPreservingArtworkChecksPathVersionAndBytes(t *testing.T) {
 	fixture, err := os.ReadFile(filepath.Join("testdata", "eg.flac"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	fixture = removeFlacTestPictures(fixture)
-	path := writeMetadataFixture(t, ".flac", fixture)
-	before, err := SnapshotFlacArtwork(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	replacement := path + ".replacement"
-	if err := os.WriteFile(replacement, fixture, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	oldPath := path + ".old"
-	if err := os.Rename(path, oldPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(replacement, path); err != nil {
-		t.Fatal(err)
-	}
-	baseline, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = WriteFlacTagsPreservingArtwork(context.Background(), path, map[string][]string{taglib.Title: {"must not write"}}, before)
-	if err == nil || !strings.Contains(err.Error(), "FLAC changed since artwork snapshot") {
-		t.Fatalf("write did not reject replacement by identity: %v", err)
-	}
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(after, baseline) {
-		t.Fatal("rejected replacement file was modified")
+	original := addFlacTestComment(fixture, "TITLE=original")
+	for _, test := range []struct {
+		name        string
+		replacement []byte
+		wantWrite   bool
+	}{
+		{name: "same version and bytes", replacement: original, wantWrite: true},
+		{name: "same version but changed tags", replacement: addFlacTestComment(fixture, "TITLE=modified")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := writeMetadataFixture(t, ".flac", original)
+			before, err := SnapshotFlacArtwork(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement := path + ".replacement"
+			if err := os.WriteFile(replacement, test.replacement, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(replacement, before.version.MTime, before.version.MTime); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path, path+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(replacement, path); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil || !before.version.Matches(info) {
+				t.Fatalf("replacement does not preserve version: %v", err)
+			}
+			_, err = WriteFlacTagsPreservingArtwork(t.Context(), path, map[string][]string{taglib.Title: {"requested"}}, before)
+			if test.wantWrite {
+				if err != nil {
+					t.Fatalf("write rejected matching bytes and version: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "FLAC changed since artwork snapshot") {
+				t.Fatalf("write did not reject differing bytes: %v", err)
+			}
+			if !bytes.Equal(mustReadFile(t, path), test.replacement) {
+				t.Fatal("rejected replacement file was modified")
+			}
+		})
 	}
 }
 

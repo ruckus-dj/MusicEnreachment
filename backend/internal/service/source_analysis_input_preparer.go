@@ -29,8 +29,7 @@ type sourceAnalysisInputRepository interface {
 
 type sourceAnalysisArtifactRepository interface {
 	Acquire(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence) (*persistence.SourceAnalysisArtifact, error)
-	RecordFileWitness(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, sourcefs.StagedFileWitness) error
-	MarkReady(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, int64) (*persistence.SourceAnalysisArtifact, error)
+	MarkReady(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, fileversion.Stamp) (*persistence.SourceAnalysisArtifact, error)
 	ForgetUncreated(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence) error
 }
 
@@ -45,14 +44,15 @@ type sourceAnalysisOutputDirectoryReader interface {
 	GetWorkDirectory(context.Context) (string, bool, error)
 }
 
-// SourceAnalysisPreparedInput pins one source identity and, in staged mode, its
+// SourceAnalysisPreparedInput pins one source file and, in staged mode, its
 // completed owned copy. Close releases handles; artifact cleanup is separate.
 type SourceAnalysisPreparedInput struct {
-	File       sourcefs.RegularFile
-	ServerPath string
-	ArtifactID *uuid.UUID
-	validate   func(context.Context) error
-	close      func() error
+	File            sourcefs.RegularFile
+	ServerPath      string
+	ArtifactID      *uuid.UUID
+	ArtifactVersion fileversion.Stamp
+	validate        func(context.Context) error
+	close           func() error
 }
 
 type SourceAnalysisInputPreparing interface {
@@ -134,40 +134,15 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 			_ = pinnedRoot.Close()
 			return nil, fmt.Errorf("open pinned inventory file: %w", openErr)
 		}
-		info, statErr := file.Stat(ctx)
-		if statErr != nil {
-			_ = file.Close()
-			_ = pinnedRoot.Close()
-			return nil, fmt.Errorf("stat source analysis input: %w", statErr)
-		}
-		if sourceIdentityMismatch(info, work.SizeBytes, work.Mtime) {
-			_ = file.Close()
-			_ = pinnedRoot.Close()
-			return nil, ErrSourceAnalysisInputChanged
-		}
-		if info == nil || !info.Mode().IsRegular() {
-			_ = file.Close()
-			_ = pinnedRoot.Close()
-			return nil, fmt.Errorf("source analysis input is not a regular file")
-		}
 		input := &SourceAnalysisPreparedInput{File: file, ServerPath: filepath.Join(work.InventoryPath, filepath.FromSlash(work.RelativePath))}
 		input.validate = func(ctx context.Context) error {
-			current, err := file.Stat(ctx)
-			if err != nil {
-				return err
-			}
-			if sourceIdentityMismatch(current, work.SizeBytes, work.Mtime) {
-				return ErrSourceAnalysisInputChanged
-			}
-			if current == nil || !current.Mode().IsRegular() {
-				return fmt.Errorf("source analysis input is not a regular file")
-			}
-			if err := verifySourceNamespace(ctx, preparer.sourceOpen, pinnedRoot, work.InventoryPath); err != nil {
-				return err
-			}
-			return verifySourceFileNamespace(ctx, pinnedRoot, work.RelativePath, current)
+			return preparer.verifySourceFileVersion(ctx, work, file)
 		}
 		input.close = func() error { return errors.Join(file.Close(), pinnedRoot.Close()) }
+		if err := input.Validate(ctx); err != nil {
+			_ = input.Close()
+			return nil, err
+		}
 		return input, nil
 	}
 	if mode != "staged" {
@@ -221,7 +196,8 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		return closeErr
 	}
 	currentDir := outputRoot
-	for _, part := range []string{"analysis", "staging", root.ID.String(), work.ID.String()} {
+	outputComponents := []string{"analysis", "staging", root.ID.String(), work.ID.String()}
+	for _, part := range outputComponents {
 		next, openErr := currentDir.OpenOrCreateDir(ctx, part)
 		if openErr != nil {
 			_ = closeDirs()
@@ -230,7 +206,8 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		ownedDirs = append(ownedDirs, next)
 		currentDir = next
 	}
-	outputFile, err := currentDir.CreateExclusive(ctx, filepath.Base(filepath.FromSlash(artifact.RelativeOutputPath)))
+	leaf := filepath.Base(filepath.FromSlash(artifact.RelativeOutputPath))
+	outputFile, err := currentDir.CreateExclusive(ctx, leaf)
 	if err != nil {
 		_ = closeDirs()
 		createErr := fmt.Errorf("create staged output file exclusively: %w", err)
@@ -242,7 +219,6 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		// we cannot prove the path is absent, so preserve its ownership row.
 		return nil, createErr
 	}
-	created := true
 	var sourceRoot sourcefs.Directory
 	var sourceFile sourcefs.RegularFile
 	closeEverything := func() error {
@@ -261,24 +237,38 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		}
 		return closeErr
 	}
-	failCreated := func(primary error) (*SourceAnalysisPreparedInput, error) {
-		if created {
-			_ = closeEverything()
+	verifyOutputDirectories := func(ctx context.Context) error {
+		if err := outputRoot.Verify(ctx); err != nil {
+			return err
 		}
-		return nil, primary
+		for i, part := range outputComponents {
+			if err := ownedDirs[i].VerifyChild(ctx, part); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	var witness sourcefs.StagedFileWitness
-	err = outputFile.BorrowRead(ctx, func(file *os.File) error {
-		var readErr error
-		witness, readErr = sourcefs.ReadStagedFileWitness(file)
-		return readErr
-	})
-	if err == nil {
-		if err := preparer.artifacts.RecordFileWitness(ctx, artifactID, fence, witness); err != nil {
-			return failCreated(fmt.Errorf("record exclusively created staged file: %w", err))
+	readyAttempted := false
+	failCreated := func(primary error) (*SourceAnalysisPreparedInput, error) {
+		// Only the live exclusive creator can clean up before a staged version
+		// is committed. A failed ready transaction may have committed; let the
+		// registry reconcile it instead of removing a potentially ready copy.
+		if !readyAttempted {
+			if cleanup, ok := currentDir.(sourcefs.OutputCleanup); ok {
+				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				configuredPath, configured, settingsErr := preparer.settings.GetWorkDirectory(cleanCtx)
+				if info, err := outputFile.Stat(cleanCtx); err == nil && settingsErr == nil && configured && configuredPath == outputPath {
+					version, observed := fileversion.Observe(info)
+					if observed && verifyOutputFileNamespace(cleanCtx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, version) == nil {
+						if err := cleanup.RemoveOwnedRegular(cleanCtx, leaf, info); err != nil {
+							primary = errors.Join(primary, fmt.Errorf("remove exclusively created staged file: %w", err))
+						}
+					}
+				}
+			}
 		}
-	} else if !errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
-		return failCreated(fmt.Errorf("identify exclusively created staged file: %w", err))
+		return nil, errors.Join(primary, closeEverything())
 	}
 
 	sourceRoot, err = preparer.sourceOpen.OpenRoot(ctx, work.InventoryPath)
@@ -289,40 +279,18 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	if err != nil {
 		return failCreated(fmt.Errorf("open pinned inventory file: %w", err))
 	}
-	before, err := sourceFile.Stat(ctx)
-	if err != nil {
-		return failCreated(fmt.Errorf("stat source before copy: %w", err))
-	}
-	if sourceIdentityMismatch(before, work.SizeBytes, work.Mtime) {
-		return failCreated(ErrSourceAnalysisInputChanged)
-	}
-	if before == nil || !before.Mode().IsRegular() {
-		return failCreated(fmt.Errorf("source analysis input is not a regular file"))
-	}
-	if err := verifySourceNamespace(ctx, preparer.sourceOpen, sourceRoot, work.InventoryPath); err != nil {
+	if err := preparer.verifySourceFileVersion(ctx, work, sourceFile); err != nil {
 		return failCreated(fmt.Errorf("verify inventory namespace before copy: %w", err))
 	}
 	copied, err := copySourceOnce(ctx, sourceFile, outputFile, work.SizeBytes)
 	if err != nil {
-		if ctx.Err() == nil {
-			if current, statErr := sourceFile.Stat(ctx); statErr == nil && sourceIdentityMismatch(current, work.SizeBytes, work.Mtime) {
-				err = errors.Join(err, ErrSourceAnalysisInputChanged)
-			}
+		if ctx.Err() == nil && errors.Is(preparer.verifySourceFileVersion(ctx, work, sourceFile), ErrSourceAnalysisInputChanged) {
+			err = errors.Join(err, ErrSourceAnalysisInputChanged)
 		}
 		return failCreated(fmt.Errorf("copy source into staged artifact: %w", err))
 	}
 	if err := outputFile.Sync(ctx); err != nil {
 		return failCreated(fmt.Errorf("sync staged source artifact: %w", err))
-	}
-	after, err := sourceFile.Stat(ctx)
-	if err != nil {
-		return failCreated(fmt.Errorf("stat source after copy: %w", err))
-	}
-	if sourceIdentityMismatch(after, work.SizeBytes, work.Mtime) {
-		return failCreated(ErrSourceAnalysisInputChanged)
-	}
-	if after == nil || !after.Mode().IsRegular() {
-		return failCreated(fmt.Errorf("source analysis input is not a regular file"))
 	}
 	if copied != work.SizeBytes {
 		return failCreated(fmt.Errorf("staged source copy has an unexpected size"))
@@ -331,86 +299,54 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	if err != nil {
 		return failCreated(fmt.Errorf("stat staged source artifact: %w", err))
 	}
-	if destinationInfo == nil || !destinationInfo.Mode().IsRegular() || destinationInfo.Size() != work.SizeBytes {
+	staged, observed := fileversion.Observe(destinationInfo)
+	if !observed || staged.SizeBytes != copied {
 		return failCreated(fmt.Errorf("staged source artifact has an unexpected size or type"))
 	}
-	destinationMtime := fileversion.NormalizeMTime(destinationInfo.ModTime())
-	if destinationMtime.IsZero() {
-		return failCreated(fmt.Errorf("staged source artifact version is unavailable"))
-	}
-	if err := verifySourceNamespace(ctx, preparer.sourceOpen, sourceRoot, work.InventoryPath); err != nil {
+	if err := preparer.verifySourceFileVersion(ctx, work, sourceFile); err != nil {
 		return failCreated(fmt.Errorf("verify inventory namespace after copy: %w", err))
-	}
-	if err := verifySourceFileNamespace(ctx, sourceRoot, work.RelativePath, after); err != nil {
-		return failCreated(fmt.Errorf("verify inventory file namespace after copy: %w", err))
-	}
-	if err := outputRoot.Verify(ctx); err != nil {
-		return failCreated(fmt.Errorf("verify managed output namespace after copy: %w", err))
 	}
 	currentOutput, hasOutput, err := preparer.settings.GetWorkDirectory(ctx)
 	if err != nil {
 		return failCreated(fmt.Errorf("re-read managed output directory: %w", err))
 	}
-	if hasOutput && currentOutput != "" {
-		currentNamespace, openErr := preparer.outputOpen.OpenRoot(ctx, currentOutput)
-		if openErr != nil {
-			return failCreated(fmt.Errorf("verify current managed output path: %w", openErr))
-		}
-		_ = currentNamespace.Close()
-	}
 	if !hasOutput || currentOutput != outputPath {
 		return failCreated(fmt.Errorf("managed output directory changed during staged copy"))
 	}
-	if err := verifyOutputNamespace(ctx, preparer.outputOpen, outputRoot, outputPath); err != nil {
+	if err := verifyOutputDirectories(ctx); err != nil {
 		return failCreated(fmt.Errorf("verify managed output path after copy: %w", err))
 	}
-	if err := verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, destinationInfo); err != nil {
+	if err := verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, staged); err != nil {
 		return failCreated(fmt.Errorf("verify staged artifact namespace after copy: %w", err))
 	}
-	readyArtifact, err := preparer.artifacts.MarkReady(ctx, artifactID, fence, copied)
+	readyAttempted = true
+	readyArtifact, err := preparer.artifacts.MarkReady(ctx, artifactID, fence, staged)
 	if err != nil {
 		return failCreated(fmt.Errorf("mark staged source artifact ready: %w", err))
 	}
 	if readyArtifact == nil || readyArtifact.ID != artifactID || readyArtifact.WorkID != work.ID || readyArtifact.State != persistence.SourceAnalysisArtifactReady ||
 		readyArtifact.RelativeOutputPath != artifact.RelativeOutputPath ||
+		!readyArtifact.StagedVersion().Matches(destinationInfo) ||
 		!fileversion.Same(readyArtifact.SourceSizeBytes, readyArtifact.SourceMtime, work.SizeBytes, work.Mtime) ||
 		readyArtifact.OwnerOperationID != fence.OperationID || readyArtifact.OwnerOperationAttempt != fence.OperationAttempt || readyArtifact.OwnerJobID != fence.JobID {
 		return failCreated(fmt.Errorf("mark staged source artifact ready returned an invalid owner"))
 	}
-	created = false
-	input := &SourceAnalysisPreparedInput{File: outputReadAdapter{OutputFile: outputFile}, ServerPath: filepath.Join(outputPath, filepath.FromSlash(artifact.RelativeOutputPath)), ArtifactID: &artifactID, close: closeEverything}
+	input := &SourceAnalysisPreparedInput{File: outputReadAdapter{OutputFile: outputFile}, ServerPath: filepath.Join(outputPath, filepath.FromSlash(artifact.RelativeOutputPath)), ArtifactID: &artifactID, ArtifactVersion: staged, close: closeEverything}
 	input.validate = func(ctx context.Context) error {
-		current, err := sourceFile.Stat(ctx)
-		if err != nil {
-			return err
-		}
-		if sourceIdentityMismatch(current, work.SizeBytes, work.Mtime) {
-			return ErrSourceAnalysisInputChanged
-		}
-		if current == nil || !current.Mode().IsRegular() {
-			return fmt.Errorf("source analysis input is not a regular file")
-		}
-		if err := verifySourceNamespace(ctx, preparer.sourceOpen, sourceRoot, work.InventoryPath); err != nil {
-			return err
-		}
-		if err := verifySourceFileNamespace(ctx, sourceRoot, work.RelativePath, current); err != nil {
+		if err := preparer.verifySourceFileVersion(ctx, work, sourceFile); err != nil {
 			return err
 		}
 		outputInfo, err := outputFile.Stat(ctx)
 		if err != nil {
 			return err
 		}
-		if sourceIdentityMismatch(outputInfo, work.SizeBytes, destinationMtime) ||
-			!outputInfo.Mode().IsRegular() || !os.SameFile(destinationInfo, outputInfo) {
+		if !staged.Matches(outputInfo) {
 			return fmt.Errorf("staged source artifact changed")
 		}
-		if err := outputRoot.Verify(ctx); err != nil {
+		if err := verifyOutputDirectories(ctx); err != nil {
 			return err
 		}
-		if err := verifyOutputNamespace(ctx, preparer.outputOpen, outputRoot, outputPath); err != nil {
-			return err
-		}
-		return verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, destinationInfo)
+		return verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, staged)
 	}
 	return input, nil
 }
@@ -439,7 +375,7 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 	root *persistence.SourceRoot,
 	outputPath string,
 ) (*SourceAnalysisPreparedInput, bool, error) {
-	if err := preparer.validateRetainedSource(ctx, work); err != nil {
+	if err := preparer.verifyCurrentSourceVersion(ctx, work); err != nil {
 		return nil, false, fmt.Errorf("prepare source analysis input: validate retained artifact source: %w", err)
 	}
 	binding, err := repository.GetBinding(ctx, work.ID)
@@ -479,7 +415,8 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 		!fileversion.Same(bound.SourceSizeBytes, bound.SourceMtime, work.SizeBytes, work.Mtime) {
 		return nil, false, fmt.Errorf("prepare source analysis input: retained artifact identity does not match current work")
 	}
-	if bound.FileWitness == nil || !bound.FileWitness.Valid() {
+	staged := bound.StagedVersion()
+	if !staged.Valid() || staged.SizeBytes != work.SizeBytes {
 		return preparer.invalidateMissingRetained(ctx, repository, artifact.ID, fence)
 	}
 
@@ -504,86 +441,46 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 		_ = pinnedRoot.Close()
 		return nil, false, fmt.Errorf("stat retained staged artifact: %w", err)
 	}
-	if info == nil || !info.Mode().IsRegular() || info.Size() != work.SizeBytes {
+	if !staged.Matches(info) {
 		_ = file.Close()
 		_ = pinnedRoot.Close()
 		return preparer.invalidateMissingRetained(ctx, repository, artifact.ID, fence)
 	}
-	stagedMtime := fileversion.NormalizeMTime(info.ModTime())
-	if stagedMtime.IsZero() {
+	if err := verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, bound.RelativeOutputPath, staged); err != nil {
 		_ = file.Close()
 		_ = pinnedRoot.Close()
-		return nil, false, fmt.Errorf("retained staged artifact version is unavailable")
-	}
-	if err := file.Borrow(ctx, func(opened *os.File) error {
-		actual, err := sourcefs.ReadStagedFileWitness(opened)
-		if err == nil && actual != *bound.FileWitness {
-			return sourcefs.ErrRegisteredArtifactChanged
-		}
-		return err
-	}); err != nil {
-		_ = file.Close()
-		_ = pinnedRoot.Close()
-		if errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) || errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
-			return preparer.invalidateMissingRetained(ctx, repository, artifact.ID, fence)
-		}
-		return nil, false, fmt.Errorf("verify retained staged artifact identity: %w", err)
-	}
-	if err := verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, bound.RelativeOutputPath, info); err != nil {
-		_ = file.Close()
-		_ = pinnedRoot.Close()
-		if isMissingSourceAnalysisArtifact(err) {
+		if isMissingSourceAnalysisArtifact(err) || errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) {
 			return preparer.invalidateMissingRetained(ctx, repository, artifact.ID, fence)
 		}
 		return nil, false, fmt.Errorf("verify retained artifact namespace: %w", err)
 	}
 	input := &SourceAnalysisPreparedInput{
 		File: file, ServerPath: filepath.Join(outputPath, filepath.FromSlash(bound.RelativeOutputPath)),
-		ArtifactID: &bound.ID,
-		close:      func() error { return errors.Join(file.Close(), pinnedRoot.Close()) },
+		ArtifactID: &bound.ID, ArtifactVersion: staged,
+		close: func() error { return errors.Join(file.Close(), pinnedRoot.Close()) },
 	}
 	input.validate = func(ctx context.Context) error {
-		if err := preparer.validateRetainedSource(ctx, work); err != nil {
+		if err := preparer.verifyCurrentSourceVersion(ctx, work); err != nil {
 			return err
 		}
 		current, err := file.Stat(ctx)
 		if err != nil {
 			return err
 		}
-		if sourceIdentityMismatch(current, work.SizeBytes, stagedMtime) ||
-			!current.Mode().IsRegular() || !os.SameFile(info, current) {
+		if !staged.Matches(current) {
 			return fmt.Errorf("retained staged artifact changed")
 		}
-		return verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, bound.RelativeOutputPath, info)
+		return verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, bound.RelativeOutputPath, staged)
 	}
 	return input, true, nil
 }
 
-func (preparer *SourceAnalysisInputPreparer) validateRetainedSource(ctx context.Context, work *persistence.SourceAnalysisWork) error {
-	pinnedRoot, err := preparer.sourceOpen.OpenRoot(ctx, work.InventoryPath)
-	if err != nil {
-		return fmt.Errorf("open pinned inventory root: %w", err)
-	}
-	defer func() { _ = pinnedRoot.Close() }()
-	file, err := sourcefs.OpenRegularAt(ctx, pinnedRoot, work.RelativePath)
-	if err != nil {
-		return fmt.Errorf("open pinned inventory file: %w", err)
-	}
-	defer func() { _ = file.Close() }()
-	info, err := file.Stat(ctx)
+func (preparer *SourceAnalysisInputPreparer) verifyCurrentSourceVersion(ctx context.Context, work *persistence.SourceAnalysisWork) error {
+	info, err := statRegularInCurrentNamespace(ctx, preparer.sourceOpen, work.InventoryPath, work.RelativePath)
 	if err != nil {
 		return fmt.Errorf("stat source analysis input: %w", err)
 	}
-	if sourceIdentityMismatch(info, work.SizeBytes, work.Mtime) {
-		return ErrSourceAnalysisInputChanged
-	}
-	if info == nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("source analysis input is not a regular file")
-	}
-	if err := verifySourceNamespace(ctx, preparer.sourceOpen, pinnedRoot, work.InventoryPath); err != nil {
-		return err
-	}
-	return verifySourceFileNamespace(ctx, pinnedRoot, work.RelativePath, info)
+	return checkSourceAnalysisVersion(work, info)
 }
 
 func (preparer *SourceAnalysisInputPreparer) invalidateMissingRetained(
@@ -663,96 +560,49 @@ func copySourceOnce(ctx context.Context, source sourcefs.RegularFile, destinatio
 	return total, err
 }
 
-func sourceIdentityMismatch(info os.FileInfo, size int64, mtime time.Time) bool {
-	return info == nil || !fileversion.Same(info.Size(), info.ModTime(), size, mtime)
+func (preparer *SourceAnalysisInputPreparer) verifySourceFileVersion(ctx context.Context, work *persistence.SourceAnalysisWork, held sourcefs.RegularFile) error {
+	info, err := held.Stat(ctx)
+	if err != nil {
+		return err
+	}
+	if err := checkSourceAnalysisVersion(work, info); err != nil {
+		return err
+	}
+	return preparer.verifyCurrentSourceVersion(ctx, work)
 }
 
-func verifySourceNamespace(ctx context.Context, opener sourcefs.Opener, pinned sourcefs.Directory, path string) error {
-	if err := ctx.Err(); err != nil {
-		return err
+func checkSourceAnalysisVersion(work *persistence.SourceAnalysisWork, info fs.FileInfo) error {
+	if info == nil || !info.Mode().IsRegular() {
+		return sourcefs.ErrNotRegular
 	}
-	pinnedInfo, err := pinned.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	fresh, err := opener.OpenRoot(ctx, path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = fresh.Close() }()
-	freshInfo, err := fresh.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(pinnedInfo, freshInfo) {
-		return fmt.Errorf("inventory root namespace changed")
-	}
-	return nil
-}
-
-func verifySourceFileNamespace(ctx context.Context, root sourcefs.Directory, relativePath string, expected os.FileInfo) error {
-	current, err := sourcefs.OpenRegularAt(ctx, root, relativePath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = current.Close() }()
-	currentInfo, err := current.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if sourceIdentityMismatch(currentInfo, expected.Size(), expected.ModTime()) {
+	expected := fileversion.Stamp{SizeBytes: work.SizeBytes, MTime: work.Mtime}
+	if !expected.Matches(info) {
 		return ErrSourceAnalysisInputChanged
 	}
-	if !os.SameFile(expected, currentInfo) {
-		return fmt.Errorf("inventory file namespace changed")
-	}
 	return nil
 }
 
-func verifyOutputFileNamespace(ctx context.Context, opener sourcefs.Opener, rootPath, relativePath string, expected os.FileInfo) error {
+func statRegularInCurrentNamespace(ctx context.Context, opener sourcefs.Opener, rootPath, relativePath string) (fs.FileInfo, error) {
 	root, err := opener.OpenRoot(ctx, rootPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = root.Close() }()
 	current, err := sourcefs.OpenRegularAt(ctx, root, relativePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = current.Close() }()
-	currentInfo, err := current.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if sourceIdentityMismatch(currentInfo, expected.Size(), expected.ModTime()) ||
-		!currentInfo.Mode().IsRegular() || !os.SameFile(expected, currentInfo) {
-		return fmt.Errorf("staged artifact namespace changed")
-	}
-	return nil
+	return current.Stat(ctx)
 }
 
-func verifyOutputNamespace(ctx context.Context, opener sourcefs.OutputOpener, pinned sourcefs.OutputDirectory, path string) error {
-	fresh, err := opener.OpenRoot(ctx, path)
+func verifyOutputFileNamespace(ctx context.Context, opener sourcefs.Opener, rootPath, relativePath string, expected fileversion.Stamp) error {
+	info, err := statRegularInCurrentNamespace(ctx, opener, rootPath, relativePath)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = fresh.Close() }()
-	pinnedInfo, err := pinned.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if err := pinned.Verify(ctx); err != nil {
-		return err
-	}
-	if err := fresh.Verify(ctx); err != nil {
-		return err
-	}
-	freshInfo, err := fresh.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(pinnedInfo, freshInfo) {
-		return fmt.Errorf("managed output namespace changed")
+	if !expected.Matches(info) {
+		return sourcefs.ErrRegisteredArtifactChanged
 	}
 	return nil
 }

@@ -28,11 +28,6 @@ func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
 	if !ok {
 		t.Fatal("native output directory does not implement OutputCleanup")
 	}
-	parentID, err := root.Identity(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	ownedFile, err := root.CreateExclusive(ctx, "owned")
 	if err != nil {
 		t.Fatal(err)
@@ -44,11 +39,11 @@ func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := cleanup.RemoveOwnedRegular(ctx, "owned", owned); err != nil {
+		t.Fatalf("remove owned file: %v", err)
+	}
 	if err := ownedFile.Close(); err != nil {
 		t.Fatal(err)
-	}
-	if err := cleanup.RemoveOwnedRegular(ctx, "owned", parentID, owned); err != nil {
-		t.Fatalf("remove owned file: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(path, "owned")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("owned file remains: %v", err)
@@ -74,7 +69,7 @@ func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
 	if err := os.Rename(filepath.Join(path, "replacement"), filepath.Join(path, "foreign")); err != nil {
 		t.Fatal(err)
 	}
-	if err := cleanup.RemoveOwnedRegular(ctx, "foreign", parentID, foreign); err == nil {
+	if err := cleanup.RemoveOwnedRegular(ctx, "foreign", foreign); !errors.Is(err, ErrRegisteredArtifactChanged) {
 		t.Fatal("removed substituted file")
 	}
 	if _, err := os.Stat(filepath.Join(path, "foreign")); err != nil {
@@ -97,7 +92,7 @@ func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
 	if err := os.Chtimes(changedPath, mtime, mtime); err != nil {
 		t.Fatal(err)
 	}
-	if err := cleanup.RemoveOwnedRegular(ctx, "changed", parentID, changed); err == nil {
+	if err := cleanup.RemoveOwnedRegular(ctx, "changed", changed); !errors.Is(err, ErrRegisteredArtifactChanged) {
 		t.Fatal("removed a file modified in place after its snapshot")
 	}
 	if _, err := os.Stat(changedPath); err != nil {
@@ -108,7 +103,7 @@ func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(path, "link-target"), filepath.Join(path, "link")); err == nil {
-		if err := cleanup.RemoveEmptyChildDir(ctx, "link", parentID, DirectoryIdentity{}); err == nil {
+		if err := cleanup.RemoveEmptyChildDir(ctx, "link"); err == nil {
 			t.Fatal("removed symlink as a child directory")
 		}
 		if _, err := os.Stat(filepath.Join(path, "link-target")); err != nil {
@@ -120,14 +115,10 @@ func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	childID, err := child.Identity(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := child.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := cleanup.RemoveEmptyChildDir(ctx, "empty", parentID, childID); err != nil {
+	if err := cleanup.RemoveEmptyChildDir(ctx, "empty"); err != nil {
 		t.Fatalf("remove empty child: %v", err)
 	}
 	if err := os.Mkdir(filepath.Join(path, "nonempty"), 0o700); err != nil {
@@ -136,16 +127,7 @@ func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(path, "nonempty", "keep"), []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	child, err = root.OpenOrCreateDir(ctx, "nonempty")
-	if err != nil {
-		t.Fatal(err)
-	}
-	identity, err := child.Identity(ctx)
-	_ = child.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cleanup.RemoveEmptyChildDir(ctx, "nonempty", parentID, identity); err == nil {
+	if err := cleanup.RemoveEmptyChildDir(ctx, "nonempty"); err == nil {
 		t.Fatal("removed non-empty directory")
 	}
 	if _, err := os.Stat(filepath.Join(path, "nonempty", "keep")); err != nil {

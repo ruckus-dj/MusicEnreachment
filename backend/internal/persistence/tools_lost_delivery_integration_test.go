@@ -38,7 +38,10 @@ func TestLostRunningMoveWaitsForBorrowerAndRetainsIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldJob := job.Job.ID
-	destination := t.TempDir()
+	destination, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	intent, err := json.Marshal(map[string]any{"schema_version": 1, "old_root": filepath.Join(t.TempDir(), "unavailable"), "new_root": destination})
 	if err != nil {
 		t.Fatal(err)

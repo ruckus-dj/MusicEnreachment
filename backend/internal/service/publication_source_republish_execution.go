@@ -190,7 +190,7 @@ func completeUnchangedSourceRepublish(ctx context.Context, starter currentSource
 	if err := errors.Join(statErr, digestErr); err != nil {
 		return false, errors.Join(err, file.Close())
 	}
-	after, verifyErr := verifySimpleSourceRepublishTarget(ctx, mutation, name, file, before)
+	after, verifyErr := verifySimpleSourceRepublishTarget(ctx, mutation, name, file, before, digest)
 	if err := errors.Join(verifyErr, file.Close()); err != nil {
 		return false, err
 	}

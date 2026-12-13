@@ -345,15 +345,12 @@ func TestOutputResetProcessCrashAfterDurablePrepareRecoversOwnedDirectories(t *t
 	created := make(map[string]struct{}, len(plannedDirectories))
 	for _, record := range manifest {
 		if record.Phase == "created" {
-			if record.MTime == nil || record.SizeBytes == nil {
-				t.Fatalf("created directory has no durable metadata: %+v", record)
-			}
 			created[record.Path] = struct{}{}
 		}
 	}
 	for _, path := range plannedDirectories {
 		if _, ok := created[path]; !ok {
-			t.Fatalf("crash journal is missing the creation metadata for %q: %+v", path, manifest)
+			t.Fatalf("crash journal is missing the creation record for %q: %+v", path, manifest)
 		}
 	}
 	currentRuntime, err := registry.ReadRuntimeSettings(ctx)
@@ -375,18 +372,8 @@ func TestOutputResetProcessCrashAfterDurablePrepareRecoversOwnedDirectories(t *t
 			t.Fatalf("recovery %d: %v", i+1, err)
 		}
 	}
-	parents := make(map[string]bool)
-	for path := range created {
-		parents[filepath.Dir(path)] = true
-	}
 	for _, record := range manifest {
 		if record.Phase != "created" {
-			continue
-		}
-		if parents[record.Path] {
-			if _, err := os.Stat(record.Path); err != nil {
-				t.Fatalf("crash-created directory with changed parent metadata was not preserved: %q: %v", record.Path, err)
-			}
 			continue
 		}
 		if _, err := os.Stat(record.Path); !os.IsNotExist(err) {

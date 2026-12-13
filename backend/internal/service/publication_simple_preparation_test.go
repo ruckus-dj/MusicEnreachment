@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"image/color"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,7 +67,7 @@ func TestPublicationSimplePreparationManualLyricsNativeFLAC(t *testing.T) {
 	input.ManualLyrics = &persistence.PublicationManualLyricsInput{State: "value", Value: lyrics, ConfirmedCurrentGeneration: input.Rewrite.CurrentGeneration}
 	input.DesiredTags = map[string][]string{"TITLE": {"Track"}, "ARTIST": {"Artist"}}
 	_, input.Tools, _ = pinnedToolFixture(t, true)
-	outputPath := filepath.Join(t.TempDir(), "candidate.flac")
+	outputPath := filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 	validator := RealPublicationStageValidator{
 		Tools: publicationValidatorTools{}, MetadataReader: metadata.Reader{},
 		Probe: func(context.Context, string, sourcefs.RegularFile, publication.AudioContainer) ([]byte, error) {
@@ -234,7 +235,7 @@ func TestSimplePreparationInitialLyricsConsumesPreparedReceipt(t *testing.T) {
 					return []byte(`{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","channels":2,"sample_rate":"44100"}]}`), nil
 				},
 			}
-			output := filepath.Join(t.TempDir(), "candidate.flac")
+			output := filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 			prepared, err := (PublicationSimplePreparation{
 				Commands: command, FFmpegPath: "ffmpeg", Validator: validator, Metadata: metadata.Writer{}, MetadataReader: simpleOutputOnlyMetadataReader{allowed: output},
 				PreparedLyrics: tc.prepared,
@@ -321,7 +322,7 @@ func TestSimplePreparationInitialLyricsWriteFailureRetainsMandatoryTags(t *testi
 	}
 	command := &simplePreparationProbeCommand{}
 	writer := &rejectingInitialLyricsWriter{}
-	output := filepath.Join(t.TempDir(), "candidate.mka")
+	output := filepath.Join(publicationValidationTempDir(t), "candidate.mka")
 	validator := RealPublicationStageValidator{
 		Tools: publicationValidatorTools{}, MetadataReader: metadata.Reader{},
 		Probe: func(context.Context, string, sourcefs.RegularFile, publication.AudioContainer) ([]byte, error) {
@@ -408,7 +409,7 @@ func TestSimplePreparationAutomaticLyricsConsumesPreparedReceiptWithoutProbingCu
 		},
 	}
 	_, input.Tools, _ = pinnedToolFixture(t, true)
-	outputPath := filepath.Join(t.TempDir(), "candidate.flac")
+	outputPath := filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 	validator := RealPublicationStageValidator{
 		Tools: publicationValidatorTools{}, MetadataReader: metadata.Reader{},
 		Probe: func(context.Context, string, sourcefs.RegularFile, publication.AudioContainer) ([]byte, error) {
@@ -446,7 +447,7 @@ func TestSimplePreparationAutomaticLyricsConsumesPreparedReceiptWithoutProbingCu
 		Commands: simplePreparationUnexpectedCommand{}, Metadata: metadata.Writer{}, Validator: validator,
 		MetadataReader: metadata.Reader{},
 		PreparedLyrics: &persistence.PublicationPreparedLyrics{Source: "lrclib", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics)},
-	}).Prepare(ctx, changed, inputPath, filepath.Join(t.TempDir(), "temporary"), filepath.Join(t.TempDir(), "candidate.flac"))
+	}).Prepare(ctx, changed, inputPath, filepath.Join(t.TempDir(), "temporary"), filepath.Join(publicationValidationTempDir(t), "candidate.flac"))
 	if err == nil || !strings.Contains(err.Error(), "current publication metadata changed") {
 		t.Fatalf("changed CURRENT metadata error = %v", err)
 	}
@@ -665,10 +666,14 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 	input.SourceRepublish.Association.LocationID = input.Audio.LocationID
 	input.SourceRepublish.Association.MediaVariantID = input.Audio.MediaVariantID
 	probe := func(ctx context.Context, _ string, candidate sourcefs.RegularFile, _ publication.AudioContainer) ([]byte, error) {
-		var candidatePath string
+		candidatePath := filepath.Join(t.TempDir(), "probe.flac")
 		if err := candidate.Borrow(ctx, func(file *os.File) error {
-			candidatePath = file.Name()
-			return nil
+			snapshot, err := os.Create(candidatePath)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(snapshot, file)
+			return errors.Join(err, snapshot.Close())
 		}); err != nil {
 			return nil, err
 		}
@@ -695,7 +700,7 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 			Commands: commands, FFmpegPath: "ffmpeg", Metadata: metadata.Writer{},
 			Validator: validator, AudioCandidateLimit: 1,
 		}
-		output := filepath.Join(t.TempDir(), "candidate.flac")
+		output := filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 		_, err := preparation.PrepareSourceRepublish(ctx, input, sourcePath, t.TempDir(), output)
 		if err == nil || !strings.Contains(err.Error(), "exceeds the preparation size limit") {
 			t.Fatalf("initial candidate error = %v, want size limit", err)
@@ -739,7 +744,7 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 	// Successful optional-asset embedding proves the frozen text and derivative
 	// are used instead of metadata and pictures carried by CURRENT or SOURCE.
 	commands.calls = 0
-	output := filepath.Join(t.TempDir(), "candidate.flac")
+	output := filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 	prepared, err := run(metadata.Writer{}, output)
 	if err != nil {
 		t.Fatal(err)
@@ -758,7 +763,7 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 	// while retaining the successfully written frozen derivative.
 	lyricsFallbackWriter := &sourceRepublishOptionalWriter{lyricsFallback: true}
 	commands.calls = 0
-	output = filepath.Join(t.TempDir(), "candidate.flac")
+	output = filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 	prepared, err = run(lyricsFallbackWriter, output)
 	if err != nil {
 		t.Fatal(err)
@@ -780,7 +785,7 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 	// while the exact mandatory tags and optional lyrics remain on the candidate.
 	coverFailureWriter := &sourceRepublishOptionalWriter{coverFailure: true}
 	commands.calls = 0
-	output = filepath.Join(t.TempDir(), "cover-failure.flac")
+	output = filepath.Join(publicationValidationTempDir(t), "cover-failure.flac")
 	prepared, err = run(coverFailureWriter, output)
 	if err != nil {
 		t.Fatalf("optional cover failure was not accepted as absent: %v", err)
@@ -811,7 +816,7 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 	input.SourceRepublish.Cover.MIME = ""
 	input.SourceRepublish.Cover.SizeBytes = 0
 	input.SourceRepublish.Cover.Failure = "derivative_failed"
-	output = filepath.Join(t.TempDir(), "preparation-failure.flac")
+	output = filepath.Join(publicationValidationTempDir(t), "preparation-failure.flac")
 	prepared, err = run(metadata.Writer{}, output)
 	if err != nil {
 		t.Fatal(err)

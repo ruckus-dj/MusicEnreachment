@@ -2,7 +2,6 @@ package sourcefs
 
 import (
 	"context"
-	"errors"
 	"io/fs"
 	"os"
 )
@@ -18,10 +17,11 @@ type OutputDirectory interface {
 	OpenOrCreateDir(context.Context, string) (OutputDirectory, error)
 	CreateDirExclusive(context.Context, string) (OutputDirectory, error)
 	CreateExclusive(context.Context, string) (OutputFile, error)
-	Identity(context.Context) (DirectoryIdentity, error)
 	Stat(context.Context) (fs.FileInfo, error)
+	// Verify reopens the configured root without following links.
 	Verify(context.Context) error
-	VerifyChild(context.Context, string, DirectoryIdentity) error
+	// VerifyChild reopens an existing child directory without following links.
+	VerifyChild(context.Context, string) error
 	Close() error
 }
 
@@ -61,7 +61,7 @@ type OutputExistingLeaseOpener interface {
 	TryOpenExistingLease(context.Context, string) (RegularFile, error)
 }
 
-// OutputRegularFileSync flushes an identity-matched file through a writable
+// OutputRegularFileSync flushes a version-matched file through a writable
 // handle opened relative to the pinned output directory. The expected snapshot
 // must come from the already-open native file, never from a pathname lookup.
 type OutputRegularFileSync interface {
@@ -85,28 +85,15 @@ type OutputDirectorySync interface {
 	SyncDirectory(context.Context) error
 }
 
-// OutputCleanup is an optional native capability for deleting only an
-// identity-matched regular file or an identity-matched empty child directory.
-// expectedParent binds the requested name to the caller's pinned parent.
-// The expected file info passed to RemoveOwnedRegular must be a native,
-// handle-derived snapshot (for example, from OutputFile.Stat), not os.Stat on a
-// pathname. Call Stat while the file handle is open, before closing it. Removal
-// also checks the snapshot's size and mtime against the live entry.
+// OutputCleanup performs nonrecursive removal relative to a pinned directory.
+// The caller must fence other application writers and authorize the path.
 type OutputCleanup interface {
-	RemoveOwnedRegular(context.Context, string, DirectoryIdentity, fs.FileInfo) error
-	RemoveEmptyChildDir(context.Context, string, DirectoryIdentity, DirectoryIdentity) error
-}
-
-// DirectoryIdentity is a native witness for comparing open handles during
-// one filesystem operation. It must not be used as a durable identity.
-type DirectoryIdentity struct {
-	Platform string
-	Volume   string
-	FileID   string
-}
-
-func (DirectoryIdentity) MarshalJSON() ([]byte, error) {
-	return nil, errors.New("native filesystem handle identity cannot be persisted")
+	// RemoveOwnedRegular requires a snapshot taken from the authorized open
+	// regular file; the current entry must be regular and match its version.
+	RemoveOwnedRegular(ctx context.Context, name string, expected fs.FileInfo) error
+	// RemoveEmptyChildDir is only for a known, application-created directory.
+	// It does not establish that authority and will not remove any children.
+	RemoveEmptyChildDir(ctx context.Context, name string) error
 }
 
 // OutputFile is a newly created regular output file. BorrowRead loans the

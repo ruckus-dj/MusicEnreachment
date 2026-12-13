@@ -2,22 +2,14 @@ package sourcefs
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
+	"time"
 )
-
-func TestDirectoryIdentityCannotBePersisted(t *testing.T) {
-	identity := DirectoryIdentity{Platform: "linux", Volume: "36", FileID: "154"}
-	if _, err := json.Marshal(identity); err == nil {
-		t.Fatal("native filesystem handle identity was serialized")
-	}
-}
 
 func TestOutputCapabilityCreateWriteReadAndExclusive(t *testing.T) {
 	ctx := context.Background()
@@ -69,7 +61,46 @@ func TestOutputCapabilityCreateWriteReadAndExclusive(t *testing.T) {
 	}
 }
 
-func TestOutputDirectoryCreateDirExclusiveAndIdentity(t *testing.T) {
+func TestOutputSyncExistingRegularRequiresCurrentVersion(t *testing.T) {
+	ctx := t.Context()
+	path := canonicalTempDir(t)
+	root, err := NewOutputOpener().OpenRoot(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	const name = "candidate"
+	filePath := filepath.Join(path, name)
+	if err := os.WriteFile(filePath, []byte("contents"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := root.(OutputMutation).OpenExistingRegular(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	expected, err := file.Stat(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncer := root.(OutputRegularFileSync)
+	if err := syncer.SyncExistingRegular(ctx, name, expected); err != nil {
+		t.Fatalf("sync matching regular candidate: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	newTime := expected.ModTime().Add(time.Second)
+	if err := os.Chtimes(filePath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncer.SyncExistingRegular(ctx, name, expected); err == nil {
+		t.Fatal("sync accepted a candidate with a changed mtime")
+	}
+}
+
+func TestOutputDirectoryCreateDirExclusive(t *testing.T) {
 	ctx := context.Background()
 	rootPath, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -89,45 +120,12 @@ func TestOutputDirectoryCreateDirExclusiveAndIdentity(t *testing.T) {
 	if _, err := root.CreateDirExclusive(ctx, "exclusive"); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("second CreateDirExclusive error = %v, want fs.ErrExist", err)
 	}
-	first, err := child.Identity(ctx)
-	if err != nil {
+	if err := root.VerifyChild(ctx, "exclusive"); err != nil {
 		t.Fatal(err)
-	}
-	second, err := child.Identity(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first != second || first.Platform != runtime.GOOS || first.Volume == "" || first.FileID == "" {
-		t.Fatalf("identity is not stable and complete: first=%+v second=%+v", first, second)
-	}
-
-	other, err := root.CreateDirExclusive(ctx, "other")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = other.Close() }()
-	otherIdentity, err := other.Identity(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first == otherIdentity {
-		t.Fatalf("distinct directories have same identity: %+v", first)
-	}
-
-	movedPath := filepath.Join(rootPath, "moved")
-	if err := os.Rename(filepath.Join(rootPath, "exclusive"), movedPath); err != nil {
-		t.Fatal(err)
-	}
-	afterRename, err := child.Identity(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first != afterRename {
-		t.Fatalf("identity changed after rename: before=%+v after=%+v", first, afterRename)
 	}
 }
 
-func TestOutputDirectoryVerifyChildDetectsReplacement(t *testing.T) {
+func TestOutputDirectoryVerifyChildChecksTypeWithoutFollowingLinks(t *testing.T) {
 	ctx := context.Background()
 	rootPath, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -144,21 +142,26 @@ func TestOutputDirectoryVerifyChildDetectsReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = child.Close() }()
-	identity, err := child.Identity(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := root.VerifyChild(ctx, "child", identity); err != nil {
-		t.Fatalf("VerifyChild accepted identity of the named child: %v", err)
+	if err := root.VerifyChild(ctx, "child"); err != nil {
+		t.Fatalf("VerifyChild rejected an existing directory: %v", err)
 	}
 	if err := os.Rename(filepath.Join(rootPath, "child"), filepath.Join(rootPath, "moved-child")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(filepath.Join(rootPath, "child"), 0o700); err != nil {
+	if err := root.VerifyChild(ctx, "child"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("VerifyChild with missing child: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rootPath, "child"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.VerifyChild(ctx, "child", identity); err == nil {
-		t.Fatal("VerifyChild accepted a replacement at the child name")
+	if err := root.VerifyChild(ctx, "child"); !errors.Is(err, ErrNotDirectory) {
+		t.Fatalf("VerifyChild with regular child: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(rootPath, "moved-child"), filepath.Join(rootPath, "link")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := root.VerifyChild(ctx, "link"); !errors.Is(err, ErrLink) && !errors.Is(err, ErrNotDirectory) {
+		t.Fatalf("VerifyChild with linked child: %v", err)
 	}
 }
 
@@ -200,7 +203,7 @@ func TestOutputDirectoryCreateDirExclusiveRejectsUnsafeComponents(t *testing.T) 
 	}
 }
 
-func TestOutputCapabilityVerifyDetectsNamespaceReplacement(t *testing.T) {
+func TestOutputCapabilityVerifyChecksConfiguredPathWithoutFollowingLinks(t *testing.T) {
 	ctx := context.Background()
 	parent, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -218,10 +221,22 @@ func TestOutputCapabilityVerifyDetectsNamespaceReplacement(t *testing.T) {
 	if err := os.Rename(path, path+"-moved"); err != nil {
 		t.Fatal(err)
 	}
+	if err := dir.Verify(ctx); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Verify with missing root: %v", err)
+	}
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := dir.Verify(ctx); err == nil {
-		t.Fatal("Verify accepted a replacement at the configured path")
+	if err := dir.Verify(ctx); err != nil {
+		t.Fatalf("Verify does not compare the reopened directory with the original handle: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path+"-moved", path); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := dir.Verify(ctx); !errors.Is(err, ErrLink) && !errors.Is(err, ErrNotDirectory) {
+		t.Fatalf("Verify with linked root: %v", err)
 	}
 }

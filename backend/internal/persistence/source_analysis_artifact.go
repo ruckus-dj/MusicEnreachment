@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -34,53 +33,33 @@ type SourceAnalysisArtifactFence struct {
 type SourceAnalysisArtifact struct {
 	bun.BaseModel `bun:"table:source_analysis_artifact"`
 
-	ID                    uuid.UUID                   `bun:"id,pk,type:uuid"`
-	WorkID                uuid.UUID                   `bun:"work_id,type:uuid"`
-	RelativeOutputPath    string                      `bun:"relative_output_path"`
-	SourceSizeBytes       int64                       `bun:"source_size_bytes"`
-	SourceMtime           time.Time                   `bun:"source_mtime"`
-	OwnerOperationID      uuid.UUID                   `bun:"owner_operation_id,type:uuid"`
-	OwnerOperationAttempt int                         `bun:"owner_operation_attempt"`
-	OwnerJobID            int64                       `bun:"owner_job_id"`
-	State                 string                      `bun:"state"`
-	RequestedSteps        []string                    `bun:"requested_steps,array"`
-	RequestedStepsKnown   bool                        `bun:"requested_steps_known"`
-	FileWitness           *sourcefs.StagedFileWitness `bun:"file_witness,type:jsonb,nullzero"`
-	CleanupError          *string                     `bun:"cleanup_error,nullzero"`
-	CleanupAt             *time.Time                  `bun:"cleanup_at,nullzero"`
-	CreatedAt             time.Time                   `bun:"created_at,nullzero"`
-	UpdatedAt             time.Time                   `bun:"updated_at,nullzero"`
-	CleanupWorkDirectory  string                      `bun:"-"`
+	ID                    uuid.UUID  `bun:"id,pk,type:uuid"`
+	WorkID                uuid.UUID  `bun:"work_id,type:uuid"`
+	RelativeOutputPath    string     `bun:"relative_output_path"`
+	SourceSizeBytes       int64      `bun:"source_size_bytes"`
+	SourceMtime           time.Time  `bun:"source_mtime"`
+	OwnerOperationID      uuid.UUID  `bun:"owner_operation_id,type:uuid"`
+	OwnerOperationAttempt int        `bun:"owner_operation_attempt"`
+	OwnerJobID            int64      `bun:"owner_job_id"`
+	State                 string     `bun:"state"`
+	RequestedSteps        []string   `bun:"requested_steps,array"`
+	RequestedStepsKnown   bool       `bun:"requested_steps_known"`
+	StagedSizeBytes       *int64     `bun:"staged_size_bytes"`
+	StagedMtime           *time.Time `bun:"staged_mtime"`
+	CleanupError          *string    `bun:"cleanup_error,nullzero"`
+	CleanupAt             *time.Time `bun:"cleanup_at,nullzero"`
+	CreatedAt             time.Time  `bun:"created_at,nullzero"`
+	UpdatedAt             time.Time  `bun:"updated_at,nullzero"`
+	CleanupWorkDirectory  string     `bun:"-"`
 }
 
-// RecordFileWitness binds a file created exclusively by this delivery to its
-// acquisition before any copying begins. No subsequent attempt may replace it.
-func (repository *SourceAnalysisArtifactRepository) RecordFileWitness(ctx context.Context, artifactID uuid.UUID, fence SourceAnalysisArtifactFence, witness sourcefs.StagedFileWitness) error {
-	if artifactID == uuid.Nil || !validSourceAnalysisArtifactFence(fence) || !witness.Valid() {
-		return fmt.Errorf("record staged file witness: valid artifact, delivery, and identity are required")
+// StagedVersion returns the recorded observation of the completed copy. The
+// zero stamp describes a legacy or incomplete acquisition with no proof.
+func (artifact SourceAnalysisArtifact) StagedVersion() fileversion.Stamp {
+	if artifact.StagedSizeBytes == nil || artifact.StagedMtime == nil {
+		return fileversion.Stamp{}
 	}
-	raw, err := json.Marshal(witness)
-	if err != nil {
-		return err
-	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		work, _, _, operation, err := lockSourceAnalysisArtifactOwner(ctx, tx, fence)
-		if err != nil {
-			return err
-		}
-		if operation.State != "running" || operation.Attempt != fence.OperationAttempt ||
-			operation.RiverJobID == nil || *operation.RiverJobID != fence.JobID {
-			return ErrSourceAnalysisStale
-		}
-		result, err := tx.NewRaw(`UPDATE source_analysis_artifact SET file_witness=?::jsonb,updated_at=now()
-			WHERE id=? AND work_id=? AND owner_operation_id=? AND owner_operation_attempt=? AND owner_job_id=?
-			  AND state='acquiring' AND (file_witness IS NULL OR file_witness=?::jsonb)`,
-			string(raw), artifactID, work.ID, fence.OperationID, fence.OperationAttempt, fence.JobID, string(raw)).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("record staged file witness: %w", err)
-		}
-		return requireOneRow(result, "record staged file witness")
-	})
+	return fileversion.Stamp{SizeBytes: *artifact.StagedSizeBytes, MTime: *artifact.StagedMtime}
 }
 
 // SourceAnalysisArtifactRepository owns the database registry for staged
@@ -159,11 +138,12 @@ func (repository *SourceAnalysisArtifactRepository) Acquire(ctx context.Context,
 }
 
 // MarkReady publishes the completed-copy state only for its exact current
-// delivery. copiedBytes must equal the authoritative observed source size.
-func (repository *SourceAnalysisArtifactRepository) MarkReady(ctx context.Context, artifactID uuid.UUID, fence SourceAnalysisArtifactFence, copiedBytes int64) (*SourceAnalysisArtifact, error) {
-	if artifactID == uuid.Nil || !validSourceAnalysisArtifactFence(fence) {
-		return nil, fmt.Errorf("mark source analysis artifact ready: valid artifact and delivery fence are required")
+// delivery, recording the version observed on the completed staged handle.
+func (repository *SourceAnalysisArtifactRepository) MarkReady(ctx context.Context, artifactID uuid.UUID, fence SourceAnalysisArtifactFence, staged fileversion.Stamp) (*SourceAnalysisArtifact, error) {
+	if artifactID == uuid.Nil || !validSourceAnalysisArtifactFence(fence) || !staged.Valid() {
+		return nil, fmt.Errorf("mark source analysis artifact ready: valid artifact, delivery fence and staged version are required")
 	}
+	staged.MTime = fileversion.NormalizeMTime(staged.MTime)
 	var artifact *SourceAnalysisArtifact
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		work, root, location, operation, err := lockSourceAnalysisArtifactOwner(ctx, tx, fence)
@@ -195,19 +175,25 @@ func (repository *SourceAnalysisArtifactRepository) MarkReady(ctx context.Contex
 		if err := requireCurrentArtifactBinding(ctx, tx, artifactID, fence); err != nil {
 			return fmt.Errorf("mark source analysis artifact ready: %w", err)
 		}
-		if copiedBytes != artifact.SourceSizeBytes {
-			return fmt.Errorf("mark source analysis artifact ready: copied length %d does not match expected length %d", copiedBytes, artifact.SourceSizeBytes)
+		if staged.SizeBytes != artifact.SourceSizeBytes {
+			return fmt.Errorf("mark source analysis artifact ready: copied length %d does not match expected length %d", staged.SizeBytes, artifact.SourceSizeBytes)
 		}
 		if artifact.State == SourceAnalysisArtifactReady {
+			recorded := artifact.StagedVersion()
+			if !fileversion.Same(staged.SizeBytes, staged.MTime, recorded.SizeBytes, recorded.MTime) {
+				return fmt.Errorf("mark source analysis artifact ready: recorded staged version does not match")
+			}
 			return nil
 		}
 		if artifact.State != SourceAnalysisArtifactAcquiring {
 			return fmt.Errorf("mark source analysis artifact ready: artifact is not acquiring")
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_artifact SET state='ready', updated_at=now() WHERE id=? AND state='acquiring'`, artifactID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`UPDATE source_analysis_artifact SET state='ready', staged_size_bytes=?, staged_mtime=?, updated_at=now()
+			WHERE id=? AND state='acquiring'`, staged.SizeBytes, staged.MTime, artifactID).Exec(ctx); err != nil {
 			return fmt.Errorf("mark source analysis artifact ready: update state: %w", err)
 		}
 		artifact.State = SourceAnalysisArtifactReady
+		artifact.StagedSizeBytes, artifact.StagedMtime = &staged.SizeBytes, &staged.MTime
 		return nil
 	})
 	if err != nil {

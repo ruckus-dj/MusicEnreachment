@@ -3,12 +3,15 @@ package sourcefs
 import (
 	"context"
 	"errors"
-	"os"
+	"io/fs"
 	"regexp"
+	"strings"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 )
 
-// ErrRegisteredArtifactChanged indicates the named registered artifact is no
-// longer the object the caller observed while reading the staged input.
+// ErrRegisteredArtifactChanged indicates the expected regular-file version
+// could not be established for the named registered artifact.
 var ErrRegisteredArtifactChanged = errors.New("sourcefs: registered artifact changed")
 
 // CleanupOutcome describes whether a registered artifact was removed or was
@@ -34,51 +37,53 @@ type Cleaner struct{}
 // NewCleaner returns the native registered-artifact cleaner.
 func NewCleaner() Cleaner { return Cleaner{} }
 
-// RemoveRegisteredMatching removes the registered artifact at
-// canonicalRelativePath only while the current named regular file is the same
-// object described by expected. Callers take expected from the staged input
-// handle before closing its readers. A nil expected can only settle absence.
-func (cleaner Cleaner) RemoveRegisteredMatching(ctx context.Context, outputRoot, canonicalRelativePath string, expected os.FileInfo) (CleanupOutcome, error) {
-	if expected == nil {
-		return cleaner.RemoveRegisteredWitness(ctx, outputRoot, canonicalRelativePath, nil)
-	}
+// RemoveRegisteredVersion settles absence or removes the regular file at the
+// registered path if its version matches. The caller must fence application
+// writers and authorize the path. An invalid version can only settle absence.
+func (Cleaner) RemoveRegisteredVersion(ctx context.Context, outputRoot, canonicalRelativePath string, expected fileversion.Stamp) (CleanupOutcome, error) {
 	if !validRegisteredArtifactPath(canonicalRelativePath) {
 		return 0, ErrInvalidPath
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return removeRegistered(ctx, outputRoot, canonicalRelativePath, expected, nil)
-}
-
-// RemoveRegisteredWitness settles an absent artifact but unlinks a present
-// file only if it matches the durable witness from exclusive creation.
-func (Cleaner) RemoveRegisteredWitness(ctx context.Context, outputRoot, canonicalRelativePath string, expected *StagedFileWitness) (CleanupOutcome, error) {
-	if !validRegisteredArtifactPath(canonicalRelativePath) {
-		return 0, ErrInvalidPath
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if expected == nil {
-		expected = &StagedFileWitness{}
-	}
-	return removeRegistered(ctx, outputRoot, canonicalRelativePath, nil, expected)
-}
-
-func checkStagedFileWitness(fd uintptr, expected *StagedFileWitness) error {
-	if expected == nil {
-		return nil
-	}
-	if !expected.Valid() {
-		return ErrStagedWitnessUnavailable
-	}
-	actual, err := stagedFileWitness(fd)
+	root, err := NewOutputOpener().OpenRoot(ctx, outputRoot)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if actual != *expected {
-		return ErrRegisteredArtifactChanged
+	defer func() { _ = root.Close() }()
+	parent := root
+	parts := strings.Split(canonicalRelativePath, "/")
+	for _, name := range parts[:len(parts)-1] {
+		traversal, ok := parent.(OutputDirectoryTraversal)
+		if !ok {
+			return 0, ErrUnsupported
+		}
+		next, err := traversal.OpenExistingDir(ctx, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return CleanupMissing, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = next.Close() }()
+		parent = next
 	}
-	return nil
+	cleanup, ok := parent.(interface {
+		removeRegisteredVersion(context.Context, string, fileversion.Stamp) error
+	})
+	if !ok {
+		return 0, ErrUnsupported
+	}
+	if err := root.Verify(ctx); err != nil {
+		return 0, err
+	}
+	err = cleanup.removeRegisteredVersion(ctx, parts[len(parts)-1], expected)
+	if errors.Is(err, fs.ErrNotExist) {
+		return CleanupMissing, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return CleanupDeleted, nil
 }

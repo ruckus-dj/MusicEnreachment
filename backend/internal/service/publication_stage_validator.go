@@ -110,20 +110,27 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 	if err := ctx.Err(); err != nil {
 		return PublicationStageObservation{}, err
 	}
-	if stagePath == "" || !filepath.IsAbs(stagePath) {
+	if !filepath.IsAbs(stagePath) || filepath.Clean(stagePath) != stagePath {
 		return PublicationStageObservation{}, errors.New("publication stage path must be absolute")
 	}
 	if err := input.Validate(); err != nil {
 		return PublicationStageObservation{}, fmt.Errorf("invalid frozen publication input: %w", err)
 	}
-	before, err := os.Lstat(stagePath)
-	if err != nil {
-		return PublicationStageObservation{}, fmt.Errorf("stat publication stage: %w", err)
+	openStage := func() (sourcefs.RegularFile, error) {
+		parent, err := sourcefs.NewOpener().OpenRoot(ctx, filepath.Dir(stagePath))
+		if err != nil {
+			return nil, err
+		}
+		file, openErr := parent.OpenRegular(ctx, filepath.Base(stagePath))
+		if err := errors.Join(openErr, parent.Close()); err != nil {
+			if file != nil {
+				err = errors.Join(err, file.Close())
+			}
+			return nil, err
+		}
+		return file, nil
 	}
-	if !before.Mode().IsRegular() || before.Mode()&os.ModeSymlink != 0 {
-		return PublicationStageObservation{}, errors.New("publication stage is not a regular file")
-	}
-	file, err := os.Open(stagePath)
+	file, err := openStage()
 	if err != nil {
 		return PublicationStageObservation{}, fmt.Errorf("open publication stage: %w", err)
 	}
@@ -132,11 +139,10 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 			resultErr = errors.Join(resultErr, fmt.Errorf("close publication validation file: %w", err))
 		}
 	}()
-	opened, err := file.Stat()
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
-		return PublicationStageObservation{}, errors.New("publication stage changed while opening")
+	before, err := file.Stat(ctx)
+	if err != nil || !before.Mode().IsRegular() {
+		return PublicationStageObservation{}, errors.Join(err, errors.New("publication stage is not a regular file"))
 	}
-	anchored := sourcefs.RegularFile(publicationStageFile{file})
 	probe := validator.Probe
 	if validator.Tools == nil {
 		return PublicationStageObservation{}, errors.New("publication pinned tools are unavailable")
@@ -159,7 +165,7 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 			return ffprobe.ProbePublicationTechnicalFile(ctx, file, demuxer)
 		}
 	}
-	raw, err := probe(ctx, executable, anchored, plan.OutputContainer)
+	raw, err := probe(ctx, executable, file, plan.OutputContainer)
 	if err != nil {
 		return PublicationStageObservation{}, fmt.Errorf("probe publication stage: %w", err)
 	}
@@ -300,33 +306,21 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 	if err := ctx.Err(); err != nil {
 		return PublicationStageObservation{}, err
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+	digest, err := digestObservedPublicationFile(ctx, file)
+	if err != nil {
+		return PublicationStageObservation{}, fmt.Errorf("hash publication stage: %w", err)
+	}
+	current, err := openStage()
+	if err != nil {
+		return PublicationStageObservation{}, fmt.Errorf("reopen publication stage: %w", err)
+	}
+	after, statErr := current.Stat(ctx)
+	openedAfter, openStatErr := file.Stat(ctx)
+	if err := errors.Join(statErr, openStatErr, current.Close()); err != nil {
 		return PublicationStageObservation{}, err
 	}
-	hash := sha256.New()
-	buffer := make([]byte, 128*1024)
-	for {
-		if err := ctx.Err(); err != nil {
-			return PublicationStageObservation{}, err
-		}
-		read, readErr := file.Read(buffer)
-		if read > 0 {
-			if _, err := hash.Write(buffer[:read]); err != nil {
-				return PublicationStageObservation{}, fmt.Errorf("hash publication stage: %w", err)
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return PublicationStageObservation{}, fmt.Errorf("hash publication stage: %w", readErr)
-		}
-	}
-	after, err := os.Lstat(stagePath)
-	openedAfter, statErr := file.Stat()
-	if err != nil || statErr != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) || !os.SameFile(openedAfter, after) ||
-		!fileversion.Same(before.Size(), before.ModTime(), after.Size(), after.ModTime()) {
-		return PublicationStageObservation{}, errors.New("publication stage changed during validation")
+	if !samePublicationCandidateMeasurement(before, after) || !samePublicationCandidateMeasurement(openedAfter, after) {
+		return PublicationStageObservation{}, errors.New("publication stage version changed during validation")
 	}
 	if err := ctx.Err(); err != nil {
 		return PublicationStageObservation{}, err
@@ -356,7 +350,7 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 	}
 	actualMetadata, _ := json.Marshal(map[string]any{"version": 1, "tags": capture.Tags})
 	size, mtime := after.Size(), fileversion.NormalizeMTime(after.ModTime()).UnixMicro()
-	result = PublicationStageObservation{Ownership: persistence.ArtifactOwnership{ExpectedSize: &size, ExpectedMTime: &mtime}, Audio: actualAudio, Metadata: actualMetadata, SHA256: hex.EncodeToString(hash.Sum(nil))}
+	result = PublicationStageObservation{Ownership: persistence.ArtifactOwnership{ExpectedSize: &size, ExpectedMTime: &mtime}, Audio: actualAudio, Metadata: actualMetadata, SHA256: digest}
 	assets, err := ObservePublicationAssets(capture)
 	if err != nil {
 		return PublicationStageObservation{}, fmt.Errorf("observe publication stage assets: %w", err)
@@ -399,6 +393,18 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 	}
 	result.QualityPolicyVersion = input.QualityPolicyVersion
 	return result, nil
+}
+
+func digestObservedPublicationFile(ctx context.Context, file sourcefs.RegularFile) (string, error) {
+	hash := sha256.New()
+	err := file.Borrow(ctx, func(native *os.File) error {
+		_, err := io.Copy(hash, inspectionContextReader{ctx: ctx, reader: native})
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), ctx.Err()
 }
 
 func samePublicationOptionalInt64(left, right *int64) bool {
@@ -459,17 +465,6 @@ func publicationCodecLossless(codec string) (bool, bool) {
 		return false, false
 	}
 }
-
-type publicationStageFile struct{ file *os.File }
-
-func (f publicationStageFile) Stat(context.Context) (os.FileInfo, error) { return f.file.Stat() }
-func (f publicationStageFile) Borrow(ctx context.Context, callback func(*os.File) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return callback(f.file)
-}
-func (f publicationStageFile) Close() error { return nil }
 
 func inputAudioFacts(input persistence.PublicationInputs) persistence.PersistedAudioFacts {
 	if input.Audio != nil {

@@ -371,7 +371,11 @@ func flacFixture(fields ...string) []byte {
 func writeMetadataFixture(t *testing.T, extension string, contents []byte) string {
 	t.Helper()
 	name := "fixture" + extension
-	path := filepath.Join(t.TempDir(), name)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, contents, 0o600); err != nil {
 		t.Fatal(err)
 	}

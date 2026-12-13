@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
+	"io"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
@@ -97,14 +99,20 @@ func (s *SourceScan) EnumerateObserved(
 		return nil, fmt.Errorf("enumerate source root: clear earlier candidates: %w", err)
 	}
 	candidates := make([]persistence.SourceScanCandidateInput, 0)
+	seen := make(map[string]bool, len(identityTargets))
 	scopes, err := enumerateSourceTree(ctx, s.opener, root.ConfiguredPath, onUnreadable, func(entry SourceWalkEntry) error {
 		relativePath := filepath.ToSlash(entry.RelativePath)
-		if target, known := targetsByPath[relativePath]; known &&
-			!fileversion.Same(target.SizeBytes, target.Mtime, entry.SizeBytes, entry.Mtime) {
-			if err := s.repository.ObserveChangedSourceFile(ctx, persistence.SourceChangedFileObservation{
-				Fence: fence, Target: target, SizeBytes: entry.SizeBytes, Mtime: entry.Mtime,
-			}); err != nil {
-				return fmt.Errorf("observe changed source file: %w", err)
+		if target, known := targetsByPath[relativePath]; known {
+			seen[relativePath] = true
+			if !fileversion.Same(target.SizeBytes, target.Mtime, entry.SizeBytes, entry.Mtime) {
+				if err := sourceScanConfirmNamespace(ctx, s.opener, root.ConfiguredPath, []SourceWalkEntry{entry}); err != nil {
+					return err
+				}
+				if err := s.repository.ObserveChangedSourceFile(ctx, persistence.SourceChangedFileObservation{
+					Fence: fence, Target: target, SizeBytes: entry.SizeBytes, Mtime: entry.Mtime,
+				}); err != nil {
+					return fmt.Errorf("observe changed source file: %w", err)
+				}
 			}
 		}
 		candidates = append(candidates, persistence.SourceScanCandidateInput{
@@ -115,6 +123,15 @@ func (s *SourceScan) EnumerateObserved(
 	})
 	if err != nil {
 		return nil, fmt.Errorf("enumerate source root: %w", err)
+	}
+	var missing []string
+	for _, target := range identityTargets {
+		if !seen[target.RelativePath] && !sourceEnumerationCandidateUnreadable(target.RelativePath, scopes) {
+			missing = append(missing, target.RelativePath)
+		}
+	}
+	if err := s.confirmMissingTargets(ctx, root.ConfiguredPath, missing); err != nil {
+		return nil, fmt.Errorf("confirm missing source paths: %w", err)
 	}
 	filteredCandidates := candidates[:0]
 	for _, candidate := range candidates {
@@ -142,21 +159,105 @@ func sourceEnumerationCandidateUnreadable(path string, scopes []SourceEnumeratio
 	return false
 }
 
-// sourceScanConfirmRootNamespace ensures the configured pathname still names
-// the directory pinned for enumeration.
-func sourceScanConfirmRootNamespace(ctx context.Context, rootPath string, root sourcefs.Directory) error {
-	pinnedInfo, err := root.Stat(ctx)
+// sourceScanConfirmNamespace checks the observations through a fresh no-follow
+// traversal from the configured root, not through the enumerator's old handles.
+func sourceScanConfirmNamespace(ctx context.Context, opener sourcefs.Opener, rootPath string, observed []SourceWalkEntry) error {
+	current, err := opener.OpenRoot(ctx, rootPath)
 	if err != nil {
-		return fmt.Errorf("stat pinned source root: %w", err)
+		return fmt.Errorf("open current source root namespace: %w", err)
 	}
-	currentInfo, err := os.Stat(rootPath)
-	if err != nil {
-		return fmt.Errorf("stat current source root namespace: %w", err)
-	}
-	if !currentInfo.IsDir() || !os.SameFile(pinnedInfo, currentInfo) {
-		return deliverydiagnostic.WithFacts(fmt.Errorf("source root namespace changed while it was being scanned"), sourceScanInputsChangedFacts())
+	defer func() { _ = current.Close() }()
+	for _, entry := range observed {
+		file, err := sourcefs.OpenRegularAt(ctx, current, filepath.ToSlash(entry.RelativePath))
+		if err != nil {
+			return fmt.Errorf("open observed source file in current namespace: %w", err)
+		}
+		info, statErr := file.Stat(ctx)
+		if err := errors.Join(statErr, file.Close()); err != nil {
+			return fmt.Errorf("stat observed source file in current namespace: %w", err)
+		}
+		version := fileversion.Stamp{SizeBytes: entry.SizeBytes, MTime: entry.Mtime}
+		if !version.Matches(info) {
+			return deliverydiagnostic.WithFacts(fmt.Errorf("source file version changed while it was being scanned"), sourceScanInputsChangedFacts())
+		}
 	}
 	return nil
+}
+
+// A stale enumeration must not turn a file that is still present in the
+// configured namespace into a deletion from the existing inventory.
+func (s *SourceScan) confirmMissingTargets(ctx context.Context, rootPath string, missing []string) error {
+	if len(missing) == 0 {
+		return nil
+	}
+	current, err := s.opener.OpenRoot(ctx, rootPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = current.Close() }()
+	for _, name := range missing {
+		file, err := sourcefs.OpenRegularAt(ctx, current, name)
+		switch {
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, sourcefs.ErrLink),
+			errors.Is(err, sourcefs.ErrNotDirectory), errors.Is(err, sourcefs.ErrNotRegular):
+			continue
+		case err != nil:
+			return err
+		}
+		// Sidecars remain outside the approved inventory, even if an old
+		// regular media file at this path was replaced by one.
+		sidecar := strings.HasPrefix(filepath.Base(name), "._") && isAppleDoubleSourceFile(ctx, file)
+		if err := file.Close(); err != nil {
+			return err
+		}
+		if !sidecar {
+			// A filesystem lookup may also match a differently spelled path.
+			// Only names actually listed in the tree are inventory paths.
+			exact, err := s.confirmExactPath(ctx, rootPath, name)
+			if err != nil {
+				return err
+			}
+			if exact {
+				return deliverydiagnostic.WithFacts(fmt.Errorf("a missing source path reappeared during the scan"), sourceScanInputsChangedFacts())
+			}
+		}
+	}
+	return nil
+}
+
+func (s *SourceScan) confirmExactPath(ctx context.Context, rootPath, name string) (bool, error) {
+	root, err := s.opener.OpenRoot(ctx, rootPath)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = root.Close() }()
+	return sourceScanListsExactPath(ctx, root, strings.Split(name, "/"))
+}
+
+func sourceScanListsExactPath(ctx context.Context, dir sourcefs.Directory, components []string) (bool, error) {
+	for {
+		entries, err := dir.ReadDir(ctx, sourceWalkReadBatch)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		for _, entry := range entries {
+			if entry.Name != components[0] {
+				continue
+			}
+			if len(components) == 1 {
+				return true, nil
+			}
+			child, err := dir.OpenDir(ctx, entry.Name)
+			if err != nil {
+				return false, err
+			}
+			defer func() { _ = child.Close() }()
+			return sourceScanListsExactPath(ctx, child, components[1:])
+		}
+		if err != nil || len(entries) == 0 {
+			return false, nil
+		}
+	}
 }
 
 func sourceScanInputsChangedFacts() deliverydiagnostic.Facts {

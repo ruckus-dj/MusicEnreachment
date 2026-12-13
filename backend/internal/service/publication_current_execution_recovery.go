@@ -66,7 +66,7 @@ func (executor *PublicationExecutor) recoverCurrentPublicationNativeResult(ctx c
 	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 		return false, err
 	}
-	if err := verifyPublicationCandidateMeasurement(ctx, parent, name, info); err != nil {
+	if err := verifyPublicationCandidateDigest(ctx, parent, name, info, identity.SHA256); err != nil {
 		return false, err
 	}
 	result.RecordedNativeRecovery = true

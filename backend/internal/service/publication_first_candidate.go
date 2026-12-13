@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -126,11 +125,26 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	ctx = tools.WithPublicationStagingLease(ctx, work.lease)
 	fileName := "candidate" + path.Ext(manifest.RelativePath)
 	privateSource := filepath.Join(work.absolute, simplePublicationPrivateInputName)
+	scratch := make(map[string]fs.FileInfo)
+	preparation.rememberScratch = func(ctx context.Context, filename string) error {
+		if filepath.Dir(filename) != work.absolute {
+			return errors.New("publication scratch file is outside private staging")
+		}
+		name := filepath.Base(filename)
+		info, _, err := observePublicationCandidate(ctx, work.dir, name, false)
+		if err == nil {
+			scratch[name] = info
+		}
+		return err
+	}
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
 	if input.Audio != nil {
 		if err := copyHeldPublicationSource(ctx, input.Audio, privateSource); err != nil {
+			return err
+		}
+		if err := preparation.rememberScratch(ctx, privateSource); err != nil {
 			return err
 		}
 	}
@@ -157,6 +171,9 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		if err := errors.Join(copyErr, file.Close()); err != nil {
 			return err
 		}
+		if err := preparation.rememberScratch(ctx, inspection); err != nil {
+			return err
+		}
 		prepared, err = preparation.PrepareProviderTags(ctx, input, inspection, work.absolute, filepath.Join(work.absolute, fileName))
 	} else if input.AudioUpgrade == nil {
 		prepared, err = preparation.Prepare(ctx, input, privateSource, work.absolute, filepath.Join(work.absolute, fileName))
@@ -178,6 +195,9 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		inspection := filepath.Join(work.absolute, "current"+path.Ext(current.RelativePath))
 		copyErr := copyFrozenAudioUpgradeInspection(ctx, file, current.Ownership, inspection)
 		if err := errors.Join(copyErr, file.Close()); err != nil {
+			return err
+		}
+		if err := preparation.rememberScratch(ctx, inspection); err != nil {
 			return err
 		}
 		prepared, err = preparation.PrepareAudioUpgrade(ctx, input, privateSource, inspection, work.absolute, filepath.Join(work.absolute, fileName))
@@ -210,7 +230,7 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	if err := work.removeFilesExcept(ctx, fileName, publicationStagingWriterLock); err != nil {
+	if err := work.removeMeasuredFiles(ctx, scratch, fileName, publicationStagingWriterLock); err != nil {
 		return err
 	}
 	if err := syncPublicationDirectories(ctx, work.dir, staging.dir, staging.analysis, root); err != nil {
@@ -246,8 +266,8 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	}
 	committed, err := store.CommitPublicationPreparedCandidate(ctx, executor.candidateJobs, guard, receipt)
 	if err != nil {
-		// Commit errors can be ambiguous. Only the lease-aware sweep (which
-		// rereads the durable receipt) can decide whether to discard the file.
+		// The receipt commit may have succeeded. Leave the private file for
+		// either the installer or an explicitly authorized cleanup.
 		return fmt.Errorf("hand off prepared publication candidate: %w", err)
 	}
 	if !committed {
@@ -273,7 +293,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	store, ok := executor.repository.(publicationCandidateStore)
 	refresh := input.ProviderTags != nil && input.ProviderTags.Refresh != nil
 	if !ok || (input.Audio == nil && !refresh) || attempt.PreparedCandidate == nil ||
-		work == nil || work.lease == nil || work.name != attempt.PreparedCandidate.DirectoryName {
+		work == nil || work.installLease == nil || work.name != attempt.PreparedCandidate.DirectoryName {
 		return errors.New("publication candidate installation is unavailable")
 	}
 	receipt := attempt.PreparedCandidate
@@ -319,7 +339,6 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	if err != nil && !alreadyMoved {
 		return fmt.Errorf("read prepared publication candidate: %w", err)
 	}
-	var createdParent sourcefs.OutputDirectory
 	if !alreadyMoved {
 		pending, err := store.PendingPreparedPublicationInstall(ctx, guard)
 		if err != nil {
@@ -363,7 +382,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 				if err := work.releaseInstallLease(); err != nil {
 					return err
 				}
-				if err := work.sweepSettledPublication(ctx, store, receipt.FileName); err != nil {
+				if err := work.sweepSettledPublication(ctx, store, receipt.FileName, recorded); err != nil {
 					slog.WarnContext(ctx, "clean superseded publication staging", "operation_id", guard.OperationID,
 						"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
 				}
@@ -394,7 +413,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 						if err := work.releaseInstallLease(); err != nil {
 							return err
 						}
-						if cleanupErr := work.sweepSettledPublication(ctx, store, receipt.FileName); cleanupErr != nil {
+						if cleanupErr := work.sweepSettledPublication(ctx, store, receipt.FileName, recorded); cleanupErr != nil {
 							slog.WarnContext(ctx, "clean superseded publication staging", "operation_id", guard.OperationID,
 								"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
 						}
@@ -409,12 +428,14 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 				return err
 			}
 		}
-		createdParent, err = openPublicationTargetParent(ctx, root, manifest.RelativePath, nodes)
+		createdParent, err := openPublicationTargetParent(ctx, root, manifest.RelativePath, nodes)
 		if err != nil {
 			return err
 		}
 		if createdParent != root {
-			defer func() { resultErr = errors.Join(resultErr, createdParent.Close()) }()
+			if err := createdParent.Close(); err != nil {
+				return err
+			}
 		}
 	}
 	parent, chain, err := openExistingPublicationParent(ctx, root, manifest.RelativePath)
@@ -425,16 +446,6 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		return err
 	}
 	defer closeOutputChain(chain)
-	if createdParent != nil {
-		parent = createdParent
-	}
-	parentIdentity, err := parent.Identity(ctx)
-	if err != nil {
-		return err
-	}
-	if !alreadyMoved && (parentIdentity.Volume != work.identity.Volume || parentIdentity.Platform != work.identity.Platform) {
-		return errors.New("publication target is not on the candidate filesystem")
-	}
 	targetName := path.Base(manifest.RelativePath)
 	candidateParent, candidateName := work.dir, receipt.FileName
 	if alreadyMoved {
@@ -484,7 +495,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			if readErr != nil || previous == nil || previous.Publication.RelativePath != oldPath {
 				return errors.Join(readErr, persistence.ErrPublicationAdmissionConflict)
 			}
-			result.ObsoleteOutputCleanup, err = captureObsoletePublicationOutputAtParent(ctx, root, outputPath, previous.Publication, previous.NamespaceClaimID, oldParent)
+			result.ObsoleteOutputCleanup, err = captureObsoletePublicationOutput(ctx, root, outputPath, previous.Publication, previous.NamespaceClaimID)
 			if err != nil {
 				return err
 			}
@@ -504,14 +515,10 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 			return err
 		}
-		verifiedParent, err := chain[len(chain)-1].dir.Identity(ctx)
-		if err != nil || verifiedParent != parentIdentity {
-			return errors.Join(err, errors.New("publication destination parent changed"))
-		}
 		if err := work.verify(ctx); err != nil {
 			return err
 		}
-		if err := verifyPublicationCandidateMeasurement(ctx, candidateParent, candidateName, info); err != nil {
+		if err := verifyPublicationCandidateDigest(ctx, candidateParent, candidateName, info, recorded.SHA256); err != nil {
 			return err
 		}
 		if alreadyMoved {
@@ -539,7 +546,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			}
 		}
 		if alreadyMoved {
-			return verifyPublicationParentChain(ctx, root, chain)
+			return verifyPublicationTargetAtAuthorizedPath(ctx, outputPath, manifest.RelativePath, recorded)
 		}
 		if samePath {
 			replacer, ok := parent.(sourcefs.OutputAtomicReplace)
@@ -552,7 +559,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		} else if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
 			return fmt.Errorf("install prepared publication without replacing the target: %w", err)
 		}
-		// Once the native mutation has happened, finish the identity and
+		// Once the native mutation has happened, finish the version and
 		// durability checks even if River cancels this delivery. PostgreSQL may
 		// still roll back; a later delivery can settle the exact reserved
 		// tuple from this receipt if the private candidate is gone.
@@ -562,10 +569,10 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			return err
 		}
 		// Read back the reserved target before committing the recorded version.
-		if err := verifyPublicationCandidateMeasurement(nativeCtx, chain[len(chain)-1].dir, targetName, info); err != nil {
+		if err := verifyPublicationCandidateDigest(nativeCtx, parent, targetName, info, recorded.SHA256); err != nil {
 			return err
 		}
-		return verifyPublicationParentChain(nativeCtx, root, chain)
+		return verifyPublicationTargetAtAuthorizedPath(nativeCtx, outputPath, manifest.RelativePath, recorded)
 	})
 	if err != nil || !committed {
 		if err == nil && alreadyMoved {
@@ -582,11 +589,9 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
 		return nil
 	}
-	if !alreadyMoved {
-		if cleanupErr := work.sweepCommittedPublication(cleanupCtx, store); cleanupErr != nil {
-			slog.WarnContext(cleanupCtx, "clean committed publication staging", "operation_id", guard.OperationID,
-				"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
-		}
+	if cleanupErr := work.sweepCommittedPublication(cleanupCtx, store); cleanupErr != nil {
+		slog.WarnContext(cleanupCtx, "clean committed publication staging", "operation_id", guard.OperationID,
+			"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
 	}
 	return nil
 }
@@ -633,26 +638,31 @@ func openPreparedInstall(ctx context.Context, root sourcefs.OutputDirectory, out
 	}) {
 		return nil, river.JobCancel(errors.New("prepared publication staging writer lease is missing"))
 	}
-	var acquired bool
-	work.lease, acquired, err = tools.TryPublicationStagingLeasePath(filepath.Join(work.absolute, publicationStagingWriterLock))
+	work.installLease, err = tools.TryExistingPublicationStagingLease(ctx, work.dir, publicationStagingWriterLock)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, river.JobCancel(errors.New("prepared publication staging writer lease is missing"))
+	}
 	if err != nil {
 		return nil, err
 	}
-	if !acquired {
+	if work.installLease == nil {
 		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second))
 	}
 	if err := work.verify(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := publicationWriterLeaseInfo(ctx, work.installLease); err != nil {
 		return nil, err
 	}
 	return work, nil
 }
 
 func (work *publicationStagingCandidate) releaseInstallLease() error {
-	if work.lease == nil {
+	if work.installLease == nil {
 		return nil
 	}
-	err := work.lease.Close()
-	work.lease = nil
+	err := work.installLease.Close()
+	work.installLease = nil
 	return err
 }
 
@@ -703,7 +713,7 @@ func observePublicationCandidate(ctx context.Context, dir sourcefs.OutputDirecto
 	if info.Size() > publicationStagingFinalBytes {
 		return nil, "", errors.New("publication candidate exceeds the preparation size limit")
 	}
-	digest, err := digestRegular(ctx, file)
+	digest, err := digestObservedPublicationFile(ctx, file)
 	if err != nil {
 		return nil, "", err
 	}
@@ -746,8 +756,16 @@ func verifyPublicationCandidateMeasurement(ctx context.Context, dir sourcefs.Out
 }
 
 func samePublicationCandidateMeasurement(a, b fs.FileInfo) bool {
-	return a != nil && b != nil && b.Mode().IsRegular() &&
-		fileversion.Same(a.Size(), a.ModTime(), b.Size(), b.ModTime()) && os.SameFile(a, b)
+	return a != nil && b != nil && a.Mode().IsRegular() && b.Mode().IsRegular() &&
+		fileversion.Same(a.Size(), a.ModTime(), b.Size(), b.ModTime())
+}
+
+func verifyPublicationCandidateDigest(ctx context.Context, dir sourcefs.OutputDirectory, name string, expected fs.FileInfo, sha256 string) error {
+	actual, digest, err := observePublicationCandidate(ctx, dir, name, true)
+	if err != nil || !samePublicationCandidateMeasurement(expected, actual) || digest != sha256 {
+		return errors.Join(err, errors.New("publication file no longer matches the observed version and digest"))
+	}
+	return nil
 }
 
 // syncPublicationPinnedAncestors flushes the pinned destination ancestors that a

@@ -40,7 +40,7 @@ func TestOutputAtomicReplaceExisting(t *testing.T) {
 		}
 		return file
 	}
-	old := create("managed", "old")
+	old := create("managed", "older")
 	oldInfo, err := old.Stat(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -51,17 +51,17 @@ func TestOutputAtomicReplaceExisting(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := mutation.AtomicReplaceExisting(ctx, dir, "candidate", candidateInfo, "managed", candidateInfo); err == nil {
-		t.Fatal("replacement accepted a mismatched target identity")
+		t.Fatal("replacement accepted a mismatched target version")
 	}
-	if got, err := os.ReadFile(filepath.Join(rootPath, "managed")); err != nil || string(got) != "old" {
-		t.Fatalf("managed target changed after identity mismatch: %q, %v", got, err)
+	if got, err := os.ReadFile(filepath.Join(rootPath, "managed")); err != nil || string(got) != "older" {
+		t.Fatalf("managed target changed after version mismatch: %q, %v", got, err)
 	}
 	if err := mutation.AtomicReplaceExisting(ctx, dir, "candidate", candidateInfo, "managed", oldInfo); err != nil {
 		t.Fatal(err)
 	}
 	if err := old.BorrowRead(ctx, func(file *os.File) error {
 		data, readErr := io.ReadAll(file)
-		if readErr == nil && string(data) != "old" {
+		if readErr == nil && string(data) != "older" {
 			t.Errorf("open old handle reads %q", data)
 		}
 		return readErr

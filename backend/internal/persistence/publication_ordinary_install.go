@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -20,27 +21,25 @@ var ErrOrdinaryPublicationInstallPending = errors.New("ordinary publication inst
 // within the transaction is ambiguous until the durable receipt is inspected.
 var ErrOrdinaryPublicationInstallNotAdmitted = errors.New("ordinary publication installation was not admitted")
 
-// OrdinaryPublicationFileMeasurement binds a native file version to its
+// OrdinaryPublicationFileMeasurement binds an observed file version to its
 // measured bytes and output-relative location.
 type OrdinaryPublicationFileMeasurement struct {
 	RelativePath string
 	Identity     PublicationFileIdentity
-	Witness      sourcefs.StagedFileWitness
 }
 
 // OrdinaryPublicationInstallReceipt is the durable instruction for inspecting
 // one exact native installation. StagingName identifies the private directory,
 // and the staged file has the basename of Result.Observation.RelativePath.
-// The service owns the native staging lease and proves filesystem facts.
+// The service matches the existing marker's token and version under a writer
+// lock, and checks file versions and digests before resolving the permit.
 type OrdinaryPublicationInstallReceipt struct {
 	Token                           uuid.UUID
 	Result                          PublicationResult
+	OutputRoot                      string
 	StagingName                     string
-	StagedFile                      sourcefs.StagedFileWitness
-	StagingLease                    sourcefs.StagedFileWitness
-	RootIdentity                    sourcefs.DirectoryIdentity `json:"-"`
-	ParentIdentity                  sourcefs.DirectoryIdentity `json:"-"`
-	StagingIdentity                 sourcefs.DirectoryIdentity `json:"-"`
+	StagingLeaseToken               uuid.UUID
+	StagingLeaseVersion             fileversion.Stamp
 	PreviousTarget                  *OrdinaryPublicationFileMeasurement
 	PreviousOutput                  *OrdinaryPublicationFileMeasurement
 	ReplaceInspectedSourceRepublish bool
@@ -51,14 +50,9 @@ type ordinaryPublicationInstallRecord struct {
 	Receipt      OrdinaryPublicationInstallReceipt
 	SourceLyrics *PublicationInitialLyricsProjection
 	SourceCover  *PublicationCoverEmbeddingProjection
-	RootHint     ordinaryPublicationDirectoryHint
-	ParentHint   ordinaryPublicationDirectoryHint
-	StagingHint  ordinaryPublicationDirectoryHint
 }
 
-// Directory IDs can be recycled. These hints can veto a different path, but
-// cannot prove recovery without the separate birth-time file/lease witnesses.
-type ordinaryPublicationDirectoryHint sourcefs.DirectoryIdentity
+const ordinaryPublicationInstallRecordVersion = 2
 
 // BeginOrdinaryPublicationInstall grants one fresh rename after validating the
 // exact result and attempt. An existing receipt is never reissued as authority.
@@ -72,10 +66,7 @@ func (repository *SetupManagerRepository) BeginOrdinaryPublicationInstall(
 	install := &ordinaryPublicationInstall{
 		input: input, replaceInspectedSourceRepublish: receipt.ReplaceInspectedSourceRepublish,
 		begin: true, record: &ordinaryPublicationInstallRecord{
-			Version: 1, Receipt: receipt,
-			RootHint:    ordinaryPublicationDirectoryHint(receipt.RootIdentity),
-			ParentHint:  ordinaryPublicationDirectoryHint(receipt.ParentIdentity),
-			StagingHint: ordinaryPublicationDirectoryHint(receipt.StagingIdentity),
+			Version: ordinaryPublicationInstallRecordVersion, Receipt: receipt,
 		},
 	}
 	readyToCommit := false
@@ -195,12 +186,9 @@ func readOrdinaryPublicationInstall(ctx context.Context, db bun.IDB, guard Publi
 		return nil, fmt.Errorf("read ordinary publication installation receipt: %w", err)
 	}
 	var record ordinaryPublicationInstallRecord
-	if !matches || decodeStrictJSON(raw, &record) != nil || record.Version != 1 || record.Receipt.Token != token {
+	if !matches || decodeStrictJSON(raw, &record) != nil || record.Version != ordinaryPublicationInstallRecordVersion || record.Receipt.Token != token {
 		return nil, ErrOrdinaryPublicationInstallPending
 	}
-	record.Receipt.RootIdentity = sourcefs.DirectoryIdentity(record.RootHint)
-	record.Receipt.ParentIdentity = sourcefs.DirectoryIdentity(record.ParentHint)
-	record.Receipt.StagingIdentity = sourcefs.DirectoryIdentity(record.StagingHint)
 	if !validOrdinaryPublicationInstallReceipt(record.Receipt) {
 		return nil, ErrOrdinaryPublicationInstallPending
 	}
@@ -262,27 +250,23 @@ func checkOtherOrdinaryPublicationInstall(ctx context.Context, tx bun.Tx, guard 
 func validOrdinaryPublicationInstallReceipt(receipt OrdinaryPublicationInstallReceipt) bool {
 	id, err := uuid.Parse(receipt.StagingName)
 	result := receipt.Result
-	if err != nil || id == uuid.Nil || id.String() != receipt.StagingName || !receipt.StagedFile.Valid() ||
-		!receipt.StagingLease.Valid() || !validOrdinaryPublicationDirectoryHint(receipt.RootIdentity) ||
-		!validOrdinaryPublicationDirectoryHint(receipt.ParentIdentity) || !validOrdinaryPublicationDirectoryHint(receipt.StagingIdentity) ||
-		receipt.StagedFile == receipt.StagingLease ||
+	if err != nil || id == uuid.Nil || id.String() != receipt.StagingName ||
+		!filepath.IsAbs(receipt.OutputRoot) || filepath.Clean(receipt.OutputRoot) != receipt.OutputRoot ||
+		receipt.StagingLeaseToken == uuid.Nil || !receipt.StagingLeaseVersion.Valid() ||
+		receipt.StagingLeaseVersion.SizeBytes != int64(len(receipt.StagingLeaseToken.String())) ||
 		result.PreparedCandidateRecovery || result.RecordedNativeRecovery ||
-		!validPublicationStageObservation(result.Observation) || !validInstalledPublicationOwnership(result.InstalledOwnership) {
+		!frozenPublicationRelativePath(result.Observation.RelativePath) || !validPublicationStageObservation(result.Observation) ||
+		!validInstalledPublicationOwnership(result.InstalledOwnership) {
 		return false
 	}
 	target := result.Observation.RelativePath
 	validMeasurement := func(measurement *OrdinaryPublicationFileMeasurement) bool {
-		return measurement.Witness.Valid() && measurement.Witness != receipt.StagedFile &&
-			frozenPublicationRelativePath(measurement.RelativePath) &&
+		return frozenPublicationRelativePath(measurement.RelativePath) &&
 			validSourceRepublishCandidateEvidence(&measurement.Identity)
 	}
 	return (receipt.PreviousTarget == nil || validMeasurement(receipt.PreviousTarget) && receipt.PreviousTarget.RelativePath == target) &&
 		(receipt.PreviousOutput == nil || validMeasurement(receipt.PreviousOutput) && receipt.PreviousOutput.RelativePath != target) &&
 		(!receipt.ReplaceInspectedSourceRepublish || receipt.PreviousTarget != nil)
-}
-
-func validOrdinaryPublicationDirectoryHint(identity sourcefs.DirectoryIdentity) bool {
-	return identity.Platform != "" && identity.Volume != "" && identity.FileID != ""
 }
 
 func (record *ordinaryPublicationInstallRecord) matchesPredecessor(previous *TrackPublication) bool {

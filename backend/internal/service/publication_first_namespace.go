@@ -91,12 +91,6 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 	// Keep every opened parent pinned until all comparisons and final verification
 	// complete. Missing path components are intentionally not created.
 	directories := map[string]sourcefs.OutputDirectory{"": root}
-	identities := map[string]sourcefs.DirectoryIdentity{}
-	if id, err := root.Identity(ctx); err != nil {
-		return nil, err
-	} else {
-		identities[""] = id
-	}
 	defer func() {
 		for relative, directory := range directories {
 			if relative != "" {
@@ -130,11 +124,7 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 		if err != nil {
 			return nil, err
 		}
-		id, err := child.Identity(ctx)
-		if err != nil {
-			return nil, errors.Join(err, child.Close())
-		}
-		directories[relative], identities[relative] = child, id
+		directories[relative] = child
 		return child, nil
 	}
 
@@ -399,7 +389,7 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 			return nil, fmt.Errorf("plan moved publication namespace: expected one destination file")
 		}
 	}
-	for relative, id := range identities {
+	for relative := range directories {
 		if relative == "" {
 			continue
 		}
@@ -407,7 +397,7 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 		if parent == "." {
 			parent = ""
 		}
-		if err := directories[parent].VerifyChild(ctx, path.Base(relative), id); err != nil {
+		if err := directories[parent].VerifyChild(ctx, path.Base(relative)); err != nil {
 			return nil, fmt.Errorf("verify publication namespace parent %q: %w", relative, err)
 		}
 	}

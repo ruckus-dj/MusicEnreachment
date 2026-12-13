@@ -42,6 +42,11 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 	if err := copyCurrentPublication(currentPath, privateCurrent); err != nil {
 		return PublicationSimplePreparationResult{}, err
 	}
+	if preparation.rememberScratch != nil {
+		if err := preparation.rememberScratch(ctx, privateCurrent); err != nil {
+			return PublicationSimplePreparationResult{}, err
+		}
+	}
 	witness := input.ProviderTags.Current
 	request := metadata.ReadRequest{CoverInspection: true, LimitSourceCover: false}
 	before, err := preparation.MetadataReader.Read(ctx, privateCurrent, request)

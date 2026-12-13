@@ -3,11 +3,14 @@ package settings
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -19,8 +22,8 @@ type probeDirectoryLock struct {
 var sourcePathFilesystem = struct {
 	stat         func(string) (os.FileInfo, error)
 	evalSymlinks func(string) (string, error)
-	sameFile     func(os.FileInfo, os.FileInfo) bool
-}{stat: os.Stat, evalSymlinks: filepath.EvalSymlinks, sameFile: os.SameFile}
+	readDir      func(string) ([]os.DirEntry, error)
+}{stat: os.Stat, evalSymlinks: filepath.EvalSymlinks, readDir: os.ReadDir}
 
 var probeDirectoryLocks = struct {
 	sync.Mutex
@@ -44,7 +47,7 @@ var filesystemCreateAttemptHook = struct {
 
 // withProbeDirectory coordinates directory creation separately from the
 // per-directory probe lock. The registry lock is held only until a prospective
-// directory has been materialized and its actual filesystem identity registered;
+// directory has been materialized and its namespace path registered;
 // the potentially long probe runs under its directory lock alone.
 func withProbeDirectory(path string, create bool, fn func(string) error) error {
 	normalized, err := NormalizePath(path)
@@ -59,12 +62,12 @@ func withProbeDirectory(path string, create bool, fn func(string) error) error {
 		}
 	}
 	lock := probeDirectoryLocks.locks[normalized]
-	if info, statErr := os.Stat(normalized); statErr == nil && info.IsDir() {
-		// Stat active keys afresh: aliases of a newly materialized directory
-		// must share the existing probe lock before this registry lock is released.
+	if lock == nil {
 		for key, candidate := range probeDirectoryLocks.locks {
-			candidateInfo, candidateErr := os.Stat(key)
-			if candidateErr == nil && candidateInfo.IsDir() && os.SameFile(info, candidateInfo) {
+			equal, err := comparePathComponents(normalized, key, true)
+			// Serialize unresolved spelling variants as well. This is a lock
+			// policy, not evidence that the two paths alias.
+			if equal || err != nil {
 				lock = candidate
 				break
 			}
@@ -122,48 +125,23 @@ func NormalizePath(value string) (string, error) {
 	return path, nil
 }
 
+// PathsOverlap compares namespace paths, not filesystem objects. Alternate
+// mount paths (such as bind mounts or multiple exports of a share) are unsupported.
+// It does not create prospective paths or probe an arbitrary common ancestor;
+// two different, not-yet-created spellings cannot be confirmed as aliases.
 func PathsOverlap(first, second string) bool {
 	first, err1 := NormalizePath(first)
 	second, err2 := NormalizePath(second)
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	firstPrefix, secondPrefix := first+string(filepath.Separator), second+string(filepath.Separator)
-	if filepath.Dir(first) == first {
-		firstPrefix = first
-	}
-	if filepath.Dir(second) == second {
-		secondPrefix = second
-	}
-	if first == second || strings.HasPrefix(second, firstPrefix) || strings.HasPrefix(first, secondPrefix) {
-		return true
-	}
-	if firstInfo, err := os.Stat(first); err == nil {
-		if secondInfo, err := os.Stat(second); err == nil && os.SameFile(firstInfo, secondInfo) {
-			return true
-		}
-	}
-	if !strings.EqualFold(first, second) &&
-		!strings.HasPrefix(strings.ToLower(second), strings.ToLower(firstPrefix)) &&
-		!strings.HasPrefix(strings.ToLower(first), strings.ToLower(secondPrefix)) {
-		return false
-	}
-	for ancestor := first; ; ancestor = filepath.Dir(ancestor) {
-		if info, err := os.Stat(ancestor); err == nil && info.IsDir() {
-			if semantics, err := ProbeFilesystemSemantics(ancestor); err == nil {
-				return !semantics.CaseSensitive
-			}
-		}
-		if ancestor == filepath.Dir(ancestor) {
-			return false
-		}
-	}
+	overlap, _ := comparePathComponents(first, second, false)
+	return overlap
 }
 
 // SourcePathsOverlap checks whether a source directory intersects a managed
-// path without probing or creating anything on the filesystem. Unlike
-// PathsOverlap, uncertainty is returned as an error rather than treated as a
-// non-overlap; PathsOverlap remains unchanged for existing managed-path users.
+// path without probing or creating anything on the filesystem. It reports
+// ambiguous spelling comparisons as errors and does not detect mount aliases.
 func SourcePathsOverlap(source, managed string) (bool, error) {
 	source, err := normalizeReadOnlyPath(source)
 	if err != nil {
@@ -181,51 +159,13 @@ func sourcePathsOverlapNormalized(source, managed string) (bool, error) {
 		return true, nil
 	}
 
-	// Compare filesystem identity only at the configured endpoints and at
-	// ancestors of the opposite endpoint. Common ancestors alone do not imply
-	// overlap, but an endpoint identical to an opposite ancestor does.
-	sourceInfo, err := sourcePathFilesystem.stat(source)
-	if err != nil {
+	if _, err := sourcePathFilesystem.stat(source); err != nil {
 		return false, fmt.Errorf("inspect source path: %w", err)
 	}
-	managedInfo, managedErr := sourcePathFilesystem.stat(managed)
-	if managedErr != nil && !errors.Is(managedErr, os.ErrNotExist) {
-		return false, fmt.Errorf("inspect managed path: %w", managedErr)
+	if _, err := sourcePathFilesystem.stat(managed); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect managed path: %w", err)
 	}
-	for ancestor := managed; ; ancestor = filepath.Dir(ancestor) {
-		info, statErr := sourcePathFilesystem.stat(ancestor)
-		if statErr == nil && sourcePathFilesystem.sameFile(sourceInfo, info) {
-			return true, nil
-		}
-		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return false, fmt.Errorf("inspect managed path ancestor: %w", statErr)
-		}
-		if ancestor == filepath.Dir(ancestor) {
-			break
-		}
-	}
-	if managedErr == nil {
-		for ancestor := source; ; ancestor = filepath.Dir(ancestor) {
-			info, statErr := sourcePathFilesystem.stat(ancestor)
-			if statErr == nil && sourcePathFilesystem.sameFile(managedInfo, info) {
-				return true, nil
-			}
-			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-				return false, fmt.Errorf("inspect source path ancestor: %w", statErr)
-			}
-			if ancestor == filepath.Dir(ancestor) {
-				break
-			}
-		}
-	}
-
-	// On a case-sensitive filesystem two existing, differently-cased sibling
-	// components are distinct. Check the first differently-cased component to
-	// distinguish that case from an alias on a case-insensitive filesystem.
-	if foldContains(source, managed) || foldContains(managed, source) {
-		return caseFoldOverlap(source, managed)
-	}
-	return false, nil
+	return comparePathComponents(source, managed, false)
 }
 
 func normalizeReadOnlyPath(value string) (string, error) {
@@ -252,69 +192,112 @@ func normalizeReadOnlyPath(value string) (string, error) {
 }
 
 func pathContains(parent, child string) bool {
-	relative, err := filepath.Rel(parent, child)
-	return err == nil && (relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))))
+	parentRoot, parentParts := splitNamespacePath(parent)
+	childRoot, childParts := splitNamespacePath(child)
+	if !sameNamespaceRoot(parentRoot, childRoot) || len(parentParts) > len(childParts) {
+		return false
+	}
+	for i, part := range parentParts {
+		if part != childParts[i] {
+			return false
+		}
+	}
+	return true
 }
 
-func foldContains(parent, child string) bool {
-	if unicodeFoldPath(parent) == unicodeFoldPath(child) {
-		return true
+func splitNamespacePath(path string) (string, []string) {
+	volume := filepath.VolumeName(path)
+	rest := strings.TrimLeft(path[len(volume):], string(filepath.Separator))
+	root := volume + string(filepath.Separator)
+	if rest == "" {
+		return root, nil
 	}
-	return strings.HasPrefix(unicodeFoldPath(child), unicodeFoldPath(parent+string(filepath.Separator)))
+	return root, strings.Split(rest, string(filepath.Separator))
 }
 
-func unicodeFoldPath(path string) string {
-	parts := strings.Split(path, string(filepath.Separator))
-	for index := range parts {
-		parts[index] = norm.NFC.String(strings.ToLower(parts[index]))
-	}
-	return strings.Join(parts, string(filepath.Separator))
+func sameNamespaceRoot(first, second string) bool {
+	// Drive letters and UNC roots are Windows namespace syntax, not child
+	// names subject to a directory's case-sensitivity rules.
+	return first == second || (filepath.Separator == '\\' && strings.EqualFold(first, second))
 }
 
-func caseFoldOverlap(first, second string) (bool, error) {
-	parent, child := first, second
-	if foldContains(second, first) && !foldContains(first, second) {
-		parent, child = second, first
+func spellingVariants(first, second string) bool {
+	return strings.EqualFold(norm.NFC.String(first), norm.NFC.String(second))
+}
+
+func comparePathComponents(first, second string, requireEqualLength bool) (bool, error) {
+	parent, a := splitNamespacePath(first)
+	root, b := splitNamespacePath(second)
+	if !sameNamespaceRoot(parent, root) || (requireEqualLength && len(a) != len(b)) {
+		return false, nil
 	}
-	volume := filepath.VolumeName(parent)
-	parentParts := strings.Split(strings.TrimPrefix(strings.TrimPrefix(parent, volume), string(filepath.Separator)), string(filepath.Separator))
-	childParts := strings.Split(strings.TrimPrefix(strings.TrimPrefix(child, volume), string(filepath.Separator)), string(filepath.Separator))
-	prefixParent, prefixChild := volume+string(filepath.Separator), volume+string(filepath.Separator)
-	for index := range parentParts {
-		if index >= len(childParts) || unicodeFoldPath(parentParts[index]) != unicodeFoldPath(childParts[index]) {
-			return false, fmt.Errorf("cannot determine case-sensitive path overlap between %q and %q", first, second)
-		}
-		prefixParent = filepath.Join(prefixParent, parentParts[index])
-		prefixChild = filepath.Join(prefixChild, childParts[index])
-		if parentParts[index] == childParts[index] {
-			continue
-		}
-		parentInfo, parentErr := sourcePathFilesystem.stat(prefixParent)
-		childInfo, childErr := sourcePathFilesystem.stat(prefixChild)
-		if parentErr != nil && !errors.Is(parentErr, os.ErrNotExist) {
-			return false, fmt.Errorf("inspect case-sensitive path: %w", parentErr)
-		}
-		if childErr != nil && !errors.Is(childErr, os.ErrNotExist) {
-			return false, fmt.Errorf("inspect case-sensitive path: %w", childErr)
-		}
-		if parentErr == nil && childErr == nil {
-			if !sourcePathFilesystem.sameFile(parentInfo, childInfo) {
-				return false, nil
-			}
-			// Both spellings identify the same component. Keep walking: a later
-			// per-directory case-sensitive component can still make the paths distinct.
-			continue
-		}
-		if norm.NFC.String(parentParts[index]) != norm.NFC.String(childParts[index]) &&
-			((parentErr == nil && errors.Is(childErr, os.ErrNotExist)) ||
-				(parentErr != nil && errors.Is(parentErr, os.ErrNotExist) && childErr == nil)) {
-			// Exactly one case spelling exists. The filesystem distinguishes them,
-			// so the paths are distinct even when the other endpoint is prospective.
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	// A spelling match is only a reason to do a real lookup, not equality.
+	for i, name := range a {
+		if !spellingVariants(name, b[i]) {
 			return false, nil
 		}
-		return false, fmt.Errorf("cannot determine case-sensitive path overlap between %q and %q: component resolution is ambiguous", first, second)
+	}
+	for i, name := range a {
+		if name == b[i] {
+			parent = filepath.Join(parent, name)
+			continue
+		}
+		stored, err := resolveComponentSpellings(parent, name, b[i])
+		if err != nil {
+			return false, fmt.Errorf("compare path components of %q and %q: %w", first, second, err)
+		}
+		if stored == "" {
+			return false, nil
+		}
+		parent = filepath.Join(parent, stored)
 	}
 	return true, nil
+}
+
+func resolveComponentSpellings(parent, a, b string) (string, error) {
+	_, aErr := sourcePathFilesystem.stat(filepath.Join(parent, a))
+	_, bErr := sourcePathFilesystem.stat(filepath.Join(parent, b))
+	for _, err := range []error{aErr, bErr} {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	if aErr != nil || bErr != nil {
+		if (aErr == nil || bErr == nil) && strings.EqualFold(a, b) {
+			// Exactly one case spelling resolves. Do not treat the
+			// prospective spelling as an alias on a case-sensitive parent.
+			return "", nil
+		}
+		return "", errors.New("prospective component resolution is ambiguous")
+	}
+
+	// Both lookups succeeded in the same parent. The listing distinguishes
+	// two stored names from one entry addressable through both spellings.
+	entries, err := sourcePathFilesystem.readDir(parent)
+	if err != nil {
+		return "", err
+	}
+	var stored string
+	var exactA, exactB, ambiguous bool
+	for _, entry := range entries {
+		name := entry.Name()
+		exactA = exactA || name == a
+		exactB = exactB || name == b
+		if spellingVariants(name, a) {
+			ambiguous = ambiguous || stored != ""
+			stored = name
+		}
+	}
+	if exactA && exactB {
+		return "", nil
+	}
+	if ambiguous || stored == "" {
+		return "", errors.New("existing component resolution is ambiguous")
+	}
+	return stored, nil
 }
 
 type FilesystemSemantics struct {
@@ -330,18 +313,7 @@ func probeWritableEmpty(normalized string) error {
 	if len(entries) != 0 {
 		return fmt.Errorf("directory must be empty")
 	}
-	probe, err := os.CreateTemp(normalized, ".melotrove-write-probe-")
-	if err != nil {
-		return fmt.Errorf("directory is not writable: %w", err)
-	}
-	name := probe.Name()
-	if err := probe.Close(); err != nil {
-		return errors.Join(err, os.Remove(name))
-	}
-	if err := os.Remove(name); err != nil {
-		return fmt.Errorf("remove write probe: %w", err)
-	}
-	return nil
+	return probeWritable(normalized)
 }
 
 func ProbeWritable(path string) error {
@@ -364,18 +336,8 @@ func probeWritable(normalized string) error {
 }
 
 // ProbeFilesystemSemantics determines case sensitivity and Unicode normalization
-// behavior by creating temporary probe files. All probes are cleaned up on both
-// success and error paths.
-func ProbeFilesystemSemantics(path string) (FilesystemSemantics, error) {
-	var semantics FilesystemSemantics
-	err := withProbeDirectory(path, true, func(normalized string) error {
-		var err error
-		semantics, err = probeFilesystemSemantics(normalized)
-		return err
-	})
-	return semantics, err
-}
-
+// behavior by exclusive creation in private scratch beneath a managed path.
+// Cleanup only attempts to remove the entries created by this probe.
 // ProbeOutputDirectory holds the directory guard across both the writable/empty
 // check and semantics probes, including all temporary-file cleanup.
 func ProbeOutputDirectory(path string, requireEmpty bool) (FilesystemSemantics, error) {
@@ -396,64 +358,83 @@ func ProbeOutputDirectory(path string, requireEmpty bool) (FilesystemSemantics, 
 	return semantics, err
 }
 
-func probeFilesystemSemantics(normalized string) (semantics FilesystemSemantics, resultErr error) {
+func probeFilesystemSemantics(normalized string) (_ FilesystemSemantics, resultErr error) {
 	filesystemCreateAttemptHook.RLock()
 	createHook := filesystemCreateAttemptHook.fn
 	filesystemCreateAttemptHook.RUnlock()
 	if createHook != nil {
 		createHook(normalized)
 	}
-	probeRoot, err := os.MkdirTemp(normalized, ".melotrove-semantics-")
+	parent, err := os.OpenRoot(normalized)
 	if err != nil {
+		return FilesystemSemantics{}, fmt.Errorf("open semantics probe parent: %w", err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, parent.Close()) }()
+	scratchName := ".melotrove-semantics-" + uuid.NewString()
+	if err := parent.Mkdir(scratchName, 0o700); err != nil {
 		return FilesystemSemantics{}, fmt.Errorf("create semantics probe: %w", err)
 	}
 	defer func() {
-		if err := os.RemoveAll(probeRoot); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("remove semantics probe: %w", err))
+		if err := removeSemanticsProbeDir(parent, scratchName); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove semantics probe scratch: %w", err))
 		}
 	}()
-
-	// Case sensitivity probe
-	lowerProbe := filepath.Join(probeRoot, ".melotrove-case-probe-lower")
-	upperProbe := filepath.Join(probeRoot, ".melotrove-case-probe-LOWER")
-	if err := os.WriteFile(lowerProbe, []byte("lower"), 0o644); err != nil {
-		return FilesystemSemantics{}, fmt.Errorf("write case probe: %w", err)
-	}
-	var caseSensitive bool
-	if _, err := os.Stat(upperProbe); os.IsNotExist(err) {
-		caseSensitive = true
-	} else if err != nil {
-		return FilesystemSemantics{}, fmt.Errorf("case probe stat: %w", err)
-	}
-
-	unicodePrefix := ".melotrove-unicode-"
-	nfcName := unicodePrefix + "\u00e9"
-	nfdName := unicodePrefix + "e\u0301"
-	nfcProbe := filepath.Join(probeRoot, nfcName)
-	nfdProbe := filepath.Join(probeRoot, nfdName)
-	if err := os.WriteFile(nfcProbe, []byte("nfc"), 0o644); err != nil {
-		return FilesystemSemantics{}, fmt.Errorf("write unicode probe: %w", err)
-	}
-	nfcInfo, err := os.Stat(nfcProbe)
+	scratch, err := parent.OpenRoot(scratchName)
 	if err != nil {
-		return FilesystemSemantics{}, fmt.Errorf("stat unicode probe: %w", err)
+		return FilesystemSemantics{}, fmt.Errorf("open semantics probe scratch: %w", err)
 	}
-	nfdInfo, err := os.Stat(nfdProbe)
-	aliases := false
-	if err == nil {
-		aliases = os.SameFile(nfcInfo, nfdInfo)
-	} else if !os.IsNotExist(err) {
-		return FilesystemSemantics{}, fmt.Errorf("stat unicode probe: %w", err)
+	defer func() { resultErr = errors.Join(resultErr, scratch.Close()) }()
+	probeFiles := make(map[string]fs.FileInfo, 4)
+	create := func(name string) (bool, error) {
+		file, err := scratch.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if errors.Is(err, fs.ErrExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		info, statErr := file.Stat()
+		closeErr := file.Close()
+		if statErr == nil {
+			probeFiles[name] = info
+		}
+		return true, errors.Join(statErr, closeErr)
 	}
-	entries, err := os.ReadDir(probeRoot)
+	defer func() {
+		for name, info := range probeFiles {
+			if err := removeSemanticsProbeFile(scratch, name, info); err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("remove semantics probe file: %w", err))
+			}
+		}
+	}()
+	for _, name := range []string{"case-lower", "unicode-\u00e9"} {
+		created, err := create(name)
+		if err != nil {
+			return FilesystemSemantics{}, fmt.Errorf("create baseline semantics probe: %w", err)
+		}
+		if !created {
+			return FilesystemSemantics{}, fmt.Errorf("unexpected entry in semantics probe: %q", name)
+		}
+	}
+	caseSensitive, err := create("case-LOWER")
 	if err != nil {
-		return FilesystemSemantics{}, fmt.Errorf("read unicode probe: %w", err)
+		return FilesystemSemantics{}, fmt.Errorf("compare case probe spellings: %w", err)
+	}
+	unicodeDistinct, err := create("unicode-e\u0301")
+	if err != nil {
+		return FilesystemSemantics{}, fmt.Errorf("compare Unicode probe spellings: %w", err)
 	}
 	storedName := ""
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), unicodePrefix) {
-			storedName = strings.TrimPrefix(entry.Name(), unicodePrefix)
-			break
+	if !unicodeDistinct {
+		entries, err := fs.ReadDir(scratch.FS(), ".")
+		if err != nil {
+			return FilesystemSemantics{}, fmt.Errorf("read Unicode semantics probe: %w", err)
+		}
+		for _, entry := range entries {
+			switch entry.Name() {
+			case "unicode-\u00e9", "unicode-e\u0301":
+				storedName = strings.TrimPrefix(entry.Name(), "unicode-")
+			}
 		}
 	}
 	probeFilesystemSemanticsHook.RLock()
@@ -462,7 +443,29 @@ func probeFilesystemSemantics(normalized string) (semantics FilesystemSemantics,
 	if hook != nil {
 		hook()
 	}
-	return FilesystemSemantics{CaseSensitive: caseSensitive, UnicodeNormalization: classifyUnicodeNormalization(aliases, storedName)}, nil
+	return FilesystemSemantics{CaseSensitive: caseSensitive, UnicodeNormalization: classifyUnicodeNormalization(!unicodeDistinct, storedName)}, nil
+}
+
+func removeSemanticsProbeDir(parent *os.Root, name string) error {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("expected a scratch directory at %q", name)
+	}
+	return parent.Remove(name)
+}
+
+func removeSemanticsProbeFile(scratch *os.Root, name string, expected fs.FileInfo) error {
+	info, err := scratch.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !fileversion.Same(info.Size(), info.ModTime(), expected.Size(), expected.ModTime()) {
+		return fmt.Errorf("scratch file at %q changed since creation", name)
+	}
+	return scratch.Remove(name)
 }
 
 func classifyUnicodeNormalization(aliases bool, storedName string) string {

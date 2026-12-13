@@ -219,8 +219,8 @@ func TestEnumerateSourceTreeClosesOpenedHandles(t *testing.T) {
 	if _, err := enumerateSourceTree(context.Background(), sourceEnumerationTestOpener{root: root}, rootPath, nil, func(SourceWalkEntry) error { return nil }); err != nil {
 		t.Fatalf("enumerate fake tree: %v", err)
 	}
-	if root.closed != 1 || file.closed != 1 {
-		t.Fatalf("root/file close counts = %d/%d, want 1/1", root.closed, file.closed)
+	if root.closed != 2 || file.closed != 2 {
+		t.Fatalf("root/file close counts = %d/%d, want 2/2 (enumeration and fresh verification)", root.closed, file.closed)
 	}
 }
 
@@ -345,8 +345,8 @@ func TestEnumerateSourceTreeClassifiesUnknownEntriesWithoutFollowingLinks(t *tes
 	if len(scopes) != 1 || scopes[0] != (SourceEnumerationScope{RelativePath: "locked", Kind: "subtree"}) {
 		t.Fatalf("unreadable scopes = %#v, want locked subtree", scopes)
 	}
-	if regular.closed != 1 || child.closed != 1 || root.closed != 1 {
-		t.Fatalf("file/child/root close counts = %d/%d/%d, want 1/1/1", regular.closed, child.closed, root.closed)
+	if regular.closed != 2 || child.closed != 1 || root.closed != 2 {
+		t.Fatalf("file/child/root close counts = %d/%d/%d, want 2/1/2", regular.closed, child.closed, root.closed)
 	}
 }
 
@@ -416,7 +416,7 @@ func TestEnumerateSourceTreeClassifiesUnknownEntryStatOutcomes(t *testing.T) {
 	if missingVersion.closed != 1 {
 		t.Errorf("missing-version file close count = %d, want one", missingVersion.closed)
 	}
-	if regular.closed != 1 || special.closed != 1 || statFailedFile.closed != 1 || child.closed != 1 || statFailedDirectory.closed != 1 || root.closed != 1 {
-		t.Fatalf("unknown-entry handle close counts are not exactly one: file=%d special=%d failed-file=%d child=%d failed-dir=%d root=%d", regular.closed, special.closed, statFailedFile.closed, child.closed, statFailedDirectory.closed, root.closed)
+	if regular.closed != 2 || special.closed != 1 || statFailedFile.closed != 1 || child.closed != 1 || statFailedDirectory.closed != 1 || root.closed != 2 {
+		t.Fatalf("unexpected unknown-entry close counts: file=%d special=%d failed-file=%d child=%d failed-dir=%d root=%d", regular.closed, special.closed, statFailedFile.closed, child.closed, statFailedDirectory.closed, root.closed)
 	}
 }

@@ -20,6 +20,10 @@ type preparedRecoveryStore struct {
 	settled                   bool
 }
 
+func (*preparedRecoveryStore) HasPublicationPreparedCandidate(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func (store *preparedRecoveryStore) InstallPreparedPublicationCandidate(
 	ctx context.Context,
 	_ persistence.PublicationDeliveryGuard,
@@ -57,7 +61,7 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				_ = work.releaseInstallLease()
+				_ = work.lease.Close()
 				_ = work.dir.Close()
 			})
 			const name = "candidate.flac"
@@ -116,6 +120,18 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 				t.Fatalf("destination version = %d, %v; recorded = %d, %v", targetInfo.Size(), targetInfo.ModTime(),
 					size, info.ModTime())
 			}
+			if err := work.lease.Close(); err != nil {
+				t.Fatal(err)
+			}
+			install, err := openPreparedInstall(ctx, staging.root, output, attempt.PreparedCandidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = install.releaseInstallLease()
+				_ = install.dir.Close()
+				_ = install.staging.close()
+			})
 
 			store := &preparedRecoveryStore{}
 			executor := &PublicationExecutor{repository: store}
@@ -126,7 +142,7 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 				persistence.PublicationDeliveryGuard{},
 				output,
 				staging.root,
-				work,
+				install,
 			)
 			if tt.changeBytes || tt.changeMTime {
 				var canceled *river.JobCancelError

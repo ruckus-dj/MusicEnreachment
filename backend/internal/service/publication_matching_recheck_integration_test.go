@@ -263,18 +263,15 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				if err := os.Rename(destination, retained); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(destination, replaced, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Chtimes(destination, installedInfo.ModTime(), installedInfo.ModTime()); err != nil {
-					t.Fatal(err)
-				}
+				foreign := bytes.Clone(replaced)
+				foreign[0] ^= 0xff
+				writeOrdinaryVersionTestFile(t, destination, string(foreign), installedInfo.ModTime())
 				delivery++
 				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
 				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
-					t.Fatalf("same bytes on a foreign inode did not remain unresolved: %v", err)
+					t.Fatalf("different bytes at the retained version did not remain unresolved: %v", err)
 				}
-				if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, replaced) {
+				if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, foreign) {
 					t.Fatalf("recovery modified foreign destination: %v", err)
 				}
 				if err := os.Rename(retained, destination); err != nil {
@@ -359,11 +356,11 @@ func assertMatchingAmbiguousPermitRemainsPending(t *testing.T, ctx context.Conte
 	}
 	digest := sha256.Sum256(previous)
 	identity, err := json.Marshal(ordinaryFileMeasurement(permit.PreviousTarget.RelativePath, previousInfo,
-		hex.EncodeToString(digest[:]), permit.PreviousTarget.Witness).Identity)
+		hex.EncodeToString(digest[:])).Identity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Emulate a receipt admitted by an older worker. The fixture changes only
+	// Emulate a receipt with ambiguous retained evidence. The fixture changes only
 	// that row and restores the immutability trigger before running recovery.
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE publication_ordinary_install_permit DISABLE TRIGGER protect_ordinary_publication_install_receipt`); err != nil {

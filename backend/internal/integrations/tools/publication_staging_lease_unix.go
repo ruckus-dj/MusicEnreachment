@@ -34,9 +34,16 @@ func TryPublicationStagingLeasePath(path string) (*os.File, bool, error) {
 	if path == "" {
 		return nil, false, errors.New("publication staging lease path is required")
 	}
-	file, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE, 0o600)
+	// This legacy pathname entry point requires an authorized parent path.
+	// Do not follow a link at the lock name or block opening a special file.
+	file, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, false, fmt.Errorf("open publication staging lease: %w", err)
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, false, errors.Join(errors.New("publication staging lease must be a regular file"), err)
 	}
 	acquired, err := TryPublicationStagingLease(file)
 	if err != nil || !acquired {

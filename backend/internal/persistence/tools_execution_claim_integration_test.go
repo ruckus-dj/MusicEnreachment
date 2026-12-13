@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -20,7 +21,11 @@ func TestToolsExecutionClaimFencesDeliveryAndProtectsHistoryPostgreSQL(t *testin
 	ctx := context.Background()
 	repository := persistence.NewSetupManagerRepository(database)
 	jobID := int64(9001)
-	snapshot, err := json.Marshal(map[string]string{"new_root": t.TempDir()})
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal(map[string]string{"new_root": root})
 	if err != nil {
 		t.Fatal(err)
 	}

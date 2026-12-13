@@ -294,7 +294,7 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 	if commands.QuiescenceUnknown() {
 		return false, errors.New("publication command quiescence is unknown")
 	}
-	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
+	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 		return false, err
 	}
 	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
@@ -308,7 +308,7 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 	if err != nil || !replaceAllowed {
 		return false, errors.Join(err, errors.New("publication namespace authority changed during interrupted tag-rewrite recovery"))
 	}
-	finalInfo, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before)
+	finalInfo, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest)
 	if err != nil {
 		return false, err
 	}
@@ -400,7 +400,7 @@ func interruptedCoverEmbedding(
 }
 
 func snapshotInterruptedPublicationTarget(ctx context.Context, file sourcefs.RegularFile, before os.FileInfo, extension string) (string, string, string, error) {
-	tempDir, err := os.MkdirTemp("", "publication-inspection-")
+	tempDir, err := newPublicationInspectionDirectory("publication-inspection-")
 	if err != nil {
 		return "", "", "", fmt.Errorf("create private publication inspection directory: %w", err)
 	}
@@ -443,6 +443,16 @@ func snapshotInterruptedPublicationTarget(ctx context.Context, file sourcefs.Reg
 	}
 	success = true
 	return tempDir, inspectionPath, hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func newPublicationInspectionDirectory(pattern string) (string, error) {
+	// Resolve the system temp anchor before creating a private directory. The
+	// validator can then traverse the resulting path without following links.
+	root, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(root, pattern)
 }
 
 func rewriteObservationPreservesAudio(raw json.RawMessage, expected persistence.PersistedAudioFacts) bool {
@@ -689,21 +699,9 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 	if commands.QuiescenceUnknown() {
 		return false, errors.New("publication command quiescence is unknown")
 	}
-	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
-		return false, err
-	}
-	after, err := file.Stat(ctx)
-	if err != nil || !samePublicationCandidateMeasurement(before, after) {
-		return false, errors.Join(err, errors.New("interrupted publication target changed during inspection"))
-	}
-	reopened, err := mutation.OpenExistingRegular(ctx, name)
+	reopenedInfo, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest)
 	if err != nil {
-		return false, fmt.Errorf("reopen interrupted publication target: %w", err)
-	}
-	reopenedInfo, statErr := reopened.Stat(ctx)
-	closeErr := reopened.Close()
-	if err := errors.Join(statErr, closeErr); err != nil || !samePublicationCandidateMeasurement(before, reopenedInfo) {
-		return false, errors.Join(err, errors.New("interrupted publication target was replaced during inspection"))
+		return false, err
 	}
 	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
 		return false, err
@@ -815,7 +813,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	if !filepath.IsAbs(targetPath) || filepath.Clean(targetPath) != targetPath {
 		return false, false, errors.New("interrupted source-republish target path is invalid")
 	}
-	inspectionDir, err := os.MkdirTemp("", "source-republish-inspection-")
+	inspectionDir, err := newPublicationInspectionDirectory("source-republish-inspection-")
 	if err != nil {
 		return false, false, fmt.Errorf("create private source-republish inspection directory: %w", err)
 	}
@@ -875,12 +873,12 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	if target.RelativePath == current.RelativePath && digest == current.Ownership.SHA256 &&
 		(!exactRecordedCandidate || samePublicationFileIdentity(observedIdentity, current.Ownership)) {
 		if !samePublicationFileIdentity(observedIdentity, current.Ownership) {
-			if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
+			if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 				return false, false, err
 			}
 			return resumeFromObservedTarget()
 		}
-		if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
+		if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 			return false, false, err
 		}
 		resumer, ok := executor.repository.(interface {
@@ -947,7 +945,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	expectedCover, coverReceipt, err := sourceRepublishRecoveryCoverResult(input.SourceRepublish.Cover, assets.Cover)
 	if err != nil {
 		if attempt.SourceRepublishStart == nil && ctx.Err() == nil && isDefinitePublicationStageMismatch(err) && !commands.QuiescenceUnknown() {
-			if _, verifyErr := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); verifyErr != nil {
+			if _, verifyErr := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); verifyErr != nil {
 				return false, false, errors.Join(err, verifyErr)
 			}
 			return resumeFromObservedTarget()
@@ -962,7 +960,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 		if commands.QuiescenceUnknown() {
 			return false, false, errors.New("publication command quiescence is unknown")
 		}
-		if _, verifyErr := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); verifyErr != nil {
+		if _, verifyErr := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); verifyErr != nil {
 			return false, false, errors.Join(err, verifyErr)
 		}
 		return resumeFromObservedTarget()
@@ -973,7 +971,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	if commands.QuiescenceUnknown() {
 		return false, false, errors.New("publication command quiescence is unknown")
 	}
-	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
+	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 		return false, false, err
 	}
 	if attempt.SourceRepublishStart == nil {
@@ -989,7 +987,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	if err != nil || !replaceAllowed {
 		return false, false, errors.Join(err, errors.New("source-republish replacement authority changed during interruption recovery"))
 	}
-	finalInfo, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before)
+	finalInfo, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest)
 	if err != nil {
 		return false, false, err
 	}
@@ -1046,7 +1044,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 		}
 		// Cleanup capture may traverse a different tree branch; fence the installed
 		// destination again immediately before committing its read-back.
-		if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
+		if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 			return false, false, err
 		}
 	}
@@ -1108,6 +1106,7 @@ func verifySimpleSourceRepublishTarget(
 	name string,
 	file sourcefs.RegularFile,
 	before os.FileInfo,
+	digest string,
 ) (os.FileInfo, error) {
 	after, err := file.Stat(ctx)
 	if err != nil || !samePublicationCandidateMeasurement(before, after) {
@@ -1117,12 +1116,19 @@ func verifySimpleSourceRepublishTarget(
 	if err != nil {
 		return nil, fmt.Errorf("reopen source-republish retry target: %w", err)
 	}
-	reopenedInfo, statErr := reopened.Stat(ctx)
-	closeErr := reopened.Close()
-	if err := errors.Join(statErr, closeErr); err != nil || !samePublicationCandidateMeasurement(before, reopenedInfo) {
-		return nil, errors.Join(err, errors.New("source-republish target was replaced during retry inspection"))
+	reopenedBefore, statErr := reopened.Stat(ctx)
+	if statErr != nil || !samePublicationCandidateMeasurement(before, reopenedBefore) {
+		return nil, errors.Join(statErr, reopened.Close(), errors.New("publication target version changed during inspection"))
 	}
-	return reopenedInfo, nil
+	actualDigest, digestErr := digestObservedPublicationFile(ctx, reopened)
+	reopenedAfter, statErr := reopened.Stat(ctx)
+	if err := errors.Join(digestErr, statErr, reopened.Close()); err != nil {
+		return nil, err
+	}
+	if !samePublicationCandidateMeasurement(before, reopenedAfter) || actualDigest != digest {
+		return nil, errors.New("publication target version or digest changed during inspection")
+	}
+	return reopenedAfter, nil
 }
 
 func verifyInterruptedSourceRepublishTarget(
@@ -1133,24 +1139,12 @@ func verifyInterruptedSourceRepublishTarget(
 	name string,
 	file sourcefs.RegularFile,
 	before os.FileInfo,
+	digest string,
 ) (os.FileInfo, error) {
 	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 		return nil, fmt.Errorf("verify interrupted source-republish parent chain: %w", err)
 	}
-	after, err := file.Stat(ctx)
-	if err != nil || !samePublicationCandidateMeasurement(before, after) {
-		return nil, errors.Join(err, errors.New("interrupted source-republish target changed during inspection"))
-	}
-	reopened, err := mutation.OpenExistingRegular(ctx, name)
-	if err != nil {
-		return nil, fmt.Errorf("reopen interrupted source-republish target: %w", err)
-	}
-	reopenedInfo, statErr := reopened.Stat(ctx)
-	closeErr := reopened.Close()
-	if err := errors.Join(statErr, closeErr); err != nil || !samePublicationCandidateMeasurement(before, reopenedInfo) {
-		return nil, errors.Join(err, errors.New("interrupted source-republish target was replaced during inspection"))
-	}
-	return reopenedInfo, nil
+	return verifySimpleSourceRepublishTarget(ctx, mutation, name, file, before, digest)
 }
 
 func sourceRepublishRecoveryCoverResult(
@@ -1243,9 +1237,8 @@ func publicationTargetIsExactlyReserved(target persistence.PublicationNamespaceN
 }
 
 type recoveryDirectory struct {
-	dir      sourcefs.OutputDirectory
-	name     string
-	identity sourcefs.DirectoryIdentity
+	dir  sourcefs.OutputDirectory
+	name string
 }
 
 func openExistingPublicationParent(ctx context.Context, root sourcefs.OutputDirectory, relative string) (sourcefs.OutputDirectory, []recoveryDirectory, error) {
@@ -1263,22 +1256,22 @@ func openExistingPublicationParent(ctx context.Context, root sourcefs.OutputDire
 			closeOutputChain(chain)
 			return nil, nil, err
 		}
-		identity, err := next.Identity(ctx)
-		if err != nil {
-			_ = next.Close()
-			closeOutputChain(chain)
-			return nil, nil, err
-		}
 		current = next
-		chain = append(chain, recoveryDirectory{dir: next, name: part, identity: identity})
+		chain = append(chain, recoveryDirectory{dir: next, name: part})
 	}
 	return current, chain, nil
 }
 
 func closeOutputChain(chain []recoveryDirectory) {
+	_ = closePublicationParentChain(chain)
+}
+
+func closePublicationParentChain(chain []recoveryDirectory) error {
+	var err error
 	for i := len(chain) - 1; i >= 1; i-- {
-		_ = chain[i].dir.Close()
+		err = errors.Join(err, chain[i].dir.Close())
 	}
+	return err
 }
 
 func verifyPublicationParentChain(ctx context.Context, root sourcefs.OutputDirectory, chain []recoveryDirectory) error {
@@ -1286,9 +1279,9 @@ func verifyPublicationParentChain(ctx context.Context, root sourcefs.OutputDirec
 		return err
 	}
 	for i := 1; i < len(chain); i++ {
-		if err := chain[i-1].dir.VerifyChild(ctx, chain[i].name, chain[i].identity); err != nil {
+		if err := chain[i-1].dir.VerifyChild(ctx, chain[i].name); err != nil {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }

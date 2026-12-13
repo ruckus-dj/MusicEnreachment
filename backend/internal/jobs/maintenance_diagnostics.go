@@ -20,8 +20,6 @@ func maintenanceReason(err error) string {
 		return "recovery_lease_missing"
 	case errors.Is(err, errAmbiguousToolTarget), errors.Is(err, sourcefs.ErrRegisteredArtifactChanged):
 		return "ownership_conflict"
-	case errors.Is(err, sourcefs.ErrStagedWitnessUnavailable):
-		return "ownership_unverified"
 	case errors.Is(err, service.ErrSourceAnalysisInputChanged):
 		return "source_changed"
 	case errors.Is(err, persistence.ErrSourceAnalysisStale):

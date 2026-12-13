@@ -9,9 +9,11 @@ import (
 	"hash"
 	"io"
 	"os"
+	"path/filepath"
 	"unicode/utf8"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"go.senan.xyz/taglib"
 )
 
@@ -22,7 +24,8 @@ const maxFLACMetadataBytes = 64 << 20
 // FLAC PICTURE field. The caller must exclusively own path while writing it.
 type FlacArtworkSnapshot struct {
 	path        string
-	identity    os.FileInfo
+	version     fileversion.Stamp
+	fileHash    [32]byte
 	streamInfo  [34]byte
 	audioHash   [32]byte
 	pictureHash [32]byte
@@ -49,7 +52,7 @@ func (s FlacArtworkSnapshot) ApprovedCoverFacts() ApprovedCoverFacts {
 
 // VerifyEquivalent compares native artwork and audio facts, not filesystem identity.
 func (s FlacArtworkSnapshot) VerifyEquivalent(ctx context.Context, otherPath string) error {
-	if s.path == "" || s.identity == nil || s.streamInfo == ([34]byte{}) || s.audioHash == ([32]byte{}) {
+	if s.path == "" || !s.version.Valid() || s.streamInfo == ([34]byte{}) || s.audioHash == ([32]byte{}) {
 		return errors.New("invalid FLAC artwork snapshot")
 	}
 	other, err := SnapshotFlacArtwork(ctx, otherPath)
@@ -68,8 +71,8 @@ type flacPicture struct {
 	mime, description string
 }
 
-// SnapshotFlacArtwork verifies native FLAC metadata structure and obtains image
-// descriptors/payload bytes from TagLib on the same open handle.
+// SnapshotFlacArtwork verifies native FLAC metadata and checks TagLib's artwork
+// readback against a content observation of the exact managed path.
 func SnapshotFlacArtwork(ctx context.Context, path string) (snapshot FlacArtworkSnapshot, retErr error) {
 	if err := ctx.Err(); err != nil {
 		return FlacArtworkSnapshot{}, err
@@ -77,20 +80,101 @@ func SnapshotFlacArtwork(ctx context.Context, path string) (snapshot FlacArtwork
 	if path == "" {
 		return FlacArtworkSnapshot{}, errors.New("FLAC path is required")
 	}
-	f, err := os.Open(path)
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return FlacArtworkSnapshot{}, fmt.Errorf("resolve FLAC path: %w", err)
+	}
+	file, err := openFlacArtworkFile(ctx, absolute)
 	if err != nil {
 		return FlacArtworkSnapshot{}, fmt.Errorf("open FLAC: %w", err)
 	}
 	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
+		if closeErr := file.Close(); closeErr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("close FLAC: %w", closeErr))
 			snapshot = FlacArtworkSnapshot{}
 		}
 	}()
-	openedInfo, err := f.Stat()
+	openedInfo, err := file.Stat(ctx)
 	if err != nil {
 		return FlacArtworkSnapshot{}, fmt.Errorf("stat FLAC: %w", err)
 	}
+	version, ok := fileversion.Observe(openedInfo)
+	if !ok {
+		return FlacArtworkSnapshot{}, errors.New("FLAC file version is unavailable")
+	}
+	var s FlacArtworkSnapshot
+	if err := file.Borrow(ctx, func(handle *os.File) error {
+		digest := sha256.New()
+		var auditErr error
+		s, auditErr = auditFlacArtwork(io.TeeReader(handle, digest))
+		if auditErr != nil {
+			return auditErr
+		}
+		s.path, s.version, s.fileHash = path, version, sumHash(digest)
+		return nil
+	}); err != nil {
+		return FlacArtworkSnapshot{}, err
+	}
+	// TagLib's error-returning API reads by pathname. The caller owns the
+	// managed path during this operation; bracket the reads with typed no-link
+	// opens and confirm that the named bytes match the structural audit.
+	if err := verifyFlacArtworkPath(ctx, absolute, s, false); err != nil {
+		return FlacArtworkSnapshot{}, err
+	}
+	if err := verifyTagLibFlac(ctx, absolute, &s); err != nil {
+		return FlacArtworkSnapshot{}, err
+	}
+	if err := verifyFlacArtworkPath(ctx, absolute, s, true); err != nil {
+		return FlacArtworkSnapshot{}, err
+	}
+	return s, nil
+}
+
+func openFlacArtworkFile(ctx context.Context, absolute string) (sourcefs.RegularFile, error) {
+	dir, err := sourcefs.NewOpener().OpenRoot(ctx, filepath.Dir(absolute))
+	if err != nil {
+		return nil, err
+	}
+	file, err := dir.OpenRegular(ctx, filepath.Base(absolute))
+	if err := errors.Join(err, dir.Close()); err != nil {
+		if file != nil {
+			err = errors.Join(err, file.Close())
+		}
+		return nil, err
+	}
+	return file, nil
+}
+
+func verifyFlacArtworkPath(ctx context.Context, path string, snapshot FlacArtworkSnapshot, verifyBytes bool) (retErr error) {
+	file, err := openFlacArtworkFile(ctx, path)
+	if err != nil {
+		return fmt.Errorf("reopen FLAC for verification: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, file.Close()) }()
+	info, err := file.Stat(ctx)
+	if err != nil {
+		return err
+	}
+	if !snapshot.version.Matches(info) {
+		return errors.New("FLAC version changed during artwork audit")
+	}
+	if verifyBytes {
+		digest, err := sourcefs.SHA256(ctx, file)
+		if err != nil {
+			return err
+		}
+		info, err := file.Stat(ctx)
+		if err != nil {
+			return err
+		}
+		if !snapshot.version.Matches(info) || digest != snapshot.fileHash {
+			return errors.New("FLAC changed during artwork audit")
+		}
+	}
+	return nil
+}
+
+func auditFlacArtwork(f io.Reader) (FlacArtworkSnapshot, error) {
 	var sig [4]byte
 	if _, err := io.ReadFull(f, sig[:]); err != nil || string(sig[:]) != "fLaC" {
 		return FlacArtworkSnapshot{}, errors.New("not a native FLAC stream")
@@ -168,16 +252,13 @@ func SnapshotFlacArtwork(ctx context.Context, path string) (snapshot FlacArtwork
 	if _, err := io.Copy(h, f); err != nil {
 		return FlacArtworkSnapshot{}, fmt.Errorf("hash FLAC audio frames: %w", err)
 	}
-	s := FlacArtworkSnapshot{path: path, identity: openedInfo, streamInfo: info, audioHash: sumHash(h), count: len(pictures)}
+	s := FlacArtworkSnapshot{streamInfo: info, audioHash: sumHash(h), count: len(pictures)}
 	if len(pictures) == 1 {
 		p := pictures[0]
 		s.pictureHash = p.hash
 		s.pictureType = p.typ
 		s.mime = p.mime
 		s.description = p.description
-	}
-	if err := verifyTagLibFlac(ctx, path, &s, openedInfo); err != nil {
-		return FlacArtworkSnapshot{}, err
 	}
 	return s, nil
 }
@@ -189,13 +270,7 @@ func addFLACMetadataBudget(current, blockSize uint64) (uint64, bool) {
 	return current + 4 + blockSize, true
 }
 
-func sameFlacArtworkFacts(a, b FlacArtworkSnapshot) bool {
-	return a.path == b.path && a.streamInfo == b.streamInfo && a.audioHash == b.audioHash &&
-		a.pictureHash == b.pictureHash && a.imageHash == b.imageHash && a.count == b.count &&
-		a.description == b.description && a.mime == b.mime && a.pictureType == b.pictureType && a.imageSize == b.imageSize
-}
-
-func verifyTagLibFlac(ctx context.Context, path string, s *FlacArtworkSnapshot, openedInfo os.FileInfo) (retErr error) {
+func verifyTagLibFlac(ctx context.Context, path string, s *FlacArtworkSnapshot) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -211,19 +286,10 @@ func verifyTagLibFlac(ctx context.Context, path string, s *FlacArtworkSnapshot, 
 	if f.Format() != taglib.FormatFLAC {
 		return errors.New("TagLib did not verify FLAC format")
 	}
-	// The pinned binding's handle Properties method discards native errors. Its
-	// error-returning path reader is used instead, bracketed by identity checks
-	// against this open handle so results cannot silently describe a replacement.
-	opened, err := os.Stat(path)
-	if err != nil || !sameFileSnapshot(openedInfo, opened) {
-		return errors.New("FLAC path changed before TagLib properties read")
-	}
+	// Preserve the error check: the handle Properties method discards native
+	// errors and an empty result alone does not prove there is no artwork.
 	if _, err := taglib.ReadProperties(path); err != nil {
 		return fmt.Errorf("read TagLib FLAC properties: %w", err)
-	}
-	after, err := os.Stat(path)
-	if err != nil || !sameFileSnapshot(openedInfo, after) || !sameFileSnapshot(opened, after) {
-		return errors.New("FLAC path changed during TagLib properties read")
 	}
 	p := f.Properties()
 	if len(p.Images) != s.count {
@@ -261,14 +327,15 @@ func writeFlacTagsPreservingArtwork(ctx context.Context, path string, tags map[s
 	if err := ctx.Err(); err != nil {
 		return WriteResult{}, err
 	}
-	if path == "" || before.path != path || before.identity == nil {
+	if path == "" || before.path != path || !before.version.Valid() {
 		return WriteResult{}, errors.New("FLAC artwork snapshot does not match path")
 	}
 	current, err := SnapshotFlacArtwork(ctx, path)
 	if err != nil {
 		return WriteResult{}, fmt.Errorf("verify FLAC artwork before write: %w", err)
 	}
-	if current.identity == nil || !os.SameFile(current.identity, before.identity) || !sameFlacArtworkFacts(current, before) {
+	if !fileversion.Same(current.version.SizeBytes, current.version.MTime, before.version.SizeBytes, before.version.MTime) ||
+		current.fileHash != before.fileHash || !sameFlacArtworkContents(current, before) {
 		return WriteResult{}, errors.New("FLAC changed since artwork snapshot")
 	}
 	if err := safeWriteTags(write, path, nonEmptyTags(tags), taglib.Clear); err != nil {
@@ -320,10 +387,6 @@ func equalTagsExceptLyrics(actual, expected map[string][]string) bool {
 
 func sameFlacArtworkContents(a, b FlacArtworkSnapshot) bool {
 	return a.streamInfo == b.streamInfo && a.audioHash == b.audioHash && a.pictureHash == b.pictureHash && a.imageHash == b.imageHash && a.imageSize == b.imageSize && a.count == b.count && a.description == b.description && a.mime == b.mime && a.pictureType == b.pictureType
-}
-
-func sameFileSnapshot(a, b os.FileInfo) bool {
-	return a != nil && b != nil && os.SameFile(a, b) && fileversion.Same(a.Size(), a.ModTime(), b.Size(), b.ModTime())
 }
 
 func flacPictureTypeName(t uint32) string {

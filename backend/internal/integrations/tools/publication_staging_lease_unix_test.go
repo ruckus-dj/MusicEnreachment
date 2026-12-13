@@ -84,3 +84,20 @@ func TestTryOpenPublicationStagingLeaseReturnsNilWhenBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTryPublicationStagingLeasePathRejectsNonRegularEntries(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.lock")
+	if err := os.WriteFile(target, []byte("unrelated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.lock")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{link, dir} {
+		if file, acquired, err := TryPublicationStagingLeasePath(path); file != nil || acquired || err == nil {
+			t.Fatalf("TryPublicationStagingLeasePath(%s) = (%v, %v, %v), want rejection", path, file, acquired, err)
+		}
+	}
+}

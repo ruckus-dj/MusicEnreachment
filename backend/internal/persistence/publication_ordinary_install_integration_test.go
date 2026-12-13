@@ -6,9 +6,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 )
 
 func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *testing.T) {
@@ -16,11 +17,11 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	ctx := t.Context()
 	f, repository, input, observation := prepareManualLyricsCommitFixture(t)
 	guard := f.guard
-	receipt := ordinaryPublicationInstallFixture(input, observation)
+	receipt := ordinaryPublicationInstallFixture(input, observation, t.TempDir())
 	stale := receipt
 	stale.PreviousTarget = &OrdinaryPublicationFileMeasurement{
-		RelativePath: receipt.PreviousTarget.RelativePath, Witness: receipt.PreviousTarget.Witness,
-		Identity: PublicationFileIdentity{SizeBytes: publicationFixtureInt64(11), MTime: input.Rewrite.Ownership.MTime, SHA256: input.Rewrite.Ownership.SHA256},
+		RelativePath: receipt.PreviousTarget.RelativePath,
+		Identity:     PublicationFileIdentity{SizeBytes: publicationFixtureInt64(11), MTime: input.Rewrite.Ownership.MTime, SHA256: input.Rewrite.Ownership.SHA256},
 	}
 	if _, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, stale); !errors.Is(err, ErrPublicationAdmissionConflict) ||
 		!errors.Is(err, ErrOrdinaryPublicationInstallNotAdmitted) {
@@ -52,8 +53,9 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 		t.Fatalf("claim without exact lease = %s, %v", outcome, err)
 	}
 	pending, err := repository.PendingOrdinaryPublicationInstall(ctx, successor)
-	if err != nil || pending == nil || pending.Token != admitted.Token || pending.ParentIdentity != receipt.ParentIdentity ||
-		pending.StagingLease != receipt.StagingLease || !samePublicationPreparedResult(pending.Result, receipt.Result) {
+	if err != nil || pending == nil || pending.Token != admitted.Token || pending.OutputRoot != receipt.OutputRoot ||
+		pending.StagingLeaseToken != receipt.StagingLeaseToken || pending.StagingLeaseVersion != receipt.StagingLeaseVersion ||
+		!samePublicationPreparedResult(pending.Result, receipt.Result) {
 		t.Fatalf("pending receipt = %#v, %v", pending, err)
 	}
 	successor.OrdinaryInstallLeaseToken = pending.Token
@@ -84,7 +86,7 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 	ctx := t.Context()
 	f, repository, input, observation := prepareManualLyricsCommitFixture(t)
 	guard := f.guard
-	receipt := ordinaryPublicationInstallFixture(input, observation)
+	receipt := ordinaryPublicationInstallFixture(input, observation, t.TempDir())
 	admitted, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
 	if err != nil || admitted == nil {
 		t.Fatalf("begin = %#v, %v", admitted, err)
@@ -121,24 +123,18 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 	}
 }
 
-func ordinaryPublicationInstallFixture(input PublicationInputs, observation PublicationStageObservation) OrdinaryPublicationInstallReceipt {
-	witness := func(id uint64) sourcefs.StagedFileWitness {
-		return sourcefs.StagedFileWitness{Platform: "darwin", Volume: 1, FileID: id, BornSec: 1}
-	}
+func ordinaryPublicationInstallFixture(input PublicationInputs, observation PublicationStageObservation, outputRoot string) OrdinaryPublicationInstallReceipt {
+	leaseToken := uuid.New()
 	return OrdinaryPublicationInstallReceipt{
 		Result: PublicationResult{Observation: observation, InstalledOwnership: PublicationCurrentOwnership{
 			Version: PublicationCurrentOwnershipVersion,
 			Identity: PublicationFileIdentity{SizeBytes: observation.Ownership.ExpectedSize,
 				MTime: observation.Ownership.ExpectedMTime, SHA256: observation.PayloadSHA256},
 		}},
-		StagingName:     uuid.NewString(),
-		StagedFile:      witness(1),
-		StagingLease:    witness(2),
-		RootIdentity:    sourcefs.DirectoryIdentity{Platform: "unix", Volume: "1", FileID: "1"},
-		ParentIdentity:  sourcefs.DirectoryIdentity{Platform: "unix", Volume: "1", FileID: "2"},
-		StagingIdentity: sourcefs.DirectoryIdentity{Platform: "unix", Volume: "1", FileID: "3"},
+		OutputRoot: outputRoot, StagingName: uuid.NewString(), StagingLeaseToken: leaseToken,
+		StagingLeaseVersion: fileversion.Stamp{SizeBytes: int64(len(leaseToken.String())), MTime: time.Unix(1, 0).UTC()},
 		PreviousTarget: &OrdinaryPublicationFileMeasurement{
-			RelativePath: input.Rewrite.RelativePath, Identity: input.Rewrite.Ownership, Witness: witness(3),
+			RelativePath: input.Rewrite.RelativePath, Identity: input.Rewrite.Ownership,
 		},
 	}
 }

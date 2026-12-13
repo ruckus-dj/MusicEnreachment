@@ -545,17 +545,10 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 			t.Fatalf("preparation redelivery re-encoded: calls=%d, want %d", runner.encodeCalls(), encoded)
 		}
 
-		// Model a remount by replacing all native identities (root, staging,
-		// and file) while preserving the original configured path and the
-		// private file's size and modification time.
-		// On Windows a path stat can defer resolving the file ID until SameFile.
-		// Capture it through a handle and close it before renaming the root.
-		candidate, err := os.Open(candidatePath)
+		// Model a remount by replacing the tree while preserving the configured
+		// path, staged bytes, size and observed modification time.
+		original, err := os.Stat(candidatePath)
 		if err != nil {
-			t.Fatal(err)
-		}
-		original, statErr := candidate.Stat()
-		if err := errors.Join(statErr, candidate.Close()); err != nil {
 			t.Fatal(err)
 		}
 		oldRoot := filepath.Join(t.TempDir(), "old-output")
@@ -575,12 +568,8 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 			t.Fatal(err)
 		}
 		remounted, err := os.Stat(candidatePath)
-		if err != nil || os.SameFile(original, remounted) {
-			t.Fatalf("test did not replace candidate's native identity: %v", err)
-		}
-		if remounted.Size() != original.Size() || !remounted.ModTime().Equal(original.ModTime()) {
-			t.Fatalf("replacement candidate size and mtime = %d, %s; want %d, %s",
-				remounted.Size(), remounted.ModTime(), original.Size(), original.ModTime())
+		if err != nil || !samePublicationCandidateMeasurement(original, remounted) {
+			t.Fatalf("replacement candidate does not match the recorded version: %v", err)
 		}
 
 		installJobID := fixture.startInstall(t, 1)
@@ -685,8 +674,8 @@ func TestPublicationPreparationRestartBeforeHandoffRebuildsUncommittedFile(t *te
 		if runner.encodeCalls() != 2 || fixture.readAttempt(t).PreparedCandidate == nil {
 			t.Fatalf("restart must rebuild only the uncommitted candidate; encode calls = %d", runner.encodeCalls())
 		}
-		if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("abandoned uncommitted candidate was not reaped: %v", err)
+		if _, err := os.Stat(orphan); err != nil {
+			t.Fatalf("abandoned directory without cleanup authority was not preserved: %v", err)
 		}
 	})
 }
@@ -779,8 +768,8 @@ func TestPublicationPreparedCandidateRenameBeforeCommitSettlesMatchingTuplePostg
 			t.Fatalf("attempt after recovery = %+v, want consumed", remaining)
 		}
 		fixture.assertCurrent(t, attempt)
-		if _, err := os.Stat(fixture.stagingDirectory(t, attempt)); err != nil {
-			t.Fatalf("read-only recovery changed staging: %v", err)
+		if _, err := os.Stat(fixture.stagingDirectory(t, attempt)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("settled recovery left its authorized private staging behind: %v", err)
 		}
 		recovered, err := os.ReadFile(installedPath)
 		if err != nil || !bytes.Equal(recovered, candidateBytes) {
@@ -894,7 +883,7 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 					t.Fatal("install replaced a foreign target")
 				}
 				after, statErr := os.Stat(targetPath)
-				if statErr != nil || !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+				if statErr != nil || !samePublicationCandidateMeasurement(before, after) {
 					t.Fatalf("foreign target changed after rejected install: %v", statErr)
 				}
 				actual, readErr := os.ReadFile(targetPath)
@@ -1094,8 +1083,8 @@ func TestPublicationPreparationCancelLeavesLeaseFencedOrphanPostgreSQL(t *testin
 		if err := executor.SweepPublicationStaging(fixture.ctx); err != nil {
 			t.Fatalf("sweep canceled orphan: %v", err)
 		}
-		if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("orphan staging directory after sweep = %v, want removed", err)
+		if _, err := os.Stat(orphan); err != nil {
+			t.Fatalf("orphan staging directory without cleanup authority was not preserved: %v", err)
 		}
 		if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, fixture.riverJobID); err != nil {
 			t.Fatal(err)

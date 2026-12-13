@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -72,12 +73,32 @@ func TestParseVorbisCommentsCaseInsensitiveIncludingEmpty(t *testing.T) {
 func TestSnapshotRejectsMissingLastMetadataBlock(t *testing.T) {
 	data := append([]byte("fLaC"), 0x00, 0x00, 0x00, 34)
 	data = append(data, make([]byte, 34)...)
-	path := filepath.Join(t.TempDir(), "truncated.flac")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
+	path := writeMetadataFixture(t, ".flac", data)
+	if _, err := SnapshotFlacArtwork(t.Context(), path); err == nil || !strings.Contains(err.Error(), "read FLAC metadata header") {
+		t.Fatalf("snapshot of stream missing its final metadata block: %v", err)
 	}
-	if _, err := SnapshotFlacArtwork(t.Context(), path); err == nil {
-		t.Fatal("accepted stream missing its final metadata block")
+}
+
+func TestSnapshotFlacArtworkRejectsLinks(t *testing.T) {
+	fixture := mustReadFile(t, filepath.Join("testdata", "eg.flac"))
+	path := writeMetadataFixture(t, ".flac", fixture)
+	for _, test := range []struct {
+		name   string
+		target string
+		suffix string
+	}{
+		{name: "file", target: path},
+		{name: "parent", target: filepath.Dir(path), suffix: filepath.Base(path)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			link := filepath.Join(filepath.Dir(path), test.name+".link")
+			if err := os.Symlink(test.target, link); err != nil {
+				t.Skip(err)
+			}
+			if _, err := SnapshotFlacArtwork(t.Context(), filepath.Join(link, test.suffix)); err == nil {
+				t.Fatal("snapshot followed a symlink")
+			}
+		})
 	}
 }
 
@@ -99,12 +120,9 @@ func TestSnapshotRejectsReservedBlockType127(t *testing.T) {
 	data := append([]byte("fLaC"), 0x00, 0x00, 0x00, 34)
 	data = append(data, make([]byte, 34)...)
 	data = append(data, 0xff, 0, 0, 0)
-	path := filepath.Join(t.TempDir(), "reserved.flac")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := SnapshotFlacArtwork(t.Context(), path); err == nil {
-		t.Fatal("accepted reserved metadata block type 127")
+	path := writeMetadataFixture(t, ".flac", data)
+	if _, err := SnapshotFlacArtwork(t.Context(), path); err == nil || !strings.Contains(err.Error(), "reserved FLAC metadata block type") {
+		t.Fatalf("snapshot of stream with reserved metadata block type 127: %v", err)
 	}
 }
 

@@ -9,12 +9,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"golang.org/x/sys/unix"
 )
-
-// The Windows native cleaner is covered separately by a future
-// cleanup_windows_test.go; this file exercises the no-follow, no-prune
-// behavior of the Unix cleaner against real symlinks and special files.
 
 func TestCleanerRejectsSymlinkedParentWithoutTouchingTarget(t *testing.T) {
 	root := unixTempDir(t)
@@ -32,7 +29,7 @@ func TestCleanerRejectsSymlinkedParentWithoutTouchingTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
+	outcome, err := NewCleaner().RemoveRegisteredVersion(context.Background(), root, cleanupArtifactPath, fileversion.Stamp{})
 	if !errors.Is(err, ErrLink) && !errors.Is(err, ErrNotDirectory) {
 		t.Fatalf("RemoveRegistered(symlinked parent) = (%v, %v), want a no-follow rejection", outcome, err)
 	}
@@ -56,7 +53,7 @@ func TestCleanerRejectsSymlinkedLeafWithoutTouchingTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
+	outcome, err := NewCleaner().RemoveRegisteredVersion(context.Background(), root, cleanupArtifactPath, fileversion.Stamp{})
 	if !errors.Is(err, ErrLink) {
 		t.Fatalf("RemoveRegistered(symlinked leaf) = (%v, %v), want ErrLink", outcome, err)
 	}
@@ -75,7 +72,7 @@ func TestCleanerLeavesDirectoryLeafUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
+	outcome, err := NewCleaner().RemoveRegisteredVersion(context.Background(), root, cleanupArtifactPath, fileversion.Stamp{})
 	if !errors.Is(err, ErrNotRegular) {
 		t.Fatalf("RemoveRegistered(directory leaf) = (%v, %v), want ErrNotRegular", outcome, err)
 	}
@@ -94,7 +91,7 @@ func TestCleanerLeavesNonRegularLeafUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outcome, err := NewCleaner().RemoveRegisteredWitness(context.Background(), root, cleanupArtifactPath, nil)
+	outcome, err := NewCleaner().RemoveRegisteredVersion(context.Background(), root, cleanupArtifactPath, fileversion.Stamp{})
 	if !errors.Is(err, ErrNotRegular) {
 		t.Fatalf("RemoveRegistered(FIFO leaf) = (%v, %v), want ErrNotRegular", outcome, err)
 	}

@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -70,8 +68,8 @@ func sweepRetiredPublicationStagingBatch(
 	if err := staging.verify(ctx); err != nil {
 		return false, err
 	}
-	lock, acquired, err := tryRetiredStagingLease(ctx, staging.dir, staging.absolute, publicationStagingQuotaLock)
-	if err != nil || !acquired {
+	lock, err := tools.TryExistingPublicationStagingLease(ctx, staging.dir, publicationStagingQuotaLock)
+	if err != nil || lock == nil {
 		return false, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
@@ -85,62 +83,6 @@ func sweepRetiredPublicationStagingBatch(
 		}
 	}
 	return finished, sweepErr
-}
-
-type retiredStagingLease interface {
-	Stat(context.Context) (fs.FileInfo, error)
-	Close() error
-}
-
-type retiredStagingPathLease struct{ *os.File }
-
-func (lease retiredStagingPathLease) Stat(context.Context) (fs.FileInfo, error) {
-	return lease.File.Stat()
-}
-
-func tryRetiredStagingLease(ctx context.Context, dir sourcefs.OutputDirectory, path, name string) (retiredStagingLease, bool, error) {
-	if runtime.GOOS != "windows" {
-		mutation, ok := dir.(sourcefs.OutputMutation)
-		if !ok {
-			return nil, false, errors.New("native staging traversal is unavailable")
-		}
-		lease, err := mutation.OpenExistingRegular(ctx, name)
-		if err != nil {
-			return nil, false, err
-		}
-		var acquired bool
-		err = lease.Borrow(ctx, func(file *os.File) error {
-			var err error
-			acquired, err = tools.TryPublicationStagingLease(file)
-			return err
-		})
-		if err != nil || !acquired {
-			return nil, false, errors.Join(err, lease.Close())
-		}
-		return lease, true, nil
-	}
-
-	// Windows expresses the lease as exclusive sharing at open, not as a lock
-	// acquired on an already-open file. The platform helper rejects reparse
-	// points; require an existing marker rather than creating one on demand.
-	reader, ok := dir.(sourcefs.OutputDirectoryReader)
-	if !ok {
-		return nil, false, errors.New("native staging enumeration is unavailable")
-	}
-	entries, err := reader.ReadDir(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	for _, entry := range entries {
-		if entry.Name == name && entry.Kind == sourcefs.KindRegular {
-			file, acquired, err := tools.TryPublicationStagingLeasePath(filepath.Join(path, name))
-			if err != nil || !acquired {
-				return nil, false, err
-			}
-			return retiredStagingPathLease{file}, true, nil
-		}
-	}
-	return nil, false, fmt.Errorf("existing regular lease %q is required", name)
 }
 
 func sweepRetiredPublicationCandidate(
@@ -168,8 +110,8 @@ func sweepRetiredPublicationCandidate(
 	if err := work.verify(ctx); err != nil {
 		return false, err
 	}
-	lease, acquired, err := tryRetiredStagingLease(ctx, work.dir, work.absolute, publicationStagingWriterLock)
-	if err != nil || !acquired {
+	lease, err := tools.TryExistingPublicationStagingLease(ctx, work.dir, publicationStagingWriterLock)
+	if err != nil || lease == nil {
 		return false, err
 	}
 	defer func() {
@@ -180,12 +122,9 @@ func sweepRetiredPublicationCandidate(
 	if err := work.verify(ctx); err != nil {
 		return false, err
 	}
-	leaseInfo, err := lease.Stat(ctx)
+	leaseInfo, err := publicationWriterLeaseInfo(ctx, lease)
 	if err != nil {
 		return false, err
-	}
-	if !leaseInfo.Mode().IsRegular() || leaseInfo.Size() != 0 {
-		return false, errors.New("unexpected contents in publication writer lease marker")
 	}
 	if referenced, err := store.HasPublicationPreparedCandidate(ctx, work.name); err != nil || referenced {
 		return false, err
@@ -217,7 +156,7 @@ func sweepRetiredPublicationCandidate(
 	if !info.Mode().IsRegular() || !fileversion.Same(info.Size(), info.ModTime(), *evidence.SizeBytes, time.UnixMicro(*evidence.MTime)) {
 		return false, errors.New("prepared publication file metadata changed")
 	}
-	if err := cleanup.RemoveOwnedRegular(ctx, evidence.FileName, work.identity, info); err != nil {
+	if err := cleanup.RemoveOwnedRegular(ctx, evidence.FileName, info); err != nil {
 		return false, err
 	}
 	err = lease.Close()
@@ -225,7 +164,7 @@ func sweepRetiredPublicationCandidate(
 	if err != nil {
 		return false, err
 	}
-	if err := cleanup.RemoveOwnedRegular(ctx, publicationStagingWriterLock, work.identity, leaseInfo); err != nil {
+	if err := cleanup.RemoveOwnedRegular(ctx, publicationStagingWriterLock, leaseInfo); err != nil {
 		return false, err
 	}
 	return true, work.removeEmpty(ctx)

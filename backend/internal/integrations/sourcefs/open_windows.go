@@ -285,33 +285,6 @@ func (d *windowsDirectory) Stat(ctx context.Context) (fs.FileInfo, error) {
 	return info, err
 }
 
-func (d *windowsDirectory) Identity(ctx context.Context) (DirectoryIdentity, error) {
-	if err := ctx.Err(); err != nil {
-		return DirectoryIdentity{}, err
-	}
-	var identity DirectoryIdentity
-	err := d.with(ctx, func(handle windows.Handle) error {
-		var info windows.ByHandleFileInformation
-		if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			return ErrNotDirectory
-		}
-		fileID := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
-		identity = DirectoryIdentity{Platform: "windows", Volume: fmt.Sprintf("%08x", info.VolumeSerialNumber), FileID: fmt.Sprintf("%016x", fileID)}
-		return nil
-	})
-	if err != nil {
-		return DirectoryIdentity{}, err
-	}
-	return identity, nil
-}
-
-// Directory record layout for FILE_ID_BOTH_DIR_INFO; names start at byte 104.
 func (d *windowsDirectory) ReadDir(ctx context.Context, n int) ([]Entry, error) {
 	if n < 0 {
 		n = 0
@@ -337,9 +310,9 @@ func (d *windowsDirectory) ReadDir(ctx context.Context, n int) ([]Entry, error) 
 				return err
 			}
 			buf := make([]byte, 64*1024)
-			class := uint32(windows.FileIdBothDirectoryInfo)
+			class := uint32(windows.FileFullDirectoryInfo)
 			if d.first {
-				class = uint32(windows.FileIdBothDirectoryRestartInfo)
+				class = uint32(windows.FileFullDirectoryRestartInfo)
 			}
 			var e error
 			if d.readDir != nil {
@@ -390,24 +363,25 @@ func (d *windowsDirectory) ReadDir(ctx context.Context, n int) ([]Entry, error) 
 }
 
 func parseWindowsDirectoryEntries(buf []byte) ([]Entry, error) {
+	const nameOffset = 68 // FILE_FULL_DIR_INFO.FileName
 	var entries []Entry
 	for off := 0; ; {
-		if len(buf)-off < 104 {
+		if len(buf)-off < nameOffset {
 			return nil, fmt.Errorf("sourcefs: malformed Windows directory record")
 		}
 		next := int(*(*uint32)(unsafe.Pointer(&buf[off])))
-		if next != 0 && (next < 104 || next%8 != 0 || next > len(buf)-off) {
+		if next != 0 && (next < nameOffset || next%8 != 0 || next > len(buf)-off) {
 			return nil, fmt.Errorf("sourcefs: malformed Windows directory offset")
 		}
 		nameLen := int(*(*uint32)(unsafe.Pointer(&buf[off+60])))
-		recordLength := len(buf) - off - 104
+		recordLength := len(buf) - off - nameOffset
 		if next != 0 {
-			recordLength = next - 104
+			recordLength = next - nameOffset
 		}
 		if nameLen == 0 || nameLen%2 != 0 || nameLen > recordLength {
 			return nil, fmt.Errorf("sourcefs: malformed Windows directory name")
 		}
-		name := string(utf16.Decode((*[1 << 15]uint16)(unsafe.Pointer(&buf[off+104]))[:nameLen/2]))
+		name := string(utf16.Decode((*[1 << 15]uint16)(unsafe.Pointer(&buf[off+nameOffset]))[:nameLen/2]))
 		if name != "." && name != ".." {
 			attrs := *(*uint32)(unsafe.Pointer(&buf[off+56]))
 			kind := KindUnknown

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -125,59 +125,13 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 	if err := root.Verify(ctx); err != nil {
 		return err
 	}
-	components := strings.Split(relativePath, "/")
-	parent := root
-	opened := []sourcefs.OutputDirectory{}
-	type pinnedChild struct {
-		name     string
-		identity sourcefs.DirectoryIdentity
-	}
-	chain := make([]pinnedChild, 0, len(components)-1)
-	defer func() {
-		for i := len(opened) - 1; i >= 0; i-- {
-			resultErr = errors.Join(resultErr, opened[i].Close())
-		}
-	}()
-	traversal, ok := root.(sourcefs.OutputDirectoryTraversal)
-	if !ok {
-		return errors.New("output filesystem does not support safe traversal")
-	}
-	for _, component := range components[:len(components)-1] {
-		child, openErr := traversal.OpenExistingDir(ctx, component)
-		if openErr != nil {
-			return fmt.Errorf("open output parent: %w", openErr)
-		}
-		opened = append(opened, child)
-		childIdentity, identityErr := child.Identity(ctx)
-		if identityErr != nil {
-			return identityErr
-		}
-		if err := parent.VerifyChild(ctx, component, childIdentity); err != nil {
-			return err
-		}
-		chain = append(chain, pinnedChild{name: component, identity: childIdentity})
-		parent = child
-		traversal, ok = child.(sourcefs.OutputDirectoryTraversal)
-		if !ok {
-			return errors.New("output filesystem does not support safe traversal")
-		}
-	}
-	parentIdentity, err := parent.Identity(ctx)
+	parent, chain, err := openExistingPublicationParent(ctx, root, relativePath)
 	if err != nil {
-		return err
+		return fmt.Errorf("open output parent: %w", err)
 	}
+	defer func() { resultErr = errors.Join(resultErr, closePublicationParentChain(chain)) }()
 	verifyNamespace := func() error {
-		if err := root.Verify(ctx); err != nil {
-			return err
-		}
-		ancestor := root
-		for index, child := range chain {
-			if err := ancestor.VerifyChild(ctx, child.name, child.identity); err != nil {
-				return err
-			}
-			ancestor = opened[index]
-		}
-		return nil
+		return verifyPublicationParentChain(ctx, root, chain)
 	}
 	if err := verifyNamespace(); err != nil {
 		return err
@@ -186,7 +140,7 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 	if !ok {
 		return errors.New("output filesystem does not support safe removal")
 	}
-	leaf := components[len(components)-1]
+	leaf := path.Base(relativePath)
 	file, err := mutation.OpenExistingRegular(ctx, leaf)
 	if errors.Is(err, fs.ErrNotExist) {
 		if verifyErr := verifyNamespace(); verifyErr != nil {
@@ -212,5 +166,5 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 	if !info.Mode().IsRegular() || !fileversion.Same(info.Size(), info.ModTime(), size, time.UnixMicro(mtime)) {
 		return persistence.ErrRegisteredOutputChanged
 	}
-	return cleanup.RemoveOwnedRegular(ctx, leaf, parentIdentity, info)
+	return cleanup.RemoveOwnedRegular(ctx, leaf, info)
 }

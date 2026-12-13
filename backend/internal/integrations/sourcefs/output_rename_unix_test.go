@@ -59,8 +59,8 @@ func TestOutputRenameNoReplaceRejectsNonRegularSources(t *testing.T) {
 			if err != nil {
 				t.Fatalf("source was removed: %v", err)
 			}
-			if !os.SameFile(before, after) {
-				t.Fatal("source identity changed")
+			if before.Mode() != after.Mode() {
+				t.Fatalf("source type or mode changed: %v before, %v after", before.Mode(), after.Mode())
 			}
 			if _, err := os.Lstat(filepath.Join(rootPath, "target")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("target exists or could not be inspected: %v", err)

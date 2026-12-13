@@ -592,10 +592,6 @@ func (session *OutputResetSession) recordOutputResetDirectory(ctx context.Contex
 	if directory.Phase != "intent" && directory.Phase != "created" {
 		return fmt.Errorf("invalid output directory journal phase")
 	}
-	if directory.Phase == "intent" && (directory.MTime != nil || directory.SizeBytes != nil) ||
-		directory.Phase == "created" && (directory.MTime == nil || directory.SizeBytes == nil || *directory.SizeBytes < 0) {
-		return fmt.Errorf("invalid output directory journal metadata")
-	}
 	encoded, err := json.Marshal(directory)
 	if err != nil {
 		return fmt.Errorf("encode output directory journal record: %w", err)

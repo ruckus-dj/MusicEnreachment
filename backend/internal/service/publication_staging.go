@@ -22,7 +22,6 @@ const (
 	publicationStagingDir          = ".publication-staging"
 	publicationStagingWriterLock   = ".writer"
 	publicationStagingQuotaLock    = ".quota"
-	publicationStagingWitness      = ".candidate-identity"
 	publicationStagingMaxDirs      = 16
 	publicationStagingAudioBytes   = 512 << 20
 	publicationStagingFinalBytes   = publicationStagingAudioBytes + 64<<20
@@ -41,17 +40,16 @@ type publicationStagingStore interface {
 }
 
 type publicationStaging struct {
-	root, analysis, dir                 sourcefs.OutputDirectory
-	rootIdentity, analysisID, stagingID sourcefs.DirectoryIdentity
-	absolute                            string
+	root, analysis, dir sourcefs.OutputDirectory
+	absolute            string
 }
 
 type publicationStagingCandidate struct {
 	staging        *publicationStaging
 	dir            sourcefs.OutputDirectory
-	identity       sourcefs.DirectoryIdentity
 	name, absolute string
 	lease          *os.File
+	installLease   sourcefs.RegularFile
 }
 
 // Keep ambiguous writer locks alive even if River abandons the delivery. The
@@ -63,12 +61,11 @@ func retainPublicationStagingLease(lease *os.File) {
 }
 
 func openPublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputPath string, create bool) (_ *publicationStaging, resultErr error) {
-	rootID, err := root.Identity(ctx)
-	if err != nil {
+	if err := root.Verify(ctx); err != nil {
 		return nil, err
 	}
 	staging := &publicationStaging{
-		root: root, rootIdentity: rootID,
+		root:     root,
 		absolute: filepath.Join(outputPath, publicationStagingTechnicalDir, publicationStagingDir),
 	}
 	defer func() {
@@ -82,24 +79,14 @@ func openPublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, 
 			return parent.OpenOrCreateDir(ctx, name)
 		}
 	}
+	var err error
 	staging.analysis, err = open(ctx, root, publicationStagingTechnicalDir)
-	if err != nil {
-		return nil, err
-	}
-	staging.analysisID, err = staging.analysis.Identity(ctx)
 	if err != nil {
 		return nil, err
 	}
 	staging.dir, err = open(ctx, staging.analysis, publicationStagingDir)
 	if err != nil {
 		return nil, err
-	}
-	staging.stagingID, err = staging.dir.Identity(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if staging.stagingID.Volume != rootID.Volume || staging.stagingID.Platform != rootID.Platform {
-		return nil, errors.New("publication staging must share the output filesystem")
 	}
 	if err := staging.verify(ctx); err != nil {
 		return nil, err
@@ -119,10 +106,10 @@ func (staging *publicationStaging) verify(ctx context.Context) error {
 	if err := staging.root.Verify(ctx); err != nil {
 		return err
 	}
-	if err := staging.root.VerifyChild(ctx, publicationStagingTechnicalDir, staging.analysisID); err != nil {
+	if err := staging.root.VerifyChild(ctx, publicationStagingTechnicalDir); err != nil {
 		return err
 	}
-	return staging.analysis.VerifyChild(ctx, publicationStagingDir, staging.stagingID)
+	return staging.analysis.VerifyChild(ctx, publicationStagingDir)
 }
 
 func (staging *publicationStaging) close() error {
@@ -153,24 +140,24 @@ func (staging *publicationStaging) openCandidate(ctx context.Context, name strin
 }
 
 func (staging *publicationStaging) candidate(ctx context.Context, dir sourcefs.OutputDirectory, name string) (*publicationStagingCandidate, error) {
-	identity, err := dir.Identity(ctx)
-	if err != nil {
+	work := &publicationStagingCandidate{staging: staging, dir: dir, name: name, absolute: filepath.Join(staging.absolute, name)}
+	if err := work.verify(ctx); err != nil {
 		return nil, errors.Join(err, dir.Close())
 	}
-	if identity.Volume != staging.stagingID.Volume || identity.Platform != staging.stagingID.Platform {
-		return nil, errors.Join(errors.New("publication candidate is not on the staging filesystem"), dir.Close())
-	}
-	return &publicationStagingCandidate{staging: staging, dir: dir, identity: identity, name: name, absolute: filepath.Join(staging.absolute, name)}, nil
+	return work, nil
 }
 
 func (work *publicationStagingCandidate) verify(ctx context.Context) error {
 	if err := work.staging.verify(ctx); err != nil {
 		return err
 	}
-	return work.staging.dir.VerifyChild(ctx, work.name, work.identity)
+	return work.staging.dir.VerifyChild(ctx, work.name)
 }
 
 func (staging *publicationStaging) reserve(ctx context.Context, store publicationStagingStore) (_ *publicationStagingCandidate, resultErr error) {
+	if err := staging.verify(ctx); err != nil {
+		return nil, err
+	}
 	lock, acquired, err := tools.TryPublicationStagingLeasePath(filepath.Join(staging.absolute, publicationStagingQuotaLock))
 	if err != nil {
 		return nil, err
@@ -195,18 +182,18 @@ func (staging *publicationStaging) reserve(ctx context.Context, store publicatio
 	if err != nil {
 		return nil, err
 	}
-	if err := work.verify(ctx); err != nil {
-		return nil, errors.Join(err, work.dir.Close())
-	}
 	work.lease, acquired, err = tools.TryPublicationStagingLeasePath(filepath.Join(work.absolute, publicationStagingWriterLock))
 	if err != nil || !acquired {
 		return nil, errors.Join(err, work.dir.Close(), errors.New("cannot establish publication staging writer lease"))
 	}
+	if err := work.verify(ctx); err != nil {
+		return nil, errors.Join(err, work.lease.Close(), work.dir.Close())
+	}
 	return work, nil
 }
 
-// SweepPublicationStaging removes only unreferenced private work whose writer
-// lease can be acquired. It is also run on demand before reserving space.
+// SweepPublicationStaging accounts for work in the live staging tree and cleans
+// retired work with recorded authority. A scan alone cannot authorize deletion.
 func (executor *PublicationExecutor) SweepPublicationStaging(ctx context.Context) (resultErr error) {
 	store, ok := executor.repository.(publicationStagingStore)
 	if !ok {
@@ -233,8 +220,11 @@ func sweepPublicationStagingAt(ctx context.Context, store publicationStagingStor
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, staging.close()) }()
-	lock, acquired, err := tools.TryPublicationStagingLeasePath(filepath.Join(staging.absolute, publicationStagingQuotaLock))
-	if err != nil || !acquired {
+	lock, err := tools.TryExistingPublicationStagingLease(ctx, staging.dir, publicationStagingQuotaLock)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || lock == nil {
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
@@ -260,86 +250,52 @@ func (staging *publicationStaging) sweep(ctx context.Context, store publicationS
 		if !validPublicationStagingName(entry.Name) {
 			continue
 		}
-		work, err := staging.openCandidate(ctx, entry.Name)
+		referenced, err := store.HasPublicationPreparedCandidate(ctx, entry.Name)
 		if err != nil {
 			return 0, 0, err
 		}
-		size, retained, err := work.sweep(ctx, store)
-		if err := errors.Join(err, work.dir.Close()); err != nil {
-			return 0, 0, err
+		count++
+		size := int64(publicationStagingReservation)
+		if referenced && entry.Kind == sourcefs.KindDir {
+			// Charge the smaller bound only after the writer has handed off.
+			size, err = staging.measureReservedCandidate(ctx, entry.Name)
+			if err != nil {
+				return 0, 0, err
+			}
 		}
-		if retained {
-			count++
-			reserved += size
-		}
+		reserved += size
 	}
 	return count, reserved, nil
 }
 
-func (work *publicationStagingCandidate) sweep(ctx context.Context, store publicationStagingStore) (_ int64, _ bool, resultErr error) {
-	if err := work.verify(ctx); err != nil {
-		return 0, false, err
+func (staging *publicationStaging) measureReservedCandidate(ctx context.Context, name string) (int64, error) {
+	work, err := staging.openCandidate(ctx, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return publicationStagingReservation, nil
 	}
-	files, err := work.readFiles(ctx)
 	if err != nil {
-		return 0, false, err
+		return 0, err
 	}
-	if !slices.ContainsFunc(files, func(entry sourcefs.Entry) bool { return entry.Name == publicationStagingWriterLock }) {
-		// A crash can happen between mkdir and taking the writer lease. Such a
-		// directory is empty. Do not invent a lease for an unrelated directory
-		// containing data just because its name happens to be a UUID.
-		if len(files) == 0 {
-			referenced, err := store.HasPublicationPreparedCandidate(ctx, work.name)
-			if err != nil || referenced {
-				return publicationStagingReservation, true, err
-			}
-			return 0, false, work.removeEmpty(ctx)
-		}
-		return publicationStagingReservation, true, nil
+	lease, err := tools.TryExistingPublicationStagingLease(ctx, work.dir, publicationStagingWriterLock)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
 	}
-	lease, acquired, err := tools.TryPublicationStagingLeasePath(filepath.Join(work.absolute, publicationStagingWriterLock))
-	if err != nil {
-		return 0, false, err
+	err = errors.Join(err, work.dir.Close())
+	if lease == nil {
+		return publicationStagingReservation, err
 	}
-	if !acquired {
-		return publicationStagingReservation, true, nil
-	}
-	defer func() {
-		if lease != nil {
-			resultErr = errors.Join(resultErr, lease.Close())
-		}
-	}()
-	referenced, err := store.HasPublicationPreparedCandidate(ctx, work.name)
-	if err != nil {
-		return 0, false, err
-	}
-	if referenced {
-		// Its publisher released the writer lease only after committing the
-		// validated receipt and clearing scratch. Charge the upper bound.
-		return publicationStagingFinalBytes, true, nil
-	}
-	if err := work.removeFilesExcept(ctx, publicationStagingWriterLock); err != nil {
-		return 0, false, err
-	}
-	// Still under the global quota lock, with no possible next writer for
-	// this UUID. Close the lease first for Windows delete semantics.
-	closeErr := lease.Close()
-	lease = nil
-	if closeErr != nil {
-		return 0, false, closeErr
-	}
-	if err := work.removeFilesExcept(ctx); err != nil {
-		return 0, false, err
-	}
-	return 0, false, work.removeEmpty(ctx)
+	return publicationStagingFinalBytes, errors.Join(err, lease.Close())
 }
 
 func (work *publicationStagingCandidate) removeEmpty(ctx context.Context) error {
+	if err := work.verify(ctx); err != nil {
+		return err
+	}
 	cleanup, ok := work.staging.dir.(sourcefs.OutputCleanup)
 	if !ok {
 		return errors.New("native publication staging cleanup is unavailable")
 	}
-	return cleanup.RemoveEmptyChildDir(ctx, work.name, work.staging.stagingID, work.identity)
+	return cleanup.RemoveEmptyChildDir(ctx, work.name)
 }
 
 func (work *publicationStagingCandidate) readFiles(ctx context.Context) ([]sourcefs.Entry, error) {
@@ -350,13 +306,12 @@ func (work *publicationStagingCandidate) readFiles(ctx context.Context) ([]sourc
 	return reader.ReadDir(ctx)
 }
 
-func (work *publicationStagingCandidate) removeFilesExcept(ctx context.Context, keep ...string) error {
+func (work *publicationStagingCandidate) removeMeasuredFiles(ctx context.Context, measured map[string]fs.FileInfo, keep ...string) error {
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	cleanup, cleanable := work.dir.(sourcefs.OutputCleanup)
-	mutation, openable := work.dir.(sourcefs.OutputMutation)
-	if !cleanable || !openable {
+	cleanup, ok := work.dir.(sourcefs.OutputCleanup)
+	if !ok {
 		return errors.New("native publication staging cleanup is unavailable")
 	}
 	files, err := work.readFiles(ctx)
@@ -364,18 +319,18 @@ func (work *publicationStagingCandidate) removeFilesExcept(ctx context.Context, 
 		return err
 	}
 	for _, entry := range files {
+		if entry.Kind != sourcefs.KindRegular {
+			return errors.New("unexpected contents in publication staging directory")
+		}
 		if slices.Contains(keep, entry.Name) {
 			continue
 		}
-		file, err := mutation.OpenExistingRegular(ctx, entry.Name)
-		if err != nil {
-			return fmt.Errorf("open private publication staging file for cleanup: %w", err)
+		if measured[entry.Name] == nil {
+			return errors.New("unexpected contents in publication staging directory")
 		}
-		info, err := file.Stat(ctx)
-		if err := errors.Join(err, file.Close()); err != nil {
-			return err
-		}
-		if err := cleanup.RemoveOwnedRegular(ctx, entry.Name, work.identity, info); err != nil {
+	}
+	for name, info := range measured {
+		if err := cleanup.RemoveOwnedRegular(ctx, name, info); err != nil {
 			return fmt.Errorf("remove private publication staging file: %w", err)
 		}
 	}

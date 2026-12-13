@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 )
 
 func TestOutputRenameNoReplaceMovesExistingRegularFile(t *testing.T) {
@@ -61,8 +63,8 @@ func TestOutputRenameNoReplaceMovesExistingRegularFile(t *testing.T) {
 	if closeErr != nil {
 		t.Fatal(closeErr)
 	}
-	if !os.SameFile(beforeInfo, afterInfo) {
-		t.Fatal("rename changed file identity")
+	if version, ok := fileversion.Observe(beforeInfo); !ok || !version.Matches(afterInfo) {
+		t.Fatal("rename changed the file version")
 	}
 	var content string
 	if err := before.Borrow(ctx, func(file *os.File) error {
@@ -148,10 +150,6 @@ func TestOutputRenameNoReplacePreservesSourceAndCollisions(t *testing.T) {
 					t.Skipf("symlink creation unavailable: %v", err)
 				}
 			}
-			targetBefore, err := os.Lstat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
 			if err := root.(OutputMutation).RenameNoReplace(ctx, root, sourceName, target, targetName); err == nil {
 				t.Fatal("rename succeeded despite an existing target")
 			}
@@ -164,9 +162,6 @@ func TestOutputRenameNoReplacePreservesSourceAndCollisions(t *testing.T) {
 			info, err := os.Lstat(path)
 			if err != nil {
 				t.Fatalf("existing target changed: %v", err)
-			}
-			if !os.SameFile(targetBefore, info) {
-				t.Fatal("existing target identity changed")
 			}
 			if (kind == "directory") != info.IsDir() || ((kind == "symlink" || kind == "dangling-symlink") != (info.Mode()&os.ModeSymlink != 0)) {
 				t.Fatalf("target kind changed: mode %v", info.Mode())
@@ -263,7 +258,6 @@ func TestOutputRenameNoReplaceConcurrentWritersHaveOneWinner(t *testing.T) {
 	type candidate struct {
 		name    string
 		content []byte
-		info    os.FileInfo
 	}
 	candidates := make([]candidate, writers)
 	type result struct {
@@ -282,14 +276,10 @@ func TestOutputRenameNoReplaceConcurrentWritersHaveOneWinner(t *testing.T) {
 		if _, err := file.Write(ctx, content); err != nil {
 			t.Fatal(err)
 		}
-		info, err := file.Stat(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
 		if err := file.Close(); err != nil {
 			t.Fatal(err)
 		}
-		candidates[i] = candidate{name: name, content: content, info: info}
+		candidates[i] = candidate{name: name, content: content}
 	}
 
 	for i, source := range candidates {
@@ -313,10 +303,6 @@ func TestOutputRenameNoReplaceConcurrentWritersHaveOneWinner(t *testing.T) {
 		t.Fatalf("successful concurrent renames = %d, want 1", wins)
 	}
 	targetPath := filepath.Join(rootPath, "target", "target")
-	targetInfo, err := os.Stat(targetPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	got, err := os.ReadFile(targetPath)
 	if err != nil {
 		t.Fatal(err)
@@ -325,23 +311,13 @@ func TestOutputRenameNoReplaceConcurrentWritersHaveOneWinner(t *testing.T) {
 	if string(got) != string(winningSource.content) {
 		t.Fatalf("target content = %q, want %q", got, winningSource.content)
 	}
-	if !os.SameFile(winningSource.info, targetInfo) {
-		t.Fatal("target is not the winning source file")
-	}
 	for i, source := range candidates {
 		path := filepath.Join(rootPath, source.name)
-		info, err := os.Stat(path)
 		if i == winner {
-			if !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("winning source stat error = %v, want not-exist", err)
 			}
 			continue
-		}
-		if err != nil {
-			t.Fatalf("losing source %q stat: %v", source.name, err)
-		}
-		if !os.SameFile(source.info, info) {
-			t.Errorf("losing source %q identity changed", source.name)
 		}
 		got, err := os.ReadFile(path)
 		if err != nil || string(got) != string(source.content) {

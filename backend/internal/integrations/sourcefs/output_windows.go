@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -261,26 +260,6 @@ func (d *windowsOutputDir) CreateDirExclusiveWithMode(ctx context.Context, name 
 	return d.CreateDirExclusive(ctx, name)
 }
 
-func (d *windowsOutputDir) Identity(ctx context.Context) (DirectoryIdentity, error) {
-	if err := ctx.Err(); err != nil {
-		return DirectoryIdentity{}, err
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return DirectoryIdentity{}, os.ErrClosed
-	}
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(d.handle, &info); err != nil {
-		return DirectoryIdentity{}, err
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return DirectoryIdentity{}, ErrNotDirectory
-	}
-	fileID := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
-	return DirectoryIdentity{Platform: "windows", Volume: fmt.Sprintf("%08x", info.VolumeSerialNumber), FileID: fmt.Sprintf("%016x", fileID)}, nil
-}
-
 // SyncDirectory is unsupported until Windows provides an implementation with
 // the required pinned-handle durability semantics. Never claim a fake flush.
 func (d *windowsOutputDir) SyncDirectory(ctx context.Context) error {
@@ -295,40 +274,12 @@ func (d *windowsOutputDir) SyncDirectory(ctx context.Context) error {
 	return ErrUnsupported
 }
 
-func (d *windowsOutputDir) VerifyChild(ctx context.Context, name string, expected DirectoryIdentity) error {
-	if invalidWindowsName(name) {
-		return ErrInvalidPath
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return os.ErrClosed
-	}
-	h, err := outputWindowsOpen(d.handle, name, windowsDirAccess, windows.FILE_OPEN, true)
-	d.mu.Unlock()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		if h != windows.InvalidHandle {
-			_ = windows.CloseHandle(h)
-		}
-		return ctxErr
-	}
+func (d *windowsOutputDir) VerifyChild(ctx context.Context, name string) error {
+	child, err := d.openDir(ctx, name)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = windows.CloseHandle(h) }()
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return err
-	}
-	fileID := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
-	actual := DirectoryIdentity{Platform: "windows", Volume: fmt.Sprintf("%08x", info.VolumeSerialNumber), FileID: fmt.Sprintf("%016x", fileID)}
-	if actual != expected {
-		return errors.New("sourcefs: output namespace changed")
-	}
-	return nil
+	return child.Close()
 }
 
 func (d *windowsOutputDir) CreateExclusive(ctx context.Context, name string) (OutputFile, error) {
@@ -373,8 +324,8 @@ func (d *windowsOutputDir) OpenExistingRegular(ctx context.Context, name string)
 func (d *windowsOutputDir) TryOpenExistingLease(ctx context.Context, name string) (RegularFile, error) {
 	// Deny write sharing rather than use LockFileEx: sharing restrictions
 	// survive a backend exit if a child still holds the duplicated handle.
-	// Shared reads permit the named witness check; shared delete permits the
-	// identity-matched cleanup while the original lease remains held.
+	// Shared reads permit the named version check; shared delete permits
+	// cleanup while the original lease remains held.
 	lease, err := d.openExistingRegularWithShare(ctx, name, windows.GENERIC_READ|windows.FILE_WRITE_DATA|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE)
 	if errors.Is(err, windows.STATUS_SHARING_VIOLATION) {
@@ -419,7 +370,8 @@ func (d *windowsOutputDir) SyncExistingRegular(ctx context.Context, name string,
 	if invalidWindowsName(name) {
 		return ErrInvalidPath
 	}
-	if expected == nil || !expected.Mode().IsRegular() {
+	version, ok := fileversion.Observe(expected)
+	if !ok {
 		return ErrNotRegular
 	}
 	if err := ctx.Err(); err != nil {
@@ -445,7 +397,7 @@ func (d *windowsOutputDir) SyncExistingRegular(ctx context.Context, name string,
 	if err != nil {
 		return err
 	}
-	if !actual.Mode().IsRegular() || actual.Mode()&os.ModeSymlink != 0 || !os.SameFile(expected, actual) {
+	if !version.Matches(actual) {
 		return errors.New("sourcefs: output namespace changed")
 	}
 	if err := ctx.Err(); err != nil {
@@ -531,7 +483,9 @@ func (d *windowsOutputDir) AtomicReplaceExisting(ctx context.Context, sourcePare
 	if !ok {
 		return ErrUnsupported
 	}
-	if expectedSource == nil || !expectedSource.Mode().IsRegular() || expectedTarget == nil || !expectedTarget.Mode().IsRegular() {
+	sourceVersion, sourceOK := fileversion.Observe(expectedSource)
+	targetVersion, targetOK := fileversion.Observe(expectedTarget)
+	if !sourceOK || !targetOK {
 		return ErrNotRegular
 	}
 	if source == d && strings.EqualFold(sourceName, targetName) {
@@ -550,14 +504,14 @@ func (d *windowsOutputDir) AtomicReplaceExisting(ctx context.Context, sourcePare
 		return err
 	}
 	defer windows.CloseHandle(targetHandle)
-	check := func(parent windows.Handle, name string, expected fs.FileInfo, access uint32) (windows.Handle, *os.File, error) {
+	check := func(parent windows.Handle, name string, expected fileversion.Stamp, access uint32) (windows.Handle, *os.File, error) {
 		h, openErr := outputWindowsOpen(parent, name, access|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, false)
 		if openErr != nil {
 			return windows.InvalidHandle, nil, openErr
 		}
 		file := os.NewFile(uintptr(h), name)
 		actual, statErr := file.Stat()
-		if statErr != nil || !actual.Mode().IsRegular() || !os.SameFile(expected, actual) {
+		if statErr != nil || !expected.Matches(actual) {
 			_ = file.Close()
 			if statErr != nil {
 				return windows.InvalidHandle, nil, statErr
@@ -569,13 +523,13 @@ func (d *windowsOutputDir) AtomicReplaceExisting(ctx context.Context, sourcePare
 		}
 		return h, file, nil
 	}
-	fileHandle, sourceFile, err := check(sourceHandle, sourceName, expectedSource, windows.DELETE)
+	fileHandle, sourceFile, err := check(sourceHandle, sourceName, sourceVersion, windows.DELETE)
 	if err != nil {
 		return err
 	}
 	// os.NewFile owns fileHandle; do not close the raw handle separately.
 	defer func() { _ = sourceFile.Close() }()
-	_, targetOSFile, err := check(targetHandle, targetName, expectedTarget, 0)
+	_, targetOSFile, err := check(targetHandle, targetName, targetVersion, 0)
 	if err != nil {
 		return err
 	}
@@ -653,32 +607,32 @@ func (d *windowsOutputDir) Verify(ctx context.Context) error {
 	if !d.root {
 		return ErrInvalidPath
 	}
-	other, e := newPlatformOutputOpener().OpenRoot(ctx, d.path)
-	if e != nil {
-		return e
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return os.ErrClosed
 	}
-	defer func() { _ = other.Close() }()
-	a, e := d.Stat(ctx)
-	if e != nil {
-		return e
+	current, err := newPlatformOutputOpener().OpenRoot(ctx, d.path)
+	if err != nil {
+		return err
 	}
-	b, e := other.Stat(ctx)
-	if e != nil {
-		return e
-	}
-	if !os.SameFile(a, b) {
-		return errors.New("sourcefs: output namespace changed")
-	}
-	return nil
+	return current.Close()
 }
 
-func (d *windowsOutputDir) RemoveOwnedRegular(ctx context.Context, name string, expectedParent DirectoryIdentity, expected fs.FileInfo) error {
+func (d *windowsOutputDir) RemoveOwnedRegular(ctx context.Context, name string, expected fs.FileInfo) error {
 	if invalidWindowsName(name) {
 		return ErrInvalidPath
 	}
-	if expected == nil || !expected.Mode().IsRegular() {
+	version, ok := fileversion.Observe(expected)
+	if !ok {
 		return ErrNotRegular
 	}
+	// An open publication lease requests write access itself, so removal
+	// must share writes as well as reads and deletes.
+	return d.removeRegularVersion(ctx, name, version, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+}
+
+func (d *windowsOutputDir) removeRegularVersion(ctx context.Context, name string, expected fileversion.Stamp, share uint32) (result error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -687,29 +641,22 @@ func (d *windowsOutputDir) RemoveOwnedRegular(ctx context.Context, name string, 
 		d.mu.Unlock()
 		return os.ErrClosed
 	}
-	parent := d.handle
-	var parentInfo windows.ByHandleFileInformation
-	err := windows.GetFileInformationByHandle(parent, &parentInfo)
-	if err == nil && windowsOutputIdentity(parentInfo) != expectedParent {
-		err = errors.New("sourcefs: output namespace changed")
-	}
-	h := windows.InvalidHandle
-	if err == nil {
-		h, err = outputWindowsOpen(parent, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, false)
-	}
+	h, err := outputWindowsOpenWithShare(d.handle, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, share, windows.FILE_OPEN, false)
 	d.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	file := os.NewFile(uintptr(h), name)
-	defer file.Close()
+	defer func() { result = errors.Join(result, file.Close()) }()
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || !os.SameFile(expected, info) ||
-		!fileversion.Same(expected.Size(), expected.ModTime(), info.Size(), info.ModTime()) {
-		return errors.New("sourcefs: output namespace changed")
+	if !info.Mode().IsRegular() {
+		return ErrNotRegular
+	}
+	if !expected.Matches(info) {
+		return ErrRegisteredArtifactChanged
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -717,7 +664,7 @@ func (d *windowsOutputDir) RemoveOwnedRegular(ctx context.Context, name string, 
 	return markWindowsDelete(h)
 }
 
-func (d *windowsOutputDir) RemoveEmptyChildDir(ctx context.Context, name string, expectedParent, expected DirectoryIdentity) error {
+func (d *windowsOutputDir) RemoveEmptyChildDir(ctx context.Context, name string) (result error) {
 	if invalidWindowsName(name) {
 		return ErrInvalidPath
 	}
@@ -729,39 +676,16 @@ func (d *windowsOutputDir) RemoveEmptyChildDir(ctx context.Context, name string,
 		d.mu.Unlock()
 		return os.ErrClosed
 	}
-	var parentInfo windows.ByHandleFileInformation
-	err := windows.GetFileInformationByHandle(d.handle, &parentInfo)
-	if err == nil && windowsOutputIdentity(parentInfo) != expectedParent {
-		err = errors.New("sourcefs: output namespace changed")
-	}
-	h := windows.InvalidHandle
-	if err == nil {
-		h, err = outputWindowsOpen(d.handle, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, true)
-	}
+	h, err := outputWindowsOpen(d.handle, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, true)
 	d.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(h)
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return err
-	}
-	if windowsOutputIdentity(info) != expected {
-		return errors.New("sourcefs: output namespace changed")
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return ErrLink
-	}
+	defer func() { result = errors.Join(result, windows.CloseHandle(h)) }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return markWindowsDelete(h)
-}
-
-func windowsOutputIdentity(info windows.ByHandleFileInformation) DirectoryIdentity {
-	fileID := uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
-	return DirectoryIdentity{Platform: "windows", Volume: fmt.Sprintf("%08x", info.VolumeSerialNumber), FileID: fmt.Sprintf("%016x", fileID)}
 }
 
 func markWindowsDelete(handle windows.Handle) error {

@@ -5,14 +5,11 @@ package sourcefs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
@@ -204,25 +201,6 @@ func (d *unixOutputDir) CreateDirExclusiveWithMode(ctx context.Context, name str
 	return &unixOutputDir{file: os.NewFile(uintptr(fd), "sourcefs-output-child"), open: d.open}, nil
 }
 
-func (d *unixOutputDir) Identity(ctx context.Context) (DirectoryIdentity, error) {
-	if err := ctx.Err(); err != nil {
-		return DirectoryIdentity{}, err
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return DirectoryIdentity{}, os.ErrClosed
-	}
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(d.file.Fd()), &stat); err != nil {
-		return DirectoryIdentity{}, err
-	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return DirectoryIdentity{}, ErrNotDirectory
-	}
-	return DirectoryIdentity{Platform: runtime.GOOS, Volume: fmt.Sprintf("%d", stat.Dev), FileID: fmt.Sprintf("%d", stat.Ino)}, nil
-}
-
 // SyncDirectory flushes entry changes through this pinned directory descriptor.
 func (d *unixOutputDir) SyncDirectory(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -311,7 +289,8 @@ func (d *unixOutputDir) SyncExistingRegular(ctx context.Context, name string, ex
 	if err := validateUnixMutationComponent(name); err != nil {
 		return err
 	}
-	if expected == nil || !expected.Mode().IsRegular() {
+	version, ok := fileversion.Observe(expected)
+	if !ok {
 		return ErrNotRegular
 	}
 	if err := ctx.Err(); err != nil {
@@ -329,11 +308,11 @@ func (d *unixOutputDir) SyncExistingRegular(ctx context.Context, name string, ex
 	}
 	file := os.NewFile(uintptr(fd), "sourcefs-sync-existing-output")
 	defer func() { result = errors.Join(result, file.Close()) }()
-	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil {
+	actual, err := file.Stat()
+	if err != nil {
 		return err
 	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFREG || !sameUnixFileInfo(expected, &stat) {
+	if !version.Matches(actual) {
 		return errors.New("sourcefs: output namespace changed")
 	}
 	if err := ctx.Err(); err != nil {
@@ -405,7 +384,7 @@ func (d *unixOutputDir) RenameNoReplace(ctx context.Context, sourceParent Output
 }
 
 // AtomicReplaceExisting uses renameat's same-filesystem atomic replacement.
-// The identity checks are snapshots, not a compare-and-swap against hostile
+// The version checks are snapshots, not a compare-and-swap against hostile
 // concurrent directory writers; managed output directories exclude that actor.
 func (d *unixOutputDir) AtomicReplaceExisting(ctx context.Context, sourceParent OutputDirectory, sourceName string, expectedSource fs.FileInfo, targetName string, expectedTarget fs.FileInfo) error {
 	if err := validateUnixMutationComponent(sourceName); err != nil {
@@ -418,7 +397,9 @@ func (d *unixOutputDir) AtomicReplaceExisting(ctx context.Context, sourceParent 
 	if !ok {
 		return ErrUnsupported
 	}
-	if expectedSource == nil || !expectedSource.Mode().IsRegular() || expectedTarget == nil || !expectedTarget.Mode().IsRegular() {
+	sourceVersion, sourceOK := fileversion.Observe(expectedSource)
+	targetVersion, targetOK := fileversion.Observe(expectedTarget)
+	if !sourceOK || !targetOK {
 		return ErrNotRegular
 	}
 	if source == d && sourceName == targetName {
@@ -437,28 +418,29 @@ func (d *unixOutputDir) AtomicReplaceExisting(ctx context.Context, sourceParent 
 		return err
 	}
 	defer func() { _ = unix.Close(targetFD) }()
-	check := func(parent int, name string, expected fs.FileInfo) error {
+	check := func(parent int, name string, expected fileversion.Stamp) error {
 		fd, openErr := unix.Openat(parent, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 		if openErr != nil {
 			return classifyUnixError(openErr, false)
 		}
-		defer func() { _ = unix.Close(fd) }()
-		var stat unix.Stat_t
-		if err := unix.Fstat(fd, &stat); err != nil {
+		file := os.NewFile(uintptr(fd), name)
+		defer func() { _ = file.Close() }()
+		actual, err := file.Stat()
+		if err != nil {
 			return err
 		}
-		if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		if !actual.Mode().IsRegular() {
 			return ErrNotRegular
 		}
-		if !sameUnixFileInfo(expected, &stat) {
+		if !expected.Matches(actual) {
 			return errors.New("sourcefs: output namespace changed")
 		}
 		return nil
 	}
-	if err := check(sourceFD, sourceName, expectedSource); err != nil {
+	if err := check(sourceFD, sourceName, sourceVersion); err != nil {
 		return err
 	}
-	if err := check(targetFD, targetName, expectedTarget); err != nil {
+	if err := check(targetFD, targetName, targetVersion); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -470,16 +452,21 @@ func (d *unixOutputDir) AtomicReplaceExisting(ctx context.Context, sourceParent 
 // RemoveOwnedRegular checks the named entry without following links and then
 // unlinks it relative to this pinned directory. The check and unlink are not
 // atomic against hostile concurrent namespace writers.
-func (d *unixOutputDir) RemoveOwnedRegular(ctx context.Context, name string, expectedParent DirectoryIdentity, expected fs.FileInfo) error {
+func (d *unixOutputDir) RemoveOwnedRegular(ctx context.Context, name string, expected fs.FileInfo) error {
 	if err := validateUnixMutationComponent(name); err != nil {
 		return err
 	}
 	if expected == nil {
 		return ErrInvalidPath
 	}
-	if !expected.Mode().IsRegular() {
+	version, ok := fileversion.Observe(expected)
+	if !ok {
 		return ErrNotRegular
 	}
+	return d.removeRegisteredVersion(ctx, name, version)
+}
+
+func (d *unixOutputDir) removeRegisteredVersion(ctx context.Context, name string, expected fileversion.Stamp) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -488,23 +475,20 @@ func (d *unixOutputDir) RemoveOwnedRegular(ctx context.Context, name string, exp
 	if d.closed {
 		return os.ErrClosed
 	}
-	var parent unix.Stat_t
-	if err := unix.Fstat(int(d.file.Fd()), &parent); err != nil {
-		return err
-	}
-	if outputUnixIdentity(parent) != expectedParent {
-		return errors.New("sourcefs: output namespace changed")
-	}
 	var child unix.Stat_t
 	if err := unix.Fstatat(int(d.file.Fd()), name, &child, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	if child.Mode&unix.S_IFMT != unix.S_IFREG {
+	switch child.Mode & unix.S_IFMT {
+	case unix.S_IFLNK:
+		return ErrLink
+	case unix.S_IFREG:
+	default:
 		return ErrNotRegular
 	}
 	childMTime := time.Unix(int64(child.Mtim.Sec), int64(child.Mtim.Nsec))
-	if !sameUnixFileInfo(expected, &child) || !fileversion.Same(expected.Size(), expected.ModTime(), child.Size, childMTime) {
-		return errors.New("sourcefs: output namespace changed")
+	if !fileversion.Same(expected.SizeBytes, expected.MTime, child.Size, childMTime) {
+		return ErrRegisteredArtifactChanged
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -512,7 +496,7 @@ func (d *unixOutputDir) RemoveOwnedRegular(ctx context.Context, name string, exp
 	return unix.Unlinkat(int(d.file.Fd()), name, 0)
 }
 
-func (d *unixOutputDir) RemoveEmptyChildDir(ctx context.Context, name string, expectedParent, expected DirectoryIdentity) error {
+func (d *unixOutputDir) RemoveEmptyChildDir(ctx context.Context, name string) error {
 	if err := validateUnixMutationComponent(name); err != nil {
 		return err
 	}
@@ -524,42 +508,17 @@ func (d *unixOutputDir) RemoveEmptyChildDir(ctx context.Context, name string, ex
 	if d.closed {
 		return os.ErrClosed
 	}
-	var parent unix.Stat_t
-	if err := unix.Fstat(int(d.file.Fd()), &parent); err != nil {
-		return err
-	}
-	if outputUnixIdentity(parent) != expectedParent {
-		return errors.New("sourcefs: output namespace changed")
-	}
 	fd, err := d.open(int(d.file.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW)
 	if err != nil {
 		return classifyUnixError(err, true)
 	}
-	var child unix.Stat_t
-	err = unix.Fstat(fd, &child)
-	_ = unix.Close(fd)
-	if err != nil {
+	if err := unix.Close(fd); err != nil {
 		return err
-	}
-	if child.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return ErrNotDirectory
-	}
-	if outputUnixIdentity(child) != expected {
-		return errors.New("sourcefs: output namespace changed")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return unix.Unlinkat(int(d.file.Fd()), name, unix.AT_REMOVEDIR)
-}
-
-func outputUnixIdentity(stat unix.Stat_t) DirectoryIdentity {
-	return DirectoryIdentity{Platform: runtime.GOOS, Volume: fmt.Sprintf("%d", stat.Dev), FileID: fmt.Sprintf("%d", stat.Ino)}
-}
-
-func sameUnixFileInfo(expected fs.FileInfo, actual *unix.Stat_t) bool {
-	st, ok := expected.Sys().(*syscall.Stat_t)
-	return ok && st.Dev == actual.Dev && st.Ino == actual.Ino && st.Mode&unix.S_IFMT == unix.S_IFREG
 }
 
 func validateUnixMutationComponent(name string) error {
@@ -602,58 +561,27 @@ func (d *unixOutputDir) Verify(ctx context.Context) error {
 	if !d.root {
 		return ErrInvalidPath
 	}
-	current, err := newPlatformOutputOpener().OpenRoot(ctx, d.path)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return os.ErrClosed
+	}
+	current, err := (&unixOutputOpener{open: d.open}).OpenRoot(ctx, d.path)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = current.Close() }()
-	pinnedInfo, err := d.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	currentInfo, err := current.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(pinnedInfo, currentInfo) {
-		return errors.New("sourcefs: output namespace changed")
-	}
-	return nil
+	return current.Close()
 }
 
-func (d *unixOutputDir) VerifyChild(ctx context.Context, name string, expected DirectoryIdentity) error {
+func (d *unixOutputDir) VerifyChild(ctx context.Context, name string) error {
 	if err := validateOutputComponent(name); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return os.ErrClosed
-	}
-	fd, err := d.open(int(d.file.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW)
-	d.mu.Unlock()
+	child, err := d.OpenExistingDir(ctx, name)
 	if err != nil {
-		return classifyUnixError(err, true)
-	}
-	defer func() { _ = unix.Close(fd) }()
-	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil {
-		return err
-	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return ErrNotDirectory
-	}
-	actual := DirectoryIdentity{Platform: runtime.GOOS, Volume: fmt.Sprintf("%d", stat.Dev), FileID: fmt.Sprintf("%d", stat.Ino)}
-	if actual != expected {
-		return errors.New("sourcefs: output namespace changed")
-	}
-	return nil
+	return child.Close()
 }
 
 func (d *unixOutputDir) Close() error {

@@ -76,7 +76,7 @@ func prepareArtifactRetirement(t *testing.T, database *bun.DB) artifactRetiremen
 	if err != nil {
 		t.Fatalf("acquire staged artifact: %v", err)
 	}
-	ready, err := artifacts.MarkReady(ctx, artifactID, fence, artifact.SourceSizeBytes)
+	ready, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(artifact.SourceSizeBytes))
 	if err != nil {
 		t.Fatalf("mark staged artifact ready: %v", err)
 	}

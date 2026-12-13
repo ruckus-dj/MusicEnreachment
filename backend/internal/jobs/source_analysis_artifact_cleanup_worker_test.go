@@ -5,11 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -74,8 +76,9 @@ func TestSourceAnalysisArtifactCleanupUsesFrozenWorkDirectory(t *testing.T) {
 		if err := os.WriteFile(staged, []byte("staged"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		version := cleanupTestVersion(t, staged)
 		repository := &cleanupWorkerRepository{operation: operation(), artifact: &persistence.SourceAnalysisArtifact{
-			RelativeOutputPath: relative, CleanupWorkDirectory: root, FileWitness: cleanupTestWitness(t, staged),
+			RelativeOutputPath: relative, CleanupWorkDirectory: root, StagedSizeBytes: &version.SizeBytes, StagedMtime: &version.MTime,
 		}}
 		run(t, repository)
 		if len(repository.outcomes) != 1 || !repository.outcomes[0].Succeeded {
@@ -86,7 +89,7 @@ func TestSourceAnalysisArtifactCleanupUsesFrozenWorkDirectory(t *testing.T) {
 		}
 	})
 
-	t.Run("replacement regular file is never removed", func(t *testing.T) {
+	t.Run("same-size replacement with changed mtime is retained", func(t *testing.T) {
 		root, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
@@ -99,24 +102,91 @@ func TestSourceAnalysisArtifactCleanupUsesFrozenWorkDirectory(t *testing.T) {
 		if err := os.WriteFile(staged, []byte("same content"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		witness := cleanupTestWitness(t, staged)
+		version := cleanupTestVersion(t, staged)
 		if err := os.Rename(staged, staged+".original"); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(staged, []byte("same content"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		for _, expected := range []*sourcefs.StagedFileWitness{witness, nil} {
-			repository := &cleanupWorkerRepository{operation: operation(), artifact: &persistence.SourceAnalysisArtifact{
-				RelativeOutputPath: relative, CleanupWorkDirectory: root, FileWitness: expected,
-			}}
-			run(t, repository)
-			if len(repository.outcomes) != 1 || repository.outcomes[0].Succeeded || repository.outcomes[0].SafeError == "" {
-				t.Fatalf("cleanup outcomes = %+v, want one safe failure", repository.outcomes)
-			}
-			if content, err := os.ReadFile(staged); err != nil || string(content) != "same content" {
-				t.Fatalf("replacement was removed or changed: %q, %v", content, err)
-			}
+		changed := version.MTime.Add(2 * time.Second)
+		if err := os.Chtimes(staged, changed, changed); err != nil {
+			t.Fatal(err)
+		}
+		repository := &cleanupWorkerRepository{operation: operation(), artifact: &persistence.SourceAnalysisArtifact{
+			RelativeOutputPath: relative, CleanupWorkDirectory: root, StagedSizeBytes: &version.SizeBytes, StagedMtime: &version.MTime,
+		}}
+		run(t, repository)
+		if len(repository.outcomes) != 1 || repository.outcomes[0].Succeeded || repository.outcomes[0].Diagnostic.Reason != "inputs_changed" {
+			t.Fatalf("cleanup outcomes = %+v, want one version mismatch failure", repository.outcomes)
+		}
+		if content, err := os.ReadFile(staged); err != nil || string(content) != "same content" {
+			t.Fatalf("replacement was removed or changed: %q, %v", content, err)
+		}
+	})
+
+	t.Run("unversioned partial file is retained but its absence may be settled", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		relative := "analysis/staging/" + uuid.NewString() + "/" + uuid.NewString() + "/" + uuid.NewString()
+		staged := filepath.Join(root, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(staged), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staged, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		artifact := &persistence.SourceAnalysisArtifact{RelativeOutputPath: relative, CleanupWorkDirectory: root}
+		repository := &cleanupWorkerRepository{operation: operation(), artifact: artifact}
+		run(t, repository)
+		if len(repository.outcomes) != 1 || repository.outcomes[0].Succeeded || repository.outcomes[0].Diagnostic.Reason != deliverydiagnostic.ReasonFileVersionUnavailable {
+			t.Fatalf("cleanup outcomes = %+v, want one unavailable-version failure", repository.outcomes)
+		}
+		if content, err := os.ReadFile(staged); err != nil || string(content) != "partial" {
+			t.Fatalf("unversioned partial was removed or changed: %q, %v", content, err)
+		}
+		if err := os.Remove(staged); err != nil {
+			t.Fatal(err)
+		}
+		repository = &cleanupWorkerRepository{operation: operation(), artifact: artifact}
+		run(t, repository)
+		if len(repository.outcomes) != 1 || !repository.outcomes[0].Succeeded {
+			t.Fatalf("cleanup outcomes = %+v, want success for absence", repository.outcomes)
+		}
+	})
+
+	t.Run("registered name may not resolve through a symlink", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		relative := "analysis/staging/" + uuid.NewString() + "/" + uuid.NewString() + "/" + uuid.NewString()
+		staged := filepath.Join(root, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(staged), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(root, "unregistered")
+		if err := os.WriteFile(target, []byte("target"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		version := cleanupTestVersion(t, target)
+		if err := os.Symlink(target, staged); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		repository := &cleanupWorkerRepository{operation: operation(), artifact: &persistence.SourceAnalysisArtifact{
+			RelativeOutputPath: relative, CleanupWorkDirectory: root, StagedSizeBytes: &version.SizeBytes, StagedMtime: &version.MTime,
+		}}
+		run(t, repository)
+		if len(repository.outcomes) != 1 || repository.outcomes[0].Succeeded {
+			t.Fatalf("cleanup outcomes = %+v, want a no-follow failure", repository.outcomes)
+		}
+		if content, err := os.ReadFile(target); err != nil || string(content) != "target" {
+			t.Fatalf("unregistered target changed: %q, %v", content, err)
+		}
+		if linked, err := os.Readlink(staged); err != nil || linked != target {
+			t.Fatalf("registered link changed: %q, %v", linked, err)
 		}
 	})
 
@@ -139,16 +209,17 @@ func TestSourceAnalysisArtifactCleanupUsesFrozenWorkDirectory(t *testing.T) {
 	})
 }
 
-func cleanupTestWitness(t *testing.T, path string) *sourcefs.StagedFileWitness {
+func cleanupTestVersion(t *testing.T, path string) fileversion.Stamp {
 	t.Helper()
 	file, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = file.Close() }()
-	witness, err := sourcefs.ReadStagedFileWitness(file)
-	if err != nil {
-		t.Fatal(err)
+	info, err := file.Stat()
+	version, ok := fileversion.Observe(info)
+	if err != nil || !ok {
+		t.Fatalf("observe staged file: %v", err)
 	}
-	return &witness
+	return version
 }

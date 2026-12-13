@@ -414,7 +414,7 @@ func (plan *matchingReceiptAudioUpgradePlan) freezeNativeCurrentWitness(ctx cont
 	if err := copyFrozenAudioUpgradeInspection(ctx, file, current.Ownership.Identity, inspection); err != nil {
 		return "native CURRENT ownership could not be frozen"
 	}
-	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
+	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, current.Ownership.Identity.SHA256); err != nil {
 		return "native CURRENT changed while its witness was captured"
 	}
 	observed, err := (metadata.Reader{}).Read(ctx, inspection, metadata.ReadRequest{CoverInspection: true, LimitSourceCover: false})

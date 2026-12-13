@@ -39,6 +39,7 @@ type PublicationSimplePreparation struct {
 	CoverInput     *persistence.PublicationAttemptCoverInput
 	// PrivateAudioInput is an already verified copy owned by the caller.
 	PrivateAudioInput bool
+	rememberScratch   func(context.Context, string) error
 	// AudioCandidateLimit bounds staging transcodes; reaching it is an error,
 	// never a successful truncated publication.
 	AudioCandidateLimit int64
@@ -350,8 +351,15 @@ func (preparation PublicationSimplePreparation) Prepare(
 	tempInput := filepath.Join(tempDir, "current-input"+"."+string(sourceFacts.Container))
 	if input.Audio != nil && preparation.PrivateAudioInput {
 		tempInput = inputPath
-	} else if err := copyCurrentPublication(inputPath, tempInput); err != nil {
-		return PublicationSimplePreparationResult{}, err
+	} else {
+		if err := copyCurrentPublication(inputPath, tempInput); err != nil {
+			return PublicationSimplePreparationResult{}, err
+		}
+		if preparation.rememberScratch != nil {
+			if err := preparation.rememberScratch(ctx, tempInput); err != nil {
+				return PublicationSimplePreparationResult{}, err
+			}
+		}
 	}
 	facts := sourceFacts.AudioSourceFacts()
 	if input.Rewrite != nil && input.Format == publication.AudioFormatSource {
@@ -553,6 +561,11 @@ func (preparation PublicationSimplePreparation) Prepare(
 		baseline := filepath.Join(tempDir, "cover-baseline."+string(sourceFacts.Container))
 		if err := copyCurrentPublication(outputPath, baseline); err != nil {
 			return PublicationSimplePreparationResult{}, err
+		}
+		if preparation.rememberScratch != nil {
+			if err := preparation.rememberScratch(ctx, baseline); err != nil {
+				return PublicationSimplePreparationResult{}, err
+			}
 		}
 		cover, err := publicationCoverFromDerivative(receipt)
 		if err != nil {

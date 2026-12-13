@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -200,6 +201,7 @@ type stagedArtifactRepository struct {
 	mtime              time.Time
 	sourceRelativePath string
 	acquired           *persistence.SourceAnalysisArtifact
+	ready              *persistence.SourceAnalysisArtifact
 	readyCalls         int
 	forgetCalls        int
 }
@@ -216,17 +218,15 @@ func (repository *stagedArtifactRepository) Acquire(_ context.Context, id uuid.U
 	return artifact, nil
 }
 
-func (*stagedArtifactRepository) RecordFileWitness(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, sourcefs.StagedFileWitness) error {
-	return nil
-}
-
-func (repository *stagedArtifactRepository) MarkReady(_ context.Context, id uuid.UUID, _ persistence.SourceAnalysisArtifactFence, _ int64) (*persistence.SourceAnalysisArtifact, error) {
+func (repository *stagedArtifactRepository) MarkReady(_ context.Context, id uuid.UUID, _ persistence.SourceAnalysisArtifactFence, staged fileversion.Stamp) (*persistence.SourceAnalysisArtifact, error) {
 	if repository.acquired == nil || repository.acquired.ID != id {
 		return nil, errors.New("mark ready for an unknown artifact")
 	}
 	repository.readyCalls++
 	ready := *repository.acquired
 	ready.State = persistence.SourceAnalysisArtifactReady
+	ready.StagedSizeBytes, ready.StagedMtime = &staged.SizeBytes, &staged.MTime
+	repository.ready = &ready
 	return &ready, nil
 }
 
@@ -257,7 +257,7 @@ func (repository *retiringWorkerRepository) RetireSourceAnalysisWorkArtifact(_ c
 	if repository.retireErr != nil {
 		return repository.retireErr
 	}
-	artifact := *repository.artifacts.acquired
+	artifact := *repository.artifacts.ready
 	if err := remove(repository.directory, artifact); err != nil {
 		return err
 	}

@@ -26,26 +26,24 @@ var _ durableOrdinaryPublicationInstaller = (*persistence.SetupManagerRepository
 
 func makeOrdinaryInstallReceipt(
 	ctx context.Context, work *simplePublicationStaging, result persistence.PublicationResult,
-	staged sourcefs.StagedFileWitness, currentInfo fs.FileInfo, previousPath string,
+	currentInfo fs.FileInfo, previousPath string,
 	replaceInspected bool,
 ) (persistence.OrdinaryPublicationInstallReceipt, error) {
-	rootID, err := work.root.Identity(ctx)
-	if err != nil {
+	if err := work.verify(ctx); err != nil {
 		return persistence.OrdinaryPublicationInstallReceipt{}, err
 	}
 	receipt := persistence.OrdinaryPublicationInstallReceipt{
 		Result: result, StagingName: strings.TrimPrefix(work.locator.DirectoryName, simplePublicationStagingPrefix),
-		StagedFile: staged, StagingLease: work.locator.LeaseWitness,
-		RootIdentity: rootID, ParentIdentity: work.parentID, StagingIdentity: work.dirID,
+		OutputRoot: work.outputRoot, StagingLeaseToken: work.locator.LeaseToken, StagingLeaseVersion: work.locator.LeaseVersion,
 		ReplaceInspectedSourceRepublish: replaceInspected,
 	}
 	target := result.Observation.RelativePath
 	if currentInfo != nil {
-		info, digest, witness, err := observeSimplePublicationCandidate(ctx, work.parent, path.Base(target))
+		info, digest, err := observeSimplePublicationCandidate(ctx, work.parent, path.Base(target))
 		if err != nil || !samePublicationCandidateMeasurement(currentInfo, info) {
 			return receipt, errors.Join(err, persistence.ErrPublicationAdmissionConflict)
 		}
-		receipt.PreviousTarget = ordinaryFileMeasurement(target, info, digest, witness)
+		receipt.PreviousTarget = ordinaryFileMeasurement(target, info, digest)
 	}
 	if previousPath != "" && previousPath != target {
 		parent, chain, err := openExistingPublicationParent(ctx, work.root, previousPath)
@@ -53,35 +51,38 @@ func makeOrdinaryInstallReceipt(
 			return receipt, err
 		}
 		defer closeOutputChain(chain)
-		info, digest, witness, err := observeSimplePublicationCandidate(ctx, parent, path.Base(previousPath))
+		info, digest, err := observeSimplePublicationCandidate(ctx, parent, path.Base(previousPath))
 		if err != nil {
 			return receipt, err
 		}
-		receipt.PreviousOutput = ordinaryFileMeasurement(previousPath, info, digest, witness)
+		receipt.PreviousOutput = ordinaryFileMeasurement(previousPath, info, digest)
 	}
 	return receipt, nil
 }
 
-func ordinaryFileMeasurement(relative string, info fs.FileInfo, digest string, witness sourcefs.StagedFileWitness) *persistence.OrdinaryPublicationFileMeasurement {
+func ordinaryFileMeasurement(relative string, info fs.FileInfo, digest string) *persistence.OrdinaryPublicationFileMeasurement {
 	size, modified := info.Size(), fileversion.NormalizeMTime(info.ModTime()).UnixMicro()
 	return &persistence.OrdinaryPublicationFileMeasurement{
-		RelativePath: relative, Witness: witness,
-		Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified, SHA256: digest},
+		RelativePath: relative,
+		Identity:     persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified, SHA256: digest},
 	}
 }
 
-func ordinaryFileMatches(info fs.FileInfo, digest string, witness sourcefs.StagedFileWitness, expected persistence.PublicationFileIdentity, expectedWitness sourcefs.StagedFileWitness) bool {
-	return witness == expectedWitness && matchesOrdinaryPublicationVersion(info, expected) && digest == expected.SHA256
+func ordinaryFileMatches(info fs.FileInfo, digest string, expected persistence.PublicationFileIdentity) bool {
+	return digest != "" && digest == expected.SHA256 && matchesOrdinaryPublicationVersion(info, expected)
 }
 
 func matchesOrdinaryPublicationVersion(info fs.FileInfo, expected persistence.PublicationFileIdentity) bool {
-	return info != nil && info.Mode().IsRegular() && expected.SizeBytes != nil && expected.MTime != nil &&
-		fileversion.Same(info.Size(), info.ModTime(), *expected.SizeBytes, time.UnixMicro(*expected.MTime))
+	if expected.SizeBytes == nil || expected.MTime == nil {
+		return false
+	}
+	stamp := fileversion.Stamp{SizeBytes: *expected.SizeBytes, MTime: time.UnixMicro(*expected.MTime)}
+	return stamp.Matches(info)
 }
 
 func indistinguishableOrdinaryInstall(receipt *persistence.OrdinaryPublicationInstallReceipt) bool {
 	// PreviousOutput lives at another path and cannot be the old occupant of
-	// the target. Neither a digest nor a physical witness breaks a version tie.
+	// the target. A digest does not break a version tie at the same path.
 	if receipt.PreviousTarget == nil {
 		return false
 	}
@@ -94,18 +95,15 @@ func indistinguishableOrdinaryInstall(receipt *persistence.OrdinaryPublicationIn
 func openOrdinaryInstallRecovery(
 	ctx context.Context, root sourcefs.OutputDirectory, outputPath string, receipt *persistence.OrdinaryPublicationInstallReceipt,
 ) (*simplePublicationStaging, error) {
-	id, err := root.Identity(ctx)
-	if err != nil || id != receipt.RootIdentity {
-		return nil, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+	if outputPath != receipt.OutputRoot {
+		return nil, persistence.ErrOrdinaryPublicationInstallPending
 	}
 	work, err := openSimplePublicationStaging(ctx, root, outputPath, receipt.Result.Observation.RelativePath, simplePublicationStagingLocator{
-		DirectoryName: simplePublicationStagingPrefix + receipt.StagingName, LeaseWitness: receipt.StagingLease,
+		DirectoryName: simplePublicationStagingPrefix + receipt.StagingName,
+		LeaseToken:    receipt.StagingLeaseToken, LeaseVersion: receipt.StagingLeaseVersion,
 	})
 	if err != nil {
 		return nil, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
-	}
-	if work.parentID != receipt.ParentIdentity || work.dirID != receipt.StagingIdentity {
-		return nil, errors.Join(work.close(), persistence.ErrOrdinaryPublicationInstallPending)
 	}
 	return work, nil
 }
@@ -114,6 +112,9 @@ func recoverOrdinaryInstall(
 	ctx context.Context, installer durableOrdinaryPublicationInstaller, guard persistence.PublicationDeliveryGuard,
 	work *simplePublicationStaging, receipt *persistence.OrdinaryPublicationInstallReceipt,
 ) (bool, error) {
+	if receipt.Token == uuid.Nil || guard.OrdinaryInstallLeaseToken != receipt.Token {
+		return false, persistence.ErrOrdinaryPublicationInstallPending
+	}
 	if indistinguishableOrdinaryInstall(receipt) {
 		return false, ordinaryInstallVersionFailure(persistence.ErrOrdinaryPublicationInstallPending)
 	}
@@ -121,18 +122,18 @@ func recoverOrdinaryInstall(
 	if err := work.verify(ctx); err != nil {
 		return false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
 	}
-	private, privateDigest, privateWitness, privateErr := observeSimplePublicationCandidate(ctx, work.dir, name)
-	target, targetDigest, targetWitness, targetErr := observeSimplePublicationCandidate(ctx, work.parent, name)
+	private, privateDigest, privateErr := observeSimplePublicationCandidate(ctx, work.dir, name)
+	target, targetDigest, targetErr := observeSimplePublicationCandidate(ctx, work.parent, name)
 	want := receipt.Result.InstalledOwnership.Identity
-	if errors.Is(privateErr, fs.ErrNotExist) && targetErr == nil &&
-		ordinaryFileMatches(target, targetDigest, targetWitness, want, receipt.StagedFile) {
+	if errors.Is(privateErr, errSimplePublicationCandidateAbsent) && targetErr == nil &&
+		ordinaryFileMatches(target, targetDigest, want) {
 		if err := syncPublicationChangedDirectories(ctx, work.dir, work.chain); err != nil {
 			return false, err
 		}
 		if err := work.verify(ctx); err != nil {
 			return false, err
 		}
-		if err := verifyPublicationCandidateMeasurement(ctx, work.parent, name, target); err != nil {
+		if err := verifySimplePublicationCandidateProof(ctx, work.parent, name, want); err != nil {
 			return false, err
 		}
 		settled, err := installer.FinishOrdinaryPublicationInstall(ctx, guard, receipt.Token)
@@ -142,21 +143,21 @@ func recoverOrdinaryInstall(
 		return true, cleanupRecoveredOrdinaryInstall(ctx, work, name, nil)
 	}
 	previous := receipt.PreviousTarget
-	unchanged := previous == nil && errors.Is(targetErr, fs.ErrNotExist) ||
-		previous != nil && targetErr == nil && ordinaryFileMatches(target, targetDigest, targetWitness, previous.Identity, previous.Witness)
-	if privateErr != nil || !ordinaryFileMatches(private, privateDigest, privateWitness, want, receipt.StagedFile) || !unchanged {
+	unchanged := previous == nil && errors.Is(targetErr, errSimplePublicationCandidateAbsent) ||
+		previous != nil && targetErr == nil && ordinaryFileMatches(target, targetDigest, previous.Identity)
+	if privateErr != nil || !ordinaryFileMatches(private, privateDigest, want) || !unchanged {
 		return false, errors.Join(privateErr, targetErr, persistence.ErrOrdinaryPublicationInstallPending)
 	}
 	if err := installer.AbortUnstartedOrdinaryPublicationInstall(ctx, guard, receipt.Token); err != nil {
 		return false, err
 	}
-	return false, cleanupRecoveredOrdinaryInstall(ctx, work, name, private)
+	return false, cleanupRecoveredOrdinaryInstall(ctx, work, name, &want)
 }
 
-func cleanupRecoveredOrdinaryInstall(ctx context.Context, work *simplePublicationStaging, name string, info fs.FileInfo) error {
+func cleanupRecoveredOrdinaryInstall(ctx context.Context, work *simplePublicationStaging, name string, expected *persistence.PublicationFileIdentity) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := work.cleanup(cleanupCtx, name, info); err != nil {
+	if err := work.cleanup(cleanupCtx, name, expected); err != nil {
 		return fmt.Errorf("clean resolved publication staging: %w", err)
 	}
 	return nil

@@ -31,7 +31,7 @@ func TestRealValidatorAcceptsNativeRewriteArtworkButRejectsOtherStreams(t *testi
 		t.Fatalf("manual source rewrite input invalid: %v", err)
 	}
 
-	stage := filepath.Join(t.TempDir(), "stage.flac")
+	stage := filepath.Join(publicationValidationTempDir(t), "stage.flac")
 	contents, err := os.ReadFile("../integrations/metadata/testdata/eg.flac")
 	if err != nil {
 		t.Fatal(err)

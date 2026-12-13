@@ -99,16 +99,19 @@ func TestResolveSimpleAudioSourcePathUsesHeldRelativePath(t *testing.T) {
 func TestSimplePublicationTempDirectoryCleanupRequiresCommandQuiescence(t *testing.T) {
 	for _, quiescent := range []bool{true, false} {
 		t.Run(map[bool]string{true: "known", false: "unknown"}[quiescent], func(t *testing.T) {
-			dir := t.TempDir()
-			privateInput := filepath.Join(dir, "private-input")
+			_, _, work := makeSimpleStagingTestWork(t)
+			privateInput := filepath.Join(work.absolute, "private-input")
 			if err := os.WriteFile(privateInput, []byte("private"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := work.rememberScratch(t.Context(), privateInput); err != nil {
 				t.Fatal(err)
 			}
 			runner := newSimplePublicationTrackingRunner(simplePublicationCommandFake{result: PublicationCommandResult{QuiescenceEstablished: quiescent}})
 			if _, err := runner.Run(context.Background(), "tool"); (err == nil) != quiescent {
 				t.Fatalf("command quiescent=%v error=%v", quiescent, err)
 			}
-			if err := removeSimplePublicationTempDir(dir, runner); err != nil {
+			if err := work.cleanupAfterDelivery(t.Context(), runner, false, "", nil); err != nil {
 				t.Fatal(err)
 			}
 			_, err := os.Stat(privateInput)

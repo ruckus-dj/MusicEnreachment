@@ -59,9 +59,9 @@ func TestPublicationStagingPreservesWritersAndReceipts(t *testing.T) {
 		t.Fatalf("candidate with a durable receipt was removed: %v", err)
 	}
 	delete(receipts, work.name)
-	assertSweep(0, 0)
-	if _, err := os.Stat(work.absolute); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("quiescent orphan was not removed: %v", err)
+	assertSweep(1, publicationStagingReservation)
+	if bytes, err := os.ReadFile(candidate); err != nil || string(bytes) != "uncommitted" {
+		t.Fatalf("scan removed or changed a file with no cleanup authority: %q, %v", bytes, err)
 	}
 }
 

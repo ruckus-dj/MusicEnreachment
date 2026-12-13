@@ -29,7 +29,7 @@ func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 	t.Run("success without a River execution stamp", func(t *testing.T) {
 		testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t, false, false)
 	})
-	t.Run("witness failure settles with its terminal diagnostic", func(t *testing.T) {
+	t.Run("missing staged version settles with its terminal diagnostic", func(t *testing.T) {
 		testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t, true, false)
 	})
 	t.Run("stale River execution cannot commit terminal failure", func(t *testing.T) {
@@ -37,7 +37,7 @@ func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 	})
 }
 
-func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFailure, staleStamp bool) {
+func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, versionFailure, staleStamp bool) {
 	t.Helper()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -75,7 +75,7 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFail
 		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 			t.Fatalf("create staged artifact directory: %v", err)
 		}
-		if err := os.WriteFile(fullPath, []byte("staged"), 0o600); err != nil {
+		if err := os.WriteFile(fullPath, []byte("stage"), 0o600); err != nil {
 			t.Fatalf("write staged artifact: %v", err)
 		}
 		if index < len(artifactIDs) {
@@ -98,11 +98,8 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFail
 		}
 	}
 	for index, artifactID := range allArtifactIDs {
-		witness, err := json.Marshal(cleanupTestWitness(t, filepath.Join(outputRoot, paths[index])))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_artifact(id,work_id,relative_output_path,source_size_bytes,source_mtime,owner_operation_id,owner_operation_attempt,owner_job_id,state,file_witness) VALUES(?,?,?,5,now(),?,1,?,'cleanup_eligible',?::jsonb)`, artifactID, workID, filepath.ToSlash(paths[index]), creatorID, creatorJobID, string(witness)); err != nil {
+		version := cleanupTestVersion(t, filepath.Join(outputRoot, paths[index]))
+		if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_artifact(id,work_id,relative_output_path,source_size_bytes,source_mtime,owner_operation_id,owner_operation_attempt,owner_job_id,state,staged_size_bytes,staged_mtime) VALUES(?,?,?,5,now(),?,1,?,'cleanup_eligible',?,?)`, artifactID, workID, filepath.ToSlash(paths[index]), creatorID, creatorJobID, version.SizeBytes, version.MTime); err != nil {
 			t.Fatalf("register staged artifact: %v", err)
 		}
 	}
@@ -144,14 +141,16 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFail
 	}
 	job := &rivertype.JobRow{ID: *operation.RiverJobID}
 	deliveryCtx, settled := deliverydiagnostic.WithOutcome(ctx)
-	if witnessFailure {
-		// Cleanup sorts IDs, so make the earlier failure a missing witness
-		// and the later failure a changed file with a valid witness.
+	var unversionedID uuid.UUID
+	if versionFailure {
+		// Cleanup sorts IDs, so make the earlier failure a missing version
+		// and the later failure a changed file with a recorded version.
 		first, second := 0, 1
 		if artifactIDs[second].String() < artifactIDs[first].String() {
 			first, second = second, first
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE source_analysis_artifact SET file_witness=NULL WHERE id=?`, artifactIDs[first]); err != nil {
+		unversionedID = artifactIDs[first]
+		if _, err := db.ExecContext(ctx, `UPDATE source_analysis_artifact SET staged_size_bytes=NULL, staged_mtime=NULL WHERE id=?`, unversionedID); err != nil {
 			t.Fatal(err)
 		}
 		replaced := filepath.Join(outputRoot, paths[second])
@@ -184,7 +183,7 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFail
 		t.Fatalf("read cleanup operation: %v", err)
 	}
 	wantState := "succeeded"
-	if witnessFailure {
+	if versionFailure {
 		wantState = "failed"
 	}
 	if staleStamp {
@@ -195,9 +194,9 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFail
 		t.Fatalf("cleanup operation terminal fields = state %q stage %q started %v finished %v", stored.State, stored.Stage, stored.StartedAt, stored.FinishedAt)
 	}
 	outcome, reported := settled()
-	if witnessFailure && !staleStamp {
+	if versionFailure && !staleStamp {
 		want := deliverydiagnostic.Facts{
-			Reason: deliverydiagnostic.ReasonFileWitnessUnavailable, Stage: deliverydiagnostic.StageCleaningUp,
+			Reason: deliverydiagnostic.ReasonFileVersionUnavailable, Stage: deliverydiagnostic.StageCleaningUp,
 			Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleAnalysisArtifact, Impact: deliverydiagnostic.ImpactFailed,
 		}
 		if !reported || !deliverydiagnostic.FailureWasPersisted(deliveryCtx) || outcome != want {
@@ -239,8 +238,12 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFail
 		t.Fatalf("cleanup outcome count = %d, want %d", len(items), len(artifactIDs))
 	}
 	for _, item := range items {
-		if witnessFailure && (item.ArtifactID == artifactIDs[0] || item.ArtifactID == artifactIDs[1]) {
-			if item.State != "failed" || item.SafeError == nil || *item.SafeError != "The staged file no longer has a verifiable identity. No file was removed." {
+		if versionFailure && (item.ArtifactID == artifactIDs[0] || item.ArtifactID == artifactIDs[1]) {
+			wantError := "The staged file does not match its recorded version. No file was removed."
+			if item.ArtifactID == unversionedID {
+				wantError = "No version was recorded for the staged file. No file was removed."
+			}
+			if item.State != "failed" || item.SafeError == nil || *item.SafeError != wantError {
 				t.Errorf("cleanup outcome for unverifiable witness = state %q safe error %v", item.State, item.SafeError)
 			}
 		} else if item.State != "succeeded" || item.SafeError != nil {
@@ -252,7 +255,7 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, witnessFail
 	}
 	for index, relativePath := range paths {
 		_, err := os.Lstat(filepath.Join(outputRoot, relativePath))
-		if index < len(artifactIDs) && (!witnessFailure || index > 1) {
+		if index < len(artifactIDs) && (!versionFailure || index > 1) {
 			if !os.IsNotExist(err) {
 				t.Errorf("selected artifact %d remains or returned unexpected stat error: %v", index, err)
 			}

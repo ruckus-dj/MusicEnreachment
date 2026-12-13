@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -14,8 +13,7 @@ import (
 
 // NativeCompareComponentsIn compares names empirically in a private scratch
 // directory created and cleaned only beneath technicalParent. The application
-// uses a shared physical output root for technical and media data; no separate
-// mount or platform-specific namespace capability check is required.
+// uses a shared output root for technical and media data.
 func NativeCompareComponentsIn(ctx context.Context, namespaceParent, technicalParent OutputDirectory, a, b string) (bool, error) {
 	return nativeCompareComponentsIn(ctx, namespaceParent, technicalParent, a, b)
 }
@@ -33,33 +31,22 @@ func nativeCompareComponentsIn(ctx context.Context, namespaceParent, technicalPa
 	if namespaceParent == nil || technicalParent == nil {
 		return false, errors.Join(ErrUnsupported, errors.New("sourcefs: output cleanup capabilities are unavailable"))
 	}
-	cleanup, cleanupOK := technicalParent.(OutputCleanup)
-	identifier, identityOK := technicalParent.(DirectoryIdentifier)
-	if !cleanupOK || !identityOK {
+	cleanup, ok := technicalParent.(OutputCleanup)
+	if !ok {
 		return false, ErrUnsupported
 	}
-	technicalParentID, err := identifier.Identity(ctx)
-	if err != nil {
-		return false, err
-	}
 
-	var scratch OutputDirectory
-	var scratchName string
 	for attempts := 0; attempts < 8; attempts++ {
-		scratchName = ".namespace-probe-" + uuid.NewString()
-		scratch, err = technicalParent.CreateDirExclusive(ctx, scratchName)
+		scratchName := ".namespace-probe-" + uuid.NewString()
+		scratch, err := technicalParent.CreateDirExclusive(ctx, scratchName)
 		if err == nil {
-			break
+			return compareInOwnedScratch(ctx, cleanup, scratchName, scratch, a, b)
 		}
 		if !errors.Is(err, fs.ErrExist) {
 			return false, err
 		}
 	}
-	if scratch == nil {
-		return false, fmt.Errorf("sourcefs: unable to allocate private namespace probe directory")
-	}
-
-	return compareInOwnedScratch(ctx, technicalParent, cleanup, scratchName, technicalParentID, scratch, a, b)
+	return false, fmt.Errorf("sourcefs: unable to allocate private namespace probe directory")
 }
 
 func validateNamespaceProbeComponent(name string) error {
@@ -69,119 +56,58 @@ func validateNamespaceProbeComponent(name string) error {
 	return nil
 }
 
-func compareInOwnedScratch(ctx context.Context, technicalParent OutputDirectory, parentCleanup OutputCleanup, scratchName string, parentID DirectoryIdentity, scratch OutputDirectory, a, b string) (equivalent bool, resultErr error) {
-	var scratchID DirectoryIdentity
-	identityReady := false
+func compareInOwnedScratch(ctx context.Context, parentCleanup OutputCleanup, scratchName string, scratch OutputDirectory, a, b string) (equivalent bool, resultErr error) {
 	cleanup, cleanupOK := scratch.(OutputCleanup)
-	var files []OutputFile
-	var regularFiles []RegularFile
-	owned := make(map[string]fs.FileInfo)
+	type probeFile struct {
+		name string
+		file OutputFile
+		info fs.FileInfo
+	}
+	var owned []probeFile
 	workCtx := context.WithoutCancel(ctx)
 	defer func() {
-		cleanCtx := context.WithoutCancel(ctx)
-		for _, file := range files {
-			resultErr = errors.Join(resultErr, file.Close())
-		}
-		for _, file := range regularFiles {
-			resultErr = errors.Join(resultErr, file.Close())
-		}
-		var cleanupErr error
-		if cleanupOK && identityReady {
-			for name, info := range owned {
-				cleanupErr = errors.Join(cleanupErr, cleanup.RemoveOwnedRegular(cleanCtx, name, scratchID, info))
+		for _, entry := range owned {
+			resultErr = errors.Join(resultErr, entry.file.Close())
+			if cleanupOK && entry.info != nil {
+				resultErr = errors.Join(resultErr, cleanup.RemoveOwnedRegular(workCtx, entry.name, entry.info))
 			}
-		} else if !cleanupOK {
-			cleanupErr = errors.Join(cleanupErr, ErrUnsupported)
 		}
-		closeErr := scratch.Close()
-		if identityReady {
-			verifyErr := technicalParent.VerifyChild(cleanCtx, scratchName, scratchID)
-			var removeDirErr error
-			if verifyErr == nil {
-				removeDirErr = parentCleanup.RemoveEmptyChildDir(cleanCtx, scratchName, parentID, scratchID)
-			}
-			cleanupErr = errors.Join(cleanupErr, closeErr, verifyErr, removeDirErr)
-		} else {
-			cleanupErr = errors.Join(cleanupErr, closeErr)
+		resultErr = errors.Join(resultErr, scratch.Close(), parentCleanup.RemoveEmptyChildDir(workCtx, scratchName))
+		if resultErr != nil {
+			equivalent = false
 		}
-		resultErr = errors.Join(resultErr, cleanupErr)
 	}()
-	var err error
-	scratchID, err = scratch.Identity(workCtx)
-	if err != nil {
-		return false, fmt.Errorf("sourcefs: identify owned namespace probe directory; scratch retained: %w", err)
-	}
-	identityReady = true
 	if !cleanupOK {
 		return false, ErrUnsupported
 	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	first, err := scratch.CreateExclusive(workCtx, a)
-	if err != nil {
-		return false, err
-	}
-	files = append(files, first)
-	firstInfo, err := first.Stat(workCtx)
-	if err != nil {
-		return false, err
-	}
-	if firstInfo == nil || !firstInfo.Mode().IsRegular() {
-		return false, ErrNotRegular
-	}
-	owned[a] = firstInfo
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-
-	mutation, ok := scratch.(OutputMutation)
-	if !ok {
-		return false, ErrUnsupported
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	second, openErr := mutation.OpenExistingRegular(workCtx, b)
-	if openErr == nil {
-		regularFiles = append(regularFiles, second)
+	create := func(name string) (collision bool, err error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		secondInfo, statErr := second.Stat(workCtx)
-		if statErr != nil {
-			return false, statErr
+		file, err := scratch.CreateExclusive(workCtx, name)
+		if err != nil {
+			return errors.Is(err, fs.ErrExist), err
 		}
-		if secondInfo == nil || !secondInfo.Mode().IsRegular() {
+		owned = append(owned, probeFile{name: name, file: file})
+		info, err := file.Stat(workCtx)
+		if err != nil {
+			return false, err
+		}
+		if info == nil || !info.Mode().IsRegular() {
 			return false, ErrNotRegular
 		}
-		equivalent = os.SameFile(firstInfo, secondInfo)
-	} else if errors.Is(openErr, fs.ErrNotExist) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		secondFile, createErr := scratch.CreateExclusive(workCtx, b)
-		if createErr != nil {
-			return false, createErr
-		}
-		files = append(files, secondFile)
-		secondInfo, statErr := secondFile.Stat(workCtx)
-		if statErr != nil {
-			return false, statErr
-		}
-		if secondInfo == nil || !secondInfo.Mode().IsRegular() {
-			return false, ErrNotRegular
-		}
-		owned[b] = secondInfo
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		equivalent = os.SameFile(firstInfo, secondInfo)
-	} else {
-		return false, openErr
+		owned[len(owned)-1].info = info
+		return false, ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
+	if _, err := create(a); err != nil {
 		return false, err
 	}
-	return equivalent, resultErr
+	// The second exclusive creation either succeeds or collides with the only
+	// entry created so far. Never open or adopt a colliding entry. An unexpected
+	// entry left in scratch prevents its removal and invalidates the result.
+	collision, err := create(b)
+	if collision {
+		return true, ctx.Err()
+	}
+	return false, err
 }

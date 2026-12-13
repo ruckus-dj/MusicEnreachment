@@ -1,9 +1,41 @@
 package fileversion
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestObserveUsesOnlyRegularFileVersions(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "candidate")
+	if err := os.WriteFile(path, []byte("example"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, ok := Observe(info)
+	if !ok || stamp.SizeBytes != 7 || stamp.MTime != NormalizeMTime(info.ModTime()) || !stamp.Matches(info) {
+		t.Fatalf("unexpected observation: %+v, valid=%t", stamp, ok)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Observe(dirInfo); ok || stamp.Matches(dirInfo) || stamp.Matches(nil) {
+		t.Fatal("only a regular file can match the registered version")
+	}
+}
 
 func TestNormalizeMTimeUsesUTCAndTruncates(t *testing.T) {
 	t.Parallel()

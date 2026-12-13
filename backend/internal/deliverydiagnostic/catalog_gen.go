@@ -6,7 +6,7 @@ import "slices"
 const (
 	ReasonUnknown                = "reason_unknown"
 	ReasonPermissionDenied       = "permission_denied"
-	ReasonFileWitnessUnavailable = "file_witness_unavailable"
+	ReasonFileVersionUnavailable = "file_version_unavailable"
 )
 
 var knownReasons = [...]string{
@@ -36,7 +36,7 @@ var knownReasons = [...]string{
 	"invalid_input",
 	"encode_failed",
 	"permission_denied",
-	"file_witness_unavailable",
+	"file_version_unavailable",
 	"reason_unknown",
 }
 

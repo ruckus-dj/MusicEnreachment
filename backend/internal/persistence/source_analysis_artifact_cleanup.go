@@ -468,19 +468,13 @@ func claimCleanupArtifact(ctx context.Context, session *OutputAdmissionSession, 
 		if bound {
 			return fmt.Errorf("claim cleanup artifact: artifact still has a binding")
 		}
-		var witness []byte
 		if err := tx.QueryRowContext(ctx, `SELECT id,work_id,relative_output_path,source_size_bytes,source_mtime,
-			owner_operation_id,owner_operation_attempt,owner_job_id,state,cleanup_error,cleanup_at,created_at,updated_at,file_witness
+			owner_operation_id,owner_operation_attempt,owner_job_id,state,cleanup_error,cleanup_at,created_at,updated_at,staged_size_bytes,staged_mtime
 			FROM source_analysis_artifact WHERE id=$1 AND state IN ('cleanup_eligible','cleanup_failed') FOR UPDATE`, artifactID).Scan(
 			&artifact.ID, &artifact.WorkID, &artifact.RelativeOutputPath, &artifact.SourceSizeBytes, &artifact.SourceMtime,
 			&artifact.OwnerOperationID, &artifact.OwnerOperationAttempt, &artifact.OwnerJobID, &artifact.State,
-			&artifact.CleanupError, &artifact.CleanupAt, &artifact.CreatedAt, &artifact.UpdatedAt, &witness); err != nil {
+			&artifact.CleanupError, &artifact.CleanupAt, &artifact.CreatedAt, &artifact.UpdatedAt, &artifact.StagedSizeBytes, &artifact.StagedMtime); err != nil {
 			return fmt.Errorf("claim cleanup artifact %s: %w", artifactID, err)
-		}
-		if len(witness) != 0 {
-			if err := json.Unmarshal(witness, &artifact.FileWitness); err != nil {
-				return fmt.Errorf("decode staged file witness: %w", err)
-			}
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(
 			(SELECT setting_value FROM app_setting WHERE setting_name='work_directory'), '')`).Scan(&artifact.CleanupWorkDirectory); err != nil {

@@ -184,9 +184,9 @@ func TestPrepareAudioUpgradePreservesCurrentAssetsAndRejectsDriftOrNoImprovement
 		Commands: &simplePreparationProbeCommand{}, FFmpegPath: "ffmpeg", Metadata: metadata.Writer{}, MetadataReader: metadata.Reader{},
 		Validator: RealPublicationStageValidator{Tools: publicationValidatorTools{}, MetadataReader: metadata.Reader{}, Probe: probe},
 	}
-	outputPath := filepath.Join(t.TempDir(), "candidate.flac")
+	outputPath := filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 	prepare := func(candidateInput persistence.PublicationInputs, candidateCurrentPath string) error {
-		outputPath = filepath.Join(t.TempDir(), "candidate.flac")
+		outputPath = filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 		_, err := preparation.PrepareAudioUpgrade(ctx, candidateInput, newAudioPath, candidateCurrentPath,
 			filepath.Join(t.TempDir(), "temporary"), outputPath)
 		return err
@@ -212,7 +212,7 @@ func TestPrepareAudioUpgradePreservesCurrentAssetsAndRejectsDriftOrNoImprovement
 	}
 
 	t.Run("private extensionless source and candidate limit", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := publicationValidationTempDir(t)
 		privateSource := filepath.Join(dir, "source-input")
 		sourceBytes, err := os.ReadFile(newAudioPath)
 		if err != nil {
@@ -302,7 +302,7 @@ func TestPrepareAudioUpgradePreservesCurrentAssetsAndRejectsDriftOrNoImprovement
 	equalPreparation := preparation
 	equalPreparation.Validator = RealPublicationStageValidator{Tools: publicationValidatorTools{}, MetadataReader: metadata.Reader{}, Probe: equalQualityProbe}
 	_, err = equalPreparation.PrepareAudioUpgrade(ctx, equalQualityInput, newAudioPath, currentPath,
-		filepath.Join(t.TempDir(), "temporary"), filepath.Join(t.TempDir(), "candidate.flac"))
+		filepath.Join(t.TempDir(), "temporary"), filepath.Join(publicationValidationTempDir(t), "candidate.flac"))
 	if err == nil {
 		t.Fatal("audio upgrade accepted output that did not improve CURRENT quality")
 	}

@@ -51,16 +51,16 @@ func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job
 	if err := worker.operations.RunningForDelivery(ctx, operation, "cleaning_artifacts"); err != nil {
 		return err
 	}
-	failedOutcome := func(message string, err error) persistence.SourceAnalysisArtifactCleanupOutcome {
+	failedOutcome := func(message string, err error, missingVersion bool) persistence.SourceAnalysisArtifactCleanupOutcome {
 		facts := deliverydiagnostic.Facts{
 			Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleAnalysisArtifact,
 		}
 		switch {
+		case errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) && missingVersion:
+			facts.Reason = deliverydiagnostic.ReasonFileVersionUnavailable
 		case errors.Is(err, sourcefs.ErrRegisteredArtifactChanged):
 			facts.Reason = "inputs_changed"
 			facts.NextStep = deliverydiagnostic.NextCheckInputs
-		case errors.Is(err, sourcefs.ErrStagedWitnessUnavailable):
-			facts.Reason = deliverydiagnostic.ReasonFileWitnessUnavailable
 		}
 		if err != nil {
 			facts = describeDeliveryCause(deliverydiagnostic.WithFacts(err, facts))
@@ -71,25 +71,32 @@ func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job
 		started := time.Now()
 		if artifact.CleanupWorkDirectory == "" {
 			logMaintenanceOutcome(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, "work_directory_missing", true)
-			return failedOutcome("The registered work directory is unavailable.", nil), nil
+			return failedOutcome("The registered work directory is unavailable.", nil, false), nil
 		}
-		outcome, err := worker.cleaner.RemoveRegisteredWitness(ctx, artifact.CleanupWorkDirectory, artifact.RelativeOutputPath, artifact.FileWitness)
+		version := artifact.StagedVersion()
+		outcome, err := worker.cleaner.RemoveRegisteredVersion(ctx, artifact.CleanupWorkDirectory, artifact.RelativeOutputPath, version)
+		missingVersion := errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) && !version.Valid()
 		reason := maintenanceReason(err)
 		if outcome == sourcefs.CleanupMissing {
 			reason = "already_missing"
+		} else if missingVersion {
+			reason = deliverydiagnostic.ReasonFileVersionUnavailable
 		}
 		logMaintenanceOutcome(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, reason, err != nil)
 		if err != nil {
-			if errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) || errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
-				return failedOutcome("The staged file no longer has a verifiable identity. No file was removed.", err), nil
+			if errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) {
+				if missingVersion {
+					return failedOutcome("No version was recorded for the staged file. No file was removed.", err, true), nil
+				}
+				return failedOutcome("The staged file does not match its recorded version. No file was removed.", err, false), nil
 			}
 			if errors.Is(err, context.DeadlineExceeded) {
-				return failedOutcome("Staged artifact cleanup timed out.", err), nil
+				return failedOutcome("Staged artifact cleanup timed out.", err, false), nil
 			}
 			if errors.Is(err, context.Canceled) {
-				return failedOutcome("Staged artifact cleanup was cancelled.", err), nil
+				return failedOutcome("Staged artifact cleanup was cancelled.", err, false), nil
 			}
-			return failedOutcome("The staged analysis artifact could not be cleaned up.", err), nil
+			return failedOutcome("The staged analysis artifact could not be cleaned up.", err, false), nil
 		}
 		return persistence.SourceAnalysisArtifactCleanupOutcome{Succeeded: true}, nil
 	})

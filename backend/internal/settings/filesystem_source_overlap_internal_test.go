@@ -9,15 +9,21 @@ import (
 	"time"
 )
 
-type sourceOverlapFileInfo struct{ id string }
+type sourceOverlapFileInfo struct{ name string }
 
-func (i sourceOverlapFileInfo) Name() string     { return i.id }
+func (i sourceOverlapFileInfo) Name() string     { return i.name }
 func (sourceOverlapFileInfo) Size() int64        { return 0 }
 func (sourceOverlapFileInfo) Mode() os.FileMode  { return os.ModeDir | 0o755 }
 func (sourceOverlapFileInfo) ModTime() time.Time { return time.Time{} }
 func (sourceOverlapFileInfo) IsDir() bool        { return true }
-func (i sourceOverlapFileInfo) Sys() any         { return i.id }
+func (sourceOverlapFileInfo) Sys() any           { return nil }
+func (sourceOverlapFileInfo) Type() fs.FileMode  { return fs.ModeDir }
+func (i sourceOverlapFileInfo) Info() (fs.FileInfo, error) {
+	return i, nil
+}
 
+// entries maps successful lookup paths to their stored basename. Aliases are
+// visible to Stat but are not independently returned by ReadDir.
 func withSourceOverlapFilesystem(t *testing.T, entries map[string]string, statError map[string]error) *int {
 	t.Helper()
 	previous := sourcePathFilesystem
@@ -27,11 +33,11 @@ func withSourceOverlapFilesystem(t *testing.T, entries map[string]string, statEr
 		if err := statError[path]; err != nil {
 			return nil, err
 		}
-		id, ok := entries[path]
+		name, ok := entries[path]
 		if !ok {
 			return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
 		}
-		return sourceOverlapFileInfo{id: id}, nil
+		return sourceOverlapFileInfo{name: name}, nil
 	}
 	sourcePathFilesystem.evalSymlinks = func(path string) (string, error) {
 		if err := statError[path]; err != nil {
@@ -42,8 +48,14 @@ func withSourceOverlapFilesystem(t *testing.T, entries map[string]string, statEr
 		}
 		return "", &fs.PathError{Op: "lstat", Path: path, Err: fs.ErrNotExist}
 	}
-	sourcePathFilesystem.sameFile = func(first, second os.FileInfo) bool {
-		return first.(sourceOverlapFileInfo).id == second.(sourceOverlapFileInfo).id
+	sourcePathFilesystem.readDir = func(parent string) ([]os.DirEntry, error) {
+		var result []os.DirEntry
+		for path, name := range entries {
+			if filepath.Dir(path) == parent && filepath.Base(path) == name {
+				result = append(result, sourceOverlapFileInfo{name: name})
+			}
+		}
+		return result, nil
 	}
 	t.Cleanup(func() {
 		restoreCreateHook()
@@ -66,10 +78,11 @@ func TestSourcePathsOverlapMixedCaseAliasesContinueComponentComparison(t *testin
 	source := filepath.Join(root, "Music", "Album")
 	managed := filepath.Join(root, "music", "album", "output")
 	withSourceOverlapFilesystem(t, map[string]string{
-		root: "root", filepath.Join(root, "Music"): "music", filepath.Join(root, "music"): "music",
-		filepath.Join(root, "Music", "Album"): "upper-album", filepath.Join(root, "music", "album"): "lower-album",
+		root: "root", filepath.Join(root, "Music"): "Music", filepath.Join(root, "music"): "Music",
+		filepath.Join(root, "Music", "Album"): "Album", filepath.Join(root, "Music", "album"): "album",
+		filepath.Join(root, "music", "album"): "album",
 	}, nil)
-	got, err := caseFoldOverlap(source, managed)
+	got, err := SourcePathsOverlap(source, managed)
 	if err != nil || got {
 		t.Fatalf("mixed case aliases overlap = %t, %v; want distinct", got, err)
 	}
@@ -79,7 +92,7 @@ func TestSourcePathsOverlapExistingUnicodeAliases(t *testing.T) {
 	root := sourceOverlapRoot(t)
 	nfc := filepath.Join(root, "caf\u00e9")
 	nfd := filepath.Join(root, "cafe\u0301")
-	withSourceOverlapFilesystem(t, map[string]string{root: "root", nfc: "cafe", nfd: "cafe"}, nil)
+	withSourceOverlapFilesystem(t, map[string]string{root: "root", nfc: filepath.Base(nfc), nfd: filepath.Base(nfc)}, nil)
 	got, err := SourcePathsOverlap(nfc, filepath.Join(nfd, "prospective"))
 	if err != nil || !got {
 		t.Fatalf("existing Unicode aliases overlap = %t, %v; want true", got, err)
@@ -102,10 +115,10 @@ func TestSourcePathsOverlapCaseSensitiveMissingSiblingIsDistinctBothDirections(t
 	upper := filepath.Join(root, "Music")
 	lower := filepath.Join(root, "music")
 	missing := filepath.Join(lower, "absent", "output")
-	entries := map[string]string{root: "root", upper: "music"}
+	entries := map[string]string{root: "root", upper: "Music"}
 	t.Run("prospective managed spelling", func(t *testing.T) {
 		withSourceOverlapFilesystem(t, entries, nil)
-		got, err := caseFoldOverlap(upper, missing)
+		got, err := SourcePathsOverlap(upper, missing)
 		if err != nil || got {
 			t.Fatalf("case-sensitive missing managed sibling overlap = %t, %v; want distinct", got, err)
 		}
@@ -124,7 +137,7 @@ func TestSourcePathsOverlapCaseSensitiveMissingSiblingIsDistinctBothDirections(t
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			withSourceOverlapFilesystem(t, entries, nil)
-			got, err := caseFoldOverlap(test.first, test.second)
+			got, err := comparePathComponents(test.first, test.second, false)
 			if err != nil || got {
 				t.Fatalf("case-sensitive missing sibling overlap = %t, %v; want distinct", got, err)
 			}

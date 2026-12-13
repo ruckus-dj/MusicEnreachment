@@ -56,27 +56,16 @@ func TestSimplePublicationStagingWriterCreationFailureBaseline(t *testing.T) {
 	}
 }
 
-// Simulates the witness error after the marker was created. It does not
-// simulate the Linux statx syscall or establish why that error was returned.
-func TestSimplePublicationStagingWitnessFailureBaseline(t *testing.T) {
+func TestSimplePublicationStagingCreatesVersionedLeaseMarker(t *testing.T) {
 	t.Parallel()
-	output, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+	_, _, work := makeSimpleStagingTestWork(t)
+	marker := filepath.Join(work.absolute, publicationStagingWriterLock)
+	info, err := os.Stat(marker)
+	if err != nil || !work.locator.LeaseVersion.Matches(info) {
+		t.Fatalf("marker does not match registered version: %v", err)
 	}
-	root := openSimpleStagingTestRoot(t, output)
-	wrapped := &failingSimpleStagingRoot{OutputDirectory: root, witnessFailure: true}
-	work, err := createSimplePublicationStaging(t.Context(), wrapped, output, "track.flac")
-	if work != nil || !errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
-		t.Fatalf("work=%v error=%v; want witness failure", work, err)
-	}
-	if facts := deliverydiagnostic.FactsOf(err); facts.Reason != deliverydiagnostic.ReasonFileWitnessUnavailable ||
-		facts.Action != deliverydiagnostic.ActionInitializeWriterMarker {
-		t.Fatalf("writer witness diagnostic = %+v", facts)
-	}
-	entries, err := os.ReadDir(filepath.Join(output, wrapped.createdName))
-	if err != nil || len(entries) != 1 || entries[0].Name() != publicationStagingWriterLock {
-		t.Fatalf("expected abandoned writer marker; entries=%v error=%v", entries, err)
+	if data, err := os.ReadFile(marker); err != nil || string(data) != work.locator.LeaseToken.String() {
+		t.Fatalf("marker does not contain registered token: %v", err)
 	}
 }
 
@@ -84,7 +73,6 @@ type failingSimpleStagingRoot struct {
 	sourcefs.OutputDirectory
 	primary, closing error
 	createdName      string
-	witnessFailure   bool
 }
 
 func (root *failingSimpleStagingRoot) CreateDirExclusiveWithMode(ctx context.Context, name string, mode fs.FileMode) (sourcefs.OutputDirectory, error) {
@@ -93,34 +81,20 @@ func (root *failingSimpleStagingRoot) CreateDirExclusiveWithMode(ctx context.Con
 		return nil, err
 	}
 	root.createdName = name
-	return &failingSimpleStagingDir{OutputDirectory: dir, primary: root.primary, closing: root.closing, witnessFailure: root.witnessFailure}, nil
+	return &failingSimpleStagingDir{OutputDirectory: dir, primary: root.primary, closing: root.closing}, nil
 }
 
 type failingSimpleStagingDir struct {
 	sourcefs.OutputDirectory
 	primary, closing error
-	witnessFailure   bool
 }
 
 func (dir *failingSimpleStagingDir) CreateExclusive(ctx context.Context, name string) (sourcefs.OutputFile, error) {
-	if !dir.witnessFailure {
-		return nil, dir.primary
-	}
-	file, err := dir.OutputDirectory.CreateExclusive(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	return failingSimpleStagingFile{OutputFile: file}, nil
+	return nil, dir.primary
 }
 
 func (dir *failingSimpleStagingDir) Close() error {
 	return errors.Join(dir.OutputDirectory.Close(), dir.closing)
-}
-
-type failingSimpleStagingFile struct{ sourcefs.OutputFile }
-
-func (failingSimpleStagingFile) BorrowRead(context.Context, func(*os.File) error) error {
-	return sourcefs.ErrStagedWitnessUnavailable
 }
 
 func TestSimplePublicationStagingCrossProcessLease(t *testing.T) {
@@ -189,16 +163,13 @@ func TestSimplePublicationStagingNeverCreatesRecoveryLease(t *testing.T) {
 			marker := filepath.Join(work.absolute, publicationStagingWriterLock)
 			switch mode {
 			case "missing lease", "replacement lease", "symlink lease":
-				// Rename the old inode rather than unlinking it to ensure a
-				// fresh inode even on filesystems that recycle IDs fast.
 				old := filepath.Join(output, "old-writer")
 				if err := os.Rename(marker, old); err != nil {
 					t.Fatal(err)
 				}
 				if mode == "replacement lease" {
-					if err := os.WriteFile(marker, nil, 0o600); err != nil {
-						t.Fatal(err)
-					}
+					// Matching marker size and timestamp aren't a lease token.
+					writeOrdinaryVersionTestFile(t, marker, "00000000-0000-0000-0000-000000000000", work.locator.LeaseVersion.MTime)
 				}
 				if mode == "symlink lease" {
 					simpleStagingTestSymlink(t, old, marker)
@@ -232,14 +203,21 @@ func TestSimplePublicationStagingPrunesScratchAndOnlyCleansExactCandidate(t *tes
 	ctx := t.Context()
 	name := filepath.Base(simpleStagingTestTarget)
 	candidate := filepath.Join(work.absolute, name)
-	scratch := filepath.Join(work.absolute, ".current-inspection-test")
-	if err := os.Mkdir(scratch, 0o700); err != nil {
+	scratch, err := work.createInspection(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(scratch, name), []byte("current"), 0o600); err != nil {
+	inspectionFile := filepath.Join(scratch, name)
+	if err := os.WriteFile(inspectionFile, []byte("current"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.rememberScratch(ctx, inspectionFile); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(candidate, []byte("candidate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.rememberScratch(ctx, candidate); err != nil {
 		t.Fatal(err)
 	}
 	if err := work.prunePreparation(ctx, name); err != nil {
@@ -248,10 +226,11 @@ func TestSimplePublicationStagingPrunesScratchAndOnlyCleansExactCandidate(t *tes
 	if _, err := os.Lstat(scratch); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("scratch remained after pruning: %v", err)
 	}
-	info, digest, witness, err := observeSimplePublicationCandidate(ctx, work.dir, name)
-	if err != nil || digest == "" || !witness.Valid() {
-		t.Fatalf("measure candidate: digest=%q witness=%v err=%v", digest, witness, err)
+	info, digest, err := observeSimplePublicationCandidate(ctx, work.dir, name)
+	if err != nil || digest == "" {
+		t.Fatalf("measure candidate: digest=%q err=%v", digest, err)
 	}
+	proof := ordinaryFileMeasurement(simpleStagingTestTarget, info, digest).Identity
 	if err := work.syncCandidate(ctx, name, info); err != nil {
 		t.Fatal(err)
 	}
@@ -267,11 +246,15 @@ func TestSimplePublicationStagingPrunesScratchAndOnlyCleansExactCandidate(t *tes
 			t.Error(err)
 		}
 	})
+	if err := reopened.cleanup(ctx, name, nil); err == nil {
+		t.Fatal("cleanup removed a known path without proof of its contents")
+	}
+	assertOrdinaryVersionTestBytes(t, candidate, "candidate")
 	foreign := filepath.Join(work.absolute, "foreign")
 	if err := os.WriteFile(foreign, []byte("do not remove"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := reopened.cleanup(ctx, name, info); err == nil {
+	if err := reopened.cleanup(ctx, name, &proof); err == nil {
 		t.Fatal("cleanup accepted unrelated private directory contents")
 	}
 	if _, err := os.Lstat(candidate); err != nil {
@@ -284,19 +267,15 @@ func TestSimplePublicationStagingPrunesScratchAndOnlyCleansExactCandidate(t *tes
 	if err := os.Rename(candidate, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(candidate, []byte("candidate"), 0o600); err != nil {
-		t.Fatal(err)
+	writeOrdinaryVersionTestFile(t, candidate, "different", info.ModTime())
+	changedInfo, changedDigest, err := observeSimplePublicationCandidate(ctx, reopened.dir, name)
+	if err != nil || !matchesOrdinaryPublicationVersion(changedInfo, proof) || changedDigest == digest {
+		t.Fatalf("fixture requires same version and different digest: %v", err)
 	}
-	if err := os.Chtimes(candidate, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
+	if err := reopened.cleanup(ctx, name, &proof); err == nil {
+		t.Fatal("cleanup removed unrelated bytes with the same file version")
 	}
-	_, copyDigest, copyWitness, err := observeSimplePublicationCandidate(ctx, reopened.dir, name)
-	if err != nil || copyDigest != digest || copyWitness == witness {
-		t.Fatalf("same bytes at a new inode: digest=%q witness=%v err=%v", copyDigest, copyWitness, err)
-	}
-	if err := reopened.cleanup(ctx, name, info); err == nil {
-		t.Fatal("cleanup removed a different candidate with the same bytes and stamp")
-	}
+	assertOrdinaryVersionTestBytes(t, candidate, "different")
 	if err := os.Remove(candidate); err != nil {
 		t.Fatal(err)
 	}
@@ -307,15 +286,76 @@ func TestSimplePublicationStagingPrunesScratchAndOnlyCleansExactCandidate(t *tes
 	if err := reopened.parent.(sourcefs.OutputMutation).RenameNoReplace(ctx, reopened.dir, name, reopened.parent, name); err != nil {
 		t.Fatal(err)
 	}
-	installedInfo, installedDigest, installedWitness, err := observeSimplePublicationCandidate(ctx, reopened.parent, name)
-	if err != nil || !samePublicationCandidateMeasurement(info, installedInfo) || digest != installedDigest || witness != installedWitness {
-		t.Fatalf("native move lost candidate identity: %v", err)
+	installedInfo, installedDigest, err := observeSimplePublicationCandidate(ctx, reopened.parent, name)
+	if err != nil || !ordinaryFileMatches(installedInfo, installedDigest, proof) {
+		t.Fatalf("native move did not retain candidate proof: %v", err)
 	}
 	if err := reopened.cleanup(ctx, name, nil); err != nil {
 		t.Fatal(err)
 	}
 	if bytes, err := os.ReadFile(installed); err != nil || string(bytes) != "candidate" {
 		t.Fatalf("cleanup touched installed output: %q, %v", bytes, err)
+	}
+}
+
+func TestSimplePublicationStagingPrunePreservesUnregisteredEntries(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{
+		"unknown file", "unknown directory", "unknown file inside inspection",
+		"replacement inspection directory", "changed registered file",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			output, _, work := makeSimpleStagingTestWork(t)
+			ctx := t.Context()
+			filename := filepath.Join(work.absolute, "unexpected")
+			switch mode {
+			case "unknown directory":
+				dir := filepath.Join(work.absolute, ".current-inspection-foreign")
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				filename = filepath.Join(dir, "unexpected")
+			case "unknown file inside inspection":
+				dir, err := work.createInspection(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				filename = filepath.Join(dir, "unexpected")
+			case "replacement inspection directory":
+				dir, err := work.createInspection(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				filename = filepath.Join(dir, "unexpected")
+				if err := os.WriteFile(filename, []byte("original"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := work.rememberScratch(ctx, filename); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(dir, filepath.Join(output, "previous-inspection")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "changed registered file":
+				if err := os.WriteFile(filename, []byte("original"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := work.rememberScratch(ctx, filename); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filename, []byte("foreign content"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := work.prunePreparation(ctx, ""); err == nil {
+				t.Fatal("pruning did not report unexpected scratch")
+			}
+			assertOrdinaryVersionTestBytes(t, filename, "foreign content")
+		})
 	}
 }
 

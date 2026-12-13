@@ -417,7 +417,7 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatalf("recover exact installed file from replacement delivery: %v", err)
 		}
 		recoveredInfo, err := os.Stat(filepath.Join(output, filepath.FromSlash(target)))
-		if err != nil || !os.SameFile(installedInfo, recoveredInfo) {
+		if err != nil || !samePublicationCandidateMeasurement(installedInfo, recoveredInfo) {
 			t.Fatalf("replacement delivery did not keep installed file: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=true WHERE id=?`, associationID); err != nil {

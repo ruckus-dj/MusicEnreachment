@@ -37,7 +37,7 @@ func TestRecoverOrdinaryInstallRequiresDistinctSamePathVersions(t *testing.T) {
 			}
 			stamp := time.Unix(1_750_000_000, 123456789)
 			writeOrdinaryVersionTestFile(t, private, "candidate", stamp)
-			stagedInfo, digest, witness, err := observeSimplePublicationCandidate(ctx, work.dir, name)
+			stagedInfo, digest, err := observeSimplePublicationCandidate(ctx, work.dir, name)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -46,7 +46,7 @@ func TestRecoverOrdinaryInstallRequiresDistinctSamePathVersions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			candidate := ordinaryFileMeasurement(simpleStagingTestTarget, stagedInfo, digest, witness)
+			candidate := ordinaryFileMeasurement(simpleStagingTestTarget, stagedInfo, digest)
 			result := persistence.PublicationResult{
 				Observation:        persistence.PublicationStageObservation{RelativePath: simpleStagingTestTarget},
 				InstalledOwnership: persistence.PublicationCurrentOwnership{Identity: candidate.Identity},
@@ -57,9 +57,9 @@ func TestRecoverOrdinaryInstallRequiresDistinctSamePathVersions(t *testing.T) {
 				if err := requireDistinctSimplePublicationVersions(previousInfo, candidate.Identity); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 					t.Fatalf("same-path collision: got %v, want admission conflict", err)
 				}
-				receipt, err = makeOrdinaryInstallReceipt(ctx, work, result, witness, previousInfo, "", false)
+				receipt, err = makeOrdinaryInstallReceipt(ctx, work, result, previousInfo, "", false)
 			} else {
-				receipt, err = makeOrdinaryInstallReceipt(ctx, work, result, witness, nil, previousRelative, false)
+				receipt, err = makeOrdinaryInstallReceipt(ctx, work, result, nil, previousRelative, false)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -83,7 +83,9 @@ func TestRecoverOrdinaryInstallRequiresDistinctSamePathVersions(t *testing.T) {
 				}
 			}
 			installer := &ordinaryVersionTestInstaller{}
-			settled, err := recoverOrdinaryInstall(ctx, installer, persistence.PublicationDeliveryGuard{}, work, &receipt)
+			receipt.Token = uuid.New()
+			guard := persistence.PublicationDeliveryGuard{OrdinaryInstallLeaseToken: receipt.Token}
+			settled, err := recoverOrdinaryInstall(ctx, installer, guard, work, &receipt)
 			if tc.samePath {
 				if settled || !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) || installer.finished || installer.aborted {
 					t.Fatalf("ambiguous receipt changed state: settled=%v, finished=%v, aborted=%v, err=%v",
@@ -117,15 +119,15 @@ func TestVerifyInstalledSimplePublicationVersionRemeasuresDestination(t *testing
 	name := filepath.Base(simpleStagingTestTarget)
 	stamp := time.Unix(1_750_000_000, 123456789)
 	writeOrdinaryVersionTestFile(t, filepath.Join(work.absolute, name), "candidate", stamp)
-	info, digest, witness, err := observeSimplePublicationCandidate(ctx, work.dir, name)
+	info, digest, err := observeSimplePublicationCandidate(ctx, work.dir, name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved := ordinaryFileMeasurement(simpleStagingTestTarget, info, digest, witness)
+	saved := ordinaryFileMeasurement(simpleStagingTestTarget, info, digest)
 	if err := work.parent.(sourcefs.OutputMutation).RenameNoReplace(ctx, work.dir, name, work.parent, name); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyInstalledSimplePublicationVersion(ctx, work.parent, name, info, saved.Identity); err != nil {
+	if err := verifyInstalledSimplePublicationVersion(ctx, work.parent, name, saved.Identity); err != nil {
 		t.Fatalf("native install did not match the saved version: %v", err)
 	}
 	target := filepath.Join(output, filepath.FromSlash(simpleStagingTestTarget))
@@ -140,10 +142,71 @@ func TestVerifyInstalledSimplePublicationVersionRemeasuresDestination(t *testing
 	if err := os.Chtimes(target, changed, changed); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyInstalledSimplePublicationVersion(ctx, work.parent, name, info, saved.Identity); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+	if err := verifyInstalledSimplePublicationVersion(ctx, work.parent, name, saved.Identity); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 		t.Fatalf("post-install timestamp drift: got %v, want admission conflict", err)
 	}
 	assertOrdinaryVersionTestBytes(t, target, "candidate")
+	writeOrdinaryVersionTestFile(t, target, "different", installed.ModTime())
+	if err := verifyInstalledSimplePublicationVersion(ctx, work.parent, name, saved.Identity); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+		t.Fatalf("same version with different bytes: got %v, want admission conflict", err)
+	}
+}
+
+func TestRecoverOrdinaryInstallRequiresExactRootAndPermit(t *testing.T) {
+	t.Parallel()
+	output, root, work := makeSimpleStagingTestWork(t)
+	ctx := t.Context()
+	name := filepath.Base(simpleStagingTestTarget)
+	private := filepath.Join(work.absolute, name)
+	writeOrdinaryVersionTestFile(t, private, "candidate", time.Unix(1_750_000_000, 0))
+	info, digest, err := observeSimplePublicationCandidate(ctx, work.dir, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := persistence.PublicationResult{
+		Observation: persistence.PublicationStageObservation{RelativePath: simpleStagingTestTarget},
+		InstalledOwnership: persistence.PublicationCurrentOwnership{
+			Identity: ordinaryFileMeasurement(simpleStagingTestTarget, info, digest).Identity,
+		},
+	}
+	receipt, err := makeOrdinaryInstallReceipt(ctx, work, result, nil, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Token = uuid.New()
+	if err := work.close(); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := openOrdinaryInstallRecovery(ctx, root, output+string(os.PathSeparator), &receipt); reopened != nil ||
+		!errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
+		t.Fatalf("reopened using a different configured root: work=%v, err=%v", reopened, err)
+	}
+	reopened, err := openOrdinaryInstallRecovery(ctx, root, output, &receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.close() })
+	installer := &ordinaryVersionTestInstaller{}
+	if settled, err := recoverOrdinaryInstall(ctx, installer, persistence.PublicationDeliveryGuard{}, reopened, &receipt); settled ||
+		!errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) || installer.aborted || installer.finished {
+		t.Fatalf("recovery acted without a permit: settled=%v, err=%v, installer=%+v", settled, err, installer)
+	}
+	assertOrdinaryVersionTestBytes(t, private, "candidate")
+	guard := persistence.PublicationDeliveryGuard{OrdinaryInstallLeaseToken: receipt.Token}
+	missingProof := receipt
+	missingProof.Result.InstalledOwnership.Identity.SHA256 = ""
+	if settled, err := recoverOrdinaryInstall(ctx, installer, guard, reopened, &missingProof); settled ||
+		!errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) || installer.aborted || installer.finished {
+		t.Fatalf("recovery acted without candidate proof: settled=%v, err=%v, installer=%+v", settled, err, installer)
+	}
+	assertOrdinaryVersionTestBytes(t, private, "candidate")
+	if settled, err := recoverOrdinaryInstall(ctx, installer, guard, reopened, &receipt); settled || err != nil ||
+		!installer.aborted || installer.finished {
+		t.Fatalf("proven unstarted permit could not be aborted: settled=%v, err=%v, installer=%+v", settled, err, installer)
+	}
+	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("proven unstarted candidate was not removed: %v", err)
+	}
 }
 
 func writeOrdinaryVersionTestFile(t *testing.T, path, content string, stamp time.Time) {

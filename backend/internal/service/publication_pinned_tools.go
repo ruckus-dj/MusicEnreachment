@@ -3,12 +3,14 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -124,49 +126,21 @@ func (resolver *PublicationPinnedToolsResolver) resolveHeldSnapshot(ctx context.
 			return PublicationToolExecutables{}, false, fmt.Errorf("invalid frozen publication executable")
 		}
 	}
-	// Each file's path derives solely from its frozen relative path and executable
-	// name. Verify the whole pair before returning either path.
-	paths := make(map[string]string, 2)
-	identities := make(map[string]os.FileInfo, 2)
-	var packageIdentity os.FileInfo
-	for _, selection := range frozen {
-		if selection.InstallationID != frozen[0].InstallationID {
-			return PublicationToolExecutables{}, false, fmt.Errorf("frozen publication executables use different installations")
-		}
-		name := publicationExecutableFileName(selection.Executable, resolver.platform.GOOS)
-		if filepath.IsAbs(selection.RelativePath) || filepath.Clean(filepath.FromSlash(selection.RelativePath)) != filepath.FromSlash(selection.RelativePath) || strings.HasPrefix(filepath.Clean(filepath.FromSlash(selection.RelativePath)), ".."+string(filepath.Separator)) {
-			return PublicationToolExecutables{}, false, fmt.Errorf("invalid frozen installation path")
-		}
-		directory := filepath.Join(root, filepath.FromSlash(selection.RelativePath))
-		if err := tools.HasSymlinkAncestors(root, directory); err != nil {
-			return PublicationToolExecutables{}, false, err
-		}
-		dirInfo, err := os.Lstat(directory)
-		if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
-			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication package directory is not a real directory")
-		}
-		if packageIdentity == nil {
-			packageIdentity = dirInfo
-		} else if !os.SameFile(packageIdentity, dirInfo) {
-			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication package directory changed")
-		}
-		path := filepath.Join(directory, name)
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication executable is not a regular file")
-		}
-		paths[selection.Executable], identities[selection.Executable] = path, info
-	}
-	if paths["ffmpeg"] == "" || paths["ffprobe"] == "" {
+	if frozen[0].Executable == frozen[1].Executable {
 		return PublicationToolExecutables{}, false, fmt.Errorf("frozen ffmpeg/ffprobe pair is incomplete")
 	}
-	for _, selection := range frozen {
-		if err := ctx.Err(); err != nil {
-			return PublicationToolExecutables{}, false, err
-		}
-		if !publicationExecutableIdentity(root, selection, resolver.platform.GOOS, packageIdentity, identities[selection.Executable]) {
-			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication executable changed before confirmation")
-		}
+	relative, err := tools.ManagedRelativePath(tools.PackageFFmpeg, installation.ReleaseIdentity)
+	if err != nil || filepath.FromSlash(frozen[0].RelativePath) != relative {
+		return PublicationToolExecutables{}, false, fmt.Errorf("invalid frozen installation path")
+	}
+	directory := filepath.Join(root, relative)
+	names := [2]string{
+		publicationExecutableFileName("ffmpeg", resolver.platform.GOOS),
+		publicationExecutableFileName("ffprobe", resolver.platform.GOOS),
+	}
+	before, err := observePublicationToolPair(ctx, directory, names)
+	if err != nil {
+		return PublicationToolExecutables{}, false, err
 	}
 	confirmed, err := tools.ConfirmReadyInstallation(root, tools.ReadyInstallation{
 		PackageKind:     tools.PackageFFmpeg,
@@ -186,12 +160,20 @@ func (resolver *PublicationPinnedToolsResolver) resolveHeldSnapshot(ctx context.
 	if err != nil || !stillValid {
 		return PublicationToolExecutables{}, false, err
 	}
-	for _, selection := range frozen {
-		if !publicationExecutableIdentity(root, selection, resolver.platform.GOOS, packageIdentity, identities[selection.Executable]) {
+	// Reopen the exact registered namespace without following links. The
+	// tools-read authority fences app writers; directory metadata is not a
+	// version of its children. Compare each regular file's version and bytes.
+	after, err := observePublicationToolPair(ctx, directory, names)
+	if err != nil {
+		return PublicationToolExecutables{}, false, err
+	}
+	for i := range before {
+		if !fileversion.Same(before[i].stamp.SizeBytes, before[i].stamp.MTime, after[i].stamp.SizeBytes, after[i].stamp.MTime) ||
+			before[i].mode != after[i].mode || before[i].digest != after[i].digest {
 			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication executable changed before return")
 		}
 	}
-	return PublicationToolExecutables{FFmpeg: paths["ffmpeg"], FFprobe: paths["ffprobe"]}, true, nil
+	return PublicationToolExecutables{FFmpeg: filepath.Join(directory, names[0]), FFprobe: filepath.Join(directory, names[1])}, true, nil
 }
 
 func publicationExecutableFileName(executable, goos string) string {
@@ -201,23 +183,54 @@ func publicationExecutableFileName(executable, goos string) string {
 	return executable
 }
 
-func publicationExecutableIdentity(root string, selection persistence.SourceAnalysisToolSelection, goos string, expectedDir, expectedFile os.FileInfo) bool {
-	name := publicationExecutableFileName(selection.Executable, goos)
-	directory := filepath.Join(root, filepath.FromSlash(selection.RelativePath))
-	if tools.HasSymlinkAncestors(root, directory) != nil {
-		return false
-	}
-	dirInfo, err := os.Lstat(directory)
-	if err != nil || !dirInfo.IsDir() || !samePublicationFileInfo(dirInfo, expectedDir) {
-		return false
-	}
-	fileInfo, err := os.Lstat(filepath.Join(directory, name))
-	return err == nil && fileInfo.Mode().IsRegular() && samePublicationFileInfo(fileInfo, expectedFile)
+type publicationExecutableVersion struct {
+	stamp  fileversion.Stamp
+	mode   fs.FileMode
+	digest [32]byte
 }
 
-func samePublicationFileInfo(current, expected os.FileInfo) bool {
-	return current != nil && expected != nil && os.SameFile(current, expected) &&
-		fileversion.Same(current.Size(), current.ModTime(), expected.Size(), expected.ModTime()) && current.Mode() == expected.Mode()
+func observePublicationToolPair(ctx context.Context, directory string, names [2]string) (versions [2]publicationExecutableVersion, retErr error) {
+	dir, err := sourcefs.NewOpener().OpenRoot(ctx, directory)
+	if err != nil {
+		return versions, fmt.Errorf("open managed publication package directory: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, dir.Close()) }()
+	for i, name := range names {
+		version, err := observePublicationExecutable(ctx, dir, name)
+		if err != nil {
+			return versions, fmt.Errorf("verify managed publication executable %s: %w", name, err)
+		}
+		versions[i] = version
+	}
+	return versions, nil
+}
+
+func observePublicationExecutable(ctx context.Context, dir sourcefs.Directory, name string) (version publicationExecutableVersion, retErr error) {
+	file, err := dir.OpenRegular(ctx, name)
+	if err != nil {
+		return version, err
+	}
+	defer func() { retErr = errors.Join(retErr, file.Close()) }()
+	info, err := file.Stat(ctx)
+	if err != nil {
+		return version, err
+	}
+	stamp, ok := fileversion.Observe(info)
+	if !ok {
+		return version, fmt.Errorf("regular file version is unavailable")
+	}
+	digest, err := sourcefs.SHA256(ctx, file)
+	if err != nil {
+		return version, err
+	}
+	after, err := file.Stat(ctx)
+	if err != nil {
+		return version, err
+	}
+	if !stamp.Matches(after) || info.Mode() != after.Mode() {
+		return version, fmt.Errorf("file changed while reading")
+	}
+	return publicationExecutableVersion{stamp: stamp, mode: info.Mode(), digest: digest}, nil
 }
 
 func samePublicationToolSelections(left, right []persistence.SourceAnalysisToolSelection) bool {

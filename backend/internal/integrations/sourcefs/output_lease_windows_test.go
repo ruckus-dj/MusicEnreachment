@@ -69,11 +69,7 @@ func TestWindowsOutputExistingLeaseSurvivesOriginalHandleClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parentID, err := dir.Identity(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := dir.(OutputCleanup).RemoveOwnedRegular(ctx, name, parentID, info); err != nil {
+	if err := dir.(OutputCleanup).RemoveOwnedRegular(ctx, name, info); err != nil {
 		t.Fatalf("remove exact leased file: %v", err)
 	}
 	if err := recovered.Close(); err != nil {

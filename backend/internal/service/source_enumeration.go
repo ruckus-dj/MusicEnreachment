@@ -51,6 +51,7 @@ func enumerateSourceTree(
 	}
 	defer func() { _ = root.Close() }()
 
+	var observed []SourceWalkEntry
 	var walk func(sourcefs.Directory, string, bool) error
 	walk = func(directory sourcefs.Directory, relative string, isRoot bool) error {
 		if !isRoot {
@@ -169,14 +170,16 @@ func enumerateSourceTree(
 				if !info.Mode().IsRegular() || sidecar {
 					continue
 				}
-				mtime := fileversion.NormalizeMTime(info.ModTime())
-				if mtime.IsZero() || info.Size() < 0 {
+				version, ok := fileversion.Observe(info)
+				if !ok {
 					recordUnreadable(child, "file", fmt.Errorf("source file version is unavailable"))
 					continue
 				}
-				if err := visit(SourceWalkEntry{RelativePath: child, SizeBytes: info.Size(), Mtime: mtime}); err != nil {
+				entry := SourceWalkEntry{RelativePath: child, SizeBytes: version.SizeBytes, Mtime: version.MTime}
+				if err := visit(entry); err != nil {
 					return fmt.Errorf("visit source file %q: %w", child, err)
 				}
+				observed = append(observed, entry)
 				if err := ctx.Err(); err != nil {
 					return fmt.Errorf("enumerate source tree: %w", err)
 				}
@@ -189,8 +192,10 @@ func enumerateSourceTree(
 	if err := walk(root, "", true); err != nil {
 		return nil, err
 	}
-	if err := sourceScanConfirmRootNamespace(ctx, rootPath, root); err != nil {
-		return nil, fmt.Errorf("confirm source root namespace: %w", err)
+	if !sourceEnumerationCandidateUnreadable("", scopes) {
+		if err := sourceScanConfirmNamespace(ctx, opener, rootPath, observed); err != nil {
+			return nil, fmt.Errorf("confirm source root namespace: %w", err)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("enumerate source tree: %w", err)

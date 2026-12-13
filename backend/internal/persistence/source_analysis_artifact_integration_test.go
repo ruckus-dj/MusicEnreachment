@@ -9,11 +9,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
+
+func stagedFixtureVersion(size int64) fileversion.Stamp {
+	return fileversion.Stamp{SizeBytes: size, MTime: time.Unix(1_234_567, 123_456_789)}
+}
 
 func TestSourceAnalysisDatabaseGroupWithPostgreSQL(t *testing.T) {
 	database := testpostgres.OpenMigratedWithRiver(t)
@@ -79,7 +84,7 @@ func runInvalidationRetainsExecutionAuthorityAndRevokesStep(t *testing.T, databa
 	if _, err := artifacts.Acquire(ctx, artifactID, fence); err != nil {
 		t.Fatalf("acquire staged artifact: %v", err)
 	}
-	if _, err := artifacts.MarkReady(ctx, artifactID, fence, fixture.work.SizeBytes); err != nil {
+	if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(fixture.work.SizeBytes)); err != nil {
 		t.Fatalf("mark staged artifact ready: %v", err)
 	}
 	previousVariantID := uuid.New()
@@ -236,22 +241,36 @@ func runSourceAnalysisArtifactAcquireAndReadyFencingWithPostgreSQL(t *testing.T,
 	if _, err := artifacts.Acquire(ctx, uuid.New(), stale); err == nil {
 		t.Fatal("stale delivery acquired artifact")
 	}
-	if _, err := artifacts.MarkReady(ctx, artifactID, stale, artifact.SourceSizeBytes); err == nil {
+	staged := stagedFixtureVersion(artifact.SourceSizeBytes)
+	if _, err := artifacts.MarkReady(ctx, artifactID, stale, staged); err == nil {
 		t.Fatal("stale delivery marked artifact ready")
 	}
-	if _, err := artifacts.MarkReady(ctx, artifactID, fence, artifact.SourceSizeBytes-1); err == nil {
+	if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(artifact.SourceSizeBytes-1)); err == nil {
 		t.Fatal("artifact became ready with a mismatched copied length")
 	}
-	ready, err := artifacts.MarkReady(ctx, artifactID, fence, artifact.SourceSizeBytes)
+	if _, err := artifacts.MarkReady(ctx, artifactID, fence, fileversion.Stamp{SizeBytes: artifact.SourceSizeBytes}); err == nil {
+		t.Fatal("artifact became ready without an observed staged mtime")
+	}
+	ready, err := artifacts.MarkReady(ctx, artifactID, fence, staged)
 	if err != nil {
 		t.Fatalf("mark exact-length artifact ready: %v", err)
 	}
 	if ready.State != persistence.SourceAnalysisArtifactReady {
 		t.Fatalf("artifact state after ready = %q, want ready", ready.State)
 	}
-	readyAgain, err := artifacts.MarkReady(ctx, artifactID, fence, artifact.SourceSizeBytes)
+	readyAgain, err := artifacts.MarkReady(ctx, artifactID, fence, staged)
 	if err != nil || readyAgain.State != persistence.SourceAnalysisArtifactReady {
 		t.Fatalf("idempotent ready = %+v, %v", readyAgain, err)
+	}
+	recorded := readyAgain.StagedVersion()
+	if recorded.SizeBytes != staged.SizeBytes || !recorded.MTime.Equal(fileversion.NormalizeMTime(staged.MTime)) ||
+		fileversion.SameMTime(readyAgain.SourceMtime, recorded.MTime) {
+		t.Fatalf("recorded staged version = %+v, want the normalized staged observation %+v", recorded, staged)
+	}
+	different := staged
+	different.MTime = staged.MTime.Add(time.Second)
+	if _, err := artifacts.MarkReady(ctx, artifactID, fence, different); err == nil {
+		t.Fatal("a repeated ready transition overwrote the recorded staged version")
 	}
 	retained, err := artifacts.ListRetained(ctx, fixture.work.ID)
 	if err != nil || len(retained) != 1 || retained[0].ID != artifactID {
@@ -473,7 +492,7 @@ func runSourceAnalysisExecutionModeIsImmutableAcrossRootModeChangesAndRetryWithP
 	if err != nil || mutated.ProcessingMode != "staged" {
 		t.Fatalf("execution after rejected mutation = %+v, %v; want staged retained", mutated, err)
 	}
-	if _, err := artifacts.MarkReady(ctx, artifactID, fence, artifact.SourceSizeBytes); err != nil {
+	if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(artifact.SourceSizeBytes)); err != nil {
 		t.Fatalf("mark staged artifact ready after root mode change: %v", err)
 	}
 
@@ -541,7 +560,7 @@ func runSourceAnalysisArtifactSettlementKeepsCumulativeCopyForSingleStepRetryWit
 	if err != nil {
 		t.Fatalf("acquire staged artifact: %v", err)
 	}
-	if _, err := artifacts.MarkReady(ctx, artifactID, fence, artifact.SourceSizeBytes); err != nil {
+	if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(artifact.SourceSizeBytes)); err != nil {
 		t.Fatalf("mark staged artifact ready: %v", err)
 	}
 	// Prior batch deliveries accumulated all step obligations for this shared copy.
@@ -670,7 +689,7 @@ func runSourceAnalysisArtifactRetainedBindingsAccumulateCanonicalRequestedStepsW
 			if err != nil {
 				t.Fatalf("acquire staged artifact for %s: %v", step, err)
 			}
-			if _, err := artifacts.MarkReady(ctx, artifactID, fence, artifact.SourceSizeBytes); err != nil {
+			if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(artifact.SourceSizeBytes)); err != nil {
 				t.Fatalf("mark artifact ready: %v", err)
 			}
 		} else {

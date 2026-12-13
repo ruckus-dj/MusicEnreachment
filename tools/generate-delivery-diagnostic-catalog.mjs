@@ -33,7 +33,7 @@ export function renderCatalog({ reasons, parameters }) {
   const reasonConstants = {
     ReasonUnknown: fallback,
     ReasonPermissionDenied: "permission_denied",
-    ReasonFileWitnessUnavailable: "file_witness_unavailable",
+    ReasonFileVersionUnavailable: "file_version_unavailable",
   };
   if (!Object.values(reasonConstants).every((key) => Object.hasOwn(reasons, key)) || !reasonCodes.every((key) =>
     code.test(key) && ["en", "ru"].every((locale) =>

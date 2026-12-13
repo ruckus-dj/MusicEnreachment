@@ -12,12 +12,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 func TestSourceAnalysisInputPreparerCopiesOneBorrowedSourceAndClosesWithoutDeleting(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
+	sourceTime := time.Unix(1_000_000, 0)
+	if err := os.Chtimes(filepath.Join(fixture.sourcePath, "audio.bin"), sourceTime, sourceTime); err != nil {
+		t.Fatal(err)
+	}
+	fixture.work.Mtime, fixture.location.Mtime, fixture.artifacts.mtime = sourceTime, sourceTime, sourceTime
 	input, err := fixture.preparer.Prepare(context.Background(), fixture.fence)
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +36,10 @@ func TestSourceAnalysisInputPreparerCopiesOneBorrowedSourceAndClosesWithoutDelet
 	}
 	if err := input.Validate(context.Background()); err != nil {
 		t.Fatalf("Validate staged input: %v", err)
+	}
+	info, err := input.File.Stat(t.Context())
+	if err != nil || !input.ArtifactVersion.Matches(info) || fileversion.SameMTime(input.ArtifactVersion.MTime, fixture.work.Mtime) {
+		t.Fatalf("staged version = %+v, want the actual staged observation distinct from source mtime: %v", input.ArtifactVersion, err)
 	}
 	if filepath.Base(input.ServerPath) != fixture.artifactID.String()+".bin" {
 		t.Fatalf("unexpected transient server path %q", input.ServerPath)
@@ -93,16 +103,8 @@ func TestSourceAnalysisInputPreparerReusesReadyArtifactWithoutBorrowingSource(t 
 	if err := os.WriteFile(fixture.finalPath(), []byte(fixture.contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Open(fixture.finalPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	witness, err := sourcefs.ReadStagedFileWitness(file)
-	_ = file.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	artifact.FileWitness = &witness
+	staged := observeAnalysisTestArtifact(t, fixture.finalPath())
+	artifact.StagedSizeBytes, artifact.StagedMtime = &staged.SizeBytes, &staged.MTime
 	fixture.artifacts.binding = artifact
 
 	input, err := fixture.preparer.Prepare(context.Background(), fixture.fence)
@@ -127,7 +129,7 @@ func TestSourceAnalysisInputPreparerReusesReadyArtifactWithoutBorrowingSource(t 
 	}
 }
 
-func TestSourceAnalysisInputPreparerInvalidatesMissingBindingAndAcquiresFreshArtifact(t *testing.T) {
+func TestSourceAnalysisInputPreparerInvalidatesUnversionedBindingAndAcquiresFreshArtifact(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
 	old := &persistence.SourceAnalysisArtifact{
 		ID: fixture.artifactID, WorkID: fixture.work.ID,
@@ -136,6 +138,12 @@ func TestSourceAnalysisInputPreparerInvalidatesMissingBindingAndAcquiresFreshArt
 		OwnerOperationID: uuid.New(), OwnerOperationAttempt: 1, OwnerJobID: 70, State: persistence.SourceAnalysisArtifactReady,
 	}
 	fixture.artifacts.binding = old
+	if err := os.MkdirAll(filepath.Dir(fixture.finalPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fixture.finalPath(), []byte(fixture.contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	newID := uuid.New()
 	fixture.artifacts.artifactID = newID
 	fixture.preparer.newID = func() uuid.UUID { return newID }
@@ -153,6 +161,9 @@ func TestSourceAnalysisInputPreparerInvalidatesMissingBindingAndAcquiresFreshArt
 	if fixture.artifacts.acquireCalls != 1 || fixture.artifacts.readyCalls != 1 {
 		t.Fatalf("fresh acquisition transitions: acquire=%d ready=%d", fixture.artifacts.acquireCalls, fixture.artifacts.readyCalls)
 	}
+	if got, err := os.ReadFile(fixture.finalPath()); err != nil || string(got) != fixture.contents {
+		t.Fatalf("legacy unversioned artifact not retained: %q, %v", got, err)
+	}
 }
 
 func TestSourceAnalysisInputPreparerRejectsSameSizeReplacementOfRetainedArtifact(t *testing.T) {
@@ -164,23 +175,19 @@ func TestSourceAnalysisInputPreparerRejectsSameSizeReplacementOfRetainedArtifact
 	if err := os.WriteFile(stagedPath, []byte(fixture.contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Open(stagedPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	witness, err := sourcefs.ReadStagedFileWitness(file)
-	_ = file.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+	staged := observeAnalysisTestArtifact(t, stagedPath)
 	if err := os.Rename(stagedPath, stagedPath+".original"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(stagedPath, []byte(fixture.contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	changed := staged.MTime.Add(2 * time.Second)
+	if err := os.Chtimes(stagedPath, changed, changed); err != nil {
+		t.Fatal(err)
+	}
 	fixture.artifacts.binding = &persistence.SourceAnalysisArtifact{
-		ID: fixture.artifactID, WorkID: fixture.work.ID, FileWitness: &witness,
+		ID: fixture.artifactID, WorkID: fixture.work.ID, StagedSizeBytes: &staged.SizeBytes, StagedMtime: &staged.MTime,
 		RelativeOutputPath: fixture.artifactPath(fixture.artifactID),
 		SourceSizeBytes:    fixture.work.SizeBytes, SourceMtime: fixture.work.Mtime,
 		OwnerOperationID: uuid.New(), OwnerOperationAttempt: 1, OwnerJobID: 70, State: persistence.SourceAnalysisArtifactReady,
@@ -199,6 +206,21 @@ func TestSourceAnalysisInputPreparerRejectsSameSizeReplacementOfRetainedArtifact
 	if _, err := os.Stat(stagedPath); err != nil {
 		t.Fatalf("analysis changed the unowned replacement: %v", err)
 	}
+}
+
+func observeAnalysisTestArtifact(t *testing.T, path string) fileversion.Stamp {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	staged, ok := fileversion.Observe(info)
+	if err != nil || !ok {
+		t.Fatalf("observe staged file: %v", err)
+	}
+	return staged
 }
 
 func TestSourceAnalysisInputPreparerReplacesStaleAcquiringBindingAfterCrash(t *testing.T) {
@@ -486,6 +508,32 @@ func TestSourceAnalysisInputPreparerRetainsArtifactWhenSourceChangesDuringCopy(t
 	}
 }
 
+func TestSourceAnalysisInputPreparerRemovesExclusivelyCreatedFileOnEarlyFailure(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	fixture.preparer.sourceOpen = deniedSourceAnalysisOpener{Opener: sourcefs.NewOpener(), source: fixture.sourcePath}
+	if _, err := fixture.preparer.Prepare(t.Context(), fixture.fence); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Prepare = %v, want the source open error", err)
+	}
+	if _, err := os.Lstat(fixture.finalPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("exclusively created empty file was not removed: %v", err)
+	}
+	if fixture.artifacts.readyCalls != 0 || fixture.artifacts.forgetCalls != 0 {
+		t.Fatalf("failed acquisition transitions: ready=%d forget=%d", fixture.artifacts.readyCalls, fixture.artifacts.forgetCalls)
+	}
+}
+
+type deniedSourceAnalysisOpener struct {
+	sourcefs.Opener
+	source string
+}
+
+func (opener deniedSourceAnalysisOpener) OpenRoot(ctx context.Context, path string) (sourcefs.Directory, error) {
+	if path == opener.source {
+		return nil, os.ErrPermission
+	}
+	return opener.Opener.OpenRoot(ctx, path)
+}
+
 func TestSourceAnalysisInputPreparerRejectsReplacedSourceNamespace(t *testing.T) {
 	for _, replaceParent := range []bool{false, true} {
 		name := "leaf"
@@ -534,11 +582,12 @@ func TestSourceAnalysisInputPreparerRejectsReplacedSourceNamespace(t *testing.T)
 					if err := os.WriteFile(originalPath, []byte(fixture.contents), 0o600); err != nil {
 						return err
 					}
-					return os.Chtimes(originalPath, info.ModTime(), info.ModTime())
+					changed := info.ModTime().Add(2 * time.Second)
+					return os.Chtimes(originalPath, changed, changed)
 				}}
 			}}
-			if _, err := fixture.preparer.Prepare(context.Background(), fixture.fence); err == nil {
-				t.Fatal("Prepare accepted a replaced source namespace")
+			if _, err := fixture.preparer.Prepare(context.Background(), fixture.fence); !errors.Is(err, ErrSourceAnalysisInputChanged) {
+				t.Fatalf("Prepare = %v, want confirmed source version change", err)
 			}
 			if fixture.artifacts.readyCalls != 0 || fixture.artifacts.forgetCalls != 0 {
 				t.Fatalf("replaced source transitions: ready=%d forget=%d", fixture.artifacts.readyCalls, fixture.artifacts.forgetCalls)
@@ -804,11 +853,7 @@ func (repository *inputArtifactRepository) InvalidateBinding(_ context.Context, 
 	}
 	return nil
 }
-func (*inputArtifactRepository) RecordFileWitness(context.Context, uuid.UUID, persistence.SourceAnalysisArtifactFence, sourcefs.StagedFileWitness) error {
-	return nil
-}
-
-func (repository *inputArtifactRepository) MarkReady(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence, _ int64) (*persistence.SourceAnalysisArtifact, error) {
+func (repository *inputArtifactRepository) MarkReady(_ context.Context, id uuid.UUID, fence persistence.SourceAnalysisArtifactFence, staged fileversion.Stamp) (*persistence.SourceAnalysisArtifact, error) {
 	repository.readyCalls++
 	if repository.readyErr != nil {
 		return nil, repository.readyErr
@@ -819,6 +864,7 @@ func (repository *inputArtifactRepository) MarkReady(_ context.Context, id uuid.
 	return &persistence.SourceAnalysisArtifact{ID: id, WorkID: repository.workID, State: persistence.SourceAnalysisArtifactReady,
 		RelativeOutputPath: sourcefs.StagedArtifactPath(repository.rootID, repository.workID, id, "audio.bin"),
 		SourceSizeBytes:    repository.size, SourceMtime: repository.mtime,
+		StagedSizeBytes: &staged.SizeBytes, StagedMtime: &staged.MTime,
 		OwnerOperationID: fence.OperationID, OwnerOperationAttempt: fence.OperationAttempt, OwnerJobID: fence.JobID}, nil
 }
 

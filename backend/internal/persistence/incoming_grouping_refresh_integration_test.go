@@ -68,7 +68,7 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 		if _, err := artifacts.Acquire(ctx, artifactID, fence); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := artifacts.MarkReady(ctx, artifactID, fence, location.SizeBytes); err != nil {
+		if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(location.SizeBytes)); err != nil {
 			t.Fatal(err)
 		}
 		var digest [32]byte

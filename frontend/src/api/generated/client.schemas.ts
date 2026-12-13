@@ -290,7 +290,7 @@ export const OperationResponseDeliveryReason = {
   invalid_input: 'invalid_input',
   encode_failed: 'encode_failed',
   permission_denied: 'permission_denied',
-  file_witness_unavailable: 'file_witness_unavailable',
+  file_version_unavailable: 'file_version_unavailable',
   reason_unknown: 'reason_unknown',
 } as const;
 
@@ -2433,7 +2433,7 @@ export const OperationsPipelineDeliveryFailureDeliveryReason = {
   invalid_input: 'invalid_input',
   encode_failed: 'encode_failed',
   permission_denied: 'permission_denied',
-  file_witness_unavailable: 'file_witness_unavailable',
+  file_version_unavailable: 'file_version_unavailable',
   reason_unknown: 'reason_unknown',
 } as const;
 
@@ -2550,7 +2550,7 @@ export const OperationsPipelineScheduledRetryDeliveryReason = {
   invalid_input: 'invalid_input',
   encode_failed: 'encode_failed',
   permission_denied: 'permission_denied',
-  file_witness_unavailable: 'file_witness_unavailable',
+  file_version_unavailable: 'file_version_unavailable',
   reason_unknown: 'reason_unknown',
 } as const;
 

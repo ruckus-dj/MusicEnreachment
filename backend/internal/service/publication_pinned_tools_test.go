@@ -166,7 +166,7 @@ func TestPublicationPinnedToolsRejectMissingPairSymlinkAndCallerOverride(t *test
 		}
 	})
 	t.Run("symlink parent", func(t *testing.T) {
-		root := t.TempDir()
+		root := pinnedToolsTestRoot(t)
 		real := filepath.Join(root, "real")
 		if err := os.MkdirAll(filepath.Join(real, "7.0"), 0o755); err != nil {
 			t.Fatal(err)
@@ -197,9 +197,62 @@ func TestPublicationPinnedToolsRejectMissingPairSymlinkAndCallerOverride(t *test
 	})
 }
 
+func TestPublicationPinnedToolsRechecksExactPathAndBytesNotDirectoryTimestamps(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		replacement string
+		wantOK      bool
+	}{
+		{name: "same bytes at registered name", replacement: "fake executable", wantOK: true},
+		{name: "different bytes at same version", replacement: "fake executablE"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root, _, repo := pinnedToolFixture(t, true)
+			dir := filepath.Join(root, "ffmpeg", "7.0")
+			path := filepath.Join(dir, "ffprobe")
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if int64(len(test.replacement)) != info.Size() {
+				t.Fatal("replacement must test the same size")
+			}
+			resolver := &PublicationPinnedToolsResolver{platform: tools.Platform{GOOS: "linux", GOARCH: "amd64"}}
+			_, ok, err := resolver.resolveHeldSnapshot(t.Context(), repo.selections, repo.installation, root, func(context.Context) (bool, error) {
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(test.replacement), info.Mode().Perm()); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				mtime := info.ModTime().Add(-time.Hour)
+				if err := os.Chtimes(dir, mtime, mtime); err != nil {
+					t.Fatal(err)
+				}
+				return true, nil
+			})
+			if ok != test.wantOK || (err == nil) != test.wantOK {
+				t.Fatalf("resolveHeldSnapshot() ok=%v err=%v, want ok=%v", ok, err, test.wantOK)
+			}
+		})
+	}
+}
+
+func pinnedToolsTestRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func pinnedToolFixture(t *testing.T, both bool) (string, []persistence.SourceAnalysisToolSelection, *pinnedToolRepo) {
 	t.Helper()
-	root := t.TempDir()
+	root := pinnedToolsTestRoot(t)
 	dir := filepath.Join(root, "ffmpeg", "7.0")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)

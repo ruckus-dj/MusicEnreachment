@@ -108,7 +108,7 @@ func TestPrepareProviderTagsPreservesCurrentAssetsAndAcceptsInstalledRetry(t *te
 			}},
 	}
 	prepare := func(input persistence.PublicationInputs, current string) (PublicationSimplePreparationResult, string, error) {
-		output := filepath.Join(t.TempDir(), "candidate.flac")
+		output := filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 		result, err := preparation.PrepareProviderTags(ctx, input, current, filepath.Join(t.TempDir(), "private"), output)
 		return result, output, err
 	}

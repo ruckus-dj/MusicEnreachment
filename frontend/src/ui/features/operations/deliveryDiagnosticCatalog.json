@@ -104,9 +104,9 @@
       "en": "Permission denied",
       "ru": "Отказано в доступе"
     },
-    "file_witness_unavailable": {
-      "en": "Could not verify the file identity",
-      "ru": "Не удалось подтвердить идентичность файла"
+    "file_version_unavailable": {
+      "en": "Could not verify the file version",
+      "ru": "Не удалось подтвердить версию файла"
     },
     "reason_unknown": {
       "en": "Reason not established",
