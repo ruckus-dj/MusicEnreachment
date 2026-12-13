@@ -222,6 +222,78 @@ func TestOperationsPipelineReportsMeasuredStageWorkload(t *testing.T) {
 	}
 }
 
+func TestOperationsPipelineReportsExactStageRetryWithoutChangingDetachedJobID(t *testing.T) {
+	t.Parallel()
+	const jobID = 9007199254740993
+	scheduledAt := time.Date(2001, 7, 1, 14, 30, 0, 123456000, time.UTC)
+	scanID, operationID := uuid.New(), uuid.New()
+	positions, riverAttempt, httpStatus := 4, 2, http.StatusServiceUnavailable
+	runs := &apiExactPipelineRuns{
+		apiPipelineRuns: apiPipelineRuns{refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}}},
+		snapshot: persistence.ScanPipelineAttemptSnapshot{
+			Workload: map[string]persistence.ScanPipelineWorkload{"analysis": {Delayed: 5}},
+			Retries: map[string]persistence.ScanPipelineRetrySummary{
+				"matching": {
+					Positions: &positions, ScheduledAt: scheduledAt, JobID: jobID,
+					OperationID: operationID, Kind: "matching_apply_v1",
+					RiverAttempt: &riverAttempt, Reason: "http_status", HTTPStatus: &httpStatus,
+					DeliveryDiagnostic: &persistence.DeliveryDiagnostic{
+						Reference: "d1_00000000000000000000000000000000",
+						Stage:     "http_request",
+						Action:    "untrusted diagnostic value",
+					},
+				},
+				"publication": {
+					Partial: true, ScheduledAt: scheduledAt, JobID: 2,
+					Kind: "automatic_album_first_cover_v1", Reason: "untrusted reason value",
+				},
+			},
+		},
+	}
+	queues := &apiPipelineQueues{detached: []persistence.PipelineDetachedDelivery{
+		{JobID: jobID + 2, Queue: "maintenance", Kind: "automatic_album_first_cover_v1",
+			RetryScheduledAt: &scheduledAt, DeliveryReason: "dependency_pending"},
+	}}
+	pipeline := service.NewOperationsPipeline(queues, runs, apiPipelineLimits{}, nil)
+	router := chi.NewRouter()
+	api.RegisterAll(api.New(router), api.Dependencies{OperationsPipeline: pipeline})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/operations/pipeline", nil))
+
+	var out api.OperationsPipelineBody
+	if err := json.Unmarshal(response.Body.Bytes(), &out); response.Code != http.StatusOK || err != nil {
+		t.Fatalf("pipeline status = %d, decode: %v, body = %s", response.Code, err, response.Body)
+	}
+	if len(out.Runs) != 1 || len(out.Runs[0].Stages) != 5 || len(out.ScheduledRetries) != 1 {
+		t.Fatalf("unexpected snapshot: %+v", out)
+	}
+	stages := out.Runs[0].Stages
+	retry := stages[3].Retry
+	if retry == nil || retry.RiverJobID != "9007199254740993" || !retry.ScheduledAt.Equal(scheduledAt) ||
+		retry.JobKind != "matching_apply_v1" || retry.Positions == nil || *retry.Positions != positions ||
+		retry.Partial || retry.OperationID == nil || *retry.OperationID != operationID ||
+		retry.RiverAttempt == nil || *retry.RiverAttempt != riverAttempt || retry.DeliveryReason != "http_status" ||
+		retry.DeliveryHTTPStatus == nil || *retry.DeliveryHTTPStatus != httpStatus ||
+		retry.DeliveryDiagnostic == nil || retry.DeliveryDiagnostic.Stage != "http_request" ||
+		retry.DeliveryDiagnostic.Reference != "d1_00000000000000000000000000000000" {
+		t.Fatalf("focused retry = %+v", retry)
+	}
+	partial := stages[4].Retry
+	if partial == nil || !partial.Partial || partial.Positions != nil || partial.OperationID != nil ||
+		partial.RiverAttempt != nil || partial.DeliveryReason != "reason_unknown" ||
+		partial.DeliveryHTTPStatus != nil || partial.DeliveryDiagnostic != nil {
+		t.Fatalf("partial retry = %+v", partial)
+	}
+	body := response.Body.String()
+	if stages[1].Retry != nil || strings.Count(body, `"retry":`) != 2 || strings.Contains(body, "untrusted") ||
+		strings.Count(body, `"positions":`) != 1 || strings.Count(body, `"operation_id":`) != 1 ||
+		strings.Count(body, `"river_attempt":`) != 1 ||
+		out.ScheduledRetries[0].JobID != jobID+2 || out.ScheduledRetries[0].DeliveryReason != "dependency_pending" ||
+		!strings.Contains(body, `"job_id":9007199254740995`) {
+		t.Fatalf("retry was inferred from workload, inferred from global data, or changed the detached contract: %s", body)
+	}
+}
+
 type apiPipelineLimits struct {
 	limits []service.PipelineQueueLimit
 }

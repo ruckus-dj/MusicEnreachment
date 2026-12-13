@@ -231,6 +231,69 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   );
 });
 
+it("reads exact stage retry details from the pipeline response", async () => {
+  const operationId = "9d1e7b42-8a3c-4f60-b7d1-5e2c9a0b9905";
+  const jobId = "9007199254740993";
+  const reference = "d1_124f6ad549cb1a87488ebcfae58b7030";
+  server.use(
+    http.get("/api/operations/pipeline", () =>
+      HttpResponse.json({
+        runs: [
+          {
+            scan_id: "5f1c2b7a-9d34-4c8e-8f0a-6b2d1e3c4a55",
+            attempt: 2,
+            stages: [
+              {
+                name: "publication",
+                pending: 5,
+                errors: 0,
+                manual: 0,
+                retry: {
+                  positions: 5,
+                  partial: true,
+                  scheduled_at: "2026-12-08T12:15:00Z",
+                  job_kind: "publish_track_v1",
+                  river_job_id: jobId,
+                  operation_id: operationId,
+                  river_attempt: 2,
+                  delivery_reason: "http_status",
+                  delivery_http_status: 503,
+                  delivery_diagnostic: {
+                    reference,
+                    action: "provider_request",
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    ),
+  );
+  renderScreen();
+  const pipeline = within(
+    screen.getByRole("region", { name: "Background pipeline" }),
+  );
+  expect(await pipeline.findByText("Waiting for retry")).toBeVisible();
+  expect(pipeline.getByText("Known affected positions: 5")).toBeVisible();
+  expect(pipeline.getByText("Earliest known retry:")).toBeVisible();
+  expect(pipeline.getByText(/12:15:00 UTC/)).toBeVisible();
+  const summary = pipeline.getByText(`Details for River job ${jobId}`);
+  const details = summary.closest("details");
+  if (!details) throw new Error("Missing task disclosure");
+  fireEvent.click(summary);
+  for (const value of [
+    jobId,
+    operationId,
+    "River attempt",
+    "Provider returned HTTP 503",
+    "Request provider data",
+    reference,
+  ]) {
+    expect(within(details).getByText(value)).toBeVisible();
+  }
+});
+
 it("renders a confirmed EACCES and secondary cleanup without exposing raw error data", async () => {
   const reference = "d1_124f6ad549cb1a87488ebcfae58b7030";
   const secret = "/private/publication/temporary-marker";

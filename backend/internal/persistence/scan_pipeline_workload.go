@@ -116,31 +116,8 @@ const scanPipelineScanMatchingWorkloadSQL = `
 				CASE WHEN delivery.scheduled_at>snapshot_clock.as_of THEN 'delayed' ELSE 'ready' END
 			WHEN delivery.state='running' THEN 'ready'
 			ELSE 'blocked' END AS bucket
-		FROM scan CROSS JOIN snapshot_clock
-		LEFT JOIN operation op ON op.id=scan.scan_operation_id AND op.kind='scan_source'
-		LEFT JOIN source_root root ON root.id=op.target_source_root_id
-		LEFT JOIN river_job delivery ON ` + operationDiagnosticDeliveryMatch + `
-	),
-	matching_workload_operations AS (
-		SELECT op.*,run.id AS run_id,run.state AS run_state,run.current_river_job_id,
-			run.execution_epoch,run.active_execution_epoch,run.active_river_attempt,run.active_river_job_id
-		FROM work JOIN operation op USING(id)
-		LEFT JOIN matching_run run ON run.operation_id=op.id
-		LEFT JOIN scan_pipeline_operation_end ending ON ending.operation_id=op.id
-		WHERE op.state IN ('queued','running') AND op.kind<>'publish_track_v1'
-			AND ending.operation_id IS NULL AND run.quiesced_at IS NULL
-			AND NOT EXISTS (
-				SELECT 1 FROM matching_run_target old_target
-				JOIN incoming_matching_generation generation ON generation.group_id=old_target.group_id
-				JOIN matching_run_target new_target ON new_target.run_id=generation.current_run_id
-					AND new_target.group_id=old_target.group_id
-				JOIN matching_run replacement ON replacement.id=new_target.run_id
-				JOIN operation newer ON newer.id=replacement.operation_id
-				WHERE old_target.run_id=run.id AND run.fence_version=2
-					AND new_target.target_generation>old_target.target_generation
-					AND replacement.quiesced_at IS NULL AND newer.stage<>'stale'
-			)
-	),
+		` + scanPipelineScanWorkloadJoins + `
+	),` + scanPipelineMatchingWorkloadOperations + `,
 	matching_workload_run_buckets AS (
 		SELECT CASE
 			WHEN route.executing THEN 'active'
@@ -166,16 +143,7 @@ const scanPipelineScanMatchingWorkloadSQL = `
 					AND job.scheduled_at>snapshot_clock.as_of) AS scheduled,
 				bool_or(job.id=op.river_job_id AND job.id=op.current_river_job_id
 					AND job.state IN ('discarded','cancelled')) AS failed
-			FROM matching_delivery registration
-			JOIN river_job job ON job.id=registration.river_job_id
-				AND job.queue='` + MatchingLocalQueue + `'
-				AND job.kind IN ('matching_evaluation_v1','matching_artist_calculation_v1','matching_fallback_calculation_v1')
-				AND job.args=jsonb_build_object('operation_id',op.id::text)
-			WHERE registration.run_id=op.run_id AND registration.operation_attempt=op.attempt AND registration.consumed_at IS NULL
-				AND (job.id=op.current_river_job_id OR NOT EXISTS (
-					SELECT 1 FROM matching_acquisition acquisition WHERE acquisition.run_id=op.run_id
-						AND acquisition.current_phase IN ('artist_current_calculation','fallback_current_wait','fallback_current_calculation')
-				))
+			` + scanPipelineMatchingRegisteredDeliveries + `
 		) route
 		WHERE op.kind='matching_evaluation_v1'
 	),
@@ -190,7 +158,7 @@ const scanPipelineScanMatchingWorkloadSQL = `
 			ELSE 'blocked' END AS bucket
 		FROM matching_workload_operations op CROSS JOIN snapshot_clock
 		LEFT JOIN river_job delivery ON ` + operationDiagnosticDeliveryMatch + `
-		WHERE op.kind='matching_apply_v1' OR left(op.kind,9)='provider_'
+		WHERE ` + scanPipelineMatchingDirectKinds + `
 	),
 	matching_workload_request_buckets AS (
 		SELECT CASE
@@ -233,19 +201,7 @@ const scanPipelineScanMatchingWorkloadSQL = `
 			ELSE 'blocked' END AS bucket
 		FROM matching_runs JOIN matching_local_recheck r ON r.local_apply_operation_id=matching_runs.run_id
 		CROSS JOIN snapshot_clock
-		LEFT JOIN LATERAL (
-			SELECT j.state,j.scheduled_at FROM river_job j
-			WHERE (j.state IN ('available','retryable','scheduled')
-					OR (j.state='running' AND j.attempt>0 AND r.next_recheck_at<=snapshot_clock.as_of))
-				AND ((j.kind IN ('` + MatchingLocalRecheckDueJobKind + `','` + MatchingLocalRecheckSettlementJobKind + `')
-					AND j.queue='` + MatchingLocalRecheckQueue + `')
-					OR (j.kind='` + MatchingLocalRecheckFetchJobKind + `' AND j.queue='` + MusicBrainzFetchQueue + `'))
-				AND j.args->>'recheck_id'=r.id::text
-				AND CASE WHEN pg_input_is_valid(COALESCE(j.args->>'due_at',j.args->>'due'),'timestamptz')
-					THEN ` + matchingLocalRecheckExactClaimSQL + ` ELSE false END
-				AND ` + matchingLocalRecheckOwnsDeliverySQL + `
-			ORDER BY (j.state='running') DESC,j.scheduled_at,j.id LIMIT 1
-		) route ON r.state='waiting'
+		LEFT JOIN LATERAL (` + scanPipelineMatchingRecheckDelivery + `) route ON r.state='waiting'
 	),
 	scan_pipeline_scan_matching_buckets(stage,bucket) AS (
 		SELECT 'scan',bucket FROM scan_workload_bucket
@@ -254,3 +210,59 @@ const scanPipelineScanMatchingWorkloadSQL = `
 		UNION ALL SELECT 'matching',bucket FROM matching_workload_request_buckets
 		UNION ALL SELECT 'matching',bucket FROM matching_workload_recheck_buckets
 	)`
+
+const scanPipelineScanWorkloadJoins = `
+	FROM scan CROSS JOIN snapshot_clock
+	LEFT JOIN operation op ON op.id=scan.scan_operation_id AND op.kind='scan_source'
+	LEFT JOIN source_root root ON root.id=op.target_source_root_id
+	LEFT JOIN river_job delivery ON ` + operationDiagnosticDeliveryMatch
+
+const scanPipelineMatchingWorkloadOperations = `
+	matching_workload_operations AS (
+		SELECT op.*,run.id AS run_id,run.state AS run_state,run.current_river_job_id,
+			run.execution_epoch,run.active_execution_epoch,run.active_river_attempt,run.active_river_job_id
+		FROM work JOIN operation op USING(id)
+		LEFT JOIN matching_run run ON run.operation_id=op.id
+		LEFT JOIN scan_pipeline_operation_end ending ON ending.operation_id=op.id
+		WHERE op.state IN ('queued','running') AND op.kind<>'publish_track_v1'
+			AND ending.operation_id IS NULL AND run.quiesced_at IS NULL
+			AND NOT EXISTS (
+				SELECT 1 FROM matching_run_target old_target
+				JOIN incoming_matching_generation generation ON generation.group_id=old_target.group_id
+				JOIN matching_run_target new_target ON new_target.run_id=generation.current_run_id
+					AND new_target.group_id=old_target.group_id
+				JOIN matching_run replacement ON replacement.id=new_target.run_id
+				JOIN operation newer ON newer.id=replacement.operation_id
+				WHERE old_target.run_id=run.id AND run.fence_version=2
+					AND new_target.target_generation>old_target.target_generation
+					AND replacement.quiesced_at IS NULL AND newer.stage<>'stale'
+			)
+	)`
+
+const scanPipelineMatchingRegisteredDeliveries = `
+	FROM matching_delivery registration
+	JOIN river_job job ON job.id=registration.river_job_id
+		AND job.queue='` + MatchingLocalQueue + `'
+		AND job.kind IN ('matching_evaluation_v1','matching_artist_calculation_v1','matching_fallback_calculation_v1')
+		AND job.args=jsonb_build_object('operation_id',op.id::text)
+	WHERE registration.run_id=op.run_id AND registration.operation_attempt=op.attempt AND registration.consumed_at IS NULL
+		AND (job.id=op.current_river_job_id OR NOT EXISTS (
+			SELECT 1 FROM matching_acquisition acquisition WHERE acquisition.run_id=op.run_id
+				AND acquisition.current_phase IN ('artist_current_calculation','fallback_current_wait','fallback_current_calculation')
+		))`
+
+const scanPipelineMatchingDirectKinds = `(op.kind='matching_apply_v1' OR left(op.kind,9)='provider_')`
+
+const scanPipelineMatchingRecheckDelivery = `
+	SELECT j.* FROM river_job j
+	WHERE (j.state IN ('available','retryable','scheduled')
+			OR (j.state='running' AND j.attempt>0 AND r.next_recheck_at<=snapshot_clock.as_of))
+	AND (
+		(j.kind IN ('` + MatchingLocalRecheckDueJobKind + `','` + MatchingLocalRecheckSettlementJobKind + `')
+			AND j.queue='` + MatchingLocalRecheckQueue + `')
+		OR (j.kind='` + MatchingLocalRecheckFetchJobKind + `' AND j.queue='` + MusicBrainzFetchQueue + `'))
+	AND j.args->>'recheck_id'=r.id::text
+	AND CASE WHEN pg_input_is_valid(COALESCE(j.args->>'due_at',j.args->>'due'),'timestamptz')
+		THEN ` + matchingLocalRecheckExactClaimSQL + ` ELSE false END
+	AND ` + matchingLocalRecheckOwnsDeliverySQL + `
+	ORDER BY (j.state='running') DESC,j.scheduled_at,j.id LIMIT 1`

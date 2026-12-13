@@ -547,6 +547,20 @@ export function useOperationsModel({
                   partial: stage.workload.partial,
                 }
               : undefined,
+            retry: stage.retry && {
+              positions: stage.retry.positions,
+              partial: stage.retry.partial,
+              scheduledAt: stage.retry.scheduled_at,
+              riverJobId: stage.retry.river_job_id,
+              operationId: stage.retry.operation_id,
+              jobKind: stage.retry.job_kind,
+              riverAttempt: stage.retry.river_attempt,
+              deliveryReason: stage.retry.delivery_reason,
+              deliveryHTTPStatus: stage.retry.delivery_http_status,
+              deliveryDiagnostic: operationDeliveryDiagnostic(
+                stage.retry.delivery_diagnostic,
+              ),
+            },
             artworkFailures: (stage.current_errors == null
               ? stage.artwork_failures
               : stage.current_artwork_failures

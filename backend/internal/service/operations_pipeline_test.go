@@ -157,14 +157,18 @@ func (fixture *exactPipelineRunFixture) ReadScanPipelineAttemptSnapshot(
 	return fixture.snapshots[key], fixture.err
 }
 
-func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesWorkload(t *testing.T) {
+func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *testing.T) {
 	t.Parallel()
 	scanID := uuid.New()
 	first := pipelineRunKey{scanID: scanID, attempt: 1}
 	second := pipelineRunKey{scanID: scanID, attempt: 2}
-	finished := time.Now()
+	finished := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
 	one, zero := 1, 0
-	partial := persistence.ScanPipelineWorkload{Active: 1, WaitingDependency: 2, Partial: true}
+	partial := persistence.ScanPipelineWorkload{Active: 1, WaitingDependency: 2, Delayed: 3, Partial: true}
+	retry := persistence.ScanPipelineRetrySummary{
+		Positions: &one, Partial: true, ScheduledAt: finished.Add(time.Hour),
+		JobID: 31, Kind: "matching_apply_v1", Reason: "provider_cooldown",
+	}
 	runs := &exactPipelineRunFixture{
 		livePipelineRunFixture: &livePipelineRunFixture{
 			pipelineRunFixture: &pipelineRunFixture{
@@ -183,6 +187,7 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesWorkload(t *testi
 				},
 				CurrentErrors: persistence.ScanPipelineCurrentErrors{Matching: &one},
 				Workload:      map[string]persistence.ScanPipelineWorkload{"matching": partial},
+				Retries:       map[string]persistence.ScanPipelineRetrySummary{"matching": retry},
 			},
 		},
 	}
@@ -195,11 +200,12 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesWorkload(t *testi
 	}
 	archived := before.Runs[0].Stages[3]
 	matching := before.Runs[1].Stages[3]
-	if archived.Workload != nil || archived.CurrentErrors != nil {
-		t.Fatalf("unmeasured attempt borrowed live or global data: %+v", archived)
+	if archived.Retry != nil || archived.Workload != nil || archived.CurrentErrors != nil {
+		t.Fatalf("archived attempt borrowed live or global data: %+v", archived)
 	}
-	if matching.Workload == nil || *matching.Workload != partial || matching.CurrentErrors == nil || *matching.CurrentErrors != 1 {
-		t.Fatalf("exact attempt's partial workload or live errors missing: %+v", matching)
+	if matching.Workload == nil || *matching.Workload != partial ||
+		matching.CurrentErrors == nil || *matching.CurrentErrors != 1 || !reflect.DeepEqual(matching.Retry, &retry) {
+		t.Fatalf("exact attempt's live overlays missing: %+v", matching)
 	}
 
 	runs.snapshots[second] = persistence.ScanPipelineAttemptSnapshot{
@@ -212,7 +218,7 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesWorkload(t *testi
 	}
 	matching = after.Runs[1].Stages[3]
 	if matching.Workload == nil || *matching.Workload != (persistence.ScanPipelineWorkload{}) ||
-		matching.CurrentErrors == nil || *matching.CurrentErrors != 0 || matching.Errors != 3 ||
+		matching.CurrentErrors == nil || *matching.CurrentErrors != 0 || matching.Retry != nil || matching.Errors != 3 ||
 		after.Runs[1].FinishedAt == nil || !after.Runs[1].FinishedAt.Equal(finished) {
 		t.Fatalf("live read did not refresh separately from completed history: %+v", after.Runs[1])
 	}

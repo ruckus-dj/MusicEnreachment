@@ -24,6 +24,32 @@ func readScanPipelinePublicationWorkload(ctx context.Context, db bun.IDB, scanID
 	return row.ScanPipelineWorkload, row.UnknownScope, nil
 }
 
+func readScanPipelinePublicationRetries(ctx context.Context, db bun.IDB, scanID uuid.UUID, attempt int, asOf time.Time) ([]scanPipelineRetryFact, error) {
+	const query = `WITH RECURSIVE scan AS (
+		SELECT * FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=?
+	),` + scanPipelineSuccessorLineageSQL + `,` + scanPipelinePublicationWorkloadCTEs + `,
+	confirmed AS (
+		SELECT candidate.output_epoch,candidate.position_id,candidate.operation_id,
+			job.id AS job_id,job.kind,job.scheduled_at
+		FROM pub_retry_candidates candidate JOIN river_job job ON job.id=candidate.job_id
+		CROSS JOIN pub_clock clock
+		WHERE ` + scanPipelineFutureRetrySQL + `
+	), nearest AS (
+		SELECT operation_id,job_id,kind,scheduled_at FROM confirmed
+		ORDER BY scheduled_at,job_id LIMIT 1
+	)
+	SELECT 'publication' AS stage,
+		(SELECT count(DISTINCT (output_epoch,position_id)) FROM confirmed) AS positions,
+		EXISTS (SELECT 1 FROM pub_unknown_scope) AS partial,
+		nearest.scheduled_at,nearest.job_id,nearest.kind,nearest.operation_id
+	FROM nearest`
+	var rows []scanPipelineRetryFact
+	if err := db.NewRaw(query, scanID, attempt, asOf).Scan(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("read scan pipeline publication retries: %w", err)
+	}
+	return rows, nil
+}
+
 // Its input is the scan-attempt keyed `work` from scanPipelineSuccessorLineageSQL.
 // Deliveries are evidence about an obligation, not the unit of measurement.
 // Several independently owned obligations for a position can be in different
@@ -50,7 +76,7 @@ const scanPipelinePublicationWorkloadCTEs = `
 			AND (ending.operation_id IS NULL OR op.finished_at=ending.settled_at)
 	),
 	pub_current_tracks AS (
-		SELECT op.*,
+		SELECT op.*,delivery.id AS delivery_id,
 			CASE
 				WHEN op.state='failed' THEN 'failed'
 				WHEN delivery.state IN ('discarded','cancelled') THEN 'failed'
@@ -158,7 +184,7 @@ const scanPipelinePublicationWorkloadCTEs = `
 	),
 	pub_album_delivery_facts AS (
 		SELECT pos.scan_operation_id,pos.scan_attempt,pos.output_epoch,pos.position_id,
-			owner.role,owner.state,owner.scheduled_at
+			owner.role,owner.state,owner.scheduled_at,owner.job_id
 		FROM pub_album_live_scope pos
 		LEFT JOIN river_job child ON child.id=pos.child_job_id AND child.kind='automatic_album_position_v1'
 			AND child.queue='publication-auto-album' AND child.args->>'apply_operation_id'=pos.apply_operation_id::text
@@ -182,25 +208,39 @@ const scanPipelinePublicationWorkloadCTEs = `
 			AND pos.scope @> jsonb_build_array(jsonb_build_object('position_id',cover.position_id::text))
 			AND (cover_job.state<>'running' OR cover_job.attempt>0)
 		LEFT JOIN LATERAL (
-			SELECT job.state,job.scheduled_at FROM pub_album_planners job
+			SELECT job.id,job.state,job.scheduled_at FROM pub_album_planners job
 			WHERE job.apply_operation_id=pos.apply_operation_id AND job.album_delivery=pos.album_delivery
 				AND (job.wake_position IS NULL OR job.wake_position=pos.position_id::text)
 			ORDER BY (job.state='running') DESC,job.scheduled_at,job.id LIMIT 1
 		) planner ON pos.child_job_id IS NULL AND NOT pos.legacy_position
 		CROSS JOIN LATERAL (
-			SELECT candidates.role,candidates.state,candidates.scheduled_at
+			SELECT candidates.role,candidates.state,candidates.scheduled_at,candidates.job_id
 			FROM (VALUES
-				(1, pos.legacy_position, 'legacy', NULL, NULL),
-				(2, pos.child_job_id IS NOT NULL, 'position', child.state, child.scheduled_at),
+				(1, pos.legacy_position, 'legacy', NULL, NULL, NULL),
+				(2, pos.child_job_id IS NOT NULL, 'position', child.state, child.scheduled_at, child.id),
 				(3, lyrics.job_id IS NOT NULL AND lyrics.demanded AND NOT lyrics.exhausted AND result.position_id IS NULL,
-					'lyrics', lyrics_job.state, lyrics_job.scheduled_at),
+					'lyrics', lyrics_job.state, lyrics_job.scheduled_at, lyrics_job.id),
 				(4, cover.job_id IS NOT NULL AND NOT cover.exhausted,
 					CASE WHEN cover.position_id=pos.position_id THEN 'cover' ELSE 'cover_dependency' END,
-					cover_job.state,cover_job.scheduled_at),
-				(5, true, 'planner', planner.state, planner.scheduled_at)
-			) AS candidates(priority,owned,role,state,scheduled_at)
+					cover_job.state,cover_job.scheduled_at,cover_job.id),
+				(5, true, 'planner', planner.state, planner.scheduled_at, planner.id)
+			) AS candidates(priority,owned,role,state,scheduled_at,job_id)
 			WHERE candidates.owned ORDER BY candidates.priority LIMIT 1
 		) owner
+	),
+	pub_retry_candidates AS (
+		-- Use only the selected owner. A retry in a lower-priority delivery
+		-- cannot stand in for a ready, running, or missing primary owner.
+		SELECT scan_operation_id,scan_attempt,output_epoch,position_id,
+			delivery_id AS job_id,id AS operation_id
+		FROM pub_current_tracks
+		WHERE state IN ('queued','running') AND delivery_id IS NOT NULL
+		UNION ALL
+		SELECT scan_operation_id,scan_attempt,output_epoch,position_id,
+			job_id,NULL::uuid AS operation_id
+		FROM pub_album_delivery_facts
+		-- A shared cover blocks its sibling positions but owns only its target.
+		WHERE job_id IS NOT NULL AND role<>'cover_dependency'
 	),
 	pub_album_outcomes AS (
 		SELECT album.scan_operation_id,album.scan_attempt,outcome.output_epoch,outcome.position_id,

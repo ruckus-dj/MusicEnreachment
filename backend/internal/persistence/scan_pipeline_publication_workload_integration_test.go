@@ -149,6 +149,194 @@ func TestScanPipelinePublicationWorkloadReconciliationUsesScanGeneration(t *test
 	f.check(1, ScanPipelineWorkload{Ready: 1}, false)
 }
 
+func TestScanPipelinePublicationRetryCountsPositionsAndFindsScopedChild(t *testing.T) {
+	t.Parallel()
+	f := newPublicationWorkloadFixture(t)
+	pos := f.positions
+	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, f.guard.OperationID)
+	f.claim()
+	f.retryJob(f.guard.RiverJobID, f.asOf.Add(2*time.Hour), "filesystem_error")
+	f.checkRetry(1, f.guard.RiverJobID, "publish_track_v1", f.asOf.Add(2*time.Hour), "filesystem_error")
+
+	// The cover and track are separate deliveries for the same position.
+	// Positions waiting for that cover do not have retries of their own.
+	album := f.album(pos[:3]...)
+	cover := f.coverJob(album, pos[0])
+	nearest := f.asOf.Add(time.Hour)
+	f.retryJob(cover, nearest, "http_status")
+	f.checkRetry(1, cover, "automatic_album_first_cover_v1", nearest, "http_status")
+
+	// Ten concrete deliveries (one track, one shared cover, eight children)
+	// now cover five distinct positions. Unrelated retries outrank the child in
+	// the bounded global list; they must not affect the per-scan answer.
+	for i := range 8 {
+		position := pos[1+i%4]
+		child := f.positionJob(f.album(position), position)
+		f.retryJob(child, f.asOf.Add(3*time.Hour), "invalid_input")
+	}
+	f.exec(`INSERT INTO river_job(kind,queue,state,args,attempt,attempted_at,scheduled_at)
+		SELECT 'unrelated','maintenance','retryable','{}',1,now(),?
+		FROM generate_series(1,?)`, f.asOf.Add(time.Minute), pipelineDetachedDeliveryLimit)
+	rows, err := listPipelineDetachedDeliveries(t.Context(), f.db)
+	if err != nil || len(rows) != pipelineDetachedDeliveryLimit {
+		t.Fatalf("global detached deliveries: got %d, err=%v", len(rows), err)
+	}
+	for _, row := range rows {
+		if row.JobID == cover {
+			t.Fatal("fixture's scoped child was not excluded by the global cap")
+		}
+	}
+	f.checkRetry(5, cover, "automatic_album_first_cover_v1", nearest, "http_status")
+	otherAttempt, err := f.readRetries(2)
+	if _, ok := otherAttempt["publication"]; err != nil || ok {
+		t.Fatalf("publication retry leaked to another scan attempt: %+v, err=%v", otherAttempt, err)
+	}
+}
+
+func TestScanPipelinePublicationRetryCountsOnlyAlbumOwners(t *testing.T) {
+	t.Parallel()
+	f := newPublicationWorkloadFixture(t)
+	pos := f.positions
+	album := f.album(pos[:4]...)
+	cover := f.coverJob(album, pos[0])
+	f.retryJob(cover, f.asOf.Add(2*time.Hour), "http_status")
+	f.check(1, ScanPipelineWorkload{Delayed: 1, WaitingDependency: 3}, false)
+	f.checkRetry(1, cover, "automatic_album_first_cover_v1", f.asOf.Add(2*time.Hour), "http_status")
+
+	// The lyrics lookup owns its own position in the same album. The two
+	// remaining positions still wait for the cover without increasing the count.
+	key := strings.Repeat("a", 64)
+	delivery := uuid.New()
+	lyrics := f.job("automatic_album_first_lyrics_v1", "provider-lrclib", "scheduled", map[string]any{
+		"apply_operation_id": album.parent, "delivery": delivery, "position_id": pos[1], "lookup_key": key,
+	})
+	f.exec(`INSERT INTO publication_automatic_album_lyrics_demand
+		(apply_operation_id,album_delivery,position_id,lookup_key,job_id,job_delivery) VALUES (?,?,?,?,?,?)`,
+		album.parent, album.delivery, pos[1], key, lyrics, delivery)
+	nearest := f.asOf.Add(time.Hour)
+	f.retryJob(lyrics, nearest, "network_error")
+	f.check(1, ScanPipelineWorkload{Delayed: 2, WaitingDependency: 2}, false)
+	f.checkRetry(2, lyrics, "automatic_album_first_lyrics_v1", nearest, "network_error")
+}
+
+func TestScanPipelinePublicationRetryUsesSelectedOwnerBeforeFiltering(t *testing.T) {
+	t.Parallel()
+	f := newPublicationWorkloadFixture(t)
+	position := f.positions[0]
+	album := f.album(position)
+	child := f.positionJob(album, position)
+	cover := f.coverJob(album, position)
+	key := strings.Repeat("a", 64)
+	delivery := uuid.New()
+	lyrics := f.job("automatic_album_first_lyrics_v1", "provider-lrclib", "scheduled", map[string]any{
+		"apply_operation_id": album.parent, "delivery": delivery, "position_id": position, "lookup_key": key,
+	})
+	f.exec(`INSERT INTO publication_automatic_album_lyrics_demand
+		(apply_operation_id,album_delivery,position_id,lookup_key,job_id,job_delivery) VALUES (?,?,?,?,?,?)`,
+		album.parent, album.delivery, position, key, lyrics, delivery)
+	planner := f.job("publication_auto_album_v1", PublicationAutoAlbumQueue, "scheduled", map[string]any{
+		"apply_operation_id": album.parent, "delivery": album.delivery,
+	})
+	f.retryJob(planner, f.asOf.Add(time.Minute), "http_status")
+	f.retryJob(cover, f.asOf.Add(2*time.Minute), "http_status")
+	f.retryJob(lyrics, f.asOf.Add(3*time.Minute), "http_status")
+
+	f.check(1, ScanPipelineWorkload{Ready: 1}, false)
+	f.checkRetry(0, 0, "", time.Time{}, "")
+	f.exec(`UPDATE river_job SET args=args||'{"delivery":"stale"}'::jsonb WHERE id=?`, child)
+	f.check(1, ScanPipelineWorkload{Blocked: 1}, false)
+	f.checkRetry(0, 0, "", time.Time{}, "")
+	f.exec(`DELETE FROM river_job WHERE id=?`, child)
+	snapshot, err := NewSourceInventoryRepository(f.db).ReadScanPipelineAttemptSnapshot(t.Context(), f.scan, 1)
+	if err != nil || snapshot.Workload["publication"].Blocked != 1 {
+		t.Fatalf("scan snapshot lost the missing publication blocker: %+v, err=%v", snapshot.Workload, err)
+	}
+	if _, ok := snapshot.Retries["publication"]; ok {
+		t.Fatal("snapshot used a lower-priority retry in place of the missing blocker")
+	}
+	f.exec(`DELETE FROM publication_automatic_album_position WHERE apply_operation_id=?`, album.parent)
+	f.checkRetry(1, lyrics, "automatic_album_first_lyrics_v1", f.asOf.Add(3*time.Minute), "http_status")
+	f.exec(`UPDATE river_job SET args=args||'{"lookup_key":"stale"}'::jsonb WHERE id=?`, lyrics)
+	f.check(1, ScanPipelineWorkload{Blocked: 1}, false)
+	f.checkRetry(0, 0, "", time.Time{}, "")
+	f.exec(`UPDATE publication_automatic_album_lyrics_demand SET exhausted=true WHERE apply_operation_id=?`, album.parent)
+	f.checkRetry(1, cover, "automatic_album_first_cover_v1", f.asOf.Add(2*time.Minute), "http_status")
+	f.exec(`UPDATE river_job SET args=args||'{"fallback":true}'::jsonb WHERE id=?`, cover)
+	f.checkRetry(0, 0, "", time.Time{}, "")
+	f.exec(`UPDATE publication_automatic_album_cover_demand SET exhausted=true WHERE apply_operation_id=?`, album.parent)
+	f.checkRetry(1, planner, "publication_auto_album_v1", f.asOf.Add(time.Minute), "http_status")
+}
+
+func TestScanPipelinePublicationRetryPreservesScheduleAndRequiresPriorDelivery(t *testing.T) {
+	t.Parallel()
+	f := newPublicationWorkloadFixture(t)
+	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, f.guard.OperationID)
+	f.claim()
+	job := f.guard.RiverJobID
+	next := f.asOf.Add(time.Hour)
+	f.retryJob(job, next, "http_status")
+	f.checkRetry(1, job, "publish_track_v1", next, "http_status")
+	f.exec(`INSERT INTO operation_delivery_diagnostic
+		(operation_id,operation_attempt,river_job_id,river_attempt,river_attempted_at,business_failed,terminal_failure,facts)
+		SELECT ?,?,id,attempt,attempted_at,false,false,'{"delivery_reason":"database_contention"}'::jsonb
+		FROM river_job WHERE id=?`, f.guard.OperationID, f.guard.ApplicationAttempt, job)
+	f.checkRetry(1, job, "publish_track_v1", next, "database_contention")
+
+	// A diagnostic from a confirmed attempt does not create a retry by itself.
+	f.exec(`UPDATE river_job SET state='scheduled' WHERE id=?`, job)
+	f.check(1, ScanPipelineWorkload{Delayed: 1}, false)
+	f.checkRetry(0, 0, "", time.Time{}, "")
+	f.exec(`UPDATE river_job SET state='available' WHERE id=?`, job)
+	f.checkRetry(0, 0, "", time.Time{}, "")
+
+	// Snooze restores the counter but the stored attempt stamp still identifies
+	// the prior delivery. Use the actual River schedule, never a diagnostic time.
+	f.exec(`UPDATE river_job SET state='available',attempt=attempt-1,metadata=metadata||'{"snoozes":1}'::jsonb WHERE id=?`, job)
+	f.checkRetry(1, job, "publish_track_v1", next, "database_contention")
+	f.exec(`UPDATE operation_delivery_diagnostic SET river_attempted_at=river_attempted_at-interval '1 second' WHERE operation_id=?`,
+		f.guard.OperationID)
+	f.checkRetry(1, job, "publish_track_v1", next, "http_status")
+	f.exec(`UPDATE river_job SET metadata=jsonb_set(metadata,'{output,delivery_reason}','"secret URL"') WHERE id=?`, job)
+	f.checkRetry(1, job, "publish_track_v1", next, "reason_unknown")
+	f.exec(`UPDATE river_job SET scheduled_at=? WHERE id=?`, f.asOf, job)
+	f.check(1, ScanPipelineWorkload{Ready: 1}, false)
+	f.checkRetry(0, 0, "", time.Time{}, "")
+}
+
+func TestScanPipelinePublicationRetryIgnoresUnscopedAndManualDeliveries(t *testing.T) {
+	t.Parallel()
+	f := newPublicationWorkloadFixture(t)
+	pos := f.positions
+	next := f.asOf.Add(time.Hour)
+
+	stale := f.album(pos[0])
+	f.retryJob(f.positionJob(stale, pos[0]), next, "http_status")
+	f.exec(`UPDATE publication_automatic_album SET output_epoch=? WHERE apply_operation_id=?`, uuid.New(), stale.parent)
+
+	optional := f.album(pos[1])
+	optionalJob := f.job((LibraryEditionArtworkArgs{}).Kind(), LibraryReleaseCoversQueue, "available", map[string]any{
+		"release_mbid": uuid.New(), "gallery_retry_release_id": f.release,
+	})
+	f.exec(`INSERT INTO publication_automatic_album_position
+		(apply_operation_id,album_delivery,position_id,position_job_id) VALUES (?,?,?,?)`,
+		optional.parent, optional.delivery, pos[1], optionalJob)
+	f.retryJob(optionalJob, next, "http_status")
+
+	unscoped := f.album(pos[2])
+	f.retryJob(f.coverJob(unscoped, pos[3]), next, "http_status")
+
+	// A user can retry a historically linked operation without re-enlisting
+	// that operation as a live descendant of the scan.
+	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, f.guard.OperationID)
+	f.claim()
+	f.exec(`INSERT INTO scan_pipeline_operation_end(operation_id,stage,settled_at,manual) VALUES (?,'publication',?,true)`,
+		f.guard.OperationID, f.asOf)
+	f.retryJob(f.guard.RiverJobID, next, "filesystem_error")
+
+	f.check(1, ScanPipelineWorkload{Blocked: 2}, false)
+	f.checkRetry(0, 0, "", time.Time{}, "")
+}
+
 type publicationWorkloadFixture struct {
 	t         *testing.T
 	db        *bun.DB
@@ -163,7 +351,7 @@ type publicationWorkloadFixture struct {
 func newPublicationWorkloadFixture(t *testing.T) publicationWorkloadFixture {
 	t.Helper()
 	execution := newPublicationExecutionFixture(t)
-	f := publicationWorkloadFixture{t: t, db: execution.db, guard: execution.guard, asOf: time.Now().UTC(),
+	f := publicationWorkloadFixture{t: t, db: execution.db, guard: execution.guard, asOf: time.Now().UTC().Truncate(time.Microsecond),
 		scan: uuid.New(), parent: uuid.New(), positions: []uuid.UUID{execution.guard.ExpectedPositionID}}
 	group, otherGroup := uuid.New(), uuid.New()
 	f.exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
@@ -201,6 +389,42 @@ func (f publicationWorkloadFixture) check(attempt int, want ScanPipelineWorkload
 	}
 }
 
+func (f publicationWorkloadFixture) checkRetry(count int, job int64, kind string, at time.Time, reason string) {
+	f.t.Helper()
+	rows, err := f.readRetries(1)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	got, ok := rows["publication"]
+	if count == 0 {
+		if ok {
+			f.t.Fatalf("unexpected publication retry: %+v", got)
+		}
+		return
+	}
+	if !ok || got.Positions == nil || *got.Positions != count || got.JobID != job || got.Kind != kind ||
+		!got.ScheduledAt.Equal(at) || got.Reason != reason {
+		f.t.Fatalf("publication retry = %+v; want %d positions and %s job %d scheduled at %v (%s)", got, count, kind, job, at, reason)
+	}
+	if kind == "publish_track_v1" {
+		if got.OperationID != f.guard.OperationID {
+			f.t.Fatalf("operation retry lost exact owner: %+v", got)
+		}
+	} else if got.OperationID != uuid.Nil {
+		f.t.Fatalf("detached retry claims an operation owner: %+v", got)
+	}
+}
+
+func (f publicationWorkloadFixture) readRetries(attempt int) (map[string]ScanPipelineRetrySummary, error) {
+	var rows map[string]ScanPipelineRetrySummary
+	err := f.db.RunInTx(f.t.Context(), nil, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		rows, err = readScanPipelineRetries(ctx, tx, f.scan, attempt, f.asOf)
+		return err
+	})
+	return rows, err
+}
+
 func (f publicationWorkloadFixture) claim() {
 	f.t.Helper()
 	f.exec(`UPDATE operation SET state='running' WHERE id=?`, f.guard.OperationID)
@@ -226,6 +450,39 @@ func (f publicationWorkloadFixture) job(kind, queue, state string, args map[stri
 		f.t.Fatal(err)
 	}
 	return id
+}
+
+func (f publicationWorkloadFixture) retryJob(id int64, at time.Time, reason string) {
+	f.t.Helper()
+	started := f.asOf.Add(-time.Minute)
+	f.exec(`UPDATE river_job SET state='retryable',scheduled_at=?,attempted_at=?,
+		metadata=jsonb_build_object('output',jsonb_build_object(
+			'delivery_attempt',attempt,'delivery_attempted_at',?::timestamptz,
+			'delivery_reason',?::text,'retry_scheduled_at',?::timestamptz))
+		WHERE id=?`, at, started, started, reason, at.Add(-time.Minute), id)
+}
+
+func (f publicationWorkloadFixture) positionJob(album publicationWorkloadTestAlbum, position uuid.UUID) int64 {
+	f.t.Helper()
+	job := f.job("automatic_album_position_v1", PublicationAutoAlbumQueue, "available", map[string]any{
+		"apply_operation_id": album.parent, "delivery": album.delivery, "position_id": position,
+	})
+	f.exec(`INSERT INTO publication_automatic_album_position
+		(apply_operation_id,album_delivery,position_id,position_job_id) VALUES (?,?,?,?)`, album.parent, album.delivery, position, job)
+	return job
+}
+
+func (f publicationWorkloadFixture) coverJob(album publicationWorkloadTestAlbum, position uuid.UUID) int64 {
+	f.t.Helper()
+	edition := uuid.New()
+	job := f.job("automatic_album_first_cover_v1", LibraryFirstCoversQueue, "available", map[string]any{
+		"apply_operation_id": album.parent, "delivery": album.delivery, "position_id": position,
+		"release_id": f.release, "edition_id": edition,
+	})
+	f.exec(`INSERT INTO publication_automatic_album_cover_demand
+		(apply_operation_id,album_delivery,position_id,edition_id,job_id) VALUES (?,?,?,?,?)`,
+		album.parent, album.delivery, position, edition, job)
+	return job
 }
 
 type publicationWorkloadTestAlbum struct{ parent, delivery uuid.UUID }

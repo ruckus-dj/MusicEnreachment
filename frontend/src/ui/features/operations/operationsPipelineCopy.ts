@@ -62,6 +62,21 @@ interface OperationsPipelineCopy {
   stageWorkloadUnknown: string;
   stageWorkloadPartial: string;
   stageWorkload: Record<OperationsPipelineStageWorkloadBucket, string>;
+  stageRetry: {
+    waiting: string;
+    positions: (count: number) => string;
+    knownPositions: (count: number) => string;
+    positionsUnknown: string;
+    next: string;
+    earliestKnown: string;
+    scheduleUnknown: string;
+    details: (id: string) => string;
+    jobId: string;
+    jobKind: string;
+    riverAttempt: string;
+    operationId: string;
+    reason: string;
+  };
   stageErrors: (count: number) => string;
   stageIssues: (count: number) => string;
   stageManual: (count: number) => string;
@@ -130,6 +145,22 @@ export const operationsPipelineCopy = {
       delayed: "{count} delayed",
       blocked: "{count} blocked",
       failed: "{count} failed",
+    },
+    stageRetry: {
+      waiting: "Waiting for retry",
+      positions: (count) => `Affected positions: ${formatNumber("en", count)}`,
+      knownPositions: (count) =>
+        `Known affected positions: ${formatNumber("en", count)}`,
+      positionsUnknown: "Affected position count unknown",
+      next: "Next retry:",
+      earliestKnown: "Earliest known retry:",
+      scheduleUnknown: "Retry time unavailable",
+      details: (id) => `Details for River job ${id}`,
+      jobId: "River job ID",
+      jobKind: "Task type",
+      riverAttempt: "River attempt",
+      operationId: "Operation ID",
+      reason: "Retry reason",
     },
     stageErrors: (count) =>
       `${formatNumber("en", count)} ${count === 1 ? "error" : "errors"}`,
@@ -204,6 +235,22 @@ export const operationsPipelineCopy = {
       delayed: "{count} отложено",
       blocked: "{count} заблокировано",
       failed: "{count} со сбоем",
+    },
+    stageRetry: {
+      waiting: "Ожидает повтора",
+      positions: (count) => `Затронуто позиций: ${formatNumber("ru", count)}`,
+      knownPositions: (count) =>
+        `Известно затронутых позиций: ${formatNumber("ru", count)}`,
+      positionsUnknown: "Число затронутых позиций неизвестно",
+      next: "Следующий повтор:",
+      earliestKnown: "Самый ранний из известных повторов:",
+      scheduleUnknown: "Время повтора неизвестно",
+      details: (id) => `Подробности задачи River ${id}`,
+      jobId: "ID задачи River",
+      jobKind: "Тип задачи",
+      riverAttempt: "Попытка River",
+      operationId: "ID операции",
+      reason: "Причина повтора",
     },
     stageErrors: russianErrors,
     stageIssues: (count) => `Отмечено проблем: ${formatNumber("ru", count)}`,

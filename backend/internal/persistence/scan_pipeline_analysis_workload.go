@@ -21,7 +21,7 @@ func readScanPipelineAnalysisWorkload(
 		ScanPipelineWorkload `bun:",extend"`
 		UnknownScope         bool
 	}
-	err := tx.NewRaw(`WITH snapshot AS (SELECT ?::timestamptz AS as_of),
+	err := tx.NewRaw(`WITH snapshot_clock AS (SELECT ?::timestamptz AS as_of),
 	dispositions AS (
 		SELECT CASE
 			WHEN link.outcome IN ('succeeded','skipped','superseded') THEN NULL
@@ -38,11 +38,11 @@ func readScanPipelineAnalysisWorkload(
 				AND step.updated_at>=delivery.attempted_at THEN 'active'
 			WHEN step.state IN ('queued','running') AND op.state IN ('queued','running')
 				AND delivery.state IN ('available','scheduled','retryable')
-				AND delivery.scheduled_at>snapshot.as_of THEN 'delayed'
+				AND delivery.scheduled_at>snapshot_clock.as_of THEN 'delayed'
 			WHEN step.state='queued' AND (
 				(op.state='queued' AND (
 					(delivery.state IN ('available','scheduled','retryable')
-						AND delivery.scheduled_at<=snapshot.as_of)
+							AND delivery.scheduled_at<=snapshot_clock.as_of)
 					OR (delivery.state='running' AND delivery.attempt>0)))
 				OR claim.is_current) THEN 'ready'
 			WHEN step.state='pending' AND eligibility.current_inventory
@@ -50,8 +50,26 @@ func readScanPipelineAnalysisWorkload(
 			WHEN step.state='pending' AND eligibility.current_inventory THEN 'ready'
 			ELSE 'blocked'
 		END AS disposition
+		`+scanPipelineAnalysisWorkloadJoins+`
+		WHERE link.scan_operation_id=? AND link.scan_attempt=?
+	)
+	SELECT count(*) FILTER (WHERE disposition='active') AS active,
+		count(*) FILTER (WHERE disposition='ready') AS ready,
+		count(*) FILTER (WHERE disposition='waiting_dependency') AS waiting_dependency,
+		count(*) FILTER (WHERE disposition='delayed') AS delayed,
+		count(*) FILTER (WHERE disposition='blocked') AS blocked,
+		count(*) FILTER (WHERE disposition='failed') AS failed,
+		COALESCE(bool_or(disposition='unknown'),false) AS unknown_scope
+	FROM dispositions`, asOf, scanID, attempt).Scan(ctx, &workload)
+	if err != nil {
+		return ScanPipelineWorkload{}, false, fmt.Errorf("read scan pipeline analysis workload: %w", err)
+	}
+	return workload.ScanPipelineWorkload, workload.UnknownScope, nil
+}
+
+const scanPipelineAnalysisWorkloadJoins = `
 		FROM scan_pipeline_analysis link
-		CROSS JOIN snapshot
+		CROSS JOIN snapshot_clock
 		LEFT JOIN source_analysis_step step ON step.work_id=link.work_id AND step.step=link.step
 			AND (link.outcome IS NULL OR link.outcome='failed')
 		LEFT JOIN source_analysis_work ON source_analysis_work.id=step.work_id
@@ -61,7 +79,7 @@ func readScanPipelineAnalysisWorkload(
 		LEFT JOIN operation op ON op.id=link.operation_id AND op.id=step.execution_operation_id
 			AND op.attempt=step.execution_operation_attempt AND op.river_job_id=step.execution_job_id
 			AND op.kind='analyze_source'
-		LEFT JOIN river_job delivery ON `+currentOperationDeliveryMatch+`
+		LEFT JOIN river_job delivery ON ` + currentOperationDeliveryMatch + `
 			AND delivery.queue='source_analysis'
 		LEFT JOIN source_analysis_work_execution execution ON execution.work_id=link.work_id
 			AND execution.operation_id=op.id AND execution.operation_attempt=op.attempt
@@ -81,23 +99,8 @@ func readScanPipelineAnalysisWorkload(
 				AND source_analysis_work.configured_path=root.configured_path AS current_inventory,
 				EXISTS (SELECT 1 FROM operation scan WHERE scan.target_source_root_id=root.id
 					AND scan.kind='scan_source' AND scan.state IN ('queued','running')) AS scan_active,
-				(`+unreservedSourceAnalysisWork+`) AS unreserved
-		) eligibility
-		WHERE link.scan_operation_id=? AND link.scan_attempt=?
-	)
-	SELECT count(*) FILTER (WHERE disposition='active') AS active,
-		count(*) FILTER (WHERE disposition='ready') AS ready,
-		count(*) FILTER (WHERE disposition='waiting_dependency') AS waiting_dependency,
-		count(*) FILTER (WHERE disposition='delayed') AS delayed,
-		count(*) FILTER (WHERE disposition='blocked') AS blocked,
-		count(*) FILTER (WHERE disposition='failed') AS failed,
-		COALESCE(bool_or(disposition='unknown'),false) AS unknown_scope
-	FROM dispositions`, asOf, scanID, attempt).Scan(ctx, &workload)
-	if err != nil {
-		return ScanPipelineWorkload{}, false, fmt.Errorf("read scan pipeline analysis workload: %w", err)
-	}
-	return workload.ScanPipelineWorkload, workload.UnknownScope, nil
-}
+				(` + unreservedSourceAnalysisWork + `) AS unreserved
+		) eligibility`
 
 // The grouping coordinator records no per-run execution claim. A dirty
 // partition makes an exact pending obligation eligible, not active. The run

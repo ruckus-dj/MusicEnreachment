@@ -1,4 +1,4 @@
-import type { DeliveryDiagnostic } from "./deliveryDiagnostic";
+import type { DeliveryDiagnostic, DeliveryFailure } from "./deliveryDiagnostic";
 
 /**
  * Host-neutral snapshot of background pipeline capacity, shared subprocess
@@ -83,6 +83,19 @@ export type OperationsPipelineStageWorkloadBucket = Exclude<
   "partial"
 >;
 
+/** Committed schedule and identity of the earliest known retry in a stage. */
+export interface OperationsPipelineStageRetry extends DeliveryFailure {
+  scheduledAt: string;
+  /** Distinct affected positions, not jobs; absent when unknown. */
+  positions?: number;
+  partial?: boolean;
+  /** Exact decimal identifier; never convert it to a number. */
+  riverJobId: string;
+  jobKind: string;
+  operationId?: string;
+  riverAttempt?: number;
+}
+
 export interface OperationsPipelineStage {
   /** Stage name from the API, for example `analysis` or `publication`. */
   name: string;
@@ -92,6 +105,7 @@ export interface OperationsPipelineStage {
   manual: number;
   /** Current stage counts may overlap; absent when the workload is unknown. */
   workload?: OperationsPipelineStageWorkload;
+  retry?: OperationsPipelineStageRetry;
   artworkFailures?: readonly OperationsPipelineArtworkFailure[];
   artworkFailuresTruncated?: boolean;
   lyricsFailureReleaseIds?: readonly string[];

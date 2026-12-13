@@ -2954,6 +2954,74 @@ export interface OperationsPipelineManualFailure {
   release_id: string;
 }
 
+export type OperationsPipelineStageRetryDeliveryReason = typeof OperationsPipelineStageRetryDeliveryReason[keyof typeof OperationsPipelineStageRetryDeliveryReason];
+
+
+export const OperationsPipelineStageRetryDeliveryReason = {
+  cancelled: 'cancelled',
+  deadline_exceeded: 'deadline_exceeded',
+  database_error: 'database_error',
+  database_contention: 'database_contention',
+  filesystem_error: 'filesystem_error',
+  network_error: 'network_error',
+  provider_cooldown: 'provider_cooldown',
+  provider_unavailable: 'provider_unavailable',
+  admission_deadline: 'admission_deadline',
+  http_slot_deadline: 'http_slot_deadline',
+  rate_limit_deadline: 'rate_limit_deadline',
+  http_deadline: 'http_deadline',
+  http_status: 'http_status',
+  inputs_changed: 'inputs_changed',
+  resource_busy: 'resource_busy',
+  dependency_pending: 'dependency_pending',
+  provider_result_missing: 'provider_result_missing',
+  provider_result_replaced: 'provider_result_replaced',
+  invalid_response: 'invalid_response',
+  empty_response: 'empty_response',
+  retry_window_expired: 'retry_window_expired',
+  worker_panic: 'worker_panic',
+  invalid_command: 'invalid_command',
+  invalid_input: 'invalid_input',
+  encode_failed: 'encode_failed',
+  permission_denied: 'permission_denied',
+  file_version_unavailable: 'file_version_unavailable',
+  atomic_install_unavailable: 'atomic_install_unavailable',
+  source_path_unavailable: 'source_path_unavailable',
+  reason_unknown: 'reason_unknown',
+} as const;
+
+export interface OperationsPipelineStageRetry {
+  delivery_diagnostic?: DeliveryDiagnostic;
+  /**
+     * @minimum 100
+     * @maximum 599
+     */
+  delivery_http_status?: number;
+  delivery_reason: OperationsPipelineStageRetryDeliveryReason;
+  job_kind: string;
+  /** Exact owning operation of the focused task, if known. */
+  operation_id?: string;
+  /** Retry attribution does not cover every obligation for this stage. */
+  partial?: boolean;
+  /**
+     * Count of distinct positions with confirmed retries, when measured.
+     * @minimum 0
+     */
+  positions?: number;
+  /**
+     * Confirmed River attempt for the focused task, if available.
+     * @minimum 1
+     */
+  river_attempt?: number;
+  /**
+     * Exact River job ID of the focused task, encoded as decimal text.
+     * @pattern ^[1-9][0-9]*$
+     */
+  river_job_id: string;
+  /** Committed schedule of the earliest attributable retry, the focused task. */
+  scheduled_at: string;
+}
+
 export interface OperationsPipelineStageWorkload {
   /** @minimum 0 */
   active: number;
@@ -3002,6 +3070,8 @@ export interface OperationsPipelineStage {
   manual_failures_truncated?: boolean;
   name: string;
   pending: number;
+  /** Live retry summary for this exact scan attempt. Omitted when no committed retry is attributable to the stage. */
+  retry?: OperationsPipelineStageRetry;
   /** Current workload attributed to this stage of this scan attempt. Omitted when unmeasured. */
   workload?: OperationsPipelineStageWorkload;
 }

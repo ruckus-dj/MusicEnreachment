@@ -73,6 +73,7 @@ type ScanPipelineAttemptSnapshot struct {
 	Status        ScanPipelineStatus
 	CurrentErrors ScanPipelineCurrentErrors
 	Workload      map[string]ScanPipelineWorkload
+	Retries       map[string]ScanPipelineRetrySummary
 	AsOf          time.Time
 }
 
@@ -103,6 +104,10 @@ func (repository *SourceInventoryRepository) ReadScanPipelineAttemptSnapshot(
 		}
 		snapshot.CurrentErrors = rows[0]
 		snapshot.Workload, err = readScanPipelineWorkload(ctx, tx, scanID, attempt, snapshot.AsOf, snapshot.CurrentErrors)
+		if err != nil {
+			return err
+		}
+		snapshot.Retries, err = readScanPipelineRetries(ctx, tx, scanID, attempt, snapshot.AsOf)
 		return err
 	})
 	if err != nil {

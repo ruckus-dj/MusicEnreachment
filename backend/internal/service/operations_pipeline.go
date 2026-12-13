@@ -52,7 +52,7 @@ type PipelineCurrentErrorsRepository interface {
 	ReadScanPipelineCurrentErrors(context.Context, []persistence.PipelineScanRunRef) ([]persistence.ScanPipelineCurrentErrors, error)
 }
 
-// PipelineRunSnapshotRepository reads the status and both live overlays for
+// PipelineRunSnapshotRepository reads the status and live overlays for
 // one exact attempt from one committed snapshot.
 type PipelineRunSnapshotRepository interface {
 	ReadScanPipelineAttemptSnapshot(context.Context, uuid.UUID, int) (persistence.ScanPipelineAttemptSnapshot, error)
@@ -91,6 +91,7 @@ type PipelineStage struct {
 	Errors                          int
 	CurrentErrors                   *int
 	Workload                        *persistence.ScanPipelineWorkload
+	Retry                           *persistence.ScanPipelineRetrySummary
 	Manual                          int
 	ArtworkFailures                 []persistence.ScanPipelineArtworkFailure
 	ArtworkFailuresTruncated        bool
@@ -311,7 +312,7 @@ func (pipeline *OperationsPipeline) readRunStatus(ctx context.Context, scanID uu
 
 func (pipeline *OperationsPipeline) rememberCompletedStatus(key pipelineRunKey, status persistence.ScanPipelineStatus) persistence.ScanPipelineStatus {
 	// Preserve the historical projection of a settled run. The current
-	// workload, current errors, and target label are never cached here.
+	// workload, current errors, retry summary, and target label are never cached here.
 	pipeline.completedMu.Lock()
 	defer pipeline.completedMu.Unlock()
 	if cached, ok := pipeline.completedRuns[key]; ok {
@@ -363,6 +364,9 @@ func pipelineRunStages(row persistence.ScanPipelineAttemptSnapshot) []PipelineSt
 	for i := range stages {
 		if workload, measured := row.Workload[stages[i].Name]; measured {
 			stages[i].Workload = &workload
+		}
+		if retry, confirmed := row.Retries[stages[i].Name]; confirmed {
+			stages[i].Retry = &retry
 		}
 	}
 	return stages

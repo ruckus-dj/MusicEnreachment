@@ -70,8 +70,29 @@ func TestScanPipelineAnalysisWorkloadUsesExactClaims(t *testing.T) {
 	exec(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text),
 		state='retryable', scheduled_at='2999-01-01 00:00:00+00' WHERE id=?`, op.ID, jobID)
 	assertWorkload(persistence.ScanPipelineWorkload{WaitingDependency: 1, Delayed: 2, Blocked: 1, Failed: 1})
+	readRetries := func() map[string]persistence.ScanPipelineRetrySummary {
+		t.Helper()
+		snapshot, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, run.Attempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snapshot.Retries
+	}
+	if retries := readRetries(); len(retries) != 0 {
+		t.Fatalf("no prior execution: %+v", retries)
+	}
+	exec(`UPDATE river_job SET attempt=1, attempted_at='2000-01-01 00:00:00+00' WHERE id=?`, jobID)
+	retries := readRetries()
+	got := retries["analysis"]
+	if len(retries) != 1 || got.JobID != jobID || got.Positions != nil || !got.Partial ||
+		got.Kind != "analyze_source_v1" || got.OperationID != op.ID || got.RiverAttempt == nil || *got.RiverAttempt != 1 {
+		t.Fatalf("exact analysis delivery does not prove which track positions will be affected: %+v", retries)
+	}
 	exec(`UPDATE river_job SET state='retryable', scheduled_at='2000-01-01 00:00:00+00' WHERE id=?`, jobID)
 	assertWorkload(persistence.ScanPipelineWorkload{Ready: 2, WaitingDependency: 1, Blocked: 1, Failed: 1})
+	if retries := readRetries(); len(retries) != 0 {
+		t.Fatalf("due analysis retry: %+v", retries)
+	}
 
 	exec(`UPDATE river_job SET state='running', attempt=1, attempted_at='2000-01-01 00:00:00+00' WHERE id=?`, jobID)
 	if _, _, _, err := f.repository.StartNormalizedSourceAnalysisDelivery(ctx, op.ID,

@@ -25,6 +25,7 @@ import type {
   OperationsPipelineRunningOperation,
   OperationsPipelineSnapshot,
   OperationsPipelineStage,
+  OperationsPipelineStageRetry,
   OperationsPipelineStageWorkloadBucket,
 } from "./pipelineSnapshot";
 
@@ -231,6 +232,102 @@ const stageCountTone = (
   return "text-[var(--ink)]";
 };
 
+const retryTimestampOptions = {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+  timeZone: "UTC",
+  timeZoneName: "short",
+} as const;
+
+function StageRetry({
+  locale,
+  retry,
+}: {
+  locale: Locale;
+  retry: OperationsPipelineStageRetry;
+}) {
+  const { stageRetry: copy, backgroundTask } = operationsPipelineCopy[locale];
+  const {
+    scheduledAt,
+    positions,
+    riverJobId,
+    jobKind,
+    operationId,
+    riverAttempt,
+    partial,
+  } = retry;
+  const scheduledDate = new Date(scheduledAt);
+  const taskLabel = operationsPipelineOperationKindLabel(locale, jobKind);
+  const diagnostic = formatDeliveryDiagnostic(
+    { ...retry, kind: jobKind },
+    locale,
+  );
+  return (
+    <div className="col-span-full grid min-w-0 gap-1 py-1 text-[var(--ink)]">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+        <span className={`${badgeClass} ${warningBadgeClass}`}>
+          {copy.waiting}
+        </span>
+        <span className="text-[var(--muted)]">
+          {positions === undefined
+            ? copy.positionsUnknown
+            : partial
+              ? copy.knownPositions(positions)
+              : copy.positions(positions)}
+        </span>
+      </div>
+      <p className="m-0 text-[var(--muted)] [font-variant-numeric:tabular-nums]">
+        {Number.isNaN(scheduledDate.getTime()) ? (
+          copy.scheduleUnknown
+        ) : (
+          <>
+            {partial ? copy.earliestKnown : copy.next}{" "}
+            <time dateTime={scheduledAt}>
+              {scheduledDate.toLocaleString(locale, retryTimestampOptions)}
+            </time>
+          </>
+        )}
+      </p>
+      <OperationDiagnosticDetails
+        key={riverJobId}
+        className="wrap-anywhere"
+        locale={locale}
+        summary={copy.details(riverJobId)}
+        diagnostic={{
+          ...diagnostic,
+          facts: [
+            { label: copy.jobId, value: riverJobId },
+            {
+              label: copy.jobKind,
+              value: taskLabel === jobKind ? backgroundTask : taskLabel,
+            },
+            ...(operationId
+              ? [{ label: copy.operationId, value: operationId }]
+              : []),
+            ...(riverAttempt !== undefined &&
+            Number.isSafeInteger(riverAttempt) &&
+            riverAttempt > 0
+              ? [
+                  {
+                    label: copy.riverAttempt,
+                    value: riverAttempt.toLocaleString(locale),
+                  },
+                ]
+              : []),
+            { label: copy.reason, value: diagnostic.label },
+            ...diagnostic.facts,
+          ],
+        }}
+      />
+    </div>
+  );
+}
+
 function StageRow({
   locale,
   stage,
@@ -300,6 +397,7 @@ function StageRow({
           {copy.stageManual(manual)}
         </span>
       </div>
+      {stage.retry && <StageRetry locale={locale} retry={stage.retry} />}
       {name === "publication" &&
         artworkFailures &&
         artworkFailures.length > 0 && (

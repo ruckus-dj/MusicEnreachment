@@ -302,7 +302,20 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
               failed: 1,
             },
           },
-          { name: "publication", pending: 2, errors: 1, manual: 0 },
+          {
+            name: "publication",
+            pending: 2,
+            errors: 1,
+            manual: 0,
+            retry: {
+              positions: 1,
+              scheduledAt: "2026-11-30T19:44:00Z",
+              riverJobId: "9007199254740993",
+              jobKind: "automatic_album_position_v1",
+              riverAttempt: 2,
+              deliveryReason: "database_contention",
+            },
+          },
         ],
       },
       {

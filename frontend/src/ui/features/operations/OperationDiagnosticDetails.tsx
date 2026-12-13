@@ -47,10 +47,12 @@ export function OperationDiagnosticDetails({
   className = "",
   diagnostic,
   locale,
+  summary,
 }: {
   className?: string;
   diagnostic: OperationDiagnosticDisclosure;
   locale: Locale;
+  summary?: string;
 }) {
   const { facts, guidance, settingsLabel, cleanup, child } = diagnostic;
   if (!facts.length && !guidance && !settingsLabel && !cleanup && !child)
@@ -61,7 +63,7 @@ export function OperationDiagnosticDetails({
       className={`min-w-0 border-t border-[var(--line)] pt-2 ${className}`}
     >
       <summary className="cursor-pointer rounded-sm text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus)]">
-        {copy.disclosure}
+        {summary ?? copy.disclosure}
       </summary>
       <div className="mt-2 grid min-w-0 gap-3 text-xs">
         {settingsLabel && (

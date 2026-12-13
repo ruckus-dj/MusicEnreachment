@@ -197,6 +197,7 @@ type OperationsPipelineStage struct {
 	Errors                          int                                `json:"errors"`
 	CurrentErrors                   *int                               `json:"current_errors,omitempty" doc:"Current unresolved errors attributed to this stage. Omitted where only historical counts are available."`
 	Workload                        *OperationsPipelineStageWorkload   `json:"workload,omitempty" doc:"Current workload attributed to this stage of this scan attempt. Omitted when unmeasured."`
+	Retry                           *OperationsPipelineStageRetry      `json:"retry,omitempty" doc:"Live retry summary for this exact scan attempt. Omitted when no committed retry is attributable to the stage."`
 	Manual                          int                                `json:"manual"`
 	ArtworkFailures                 []OperationsPipelineArtworkFailure `json:"artwork_failures,omitempty" maxItems:"10"`
 	ArtworkFailuresTruncated        bool                               `json:"artwork_failures_truncated,omitempty"`
@@ -216,6 +217,40 @@ type OperationsPipelineStageWorkload struct {
 	Blocked           int  `json:"blocked" minimum:"0"`
 	Failed            int  `json:"failed" minimum:"0"`
 	Partial           bool `json:"partial,omitempty" doc:"Only the confirmed subset is counted; other work for this stage may be unmeasured."`
+}
+
+type OperationsPipelineStageRetry struct {
+	Positions          *int                `json:"positions,omitempty" minimum:"0" doc:"Count of distinct positions with confirmed retries, when measured."`
+	Partial            bool                `json:"partial,omitempty" doc:"Retry attribution does not cover every obligation for this stage."`
+	ScheduledAt        time.Time           `json:"scheduled_at" doc:"Committed schedule of the earliest attributable retry, the focused task."`
+	RiverJobID         string              `json:"river_job_id" pattern:"^[1-9][0-9]*$" doc:"Exact River job ID of the focused task, encoded as decimal text."`
+	OperationID        *uuid.UUID          `json:"operation_id,omitempty" doc:"Exact owning operation of the focused task, if known."`
+	JobKind            string              `json:"job_kind"`
+	RiverAttempt       *int                `json:"river_attempt,omitempty" minimum:"1" doc:"Confirmed River attempt for the focused task, if available."`
+	DeliveryReason     string              `json:"delivery_reason" enum:"cancelled,deadline_exceeded,database_error,database_contention,filesystem_error,network_error,provider_cooldown,provider_unavailable,admission_deadline,http_slot_deadline,rate_limit_deadline,http_deadline,http_status,inputs_changed,resource_busy,dependency_pending,provider_result_missing,provider_result_replaced,invalid_response,empty_response,retry_window_expired,worker_panic,invalid_command,invalid_input,encode_failed,permission_denied,file_version_unavailable,atomic_install_unavailable,source_path_unavailable,reason_unknown"`
+	DeliveryHTTPStatus *int                `json:"delivery_http_status,omitempty" minimum:"100" maximum:"599"`
+	DeliveryDiagnostic *DeliveryDiagnostic `json:"delivery_diagnostic,omitempty"`
+}
+
+func operationsPipelineStageRetry(retry *persistence.ScanPipelineRetrySummary) *OperationsPipelineStageRetry {
+	if retry == nil || retry.JobID <= 0 || retry.ScheduledAt.IsZero() || retry.Kind == "" {
+		return nil
+	}
+	var operationID *uuid.UUID
+	if retry.OperationID != uuid.Nil {
+		operationID = &retry.OperationID
+	}
+	reason := retry.Reason
+	if !deliverydiagnostic.KnownReason(reason) {
+		reason = deliverydiagnostic.ReasonUnknown
+	}
+	return &OperationsPipelineStageRetry{
+		Positions: retry.Positions, Partial: retry.Partial, ScheduledAt: retry.ScheduledAt,
+		RiverJobID: strconv.FormatInt(retry.JobID, 10), OperationID: operationID,
+		JobKind: retry.Kind, RiverAttempt: retry.RiverAttempt, DeliveryReason: reason,
+		DeliveryHTTPStatus: retry.HTTPStatus,
+		DeliveryDiagnostic: deliveryDiagnosticResponse(retry.DeliveryDiagnostic),
+	}
 }
 
 type OperationsPipelineArtworkFailure struct {
@@ -508,7 +543,7 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 				}
 				stages = append(stages, OperationsPipelineStage{
 					Name: stage.Name, Pending: stage.Pending, Errors: stage.Errors, CurrentErrors: stage.CurrentErrors, Manual: stage.Manual,
-					Workload:        workload,
+					Workload: workload, Retry: operationsPipelineStageRetry(stage.Retry),
 					ArtworkFailures: failures, ArtworkFailuresTruncated: stage.ArtworkFailuresTruncated,
 					CurrentArtworkFailures: currentFailures, CurrentArtworkFailuresTruncated: stage.CurrentArtworkFailuresTruncated,
 					LyricsFailures: lyricsFailures, LyricsFailuresTruncated: stage.LyricsFailuresTruncated,

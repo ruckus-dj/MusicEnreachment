@@ -23,10 +23,14 @@ func safeDeliveryReasonSQL(reason string) string {
 
 // River can mark a short retry or snooze available immediately, even though
 // scheduled_at is still in the future. Initial scheduling is not retrying.
-const currentDeliveryRetry = `(
+const currentDeliveryRetry = currentDeliveryRetryBeforeClock + "CURRENT_TIMESTAMP" + currentDeliveryRetryAfterClock
+
+const currentDeliveryRetryBeforeClock = `(
 	job.state='retryable'
 	OR (job.state='scheduled' AND jsonb_exists(job.metadata, 'snoozes'))
-	OR (job.state='available' AND job.scheduled_at>CURRENT_TIMESTAMP AND (
+	OR (job.state='available' AND job.scheduled_at>`
+
+const currentDeliveryRetryAfterClock = ` AND (
 		jsonb_exists(job.metadata, 'snoozes')
 		OR (job.errors[array_upper(job.errors, 1)]->>'attempt')=job.attempt::text
 	))

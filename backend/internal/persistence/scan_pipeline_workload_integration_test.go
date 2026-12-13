@@ -70,7 +70,7 @@ func TestScanPipelineAttemptSnapshotMixedMatchingWorkload(t *testing.T) {
 	due := providerRequest(waiting, "queued")
 	bindJob(due, "provider_fetch_v1", MusicBrainzFetchQueue, "retryable", "-1 minute")
 	later := providerRequest(waiting, "running")
-	bindJob(later, "provider_fetch_v1", MusicBrainzFetchQueue, "retryable", "1 hour")
+	laterJob := bindJob(later, "provider_fetch_v1", MusicBrainzFetchQueue, "retryable", "1 hour")
 	bad := providerRequest(waiting, "queued")
 	bindJob(bad, "provider_fetch_v1", "other-queue", "scheduled", "1 hour")
 	providerRequest(waiting, "failed")
@@ -103,10 +103,31 @@ func TestScanPipelineAttemptSnapshotMixedMatchingWorkload(t *testing.T) {
 		}
 	}
 	assertWorkload(ScanPipelineWorkload{Active: 1, Ready: 1, WaitingDependency: 1, Delayed: 1, Blocked: 1, Failed: 1})
+	checkRetry := func(jobID int64, operationID uuid.UUID, kind string) {
+		t.Helper()
+		snapshot, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, scan.ScanID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := snapshot.Retries["matching"]
+		if len(snapshot.Retries) != 1 || !ok || got.JobID != jobID || got.OperationID != operationID ||
+			got.Kind != kind || got.Positions != nil || !got.Partial {
+			t.Fatalf("matching retry = %+v, all: %+v", got, snapshot.Retries)
+		}
+	}
+	checkRetry(laterJob, later, "provider_fetch_v1")
 	exec(`UPDATE matching_run SET active_river_attempt=2 WHERE id=?`, running)
 	assertWorkload(ScanPipelineWorkload{Ready: 1, WaitingDependency: 1, Delayed: 1, Blocked: 2, Failed: 1})
 	exec(`UPDATE matching_delivery SET consumed_at=now() WHERE run_id=?`, running)
 	assertWorkload(ScanPipelineWorkload{Ready: 1, WaitingDependency: 1, Delayed: 1, Blocked: 2, Failed: 1})
+	// A tied registration wins by int64 River ID, not application ID or
+	// generic workload precedence. A consumed registration does not retry.
+	exec(`UPDATE river_job SET state='retryable',scheduled_at=(SELECT scheduled_at FROM river_job WHERE id=?) WHERE id=?`, laterJob, job)
+	checkRetry(laterJob, later, "provider_fetch_v1")
+	exec(`UPDATE matching_delivery SET consumed_at=NULL WHERE run_id=?`, running)
+	checkRetry(job, running, "matching_evaluation_v1")
+	exec(`INSERT INTO scan_pipeline_operation_end(operation_id,stage,settled_at) VALUES(?,'failed',now())`, running)
+	checkRetry(laterJob, later, "provider_fetch_v1")
 }
 
 func TestScanPipelineAttemptSnapshotScanFenceAndFrozenResult(t *testing.T) {
@@ -164,12 +185,65 @@ func TestScanPipelineAttemptSnapshotScanFenceAndFrozenResult(t *testing.T) {
 		t.Fatalf("old attempt changed: got %+v and %v, want %+v and %v", older, readResult(1), frozen, raw)
 	}
 	exec(`UPDATE river_job SET state='retryable',scheduled_at=now()+interval '1 hour' WHERE id=?`, job)
-	if got := read(2).Workload["scan"]; got != (ScanPipelineWorkload{Delayed: 1}) {
+	retrySnapshot := read(2)
+	if got := retrySnapshot.Workload["scan"]; got != (ScanPipelineWorkload{Delayed: 1}) {
 		t.Fatalf("scheduled retry = %+v", got)
 	}
+	retry := retrySnapshot.Retries["scan"]
+	if len(retrySnapshot.Retries) != 1 || retry.JobID != job || retry.Kind != "scan_source_v1" ||
+		retry.OperationID != scan.ScanID || retry.Positions != nil || !retry.Partial ||
+		retry.Reason != "reason_unknown" || retry.RiverAttempt == nil || *retry.RiverAttempt != 1 {
+		t.Fatalf("scan retry = %+v", retrySnapshot.Retries)
+	}
+	if retries := read(1).Retries; len(retries) != 0 {
+		t.Fatalf("scan retry leaked to prior attempt: %+v", retries)
+	}
+	future := retry.ScheduledAt
+	due, err := readScanPipelineRetries(ctx, db, scan.ScanID, 2, future)
+	if err != nil || len(due) != 0 {
+		t.Fatalf("due boundary still projects a future retry: %+v, %v", due, err)
+	}
+	// The same future timestamp as an initial scheduled job is still delayed
+	// workload, but not a retry.
+	exec(`UPDATE river_job SET state='scheduled',attempt=0,attempted_at=NULL WHERE id=?`, job)
+	if initial := read(2); len(initial.Retries) != 0 || initial.Workload["scan"].Delayed != 1 {
+		t.Fatalf("initial scheduled scan = %+v", initial)
+	}
+	exec(`UPDATE river_job SET state='available',attempted_at='2000-01-01 00:00:00+00',
+		metadata='{"snoozes":1,"output":{"delivery_attempt":1,"delivery_attempted_at":"2000-01-01T00:00:00Z",
+			"delivery_reason":"provider_cooldown","delivery_http_status":429,"untrusted":"secret"}}' WHERE id=?`, job)
+	if got := read(2).Retries["scan"]; got.Reason != "provider_cooldown" ||
+		got.HTTPStatus == nil || *got.HTTPStatus != 429 || got.DeliveryDiagnostic == nil || !got.ScheduledAt.Equal(future) ||
+		got.RiverAttempt == nil || *got.RiverAttempt != 1 {
+		t.Fatalf("exact snooze diagnostic = %+v", got)
+	}
+	exec(`UPDATE river_job SET state='scheduled' WHERE id=?`, job)
+	if got := read(2).Retries["scan"]; got.RiverAttempt == nil || *got.RiverAttempt != 1 || got.Reason != "provider_cooldown" {
+		t.Fatalf("scheduled snooze lost its exact execution: %+v", got)
+	}
+	exec(`UPDATE river_job SET attempt=1,attempted_at='2000-01-02 00:00:00+00' WHERE id=?`, job)
+	if got := read(2).Retries["scan"]; got.JobID != job || got.Reason != "reason_unknown" ||
+		got.DeliveryDiagnostic != nil || got.HTTPStatus != nil || got.RiverAttempt != nil {
+		t.Fatalf("stale snooze output reused: %+v", got)
+	}
+	exec(`UPDATE river_job SET state='available',metadata='{}',errors=ARRAY['{"attempt":1}'::jsonb] WHERE id=?`, job)
+	if got := read(2).Retries["scan"]; got.RiverAttempt == nil || *got.RiverAttempt != 1 || got.JobID != job {
+		t.Fatalf("short ordinary retry lost its attempt: %+v", got)
+	}
+	exec(`INSERT INTO operation_delivery_diagnostic(operation_id,operation_attempt,river_job_id,river_attempt,
+		river_attempted_at,business_failed,terminal_failure,facts)
+		SELECT ?,2,id,attempt,attempted_at,false,false,'{"delivery_reason":"database_error","unsafe":"secret"}'
+		FROM river_job WHERE id=?`, scan.ScanID, job)
+	if got := read(2).Retries["scan"]; got.Reason != "database_error" || got.DeliveryDiagnostic == nil {
+		t.Fatalf("exact persisted diagnosis lost: %+v", got)
+	}
+	exec(`UPDATE operation_delivery_diagnostic SET operation_attempt=1 WHERE operation_id=?`, scan.ScanID)
+	if got := read(2).Retries["scan"]; got.Reason != "reason_unknown" || got.DeliveryDiagnostic != nil {
+		t.Fatalf("persisted diagnosis from prior application attempt leaked: %+v", got)
+	}
 	exec(`UPDATE river_job SET queue='other-queue' WHERE id=?`, job)
-	if got := read(2).Workload["scan"]; got != (ScanPipelineWorkload{Blocked: 1}) {
-		t.Fatalf("mismatched delivery = %+v", got)
+	if mismatched := read(2); mismatched.Workload["scan"] != (ScanPipelineWorkload{Blocked: 1}) || len(mismatched.Retries) != 0 {
+		t.Fatalf("mismatched delivery = %+v", mismatched)
 	}
 	if _, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, scan.ScanID, 3); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing attempt error = %v, want sql.ErrNoRows", err)
@@ -265,6 +339,9 @@ func TestScanPipelineAttemptSnapshotRecheckRequiresEligibleRoute(t *testing.T) {
 		if got := snapshot.Workload["matching"]; got != want {
 			t.Fatalf("matching recheck workload = %+v, want %+v", got, want)
 		}
+		if len(snapshot.Retries) != 0 {
+			t.Fatalf("unexpected retry from obligation timer or non-retry job: %+v", snapshot.Retries)
+		}
 	}
 	exec(`INSERT INTO matching_local_recheck(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot)
 		VALUES(?,?,'waiting',now()-interval '1 hour','{"version":1}')`, recheck, parent)
@@ -277,6 +354,10 @@ func TestScanPipelineAttemptSnapshotRecheckRequiresEligibleRoute(t *testing.T) {
 	assertWorkload(ScanPipelineWorkload{Blocked: 1})
 	exec(`UPDATE river_job SET state='scheduled' WHERE args->>'recheck_id'=?::text`, recheck)
 	assertWorkload(ScanPipelineWorkload{Delayed: 1})
+	exec(`UPDATE river_job SET state='retryable',attempt=1,attempted_at=now()-interval '2 hours',
+		scheduled_at=now()-interval '1 hour' WHERE args->>'recheck_id'=?::text`, recheck)
+	// The derived recheck time is future, but the original River time is due.
+	assertWorkload(ScanPipelineWorkload{Delayed: 1})
 
 	exec(`UPDATE matching_local_recheck SET next_recheck_at=now()-interval '1 hour' WHERE id=?`, recheck)
 	// The otherwise valid route refers to the previous obligation version.
@@ -285,4 +366,28 @@ func TestScanPipelineAttemptSnapshotRecheckRequiresEligibleRoute(t *testing.T) {
 		args=jsonb_set(job.args,'{due_at}',to_jsonb(r.next_recheck_at))
 		FROM matching_local_recheck r WHERE r.id=? AND job.args->>'recheck_id'=r.id::text`, recheck)
 	assertWorkload(ScanPipelineWorkload{Ready: 1})
+
+	var futureJobID int64
+	if err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt,attempted_at,scheduled_at)
+		SELECT ?,jsonb_build_object('recheck_id',id,'due_at',next_recheck_at),'retryable',?,1,now(),now()+interval '1 hour'
+		FROM matching_local_recheck WHERE id=? RETURNING id`,
+		MatchingLocalRecheckDueJobKind, MatchingLocalRecheckQueue, recheck).Scan(ctx, &futureJobID); err != nil {
+		t.Fatal(err)
+	}
+	// A later retry is not the selected owner while a ready route exists.
+	assertWorkload(ScanPipelineWorkload{Ready: 1})
+	exec(`UPDATE river_job SET state='running',attempt=2,attempted_at=now(),scheduled_at=now()+interval '2 hours'
+		WHERE args->>'recheck_id'=?::text AND id<>?`, recheck, futureJobID)
+	// Even with a later scheduled_at, the exact running route wins.
+	assertWorkload(ScanPipelineWorkload{Active: 1})
+	exec(`DELETE FROM river_job WHERE args->>'recheck_id'=?::text AND id<>?`, recheck, futureJobID)
+	snapshot, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, scan.ScanID, scan.Attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot.Retries["matching"]; got.JobID != futureJobID || got.Kind != MatchingLocalRecheckDueJobKind ||
+		got.Positions != nil || got.OperationID != uuid.Nil || got.RiverAttempt == nil || *got.RiverAttempt != 1 ||
+		!got.ScheduledAt.After(snapshot.AsOf) {
+		t.Fatalf("selected future recheck route lost: %+v", snapshot.Retries)
+	}
 }

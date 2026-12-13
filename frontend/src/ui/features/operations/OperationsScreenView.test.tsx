@@ -14,6 +14,159 @@ import {
 } from "./OperationsScreenView";
 import type { OperationsAbandonPreview } from "./operationsScreenModel";
 
+it.each([
+  {
+    locale: "en" as const,
+    runs: "Scan runs",
+    ordinaryDelay: "2 delayed",
+    waiting: "Waiting for retry",
+    delay: "10 delayed",
+    positions: "Affected positions: 5",
+    blocked: "6 blocked",
+    manual: "1 manual",
+    next: "Next retry:",
+    earliest: "Earliest known retry:",
+    unknown: "Affected position count unknown",
+    zero: "Affected positions: 0",
+    details: "Details for River job",
+    operation: "Operation ID",
+    reason: "Provider returned HTTP 503",
+    evidence: "Request provider data",
+    inProgress: "In progress",
+  },
+  {
+    locale: "ru" as const,
+    runs: "Прогоны сканирования",
+    ordinaryDelay: "2 отложено",
+    waiting: "Ожидает повтора",
+    delay: "10 отложено",
+    positions: "Затронуто позиций: 5",
+    blocked: "6 заблокировано",
+    manual: "1 вручную",
+    next: "Следующий повтор:",
+    earliest: "Самый ранний из известных повторов:",
+    unknown: "Число затронутых позиций неизвестно",
+    zero: "Затронуто позиций: 0",
+    details: "Подробности задачи River",
+    operation: "ID операции",
+    reason: "Провайдер вернул HTTP 503",
+    evidence: "Запрос данных у провайдера",
+    inProgress: "Выполняется",
+  },
+])("distinguishes confirmed stage retries and opens exact snapshot details ($locale)", (copy) => {
+  window.history.replaceState(null, "", "#/operations");
+  const operationId = "9d1e7b42-8a3c-4f60-b7d1-5e2c9a0b9905";
+  const detachedJobId = "9007199254740993";
+  const scheduledAt = "2026-12-08T15:15:09+03:00";
+  const referenceId = "d1_124f6ad549cb1a87488ebcfae58b7030";
+  const privateValue = "https://private.example/path";
+  const workload = {
+    active: 0,
+    ready: 0,
+    waitingDependency: 0,
+    delayed: 2,
+    blocked: 0,
+    failed: 0,
+  };
+  const retry = {
+    scheduledAt,
+    jobKind: "library_edition_artwork_v1",
+    deliveryReason: "http_status",
+    deliveryHTTPStatus: 503,
+    deliveryDiagnostic: {
+      action: "provider_request",
+      stage: privateValue,
+      referenceId,
+    },
+  };
+  const useModel: OperationsModelSource = ({ location }) => ({
+    locale: copy.locale,
+    rows: [],
+    pipeline: {
+      status: "ready",
+      runs: [
+        {
+          scanId: "current-scan",
+          attempt: 2,
+          stages: [
+            { name: "analysis", pending: 2, errors: 0, manual: 0, workload },
+            {
+              name: "publication",
+              pending: 10,
+              errors: 0,
+              manual: 1,
+              workload: { ...workload, delayed: 10, blocked: 6 },
+              retry: { ...retry, positions: 5, riverJobId: "91", operationId },
+            },
+            {
+              name: "matching",
+              pending: 3,
+              errors: 0,
+              manual: 0,
+              retry: { ...retry, partial: true, riverJobId: detachedJobId },
+            },
+            {
+              name: "artwork",
+              pending: 0,
+              errors: 0,
+              manual: 0,
+              retry: { ...retry, positions: 0, riverJobId: "93" },
+            },
+          ],
+        },
+      ],
+    },
+    page: { offset: location.offset, total: 0, canClamp: true },
+  });
+  render(<OperationsScreenView useModel={useModel} />);
+
+  const runs = within(screen.getByRole("list", { name: copy.runs }));
+  const ordinary = runs.getByText(copy.ordinaryDelay).closest("li");
+  expect(ordinary).not.toHaveTextContent(copy.waiting);
+  expect(ordinary?.querySelector("time")).toBeNull();
+  expect(runs.getByText(copy.inProgress)).toBeVisible();
+  expect(runs.getAllByText(copy.waiting)).toHaveLength(3);
+
+  const publication = runs.getByText(copy.delay).closest("li");
+  expect(publication).toHaveTextContent(copy.positions);
+  expect(publication).toHaveTextContent(copy.blocked);
+  expect(publication).toHaveTextContent(copy.manual);
+  expect(publication).toHaveTextContent(copy.next);
+  expect(runs.getByText(copy.zero)).toBeVisible();
+
+  const linkedSummary = runs.getByText(`${copy.details} 91`);
+  const linkedDetails = linkedSummary.closest("details");
+  if (!linkedDetails) throw new Error("Missing linked task disclosure");
+  const linked = within(linkedDetails);
+  expect(linked.getByText(operationId)).not.toBeVisible();
+  fireEvent.click(linkedSummary);
+  expect(linked.getByText(copy.operation)).toBeVisible();
+  expect(linked.getByText(operationId)).toBeVisible();
+
+  const detachedSummary = runs.getByText(`${copy.details} ${detachedJobId}`);
+  const detachedStage = detachedSummary.closest("li");
+  expect(detachedStage).toHaveTextContent(copy.unknown);
+  expect(detachedStage).toHaveTextContent(copy.earliest);
+  expect(detachedStage?.querySelector("time")).toHaveAttribute(
+    "datetime",
+    scheduledAt,
+  );
+  expect(detachedStage?.querySelector("time")).toHaveTextContent(
+    /2026.*12:15:09 UTC/,
+  );
+  const detachedDetails = detachedSummary.closest("details");
+  if (!detachedDetails) throw new Error("Missing detached task disclosure");
+  const detached = within(detachedDetails);
+  fireEvent.click(detachedSummary);
+  expect(detached.getByText(detachedJobId)).toBeVisible();
+  expect(detached.queryByText(copy.operation)).not.toBeInTheDocument();
+  expect(detached.getByText(copy.reason)).toBeVisible();
+  expect(detached.getByText(copy.evidence)).toBeVisible();
+  expect(detached.getByText(referenceId)).toBeVisible();
+  expect(detached.queryByText(privateValue)).not.toBeInTheDocument();
+  expect(detached.queryByRole("link")).not.toBeInTheDocument();
+});
+
 it("adds unknown delivery facts to the existing details without replacing the safe error", async () => {
   window.history.replaceState(null, "", "#/operations");
   const secret = "secret://token@example.com/private";
