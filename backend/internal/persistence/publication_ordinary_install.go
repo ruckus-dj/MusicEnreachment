@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -56,12 +57,25 @@ type ordinaryPublicationInstallRecord struct {
 
 const ordinaryPublicationInstallRecordVersion = 3
 
+type OrdinaryPublicationInstallState string
+
+const (
+	OrdinaryPublicationInstallUnknown  OrdinaryPublicationInstallState = ""
+	OrdinaryPublicationInstallPending  OrdinaryPublicationInstallState = "pending"
+	OrdinaryPublicationInstallFinished OrdinaryPublicationInstallState = "finished"
+	OrdinaryPublicationInstallAborted  OrdinaryPublicationInstallState = "aborted"
+)
+
+func SameOrdinaryPublicationInstallReceipt(left, right OrdinaryPublicationInstallReceipt) bool {
+	return sameJSONValue(mustPublicationJSON(left), mustPublicationJSON(right))
+}
+
 // BeginOrdinaryPublicationInstall grants one fresh rename after validating the
 // exact result and attempt. An existing receipt is never reissued as authority.
 func (repository *SetupManagerRepository) BeginOrdinaryPublicationInstall(
 	ctx context.Context, guard PublicationDeliveryGuard, input PublicationInputs, receipt OrdinaryPublicationInstallReceipt,
 ) (*OrdinaryPublicationInstallReceipt, error) {
-	if receipt.Token != uuid.Nil || !validOrdinaryPublicationInstallReceipt(receipt) {
+	if guard.OrdinaryInstallLeaseToken != uuid.Nil || receipt.Token != uuid.Nil || !validOrdinaryPublicationInstallReceipt(receipt) {
 		return nil, errors.Join(ErrOrdinaryPublicationInstallNotAdmitted, ErrPublicationAdmissionConflict)
 	}
 	receipt.Token = uuid.New()
@@ -100,6 +114,92 @@ func (repository *SetupManagerRepository) PendingOrdinaryPublicationInstall(
 		return nil, err
 	}
 	return &record.Receipt, nil
+}
+
+// ReadOrdinaryPublicationInstallState resolves an uncertain settlement
+// acknowledgement. Wait for the position lock before taking the snapshot: a
+// transaction that lost its connection may still be committing. The absence
+// of a permit is not by itself evidence for either terminal outcome.
+func (repository *SetupManagerRepository) ReadOrdinaryPublicationInstallState(
+	ctx context.Context, guard PublicationDeliveryGuard, receipt OrdinaryPublicationInstallReceipt,
+) (OrdinaryPublicationInstallState, error) {
+	state := OrdinaryPublicationInstallUnknown
+	if err := validatePublicationDeliveryGuard(guard); err != nil {
+		return state, err
+	}
+	if receipt.Token == uuid.Nil || receipt.Token != guard.OrdinaryInstallLeaseToken || !validOrdinaryPublicationInstallReceipt(receipt) {
+		return state, ErrOrdinaryPublicationInstallPending
+	}
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		attempt, _, claim, live, err := lockPublicationDeliveryIdentity(ctx, tx, guard, "read ordinary publication settlement")
+		if err != nil {
+			return err
+		}
+		record, err := readOrdinaryPublicationInstall(ctx, tx, guard)
+		if err != nil {
+			return err
+		}
+		if record != nil {
+			if SameOrdinaryPublicationInstallReceipt(receipt, record.Receipt) {
+				state = OrdinaryPublicationInstallPending
+			}
+			return nil
+		}
+		var finished bool
+		result := receipt.Result
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM operation o JOIN track_publication p ON p.position_id=?
+			JOIN publication_namespace_state s ON s.singleton=true AND s.output_epoch=p.epoch
+			WHERE o.id=? AND o.kind='publish_track_v1' AND o.state='succeeded' AND o.stage='succeeded'
+			AND o.attempt=? AND o.river_job_id=? AND p.epoch=? AND p.generation=?
+			AND p.relative_path=? AND p.ownership=?::jsonb
+			AND p.actual_audio=?::jsonb AND p.actual_metadata=?::jsonb AND p.actual_assets=?::jsonb
+			AND p.quality_policy_version=?
+			AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.operation_id=o.id)
+			AND NOT EXISTS (SELECT 1 FROM publication_execution_claim c WHERE c.operation_id=o.id)
+		)`, guard.ExpectedPositionID, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID,
+			guard.Epoch, guard.CandidateGeneration, result.Observation.RelativePath,
+			string(mustPublicationJSON(result.InstalledOwnership)), string(result.Observation.ActualAudio),
+			string(result.Observation.ActualMetadata), string(result.Observation.ActualAssets), result.Observation.QualityPolicyVersion).Scan(ctx, &finished); err != nil {
+			return err
+		}
+		if finished {
+			state = OrdinaryPublicationInstallFinished
+			return nil
+		}
+		if !live || claim.State != "executing" || attempt.PreparedCandidate != nil ||
+			!publicationResultPathMatches(attempt.NamespaceManifest, result.Observation.RelativePath) ||
+			attempt.ExecutionStart != nil && attempt.ExecutionStart.NativeResult != nil ||
+			attempt.ManualRewriteStart != nil && attempt.ManualRewriteStart.Candidate != nil ||
+			attempt.SourceRepublishStart != nil && attempt.SourceRepublishStart.Candidate != nil {
+			return nil
+		}
+		// Abort leaves the exact admitted payload in the workspace journal and
+		// clears the candidate markers without changing CURRENT or the claim.
+		workspace := ordinaryInstallWorkspace(receipt)
+		identity := result.InstalledOwnership.Identity
+		var aborted bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM publication_workspace w WHERE w.id=? AND w.kind='ordinary' AND w.root_path=? AND w.relative_path=?
+			AND w.operation_id=? AND w.position_id=? AND w.epoch=? AND w.candidate_generation=? AND w.application_attempt=?
+			AND w.cleanup_phase='pending'
+			AND w.payload_file_name=? AND w.payload_size_bytes=? AND w.payload_mtime=? AND w.payload_sha256=?
+			AND NOT EXISTS (SELECT 1 FROM matching_local_recheck_publication m WHERE m.operation_id=w.operation_id AND m.candidate_payload_sha256 IS NOT NULL)
+			AND NOT EXISTS (SELECT 1 FROM track_publication p WHERE p.position_id=w.position_id AND p.generation=w.candidate_generation)
+		)`, workspace.ID, workspace.RootPath, workspace.RelativePath, guard.OperationID, guard.ExpectedPositionID,
+			guard.Epoch, guard.CandidateGeneration, guard.ApplicationAttempt, path.Base(result.Observation.RelativePath),
+			*identity.SizeBytes, time.UnixMicro(*identity.MTime), identity.SHA256).Scan(ctx, &aborted); err != nil {
+			return err
+		}
+		if aborted {
+			state = OrdinaryPublicationInstallAborted
+		}
+		return nil
+	})
+	if err != nil {
+		return OrdinaryPublicationInstallUnknown, fmt.Errorf("read ordinary publication settlement: %w", err)
+	}
+	return state, nil
 }
 
 // FinishOrdinaryPublicationInstall settles only the immutable admitted result.
@@ -192,7 +292,7 @@ func readOrdinaryPublicationInstall(ctx context.Context, db bun.IDB, guard Publi
 	if !matches || decodeStrictJSON(raw, &record) != nil || record.Version != ordinaryPublicationInstallRecordVersion || record.Receipt.Token != token {
 		return nil, ErrOrdinaryPublicationInstallPending
 	}
-	if !validOrdinaryPublicationInstallReceipt(record.Receipt) || record.Scope.Root != record.Receipt.OutputRoot ||
+	if token == uuid.Nil || !validOrdinaryPublicationInstallReceipt(record.Receipt) || record.Scope.Root != record.Receipt.OutputRoot ||
 		record.Scope.Target.PositionID != guard.ExpectedPositionID ||
 		record.Scope.Target.RelativePath != record.Receipt.Result.Observation.RelativePath {
 		return nil, ErrOrdinaryPublicationInstallPending
@@ -209,11 +309,7 @@ func (record *ordinaryPublicationInstallRecord) admit(
 		previousPosition, previousPath = &old.PositionID, &old.RelativePath
 	}
 	receipt := record.Receipt
-	workspace := PublicationWorkspace{
-		ID:           uuid.MustParse(receipt.StagingName),
-		RootPath:     record.Scope.Root,
-		RelativePath: path.Join(path.Dir(record.Scope.Target.RelativePath), ".publication-delivery-"+receipt.StagingName),
-	}
+	workspace := ordinaryInstallWorkspace(receipt)
 	if err := retainPublicationWorkspacePayload(ctx, tx, guard, PublicationWorkspaceOrdinary, workspace,
 		path.Base(receipt.Result.Observation.RelativePath), receipt.Result.InstalledOwnership.Identity); err != nil {
 		return err
@@ -227,6 +323,60 @@ func (record *ordinaryPublicationInstallRecord) admit(
 		guard.DeliveryToken, record.Scope.Target.RelativePath, previousPosition, previousPath,
 		string(mustPublicationJSON(record)), string(mustPublicationJSON(record.Scope)))
 	return publicationInstallEndpointAdmissionError(err)
+}
+
+func ordinaryInstallWorkspace(receipt OrdinaryPublicationInstallReceipt) PublicationWorkspace {
+	return PublicationWorkspace{
+		ID:           uuid.MustParse(receipt.StagingName),
+		RootPath:     receipt.OutputRoot,
+		RelativePath: path.Join(path.Dir(receipt.Result.Observation.RelativePath), ".publication-delivery-"+receipt.StagingName),
+	}
+}
+
+// Stage any compatibility markers under the same transaction as the permit.
+// In particular, NativeResult denotes a candidate, not an observed rename; it
+// must never survive a failed Begin and feed the legacy recovery path.
+func recordOrdinaryInstallCandidates(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt,
+	member *publicationMatchingRecheckMember, result PublicationResult,
+) error {
+	identity := result.InstalledOwnership.Identity
+	if !publicationResultPathMatches(attempt.NamespaceManifest, result.Observation.RelativePath) {
+		return ErrPublicationAdmissionConflict
+	}
+	var columns []string
+	if start := attempt.ExecutionStart; start != nil && start.NativeResult == nil {
+		start.NativeResult = &result
+		columns = append(columns, "execution_start")
+	}
+	if start := attempt.ManualRewriteStart; start != nil && start.Candidate == nil {
+		if attempt.Phase != "preparing" || !validManualRewriteIdentity(&identity) {
+			return ErrPublicationAdmissionConflict
+		}
+		start.Candidate = &identity
+		columns = append(columns, "manual_rewrite_start")
+	}
+	if start := attempt.SourceRepublishStart; start != nil && start.Candidate == nil {
+		if attempt.Phase != "preparing" || !validSourceRepublishCandidateEvidence(&identity) {
+			return ErrPublicationAdmissionConflict
+		}
+		start.Candidate = &identity
+		columns = append(columns, "source_republish_start")
+	}
+	if len(columns) != 0 {
+		if _, err := tx.NewUpdate().Model(attempt).Column(columns...).WherePK().Exec(ctx); err != nil {
+			return fmt.Errorf("record ordinary publication candidate markers: %w", err)
+		}
+	}
+	if attempt.ExecutionStart == nil && member != nil && !member.SamePath && member.PredecessorPositionID != nil &&
+		*member.PredecessorPositionID != attempt.PositionID && member.CandidatePayloadSHA256 == nil {
+		digest := result.Observation.PayloadSHA256
+		if _, err := tx.ExecContext(ctx, `UPDATE matching_local_recheck_publication SET candidate_payload_sha256=? WHERE operation_id=?`,
+			digest, attempt.OperationID); err != nil {
+			return fmt.Errorf("record ordinary matching move candidate: %w", err)
+		}
+		member.CandidatePayloadSHA256 = &digest
+	}
+	return nil
 }
 
 func consumeOrdinaryPublicationInstall(ctx context.Context, tx bun.Tx, operationID, token uuid.UUID) error {

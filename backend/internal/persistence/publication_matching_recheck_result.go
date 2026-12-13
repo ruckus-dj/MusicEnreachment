@@ -226,17 +226,24 @@ func validateMatchingRecheckMovedResult(
 		member.CandidateGeneration != attempt.CandidateGeneration || member.CommittedAt != nil ||
 		attempt.ExpectedGeneration != nil || attempt.IntentKind != "audio" || input.Version != PublicationInputsVersion ||
 		input.SourceAuthorityMode != "automatic" || input.Audio == nil ||
-		member.SamePath != (previous.RelativePath == observation.RelativePath) {
+		member.SamePath != (previous.RelativePath == observation.RelativePath) || !validSHA256(observation.PayloadSHA256) {
 		return ErrPublicationAdmissionConflict
 	}
-	if start := attempt.ExecutionStart; start != nil {
-		if start.NativeResult == nil || start.NativeResult.InstalledOwnership.Identity.SHA256 != observation.PayloadSHA256 {
-			return fmt.Errorf("matching move has no exact prepared destination proof: %w", ErrPublicationAdmissionConflict)
-		}
-	} else if !member.SamePath && (member.CandidatePayloadSHA256 == nil || *member.CandidatePayloadSHA256 != observation.PayloadSHA256) {
+	if matchingRecheckMoveCandidateDigest(attempt, member) != observation.PayloadSHA256 {
 		return fmt.Errorf("matching move has no exact prepared destination proof: %w", ErrPublicationAdmissionConflict)
 	}
 	return (MatchingRecheckPublicationMoveInput{Current: witness.Current}).ValidateQuality(observation)
+}
+
+func matchingRecheckMoveCandidateDigest(attempt *TrackPublicationAttempt, member *publicationMatchingRecheckMember) string {
+	if start := attempt.ExecutionStart; start != nil {
+		if start.NativeResult != nil {
+			return start.NativeResult.InstalledOwnership.Identity.SHA256
+		}
+	} else if member.CandidatePayloadSHA256 != nil {
+		return *member.CandidatePayloadSHA256
+	}
+	return ""
 }
 
 // matchingRecheckPredecessorCanRetireTx recognizes only the exact automatic

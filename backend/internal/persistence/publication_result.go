@@ -247,10 +247,6 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			attempt.PreparedCandidate != nil || !samePublicationPreparedResult(*attempt.ExecutionStart.NativeResult, result)) {
 			return ErrPublicationAdmissionConflict
 		}
-		if ordinary != nil && attempt.ExecutionStart != nil && (attempt.ExecutionStart.NativeResult == nil ||
-			!samePublicationPreparedResult(*attempt.ExecutionStart.NativeResult, result)) {
-			return ErrPublicationAdmissionConflict
-		}
 		// Live source authority fences a new rename. Recovery settles only
 		// the result verified against the already-installed file.
 		if input.Audio != nil && newOrdinaryInstall {
@@ -308,6 +304,15 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
 		if err != nil {
 			return err
+		}
+		if newOrdinaryInstall {
+			if err := recordOrdinaryInstallCandidates(ctx, tx, attempt, member, result); err != nil {
+				return err
+			}
+		}
+		if ordinary != nil && attempt.ExecutionStart != nil && (attempt.ExecutionStart.NativeResult == nil ||
+			!samePublicationPreparedResult(*attempt.ExecutionStart.NativeResult, result)) {
+			return ErrPublicationAdmissionConflict
 		}
 		if member != nil && !matchingMove {
 			if err := member.validateSettlement(ctx, tx, attempt, input); err != nil {
@@ -438,9 +443,6 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			matchingPredecessor = &predecessor
 			if member.SamePath {
 				if ordinary != nil {
-					if attempt.ExecutionStart == nil && (member.CandidatePayloadSHA256 == nil || *member.CandidatePayloadSHA256 != observation.PayloadSHA256) {
-						return ErrPublicationAdmissionConflict
-					}
 					if err := validateMatchingRecheckNamespaceReplacementTx(ctx, tx, attempt, member, observation.RelativePath); err != nil {
 						return err
 					}

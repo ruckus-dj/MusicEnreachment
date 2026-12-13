@@ -12,13 +12,21 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type preparedRecoveryStore struct {
 	scriptedPublicationExecutorRepository
 	publicationCandidateStore // Other candidate methods are not used in recovery.
+	pending                   uuid.UUID
 	settled                   bool
+	callbacks                 int
+}
+
+func (store *preparedRecoveryStore) PendingPreparedPublicationInstall(context.Context, persistence.PublicationDeliveryGuard) (uuid.UUID, error) {
+	return store.pending, nil
 }
 
 func (*preparedRecoveryStore) HasPublicationPreparedCandidate(context.Context, string) (bool, error) {
@@ -34,6 +42,7 @@ func (store *preparedRecoveryStore) InstallPreparedPublicationCandidate(
 	if !result.PreparedCandidateRecovery {
 		return false, errors.New("install did not recognize the interrupted rename")
 	}
+	store.callbacks++
 	if err := install(ctx); err != nil {
 		return false, err
 	}
@@ -41,17 +50,75 @@ func (store *preparedRecoveryStore) InstallPreparedPublicationCandidate(
 	return true, nil
 }
 
+type preparedRecoverySyncFailure struct {
+	sourcefs.OutputDirectory
+	sourcefs.OutputMutation
+	err error
+}
+
+func (dir preparedRecoverySyncFailure) SyncDirectory(context.Context) error { return dir.err }
+
+func TestPreparedUnusedPermitAcceptsUnchangedStampOnlyPredecessor(t *testing.T) {
+	ctx := t.Context()
+	staging := testPublicationStaging(t)
+	work, err := staging.reserve(ctx, publicationStagingReceipts{}, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = work.lease.Close()
+		_ = work.dir.Close()
+	})
+	const private = "candidate.flac"
+	const target = "track.flac"
+	output := filepath.Dir(filepath.Dir(staging.absolute))
+	for filename, content := range map[string]string{
+		filepath.Join(work.absolute, private): "prepared candidate",
+		filepath.Join(output, target):         "predecessor",
+	} {
+		if err := os.WriteFile(filename, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, digest, err := observePublicationCandidate(ctx, work.dir, private, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateSize, candidateMTime := info.Size(), info.ModTime().UnixMicro()
+	receipt := persistence.PublicationPreparedCandidate{FileName: private, Result: persistence.PublicationResult{
+		InstalledOwnership: persistence.PublicationCurrentOwnership{Identity: persistence.PublicationFileIdentity{
+			SizeBytes: &candidateSize, MTime: &candidateMTime, SHA256: digest,
+		}},
+	}}
+	info, err = os.Stat(filepath.Join(output, target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSize, oldMTime := info.Size(), info.ModTime().UnixMicro()
+	predecessor := persistence.PublicationFileIdentity{SizeBytes: &oldSize, MTime: &oldMTime}
+	if err := verifyPreparedInstallDidNotRun(ctx, work, &receipt, staging.root, target, true, predecessor); err != nil {
+		t.Fatalf("unchanged stamp-only predecessor: %v", err)
+	}
+}
+
 func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *testing.T) {
 	const candidateBytes = "candidate"
 	const target = "track.flac"
+	syncErr := errors.New("injected prepared recovery directory sync failure")
 	for _, tt := range []struct {
 		name        string
 		changeBytes bool
 		changeMTime bool
+		noPermit    bool
+		failSync    bool
+		changedRoot bool
 	}{
 		{name: "exact renamed candidate settles"},
 		{name: "same version different bytes", changeBytes: true},
 		{name: "same bytes stale version", changeMTime: true},
+		{name: "exact target without permit is preserved", noPermit: true},
+		{name: "sync failure preserves permit and target", failSync: true},
+		{name: "configured root changed after opening", changedRoot: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -134,8 +201,19 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 				_ = install.staging.close()
 			})
 
-			store := &preparedRecoveryStore{}
-			executor := &PublicationExecutor{repository: store}
+			store := &preparedRecoveryStore{pending: uuid.New()}
+			if tt.noPermit {
+				store.pending = uuid.Nil
+			}
+			if tt.failSync {
+				install.dir = preparedRecoverySyncFailure{install.dir, install.dir.(sourcefs.OutputMutation), syncErr}
+			}
+			configured := output
+			if tt.changedRoot {
+				configured = t.TempDir()
+			}
+			executor := &PublicationExecutor{repository: store,
+				registry: settings.New(newScriptedSettingsStore(map[string]string{settings.OutputDirectoryKey: configured}), nil)}
 			err = executor.installFirstPublicationCandidate(
 				ctx,
 				attempt,
@@ -146,12 +224,23 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 				install,
 				func() {},
 			)
-			if tt.changeBytes || tt.changeMTime {
+			if tt.changeBytes || tt.changeMTime || tt.noPermit {
 				var canceled *river.JobCancelError
-				if !errors.As(err, &canceled) || store.settled {
+				if !errors.As(err, &canceled) || store.settled || store.callbacks != 0 {
 					t.Fatalf("recovery settled = %v, error = %v; want cancellation without settlement", store.settled, err)
 				}
-			} else if err != nil || !store.settled {
+				if tt.noPermit && !errors.Is(err, persistence.ErrPreparedPublicationInstallPending) {
+					t.Fatalf("unpermitted target recovery = %v; want unresolved installation", err)
+				}
+			} else if tt.failSync || tt.changedRoot {
+				want := syncErr
+				if tt.changedRoot {
+					want = persistence.ErrPublicationAdmissionConflict
+				}
+				if !errors.Is(err, want) || store.settled || store.callbacks != 1 || store.pending == uuid.Nil {
+					t.Fatalf("recovery failure = %v, callbacks=%d, settled=%t, permit=%s", err, store.callbacks, store.settled, store.pending)
+				}
+			} else if err != nil || !store.settled || store.callbacks != 1 {
 				t.Fatalf("recovery settled = %v, error = %v; want settlement", store.settled, err)
 			}
 			if got, err := os.ReadFile(destination); err != nil || string(got) != wantBytes {

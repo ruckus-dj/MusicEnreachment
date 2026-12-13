@@ -5,9 +5,8 @@ package service
 import (
 	"context"
 	"errors"
-	"os"
 	"path"
-	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -198,6 +197,14 @@ func testDistinctCurrentFirstInstallRecoveriesOverlap(t *testing.T, sameParent b
 	}
 	runT11FirstPublication(t, func(first *t11FirstPublication) {
 		executor := first.newExecutor(publication.NewCoordinator(), &t11TestRunner{delegate: audioDeliveryTestCommands{}}, uuid.New())
+		if _, err := first.db.ExecContext(first.ctx, `
+			CREATE FUNCTION reject_concurrent_recovery_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'injected concurrent recovery settlement failure'; END $$;
+			CREATE TRIGGER reject_concurrent_recovery_settlement BEFORE INSERT ON track_publication
+			FOR EACH ROW EXECUTE FUNCTION reject_concurrent_recovery_settlement()
+		`); err != nil {
+			t.Fatal(err)
+		}
 		type pendingInstall struct {
 			*t11FirstPublication
 			attempt *persistence.TrackPublicationAttempt
@@ -216,16 +223,12 @@ func testDistinctCurrentFirstInstallRecoveriesOverlap(t *testing.T, sameParent b
 				op, err := fixture.manager.GetOperation(fixture.ctx, fixture.operationID)
 				t.Fatalf("no prepared candidate for %s: operation=%+v err=%v", fixture.positionID, op, err)
 			}
-			target := filepath.Join(fixture.output, filepath.FromSlash(fixture.target))
-			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-				t.Fatal(err)
+			installJob := fixture.startInstall(t, 1)
+			installErr := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJob, 1)
+			if installErr == nil || !strings.Contains(installErr.Error(), "injected concurrent recovery settlement failure") {
+				t.Fatalf("interrupted install = %v, want an admitted rename followed by failed settlement", installErr)
 			}
-			// Simulate a crash after the rename. Both deliveries use the real
-			// guarded native readback and transaction to settle their files.
-			if err := os.Rename(fixture.candidatePath(t, attempt), target); err != nil {
-				t.Fatal(err)
-			}
-			pending = append(pending, pendingInstall{fixture, attempt, fixture.startInstall(t, 1)})
+			pending = append(pending, pendingInstall{fixture, attempt, installJob})
 		}
 		prepareRecovery(first)
 		second := first.addSecond(t, "Second publication", secondTemplate)
@@ -233,6 +236,15 @@ func testDistinctCurrentFirstInstallRecoveriesOverlap(t *testing.T, sameParent b
 			t.Fatalf("unexpected native test paths: %q, %q", first.target, second.target)
 		}
 		prepareRecovery(second)
+		if _, err := first.db.ExecContext(first.ctx, `
+			DROP TRIGGER reject_concurrent_recovery_settlement ON track_publication;
+			DROP FUNCTION reject_concurrent_recovery_settlement()
+		`); err != nil {
+			t.Fatal(err)
+		}
+		for i := range pending {
+			pending[i].jobID = pending[i].startInstall(t, 2)
+		}
 		gated := &concurrentPreparedInstallRepository{
 			SetupManagerRepository: first.manager, entered: make(chan uuid.UUID, 2), resume: make(chan struct{}),
 		}
@@ -246,7 +258,7 @@ func testDistinctCurrentFirstInstallRecoveriesOverlap(t *testing.T, sameParent b
 		results := make(chan error, 2)
 		for _, item := range pending {
 			workers.Go(func() {
-				results <- executor.ExecutePublicationDelivery(ctx, item.operationID, item.jobID, 1)
+				results <- executor.ExecutePublicationDelivery(ctx, item.operationID, item.jobID, 2)
 			})
 		}
 		for range pending {

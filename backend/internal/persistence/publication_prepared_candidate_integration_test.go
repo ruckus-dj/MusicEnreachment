@@ -4,12 +4,14 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 // This fixture constructs a typed upgrade from a real admitted source and
@@ -235,6 +237,96 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	guard.PreparedCandidateLeaseDirectory = candidate.DirectoryName
+	recovery := candidate.Result
+	recovery.PreparedCandidateRecovery = true
+	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, recovery, func(context.Context) error {
+		calls++
+		return nil
+	})
+	if committed || calls != 0 || !errors.Is(err, ErrPreparedPublicationInstallPending) {
+		t.Fatalf("recovery without a permit = %v, %v; callbacks=%d", committed, err, calls)
+	}
+
+	lostCommit := errors.New("injected lost prepared install commit acknowledgment")
+	committed, err = base.repo.installPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
+		calls++
+		return nil
+	}, func(ctx context.Context, opts *sql.TxOptions, run func(context.Context, bun.Tx) error) error {
+		return db.RunInTx(ctx, opts, func(ctx context.Context, tx bun.Tx) error {
+			if err := run(ctx, tx); err != nil {
+				return err
+			}
+			return lostCommit // no durable permit is visible to the bounded reread
+		})
+	})
+	if committed || calls != 0 || !errors.Is(err, lostCommit) || !errors.Is(err, ErrPreparedPublicationInstallPending) ||
+		!strings.Contains(err.Error(), "commit outcome unknown") {
+		t.Fatalf("admit without a visible permit = %v, %v; callbacks=%d", committed, err, calls)
+	}
+
+	loseCommit := func(n int) preparedInstallTransaction {
+		return func(ctx context.Context, opts *sql.TxOptions, run func(context.Context, bun.Tx) error) error {
+			if err := db.RunInTx(ctx, opts, run); err != nil {
+				return err
+			}
+			n--
+			if n == 0 {
+				return lostCommit
+			}
+			return nil
+		}
+	}
+	committed, err = base.repo.installPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
+		calls++
+		return nil
+	}, loseCommit(1))
+	if committed || calls != 0 || !errors.Is(err, lostCommit) || !errors.Is(err, ErrPreparedPublicationInstallPending) ||
+		!strings.Contains(err.Error(), "exact permit retained") {
+		t.Fatalf("lost admit acknowledgment = %v, %v; callbacks=%d", committed, err, calls)
+	}
+	firstPermit, err := base.repo.PendingPreparedPublicationInstall(ctx, guard)
+	if err != nil || firstPermit == uuid.Nil {
+		t.Fatalf("read durable admit = %s, %v", firstPermit, err)
+	}
+	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
+		calls++
+		return nil
+	})
+	if committed || calls != 0 || !errors.Is(err, ErrPreparedPublicationInstallPending) {
+		t.Fatalf("rediscovered permit authorized a fresh callback = %v, %v; callbacks=%d", committed, err, calls)
+	}
+	// Model an unstarted permit whose staged file and predecessor the service
+	// has verified. Even a durably committed abort cannot authorize rename.
+	err = base.repo.abortUnstartedPreparedPublicationInstall(ctx, guard, firstPermit, loseCommit(1))
+	if !errors.Is(err, lostCommit) || !errors.Is(err, ErrPreparedPublicationInstallPending) ||
+		!strings.Contains(err.Error(), "commit outcome unknown") {
+		t.Fatalf("lost abort acknowledgment = %v", err)
+	}
+	if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending != uuid.Nil {
+		t.Fatalf("read durable abort = %s, %v", pending, err)
+	}
+
+	finishRefusedCalls := 0
+	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(ctx context.Context) error {
+		finishRefusedCalls++
+		_, err := db.ExecContext(ctx, `UPDATE river_job SET state='retryable' WHERE id=?`, guard.RiverJobID)
+		return err
+	})
+	if committed || finishRefusedCalls != 1 || !errors.Is(err, ErrPreparedPublicationInstallPending) {
+		t.Fatalf("unapplied finish after native callback = %v, %v; callbacks=%d", committed, err, finishRefusedCalls)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running' WHERE id=?`, guard.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	retained, err := base.repo.PendingPreparedPublicationInstall(ctx, guard)
+	if err != nil || retained == uuid.Nil {
+		t.Fatalf("unapplied finish lost its permit: %s, %v", retained, err)
+	}
+	// This callback did not mutate the fixture; the unused permit may be removed.
+	if err := base.repo.AbortUnstartedPreparedPublicationInstall(ctx, guard, retained); err != nil {
+		t.Fatal(err)
+	}
+
 	nativeErr := errors.New("injected prepared native failure")
 	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(ctx context.Context) error {
 		var count int
@@ -249,15 +341,22 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 		if err != nil || count != 1 {
 			t.Errorf("exact permit not durably visible during native callback: %d, %v", count, err)
 		}
+		if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending == uuid.Nil || pending == firstPermit {
+			t.Errorf("native callback did not use a fresh permit: %s, %v", pending, err)
+		}
 		return nativeErr
 	})
 	if committed || !errors.Is(err, nativeErr) {
 		t.Fatalf("prepared install under native failure = %v, %v", committed, err)
 	}
-	recovery := candidate.Result
-	recovery.PreparedCandidateRecovery = true
-	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, recovery, func(context.Context) error { return nil })
-	if !committed || err != nil {
-		t.Fatalf("settle exact retained prepared permit = %v, %v", committed, err)
+	committed, err = base.repo.installPreparedPublicationCandidate(ctx, guard, recovery, func(context.Context) error {
+		calls++
+		return nil
+	}, loseCommit(2))
+	if !committed || err != nil || calls != 1 {
+		t.Fatalf("settle exact retained prepared permit despite lost acknowledgment = %v, %v; callbacks=%d", committed, err, calls)
+	}
+	if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending != uuid.Nil {
+		t.Fatalf("settlement did not consume the exact permit = %s, %v", pending, err)
 	}
 }

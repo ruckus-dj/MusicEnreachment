@@ -163,6 +163,14 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, successor); pending != nil || err != nil {
 		t.Fatalf("permit remained after finish: %#v, %v", pending, err)
 	}
+	if state, err := repository.ReadOrdinaryPublicationInstallState(ctx, successor, *admitted); err != nil || state != OrdinaryPublicationInstallFinished {
+		t.Fatalf("finished acknowledgement readback = %q, %v", state, err)
+	}
+	mismatched := *admitted
+	mismatched.Result.InstalledOwnership.Identity.SHA256 = strings.Repeat("a", 64)
+	if state, err := repository.ReadOrdinaryPublicationInstallState(ctx, successor, mismatched); err != nil || state != OrdinaryPublicationInstallUnknown {
+		t.Fatalf("mismatched acknowledgement readback = %q, %v", state, err)
+	}
 	assertPublicationWorkspacePayload(t, f.db, workspace, path.Base(receipt.Result.Observation.RelativePath), receipt.Result.InstalledOwnership.Identity)
 }
 
@@ -201,6 +209,9 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 	if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, guard); err != nil || pending == nil || pending.Token != admitted.Token {
 		t.Fatalf("failed finish consumed receipt: %#v, %v", pending, err)
 	}
+	if state, err := repository.ReadOrdinaryPublicationInstallState(ctx, guard, *admitted); err != nil || state != OrdinaryPublicationInstallPending {
+		t.Fatalf("rolled-back finish readback = %q, %v", state, err)
+	}
 	if err := repository.AbortUnstartedOrdinaryPublicationInstall(ctx, guard, uuid.New()); !errors.Is(err, ErrOrdinaryPublicationInstallPending) {
 		t.Fatalf("unrelated abort = %v", err)
 	}
@@ -209,6 +220,13 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 	}
 	if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, guard); pending != nil || err != nil {
 		t.Fatalf("permit remained after abort: %#v, %v", pending, err)
+	}
+	if state, err := repository.ReadOrdinaryPublicationInstallState(ctx, guard, *admitted); err != nil || state != OrdinaryPublicationInstallAborted {
+		t.Fatalf("aborted acknowledgement readback = %q, %v", state, err)
+	}
+	if permit, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt); permit != nil ||
+		!errors.Is(err, ErrOrdinaryPublicationInstallNotAdmitted) {
+		t.Fatalf("old permit was accepted as authority for a new Begin = %#v, %v", permit, err)
 	}
 	var generation uuid.UUID
 	if err := f.db.NewRaw(`SELECT generation FROM track_publication WHERE position_id=?`, guard.ExpectedPositionID).Scan(ctx, &generation); err != nil ||

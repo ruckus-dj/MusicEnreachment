@@ -255,6 +255,9 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	} else if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
 		return err
 	}
+	if err := executor.verifyPreparedPublicationRoot(ctx, root, outputPath); err != nil {
+		return err
+	}
 	size, mtime := info.Size(), fileversion.NormalizeMTime(info.ModTime()).UnixMicro()
 	prepared.Observation.RelativePath = manifest.RelativePath
 	if prepared.CoverEmbedding != nil {
@@ -352,12 +355,19 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	if err != nil && !alreadyMoved {
 		return fmt.Errorf("read prepared publication candidate: %w", err)
 	}
+	pending, err := store.PendingPreparedPublicationInstall(ctx, guard)
+	if err != nil {
+		return errors.Join(persistence.ErrPreparedPublicationInstallPending, err)
+	}
+	if alreadyMoved && pending == uuid.Nil {
+		return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
+			errors.New("prepared publication is missing from staging without an install permit; inspect the retained target")))
+	}
 	if !alreadyMoved {
-		pending, err := store.PendingPreparedPublicationInstall(ctx, guard)
-		if err != nil {
-			return err
-		}
 		if pending != uuid.Nil {
+			if err := executor.verifyPreparedPublicationRoot(ctx, root, outputPath); err != nil {
+				return errors.Join(persistence.ErrPreparedPublicationInstallPending, err)
+			}
 			if err := verifyPreparedInstallDidNotRun(ctx, work, receipt, root, manifest.RelativePath, samePath, predecessorOwnership); err != nil {
 				return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending, err))
 			}
@@ -456,7 +466,8 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	parent, chain, err := openExistingPublicationParent(ctx, root, manifest.RelativePath)
 	if err != nil {
 		if alreadyMoved && errors.Is(err, fs.ErrNotExist) {
-			return river.JobCancel(errors.New("prepared publication is missing from staging and the reserved target"))
+			return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
+				errors.New("prepared publication is missing from staging and the reserved target")))
 		}
 		return err
 	}
@@ -471,18 +482,16 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		info, digest, err = observePublicationCandidate(ctx, parent, targetName, true)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, sourcefs.ErrNotRegular) || errors.Is(err, sourcefs.ErrLink) {
-				return river.JobCancel(fmt.Errorf("prepared publication is missing and the reserved target cannot be recovered: %w", err))
+				return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
+					fmt.Errorf("prepared publication is missing and the reserved target cannot be recovered: %w", err)))
 			}
-			return fmt.Errorf("read reserved publication target for settlement: %w", err)
+			return errors.Join(persistence.ErrPreparedPublicationInstallPending, fmt.Errorf("read reserved publication target for settlement: %w", err))
 		}
-		if digest != recorded.SHA256 {
-			return river.JobCancel(errors.New("reserved target does not match the prepared file; inspect the target before retrying"))
+		if !matchesPreparedPublicationStamp(info, recorded) || digest != recorded.SHA256 {
+			return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
+				errors.New("reserved target does not match the prepared file; inspect the target before retrying")))
 		}
-	}
-	if !matchesPreparedPublicationStamp(info, recorded) {
-		if alreadyMoved {
-			return river.JobCancel(errors.New("reserved target does not match the prepared file; inspect the target before retrying"))
-		}
+	} else if !matchesPreparedPublicationStamp(info, recorded) {
 		return errors.New("publication installation candidate does not match the prepared file")
 	}
 	mutation, ok := parent.(sourcefs.OutputMutation)
@@ -518,13 +527,6 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	}
 	if err := syncPublicationPinnedAncestors(ctx, chain); err != nil {
 		return err
-	}
-	if alreadyMoved {
-		// The interrupted delivery may have renamed but not flushed these
-		// directories. The guarded callback still rechecks the exact moved file.
-		if err := syncPublicationChangedDirectories(ctx, work.dir, chain); err != nil {
-			return err
-		}
 	}
 	committed, err := store.InstallPreparedPublicationCandidate(ctx, guard, result, func(ctx context.Context) error {
 		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
@@ -568,8 +570,16 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 				}
 			}
 		}
+		if err := executor.verifyPreparedPublicationRoot(ctx, root, outputPath); err != nil {
+			return err
+		}
 		if alreadyMoved {
-			return verifyPublicationTargetAtAuthorizedPath(ctx, outputPath, manifest.RelativePath, recorded)
+			// The interrupted delivery may not have flushed the rename. Do not
+			// settle the exact permit until both directory entries are durable.
+			if err := syncPublicationChangedDirectories(ctx, work.dir, chain); err != nil {
+				return err
+			}
+			return executor.verifyPreparedPublicationReadback(ctx, root, outputPath, manifest.RelativePath, recorded)
 		}
 		if samePath {
 			replacer, ok := parent.(sourcefs.OutputAtomicReplace)
@@ -595,11 +605,12 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		if err := verifyPublicationCandidateDigest(nativeCtx, parent, targetName, info, recorded.SHA256); err != nil {
 			return err
 		}
-		return verifyPublicationTargetAtAuthorizedPath(nativeCtx, outputPath, manifest.RelativePath, recorded)
+		return executor.verifyPreparedPublicationReadback(nativeCtx, root, outputPath, manifest.RelativePath, recorded)
 	})
 	if err != nil || !committed {
 		if err == nil && alreadyMoved {
-			return river.JobCancel(errors.New("publication recovery authority changed; inspect the reserved target before starting another publication"))
+			return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
+				errors.New("publication recovery authority changed; inspect the reserved target before starting another publication")))
 		}
 		return errors.Join(err, errors.New("prepared publication result was not committed"))
 	}
@@ -618,6 +629,23 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
 	}
 	return nil
+}
+
+func (executor *PublicationExecutor) verifyPreparedPublicationRoot(ctx context.Context, root sourcefs.OutputDirectory, outputPath string) error {
+	configuredPath, configured, err := executor.registry.GetOutputDirectory(ctx)
+	if err != nil || !configured || filepath.Clean(configuredPath) != filepath.Clean(outputPath) {
+		return errors.Join(persistence.ErrPublicationAdmissionConflict, err)
+	}
+	return root.Verify(ctx)
+}
+
+func (executor *PublicationExecutor) verifyPreparedPublicationReadback(
+	ctx context.Context, root sourcefs.OutputDirectory, outputPath, target string, recorded persistence.PublicationFileIdentity,
+) error {
+	if err := executor.verifyPreparedPublicationRoot(ctx, root, outputPath); err != nil {
+		return err
+	}
+	return verifyPublicationTargetAtAuthorizedPath(ctx, outputPath, target, recorded)
 }
 
 // Open the same private lease used by preparation and staging cleanup before
@@ -707,9 +735,10 @@ func verifyPreparedInstallDidNotRun(ctx context.Context, work *publicationStagin
 		return err
 	}
 	defer closeOutputChain(chain)
-	old, digest, err := observePublicationCandidate(ctx, parent, path.Base(target), samePath)
+	checkDigest := samePath && predecessor.SHA256 != ""
+	old, digest, err := observePublicationCandidate(ctx, parent, path.Base(target), checkDigest)
 	if samePath {
-		if err != nil || !matchesPreparedPublicationStamp(old, predecessor) || digest != predecessor.SHA256 {
+		if err != nil || !matchesPreparedPublicationStamp(old, predecessor) || (checkDigest && digest != predecessor.SHA256) {
 			return errors.Join(err, errors.New("destination no longer matches the original publication"))
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -795,8 +824,7 @@ func verifyPublicationCandidateDigest(ctx context.Context, dir sourcefs.OutputDi
 // syncPublicationPinnedAncestors flushes the pinned destination ancestors that a
 // rename into the destination parent cannot change (chain indexes len-2 down to
 // 0). The destination parent itself gains the candidate entry and must still be
-// flushed after the rename. Call this before the guarded result transaction so
-// the transaction only flushes the directories the rename actually mutates.
+// flushed after the rename. Call this before requesting the install permit.
 func syncPublicationPinnedAncestors(ctx context.Context, chain []recoveryDirectory) error {
 	for i := len(chain) - 2; i >= 0; i-- {
 		if err := syncPublicationDirectories(ctx, chain[i].dir); err != nil {
@@ -808,8 +836,7 @@ func syncPublicationPinnedAncestors(ctx context.Context, chain []recoveryDirecto
 
 // syncPublicationChangedDirectories flushes the source directory that loses the
 // candidate entry and the destination parent that gains it. Both change in the
-// rename, so they must be flushed while the result transaction still holds the
-// authoritative locks.
+// rename, so they must be flushed before settlement consumes the install permit.
 func syncPublicationChangedDirectories(ctx context.Context, source sourcefs.OutputDirectory, chain []recoveryDirectory) error {
 	if err := syncPublicationDirectories(ctx, source); err != nil {
 		return err

@@ -11,10 +11,10 @@ import (
 )
 
 // recoverCurrentPublicationNativeResult runs before replanning. Only the exact
-// recorded candidate can be adopted; the same predecessor or a free destination
-// instead permits work from a new snapshot.
+// recorded candidate can be adopted; an exact unchanged predecessor is the
+// only same-path result that permits work from a new snapshot.
 func (executor *PublicationExecutor) recoverCurrentPublicationNativeResult(ctx context.Context, attempt *persistence.TrackPublicationAttempt,
-	guard persistence.PublicationDeliveryGuard, root sourcefs.OutputDirectory, move *persistence.MatchingRecheckPublicationMoveInput,
+	guard persistence.PublicationDeliveryGuard, outputRoot string, root sourcefs.OutputDirectory, move *persistence.MatchingRecheckPublicationMoveInput,
 ) (bool, error) {
 	start := attempt.ExecutionStart
 	if start == nil || start.NativeResult == nil {
@@ -38,29 +38,14 @@ func (executor *PublicationExecutor) recoverCurrentPublicationNativeResult(ctx c
 	}
 	samePath := predecessor.RelativePath == target.RelativePath
 	identity := result.InstalledOwnership.Identity
+	if result.InstalledOwnership.Version != persistence.PublicationCurrentOwnershipVersion ||
+		!validOrdinaryRecoveryIdentity(identity) ||
+		result.Observation.PayloadSHA256 != identity.SHA256 ||
+		!samePublicationOptionalInt64(result.Observation.Ownership.ExpectedSize, identity.SizeBytes) ||
+		!samePublicationOptionalInt64(result.Observation.Ownership.ExpectedMTime, identity.MTime) {
+		return false, persistence.ErrOrdinaryPublicationInstallPending
+	}
 	if samePath && sameRecordedPublicationVersion(identity, predecessor.Ownership) {
-		return false, persistence.ErrPublicationAdmissionConflict
-	}
-	parent, chain, err := openExistingPublicationParent(ctx, root, target.RelativePath)
-	if errors.Is(err, fs.ErrNotExist) && !samePath {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	defer closeOutputChain(chain)
-	name := path.Base(target.RelativePath)
-	info, digest, err := observePublicationCandidate(ctx, parent, name, true)
-	if errors.Is(err, fs.ErrNotExist) && !samePath {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if samePath && matchesPreparedPublicationStamp(info, predecessor.Ownership) && digest == predecessor.Ownership.SHA256 {
-		return false, nil
-	}
-	if !matchesPreparedPublicationStamp(info, identity) || digest != identity.SHA256 {
 		return false, persistence.ErrPublicationAdmissionConflict
 	}
 	releaseWriter, err := executor.acquirePublicationWriter(ctx, attempt, start.Inputs, move)
@@ -68,14 +53,35 @@ func (executor *PublicationExecutor) recoverCurrentPublicationNativeResult(ctx c
 		return false, err
 	}
 	defer releaseWriter()
-	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
+	parent, chain, err := openExistingPublicationParent(ctx, root, target.RelativePath)
+	if errors.Is(err, fs.ErrNotExist) && !samePath {
+		return false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+	}
+	if err != nil {
 		return false, err
 	}
-	if err := verifyPublicationCandidateDigest(ctx, parent, name, info, identity.SHA256); err != nil {
+	defer closeOutputChain(chain)
+	name := path.Base(target.RelativePath)
+	info, digest, err := observeSimplePublicationCandidate(ctx, parent, name)
+	if errors.Is(err, fs.ErrNotExist) && !samePath {
+		return false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+	}
+	if err != nil {
+		return false, err
+	}
+	if samePath && ordinaryFileMatches(info, digest, predecessor.Ownership) {
+		return false, verifyOrdinaryInstallReadback(ctx, outputRoot, target.RelativePath, predecessor.Ownership)
+	}
+	if !ordinaryFileMatches(info, digest, identity) {
+		return false, persistence.ErrPublicationAdmissionConflict
+	}
+	settlementCtx, cancel := ordinaryInstallSettlementContext(ctx)
+	defer cancel()
+	if err := verifyOrdinaryLegacyInstallReadback(settlementCtx, parent, outputRoot, target.RelativePath, identity); err != nil {
 		return false, err
 	}
 	result.RecordedNativeRecovery = true
-	committed, err := executor.repository.CommitPublicationResult(ctx, guard, result)
+	committed, err := executor.repository.CommitPublicationResult(settlementCtx, guard, result)
 	if err != nil || !committed {
 		return false, errors.Join(err, persistence.ErrPublicationAdmissionConflict)
 	}

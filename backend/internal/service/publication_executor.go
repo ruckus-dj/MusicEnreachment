@@ -397,17 +397,22 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		StartCurrentPublicationExecution(context.Context, persistence.PublicationDeliveryGuard, string,
 			persistence.ManualRewriteToolSelector, persistence.CurrentPublicationMoveProjection, persistence.RiverInserter) (*persistence.TrackPublicationAttempt, error)
 	})
-	if currentExecution && attempt.CurrentFirstScope == nil &&
-		(input.ProviderTags != nil || input.AudioUpgrade != nil || input.Audio != nil && attempt.ExpectedGeneration == nil) {
+	if attempt.CurrentFirstScope == nil && (manualRewrite || currentSourceRepublish ||
+		currentExecution && (input.ProviderTags != nil || input.AudioUpgrade != nil || input.Audio != nil && attempt.ExpectedGeneration == nil)) {
 		// The receipt may have been committed by the previous delivery while
 		// this one was waiting for the position or acquiring its claim.
 		attempt, err = executor.repository.ReadPublicationAttempt(ctx, operationID)
 		if err != nil || attempt == nil {
 			return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
 		}
-		if attempt.ExecutionStart != nil && filepath.Clean(outputPath) != attempt.ExecutionStart.OutputRoot {
+		if attempt.ExecutionStart != nil && filepath.Clean(outputPath) != attempt.ExecutionStart.OutputRoot ||
+			attempt.ManualRewriteStart != nil && filepath.Clean(outputPath) != attempt.ManualRewriteStart.OutputRoot {
 			return persistence.ErrPublicationAdmissionConflict
 		}
+	}
+	if attempt.SourceRepublishStart != nil && attempt.SourceRepublishStart.Candidate != nil &&
+		claim != persistence.PublicationDeliverySourceRepublishRecovery {
+		return persistence.ErrOrdinaryPublicationInstallPending
 	}
 	startCurrentExecution := func() (bool, error) {
 		started, err := starter.StartCurrentPublicationExecution(ctx, guard, outputPath, func(installation *persistence.ToolInstallation) ([]persistence.SourceAnalysisToolSelection, error) {
@@ -480,18 +485,20 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		return err
 	}
 	if hasNativeReceipt {
-		recovered, err := executor.recoverCurrentPublicationNativeResult(ctx, attempt, guard, root, matchingMove)
+		recovered, err := executor.recoverCurrentPublicationNativeResult(ctx, attempt, guard, outputPath, root, matchingMove)
 		if err != nil || recovered {
 			return err
 		}
 	}
-	retryMatchingMove := matchingMove != nil && (claim == persistence.PublicationDeliveryInterrupted ||
+	recordedMatchingMove := matchingMove != nil && matchingMove.CandidatePayloadSHA256 != ""
+	retryMatchingMove := matchingMove != nil && (recordedMatchingMove || claim == persistence.PublicationDeliveryInterrupted ||
 		claim == persistence.PublicationDeliveryReprepare || admittedPhase != "queued" ||
 		guard.ApplicationAttempt > 1 || guard.RiverAttempt > 1)
 	retryAudioUpgrade := input.AudioUpgrade != nil && (claim == persistence.PublicationDeliveryReprepare ||
 		admittedPhase != "queued" || guard.ApplicationAttempt > 1 || guard.RiverAttempt > 1)
 	retryManualRewrite := attempt.ManualRewriteStart != nil && attempt.ManualRewriteStart.Candidate != nil
-	projectedExecution := currentExecution && (input.ProviderTags != nil || input.AudioUpgrade != nil || matchingMove != nil)
+	projectedExecution := currentExecution && (input.ProviderTags != nil || input.AudioUpgrade != nil || matchingMove != nil) &&
+		!recordedMatchingMove && !retryManualRewrite
 	if !projectedExecution && (claim == persistence.PublicationDeliverySourceRepublishRecovery || claim == persistence.PublicationDeliveryInterrupted || retryMatchingMove || retryAudioUpgrade || retryManualRewrite) {
 		// Recovery inspects the exact target under its writer keys. Settlement
 		// still validates durable delivery and publication authority.

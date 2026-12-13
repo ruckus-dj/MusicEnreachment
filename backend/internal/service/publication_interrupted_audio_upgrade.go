@@ -10,7 +10,6 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
-	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
@@ -221,8 +220,11 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 			return false, err
 		}
 	}
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	commitCtx, cancel := ordinaryInstallSettlementContext(ctx)
 	defer cancel()
+	if err := verifyOrdinaryLegacyInstallReadback(commitCtx, parent, outputRoot, target.RelativePath, result.InstalledOwnership.Identity); err != nil {
+		return false, err
+	}
 	committed, err := executor.repository.CommitPublicationResult(commitCtx, guard, result)
 	if err != nil || !committed {
 		return false, errors.Join(err, errors.New("recovered audio-upgrade result was not committed"))

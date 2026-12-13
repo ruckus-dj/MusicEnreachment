@@ -13,10 +13,10 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// InstallMatchingRecheckSamePath takes the short native mutation and read-back
-// callback under the same gates and transaction as settlement. Preparation,
-// including all external processes, has already completed. The callback
-// must not read the repository or current settings.
+// InstallMatchingRecheckSamePath is the legacy exact-receipt path. It takes
+// the short native mutation and read-back callback under the same gates and
+// transaction as settlement. The callback must not read the repository or
+// current settings.
 func (repository *SetupManagerRepository) InstallMatchingRecheckSamePath(
 	ctx context.Context, guard PublicationDeliveryGuard, relativePath string,
 	install func() (PublicationResult, error),
@@ -49,6 +49,9 @@ func (repository *SetupManagerRepository) InstallMatchingRecheckSamePath(
 		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
 		if err != nil || member == nil {
 			return errors.Join(ErrPublicationAdmissionConflict, err)
+		}
+		if !validSHA256(matchingRecheckMoveCandidateDigest(attempt, member)) {
+			return ErrPublicationAdmissionConflict
 		}
 		if err := validateMatchingRecheckNamespaceReplacementTx(ctx, tx, attempt, member, relativePath); err != nil {
 			return err

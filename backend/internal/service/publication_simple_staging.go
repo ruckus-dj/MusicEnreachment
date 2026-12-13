@@ -368,7 +368,7 @@ func observeSimplePublicationCandidate(ctx context.Context, dir sourcefs.OutputD
 	if _, ok := fileversion.Observe(before); !ok {
 		return nil, "", errSimplePublicationVersionUnavailable
 	}
-	digest, err := digestRegular(ctx, file)
+	digest, err := digestObservedPublicationFile(ctx, file)
 	if err != nil {
 		return nil, "", err
 	}

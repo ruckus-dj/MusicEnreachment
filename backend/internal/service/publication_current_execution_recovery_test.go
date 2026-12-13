@@ -28,6 +28,7 @@ func TestRecoverCurrentPublicationNativeResultRequiresDistinctRecordedVersion(t 
 		targetBytes         string
 		targetTime          time.Time
 		sameRecordedVersion bool
+		changeRoot          bool
 		wantRecovery        bool
 		wantConflict        bool
 	}{
@@ -35,6 +36,7 @@ func TestRecoverCurrentPublicationNativeResultRequiresDistinctRecordedVersion(t 
 		{name: "exact renamed candidate settles", targetBytes: newBytes, targetTime: newTime, wantRecovery: true},
 		{name: "changed mtime", targetBytes: newBytes, targetTime: oldTime, wantConflict: true},
 		{name: "changed digest", targetBytes: oldBytes, targetTime: newTime, wantConflict: true},
+		{name: "configured root replaced after opening", targetBytes: newBytes, targetTime: newTime, changeRoot: true, wantConflict: true},
 		{
 			name: "same version different bytes cannot settle", targetBytes: newBytes, targetTime: oldTime,
 			sameRecordedVersion: true, wantConflict: true,
@@ -68,6 +70,15 @@ func TestRecoverCurrentPublicationNativeResultRequiresDistinctRecordedVersion(t 
 				t.Fatal(err)
 			}
 			defer func() { _ = root.Close() }()
+			if tt.changeRoot {
+				if err := os.Rename(dir, filepath.Join(t.TempDir(), "old-root")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeOrdinaryVersionTestFile(t, filename, oldBytes, tt.targetTime)
+			}
 
 			identity := func(body string, when time.Time) persistence.PublicationFileIdentity {
 				size, mtime := int64(len(body)), when.UnixMicro()
@@ -79,13 +90,15 @@ func TestRecoverCurrentPublicationNativeResultRequiresDistinctRecordedVersion(t 
 			if tt.sameRecordedVersion {
 				recordedTime = oldTime
 			}
+			recorded := identity(newBytes, recordedTime)
 			attempt := &persistence.TrackPublicationAttempt{
 				NamespaceManifest: []byte(`{"version":1,"nodes":[{"relative_path":"track.flac","canonical_key":"track.flac","node_kind":"file"}]}`),
 				ExecutionStart: &persistence.CurrentPublicationExecutionStart{
 					NativeResult: &persistence.PublicationResult{
-						Observation: persistence.PublicationStageObservation{RelativePath: target},
+						Observation: persistence.PublicationStageObservation{RelativePath: target, PayloadSHA256: recorded.SHA256,
+							Ownership: persistence.ArtifactOwnership{ExpectedSize: recorded.SizeBytes, ExpectedMTime: recorded.MTime}},
 						InstalledOwnership: persistence.PublicationCurrentOwnership{
-							Identity: identity(newBytes, recordedTime),
+							Version: persistence.PublicationCurrentOwnershipVersion, Identity: recorded,
 						},
 					},
 				},
@@ -100,7 +113,7 @@ func TestRecoverCurrentPublicationNativeResultRequiresDistinctRecordedVersion(t 
 			}
 			executor := &PublicationExecutor{repository: repo, coordinator: publication.NewCoordinator()}
 			recovered, err := executor.recoverCurrentPublicationNativeResult(t.Context(), attempt,
-				persistence.PublicationDeliveryGuard{}, root, move)
+				persistence.PublicationDeliveryGuard{}, dir, root, move)
 			if recovered != tt.wantRecovery || (repo.committedResult != nil) != tt.wantRecovery {
 				t.Fatalf("recovered = %v, committed = %v, error = %v; want recovered and committed = %v",
 					recovered, repo.committedResult != nil, err, tt.wantRecovery)

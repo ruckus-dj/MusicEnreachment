@@ -138,12 +138,16 @@ func TestMatchingRecheckSamePathRetirementScopesOverlapPostgreSQL(t *testing.T) 
 	seedMatchingRecheckReceipt(t, moved, movedRecheck, movedOld, movedClaim, false)
 	repository := NewSetupManagerRepository(first.db)
 	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, first.db))
+	// Exercise the legacy exact-receipt settlement and callback lock scopes.
+	// Fresh matching installs use the ordinary Begin/Finish permit instead.
 	if err := repository.RecordMatchingRecheckMoveCandidate(ctx, moved.guard, movedResult.Observation.RelativePath, movedResult.Observation.PayloadSHA256); err != nil {
 		t.Fatal(err)
 	}
 	if committed, err := repository.CommitPublicationResult(ctx, moved.guard, movedResult); err != nil || !committed {
 		t.Fatalf("commit independent different-path result: committed=%v error=%v", committed, err)
 	}
+	seedMatchingRecheckLegacySamePathResult(t, first, firstResult)
+	seedMatchingRecheckLegacySamePathResult(t, second, secondResult)
 	paused, release := coordinationRelease(t)
 	started := make(chan struct{})
 	done := make(chan error, 1)
@@ -226,6 +230,17 @@ func seedMatchingRecheckReceipt(t *testing.T, f publicationExecutionFixture, rec
 	}
 }
 
+func seedMatchingRecheckLegacySamePathResult(t *testing.T, f publicationExecutionFixture, result PublicationResult) {
+	t.Helper()
+	// The scalar matching candidate digest is only valid for a different-path
+	// move. A legacy same-path move instead records the exact native result.
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE track_publication_attempt
+		SET execution_start=jsonb_build_object('version',1,'inputs',frozen_inputs,'native_result',?::jsonb)
+		WHERE operation_id=?`, string(mustPublicationJSON(result)), f.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -236,11 +251,32 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	association := source.TrackSourceID
 	position := old.PositionID
 	repository := NewSetupManagerRepository(f.db)
+	// A changed same-path target cannot settle without a recorded candidate,
+	// even when all other authority and publication observations are valid.
+	digest := sha256.Sum256([]byte("unrelated same-path target"))
+	unrecorded := outcome
+	unrecorded.Observation.PayloadSHA256 = hex.EncodeToString(digest[:])
+	unrecorded.InstalledOwnership.Identity.SHA256 = unrecorded.Observation.PayloadSHA256
+	if committed, err := repository.CommitPublicationResult(ctx, f.guard, unrecorded); committed || !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("unrecorded same-path target settled: committed=%v error=%v", committed, err)
+	}
+	var retained bool
+	if err := f.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE position_id=? AND generation=?)
+		AND NOT EXISTS(SELECT 1 FROM track_publication WHERE position_id=?)`, position, old.Generation,
+		f.guard.ExpectedPositionID).Scan(ctx, &retained); err != nil || !retained {
+		t.Fatalf("unrecorded result changed CURRENT: retained=%v error=%v", retained, err)
+	}
 	calls := 0
 	install := func() (PublicationResult, error) {
 		calls++
 		return outcome, nil
 	}
+	if err := repository.InstallMatchingRecheckSamePath(ctx, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
+		t.Fatalf("unrecorded target reached legacy native callback: calls=%d err=%v", calls, err)
+	}
+	// Preserve legacy exact-receipt coverage for the callback's retirement
+	// fencing. Fresh moves are covered by the ordinary permit tests.
+	seedMatchingRecheckLegacySamePathResult(t, f, outcome)
 	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='manual', policy_version=NULL WHERE id=?`, association).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +415,9 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	seedMatchingRecheckReceipt(t, second, recheck, secondOld, secondClaim, false)
 	repository := NewSetupManagerRepository(first.db)
 	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, first.db))
-	commit := func(f publicationExecutionFixture, result PublicationResult) {
+	// Exercise legacy exact-receipt settlement feeding the batch finalizer;
+	// this is not a fresh native install or a permit admission test.
+	settleLegacy := func(f publicationExecutionFixture, result PublicationResult) {
 		t.Helper()
 		if err := repository.RecordMatchingRecheckMoveCandidate(ctx, f.guard, result.Observation.RelativePath, result.Observation.PayloadSHA256); err != nil {
 			t.Fatal(err)
@@ -388,7 +426,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 			t.Fatalf("commit moved result: %v, %v", committed, err)
 		}
 	}
-	commit(first, firstResult)
+	settleLegacy(first, firstResult)
 	var jobs int
 	countFinalizeJobs := func() int {
 		t.Helper()
@@ -459,7 +497,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		t.Fatalf("failed enqueue did not roll back receipt and job: committed=%v err=%v", receiptCommitted, err)
 	}
 	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, first.db))
-	commit(second, secondResult)
+	settleLegacy(second, secondResult)
 	if countFinalizeJobs() != 1 {
 		t.Fatal("complete receipt set did not enqueue exact finalization")
 	}
@@ -599,7 +637,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		if _, err := repository.PreviewMatchingRecheckAbandonment(ctx, failed.guard.OperationID); !errors.Is(err, ErrPublicationAdmissionConflict) {
 			t.Fatalf("abandonment without a committed replacement: %v", err)
 		}
-		commit(done, doneResult)
+		settleLegacy(done, doneResult)
 		if err := os.Remove(filepath.Join(root, filepath.FromSlash(failedResult.Observation.RelativePath))); err != nil {
 			t.Fatal(err)
 		}

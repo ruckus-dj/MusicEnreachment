@@ -56,7 +56,22 @@ type matchingInstallRecoveryProbe struct {
 
 func (repo *matchingInstallRecoveryProbe) FinishOrdinaryPublicationInstall(ctx context.Context, guard persistence.PublicationDeliveryGuard, token uuid.UUID) (bool, error) {
 	repo.probe()
-	return repo.SetupManagerRepository.FinishOrdinaryPublicationInstall(ctx, guard, token)
+	ok, err := repo.SetupManagerRepository.FinishOrdinaryPublicationInstall(ctx, guard, token)
+	if err != nil || !ok {
+		return ok, err
+	}
+	return false, context.Canceled // committed; result acknowledgement was lost
+}
+
+type matchingInstallAbortAcknowledgementLoss struct {
+	*persistence.SetupManagerRepository
+}
+
+func (repo *matchingInstallAbortAcknowledgementLoss) AbortUnstartedOrdinaryPublicationInstall(ctx context.Context, guard persistence.PublicationDeliveryGuard, token uuid.UUID) error {
+	if err := repo.SetupManagerRepository.AbortUnstartedOrdinaryPublicationInstall(ctx, guard, token); err != nil {
+		return err
+	}
+	return context.Canceled // committed; abort acknowledgement was lost
 }
 
 func TestMatchingRecheckNativeInstallAndRecoveryPostgreSQL(t *testing.T) {
@@ -244,8 +259,8 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 					unlock()
 				}
 			}
+			var permit *persistence.OrdinaryPublicationInstallReceipt
 			if samePath {
-				var permit *persistence.OrdinaryPublicationInstallReceipt
 				executor.repository = &matchingInstallAdmissionProbe{
 					SetupManagerRepository: manager,
 					interrupt:              true,
@@ -277,7 +292,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, original) {
 					t.Fatalf("interrupted delivery changed predecessor: %v", err)
 				}
-				executor.repository = manager
+				executor.repository = &matchingInstallAbortAcknowledgementLoss{manager}
 				delivery++
 				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
 				if legacyAmbiguousPermit {
@@ -290,13 +305,36 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				}
 				delivery++
 			}
+			exec(`CREATE FUNCTION reject_matching_permit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected matching admission rollback'; END $$`)
+			exec(`CREATE TRIGGER reject_matching_permit BEFORE INSERT ON publication_ordinary_install_permit FOR EACH ROW EXECUTE FUNCTION reject_matching_permit()`)
+			exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+			executor.repository = manager
+			if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallNotAdmitted) {
+				t.Fatalf("permit rollback did not reject permission: %v", err)
+			}
+			rolledBack, err := manager.ReadPublicationAttempt(ctx, operationID)
+			if err != nil || rolledBack == nil || rolledBack.ExecutionStart == nil || rolledBack.ExecutionStart.NativeResult != nil {
+				t.Fatalf("rolled-back permit manufactured a legacy native candidate: %+v, %v", rolledBack, err)
+			}
+			if samePath {
+				if got, err := os.ReadFile(destination); err != nil || !bytes.Equal(got, original) {
+					t.Fatalf("rolled-back permit changed the predecessor: %v", err)
+				}
+			} else if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rolled-back permit exposed the destination: %v", err)
+			}
+			exec(`DROP TRIGGER reject_matching_permit ON publication_ordinary_install_permit`)
+			delivery++
 			exec(`CREATE FUNCTION reject_matching_install() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected matching settlement failure'; END $$`)
 			exec(`CREATE TRIGGER reject_matching_install BEFORE INSERT ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_matching_install()`)
 			exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
 			executor.repository = &matchingInstallAdmissionProbe{
 				SetupManagerRepository: manager,
-				probe: func(*persistence.OrdinaryPublicationInstallReceipt) {
+				probe: func(admitted *persistence.OrdinaryPublicationInstallReceipt) {
 					assertWriterKeys(executor.coordinator)
+					if permit != nil && (admitted.Token == permit.Token || admitted.StagingName == permit.StagingName) {
+						t.Error("fresh admission reused the unstarted permit or its workspace")
+					}
 				},
 			}
 			if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); err == nil || !strings.Contains(err.Error(), "injected matching settlement failure") {

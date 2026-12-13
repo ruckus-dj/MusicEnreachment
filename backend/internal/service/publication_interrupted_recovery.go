@@ -13,7 +13,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
@@ -36,6 +35,13 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 	root sourcefs.OutputDirectory,
 	commands *simplePublicationTrackingRunner,
 ) (recovered bool, resultErr error) {
+	recorded := attempt != nil && attempt.ManualRewriteStart != nil && attempt.ManualRewriteStart.Candidate != nil
+	provenUnused := false
+	defer func() {
+		if recorded && !recovered && !provenUnused && resultErr == nil {
+			resultErr = persistence.ErrOrdinaryPublicationInstallPending
+		}
+	}()
 	manualLyricsRewrite := input.ManualLyrics != nil && input.Rewrite != nil &&
 		(input.Rewrite.AudioFacts.Container == publication.AudioContainerFLAC && input.Rewrite.AudioFacts.Codec == "flac" ||
 			input.Rewrite.AudioFacts.Container == publication.AudioContainerMKA && input.Rewrite.AudioFacts.Codec == "mp3") &&
@@ -59,7 +65,7 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 			// New deliveries without a recorded candidate could not have renamed.
 			return false, nil
 		}
-		if sameRecordedPublicationVersion(*start.Candidate, input.Rewrite.Ownership) {
+		if !validOrdinaryRecoveryIdentity(*start.Candidate) || sameRecordedPublicationVersion(*start.Candidate, input.Rewrite.Ownership) {
 			return false, persistence.ErrPublicationAdmissionConflict
 		}
 	}
@@ -148,6 +154,10 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 			// A crash before rename leaves the original intact. A different
 			// file does not grant permission to refresh or adopt anything.
 			if samePublicationFileIdentity(observed, input.Rewrite.Ownership) {
+				if err := verifyOrdinaryInstallReadback(ctx, outputRoot, target.RelativePath, input.Rewrite.Ownership); err != nil {
+					return false, err
+				}
+				provenUnused = true
 				return false, nil
 			}
 			return false, persistence.ErrPublicationAdmissionConflict
@@ -330,8 +340,11 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 			Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest}},
 		CoverEmbedding: coverEmbedding, InitialLyrics: initialLyrics,
 	}
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	commitCtx, cancel := ordinaryInstallSettlementContext(ctx)
 	defer cancel()
+	if err := verifyOrdinaryLegacyInstallReadback(commitCtx, parent, outputRoot, target.RelativePath, result.InstalledOwnership.Identity); err != nil {
+		return false, err
+	}
 	committed, err := executor.repository.CommitPublicationResult(commitCtx, guard, result)
 	if err != nil || !committed {
 		return false, errors.Join(err, errors.New("recovered tag-rewrite result was not committed"))
@@ -492,7 +505,17 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 	root sourcefs.OutputDirectory,
 	commands *simplePublicationTrackingRunner,
 	move *persistence.MatchingRecheckPublicationMoveInput,
-) (bool, error) {
+) (recovered bool, resultErr error) {
+	recorded := move != nil && move.CandidatePayloadSHA256 != ""
+	if recorded && !validOrdinaryRecoveryDigest(move.CandidatePayloadSHA256) {
+		return false, persistence.ErrOrdinaryPublicationInstallPending
+	}
+	provenUnused := false
+	defer func() {
+		if recorded && !recovered && !provenUnused && resultErr == nil {
+			resultErr = persistence.ErrOrdinaryPublicationInstallPending
+		}
+	}()
 	if input.Version != persistence.PublicationInputsVersion || input.IntentKind != "audio" || input.Audio == nil ||
 		input.Rewrite != nil || input.AudioUpgrade != nil || input.ManualLyrics != nil || input.ManualCover != nil ||
 		input.AutomaticLyricsRetry != nil || input.ProviderTags != nil || attempt.ExpectedGeneration != nil {
@@ -501,19 +524,30 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 	if move != nil && !move.SamePath && move.CandidatePayloadSHA256 == "" {
 		return false, nil
 	}
-	cover, found, err := executor.repository.PublicationAttemptCoverInputForDelivery(ctx, guard)
-	if err != nil {
-		return false, fmt.Errorf("read interrupted publication cover receipt: %w", err)
-	}
-	if !found || cover.State != "absent" && cover.State != "value" {
-		return false, nil
-	}
 	target, nodes, err := publicationTarget(attempt.NamespaceManifest)
 	if err != nil {
 		return false, err
 	}
 	if !publicationTargetIsExactlyReserved(target, nodes) {
 		return false, errors.New("interrupted publication target is not exactly reserved by its frozen namespace")
+	}
+	if move != nil && move.SamePath && !recorded {
+		// With atomic admission, no candidate marker means no authority to
+		// adopt this target. Only the exact approved predecessor permits retry.
+		if target.RelativePath != move.Current.RelativePath {
+			return false, persistence.ErrOrdinaryPublicationInstallPending
+		}
+		if err := verifyOrdinaryInstallReadback(ctx, outputRoot, target.RelativePath, move.Current.Ownership); err != nil {
+			return false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+		}
+		return false, nil
+	}
+	cover, found, err := executor.repository.PublicationAttemptCoverInputForDelivery(ctx, guard)
+	if err != nil {
+		return false, fmt.Errorf("read interrupted publication cover receipt: %w", err)
+	}
+	if !found || cover.State != "absent" && cover.State != "value" {
+		return false, nil
 	}
 	parent, chain, err := openExistingPublicationParent(ctx, root, target.RelativePath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -560,9 +594,16 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 		switch {
 		case move.SamePath && digest == move.Current.Ownership.SHA256:
 			// Unchanged predecessor bytes are not proof of a replacement.
+			if digest == move.CandidatePayloadSHA256 || !ordinaryFileMatches(before, digest, move.Current.Ownership) {
+				return false, persistence.ErrOrdinaryPublicationInstallPending
+			}
+			if err := verifyOrdinaryInstallReadback(ctx, outputRoot, target.RelativePath, move.Current.Ownership); err != nil {
+				return false, err
+			}
+			provenUnused = true
 			return false, nil
-		case move.CandidatePayloadSHA256 != "" && digest != move.CandidatePayloadSHA256:
-			return false, nil
+		case digest != move.CandidatePayloadSHA256:
+			return false, persistence.ErrOrdinaryPublicationInstallPending
 		}
 	}
 
@@ -737,8 +778,11 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 			Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest}},
 		CoverEmbedding: coverEmbedding,
 	}
-	commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	commitCtx, cancelCommit := ordinaryInstallSettlementContext(ctx)
 	defer cancelCommit()
+	if err := verifyOrdinaryLegacyInstallReadback(commitCtx, parent, outputRoot, target.RelativePath, result.InstalledOwnership.Identity); err != nil {
+		return false, err
+	}
 	committed, err := executor.repository.CommitPublicationResult(commitCtx, guard, result)
 	if err != nil || !committed {
 		return false, errors.Join(err, errors.New("recovered publication result was not committed"))
@@ -782,13 +826,17 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 		return false, false, errors.New("source-republish recovery target is not exactly reserved by its frozen namespace")
 	}
 	start := attempt.SourceRepublishStart
-	if start != nil && start.Candidate != nil && target.RelativePath == current.RelativePath &&
-		sameRecordedPublicationVersion(*start.Candidate, current.Ownership) {
+	recorded := start != nil && start.Candidate != nil
+	if recorded && (!validOrdinaryRecoveryIdentity(*start.Candidate) || target.RelativePath == current.RelativePath &&
+		sameRecordedPublicationVersion(*start.Candidate, current.Ownership)) {
 		return false, false, persistence.ErrPublicationAdmissionConflict
 	}
 	parent, chain, err := openExistingPublicationParent(ctx, root, target.RelativePath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			if recorded {
+				return false, false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+			}
 			resumed, resumeErr := executor.resumeMissingSourceRepublishPreparation(ctx, guard)
 			if resumeErr != nil || !resumed {
 				return false, false, errors.Join(resumeErr, errors.New("missing source-republish target parent did not authorize preparation"))
@@ -806,6 +854,9 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	file, err := mutation.OpenExistingRegular(ctx, name)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			if recorded {
+				return false, false, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+			}
 			resumed, resumeErr := executor.resumeMissingSourceRepublishPreparation(ctx, guard)
 			if resumeErr != nil || !resumed {
 				return false, false, errors.Join(resumeErr, errors.New("missing source-republish target did not authorize preparation"))
@@ -877,12 +928,15 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 		return false, true, nil
 	}
 	var exactRecordedCandidate bool
-	if start != nil && start.Candidate != nil {
+	if recorded {
 		exactRecordedCandidate = samePublicationFileIdentity(observedIdentity, *start.Candidate)
 	}
 	if target.RelativePath == current.RelativePath && digest == current.Ownership.SHA256 &&
 		(!exactRecordedCandidate || samePublicationFileIdentity(observedIdentity, current.Ownership)) {
 		if !samePublicationFileIdentity(observedIdentity, current.Ownership) {
+			if recorded {
+				return false, false, persistence.ErrOrdinaryPublicationInstallPending
+			}
 			if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before, digest); err != nil {
 				return false, false, err
 			}
@@ -1063,8 +1117,11 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 			return false, false, err
 		}
 	}
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	commitCtx, cancel := ordinaryInstallSettlementContext(ctx)
 	defer cancel()
+	if err := verifyOrdinaryLegacyInstallReadback(commitCtx, parent, outputRoot, target.RelativePath, result.InstalledOwnership.Identity); err != nil {
+		return false, false, err
+	}
 	committed, err := executor.repository.CommitPublicationResult(commitCtx, guard, result)
 	if err != nil || !committed {
 		return false, false, errors.Join(err, errors.New("recovered source-republish result was not committed"))

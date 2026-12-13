@@ -787,6 +787,10 @@ func TestPublicationPreparedCandidateRenameBeforeCommitSettlesMatchingTuplePostg
 		if err != nil || !bytes.Equal(installed, candidateBytes) {
 			t.Fatalf("installed target after aborted settlement = %d bytes, %v", len(installed), err)
 		}
+		installedInfo, err := os.Stat(installedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
 		fixture.assertNoCurrent(t)
 		attempt = fixture.readAttempt(t)
 		if attempt == nil || attempt.PreparedCandidate == nil {
@@ -855,6 +859,47 @@ func TestPublicationPreparedCandidateRenameBeforeCommitSettlesMatchingTuplePostg
 		recovered, err := os.ReadFile(installedPath)
 		if err != nil || !bytes.Equal(recovered, candidateBytes) {
 			t.Fatalf("recovered installed bytes = %d, %v; want %d", len(recovered), err, len(candidateBytes))
+		}
+		recoveredInfo, err := os.Stat(installedPath)
+		if err != nil || !os.SameFile(installedInfo, recoveredInfo) {
+			t.Fatalf("prepared recovery replaced the already-installed file: %v", err)
+		}
+	})
+}
+
+func TestPublicationPreparedCandidatePreservesMovedTargetWithoutPermitPostgreSQL(t *testing.T) {
+	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
+		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatal(err)
+		}
+		encoded := runner.encodeCalls()
+		attempt := fixture.readAttempt(t)
+		candidate := fixture.candidatePath(t, attempt)
+		before, err := os.Stat(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(fixture.output, filepath.FromSlash(fixture.target))
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(candidate, target); err != nil {
+			t.Fatal(err)
+		}
+		job := fixture.startInstall(t, 1)
+		if err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 1); !errors.Is(err, persistence.ErrPreparedPublicationInstallPending) {
+			t.Fatalf("unpermitted moved target = %v; want unresolved installation", err)
+		}
+		fixture.assertNoCurrent(t)
+		after, err := os.Stat(target)
+		if err != nil || !samePublicationCandidateMeasurement(before, after) {
+			t.Fatalf("unpermitted target was replaced: %v", err)
+		}
+		if live := fixture.readAttempt(t); live == nil || live.PreparedCandidate == nil || runner.encodeCalls() != encoded {
+			t.Fatal("unpermitted recovery consumed the receipt or re-encoded")
 		}
 	})
 }
@@ -1038,14 +1083,29 @@ func TestRetryFirstPublicationRestoresMissingInstallerAfterRename(t *testing.T) 
 			t.Fatal(err)
 		}
 		attempt := fixture.readAttempt(t)
-		target := filepath.Join(fixture.output, filepath.FromSlash(fixture.target))
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(fixture.candidatePath(t, attempt), target); err != nil {
-			t.Fatal(err)
-		}
 		oldJob := fixture.startInstall(t, 1)
+		if _, err := fixture.db.ExecContext(fixture.ctx, `
+			CREATE FUNCTION reject_lost_installer_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'injected lost installer settlement failure'; END $$;
+			CREATE TRIGGER reject_lost_installer_settlement BEFORE INSERT ON track_publication
+			FOR EACH ROW EXECUTE FUNCTION reject_lost_installer_settlement()
+		`); err != nil {
+			t.Fatal(err)
+		}
+		installErr := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, oldJob, 1)
+		if installErr == nil || !strings.Contains(installErr.Error(), "injected lost installer settlement failure") {
+			t.Fatalf("interrupted install = %v, want an admitted rename followed by failed settlement", installErr)
+		}
+		if _, err := fixture.db.ExecContext(fixture.ctx, `
+			DROP TRIGGER reject_lost_installer_settlement ON track_publication;
+			DROP FUNCTION reject_lost_installer_settlement()
+		`); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(fixture.output, filepath.FromSlash(fixture.target))
+		if _, err := os.Stat(target); err != nil {
+			t.Fatalf("admitted rename did not leave the target: %v", err)
+		}
 		if _, err := fixture.db.ExecContext(fixture.ctx, `DELETE FROM river_job WHERE id=?`, oldJob); err != nil {
 			t.Fatal(err)
 		}

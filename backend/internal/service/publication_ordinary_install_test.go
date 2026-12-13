@@ -13,6 +13,84 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+func TestBeginOrdinaryInstallNeverAuthorizesRediscoveredPermit(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		beginErr   error
+		persisted  bool
+		wantRetain bool
+		wantPermit bool
+	}{
+		{name: "fresh acknowledged permit", persisted: true, wantRetain: true, wantPermit: true},
+		{name: "commit with lost acknowledgement", beginErr: context.Canceled, persisted: true, wantRetain: true},
+		{name: "uncertain rollback is not a negative acknowledgement", beginErr: context.Canceled, wantRetain: true},
+		{name: "definite rollback is safe to clean", beginErr: persistence.ErrOrdinaryPublicationInstallNotAdmitted},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			receipt := persistence.OrdinaryPublicationInstallReceipt{StagingName: uuid.NewString()}
+			token := uuid.New()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			repo := &ordinaryVersionTestInstaller{}
+			repo.begin = func(candidate persistence.OrdinaryPublicationInstallReceipt) (*persistence.OrdinaryPublicationInstallReceipt, error) {
+				candidate.Token = token
+				if tt.persisted {
+					repo.pending = &candidate
+				}
+				if tt.beginErr != nil {
+					cancel()
+					return nil, tt.beginErr
+				}
+				return &candidate, nil
+			}
+			permit, retain, err := beginOrdinaryInstall(ctx, repo, persistence.PublicationDeliveryGuard{}, persistence.PublicationInputs{}, receipt)
+			if (permit != nil) != tt.wantPermit || retain != tt.wantRetain || (err == nil) != tt.wantPermit {
+				t.Fatalf("admission = %#v, retain=%v, err=%v", permit, retain, err)
+			}
+			if repo.reads != 0 && !repo.readBounded || repo.reads != 1 && tt.beginErr != nil {
+				t.Fatalf("admission readback = %d reads, bounded and uncanceled: %v", repo.reads, repo.readBounded)
+			}
+			if permit != nil && permit.Token != token {
+				t.Fatalf("admission returned token %s, want %s", permit.Token, token)
+			}
+		})
+	}
+}
+
+func TestOrdinarySettlementRequiresExactDurableOutcomeAfterLostAcknowledgement(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name  string
+		want  persistence.OrdinaryPublicationInstallState
+		state persistence.OrdinaryPublicationInstallState
+	}{
+		{name: "finish committed", want: persistence.OrdinaryPublicationInstallFinished, state: persistence.OrdinaryPublicationInstallFinished},
+		{name: "finish rolled back", want: persistence.OrdinaryPublicationInstallFinished, state: persistence.OrdinaryPublicationInstallPending},
+		{name: "unknown finish", want: persistence.OrdinaryPublicationInstallFinished},
+		{name: "abort committed", want: persistence.OrdinaryPublicationInstallAborted, state: persistence.OrdinaryPublicationInstallAborted},
+		{name: "abort rolled back", want: persistence.OrdinaryPublicationInstallAborted, state: persistence.OrdinaryPublicationInstallPending},
+		{name: "missing or unrelated receipt is not an abort", want: persistence.OrdinaryPublicationInstallAborted},
+		{name: "finish is not an abort", want: persistence.OrdinaryPublicationInstallAborted, state: persistence.OrdinaryPublicationInstallFinished},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			repo := &ordinaryVersionTestInstaller{writeErr: context.Canceled, state: tt.state}
+			receipt := &persistence.OrdinaryPublicationInstallReceipt{Token: uuid.New()}
+			guard := persistence.PublicationDeliveryGuard{OrdinaryInstallLeaseToken: receipt.Token}
+			err := settleOrdinaryInstall(ctx, repo, guard, receipt, tt.want)
+			if tt.state == tt.want && err != nil || tt.state != tt.want && !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
+				t.Fatalf("settlement = %v, want state %q, read %q", err, tt.want, tt.state)
+			}
+			if repo.reads != 1 || !repo.readBounded || repo.finished != (tt.want == persistence.OrdinaryPublicationInstallFinished) ||
+				repo.aborted != (tt.want == persistence.OrdinaryPublicationInstallAborted) {
+				t.Fatalf("unexpected settlement call/readback: %+v", repo)
+			}
+		})
+	}
+}
+
 func TestRecoverOrdinaryInstallRequiresDistinctSamePathVersions(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -209,6 +287,78 @@ func TestRecoverOrdinaryInstallRequiresExactRootAndPermit(t *testing.T) {
 	assertOrdinaryVersionTestBytes(t, private, "candidate")
 }
 
+func TestRecoverOrdinaryInstallReadsConfiguredRootAfterNativeMove(t *testing.T) {
+	t.Parallel()
+	output, _, work := makeSimpleStagingTestWork(t)
+	ctx := t.Context()
+	name := filepath.Base(simpleStagingTestTarget)
+	writeOrdinaryVersionTestFile(t, filepath.Join(work.absolute, name), "candidate", time.Unix(1_750_000_000, 0))
+	info, digest, err := observeSimplePublicationCandidate(ctx, work.dir, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := makeOrdinaryInstallReceipt(ctx, work, persistence.PublicationResult{
+		Observation: persistence.PublicationStageObservation{RelativePath: simpleStagingTestTarget},
+		InstalledOwnership: persistence.PublicationCurrentOwnership{
+			Identity: ordinaryFileMeasurement(simpleStagingTestTarget, info, digest).Identity,
+		},
+	}, nil, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := work.parent.(sourcefs.OutputMutation).RenameNoReplace(ctx, work.dir, name, work.parent, name); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the configured tree while preserving the original native
+	// handles. The new tree deliberately has the same file version.
+	oldRoot := filepath.Join(t.TempDir(), "old-root")
+	if err := os.Rename(output, oldRoot); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(output, filepath.FromSlash(simpleStagingTestTarget))
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeOrdinaryVersionTestFile(t, target, "different", info.ModTime())
+	receipt.Token = uuid.New()
+	guard := persistence.PublicationDeliveryGuard{OrdinaryInstallLeaseToken: receipt.Token}
+	repo := &ordinaryVersionTestInstaller{}
+	if settled, err := recoverOrdinaryInstall(ctx, repo, guard, work, &receipt); settled || !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) ||
+		repo.finished || repo.aborted {
+		t.Fatalf("configured-root mismatch was settled: settled=%v, err=%v, repo=%+v", settled, err, repo)
+	}
+	assertOrdinaryVersionTestBytes(t, filepath.Join(oldRoot, filepath.FromSlash(simpleStagingTestTarget)), "candidate")
+	assertOrdinaryVersionTestBytes(t, target, "different")
+}
+
+func TestFinishVerifiedOrdinaryInstallContinuesAfterNativeCancellation(t *testing.T) {
+	t.Parallel()
+	_, _, work := makeSimpleStagingTestWork(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	name := filepath.Base(simpleStagingTestTarget)
+	writeOrdinaryVersionTestFile(t, filepath.Join(work.absolute, name), "candidate", time.Unix(1_750_000_000, 0))
+	info, digest, err := observeSimplePublicationCandidate(ctx, work.dir, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := persistence.OrdinaryPublicationInstallReceipt{Token: uuid.New(), Result: persistence.PublicationResult{
+		Observation: persistence.PublicationStageObservation{RelativePath: simpleStagingTestTarget},
+		InstalledOwnership: persistence.PublicationCurrentOwnership{
+			Identity: ordinaryFileMeasurement(simpleStagingTestTarget, info, digest).Identity,
+		},
+	}}
+	if err := work.parent.(sourcefs.OutputMutation).RenameNoReplace(ctx, work.dir, name, work.parent, name); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	repo := &ordinaryVersionTestInstaller{}
+	guard := persistence.PublicationDeliveryGuard{OrdinaryInstallLeaseToken: receipt.Token}
+	if err := finishVerifiedOrdinaryInstall(ctx, repo, guard, work, &receipt); err != nil || !repo.finished || repo.aborted || !repo.finishBounded {
+		t.Fatalf("post-rename cancellation prevented bounded settlement: err=%v, repo=%+v", err, repo)
+	}
+}
+
 func writeOrdinaryVersionTestFile(t *testing.T, path, content string, stamp time.Time) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -228,16 +378,51 @@ func assertOrdinaryVersionTestBytes(t *testing.T, path, want string) {
 }
 
 type ordinaryVersionTestInstaller struct {
-	durableOrdinaryPublicationInstaller
 	finished, aborted bool
+	begin             func(persistence.OrdinaryPublicationInstallReceipt) (*persistence.OrdinaryPublicationInstallReceipt, error)
+	pending           *persistence.OrdinaryPublicationInstallReceipt
+	writeErr          error
+	state             persistence.OrdinaryPublicationInstallState
+	reads             int
+	readBounded       bool
+	finishBounded     bool
 }
 
-func (i *ordinaryVersionTestInstaller) FinishOrdinaryPublicationInstall(context.Context, persistence.PublicationDeliveryGuard, uuid.UUID) (bool, error) {
+func (i *ordinaryVersionTestInstaller) BeginOrdinaryPublicationInstall(_ context.Context, _ persistence.PublicationDeliveryGuard, _ persistence.PublicationInputs,
+	receipt persistence.OrdinaryPublicationInstallReceipt,
+) (*persistence.OrdinaryPublicationInstallReceipt, error) {
+	return i.begin(receipt)
+}
+
+func (i *ordinaryVersionTestInstaller) PendingOrdinaryPublicationInstall(ctx context.Context, _ persistence.PublicationDeliveryGuard) (*persistence.OrdinaryPublicationInstallReceipt, error) {
+	i.recordRead(ctx)
+	return i.pending, nil
+}
+
+func (i *ordinaryVersionTestInstaller) ReadOrdinaryPublicationInstallState(ctx context.Context, _ persistence.PublicationDeliveryGuard,
+	_ persistence.OrdinaryPublicationInstallReceipt,
+) (persistence.OrdinaryPublicationInstallState, error) {
+	i.recordRead(ctx)
+	return i.state, nil
+}
+
+func (i *ordinaryVersionTestInstaller) recordRead(ctx context.Context) {
+	i.reads++
+	i.readBounded = activeOrdinaryTestDeadline(ctx)
+}
+
+func (i *ordinaryVersionTestInstaller) FinishOrdinaryPublicationInstall(ctx context.Context, _ persistence.PublicationDeliveryGuard, _ uuid.UUID) (bool, error) {
 	i.finished = true
-	return true, nil
+	i.finishBounded = activeOrdinaryTestDeadline(ctx)
+	return i.writeErr == nil, i.writeErr
 }
 
 func (i *ordinaryVersionTestInstaller) AbortUnstartedOrdinaryPublicationInstall(context.Context, persistence.PublicationDeliveryGuard, uuid.UUID) error {
 	i.aborted = true
-	return nil
+	return i.writeErr
+}
+
+func activeOrdinaryTestDeadline(ctx context.Context) bool {
+	deadline, bounded := ctx.Deadline()
+	return bounded && time.Until(deadline) <= 5*time.Second && ctx.Err() == nil
 }

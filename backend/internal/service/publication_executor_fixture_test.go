@@ -183,6 +183,14 @@ func (repository *scriptedPublicationExecutorRepository) AbortUnstartedOrdinaryP
 	repository.pendingOrdinary = nil
 	return nil
 }
+func (repository *scriptedPublicationExecutorRepository) ReadOrdinaryPublicationInstallState(_ context.Context, _ persistence.PublicationDeliveryGuard,
+	receipt persistence.OrdinaryPublicationInstallReceipt,
+) (persistence.OrdinaryPublicationInstallState, error) {
+	if repository.pendingOrdinary != nil && persistence.SameOrdinaryPublicationInstallReceipt(*repository.pendingOrdinary, receipt) {
+		return persistence.OrdinaryPublicationInstallPending, nil
+	}
+	return persistence.OrdinaryPublicationInstallUnknown, nil
+}
 func (repository *scriptedPublicationExecutorRepository) PublicationToolsForDelivery(ctx context.Context, guard persistence.PublicationDeliveryGuard) ([]persistence.SourceAnalysisToolSelection, *persistence.ToolInstallation, string, bool, error) {
 	repository.record(guard)
 	if repository.publicationToolsForDelivery == nil {
