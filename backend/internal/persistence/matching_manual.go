@@ -256,7 +256,7 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 			ProviderID: providerID, ProviderReleaseID: providerReleaseID, Epoch: outputEpoch, Sources: result.ConfirmedSources,
 		})
 	})
-	return result, err
+	return result, matchingWriteConflict(err)
 }
 
 type manualMatchingTxState struct {

@@ -52,48 +52,14 @@ func lockMusicBrainzGraphKeysMode(ctx context.Context, tx bun.Tx, providerID uui
 	return nil
 }
 
-// The provider parent locks exclude new binding FKs; the binding row locks
-// also exclude deletes and updates away from the locked parent. Acquire both
-// before any binding read, in separate statements to observe prior commits.
+// The graph keys protect source evidence and the application alias graph.
+// Canonical eligibility of binding and alias writes is enforced by the DB.
 func lockMusicBrainzBindingScope(ctx context.Context, tx bun.Tx, providerID uuid.UUID, kind, oldMBID, targetMBID string) error {
-	entity, binding, _, providerColumn, _, ok := manualEntityTables(kind)
-	if kind == "release" {
-		entity, binding, providerColumn, ok = "provider_release", "provider_local_release", "provider_release_id", true
-	}
-	if !ok {
+	if kind != "artist" && kind != "recording" && kind != "release" {
 		return errors.New("unsupported MusicBrainz graph kind")
 	}
-	if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, false,
-		musicBrainzGraphKey(kind, oldMBID), musicBrainzGraphKey(kind, targetMBID)); err != nil {
-		return err
-	}
-	var entityIDs []uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM `+entity+` WHERE provider_id=? AND provider_key IN (?,?)
-		ORDER BY id FOR UPDATE NOWAIT`, providerID, oldMBID, targetMBID).Scan(ctx, &entityIDs); err != nil {
-		return fmt.Errorf("lock MusicBrainz binding parents: %w", err)
-	}
-	if len(entityIDs) > 0 {
-		if _, err := tx.ExecContext(ctx, `SELECT `+providerColumn+` FROM `+binding+` WHERE provider_id=? AND `+providerColumn+` IN (?)
-			ORDER BY `+providerColumn+` FOR UPDATE NOWAIT`, providerID, bun.List(entityIDs)); err != nil {
-			return fmt.Errorf("lock MusicBrainz binding rows: %w", err)
-		}
-	}
-	if kind != "release" || len(entityIDs) == 0 {
-		return nil
-	}
-	var trackIDs []uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM provider_release_track WHERE provider_id=? AND release_id IN (?)
-		ORDER BY id FOR UPDATE NOWAIT`, providerID, bun.List(entityIDs)).Scan(ctx, &trackIDs); err != nil {
-		return fmt.Errorf("lock MusicBrainz track binding parents: %w", err)
-	}
-	if len(trackIDs) == 0 {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT provider_track_id FROM provider_local_track WHERE provider_id=? AND provider_track_id IN (?)
-		ORDER BY provider_track_id FOR UPDATE NOWAIT`, providerID, bun.List(trackIDs)); err != nil {
-		return fmt.Errorf("lock MusicBrainz track binding rows: %w", err)
-	}
-	return nil
+	return lockMusicBrainzGraphKeys(ctx, tx, providerID, false,
+		musicBrainzGraphKey(kind, oldMBID), musicBrainzGraphKey(kind, targetMBID))
 }
 
 // Lock every touched graph identity before locking or modifying response and

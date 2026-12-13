@@ -13,9 +13,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
-func TestMusicBrainzBindingScopeExcludesOnlyAffectedIdentities(t *testing.T) {
+func TestMusicBrainzGraphScopeExcludesOnlyOverlappingGraphWriters(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
@@ -80,8 +81,107 @@ func TestMusicBrainzBindingScopeExcludesOnlyAffectedIdentities(t *testing.T) {
 	if _, err := writer.ExecContext(ctx, `DELETE FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`, provider, unrelated); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writer.ExecContext(ctx, bind, provider, target, local); !errors.As(err, &pgerr) || pgerr.Code != "55P03" {
-		t.Fatalf("phantom destination binding error = %v, want lock_not_available", err)
+	if _, err := writer.ExecContext(ctx, bind, provider, target, local); err != nil {
+		t.Fatalf("eligible binding was blocked by the application graph scope: %v", err)
+	}
+}
+
+func TestMatchingBindingCannotReviveConcurrentManualRetirement(t *testing.T) {
+	db := testpostgres.OpenMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	provider, old, target, incumbent, provisional := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for _, step := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, []any{provider}},
+		{`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Old'),(?,?,?,'Target')`,
+			[]any{old, provider, uuid.NewString(), target, provider, uuid.NewString()}},
+		{`INSERT INTO local_artist(id,name) VALUES (?,'Incumbent')`, []any{incumbent}},
+		{`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`,
+			[]any{provider, old, incumbent}},
+	} {
+		if _, err := db.ExecContext(ctx, step.query, step.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rematch, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rematch.Rollback() }()
+	var pid int
+	if err := rematch.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &pid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rematch.ExecContext(ctx, `UPDATE provider_local_artist SET provider_artist_id=?
+		WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`, target, provider, old, incumbent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rematch.ExecContext(ctx, `INSERT INTO musicbrainz_manual_entity_receipt
+		(preview_digest,provider_id,entity_kind,old_provider_entity_id,intent)
+		VALUES (repeat('a',64),?,'artist',?,'{}')`, provider, old); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			resolved, err := resolveMatchingAlias(ctx, tx, provider, old, "artist")
+			if err != nil {
+				return fmt.Errorf("resolve before retirement commits: %w", err)
+			}
+			if resolved != old {
+				return fmt.Errorf("resolved to %s, want pre-retirement identity %s", resolved, old)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO local_artist(id,name) VALUES (?,'Provisional')`, provisional); err != nil {
+				return err
+			}
+			return insertMatchingBinding(ctx, tx, "artist", provider, resolved, provisional, "manual", nil)
+		})
+	}()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var blocked bool
+		if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname=current_database() AND strpos(query,'INSERT INTO provider_local_artist') > 0
+				AND ?=ANY(pg_blocking_pids(pid)))`, pid).Scan(ctx, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("matching insert did not wait for rematch: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	if err := rematch.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("stale matching insert = %v, want matching conflict", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	var oldBound, targetBound, provisionalExists bool
+	if err := db.NewRaw(`SELECT
+		EXISTS (SELECT 1 FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?),
+		EXISTS (SELECT 1 FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?),
+		EXISTS (SELECT 1 FROM local_artist WHERE id=?)`,
+		provider, old, provider, target, incumbent, provisional).Scan(ctx, &oldBound, &targetBound, &provisionalExists); err != nil {
+		t.Fatal(err)
+	}
+	if oldBound || !targetBound || provisionalExists {
+		t.Fatalf("after rollback: old bound=%t, target bound=%t, provisional artist=%t", oldBound, targetBound, provisionalExists)
 	}
 }
 

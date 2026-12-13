@@ -149,6 +149,11 @@ func (repository *SetupManagerRepository) materializeCurrentArtistOperationTx(ct
 	candidates := NewIncomingMatchCandidateRepository(repository.db).WithRiverInserter(repository.riverInserter)
 	err = candidates.applyArtistCurrentEvaluationTx(ctx, tx, header)
 	outcome := "applied"
+	if isMatchingWriteContention(err) {
+		// Abort and retry the entire delivery, not just its savepoint. A
+		// deadlock or serialization failure does not invalidate the decision.
+		return "", err
+	}
 	if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) {
 		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT current_artist_apply_materialization`); err != nil {
 			return "", fmt.Errorf("rollback conflicted current artist apply: %w", err)

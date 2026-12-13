@@ -241,6 +241,9 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 		return enqueueLibraryReleaseArtworkTx(ctx, tx, repository.artistPhotoJobs, id)
 	})
 	if err != nil {
+		if errors.Is(err, ErrIncomingMatchConflict) || libraryReleaseCreateUsesProviderRecording(request) && isMatchingWriteContention(err) {
+			err = errors.Join(ErrLibraryReleaseCreateProviderConflict, err)
+		}
 		return LibraryReleaseCreateResult{}, fmt.Errorf("create standalone release: %w", err)
 	}
 	return result, nil

@@ -86,7 +86,7 @@ func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, provid
 			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES (?,?,?::jsonb)`, localArtistID, canonicalName, string(metadata)).Exec(ctx); err != nil {
 				return fmt.Errorf("manual matching: create frozen artist: %w", err)
 			}
-			if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES (?,?,?,'manual',NULL)`, providerID, providerArtistID, localArtistID).Exec(ctx); err != nil {
+			if err := insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, localArtistID, "manual", nil); err != nil {
 				return fmt.Errorf("manual matching: map frozen artist: %w", err)
 			}
 			bindings.add("artist", providerID, localArtistID, providerArtistID)

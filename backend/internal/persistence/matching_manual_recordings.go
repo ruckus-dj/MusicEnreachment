@@ -197,7 +197,7 @@ func readManualEditionMissingRecordings(ctx context.Context, tx bun.Tx, groupID 
 	if !allowed {
 		return source, nil, ErrIncomingMatchConflict
 	}
-	if err := checkCurrentMatchingRelease(ctx, tx, source.ProviderID, releaseID, lock); err != nil {
+	if err := checkCurrentMatchingRelease(ctx, tx, source.ProviderID, releaseID); err != nil {
 		return source, nil, err
 	}
 	var releases []MatchingRelease

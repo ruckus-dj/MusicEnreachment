@@ -2,7 +2,6 @@ package persistence
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -31,7 +30,7 @@ func moveMusicBrainzRecordingBinding(ctx context.Context, tx bun.Tx, merge music
 		return "", fmt.Errorf("check moved MusicBrainz recording binding: %w", err)
 	}
 	if n != 1 {
-		return "", errors.New("musicbrainz recording binding changed during merge")
+		return "", fmt.Errorf("musicbrainz recording binding changed during merge: %w", errMusicBrainzMergeStale)
 	}
 	return "", nil
 }

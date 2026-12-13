@@ -204,6 +204,9 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 	if errors.Is(err, ErrIncomingMatchConflict) {
 		return result, ErrMatchingLocalConflict
 	}
+	if isMatchingWriteContention(err) {
+		return result, errors.Join(ErrMatchingLocalConflict, err)
+	}
 	return result, err
 }
 
@@ -594,7 +597,7 @@ func ensureMatchingLocalRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	} else if _, err := tx.NewRaw(`INSERT INTO local_recording(id,title,metadata) VALUES(?,?,jsonb_build_object('duration_ms',?))`, localID, title, *durationMS).Exec(ctx); err != nil {
 		return uuid.Nil, false, err
 	}
-	if _, err := tx.NewRaw(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES(?,?,?,?,?)`, providerID, providerRecordingID, localID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, localID, authority.method, authority.policyVersion); err != nil {
 		return uuid.Nil, false, err
 	}
 	authority.bindings.add("recording", providerID, localID, providerRecordingID)
@@ -632,7 +635,7 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES(?,?,?::jsonb)`, artistID, name, string(metadata)).Exec(ctx); err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES(?,?,?,?,?)`, credit.ProviderID, credit.ProviderArtistID, artistID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
+			if err := insertMatchingBinding(ctx, tx, "artist", credit.ProviderID, credit.ProviderArtistID, artistID, authority.method, authority.policyVersion); err != nil {
 				return err
 			}
 			authority.bindings.add("artist", credit.ProviderID, artistID, credit.ProviderArtistID)

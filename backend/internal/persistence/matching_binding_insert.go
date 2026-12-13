@@ -1,0 +1,120 @@
+package persistence
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/uptrace/bun"
+)
+
+func isMatchingWriteContention(err error) bool {
+	switch deliverydiagnostic.SQLStateOf(err) {
+	case "40P01", "40001":
+		return true
+	default:
+		return false
+	}
+}
+
+// Synchronous callers can retry a rolled-back confirmation. Deliveries
+// instead pass the original database error to their existing retry path.
+func matchingWriteConflict(err error) error {
+	if isMatchingWriteContention(err) {
+		return errors.Join(ErrIncomingMatchConflict, err)
+	}
+	return err
+}
+
+func isMusicBrainzEligibilityViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		return false
+	}
+	switch pgErr.ConstraintName {
+	case "musicbrainz_artist_binding_eligible_fk", "musicbrainz_recording_binding_eligible_fk",
+		"musicbrainz_release_binding_eligible_fk", "musicbrainz_track_binding_eligible_fk",
+		"musicbrainz_alias_old_retired_fk", "musicbrainz_alias_target_eligible_fk",
+		"musicbrainz_retired_identity_alias_fk":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMusicBrainzBindingKeyConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		return false
+	}
+	switch pgErr.ConstraintName {
+	case "provider_local_artist_pkey", "provider_local_recording_pkey", "provider_local_release_pkey", "provider_local_track_pkey":
+		return true
+	default:
+		return false
+	}
+}
+
+// insertMatchingBinding only creates bindings inferred from matching evidence.
+// Explicit rematch moves are separate: they can intentionally revive an
+// identity retired by a manual receipt, but not an accepted alias.
+func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, providerID, entityID, localID uuid.UUID, method string, policy any) error {
+	var providerColumn, retired string
+	var retiredArgs []any
+	switch kind {
+	case "artist", "recording":
+		providerColumn = "provider_" + kind + "_id"
+		retired = `SELECT 1 FROM musicbrainz_manual_entity_receipt
+			WHERE provider_id=? AND entity_kind=? AND old_provider_entity_id=?`
+		retiredArgs = []any{providerID, kind, entityID}
+	case "release", "track":
+		providerColumn = "provider_" + kind + "_id"
+		// Track eligibility against manual retirement follows its release.
+		// A live release opened by explicit rebind can accept track mappings.
+		retired = `SELECT 1 FROM musicbrainz_manual_release_receipt receipt
+			JOIN provider_release previous ON previous.provider_id=receipt.provider_id
+				AND previous.provider_key=receipt.retired_mbid::text
+			WHERE previous.provider_id=?`
+		retiredArgs = []any{providerID, entityID}
+		if kind == "release" {
+			retired += ` AND previous.id=?`
+		} else {
+			retired += ` AND EXISTS (SELECT 1 FROM provider_release_track track
+				WHERE track.provider_id=previous.provider_id AND track.release_id=previous.id AND track.id=?)
+				AND NOT EXISTS (SELECT 1 FROM provider_local_release live
+					WHERE live.provider_id=previous.provider_id AND live.provider_release_id=previous.id)`
+		}
+	default:
+		return ErrIncomingMatchConflict
+	}
+
+	args := append([]any{providerID, entityID, localID, method, policy}, retiredArgs...)
+	result, err := tx.ExecContext(ctx, `INSERT INTO provider_local_`+kind+`(provider_id,`+providerColumn+`,local_`+kind+`_id,method,policy_version)
+		SELECT ?::uuid,?::uuid,?::uuid,?,?::text WHERE NOT EXISTS (`+retired+`)
+		ON CONFLICT (provider_id,`+providerColumn+`) DO NOTHING`, args...)
+	if isMusicBrainzEligibilityViolation(err) {
+		return errors.Join(ErrIncomingMatchConflict, err)
+	}
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(err, ErrIncomingMatchConflict)
+	}
+
+	// A concurrent explicit rematch can vacate the conflicting key while
+	// the INSERT waits on uniqueness. Read the receipt with a new snapshot,
+	// not one where the old binding was still present. The write rolls back
+	// if it would otherwise resurrect an identity retired by that rematch.
+	var isRetired bool
+	if err := tx.NewRaw(`SELECT EXISTS (`+retired+`)`, retiredArgs...).Scan(ctx, &isRetired); err != nil {
+		return fmt.Errorf("check manual retirement after inserting matching binding: %w", err)
+	}
+	if isRetired {
+		return ErrIncomingMatchConflict
+	}
+	return nil
+}

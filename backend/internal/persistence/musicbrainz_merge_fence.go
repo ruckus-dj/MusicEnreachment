@@ -12,7 +12,8 @@ import (
 
 func musicBrainzMergeLockError(err error) error {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01") {
+	if isMusicBrainzEligibilityViolation(err) || isMusicBrainzBindingKeyConflict(err) || isMatchingWriteContention(err) ||
+		errors.As(err, &pgErr) && pgErr.Code == "55P03" {
 		return fmt.Errorf("%w: %w", errMusicBrainzMergeStale, err)
 	}
 	return err
@@ -26,24 +27,6 @@ func musicBrainzMergeLockError(err error) error {
 // Retained generic attempts do not require these locks. Local recheck holds
 // and catalog edge writers still use the corresponding rows to coordinate.
 func lockMusicBrainzMergePublicationScope(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) error {
-	// Flattening an inbound alias must not wait on a release proof or a
-	// provider refresh already holding the edge. The terminal graph keys
-	// prevent other merges from adding an inbound alias while we discover it.
-	var predecessors []string
-	if err := tx.NewRaw(`SELECT old_mbid::text FROM musicbrainz_accepted_alias
-		WHERE provider_id=? AND entity_kind=? AND target_mbid IN (?::uuid,?::uuid)
-		ORDER BY old_mbid FOR UPDATE NOWAIT`, merge.ProviderID, merge.Kind, merge.OldMBID, merge.TargetMBID).Scan(ctx, &predecessors); err != nil {
-		return fmt.Errorf("fence inbound MusicBrainz aliases: %w", err)
-	}
-	// Flattening writes every predecessor's graph edge, even if it has no
-	// registry row yet. Do not wait on these secondary keys.
-	keys := make([]string, 0, len(predecessors))
-	for _, predecessor := range predecessors {
-		keys = append(keys, musicBrainzGraphKey(merge.Kind, predecessor))
-	}
-	if err := lockMusicBrainzGraphKeysMode(ctx, tx, merge.ProviderID, false, true, keys); err != nil {
-		return err
-	}
 	var boundTracks []uuid.UUID
 	var err error
 	if merge.Kind == "artist" {

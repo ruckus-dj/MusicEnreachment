@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
@@ -40,8 +42,6 @@ func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'target')`, targetID, source.ProviderID, target)
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'old')`, oldID, source.ProviderID, old)
 	exec(`INSERT INTO local_artist(id,name) VALUES (?, 'old')`, movedOwner)
-	exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-		VALUES (?, ?, ?, 'manual')`, source.ProviderID, oldID, movedOwner)
 	exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,raw_source,authority,complete,fetch_order,content_revision,last_successful_check_at)
 		VALUES (?,?,'artist',?,'target',jsonb_build_object('id',?::text),3,true,1,1,now())`, source.ID, source.ProviderID, target, target)
 	exec(`INSERT INTO provider_response_cache(provider_source_id,provider_id,cache_key,payload,fetched_at,generation,fetch_order,accepted_generation,accepted_payload_sha256,accepted_configuration_identity)
@@ -88,6 +88,40 @@ func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
 		}
 		exec(`DELETE FROM musicbrainz_manual_entity_receipt WHERE preview_digest=repeat('a',64)`)
 	}
+	// Insert on another connection after the merge observed the old binding absent.
+	inserted := false
+	conflict, err := repo.acceptMusicBrainzMerge(ctx, input, func(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (string, error) {
+		if merge.OldOwnerID != uuid.Nil {
+			return "", fmt.Errorf("expected absent old owner, got %s", merge.OldOwnerID)
+		}
+		insertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(insertCtx, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
+			VALUES (?, ?, ?, 'manual')`, source.ProviderID, oldID, movedOwner); err != nil {
+			return "", fmt.Errorf("insert concurrent old binding: %w", err)
+		}
+		inserted = true
+		return moveMusicBrainzArtistBinding(ctx, tx, merge)
+	})
+	if !inserted || conflict != "" || !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("late binding: inserted=%v conflict=%q err=%v", inserted, conflict, err)
+	}
+	var oldOwnerAfter uuid.UUID
+	if err := db.NewRaw(`SELECT local_artist_id FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`,
+		source.ProviderID, oldID).Scan(ctx, &oldOwnerAfter); err != nil || oldOwnerAfter != movedOwner {
+		t.Fatalf("late binding did not survive: owner=%v err=%v", oldOwnerAfter, err)
+	}
+	var aliases, targetBindings, pendingIssues int
+	if err := db.NewRaw(`SELECT
+		(SELECT count(*) FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind='artist' AND old_mbid=?),
+		(SELECT count(*) FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?),
+		(SELECT count(*) FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND configuration_identity=? AND entity_kind='artist'
+			AND mbid=? AND status='replacement_pending' AND replacement_mbid=? AND fetch_order=?
+			AND merge_conflict_reason IS NULL)`,
+		source.ProviderID, old, source.ProviderID, targetID, source.ID, source.ConfigurationIdentity, old, target, input.IssueFetchOrder).
+		Scan(ctx, &aliases, &targetBindings, &pendingIssues); err != nil || aliases != 0 || targetBindings != 0 || pendingIssues != 1 {
+		t.Fatalf("late binding left partial work: aliases=%d target bindings=%d pending issues=%d err=%v", aliases, targetBindings, pendingIssues, err)
+	}
 	// The historical provider-wide artist-tag advisory fence is retired. Hold
 	// its exact shared resource to prove it can no longer block an artist
 	// merge or its replay.
@@ -130,7 +164,7 @@ func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
 		VALUES (?, ?, ?, 'manual')`, source.ProviderID, otherID, oldOwner)
 	input.OldMBID, input.IssueFetchOrder = other, pending(other)
 	refreshTargetEvidence()
-	conflict, err := repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding)
+	conflict, err = repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding)
 	if err != nil || conflict != "distinct_local_artist_owners" {
 		t.Fatalf("distinct owners: conflict=%q err=%v", conflict, err)
 	}

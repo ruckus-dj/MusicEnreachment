@@ -219,6 +219,8 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	// Both target evidence and local compatibility now require following the
 	// accepted recording alias rather than matching raw keys.
 	targetRecordingKey := graph.Recordings[0].ProviderKey
+	// A real merge moves the binding before retiring the old key.
+	exec(`UPDATE provider_local_recording SET provider_recording_id=? WHERE provider_id=? AND local_recording_id=?`, graph.Recordings[0].ID, provider.ID, recording)
 	exec(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
 		VALUES (?,'recording',?,?::uuid,?::uuid,?,?,1)`, provider.ID, otherKey, targetRecordingKey, targetRecordingKey, source.ID, source.ConfigurationIdentity)

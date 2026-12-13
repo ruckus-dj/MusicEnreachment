@@ -130,8 +130,8 @@ func TestReadMetadataDisplayProviderGenreScopesPostgreSQL(t *testing.T) {
 		t.Fatalf("position scope leaked other provider links: %+v %+v", positionDisplay.ProviderReleaseLinks, positionDisplay.ProviderRecordingLinks)
 	}
 
-	// The registry retains the original recording while the source edge and
-	// release evidence describe the accepted replacement.
+	// The local binding retains its canonical recording while the source edge
+	// and release evidence describe an older provider alias.
 	replacementKey := "ffffffff-ffff-4fff-8fff-ffffffffffff"
 	replacementID := uuid.New()
 	if _, err := fixture.f.db.ExecContext(ctx, `INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Replacement')`,
@@ -156,7 +156,7 @@ func TestReadMetadataDisplayProviderGenreScopesPostgreSQL(t *testing.T) {
 	}
 	if _, err := fixture.f.db.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'recording',?,?,?,?,?,1)`, fixture.source.ProviderID, recordingKey, replacementKey, replacementKey, fixture.source.ID, pendingGraphTestIdentity); err != nil {
+		VALUES (?,'recording',?,?,?,?,?,1)`, fixture.source.ProviderID, replacementKey, recordingKey, recordingKey, fixture.source.ID, pendingGraphTestIdentity); err != nil {
 		t.Fatal(err)
 	}
 	aliased, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopePosition, fixture.release, fixture.position)

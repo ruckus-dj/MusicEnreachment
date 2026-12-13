@@ -30,7 +30,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyCurrentMatchingEvaluati
 	if groupID == uuid.Nil || expectedEvaluationRevision == "" {
 		return fmt.Errorf("apply matching evaluation: group and evaluation revision are required")
 	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		// Publication reconciliation intents are written by this transaction, so
 		// the output admission gate precedes every domain lock.
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -41,6 +41,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyCurrentMatchingEvaluati
 		}
 		return repository.applyCurrentMatchingEvaluationTx(ctx, tx, groupID, expectedEvaluationRevision)
 	})
+	return matchingWriteConflict(err)
 }
 
 // A split mutates the shared grouping projection. Decide its lock strength
@@ -753,6 +754,20 @@ type materializationAuthority struct {
 	// taking ownership. This does not relax the track_source authority check.
 	reuseManualLocalCatalog bool
 	bindings                matchingBindingChanges
+	// Current manual matching must materialize the canonical recording IDs
+	// included in the confirmed digest, not a subsequently redirected alias.
+	recordingAliases map[uuid.UUID]uuid.UUID
+}
+
+func (authority materializationAuthority) resolveRecording(ctx context.Context, tx bun.Tx, providerID, id uuid.UUID) (uuid.UUID, error) {
+	resolved, err := resolveMatchingAlias(ctx, tx, providerID, id, "recording")
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if authority.recordingAliases != nil && authority.recordingAliases[id] != resolved {
+		return uuid.Nil, ErrIncomingMatchConflict
+	}
+	return resolved, nil
 }
 
 // resolveMatchingAlias redirects shared identities without changing frozen evidence.
@@ -768,82 +783,45 @@ func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UU
 	default:
 		return uuid.Nil, ErrIncomingMatchConflict
 	}
-	if err := lockMatchingBindingParent(ctx, tx, entityTable, providerID, id); err != nil {
-		return uuid.Nil, err
-	}
-	// A terminal merge can flatten an inbound alias without locking that
-	// alias's old entity. Freeze the existing edge before resolving the FK.
-	if _, err := tx.ExecContext(ctx, `SELECT a.old_mbid FROM musicbrainz_accepted_alias a
-		JOIN `+entityTable+` old ON old.provider_id=a.provider_id AND lower(old.provider_key)=a.old_mbid::text
-		WHERE old.provider_id=? AND old.id=? AND a.entity_kind=? FOR SHARE OF a NOWAIT`, providerID, id, kind); err != nil {
-		return uuid.Nil, fmt.Errorf("lock matching %s alias: %w", kind, err)
-	}
 	// A user's rematch retires the old binding, not the provider identity.
 	// Never recreate it from a frozen release edge or treat it as an alias.
-	var hasAlias, retired bool
-	var target uuid.NullUUID
-	err := tx.NewRaw(`SELECT a.old_mbid IS NOT NULL,target.id,EXISTS (
-			SELECT 1 FROM musicbrainz_manual_entity_receipt receipt
-			WHERE receipt.provider_id=old.provider_id AND receipt.entity_kind=? AND receipt.old_provider_entity_id=old.id
-			AND NOT EXISTS (SELECT 1 FROM `+bindingTable+` live WHERE live.provider_id=old.provider_id AND live.`+bindingColumn+`=old.id)
-		) FROM `+entityTable+` old
+	var hasAlias, oldRetired, targetRetired bool
+	var target, oldOwner, targetOwner uuid.NullUUID
+	err := tx.NewRaw(`SELECT a.old_mbid IS NOT NULL,target.id,ob.`+localColumn+`,tb.`+localColumn+`,
+		ob.`+localColumn+` IS NULL AND EXISTS (SELECT 1 FROM musicbrainz_manual_entity_receipt receipt
+			WHERE receipt.provider_id=old.provider_id AND receipt.entity_kind=? AND receipt.old_provider_entity_id=old.id),
+		tb.`+localColumn+` IS NULL AND EXISTS (SELECT 1 FROM musicbrainz_manual_entity_receipt receipt
+			WHERE receipt.provider_id=target.provider_id AND receipt.entity_kind=? AND receipt.old_provider_entity_id=target.id)
+		FROM `+entityTable+` old
 		LEFT JOIN musicbrainz_accepted_alias a ON a.provider_id=old.provider_id AND a.entity_kind=? AND a.old_mbid::text=lower(old.provider_key)
 		LEFT JOIN `+entityTable+` target ON target.provider_id=old.provider_id AND target.provider_key=a.target_mbid::text
-		WHERE old.provider_id=? AND old.id=?`, kind, kind, providerID, id).Scan(ctx, &hasAlias, &target, &retired)
+		LEFT JOIN `+bindingTable+` ob ON ob.provider_id=old.provider_id AND ob.`+bindingColumn+`=old.id
+		LEFT JOIN `+bindingTable+` tb ON tb.provider_id=target.provider_id AND tb.`+bindingColumn+`=target.id
+		WHERE old.provider_id=? AND old.id=?`, kind, kind, kind, providerID, id).
+		Scan(ctx, &hasAlias, &target, &oldOwner, &targetOwner, &oldRetired, &targetRetired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return id, nil
 	}
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("resolve matching %s alias: %w", kind, err)
 	}
-	if retired {
+	if oldRetired {
 		return uuid.Nil, ErrIncomingMatchConflict
 	}
 	if !hasAlias {
 		return id, nil
 	}
-	if !target.Valid {
-		return uuid.Nil, ErrIncomingMatchConflict
-	}
-	if err := lockMatchingBindingParent(ctx, tx, entityTable, providerID, target.UUID); err != nil {
-		return uuid.Nil, err
-	}
-	var oldOwner, targetOwner uuid.NullUUID
-	err = tx.NewRaw(`SELECT
-		(SELECT `+localColumn+` FROM `+bindingTable+` WHERE provider_id=? AND `+bindingColumn+`=?),
-		(SELECT `+localColumn+` FROM `+bindingTable+` WHERE provider_id=? AND `+bindingColumn+`=?),
-		EXISTS (SELECT 1 FROM musicbrainz_manual_entity_receipt WHERE provider_id=? AND entity_kind=? AND old_provider_entity_id=?)`,
-		providerID, id, providerID, target.UUID, providerID, kind, target.UUID).Scan(ctx, &oldOwner, &targetOwner, &retired)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("check matching %s alias ownership: %w", kind, err)
-	}
-	if retired && !targetOwner.Valid || oldOwner.Valid && (!targetOwner.Valid || oldOwner.UUID != targetOwner.UUID) {
+	if !target.Valid || targetRetired || oldOwner.Valid && (!targetOwner.Valid || oldOwner.UUID != targetOwner.UUID) {
 		return uuid.Nil, ErrIncomingMatchConflict
 	}
 	return target.UUID, nil
 }
 
-// Matching takes the binding FK lock before checking rebind/retirement state,
-// not after inserting a new child into the binding's unique index. NOWAIT
-// keeps this safe for layouts that materialize parents in layout order.
-// table is selected from fixed SQL identifiers by the callers.
-func lockMatchingBindingParent(ctx context.Context, tx bun.Tx, table string, providerID, id uuid.UUID) error {
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM `+table+` WHERE provider_id=? AND id=? FOR KEY SHARE NOWAIT`, providerID, id); err != nil {
-		return fmt.Errorf("lock matching binding parent: %w", err)
-	}
-	return nil
-}
-
 func requireCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, releaseID uuid.UUID) error {
-	return checkCurrentMatchingRelease(ctx, tx, providerID, releaseID, true)
+	return checkCurrentMatchingRelease(ctx, tx, providerID, releaseID)
 }
 
-func checkCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, releaseID uuid.UUID, lock bool) error {
-	if lock {
-		if err := lockMatchingBindingParent(ctx, tx, "provider_release", providerID, releaseID); err != nil {
-			return err
-		}
-	}
+func checkCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, releaseID uuid.UUID) error {
 	var old bool
 	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_release r
 		JOIN musicbrainz_accepted_alias a ON a.provider_id=r.provider_id AND a.entity_kind='release' AND a.old_mbid::text=lower(r.provider_key)
@@ -859,7 +837,7 @@ func checkCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, rel
 
 func requireCurrentMatchingTrack(ctx context.Context, tx bun.Tx, providerID, trackID uuid.UUID) error {
 	var releaseID uuid.UUID
-	err := tx.NewRaw(`SELECT release_id FROM provider_release_track WHERE provider_id=? AND id=? FOR KEY SHARE NOWAIT`, providerID, trackID).Scan(ctx, &releaseID)
+	err := tx.NewRaw(`SELECT release_id FROM provider_release_track WHERE provider_id=? AND id=?`, providerID, trackID).Scan(ctx, &releaseID)
 	if err != nil {
 		return fmt.Errorf("resolve matching track release: %w", err)
 	}
@@ -896,7 +874,7 @@ func ensureLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerRele
 	if _, err := tx.NewRaw(`INSERT INTO local_release(id,title) VALUES (?,?)`, localID, title).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: create local release: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method,policy_version) VALUES (?,?,?,?,?)`, providerID, providerReleaseID, localID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "release", providerID, providerReleaseID, localID, authority.method, authority.policyVersion); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: map provider release: %w", err)
 	}
 	authority.bindings.add("release", providerID, localID, providerReleaseID)
@@ -1028,7 +1006,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 		return uuid.Nil, uuid.Nil, false, false, err
 	}
 	var err error
-	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
+	providerRecordingID, err = authority.resolveRecording(ctx, tx, providerID, providerRecordingID)
 	if err != nil {
 		return uuid.Nil, uuid.Nil, false, false, err
 	}
@@ -1064,7 +1042,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 		if _, err := tx.NewRaw(`INSERT INTO local_recording(id,title) VALUES (?,?)`, recordingID, recordingTitle).Exec(ctx); err != nil {
 			return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: create local recording: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,?,?)`, providerID, providerRecordingID, recordingID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
+		if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, recordingID, authority.method, authority.policyVersion); err != nil {
 			return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: map provider recording: %w", err)
 		}
 		authority.bindings.add("recording", providerID, recordingID, providerRecordingID)
@@ -1080,7 +1058,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 	if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,?)`, localID, trackTitle).Exec(ctx); err != nil {
 		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: create local track: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,?,?)`, providerID, providerTrackID, localID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "track", providerID, providerTrackID, localID, authority.method, authority.policyVersion); err != nil {
 		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: map provider track: %w", err)
 	}
 	authority.bindings.add("track", providerID, localID, providerTrackID)
@@ -1121,7 +1099,7 @@ func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,?)`, localID, title).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: create local track: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,?,?)`, providerID, providerTrackID, localID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "track", providerID, providerTrackID, localID, authority.method, authority.policyVersion); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: map provider track: %w", err)
 	}
 	authority.bindings.add("track", providerID, localID, providerTrackID)
@@ -1490,7 +1468,7 @@ func materializeMatchingArtistCredits(ctx context.Context, tx bun.Tx, providerID
 			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES (?,?,?::jsonb)`, artistID, acceptedName, string(provenance)).Exec(ctx); err != nil {
 				return fmt.Errorf("apply matching evaluation: create local artist: %w", err)
 			}
-			if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES (?,?,?,?,?)`, providerID, providerArtistID, artistID, mappingMethod, optionalPolicy(policy, manual)).Exec(ctx); err != nil {
+			if err := insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, artistID, mappingMethod, optionalPolicy(policy, manual)); err != nil {
 				return fmt.Errorf("apply matching evaluation: map provider artist: %w", err)
 			}
 			bindings.add("artist", providerID, artistID, providerArtistID)
@@ -1596,7 +1574,7 @@ func settleMatchingApplyOperation(operation *Operation, outcome string) {
 
 func ensureMatchingManualLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title string, authority materializationAuthority, lockedParents ...map[uuid.UUID]struct{}) (uuid.UUID, bool, error) {
 	var err error
-	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
+	providerRecordingID, err = authority.resolveRecording(ctx, tx, providerID, providerRecordingID)
 	if err != nil {
 		return uuid.Nil, false, err
 	}
@@ -1620,7 +1598,7 @@ func ensureMatchingManualLocalRecording(ctx context.Context, tx bun.Tx, provider
 	if _, err := tx.NewRaw(`INSERT INTO local_recording(id,title) VALUES (?,?)`, localID, title).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: create local recording: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,'manual',NULL)`, providerID, providerRecordingID, localID).Exec(ctx); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, localID, "manual", nil); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: map provider recording: %w", err)
 	}
 	authority.bindings.add("recording", providerID, localID, providerRecordingID)
@@ -1631,8 +1609,7 @@ func ensureMatchingManualLocalRecording(ctx context.Context, tx bun.Tx, provider
 }
 
 // ensureAutomaticLocalRecording keeps the provider recording's title separate
-// from any release-track title override. The caller holds the stable provider
-// recording row lock before entering this helper.
+// from any release-track title override.
 func ensureAutomaticLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title, policy string, bindings matchingBindingChanges) (uuid.UUID, bool, error) {
 	var err error
 	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
@@ -1656,7 +1633,7 @@ func ensureAutomaticLocalRecording(ctx context.Context, tx bun.Tx, providerID, p
 	if _, err := tx.NewRaw(`INSERT INTO local_recording(id,title) VALUES (?,?)`, localID, title).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching operation: create local recording: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,?,?)`, providerID, providerRecordingID, localID, "automatic", policy).Exec(ctx); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, localID, "automatic", policy); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching operation: map provider recording: %w", err)
 	}
 	bindings.add("recording", providerID, localID, providerRecordingID)
@@ -1743,7 +1720,7 @@ func materializeProjectedMatchingCredits(ctx context.Context, tx bun.Tx, sourceI
 			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES (?,?,?::jsonb)`, artistID, name, string(provenance)).Exec(ctx); err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, providerID, providerArtistID, artistID, policy).Exec(ctx); err != nil {
+			if err := insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, artistID, "automatic", policy); err != nil {
 				return err
 			}
 			bindings.add("artist", providerID, artistID, providerArtistID)

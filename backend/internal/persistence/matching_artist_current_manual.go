@@ -15,9 +15,10 @@ import (
 )
 
 type manualCurrentArtistPlan struct {
-	source      ProviderSource
-	release     FrozenSelectedRelease
-	assignments []manualCurrentArtistAssignment
+	source           ProviderSource
+	release          FrozenSelectedRelease
+	assignments      []manualCurrentArtistAssignment
+	recordingAliases map[uuid.UUID]uuid.UUID
 }
 
 var ErrMatchingManualSelectedEditionNotReady = errors.New("load the selected edition's recording data before previewing again")
@@ -103,6 +104,7 @@ func previewManualCurrentArtistTx(ctx context.Context, tx bun.Tx, state manualMa
 	}
 	result.LocalReleaseID = writable.ReleaseID
 	result.PreviewDigest, err = manualCurrentArtistDigest(result, plan, writable, input.AuthorityMode, input.AuthorityRevision)
+	plan.recordingAliases = writable.recordingAliases
 	state.header, state.currentArtist = header, &plan
 	return result, state, err
 }
@@ -186,9 +188,10 @@ func buildManualCurrentArtistPlan(header IncomingMatchEvaluationHeader, input Cu
 func compareMatchingUUIDs(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) }
 
 type manualCurrentArtistOutput struct {
-	ReleaseID  uuid.UUID
-	State      manualCurrentState
-	Recordings []manualCurrentArtistRecording
+	ReleaseID        uuid.UUID
+	State            manualCurrentState
+	Recordings       []manualCurrentArtistRecording
+	recordingAliases map[uuid.UUID]uuid.UUID
 }
 
 type manualCurrentArtistRecording struct {
@@ -198,7 +201,7 @@ type manualCurrentArtistRecording struct {
 }
 
 func readCurrentArtistManualOutput(ctx context.Context, tx bun.Tx, plan manualCurrentArtistPlan) (manualCurrentArtistOutput, error) {
-	var output manualCurrentArtistOutput
+	output := manualCurrentArtistOutput{recordingAliases: make(map[uuid.UUID]uuid.UUID)}
 	positions := make([]manualProposalPosition, 0, len(plan.assignments))
 	tracks := make(map[uuid.UUID]bool)
 	owners := make(map[uuid.UUID]uuid.UUID)
@@ -243,6 +246,10 @@ func readCurrentArtistManualOutput(ctx context.Context, tx bun.Tx, plan manualCu
 		if err != nil {
 			return output, err
 		}
+		if previous, ok := output.recordingAliases[assignment.recordingID]; ok && previous != recordingID {
+			return output, ErrIncomingMatchConflict
+		}
+		output.recordingAliases[assignment.recordingID] = recordingID
 		recording := manualCurrentArtistRecording{ProviderID: recordingID}
 		if err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`,
 			plan.source.ProviderID, recordingID).Scan(ctx, &recording.LocalID, &recording.Method); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -305,6 +312,7 @@ func manualCurrentArtistDigest(preview MatchingManualPreview, plan manualCurrent
 
 func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualCurrentArtistPlan, preview MatchingManualPreview, touched *[]uuid.UUID, confirmed *[]manualConfirmedLink, authority materializationAuthority) error {
 	providerID, sourceID := plan.source.ProviderID, plan.source.ID
+	authority.recordingAliases = plan.recordingAliases
 	revision := preview.PreviewDigest
 	writeTitle := func(table string, id uuid.UUID, key string, provenance *FrozenFieldSource) error {
 		field, kind := "title", ""

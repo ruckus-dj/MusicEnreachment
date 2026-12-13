@@ -51,8 +51,10 @@ func TestMatchingAcceptedAliases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner, other := uuid.New(), uuid.New()
+	owner, _, _ := seedEligibilityCatalog(t, db, ctx)
 	rollback := errors.New("rollback fixture")
+	_, err = db.ExecContext(ctx, `INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider, old, owner)
+	requireAliasEligibilityError(t, err, "musicbrainz_recording_binding_eligible_fk")
 	err = run(func(ctx context.Context, tx bun.Tx) error {
 		execTx := func(query string, args ...any) {
 			t.Helper()
@@ -60,17 +62,7 @@ func TestMatchingAcceptedAliases(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		execTx(`INSERT INTO local_recording(id,title) VALUES (?,'owner'),(?,'other')`, owner, other)
-		execTx(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider, old, owner)
-		if _, err := resolveMatchingAlias(ctx, tx, provider, old, "recording"); !errors.Is(err, ErrIncomingMatchConflict) {
-			t.Fatalf("old owner without target must conflict: %v", err)
-		}
-		execTx(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider, target, other)
-		if _, err := resolveMatchingAlias(ctx, tx, provider, old, "recording"); !errors.Is(err, ErrIncomingMatchConflict) {
-			t.Fatalf("contradictory owners must conflict: %v", err)
-		}
-		execTx(`DELETE FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=?`, provider, old)
-		execTx(`UPDATE provider_local_recording SET local_recording_id=? WHERE provider_id=? AND provider_recording_id=?`, owner, provider, target)
+		execTx(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider, target, owner)
 		got, created, err := ensureMatchingLocalRecording(ctx, tx, provider, old, "old", nil, materializationAuthority{method: "manual"})
 		if err != nil || created || got != owner {
 			t.Fatalf("reuse terminal binding: %s %v %v", got, created, err)

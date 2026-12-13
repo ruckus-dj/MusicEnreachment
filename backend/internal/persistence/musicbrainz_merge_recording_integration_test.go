@@ -106,6 +106,9 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		if err := lockMusicBrainzBindingScope(ctx, tx, provider.ID, merge.Kind, merge.OldMBID, merge.TargetMBID); err != nil {
 			return err
 		}
+		if _, err := readMusicBrainzMergePredecessors(ctx, tx, merge); err != nil {
+			return err
+		}
 		return lockMusicBrainzMergePublicationScope(ctx, tx, merge)
 	}
 	holder, err := db.BeginTx(ctx, nil)

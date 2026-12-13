@@ -86,7 +86,7 @@ func moveMusicBrainzReleaseBinding(ctx context.Context, tx bun.Tx, merge musicBr
 		return "", fmt.Errorf("check moved MusicBrainz release binding: %w", err)
 	}
 	if n != 1 {
-		return "", errors.New("musicbrainz release binding changed during merge")
+		return "", fmt.Errorf("musicbrainz release binding changed during merge: %w", errMusicBrainzMergeStale)
 	}
 	return "", nil
 }

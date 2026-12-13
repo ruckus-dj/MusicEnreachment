@@ -254,7 +254,7 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 	if err != nil {
 		return fmt.Errorf("encode musicbrainz manual release rematch intent: %w", err)
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		replayed, err := readMusicBrainzManualReleaseReplay(ctx, tx, requestID, previewDigest, intent)
 		if err != nil || replayed {
 			return err
@@ -303,6 +303,10 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 		}
 		return notifyMusicBrainzLookupIssueChange(ctx, tx, input.Source.ProviderID, "release", input.TargetMBID.String())
 	})
+	if isMusicBrainzEligibilityViolation(err) || isMusicBrainzBindingKeyConflict(err) || isMatchingWriteContention(err) {
+		return errors.Join(errMusicBrainzManualReleaseConflict, err)
+	}
+	return err
 }
 
 func readMusicBrainzManualReleaseBindingPositions(ctx context.Context, tx bun.Tx,

@@ -222,7 +222,7 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 	if err != nil {
 		return fmt.Errorf("encode musicbrainz entity rematch intent: %w", err)
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		replay := func() (bool, error) {
 			var same bool
 			err := tx.NewRaw(`SELECT intent=?::jsonb FROM musicbrainz_manual_entity_receipt WHERE preview_digest=?`, string(encoded), digest).Scan(ctx, &same)
@@ -292,4 +292,8 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 		}
 		return notifyMusicBrainzLookupIssueChange(ctx, tx, intent.Source.ProviderID, intent.Kind, intent.TargetMBID.String())
 	})
+	if isMusicBrainzEligibilityViolation(err) || isMusicBrainzBindingKeyConflict(err) || isMatchingWriteContention(err) {
+		return errors.Join(ErrLibraryReleaseRematchConflict, err)
+	}
+	return err
 }
