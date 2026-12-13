@@ -1533,6 +1533,32 @@ export interface LibraryReleaseCoverCandidatesOutputBody {
   items: ReleaseCoverCandidate[] | null;
 }
 
+export interface ReleaseCoverGalleryTarget {
+  /** @pattern ^[1-9][0-9]{0,18}$ */
+  exhausted_epoch: string;
+  /** @pattern ^[1-9][0-9]{0,19}$ */
+  image_id: string;
+}
+
+export interface LibraryReleaseCoverGalleryRetryInputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  expected_release_mbid: string;
+  /**
+     * @minItems 1
+     * @maxItems 500
+     * @nullable
+     */
+  targets: ReleaseCoverGalleryTarget[] | null;
+}
+
+export interface LibraryReleaseCoverGalleryRetryOutputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** @minimum 1 */
+  accepted_count: number;
+}
+
 export interface LibraryReleaseCoverSaveBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -2621,6 +2647,56 @@ export interface ReleaseCoverBatch {
   release_id: string;
   revision: number;
   selected_generation: string;
+}
+
+export type ReleaseCoverGalleryItemReason = typeof ReleaseCoverGalleryItemReason[keyof typeof ReleaseCoverGalleryItemReason];
+
+
+export const ReleaseCoverGalleryItemReason = {
+  request_limit: 'request_limit',
+  no_progress_limit: 'no_progress_limit',
+  claim_expired: 'claim_expired',
+} as const;
+
+export type ReleaseCoverGalleryItemStatus = typeof ReleaseCoverGalleryItemStatus[keyof typeof ReleaseCoverGalleryItemStatus];
+
+
+export const ReleaseCoverGalleryItemStatus = {
+  available: 'available',
+  pending: 'pending',
+  exhausted: 'exhausted',
+} as const;
+
+export interface ReleaseCoverGalleryItem {
+  /** @pattern ^[1-9][0-9]{0,18}$ */
+  exhausted_epoch?: string;
+  image_id: string;
+  reason?: ReleaseCoverGalleryItemReason;
+  /** @minimum 0 */
+  saved_bytes: number;
+  status: ReleaseCoverGalleryItemStatus;
+  /** @minimum 1 */
+  total_bytes?: number;
+}
+
+export type ReleaseCoverGalleryStatusStatus = typeof ReleaseCoverGalleryStatusStatus[keyof typeof ReleaseCoverGalleryStatusStatus];
+
+
+export const ReleaseCoverGalleryStatusStatus = {
+  unlisted: 'unlisted',
+  empty: 'empty',
+  pending: 'pending',
+  partial: 'partial',
+  complete: 'complete',
+} as const;
+
+export interface ReleaseCoverGalleryStatus {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** @nullable */
+  items: ReleaseCoverGalleryItem[] | null;
+  release_mbid?: string;
+  status: ReleaseCoverGalleryStatusStatus;
 }
 
 export interface RerunSourceFingerprintBody {

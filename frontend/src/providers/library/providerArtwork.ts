@@ -18,6 +18,13 @@ export function providerReleaseFrontArtworkURL(releaseMBID: string): string {
 export function exactMusicBrainzReleaseArtworkURL(
   links: readonly { provider_code: string; provider_key: string }[] | undefined,
 ): string | null {
+  const mbid = exactMusicBrainzReleaseMBID(links);
+  return mbid ? providerReleaseFrontArtworkURL(mbid) : null;
+}
+
+export function exactMusicBrainzReleaseMBID(
+  links: readonly { provider_code: string; provider_key: string }[] | undefined,
+): string | null {
   const mbids = new Set(
     (links ?? [])
       .filter((link) => link.provider_code === "musicbrainz")
@@ -25,5 +32,5 @@ export function exactMusicBrainzReleaseArtworkURL(
       .filter(isUuid),
   );
   if (mbids.size !== 1) return null;
-  return providerReleaseFrontArtworkURL([...mbids][0]);
+  return [...mbids][0];
 }

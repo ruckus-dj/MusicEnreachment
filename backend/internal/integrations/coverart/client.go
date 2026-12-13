@@ -172,6 +172,9 @@ type Options struct {
 	// opt-in mode also exposes RateLimitError for original 429 responses.
 	// DownloadFrontWithOptions ignores this option.
 	YieldOnRangeRejection bool
+	// RequireExactImageRedirects only follows redirects that keep naming the
+	// requested numbered original. DownloadFrontWithOptions ignores it.
+	RequireExactImageRedirects bool
 }
 
 // OriginalRequest is a provisional debit for one provider exchange. Refund
@@ -363,6 +366,7 @@ func (c *Client) DownloadFrontWithOptions(ctx context.Context, releaseUUID strin
 		return Result{}, errors.New("invalid cover art release UUID")
 	}
 	options.YieldOnRangeRejection = false
+	options.RequireExactImageRedirects = false
 	return c.download(ctx, strings.ToLower(releaseUUID), "front", destination, options)
 }
 
@@ -499,6 +503,16 @@ func (c *Client) downloadAttempt(
 		}
 		if redirectErr != nil {
 			return redirectErr
+		}
+		if options.RequireExactImageRedirects {
+			target := next.URL
+			if len(via) > 1 {
+				target = via[1].URL // The first canonical archive redirect.
+			}
+			id, mime := archiveOriginal(target, mbid)
+			if id != name || !sameArchiveOriginal(next.URL, mbid, name, mime) {
+				return errors.New("cover art redirect does not name the requested original")
+			}
 		}
 		if budget != nil {
 			// A valid redirect that would be followed, including a canonical

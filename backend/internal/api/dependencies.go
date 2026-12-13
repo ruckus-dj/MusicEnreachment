@@ -56,6 +56,7 @@ type Dependencies struct {
 	// LibraryReleaseCoverCandidates lists and selects Cover Art Archive
 	// alternatives before they enter the existing pending cover workflow.
 	LibraryReleaseCoverCandidates *service.ReleaseCoverCandidates
+	LibraryReleaseCoverGallery    *service.ReleaseCoverGallery
 	ProviderArtwork               *service.ProviderArtwork
 	LibraryArtistPhotos           *service.LibraryArtistPhotos
 	LibraryPublications           LibraryPublicationService

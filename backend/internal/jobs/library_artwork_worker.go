@@ -41,6 +41,12 @@ type libraryArtworkEditionTurnProvider interface {
 
 var _ libraryArtworkEditionTurnProvider = (*service.ProviderArtwork)(nil)
 
+type libraryArtworkGalleryRetryProvider interface {
+	EnsureEditionGalleryRetryTurn(context.Context, string, persistence.ReleaseArtworkExecution) error
+}
+
+var _ libraryArtworkGalleryRetryProvider = (*service.ProviderArtwork)(nil)
+
 // libraryArtworkEditionDefaultSelector optionally applies automatic cover
 // selection and embedding preparation once the front is definitive. It is an
 // optional interface so narrow fixtures keep testing front/gallery fan-out only.
@@ -125,6 +131,21 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if !ok || releaseMBID != job.Args.ReleaseMBID {
 		return river.JobCancel(errors.New("library edition artwork release MBID is invalid"))
 	}
+	if job.Args.GalleryRetry != nil || job.Args.GalleryRetryReleaseID != nil {
+		hasOwner := job.Args.GalleryRetryReleaseID != nil && *job.Args.GalleryRetryReleaseID != uuid.Nil
+		if job.Args.FrontOnly || len(job.Args.GalleryRetry) == 0 || !hasOwner {
+			return river.JobCancel(errors.New("library edition artwork gallery retry scope is invalid"))
+		}
+		delivery, ok := worker.artwork.(libraryArtworkGalleryRetryProvider)
+		if !ok {
+			return errors.New("library edition artwork gallery retry provider is unavailable")
+		}
+		execution, err := artworkDeliveryExecution(job)
+		if err != nil {
+			return err
+		}
+		return workGalleryRetryTurn(ctx, releaseMBID, delivery, execution)
+	}
 	if job.Args.FrontOnly {
 		frontCtx, cancel := context.WithTimeout(ctx, libraryEditionArtworkFrontTimeout)
 		defer cancel()
@@ -137,10 +158,10 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 		return err
 	}
 	if delivery, ok := worker.artwork.(libraryArtworkEditionTurnProvider); ok && job.JobRow != nil {
-		if job.ID <= 0 || job.AttemptedAt == nil || job.AttemptedAt.IsZero() {
-			return errors.New("library edition artwork delivery is missing its execution identity")
+		execution, err := artworkDeliveryExecution(job)
+		if err != nil {
+			return err
 		}
-		execution := persistence.ReleaseArtworkExecution{JobID: job.ID, AttemptedAt: *job.AttemptedAt}
 		return worker.workTurn(ctx, releaseMBID, delivery, execution)
 	}
 	ensureFront, ensureGallery := worker.artwork.EnsureFront, worker.artwork.EnsureGallery
@@ -173,6 +194,34 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 		return deferred
 	}
 	return errors.Join(frontErr, galleryErr)
+}
+
+func artworkDeliveryExecution(job *river.Job[service.LibraryEditionArtworkArgs]) (persistence.ReleaseArtworkExecution, error) {
+	if job.JobRow == nil || job.ID <= 0 || job.AttemptedAt == nil || job.AttemptedAt.IsZero() {
+		return persistence.ReleaseArtworkExecution{}, errors.New("library edition artwork delivery is missing its execution identity")
+	}
+	return persistence.ReleaseArtworkExecution{JobID: job.ID, AttemptedAt: *job.AttemptedAt}, nil
+}
+
+func workGalleryRetryTurn(
+	ctx context.Context,
+	mbid string,
+	delivery libraryArtworkGalleryRetryProvider,
+	execution persistence.ReleaseArtworkExecution,
+) error {
+	galleryCtx, cancel := context.WithTimeout(ctx, libraryEditionArtworkGalleryTimeout)
+	defer cancel()
+	err := delivery.EnsureEditionGalleryRetryTurn(galleryCtx, mbid, execution)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if continuation, yielded := err.(service.EditionArtworkGalleryContinuation); yielded {
+		return snoozeArtworkGalleryTurn(continuation)
+	}
+	if err := errors.Join(err, galleryCtx.Err()); err != nil {
+		return fmt.Errorf("ensure edition %s gallery retry turn: %w", mbid, err)
+	}
+	return nil
 }
 
 func (worker *LibraryEditionArtworkWorker) workTurn(ctx context.Context, mbid string, delivery libraryArtworkEditionTurnProvider, execution persistence.ReleaseArtworkExecution) error {
@@ -221,12 +270,7 @@ func (worker *LibraryEditionArtworkWorker) workTurn(ctx context.Context, mbid st
 		// Respect the committed gallery handoff even if front preparation
 		// failed. Retrying now would spend ordinary attempts on each original
 		// and recovery would interpret terminal exhaustion as an owed handoff.
-		const immediateTurn = 100 * time.Millisecond
-		delay := continuation.WakeAfter
-		if delay <= 0 && !continuation.WakeAt.IsZero() {
-			delay = time.Until(continuation.WakeAt)
-		}
-		return snoozeDelivery(max(immediateTurn, delay), service.ErrProviderArtworkPending)
+		return snoozeArtworkGalleryTurn(continuation)
 	}
 	if !prepared && attempted {
 		// Front previously failed. Recheck it once the gallery is no
@@ -240,6 +284,15 @@ func (worker *LibraryEditionArtworkWorker) workTurn(ctx context.Context, mbid st
 		return frontWait
 	}
 	return frontErr
+}
+
+func snoozeArtworkGalleryTurn(continuation service.EditionArtworkGalleryContinuation) error {
+	const immediateTurn = 100 * time.Millisecond
+	delay := continuation.WakeAfter
+	if delay <= 0 && !continuation.WakeAt.IsZero() {
+		delay = time.Until(continuation.WakeAt)
+	}
+	return snoozeDelivery(max(immediateTurn, delay), service.ErrProviderArtworkPending)
 }
 
 // Wait for the persisted claim lease or retry deadline on this same job

@@ -9,10 +9,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
 var ErrReleaseArtworkExecutionStale = errors.New("release artwork execution is stale or already committed")
+
+const releaseArtworkRetryEligibilityDelay = 30 * time.Second
 
 // ReleaseArtworkExecution fences a River delivery. A snoozed job can reuse its
 // attempt number; the start timestamp belongs to the exact running execution.
@@ -27,6 +30,14 @@ type selectedReleaseArtworkTurn struct {
 	execution ReleaseArtworkExecution
 	imageID   string
 }
+
+type selectedArtworkMutation uint8
+
+const (
+	selectedArtworkSettle selectedArtworkMutation = iota
+	selectedArtworkReserve
+	selectedArtworkRefund
+)
 
 // OnSelectedReleaseArtworkTurn limits original-request writes made with ctx to
 // the selected image on the exact running River execution. It does not hold a
@@ -50,6 +61,8 @@ type ReleaseArtworkTurn struct {
 type releaseArtworkContinuation struct {
 	idsJSON    []byte
 	ids        []string
+	retryJSON  []byte
+	eligible   bool
 	cursor     int
 	front      bool
 	frontTried bool
@@ -67,6 +80,11 @@ func (repository *LibraryRepository) ReadReleaseArtworkTurn(ctx context.Context,
 		if state.selectedAt != nil && state.selectedAt.Equal(exec.AttemptedAt) {
 			turn = ReleaseArtworkTurn{Listed: true, FrontPrepared: state.front, Image: &CoverArtArchiveImage{ID: *state.selected, Position: slices.Index(state.ids, *state.selected), Listed: true}}
 			return nil
+		}
+		if !state.eligible {
+			var err error
+			turn, err = parkReleaseArtworkRetry(ctx, tx)
+			return err
 		}
 		var err error
 		turn, err = releaseArtworkNextTurn(ctx, tx, mbid, state)
@@ -116,7 +134,10 @@ func (repository *LibraryRepository) InitializeReleaseArtworkGallery(ctx context
 // MarkReleaseArtworkFrontAttempted records front preparation independently of
 // gallery work. A failure is left for ordinary retry after the gallery ends.
 func (repository *LibraryRepository) MarkReleaseArtworkFrontAttempted(ctx context.Context, mbid string, exec ReleaseArtworkExecution, prepared bool) error {
-	return repository.withReleaseArtworkExecution(ctx, mbid, exec, func(tx bun.Tx, _ releaseArtworkContinuation) error {
+	return repository.withReleaseArtworkExecution(ctx, mbid, exec, func(tx bun.Tx, state releaseArtworkContinuation) error {
+		if state.retryJSON != nil {
+			return ErrReleaseArtworkExecutionStale
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE library_artwork_delivery SET front_attempted=true, front_prepared=front_prepared OR ?
 			WHERE river_job_id=?`, prepared, exec.JobID)
 		return err
@@ -127,6 +148,9 @@ func (repository *LibraryRepository) MarkReleaseArtworkFrontAttempted(ctx contex
 // gallery original, so front cache work can change the eligible candidates.
 func (repository *LibraryRepository) ReadReleaseArtworkFrontPhase(ctx context.Context, mbid string, exec ReleaseArtworkExecution) (prepared bool, attempted bool, err error) {
 	err = repository.withReleaseArtworkExecution(ctx, mbid, exec, func(_ bun.Tx, state releaseArtworkContinuation) error {
+		if state.retryJSON != nil {
+			return ErrReleaseArtworkExecutionStale
+		}
 		prepared, attempted = state.front, state.frontTried
 		return nil
 	})
@@ -159,25 +183,46 @@ func (repository *LibraryRepository) DeferReleaseArtworkListing(ctx context.Cont
 // turn), advances the durable ring, and records the next handoff if still owed.
 // Its returned image describes readiness only; a new execution must select it.
 func (repository *LibraryRepository) CommitReleaseArtworkTurn(ctx context.Context, mbid string, exec ReleaseArtworkExecution, imageID string) (ReleaseArtworkTurn, error) {
+	return repository.commitReleaseArtworkTurn(ctx, mbid, exec, imageID, false)
+}
+
+// ParkReleaseArtworkRetry commits an owed wake after a lost-eligibility
+// reservation or settlement. Preserve the cursor even if eligibility was
+// restored between the denied mutation and this commit.
+func (repository *LibraryRepository) ParkReleaseArtworkRetry(ctx context.Context, mbid string, exec ReleaseArtworkExecution, imageID string) (ReleaseArtworkTurn, error) {
+	return repository.commitReleaseArtworkTurn(ctx, mbid, exec, imageID, true)
+}
+
+func (repository *LibraryRepository) commitReleaseArtworkTurn(ctx context.Context, mbid string, exec ReleaseArtworkExecution, imageID string, park bool) (ReleaseArtworkTurn, error) {
 	var turn ReleaseArtworkTurn
 	err := repository.withReleaseArtworkExecution(ctx, mbid, exec, func(tx bun.Tx, state releaseArtworkContinuation) error {
 		selected := state.selectedAt != nil && state.selectedAt.Equal(exec.AttemptedAt)
-		if selected {
-			if imageID != *state.selected {
-				return ErrReleaseArtworkExecutionStale
+		if selected && imageID != *state.selected || !selected && imageID != "" {
+			return ErrReleaseArtworkExecutionStale
+		}
+		if park && (state.retryJSON == nil || !selected) {
+			return ErrReleaseArtworkExecutionStale
+		}
+		if park || !state.eligible {
+			var err error
+			turn, err = parkReleaseArtworkRetry(ctx, tx)
+			if err != nil {
+				return err
 			}
+			return storeReleaseArtworkHandoff(ctx, tx, exec, state.cursor, turn)
+		}
+		if selected {
 			state.cursor = slices.Index(state.ids, imageID)
 			if state.cursor < 0 {
 				return ErrReleaseArtworkExecutionStale
 			}
 			state.wake = nil
-		} else if imageID != "" {
-			return ErrReleaseArtworkExecutionStale
 		}
 		// Serialize completion against a fresh listing or original cache write.
 		if state.idsJSON != nil {
 			var locked int
-			if err := tx.NewRaw(`SELECT 1 FROM cover_art_archive_release WHERE release_mbid=? FOR UPDATE`, mbid).Scan(ctx, &locked); err != nil {
+			err := tx.NewRaw(`SELECT 1 FROM cover_art_archive_release WHERE release_mbid=? FOR UPDATE`, mbid).Scan(ctx, &locked)
+			if err != nil && (state.retryJSON == nil || !errors.Is(err, sql.ErrNoRows)) {
 				return err
 			}
 		}
@@ -208,6 +253,15 @@ func (repository *LibraryRepository) CommitReleaseArtworkTurn(ctx context.Contex
 	return turn, err
 }
 
+// Durable parking does not consume an image turn or manufacture exhaustion.
+// A temporarily detached or relinked owner can resume the same exact batch.
+func parkReleaseArtworkRetry(ctx context.Context, tx bun.Tx) (ReleaseArtworkTurn, error) {
+	turn := ReleaseArtworkTurn{Listed: true, WakeAfter: releaseArtworkRetryEligibilityDelay}
+	err := tx.NewRaw(`SELECT clock_timestamp() + (? * interval '1 second')`,
+		int64(releaseArtworkRetryEligibilityDelay/time.Second)).Scan(ctx, &turn.WakeAt)
+	return turn, err
+}
+
 func storeReleaseArtworkHandoff(ctx context.Context, tx bun.Tx, exec ReleaseArtworkExecution, cursor int, turn ReleaseArtworkTurn) error {
 	var wake *time.Time
 	if !turn.WakeAt.IsZero() {
@@ -231,7 +285,8 @@ func (repository *LibraryRepository) withReleaseArtworkExecution(ctx context.Con
 		return ErrReleaseArtworkExecutionStale
 	}
 	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockReleaseArtworkExecution(ctx, tx, mbid, exec); err != nil {
+		eligible, err := lockReleaseArtworkExecution(ctx, tx, mbid, exec)
+		if err != nil {
 			return err
 		}
 		// Admit legacy running rows as well as today's transactionally recorded
@@ -240,15 +295,40 @@ func (repository *LibraryRepository) withReleaseArtworkExecution(ctx context.Con
 			SELECT id,kind,args,priority FROM river_job WHERE id=? ON CONFLICT (river_job_id) DO NOTHING`, exec.JobID); err != nil {
 			return err
 		}
-		var state releaseArtworkContinuation
-		if err := tx.NewRaw(`SELECT gallery_image_ids::text, gallery_cursor, front_prepared, front_attempted, next_wake_at,
-				selected_image_id, selected_attempted_at, committed_attempted_at
-			FROM library_artwork_delivery WHERE river_job_id=? FOR UPDATE`, exec.JobID).
-			Scan(ctx, &state.idsJSON, &state.cursor, &state.front, &state.frontTried, &state.wake, &state.selected, &state.selectedAt, &state.committed); err != nil {
+		state := releaseArtworkContinuation{eligible: eligible}
+		err = tx.NewRaw(`SELECT d.gallery_image_ids::text, d.gallery_cursor, d.front_prepared, d.front_attempted, d.next_wake_at,
+				d.selected_image_id, d.selected_attempted_at, d.committed_attempted_at, (d.job_args->'gallery_retry')::text
+			FROM library_artwork_delivery d JOIN river_job j ON j.id=d.river_job_id
+			WHERE d.river_job_id=? AND j.kind=d.job_kind AND j.args=d.job_args FOR UPDATE OF d`, exec.JobID).
+			Scan(ctx, &state.idsJSON, &state.cursor, &state.front, &state.frontTried, &state.wake, &state.selected, &state.selectedAt, &state.committed, &state.retryJSON)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrReleaseArtworkExecutionStale
+		}
+		if err != nil {
 			return err
 		}
 		if state.committed != nil && state.committed.Equal(exec.AttemptedAt) {
 			return ErrReleaseArtworkExecutionStale
+		}
+		if state.retryJSON != nil && state.idsJSON == nil {
+			// A batch starts listed: its immutable args already hold the
+			// complete scope, and it must never ask the provider to list.
+			var targets []ReleaseArtworkRetryTarget
+			if err := json.Unmarshal(state.retryJSON, &targets); err != nil || !validReleaseArtworkRetryTargets(targets, true) {
+				return ErrReleaseArtworkRetryInvalid
+			}
+			ids := make([]string, 0, len(targets))
+			for _, target := range targets {
+				ids = append(ids, target.ImageID)
+			}
+			encoded, err := json.Marshal(ids)
+			if err != nil {
+				return err
+			}
+			state.idsJSON = encoded
+			if err := seedReleaseArtworkRetryScope(ctx, tx, exec.JobID); err != nil {
+				return err
+			}
 		}
 		if state.idsJSON != nil {
 			if err := json.Unmarshal(state.idsJSON, &state.ids); err != nil {
@@ -263,28 +343,55 @@ func (repository *LibraryRepository) withReleaseArtworkExecution(ctx context.Con
 	return nil
 }
 
-func lockReleaseArtworkExecution(ctx context.Context, tx bun.Tx, mbid string, exec ReleaseArtworkExecution) error {
+func lockReleaseArtworkExecution(ctx context.Context, tx bun.Tx, mbid string, exec ReleaseArtworkExecution) (bool, error) {
 	if exec.JobID < 1 || exec.AttemptedAt.IsZero() {
-		return ErrReleaseArtworkExecutionStale
+		return false, ErrReleaseArtworkExecutionStale
 	}
-	if err := lockReleaseArtworkEdition(ctx, tx, mbid); err != nil {
-		return err
-	}
-	var locked int
-	err := tx.NewRaw(`SELECT 1 FROM river_job WHERE id=? AND attempted_at=? AND state='running'
+	// Read immutable identity without a lock to discover which local owner
+	// to lock first. Once the River row is locked, verify the exact same args.
+	const running = `id=? AND attempted_at=? AND state='running'
 		AND NOT jsonb_exists(metadata, 'cancel_attempted_at')
 		AND kind='library_edition_artwork_v1' AND queue=? AND args->>'release_mbid'=?
-		AND COALESCE(args->>'front_only', 'false')='false' FOR UPDATE`,
-		exec.JobID, exec.AttemptedAt, LibraryReleaseCoversQueue, mbid).Scan(ctx, &locked)
+		AND COALESCE(args->>'front_only', 'false')='false'`
+	var args []byte
+	var owner *uuid.UUID
+	var batch bool
+	err := tx.NewRaw(`SELECT args::text, args->>'gallery_retry_release_id', jsonb_exists(args, 'gallery_retry')
+		FROM river_job WHERE `+running, exec.JobID, exec.AttemptedAt, LibraryReleaseCoversQueue, mbid).
+		Scan(ctx, &args, &owner, &batch)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrReleaseArtworkExecutionStale
+		return false, ErrReleaseArtworkExecutionStale
 	}
-	return err
+	if err != nil {
+		return false, err
+	}
+	if batch != (owner != nil) || owner != nil && *owner == uuid.Nil {
+		return false, ErrReleaseArtworkRetryInvalid
+	}
+	eligible := true
+	if batch {
+		switch err := lockReleaseArtworkRetryEligibility(ctx, tx, *owner, mbid); {
+		case errors.Is(err, ErrLibraryReleaseNotFound), errors.Is(err, ErrReleaseArtworkGalleryConflict):
+			eligible = false
+		case err != nil:
+			return false, err
+		}
+	}
+	if err := lockReleaseArtworkEdition(ctx, tx, mbid); err != nil {
+		return false, err
+	}
+	var locked int
+	err = tx.NewRaw(`SELECT 1 FROM river_job WHERE `+running+` AND args=?::jsonb FOR UPDATE`,
+		exec.JobID, exec.AttemptedAt, LibraryReleaseCoversQueue, mbid, string(args)).Scan(ctx, &locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrReleaseArtworkExecutionStale
+	}
+	return eligible, err
 }
 
 // Check the selected delivery in the mutation's own transaction, before
 // locking cache or budget rows. A failed fence leaves any old debit charged.
-func lockSelectedReleaseArtworkTurn(ctx context.Context, tx bun.Tx, mbid, imageID string) error {
+func lockSelectedReleaseArtworkTurn(ctx context.Context, tx bun.Tx, mbid, imageID string, mutation selectedArtworkMutation) error {
 	selection, ok := ctx.Value(selectedReleaseArtworkTurnKey{}).(selectedReleaseArtworkTurn)
 	if !ok {
 		return nil
@@ -293,18 +400,52 @@ func lockSelectedReleaseArtworkTurn(ctx context.Context, tx bun.Tx, mbid, imageI
 		return ErrReleaseArtworkExecutionStale
 	}
 	exec := selection.execution
-	if err := lockReleaseArtworkExecution(ctx, tx, mbid, exec); err != nil {
+	eligible, err := lockReleaseArtworkExecution(ctx, tx, mbid, exec)
+	if err != nil {
 		return err
 	}
-	var locked int
-	err := tx.NewRaw(`SELECT 1 FROM library_artwork_delivery WHERE river_job_id=?
-		AND job_kind='library_edition_artwork_v1' AND job_args->>'release_mbid'=?
-		AND COALESCE(job_args->>'front_only', 'false')='false'
-		AND selected_image_id=? AND selected_attempted_at=?
-		AND committed_attempted_at IS DISTINCT FROM ?::timestamptz FOR UPDATE`,
-		exec.JobID, mbid, imageID, exec.AttemptedAt, exec.AttemptedAt).Scan(ctx, &locked)
+	var retryJSON []byte
+	err = tx.NewRaw(`SELECT (d.job_args->'gallery_retry')::text
+		FROM library_artwork_delivery d JOIN river_job j ON j.id=d.river_job_id
+		WHERE d.river_job_id=? AND j.kind=d.job_kind AND j.args=d.job_args
+		AND d.selected_image_id=? AND d.selected_attempted_at=?
+		AND d.committed_attempted_at IS DISTINCT FROM ?::timestamptz FOR UPDATE OF d`,
+		exec.JobID, imageID, exec.AttemptedAt, exec.AttemptedAt).Scan(ctx, &retryJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrReleaseArtworkExecutionStale
+	}
+	if err != nil {
+		return err
+	}
+	// A proven redirect/non-dispatch can only relinquish its exact live
+	// claim. Let it do that after eligibility loss rather than spending a
+	// debit on a hop that did not transfer an original. It cannot authorize
+	// another hop or mutate cache/checkpoint data.
+	if !eligible && mutation != selectedArtworkRefund {
+		return ErrReleaseArtworkRetryIneligible
+	}
+	if mutation != selectedArtworkReserve || retryJSON == nil {
+		return nil
+	}
+	// Use the listing/cache lock root before the budget lock. Keep both
+	// through the debit so neither listing nor epoch can change after the
+	// check. A settlement still owns its already-charged exact token.
+	var locked int
+	err = tx.NewRaw(`SELECT 1 FROM cover_art_archive_release
+		WHERE release_mbid=? AND gallery_listed_at IS NOT NULL FOR UPDATE`, mbid).Scan(ctx, &locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrReleaseArtworkTargetStale
+	}
+	if err != nil {
+		return err
+	}
+	err = tx.NewRaw(`SELECT 1 FROM jsonb_to_recordset(?::jsonb) AS target(image_id text, epoch bigint)
+		JOIN cover_art_archive_image i ON i.release_mbid=? AND i.image_id=target.image_id
+		JOIN cover_art_original_request_budget b ON b.release_mbid=i.release_mbid AND b.original_id=i.image_id
+		WHERE i.image_id=? AND i.listed AND i.data IS NULL AND b.epoch=target.epoch FOR UPDATE OF b`,
+		string(retryJSON), mbid, imageID).Scan(ctx, &locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrReleaseArtworkTargetStale
 	}
 	return err
 }
@@ -329,24 +470,31 @@ func releaseArtworkNextTurn(ctx context.Context, tx bun.Tx, mbid string, state r
 	type target struct {
 		ID       string
 		Cached   bool
+		Skip     bool
 		Terminal bool
 		Due      *time.Time
 	}
 	var targets []target
+	retryJSON := "[]"
+	if state.retryJSON != nil {
+		retryJSON = string(state.retryJSON)
+	}
 	if err := tx.NewRaw(`SELECT scope.id, COALESCE(i.data IS NOT NULL, false) AS cached,
+			(? AND (i.listed IS DISTINCT FROM true OR b.epoch IS DISTINCT FROM retry.epoch)) AS skip,
 			COALESCE(b.state IN ('succeeded','exhausted'), false) AS terminal,
 			GREATEST(b.claim_expires_at, b.retry_at) AS due
 		FROM jsonb_array_elements_text(?::jsonb) WITH ORDINALITY AS scope(id, position)
 		LEFT JOIN cover_art_archive_image i ON i.release_mbid=? AND i.image_id=scope.id
 		LEFT JOIN cover_art_original_request_budget b ON b.release_mbid=? AND b.original_id=scope.id
-		ORDER BY scope.position`, string(state.idsJSON), mbid, mbid).Scan(ctx, &targets); err != nil {
+		LEFT JOIN jsonb_to_recordset(?::jsonb) AS retry(image_id text, epoch bigint) ON retry.image_id=scope.id
+		ORDER BY scope.position`, state.retryJSON != nil, string(state.idsJSON), mbid, mbid, retryJSON).Scan(ctx, &targets); err != nil {
 		return turn, err
 	}
 	turn.Complete = true
 	for offset := 1; offset <= len(targets); offset++ {
 		index := (state.cursor + offset) % len(targets)
 		candidate := targets[index]
-		if candidate.Cached {
+		if candidate.Cached || candidate.Skip {
 			continue
 		}
 		turn.Complete = false
@@ -365,6 +513,17 @@ func releaseArtworkNextTurn(ctx context.Context, tx bun.Tx, mbid string, state r
 	turn.Done = turn.WakeAt.IsZero()
 	if !turn.Done {
 		turn.WakeAfter = turn.WakeAt.Sub(now)
+	}
+	if turn.Done && state.retryJSON != nil {
+		// Exhaustion of a batch says nothing about unrelated items in the
+		// authoritative listing. Only its full current membership can prove
+		// completion, and the commit rechecks under the release lock.
+		err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM cover_art_archive_release r
+			WHERE r.release_mbid=? AND gallery_listed_at IS NOT NULL AND NOT EXISTS (
+				SELECT 1 FROM cover_art_archive_image i WHERE i.release_mbid=r.release_mbid AND i.listed AND i.data IS NULL
+			))`, mbid).Scan(ctx, &turn.Complete)
+		return turn, err
 	}
 	return turn, nil
 }

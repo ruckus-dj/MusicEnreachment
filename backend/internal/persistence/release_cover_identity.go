@@ -10,8 +10,9 @@ import (
 	"github.com/uptrace/bun"
 )
 
-const releaseMusicBrainzEditionQuery = `SELECT lower(provider_release.provider_key)
-	FROM provider_local_release
+const releaseMusicBrainzEditionQuery = `SELECT lower(provider_release.provider_key) ` + releaseMusicBrainzEditionBindingQuery
+
+const releaseMusicBrainzEditionBindingQuery = `FROM provider_local_release
 	JOIN provider ON provider.id=provider_local_release.provider_id AND provider.code='musicbrainz'
 	JOIN provider_release ON provider_release.id=provider_local_release.provider_release_id
 		AND provider_release.provider_id=provider_local_release.provider_id

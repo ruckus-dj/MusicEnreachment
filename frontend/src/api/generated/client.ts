@@ -84,6 +84,8 @@ import type {
   LibraryReleaseCoverApplyInputBody,
   LibraryReleaseCoverCandidateSelectBody,
   LibraryReleaseCoverCandidatesOutputBody,
+  LibraryReleaseCoverGalleryRetryInputBody,
+  LibraryReleaseCoverGalleryRetryOutputBody,
   LibraryReleaseCoverSaveBody,
   LibraryReleaseDetailResponse,
   LibraryReleaseGroupEditionTracksResponse,
@@ -135,6 +137,7 @@ import type {
   OperationsBody,
   OperationsPipelineBody,
   ReleaseCoverBatch,
+  ReleaseCoverGalleryStatus,
   ReleaseCoverSummary,
   RerunSourceFingerprintBody,
   RetrySourceAnalysisStepBody,
@@ -6514,6 +6517,298 @@ export const useSelectLibraryReleaseCoverCandidate = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getSelectLibraryReleaseCoverCandidateMutationOptions(options), queryClient);
+    }
+
+export type getLibraryReleaseCoverGalleryResponse200 = {
+  data: ReleaseCoverGalleryStatus
+  status: 200
+}
+
+export type getLibraryReleaseCoverGalleryResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getLibraryReleaseCoverGalleryResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getLibraryReleaseCoverGalleryResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getLibraryReleaseCoverGalleryResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getLibraryReleaseCoverGalleryResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getLibraryReleaseCoverGalleryResponseSuccess = (getLibraryReleaseCoverGalleryResponse200) & {
+  headers: Headers;
+};
+export type getLibraryReleaseCoverGalleryResponseError = (getLibraryReleaseCoverGalleryResponse400 | getLibraryReleaseCoverGalleryResponse404 | getLibraryReleaseCoverGalleryResponse422 | getLibraryReleaseCoverGalleryResponse500 | getLibraryReleaseCoverGalleryResponse503) & {
+  headers: Headers;
+};
+
+export type getLibraryReleaseCoverGalleryResponse = (getLibraryReleaseCoverGalleryResponseSuccess | getLibraryReleaseCoverGalleryResponseError)
+
+export const getGetLibraryReleaseCoverGalleryUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/cover/gallery`
+}
+
+/**
+ * @summary Read cached release cover gallery progress
+ */
+export const getLibraryReleaseCoverGallery = async (releaseId: string, options?: RequestInit): Promise<getLibraryReleaseCoverGalleryResponse> => {
+
+  const res = await fetch(getGetLibraryReleaseCoverGalleryUrl(releaseId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getLibraryReleaseCoverGalleryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getLibraryReleaseCoverGalleryResponse
+}
+
+
+
+
+
+export const getGetLibraryReleaseCoverGalleryQueryKey = (releaseId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/cover/gallery`
+    ] as const;
+    }
+
+
+export const getGetLibraryReleaseCoverGalleryQueryOptions = <TData = Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError = ErrorModel>(releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetLibraryReleaseCoverGalleryQueryKey(releaseId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>> = ({ signal }) => getLibraryReleaseCoverGallery(releaseId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetLibraryReleaseCoverGalleryQueryResult = NonNullable<Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>>
+export type GetLibraryReleaseCoverGalleryQueryError = ErrorModel
+
+
+export function useGetLibraryReleaseCoverGallery<TData = Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError = ErrorModel>(
+ releaseId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>,
+          TError,
+          Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetLibraryReleaseCoverGallery<TData = Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError = ErrorModel>(
+ releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>,
+          TError,
+          Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetLibraryReleaseCoverGallery<TData = Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError = ErrorModel>(
+ releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read cached release cover gallery progress
+ */
+
+export function useGetLibraryReleaseCoverGallery<TData = Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError = ErrorModel>(
+ releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseCoverGallery>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetLibraryReleaseCoverGalleryQueryOptions(releaseId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type retryLibraryReleaseCoverGalleryResponse202 = {
+  data: LibraryReleaseCoverGalleryRetryOutputBody
+  status: 202
+}
+
+export type retryLibraryReleaseCoverGalleryResponse204 = {
+  data: void
+  status: 204
+}
+
+export type retryLibraryReleaseCoverGalleryResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type retryLibraryReleaseCoverGalleryResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type retryLibraryReleaseCoverGalleryResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type retryLibraryReleaseCoverGalleryResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type retryLibraryReleaseCoverGalleryResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type retryLibraryReleaseCoverGalleryResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type retryLibraryReleaseCoverGalleryResponseSuccess = (retryLibraryReleaseCoverGalleryResponse202 | retryLibraryReleaseCoverGalleryResponse204) & {
+  headers: Headers;
+};
+export type retryLibraryReleaseCoverGalleryResponseError = (retryLibraryReleaseCoverGalleryResponse400 | retryLibraryReleaseCoverGalleryResponse404 | retryLibraryReleaseCoverGalleryResponse409 | retryLibraryReleaseCoverGalleryResponse422 | retryLibraryReleaseCoverGalleryResponse500 | retryLibraryReleaseCoverGalleryResponse503) & {
+  headers: Headers;
+};
+
+export type retryLibraryReleaseCoverGalleryResponse = (retryLibraryReleaseCoverGalleryResponseSuccess | retryLibraryReleaseCoverGalleryResponseError)
+
+export const getRetryLibraryReleaseCoverGalleryUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/cover/gallery/retry`
+}
+
+/**
+ * @summary Retry exhausted release cover gallery images
+ */
+export const retryLibraryReleaseCoverGallery = async (releaseId: string,
+    libraryReleaseCoverGalleryRetryInputBody: NonReadonly<LibraryReleaseCoverGalleryRetryInputBody>, options?: RequestInit): Promise<retryLibraryReleaseCoverGalleryResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getRetryLibraryReleaseCoverGalleryUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(libraryReleaseCoverGalleryRetryInputBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: retryLibraryReleaseCoverGalleryResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as retryLibraryReleaseCoverGalleryResponse
+}
+
+
+
+
+
+export const getRetryLibraryReleaseCoverGalleryMutationKey = () => ['retryLibraryReleaseCoverGallery'] as const;
+
+export const getRetryLibraryReleaseCoverGalleryMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryLibraryReleaseCoverGallery>>, TError,RetryLibraryReleaseCoverGalleryMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof retryLibraryReleaseCoverGallery>>, TError,RetryLibraryReleaseCoverGalleryMutationVariables, TContext> => {
+
+const mutationKey = getRetryLibraryReleaseCoverGalleryMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof retryLibraryReleaseCoverGallery>>, RetryLibraryReleaseCoverGalleryMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  retryLibraryReleaseCoverGallery(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RetryLibraryReleaseCoverGalleryMutationResult = NonNullable<Awaited<ReturnType<typeof retryLibraryReleaseCoverGallery>>>
+    export type RetryLibraryReleaseCoverGalleryMutationBody = NonReadonly<LibraryReleaseCoverGalleryRetryInputBody>
+    export type RetryLibraryReleaseCoverGalleryMutationError = ErrorModel
+    export type RetryLibraryReleaseCoverGalleryMutationVariables = {releaseId: string;data: NonReadonly<LibraryReleaseCoverGalleryRetryInputBody>}
+
+    /**
+ * @summary Retry exhausted release cover gallery images
+ */
+export const useRetryLibraryReleaseCoverGallery = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryLibraryReleaseCoverGallery>>, TError,RetryLibraryReleaseCoverGalleryMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof retryLibraryReleaseCoverGallery>>,
+        TError,
+        RetryLibraryReleaseCoverGalleryMutationVariables,
+        TContext
+      > => {
+      return useMutation(getRetryLibraryReleaseCoverGalleryMutationOptions(options), queryClient);
     }
 
 export type getLibraryReleaseCoverImageResponse200ImageJpeg = {

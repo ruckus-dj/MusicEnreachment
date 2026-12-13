@@ -3,10 +3,12 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/uptrace/bun"
@@ -16,11 +18,14 @@ import (
 // front-only cache requests. The shared CAA transport controls wire concurrency.
 const LibraryReleaseCoversQueue = "library-release-covers"
 
-// LibraryEditionArtworkArgs names the exact provider edition. Artist, local
-// release and publication identities are deliberately not part of the job key.
+// LibraryEditionArtworkArgs names the exact provider edition. Only an explicit
+// gallery retry is scoped further to the local release that authorized it and
+// the ordered, admitted image epochs.
 type LibraryEditionArtworkArgs struct {
-	ReleaseMBID string `json:"release_mbid"`
-	FrontOnly   bool   `json:"front_only,omitempty"` // Cache provider evidence without selecting or applying it.
+	ReleaseMBID           string                      `json:"release_mbid"`
+	FrontOnly             bool                        `json:"front_only,omitempty"` // Cache provider evidence without selecting or applying it.
+	GalleryRetry          []ReleaseArtworkRetryTarget `json:"gallery_retry,omitempty"`
+	GalleryRetryReleaseID *uuid.UUID                  `json:"gallery_retry_release_id,omitempty"`
 }
 
 func (LibraryEditionArtworkArgs) Kind() string { return "library_edition_artwork_v1" }
@@ -57,18 +62,41 @@ func (repository *LibraryRepository) EnqueueReleaseArtwork(ctx context.Context, 
 // album handoff so both paths reuse and promote the same unfinished job.
 func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInserter, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
 	var predecessor int64
-	if edition, ok := args.(LibraryEditionArtworkArgs); ok && !edition.FrontOnly {
+	edition, isEdition := args.(LibraryEditionArtworkArgs)
+	var retryScope *string
+	var retryOwner *string
+	if (edition.GalleryRetry == nil) != (edition.GalleryRetryReleaseID == nil) {
+		return nil, ErrReleaseArtworkRetryInvalid
+	}
+	if edition.GalleryRetry != nil {
+		if edition.FrontOnly || *edition.GalleryRetryReleaseID == uuid.Nil || !validReleaseArtworkRetryTargets(edition.GalleryRetry, true) {
+			return nil, ErrReleaseArtworkRetryInvalid
+		}
+		encoded, err := json.Marshal(edition.GalleryRetry)
+		if err != nil {
+			return nil, fmt.Errorf("encode release artwork retry scope: %w", err)
+		}
+		scope := string(encoded)
+		retryScope = &scope
+		owner := edition.GalleryRetryReleaseID.String()
+		retryOwner = &owner
+	}
+	if isEdition && !edition.FrontOnly {
 		if err := lockReleaseArtworkEdition(ctx, tx, edition.ReleaseMBID); err != nil {
 			return nil, fmt.Errorf("lock release artwork edition: %w", err)
 		}
 		// River itself does not take our edition lock when it finishes or
 		// deletes a job. Pin known rows before deciding whether admission will
 		// reuse one or create a replacement that must inherit its handoff.
+		// An ordinary delivery has no retry scope; a batch can only inherit
+		// the schedule/cursor of the same ordered ID and epoch set.
 		var locked []int64
 		if err := tx.NewRaw(`SELECT j.id FROM library_artwork_delivery d JOIN river_job j ON j.id=d.river_job_id
 			WHERE d.job_kind='library_edition_artwork_v1' AND d.job_args->>'release_mbid'=?
 				AND COALESCE(d.job_args->>'front_only', 'false')='false'
-			ORDER BY j.id FOR UPDATE OF j`, edition.ReleaseMBID).Scan(ctx, &locked); err != nil {
+				AND (d.job_args->'gallery_retry') IS NOT DISTINCT FROM ?::jsonb
+				AND (d.job_args->>'gallery_retry_release_id') IS NOT DISTINCT FROM ?
+			ORDER BY j.id FOR UPDATE OF j`, edition.ReleaseMBID, retryScope, retryOwner).Scan(ctx, &locked); err != nil {
 			return nil, fmt.Errorf("lock previous release artwork jobs: %w", err)
 		}
 		var wake *time.Time
@@ -79,11 +107,13 @@ func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInser
 			LEFT JOIN river_job j ON j.id=d.river_job_id
 			WHERE d.job_kind='library_edition_artwork_v1' AND d.job_args->>'release_mbid'=?
 				AND COALESCE(d.job_args->>'front_only', 'false')='false'
+				AND (d.job_args->'gallery_retry') IS NOT DISTINCT FROM ?::jsonb
+				AND (d.job_args->>'gallery_retry_release_id') IS NOT DISTINCT FROM ?
 				AND (j.id IS NULL OR (
 					j.state IN ('cancelled','completed','discarded') AND d.continuation_owed
 					AND d.committed_attempted_at IS NOT DISTINCT FROM j.attempted_at
 				))
-			ORDER BY d.river_job_id DESC LIMIT 1 FOR UPDATE OF d`, edition.ReleaseMBID).Scan(ctx, &predecessor, &wake, &priority)
+			ORDER BY d.river_job_id DESC LIMIT 1 FOR UPDATE OF d`, edition.ReleaseMBID, retryScope, retryOwner).Scan(ctx, &predecessor, &wake, &priority)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("find previous release artwork delivery: %w", err)
 		}
@@ -114,6 +144,11 @@ func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInser
 			return nil, fmt.Errorf("move release artwork continuation: %w", err)
 		}
 	}
+	if retryScope != nil {
+		if err := seedReleaseArtworkRetryScope(ctx, tx, result.Job.ID); err != nil {
+			return nil, fmt.Errorf("seed release artwork retry scope: %w", err)
+		}
+	}
 	if !result.UniqueSkippedAsDuplicate || result.Job.Priority <= opts.Priority {
 		return result, nil
 	}
@@ -137,10 +172,23 @@ func moveReleaseArtworkContinuation(ctx context.Context, tx bun.Tx, from, to int
 		    front_prepared=next.front_prepared OR prev.front_prepared,
 		    continuation_owed=prev.continuation_owed, next_wake_at=prev.next_wake_at
 		FROM library_artwork_delivery prev WHERE prev.river_job_id=? AND next.river_job_id=?
+		    AND next.job_kind=prev.job_kind AND next.job_args->>'release_mbid'=prev.job_args->>'release_mbid'
+		    AND (next.job_args->'gallery_retry') IS NOT DISTINCT FROM (prev.job_args->'gallery_retry')
+		    AND (next.job_args->>'gallery_retry_release_id') IS NOT DISTINCT FROM (prev.job_args->>'gallery_retry_release_id')
 		    AND next.gallery_image_ids IS NULL AND next.next_wake_at IS NULL
 		    AND next.committed_attempted_at IS NULL AND next.selected_attempted_at IS NULL`, from, to); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM library_artwork_delivery WHERE river_job_id=?`, from)
+	return err
+}
+
+func seedReleaseArtworkRetryScope(ctx context.Context, tx bun.Tx, jobID int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE library_artwork_delivery d
+		SET gallery_image_ids=(
+			SELECT jsonb_agg(entry.target->>'image_id' ORDER BY entry.position)
+			FROM jsonb_array_elements(d.job_args->'gallery_retry') WITH ORDINALITY AS entry(target, position)
+		)
+		WHERE d.river_job_id=? AND d.gallery_image_ids IS NULL`, jobID)
 	return err
 }

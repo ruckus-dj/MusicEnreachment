@@ -38,6 +38,98 @@ function editor(
   };
 }
 
+it("localizes gallery bytes and safe failure reasons without treating missing images as empty", () => {
+  const onRetryMissing = vi.fn();
+  render(
+    <ReleaseCoverEditorView
+      {...editor({
+        locale: "ru",
+        candidates: candidates({
+          status: "loaded",
+          gallery: {
+            status: "partial",
+            missing: [
+              {
+                id: "1",
+                number: 1,
+                status: "exhausted",
+                savedBytes: 1024,
+                totalBytes: 2048,
+                reason: "request_limit",
+              },
+              {
+                id: "2",
+                number: 2,
+                status: "exhausted",
+                savedBytes: 50,
+                reason: "unexpected private upstream URL",
+              },
+              {
+                id: "3",
+                number: 3,
+                status: "pending",
+                savedBytes: 40,
+                reason: "claim_expired",
+              },
+            ],
+            onRetryMissing,
+          },
+        }),
+      })}
+    />,
+  );
+  expect(
+    screen.getByText("Не все изображения готовы для выбора."),
+  ).toBeVisible();
+  expect(screen.queryByText(/не найдено обложек/)).toBeNull();
+  expect(
+    screen.getByText(/Попытки загрузки исчерпаны.*1\s024 из 2\s048/),
+  ).toBeVisible();
+  expect(screen.getByText(/Загрузка остановилась.*Сохранено 50/)).toBeVisible();
+  expect(screen.queryByText(/unexpected private upstream URL/)).toBeNull();
+  expect(
+    screen.getByText(
+      /Ожидает загрузки.*Истекло время ожидания загрузки.*Сохранено 40/,
+    ),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Докачать недостающее" }));
+  expect(onRetryMissing).toHaveBeenCalledTimes(1);
+});
+
+it("shows a progress read error instead of empty without blocking the picker or upload", () => {
+  const onRetry = vi.fn();
+  const model = candidates({
+    status: "loaded",
+    items: [
+      {
+        id: "front",
+        front: true,
+        back: false,
+        types: [],
+        comment: "",
+        thumbnailSrc: "/api/cover/front.jpg",
+      },
+    ],
+    onRetry,
+    gallery: { status: "loading", missing: [], readFailed: true },
+  });
+  render(<ReleaseCoverEditorView {...editor({ candidates: model })} />);
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Couldn’t check artwork downloads.",
+  );
+  expect(
+    screen.getByRole("button", { name: "Select artwork: Front" }),
+  ).toBeEnabled();
+  expect(screen.getByLabelText("Choose PNG or JPEG")).toBeEnabled();
+  expect(
+    screen.queryByRole("button", { name: "Download missing artwork" }),
+  ).toBeNull();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Check download status" }),
+  );
+  expect(onRetry).toHaveBeenCalledTimes(1);
+});
+
 it("keeps the file choice local and revokes its preview when discarded", () => {
   const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:cover");
   const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});

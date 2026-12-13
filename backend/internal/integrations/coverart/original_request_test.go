@@ -219,6 +219,48 @@ func TestDeferOriginalRequiresExactGalleryRedirect(t *testing.T) {
 	}
 }
 
+func TestExactGalleryOriginalRejectsRedirectsOutsideScope(t *testing.T) {
+	t.Parallel()
+	const editionURL = "https://coverartarchive.org/release/" + testMBID
+	const storageURL = "https://ia800000.archive.org/1/items/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
+	for _, tt := range []struct {
+		name        string
+		redirects   []string
+		wantHops    int
+		wantSuccess bool
+	}{
+		{name: "front", redirects: []string{editionURL + "/front"}, wantHops: 1},
+		{name: "listing", redirects: []string{editionURL}, wantHops: 1},
+		{name: "different image", redirects: []string{budgetCanonical[:len(budgetCanonical)-7] + "789.png"}, wantHops: 1},
+		{name: "later redirect leaves scope", redirects: []string{budgetCanonical, editionURL + "/front"}, wantHops: 2},
+		{name: "exact archive storage", redirects: []string{budgetCanonical, storageURL}, wantHops: 3, wantSuccess: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var hops int
+			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				at := hops
+				hops++
+				if at < len(tt.redirects) {
+					return budgetResponse(req, http.StatusTemporaryRedirect, tt.redirects[at]), nil
+				}
+				return budgetResponse(req, http.StatusOK, ""), nil
+			})})
+			result, err := client.DownloadImageWithOptions(
+				t.Context(),
+				testMBID,
+				"456",
+				io.Discard,
+				Options{RequireExactImageRedirects: true},
+			)
+			if hops != tt.wantHops || result.Found != tt.wantSuccess || (err == nil) != tt.wantSuccess {
+				t.Fatalf("hops=%d, found=%v, error=%v; want hops=%d and success=%v",
+					hops, result.Found, err, tt.wantHops, tt.wantSuccess)
+			}
+		})
+	}
+}
+
 func TestOriginalRequestRangeFallbackSettlesPriorDebit(t *testing.T) {
 	ackErr := errors.New("settlement acknowledgment lost")
 	denied := errors.New("fallback budget denied")

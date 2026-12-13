@@ -43,6 +43,7 @@ func RegisterAll(api huma.API, dependencies Dependencies) {
 	registerLibraryMusicBrainzRematch(api, dependencies.LibraryReleaseRematch, dependencies.Operations)
 	registerLibraryReleaseCover(api, dependencies.LibraryReleaseCovers)
 	registerLibraryReleaseCoverCandidates(api, dependencies.LibraryReleaseCoverCandidates)
+	registerLibraryReleaseCoverGallery(api, dependencies.LibraryReleaseCoverGallery)
 	registerProviderArtwork(api, dependencies.ProviderArtwork)
 	registerLibraryReleaseCoverApply(api, dependencies.LibraryReleaseCovers, dependencies.Operations)
 	registerLibraryMetadata(api, dependencies.LibraryMetadata)

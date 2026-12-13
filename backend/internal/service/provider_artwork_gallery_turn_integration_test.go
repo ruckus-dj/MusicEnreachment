@@ -349,6 +349,108 @@ func TestProviderArtworkGalleryTurnFencesDispatchAndSettlementAgainstSupersessio
 	}
 }
 
+func TestProviderArtworkGalleryRetrySkipsTargetChangedAfterSelection(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"removed", "superseded", "cached by ordinary turn"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			db := testpostgres.OpenMigratedWithRiver(t)
+			ctx := t.Context()
+			repo := persistence.NewLibraryRepository(db)
+			edition := uuid.New()
+			mbid := edition.String()
+			releaseID := seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
+			listing := []persistence.CoverArtArchiveImage{{ID: "100"}, {ID: "200"}}
+			if err := repo.SaveCoverArtArchiveGalleryCandidates(ctx, mbid, listing); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"100", "200"} {
+				token := uuid.New()
+				if err := repo.ReserveCoverArtOriginalRequest(ctx, edition, id, token); err != nil {
+					t.Fatal(err)
+				}
+				if err := repo.FinishCoverArtOriginalRequest(ctx, edition, id, token, persistence.CoverArtOriginalRequestNotDispatched); err != nil {
+					t.Fatal(err)
+				}
+			}
+			execution := seedArtworkGalleryTurnExecution(t, ctx, db, mbid)
+			const scope = `[{"image_id":"100","epoch":1},{"image_id":"200","epoch":1}]`
+			if _, err := db.ExecContext(ctx, `WITH batch AS (
+				UPDATE river_job SET args=args||jsonb_build_object('gallery_retry', ?::jsonb, 'gallery_retry_release_id', ?::uuid)
+				WHERE id=? RETURNING args
+			) UPDATE library_artwork_delivery SET job_args=batch.args
+				FROM batch WHERE river_job_id=?`, scope, releaseID, execution.JobID, execution.JobID); err != nil {
+				t.Fatal(err)
+			}
+			png := providerArtworkPNG(t, color.White)
+			var paths []string
+			client := coverart.NewClient(&http.Client{Transport: claimedArtworkRoundTripper(func(req *http.Request) (*http.Response, error) {
+				paths = append(paths, req.URL.Path)
+				return providerArtworkIntegrationResponse(req, http.StatusOK, "image/png", png), nil
+			})})
+			var ordinaryExecution persistence.ReleaseArtworkExecution
+			if change == "cached by ordinary turn" {
+				ordinaryExecution = seedArtworkGalleryTurnExecution(t, ctx, db, mbid)
+				if err := repo.InitializeReleaseArtworkGallery(ctx, mbid, ordinaryExecution, listing); err != nil {
+					t.Fatal(err)
+				}
+			}
+			provider := NewProviderArtwork(repo, client, nil)
+			selectionChanged := false
+			provider.store = artworkGallerySelectionStore{LibraryRepository: repo, afterSelection: func(ctx context.Context) error {
+				if selectionChanged {
+					return nil
+				}
+				selectionChanged = true
+				switch change {
+				case "removed":
+					return repo.SaveCoverArtArchiveGalleryCandidates(ctx, mbid, []persistence.CoverArtArchiveImage{{ID: "200"}})
+				case "cached by ordinary turn":
+					// The separate ordinary turn can acquire the same exact image
+					// while the batch is between selection and dispatch.
+					ordinary := NewProviderArtwork(repo, client, nil)
+					err := ordinary.EnsureEditionGalleryTurn(ctx, mbid, EditionArtworkFrontAttempts{}, ordinaryExecution)
+					_ = requireArtworkGalleryContinuation(t, err)
+					return nil
+				default:
+					_, err := db.ExecContext(ctx, `UPDATE cover_art_original_request_budget SET epoch=epoch+1
+						WHERE release_mbid=? AND original_id='100'`, edition)
+					return err
+				}
+			}}
+			continuation := requireArtworkGalleryContinuation(t, provider.EnsureEditionGalleryRetryTurn(ctx, mbid, execution))
+			var wantPaths []string
+			if change == "cached by ordinary turn" {
+				wantPaths = append(wantPaths, "/release/"+mbid+"/100")
+				// A direct (unproven) numbered response can supply cached
+				// bytes without recording canonical success in the ledger.
+				assertArtworkOriginalRequestBudget(t, ctx, db, edition, "100", 1, "pending")
+				image, err := repo.ReadCoverArtArchiveImage(ctx, mbid, "100")
+				if err != nil || !image.Cached {
+					t.Fatalf("ordinary turn did not cache the selected target: %v", err)
+				}
+			} else {
+				assertArtworkOriginalRequestBudget(t, ctx, db, edition, "100", 0, "pending")
+			}
+			if !slices.Equal(paths, wantPaths) || !selectionChanged || continuation.WakeAfter > 0 {
+				t.Fatalf("changed target was not skipped immediately: paths=%v changed=%v continuation=%+v", paths, selectionChanged, continuation)
+			}
+			execution = nextArtworkGalleryTurnExecution(t, ctx, db, execution)
+			if err := provider.EnsureEditionGalleryRetryTurn(ctx, mbid, execution); err != nil {
+				t.Fatalf("next due target did not complete: %v", err)
+			}
+			wantPaths = append(wantPaths, "/release/"+mbid+"/200")
+			if !slices.Equal(paths, wantPaths) {
+				t.Fatalf("provider paths=%v, want %v", paths, wantPaths)
+			}
+			state, err := repo.ReadCoverArtArchiveRelease(ctx, mbid)
+			if complete := state.GalleryStatus == persistence.CoverArtArchiveGalleryComplete; err != nil || complete != (change != "superseded") {
+				t.Fatalf("gallery completion must use the current listing: status=%q, error=%v", state.GalleryStatus, err)
+			}
+		})
+	}
+}
+
 type artworkGallerySelectionStore struct {
 	*persistence.LibraryRepository
 	afterSelection func(context.Context) error

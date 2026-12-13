@@ -80,7 +80,7 @@ func (repository *LibraryRepository) ReserveCoverArtOriginalRequest(ctx context.
 	}
 	var blocked error
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSelectedReleaseArtworkTurn(ctx, tx, release.String(), originalID); err != nil {
+		if err := lockSelectedReleaseArtworkTurn(ctx, tx, release.String(), originalID, selectedArtworkReserve); err != nil {
 			return err
 		}
 		// Establish the cache lock root before admitting a claim, including a
@@ -311,7 +311,11 @@ func (repository *LibraryRepository) settleCoverArtOriginalRequest(ctx context.C
 
 	applied := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSelectedReleaseArtworkTurn(ctx, tx, release.String(), originalID); err != nil {
+		mutation := selectedArtworkSettle
+		if refund && payload == nil {
+			mutation = selectedArtworkRefund
+		}
+		if err := lockSelectedReleaseArtworkTurn(ctx, tx, release.String(), originalID, mutation); err != nil {
 			return err
 		}
 		if payload != nil {

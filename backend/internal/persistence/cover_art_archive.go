@@ -563,7 +563,7 @@ func (repository *LibraryRepository) RecordCoverArtArchiveImageError(ctx context
 	}
 	if _, selected := ctx.Value(selectedReleaseArtworkTurnKey{}).(selectedReleaseArtworkTurn); selected {
 		return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			if err := lockSelectedReleaseArtworkTurn(ctx, tx, mbid, id); err != nil {
+			if err := lockSelectedReleaseArtworkTurn(ctx, tx, mbid, id, selectedArtworkSettle); err != nil {
 				return err
 			}
 			return recordError(ctx, tx)

@@ -294,6 +294,7 @@ func Run(ctx context.Context, config Config) error {
 		WithAppleMusic(providerFetch, appleMusic).
 		WithPublicationCoverDerivatives(coverDerivatives)
 	libraryReleaseCoverCandidates := service.NewReleaseCoverCandidates(libraryRepository, providerArtwork, libraryReleaseCovers)
+	libraryReleaseCoverGallery := service.NewReleaseCoverGallery(libraryRepository, riverSlot)
 	lyricsTransport := lrclib.NewPublicTransport(nil)
 	lyricsClient, err := lrclib.NewClient(&http.Client{Transport: lyricsTransport, Timeout: 10 * time.Second})
 	if err != nil {
@@ -876,6 +877,7 @@ func Run(ctx context.Context, config Config) error {
 		LibraryMetadata:               libraryMetadata,
 		LibraryReleaseCovers:          libraryReleaseCovers,
 		LibraryReleaseCoverCandidates: libraryReleaseCoverCandidates,
+		LibraryReleaseCoverGallery:    libraryReleaseCoverGallery,
 		ProviderArtwork:               providerArtwork,
 		LibraryArtistPhotos:           libraryArtistPhotos,
 		LibraryPublications:           libraryPublications,

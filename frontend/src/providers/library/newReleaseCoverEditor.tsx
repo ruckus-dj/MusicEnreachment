@@ -1,14 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   applyLibraryReleaseCover,
   getGetLibraryReleaseCoverImageUrl,
   getLibraryReleaseCover,
   getLibraryReleaseCoverCandidates,
+  getLibraryReleaseCoverGallery,
   retryLibraryReleaseCover,
+  retryLibraryReleaseCoverGallery,
   saveLibraryReleaseCover,
   selectLibraryReleaseCoverCandidate,
 } from "../../api/generated/client";
 import type {
+  ReleaseCoverGalleryStatus,
   ReleaseCoverPositionOperation,
   ReleaseCoverSummary,
 } from "../../api/generated/client.schemas";
@@ -23,9 +26,12 @@ import {
 } from "../../ui/features/library/libraryReleaseMessages";
 import type { ReleaseCoverEditorModel } from "../../ui/features/library/ReleaseCoverEditorOutlet";
 import type { ReleaseCoverCandidateChoice } from "../../ui/features/library/ReleaseCoverEditorView";
+import { useDataChangeSubscription } from "../live/dataChanges";
 
 type Props = {
   releaseId: string;
+  /** Current exact MusicBrainz binding, or null when the host knows there is none. */
+  releaseMBID?: string | null;
   epoch?: string;
   onOperationsAdmitted: (operations: ReleaseCoverPositionOperation[]) => void;
   /**
@@ -58,11 +64,28 @@ type CandidateLoad =
   | { status: "loaded"; items: ReleaseCoverCandidateChoice[] }
   | { status: "error"; text: LibraryReleaseText };
 
+type PickerSession = {
+  editionKey: string;
+  read?: AbortController;
+  retryPending?: boolean;
+};
+
+type PickerSnapshot = {
+  session: PickerSession;
+  candidates: CandidateLoad;
+  gallery?: ReleaseCoverGalleryStatus;
+  galleryReadFailed?: boolean;
+  retryStatus?: "submitting" | "accepted" | "unchanged" | "error";
+  retryBusy?: boolean;
+  acceptedCount?: number;
+};
+
 /** Local preview only; nothing reaches the server before Apply. */
 type CoverDraft =
   | {
       kind: "candidate";
       releaseId: string;
+      pickerSession: PickerSession;
       id: string;
       thumbnailSrc: string;
     }
@@ -89,6 +112,7 @@ function acceptableImage(file: File): boolean {
 
 export function useReleaseCoverEditorModel({
   releaseId,
+  releaseMBID,
   epoch,
   onOperationsAdmitted,
   onAuthorityConflict,
@@ -108,12 +132,16 @@ export function useReleaseCoverEditorModel({
   /** Pending generation this host intends to promote on Apply. */
   const [applyTarget, setApplyTarget] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [candidateLoad, setCandidateLoad] = useState<CandidateLoad>({
-    status: "idle",
-  });
+  const editionKey = `${releaseId}:${releaseMBID ?? ""}`;
+  const editionRef = useRef(editionKey);
+  editionRef.current = editionKey;
+  const pickerSession = useRef<PickerSession>(undefined);
+  const [picker, setPicker] = useState<PickerSnapshot>();
+  const openPicker =
+    picker?.session.editionKey === editionKey ? picker : undefined;
+  const candidateLoad = openPicker?.candidates ?? { status: "idle" };
   const [error, setError] = useState<LibraryReleaseText | "">("");
   const [notice, setNotice] = useState<LibraryReleaseText | "">("");
-  const candidateRequest = useRef(0);
   const mounted = useRef(true);
   const onCoverSnapshotRef = useRef(onCoverSnapshot);
   const onAuthorityConflictRef = useRef(onAuthorityConflict);
@@ -127,18 +155,18 @@ export function useReleaseCoverEditorModel({
     mounted.current = true;
     return () => {
       mounted.current = false;
+      pickerSession.current?.read?.abort();
+      pickerSession.current = undefined;
     };
   }, []);
 
   useEffect(() => {
     const scope = requestScope.current;
     let active = true;
-    candidateRequest.current += 1;
     setCover(undefined);
     setDraft(undefined);
     setApplyTarget(undefined);
     setBusy(false);
-    setCandidateLoad({ status: "idle" });
     setError("");
     setNotice("");
     void getLibraryReleaseCover(releaseId, { cache: "no-store" })
@@ -167,26 +195,38 @@ export function useReleaseCoverEditorModel({
       ? getGetLibraryReleaseCoverImageUrl(releaseId, generation)
       : undefined;
 
-  async function loadCandidates() {
-    const request = ++candidateRequest.current;
-    const scope = requestScope.current;
-    setCandidateLoad({ status: "loading" });
+  const isPickerActive = (session: PickerSession) =>
+    mounted.current &&
+    pickerSession.current === session &&
+    editionRef.current === session.editionKey;
+
+  function updatePicker(
+    session: PickerSession,
+    patch: Partial<Omit<PickerSnapshot, "session">>,
+  ) {
+    if (isPickerActive(session)) {
+      setPicker((current) =>
+        current?.session === session ? { ...current, ...patch } : current,
+      );
+    }
+  }
+
+  async function loadCandidates(signal: AbortSignal): Promise<CandidateLoad> {
     try {
       const response = await getLibraryReleaseCoverCandidates(releaseId, {
         cache: "no-store",
+        signal,
       });
-      if (candidateRequest.current !== request || !isActive(scope)) return;
       if (response.status !== 200) {
         if (response.status === 503) {
-          setCandidateLoad({ status: "pending" });
-          return;
+          return { status: "pending" };
         }
         throw errorMessage(response.data, response.status);
       }
       const items = Array.isArray(response.data.items)
         ? response.data.items
         : [];
-      setCandidateLoad({
+      return {
         status: "loaded",
         items: items.map((item) => ({
           id: item.id,
@@ -196,22 +236,181 @@ export function useReleaseCoverEditorModel({
           comment: item.comment,
           thumbnailSrc: item.thumbnail_url,
         })),
-      });
+      };
     } catch (reason) {
-      if (candidateRequest.current === request && isActive(scope))
-        setCandidateLoad({
-          status: "error",
-          text: libraryReleaseError(reason, "loadCoverCandidatesFailed"),
-        });
+      return {
+        status: "error",
+        text: libraryReleaseError(reason, "loadCoverCandidatesFailed"),
+      };
     }
   }
 
+  async function loadGallery(signal: AbortSignal) {
+    try {
+      const response = await getLibraryReleaseCoverGallery(releaseId, {
+        cache: "no-store",
+        signal,
+      });
+      return response.status === 200 ? response.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function refreshPicker(session: PickerSession, explicit = false) {
+    if (!isPickerActive(session) || (session.read && !explicit)) return;
+    session.read?.abort();
+    const read = new AbortController();
+    session.read = read;
+    if (explicit) {
+      setPicker((current) =>
+        current?.session === session
+          ? {
+              ...current,
+              candidates:
+                current.candidates.status === "loaded"
+                  ? current.candidates
+                  : { status: "loading" },
+            }
+          : current,
+      );
+    }
+    // Neither response gates the other: a ready image remains selectable
+    // even when the gallery progress request is slow or fails.
+    await Promise.all([
+      loadCandidates(read.signal).then((candidates) => {
+        if (!read.signal.aborted) updatePicker(session, { candidates });
+      }),
+      loadGallery(read.signal).then((gallery) => {
+        if (read.signal.aborted) return;
+        // Retain progress across failed reads, but don't use it as retry authority.
+        updatePicker(
+          session,
+          gallery
+            ? { gallery, galleryReadFailed: false }
+            : { galleryReadFailed: true },
+        );
+      }),
+    ]);
+    if (session.read === read) session.read = undefined;
+  }
+
   function revealCandidates() {
-    if (candidateLoad.status === "idle") void loadCandidates();
+    if (pickerSession.current?.editionKey === editionKey) return;
+    pickerSession.current?.read?.abort();
+    const session = { editionKey };
+    pickerSession.current = session;
+    setPicker({
+      session,
+      candidates: { status: "loading" },
+    });
+    void refreshPicker(session);
   }
 
   function retryCandidates() {
-    if (candidateLoad.status !== "loading") void loadCandidates();
+    const session = pickerSession.current;
+    if (session && !session.retryPending) void refreshPicker(session, true);
+  }
+
+  useDataChangeSubscription((changes) => {
+    const session = pickerSession.current;
+    if (
+      session &&
+      !session.retryPending &&
+      changes.some(
+        (change) =>
+          change.scope === "all" ||
+          (change.scope === "library-release" &&
+            (!change.id || change.id === releaseId)),
+      )
+    ) {
+      return refreshPicker(session);
+    }
+  });
+
+  const gallery = openPicker?.gallery;
+  const galleryReadFailed = openPicker?.galleryReadFailed;
+  const galleryItems = gallery?.items ?? [];
+  const downloading =
+    gallery !== undefined &&
+    (gallery.status === "pending" ||
+      galleryItems.some((item) => item.status === "pending") ||
+      (gallery.status === "unlisted" && candidateLoad.status === "pending"));
+  const refreshDownloading = useEffectEvent(() => {
+    const session = pickerSession.current;
+    if (session && !session.retryPending) void refreshPicker(session);
+  });
+  useEffect(() => {
+    if (!downloading) return;
+    // Download progress need not emit a release data-change signal.
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshDownloading();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [downloading]);
+
+  const galleryMBID = gallery?.release_mbid;
+  const retryTargets =
+    !galleryReadFailed &&
+    galleryMBID &&
+    (releaseMBID === undefined || galleryMBID === releaseMBID)
+      ? galleryItems.flatMap((item) =>
+          item.status === "exhausted" && item.exhausted_epoch
+            ? [
+                {
+                  image_id: item.image_id,
+                  exhausted_epoch: item.exhausted_epoch,
+                },
+              ]
+            : [],
+        )
+      : [];
+
+  async function retryMissing() {
+    const session = openPicker?.session;
+    if (
+      !session ||
+      !isPickerActive(session) ||
+      session.retryPending ||
+      !galleryMBID ||
+      retryTargets.length === 0
+    )
+      return;
+    session.retryPending = true;
+    updatePicker(session, { retryStatus: "submitting", retryBusy: true });
+    try {
+      const response = await retryLibraryReleaseCoverGallery(releaseId, {
+        expected_release_mbid: galleryMBID,
+        targets: retryTargets,
+      });
+      if (!isPickerActive(session)) return;
+      if (response.status !== 202 && response.status !== 204) {
+        updatePicker(session, { retryStatus: "error" });
+        if (response.status === 409) {
+          // A relink may have happened before its detail update reached us.
+          // Re-read and let the next explicit action use a fresh witness.
+          await refreshAfterRetry(session);
+        }
+        return;
+      }
+      updatePicker(session, {
+        retryStatus: response.status === 202 ? "accepted" : "unchanged",
+        acceptedCount:
+          response.status === 202 ? response.data.accepted_count : undefined,
+      });
+      await refreshAfterRetry(session);
+    } catch {
+      updatePicker(session, { retryStatus: "error" });
+    } finally {
+      session.retryPending = false;
+      updatePicker(session, { retryBusy: false });
+    }
+  }
+
+  function refreshAfterRetry(session: PickerSession) {
+    session.read?.abort();
+    session.read = undefined;
+    return refreshPicker(session);
   }
 
   async function refreshCoverAuthority(
@@ -229,7 +428,13 @@ export function useReleaseCoverEditorModel({
   }
 
   function chooseCandidate(candidateID: string) {
-    if (busy || candidateLoad.status !== "loaded") return;
+    if (
+      busy ||
+      !openPicker ||
+      !isPickerActive(openPicker.session) ||
+      candidateLoad.status !== "loaded"
+    )
+      return;
     const candidate = candidateLoad.items.find(
       (item) => item.id === candidateID,
     );
@@ -237,6 +442,7 @@ export function useReleaseCoverEditorModel({
     setDraft({
       kind: "candidate",
       releaseId,
+      pickerSession: openPicker.session,
       id: candidate.id,
       thumbnailSrc: candidate.thumbnailSrc,
     });
@@ -252,6 +458,9 @@ export function useReleaseCoverEditorModel({
   }
 
   function dismiss() {
+    pickerSession.current?.read?.abort();
+    pickerSession.current = undefined;
+    setPicker(undefined);
     setDraft(undefined);
     setError("");
     setNotice("");
@@ -307,7 +516,7 @@ export function useReleaseCoverEditorModel({
 
   async function applyCover() {
     if (!cover || cover.release_id !== releaseId || !epoch || busy) return;
-    const chosen = draft?.releaseId === releaseId ? draft : undefined;
+    const chosen = activeDraft;
     if (!chosen && !cover.pending_generation) return;
     if (!chosen && applyTarget && cover.pending_generation !== applyTarget) {
       setError(libraryReleaseText("coverCandidateConflict"));
@@ -444,7 +653,11 @@ export function useReleaseCoverEditorModel({
     }
   }
 
-  const activeDraft = draft?.releaseId === releaseId ? draft : undefined;
+  const activeDraft =
+    draft?.releaseId === releaseId &&
+    (draft.kind === "file" || draft.pickerSession === openPicker?.session)
+      ? draft
+      : undefined;
   const coverCurrent = cover?.release_id === releaseId;
   const targetConflict = Boolean(
     !activeDraft &&
@@ -487,6 +700,7 @@ export function useReleaseCoverEditorModel({
     onRetry: () => void retrySelected(),
     onDismiss: dismiss,
     candidates: {
+      editionKey,
       status: candidateLoad.status,
       items: candidateLoad.status === "loaded" ? candidateLoad.items : [],
       error:
@@ -495,6 +709,30 @@ export function useReleaseCoverEditorModel({
           : undefined,
       stagedId: activeDraft?.kind === "candidate" ? activeDraft.id : undefined,
       disabled: busy || !cover,
+      gallery: {
+        status: gallery?.status ?? "loading",
+        readFailed: galleryReadFailed,
+        missing: galleryItems.flatMap((item, index) =>
+          item.status === "available"
+            ? []
+            : [
+                {
+                  id: item.image_id,
+                  number: index + 1,
+                  status: item.status,
+                  savedBytes: item.saved_bytes,
+                  totalBytes: item.total_bytes,
+                  reason: item.reason,
+                },
+              ],
+        ),
+        retryStatus: openPicker?.retryStatus,
+        retryBusy: openPicker?.retryBusy,
+        acceptedCount: openPicker?.acceptedCount,
+        onRetryMissing: retryTargets.length
+          ? () => void retryMissing()
+          : undefined,
+      },
       onReveal: revealCandidates,
       onRetry: retryCandidates,
       onSelect: chooseCandidate,

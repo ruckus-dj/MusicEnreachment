@@ -20,7 +20,13 @@ type providerArtworkGalleryTurnStore interface {
 	DeferReleaseArtworkListing(context.Context, string, persistence.ReleaseArtworkExecution, time.Duration) (persistence.ReleaseArtworkTurn, error)
 }
 
+type providerArtworkGalleryRetryStore interface {
+	providerArtworkGalleryTurnStore
+	ParkReleaseArtworkRetry(context.Context, string, persistence.ReleaseArtworkExecution, string) (persistence.ReleaseArtworkTurn, error)
+}
+
 var _ providerArtworkGalleryTurnStore = (*persistence.LibraryRepository)(nil)
+var _ providerArtworkGalleryRetryStore = (*persistence.LibraryRepository)(nil)
 
 var errArtworkGalleryTurnStoreUnavailable = errors.New("edition artwork gallery turn store is unavailable")
 
@@ -126,19 +132,77 @@ func (service *ProviderArtwork) EnsureEditionGalleryTurn(
 			return err
 		}
 	}
+	policy := galleryTurnDownloadPolicy{options: service.galleryArtworkOptions(mbid, attempts)}
+	return service.finishEditionGalleryTurn(ctx, mbid, policy, execution, store, turn)
+}
+
+// EnsureEditionGalleryRetryTurn advances an explicit retry batch whose exact
+// image IDs and epochs are fixed in the persisted job args. It cannot discover
+// a listing or prepare a front, even if the cached listing disappears.
+func (service *ProviderArtwork) EnsureEditionGalleryRetryTurn(
+	ctx context.Context,
+	mbid string,
+	execution persistence.ReleaseArtworkExecution,
+) error {
+	mbid, err := artworkReleaseID(mbid)
+	if err != nil {
+		return err
+	}
+	store, ok := service.store.(providerArtworkGalleryRetryStore)
+	if !ok {
+		return errArtworkGalleryTurnStoreUnavailable
+	}
+	ctx, cancel := artworkOriginalWorkContext(ctx)
+	defer cancel()
+	// The repository reads the exact local owner from the immutable River
+	// args. Unlike the ordinary edition-wide path, temporary ineligibility
+	// is a wait to commit, not a reason to complete the delivery.
+	turn, err := store.ReadReleaseArtworkTurn(ctx, mbid, execution)
+	if err != nil {
+		return err
+	}
+	if !turn.Listed && !turn.Done {
+		return errors.New("edition artwork gallery retry scope is unlisted")
+	}
+	options := service.artworkOptions(mbid)
+	options.RequireExactImageRedirects = true
+	policy := galleryTurnDownloadPolicy{options: options, retryStore: store}
+	return service.finishEditionGalleryTurn(ctx, mbid, policy, execution, store, turn)
+}
+
+type galleryTurnDownloadPolicy struct {
+	options    coverart.Options
+	retryStore providerArtworkGalleryRetryStore // Non-nil for an explicit retry batch.
+}
+
+func (service *ProviderArtwork) finishEditionGalleryTurn(
+	ctx context.Context,
+	mbid string,
+	policy galleryTurnDownloadPolicy,
+	execution persistence.ReleaseArtworkExecution,
+	store providerArtworkGalleryTurnStore,
+	turn persistence.ReleaseArtworkTurn,
+) error {
 	var imageID string
 	if turn.Image != nil && !turn.Done {
 		imageID = turn.Image.ID
 		selectedCtx := persistence.OnSelectedReleaseArtworkTurn(ctx, execution, imageID)
-		if err := service.downloadGalleryTurnOriginal(selectedCtx, mbid, imageID, attempts); err != nil {
-			return err
+		if err := service.downloadGalleryTurnOriginal(selectedCtx, mbid, imageID, policy); err != nil {
+			if policy.retryStore == nil || !errors.Is(err, persistence.ErrReleaseArtworkRetryIneligible) {
+				return err
+			}
+			parked, err := policy.retryStore.ParkReleaseArtworkRetry(ctx, mbid, execution, imageID)
+			if err != nil {
+				return err
+			}
+			return galleryTurnContinuation(parked)
 		}
 	}
-	turn, err = store.CommitReleaseArtworkTurn(ctx, mbid, execution, imageID)
+	next, err := store.CommitReleaseArtworkTurn(ctx, mbid, execution, imageID)
 	if err != nil {
 		return err
 	}
-	return galleryTurnContinuation(turn)
+	return galleryTurnContinuation(next)
 }
 
 func galleryTurnContinuation(turn persistence.ReleaseArtworkTurn) error {
@@ -158,20 +222,21 @@ func artworkRetryAfter(err error) time.Duration {
 // Download errors with a confirmed outcome belong to the image's durable
 // retry ledger, not the edition job. Unconfirmed writes use ordinary job
 // error handling instead of asking the scheduler to continue as if applied.
-func (service *ProviderArtwork) downloadGalleryTurnOriginal(ctx context.Context, mbid, imageID string, attempts EditionArtworkFrontAttempts) error {
+func (service *ProviderArtwork) downloadGalleryTurnOriginal(ctx context.Context, mbid, imageID string, policy galleryTurnDownloadPolicy) error {
 	client, hasOptions := service.client.(providerArtworkOptionsClient)
 	retryStore, hasRetryStore := service.originals.(providerArtworkOriginalRetryStore)
 	if !hasOptions || !hasRetryStore {
 		return errArtworkOriginalBudgetUnavailable
 	}
-	options := service.galleryArtworkOptions(mbid, attempts)
+	options := policy.options
 	options.YieldOnRangeRejection = true
 	options.ReserveOriginal = service.reserveArtworkOriginal(mbid, retryStore)
 
 	data, result, failure := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
 		return service.checkArtworkOriginalReservation(client.DownloadImageWithOptions(ctx, mbid, imageID, destination, options))
 	})
-	if errors.Is(failure, persistence.ErrReleaseArtworkExecutionStale) {
+	if errors.Is(failure, persistence.ErrReleaseArtworkExecutionStale) ||
+		errors.Is(failure, persistence.ErrReleaseArtworkRetryIneligible) {
 		return failure
 	}
 	if failure == nil {
@@ -181,9 +246,11 @@ func (service *ProviderArtwork) downloadGalleryTurnOriginal(ctx context.Context,
 		failure = errors.New("listed artwork original is not available")
 	}
 	if failure == nil {
-		eligible, err := service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
-		if err != nil || !eligible {
-			return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false))
+		if policy.retryStore == nil {
+			eligible, err := service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
+			if err != nil || !eligible {
+				return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false))
+			}
 		}
 		return service.commitArtworkDownload(ctx, mbid, imageID, data, result)
 	}
@@ -191,6 +258,10 @@ func (service *ProviderArtwork) downloadGalleryTurnOriginal(ctx context.Context,
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
+		case errors.Is(failure, persistence.ErrReleaseArtworkTargetStale):
+			// The selected retry target was removed or superseded before
+			// reservation. No exchange ran; commit the cursor as a skip.
+			return nil
 		case artworkOriginalAdmissionDenied(failure),
 			errors.Is(failure, coverart.ErrOriginalDeferred),
 			errors.Is(failure, coverart.ErrOriginalRestartRequired):

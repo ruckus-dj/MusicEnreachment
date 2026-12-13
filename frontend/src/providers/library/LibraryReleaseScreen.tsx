@@ -83,7 +83,10 @@ import {
   useMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
 import { useReleaseCoverEditorModel } from "./newReleaseCoverEditor";
-import { exactMusicBrainzReleaseArtworkURL } from "./providerArtwork";
+import {
+  exactMusicBrainzReleaseArtworkURL,
+  exactMusicBrainzReleaseMBID,
+} from "./providerArtwork";
 import {
   useReleaseMetadataEditorModel,
   useScopedLibraryMetadataEditorModel,
@@ -1844,6 +1847,7 @@ export function useProductionLibraryReleaseModel(
       key: releaseId,
       useModel: useReleaseCoverEditorModel.bind(null, {
         releaseId,
+        releaseMBID: exactMusicBrainzReleaseMBID(release.provider_links),
         epoch: Object.values(positions).find(
           (position) => position.publication?.active_epoch,
         )?.publication?.active_epoch,
