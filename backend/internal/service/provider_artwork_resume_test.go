@@ -30,37 +30,41 @@ func TestResumeStoreContextAlwaysUsesBoundedUncancelledContext(t *testing.T) {
 	}
 }
 
-func TestPreserveArtworkResumeKeepsOlderCheckpointWithoutNewBytes(t *testing.T) {
+func TestArtworkFailureWithoutClaimCannotChangeCheckpoint(t *testing.T) {
+	t.Parallel()
 	store := &artworkResumeStoreFixture{}
 	service := &ProviderArtwork{store: store}
-	result := coverart.Result{OriginalID: "42", MIME: "image/png", ETag: `"strong"`, Total: 1000}
-
-	if err := service.finishArtworkDownloadFailure(context.Background(), "release", nil, result, false); err != nil {
-		t.Fatal(err)
+	result := coverart.Result{
+		OriginalID: "42", MIME: "image/png", ETag: `"strong"`, Total: 1000,
+		Witness: coverart.ResumeWitness{ImageID: "42", MIME: "image/png", Generation: uuid.NewString()},
+	}
+	for _, invalid := range []bool{false, true} {
+		if err := service.finishArtworkDownloadFailure(t.Context(), "release", bytes.Repeat([]byte{0x42}, 600), result, invalid); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(store.saved) != 0 || len(store.deleted) != 0 {
-		t.Fatalf("empty transfer changed a previous checkpoint: saved=%d deleted=%v", len(store.saved), store.deleted)
+		t.Fatalf("unclaimed transfer changed a previous checkpoint: saved=%d deleted=%v", len(store.saved), store.deleted)
 	}
+}
 
-	if err := service.finishArtworkDownloadFailure(context.Background(), "release", bytes.Repeat([]byte{0x42}, 600), result, false); err != nil {
+func TestArtworkCacheWriteWithoutClaimDoesNotDeleteCheckpoint(t *testing.T) {
+	t.Parallel()
+	cache := newProviderArtworkStoreFixture()
+	store := &artworkResumeStoreFixture{providerArtworkStore: cache}
+	service := &ProviderArtwork{store: store}
+	edition := uuid.NewString()
+	data := []byte("validated front bytes")
+	result := coverart.Result{
+		OriginalID: "42", MIME: "image/png",
+		Witness: coverart.ResumeWitness{ImageID: "42", MIME: "image/png", Generation: uuid.NewString()},
+	}
+	if err := service.commitArtworkDownload(t.Context(), edition, "", data, result); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.saved) != 1 || len(store.saved[0].Data) != 600 {
-		t.Fatalf("usable prefix was not saved: %#v", store.saved)
-	}
-
-	if err := service.finishArtworkDownloadFailure(context.Background(), "release", bytes.Repeat([]byte{0x42}, 1000), result, false); err != nil {
-		t.Fatal(err)
-	}
-	if len(store.saved) != 1 || len(store.deleted) != 0 {
-		t.Fatalf("unvalidated full bytes changed a checkpoint: saved=%d deleted=%v", len(store.saved), store.deleted)
-	}
-
-	if err := service.finishArtworkDownloadFailure(context.Background(), "release", bytes.Repeat([]byte{0x42}, 600), result, true); err != nil {
-		t.Fatal(err)
-	}
-	if len(store.deleted) != 1 || store.deleted[0] != "42" {
-		t.Fatalf("deterministic validation failure did not discard prefix: %v", store.deleted)
+	got, err := cache.ReadCoverArtArchiveFront(t.Context(), edition)
+	if err != nil || !bytes.Equal(got.Data, data) || len(store.deleted) != 0 {
+		t.Fatalf("cached bytes = %q, error=%v, checkpoint deletions=%v", got.Data, err, store.deleted)
 	}
 }
 
@@ -68,27 +72,42 @@ func TestFinishArtworkDownloadFailureBindsUsablePrefixToClaim(t *testing.T) {
 	t.Parallel()
 	ambiguous := errors.New("injected ambiguous settlement")
 	for _, tt := range []struct {
-		name        string
-		id          string
-		noClaim     bool
-		writeErr    error
-		wantErr     error
-		wantJoint   int
-		wantConsume int
+		name       string
+		id         string
+		noClaim    bool
+		stale      bool
+		invalid    bool
+		changed    bool
+		writeErr   error
+		wantErr    error
+		wantJoint  int
+		wantPrefix bool
 	}{
-		{name: "exact claim after shutdown", id: "42", wantJoint: 1},
-		{name: "ambiguous result not separately consumed", id: "42", writeErr: ambiguous, wantErr: ambiguous, wantJoint: 1},
-		{name: "wrong original", id: "43", wantConsume: 1},
-		{name: "blank original", wantConsume: 1},
-		{name: "production claim missing", id: "42", noClaim: true, wantErr: errArtworkOriginalBudgetUnavailable},
+		{name: "exact claim after shutdown", id: "42", wantJoint: 1, wantPrefix: true},
+		{name: "changed 200 invalidates and settles partial", id: "42", changed: true, wantJoint: 1, wantPrefix: true},
+		{name: "decode failure invalidates without partial", id: "42", invalid: true, wantJoint: 1},
+		{name: "ambiguous result not separately consumed", id: "42", writeErr: ambiguous, wantErr: ambiguous, wantJoint: 1, wantPrefix: true},
+		{name: "expired claim not applied", id: "42", stale: true, wantErr: errArtworkOriginalNotApplied, wantJoint: 1, wantPrefix: true},
+		{name: "wrong original", id: "43", wantJoint: 1},
+		{name: "blank original", wantJoint: 1},
+		{name: "production claim missing", id: "42", noClaim: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			release, token := uuid.New(), uuid.New()
 			resumes := &artworkResumeStoreFixture{}
-			budget := &artworkPrefixSettlementFixture{t: t, release: release, token: token, writeErr: tt.writeErr}
+			budget := &artworkPrefixSettlementFixture{
+				t: t, release: release, token: token, writeErr: tt.writeErr, stale: tt.stale,
+				wantPrefix: tt.wantPrefix, wantInvalidate: tt.invalid || tt.changed,
+			}
 			service := &ProviderArtwork{store: resumes, originals: budget}
 			data := bytes.Repeat([]byte{0x42}, 600)
 			result := coverart.Result{OriginalID: tt.id, MIME: "image/png", ETag: `"strong"`, Total: 1000}
+			if tt.changed || tt.invalid {
+				generation := uuid.New()
+				result.Witness = coverart.ResumeWitness{ImageID: "42", MIME: "image/png", Generation: generation.String()}
+				budget.wantWitness = &persistence.CoverArtArchiveResumeWitness{ImageID: "42", MIME: "image/png", Generation: generation}
+			}
+			result.InvalidateResume = tt.changed
 			if !tt.noClaim {
 				result.OriginalRequest = &artworkOriginalRequest{
 					store: budget, releaseID: release, originalID: "42", token: token, settleBy: time.Now().Add(time.Minute),
@@ -96,11 +115,11 @@ func TestFinishArtworkDownloadFailureBindsUsablePrefixToClaim(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if err := service.finishArtworkDownloadFailure(ctx, release.String(), data, result, false); !errors.Is(err, tt.wantErr) {
+			if err := service.finishArtworkDownloadFailure(ctx, release.String(), data, result, tt.invalid); !errors.Is(err, tt.wantErr) {
 				t.Fatalf("settlement error = %v, want %v", err, tt.wantErr)
 			}
-			if budget.joint != tt.wantJoint || budget.consumed != tt.wantConsume || len(resumes.saved) != 0 {
-				t.Fatalf("joint=%d, consumed=%d, unbound saves=%d", budget.joint, budget.consumed, len(resumes.saved))
+			if budget.joint != tt.wantJoint || len(resumes.saved) != 0 || len(resumes.deleted) != 0 {
+				t.Fatalf("joint=%d, unbound saves=%d, unbound deletions=%v", budget.joint, len(resumes.saved), resumes.deleted)
 			}
 		})
 	}
@@ -108,28 +127,27 @@ func TestFinishArtworkDownloadFailureBindsUsablePrefixToClaim(t *testing.T) {
 
 type artworkPrefixSettlementFixture struct {
 	providerArtworkOriginalStore
-	t               *testing.T
-	release, token  uuid.UUID
-	writeErr        error
-	joint, consumed int
+	t                          *testing.T
+	release, token             uuid.UUID
+	writeErr                   error
+	stale                      bool
+	joint                      int
+	wantPrefix, wantInvalidate bool
+	wantWitness                *persistence.CoverArtArchiveResumeWitness
 }
 
-func (store *artworkPrefixSettlementFixture) FinishCoverArtOriginalRequestWithPrefix(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, prefix persistence.CoverArtArchiveResume) error {
+func (store *artworkPrefixSettlementFixture) FinishCoverArtOriginalRequestFailure(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, observed *persistence.CoverArtArchiveResumeWitness, invalidate bool, prefix *persistence.CoverArtArchiveResume) (bool, error) {
 	store.joint++
 	if ctx.Err() != nil || release != store.release || originalID != "42" || token != store.token ||
-		prefix.ImageID != "42" || prefix.MIME != "image/png" || prefix.ETag != `"strong"` || prefix.TotalSizeBytes != 1000 ||
-		!bytes.Equal(prefix.Data, bytes.Repeat([]byte{0x42}, 600)) {
-		store.t.Fatalf("joint settlement ctx=%v, release=%v, original=%q, token=%v, prefix=%+v", ctx.Err(), release, originalID, token, prefix)
+		(prefix != nil) != store.wantPrefix || invalidate != store.wantInvalidate ||
+		(observed == nil) != (store.wantWitness == nil) || observed != nil && *observed != *store.wantWitness {
+		store.t.Fatalf("unexpected settlement intent: original=%q, invalidate=%v, witness=%+v, prefix present=%v", originalID, invalidate, observed, prefix != nil)
 	}
-	return store.writeErr
-}
-
-func (store *artworkPrefixSettlementFixture) FinishCoverArtOriginalRequest(_ context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition persistence.CoverArtOriginalRequestDisposition) error {
-	store.consumed++
-	if release != store.release || originalID != "42" || token != store.token || disposition != persistence.CoverArtOriginalRequestConsumed {
-		store.t.Fatalf("ordinary settlement release=%v, original=%q, token=%v, disposition=%q", release, originalID, token, disposition)
+	if prefix != nil && (prefix.ImageID != "42" || prefix.MIME != "image/png" || prefix.ETag != `"strong"` || prefix.TotalSizeBytes != 1000 ||
+		!bytes.Equal(prefix.Data, bytes.Repeat([]byte{0x42}, 600))) {
+		store.t.Fatal("incorrect partial payload")
 	}
-	return nil
+	return !store.stale && store.writeErr == nil, store.writeErr
 }
 
 type artworkResumeStoreFixture struct {

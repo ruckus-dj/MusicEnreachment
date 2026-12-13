@@ -280,7 +280,7 @@ func TestDownloadFrontResumesVerifiedPrefix(t *testing.T) {
 			if imageID != "456" || mime != "image/png" {
 				t.Fatalf("resume load = %q, %q", imageID, mime)
 			}
-			return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:split]}, true, nil
+			return savedTestResume(imageID, mime, "loaded", split), true, nil
 		}},
 	})
 	if err != nil {
@@ -288,7 +288,8 @@ func TestDownloadFrontResumesVerifiedPrefix(t *testing.T) {
 	}
 	digest := sha256.Sum256(png)
 	if !resumedResult.Found || resumedResult.Size != int64(len(png)) ||
-		resumedResult.SHA256 != hex.EncodeToString(digest[:]) || !bytes.Equal(resumed.Bytes(), png) {
+		resumedResult.SHA256 != hex.EncodeToString(digest[:]) || !bytes.Equal(resumed.Bytes(), png) ||
+		resumedResult.Witness != (ResumeWitness{ImageID: "456", MIME: "image/png", Generation: "loaded"}) {
 		t.Fatalf("resumed result = %+v, bytes=%d", resumedResult, resumed.Len())
 	}
 	if nodeRequests != 1 {
@@ -314,11 +315,35 @@ func TestDownloadFrontRejectsMalformedResumeAndFallsBack(t *testing.T) {
 		{name: "hostile content length", mutate: func(response *http.Response) {
 			response.ContentLength = 99
 		}},
+		{name: "oversized total", mutate: func(response *http.Response) {
+			response.Header.Set("Content-Range", "bytes 700-67108864/67108865")
+		}},
+		{name: "missing range", mutate: func(response *http.Response) {
+			response.Header.Del("Content-Range")
+		}},
+		{name: "multiple ranges", mutate: func(response *http.Response) {
+			response.Header.Add("Content-Range", "bytes 700-727/728")
+		}},
+		{name: "multiple validators", mutate: func(response *http.Response) {
+			response.Header.Add("ETag", `"other"`)
+		}},
+		{name: "MIME mismatch", mutate: func(response *http.Response) {
+			response.Header.Set("Content-Type", "image/jpeg")
+		}},
+		{name: "wrong encoding", mutate: func(response *http.Response) {
+			response.Header.Set("Content-Encoding", "gzip")
+		}},
+		{name: "decoded encoding", mutate: func(response *http.Response) {
+			response.Uncompressed = true
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotRange, gotIfRange string
 			request := 0
-			discarded := false
+			var log originalRequestLog
+			var rangeClaim *originalRequestToken
+			loaded := savedTestResume("456", "image/png", "loaded", 700)
+			restored := savedTestResume("456", "image/png", "restored", 704)
 			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				response := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
 				switch {
@@ -328,6 +353,7 @@ func TestDownloadFrontRejectsMalformedResumeAndFallsBack(t *testing.T) {
 				case req.URL.String() == prefix:
 					request++
 					if request == 1 {
+						rangeClaim = log.last
 						gotRange, gotIfRange = req.Header.Get("Range"), req.Header.Get("If-Range")
 						response.StatusCode = http.StatusPartialContent
 						response.Header.Set("Content-Type", "image/png")
@@ -337,6 +363,10 @@ func TestDownloadFrontRejectsMalformedResumeAndFallsBack(t *testing.T) {
 						response.Body = io.NopCloser(bytes.NewReader(png[700:]))
 						tc.mutate(response)
 						return response, nil
+					}
+					if request != 2 || req.Header.Get("Range") != "" || req.Header.Get("If-Range") != "" ||
+						log.invalidated != loaded.Witness || log.invalidatedBy != rangeClaim {
+						t.Fatalf("unsafe fallback: request=%d headers=%v settlement=%+v", request, req.Header, log.invalidated)
 					}
 					response.StatusCode = http.StatusOK
 					response.Header.Set("Content-Type", "image/png")
@@ -350,36 +380,103 @@ func TestDownloadFrontRejectsMalformedResumeAndFallsBack(t *testing.T) {
 			})})
 			var body bytes.Buffer
 			result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &body, Options{
+				ReserveOriginal: log.reserve,
 				Resume: ResumeHooks{
-					Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
-						return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:700]}, true, nil
-					},
-					Discard: func(_ context.Context, imageID, mime string) error {
-						if imageID != "456" || mime != "image/png" {
-							t.Errorf("discard = %q, %q", imageID, mime)
+					Load: func(context.Context, string, string) (Resume, bool, error) {
+						if request == 1 {
+							return restored, true, nil
 						}
-						discarded = true
-						return nil
+						return loaded, true, nil
 					},
 				},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !discarded || gotRange != "bytes=700-" || gotIfRange != `"resume-1"` || request != 2 {
-				t.Fatalf("discarded=%v range=%q if-range=%q requests=%d", discarded, gotRange, gotIfRange, request)
+			if gotRange != "bytes=700-" || gotIfRange != `"resume-1"` || request != 2 {
+				t.Fatalf("range=%q if-range=%q requests=%d", gotRange, gotIfRange, request)
 			}
-			if !result.Found || !bytes.Equal(body.Bytes(), png) {
+			if !result.Found || !bytes.Equal(body.Bytes(), png) || result.Witness != restored.Witness ||
+				result.OriginalRequest != log.last || result.InvalidateResume {
 				t.Fatalf("fallback result = %+v, bytes=%d", result, body.Len())
 			}
 		})
 	}
 }
 
+func savedTestResume(id, mime, generation string, split int) Resume {
+	return Resume{
+		ImageID: id, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:split],
+		Witness: ResumeWitness{ImageID: id, MIME: mime, Generation: generation},
+	}
+}
+
+func TestDownloadFrontLosesWitnessWhenRedirectBreaksProof(t *testing.T) {
+	const alternate = budgetMirror + "789.png"
+	var log originalRequestLog
+	loads := 0
+	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case officialEndpoint + "/release/" + testMBID + "/front":
+			return budgetResponse(req, http.StatusTemporaryRedirect, budgetCanonical), nil
+		case budgetCanonical:
+			if req.Header.Get("Range") != "bytes=700-" {
+				t.Fatalf("canonical request headers = %v", req.Header)
+			}
+			return budgetResponse(req, http.StatusFound, alternate), nil
+		case alternate:
+			if req.Header.Get("Range") != "" || req.Header.Get("If-Range") != "" {
+				t.Fatalf("unproven mirror request headers = %v", req.Header)
+			}
+			return budgetResponse(req, http.StatusRequestedRangeNotSatisfiable, ""), nil
+		default:
+			t.Fatalf("unexpected request %s", req.URL)
+			return nil, nil
+		}
+	})})
+	var dst bytes.Buffer
+	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &dst, Options{
+		ReserveOriginal: log.reserve,
+		Resume: ResumeHooks{Load: func(_ context.Context, id, mime string) (Resume, bool, error) {
+			loads++
+			return savedTestResume(id, mime, "loaded", 700), true, nil
+		}},
+	})
+	if err == nil || result.Witness != (ResumeWitness{}) || result.InvalidateResume || result.OriginalID != "" ||
+		result.OriginalRequest != log.last || log.last.id != "" || log.invalidatedBy != nil || loads != 1 || dst.Len() != 0 {
+		t.Fatalf("result=%+v err=%v events=%v loads=%d bytes=%d", result, err, log.events, loads, dst.Len())
+	}
+}
+
+func TestDownloadFrontInvalidPrefixReportsTerminalWitness(t *testing.T) {
+	var log originalRequestLog
+	loaded := savedTestResume("456", "image/png", "loaded", 700)
+	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "coverartarchive.org" {
+			return budgetResponse(req, http.StatusTemporaryRedirect, budgetCanonical), nil
+		}
+		resp := budgetResponse(req, http.StatusOK, "")
+		resp.Header.Set("ETag", loaded.ETag)
+		resp.ContentLength = loaded.Total
+		resp.Body = io.NopCloser(bytes.NewReader(make([]byte, loaded.Total)))
+		return resp, nil
+	})})
+	var dst bytes.Buffer
+	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &dst, Options{
+		ReserveOriginal: log.reserve,
+		Resume: ResumeHooks{Load: func(context.Context, string, string) (Resume, bool, error) {
+			return loaded, true, nil
+		}},
+	})
+	if !errors.Is(err, errInvalidImagePrefix) || result.Found || result.Witness != loaded.Witness ||
+		!result.InvalidateResume || result.OriginalRequest != log.last || dst.Len() != 0 {
+		t.Fatalf("result=%+v err=%v bytes=%d", result, err, dst.Len())
+	}
+}
+
 func TestDownloadFrontReplacesPrefixWithCompleteResponse(t *testing.T) {
 	const prefix = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
 	replacement := append(append([]byte(nil), png...), []byte("replacement")...)
-	discarded := false
 	request := 0
 	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		response := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
@@ -407,19 +504,15 @@ func TestDownloadFrontReplacesPrefixWithCompleteResponse(t *testing.T) {
 	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &body, Options{
 		Resume: ResumeHooks{
 			Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
-				return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(replacement)), Data: png[:700]}, true, nil
-			},
-			Discard: func(context.Context, string, string) error {
-				discarded = true
-				return nil
+				return savedTestResume(imageID, mime, "loaded", 700), true, nil
 			},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !discarded {
-		t.Fatal("superseded prefix was not discarded")
+	if !result.InvalidateResume || result.Witness != (ResumeWitness{ImageID: "456", MIME: "image/png", Generation: "loaded"}) {
+		t.Fatal("superseded prefix was not marked for exact invalidation")
 	}
 	if !result.Found || result.Size != int64(len(replacement)) || !bytes.Equal(body.Bytes(), replacement) {
 		t.Fatalf("replacement result = %+v, bytes=%d", result, body.Len())
@@ -428,7 +521,6 @@ func TestDownloadFrontReplacesPrefixWithCompleteResponse(t *testing.T) {
 
 func TestDownloadFrontKeepsPrefixForSameCompleteRepresentation(t *testing.T) {
 	const prefix = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
-	discarded := false
 	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		response := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
 		switch {
@@ -450,19 +542,15 @@ func TestDownloadFrontKeepsPrefixForSameCompleteRepresentation(t *testing.T) {
 	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &body, Options{
 		Resume: ResumeHooks{
 			Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
-				return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:700]}, true, nil
-			},
-			Discard: func(context.Context, string, string) error {
-				discarded = true
-				return nil
+				return savedTestResume(imageID, mime, "loaded", 700), true, nil
 			},
 		},
 	})
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("same-representation interruption err = %v", err)
 	}
-	if discarded {
-		t.Fatal("same validator and length discarded a still-valid prefix")
+	if result.InvalidateResume || result.Witness != (ResumeWitness{ImageID: "456", MIME: "image/png", Generation: "loaded"}) {
+		t.Fatal("same validator and length did not retain the loaded witness")
 	}
 	if result.Found || result.Size != 700 || result.Total != int64(len(png)) || result.ETag != `"resume-1"` ||
 		!bytes.Equal(body.Bytes(), png[:700]) {
@@ -518,18 +606,49 @@ func TestDownloadFrontInterruptedPartialResponse(t *testing.T) {
 	var output bytes.Buffer
 	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &output, Options{
 		Resume: ResumeHooks{Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
-			return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:split]}, true, nil
+			return savedTestResume(imageID, mime, "loaded", split), true, nil
 		}},
 	})
 	if !errors.Is(err, context.DeadlineExceeded) || result.Found || result.OriginalID != "456" ||
 		result.ETag != `"resume-1"` || result.Total != int64(len(png)) ||
-		!bytes.Equal(output.Bytes(), png[:next]) || requests != 1 {
+		!bytes.Equal(output.Bytes(), png[:next]) || requests != 1 || result.InvalidateResume ||
+		result.Witness != (ResumeWitness{ImageID: "456", MIME: "image/png", Generation: "loaded"}) {
 		t.Fatalf("result=%+v err=%v bytes=%d requests=%d", result, err, output.Len(), requests)
 	}
 	facts := deliverydiagnostic.FactsOf(err)
 	if facts.HTTPStatus != http.StatusPartialContent || facts.Reason != "http_deadline" ||
 		facts.Action != deliverydiagnostic.ActionReadCoverBody || facts.Role != deliverydiagnostic.RoleCoverOriginal {
 		t.Fatalf("interrupted body diagnostic = %+v", facts)
+	}
+}
+
+func TestDownloadFrontOverlongPartialCannotFallBackAfterWriting(t *testing.T) {
+	var log originalRequestLog
+	loaded := savedTestResume("456", "image/png", "loaded", 700)
+	requests := 0
+	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		if req.URL.Host == "coverartarchive.org" {
+			return budgetResponse(req, http.StatusTemporaryRedirect, budgetCanonical), nil
+		}
+		resp := budgetResponse(req, http.StatusPartialContent, "")
+		resp.Header.Set("Content-Type", loaded.MIME)
+		resp.Header.Set("ETag", loaded.ETag)
+		resp.Header.Set("Content-Range", "bytes 700-727/728")
+		resp.ContentLength = -1
+		resp.Body = io.NopCloser(bytes.NewReader(append(append([]byte(nil), png[700:]...), '!')))
+		return resp, nil
+	})})
+	var dst bytes.Buffer
+	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &dst, Options{
+		ReserveOriginal: log.reserve,
+		Resume: ResumeHooks{Load: func(context.Context, string, string) (Resume, bool, error) {
+			return loaded, true, nil
+		}},
+	})
+	if err == nil || result.Found || !result.InvalidateResume || result.Witness != loaded.Witness ||
+		result.OriginalRequest != log.last || !bytes.Equal(dst.Bytes(), png) || requests != 2 || log.invalidatedBy != nil {
+		t.Fatalf("result=%+v err=%v bytes=%d requests=%d events=%v", result, err, dst.Len(), requests, log.events)
 	}
 }
 

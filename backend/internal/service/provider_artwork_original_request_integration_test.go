@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image/color"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,17 +20,314 @@ import (
 	"github.com/uptrace/bun"
 )
 
+func TestProviderArtworkRangeSettlementWithPostgreSQL(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name        string
+		status      int
+		replacement bool
+		invalid     bool
+	}{
+		{name: "accepted full range", status: http.StatusPartialContent},
+		{name: "invalid decoded replacement", status: http.StatusOK, invalid: true},
+		{name: "redirected not found leaves prefix", status: http.StatusNotFound},
+		{name: "stale range rejection leaves newer prefix", status: http.StatusRequestedRangeNotSatisfiable, replacement: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := testpostgres.OpenMigrated(t)
+			repository := persistence.NewLibraryRepository(db)
+			edition := uuid.New()
+			seedProviderArtworkIntegrationRelease(t, ctx, db, edition.String())
+			const id = "1001"
+			png := providerArtworkPNG(t, color.RGBA{R: 80, A: 255})
+			prefix := persistence.CoverArtArchiveResume{ImageID: id, MIME: "image/png", ETag: `"original"`, TotalSizeBytes: int64(len(png)), Data: png[:24]}
+			if err := repository.SaveCoverArtArchiveResume(ctx, edition.String(), prefix); err != nil {
+				t.Fatal(err)
+			}
+			otherMIME := persistence.CoverArtArchiveResume{ImageID: id, MIME: "image/jpeg", ETag: `"jpeg"`, TotalSizeBytes: 100, Data: []byte{0xff, 0xd8, 0xff}}
+			if err := repository.SaveCoverArtArchiveResume(ctx, edition.String(), otherMIME); err != nil {
+				t.Fatal(err)
+			}
+			archive := newProviderArtworkIntegrationTransport(t, edition.String(), `{"images":[{"id":1001,"front":true}]}`)
+			archive.frontImageID = id
+			load := func(mime string, wantFound bool) persistence.CoverArtArchiveResume {
+				t.Helper()
+				resume, found, err := repository.ReadCoverArtArchiveResume(ctx, edition.String(), id, mime)
+				if err != nil || found != wantFound {
+					t.Fatalf("resume %s found=%v, error=%v; want found=%v", mime, found, err, wantFound)
+				}
+				return resume
+			}
+			original := load("image/png", true)
+			sibling := load("image/jpeg", true)
+			want := original
+			var bodies int
+			transport := claimedArtworkRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != archive.archiveURL(id) {
+					return archive.RoundTrip(req)
+				}
+				bodies++
+				if bodies == 2 && tt.replacement {
+					if req.Header.Get("Range") != "" || req.Header.Get("If-Range") != "" {
+						t.Error("range fallback sent a conditional request")
+					}
+					return providerArtworkIntegrationResponse(req, http.StatusNotFound, "text/plain", nil), nil
+				}
+				if req.Header.Get("Range") != "bytes=24-" || req.Header.Get("If-Range") != original.ETag {
+					t.Fatalf("request did not resume the observed checkpoint: %v", req.Header)
+				}
+				switch tt.status {
+				case http.StatusPartialContent:
+					resp := providerArtworkIntegrationResponse(req, tt.status, "image/png", png[24:])
+					resp.Header.Set("Content-Range", fmt.Sprintf("bytes 24-%d/%d", len(png)-1, len(png)))
+					resp.Header.Set("ETag", original.ETag)
+					return resp, nil
+				case http.StatusOK:
+					resp := providerArtworkIntegrationResponse(req, tt.status, "image/png", png[:len(png)-12])
+					resp.Header.Set("ETag", `"changed"`)
+					return resp, nil
+				case http.StatusRequestedRangeNotSatisfiable:
+					prefix.Data = png[:40]
+					if err := repository.SaveCoverArtArchiveResume(ctx, edition.String(), prefix); err != nil {
+						t.Fatal(err)
+					}
+					want = load("image/png", true)
+					if want.Generation == original.Generation {
+						t.Fatal("new checkpoint did not supersede the observed generation")
+					}
+				}
+				return providerArtworkIntegrationResponse(req, tt.status, "text/plain", nil), nil
+			})
+			provider := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
+			err := provider.EnsureFront(ctx, edition.String())
+			success := tt.status == http.StatusPartialContent
+			if (err == nil) != success || tt.invalid && !errors.Is(err, errProviderArtworkInvalidOriginal) {
+				t.Fatalf("front result = %v, want success=%v", err, success)
+			}
+			front, err := repository.ReadCoverArtArchiveFront(ctx, edition.String())
+			if err != nil || front.Found != success || front.Checked != success ||
+				success && (front.ImageID == nil || *front.ImageID != id || !bytes.Equal(front.Data, png)) {
+				t.Fatalf("unexpected front readiness: found=%v checked=%v linked=%v, error=%v", front.Found, front.Checked, front.ImageID, err)
+			}
+			if got := load("image/jpeg", true); got.Generation != sibling.Generation {
+				t.Fatal("settlement changed an unrelated MIME checkpoint")
+			}
+			wantResume := !success && !tt.invalid
+			if got := load("image/png", wantResume); wantResume && (got.Generation != want.Generation || !bytes.Equal(got.Data, want.Data)) {
+				t.Fatal("settlement changed a checkpoint that it did not contradict")
+			}
+			wantBodies, state := 1, "pending"
+			if tt.replacement {
+				wantBodies = 2
+			}
+			if success {
+				state = "succeeded"
+			}
+			if bodies != wantBodies {
+				t.Fatalf("archive requests = %d, want %d", bodies, wantBodies)
+			}
+			assertArtworkOriginalRequestBudget(t, ctx, db, edition, id, wantBodies, state)
+		})
+	}
+}
+
+type claimedArtworkRoundTripper func(*http.Request) (*http.Response, error)
+
+func (roundTrip claimedArtworkRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return roundTrip(req)
+}
+
+func TestProviderArtworkAcceptsFrontAndSettlesClaimAtomically(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name     string
+		rollback bool
+		cancel   bool
+	}{
+		{name: "committed despite ambiguous reply"},
+		{name: "rolled back with failed settlement", rollback: true},
+		{name: "committed despite ambiguous reply to cancelled caller", cancel: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			db := testpostgres.OpenMigrated(t)
+			repository := persistence.NewLibraryRepository(db)
+			edition := uuid.New()
+			const id = "1001"
+			png := providerArtworkPNG(t, color.RGBA{R: 80, A: 255})
+			if err := repository.SaveCoverArtArchiveResume(ctx, edition.String(), persistence.CoverArtArchiveResume{
+				ImageID: id, MIME: "image/png", ETag: `"original"`, TotalSizeBytes: int64(len(png)), Data: png[:24],
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tt.rollback {
+				if _, err := db.ExecContext(ctx, `CREATE FUNCTION refuse_artwork_success() RETURNS trigger LANGUAGE plpgsql
+					AS $$ BEGIN RAISE EXCEPTION 'injected budget success failure'; END; $$;
+					CREATE TRIGGER refuse_artwork_success BEFORE UPDATE ON cover_art_original_request_budget
+					FOR EACH ROW WHEN (NEW.state = 'succeeded') EXECUTE FUNCTION refuse_artwork_success()`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			transport := newProviderArtworkIntegrationTransport(t, edition.String(), `{"images":[]}`)
+			transport.frontImageID = id
+			transport.addArchive(id, png, false)
+			provider := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
+			if !tt.rollback {
+				store := ambiguousArtworkCompletionStore{LibraryRepository: repository}
+				if tt.cancel {
+					store.afterCommit = cancel
+				}
+				provider.originals = store
+			}
+			if err := provider.EnsureFront(callCtx, edition.String()); (err != nil) != (tt.rollback || tt.cancel) ||
+				tt.cancel && !errors.Is(err, context.Canceled) {
+				t.Fatalf("front completion returned %v; rollback=%v cancelled=%v", err, tt.rollback, tt.cancel)
+			}
+			front, err := repository.ReadCoverArtArchiveFront(ctx, edition.String())
+			if err != nil || front.Found == tt.rollback || !tt.rollback && !bytes.Equal(front.Data, png) {
+				t.Fatalf("front cache found=%v, error=%v; rollback=%v", front.Found, err, tt.rollback)
+			}
+			if _, found, err := repository.ReadCoverArtArchiveResume(ctx, edition.String(), id, "image/png"); err != nil || found != tt.rollback {
+				t.Fatalf("checkpoint found=%v, error=%v; rollback=%v", found, err, tt.rollback)
+			}
+			state := "succeeded"
+			if tt.rollback {
+				state = "pending"
+			}
+			assertArtworkOriginalRequestBudget(t, ctx, db, edition, id, 1, state)
+			var claimed bool
+			if err := db.NewRaw(`SELECT claim_expires_at IS NOT NULL FROM cover_art_original_request_budget WHERE release_mbid=? AND original_id=?`,
+				edition, id).Scan(ctx, &claimed); err != nil || claimed != tt.rollback {
+				t.Fatalf("claim active=%v, error=%v; rollback=%v", claimed, err, tt.rollback)
+			}
+			if got := transport.countURL(transport.archiveURL(id)); got != 1 {
+				t.Fatalf("completion performed %d archive transfers, want one", got)
+			}
+		})
+	}
+}
+
+type ambiguousArtworkCompletionStore struct {
+	*persistence.LibraryRepository
+	afterCommit func()
+}
+
+func (store ambiguousArtworkCompletionStore) SaveClaimedCoverArtArchiveFront(ctx context.Context, edition uuid.UUID, id string, token uuid.UUID, data []byte, mime string, witness *persistence.CoverArtArchiveResumeWitness) (bool, error) {
+	applied, err := store.LibraryRepository.SaveClaimedCoverArtArchiveFront(ctx, edition, id, token, data, mime, witness)
+	if err != nil || !applied {
+		return applied, err
+	}
+	if store.afterCommit != nil {
+		store.afterCommit()
+	}
+	return false, errors.New("injected connection loss after commit")
+}
+
+func TestProviderArtworkUnprovenCacheWriteRequiresLiveClaim(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name        string
+		front, live bool
+	}{
+		{name: "expired direct gallery original"},
+		{name: "expired front original with mismatched MIME", front: true},
+		{name: "live front original with mismatched MIME", front: true, live: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := testpostgres.OpenMigrated(t)
+			repository := persistence.NewLibraryRepository(db)
+			edition := uuid.New()
+			seedProviderArtworkIntegrationRelease(t, ctx, db, edition.String())
+			const id = "1001"
+			png := providerArtworkPNG(t, color.RGBA{R: 80, A: 255})
+			archive := newProviderArtworkIntegrationTransport(t, edition.String(), `{"images":[{"id":1001,"front":true}]}`)
+			jpegURL := strings.TrimSuffix(archive.archiveURL(id), ".png") + ".jpg"
+			if err := repository.SaveCoverArtArchiveResume(ctx, edition.String(), persistence.CoverArtArchiveResume{
+				ImageID: id, MIME: "image/jpeg", ETag: `"canonical"`, TotalSizeBytes: 100, Data: []byte{0xff, 0xd8, 0xff},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkpoint, found, err := repository.ReadCoverArtArchiveResume(ctx, edition.String(), id, "image/jpeg")
+			if err != nil || !found {
+				t.Fatalf("seeded checkpoint found=%v, error=%v", found, err)
+			}
+			var bodies int
+			transport := claimedArtworkRoundTripper(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case archive.frontURL():
+					return providerArtworkIntegrationRedirect(req, jpegURL), nil
+				case archive.imageURL(id), jpegURL:
+					bodies++
+					if tt.front && req.Header.Get("Range") != "bytes=3-" {
+						t.Errorf("front original did not observe the original checkpoint")
+					}
+					if !tt.live {
+						if _, err := db.ExecContext(ctx, `UPDATE cover_art_original_request_budget SET claim_expires_at = clock_timestamp() - interval '1 second'
+							WHERE release_mbid=? AND original_id=?`, edition, id); err != nil {
+							return nil, err
+						}
+					}
+					return providerArtworkIntegrationResponse(req, http.StatusOK, "image/png", png), nil
+				default:
+					return archive.RoundTrip(req)
+				}
+			})
+			provider := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
+			run := provider.EnsureGallery
+			if tt.front {
+				run = provider.EnsureFront
+			}
+			if err := run(ctx, edition.String()); tt.live && err != nil || !tt.live && !errors.Is(err, errArtworkOriginalNotApplied) {
+				t.Fatalf("claim returned %v; live=%v", err, tt.live)
+			}
+			current, found, err := repository.ReadCoverArtArchiveResume(ctx, edition.String(), id, "image/jpeg")
+			if err != nil || found == tt.live || found && current.Generation != checkpoint.Generation {
+				t.Fatalf("checkpoint found=%v, error=%v; live=%v", found, err, tt.live)
+			}
+			state, err := repository.ReadCoverArtArchiveRelease(ctx, edition.String())
+			wantFront := persistence.CoverArtArchiveUnchecked
+			if tt.live {
+				wantFront = persistence.CoverArtArchiveFrontPresent
+				front, err := repository.ReadCoverArtArchiveFront(ctx, edition.String())
+				if err != nil || front.ImageID != nil || !bytes.Equal(front.Data, png) {
+					t.Fatalf("mismatched MIME did not create an independent front: found=%v image=%v error=%v", front.Found, front.ImageID, err)
+				}
+			}
+			if err != nil || state.FrontStatus != wantFront ||
+				state.GalleryStatus == persistence.CoverArtArchiveGalleryComplete || len(state.Images) != 0 && state.Images[0].Cached {
+				t.Fatalf("claim changed readiness or cache unexpectedly: %+v, error=%v", state, err)
+			}
+			assertArtworkOriginalRequestBudget(t, ctx, db, edition, id, 1, "pending")
+			var claimed bool
+			var misses int
+			if err := db.NewRaw(`SELECT claim_expires_at IS NOT NULL, no_progress_streak FROM cover_art_original_request_budget
+				WHERE release_mbid=? AND original_id=?`, edition, id).Scan(ctx, &claimed, &misses); err != nil ||
+				claimed == tt.live || tt.live && misses != 1 || !tt.live && misses != 0 {
+				t.Fatalf("claim active=%v misses=%d error=%v; live=%v", claimed, misses, err, tt.live)
+			}
+			if bodies != 1 {
+				t.Fatalf("claim attempted %d body requests; want one", bodies)
+			}
+		})
+	}
+}
+
 func TestProviderArtworkSharesOriginalRequestBudgetWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 
 	for _, terminal := range []struct {
-		name        string
-		valid       bool
-		rejectWrite bool
-		state       string
+		name  string
+		valid bool
+		state string
 	}{
 		{name: "invalid final body", state: "exhausted"},
-		{name: "cache write failed", valid: true, rejectWrite: true, state: "exhausted"},
 		{name: "last body committed", valid: true, state: "succeeded"},
 	} {
 		t.Run(terminal.name, func(t *testing.T) {
@@ -77,15 +376,9 @@ func TestProviderArtworkSharesOriginalRequestBudgetWithPostgreSQL(t *testing.T) 
 				transport.addArchive(imageID, validPNG, false)
 			}
 			provider = newService()
-			rejectWrite := errors.New("injected gallery cache write error")
-			if terminal.rejectWrite {
-				provider.store = rejectingProviderArtworkImageStore{providerArtworkStore: provider.store, err: rejectWrite}
-			}
 			err := provider.EnsureGallery(ctx, mbid.String())
 			switch {
-			case terminal.rejectWrite && !errors.Is(err, rejectWrite):
-				t.Fatalf("last gallery attempt error = %v, want cache write error", err)
-			case terminal.valid && !terminal.rejectWrite && err != nil:
+			case terminal.valid && err != nil:
 				t.Fatalf("last gallery attempt should commit: %v", err)
 			case !terminal.valid && !errors.Is(err, errProviderArtworkInvalidOriginal):
 				t.Fatalf("last gallery attempt error = %v, want invalid original", err)
@@ -268,15 +561,6 @@ func TestProviderArtworkDefersOnlyBusyGalleryOriginals(t *testing.T) {
 	if err != nil || !bytes.Equal(saved.Data, original) {
 		t.Fatalf("independent image did not complete: cached=%v, %v", saved.Cached, err)
 	}
-}
-
-type rejectingProviderArtworkImageStore struct {
-	providerArtworkStore
-	err error
-}
-
-func (store rejectingProviderArtworkImageStore) SaveCoverArtArchiveImageData(context.Context, string, string, []byte, string, bool) error {
-	return store.err
 }
 
 func assertArtworkOriginalRequestBudget(t *testing.T, ctx context.Context, db *bun.DB, mbid uuid.UUID, originalID string, wantCount int, wantState string) {

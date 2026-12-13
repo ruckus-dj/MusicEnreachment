@@ -5,6 +5,7 @@ package persistence_test
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -285,7 +286,9 @@ func TestCoverArtOriginalRequestNotDueAndSeedsOnlyFreshCheckpoints(t *testing.T)
 	}
 	exec(`UPDATE cover_art_original_request_budget SET retry_at=clock_timestamp()-interval '1 second'
 		WHERE release_mbid=? AND original_id='41'`, release)
-	if err := repo.DeleteCoverArtArchiveResume(ctx, release.String(), "41"); err != nil {
+	exec(`UPDATE cover_art_archive_resume SET updated_at=clock_timestamp()-interval '48 hours'
+		WHERE release_mbid=? AND image_id='41'`, release)
+	if err := repo.DeleteExpiredCoverArtArchiveResumes(ctx, time.Now().Add(-persistence.CoverArtArchiveResumeTTL)); err != nil {
 		t.Fatal(err)
 	}
 	token := uuid.New()

@@ -28,7 +28,7 @@ func TestCoverArtArchiveResumeWithPostgreSQL(t *testing.T) {
 	}
 	resume, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "42", "image/png")
 	if err != nil || !found || !bytes.Equal(resume.Data, prefix) || resume.ETag != `"strong-1"` ||
-		resume.TotalSizeBytes != 1000 || resume.ImageID != "42" {
+		resume.TotalSizeBytes != 1000 || resume.ImageID != "42" || resume.Generation == uuid.Nil {
 		t.Fatalf("read resume = %#v, found=%v, %v", resume, found, err)
 	}
 
@@ -39,8 +39,9 @@ func TestCoverArtArchiveResumeWithPostgreSQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if resume, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "42", "image/png"); err != nil || !found || !bytes.Equal(resume.Data, prefix) {
-		t.Fatalf("shorter save replaced prefix: found=%v, len=%d, %v", found, len(resume.Data), err)
+	if refreshed, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "42", "image/png"); err != nil || !found ||
+		!bytes.Equal(refreshed.Data, prefix) || refreshed.Generation == resume.Generation {
+		t.Fatalf("shorter save should only refresh the prefix: found=%v, len=%d, %v", found, len(refreshed.Data), err)
 	}
 	longer := bytes.Repeat([]byte{0x43}, 700)
 	if err := repository.SaveCoverArtArchiveResume(ctx, mbid, persistence.CoverArtArchiveResume{
@@ -52,14 +53,14 @@ func TestCoverArtArchiveResumeWithPostgreSQL(t *testing.T) {
 		t.Fatalf("longer save was not stored: found=%v, len=%d, %v", found, len(resume.Data), err)
 	}
 
-	// A newer proof for the same image replaces a prefix carrying another MIME.
+	// Each MIME has an independent checkpoint.
 	if err := repository.SaveCoverArtArchiveResume(ctx, mbid, persistence.CoverArtArchiveResume{
 		ImageID: "42", MIME: "image/jpeg", ETag: `"strong-2"`, TotalSizeBytes: 1200, Data: prefix[:500],
 	}); err != nil {
-		t.Fatalf("replace resume MIME: %v", err)
+		t.Fatalf("save sibling resume MIME: %v", err)
 	}
-	if _, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "42", "image/png"); err != nil || found {
-		t.Fatalf("old MIME resume found=%v, %v", found, err)
+	if _, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "42", "image/png"); err != nil || !found {
+		t.Fatalf("sibling MIME resume found=%v, %v", found, err)
 	}
 	if _, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "42", "image/jpeg"); err != nil || !found {
 		t.Fatalf("new MIME resume found=%v, %v", found, err)
@@ -76,13 +77,6 @@ func TestCoverArtArchiveResumeWithPostgreSQL(t *testing.T) {
 		}
 	}
 
-	if err := repository.DeleteCoverArtArchiveResume(ctx, mbid, "42"); err != nil {
-		t.Fatalf("delete resume: %v", err)
-	}
-	if _, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "42", "image/jpeg"); err != nil || found {
-		t.Fatalf("deleted resume found=%v, %v", found, err)
-	}
-
 	// Expired prefixes are removed before use.
 	if err := repository.SaveCoverArtArchiveResume(ctx, mbid, persistence.CoverArtArchiveResume{
 		ImageID: "43", MIME: "image/png", ETag: `"strong-4"`, TotalSizeBytes: 1000, Data: prefix,
@@ -97,8 +91,8 @@ func TestCoverArtArchiveResumeWithPostgreSQL(t *testing.T) {
 		t.Fatalf("expired resume found=%v, %v", found, err)
 	}
 	var count int
-	if err := db.NewRaw(`SELECT count(*) FROM cover_art_archive_resume WHERE release_mbid=?`, mbid).Scan(ctx, &count); err != nil || count != 1 {
-		t.Fatalf("rows after expired read = %d, %v; expired row must wait for periodic cleanup", count, err)
+	if err := db.NewRaw(`SELECT count(*) FROM cover_art_archive_resume WHERE release_mbid=? AND image_id='43'`, mbid).Scan(ctx, &count); err != nil || count != 1 {
+		t.Fatalf("read removed expired row instead of leaving it for cleanup: count=%d, err=%v", count, err)
 	}
 
 	// Periodic cleanup removes old rows without touching fresh progress.

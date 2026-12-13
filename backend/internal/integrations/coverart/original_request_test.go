@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -19,10 +20,14 @@ const budgetCanonical = "https://archive.org/download/mbid-" + testMBID + "/mbid
 const budgetMirror = "https://node.archive.org/0/items/mbid-" + testMBID + "/mbid-" + testMBID + "-"
 
 type originalRequestLog struct {
-	events     []string
-	last       *originalRequestToken
-	refundErr  error
-	consumeErr error
+	events        []string
+	last          *originalRequestToken
+	refundErr     error
+	consumeErr    error
+	stale         bool
+	onInvalidate  func()
+	invalidated   ResumeWitness
+	invalidatedBy *originalRequestToken
 }
 
 func (l *originalRequestLog) reserve(_ context.Context, id string) (OriginalRequest, error) {
@@ -44,6 +49,19 @@ func (r *originalRequestToken) Refund(context.Context) error {
 func (r *originalRequestToken) Consume(context.Context) error {
 	r.log.events = append(r.log.events, "consume:"+r.id)
 	return r.log.consumeErr
+}
+
+func (r *originalRequestToken) ConsumeWithInvalidation(ctx context.Context, witness ResumeWitness) (bool, error) {
+	r.log.invalidated = witness
+	r.log.invalidatedBy = r
+	r.log.events = append(r.log.events, "invalidate:"+r.id)
+	if r.log.onInvalidate != nil {
+		r.log.onInvalidate()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return !r.log.stale && r.log.consumeErr == nil, r.log.consumeErr
 }
 
 func budgetResponse(req *http.Request, status int, location string) *http.Response {
@@ -129,55 +147,138 @@ func TestOriginalRequestIdentityAndRedirectRefunds(t *testing.T) {
 
 func TestOriginalRequestRangeFallbackSettlesPriorDebit(t *testing.T) {
 	ackErr := errors.New("settlement acknowledgment lost")
+	denied := errors.New("fallback budget denied")
 	for _, tc := range []struct {
-		name       string
-		refundErr  error
-		consumeErr error
-		wantEvents []string
+		name         string
+		refundErr    error
+		consumeErr   error
+		stale        bool
+		cancel       bool
+		denyFallback bool
+		badFallback  bool
+		changedProof bool
+		wantErr      error
+		wantHandle   bool
+		wantEvents   []string
 	}{
 		{
-			name: "distinct fallback", wantEvents: []string{
-				"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "consume:456",
+			name: "distinct fallback", wantHandle: true, wantEvents: []string{
+				"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "invalidate:456",
 				"reserve:", "wire:", "refund:", "reserve:456", "wire:",
 			},
 		},
-		{name: "no next hop after uncertain refund", refundErr: ackErr, wantEvents: []string{"reserve:", "wire:", "refund:"}},
-		{name: "no fallback after uncertain consume", consumeErr: ackErr, wantEvents: []string{
-			"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "consume:456",
+		{name: "no next hop after uncertain refund", refundErr: ackErr, wantErr: ackErr, wantHandle: true,
+			wantEvents: []string{"reserve:", "wire:", "refund:"}},
+		{name: "no fallback after uncertain consume", consumeErr: ackErr, wantErr: ackErr, wantEvents: []string{
+			"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "invalidate:456",
+		}},
+		{name: "no fallback after stale settlement", stale: true, wantErr: errResumeRejected, wantEvents: []string{
+			"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "invalidate:456",
+		}},
+		{name: "no fallback after cancellation", cancel: true, wantErr: context.Canceled, wantEvents: []string{
+			"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "invalidate:456",
+		}},
+		{name: "fallback needs its own debit", denyFallback: true, wantErr: denied, wantEvents: []string{
+			"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "invalidate:456",
+			"reserve:", "wire:", "refund:", "deny:456",
+		}},
+		{name: "never retry the full fallback", badFallback: true, wantHandle: true, wantEvents: []string{
+			"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "invalidate:456",
+			"reserve:", "wire:", "refund:", "reserve:456", "wire:",
+		}},
+		{name: "fallback proves a different original", changedProof: true, wantHandle: true, wantEvents: []string{
+			"reserve:", "wire:", "refund:", "reserve:456", "wire:bytes=700-", "invalidate:456",
+			"reserve:", "wire:", "refund:", "reserve:789", "wire:",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log := originalRequestLog{refundErr: tc.refundErr, consumeErr: tc.consumeErr}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			log := originalRequestLog{refundErr: tc.refundErr, consumeErr: tc.consumeErr, stale: tc.stale}
+			if tc.cancel {
+				log.onInvalidate = cancel
+			}
+			loaded := savedTestResume("456", "image/png", "loaded", 700)
 			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				rangeHeader := req.Header.Get("Range")
 				log.events = append(log.events, "wire:"+rangeHeader)
 				switch {
 				case req.URL.Host == "coverartarchive.org":
+					if tc.changedProof && log.invalidatedBy != nil {
+						const alternate = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-789.png"
+						return budgetResponse(req, http.StatusTemporaryRedirect, alternate), nil
+					}
 					return budgetResponse(req, http.StatusTemporaryRedirect, budgetCanonical), nil
 				case rangeHeader != "":
 					return budgetResponse(req, http.StatusRequestedRangeNotSatisfiable, ""), nil
+				case tc.badFallback:
+					return budgetResponse(req, http.StatusPartialContent, ""), nil
 				default:
 					return budgetResponse(req, http.StatusOK, ""), nil
 				}
 			})})
-			result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, io.Discard, Options{
-				ReserveOriginal: log.reserve,
-				Resume: ResumeHooks{Load: func(context.Context, string, string) (Resume, bool, error) {
-					return Resume{ImageID: "456", MIME: "image/png", Data: png[:700], Total: int64(len(png)), ETag: `"strong"`}, true, nil
+			result, err := client.DownloadFrontWithOptions(ctx, testMBID, io.Discard, Options{
+				ReserveOriginal: func(ctx context.Context, id string) (OriginalRequest, error) {
+					if tc.denyFallback && id == "456" && log.invalidatedBy != nil {
+						log.events = append(log.events, "deny:"+id)
+						return nil, denied
+					}
+					return log.reserve(ctx, id)
+				},
+				Resume: ResumeHooks{Load: func(_ context.Context, id, _ string) (Resume, bool, error) {
+					if id == "789" {
+						return Resume{}, false, nil
+					}
+					return loaded, log.invalidatedBy == nil, nil
 				}},
 			})
-			if tc.refundErr != nil || tc.consumeErr != nil {
-				if !errors.Is(err, ackErr) || result.Found {
-					t.Fatalf("result=%+v err=%v, want settlement failure", result, err)
-				}
-			} else if err != nil || !result.Found {
-				t.Fatalf("result=%+v err=%v", result, err)
+			wantFound := tc.wantErr == nil && !tc.badFallback
+			if (!tc.badFallback && !errors.Is(err, tc.wantErr)) || (tc.badFallback && err == nil) || result.Found != wantFound {
+				t.Fatalf("result=%+v err=%v, want error %v and found=%v", result, err, tc.wantErr, wantFound)
 			}
-			if result.OriginalRequest != log.last || !slices.Equal(log.events, tc.wantEvents) {
+			if tc.refundErr == nil && log.invalidated != loaded.Witness {
+				t.Fatalf("attempt settled with wrong witness: %+v", log.invalidated)
+			}
+			if tc.changedProof && (result.OriginalID != "789" || result.Witness != (ResumeWitness{})) {
+				t.Fatalf("fallback reused old proof: %+v", result)
+			}
+			var wantHandle OriginalRequest
+			if tc.wantHandle {
+				wantHandle = log.last
+			}
+			if result.OriginalRequest != wantHandle || !slices.Equal(log.events, tc.wantEvents) {
 				t.Fatalf("result=%+v events %q, want last reservation and events %q", result, log.events, tc.wantEvents)
 			}
 		})
 	}
+}
+
+func TestOriginalRequestRangeFallbackUsesRemainingDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		log := originalRequestLog{onInvalidate: func() {
+			time.Sleep(timeout)
+			synctest.Wait()
+		}}
+		loaded := savedTestResume("456", "image/png", "loaded", 700)
+		client := NewClient(&http.Client{Timeout: timeout, Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "coverartarchive.org" {
+				return budgetResponse(req, http.StatusTemporaryRedirect, budgetCanonical), nil
+			}
+			return budgetResponse(req, http.StatusRequestedRangeNotSatisfiable, ""), nil
+		})})
+		result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, io.Discard, Options{
+			ReserveOriginal: log.reserve,
+			Resume: ResumeHooks{Load: func(context.Context, string, string) (Resume, bool, error) {
+				return loaded, true, nil
+			}},
+		})
+		want := []string{"reserve:", "refund:", "reserve:456", "invalidate:456"}
+		if !errors.Is(err, context.DeadlineExceeded) || !slices.Equal(log.events, want) ||
+			log.invalidated != loaded.Witness || result.OriginalRequest != nil || result.InvalidateResume {
+			t.Fatalf("result=%+v err=%v events=%v", result, err, log.events)
+		}
+	})
 }
 
 func TestOriginalRequestSurvivesInterruptedBody(t *testing.T) {

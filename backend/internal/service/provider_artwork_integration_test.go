@@ -174,6 +174,18 @@ func TestProviderArtworkRestoredFrontReusesGalleryOriginalWithPostgreSQL(t *test
 		t.Fatalf("archive.org front attempts = %d, want 1", got)
 	}
 
+	// A checkpoint for another MIME is not authority granted by either the
+	// PNG gallery download or the later cache link.
+	if err := repository.SaveCoverArtArchiveResume(ctx, mbid, persistence.CoverArtArchiveResume{
+		ImageID: "1001", MIME: "image/jpeg", ETag: `"jpeg"`, TotalSizeBytes: 100, Data: []byte{0xff, 0xd8, 0xff},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "1001", "image/jpeg")
+	if err != nil || !found {
+		t.Fatalf("seeded checkpoint found=%v, error=%v", found, err)
+	}
+
 	if err := first.EnsureGallery(ctx, mbid); err != nil {
 		t.Fatalf("gallery after front failure: %v", err)
 	}
@@ -197,6 +209,10 @@ func TestProviderArtworkRestoredFrontReusesGalleryOriginalWithPostgreSQL(t *test
 	}
 	if got := transport.countURL(transport.frontURL()); got != frontBefore+1 {
 		t.Fatalf("front endpoint requests after restore = %d, want %d", got, frontBefore+1)
+	}
+	after, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "1001", "image/jpeg")
+	if err != nil || !found || after.Generation != before.Generation {
+		t.Fatalf("cache reuse changed the checkpoint: found=%v error=%v", found, err)
 	}
 
 	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
@@ -253,6 +269,15 @@ func TestProviderArtworkKeepsUnprovenGalleryOriginalSeparateWithPostgreSQL(t *te
 	const imageID = "1001"
 	front := providerArtworkPNG(t, color.RGBA{R: 255, A: 255})
 	numeric := providerArtworkPNG(t, color.RGBA{G: 255, A: 255})
+	if err := repository.SaveCoverArtArchiveResume(t.Context(), mbid, persistence.CoverArtArchiveResume{
+		ImageID: imageID, MIME: "image/png", ETag: `"canonical"`, TotalSizeBytes: int64(len(front)), Data: front[:24],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, found, err := repository.ReadCoverArtArchiveResume(t.Context(), mbid, imageID, "image/png")
+	if err != nil || !found {
+		t.Fatalf("seeded canonical checkpoint found=%v, error=%v", found, err)
+	}
 	transport := newProviderArtworkIntegrationTransport(t, mbid, `{"images":[{"id":1001,"front":true}]}`)
 	transport.addArchive(imageID, front, false)
 	transport.frontImageID = imageID
@@ -260,6 +285,10 @@ func TestProviderArtworkKeepsUnprovenGalleryOriginalSeparateWithPostgreSQL(t *te
 	artwork := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
 	if err := artwork.EnsureGallery(t.Context(), mbid); err != nil {
 		t.Fatal(err)
+	}
+	afterGallery, found, err := repository.ReadCoverArtArchiveResume(t.Context(), mbid, imageID, "image/png")
+	if err != nil || !found || afterGallery.Generation != checkpoint.Generation {
+		t.Fatalf("unproven gallery changed canonical checkpoint: found=%v error=%v", found, err)
 	}
 	if err := artwork.EnsureFront(t.Context(), mbid); err != nil {
 		t.Fatal(err)

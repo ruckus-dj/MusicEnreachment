@@ -61,42 +61,39 @@ func (repository *LibraryRepository) ReserveCoverArtOriginalRequest(ctx context.
 	}
 	var blocked error
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if originalID != CoverArtOriginalUnresolvedFront {
-			// Establish the cache lock root before admitting a claim. A partial
-			// finisher must be able to lock it without writing anything first.
-			if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release (release_mbid) VALUES (?)
-				ON CONFLICT (release_mbid) DO NOTHING`, release).Exec(ctx); err != nil {
-				return fmt.Errorf("ensure release cache: %w", err)
-			}
+		// Establish the cache lock root before admitting a claim, including a
+		// direct /front response without a resolved original ID.
+		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release (release_mbid) VALUES (?)
+			ON CONFLICT (release_mbid) DO NOTHING`, release).Exec(ctx); err != nil {
+			return fmt.Errorf("ensure release cache: %w", err)
 		}
 		// Seed only a new budget's high-water mark, not its request count.
 		// A later TTL cleanup or representation change must not reinitialize it.
-		if _, err := tx.NewRaw(`WITH new_budget AS (
+		if _, err := tx.NewRaw(`WITH fresh_prefix AS (
+			SELECT mime, etag, total_size_bytes, octet_length(data) AS size, updated_at
+			FROM cover_art_archive_resume
+			WHERE release_mbid=? AND image_id=?
+			  AND updated_at > statement_timestamp() - (? * interval '1 second')
+			  AND octet_length(etag) BETWEEN 3 AND 252
+			  AND etag COLLATE "C" ~ '^"[^"[:cntrl:] ]+"$'
+		), new_budget AS (
 			INSERT INTO cover_art_original_request_budget
 			(release_mbid, original_id, representation_mime, representation_etag,
 			 representation_total_bytes, confirmed_prefix_bytes)
 			SELECT ?::uuid, ?, prefix.mime, prefix.etag, prefix.total_size_bytes, COALESCE(prefix.size, 0)
 			FROM (VALUES (1)) AS seed(dummy)
 			LEFT JOIN LATERAL (
-				SELECT mime, etag, total_size_bytes, octet_length(data) AS size
-				FROM cover_art_archive_resume
-				WHERE release_mbid=? AND image_id=?
-				  AND updated_at > statement_timestamp() - (? * interval '1 second')
-				  AND octet_length(etag) BETWEEN 3 AND 252
-				  AND etag COLLATE "C" ~ '^"[^"[:cntrl:] ]+"$'
-				ORDER BY updated_at DESC, mime LIMIT 1
+				SELECT * FROM fresh_prefix ORDER BY updated_at DESC, mime LIMIT 1
 			) AS prefix ON true
 			WHERE NOT EXISTS (SELECT 1 FROM cover_art_original_request_budget WHERE release_mbid=? AND original_id=?)
 			ON CONFLICT (release_mbid, original_id) DO NOTHING
-			RETURNING release_mbid, original_id, representation_mime, representation_etag,
-			          representation_total_bytes, confirmed_prefix_bytes
+			RETURNING release_mbid, original_id
 		)
 		INSERT INTO cover_art_original_request_progress
 			(release_mbid, original_id, mime, etag, total_size_bytes, confirmed_prefix_bytes)
-		SELECT release_mbid, original_id, representation_mime, representation_etag,
-		       representation_total_bytes, confirmed_prefix_bytes
-		FROM new_budget WHERE confirmed_prefix_bytes > 0`,
-			release, originalID, release, originalID, int64(CoverArtArchiveResumeTTL/time.Second), release, originalID).Exec(ctx); err != nil {
+		SELECT release_mbid, original_id, mime, etag, total_size_bytes, size
+		FROM new_budget CROSS JOIN fresh_prefix`,
+			release, originalID, int64(CoverArtArchiveResumeTTL/time.Second), release, originalID, release, originalID).Exec(ctx); err != nil {
 			return fmt.Errorf("initialize budget: %w", err)
 		}
 
@@ -186,7 +183,8 @@ func coverArtOriginalRequestLimitReason(count, misses int) string {
 // ambiguous commit. Refund only a verified redirect hop or proven non-dispatch.
 // Success means a complete, verified result has been stored, not just received.
 func (repository *LibraryRepository) FinishCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition) error {
-	return repository.finishCoverArtOriginalRequest(ctx, release, originalID, token, disposition, nil)
+	_, err := repository.finishCoverArtOriginalRequest(ctx, release, originalID, token, disposition, nil)
+	return err
 }
 
 // FinishCoverArtOriginalRequestWithPrefix consumes a live numbered claim and
@@ -200,12 +198,66 @@ func (repository *LibraryRepository) FinishCoverArtOriginalRequestWithPrefix(ctx
 	if prefix.ImageID != originalID {
 		return errors.New("finish cover art original request: prefix does not match claimed original")
 	}
-	return repository.finishCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, &prefix)
+	_, err = repository.finishCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, func(ctx context.Context, tx bun.Tx) (bool, error) {
+		return recordCoverArtOriginalRequestPrefix(ctx, tx, release, prefix)
+	})
+	return err
 }
 
-func (repository *LibraryRepository) finishCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, prefix *CoverArtArchiveResume) error {
+// FinishCoverArtOriginalRequestFailure settles a failed claim together with
+// any exact invalidation and verified partial save. A superseding checkpoint
+// is neither deleted nor written over.
+func (repository *LibraryRepository) FinishCoverArtOriginalRequestFailure(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, observed *CoverArtArchiveResumeWitness, invalidate bool, prefix *CoverArtArchiveResume) (bool, error) {
+	var partial CoverArtArchiveResume
+	if prefix != nil {
+		var err error
+		partial, err = canonicalCoverArtArchiveResume(*prefix)
+		if err != nil {
+			return false, fmt.Errorf("finish cover art original request: %w", err)
+		}
+		if partial.ImageID != originalID {
+			return false, errors.New("finish cover art original request: prefix does not match claimed original")
+		}
+	}
+	if err := validateCoverArtArchiveResumeWitness(observed, originalID, partial.MIME); err != nil {
+		return false, fmt.Errorf("finish cover art original request: %w", err)
+	}
+	if prefix == nil && (!invalidate || observed == nil) {
+		return repository.finishCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, nil)
+	}
+	return repository.finishCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, func(ctx context.Context, tx bun.Tx) (bool, error) {
+		if invalidate {
+			if err := deleteObservedCoverArtArchiveResume(ctx, tx, release, observed); err != nil {
+				return false, err
+			}
+		}
+		if prefix == nil {
+			return false, nil
+		}
+		var generation uuid.UUID
+		err := tx.NewRaw(`SELECT generation FROM cover_art_archive_resume
+			WHERE release_mbid=? AND image_id=? AND mime=? AND
+			(updated_at >= clock_timestamp() - (? * interval '1 second') OR ?)
+			FOR UPDATE`, release, originalID, partial.MIME, int64(CoverArtArchiveResumeTTL/time.Second), observed != nil).
+			Scan(ctx, &generation)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return false, fmt.Errorf("inspect current resume generation: %w", err)
+		case observed == nil || generation != observed.Generation:
+			return false, nil
+		}
+		return recordCoverArtOriginalRequestPrefix(ctx, tx, release, partial)
+	})
+}
+
+var errCoverArtOriginalNotApplied = errors.New("cover art original was not applied")
+
+// A payload callback runs only with a live claim, under release → budget →
+// payload locks. The claim is checked again after all writes.
+func (repository *LibraryRepository) finishCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, payload func(context.Context, bun.Tx) (bool, error)) (bool, error) {
 	if err := validateCoverArtOriginalRequestKey(release, originalID, token); err != nil {
-		return fmt.Errorf("finish cover art original request: %w", err)
+		return false, fmt.Errorf("finish cover art original request: %w", err)
 	}
 	var refund bool
 	switch disposition {
@@ -213,11 +265,12 @@ func (repository *LibraryRepository) finishCoverArtOriginalRequest(ctx context.C
 	case CoverArtOriginalRequestRedirect, CoverArtOriginalRequestNotDispatched:
 		refund = true
 	default:
-		return errors.New("finish cover art original request: invalid disposition")
+		return false, errors.New("finish cover art original request: invalid disposition")
 	}
 
+	applied := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if prefix != nil {
+		if payload != nil {
 			var locked int
 			err := tx.NewRaw(`SELECT 1 FROM cover_art_archive_release
 				WHERE release_mbid=? FOR UPDATE`, release).Scan(ctx, &locked)
@@ -247,8 +300,8 @@ func (repository *LibraryRepository) finishCoverArtOriginalRequest(ctx context.C
 			return nil
 		}
 		var progress bool
-		if prefix != nil {
-			progress, err = recordCoverArtOriginalRequestPrefix(ctx, tx, release, *prefix)
+		if payload != nil {
+			progress, err = payload(ctx, tx)
 			if err != nil {
 				return err
 			}
@@ -283,12 +336,17 @@ func (repository *LibraryRepository) finishCoverArtOriginalRequest(ctx context.C
 			// Expiry during the payload write must roll back that write too.
 			return errCoverArtOriginalClaimExpired
 		}
+		applied = err == nil
 		return err
 	})
-	if err != nil && !errors.Is(err, errCoverArtOriginalClaimExpired) {
-		return fmt.Errorf("finish cover art original request: %w", err)
+	switch {
+	case errors.Is(err, errCoverArtOriginalClaimExpired), errors.Is(err, errCoverArtOriginalNotApplied):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("finish cover art original request: %w", err)
+	default:
+		return applied, nil
 	}
-	return nil
 }
 
 func recordCoverArtOriginalRequestPrefix(ctx context.Context, tx bun.Tx, release uuid.UUID, prefix CoverArtArchiveResume) (bool, error) {

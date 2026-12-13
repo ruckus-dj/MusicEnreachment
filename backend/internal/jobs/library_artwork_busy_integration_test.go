@@ -104,13 +104,15 @@ func TestArtworkWorkersSnoozeLostOriginalClaimPostgreSQL(t *testing.T) {
 					return nil
 				}
 			}
-			assertCount := func(want int) {
+			assertClaim := func(want int, wantState string, wantActive bool) {
 				t.Helper()
 				var count int
-				err := db.NewRaw(`SELECT request_count FROM cover_art_original_request_budget
-					WHERE release_mbid=? AND original_id=?`, edition, target).Scan(ctx, &count)
-				if err != nil || count != want {
-					t.Fatalf("request count = %d, %v; want %d", count, err, want)
+				var state string
+				var active bool
+				err := db.NewRaw(`SELECT request_count, state, claim_expires_at IS NOT NULL FROM cover_art_original_request_budget
+					WHERE release_mbid=? AND original_id=?`, edition, target).Scan(ctx, &count, &state, &active)
+				if err != nil || count != want || state != wantState || active != wantActive {
+					t.Fatalf("claim = %d/%s/%v, %v; want %d/%s/%v", count, state, active, err, want, wantState, wantActive)
 				}
 			}
 			job := receive(river.EventKindJobSnoozed)
@@ -123,7 +125,7 @@ func TestArtworkWorkersSnoozeLostOriginalClaimPostgreSQL(t *testing.T) {
 				firstCover.fallbacks.Load() != 0 || firstCover.settlements.Load() != 0 {
 				t.Fatalf("busy claim dispatched or changed readiness: front=%+v err=%v requests=%d", front, err, requests.Load())
 			}
-			assertCount(1)
+			assertClaim(1, "pending", true)
 
 			// Simulate passing the lease expiry and release that same durable
 			// job immediately; do not wait ten minutes in a test.
@@ -142,7 +144,11 @@ func TestArtworkWorkersSnoozeLostOriginalClaimPostgreSQL(t *testing.T) {
 			if err != nil || !bytes.Equal(front.Data, frontBytes) {
 				t.Fatalf("retry did not cache the front: found=%v err=%v", front.Found, err)
 			}
-			assertCount(2)
+			assertClaim(2, "succeeded", false)
+			cached, err := repository.ReadCoverArtArchiveRelease(ctx, edition.String())
+			if err != nil || cached.GalleryStatus != persistence.CoverArtArchiveUnchecked {
+				t.Fatalf("front-only retry changed gallery state to %q: %v", cached.GalleryStatus, err)
+			}
 		})
 	}
 }

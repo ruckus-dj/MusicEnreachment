@@ -78,8 +78,8 @@ func TestProviderArtworkOriginalWorkExpiresBeforeClaimLease(t *testing.T) {
 				if store.writes != wantWrites || len(store.completeCalls) != 0 || store.reserved != 1 {
 					t.Fatalf("cache writes=%d, completions=%v, reservations=%d", store.writes, store.completeCalls, store.reserved)
 				}
-				if store.settled != persistence.CoverArtOriginalRequestConsumed {
-					t.Fatalf("expired request settled as %q, want consumed", store.settled)
+				if store.settled != test.duringFetch {
+					t.Fatalf("failed download settlement = %v, want %v", store.settled, test.duringFetch)
 				}
 			})
 		})
@@ -93,7 +93,7 @@ type originalDeadlineStore struct {
 	writes   int
 	reserved int
 	claimed  time.Time
-	settled  persistence.CoverArtOriginalRequestDisposition
+	settled  bool
 }
 
 func (store *originalDeadlineStore) ReserveCoverArtOriginalRequest(context.Context, uuid.UUID, string, uuid.UUID) error {
@@ -102,23 +102,38 @@ func (store *originalDeadlineStore) ReserveCoverArtOriginalRequest(context.Conte
 	return nil
 }
 
-func (store *originalDeadlineStore) FinishCoverArtOriginalRequest(ctx context.Context, _ uuid.UUID, _ string, _ uuid.UUID, disposition persistence.CoverArtOriginalRequestDisposition) error {
+func (store *originalDeadlineStore) FinishCoverArtOriginalRequestFailure(ctx context.Context, _ uuid.UUID, _ string, _ uuid.UUID, _ *persistence.CoverArtArchiveResumeWitness, _ bool, _ *persistence.CoverArtArchiveResume) (bool, error) {
 	deadline, ok := ctx.Deadline()
 	if !ok || !deadline.Before(store.claimed.Add(persistence.CoverArtOriginalRequestLease)) || ctx.Err() != nil {
 		store.t.Fatalf("settlement deadline = %v, present=%v, error=%v", deadline, ok, ctx.Err())
 	}
-	store.settled = disposition
+	store.settled = true
+	return true, nil
+}
+
+func (store *originalDeadlineStore) FinishCoverArtOriginalRequest(context.Context, uuid.UUID, string, uuid.UUID, persistence.CoverArtOriginalRequestDisposition) error {
+	store.t.Fatal("deadline path performed a separate budget settlement")
 	return nil
 }
 
-func (store *originalDeadlineStore) SaveCoverArtArchiveFront(ctx context.Context, _, _ string, _ []byte, _ string) error {
+func (store *originalDeadlineStore) SaveClaimedCoverArtArchiveFront(ctx context.Context, _ uuid.UUID, _ string, _ uuid.UUID, _ []byte, _ string, _ *persistence.CoverArtArchiveResumeWitness) (bool, error) {
 	store.writes++
-	return store.write(ctx)
+	return false, store.write(ctx)
 }
 
-func (store *originalDeadlineStore) SaveCoverArtArchiveImageData(ctx context.Context, _, _ string, _ []byte, _ string, _ bool) error {
+func (store *originalDeadlineStore) SaveClaimedCoverArtArchiveImageData(ctx context.Context, _ uuid.UUID, _ string, _ uuid.UUID, _ []byte, _ string, _ *persistence.CoverArtArchiveResumeWitness) (bool, error) {
 	store.writes++
-	return store.write(ctx)
+	return false, store.write(ctx)
+}
+
+func (store *originalDeadlineStore) SaveClaimedUnprovenCoverArtArchiveFront(ctx context.Context, _ uuid.UUID, _ string, _ uuid.UUID, _ []byte, _ string, _ *persistence.CoverArtArchiveResumeWitness) (bool, error) {
+	store.writes++
+	return false, store.write(ctx)
+}
+
+func (store *originalDeadlineStore) SaveClaimedUnprovenCoverArtArchiveImageData(ctx context.Context, _ uuid.UUID, _, _ string, _ uuid.UUID, _ []byte, _ string, _ *persistence.CoverArtArchiveResumeWitness) (bool, error) {
+	store.writes++
+	return false, store.write(ctx)
 }
 
 type originalDeadlineClient struct {

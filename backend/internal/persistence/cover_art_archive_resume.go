@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
@@ -32,6 +33,19 @@ type CoverArtArchiveResume struct {
 	TotalSizeBytes int64
 	Data           []byte
 	UpdatedAt      time.Time
+	Generation     uuid.UUID
+}
+
+// CoverArtArchiveResumeWitness identifies the exact checkpoint a request read.
+type CoverArtArchiveResumeWitness struct {
+	ImageID    string
+	MIME       string
+	Generation uuid.UUID
+}
+
+// Witness returns the full checkpoint identity observed by this read.
+func (resume CoverArtArchiveResume) Witness() CoverArtArchiveResumeWitness {
+	return CoverArtArchiveResumeWitness{ImageID: resume.ImageID, MIME: resume.MIME, Generation: resume.Generation}
 }
 
 // ReadCoverArtArchiveResume returns a resumable prefix for the exact release,
@@ -53,10 +67,10 @@ func (repository *LibraryRepository) ReadCoverArtArchiveResume(ctx context.Conte
 	var result CoverArtArchiveResume
 	// Expired prefixes are filtered here rather than deleted by a bare key, so a
 	// concurrent save of newer progress cannot be removed by this read.
-	err = repository.db.NewRaw(`SELECT image_id, mime, etag, total_size_bytes, data, updated_at
+	err = repository.db.NewRaw(`SELECT image_id, mime, etag, total_size_bytes, data, updated_at, generation
 		FROM cover_art_archive_resume WHERE release_mbid=? AND image_id=? AND mime=?
 		AND updated_at >= ?`, mbid, id, mime, time.Now().Add(-CoverArtArchiveResumeTTL)).
-		Scan(ctx, &result.ImageID, &result.MIME, &result.ETag, &result.TotalSizeBytes, &result.Data, &result.UpdatedAt)
+		Scan(ctx, &result.ImageID, &result.MIME, &result.ETag, &result.TotalSizeBytes, &result.Data, &result.UpdatedAt, &result.Generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CoverArtArchiveResume{}, false, nil
 	}
@@ -64,21 +78,14 @@ func (repository *LibraryRepository) ReadCoverArtArchiveResume(ctx context.Conte
 		return CoverArtArchiveResume{}, false, fmt.Errorf("read cover art archive resume: %w", err)
 	}
 	if err := validateCoverArtArchiveResume(result); err != nil {
-		// Only remove the exact row that failed validation.
-		_, deleteErr := repository.db.NewRaw(`DELETE FROM cover_art_archive_resume
-			WHERE release_mbid=? AND image_id=? AND mime=? AND updated_at=?`,
-			mbid, id, mime, result.UpdatedAt).Exec(ctx)
-		if deleteErr != nil {
-			return CoverArtArchiveResume{}, false, errors.Join(fmt.Errorf("read cover art archive resume: %w", err), deleteErr)
-		}
+		// Ignore corrupt bytes. Reading a row is not authority to delete it.
 		return CoverArtArchiveResume{}, false, nil
 	}
 	return result, true, nil
 }
 
 // SaveCoverArtArchiveResume stores a verified partial prefix. The exact release,
-// image and MIME form the identity; a newer prefix for the same image replaces
-// prefixes carrying any other MIME. For the same validator and total, the
+// image and MIME form the identity. For the same validator and total, the
 // longest prefix wins. A canonical original already committed under the release
 // lock suppresses the save entirely. It never writes cached image bytes.
 func (repository *LibraryRepository) SaveCoverArtArchiveResume(ctx context.Context, releaseMBID string, resume CoverArtArchiveResume) error {
@@ -100,11 +107,6 @@ func (repository *LibraryRepository) SaveCoverArtArchiveResume(ctx context.Conte
 			return fmt.Errorf("save cover art archive resume: %w", err)
 		}
 		if cached {
-			// A completed canonical original makes a resumable prefix stale.
-			if _, err := tx.NewRaw(`DELETE FROM cover_art_archive_resume
-				WHERE release_mbid=? AND image_id=?`, mbid, resume.ImageID).Exec(ctx); err != nil {
-				return fmt.Errorf("save cover art archive resume: discard completed prefix: %w", err)
-			}
 			return nil
 		}
 		if _, err := writeCoverArtArchiveResume(ctx, tx, mbid, resume); err != nil {
@@ -156,22 +158,20 @@ func hasCachedCoverArtArchiveOriginal(ctx context.Context, tx bun.Tx, mbid, id s
 // writeCoverArtArchiveResume requires the release lock and returns only the
 // number of bytes written by this attempt, not the length of a preexisting row.
 func writeCoverArtArchiveResume(ctx context.Context, tx bun.Tx, mbid string, resume CoverArtArchiveResume) (int, error) {
-	if _, err := tx.NewRaw(`DELETE FROM cover_art_archive_resume
-		WHERE release_mbid=? AND image_id=? AND mime<>?`, mbid, resume.ImageID, resume.MIME).Exec(ctx); err != nil {
-		return 0, fmt.Errorf("replace other MIME: %w", err)
-	}
 	var written int
 	err := tx.NewRaw(`INSERT INTO cover_art_archive_resume
 		(release_mbid, image_id, mime, etag, total_size_bytes, data, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, now())
+		VALUES (?, ?, ?, ?, ?, ?, clock_timestamp())
 		ON CONFLICT (release_mbid, image_id, mime) DO UPDATE SET
 			etag=EXCLUDED.etag, total_size_bytes=EXCLUDED.total_size_bytes,
-			data=EXCLUDED.data, updated_at=now()
+			data=EXCLUDED.data, updated_at=EXCLUDED.updated_at, generation=EXCLUDED.generation
 		WHERE cover_art_archive_resume.etag <> EXCLUDED.etag
 			OR cover_art_archive_resume.total_size_bytes <> EXCLUDED.total_size_bytes
 			OR octet_length(cover_art_archive_resume.data) < octet_length(EXCLUDED.data)
+			OR cover_art_archive_resume.updated_at < EXCLUDED.updated_at - (? * interval '1 second')
 		RETURNING octet_length(data)`,
-		mbid, resume.ImageID, resume.MIME, resume.ETag, resume.TotalSizeBytes, resume.Data).Scan(ctx, &written)
+		mbid, resume.ImageID, resume.MIME, resume.ETag, resume.TotalSizeBytes, resume.Data,
+		int64(CoverArtArchiveResumeTTL/time.Second)).Scan(ctx, &written)
 	if err == nil {
 		return written, nil
 	}
@@ -180,27 +180,35 @@ func writeCoverArtArchiveResume(ctx context.Context, tx bun.Tx, mbid string, res
 	}
 	// Preserve the legacy TTL refresh for shorter attempts, but that is not
 	// payload progress.
-	if _, err := tx.NewRaw(`UPDATE cover_art_archive_resume SET updated_at=now()
+	if _, err := tx.NewRaw(`UPDATE cover_art_archive_resume SET updated_at=clock_timestamp(), generation=gen_random_uuid()
 		WHERE release_mbid=? AND image_id=? AND mime=?`, mbid, resume.ImageID, resume.MIME).Exec(ctx); err != nil {
 		return 0, fmt.Errorf("refresh prefix: %w", err)
 	}
 	return 0, nil
 }
 
-// DeleteCoverArtArchiveResume removes every resumable prefix for one exact
-// original, regardless of the MIME it was proven with.
-func (repository *LibraryRepository) DeleteCoverArtArchiveResume(ctx context.Context, releaseMBID, imageID string) error {
-	mbid, err := canonicalCoverArtArchiveMBID(releaseMBID)
-	if err != nil {
-		return fmt.Errorf("delete cover art archive resume: %w", err)
+// The release and live claim must already be locked. A missing or superseded
+// witness is a no-op, not permission to delete the current checkpoint.
+func deleteObservedCoverArtArchiveResume(ctx context.Context, tx bun.Tx, release uuid.UUID, observed *CoverArtArchiveResumeWitness) error {
+	if observed == nil {
+		return nil
 	}
-	id, ok := canonicalCoverArtArchiveImageID(imageID)
-	if !ok {
-		return errors.New("delete cover art archive resume: image ID is invalid")
+	if _, err := tx.NewRaw(`DELETE FROM cover_art_archive_resume
+		WHERE release_mbid=? AND image_id=? AND mime=? AND generation=?`,
+		release, observed.ImageID, observed.MIME, observed.Generation).Exec(ctx); err != nil {
+		return fmt.Errorf("delete observed resume: %w", err)
 	}
-	if _, err := repository.db.NewRaw(`DELETE FROM cover_art_archive_resume
-		WHERE release_mbid=? AND image_id=?`, mbid, id).Exec(ctx); err != nil {
-		return fmt.Errorf("delete cover art archive resume: %w", err)
+	return nil
+}
+
+func validateCoverArtArchiveResumeWitness(observed *CoverArtArchiveResumeWitness, imageID, mime string) error {
+	if observed == nil {
+		return nil
+	}
+	canonicalMIME, err := canonicalCoverArtArchiveMIME(observed.MIME)
+	if err != nil || canonicalMIME != observed.MIME || imageID == "" || observed.ImageID != imageID ||
+		mime != "" && mime != observed.MIME || observed.Generation == uuid.Nil {
+		return errors.New("resume witness does not match claimed original")
 	}
 	return nil
 }

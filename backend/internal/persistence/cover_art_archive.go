@@ -243,85 +243,97 @@ func (repository *LibraryRepository) SaveCoverArtArchiveFront(ctx context.Contex
 	if err != nil {
 		return fmt.Errorf("save cover art archive front: %w", err)
 	}
-	if imageID == "" {
-		if err := repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
-			return upsertStandaloneReleaseFront(ctx, tx, mbid, data, mime, digest, size, nil)
-		}); err != nil {
-			return fmt.Errorf("save cover art archive front: %w", err)
+	if imageID != "" {
+		if _, ok := canonicalCoverArtArchiveImageID(imageID); !ok {
+			return errors.New("save cover art archive front: image ID is invalid")
+		}
+	}
+	return repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
+		if imageID != "" {
+			// Numbered fronts must lock the release before touching the image.
+			if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release (release_mbid) VALUES (?)
+				ON CONFLICT (release_mbid) DO UPDATE SET updated_at=now()`, mbid).Exec(ctx); err != nil {
+				return fmt.Errorf("save cover art archive front: ensure release cache: %w", err)
+			}
+		}
+		return saveCoverArtArchiveFrontTx(ctx, tx, mbid, imageID, data, mime, digest, size, false)
+	})
+}
+
+func saveCoverArtArchiveFrontTx(ctx context.Context, tx bun.Tx, mbid, id string, data []byte, mime string, digest []byte, size int64, claimed bool) error {
+	storeStandalone := func() error {
+		result, err := writeStandaloneReleaseFront(ctx, tx, mbid, data, mime, digest, size, nil)
+		if err != nil {
+			return fmt.Errorf("save cover art archive front: store standalone original: %w", err)
+		}
+		if claimed {
+			return requireClaimedCoverArtWrite(result)
 		}
 		return nil
 	}
-	id, ok := canonicalCoverArtArchiveImageID(imageID)
-	if !ok {
-		return errors.New("save cover art archive front: image ID is invalid")
+	if id == "" {
+		return storeStandalone()
 	}
-	return repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
-		// Lock the release row before touching image rows so every front
-		// mutation follows the same release -> image lock order.
-		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release (release_mbid) VALUES (?)
-			ON CONFLICT (release_mbid) DO UPDATE SET updated_at=now()`, mbid).Exec(ctx); err != nil {
-			return fmt.Errorf("save cover art archive front: ensure release cache: %w", err)
-		}
-		var originalMIME, existingMIME *string
-		var existingSHA []byte
-		var cached bool
-		err := tx.NewRaw(`SELECT original_mime, mime, sha256, data IS NOT NULL
+	var originalMIME, existingMIME *string
+	var existingSHA []byte
+	var cached bool
+	err := tx.NewRaw(`SELECT original_mime, mime, sha256, data IS NOT NULL
 			FROM cover_art_archive_image WHERE release_mbid=? AND image_id=? FOR UPDATE`, mbid, id).
-			Scan(ctx, &originalMIME, &existingMIME, &existingSHA, &cached)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_image
+		Scan(ctx, &originalMIME, &existingMIME, &existingSHA, &cached)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_image
 				(release_mbid, image_id, data, mime, sha256, size_bytes, downloaded_at, original_mime, listed)
 				VALUES (?, ?, ?, ?, ?, ?, now(), ?, false)`,
-				mbid, id, data, mime, digest, size, mime).Exec(ctx); err != nil {
-				return fmt.Errorf("save cover art archive front: store proven original: %w", err)
-			}
-		case err != nil:
-			return fmt.Errorf("save cover art archive front: inspect original: %w", err)
-		case !cached:
-			// A listing placeholder may adopt the proven front original while
-			// keeping its listing fields, so gallery download does not repeat.
-			if _, err := tx.NewRaw(`UPDATE cover_art_archive_image SET
+			mbid, id, data, mime, digest, size, mime).Exec(ctx); err != nil {
+			return fmt.Errorf("save cover art archive front: store proven original: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("save cover art archive front: inspect original: %w", err)
+	case !cached:
+		// A listing placeholder may adopt the proven front original while
+		// keeping its listing fields, so gallery download does not repeat.
+		if _, err := tx.NewRaw(`UPDATE cover_art_archive_image SET
 				data=?, mime=?, sha256=?, size_bytes=?, downloaded_at=now(),
 				download_error=NULL, original_mime=?, updated_at=now()
 				WHERE release_mbid=? AND image_id=?`,
-				data, mime, digest, size, mime, mbid, id).Exec(ctx); err != nil {
-				return fmt.Errorf("save cover art archive front: fill listing placeholder: %w", err)
+			data, mime, digest, size, mime, mbid, id).Exec(ctx); err != nil {
+			return fmt.Errorf("save cover art archive front: fill listing placeholder: %w", err)
+		}
+	case originalMIME != nil:
+		// A certified original is immutable. Link it only when both the
+		// MIME and bytes match this canonical proof.
+		if *originalMIME != mime || !bytes.Equal(existingSHA, digest) {
+			if claimed {
+				return errCoverArtOriginalNotApplied
 			}
-		case originalMIME != nil:
-			// A certified original is immutable. Link it only when both the
-			// MIME and bytes match this canonical proof.
-			if *originalMIME != mime || !bytes.Equal(existingSHA, digest) {
-				if err := upsertStandaloneReleaseFront(ctx, tx, mbid, data, mime, digest, size, nil); err != nil {
-					return fmt.Errorf("save cover art archive front: store standalone original: %w", err)
-				}
-				return nil
-			}
-		case existingMIME != nil && *existingMIME == mime && bytes.Equal(existingSHA, digest):
-			// The same bytes already cached as gallery data are safe to promote
-			// without rewriting them.
-			if _, err := tx.NewRaw(`UPDATE cover_art_archive_image SET
+			return storeStandalone()
+		}
+	case existingMIME != nil && *existingMIME == mime && bytes.Equal(existingSHA, digest):
+		// The same bytes already cached as gallery data are safe to promote
+		// without rewriting them.
+		if _, err := tx.NewRaw(`UPDATE cover_art_archive_image SET
 				original_mime=?, download_error=NULL, updated_at=now()
 				WHERE release_mbid=? AND image_id=?`,
-				mime, mbid, id).Exec(ctx); err != nil {
-				return fmt.Errorf("save cover art archive front: promote cached original: %w", err)
-			}
-		default:
-			// Different unproven gallery bytes stay independent; keep the
-			// canonical front bytes standalone.
-			if err := upsertStandaloneReleaseFront(ctx, tx, mbid, data, mime, digest, size, nil); err != nil {
-				return fmt.Errorf("save cover art archive front: store standalone original: %w", err)
-			}
-			return nil
+			mime, mbid, id).Exec(ctx); err != nil {
+			return fmt.Errorf("save cover art archive front: promote cached original: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE cover_art_archive_release SET
+	default:
+		// Different unproven gallery bytes stay independent; keep the
+		// canonical front bytes standalone.
+		return storeStandalone()
+	}
+	result, err := tx.NewRaw(`UPDATE cover_art_archive_release SET
 			front_status='present', front_image_id=?, front_image_mime=?, front_data=NULL, front_mime=NULL,
 			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, front_absence_verified=false, updated_at=now()
-			WHERE release_mbid=? AND front_apple_music_url IS NULL`, id, mime, mbid).Exec(ctx); err != nil {
-			return fmt.Errorf("save cover art archive front: link original: %w", err)
-		}
-		return nil
-	})
+			WHERE release_mbid=? AND front_apple_music_url IS NULL`, id, mime, mbid).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("save cover art archive front: link original: %w", err)
+	}
+	if claimed {
+		return requireClaimedCoverArtWrite(result)
+	}
+	return nil
 }
 
 // LinkCoverArtArchiveFront marks the front present by linking an already cached
@@ -392,7 +404,12 @@ func (repository *LibraryRepository) SaveAppleMusicReleaseFront(ctx context.Cont
 // upsertStandaloneReleaseFront clears any linked CAA original. Once an Apple
 // Music front is present, a concurrent fallback cannot replace that choice.
 func upsertStandaloneReleaseFront(ctx context.Context, db bun.IDB, mbid string, data []byte, mime string, digest []byte, size int64, appleMusicURL *string) error {
-	_, err := db.NewRaw(`INSERT INTO cover_art_archive_release
+	_, err := writeStandaloneReleaseFront(ctx, db, mbid, data, mime, digest, size, appleMusicURL)
+	return err
+}
+
+func writeStandaloneReleaseFront(ctx context.Context, db bun.IDB, mbid string, data []byte, mime string, digest []byte, size int64, appleMusicURL *string) (sql.Result, error) {
+	return db.NewRaw(`INSERT INTO cover_art_archive_release
 		(release_mbid, front_status, front_image_id, front_image_mime, front_data, front_mime, front_sha256, front_size_bytes, front_checked_at, front_error, front_apple_music_url)
 		VALUES (?, 'present', NULL, NULL, ?, ?, ?, ?, now(), NULL, ?)
 		ON CONFLICT (release_mbid) DO UPDATE SET
@@ -403,7 +420,6 @@ func upsertStandaloneReleaseFront(ctx context.Context, db bun.IDB, mbid string, 
 			front_apple_music_url=EXCLUDED.front_apple_music_url
 		WHERE cover_art_archive_release.front_apple_music_url IS NULL`,
 		mbid, data, mime, digest, size, appleMusicURL).Exec(ctx)
-	return err
 }
 
 // MarkCoverArtArchiveFrontAbsent records a definitive provider absence. It
@@ -478,8 +494,14 @@ func (repository *LibraryRepository) SaveCoverArtArchiveImageData(ctx context.Co
 			ON CONFLICT (release_mbid) DO UPDATE SET updated_at=now()`, mbid).Exec(ctx); err != nil {
 			return fmt.Errorf("save cover art archive image: ensure release cache: %w", err)
 		}
-		if canonicalOriginal {
-			if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_image
+		_, err := saveCoverArtArchiveImageDataTx(ctx, tx, mbid, id, data, mime, digest, size, canonicalOriginal)
+		return err
+	})
+}
+
+func saveCoverArtArchiveImageDataTx(ctx context.Context, tx bun.Tx, mbid, id string, data []byte, mime string, digest []byte, size int64, canonicalOriginal bool) (sql.Result, error) {
+	if canonicalOriginal {
+		result, err := tx.NewRaw(`INSERT INTO cover_art_archive_image
 				(release_mbid, image_id, data, mime, sha256, size_bytes, downloaded_at, original_mime)
 				VALUES (?, ?, ?, ?, ?, ?, now(), ?)
 				ON CONFLICT (release_mbid, image_id) DO UPDATE SET
@@ -487,23 +509,24 @@ func (repository *LibraryRepository) SaveCoverArtArchiveImageData(ctx context.Co
 					size_bytes=EXCLUDED.size_bytes, downloaded_at=now(), download_error=NULL,
 					original_mime=EXCLUDED.original_mime, updated_at=now()
 				WHERE cover_art_archive_image.original_mime IS NULL`,
-				mbid, id, data, mime, digest, size, mime).Exec(ctx); err != nil {
-				return fmt.Errorf("save cover art archive image: store proven original: %w", err)
-			}
-			return nil
+			mbid, id, data, mime, digest, size, mime).Exec(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("save cover art archive image: store proven original: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_image
+		return result, nil
+	}
+	result, err := tx.NewRaw(`INSERT INTO cover_art_archive_image
 			(release_mbid, image_id, data, mime, sha256, size_bytes, downloaded_at)
 			VALUES (?, ?, ?, ?, ?, ?, now())
 			ON CONFLICT (release_mbid, image_id) DO UPDATE SET
 				data=EXCLUDED.data, mime=EXCLUDED.mime, sha256=EXCLUDED.sha256,
 				size_bytes=EXCLUDED.size_bytes, downloaded_at=now(), download_error=NULL, updated_at=now()
 			WHERE cover_art_archive_image.original_mime IS NULL`,
-			mbid, id, data, mime, digest, size).Exec(ctx); err != nil {
-			return fmt.Errorf("save cover art archive image: store gallery bytes: %w", err)
-		}
-		return nil
-	})
+		mbid, id, data, mime, digest, size).Exec(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("save cover art archive image: store gallery bytes: %w", err)
+	}
+	return result, nil
 }
 
 // RecordCoverArtArchiveImageError records a failed image download without
