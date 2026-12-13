@@ -562,11 +562,8 @@ func Run(ctx context.Context, config Config) error {
 		return err
 	}
 	recoverPublicationDeliveries := func(ctx context.Context, jobID int64) error {
-		// Try exact redelivery before settling a missing job as failed.
-		// A temporary preflight error must not consume the retained operation.
-		if err := setupManagerRepository.RecoverMissingPublicationDeliveries(ctx, jobID, riverSlot); err != nil {
-			return err
-		}
+		// Missing delivery repair and terminal settlement are ordered per
+		// owner inside the repository, so one blocked repair cannot stop others.
 		if jobID != 0 {
 			return setupManagerRepository.RecoverTerminalPublicationJob(ctx, jobID)
 		}
@@ -584,6 +581,7 @@ func Run(ctx context.Context, config Config) error {
 			setupManagerRepository.CatchUpMissingMaintenanceDeliveries(ctx, 0),
 			catchUpSourceCleanup(ctx),
 			setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequests(ctx, riverSlot),
+			setupManagerRepository.RecoverTerminalPublicationSourceCleanupExecutions(ctx, 0),
 			setupManagerRepository.RecoverTerminalAutomaticAlbumPlanners(ctx),
 			setupManagerRepository.RecoverTerminalAutomaticAlbumChildren(ctx),
 			setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, 0, riverSlot),
@@ -717,6 +715,7 @@ func Run(ctx context.Context, config Config) error {
 						setupManagerRepository.CatchUpMissingMaintenanceDeliveries(ctx, jobID),
 						setupManagerRepository.CatchUpMissingSourceAnalysisArtifactCleanupDeliveries(ctx, jobID),
 						setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequests(ctx, riverSlot),
+						setupManagerRepository.RecoverTerminalPublicationSourceCleanupExecutions(ctx, jobID),
 						catchUpSourceCleanup(ctx),
 						setupManagerRepository.RecoverMissingMatchingRecheckMovedFinalizeDeliveries(ctx),
 						catchUpLocalRechecks(ctx),
@@ -764,6 +763,8 @@ func Run(ctx context.Context, config Config) error {
 					return libraryRepository.RecoverLibraryArtworkDeliveries(ctx, jobID, riverSlot)
 				case (persistence.PublicationSourceCleanupRequestArgs{}).Kind():
 					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequest(ctx, jobID, riverSlot))
+				case jobs.PublicationSourceCleanupJobKind, jobs.PublicationSourceCleanupRetryJobKind:
+					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalPublicationSourceCleanupExecutions(ctx, jobID))
 				case persistence.SourceAnalysisArtifactCleanupJobKind:
 					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalSourceAnalysisArtifactCleanupDeliveries(ctx, jobID))
 				case persistence.IncomingMatchingReconcileJobKind:

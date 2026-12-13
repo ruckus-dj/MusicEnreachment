@@ -78,6 +78,16 @@ func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) 
 			if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard unresolved publication installation endpoints") {
 				t.Fatalf("rollback with unresolved permit = %v", err)
 			}
+			exec(`UPDATE `+table+` SET automatic_recovery_rearmed=true WHERE token=?`, token)
+			if _, err := db.ExecContext(ctx, `UPDATE `+table+` SET automatic_recovery_rearmed=false WHERE token=?`, token); err == nil {
+				t.Fatal("consumed automatic rearm budget was reset")
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE `+table+` SET river_attempt=2 WHERE token=?`, token); err == nil {
+				t.Fatal("receipt became mutable after consuming the rearm budget")
+			}
+			if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard a consumed automatic native publication recovery budget") {
+				t.Fatalf("rollback with consumed rearm budget = %v", err)
+			}
 			var pending int
 			if err := db.NewRaw(`SELECT count(*) FROM publication_install_endpoint WHERE operation_id=?`, operation).Scan(ctx, &pending); err != nil || pending != 3 {
 				t.Fatalf("endpoint custody after refusal = %d, %v", pending, err)
@@ -87,7 +97,7 @@ func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertMigrationGroup(t, group, []string{publicationInstallEndpointsMigration}, "rolled back install endpoint migration")
+			assertMigrationGroup(t, group, []string{publicationInstallEndpointsMigration, publicationNativeRecoveryRearmMigration}, "rolled back install endpoint and rearm migrations")
 		})
 	}
 }

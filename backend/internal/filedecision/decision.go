@@ -39,7 +39,16 @@ func WithKind(err error, kind Kind) error {
 // By convention a joined error lists its primary cause first; secondary errors
 // (including cleanup) never decide the disposition of the primary action.
 func KindOf(err error) Kind {
+	return KindBefore(err, nil)
+}
+
+// KindBefore is like KindOf, but stops before inspecting or unwrapping an
+// error matched by the boundary. A nil boundary does not stop the search.
+func KindBefore(err error, boundary func(error) bool) Kind {
 	for err != nil {
+		if boundary != nil && boundary(err) {
+			return 0
+		}
 		switch cause := err.(type) {
 		case *decisionError:
 			return cause.kind

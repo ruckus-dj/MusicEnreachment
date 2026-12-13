@@ -404,6 +404,16 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err != nil || !failed {
 			t.Fatalf("record missing delivery: %v, %v", failed, err)
 		}
+		if retried, err := manager.RetryPublicationOperationAndEnqueue(ctx, afterMoveAttempt.OperationID, client); retried != nil ||
+			!errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
+			t.Fatalf("missing delivery is not writer quiescence: %+v, %v", retried, err)
+		}
+		// In this fixture the interrupted executor has exited. Supply the
+		// independent quiescence proof rather than inferring it from River.
+		if _, err := db.ExecContext(ctx, `UPDATE publication_execution_claim SET state='quiescent'
+			WHERE operation_id=? AND river_job_id=?`, afterMoveAttempt.OperationID, afterMoveJobID); err != nil {
+			t.Fatal(err)
+		}
 		retried, err := manager.RetryPublicationOperationAndEnqueue(ctx, afterMoveAttempt.OperationID, client)
 		if err != nil || retried == nil || retried.RiverJobID == nil || *retried.RiverJobID == afterMoveJobID {
 			t.Fatalf("recreate missing source-republish delivery: %+v, %v", retried, err)

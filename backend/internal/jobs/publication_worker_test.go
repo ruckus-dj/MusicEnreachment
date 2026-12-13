@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"syscall"
 	"testing"
 	"time"
@@ -173,11 +174,10 @@ func TestPublicationWorkerPreservesFileDecisionIndependentlyOfReason(t *testing.
 			t.Parallel()
 			for _, reason := range []string{"inputs_changed", "database_contention"} {
 				cause := errors.New("executor diagnostic: " + reason)
-				instruction := river.JobCancel(cause)
-				annotated := filedecision.WithKind(
-					deliverydiagnostic.WithFacts(instruction, deliverydiagnostic.Facts{Reason: reason}),
+				annotated := river.JobCancel(filedecision.WithKind(
+					deliverydiagnostic.WithFacts(cause, deliverydiagnostic.Facts{Reason: reason}),
 					tt.kind,
-				)
+				))
 				worker := NewPublicationWorker(publicationExecutorFunc(
 					func(context.Context, uuid.UUID, int64, int) error { return annotated },
 				), nil)
@@ -192,6 +192,97 @@ func TestPublicationWorkerPreservesFileDecisionIndependentlyOfReason(t *testing.
 				if !errors.As(err, &canceled) || !errors.Is(err, cause) {
 					t.Fatalf("Work() = %v, want original cancellation and cause", err)
 				}
+				facts, safeErr := safeDeliveryError(t.Context(), err)
+				if !errors.As(safeErr, &canceled) || !errors.Is(safeErr, cause) ||
+					facts.Impact != deliverydiagnostic.ImpactCancelled || safeErr.Error() != "JobCancelError: delivery:"+reason {
+					t.Errorf("safe error = %v, want sanitized cancel; facts = %+v", safeErr, facts)
+				}
+			}
+		})
+	}
+}
+
+func TestPublicationWorkerSuppressesOverriddenRiverInstructions(t *testing.T) {
+	t.Parallel()
+
+	privateCause := errors.New("private output path")
+	diagnosed := deliverydiagnostic.WithFacts(privateCause, deliverydiagnostic.Facts{
+		Reason:         "resource_busy",
+		Impact:         deliverydiagnostic.ImpactWaiting,
+		RetryCondition: deliverydiagnostic.RetryResourceAvailable,
+		NextStep:       deliverydiagnostic.NextWait,
+	})
+	snooze := errors.Join(diagnosed, river.JobSnooze(time.Second))
+	cancelJob := river.JobCancel(diagnosed)
+	cleanup := fmt.Errorf("private staging path: %w", syscall.EIO)
+	for _, tt := range []struct {
+		name        string
+		err         error
+		interrupt   bool
+		wantContext error
+		wantKind    filedecision.Kind
+		wantCleanup bool
+	}{
+		{
+			name:        "failed unwind after joined snooze",
+			err:         filedecision.WithKind(deliverydiagnostic.WithCleanup(snooze, cleanup), filedecision.RecoveryRequired),
+			wantKind:    filedecision.RecoveryRequired,
+			wantCleanup: true,
+		},
+		{
+			name:     "recovery outside explicit cancel",
+			err:      filedecision.WithKind(cancelJob, filedecision.RecoveryRequired),
+			wantKind: filedecision.RecoveryRequired,
+		},
+		{
+			name:        "context interruption over snooze",
+			err:         errors.Join(context.Canceled, snooze),
+			wantContext: context.Canceled,
+		},
+		{
+			name:        "deadline over cancel",
+			err:         errors.Join(context.DeadlineExceeded, cancelJob),
+			wantContext: context.DeadlineExceeded,
+		},
+		{
+			name:        "context interrupted during delivery",
+			err:         filedecision.WithKind(snooze, filedecision.Wait),
+			interrupt:   true,
+			wantContext: context.Canceled,
+			wantKind:    filedecision.Wait,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			worker := NewPublicationWorker(publicationExecutorFunc(func(context.Context, uuid.UUID, int64, int) error {
+				if tt.interrupt {
+					cancel()
+				}
+				return fmt.Errorf("executor result: %w", tt.err)
+			}), nil)
+			err := worker.Work(ctx, publicationWorkerTestJob(uuid.New(), 44, 1))
+			facts, safeErr := safeDeliveryError(ctx, err)
+			for _, err := range []error{err, safeErr} {
+				var snoozed *river.JobSnoozeError
+				var cancelled *river.JobCancelError
+				if errors.As(err, &snoozed) || errors.As(err, &cancelled) {
+					t.Errorf("overridden River control escaped: %v", err)
+				}
+				if !errors.Is(err, privateCause) || tt.wantContext != nil && !errors.Is(err, tt.wantContext) {
+					t.Errorf("lost original or context cause: %v", err)
+				}
+			}
+			if got := filedecision.KindOf(err); got != tt.wantKind {
+				t.Errorf("decision = %v, want %v", got, tt.wantKind)
+			}
+			if safeErr == nil || safeErr.Error() != "delivery:resource_busy" ||
+				facts.Impact != deliverydiagnostic.ImpactFailed || facts.RetryCondition != "" || facts.NextStep == deliverydiagnostic.NextWait {
+				t.Errorf("safe error = %v, want sanitized failure; facts = %+v", safeErr, facts)
+			}
+			if tt.wantCleanup && (facts.Cleanup == nil || facts.Cleanup.OSCode != int(syscall.EIO) || !errors.Is(safeErr, cleanup)) {
+				t.Errorf("lost cleanup cause: error = %v, facts = %+v", safeErr, facts.Cleanup)
 			}
 		})
 	}
@@ -253,8 +344,8 @@ func TestPublicationWorkerSchedulesOnlyFinalRefusalAsCancel(t *testing.T) {
 				t.Fatalf("Work() = %v, want cause %v, cancel %t, snooze %t", err, tt.wantCause, tt.wantCancel, tt.wantSnooze)
 			}
 			facts, safeErr := safeDeliveryError(ctx, err)
-			if errors.As(safeErr, &canceled) != tt.wantCancel {
-				t.Fatalf("safe error = %v, want cancel %t", safeErr, tt.wantCancel)
+			if errors.As(safeErr, &canceled) != tt.wantCancel || errors.As(safeErr, &snoozed) != tt.wantSnooze {
+				t.Fatalf("safe error = %v, want cancel %t, snooze %t", safeErr, tt.wantCancel, tt.wantSnooze)
 			}
 			if !tt.wantSnooze && !errors.Is(safeErr, tt.wantCause) {
 				t.Fatalf("safe error = %v, want cause %v", safeErr, tt.wantCause)

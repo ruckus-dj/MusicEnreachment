@@ -1136,6 +1136,16 @@ func TestRetryFirstPublicationRestoresMissingInstallerAfterRename(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
+		if retried, err := fixture.manager.RetryPublicationOperationAndEnqueue(fixture.ctx, fixture.operationID, client); retried != nil ||
+			!errors.Is(err, persistence.ErrPreparedPublicationInstallPending) {
+			t.Fatalf("missing installer is not writer quiescence: %+v, %v", retried, err)
+		}
+		// In this fixture the interrupted installer has exited. Supply the
+		// independent quiescence proof rather than inferring it from River.
+		if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE publication_execution_claim SET state='quiescent'
+			WHERE operation_id=? AND river_job_id=?`, fixture.operationID, oldJob); err != nil {
+			t.Fatal(err)
+		}
 		retried, err := fixture.manager.RetryPublicationOperationAndEnqueue(fixture.ctx, fixture.operationID, client)
 		if err != nil || retried == nil || retried.RiverJobID == nil || *retried.RiverJobID == oldJob {
 			t.Fatalf("retry missing installer: %+v, %v", retried, err)

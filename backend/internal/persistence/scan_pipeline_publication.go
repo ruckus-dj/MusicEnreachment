@@ -55,7 +55,7 @@ func linkScanPipelinePublicationReconciliation(ctx context.Context, tx bun.Tx, e
 // Settle provenance only in the transaction that acknowledges all work
 // covered by the revalidated generation.
 func settleScanPipelinePublicationReconciliation(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID, generation int64) error {
-	if _, err := tx.NewRaw(`UPDATE scan_pipeline_publication_request SET settled_at=now()
+	if _, err := tx.NewRaw(`UPDATE scan_pipeline_publication_request SET settled_at=clock_timestamp()
 		WHERE output_epoch=? AND position_id=? AND generation<=? AND settled_at IS NULL`,
 		epoch, position, generation).Exec(ctx); err != nil {
 		return fmt.Errorf("settle scan publication reconciliation: %w", err)
@@ -63,13 +63,30 @@ func settleScanPipelinePublicationReconciliation(ctx context.Context, tx bun.Tx,
 	return nil
 }
 
-func recordScanPipelinePublicationManual(ctx context.Context, tx bun.IDB, epoch, position uuid.UUID, failed *Operation) error {
-	// Explicit retry must not turn a manual dependency back into automatic work
-	// for a scan whose terminal status has not been read yet.
-	if _, err := tx.NewRaw(`UPDATE scan_pipeline_publication_request
-		SET settled_at=?,manual=true WHERE output_epoch=? AND position_id=? AND settled_at IS NULL`,
-		failed.FinishedAt, epoch, position).Exec(ctx); err != nil {
-		return fmt.Errorf("record manual pending publication update before explicit retry: %w", err)
+// Persist the current failure's disposition while the failed attempt owns the
+// position. A provider refresh covers only the generation it actually observed;
+// other retained attempts block the dirty work visible at failure. Previously
+// settled requests keep their disposition across retries; the operation's
+// frozen history does not prevent a later attempt from settling new requests.
+func recordScanPipelinePublicationManual(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, failed *Operation) error {
+	current, err := lockPublicationReconciliationRequest(ctx, tx, attempt.Epoch, attempt.PositionID)
+	if err != nil || !current {
+		return err
+	}
+	if _, err := tx.NewRaw(`UPDATE scan_pipeline_publication_request AS scan
+		SET settled_at=GREATEST(op.finished_at,clock_timestamp()), manual=true
+		FROM publication_reconciliation_request r
+		JOIN track_publication_attempt a ON a.epoch=r.output_epoch AND a.position_id=r.position_id
+		JOIN operation op ON op.id=a.operation_id
+		WHERE op.id=? AND op.attempt=? AND op.river_job_id=? AND op.state='failed' AND op.finished_at=?
+		  AND a.epoch=? AND a.position_id=? AND a.candidate_generation=?
+		  AND scan.output_epoch=r.output_epoch AND scan.position_id=r.position_id
+		  AND scan.settled_at IS NULL AND scan.generation>r.reconciled_generation
+		  AND scan.generation<=LEAST(r.requested_generation,
+			COALESCE(NULLIF((`+publicationRefreshObservedGeneration+`)::bigint,0),r.requested_generation))`,
+		failed.ID, failed.Attempt, failed.RiverJobID, failed.FinishedAt,
+		attempt.Epoch, attempt.PositionID, attempt.CandidateGeneration).Exec(ctx); err != nil {
+		return fmt.Errorf("record manual disposition for covered publication reconciliation: %w", err)
 	}
 	return nil
 }

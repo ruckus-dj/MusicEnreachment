@@ -42,8 +42,11 @@ func NewPublicationSourceCleanupExplicitRetryRunner(repository publicationSource
 }
 
 func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSourceCleanupExplicitRetry(ctx context.Context, operationID uuid.UUID, riverJobID int64, riverAttempt int) (PublicationSourceCleanupRunOutcome, error) {
-	if ctx == nil || ctx.Err() != nil || operationID == uuid.Nil || riverJobID <= 0 || riverAttempt <= 0 {
+	if ctx == nil || operationID == uuid.Nil || riverJobID <= 0 || riverAttempt <= 0 {
 		return PublicationSourceCleanupBlocked, fmt.Errorf("execute explicit publication source cleanup retry: valid live context and delivery identity are required")
+	}
+	if err := ctx.Err(); err != nil {
+		return PublicationSourceCleanupBlocked, err
 	}
 	input, err := runner.repository.LoadPublicationSourceCleanupExplicitRetryDelivery(ctx, operationID)
 	if err != nil {
@@ -67,7 +70,14 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 	}
 	claim, err := runner.repository.ClaimPublicationSourceCleanupExplicitRetryDelivery(ctx, guard)
 	if err != nil {
-		return PublicationSourceCleanupBlocked, fmt.Errorf("claim explicit publication source cleanup retry delivery: %w", err)
+		cause := fmt.Errorf("claim explicit publication source cleanup retry delivery: %w", err)
+		if isPublicationSourceCleanupInterruption(err) {
+			// If the claim committed, this exact grant was already consumed.
+			// Return it through the explicit recovery protocol, never by
+			// making the one-shot grant available to another delivery.
+			return runner.failAfterStop(ctx, guard, cause)
+		}
+		return PublicationSourceCleanupBlocked, cause
 	}
 	if claim != persistence.PublicationDeliveryAcquired {
 		return PublicationSourceCleanupBlocked, nil
@@ -109,13 +119,18 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 				return PublicationSourceCleanupBlocked, fmt.Errorf("resolve explicit publication source cleanup retry item: %w", resolveErr)
 			}
 			resolveErr = filedecision.WithKind(resolveErr, nativeDecision)
+			// A consumed retry is deliberately one-shot, even when its native
+			// no-op was proved. The journal and owner-return fence are the
+			// inputs for a separate, explicitly authorized replacement.
 			return runner.failAfterStop(ctx, guard, fmt.Errorf("resolve explicit publication source cleanup retry item: %w", resolveErr))
 		}
 		if resolution != persistence.PublicationSourceCleanupRetryResolutionCompleted && resolution != persistence.PublicationSourceCleanupRetryResolutionAlreadyCompleted {
 			return runner.failAfterStop(ctx, guard, fmt.Errorf("resolve explicit publication source cleanup retry item: blocked for item %s", itemID))
 		}
 	}
-	settled, err := runner.repository.SettlePublicationSourceCleanupExplicitRetry(ctx, guard)
+	settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	settled, err := runner.repository.SettlePublicationSourceCleanupExplicitRetry(settlementCtx, guard)
 	if err != nil {
 		return runner.failAfterStop(ctx, guard, filedecision.WithKind(fmt.Errorf("settle explicit publication source cleanup retry: %w", err), filedecision.RecoveryRequired))
 	}

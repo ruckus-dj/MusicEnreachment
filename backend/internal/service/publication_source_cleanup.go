@@ -2,9 +2,13 @@ package service
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +28,7 @@ type publicationSourceCleanupRepository interface {
 	RemovePublicationSourceCleanupItem(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, uuid.UUID, func(context.Context, persistence.PublicationSourceCleanupRemovalRequest) (persistence.PublicationSourceCleanupNativeOutcome, error)) (persistence.PublicationSourceCleanupRemovalOutcome, *persistence.PublicationSourceCleanupNoMutationProof, error)
 	SettlePublicationSourceCleanup(context.Context, persistence.PublicationSourceCleanupDeliveryGuard) (bool, error)
 	FailPublicationSourceCleanupDelivery(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, string, *persistence.PublicationSourceCleanupNoMutationProof) (persistence.PublicationSourceCleanupFailureOutcome, error)
+	ReturnPublicationSourceCleanupDelivery(context.Context, persistence.PublicationSourceCleanupDeliveryGuard, *persistence.PublicationSourceCleanupNoMutationProof) (bool, error)
 }
 
 type publicationSourceCleanupRemover interface {
@@ -86,6 +91,10 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 	}
 	claim, err := runner.repository.ClaimPublicationSourceCleanupDelivery(ctx, guard)
 	if err != nil {
+		if isPublicationSourceCleanupInterruption(err) {
+			// A claim commit can have succeeded without an acknowledgement.
+			return runner.returnInterrupted(ctx, guard, nil, fmt.Errorf("claim publication source cleanup delivery: %w", err))
+		}
 		return PublicationSourceCleanupBlocked, fmt.Errorf("claim publication source cleanup delivery: %w", err)
 	}
 	if claim != persistence.PublicationDeliveryAcquired {
@@ -93,9 +102,15 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 	}
 	started, err := runner.repository.StartPublicationSourceCleanupExecution(ctx, guard)
 	if err != nil {
+		if isPublicationSourceCleanupInterruption(err) {
+			return runner.returnInterrupted(ctx, guard, nil, fmt.Errorf("start publication source cleanup execution: %w", err))
+		}
 		return PublicationSourceCleanupBlocked, fmt.Errorf("start publication source cleanup execution: %w", err)
 	}
 	if !started {
+		if err := ctx.Err(); err != nil {
+			return runner.returnInterrupted(ctx, guard, nil, err)
+		}
 		return runner.retireIfUnstarted(ctx, guard, "Source cleanup inputs changed before source removal could start.", deliverydiagnostic.Facts{
 			Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
 			Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
@@ -103,8 +118,9 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 		})
 	}
 	for _, itemID := range input.ItemIDs {
-		var nativeMayHaveRemoved bool
+		var nativeInvoked, nativeMayHaveRemoved bool
 		result, proof, removeErr := runner.repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(ctx context.Context, request persistence.PublicationSourceCleanupRemovalRequest) (persistence.PublicationSourceCleanupNativeOutcome, error) {
+			nativeInvoked = true
 			outcome, err := runner.remover.RemoveWithOutcome(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
 			if err == nil && outcome != sourcefs.SourceRemovalRemoved {
 				err = fmt.Errorf("native source remover reported unsuccessful outcome %d", outcome)
@@ -118,6 +134,12 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 			removeErr = filedecision.WithKind(removeErr, filedecision.RecoveryRequired)
 		}
 		if removeErr != nil || result == persistence.PublicationSourceCleanupRemovalBlocked {
+			if !nativeInvoked && removeErr == nil {
+				removeErr = ctx.Err()
+			}
+			if !nativeMayHaveRemoved && isPublicationSourceCleanupInterruption(removeErr) {
+				return runner.returnInterrupted(ctx, guard, proof, wrapCleanupError("remove publication source cleanup item", removeErr))
+			}
 			facts := describePublicationSourceCleanupFailure(removeErr)
 			if proof != nil && removeErr == nil {
 				facts = deliverydiagnostic.Facts{
@@ -151,7 +173,7 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 			case persistence.PublicationSourceCleanupFailureRecoveryRequired:
 				return PublicationSourceCleanupRecoveryRequired, filedecision.WithKind(wrapCleanupError("remove publication source cleanup item", removeErr), filedecision.RecoveryRequired)
 			case persistence.PublicationSourceCleanupFailureBlocked:
-				if proof != nil {
+				if proof != nil || nativeMayHaveRemoved {
 					return PublicationSourceCleanupBlocked, wrapCleanupError("remove publication source cleanup item", removeErr)
 				}
 				outcome, retireErr := runner.retireIfUnstarted(ctx, guard, publicationSourceCleanupSafeError, facts)
@@ -167,7 +189,9 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 			return PublicationSourceCleanupBlocked, fmt.Errorf("remove publication source cleanup item: unknown result %q", result)
 		}
 	}
-	settled, err := runner.repository.SettlePublicationSourceCleanup(ctx, guard)
+	settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	settled, err := runner.repository.SettlePublicationSourceCleanup(settlementCtx, guard)
 	if err != nil {
 		return PublicationSourceCleanupBlocked, filedecision.WithKind(fmt.Errorf("settle publication source cleanup delivery: %w", err), filedecision.RecoveryRequired)
 	}
@@ -175,6 +199,33 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 		return PublicationSourceCleanupBlocked, nil
 	}
 	return PublicationSourceCleanupCompleted, nil
+}
+
+func (runner *PublicationSourceCleanupRunner) returnInterrupted(ctx context.Context, guard persistence.PublicationSourceCleanupDeliveryGuard, proof *persistence.PublicationSourceCleanupNoMutationProof, cause error) (PublicationSourceCleanupRunOutcome, error) {
+	settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	// Success here is not success of the original job. River still owns
+	// retry scheduling (or disposal if it has no attempts left).
+	if _, err := runner.repository.ReturnPublicationSourceCleanupDelivery(settlementCtx, guard, proof); err != nil {
+		cause = errors.Join(cause, fmt.Errorf("return interrupted publication source cleanup delivery: %w", err))
+	}
+	return PublicationSourceCleanupBlocked, filedecision.WithKind(cause, filedecision.TemporaryFailure)
+}
+
+func isPublicationSourceCleanupInterruption(err error) bool {
+	switch filedecision.KindOf(err) {
+	case filedecision.TemporaryFailure:
+		return true
+	case filedecision.RefusedBeforeMutation, filedecision.RecoveryRequired:
+		return false
+	}
+	state := deliverydiagnostic.SQLStateOf(err)
+	var netErr net.Error
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		deliverydiagnostic.IsContentionSQLState(state) || strings.HasPrefix(state, "08") ||
+		state == "57014" || state == "57P01" || state == "57P02" || state == "57P03" ||
+		errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func classifyPublicationSourceRemoval(outcome persistence.PublicationSourceCleanupNativeOutcome, err error) error {
@@ -186,7 +237,7 @@ func classifyPublicationSourceRemoval(outcome persistence.PublicationSourceClean
 		// For example, an unavailable root can just be a missing mount.
 		switch {
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded),
-			errors.Is(err, syscall.EAGAIN), errors.Is(err, syscall.EBUSY), errors.Is(err, syscall.EINTR),
+			errors.Is(err, syscall.EAGAIN), errors.Is(err, syscall.EBUSY), errors.Is(err, syscall.EINTR), errors.Is(err, syscall.ETIMEDOUT),
 			errors.Is(err, sourcefs.ErrSourcePathUnavailable) && errors.Is(err, os.ErrNotExist):
 			return filedecision.WithKind(err, filedecision.TemporaryFailure)
 		case errors.Is(err, sourcefs.ErrSourceChanged), errors.Is(err, sourcefs.ErrInvalidPath), errors.Is(err, sourcefs.ErrNotDirectory),

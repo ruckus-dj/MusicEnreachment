@@ -33,6 +33,9 @@ type PublicationSourceCleanupNoMutationProof struct {
 	guard  PublicationSourceCleanupDeliveryGuard
 	itemID uuid.UUID
 	start  time.Time
+	// The start transaction returned an error after reading its timestamp.
+	// Its exact marker may be present or rolled back; native code never ran.
+	startUnacknowledged bool
 }
 
 // RemovePublicationSourceCleanupItem performs the durable mutation-start
@@ -97,6 +100,11 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 		return nil
 	})
 	if err != nil {
+		if !start.IsZero() {
+			return blocked, &PublicationSourceCleanupNoMutationProof{
+				guard: guard, itemID: itemID, start: start, startUnacknowledged: true,
+			}, err
+		}
 		return blocked, nil, err
 	}
 	if existingDone {
@@ -108,7 +116,9 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 
 	var completed, invoked bool
 	var native PublicationSourceCleanupNativeOutcome
-	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	// Delivery cancellation must not roll back the transaction (and drop its
+	// locks) while the synchronous native callback is still executing.
+	err = repository.db.RunInTx(context.WithoutCancel(ctx), nil, func(_ context.Context, tx bun.Tx) error {
 		valid, err := validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx, tx, guard, publicationSourceCleanupRemovalPhase)
 		if err != nil || !valid {
 			return err
@@ -133,6 +143,9 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 			return nil
 		}
 		request := PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: frozen.ConfiguredPath, RelativePath: frozen.RelativePath, SizeBytes: frozen.SizeBytes, MTime: mtime}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		invoked = true
 		native, err = remove(ctx, request)
 		if err != nil {
@@ -141,11 +154,13 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 		if native != PublicationSourceCleanupNativeRemoved {
 			return fmt.Errorf("remove publication source cleanup item: native removal did not report success")
 		}
-		if err := recordSourceCleanupCompletion(ctx, tx, frozen, "native_removed"); err != nil {
+		completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := recordSourceCleanupCompletion(completionCtx, tx, frozen, "native_removed"); err != nil {
 			return err
 		}
 		result, err := tx.NewRaw(`UPDATE source_cleanup_item SET mutation_completed_at=clock_timestamp()
-			WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid=? AND mutation_started_at=? AND mutation_completed_at IS NULL`, itemID, guard.OperationID, guard.ClaimUUID, start).Exec(ctx)
+			WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid=? AND mutation_started_at=? AND mutation_completed_at IS NULL`, itemID, guard.OperationID, guard.ClaimUUID, start).Exec(completionCtx)
 		if err != nil {
 			return fmt.Errorf("remove publication source cleanup item: record mutation completion: %w", err)
 		}

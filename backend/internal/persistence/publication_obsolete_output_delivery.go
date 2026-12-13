@@ -40,9 +40,9 @@ func (repository *SetupManagerRepository) ReadObsoletePublicationOutputCleanup(c
 // ExecuteObsoletePublicationOutputCleanup holds the output-admission gate and
 // all relevant durable authority locks while remove verifies and removes the
 // exact output. The callback is never invoked for stale or terminal deliveries.
-// Callback failures are committed as failed operation/authority state and then
-// returned to the worker; context cancellation rolls the transaction back so
-// River can redeliver the still-live authority.
+// Callback failures and parked install dependencies retain failed authority.
+// Only callback failures are returned after commit; a parked dependency has
+// already settled this delivery without invoking remove.
 func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanup(
 	ctx context.Context,
 	operationID uuid.UUID,
@@ -102,11 +102,22 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 			}
 			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace reservation: %w", err)
 		}
-		if err := checkPublicationInstallEndpointConflictsTx(
-			ctx, tx, row.Epoch, uuid.Nil,
-			publicationInstallEndpoint{PositionID: row.PositionID, CanonicalKey: claim.CanonicalKey, RelativePath: row.RelativePath},
-		); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: check native install custody: %w", err)
+		endpoint := publicationInstallEndpoint{PositionID: row.PositionID, CanonicalKey: claim.CanonicalKey, RelativePath: row.RelativePath}
+		conflict := checkPublicationInstallEndpointConflictsTx(ctx, tx, row.Epoch, uuid.Nil, endpoint)
+		if conflict != nil {
+			ordinary := errors.Is(conflict, ErrOrdinaryPublicationInstallPending)
+			prepared := errors.Is(conflict, ErrPreparedPublicationInstallPending)
+			if !ordinary && !prepared {
+				return fmt.Errorf("execute obsolete publication output cleanup: check native install custody: %w", conflict)
+			}
+			blocked, err := obsoleteOutputInstallBlock(ctx, tx, row.Epoch, endpoint)
+			if err != nil {
+				return err
+			}
+			if blocked != "" {
+				return failObsoleteOutputCleanupTx(ctx, tx, operation, row, time.Now().UTC(), blocked)
+			}
+			return fmt.Errorf("execute obsolete publication output cleanup: wait for native install custody: %w", conflict)
 		}
 		var protected bool
 		if err := tx.NewRaw(`
@@ -156,15 +167,7 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			row.State, row.SafeError = "failed", &safeError
-			if _, err := tx.NewUpdate().Model(row).Column("state", "safe_error").WherePK().Exec(ctx); err != nil {
-				return fmt.Errorf("execute obsolete publication output cleanup: record failure authority: %w", err)
-			}
-			operation.State, operation.Stage, operation.FinishedAt, operation.SafeError, operation.UpdatedAt = "failed", obsoleteOutputCleanupFailureStage, &finished, &safeError, finished
-			if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK().Exec(ctx); err != nil {
-				return fmt.Errorf("execute obsolete publication output cleanup: record failure: %w", err)
-			}
-			return nil
+			return failObsoleteOutputCleanupTx(ctx, tx, operation, row, finished, safeError)
 		}
 		if _, err := tx.NewDelete().Model(row).WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: retire authority: %w", err)
@@ -194,6 +197,22 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		return true, fmt.Errorf("execute obsolete publication output cleanup: %w", callbackErr)
 	}
 	return acquired, nil
+}
+
+func failObsoleteOutputCleanupTx(
+	ctx context.Context, tx bun.Tx, operation *Operation, row *ObsoletePublicationOutputCleanup,
+	finished time.Time, safeError string,
+) error {
+	row.State, row.SafeError = "failed", &safeError
+	if _, err := tx.NewUpdate().Model(row).Column("state", "safe_error").WherePK().Exec(ctx); err != nil {
+		return fmt.Errorf("execute obsolete publication output cleanup: record failure authority: %w", err)
+	}
+	operation.State, operation.Stage = "failed", obsoleteOutputCleanupFailureStage
+	operation.FinishedAt, operation.SafeError, operation.UpdatedAt = &finished, &safeError, finished
+	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK().Exec(ctx); err != nil {
+		return fmt.Errorf("execute obsolete publication output cleanup: record failure: %w", err)
+	}
+	return nil
 }
 
 func obsoleteOutputCleanupCause(err error) (reason, safe string) {

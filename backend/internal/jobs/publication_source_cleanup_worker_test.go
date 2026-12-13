@@ -80,6 +80,8 @@ func TestPublicationSourceCleanupWorkerOutcomeAcknowledgements(t *testing.T) {
 		{name: "blocked", outcome: service.PublicationSourceCleanupBlocked, wantErr: errors.New("blocked"), wantKind: filedecision.Wait},
 		{name: "already owned collapses to blocked", outcome: service.PublicationSourceCleanupBlocked, wantErr: errors.New("blocked"), wantKind: filedecision.Wait, absent: "already owned"},
 		{name: "blocked preserves error", outcome: service.PublicationSourceCleanupBlocked, err: diagnostic, wantErr: diagnostic},
+		{name: "retryable owner return preserves cancellation", outcome: service.PublicationSourceCleanupBlocked,
+			err: filedecision.WithKind(context.Canceled, filedecision.TemporaryFailure), wantErr: context.Canceled, wantKind: filedecision.TemporaryFailure},
 		{name: "unknown", outcome: "unknown", wantErr: errors.New("unknown outcome")},
 		{name: "empty", wantErr: errors.New("unknown outcome")},
 	} {

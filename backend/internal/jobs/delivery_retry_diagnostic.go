@@ -42,6 +42,16 @@ func describeDeliveryCause(err error) deliverydiagnostic.Facts {
 		return facts
 	}
 
+	var failedPublication publicationDeliveryFailure
+	if errors.As(err, &failedPublication) {
+		facts := describeDeliveryCause(failedPublication.error)
+		facts.Impact, facts.RetryCondition = deliverydiagnostic.ImpactFailed, ""
+		if facts.NextStep == deliverydiagnostic.NextWait {
+			facts.NextStep = ""
+		}
+		return facts
+	}
+
 	facts := deliverydiagnostic.FactsOf(err)
 	var snoozed deliverySnooze
 	if errors.As(err, &snoozed) {

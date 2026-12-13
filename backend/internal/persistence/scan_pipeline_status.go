@@ -227,14 +227,11 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 		),
 		publication_requests AS (
 			SELECT request.position_id,request.output_epoch,
-				GREATEST(request.settled_at,retained.finished_at) AS settled_at,
-				(request.settled_at IS NULL AND retained.id IS NULL AND ns.singleton IS TRUE) AS pending,
-				(request.manual OR retained.id IS NOT NULL) AS manual
+				request.settled_at,
+				(request.settled_at IS NULL AND ns.singleton IS TRUE) AS pending,
+				request.manual
 			FROM work JOIN scan_pipeline_publication_request request ON request.parent_operation_id=work.id
 			LEFT JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=request.output_epoch
-			LEFT JOIN track_publication_attempt attempt ON request.settled_at IS NULL AND ns.singleton
-				AND attempt.position_id=request.position_id AND attempt.epoch=request.output_epoch
-			LEFT JOIN operation retained ON retained.id=attempt.operation_id AND retained.state='failed'
 		),
 		rechecks AS (
 			SELECT recheck.id,EXISTS (

@@ -270,6 +270,9 @@ func testRemovePublicationSourceCleanupItemDeferredCommitFailureDoesNotRetryPost
 	if outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || err != nil || calls != 1 {
 		t.Fatalf("retry after uncertain mutation=%v,%v calls=%d", outcome, err, calls)
 	}
+	if returned, err := repo.ReturnPublicationSourceCleanupDelivery(ctx, guard, nil); err != nil || returned {
+		t.Fatalf("return after uncertain completion commit = %t, %v", returned, err)
+	}
 	if outcome, err := repo.FailPublicationSourceCleanupDelivery(ctx, guard, "source removal commit failed", proof); err != nil || outcome != PublicationSourceCleanupFailureRecoveryRequired {
 		t.Fatalf("native success with failed commit must retain recovery authority: %s,%v", outcome, err)
 	}

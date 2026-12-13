@@ -35,6 +35,7 @@ func InstallRiverTerminalTrigger(ctx context.Context, database *sql.DB) error {
 					'automatic_album_first_lyrics_v1', 'automatic_album_first_cover_v1', 'automatic_album_position_v1',
 					'publish_track_v1', 'prepare_publication_assets_v1', 'prepare_publication_lyrics_v1',
 					'library_edition_artwork_v1', 'library_artist_photo_v1', 'publication_source_cleanup_request_v1',
+					'cleanup_publication_sources_v1', 'retry_publication_sources_v1',
 					'cleanup_source_analysis_artifacts_v1',
 					'incoming_matching_reconcile_v1', 'matching_evaluation_v1', 'matching_artist_calculation_v1', 'matching_fallback_calculation_v1', 'matching_apply_v1',
 					'matching_local_recheck_due_v1', 'matching_local_recheck_fetch_v1', 'matching_local_recheck_settlement_v1',

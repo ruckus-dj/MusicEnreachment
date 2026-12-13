@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -477,17 +478,85 @@ func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 			}
 
 			if tc.discard {
-				exec(`UPDATE river_job SET state='discarded',finalized_at=clock_timestamp() WHERE id=?`, fixture.guard.RiverJobID)
-				failed, err := repository.FailTerminalPublication(ctx, TerminalPublicationCandidate{
+				exec(`UPDATE river_job SET state='discarded',finalized_at=clock_timestamp(),queue=? WHERE id=?`,
+					publication.PreparationQueue, fixture.guard.RiverJobID)
+				candidate := TerminalPublicationCandidate{
 					OperationID: fixture.guard.OperationID, ApplicationAttempt: fixture.guard.ApplicationAttempt,
 					RiverJobID: fixture.guard.RiverJobID, RiverState: "discarded",
-				})
+				}
+				failed, err := repository.FailTerminalPublication(ctx, candidate)
 				if err != nil || !failed {
 					t.Fatalf("fail retained publication: %t, %v", failed, err)
 				}
-				status, err := inventory.ReadScanPipelineStatus(ctx, scan, 1)
+
+				newerScan, newerGroup, newerMatching := uuid.New(), uuid.New(), uuid.New()
+				exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+					VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp()),
+						(?,'matching_evaluation_v1','succeeded','finished','{}',clock_timestamp())`, newerScan, newerMatching)
+				exec(`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
+					VALUES(?,1,clock_timestamp(),clock_timestamp())`, newerScan)
+				exec(`INSERT INTO scan_pipeline_match_request VALUES(?,1,?,1,false)`, newerScan, newerGroup)
+				exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
+					VALUES(?,1,?,clock_timestamp())`, newerGroup, newerMatching)
+				if err := fixture.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+					positions := []uuid.UUID{fixture.guard.ExpectedPositionID}
+					if err := repository.RequestPublicationReconciliationWith(ctx, tx, fixture.guard.Epoch, positions, []string{"automatic_matching"}); err != nil {
+						return err
+					}
+					return recordScanPipelinePublicationEvents(ctx, tx, newerMatching, fixture.guard.Epoch, positions)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := repository.FailTerminalPublication(ctx, candidate); changed || err != nil {
+					t.Fatalf("duplicate terminal delivery widened disposition: %t, %v", changed, err)
+				}
+				status, err := inventory.ReadScanPipelineStatusReadOnly(ctx, scan, 1)
 				if err != nil || status.FinishedAt == nil || status.Publication.Pending != 0 || status.Publication.ManualRequired != 1 {
 					t.Fatalf("terminal retained attempt must not hold the scan open: %+v, %v", status, err)
+				}
+				if newer, err := inventory.ReadScanPipelineStatusReadOnly(ctx, newerScan, 1); err != nil ||
+					newer.FinishedAt != nil || newer.Publication.Pending != 1 || newer.Publication.ManualRequired != 0 {
+					t.Fatalf("new scan inherited old failure: %+v, %v", newer, err)
+				}
+				if err := repository.MarkPublicationDeliveryReturned(ctx, fixture.guard); err != nil {
+					t.Fatal(err)
+				}
+				client := openPublicationRetryRiver(t, ctx, fixture.db)
+				retried, err := repository.RetryPublicationOperationAndEnqueue(ctx, fixture.guard.OperationID, client)
+				if err != nil || retried == nil || retried.RiverJobID == nil {
+					t.Fatalf("retry retained publication: %+v, %v", retried, err)
+				}
+				if retried, err := repository.RetryPublicationOperationAndEnqueue(ctx, fixture.guard.OperationID, client); err == nil || retried != nil {
+					t.Fatalf("duplicate explicit retry: %+v, %v", retried, err)
+				}
+				old, err := inventory.ReadScanPipelineStatus(ctx, scan, 1)
+				if err != nil || old.FinishedAt == nil || !old.FinishedAt.Equal(*status.FinishedAt) ||
+					old.Publication != status.Publication {
+					t.Fatalf("explicit retry reopened old scan: %+v, %v", old, err)
+				}
+				if newer, err := inventory.ReadScanPipelineStatus(ctx, newerScan, 1); err != nil ||
+					newer.FinishedAt != nil || newer.Publication.Pending != 1 || newer.Publication.ManualRequired != 0 {
+					t.Fatalf("explicit retry settled unrelated generation: %+v, %v", newer, err)
+				}
+				exec(`UPDATE river_job SET state='discarded',finalized_at=clock_timestamp() WHERE id=?`, *retried.RiverJobID)
+				if changed, err := repository.FailTerminalPublication(ctx, candidate); changed || err != nil {
+					t.Fatalf("stale first-attempt terminal callback settled retried work: %t, %v", changed, err)
+				}
+				secondCandidate := TerminalPublicationCandidate{
+					OperationID: retried.ID, ApplicationAttempt: retried.Attempt,
+					RiverJobID: *retried.RiverJobID, RiverState: candidate.RiverState,
+				}
+				if changed, err := repository.FailTerminalPublication(ctx, secondCandidate); !changed || err != nil {
+					t.Fatalf("fail retried publication: %t, %v", changed, err)
+				}
+				if newer, err := inventory.ReadScanPipelineStatus(ctx, newerScan, 1); err != nil ||
+					newer.FinishedAt == nil || newer.Publication.Pending != 0 || newer.Publication.ManualRequired != 1 {
+					t.Fatalf("current failure did not settle the newer scan: %+v, %v", newer, err)
+				}
+				if stillOld, err := inventory.ReadScanPipelineStatus(ctx, scan, 1); err != nil ||
+					stillOld.FinishedAt == nil || !stillOld.FinishedAt.Equal(*old.FinishedAt) ||
+					stillOld.Publication != old.Publication {
+					t.Fatalf("current failure rewrote old scan history: %+v, %v", stillOld, err)
 				}
 				return
 			}
@@ -523,5 +592,59 @@ func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 				t.Fatalf("acknowledging the generation must settle the scan: %+v, %v", status, err)
 			}
 		})
+	}
+}
+
+func TestScanPublicationFailureOnlyDisposesObservedProviderGeneration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newPublicationExecutionFixture(t)
+	repo, guard := NewSetupManagerRepository(f.db), f.guard
+	input := publicationProviderTagFixture(t)
+	input.ProviderTags.Refresh = &PublicationProviderTagRefresh{
+		ObservedGeneration: 1, TargetRelativePath: "refreshed.mka", PathTemplate: "{title}",
+		DeltaDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	var requestedAt time.Time
+	older, newer := uuid.New(), uuid.New()
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?`,
+			string(mustPublicationJSON(input)), guard.OperationID).Exec(ctx); err != nil {
+			return err
+		}
+		positions := []uuid.UUID{guard.ExpectedPositionID}
+		for _, parent := range []uuid.UUID{older, newer} {
+			if err := repo.RequestPublicationReconciliationWith(ctx, tx, guard.Epoch, positions, []string{musicbrainzMetadataReconciliationScope}); err != nil {
+				return err
+			}
+			if err := recordScanPipelinePublicationEvents(ctx, tx, parent, guard.Epoch, positions); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.NewRaw(`UPDATE river_job SET state='discarded',finalized_at=clock_timestamp() WHERE id=?`,
+			guard.RiverJobID).Exec(ctx); err != nil {
+			return err
+		}
+		return tx.NewRaw(`SELECT clock_timestamp()`).Scan(ctx, &requestedAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := repo.FailTerminalPublication(ctx, TerminalPublicationCandidate{
+		OperationID: guard.OperationID, ApplicationAttempt: guard.ApplicationAttempt,
+		RiverJobID: guard.RiverJobID, RiverState: "discarded",
+	}); err != nil || !changed {
+		t.Fatalf("fail first generation: %t, %v", changed, err)
+	}
+	var manual bool
+	var settled *time.Time
+	if err := f.db.NewRaw(`SELECT manual,settled_at FROM scan_pipeline_publication_request
+		WHERE parent_operation_id=? AND generation=1`, older).Scan(ctx, &manual, &settled); err != nil ||
+		!manual || settled == nil || settled.Before(requestedAt) {
+		t.Fatalf("first generation disposition = %t, %v, %v (requested by %v)", manual, settled, err, requestedAt)
+	}
+	var done bool
+	if err := f.db.NewRaw(`SELECT manual,settled_at IS NOT NULL FROM scan_pipeline_publication_request
+		WHERE parent_operation_id=? AND generation=2`, newer).Scan(ctx, &manual, &done); err != nil || manual || done {
+		t.Fatalf("newer generation must remain pending: manual=%t settled=%t err=%v", manual, done, err)
 	}
 }

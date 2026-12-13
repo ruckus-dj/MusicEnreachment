@@ -134,6 +134,15 @@ func TestRiverTerminalListenerCommittedAndReconnect(t *testing.T) {
 		}
 		waitID(id)
 	}
+	for _, kind := range []string{PublicationSourceCleanupJobKind, PublicationSourceCleanupRetryJobKind} {
+		for _, terminal := range []string{"completed", "cancelled", "discarded"} {
+			id := insert(kind)
+			if _, err := db.DB.ExecContext(ctx, `UPDATE river_job SET state=$1,finalized_at=now() WHERE id=$2`, terminal, id); err != nil {
+				t.Fatal(err)
+			}
+			waitID(id)
+		}
+	}
 	for _, terminal := range []string{"discarded", "completed"} {
 		id := insert(persistence.SourceAnalysisRootWakeJobKind)
 		if _, err := db.DB.ExecContext(ctx, `UPDATE river_job SET state=$1,finalized_at=now() WHERE id=$2`, terminal, id); err != nil {
@@ -162,6 +171,8 @@ func TestRiverTerminalListenerCommittedAndReconnect(t *testing.T) {
 		(persistence.PublicationAutoAlbumArgs{}).Kind(),
 		(persistence.AutomaticAlbumPositionArgs{}).Kind(),
 		"publish_track_v1",
+		PublicationSourceCleanupJobKind,
+		PublicationSourceCleanupRetryJobKind,
 	} {
 		id := insert(kind)
 		if _, err := db.DB.ExecContext(ctx, `DELETE FROM river_job WHERE id=$1`, id); err != nil {

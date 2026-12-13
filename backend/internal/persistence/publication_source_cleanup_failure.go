@@ -35,6 +35,7 @@ const (
 	PublicationSourceCleanupFailureBlocked          PublicationSourceCleanupFailureOutcome = "blocked"
 	PublicationSourceCleanupFailureKnown            PublicationSourceCleanupFailureOutcome = "failed"
 	PublicationSourceCleanupFailureRecoveryRequired PublicationSourceCleanupFailureOutcome = "recovery_required"
+	publicationSourceCleanupDeliveryReturned        PublicationSourceCleanupFailureOutcome = "returned"
 )
 
 // FailPublicationSourceCleanupDelivery records a cleanup failure without
@@ -45,9 +46,21 @@ const (
 // relies on this owner-returned fence; gate acquisition alone cannot prove callback
 // exit after a database connection loss. Watchdogs must not manufacture this state.
 func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(ctx context.Context, guard PublicationSourceCleanupDeliveryGuard, safeError string, proof *PublicationSourceCleanupNoMutationProof) (PublicationSourceCleanupFailureOutcome, error) {
+	return repository.finishPublicationSourceCleanupDelivery(ctx, guard, safeError, proof, false)
+}
+
+// ReturnPublicationSourceCleanupDelivery gives back an exact owning delivery
+// after its runner has stopped, without retiring the unfinished reservation.
+// It refuses to release a claim with any unexplained native start.
+func (repository *SetupManagerRepository) ReturnPublicationSourceCleanupDelivery(ctx context.Context, guard PublicationSourceCleanupDeliveryGuard, proof *PublicationSourceCleanupNoMutationProof) (bool, error) {
+	outcome, err := repository.finishPublicationSourceCleanupDelivery(ctx, guard, "", proof, true)
+	return outcome == publicationSourceCleanupDeliveryReturned, err
+}
+
+func (repository *SetupManagerRepository) finishPublicationSourceCleanupDelivery(ctx context.Context, guard PublicationSourceCleanupDeliveryGuard, safeError string, proof *PublicationSourceCleanupNoMutationProof, retry bool) (PublicationSourceCleanupFailureOutcome, error) {
 	blocked := PublicationSourceCleanupFailureBlocked
-	if guard.OperationID == uuid.Nil || guard.ApplicationAttempt <= 0 || guard.RiverJobID <= 0 || guard.RiverAttempt <= 0 || guard.ClaimUUID == uuid.Nil || guard.BootUUID == uuid.Nil || guard.DeliveryToken == "" || guard.Epoch == uuid.Nil || guard.PositionID == uuid.Nil || strings.TrimSpace(safeError) == "" {
-		return blocked, fmt.Errorf("fail publication source cleanup delivery: valid guard and safe error are required")
+	if guard.OperationID == uuid.Nil || guard.ApplicationAttempt <= 0 || guard.RiverJobID <= 0 || guard.RiverAttempt <= 0 || guard.ClaimUUID == uuid.Nil || guard.BootUUID == uuid.Nil || guard.DeliveryToken == "" || guard.Epoch == uuid.Nil || guard.PositionID == uuid.Nil || !retry && strings.TrimSpace(safeError) == "" {
+		return blocked, fmt.Errorf("finish publication source cleanup delivery: valid guard and failure reason are required")
 	}
 	if proof != nil && (proof.guard != guard || proof.itemID == uuid.Nil || proof.start.IsZero()) {
 		return blocked, nil
@@ -89,8 +102,13 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 		if err := decodeStrictJSON(operation.InputSnapshot, &summary); err != nil {
 			return fmt.Errorf("fail publication source cleanup delivery: decode operation snapshot: %w", err)
 		}
-		if operation.Kind != "cleanup_publication_sources_v1" || operation.State != "running" || operation.Attempt != guard.ApplicationAttempt || operation.RiverJobID == nil || *operation.RiverJobID != guard.RiverJobID || summary.Version != 1 || summary.PositionID != guard.PositionID || summary.OutputEpoch != guard.Epoch {
+		active := operation.State == "running" || retry && operation.State == "queued"
+		if operation.Kind != "cleanup_publication_sources_v1" || !active || operation.Attempt != guard.ApplicationAttempt || operation.RiverJobID == nil || *operation.RiverJobID != guard.RiverJobID || summary.Version != 1 || summary.PositionID != guard.PositionID || summary.OutputEpoch != guard.Epoch {
 			return nil
+		}
+		wantItemState := "claimed"
+		if operation.State == "queued" {
+			wantItemState = "queued"
 		}
 
 		var items []SourceCleanupItem
@@ -108,10 +126,11 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 			return nil
 		}
 		startedIncomplete := make([]uuid.UUID, 0, len(items))
-		matchedProof := false
+		completedCount := 0
+		matchedProof, clearStart := false, false
 		for i, item := range items {
 			owner := owners[i]
-			if item.ID == uuid.Nil || item.OperationID != guard.OperationID || item.PositionID != guard.PositionID || item.Epoch != guard.Epoch || item.PublicationGeneration == uuid.Nil || item.State != "claimed" || len(item.SourceSnapshot) == 0 || item.BorrowerRevision == nil || *item.BorrowerRevision == uuid.Nil {
+			if item.ID == uuid.Nil || item.OperationID != guard.OperationID || item.PositionID != guard.PositionID || item.Epoch != guard.Epoch || item.PublicationGeneration == uuid.Nil || item.State != wantItemState || len(item.SourceSnapshot) == 0 || item.BorrowerRevision == nil || *item.BorrowerRevision == uuid.Nil {
 				return nil
 			}
 			var frozen publicationSourceCleanupSnapshot
@@ -126,20 +145,30 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 			}
 			switch {
 			case item.MutationClaimUUID == nil && item.MutationStartedAt == nil && item.MutationCompletedAt == nil:
-				// Not started under this delivery; retain unchanged.
-			case item.MutationClaimUUID != nil && *item.MutationClaimUUID == guard.ClaimUUID && item.MutationStartedAt != nil && !item.MutationStartedAt.IsZero() && item.MutationCompletedAt == nil:
-				if proof != nil && proof.itemID == item.ID && item.MutationStartedAt.Equal(proof.start) {
+				if proof != nil && proof.itemID == item.ID && proof.startUnacknowledged {
 					matchedProof = true
+				}
+			case wantItemState == "claimed" && item.MutationClaimUUID != nil && *item.MutationClaimUUID == guard.ClaimUUID && item.MutationStartedAt != nil && !item.MutationStartedAt.IsZero() && item.MutationCompletedAt == nil:
+				if proof != nil && proof.itemID == item.ID && item.MutationStartedAt.Equal(proof.start) {
+					matchedProof, clearStart = true, true
 				} else {
 					startedIncomplete = append(startedIncomplete, item.ID)
 				}
-			case item.MutationClaimUUID != nil && *item.MutationClaimUUID == guard.ClaimUUID && item.MutationStartedAt != nil && !item.MutationStartedAt.IsZero() && item.MutationCompletedAt != nil && !item.MutationCompletedAt.Before(*item.MutationStartedAt):
+			case wantItemState == "claimed" && item.MutationClaimUUID != nil && *item.MutationClaimUUID == guard.ClaimUUID && item.MutationStartedAt != nil && !item.MutationStartedAt.IsZero() && item.MutationCompletedAt != nil && !item.MutationCompletedAt.Before(*item.MutationStartedAt):
 				// A completed start is not uncertain; its durable completion remains.
+				if retry {
+					recorded, err := matchesSourceCleanupCompletion(ctx, tx, frozen)
+					if err != nil || !recorded {
+						return err
+					}
+					completedCount++
+				}
 			default:
 				return nil
 			}
 		}
-		if (proof != nil && !matchedProof) || (!matchedProof && len(startedIncomplete) == 0) {
+		if proof != nil && !matchedProof || retry && (len(startedIncomplete) != 0 || completedCount == len(items)) ||
+			!retry && !matchedProof && len(startedIncomplete) == 0 {
 			return nil
 		}
 
@@ -167,7 +196,7 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 			return nil
 		}
 
-		if matchedProof {
+		if clearStart {
 			result, err := tx.NewRaw(`UPDATE source_cleanup_item SET mutation_claim_uuid=NULL,mutation_started_at=NULL
 				WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid=? AND mutation_started_at=? AND mutation_completed_at IS NULL`,
 				proof.itemID, guard.OperationID, guard.ClaimUUID, proof.start).Exec(ctx)
@@ -177,6 +206,14 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupDelivery(c
 			if err := requireRowsAffected(result, 1, "clear publication source cleanup non-mutation start"); err != nil {
 				return err
 			}
+		}
+
+		if retry {
+			if err := requeuePublicationSourceCleanupDeliveryTx(ctx, tx, guard, operation.State, len(items), completedCount); err != nil {
+				return err
+			}
+			outcome = publicationSourceCleanupDeliveryReturned
+			return nil
 		}
 
 		stage := "finished"

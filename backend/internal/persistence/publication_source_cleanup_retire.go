@@ -20,7 +20,8 @@ const (
 )
 
 // FailUnstartedPublicationSourceCleanupDelivery retires an exact claimed delivery
-// after removal could not safely start. It does not authorize unlinking.
+// whose remaining items could not safely start. It never retires an unchecked
+// start or drops a completed prefix's receipt.
 func (repository *SetupManagerRepository) FailUnstartedPublicationSourceCleanupDelivery(ctx context.Context, guard PublicationSourceCleanupDeliveryGuard, reason string) (bool, error) {
 	return repository.retirePublicationSourceCleanupDelivery(ctx, guard, reason, retirePublicationSourceCleanupUnstartedFailure)
 }
@@ -109,7 +110,12 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 		}
 		for i, item := range items {
 			owner := owners[i]
-			if item.ID == uuid.Nil || item.OperationID != guard.OperationID || item.PositionID != guard.PositionID || item.Epoch != guard.Epoch || item.PublicationGeneration == uuid.Nil || item.BorrowerRevision == nil || *item.BorrowerRevision == uuid.Nil || item.MutationClaimUUID != nil || item.MutationStartedAt != nil || item.MutationCompletedAt != nil {
+			unstarted := item.MutationClaimUUID == nil && item.MutationStartedAt == nil && item.MutationCompletedAt == nil
+			completed := mode == retirePublicationSourceCleanupUnstartedFailure && operation.State == "running" &&
+				item.MutationClaimUUID != nil && *item.MutationClaimUUID == guard.ClaimUUID &&
+				item.MutationStartedAt != nil && !item.MutationStartedAt.IsZero() &&
+				item.MutationCompletedAt != nil && !item.MutationCompletedAt.Before(*item.MutationStartedAt)
+			if item.ID == uuid.Nil || item.OperationID != guard.OperationID || item.PositionID != guard.PositionID || item.Epoch != guard.Epoch || item.PublicationGeneration == uuid.Nil || item.BorrowerRevision == nil || *item.BorrowerRevision == uuid.Nil || !unstarted && !completed {
 				return nil
 			}
 			wantState := "queued"
@@ -125,6 +131,12 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 			}
 			if frozen.Version != 1 || frozen.WorkID == uuid.Nil || frozen.SourceRootID == uuid.Nil || frozen.SourceLocationID == uuid.Nil || frozen.MediaVariantID == uuid.Nil || frozen.ConfiguredPath == "" || frozen.RelativePath == "" || owner.ItemID != item.ID || owner.OperationID != guard.OperationID || owner.ApplicationAttempt != guard.ApplicationAttempt || owner.RiverJobID != guard.RiverJobID || owner.OwnerUUID == uuid.Nil || owner.SourceRootID != frozen.SourceRootID || owner.SourceLocationID != frozen.SourceLocationID || owner.WorkID != frozen.WorkID {
 				return nil
+			}
+			if completed {
+				recorded, err := matchesSourceCleanupCompletion(ctx, tx, frozen)
+				if err != nil || !recorded {
+					return err
+				}
 			}
 		}
 		var riverKind, riverState string

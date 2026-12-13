@@ -27,6 +27,7 @@ type publicationSourceCleanupFake struct {
 	retireErr      error
 	removeResult   persistence.PublicationSourceCleanupRemovalOutcome
 	removeErr      error
+	skipNative     bool
 	settle         bool
 	settleErr      error
 	failure        persistence.PublicationSourceCleanupFailureOutcome
@@ -34,6 +35,8 @@ type publicationSourceCleanupFake struct {
 	failureProof   *persistence.PublicationSourceCleanupNoMutationProof
 	native         persistence.PublicationSourceCleanupNativeOutcome
 	failErr        error
+	returnErr      error
+	returnProof    *persistence.PublicationSourceCleanupNoMutationProof
 	removeRequests []persistence.PublicationSourceCleanupRemovalRequest
 	trace          []string
 	guards         []persistence.PublicationSourceCleanupDeliveryGuard
@@ -76,7 +79,7 @@ func (fake *publicationSourceCleanupFake) RemovePublicationSourceCleanupItem(ctx
 	fake.trace = append(fake.trace, "remove")
 	request := persistence.PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: `C:\Music`, RelativePath: `Artist\track.flac`, SizeBytes: 123, MTime: time.Date(2025, 2, 3, 4, 5, 6, 0, time.UTC)}
 	fake.removeRequests = append(fake.removeRequests, request)
-	if fake.removeErr != nil {
+	if fake.removeErr != nil || fake.skipNative {
 		return fake.removeResult, fake.proof, fake.removeErr
 	}
 	native, err := remove(ctx, request)
@@ -93,6 +96,15 @@ func (fake *publicationSourceCleanupFake) FailPublicationSourceCleanupDelivery(_
 	fake.trace = append(fake.trace, "fail:"+safe)
 	fake.failureProof = proof
 	return fake.failure, fake.failErr
+}
+func (fake *publicationSourceCleanupFake) ReturnPublicationSourceCleanupDelivery(ctx context.Context, g persistence.PublicationSourceCleanupDeliveryGuard, proof *persistence.PublicationSourceCleanupNoMutationProof) (bool, error) {
+	fake.recordGuard(g)
+	fake.trace = append(fake.trace, "return")
+	fake.returnProof = proof
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return fake.returnErr == nil, fake.returnErr
 }
 
 type publicationSourceCleanupFakeRemover struct {
@@ -212,6 +224,7 @@ func TestPublicationSourceCleanupRunnerFalseTransitionsAndCancelErrors(t *testin
 	t.Run("blocked item stops before settlement", func(t *testing.T) {
 		fake := validPublicationSourceCleanupFake()
 		fake.removeResult = persistence.PublicationSourceCleanupRemovalBlocked
+		fake.skipNative = true
 		outcome, err := newPublicationSourceCleanupRunner(t, fake, new(publicationSourceCleanupFakeRemover)).ExecutePublicationSourceCleanupDelivery(context.Background(), uuid.New(), 91, 1)
 		if outcome != PublicationSourceCleanupBlocked || err != nil || !reflect.DeepEqual(fake.trace, []string{"load", "claim", "start", "remove", "fail:" + publicationSourceCleanupSafeError, "cancel:Publication source removal is disabled.", "retire:" + publicationSourceCleanupSafeError}) {
 			t.Fatalf("= %q, %v, %v", outcome, err, fake.trace)
@@ -287,6 +300,9 @@ func TestPublicationSourceCleanupDecisionsFollowNativeOutcomeNotErrno(t *testing
 			repository := validPublicationSourceCleanupFake()
 			repository.removeResult = persistence.PublicationSourceCleanupRemovalBlocked
 			repository.failure = tt.failure
+			if tt.want == filedecision.TemporaryFailure {
+				repository.proof = new(persistence.PublicationSourceCleanupNoMutationProof)
+			}
 			if tt.failSettle {
 				repository.failErr = errors.New("failure settlement unavailable")
 			}
@@ -296,10 +312,27 @@ func TestPublicationSourceCleanupDecisionsFollowNativeOutcomeNotErrno(t *testing
 			if !errors.Is(err, cause) || filedecision.KindOf(err) != tt.want {
 				t.Fatalf("cleanup error = %v (decision %v, want %v)", err, filedecision.KindOf(err), tt.want)
 			}
+			if tt.want == filedecision.TemporaryFailure &&
+				(outcome != PublicationSourceCleanupBlocked || repository.trace[len(repository.trace)-1] != "return" || repository.returnProof != repository.proof) {
+				t.Fatalf("interruption = %q, trace=%v; want retryable return of the exact proof", outcome, repository.trace)
+			}
 			if tt.failSettle && (outcome != PublicationSourceCleanupBlocked || !errors.Is(err, repository.failErr)) {
 				t.Fatalf("unacknowledged refusal = %q, %v; want blocked with settlement cause", outcome, err)
 			}
 		})
+	}
+}
+
+func TestPublicationSourceCleanupRunnerReturnsClaimAfterInterruptedStart(t *testing.T) {
+	fake := validPublicationSourceCleanupFake()
+	fake.startErr = context.Canceled
+	fake.returnErr = errors.New("return acknowledgement unavailable")
+	remover := new(publicationSourceCleanupFakeRemover)
+	outcome, err := newPublicationSourceCleanupRunner(t, fake, remover).ExecutePublicationSourceCleanupDelivery(t.Context(), uuid.New(), 91, 1)
+	if outcome != PublicationSourceCleanupBlocked || !errors.Is(err, context.Canceled) || !errors.Is(err, fake.returnErr) ||
+		filedecision.KindOf(err) != filedecision.TemporaryFailure || len(remover.paths) != 0 ||
+		!reflect.DeepEqual(fake.trace, []string{"load", "claim", "start", "return"}) {
+		t.Fatalf("interrupted start = %q, %v, trace=%v, removals=%v", outcome, err, fake.trace, remover.paths)
 	}
 }
 
@@ -334,10 +367,22 @@ func TestPublicationSourceCleanupFailureFacts(t *testing.T) {
 			if tt.native != "" {
 				fake.proof = new(persistence.PublicationSourceCleanupNoMutationProof)
 				fake.failure = persistence.PublicationSourceCleanupFailureKnown
+			} else {
+				fake.skipNative = true
 			}
 			ctx, reported := deliverydiagnostic.WithOutcome(t.Context())
 			remover := &publicationSourceCleanupFakeRemover{err: tt.err, outcome: tt.outcome}
 			outcome, err := newPublicationSourceCleanupRunner(t, fake, remover).ExecutePublicationSourceCleanupDelivery(ctx, uuid.New(), 91, 1)
+			if filedecision.KindOf(err) == filedecision.TemporaryFailure {
+				if outcome != PublicationSourceCleanupBlocked || !errors.Is(err, tt.err) {
+					t.Fatalf("interrupted cleanup = %q, %v", outcome, err)
+				}
+				facts := deliverydiagnostic.FactsOf(err)
+				if facts.Reason != tt.reason || facts.Action != tt.action || facts.NextStep != tt.next || deliverydiagnostic.FailureWasPersisted(ctx) {
+					t.Fatalf("interruption facts = %+v; want diagnostic on River error without terminal settlement", facts)
+				}
+				return
+			}
 			if outcome != PublicationSourceCleanupFailed || !errors.Is(err, tt.err) {
 				t.Fatalf("Execute() = %q, %v", outcome, err)
 			}

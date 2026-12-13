@@ -65,32 +65,46 @@ func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[public
 		worker.operations.Notify(job.Args.OperationID)
 	}
 	if err != nil {
-		// Only the executor's standalone proof of claim return allows a short
-		// retry, not a contention cause nested in a joined cleanup failure.
-		if _, retry := err.(*service.CurrentFirstPublicationRetryError); retry &&
-			job.Queue == publication.PreparationQueue && ctx.Err() == nil {
-			delay := time.Second + rand.N(time.Second)
-			return filedecision.WithKind(snoozeDelivery(delay, err), filedecision.TemporaryFailure)
-		}
-		// Keep the executor's explicit River instructions ahead of file decisions.
-		var snooze *river.JobSnoozeError
-		if errors.As(err, &snooze) {
-			if filedecision.KindOf(err) != 0 {
-				return err
-			}
-			return filedecision.WithKind(err, filedecision.Wait)
-		}
-		var cancelled *river.JobCancelError
-		if errors.As(err, &cancelled) {
-			return err
-		}
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			// Keep the original diagnostic, but let River recognize interruption
 			// (including a soft stop) even when the executor returned another cause.
 			err = errors.Join(err, ctxErr)
 		}
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			switch filedecision.KindOf(err) {
+		interrupted := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		// Only the executor's standalone proof of claim return allows a short
+		// retry, not a contention cause nested in a joined cleanup failure.
+		if _, retry := err.(*service.CurrentFirstPublicationRetryError); retry &&
+			job.Queue == publication.PreparationQueue && !interrupted {
+			delay := time.Second + rand.N(time.Second)
+			return filedecision.WithKind(snoozeDelivery(delay, err), filedecision.TemporaryFailure)
+		}
+
+		var snooze *river.JobSnoozeError
+		var cancelled *river.JobCancelError
+		hasSnooze, hasCancel := errors.As(err, &snooze), errors.As(err, &cancelled)
+		kind := filedecision.KindOf(err)
+		// A recovery decision outside the control instruction supersedes it.
+		// In the opposite order, an explicit Cancel can park a delivery for
+		// manual recovery: don't mistake its reason for a newer disposition.
+		recovery := kind == filedecision.RecoveryRequired
+		if recovery && hasCancel {
+			recovery = filedecision.KindBefore(err, func(cause error) bool { return cause == cancelled }) == filedecision.RecoveryRequired
+		}
+		if (hasSnooze || hasCancel) && (interrupted || recovery) {
+			err = filedecision.WithKind(publicationDeliveryFailure{err}, kind)
+			return fmt.Errorf("execute publication delivery: %w", err)
+		}
+		if hasSnooze {
+			if kind != 0 {
+				return err
+			}
+			return filedecision.WithKind(err, filedecision.Wait)
+		}
+		if hasCancel {
+			return err
+		}
+		if !interrupted {
+			switch kind {
 			case filedecision.RefusedBeforeMutation:
 				return river.JobCancel(err)
 			case filedecision.CompletedCleanupOutstanding:
@@ -101,4 +115,12 @@ func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[public
 		return fmt.Errorf("execute publication delivery: %w", err)
 	}
 	return nil
+}
+
+// publicationDeliveryFailure retains cause identity for interruption checks
+// without unwrapping to a River instruction that's no longer valid.
+type publicationDeliveryFailure struct{ error }
+
+func (failure publicationDeliveryFailure) Is(target error) bool {
+	return errors.Is(failure.error, target)
 }
