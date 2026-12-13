@@ -779,7 +779,11 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			graph, err = NormalizeMusicBrainzRecordingSearch(result)
 		}
 	case "provider_artist_search":
-		result, fetchErr := provider.SearchArtists(ctx, intent.Query, intent.Offset, intent.Limit)
+		result, fetchErr := service.searchArtistsForDelivery(ctx, provider, intent, artistDelivery)
+		var snooze *river.JobSnoozeError
+		if errors.As(fetchErr, &snooze) {
+			return fetchErr
+		}
 		err = fetchErr
 		if err == nil {
 			provideractivity.MarkStage(ctx, provideractivity.StageProcessingResponse)

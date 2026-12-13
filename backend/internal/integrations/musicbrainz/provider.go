@@ -140,14 +140,15 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Only direct lookups suppress redirects; searches retain the configured policy.
+	// Other operations retain the configured redirect policy.
 	copyClient := *httpClient
 	// The governed transport owns the separate admission and wire deadlines.
 	// A client timeout would combine the two and hide the phase that expired.
 	copyClient.Timeout = 0
 	previousRedirect := copyClient.CheckRedirect
 	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok && collector.directLookup {
+		if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok &&
+			(collector.directLookup || collector.mandatoryArtistSearch) {
 			return http.ErrUseLastResponse
 		}
 		if previousRedirect != nil {
@@ -392,6 +393,7 @@ func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, l
 func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limit int) (SearchResult, error) {
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
+	collector.mandatoryArtistSearch, _ = ctx.Value(mandatoryArtistSearchDispatchKey{}).(bool)
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
 	}
@@ -514,7 +516,7 @@ func (p *Provider) lookup(ctx context.Context, collector *responseCollector, kin
 }
 
 func (p *Provider) getPage(ctx context.Context, collector *responseCollector, path string, query url.Values, target any) error {
-	status, err := p.get(ctx, path, query, true)
+	status, err := p.get(ctx, path, query, !collector.mandatoryArtistSearch)
 	if err != nil {
 		return err
 	}
@@ -821,6 +823,36 @@ func (failure *httpStatusError) Error() string {
 	return fmt.Sprintf("MusicBrainz returned HTTP %d.", failure.status)
 }
 
+// MandatoryArtistSearchRetryAfter returns the parsed Retry-After deadline for a
+// scoped artist search failure or public cooldown deferral, or zero if absent.
+func MandatoryArtistSearchRetryAfter(err error) time.Time {
+	var failure *mandatoryArtistSearchRetryAfterError
+	if errors.As(err, &failure) {
+		return failure.until
+	}
+	return time.Time{}
+}
+
+type mandatoryArtistSearchRetryAfterError struct {
+	err   error
+	until time.Time
+}
+
+func (failure *mandatoryArtistSearchRetryAfterError) Error() string { return failure.err.Error() }
+func (failure *mandatoryArtistSearchRetryAfterError) Unwrap() error { return failure.err }
+
+// Keep the scoped transport cause available to errors.As/Is, but do not
+// include upstream addresses or resolver messages in the displayed error.
+type mandatoryArtistSearchNetworkError struct {
+	err   error
+	cause error
+}
+
+func (failure *mandatoryArtistSearchNetworkError) Error() string { return failure.err.Error() }
+func (failure *mandatoryArtistSearchNetworkError) Unwrap() []error {
+	return []error{failure.err, failure.cause}
+}
+
 // FailureDiagnostic returns only allow-listed provider diagnostics. It never
 // renders the original error, the request URL, or any of the response body.
 func FailureDiagnostic(err error) (code string, status int, safe string) {
@@ -868,10 +900,28 @@ func safeProviderError(ctx context.Context) error {
 	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
 		collector.mu.Lock()
 		err, unavailable := collector.preWireError, collector.unavailable
-		status, networkFailed := collector.lastStatus, collector.networkFailed
+		status, networkFailed, retryAfter := collector.lastStatus, collector.networkFailed, collector.retryAfter
+		networkCause := collector.networkCause
 		collector.mu.Unlock()
 		if err != nil {
 			return err
+		}
+		if !retryAfter.IsZero() {
+			var cause error = &httpStatusError{status: status}
+			if unavailable != nil {
+				cause = unavailable
+			}
+			return &mandatoryArtistSearchRetryAfterError{err: cause, until: retryAfter}
+		}
+		if networkCause != nil && (status == 0 || status == http.StatusOK) {
+			diagnostic := errNetworkFailure
+			switch {
+			case unavailable != nil:
+				diagnostic = unavailable
+			case errors.Is(networkCause, context.Canceled):
+				diagnostic = context.Canceled
+			}
+			return &mandatoryArtistSearchNetworkError{err: diagnostic, cause: networkCause}
 		}
 		if unavailable != nil {
 			return unavailable

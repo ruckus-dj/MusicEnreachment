@@ -397,6 +397,67 @@ func prepareAutomaticArtistDelivery(t *testing.T, payload json.RawMessage, outag
 
 func prepareAutomaticArtistDeliveryWithSetup(t *testing.T, payload json.RawMessage, outage bool, setup func(context.Context, *bun.DB, *incomingMatchFixture)) *automaticArtistReviewDelivery {
 	t.Helper()
+	pending := preparePendingAutomaticArtistDelivery(t, setup)
+	run := pending.automaticArtistReviewDelivery
+	ctx, db, repository, cache, client := run.ctx, run.db, run.repository, run.cache, pending.client
+	admission, providerOperation, fence := run.admission, pending.operation, pending.fence
+	providerJobID, providerEpoch, cacheKey := fence.RiverJobID, fence.ExecutionEpoch, *providerOperation.ProviderCacheKey
+	if outage {
+		if changed, err := repository.TransitionProviderOperationForDeliveryWithMatchingWake(ctx, providerOperation.ID, 1, providerJobID, providerEpoch, client, func(operation *persistence.Operation) error {
+			message := "MusicBrainz is temporarily unavailable."
+			operation.State, operation.Stage, operation.SafeError = "failed", persistence.MusicBrainzUnavailableStage, &message
+			finished := time.Now().UTC()
+			operation.FinishedAt = &finished
+			return nil
+		}); err != nil || !changed {
+			t.Fatalf("settle provider outage and wake matching: changed=%v err=%v", changed, err)
+		}
+	} else {
+		if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: persistence.ProviderRefreshTicket{
+				ProviderSourceID: *providerOperation.ProviderSourceID, ProviderID: *providerOperation.ProviderID,
+				CacheKey: cacheKey, ConfigurationIdentity: *providerOperation.ProviderConfigurationIdentity,
+			},
+			FetchedAt: time.Now().UTC(), Revision: "artist-search-r1", Payload: payload,
+			Delivery: &fence,
+		}); err != nil {
+			t.Fatalf("persist accepted artist-search response: %v", err)
+		}
+		if changed, err := repository.TransitionProviderOperationForDeliveryWithMatchingWake(ctx, providerOperation.ID, 1, providerJobID, providerEpoch, client, func(operation *persistence.Operation) error {
+			operation.State, operation.Stage = "succeeded", "complete"
+			finished := time.Now().UTC()
+			operation.FinishedAt = &finished
+			return nil
+		}); err != nil || !changed {
+			t.Fatalf("settle accepted provider delivery and wake matching: changed=%v err=%v", changed, err)
+		}
+		accepted, err := repository.GetMatchingArtistResponse(ctx, admission.OriginalRunID, providerOperation.ID)
+		if err != nil || accepted == nil || accepted.Kind != "provider_artist_search" ||
+			accepted.CacheKey != cacheKey || !sameJSON(accepted.Payload, payload) ||
+			accepted.Revision == nil || *accepted.Revision != "artist-search-r1" {
+			t.Fatalf("read accepted artist response: receipt=%+v err=%v", accepted, err)
+		}
+	}
+	if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, run.jobID).Exec(ctx); err != nil {
+		t.Fatalf("prepare registered matching River delivery: %v", err)
+	}
+	claim, outcome, err := repository.ClaimMatchingDelivery(ctx, admission.OriginalRunID, 1, run.jobID, 1)
+	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+		t.Fatalf("claim admitted evaluation delivery: claim=%+v outcome=%v err=%v", claim, outcome, err)
+	}
+	run.claim = claim
+	return run
+}
+
+type pendingAutomaticArtistDelivery struct {
+	*automaticArtistReviewDelivery
+	operation *persistence.Operation
+	fence     persistence.ProviderDeliveryFence
+	client    persistence.RiverInserter
+}
+
+func preparePendingAutomaticArtistDelivery(t *testing.T, setup func(context.Context, *bun.DB, *incomingMatchFixture)) pendingAutomaticArtistDelivery {
+	t.Helper()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	sourceFixture := newIncomingMatchFixture(t, ctx, db)
@@ -482,50 +543,13 @@ func prepareAutomaticArtistDeliveryWithSetup(t *testing.T, payload json.RawMessa
 		t.Fatalf("start provider operation delivery: changed=%v err=%v", changed, err)
 	}
 	cache := persistence.NewProviderCacheRepository(db)
-	if outage {
-		if changed, err := repository.TransitionProviderOperationForDeliveryWithMatchingWake(ctx, providerOperation.ID, 1, providerJobID, providerEpoch, client, func(operation *persistence.Operation) error {
-			message := "MusicBrainz is temporarily unavailable."
-			operation.State, operation.Stage, operation.SafeError = "failed", persistence.MusicBrainzUnavailableStage, &message
-			finished := time.Now().UTC()
-			operation.FinishedAt = &finished
-			return nil
-		}); err != nil || !changed {
-			t.Fatalf("settle provider outage and wake matching: changed=%v err=%v", changed, err)
-		}
-	} else {
-		if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
-			Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: sourceFixture.source, ProviderID: source.ProviderID, CacheKey: cacheKey, ConfigurationIdentity: source.Identity},
-			FetchedAt: time.Now().UTC(), Revision: "artist-search-r1", Payload: payload,
-			Delivery: &persistence.ProviderDeliveryFence{OperationID: providerOperation.ID, Attempt: 1, RiverJobID: providerJobID, ExecutionEpoch: providerEpoch},
-		}); err != nil {
-			t.Fatalf("persist accepted artist-search response: %v", err)
-		}
-		if changed, err := repository.TransitionProviderOperationForDeliveryWithMatchingWake(ctx, providerOperation.ID, 1, providerJobID, providerEpoch, client, func(operation *persistence.Operation) error {
-			operation.State, operation.Stage = "succeeded", "complete"
-			finished := time.Now().UTC()
-			operation.FinishedAt = &finished
-			return nil
-		}); err != nil || !changed {
-			t.Fatalf("settle accepted provider delivery and wake matching: changed=%v err=%v", changed, err)
-		}
-		accepted, err := repository.GetMatchingArtistResponse(ctx, admission.OriginalRunID, providerOperation.ID)
-		if err != nil || accepted == nil || accepted.Kind != "provider_artist_search" ||
-			accepted.CacheKey != cacheKey || !sameJSON(accepted.Payload, payload) ||
-			accepted.Revision == nil || *accepted.Revision != "artist-search-r1" {
-			t.Fatalf("read accepted artist response: receipt=%+v err=%v", accepted, err)
-		}
-	}
-	jobID := *admission.Operation.RiverJobID
-	if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID).Exec(ctx); err != nil {
-		t.Fatalf("prepare registered matching River delivery: %v", err)
-	}
-	claim, outcome, err := repository.ClaimMatchingDelivery(ctx, admission.OriginalRunID, 1, jobID, 1)
-	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
-		t.Fatalf("claim admitted evaluation delivery: claim=%+v outcome=%v err=%v", claim, outcome, err)
-	}
-	return &automaticArtistReviewDelivery{
-		ctx: ctx, db: db, source: sourceFixture, repository: repository, cache: cache,
-		admission: admission, jobID: jobID, claim: claim,
-		acquisition: service.NewMatchingAcquisitionService(repository, artistReviewCachedProvider{cache: cache, sourceID: sourceFixture.source}, client),
+	return pendingAutomaticArtistDelivery{
+		automaticArtistReviewDelivery: &automaticArtistReviewDelivery{
+			ctx: ctx, db: db, source: sourceFixture, repository: repository, cache: cache,
+			admission: admission, jobID: *admission.Operation.RiverJobID,
+			acquisition: service.NewMatchingAcquisitionService(repository, artistReviewCachedProvider{cache: cache, sourceID: sourceFixture.source}, client),
+		},
+		operation: providerOperation, client: client,
+		fence: persistence.ProviderDeliveryFence{OperationID: providerOperation.ID, Attempt: 1, RiverJobID: providerJobID, ExecutionEpoch: providerEpoch},
 	}
 }

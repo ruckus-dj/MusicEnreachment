@@ -69,6 +69,11 @@ type Operation struct {
 	ProviderExplicitRefresh   bool                                      `bun:"provider_explicit_refresh"`
 	ProviderDeliveryClaimedAt *time.Time                                `bun:"provider_delivery_claimed_at,nullzero"`
 	ProviderExecutionEpoch    int64                                     `bun:"provider_execution_epoch"`
+	// Mandatory artist search authority is read-only to generic operations.
+	MandatoryArtistSearch                 bool       `bun:"mandatory_artist_search,scanonly" json:"-"`
+	MandatoryArtistSearchAttempts         int        `bun:"mandatory_artist_search_attempts,scanonly" json:"-"`
+	MandatoryArtistSearchRetryAt          *time.Time `bun:"mandatory_artist_search_retry_at,scanonly" json:"-"`
+	MandatoryArtistSearchLastChargedEpoch *int64     `bun:"mandatory_artist_search_last_charged_epoch,scanonly" json:"-"`
 	// TargetWorkID and TargetStep are both present only for a single-step
 	// operation; batch operations select their work items in the snapshot.
 	TargetWorkID      *uuid.UUID `bun:"target_work_id,type:uuid,nullzero"`

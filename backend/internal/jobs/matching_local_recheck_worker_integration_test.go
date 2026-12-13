@@ -131,12 +131,14 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 	const artistMBID = "33333333-3333-4333-8333-333333333333"
 	const releaseMBID = "44444444-4444-4444-8444-444444444444"
 	var healthy atomic.Bool
+	var initialOutageRequests atomic.Int64
 	var recheckPhase atomic.Bool
 	recheckEntered := make(chan struct{})
 	var recheckEnteredOnce sync.Once
 	recheckRelease := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !healthy.Load() {
+			initialOutageRequests.Add(1)
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -300,10 +302,50 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		t.Fatal(err)
 	}
 	setMatchingRiverJobRunning(t, ctx, db, childJob)
-	if err := providerWorker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{
+	providerDelivery := &river.Job[service.ProviderFetchOperationArgs]{
 		JobRow: &rivertype.JobRow{ID: childJob, Attempt: 1}, Args: service.ProviderFetchOperationArgs{OperationID: childID},
-	}); err != nil {
+	}
+	var initialWakes int
+	if err := db.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=?`, parentID).Scan(ctx, &initialWakes); err != nil {
 		t.Fatal(err)
+	}
+	for dispatch := 1; dispatch <= 3; dispatch++ {
+		err := providerWorker.Work(ctx, providerDelivery)
+		if got := initialOutageRequests.Load(); got != int64(dispatch) {
+			t.Fatalf("provider delivery %d made %d cumulative outage requests; want %d", dispatch, got, dispatch)
+		}
+		var saved struct {
+			Attempts  int
+			State     string
+			Pending   bool
+			Released  bool
+			Scheduled bool
+			Wakes     int
+		}
+		if readErr := db.NewRaw(`SELECT o.mandatory_artist_search_attempts AS attempts, o.state,
+			d.terminal_outcome IS NULL AS pending, o.provider_delivery_claimed_at IS NULL AS released,
+			o.mandatory_artist_search_retry_at IS NOT NULL AS scheduled,
+			(SELECT count(*) FROM matching_delivery WHERE run_id=d.parent_run_id) AS wakes
+			FROM operation o JOIN matching_provider_dependency d ON d.request_id=o.id
+			WHERE o.id=? AND d.parent_run_id=?`, childID, parentID).Scan(ctx, &saved); readErr != nil {
+			t.Fatal(readErr)
+		}
+		if dispatch == 3 {
+			if err != nil || saved.Attempts != dispatch || saved.Pending || saved.Wakes != initialWakes+1 {
+				t.Fatalf("exhausted artist search did not settle and wake matching once: state=%+v err=%v", saved, err)
+			}
+			break
+		}
+		var snooze *river.JobSnoozeError
+		if !errors.As(err, &snooze) || saved.Attempts != dispatch || saved.State != "running" ||
+			!saved.Pending || !saved.Released || !saved.Scheduled || saved.Wakes != initialWakes {
+			t.Fatalf("artist search retry %d settled or woke matching: state=%+v err=%v", dispatch, saved, err)
+		}
+		// Redeliver the same job after making its saved retry due. The
+		// self-hosted fixture has no provider gate to advance.
+		if _, err := db.ExecContext(ctx, `UPDATE operation SET mandatory_artist_search_retry_at=clock_timestamp()-interval '1 second' WHERE id=?`, childID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	child, err := fixture.setup.GetOperation(ctx, childID)
 	if err != nil || child.State != "failed" || child.Stage != persistence.MusicBrainzUnavailableStage {

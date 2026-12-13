@@ -1,0 +1,217 @@
+//go:build integration
+
+package persistence_test
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+)
+
+func TestMandatoryArtistSearchBudgetOwnsOnlyFrozenInitialRequestPostgreSQL(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	ctx := run.ctx
+
+	foreign := *run.operation
+	foreign.ID, foreign.RiverJobID = uuid.New(), nil
+	if err := run.repository.CreateOperationAndEnqueue(ctx, &foreign, run.client,
+		service.ProviderFetchOperationArgs{OperationID: foreign.ID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	epoch, claimed, err := run.repository.ClaimProviderOperationDelivery(ctx, foreign.ID, 1, *foreign.RiverJobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim same-key interactive operation: %v, %v", claimed, err)
+	}
+	fence := persistence.ProviderDeliveryFence{OperationID: foreign.ID, Attempt: 1, RiverJobID: *foreign.RiverJobID, ExecutionEpoch: epoch}
+	assertUnrelated := func() {
+		t.Helper()
+		if got, err := run.cache.ReadMandatoryArtistSearchBudget(ctx, fence); got != nil || err != nil {
+			t.Fatalf("read same-key interactive budget: %+v, %v", got, err)
+		}
+		if got, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); got != 0 || !errors.Is(err, persistence.ErrMandatoryArtistSearchStale) {
+			t.Fatalf("reserve same-key interactive budget: %d, %v", got, err)
+		}
+		if got, err := run.cache.DeferMandatoryArtistSearch(ctx, fence, 0, time.Now().Add(time.Hour)); got || err != nil {
+			t.Fatalf("defer same-key interactive budget: %v, %v", got, err)
+		}
+	}
+	assertUnrelated()
+	// Even a same-key pending dependency cannot replace the frozen request ID.
+	run.exec(t, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,
+		run.admission.OriginalRunID, foreign.ID, *foreign.ProviderCacheKey)
+	assertUnrelated()
+	assertMandatoryArtistSearchBudget(t, run, run.fence, 0, nil)
+}
+
+func TestMandatoryArtistSearchBudgetFencesCurrentAuthorityPostgreSQL(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	ctx := run.ctx
+	assertRefused := func(fence persistence.ProviderDeliveryFence, want error) {
+		t.Helper()
+		if got, err := run.cache.ReadMandatoryArtistSearchBudget(ctx, fence); got != nil || !errors.Is(err, want) {
+			t.Fatalf("read refused delivery: %+v, %v; want %v", got, err, want)
+		}
+		if got, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); got != 0 || !errors.Is(err, want) {
+			t.Fatalf("reserve refused delivery: %d, %v; want %v", got, err, want)
+		}
+		if got, err := run.cache.DeferMandatoryArtistSearch(ctx, fence, 0, time.Now().Add(time.Hour)); got || !errors.Is(err, want) {
+			t.Fatalf("defer refused delivery: %v, %v; want %v", got, err, want)
+		}
+	}
+	stale := run.fence
+	stale.ExecutionEpoch++
+	assertRefused(stale, persistence.ErrMandatoryArtistSearchStale)
+	stale = run.fence
+	stale.Attempt++
+	assertRefused(stale, persistence.ErrMandatoryArtistSearchStale)
+	stale = run.fence
+	stale.RiverJobID++
+	assertRefused(stale, persistence.ErrMandatoryArtistSearchStale)
+
+	run.exec(t, `UPDATE operation SET provider_delivery_claimed_at=now()-interval '6 minutes' WHERE id=?`, run.operation.ID)
+	assertRefused(run.fence, persistence.ErrMandatoryArtistSearchExpired)
+	run.fence = run.claim(t, run.fence.RiverJobID)
+
+	run.exec(t, `UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`, uuid.NewString())
+	assertRefused(run.fence, persistence.ErrMandatoryArtistSearchStale)
+	run.exec(t, `UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`, *run.operation.ProviderConfigurationIdentity)
+	run.exec(t, `UPDATE provider_source SET endpoint='https://other.invalid' WHERE id=?`, *run.operation.ProviderSourceID)
+	assertRefused(run.fence, persistence.ErrMandatoryArtistSearchStale)
+	run.exec(t, `UPDATE provider_source SET endpoint=? WHERE id=?`, run.operation.ProviderEndpoint, *run.operation.ProviderSourceID)
+	assertMandatoryArtistSearchBudget(t, run, run.fence, 0, nil)
+
+	run.exec(t, `UPDATE operation SET input_snapshot=input_snapshot || '{"limit":9}' WHERE id=?`, run.operation.ID)
+	assertRefused(run.fence, persistence.ErrMandatoryArtistSearchStale)
+	run.exec(t, `UPDATE operation SET input_snapshot=?::jsonb WHERE id=?`, string(run.operation.InputSnapshot), run.operation.ID)
+	run.exec(t, `UPDATE matching_provider_dependency SET terminal_outcome='failed',settled_at=now() WHERE request_id=?`, run.operation.ID)
+	assertRefused(run.fence, persistence.ErrMandatoryArtistSearchStale)
+	run.exec(t, `DELETE FROM matching_provider_dependency WHERE request_id=?`, run.operation.ID)
+	assertRefused(run.fence, persistence.ErrMandatoryArtistSearchStale)
+}
+
+func TestMandatoryArtistSearchBudgetRetainsCountAndDeadlinePostgreSQL(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	ctx := run.ctx
+	fence := run.fence
+	future := time.Now().UTC().Truncate(time.Microsecond).Add(time.Hour)
+
+	// Shared provider cooldown can defer even the first, uncharged delivery.
+	assertDefer := func(fence persistence.ProviderDeliveryFence, count int, retryAt time.Time) {
+		t.Helper()
+		if released, err := run.cache.DeferMandatoryArtistSearch(ctx, fence, count, retryAt); !released || err != nil {
+			t.Fatalf("defer %d at %v: %v, %v", count, retryAt, released, err)
+		}
+	}
+	assertDefer(fence, 0, future)
+	newFence := run.claim(t, fence.RiverJobID)
+	if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); !errors.Is(err, persistence.ErrMandatoryArtistSearchStale) {
+		t.Fatalf("released epoch can still reserve: %v", err)
+	}
+	fence = newFence
+	assertMandatoryArtistSearchBudget(t, run, fence, 0, &future)
+	if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); !errors.Is(err, persistence.ErrMandatoryArtistSearchTooEarly) {
+		t.Fatalf("early epoch can reserve: %v", err)
+	}
+	// A shorter defer cannot bring the persisted deadline forward.
+	assertDefer(fence, 0, future.Add(-time.Minute))
+	fence = run.claim(t, fence.RiverJobID)
+	assertMandatoryArtistSearchBudget(t, run, fence, 0, &future)
+
+	past := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	run.exec(t, `UPDATE operation SET mandatory_artist_search_retry_at=? WHERE id=?`, past, fence.OperationID)
+	if got, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); got != 1 || err != nil {
+		t.Fatalf("reserve initial dispatch: %d, %v", got, err)
+	}
+	if got, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); got != 0 || !errors.Is(err, persistence.ErrMandatoryArtistSearchAlreadyReserved) {
+		t.Fatalf("duplicate reservation in the same epoch: %d, %v", got, err)
+	}
+	assertDefer(fence, 1, future)
+
+	// Replace the River delivery without replacing the matching request.
+	replacement, err := openScanEnqueueRiver(t, run.db).Insert(ctx, service.ProviderFetchOperationArgs{OperationID: fence.OperationID}, nil)
+	if err != nil || replacement.Job.ID == fence.RiverJobID {
+		t.Fatalf("insert replacement River delivery: %+v, %v", replacement, err)
+	}
+	run.exec(t, `UPDATE operation SET river_job_id=? WHERE id=?`, replacement.Job.ID, fence.OperationID)
+	fence = run.claim(t, replacement.Job.ID)
+	assertMandatoryArtistSearchBudget(t, run, fence, 1, &future)
+	if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); !errors.Is(err, persistence.ErrMandatoryArtistSearchTooEarly) {
+		t.Fatalf("replacement job can reserve early: %v", err)
+	}
+
+	run.exec(t, `UPDATE operation SET mandatory_artist_search_retry_at=? WHERE id=?`, past, fence.OperationID)
+	for count := 2; count <= persistence.MandatoryArtistSearchMaxAttempts; count++ {
+		if got, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); got != count || err != nil {
+			t.Fatalf("reserve dispatch %d: %d, %v", count, got, err)
+		}
+		// Expiring a claim, including after the last charge, must not give
+		// the next epoch another attempt or clear the last deadline.
+		run.exec(t, `UPDATE operation SET provider_delivery_claimed_at=now()-interval '6 minutes' WHERE id=?`, fence.OperationID)
+		fence = run.claim(t, fence.RiverJobID)
+		assertMandatoryArtistSearchBudget(t, run, fence, count, &past)
+	}
+	if got, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); got != 0 || !errors.Is(err, persistence.ErrMandatoryArtistSearchExhausted) {
+		t.Fatalf("reserve beyond cap: %d, %v", got, err)
+	}
+	var pending bool
+	var deliveries int
+	if err := run.db.NewRaw(`SELECT terminal_outcome IS NULL AND settled_at IS NULL
+		FROM matching_provider_dependency WHERE request_id=?`, fence.OperationID).Scan(ctx, &pending); err != nil || !pending {
+		t.Fatalf("retry changed pending dependency: pending=%v, err=%v", pending, err)
+	}
+	if err := run.db.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=?`,
+		run.admission.OriginalRunID).Scan(ctx, &deliveries); err != nil || deliveries != 1 {
+		t.Fatalf("retry woke matching prematurely: deliveries=%d, err=%v", deliveries, err)
+	}
+	if _, err := migrations.RollbackLastGroup(ctx, run.db); err == nil || !strings.Contains(err.Error(), "cannot discard mandatory artist search retry authority") {
+		t.Fatalf("rollback with consumed budget: %v", err)
+	}
+	assertMandatoryArtistSearchBudget(t, run, fence, persistence.MandatoryArtistSearchMaxAttempts, &past)
+	run.exec(t, `DELETE FROM matching_provider_dependency WHERE request_id=?`, fence.OperationID)
+	if got, err := run.cache.ReadMandatoryArtistSearchBudget(ctx, fence); got != nil || !errors.Is(err, persistence.ErrMandatoryArtistSearchStale) {
+		t.Fatalf("charged operation with deleted dependency: %+v, %v", got, err)
+	}
+}
+
+func prepareMandatoryArtistSearchBudget(t *testing.T) pendingAutomaticArtistDelivery {
+	t.Helper()
+	run := preparePendingAutomaticArtistDelivery(t, nil)
+	run.exec(t, `INSERT INTO app_setting(setting_name,setting_value)
+		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+	return run
+}
+
+func assertMandatoryArtistSearchBudget(t *testing.T, run pendingAutomaticArtistDelivery, fence persistence.ProviderDeliveryFence, count int, retryAt *time.Time) {
+	t.Helper()
+	got, err := run.cache.ReadMandatoryArtistSearchBudget(run.ctx, fence)
+	if err != nil || got == nil || got.Attempts != count ||
+		(got.RetryAt == nil) != (retryAt == nil) || (retryAt != nil && !got.RetryAt.Equal(*retryAt)) {
+		t.Fatalf("read durable budget: %+v, %v; want %d at %v", got, err, count, retryAt)
+	}
+}
+
+func (run pendingAutomaticArtistDelivery) exec(t *testing.T, query string, args ...any) {
+	t.Helper()
+	if _, err := run.db.NewRaw(query, args...).Exec(run.ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (run pendingAutomaticArtistDelivery) claim(t *testing.T, jobID int64) persistence.ProviderDeliveryFence {
+	t.Helper()
+	epoch, claimed, err := run.repository.ClaimProviderOperationDelivery(run.ctx, run.operation.ID, 1, jobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim provider redelivery: %v, %v", claimed, err)
+	}
+	return persistence.ProviderDeliveryFence{OperationID: run.operation.ID, Attempt: 1, RiverJobID: jobID, ExecutionEpoch: epoch}
+}

@@ -36,6 +36,19 @@ var (
 type requestCollectorKey struct{}
 type preWireCheckKey struct{}
 type durableLookupRetryKey struct{}
+type mandatoryArtistSearchDispatchKey struct{}
+
+// WithMandatoryArtistSearchDispatch limits SearchArtists to at most one HTTP
+// dispatch, without following redirects. For custom RoundTrippers the adapter
+// guarantees one invocation; it cannot control retries inside the transport.
+func WithMandatoryArtistSearchDispatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mandatoryArtistSearchDispatchKey{}, true)
+}
+
+func mandatoryArtistSearchDispatch(ctx context.Context) bool {
+	collector, _ := ctx.Value(requestCollectorKey{}).(*responseCollector)
+	return collector != nil && collector.mandatoryArtistSearch
+}
 
 // WithDurableLookupRetries makes River the sole retry owner for an exact
 // lookup. Otherwise the provider can repeat HTTP 429/5xx in a single delivery.
@@ -48,8 +61,9 @@ func durableLookupRetries(ctx context.Context) bool {
 	return durable
 }
 
-// LookupCooldownError means the public gate deferred an exact lookup before
-// dispatch. A durable worker can schedule the same attempt after Remaining.
+// LookupCooldownError means the public gate deferred an exact lookup or
+// mandatory artist search before dispatch. A durable worker can schedule the
+// same attempt after Remaining.
 type LookupCooldownError struct{ Remaining time.Duration }
 
 func (*LookupCooldownError) Error() string { return "MusicBrainz is in a server-directed cooldown." }
@@ -75,6 +89,10 @@ type responseCollector struct {
 	wireDuration  time.Duration
 	lastStatus    int
 	networkFailed bool
+
+	mandatoryArtistSearch bool
+	retryAfter            time.Time
+	networkCause          error
 }
 
 type preWireTransport struct {
@@ -176,6 +194,12 @@ func (c *responseCollector) observeAvailability(ctx context.Context, status int,
 	}
 	c.lastStatus = status
 	c.networkFailed = err != nil
+	var dns *net.DNSError
+	scopedDNS := false
+	if c.mandatoryArtistSearch {
+		c.networkCause = err
+		scopedDNS = errors.As(err, &dns)
+	}
 	switch {
 	case status == http.StatusTooManyRequests:
 		c.unavailable = &availabilityError{code: "http_status", status: status, reason: "MusicBrainz rate limited the request (HTTP 429)."}
@@ -185,10 +209,19 @@ func (c *responseCollector) observeAvailability(ctx context.Context, status int,
 		// In particular, do not retry an authoritative error or redirect
 		// just because reading its response body timed out.
 		c.unavailable = nil
+	case c.mandatoryArtistSearch && errors.Is(err, context.Canceled) &&
+		!errors.Is(context.Cause(ctx), errMusicBrainzRequestDeadline):
+		c.unavailable = nil
+	case scopedDNS && dns.IsNotFound:
+		c.unavailable = nil
 	case isRequestTimeout(ctx, err):
 		c.unavailable = &availabilityError{code: "http_deadline", reason: "The MusicBrainz request timed out."}
-	case errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH):
+	case scopedDNS && !dns.IsTemporary:
+		// A permanent resolver failure isn't made retryable by a nested errno.
+		c.unavailable = nil
+	case scopedDNS || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		(c.mandatoryArtistSearch && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))):
 		c.unavailable = &availabilityError{code: "network_failure", reason: "Could not connect to MusicBrainz reliably."}
 	default:
 		c.unavailable = nil
@@ -307,13 +340,26 @@ func NewPublicRateGateWithWaiter(waiter RequestWaiter, now func() time.Time) *Pu
 	return &PublicRateGate{waiter: waiter, now: now, interval: gateInterval(waiter), bodyPool: providerpool.New(1, 0)}
 }
 
-func (g *PublicRateGate) durableLookupCooldown(ctx context.Context) error {
-	if !durableLookupRetries(ctx) {
+func (g *PublicRateGate) cooldownDeferral(ctx context.Context) error {
+	if !mandatoryArtistSearchDispatch(ctx) && !durableLookupRetries(ctx) {
 		return nil
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if delay := g.cooldownUntil.Sub(g.now()); delay > 0 {
+	return g.cooldownDeferralLocked(ctx, g.cooldownUntil.Sub(g.now()))
+}
+
+func (g *PublicRateGate) cooldownDeferralLocked(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
+	if mandatoryArtistSearchDispatch(ctx) {
+		return &mandatoryArtistSearchRetryAfterError{
+			err:   &LookupCooldownError{Remaining: delay},
+			until: g.cooldownUntil,
+		}
+	}
+	if durableLookupRetries(ctx) {
 		return &LookupCooldownError{Remaining: delay}
 	}
 	return nil
@@ -343,9 +389,9 @@ func (g *PublicRateGate) wait(ctx context.Context) error {
 		g.mu.Lock()
 		now := g.now()
 		delay := g.cooldownUntil.Sub(now)
-		if delay > 0 && durableLookupRetries(ctx) {
+		if err := g.cooldownDeferralLocked(ctx, delay); err != nil {
 			g.mu.Unlock()
-			return &LookupCooldownError{Remaining: delay}
+			return err
 		}
 		// Space admission from the previous dispatch's completion as well as
 		// from the protocol cooldown. This is a time floor only: it does not
@@ -392,7 +438,7 @@ func (g *PublicRateGate) dispatchRoundTrip(ctx context.Context, fn func() (*http
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := g.durableLookupCooldown(ctx); err != nil {
+	if err := g.cooldownDeferral(ctx); err != nil {
 		return nil, err
 	}
 	g.mu.Lock()
@@ -425,23 +471,23 @@ func (g *PublicRateGate) dispatchRoundTrip(ctx context.Context, fn func() (*http
 	return resp, err
 }
 
-func (g *PublicRateGate) observeRetryAfter(value string, now time.Time) {
-	if g == nil {
-		return
-	}
+func parseRetryAfter(value string, now time.Time, legacy bool) time.Time {
 	value = strings.TrimSpace(value)
-	var until time.Time
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds > 0 {
+	// Older calls keep the public gate's historical acceptance of "+N".
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil &&
+		((legacy && seconds > 0) || (value[0] >= '0' && value[0] <= '9')) {
 		const maxSeconds = int64((1<<63 - 1) / int64(time.Second))
 		if seconds > maxSeconds {
-			until = now.Add(time.Duration(1<<63 - 1))
-		} else {
-			until = now.Add(time.Duration(seconds) * time.Second)
+			return now.Add(time.Duration(1<<63 - 1))
 		}
-	} else if date, err := http.ParseTime(value); err == nil && date.After(now) {
-		until = date
+		return now.Add(time.Duration(seconds) * time.Second)
 	}
-	if until.IsZero() {
+	date, _ := http.ParseTime(value)
+	return date
+}
+
+func (g *PublicRateGate) observeRetryAfter(until, now time.Time) {
+	if !until.After(now) {
 		return
 	}
 	g.mu.Lock()
@@ -481,7 +527,8 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		collector.mu.Lock()
 		collector.dispatched, collector.networkFailed = false, false
 		collector.preWireError, collector.unavailable = nil, nil
-		collector.wireStarted = time.Time{}
+		collector.networkCause = nil
+		collector.wireStarted, collector.retryAfter = time.Time{}, time.Time{}
 		collector.status, collector.lastStatus = 0, 0
 		collector.body, collector.contentType = nil, ""
 		collector.mu.Unlock()
@@ -489,6 +536,21 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	base := t.base
 	if base == nil {
 		base = http.DefaultTransport
+	}
+	mandatory := collector != nil && collector.mandatoryArtistSearch
+	if native, ok := base.(*http.Transport); mandatory && ok {
+		// Native HTTP/1 can replay a GET on a reused connection, and HTTP/2
+		// has its own retry loop. Use an empty, one-request HTTP/1 pool
+		// without adding a Connection header or changing the shared transport.
+		isolated := native.Clone()
+		isolated.Protocols = new(http.Protocols)
+		isolated.Protocols.SetHTTP1(true)
+		isolated.TLSNextProto = nil
+		if isolated.TLSClientConfig != nil {
+			isolated.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
+		defer isolated.CloseIdleConnections()
+		base = isolated
 	}
 	if collector != nil && collector.directLookup {
 		// Exact lookups already report wire timings from the collector.
@@ -531,10 +593,25 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		if roundTripErr != nil {
 			return nil, roundTripErr
 		}
-		if public && t.gate != nil && (response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable) {
+		publicCooldown := public && t.gate != nil &&
+			(response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable)
+		scopedFailure := mandatory && (response.StatusCode < 200 || response.StatusCode >= 300)
+		if publicCooldown || scopedFailure {
+			now := time.Now()
+			if public && t.gate != nil {
+				now = t.gate.now()
+			}
+			until := parseRetryAfter(response.Header.Get("Retry-After"), now, !mandatory)
+			if scopedFailure {
+				collector.mu.Lock()
+				collector.retryAfter = until
+				collector.mu.Unlock()
+			}
 			// Observe the server-directed cooldown before the dispatch permit is
 			// released so the next dispatch is admitted against it.
-			t.gate.observeRetryAfter(response.Header.Get("Retry-After"), t.gate.now())
+			if publicCooldown {
+				t.gate.observeRetryAfter(until, now)
+			}
 		}
 		return response, nil
 	}
@@ -567,26 +644,30 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			}
 			collector.logDirectLookupWire(req.Context(), 0, reason)
 		}
-		if durable {
+		if durable || mandatory {
 			if public && t.gate != nil && !dispatched {
-				// A cooldown may have started while this lookup waited for
+				// A cooldown may have started while this request waited for
 				// the dispatch permit. Prefer deferral over a queue timeout.
-				if cooldown := t.gate.durableLookupCooldown(req.Context()); cooldown != nil {
+				if cooldown := t.gate.cooldownDeferral(req.Context()); cooldown != nil {
 					err = cooldown
 				}
 			}
 			var cooldown *LookupCooldownError
 			if errors.As(err, &cooldown) {
 				collector.mu.Lock()
-				collector.preWireError = cooldown
+				if mandatory {
+					collector.preWireError = err
+				} else {
+					collector.preWireError = cooldown
+				}
 				collector.mu.Unlock()
 			}
 		}
 		return nil, err
 	}
 	if collector != nil && resp.Body != nil {
-		if durable &&
-			(resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599)) {
+		if (mandatory && (resp.StatusCode < 200 || resp.StatusCode >= 300)) ||
+			(durable && (resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599))) {
 			// The worker will classify the status; its error body is not needed.
 			_ = resp.Body.Close()
 			resp.Body = http.NoBody

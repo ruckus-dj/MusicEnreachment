@@ -318,6 +318,10 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if err := repository.createOperationAndEnqueueTx(ctx, tx, provider, client, admission.Provider.Args, nil); err != nil {
 			return err
 		}
+		// Scope survives job replacement and retirement of the parent/dependency.
+		if _, err := tx.NewRaw(`UPDATE operation SET mandatory_artist_search=true WHERE id=?`, provider.ID).Exec(ctx); err != nil {
+			return fmt.Errorf("mark mandatory initial artist search: %w", err)
+		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state,fence_version) VALUES (?,?,?,?,?::jsonb,?,?,?,? ,?,'queued',2)`, admission.Parent.ID, admission.Parent.ID, "automatic-artist:"+hex.EncodeToString(fingerprint[:]), planDigest[:], string(planBytes), grouping.Revision, grouping.Revision, *provider.ProviderSourceID, *provider.ProviderConfigurationIdentity, admission.PolicyVersion).Exec(ctx); err != nil {
 			return err
 		}

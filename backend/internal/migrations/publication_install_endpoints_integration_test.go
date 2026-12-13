@@ -97,7 +97,7 @@ func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertMigrationGroup(t, group, []string{publicationInstallEndpointsMigration, publicationNativeRecoveryRearmMigration}, "rolled back install endpoint and rearm migrations")
+			assertMigrationGroup(t, group, []string{publicationInstallEndpointsMigration, publicationNativeRecoveryRearmMigration, mandatoryArtistSearchBudgetMigration}, "rolled back migrations")
 		})
 	}
 }
