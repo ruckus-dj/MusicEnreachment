@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 )
@@ -41,7 +42,10 @@ func (stamp *toolFileStamp) sameVersion(other *toolFileStamp) bool {
 }
 
 func ambiguousToolTarget(path string) error {
-	return fmt.Errorf("recovery target %q: %w", path, errAmbiguousToolTarget)
+	return filedecision.WithKind(
+		fmt.Errorf("recovery target %q: %w", path, errAmbiguousToolTarget),
+		filedecision.RecoveryRequired,
+	)
 }
 
 func inspectToolFile(root, path string, allowSymlink bool) (os.FileInfo, error) {

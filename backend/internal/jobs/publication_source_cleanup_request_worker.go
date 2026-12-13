@@ -30,7 +30,7 @@ func (worker *PublicationSourceCleanupRequestWorker) Work(ctx context.Context, j
 	if errors.Is(err, persistence.ErrToolInstallationActive) {
 		// Retain the exact delivery even if the installation reservation is
 		// uncommitted and subsequently rolls back without a terminal event.
-		return snoozeDelivery(time.Minute, err)
+		return snoozeFileDelivery(time.Minute, err)
 	}
 	return err
 }

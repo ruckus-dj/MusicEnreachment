@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
@@ -38,8 +39,11 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 	recorded := attempt != nil && attempt.ManualRewriteStart != nil && attempt.ManualRewriteStart.Candidate != nil
 	provenUnused := false
 	defer func() {
-		if recorded && !recovered && !provenUnused && resultErr == nil {
-			resultErr = persistence.ErrOrdinaryPublicationInstallPending
+		if recorded && !recovered && !provenUnused {
+			if resultErr == nil {
+				resultErr = persistence.ErrOrdinaryPublicationInstallPending
+			}
+			resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
 		}
 	}()
 	manualLyricsRewrite := input.ManualLyrics != nil && input.Rewrite != nil &&
@@ -508,12 +512,15 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 ) (recovered bool, resultErr error) {
 	recorded := move != nil && move.CandidatePayloadSHA256 != ""
 	if recorded && !validOrdinaryRecoveryDigest(move.CandidatePayloadSHA256) {
-		return false, persistence.ErrOrdinaryPublicationInstallPending
+		return false, filedecision.WithKind(persistence.ErrOrdinaryPublicationInstallPending, filedecision.RecoveryRequired)
 	}
 	provenUnused := false
 	defer func() {
-		if recorded && !recovered && !provenUnused && resultErr == nil {
-			resultErr = persistence.ErrOrdinaryPublicationInstallPending
+		if recorded && !recovered && !provenUnused {
+			if resultErr == nil {
+				resultErr = persistence.ErrOrdinaryPublicationInstallPending
+			}
+			resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
 		}
 	}()
 	if input.Version != persistence.PublicationInputsVersion || input.IntentKind != "audio" || input.Audio == nil ||
@@ -827,6 +834,11 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	}
 	start := attempt.SourceRepublishStart
 	recorded := start != nil && start.Candidate != nil
+	if recorded {
+		defer func() {
+			resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+		}()
+	}
 	if recorded && (!validOrdinaryRecoveryIdentity(*start.Candidate) || target.RelativePath == current.RelativePath &&
 		sameRecordedPublicationVersion(*start.Candidate, current.Ownership)) {
 		return false, false, persistence.ErrPublicationAdmissionConflict

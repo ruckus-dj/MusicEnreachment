@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -78,6 +79,9 @@ func TestObsoletePublicationOutputCleanupWorkerSnoozesPendingInstall(t *testing.
 			var snooze *river.JobSnoozeError
 			if !errors.As(err, &snooze) || describeDeliveryCause(err).Reason != "resource_busy" {
 				t.Fatalf("pending install should snooze and retain its reason: %v", err)
+			}
+			if got := filedecision.KindOf(err); got != filedecision.Wait {
+				t.Fatalf("pending install decision = %v, want Wait", got)
 			}
 		})
 	}

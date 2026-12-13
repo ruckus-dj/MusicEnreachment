@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -153,11 +154,32 @@ func TestObsoletePublicationOutputCleanupChecksFileVersion(t *testing.T) {
 			if (err == nil) != tt.remove {
 				t.Fatalf("cleanup: %v, want removal %t", err, tt.remove)
 			}
+			if !tt.remove && filedecision.KindOf(err) != filedecision.RefusedBeforeMutation {
+				t.Fatalf("changed file decision = %v, want refusal (%v)", filedecision.KindOf(err), err)
+			}
 			_, err = os.Stat(a.NativePath)
 			if tt.remove && !errors.Is(err, os.ErrNotExist) || !tt.remove && err != nil {
 				t.Fatalf("stat after cleanup: %v, want removal %t", err, tt.remove)
 			}
 		})
+	}
+}
+
+func TestObsoletePublicationOutputCleanupLostSettlementRequiresRecovery(t *testing.T) {
+	root, authority := obsoleteCleanupFixture(t, "album/track.mp3", []byte("before"))
+	id := uuid.New()
+	cause := errors.New("database unavailable")
+	repo := &obsoleteCleanupRepoFake{
+		operation: &persistence.Operation{ID: id, Kind: persistence.ObsoletePublicationOutputCleanupOperationKind, State: "queued", Attempt: 1},
+		authority: &authority, callbackErr: cause,
+	}
+	runner := NewObsoletePublicationOutputCleanupRunner(repo, obsoleteCleanupSettingsFake{path: root}, publication.NewCoordinator(), sourcefs.NewOutputOpener())
+	err := runner.Execute(t.Context(), id, 1)
+	if !errors.Is(err, cause) || filedecision.KindOf(err) != filedecision.RecoveryRequired || repo.callbackCalls != 1 {
+		t.Fatalf("cleanup settlement error = %v (decision %v, calls %d)", err, filedecision.KindOf(err), repo.callbackCalls)
+	}
+	if _, err := os.Stat(authority.NativePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owned output remains: %v", err)
 	}
 }
 

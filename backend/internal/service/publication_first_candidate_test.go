@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -21,16 +22,20 @@ type preparedRecoveryStore struct {
 	scriptedPublicationExecutorRepository
 	publicationCandidateStore // Other candidate methods are not used in recovery.
 	pending                   uuid.UUID
+	pendingErr                error
 	settled                   bool
 	callbacks                 int
+	cleanupErr                error
+	cleanupChecks             int
 }
 
 func (store *preparedRecoveryStore) PendingPreparedPublicationInstall(context.Context, persistence.PublicationDeliveryGuard) (uuid.UUID, error) {
-	return store.pending, nil
+	return store.pending, store.pendingErr
 }
 
-func (*preparedRecoveryStore) HasPublicationPreparedCandidate(context.Context, string) (bool, error) {
-	return false, nil
+func (store *preparedRecoveryStore) HasPublicationPreparedCandidate(context.Context, string) (bool, error) {
+	store.cleanupChecks++
+	return false, store.cleanupErr
 }
 
 func (store *preparedRecoveryStore) InstallPreparedPublicationCandidate(
@@ -105,12 +110,15 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 	const candidateBytes = "candidate"
 	const target = "track.flac"
 	syncErr := errors.New("injected prepared recovery directory sync failure")
+	pendingErr := errors.New("injected prepared permit read failure")
 	for _, tt := range []struct {
 		name        string
 		changeBytes bool
 		changeMTime bool
 		noPermit    bool
 		failSync    bool
+		failPending bool
+		failCleanup bool
 		changedRoot bool
 	}{
 		{name: "exact renamed candidate settles"},
@@ -118,6 +126,8 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 		{name: "same bytes stale version", changeMTime: true},
 		{name: "exact target without permit is preserved", noPermit: true},
 		{name: "sync failure preserves permit and target", failSync: true},
+		{name: "cleanup failure leaves committed result successful", failCleanup: true},
+		{name: "unreadable permit with candidate still private", failPending: true},
 		{name: "configured root changed after opening", changedRoot: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -160,8 +170,12 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 			}
 			attempt.PreparedCandidate.InputsDigest = persistence.PublicationPreparedCandidateInputsDigest(attempt)
 			destination := filepath.Join(output, target)
-			if err := os.Rename(privatePath, destination); err != nil {
-				t.Fatal(err)
+			observedPath := privatePath
+			if !tt.failPending {
+				if err := os.Rename(privatePath, destination); err != nil {
+					t.Fatal(err)
+				}
+				observedPath = destination
 			}
 			wantBytes := candidateBytes
 			if tt.changeBytes {
@@ -179,7 +193,7 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 					t.Fatal(err)
 				}
 			}
-			targetInfo, err := os.Stat(destination)
+			targetInfo, err := os.Stat(observedPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -204,6 +218,13 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 			store := &preparedRecoveryStore{pending: uuid.New()}
 			if tt.noPermit {
 				store.pending = uuid.Nil
+			}
+			if tt.failPending {
+				store.pending = uuid.Nil
+				store.pendingErr = pendingErr
+			}
+			if tt.failCleanup {
+				store.cleanupErr = errors.New("injected cleanup failure")
 			}
 			if tt.failSync {
 				install.dir = preparedRecoverySyncFailure{install.dir, install.dir.(sourcefs.OutputMutation), syncErr}
@@ -240,11 +261,24 @@ func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *te
 				if !errors.Is(err, want) || store.settled || store.callbacks != 1 || store.pending == uuid.Nil {
 					t.Fatalf("recovery failure = %v, callbacks=%d, settled=%t, permit=%s", err, store.callbacks, store.settled, store.pending)
 				}
+			} else if tt.failPending {
+				if !errors.Is(err, pendingErr) || store.settled || store.callbacks != 0 {
+					t.Fatalf("permit read failure = %v, callbacks=%d, settled=%t", err, store.callbacks, store.settled)
+				}
+				if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("permit read failure exposed a target: %v", err)
+				}
 			} else if err != nil || !store.settled || store.callbacks != 1 {
 				t.Fatalf("recovery settled = %v, error = %v; want settlement", store.settled, err)
 			}
-			if got, err := os.ReadFile(destination); err != nil || string(got) != wantBytes {
-				t.Fatalf("destination changed during recovery: %q, %v", got, err)
+			if err != nil && filedecision.KindOf(err) != filedecision.RecoveryRequired {
+				t.Fatalf("interrupted prepared installation decision = %v, want recovery (%v)", filedecision.KindOf(err), err)
+			}
+			if tt.failCleanup && store.cleanupChecks != 1 {
+				t.Fatalf("committed workspace cleanup checks = %d, want 1", store.cleanupChecks)
+			}
+			if got, err := os.ReadFile(observedPath); err != nil || string(got) != wantBytes {
+				t.Fatalf("publication file changed during recovery: %q, %v", got, err)
 			}
 		})
 	}

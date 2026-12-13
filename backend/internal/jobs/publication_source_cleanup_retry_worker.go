@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -56,7 +57,10 @@ func (worker *PublicationSourceCleanupRetryWorker) Work(ctx context.Context, job
 	switch outcome {
 	case service.PublicationSourceCleanupCompleted:
 		if executeErr != nil {
-			return maintenanceDeliveryError{"execute publication source cleanup retry delivery", executeErr}
+			return filedecision.WithKind(
+				maintenanceDeliveryError{"execute publication source cleanup retry delivery", executeErr},
+				filedecision.CompletedCleanupOutstanding,
+			)
 		}
 		return nil
 	case service.PublicationSourceCleanupCancelled, service.PublicationSourceCleanupFailed, service.PublicationSourceCleanupRecoveryRequired:
@@ -72,5 +76,8 @@ func publicationSourceCleanupRetryBlockedError(err error) error {
 	if err != nil {
 		return maintenanceDeliveryError{"publication source cleanup retry delivery remains blocked", err}
 	}
-	return errors.New("publication source cleanup retry delivery remains blocked")
+	return filedecision.WithKind(
+		errors.New("publication source cleanup retry delivery remains blocked"),
+		filedecision.Wait,
+	)
 }

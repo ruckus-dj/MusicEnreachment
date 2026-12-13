@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -288,9 +289,9 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 	if outcome != persistence.LibraryDeletionDeliveryAcquired {
 		switch outcome {
 		case persistence.LibraryDeletionDeliveryRecoveryRequired, persistence.LibraryDeletionDeliveryInterrupted:
-			return fmt.Errorf("library deletion delivery requires explicit recovery")
+			return filedecision.WithKind(fmt.Errorf("library deletion delivery requires explicit recovery"), filedecision.RecoveryRequired)
 		case persistence.LibraryDeletionDeliveryAlreadyOwned:
-			return errors.New("library deletion delivery is already owned")
+			return filedecision.WithKind(errors.New("library deletion delivery is already owned"), filedecision.Wait)
 		case persistence.LibraryDeletionDeliveryAlreadyTerminal, persistence.LibraryDeletionDeliveryStale:
 			return nil
 		case persistence.LibraryDeletionDeliveryBlocked:
@@ -333,6 +334,7 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 	}
 	defer unlockWriters()
 	for _, positionID := range slices.Clone(snapshot.ResidualPublicationIDs) {
+		var observedRemoval bool
 		settled, settleErr := service.repository.SettleLibraryDeletionPublication(ctx, guard, positionID,
 			func(callbackCtx context.Context, raw json.RawMessage) error {
 				witness, err := persistence.DecodeLibraryDeletionPublicationWitness(raw)
@@ -342,15 +344,31 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 				expected, ok := witnesses[positionID]
 				if !ok || witness.PositionID != expected.PositionID || witness.Epoch != expected.Epoch ||
 					witness.Generation != expected.Generation || witness.RelativePath != expected.RelativePath {
-					return persistence.ErrLibraryDeletionConflict
+					return filedecision.WithKind(persistence.ErrLibraryDeletionConflict, filedecision.RefusedBeforeMutation)
 				}
-				return removeRegisteredOutput(callbackCtx, service.opener, witness.OutputRoot, witness.RelativePath, witness.NativePath, *witness.FileSize, *witness.ModifiedAt)
+				removeErr := removeRegisteredOutput(callbackCtx, service.opener, witness.OutputRoot, witness.RelativePath, witness.NativePath, *witness.FileSize, *witness.ModifiedAt)
+				observedRemoval = removeErr == nil
+				return removeErr
 			})
 		if settleErr != nil {
+			switch {
+			case observedRemoval:
+				settleErr = filedecision.WithKind(settleErr, filedecision.RecoveryRequired)
+			case errors.Is(settleErr, persistence.ErrOrdinaryPublicationInstallPending), errors.Is(settleErr, persistence.ErrPreparedPublicationInstallPending):
+				// Deletion cannot own an installation permit. This conflict
+				// is checked before invoking removal for this item.
+				settleErr = filedecision.WithKind(settleErr, filedecision.Wait)
+			case errors.Is(settleErr, persistence.ErrLibraryDeletionConflict):
+				settleErr = filedecision.WithKind(settleErr, filedecision.RefusedBeforeMutation)
+			}
 			return service.fail(ctx, guard, settleErr)
 		}
 		if !settled {
-			return service.fail(ctx, guard, errors.New("library deletion delivery no longer owns publication settlement"))
+			err := errors.New("library deletion delivery no longer owns publication settlement")
+			if observedRemoval {
+				err = filedecision.WithKind(err, filedecision.RecoveryRequired)
+			}
+			return service.fail(ctx, guard, err)
 		}
 	}
 	finalized, err := service.repository.FinalizeLibraryDeletion(ctx, guard)

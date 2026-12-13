@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -67,14 +68,15 @@ func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[public
 		if _, retry := err.(*service.CurrentFirstPublicationRetryError); retry &&
 			job.Queue == publication.PreparationQueue && ctx.Err() == nil {
 			delay := time.Second + rand.N(time.Second)
-			return snoozeDelivery(delay, err)
+			return filedecision.WithKind(snoozeDelivery(delay, err), filedecision.TemporaryFailure)
 		}
-		// River recognizes a snooze through the error chain, but returning the
-		// sentinel unchanged keeps preparation's deliberate waiting distinct from
-		// a failed delivery.
+		// Keep the executor's deliberate wait and its original River instruction.
 		var snooze *river.JobSnoozeError
 		if errors.As(err, &snooze) {
-			return err
+			if filedecision.KindOf(err) != 0 {
+				return err
+			}
+			return filedecision.WithKind(err, filedecision.Wait)
 		}
 		return fmt.Errorf("execute publication delivery: %w", err)
 	}

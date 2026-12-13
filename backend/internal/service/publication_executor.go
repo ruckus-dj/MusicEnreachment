@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -286,7 +287,16 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	claim, err := executor.repository.ClaimPublicationDelivery(ctx, guard)
 	if err != nil || claim != persistence.PublicationDeliveryAcquired && claim != persistence.PublicationDeliveryInterrupted &&
 		claim != persistence.PublicationDeliverySourceRepublishRecovery && claim != persistence.PublicationDeliveryReprepare {
-		return errors.Join(err, errors.New("publication delivery claim was not acquired"))
+		cause := errors.Join(err, errors.New("publication delivery claim was not acquired"))
+		switch {
+		case err == nil && claim == persistence.PublicationDeliveryAlreadyOwned:
+			return filedecision.WithKind(cause, filedecision.Wait)
+		case errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending), ordinaryReceipt != nil:
+			// A mismatched own permit is not an endpoint wait.
+			return filedecision.WithKind(cause, filedecision.RecoveryRequired)
+		default:
+			return cause
+		}
 	}
 	var startContention *persistence.CurrentFirstPublicationContentionError
 	defer func() {
@@ -315,7 +325,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		attempt, err = executor.repository.ReadPublicationAttempt(ctx, operationID)
 		if err != nil || attempt == nil || attempt.PositionID != guard.ExpectedPositionID ||
 			attempt.Epoch != guard.Epoch || attempt.CandidateGeneration != guard.CandidateGeneration {
-			return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+			return filedecision.WithKind(errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending), filedecision.RecoveryRequired)
 		}
 		switch {
 		case attempt.ExecutionStart != nil:
@@ -327,19 +337,19 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 		move, err := executor.readPublicationMatchingMove(ctx, attempt, input, guard)
 		if err != nil {
-			return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+			return filedecision.WithKind(errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending), filedecision.RecoveryRequired)
 		}
 		release, err := executor.acquirePublicationWriter(ctx, attempt, input, move)
 		if err != nil {
-			return err
+			return filedecision.WithKind(err, filedecision.RecoveryRequired)
 		}
 		defer release()
 		if err := executor.verifyPublicationWriterSnapshot(ctx, guard, attempt, root, outputPath); err != nil {
-			return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+			return filedecision.WithKind(errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending), filedecision.RecoveryRequired)
 		}
 		liveMove, err := executor.readPublicationMatchingMove(ctx, attempt, input, guard)
 		if err != nil || !sameMatchingMoveWriterWitness(move, liveMove) {
-			return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+			return filedecision.WithKind(errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending), filedecision.RecoveryRequired)
 		}
 		if err := verifyOrdinaryRecoveryPaths(attempt, input, move, ordinaryReceipt); err != nil {
 			return err
@@ -350,7 +360,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 		// The file provably did not move. Give the next delivery a clean
 		// start so it revalidates the live plan before authorizing a rename.
-		return river.JobSnooze(time.Second)
+		return filedecision.WithKind(river.JobSnooze(time.Second), filedecision.Wait)
 	}
 	if input.SourceRepublish != nil && !currentSourceRepublish && claim != persistence.PublicationDeliverySourceRepublishRecovery {
 		return errors.New("source republish has no confirmed output root; confirm a new publication")
@@ -412,7 +422,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	}
 	if attempt.SourceRepublishStart != nil && attempt.SourceRepublishStart.Candidate != nil &&
 		claim != persistence.PublicationDeliverySourceRepublishRecovery {
-		return persistence.ErrOrdinaryPublicationInstallPending
+		return filedecision.WithKind(persistence.ErrOrdinaryPublicationInstallPending, filedecision.RecoveryRequired)
 	}
 	startCurrentExecution := func() (bool, error) {
 		started, err := starter.StartCurrentPublicationExecution(ctx, guard, outputPath, func(installation *persistence.ToolInstallation) ([]persistence.SourceAnalysisToolSelection, error) {

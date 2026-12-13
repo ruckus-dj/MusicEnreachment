@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -47,16 +49,26 @@ func beginOrdinaryInstall(ctx context.Context, installer durableOrdinaryPublicat
 	defer cancel()
 	pending, readErr := installer.PendingOrdinaryPublicationInstall(readCtx, guard)
 	if readErr == nil && pending == nil && errors.Is(err, persistence.ErrOrdinaryPublicationInstallNotAdmitted) {
+		// Begin never issued native authority for this operation. With no
+		// own receipt, the pending sentinels here are endpoint contention.
+		switch {
+		case errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending), errors.Is(err, persistence.ErrPreparedPublicationInstallPending):
+			err = filedecision.WithKind(err, filedecision.Wait)
+		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
+			err = filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
+		case deliverydiagnostic.IsContentionSQLState(deliverydiagnostic.SQLStateOf(err)):
+			err = filedecision.WithKind(err, filedecision.TemporaryFailure)
+		}
 		return nil, false, err
 	}
 	if readErr == nil && pending != nil {
 		receipt.Token = pending.Token
 		if pending.Token != uuid.Nil && persistence.SameOrdinaryPublicationInstallReceipt(receipt, *pending) {
-			return nil, true, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+			return nil, true, filedecision.WithKind(errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending), filedecision.RecoveryRequired)
 		}
 	}
-	return nil, true, errors.Join(err, readErr, persistence.ErrOrdinaryPublicationInstallPending,
-		errors.New("ordinary publication admission outcome could not be established"))
+	return nil, true, filedecision.WithKind(errors.Join(err, readErr, persistence.ErrOrdinaryPublicationInstallPending,
+		errors.New("ordinary publication admission outcome could not be established")), filedecision.RecoveryRequired)
 }
 
 func settleOrdinaryInstall(ctx context.Context, installer durableOrdinaryPublicationInstaller, guard persistence.PublicationDeliveryGuard,
@@ -178,21 +190,28 @@ func openOrdinaryInstallRecovery(
 	ctx context.Context, root sourcefs.OutputDirectory, outputPath string, receipt *persistence.OrdinaryPublicationInstallReceipt,
 ) (*simplePublicationStaging, error) {
 	if outputPath != receipt.OutputRoot {
-		return nil, persistence.ErrOrdinaryPublicationInstallPending
+		return nil, filedecision.WithKind(persistence.ErrOrdinaryPublicationInstallPending, filedecision.RecoveryRequired)
 	}
 	work, err := openSimplePublicationStaging(ctx, root, outputPath, receipt.Result.Observation.RelativePath, simplePublicationStagingLocator{
 		DirectoryName: simplePublicationStagingPrefix + receipt.StagingName,
 		LeaseToken:    receipt.StagingLeaseToken, LeaseVersion: receipt.StagingLeaseVersion,
 	})
 	if err != nil {
-		return nil, errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
+		kind := filedecision.RecoveryRequired
+		if errors.Is(err, errSimplePublicationStagingBusy) {
+			kind = filedecision.Wait
+		}
+		return nil, filedecision.WithKind(errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending), kind)
 	}
 	return work, nil
 }
 
 func verifyOrdinaryRecoveryPaths(attempt *persistence.TrackPublicationAttempt, input persistence.PublicationInputs,
 	move *persistence.MatchingRecheckPublicationMoveInput, receipt *persistence.OrdinaryPublicationInstallReceipt,
-) error {
+) (resultErr error) {
+	defer func() {
+		resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+	}()
 	target, _, err := publicationTarget(attempt.NamespaceManifest)
 	if err != nil || target.RelativePath != receipt.Result.Observation.RelativePath {
 		return errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending)
@@ -302,7 +321,10 @@ func verifyOrdinaryLegacyInstallReadback(ctx context.Context, parent sourcefs.Ou
 func recoverOrdinaryInstall(
 	ctx context.Context, installer durableOrdinaryPublicationInstaller, guard persistence.PublicationDeliveryGuard,
 	work *simplePublicationStaging, receipt *persistence.OrdinaryPublicationInstallReceipt,
-) (bool, error) {
+) (_ bool, resultErr error) {
+	defer func() {
+		resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+	}()
 	if receipt.Token == uuid.Nil || guard.OrdinaryInstallLeaseToken != receipt.Token {
 		return false, persistence.ErrOrdinaryPublicationInstallPending
 	}
@@ -344,7 +366,10 @@ func recoverOrdinaryInstall(
 
 func finishVerifiedOrdinaryInstall(ctx context.Context, installer durableOrdinaryPublicationInstaller, guard persistence.PublicationDeliveryGuard,
 	work *simplePublicationStaging, receipt *persistence.OrdinaryPublicationInstallReceipt,
-) error {
+) (resultErr error) {
+	defer func() {
+		resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+	}()
 	// Native exposure may have succeeded immediately before cancellation.
 	// Sync, configured-path readback and settlement must run without it.
 	ctx, cancel := ordinaryInstallSettlementContext(ctx)

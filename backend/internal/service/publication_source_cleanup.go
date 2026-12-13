@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -101,14 +103,20 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 		})
 	}
 	for _, itemID := range input.ItemIDs {
+		var nativeMayHaveRemoved bool
 		result, proof, removeErr := runner.repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(ctx context.Context, request persistence.PublicationSourceCleanupRemovalRequest) (persistence.PublicationSourceCleanupNativeOutcome, error) {
 			outcome, err := runner.remover.RemoveWithOutcome(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
 			if err == nil && outcome != sourcefs.SourceRemovalRemoved {
 				err = fmt.Errorf("native source remover reported unsuccessful outcome %d", outcome)
 			}
 			facts := describeNativePublicationSourceCleanupFailure(outcome, err)
-			return publicationSourceCleanupNativeOutcome(outcome), deliverydiagnostic.WithFacts(err, facts)
+			native := publicationSourceCleanupNativeOutcome(outcome)
+			nativeMayHaveRemoved = native == persistence.PublicationSourceCleanupNativeRemoved || native == persistence.PublicationSourceCleanupNativeUnresolved
+			return native, classifyPublicationSourceRemoval(native, deliverydiagnostic.WithFacts(err, facts))
 		})
+		if nativeMayHaveRemoved {
+			removeErr = filedecision.WithKind(removeErr, filedecision.RecoveryRequired)
+		}
 		if removeErr != nil || result == persistence.PublicationSourceCleanupRemovalBlocked {
 			facts := describePublicationSourceCleanupFailure(removeErr)
 			if proof != nil && removeErr == nil {
@@ -125,7 +133,14 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 				persistence.WithPublicationSourceCleanupFailureFacts(settlementCtx, facts), guard, publicationSourceCleanupSafeError, proof)
 			cancel()
 			if failErr != nil {
-				return PublicationSourceCleanupBlocked, errors.Join(wrapCleanupError("record publication source cleanup failure", failErr), wrapCleanupError("remove publication source cleanup item", removeErr))
+				err := errors.Join(wrapCleanupError("record publication source cleanup failure", failErr), wrapCleanupError("remove publication source cleanup item", removeErr))
+				kind := filedecision.KindOf(removeErr)
+				if nativeMayHaveRemoved {
+					kind = filedecision.RecoveryRequired
+				}
+				// The mutation decision describes the file action only. A
+				// refusal here does not acknowledge the failure-state write.
+				return PublicationSourceCleanupBlocked, filedecision.WithKind(err, kind)
 			}
 			switch failure {
 			case persistence.PublicationSourceCleanupFailureKnown:
@@ -134,7 +149,7 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 				}
 				return PublicationSourceCleanupFailed, wrapCleanupError("remove publication source cleanup item", removeErr)
 			case persistence.PublicationSourceCleanupFailureRecoveryRequired:
-				return PublicationSourceCleanupRecoveryRequired, wrapCleanupError("remove publication source cleanup item", removeErr)
+				return PublicationSourceCleanupRecoveryRequired, filedecision.WithKind(wrapCleanupError("remove publication source cleanup item", removeErr), filedecision.RecoveryRequired)
 			case persistence.PublicationSourceCleanupFailureBlocked:
 				if proof != nil {
 					return PublicationSourceCleanupBlocked, wrapCleanupError("remove publication source cleanup item", removeErr)
@@ -154,12 +169,37 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 	}
 	settled, err := runner.repository.SettlePublicationSourceCleanup(ctx, guard)
 	if err != nil {
-		return PublicationSourceCleanupBlocked, fmt.Errorf("settle publication source cleanup delivery: %w", err)
+		return PublicationSourceCleanupBlocked, filedecision.WithKind(fmt.Errorf("settle publication source cleanup delivery: %w", err), filedecision.RecoveryRequired)
 	}
 	if !settled {
 		return PublicationSourceCleanupBlocked, nil
 	}
 	return PublicationSourceCleanupCompleted, nil
+}
+
+func classifyPublicationSourceRemoval(outcome persistence.PublicationSourceCleanupNativeOutcome, err error) error {
+	switch outcome {
+	case persistence.PublicationSourceCleanupNativeMissingLeaf:
+		return filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
+	case persistence.PublicationSourceCleanupNativeNotRemoved:
+		// Native no-mutation proof is not proof of a deterministic refusal.
+		// For example, an unavailable root can just be a missing mount.
+		switch {
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded),
+			errors.Is(err, syscall.EAGAIN), errors.Is(err, syscall.EBUSY), errors.Is(err, syscall.EINTR),
+			errors.Is(err, sourcefs.ErrSourcePathUnavailable) && errors.Is(err, os.ErrNotExist):
+			return filedecision.WithKind(err, filedecision.TemporaryFailure)
+		case errors.Is(err, sourcefs.ErrSourceChanged), errors.Is(err, sourcefs.ErrInvalidPath), errors.Is(err, sourcefs.ErrNotDirectory),
+			errors.Is(err, sourcefs.ErrNotRegular), errors.Is(err, sourcefs.ErrLink), errors.Is(err, sourcefs.ErrUnsupported), errors.Is(err, os.ErrPermission):
+			return filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
+		default:
+			return err
+		}
+	default:
+		// Native success with an error and unrecognized outcomes cannot
+		// establish that the source remained untouched.
+		return filedecision.WithKind(err, filedecision.RecoveryRequired)
+	}
 }
 
 func publicationSourceCleanupNativeOutcome(outcome sourcefs.SourceRemovalOutcome) persistence.PublicationSourceCleanupNativeOutcome {

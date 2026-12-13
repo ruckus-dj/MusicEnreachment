@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -84,13 +85,22 @@ func (runner *ObsoletePublicationOutputCleanupRunner) Execute(ctx context.Contex
 		return err
 	}
 	defer unlock()
+	var observedRemoval bool
 	_, err = runner.repository.ExecuteObsoletePublicationOutputCleanup(ctx, operationID, operation.Attempt, riverJobID, func(ctx context.Context, current persistence.ObsoletePublicationOutputCleanup) error {
 		if current.Epoch != authority.Epoch || current.PositionID != authority.PositionID || current.Generation != authority.Generation ||
 			current.RelativePath != authority.RelativePath || current.NamespaceClaimID != authority.NamespaceClaimID {
-			return persistence.ErrPublicationAdmissionConflict
+			return filedecision.WithKind(persistence.ErrPublicationAdmissionConflict, filedecision.RefusedBeforeMutation)
 		}
-		return runner.remove(ctx, current, runtime.OutputDirectory)
+		removeErr := runner.remove(ctx, current, runtime.OutputDirectory)
+		observedRemoval = removeErr == nil
+		return removeErr
 	})
+	switch {
+	case observedRemoval:
+		err = filedecision.WithKind(err, filedecision.RecoveryRequired)
+	case errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending), errors.Is(err, persistence.ErrPreparedPublicationInstallPending):
+		err = filedecision.WithKind(err, filedecision.Wait)
+	}
 	if err == nil || ctx.Err() != nil {
 		return err
 	}
@@ -103,7 +113,7 @@ func (runner *ObsoletePublicationOutputCleanupRunner) Execute(ctx context.Contex
 
 func (runner *ObsoletePublicationOutputCleanupRunner) remove(ctx context.Context, authority persistence.ObsoletePublicationOutputCleanup, outputDirectory string) error {
 	if authority.ModifiedAt.IsZero() {
-		return errors.New("output authority is missing mtime")
+		return filedecision.WithKind(errors.New("output authority is missing mtime"), filedecision.RefusedBeforeMutation)
 	}
 	return removeRegisteredOutput(ctx, runner.opener, outputDirectory, authority.RelativePath, authority.NativePath, authority.FileSize, authority.ModifiedAt.UnixMicro())
 }
@@ -112,10 +122,17 @@ func (runner *ObsoletePublicationOutputCleanupRunner) remove(ctx context.Context
 // expected path. Directory IDs and file handles below are current-process
 // guards against path swaps, not part of the frozen authority.
 func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, outputDirectory, relativePath, nativePath string, size, mtime int64) (resultErr error) {
+	mayHaveRemoved := false
+	defer func() {
+		if mayHaveRemoved {
+			// A later close error does not disprove unlink or confirmed absence.
+			resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+		}
+	}()
 	rootPath := filepath.Clean(outputDirectory)
 	if !filepath.IsAbs(rootPath) || !persistencePathPortable(relativePath) ||
 		nativePath != filepath.Join(rootPath, filepath.FromSlash(relativePath)) || size < 0 {
-		return persistence.ErrRegisteredOutputPathChanged
+		return filedecision.WithKind(persistence.ErrRegisteredOutputPathChanged, filedecision.RefusedBeforeMutation)
 	}
 	root, err := opener.OpenRoot(ctx, rootPath)
 	if err != nil {
@@ -138,7 +155,7 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 	}
 	mutation, ok := parent.(sourcefs.OutputMutation)
 	if !ok {
-		return errors.New("output filesystem does not support safe removal")
+		return filedecision.WithKind(errors.New("output filesystem does not support safe removal"), filedecision.RefusedBeforeMutation)
 	}
 	leaf := path.Base(relativePath)
 	file, err := mutation.OpenExistingRegular(ctx, leaf)
@@ -146,10 +163,15 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 		if verifyErr := verifyNamespace(); verifyErr != nil {
 			return verifyErr
 		}
+		mayHaveRemoved = true
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("open obsolete output: %w", err)
+		err = fmt.Errorf("open obsolete output: %w", err)
+		if errors.Is(err, sourcefs.ErrNotRegular) || errors.Is(err, sourcefs.ErrLink) {
+			return filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
+		}
+		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	if err := verifyNamespace(); err != nil {
@@ -157,14 +179,21 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 	}
 	cleanup, ok := parent.(sourcefs.OutputCleanup)
 	if !ok {
-		return errors.New("output filesystem does not support safe removal")
+		return filedecision.WithKind(errors.New("output filesystem does not support safe removal"), filedecision.RefusedBeforeMutation)
 	}
 	info, err := file.Stat(ctx)
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() || !fileversion.Same(info.Size(), info.ModTime(), size, time.UnixMicro(mtime)) {
-		return persistence.ErrRegisteredOutputChanged
+		return filedecision.WithKind(persistence.ErrRegisteredOutputChanged, filedecision.RefusedBeforeMutation)
 	}
-	return cleanup.RemoveOwnedRegular(ctx, leaf, info)
+	err = cleanup.RemoveOwnedRegular(ctx, leaf, info)
+	switch {
+	case errors.Is(err, sourcefs.ErrRegisteredArtifactChanged), errors.Is(err, sourcefs.ErrNotRegular), errors.Is(err, sourcefs.ErrLink):
+		return filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
+	default:
+		mayHaveRemoved = true
+		return err
+	}
 }

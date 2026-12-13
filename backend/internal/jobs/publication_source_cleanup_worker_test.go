@@ -12,6 +12,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -61,22 +62,23 @@ func TestPublicationSourceCleanupArgsContainOnlyOperationID(t *testing.T) {
 func TestPublicationSourceCleanupWorkerOutcomeAcknowledgements(t *testing.T) {
 	diagnostic := errors.New("service diagnostic")
 	for _, test := range []struct {
-		name    string
-		outcome service.PublicationSourceCleanupRunOutcome
-		err     error
-		wantErr error
-		absent  string
+		name     string
+		outcome  service.PublicationSourceCleanupRunOutcome
+		err      error
+		wantErr  error
+		wantKind filedecision.Kind
+		absent   string
 	}{
 		{name: "completed", outcome: service.PublicationSourceCleanupCompleted},
-		{name: "completed preserves error", outcome: service.PublicationSourceCleanupCompleted, err: diagnostic, wantErr: diagnostic},
+		{name: "completed preserves error", outcome: service.PublicationSourceCleanupCompleted, err: diagnostic, wantErr: diagnostic, wantKind: filedecision.CompletedCleanupOutstanding},
 		{name: "cancelled", outcome: service.PublicationSourceCleanupCancelled},
 		{name: "cancelled with committed diagnostic", outcome: service.PublicationSourceCleanupCancelled, err: diagnostic},
 		{name: "failed", outcome: service.PublicationSourceCleanupFailed},
 		{name: "failed with committed diagnostic", outcome: service.PublicationSourceCleanupFailed, err: diagnostic},
 		{name: "recovery required", outcome: service.PublicationSourceCleanupRecoveryRequired},
 		{name: "recovery required diagnostic", outcome: service.PublicationSourceCleanupRecoveryRequired, err: diagnostic},
-		{name: "blocked", outcome: service.PublicationSourceCleanupBlocked, wantErr: errors.New("blocked")},
-		{name: "already owned collapses to blocked", outcome: service.PublicationSourceCleanupBlocked, wantErr: errors.New("blocked"), absent: "already owned"},
+		{name: "blocked", outcome: service.PublicationSourceCleanupBlocked, wantErr: errors.New("blocked"), wantKind: filedecision.Wait},
+		{name: "already owned collapses to blocked", outcome: service.PublicationSourceCleanupBlocked, wantErr: errors.New("blocked"), wantKind: filedecision.Wait, absent: "already owned"},
 		{name: "blocked preserves error", outcome: service.PublicationSourceCleanupBlocked, err: diagnostic, wantErr: diagnostic},
 		{name: "unknown", outcome: "unknown", wantErr: errors.New("unknown outcome")},
 		{name: "empty", wantErr: errors.New("unknown outcome")},
@@ -87,6 +89,9 @@ func TestPublicationSourceCleanupWorkerOutcomeAcknowledgements(t *testing.T) {
 			}))
 			ctx, diagnostic := deliverydiagnostic.WithOutcome(t.Context())
 			err := worker.Work(ctx, publicationSourceCleanupTestJob(uuid.New(), 91, 3))
+			if got := filedecision.KindOf(err); got != test.wantKind {
+				t.Fatalf("file decision = %v, want %v", got, test.wantKind)
+			}
 			wantFailure := test.outcome == service.PublicationSourceCleanupFailed || test.outcome == service.PublicationSourceCleanupRecoveryRequired
 			if _, reported := diagnostic(); reported != wantFailure {
 				t.Fatalf("reported acknowledged failure = %v, want %v", reported, wantFailure)

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
@@ -414,7 +415,10 @@ func (worker *InstallationWorker) failWithStaleRoot(ctx context.Context, operati
 	staging := filepath.Join(pinnedRoot, ".staging", operation.ID.String())
 	_, evidenceErr := os.Lstat(installPublicationPath(staging))
 	if operationStageAfterRetries(operation.Stage) == "files_materialized" || !os.IsNotExist(evidenceErr) {
-		return errors.New("installation root changed while filesystem recovery is required")
+		return filedecision.WithKind(
+			errors.New("installation root changed while filesystem recovery is required"),
+			filedecision.RecoveryRequired,
+		)
 	}
 	if err := refuseUnjournaledInstallBackups(staging); err != nil {
 		return err
@@ -427,9 +431,12 @@ func (worker *InstallationWorker) failWithStaleRoot(ctx context.Context, operati
 	changed, err := worker.failInstallationDelivery(ctx, operation, installation, "read_state", safe, facts)
 	if changed {
 		worker.operations.Notify(operation.ID)
-		return tools.CleanupOperationStaging(pinnedRoot, operation.ID)
+		return filedecision.WithKind(
+			tools.CleanupOperationStaging(pinnedRoot, operation.ID),
+			filedecision.RefusedBeforeMutation,
+		)
 	}
-	return err
+	return filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
 }
 
 func (worker *InstallationWorker) finish(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, root string, snapshot service.InstallInputSnapshot, verification tools.VerificationResult) error {
@@ -455,10 +462,7 @@ func (worker *InstallationWorker) finish(ctx context.Context, operation *persist
 		return nil
 	}
 	worker.operations.Notify(operation.ID)
-	if err := tools.CleanupOperationStaging(root, operation.ID); err != nil {
-		return err
-	}
-	return nil
+	return filedecision.WithKind(tools.CleanupOperationStaging(root, operation.ID), filedecision.CompletedCleanupOutstanding)
 }
 
 func (worker *InstallationWorker) fail(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, stage string, cause error) error {
@@ -526,7 +530,10 @@ func toolOperationFailureFacts(cause error, action deliverydiagnostic.Action, st
 	return facts.Safe()
 }
 
-func (worker *InstallationWorker) cleanupTerminalInstallation(ctx context.Context, operation *persistence.Operation) error {
+func (worker *InstallationWorker) cleanupTerminalInstallation(ctx context.Context, operation *persistence.Operation) (result error) {
+	if operation.State == "succeeded" {
+		defer func() { result = filedecision.WithKind(result, filedecision.CompletedCleanupOutstanding) }()
+	}
 	if operation.TargetInstallationID == nil {
 		return nil
 	}

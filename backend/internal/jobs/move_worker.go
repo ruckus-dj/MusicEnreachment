@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -68,15 +69,12 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 	if operation.State == "succeeded" {
 		var completed service.MoveSnapshot
 		if err := json.Unmarshal(operation.InputSnapshot, &completed); err != nil {
-			return fmt.Errorf("invalid succeeded move snapshot")
+			return filedecision.WithKind(errors.New("invalid succeeded move snapshot"), filedecision.CompletedCleanupOutstanding)
 		}
 		if err := validateMoveSnapshot(completed, worker.platform.GOOS); err != nil {
-			return err
+			return filedecision.WithKind(err, filedecision.CompletedCleanupOutstanding)
 		}
-		if err := cleanupOldSourceRestoreStaging(completed, operation.ID); err != nil {
-			return err
-		}
-		return tools.CleanupOperationStaging(completed.NewRoot, operation.ID)
+		return cleanupCompletedMove(completed, operation.ID)
 	}
 	if operation.State == "failed" {
 		return nil
@@ -88,7 +86,7 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 	if err := validateMoveSnapshot(snapshot, worker.platform.GOOS); err != nil {
 		switch operationStageAfterRetries(operation.Stage) {
 		case "switched", "rollback_pending", "rolled_back":
-			return err
+			return filedecision.WithKind(err, filedecision.RecoveryRequired)
 		}
 		return worker.failBeforeRecovery(ctx, operation, err)
 	}
@@ -148,10 +146,7 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		}
 		worker.operations.Notify(operation.ID)
 		worker.dispatchPending(ctx, operation.ID)
-		if err := cleanupOldSourceRestoreStaging(snapshot, operation.ID); err != nil {
-			return err
-		}
-		return tools.CleanupOperationStaging(snapshot.NewRoot, operation.ID)
+		return cleanupCompletedMove(snapshot, operation.ID)
 	}
 	if !exists || currentRoot != snapshot.OldRoot {
 		return worker.failBeforeRecovery(ctx, operation, fmt.Errorf("current tools root does not match move snapshot"))
@@ -229,7 +224,10 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 	}
 	if versionErr != nil {
 		if rollbackInterrupted {
-			return fmt.Errorf("cannot roll back interrupted tools root move without its journal: %w", versionErr)
+			return filedecision.WithKind(
+				fmt.Errorf("cannot roll back interrupted tools root move without its journal: %w", versionErr),
+				filedecision.RecoveryRequired,
+			)
 		}
 		return worker.fail(ctx, operation, versionErr)
 	}
@@ -339,10 +337,17 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 	}
 	worker.operations.Notify(operation.ID)
 	worker.dispatchPending(ctx, operation.ID)
-	if err := cleanupOldSourceRestoreStaging(snapshot, operation.ID); err != nil {
-		return err
+	return cleanupCompletedMove(snapshot, operation.ID)
+}
+
+func cleanupCompletedMove(snapshot service.MoveSnapshot, operationID uuid.UUID) error {
+	if err := cleanupOldSourceRestoreStaging(snapshot, operationID); err != nil {
+		return filedecision.WithKind(err, filedecision.CompletedCleanupOutstanding)
 	}
-	return tools.CleanupOperationStaging(snapshot.NewRoot, operation.ID)
+	return filedecision.WithKind(
+		tools.CleanupOperationStaging(snapshot.NewRoot, operationID),
+		filedecision.CompletedCleanupOutstanding,
+	)
 }
 
 func (worker *MoveWorker) readCurrentInputs(ctx context.Context) (persistence.ToolsExecutionInputs, error) {
@@ -363,8 +368,11 @@ func (worker *MoveWorker) readCurrentInputs(ctx context.Context) (persistence.To
 
 func (worker *MoveWorker) failBeforeRecovery(ctx context.Context, operation *persistence.Operation, cause error) error {
 	if moveNeedsRollbackOnRetry(operation.Stage) {
-		return cause
+		return filedecision.WithKind(cause, filedecision.RecoveryRequired)
 	}
+	// Reaching this check before recovery does not prove a deterministic
+	// refusal. In particular, fail may return a settlement error rather
+	// than the original action error.
 	return worker.fail(ctx, operation, cause)
 }
 
@@ -914,11 +922,11 @@ func (worker *MoveWorker) rollbackSwitched(ctx context.Context, operation *persi
 	}
 	for index, file := range snapshot.Files {
 		if err := restoreMoveSource(snapshot.OldRoot, file, staging, index); err != nil {
-			return err
+			return filedecision.WithKind(err, filedecision.RecoveryRequired)
 		}
 	}
 	if err := restoreMoveTargets(snapshot, staging, operation.ID); err != nil {
-		return errors.Join(cause, err)
+		return filedecision.WithKind(errors.Join(cause, err), filedecision.RecoveryRequired)
 	}
 	if err := worker.repository.RollbackToolsRootMove(ctx, operation.ID, snapshot.OldRoot, snapshot.NewRoot); err != nil {
 		return err
@@ -999,7 +1007,7 @@ func (worker *MoveWorker) rollbackTargets(ctx context.Context, operation *persis
 		return ctx.Err()
 	}
 	if err := restoreMoveTargets(snapshot, staging, operation.ID); err != nil {
-		return errors.Join(cause, err)
+		return filedecision.WithKind(errors.Join(cause, err), filedecision.RecoveryRequired)
 	}
 	if err := cleanupOldSourceRestoreStaging(snapshot, operation.ID); err != nil {
 		return errors.Join(cause, fmt.Errorf("move rollback cleanup failed: %w", err))

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -98,7 +98,7 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	}()
 	mutation, ok := targetParent.(sourcefs.OutputMutation)
 	if !ok {
-		return errors.New("native publication destination mutation is unavailable")
+		return filedecision.WithKind(errors.New("native publication destination mutation is unavailable"), filedecision.RefusedBeforeMutation)
 	}
 	inputPath := targetAbsolute
 	currentInspectionPath := ""
@@ -274,13 +274,13 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		}
 		currentReplacer, ok = targetParent.(sourcefs.OutputAtomicReplace)
 		if !ok {
-			return errors.New("native atomic publication replacement is unavailable")
+			return filedecision.WithKind(errors.New("native atomic publication replacement is unavailable"), filedecision.RefusedBeforeMutation)
 		}
 	} else if !errors.Is(currentErr, fs.ErrNotExist) {
 		return fmt.Errorf("inspect current publication destination: %w", currentErr)
 	} else if input.Rewrite != nil || audioUpgradeSamePath || matchingMove != nil && matchingMove.SamePath && !retryMatchingMove ||
 		authorizedObservedSourceRepublishTarget.SHA256 != "" {
-		return fmt.Errorf("publication destination disappeared before replacement: %w", persistence.ErrPublicationAdmissionConflict)
+		return filedecision.WithKind(fmt.Errorf("publication destination disappeared before replacement: %w", persistence.ErrPublicationAdmissionConflict), filedecision.RefusedBeforeMutation)
 	}
 	var oldParent sourcefs.OutputDirectory
 	var oldChain []recoveryDirectory
@@ -354,11 +354,11 @@ func (executor *PublicationExecutor) executeSimplePublication(
 				}
 			}
 			if err := currentReplacer.AtomicReplaceExisting(nativeCtx, candidateRoot, tempName, candidateInfo, targetName, currentInfo); err != nil {
-				return publicationNativeInstallFailure("atomically replace current publication", err)
+				return publicationNativeInstallFailure("atomically replace current publication", err, false)
 			}
 		} else if err := mutation.RenameNoReplace(nativeCtx, candidateRoot, tempName, targetParent, targetName); err != nil {
 			noReplaceCollision = errors.Is(err, fs.ErrExist)
-			return publicationNativeInstallFailure("install publication without replacement", err)
+			return publicationNativeInstallFailure("install publication without replacement", err, noReplaceCollision)
 		}
 		return nil
 	}
@@ -432,17 +432,14 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	}
 	// The allocating River job is still running, so the fenced janitor
 	// cannot retire this workspace yet. Leave its marker as cleanup proof.
-	if err := work.close(); err != nil {
-		slog.WarnContext(ctx, "close committed publication staging", "operation_id", guard.OperationID,
-			"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
-	}
+	reportCompletedPublicationCleanup(ctx, "close committed publication staging", guard, work.close())
 	return nil
 }
 
 func requireDistinctSimplePublicationVersions(current fs.FileInfo, candidate persistence.PublicationFileIdentity) error {
 	if matchesOrdinaryPublicationVersion(current, candidate) {
-		return ordinaryInstallVersionFailure(fmt.Errorf("publication destination and candidate have the same file version: %w",
-			persistence.ErrPublicationAdmissionConflict))
+		return filedecision.WithKind(ordinaryInstallVersionFailure(fmt.Errorf("publication destination and candidate have the same file version: %w",
+			persistence.ErrPublicationAdmissionConflict)), filedecision.RefusedBeforeMutation)
 	}
 	return nil
 }
@@ -497,10 +494,10 @@ func verifySimplePublicationReplacement(
 	case input.SourceRepublish != nil && input.SourceRepublish.Current.RelativePath == relativePath:
 		expected = input.SourceRepublish.Current.Ownership
 	default:
-		return nil, fmt.Errorf("publication destination is occupied: %w", persistence.ErrPublicationAdmissionConflict)
+		return nil, filedecision.WithKind(fmt.Errorf("publication destination is occupied: %w", persistence.ErrPublicationAdmissionConflict), filedecision.RefusedBeforeMutation)
 	}
 	if !before.Mode().IsRegular() || expected.SizeBytes == nil && expected.MTime == nil && expected.SHA256 == "" {
-		return nil, persistence.ErrPublicationAdmissionConflict
+		return nil, filedecision.WithKind(persistence.ErrPublicationAdmissionConflict, filedecision.RefusedBeforeMutation)
 	}
 	matches := (expected.SizeBytes == nil || before.Size() == *expected.SizeBytes) &&
 		(expected.MTime == nil || fileversion.SameMTime(before.ModTime(), time.UnixMicro(*expected.MTime)))
@@ -518,7 +515,7 @@ func verifySimplePublicationReplacement(
 	if matches {
 		return after, nil
 	}
-	return nil, fmt.Errorf("publication destination does not match the owned file: %w", persistence.ErrPublicationAdmissionConflict)
+	return nil, filedecision.WithKind(fmt.Errorf("publication destination does not match the owned file: %w", persistence.ErrPublicationAdmissionConflict), filedecision.RefusedBeforeMutation)
 }
 
 type simpleManualLyricsValidator struct {

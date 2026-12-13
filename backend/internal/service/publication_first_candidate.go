@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -345,7 +346,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	samePath := predecessorPath != "" && predecessorPath == manifest.RelativePath
 	recorded := receipt.Result.InstalledOwnership.Identity
 	if samePath && sameRecordedPublicationVersion(recorded, predecessorOwnership) {
-		return river.JobCancel(errors.New("cannot distinguish the prepared file from CURRENT by size and modification time; inspect the target and retained candidate"))
+		return river.JobCancel(filedecision.WithKind(errors.New("cannot distinguish the prepared file from CURRENT by size and modification time; inspect the target and retained candidate"), filedecision.RecoveryRequired))
 	}
 	if err := work.verify(ctx); err != nil {
 		return err
@@ -356,6 +357,12 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		return fmt.Errorf("read prepared publication candidate: %w", err)
 	}
 	pending, err := store.PendingPreparedPublicationInstall(ctx, guard)
+	requiresRecovery := alreadyMoved || pending != uuid.Nil || err != nil
+	defer func() {
+		if requiresRecovery {
+			resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+		}
+	}()
 	if err != nil {
 		return errors.Join(persistence.ErrPreparedPublicationInstallPending, err)
 	}
@@ -374,6 +381,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			if err := store.AbortUnstartedPreparedPublicationInstall(ctx, guard, pending); err != nil {
 				return err
 			}
+			requiresRecovery = false
 		}
 		if attempt.ExecutionStart != nil {
 			restarter, ok := store.(interface {
@@ -492,11 +500,11 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 				errors.New("reserved target does not match the prepared file; inspect the target before retrying")))
 		}
 	} else if !matchesPreparedPublicationStamp(info, recorded) {
-		return errors.New("publication installation candidate does not match the prepared file")
+		return filedecision.WithKind(errors.New("publication installation candidate does not match the prepared file"), filedecision.RefusedBeforeMutation)
 	}
 	mutation, ok := parent.(sourcefs.OutputMutation)
 	if !ok {
-		return errors.New("native publication installation is unavailable")
+		return filedecision.WithKind(errors.New("native publication installation is unavailable"), filedecision.RefusedBeforeMutation)
 	}
 	result := receipt.Result
 	result.PreparedCandidateRecovery = alreadyMoved
@@ -584,14 +592,15 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		if samePath {
 			replacer, ok := parent.(sourcefs.OutputAtomicReplace)
 			if !ok {
-				return errors.New("native atomic publication replacement is unavailable")
+				return filedecision.WithKind(errors.New("native atomic publication replacement is unavailable"), filedecision.RefusedBeforeMutation)
 			}
 			if err := replacer.AtomicReplaceExisting(ctx, work.dir, receipt.FileName, info, targetName, oldInfo); err != nil {
-				return publicationNativeInstallFailure("replace current publication with prepared candidate", err)
+				return publicationNativeInstallFailure("replace current publication with prepared candidate", err, false)
 			}
 		} else if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
-			return publicationNativeInstallFailure("install prepared publication without replacing the target", err)
+			return publicationNativeInstallFailure("install prepared publication without replacing the target", err, errors.Is(err, fs.ErrExist))
 		}
+		requiresRecovery = true
 		// Once the native mutation has happened, finish the version and
 		// durability checks even if River cancels this delivery. PostgreSQL may
 		// still roll back; a later delivery can settle the exact reserved
@@ -612,6 +621,14 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
 				errors.New("publication recovery authority changed; inspect the reserved target before starting another publication")))
 		}
+		if !requiresRecovery && filedecision.KindOf(err) == 0 {
+			switch {
+			case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
+				err = filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
+			case errors.Is(err, persistence.ErrPublicationProjectionBusy):
+				err = filedecision.WithKind(err, filedecision.TemporaryFailure)
+			}
+		}
 		return errors.Join(err, errors.New("prepared publication result was not committed"))
 	}
 	releaseWriter()
@@ -620,14 +637,10 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := work.releaseInstallLease(); err != nil {
-		slog.WarnContext(cleanupCtx, "close prepared publication lease", "operation_id", guard.OperationID,
-			"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
+		reportCompletedPublicationCleanup(cleanupCtx, "close prepared publication lease", guard, err)
 		return nil
 	}
-	if cleanupErr := work.sweepCommittedPublication(cleanupCtx, store); cleanupErr != nil {
-		slog.WarnContext(cleanupCtx, "clean committed publication staging", "operation_id", guard.OperationID,
-			"job_id", guard.RiverJobID, "attempt", guard.RiverAttempt, "stage", "cleaning_up", "reason", "staging_cleanup_failed")
-	}
+	reportCompletedPublicationCleanup(cleanupCtx, "clean committed publication staging", guard, work.sweepCommittedPublication(cleanupCtx, store))
 	return nil
 }
 
@@ -698,7 +711,7 @@ func openPreparedInstall(ctx context.Context, root sourcefs.OutputDirectory, out
 		return nil, err
 	}
 	if work.installLease == nil {
-		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second))
+		return nil, filedecision.WithKind(errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second)), filedecision.Wait)
 	}
 	if err := work.verify(ctx); err != nil {
 		return nil, err

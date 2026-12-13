@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -96,6 +98,9 @@ func TestPublicationWorkerPassesThroughSnooze(t *testing.T) {
 	if !errors.As(err, &snooze) || snooze.Duration != time.Second {
 		t.Fatalf("Work() error = %v, want the original snooze", err)
 	}
+	if got := filedecision.KindOf(err); got != filedecision.Wait {
+		t.Fatalf("normal snooze decision = %v, want Wait", got)
+	}
 }
 
 func TestPublicationWorkerCurrentFirstContentionSnooze(t *testing.T) {
@@ -136,12 +141,56 @@ func TestPublicationWorkerCurrentFirstContentionSnooze(t *testing.T) {
 			if snooze.Duration < time.Second || snooze.Duration >= 2*time.Second {
 				t.Errorf("snooze = %v, want [1s, 2s)", snooze.Duration)
 			}
+			if got := filedecision.KindOf(err); got != filedecision.TemporaryFailure {
+				t.Errorf("pre-file contention decision = %v, want TemporaryFailure", got)
+			}
 			var diagnosed deliverySnooze
 			if !errors.As(err, &diagnosed) || !errors.Is(diagnosed.reason, postgres) {
 				t.Fatalf("snooze lost its PostgreSQL cause: %v", err)
 			}
 			if facts, _ := safeDeliveryError(t.Context(), err); facts.Reason != "database_contention" {
 				t.Errorf("snooze reason = %q, want database_contention", facts.Reason)
+			}
+		})
+	}
+}
+
+func TestPublicationWorkerPreservesFileDecisionIndependentlyOfReason(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		kind filedecision.Kind
+	}{
+		{name: "wait", kind: filedecision.Wait},
+		{name: "temporary", kind: filedecision.TemporaryFailure},
+		{name: "refused", kind: filedecision.RefusedBeforeMutation},
+		{name: "recovery", kind: filedecision.RecoveryRequired},
+		{name: "completed with outstanding cleanup", kind: filedecision.CompletedCleanupOutstanding},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			for _, reason := range []string{"inputs_changed", "database_contention"} {
+				cause := errors.New("executor diagnostic: " + reason)
+				instruction := river.JobCancel(cause)
+				annotated := filedecision.WithKind(
+					deliverydiagnostic.WithFacts(instruction, deliverydiagnostic.Facts{Reason: reason}),
+					tt.kind,
+				)
+				worker := NewPublicationWorker(publicationExecutorFunc(
+					func(context.Context, uuid.UUID, int64, int) error { return annotated },
+				), nil)
+				err := worker.Work(t.Context(), publicationWorkerTestJob(uuid.New(), 44, 2))
+				if got := filedecision.KindOf(err); got != tt.kind {
+					t.Errorf("decision with reason %q = %v, want %v", reason, got, tt.kind)
+				}
+				if got := deliverydiagnostic.FactsOf(err).Reason; got != reason {
+					t.Errorf("reason = %q, want %q", got, reason)
+				}
+				var canceled *river.JobCancelError
+				if !errors.As(err, &canceled) || !errors.Is(err, cause) {
+					t.Fatalf("Work() = %v, want original cancellation and cause", err)
+				}
 			}
 		})
 	}

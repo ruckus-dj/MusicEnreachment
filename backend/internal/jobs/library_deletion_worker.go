@@ -52,6 +52,8 @@ func (worker *LibraryDeletionWorker) Work(ctx context.Context, job *river.Job[pe
 	handled, lookupErr := worker.executor.DeliveryFailureWasRecorded(ctx, job.Args.OperationID, job.ID)
 	if lookupErr != nil {
 		logMaintenanceOutcome(ctx, "library deletion", job.Args.OperationID, job.ID, job.Attempt, "delete", started, "failure_state_unavailable", true)
+		// Keep execution primary: a failed acknowledgement lookup does not
+		// reclassify what happened in the file action.
 		return maintenanceDeliveryError{"read library deletion failure outcome", errors.Join(executeErr, lookupErr)}
 	}
 	if handled {

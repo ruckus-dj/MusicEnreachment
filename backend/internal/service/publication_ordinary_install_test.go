@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -21,11 +22,16 @@ func TestBeginOrdinaryInstallNeverAuthorizesRediscoveredPermit(t *testing.T) {
 		persisted  bool
 		wantRetain bool
 		wantPermit bool
+		wantKind   filedecision.Kind
 	}{
 		{name: "fresh acknowledged permit", persisted: true, wantRetain: true, wantPermit: true},
-		{name: "commit with lost acknowledgement", beginErr: context.Canceled, persisted: true, wantRetain: true},
-		{name: "uncertain rollback is not a negative acknowledgement", beginErr: context.Canceled, wantRetain: true},
+		{name: "commit with lost acknowledgement", beginErr: context.Canceled, persisted: true, wantRetain: true, wantKind: filedecision.RecoveryRequired},
+		{name: "uncertain rollback is not a negative acknowledgement", beginErr: context.Canceled, wantRetain: true, wantKind: filedecision.RecoveryRequired},
 		{name: "definite rollback is safe to clean", beginErr: persistence.ErrOrdinaryPublicationInstallNotAdmitted},
+		{name: "another operation owns an ordinary endpoint", beginErr: errors.Join(persistence.ErrOrdinaryPublicationInstallNotAdmitted, persistence.ErrOrdinaryPublicationInstallPending), wantKind: filedecision.Wait},
+		{name: "another operation owns a prepared endpoint", beginErr: errors.Join(persistence.ErrOrdinaryPublicationInstallNotAdmitted, persistence.ErrPreparedPublicationInstallPending), wantKind: filedecision.Wait},
+		{name: "own permit is not an endpoint wait", beginErr: errors.Join(persistence.ErrOrdinaryPublicationInstallNotAdmitted, persistence.ErrOrdinaryPublicationInstallPending), persisted: true, wantRetain: true, wantKind: filedecision.RecoveryRequired},
+		{name: "frozen authority refused", beginErr: errors.Join(persistence.ErrOrdinaryPublicationInstallNotAdmitted, persistence.ErrPublicationAdmissionConflict), wantKind: filedecision.RefusedBeforeMutation},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			receipt := persistence.OrdinaryPublicationInstallReceipt{StagingName: uuid.NewString()}
@@ -47,6 +53,9 @@ func TestBeginOrdinaryInstallNeverAuthorizesRediscoveredPermit(t *testing.T) {
 			permit, retain, err := beginOrdinaryInstall(ctx, repo, persistence.PublicationDeliveryGuard{}, persistence.PublicationInputs{}, receipt)
 			if (permit != nil) != tt.wantPermit || retain != tt.wantRetain || (err == nil) != tt.wantPermit {
 				t.Fatalf("admission = %#v, retain=%v, err=%v", permit, retain, err)
+			}
+			if got := filedecision.KindOf(err); got != tt.wantKind {
+				t.Fatalf("admission decision = %v, want %v (%v)", got, tt.wantKind, err)
 			}
 			if repo.reads != 0 && !repo.readBounded || repo.reads != 1 && tt.beginErr != nil {
 				t.Fatalf("admission readback = %d reads, bounded and uncanceled: %v", repo.reads, repo.readBounded)

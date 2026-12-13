@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -190,7 +191,7 @@ func (staging *publicationStaging) reserveRegistered(ctx context.Context, store 
 		return nil, err
 	}
 	if !acquired {
-		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second))
+		return nil, filedecision.WithKind(errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second)), filedecision.Wait)
 	}
 	return staging.reserveWithQuota(ctx, store, registration, lock)
 }
@@ -206,7 +207,7 @@ func (staging *publicationStaging) reserveWithQuota(ctx context.Context, store p
 		return nil, err
 	}
 	if count >= publicationStagingMaxDirs || reserved > publicationStagingByteBudget-publicationStagingReservation {
-		return nil, errors.Join(ErrPublicationStagingBusy, river.JobSnooze(5*time.Second))
+		return nil, filedecision.WithKind(errors.Join(ErrPublicationStagingBusy, river.JobSnooze(5*time.Second)), filedecision.Wait)
 	}
 	boot := publicationWorkspaceBootstrap{
 		parent:       staging.dir,

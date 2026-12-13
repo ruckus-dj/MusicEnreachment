@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"path"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -15,11 +16,14 @@ import (
 // only same-path result that permits work from a new snapshot.
 func (executor *PublicationExecutor) recoverCurrentPublicationNativeResult(ctx context.Context, attempt *persistence.TrackPublicationAttempt,
 	guard persistence.PublicationDeliveryGuard, outputRoot string, root sourcefs.OutputDirectory, move *persistence.MatchingRecheckPublicationMoveInput,
-) (bool, error) {
+) (_ bool, resultErr error) {
 	start := attempt.ExecutionStart
 	if start == nil || start.NativeResult == nil {
 		return false, nil
 	}
+	defer func() {
+		resultErr = filedecision.WithKind(resultErr, filedecision.RecoveryRequired)
+	}()
 	result := *start.NativeResult
 	target, _, err := publicationTarget(attempt.NamespaceManifest)
 	if err != nil || target.RelativePath != result.Observation.RelativePath {

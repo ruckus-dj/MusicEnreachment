@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -61,7 +62,10 @@ func refuseUnjournaledInstallBackups(staging string) error {
 	entries, err := os.ReadDir(filepath.Join(staging, "backups"))
 	if err == nil {
 		if len(entries) > 0 {
-			return fmt.Errorf("installation backups exist without ownership journal")
+			return filedecision.WithKind(
+				errors.New("installation backups exist without ownership journal"),
+				filedecision.RecoveryRequired,
+			)
 		}
 		return nil
 	}
@@ -339,7 +343,7 @@ func (worker *InstallationWorker) rollbackInstallPublicationForFailure(ctx conte
 		return err
 	}
 	if err := worker.rollbackInstallFiles(ctx, root, staging, publication); err != nil {
-		return err
+		return filedecision.WithKind(err, filedecision.RecoveryRequired)
 	}
 	if operation.RiverJobID == nil || operation.TargetInstallationID == nil || *operation.TargetInstallationID != installation.ID {
 		return fmt.Errorf("rollback installation publication: delivery identity is unavailable")

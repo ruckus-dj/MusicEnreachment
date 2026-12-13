@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -80,6 +81,26 @@ func (repository *moveWorkerRepository) RollbackToolsRootMove(_ context.Context,
 	repository.root = oldRoot
 	repository.operation.Stage = "rolled_back"
 	return nil
+}
+
+type moveFailureSettlementRepository struct {
+	*moveWorkerRepository
+	settlementErr error
+	calls         int
+}
+
+func (repository *moveFailureSettlementRepository) TransitionOperationForDelivery(
+	ctx context.Context,
+	id uuid.UUID,
+	attempt int,
+	jobID int64,
+	transition func(*persistence.Operation) error,
+) (bool, error) {
+	repository.calls++
+	if repository.settlementErr != nil {
+		return false, repository.settlementErr
+	}
+	return repository.moveWorkerRepository.TransitionOperationForDelivery(ctx, id, attempt, jobID, transition)
 }
 
 type moveWorkerSettings struct {
@@ -168,6 +189,70 @@ func TestMoveWorkerConfirmsReadyInstallationWithoutExecutingTools(t *testing.T) 
 	}
 	if runner.calls != 0 {
 		t.Fatalf("repeated move executed %d ready installation binaries", runner.calls)
+	}
+}
+
+func TestMoveWorkerDoesNotClassifyUnsettledPreRecoveryFailureAsRefusal(t *testing.T) {
+	t.Parallel()
+
+	dbErr := errors.New("database unavailable")
+	for _, tt := range []struct {
+		name          string
+		settlementErr error
+		cancel        bool
+		wantCalls     int
+		wantState     string
+	}{
+		{name: "settlement failed", settlementErr: dbErr, wantCalls: 1, wantState: "queued"},
+		{name: "settlement canceled", settlementErr: context.Canceled, wantCalls: 1, wantState: "queued"},
+		{name: "canceled before settlement", cancel: true, wantState: "queued"},
+		{name: "settlement acknowledged", wantCalls: 1, wantState: "failed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, newRoot, operation, installation, _ := newMoveFixture(t, false, false)
+			repository := &moveFailureSettlementRepository{
+				moveWorkerRepository: &moveWorkerRepository{
+					workerRepository: &workerRepository{operation: operation, installation: installation},
+					root:             newRoot,
+				},
+				settlementErr: tt.settlementErr,
+			}
+			worker := jobs.NewMoveWorker(
+				repository,
+				service.NewOperations(repository),
+				moveWorkerSettings{root: newRoot},
+				tools.Platform{GOOS: "linux", GOARCH: "amd64"},
+				nil,
+			)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.cancel {
+				cancel()
+			}
+
+			err := worker.Work(ctx, operation)
+			switch {
+			case tt.settlementErr != nil:
+				if !errors.Is(err, tt.settlementErr) {
+					t.Fatalf("Work error = %v, want settlement cause %v", err, tt.settlementErr)
+				}
+			case tt.cancel:
+				if err == nil || err.Error() != "current tools root does not match move snapshot" {
+					t.Fatalf("Work error = %v, want original action error", err)
+				}
+			case err != nil:
+				t.Fatalf("Work error = %v, want acknowledgement", err)
+			}
+			if kind := filedecision.KindOf(err); kind != 0 {
+				t.Errorf("Work decision = %v, want unknown", kind)
+			}
+			if repository.calls != tt.wantCalls || operation.State != tt.wantState {
+				t.Errorf("settlement calls/state = %d/%s, want %d/%s",
+					repository.calls, operation.State, tt.wantCalls, tt.wantState)
+			}
+		})
 	}
 }
 
@@ -697,8 +782,8 @@ func TestMoveWorkerVersionlessInterruptedMoveWithoutJournalPreservesStaging(t *t
 	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: oldRoot}
 	worker := jobs.NewMoveWorker(repository, service.NewOperations(repository),
 		moveWorkerSettings{root: oldRoot}, tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(moveCommandRunner{}))
-	if err := worker.Work(t.Context(), operation); err == nil {
-		t.Fatal("interrupted move without a rollback journal did not report an error")
+	if err := worker.Work(t.Context(), operation); filedecision.KindOf(err) != filedecision.RecoveryRequired {
+		t.Fatalf("interrupted move without a rollback journal = %v, want RecoveryRequired", err)
 	}
 	if repository.root != oldRoot || operation.State != "running" || operation.Stage != "commit_targets" {
 		t.Fatalf("interrupted move lost its recovery state: root=%s state=%s stage=%s", repository.root, operation.State, operation.Stage)
@@ -1920,8 +2005,8 @@ func TestInstallationWorkerSurfacesAndRecoversSucceededMoveCleanupFailure(t *tes
 		t.Fatal(err)
 	}
 	err = installationWorker.Work(context.Background(), workerJob(operation.ID))
-	if err == nil {
-		t.Fatal("dispatcher hid succeeded move staging cleanup failure")
+	if filedecision.KindOf(err) != filedecision.CompletedCleanupOutstanding {
+		t.Fatalf("succeeded move staging cleanup = %v, want CompletedCleanupOutstanding", err)
 	}
 	if err := os.Remove(fault); err != nil {
 		t.Fatal(err)

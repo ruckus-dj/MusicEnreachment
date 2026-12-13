@@ -35,7 +35,7 @@ func (worker *ObsoletePublicationOutputCleanupWorker) Work(ctx context.Context, 
 	err := worker.runner.Execute(ctx, job.Args.OperationID, job.ID)
 	logMaintenanceStage(ctx, "obsolete output cleanup", job.Args.OperationID, job.ID, job.Attempt, "delivery", started, err)
 	if errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) || errors.Is(err, persistence.ErrPreparedPublicationInstallPending) {
-		return snoozeDelivery(time.Minute, err)
+		return snoozeFileDelivery(time.Minute, err)
 	}
 	if err != nil {
 		return maintenanceDeliveryError{"execute obsolete publication output cleanup", err}

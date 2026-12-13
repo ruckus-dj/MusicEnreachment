@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -53,6 +54,9 @@ func (fake *explicitRetryFake) ResolvePublicationSourceCleanupRetryItem(ctx cont
 		fake.native = native
 		fake.nativeErr = err
 		if err != nil {
+			if fake.resolveErr != nil {
+				err = errors.Join(fake.resolveErr, err)
+			}
 			return persistence.PublicationSourceCleanupRetryResolutionBlocked, err
 		}
 	}
@@ -218,6 +222,18 @@ func TestExplicitRetryRunnerDoesNotReturnOwnerWithUnrecordedNoMutation(t *testin
 	if outcome != PublicationSourceCleanupBlocked || !errors.Is(err, fake.resolveErr) ||
 		!reflect.DeepEqual(fake.trace, []string{"load", "claim", "resolve"}) {
 		t.Fatalf("outcome=%q err=%v trace=%v", outcome, err, fake.trace)
+	}
+}
+
+func TestExplicitRetryRunnerPreservesRefusalWithUnrecordedNoMutation(t *testing.T) {
+	fake := validExplicitRetryFake()
+	fake.resolveErr = persistence.ErrPublicationSourceCleanupRetryNoMutationUnrecorded
+	remover := &outcomeRetryFakeRemover{outcome: sourcefs.SourceRemovalNotRemoved, err: sourcefs.ErrSourceChanged}
+	outcome, err := newExplicitRetryRunner(t, fake, remover).ExecutePublicationSourceCleanupExplicitRetry(t.Context(), uuid.New(), 9, 1)
+	if outcome != PublicationSourceCleanupBlocked || !errors.Is(err, fake.resolveErr) || !errors.Is(err, remover.err) ||
+		filedecision.KindOf(err) != filedecision.RefusedBeforeMutation ||
+		!reflect.DeepEqual(fake.trace, []string{"load", "claim", "resolve"}) {
+		t.Fatalf("outcome=%q err=%v decision=%v trace=%v", outcome, err, filedecision.KindOf(err), fake.trace)
 	}
 }
 

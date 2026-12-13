@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -72,10 +73,12 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 		return PublicationSourceCleanupBlocked, nil
 	}
 	for _, itemID := range input.ItemIDs {
+		var nativeDecision filedecision.Kind
 		resolution, resolveErr := runner.repository.ResolvePublicationSourceCleanupRetryItem(ctx, guard, itemID, func(ctx context.Context, request persistence.PublicationSourceCleanupRemovalRequest) (persistence.PublicationSourceCleanupNativeOutcome, error) {
 			outcome, err := runner.remover.RemoveWithOutcome(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
 			native := publicationSourceCleanupNativeOutcome(outcome)
 			if native == persistence.PublicationSourceCleanupNativeRemoved && err == nil {
+				nativeDecision = filedecision.RecoveryRequired
 				return native, nil
 			}
 			missingLeaf := native == persistence.PublicationSourceCleanupNativeMissingLeaf &&
@@ -92,12 +95,20 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 			if native == persistence.PublicationSourceCleanupNativeUnresolved {
 				outcome = sourcefs.SourceRemovalUncertain
 			}
-			return native, deliverydiagnostic.WithFacts(err, describeNativePublicationSourceCleanupFailure(outcome, err))
+			err = classifyPublicationSourceRemoval(native, deliverydiagnostic.WithFacts(err, describeNativePublicationSourceCleanupFailure(outcome, err)))
+			nativeDecision = filedecision.KindOf(err)
+			return native, err
 		})
 		if resolveErr != nil {
 			if errors.Is(resolveErr, persistence.ErrPublicationSourceCleanupRetryNoMutationUnrecorded) {
+				// Keep the native decision without acknowledging the missing
+				// no-mutation journal entry.
+				if nativeDecision != filedecision.RecoveryRequired {
+					resolveErr = filedecision.WithKind(resolveErr, nativeDecision)
+				}
 				return PublicationSourceCleanupBlocked, fmt.Errorf("resolve explicit publication source cleanup retry item: %w", resolveErr)
 			}
+			resolveErr = filedecision.WithKind(resolveErr, nativeDecision)
 			return runner.failAfterStop(ctx, guard, fmt.Errorf("resolve explicit publication source cleanup retry item: %w", resolveErr))
 		}
 		if resolution != persistence.PublicationSourceCleanupRetryResolutionCompleted && resolution != persistence.PublicationSourceCleanupRetryResolutionAlreadyCompleted {
@@ -106,7 +117,7 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 	}
 	settled, err := runner.repository.SettlePublicationSourceCleanupExplicitRetry(ctx, guard)
 	if err != nil {
-		return runner.failAfterStop(ctx, guard, fmt.Errorf("settle explicit publication source cleanup retry: %w", err))
+		return runner.failAfterStop(ctx, guard, filedecision.WithKind(fmt.Errorf("settle explicit publication source cleanup retry: %w", err), filedecision.RecoveryRequired))
 	}
 	if !settled {
 		return runner.failAfterStop(ctx, guard, fmt.Errorf("settle explicit publication source cleanup retry: settlement was not acknowledged"))
@@ -126,5 +137,5 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) failAfterStop(ctx con
 	if !failed {
 		return PublicationSourceCleanupBlocked, cause
 	}
-	return PublicationSourceCleanupRecoveryRequired, cause
+	return PublicationSourceCleanupRecoveryRequired, filedecision.WithKind(cause, filedecision.RecoveryRequired)
 }

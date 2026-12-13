@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -252,7 +253,7 @@ func TestPublicationSourceCleanupRunnerNativeRemovalErrorFailsDelivery(t *testin
 	nativeErr := &os.PathError{Op: "unlink", Path: "/private/source", Err: os.ErrNotExist}
 	remover := &publicationSourceCleanupFakeRemover{outcome: sourcefs.SourceRemovalUncertain, err: nativeErr}
 	outcome, err := newPublicationSourceCleanupRunner(t, fake, remover).ExecutePublicationSourceCleanupDelivery(context.Background(), uuid.New(), 91, 1)
-	if outcome != PublicationSourceCleanupRecoveryRequired || !errors.Is(err, nativeErr) {
+	if outcome != PublicationSourceCleanupRecoveryRequired || !errors.Is(err, nativeErr) || filedecision.KindOf(err) != filedecision.RecoveryRequired {
 		t.Fatalf("Execute() = %q, %v", outcome, err)
 	}
 	if !reflect.DeepEqual(fake.trace, []string{"load", "claim", "start", "remove", "fail:" + publicationSourceCleanupSafeError}) {
@@ -260,6 +261,45 @@ func TestPublicationSourceCleanupRunnerNativeRemovalErrorFailsDelivery(t *testin
 	}
 	if fake.native != persistence.PublicationSourceCleanupNativeUnresolved || fake.failureProof != nil {
 		t.Fatalf("uncertain native result = %q, proof present = %t", fake.native, fake.failureProof != nil)
+	}
+}
+
+func TestPublicationSourceCleanupDecisionsFollowNativeOutcomeNotErrno(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		native     sourcefs.SourceRemovalOutcome
+		cause      error
+		failure    persistence.PublicationSourceCleanupFailureOutcome
+		failSettle bool
+		want       filedecision.Kind
+	}{
+		{name: "missing before mutation", native: sourcefs.SourceRemovalMissingLeaf, cause: os.ErrNotExist, failure: persistence.PublicationSourceCleanupFailureKnown, want: filedecision.RefusedBeforeMutation},
+		{name: "changed before mutation", native: sourcefs.SourceRemovalNotRemoved, cause: sourcefs.ErrSourceChanged, failure: persistence.PublicationSourceCleanupFailureKnown, want: filedecision.RefusedBeforeMutation},
+		{name: "refusal with failed settlement", native: sourcefs.SourceRemovalNotRemoved, cause: sourcefs.ErrSourceChanged, failSettle: true, want: filedecision.RefusedBeforeMutation},
+		{name: "cancelled before mutation", native: sourcefs.SourceRemovalNotRemoved, cause: context.Canceled, failure: persistence.PublicationSourceCleanupFailureKnown, want: filedecision.TemporaryFailure},
+		{name: "temporary I/O before mutation", native: sourcefs.SourceRemovalNotRemoved, cause: syscall.EAGAIN, failure: persistence.PublicationSourceCleanupFailureKnown, want: filedecision.TemporaryFailure},
+		{name: "unknown I/O before mutation", native: sourcefs.SourceRemovalNotRemoved, cause: syscall.EIO, failure: persistence.PublicationSourceCleanupFailureKnown},
+		{name: "missing root does not imply missing leaf", native: sourcefs.SourceRemovalNotRemoved, cause: errors.Join(sourcefs.ErrSourcePathUnavailable, os.ErrNotExist), failure: persistence.PublicationSourceCleanupFailureKnown, want: filedecision.TemporaryFailure},
+		{name: "uncertain deletion", native: sourcefs.SourceRemovalUncertain, cause: os.ErrNotExist, failure: persistence.PublicationSourceCleanupFailureRecoveryRequired, want: filedecision.RecoveryRequired},
+		{name: "unrecognized result", native: sourcefs.SourceRemovalOutcome(88), cause: os.ErrNotExist, failure: persistence.PublicationSourceCleanupFailureRecoveryRequired, want: filedecision.RecoveryRequired},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repository := validPublicationSourceCleanupFake()
+			repository.removeResult = persistence.PublicationSourceCleanupRemovalBlocked
+			repository.failure = tt.failure
+			if tt.failSettle {
+				repository.failErr = errors.New("failure settlement unavailable")
+			}
+			cause := &os.PathError{Op: "remove", Err: tt.cause}
+			remover := &publicationSourceCleanupFakeRemover{outcome: tt.native, err: cause}
+			outcome, err := newPublicationSourceCleanupRunner(t, repository, remover).ExecutePublicationSourceCleanupDelivery(t.Context(), uuid.New(), 91, 1)
+			if !errors.Is(err, cause) || filedecision.KindOf(err) != tt.want {
+				t.Fatalf("cleanup error = %v (decision %v, want %v)", err, filedecision.KindOf(err), tt.want)
+			}
+			if tt.failSettle && (outcome != PublicationSourceCleanupBlocked || !errors.Is(err, repository.failErr)) {
+				t.Fatalf("unacknowledged refusal = %q, %v; want blocked with settlement cause", outcome, err)
+			}
+		})
 	}
 }
 

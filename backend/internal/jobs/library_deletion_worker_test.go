@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -87,10 +88,17 @@ func TestLibraryDeletionWorkerAcknowledgesOnlyDurablyRecordedFailure(t *testing.
 	}
 
 	lookupFailure := errors.New("database unavailable")
-	executor := &libraryDeletionExecutorFake{executeErr: executionFailure, lookupErr: lookupFailure}
+	executor := &libraryDeletionExecutorFake{
+		executeErr: filedecision.WithKind(executionFailure, filedecision.RecoveryRequired),
+		lookupErr:  filedecision.WithKind(lookupFailure, filedecision.TemporaryFailure),
+	}
 	worker := NewLibraryDeletionWorker(executor, nil)
-	if err := worker.Work(context.Background(), libraryDeletionWorkerTestJob(uuid.New(), 82, 1)); !errors.Is(err, lookupFailure) || !errors.Is(err, executionFailure) {
+	err := worker.Work(context.Background(), libraryDeletionWorkerTestJob(uuid.New(), 82, 1))
+	if !errors.Is(err, lookupFailure) || !errors.Is(err, executionFailure) {
 		t.Fatalf("failure state lookup error = %v, want both execution and lookup causes", err)
+	}
+	if got := filedecision.KindOf(err); got != filedecision.RecoveryRequired {
+		t.Fatalf("decision = %v, want execution decision RecoveryRequired", got)
 	}
 }
 
