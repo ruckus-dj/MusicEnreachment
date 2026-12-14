@@ -19,10 +19,15 @@ type currentArtistRegistration struct {
 	start     *time.Time
 }
 
+type currentMatchingCursor struct {
+	phase    string
+	revision int64
+}
+
 type currentArtistRoute struct {
 	operation         Operation
 	run               matchingClaimRun
-	phase             currentArtistDeliveryPhase
+	cursor            currentMatchingCursor
 	incoming, owned   currentArtistRegistration
 	jobKind, jobState string
 	jobAttempt        int
@@ -46,7 +51,7 @@ func observeCurrentArtistRoute(
 		retryWake: !dispatch.Recovery,
 	}
 	var jobExact bool
-	err := tx.NewRaw(`SELECT op.attempt,op.state,op.stage,r.state,r.current_river_job_id,
+	err := tx.NewRaw(`SELECT op.attempt,op.state,op.stage,op.started_at,r.state,r.current_river_job_id,
 		r.execution_epoch,r.active_river_job_id,r.active_river_attempt,r.active_execution_epoch,r.provider_wake_generation,
 		d.id,d.claimed_execution_epoch,d.claimed_attempted_at,
 		owned.id,owned.claimed_execution_epoch,owned.claimed_attempted_at,
@@ -62,7 +67,7 @@ func observeCurrentArtistRoute(
 			AND r.current_river_job_id=op.river_job_id AND r.quiesced_at IS NULL
 			AND (r.active_river_job_id IS NULL OR r.active_river_job_id=d.river_job_id)`,
 		MatchingLocalQueue, jobID, id).
-		Scan(ctx, &o.operation.Attempt, &o.operation.State, &o.operation.Stage, &o.run.State, &o.owned.jobID,
+		Scan(ctx, &o.operation.Attempt, &o.operation.State, &o.operation.Stage, &o.operation.StartedAt, &o.run.State, &o.owned.jobID,
 			&o.run.ExecutionEpoch, &o.run.ActiveRiverJobID, &o.run.ActiveRiverAttempt, &o.run.ActiveEpoch, &o.run.ProviderWakeGeneration,
 			&o.incoming.id, &o.incoming.epoch, &o.incoming.start,
 			&o.owned.id, &o.owned.epoch, &o.owned.start,
@@ -85,7 +90,10 @@ func observeCurrentArtistRoute(
 			return nil, nil
 		}
 		terminal := o.jobState == "completed" || o.jobState == "cancelled" || o.jobState == "discarded"
-		matchingKind := o.jobKind == (MatchingEvaluationWakeArgs{}).Kind() || o.jobKind == (CurrentArtistCalculationJobArgs{}).Kind()
+		matchingKind := o.jobKind == kind
+		if kind == "" {
+			matchingKind = o.jobKind == (MatchingEvaluationWakeArgs{}).Kind() || o.jobKind == (CurrentArtistCalculationJobArgs{}).Kind()
+		}
 		if !o.jobMissing && (!jobExact || !matchingKind || !terminal) {
 			return nil, nil
 		}
@@ -136,13 +144,14 @@ func sameCurrentArtistStart(a, b *time.Time) bool {
 }
 
 type currentArtistTransition struct {
-	state, stage string
-	job          river.JobArgs
-	opts         *river.InsertOpts
-	failure      string
-	facts        deliverydiagnostic.Facts
-	phase        *currentArtistWait
-	selection    currentArtistSelection
+	state, stage  string
+	job           river.JobArgs
+	opts          *river.InsertOpts
+	failure       string
+	facts         deliverydiagnostic.Facts
+	phase         *currentArtistWait
+	selection     currentArtistSelection
+	advanceCursor func(context.Context, bun.Tx) error
 }
 
 func (o *currentArtistRoute) transition(
@@ -173,7 +182,12 @@ func (o *currentArtistRoute) transition(
 	// statement after the run write; a snapshot taken before waiting on that
 	// write could otherwise validate a phase that a competitor just advanced.
 	if next.phase != nil {
-		if err := appendCurrentArtistDeliveryPhase(ctx, tx, o.operation.ID, o.phase.Name, o.phase.Revision, next.selection, *next.phase); err != nil {
+		if err := appendCurrentArtistDeliveryPhase(ctx, tx, o.operation.ID, o.cursor.phase, o.cursor.revision, next.selection, *next.phase); err != nil {
+			return err
+		}
+	}
+	if next.advanceCursor != nil {
+		if err := next.advanceCursor(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -182,11 +196,12 @@ func (o *currentArtistRoute) transition(
 			return err
 		}
 	}
-	if err := o.consume(ctx, tx, o.incoming, now, next.phase != nil); err != nil {
+	advanced := next.phase != nil || next.advanceCursor != nil
+	if err := o.consume(ctx, tx, o.incoming, now, advanced); err != nil {
 		return err
 	}
 	if o.extraWake() {
-		if err := o.consume(ctx, tx, o.owned, now, next.phase != nil); err != nil {
+		if err := o.consume(ctx, tx, o.owned, now, advanced); err != nil {
 			return err
 		}
 	}
@@ -211,10 +226,11 @@ func (o *currentArtistRoute) markExecutionConsumed(ctx context.Context, tx bun.T
 		o.incoming.id, o.incoming.jobID, o.jobKind, MatchingLocalQueue, o.jobState, o.jobAttempt, o.jobStart, o.operation.ID)
 }
 
-const currentArtistOperationOwner = `id=? AND kind='matching_evaluation_v1' AND attempt=? AND river_job_id=? AND state=? AND stage=?`
+const currentArtistOperationOwner = `id=? AND kind='matching_evaluation_v1' AND attempt=? AND river_job_id=? AND state=? AND stage=?
+	AND started_at IS NOT DISTINCT FROM ?`
 
 func (o *currentArtistRoute) operationOwnerArgs() []any {
-	return []any{o.operation.ID, o.operation.Attempt, o.owned.jobID, o.operation.State, o.operation.Stage}
+	return []any{o.operation.ID, o.operation.Attempt, o.owned.jobID, o.operation.State, o.operation.Stage, o.operation.StartedAt}
 }
 
 func (o *currentArtistRoute) updateOperation(
@@ -253,7 +269,7 @@ func (o *currentArtistRoute) updateRun(ctx context.Context, tx bun.Tx, state str
 	// generation. A concurrent wake must not strand their existing owner.
 	if o.retryWake {
 		query += ` AND provider_wake_generation=?`
-		args = append(args, o.phase.ProviderWakeGeneration)
+		args = append(args, o.run.ProviderWakeGeneration)
 	}
 	err := writeCurrentMatchingRow(ctx, tx, "transition current artist run", query, args...)
 	if errors.Is(err, errMatchingClaimLost) {
@@ -268,7 +284,7 @@ func (o *currentArtistRoute) classifyRunMiss(ctx context.Context, tx bun.Tx) err
 	}
 	var newerWake bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_run WHERE `+currentArtistRunOwner+
-		` AND provider_wake_generation<>?)`, append(o.runOwnerArgs(), o.phase.ProviderWakeGeneration)...).Scan(ctx, &newerWake); err != nil {
+		` AND provider_wake_generation<>?)`, append(o.runOwnerArgs(), o.run.ProviderWakeGeneration)...).Scan(ctx, &newerWake); err != nil {
 		return fmt.Errorf("check current artist wake generation: %w", err)
 	}
 	if newerWake {
@@ -291,7 +307,7 @@ func (o *currentArtistRoute) consume(ctx context.Context, tx bun.Tx, d currentAr
 	args := append([]any{now}, o.registrationOwnerArgs(d)...)
 	if !advanced {
 		query += ` AND ` + currentArtistCursorMatches
-		args = append(args, o.operation.ID, o.phase.Name, o.phase.Revision)
+		args = append(args, o.operation.ID, o.cursor.phase, o.cursor.revision)
 	}
 	if o.jobMissing {
 		query += ` AND NOT EXISTS (SELECT 1 FROM river_job WHERE id=?)`
@@ -310,7 +326,7 @@ func (o *currentArtistRoute) consumeIncompleteExtraWake(ctx context.Context, tx 
 	args := append([]any{now}, o.runOwnerArgs()...)
 	err := writeCurrentMatchingRow(ctx, tx, "acknowledge expedited artist wake on run",
 		`UPDATE matching_run SET updated_at=? WHERE `+currentArtistRunOwner+` AND provider_wake_generation=?`,
-		append(args, o.phase.ProviderWakeGeneration)...)
+		append(args, o.run.ProviderWakeGeneration)...)
 	if errors.Is(err, errMatchingClaimLost) {
 		return o.classifyRunMiss(ctx, tx)
 	}
@@ -321,7 +337,7 @@ func (o *currentArtistRoute) consumeIncompleteExtraWake(ctx context.Context, tx 
 		AND EXISTS (SELECT 1 FROM matching_delivery WHERE ` + currentArtistRegistrationOwner + `)
 		AND ` + currentArtistCursorMatches
 	guardArgs := append(o.operationOwnerArgs(), o.registrationOwnerArgs(o.owned)...)
-	guardArgs = append(guardArgs, o.operation.ID, o.phase.Name, o.phase.Revision)
+	guardArgs = append(guardArgs, o.operation.ID, o.cursor.phase, o.cursor.revision)
 	args = append([]any{now}, o.registrationOwnerArgs(o.incoming)...)
 	return writeCurrentMatchingRow(ctx, tx, "consume expedited artist wake",
 		`UPDATE matching_delivery SET consumed_at=? WHERE `+currentArtistRegistrationOwner+` AND `+guards,

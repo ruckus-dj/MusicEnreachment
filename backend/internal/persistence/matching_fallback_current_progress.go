@@ -39,13 +39,10 @@ func appendCurrentFallbackPhase(ctx context.Context, tx bun.Tx, runID uuid.UUID,
 	if err != nil {
 		return err
 	}
-	res, err := tx.NewRaw(`UPDATE matching_acquisition SET current_phase=?,revision=revision+1
-		WHERE run_id=? AND revision=? AND current_phase=?`, next, runID, route.Revision, route.Phase).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("advance current fallback cursor: %w", err)
-	}
-	if count, err := res.RowsAffected(); err != nil || count != 1 {
-		return errors.New("current fallback acquisition cursor changed")
+	if err := writeCurrentMatchingRow(ctx, tx, "advance current fallback cursor",
+		`UPDATE matching_acquisition SET current_phase=?,revision=revision+1
+		WHERE run_id=? AND current_phase=? AND revision=?`, next, runID, route.Phase, route.Revision); err != nil {
+		return err
 	}
 	if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
 		VALUES (?,?,?,?::jsonb,?::jsonb,'[]'::jsonb)`, runID, route.Revision+1, next, string(in), string(out)).Exec(ctx); err != nil {
@@ -66,21 +63,6 @@ func lockCurrentFallbackGeneration(ctx context.Context, tx bun.Tx, runID, groupI
 		FROM incoming_matching_generation generation JOIN matching_run_target target ON target.group_id=generation.group_id
 		WHERE target.run_id=? AND target.group_id=? FOR UPDATE OF generation`, runID, groupID).Scan(ctx, &generation)
 	return generation, err
-}
-
-func (repository *SetupManagerRepository) lockCurrentFallbackDeliveryOwner(ctx context.Context, tx bun.Tx, runID uuid.UUID, delivery CurrentFallbackCalculationDelivery, phase string) (*Operation, error) {
-	kind := (MatchingEvaluationWakeArgs{}).Kind()
-	if phase == MatchingAcquisitionCurrentFallbackCalculation {
-		kind = (CurrentFallbackCalculationJobArgs{}).Kind()
-	}
-	op, run, err := repository.lockCurrentArtistRoute(ctx, tx, runID, delivery.JobID, kind, delivery.Claim.RiverAttempt, false, false)
-	if err != nil || op == nil {
-		return op, err
-	}
-	if op.Attempt != delivery.Attempt || !currentArtistClaimMatches(run, delivery.JobID, delivery.Claim) {
-		return nil, nil
-	}
-	return op, nil
 }
 
 // AdvanceCurrentFallbackSearchForDelivery commits only a negative nonterminal
@@ -105,13 +87,13 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 		if err != nil {
 			return err
 		}
+		owner, err := observeCurrentFallbackDeliveryOwner(ctx, tx, runID, delivery, route)
+		if err != nil || owner == nil {
+			return err
+		}
 		live, inputErr := readCurrentFallbackCalculationForCommitTx(ctx, tx, runID, start)
 		generation, err := lockCurrentFallbackGeneration(ctx, tx, runID, route.GroupID)
 		if err != nil {
-			return err
-		}
-		op, err := repository.lockCurrentFallbackDeliveryOwner(ctx, tx, runID, delivery, route.Phase)
-		if op == nil || err != nil {
 			return err
 		}
 		if !generation.Owned || generation.Committed >= start.Order {
@@ -143,12 +125,19 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 		}); err != nil {
 			return err
 		}
-		if err := appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackWait, currentFallbackSelection{StageIndex: &index}, nil); err != nil {
-			return err
+		now := time.Now().UTC()
+		next := parkCurrentFallbackDelivery(runID, now)
+		next.advanceCursor = func(ctx context.Context, tx bun.Tx) error {
+			return appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackWait,
+				currentFallbackSelection{StageIndex: &index}, nil)
 		}
-		changed = true
-		return parkCurrentFallbackDelivery(ctx, tx, client, op, delivery.JobID, time.Now().UTC())
+		err = owner.transition(ctx, tx, client, next, now)
+		changed = err == nil
+		return err
 	})
+	if errors.Is(err, errMatchingClaimLost) {
+		return false, nil
+	}
 	return changed && err == nil, err
 }
 
@@ -170,12 +159,13 @@ func (repository *SetupManagerRepository) createCurrentFallbackDependency(ctx co
 	return err
 }
 
-func parkCurrentFallbackDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, op *Operation, jobID int64, now time.Time) error {
+func parkCurrentFallbackDelivery(runID uuid.UUID, now time.Time) currentArtistTransition {
 	// Provider settlements may expedite this bounded recheck. The scheduled
 	// wake also covers a missed settlement or an independent card writer.
-	opts := &river.InsertOpts{Queue: MatchingLocalQueue, ScheduledAt: now.Add(5 * time.Second)}
-	return replaceCurrentArtistDelivery(ctx, tx, client, op, jobID, MatchingEvaluationWakeArgs{OperationID: op.ID}, opts,
-		"waiting_provider", "waiting_provider", now)
+	return currentArtistTransition{
+		state: "waiting_provider", stage: "waiting_provider", job: MatchingEvaluationWakeArgs{OperationID: runID},
+		opts: &river.InsertOpts{Queue: MatchingLocalQueue, ScheduledAt: now.Add(5 * time.Second)},
+	}
 }
 
 // WaitForCurrentFallbackInputs arms exactly the missing lookup keys once and
@@ -194,6 +184,10 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 			return nil
 		}
 		if err != nil {
+			return err
+		}
+		owner, err := observeCurrentFallbackDeliveryOwner(ctx, tx, runID, delivery, route)
+		if err != nil || owner == nil {
 			return err
 		}
 		target, err := readCurrentMatchingCalculationTargetTx(ctx, tx, route.GroupID)
@@ -230,10 +224,6 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 		if err != nil {
 			return err
 		}
-		op, err := repository.lockCurrentFallbackDeliveryOwner(ctx, tx, runID, delivery, route.Phase)
-		if op == nil || err != nil {
-			return err
-		}
 		if !generation.Owned || observed.Order > 0 && generation.Committed >= observed.Order {
 			return ErrIncomingMatchConflict
 		}
@@ -241,19 +231,24 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 			return err
 		}
 		now := time.Now().UTC()
-		out, err := repository.admitCurrentFallbackLookups(ctx, tx, client, op, source, plan, missing, children)
+		out, err := repository.admitCurrentFallbackLookups(ctx, tx, client, &owner.operation, source, plan, missing, children)
 		if err != nil {
 			return err
 		}
+		next := parkCurrentFallbackDelivery(runID, now)
 		if route.Phase != MatchingAcquisitionCurrentFallbackWait || len(out) != 0 {
-			if err := appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackWait, selection,
-				map[string]any{"stage_index": missing.StageIndex, "recording_lookups": out}); err != nil {
-				return err
+			next.advanceCursor = func(ctx context.Context, tx bun.Tx) error {
+				return appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackWait, selection,
+					map[string]any{"stage_index": missing.StageIndex, "recording_lookups": out})
 			}
 		}
-		changed = true
-		return parkCurrentFallbackDelivery(ctx, tx, client, op, delivery.JobID, now)
+		err = owner.transition(ctx, tx, client, next, now)
+		changed = err == nil
+		return err
 	})
+	if errors.Is(err, errMatchingClaimLost) {
+		return false, nil
+	}
 	return changed && err == nil, err
 }
 
@@ -418,6 +413,10 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 		if err != nil {
 			return err
 		}
+		owner, err := observeCurrentFallbackDeliveryOwner(ctx, tx, runID, delivery, route)
+		if err != nil || owner == nil {
+			return err
+		}
 		authority, err := lockIncomingGroupMatchingAuthority(ctx, tx, route.GroupID)
 		if err != nil {
 			return err
@@ -426,75 +425,41 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 		if err != nil {
 			return err
 		}
-		op, err := repository.lockCurrentFallbackDeliveryOwner(ctx, tx, runID, delivery, route.Phase)
-		if op == nil || err != nil {
-			return err
-		}
-		changed = true
+		now := time.Now().UTC()
+		next := currentArtistTransition{state: "succeeded"}
 		owns := authority.Mode == "automatic" && generation.Owned && (order < 1 || order > generation.Committed)
-		if owns && recheck && !scopeChanged {
-			if op.StartedAt != nil && time.Since(*op.StartedAt) > matchingRecordingHydrationTimeout {
-				return failLiveCurrentMatchingDelivery(ctx, tx, op, delivery.JobID,
-					"Matching inputs did not stabilize; retry matching or review the incoming group.",
-					deliverydiagnostic.Facts{Reason: "retry_window_expired", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
+		switch {
+		case owns && recheck && !scopeChanged:
+			if owner.operation.StartedAt != nil && now.Sub(*owner.operation.StartedAt) > matchingRecordingHydrationTimeout {
+				next = currentArtistTransition{
+					state: "failed", failure: "Matching inputs did not stabilize; retry matching or review the incoming group.",
+					facts: deliverydiagnostic.Facts{Reason: "retry_window_expired", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs},
+				}
+				break
 			}
 			var selection currentFallbackSelection
 			if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
 				return err
 			}
+			next = parkCurrentFallbackDelivery(runID, now)
 			if route.Phase != MatchingAcquisitionCurrentFallbackWait {
-				if err := appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackWait, selection, nil); err != nil {
-					return err
+				next.advanceCursor = func(ctx context.Context, tx bun.Tx) error {
+					return appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackWait, selection, nil)
 				}
 			}
-			return parkCurrentFallbackDelivery(ctx, tx, client, op, delivery.JobID, time.Now().UTC())
-		}
-		if owns && scopeChanged {
+		case owns && scopeChanged:
 			if err := followUpObsoleteMatchingDelivery(ctx, tx, runID); err != nil {
 				return err
 			}
 		}
-		return settleMatchingEvaluationDelivery(ctx, tx, op, delivery.JobID, delivery.Claim.ExecutionEpoch, "stale")
+		err = owner.transition(ctx, tx, client, next, now)
+		changed = err == nil
+		return err
 	})
+	if errors.Is(err, errMatchingClaimLost) {
+		return false, nil
+	}
 	return changed && err == nil, err
-}
-
-func (repository *SetupManagerRepository) recoverCurrentFallbackDelivery(ctx context.Context, client RiverInserter, candidate matchingRuntimeRecoveryCandidate) error {
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		jobID := *candidate.CurrentJob
-		kind := (MatchingEvaluationWakeArgs{}).Kind()
-		if candidate.Phase == MatchingAcquisitionCurrentFallbackCalculation {
-			kind = (CurrentFallbackCalculationJobArgs{}).Kind()
-		}
-		op, _, err := repository.lockCurrentArtistRoute(ctx, tx, candidate.RunID, jobID, kind, 0, true, false)
-		if err != nil || op == nil {
-			return err
-		}
-		route, err := readCurrentFallbackCalculationRoute(ctx, tx, candidate.RunID)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && (route.Revision != candidate.Revision || route.Phase != candidate.Phase || op.Attempt != candidate.Attempt) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		var state string
-		if err := tx.NewRaw(`SELECT COALESCE((SELECT state::text FROM river_job WHERE id=?),'missing')`, jobID).Scan(ctx, &state); err != nil {
-			return err
-		}
-		if state != "missing" {
-			return failCurrentArtistDelivery(ctx, tx, op, jobID, "Automatic MusicBrainz matching did not complete; retry matching or review the incoming group.")
-		}
-		var selection currentFallbackSelection
-		if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
-			return err
-		}
-		if route.Phase == MatchingAcquisitionCurrentFallbackCalculation {
-			if err := appendCurrentFallbackPhase(ctx, tx, candidate.RunID, route, MatchingAcquisitionCurrentFallbackWait, selection, nil); err != nil {
-				return err
-			}
-		}
-		return parkCurrentFallbackDelivery(ctx, tx, client, op, jobID, time.Now().UTC())
-	})
 }
 
 func retryCurrentFallbackDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, op *Operation, route currentFallbackCalculationRoute) error {

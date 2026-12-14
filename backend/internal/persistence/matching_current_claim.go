@@ -41,6 +41,8 @@ type currentClaimObservation struct {
 	current, epoch, registration                  int64
 	parked, activeJob, activeEpoch, previousClaim *int64
 	activeAttempt                                 *int
+	parkedClaim                                   *int64
+	parkedStart                                   *time.Time
 }
 
 func observeCurrentClaim(ctx context.Context, tx bun.Tx, id uuid.UUID, jobID int64, kind string, attempt int, allowParked bool) (*currentClaimObservation, error) {
@@ -50,7 +52,7 @@ func observeCurrentClaim(ctx context.Context, tx bun.Tx, id uuid.UUID, jobID int
 	o := &currentClaimObservation{runID: id, jobID: jobID, kind: kind, riverAttempt: attempt}
 	err := tx.NewRaw(`SELECT j.attempted_at, op.attempt,op.state,op.stage,r.state,r.current_river_job_id,
 		r.execution_epoch,r.active_river_job_id,r.active_river_attempt,r.active_execution_epoch,
-		d.id,d.claimed_execution_epoch,d.claimed_attempted_at,parked.id
+		d.id,d.claimed_execution_epoch,d.claimed_attempted_at,parked.id,parked.claimed_execution_epoch,parked.claimed_attempted_at
 		FROM matching_run r JOIN operation op ON op.id=r.operation_id
 		JOIN matching_delivery d ON d.run_id=r.id AND d.operation_attempt=op.attempt AND d.consumed_at IS NULL
 		JOIN river_job j ON j.id=d.river_job_id
@@ -64,7 +66,8 @@ func observeCurrentClaim(ctx context.Context, tx bun.Tx, id uuid.UUID, jobID int
 			AND j.id=? AND j.kind=? AND j.queue=? AND j.state='running' AND j.attempt=?
 			AND j.args=jsonb_build_object('operation_id',op.id::text)`, id, allowParked, jobID, kind, MatchingLocalQueue, attempt).
 		Scan(ctx, &o.attemptedAt, &o.attempt, &o.state, &o.stage, &o.runState, &o.current, &o.epoch,
-			&o.activeJob, &o.activeAttempt, &o.activeEpoch, &o.registration, &o.previousClaim, &o.previousStart, &o.parked)
+			&o.activeJob, &o.activeAttempt, &o.activeEpoch, &o.registration, &o.previousClaim, &o.previousStart,
+			&o.parked, &o.parkedClaim, &o.parkedStart)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -120,8 +123,9 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 	}
 	if o.parked != nil {
 		if err := write("parked delivery", `UPDATE matching_delivery SET consumed_at=?
-			WHERE id=? AND run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`,
-			now, *o.parked, o.runID, o.current, o.attempt); err != nil {
+			WHERE id=? AND run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL
+			AND claimed_execution_epoch IS NOT DISTINCT FROM ? AND claimed_attempted_at IS NOT DISTINCT FROM ?`,
+			now, *o.parked, o.runID, o.current, o.attempt, o.parkedClaim, o.parkedStart); err != nil {
 			return MatchingDeliveryClaim{}, err
 		}
 	}

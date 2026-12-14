@@ -130,7 +130,7 @@ func (repository *SetupManagerRepository) SettleCurrentArtistCalculationWithoutR
 		if err != nil {
 			return fmt.Errorf("settle current artist delivery: read phase: %w", err)
 		}
-		route.phase = phase
+		route.cursor = currentMatchingCursor{phase: phase.Name, revision: phase.Revision}
 		next := currentArtistTransition{state: "succeeded"}
 		now := time.Now().UTC()
 		if park {
@@ -278,7 +278,11 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 			return err
 		}
 		fromHydration := dispatch.Claim != nil
-		route, err := observeCurrentArtistRoute(ctx, tx, runID, dispatch, (MatchingEvaluationWakeArgs{}).Kind())
+		kind := (MatchingEvaluationWakeArgs{}).Kind()
+		if dispatch.Recovery {
+			kind = "" // Either of the artist route's two kinds can need recovery.
+		}
+		route, err := observeCurrentArtistRoute(ctx, tx, runID, dispatch, kind)
 		if err != nil || route == nil {
 			return err
 		}
@@ -308,7 +312,7 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 		if route.retryWake && phase.ProviderWakeGeneration != route.run.ProviderWakeGeneration {
 			return errArtistWakeAdvanced
 		}
-		route.phase = phase
+		route.cursor = currentMatchingCursor{phase: phase.Name, revision: phase.Revision}
 		selection, err := phase.selection(fromHydration)
 		if err != nil {
 			return err
@@ -381,83 +385,6 @@ func currentArtistInputIncomplete(err error) bool {
 
 func currentArtistTargetStale(err error) bool {
 	return errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrIncomingMatchingTargetInactive)
-}
-
-// lockCurrentArtistRoute serializes exact registered River delivery ownership.
-// The only exception to a live matching River row is recovery of a terminal or
-// missing row already named by the operation and run. A provider-settlement
-// wake is allowed to expedite an unclaimed parked dispatcher, never compute.
-func (repository *SetupManagerRepository) lockCurrentArtistRoute(
-	ctx context.Context, tx bun.Tx, runID uuid.UUID, jobID int64, kind string, riverAttempt int, recovery, allowParkedWake bool,
-) (*Operation, matchingClaimRun, error) {
-	var run matchingClaimRun
-	if jobID < 1 {
-		return nil, run, nil
-	}
-	var job struct {
-		Kind    string
-		State   string
-		Attempt int
-		Exact   bool
-	}
-	err := tx.NewRaw(`SELECT kind,state,attempt,
-		queue=? AND args=jsonb_build_object('operation_id', ?::text) AS exact
-		FROM river_job WHERE id=? FOR UPDATE`, MatchingLocalQueue, runID.String(), jobID).Scan(ctx, &job)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if !recovery {
-			return nil, run, nil
-		}
-	case err != nil:
-		return nil, run, fmt.Errorf("lock current artist River job: %w", err)
-	case !job.Exact || (kind != "" && job.Kind != kind) ||
-		(kind == "" && job.Kind != (CurrentArtistCalculationJobArgs{}).Kind() && job.Kind != (MatchingEvaluationWakeArgs{}).Kind()):
-		return nil, run, nil
-	case recovery:
-		if job.State != "completed" && job.State != "cancelled" && job.State != "discarded" {
-			return nil, run, nil
-		}
-	default:
-		if job.State != "running" || riverAttempt < 1 || job.Attempt != riverAttempt {
-			return nil, run, nil
-		}
-	}
-	operation, err := repository.GetOperationForUpdate(ctx, tx, runID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, run, nil
-	}
-	if err != nil {
-		return nil, run, err
-	}
-	if operation.Kind != (MatchingEvaluationWakeArgs{}).Kind() || operation.RiverJobID == nil ||
-		(operation.State != "queued" && operation.State != "running") {
-		return nil, run, nil
-	}
-	err = tx.NewRaw(`SELECT state,execution_epoch,active_river_job_id,active_river_attempt,active_execution_epoch,current_river_job_id,quiesced_at,provider_wake_generation
-		FROM matching_run WHERE id=? FOR UPDATE`, runID).Scan(ctx, &run)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, run, nil
-	}
-	if err != nil {
-		return nil, run, fmt.Errorf("lock current artist run: %w", err)
-	}
-	if run.QuiescedAt != nil || run.CurrentRiverJobID == nil || *run.CurrentRiverJobID != *operation.RiverJobID ||
-		run.ActiveRiverJobID != nil && *run.ActiveRiverJobID != jobID {
-		return nil, run, nil
-	}
-	if *run.CurrentRiverJobID != jobID && (!allowParkedWake || run.State != "waiting_provider" || run.ActiveRiverJobID != nil) {
-		return nil, run, nil
-	}
-	var deliveryID int64
-	err = tx.NewRaw(`SELECT id FROM matching_delivery WHERE run_id=? AND river_job_id=?
-		AND operation_attempt=? AND consumed_at IS NULL FOR UPDATE`, runID, jobID, operation.Attempt).Scan(ctx, &deliveryID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, run, nil
-	}
-	if err != nil {
-		return nil, run, fmt.Errorf("lock current artist registration: %w", err)
-	}
-	return operation, run, nil
 }
 
 func currentArtistClaimMatches(run matchingClaimRun, jobID int64, claim MatchingDeliveryClaim) bool {
@@ -565,14 +492,6 @@ func reconsiderCurrentArtistDelivery(
 		transition.phase, transition.selection = &wait, selection
 	}
 	return transition
-}
-
-// Recovery has no live execution of this matching job to acknowledge.
-func failLiveCurrentMatchingDelivery(ctx context.Context, tx bun.Tx, operation *Operation, jobID int64, safeMessage string, facts deliverydiagnostic.Facts) error {
-	if err := writeMatchingFailureDiagnosticTx(ctx, tx, operation, jobID, facts); err != nil {
-		return err
-	}
-	return failCurrentArtistDelivery(ctx, tx, operation, jobID, safeMessage)
 }
 
 func failCurrentArtistDelivery(ctx context.Context, tx bun.Tx, operation *Operation, jobID int64, safeMessage string) error {

@@ -97,6 +97,52 @@ func (repository *SetupManagerRepository) recoverMatchingRuntime(ctx context.Con
 	return nil
 }
 
+func (repository *SetupManagerRepository) recoverCurrentFallbackDelivery(
+	ctx context.Context, client RiverInserter, candidate matchingRuntimeRecoveryCandidate,
+) error {
+	kind := currentFallbackDeliveryKind(candidate.Phase)
+	if kind == "" || candidate.CurrentJob == nil {
+		return nil
+	}
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		owner, err := observeCurrentArtistRoute(ctx, tx, candidate.RunID, currentArtistDispatch{
+			JobID: *candidate.CurrentJob, Recovery: true, Attempt: candidate.Attempt,
+		}, kind)
+		if err != nil || owner == nil {
+			return err
+		}
+		route, err := readCurrentFallbackCalculationRoute(ctx, tx, candidate.RunID)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && (route.Revision != candidate.Revision || route.Phase != candidate.Phase) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		owner.cursor = currentMatchingCursor{phase: route.Phase, revision: route.Revision}
+		now := time.Now().UTC()
+		if !owner.jobMissing {
+			return owner.transition(ctx, tx, client, currentArtistTransition{
+				state: "failed", failure: "Automatic MusicBrainz matching did not complete; retry matching or review the incoming group.",
+			}, now)
+		}
+		var selection currentFallbackSelection
+		if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
+			return err
+		}
+		next := parkCurrentFallbackDelivery(candidate.RunID, now)
+		if route.Phase == MatchingAcquisitionCurrentFallbackCalculation {
+			next.advanceCursor = func(ctx context.Context, tx bun.Tx) error {
+				return appendCurrentFallbackPhase(ctx, tx, candidate.RunID, route, MatchingAcquisitionCurrentFallbackWait, selection, nil)
+			}
+		}
+		return owner.transition(ctx, tx, client, next, now)
+	})
+	if errors.Is(err, errMatchingClaimLost) {
+		return nil
+	}
+	return err
+}
+
 func (repository *SetupManagerRepository) recoverEarlyMatchingDelivery(
 	ctx context.Context, client RiverInserter, candidate matchingRuntimeRecoveryCandidate,
 ) error {

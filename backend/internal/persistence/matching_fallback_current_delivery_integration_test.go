@@ -19,6 +19,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/uptrace/bun"
 )
 
 func TestCurrentFallbackDispatchConsumesActualAcceptedEmptyStage(t *testing.T) {
@@ -236,7 +237,56 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsThenStopsAtFullEdition(t
 		t.Fatal(err)
 	}
 	saveCard("release-lookup:"+releaseID, release, graph)
-	wake()
+	// Lose the last registration write after the missing recording has
+	// already provisionally acquired its operation, dependency and job.
+	{
+		job := currentFallbackRunningJob(t, f)
+		handled, claim, err := f.repository.ClaimCurrentFallbackWake(ctx, f.runID, job, 1)
+		if err != nil || !handled || claim == nil {
+			t.Fatalf("claim recording admission: %t %+v %v", handled, claim, err)
+		}
+		observed, err := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, service.RankCurrentFallbackReleases)
+		var missing persistence.CurrentFallbackInputMissing
+		if !errors.As(err, &missing) || len(missing.Recordings) != 1 {
+			t.Fatalf("read recording admission: %+v %v", missing, err)
+		}
+		request, err := provider.PrepareOperation(ctx, "recording_lookup", recordingID, 0, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		children := []persistence.MatchingProviderRequest{{Operation: request, Args: service.ProviderFetchOperationArgs{OperationID: request.ID}}}
+		if _, err := f.db.ExecContext(ctx, `CREATE FUNCTION refuse_registration_consumption() RETURNS trigger
+			LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.ExecContext(ctx, `CREATE TRIGGER refuse_registration_consumption BEFORE UPDATE OF consumed_at
+			ON matching_delivery FOR EACH ROW EXECUTE FUNCTION refuse_registration_consumption()`); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := f.repository.WaitForCurrentFallbackInputs(ctx, client, f.runID, *claim, observed, missing, children); changed || err != nil {
+			t.Fatalf("lost consumption: changed=%t err=%v", changed, err)
+		}
+		var clean bool
+		if err := f.db.NewRaw(`SELECT NOT EXISTS(SELECT 1 FROM operation WHERE id=?)
+			AND NOT EXISTS(SELECT 1 FROM matching_provider_dependency WHERE request_id=?)
+			AND NOT EXISTS(SELECT 1 FROM river_job WHERE args->>'operation_id'=?)
+			AND EXISTS(SELECT 1 FROM matching_delivery WHERE river_job_id=? AND consumed_at IS NULL)
+			AND EXISTS(SELECT 1 FROM matching_acquisition WHERE run_id=? AND revision=?)`,
+			request.ID, request.ID, request.ID.String(), job, f.runID, claim.Revision).Scan(ctx, &clean); err != nil || !clean {
+			t.Fatalf("lost registration retained provisional admission: clean=%t err=%v", clean, err)
+		}
+		if _, err := f.db.ExecContext(ctx, `DROP TRIGGER refuse_registration_consumption ON matching_delivery`); err != nil {
+			t.Fatal(err)
+		}
+		request, err = provider.PrepareOperation(ctx, "recording_lookup", recordingID, 0, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		children[0] = persistence.MatchingProviderRequest{Operation: request, Args: service.ProviderFetchOperationArgs{OperationID: request.ID}}
+		if changed, err := f.repository.WaitForCurrentFallbackInputs(ctx, client, f.runID, *claim, observed, missing, children); !changed || err != nil {
+			t.Fatalf("retry recording admission: changed=%t err=%v", changed, err)
+		}
+	}
 	countScorers(0)
 	wake() // Repeated pending delivery must not duplicate the recording fetch.
 	countScorers(0)
@@ -403,6 +453,229 @@ func currentFallbackRunningJob(t *testing.T, f fallbackSQLRun) int64 {
 		t.Fatal(err)
 	}
 	return *op.RiverJobID
+}
+
+func TestCurrentFallbackWakeSameAttemptNewStartFencesProgress(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		name := "dispatch"
+		if pending {
+			name = "wait"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := seedFallbackSQLRun(t, pending)
+			ctx := f.ctx
+			if _, err := f.db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value)
+				VALUES ('musicbrainz_mode','self_hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+				ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			client := openScanEnqueueRiver(t, f.db)
+			job := currentFallbackRunningJob(t, f)
+			if _, err := f.db.NewRaw(`UPDATE river_job SET attempted_at=now() WHERE id=?`, job).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			handled, stale, err := f.repository.ClaimCurrentFallbackWake(ctx, f.runID, job, 1)
+			if err != nil || !handled || stale == nil {
+				t.Fatalf("claim old start: handled=%v delivery=%+v err=%v", handled, stale, err)
+			}
+			observed, readErr := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, service.RankCurrentFallbackReleases)
+			var missing persistence.CurrentFallbackInputMissing
+			if pending && (!errors.As(readErr, &missing) || !missing.Search) || !pending && readErr != nil {
+				t.Fatalf("read readiness: missing=%+v err=%v", missing, readErr)
+			}
+			if _, err := f.db.NewRaw(`UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=?`, job).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			type state struct {
+				Phase                                       string
+				Revision                                    int64
+				Registrations, Consumed, Dependencies, Jobs int
+			}
+			readState := func() state {
+				t.Helper()
+				var s state
+				err := f.db.NewRaw(`SELECT current_phase AS phase, revision,
+					(SELECT count(*) FROM matching_delivery WHERE run_id=?) AS registrations,
+					(SELECT count(*) FROM matching_delivery WHERE run_id=? AND consumed_at IS NOT NULL) AS consumed,
+					(SELECT count(*) FROM matching_provider_dependency WHERE parent_run_id=?) AS dependencies,
+					(SELECT count(*) FROM river_job WHERE args=jsonb_build_object('operation_id',?::text)) AS jobs
+					FROM matching_acquisition WHERE run_id=?`, f.runID, f.runID, f.runID, f.runID.String(), f.runID).Scan(ctx, &s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			apply := func(delivery persistence.CurrentFallbackCalculationDelivery) (bool, error) {
+				if pending {
+					return f.repository.WaitForCurrentFallbackInputs(ctx, client, f.runID, delivery, observed, missing, nil)
+				}
+				return f.repository.DispatchCurrentFallbackCalculationForDelivery(ctx, client, f.runID, delivery, observed)
+			}
+			before := readState()
+			if changed, err := apply(*stale); changed || err != nil {
+				t.Fatalf("stale start progressed: changed=%v err=%v", changed, err)
+			}
+			if after := readState(); after != before {
+				t.Fatalf("stale progress left effects: before=%+v after=%+v", before, after)
+			}
+			// Until now only River changed: the previous run epoch was
+			// still present, and could not by itself reject the stale worker.
+			handled, fresh, err := f.repository.ClaimCurrentFallbackWake(ctx, f.runID, job, 1)
+			if err != nil || !handled || fresh == nil || fresh.Claim.ExecutionEpoch <= stale.Claim.ExecutionEpoch {
+				t.Fatalf("claim new start: handled=%v delivery=%+v err=%v", handled, fresh, err)
+			}
+			if !pending {
+				changed, err := f.repository.DispatchCurrentFallbackCalculationForDelivery(ctx, failResumeAfterInsert{RiverInserter: client}, f.runID, *fresh, observed)
+				if changed || !errors.Is(err, errResumeInsert) {
+					t.Fatalf("injected insert failure: changed=%v err=%v", changed, err)
+				}
+				if after := readState(); after != before {
+					t.Fatalf("failed dispatch did not roll back: before=%+v after=%+v", before, after)
+				}
+			}
+			if changed, err := apply(*fresh); !changed || err != nil {
+				t.Fatalf("fresh start did not progress: changed=%v err=%v", changed, err)
+			}
+		})
+	}
+}
+
+type fallbackConsumptionRace struct {
+	run func()
+}
+
+func (hook *fallbackConsumptionRace) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if hook.run != nil && strings.Contains(event.Query, "UPDATE matching_delivery SET consumed_at=") {
+		run := hook.run
+		hook.run = nil
+		run()
+	}
+	return ctx
+}
+
+func (*fallbackConsumptionRace) AfterQuery(context.Context, *bun.QueryEvent) {}
+
+func TestCurrentFallbackDispatchConcurrentConsumption(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("commit=%t", commit), func(t *testing.T) {
+			t.Parallel()
+			f := seedFallbackSQLRun(t, false)
+			ctx := t.Context()
+			if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value)
+				VALUES ('musicbrainz_mode','self_hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+				ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+				t.Fatal(err)
+			}
+			job := currentFallbackRunningJob(t, f)
+			_, claim, err := f.repository.ClaimCurrentFallbackWake(ctx, f.runID, job, 1)
+			if err != nil || claim == nil {
+				t.Fatalf("claim: %+v %v", claim, err)
+			}
+			ready, err := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, service.RankCurrentFallbackReleases)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot := func() string {
+				t.Helper()
+				var raw string
+				err := f.db.NewRaw(`SELECT jsonb_build_array(to_jsonb(o),to_jsonb(r),to_jsonb(a),
+					(SELECT count(*) FROM matching_acquisition_phase WHERE run_id=r.id),
+					(SELECT count(*) FROM matching_delivery WHERE run_id=r.id),
+					(SELECT count(*) FROM river_job WHERE args->>'operation_id'=o.id::text),
+					(SELECT metadata FROM river_job WHERE id=?))::text FROM operation o
+					JOIN matching_run r ON r.operation_id=o.id JOIN matching_acquisition a ON a.run_id=r.id
+					WHERE r.id=?`, job, f.runID).Scan(ctx, &raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return raw
+			}
+			before := snapshot()
+			hook := &fallbackConsumptionRace{run: func() {
+				writer, stop := context.WithTimeout(ctx, 2*time.Second)
+				defer stop()
+				tx, err := f.db.BeginTx(writer, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback() }()
+				var id int64
+				if err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=now()
+					WHERE run_id=? AND river_job_id=? AND consumed_at IS NULL RETURNING id`, f.runID, job).Scan(writer, &id); err != nil {
+					t.Fatal(err)
+				}
+				if commit {
+					if err := tx.Commit(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}
+			repo := persistence.NewSetupManagerRepository(f.db.WithQueryHook(hook))
+			changed, err := repo.DispatchCurrentFallbackCalculationForDelivery(ctx, openScanEnqueueRiver(t, f.db), f.runID, *claim, ready)
+			if hook.run != nil || err != nil || changed == commit {
+				t.Fatalf("intervened=%t changed=%t err=%v", hook.run == nil, changed, err)
+			}
+			if after := snapshot(); (after == before) != commit {
+				t.Fatalf("unexpected provisional dispatch state before=%s after=%s", before, after)
+			}
+		})
+	}
+}
+
+func TestCurrentFallbackRecoveryDistinguishesMissingAndTerminal(t *testing.T) {
+	t.Parallel()
+	f := seedFallbackSQLRun(t, false)
+	ctx := t.Context()
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value)
+		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+		ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+		t.Fatal(err)
+	}
+	client := openScanEnqueueRiver(t, f.db)
+	job := currentFallbackRunningJob(t, f)
+	_, claim, err := f.repository.ClaimCurrentFallbackWake(ctx, f.runID, job, 1)
+	if err != nil || claim == nil {
+		t.Fatalf("claim: %+v %v", claim, err)
+	}
+	ready, err := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, service.RankCurrentFallbackReleases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := f.repository.DispatchCurrentFallbackCalculationForDelivery(ctx, client, f.runID, *claim, ready); !changed || err != nil {
+		t.Fatalf("dispatch changed=%t err=%v", changed, err)
+	}
+	score := currentFallbackRunningJob(t, f)
+	if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, score); err != nil {
+		t.Fatal(err)
+	}
+	recoverJob := func(id int64) {
+		t.Helper()
+		for range 2 {
+			if err := f.repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	recoverJob(score)
+	var replacement int64
+	if err := f.db.NewRaw(`SELECT d.river_job_id FROM matching_delivery d
+		JOIN matching_acquisition a ON a.run_id=d.run_id JOIN river_job j ON j.id=d.river_job_id
+		JOIN matching_run r ON r.id=d.run_id AND r.current_river_job_id=d.river_job_id
+		WHERE d.run_id=? AND d.consumed_at IS NULL AND a.current_phase=? AND r.state='waiting_provider'
+		AND j.kind='matching_evaluation_v1'`, f.runID, persistence.MatchingAcquisitionCurrentFallbackWait).Scan(ctx, &replacement); err != nil {
+		t.Fatalf("missing compute did not rewind to wait: %v", err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, replacement); err != nil {
+		t.Fatal(err)
+	}
+	recoverJob(replacement)
+	var failed bool
+	if err := f.db.NewRaw(`SELECT state='failed' AND river_job_id=? AND NOT EXISTS (
+		SELECT 1 FROM matching_delivery WHERE run_id=? AND consumed_at IS NULL)
+		FROM operation WHERE id=?`, replacement, f.runID, f.runID).Scan(ctx, &failed); err != nil || !failed {
+		t.Fatalf("discarded wake received another attempt: failed=%t err=%v", failed, err)
+	}
 }
 
 func TestCurrentFallbackAdmissionReplaysWithOneRegisteredDelivery(t *testing.T) {
