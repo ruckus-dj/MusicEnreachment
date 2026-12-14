@@ -12,18 +12,51 @@ import (
 	"github.com/uptrace/bun"
 )
 
-type musicBrainzManualReadMode bool
+// All observations belong to the same repeatable-read confirmation snapshot.
+// The conditional writes run after the binding, receipt and demand writes.
+type manualRematchProof struct {
+	graph    musicBrainzGraphCapture
+	evidence musicBrainzGraphCapture
+	layout   musicBrainzMergeCompatibilityScope
+}
 
-const (
-	musicBrainzManualSnapshot     musicBrainzManualReadMode = false
-	musicBrainzManualConfirmation musicBrainzManualReadMode = true
-)
-
-func (mode musicBrainzManualReadMode) lockClause(clause string) string {
-	if mode == musicBrainzManualConfirmation {
-		return clause
+func (proof *manualRematchProof) observe(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) error {
+	proof.graph.providerID = merge.ProviderID
+	proof.evidence.sourceID = merge.ProviderSourceID
+	for _, capture := range []*musicBrainzGraphCapture{&proof.graph, &proof.evidence} {
+		if err := capture.observe(ctx, tx, merge.Kind, merge.OldMBID, merge.TargetMBID); err != nil {
+			return err
+		}
 	}
-	return ""
+	var err error
+	proof.layout, err = observeMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
+	return err
+}
+
+func (proof *manualRematchProof) confirm(ctx context.Context, tx bun.Tx, tracks []musicBrainzManualReleaseTrackPlan) error {
+	if len(tracks) > 0 {
+		ids := make([]uuid.UUID, len(tracks))
+		versions := make([]int64, len(tracks))
+		for i, track := range tracks {
+			ids[i], versions[i] = track.LocalTrackID, track.InputRevision
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE manual_track_revision r SET revision=r.revision+1
+			FROM unnest(ARRAY[?]::uuid[],ARRAY[?]::bigint[]) AS observed(id,revision)
+			WHERE r.track_id=observed.id AND r.revision=observed.revision`, bun.List(ids), bun.List(versions))
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != int64(len(tracks)) {
+			return errors.Join(err, ErrLibraryReleaseRematchConflict)
+		}
+	}
+	if err := proof.layout.advance(ctx, tx); err != nil {
+		return err
+	}
+	if err := proof.graph.advance(ctx, tx); err != nil {
+		return err
+	}
+	return proof.evidence.advance(ctx, tx)
 }
 
 func validMusicBrainzManualRematch(localID, oldMBID, targetMBID uuid.UUID, freshAfter time.Time) bool {

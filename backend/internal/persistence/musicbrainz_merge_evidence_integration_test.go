@@ -52,7 +52,7 @@ func TestMusicBrainzMergeIgnoresReservationAndCardBookkeeping(t *testing.T) {
 }
 
 func TestMusicBrainzRecordingMergeConcurrentEvidencePostgreSQL(t *testing.T) {
-	for _, evidence := range []string{"generation", "timestamp", "target_issue"} {
+	for _, evidence := range []string{"generation", "timestamp", "target_issue", "configuration ABA", "source ABA"} {
 		for _, refusal := range []bool{false, true} {
 			for _, commit := range []bool{false, true} {
 				name := fmt.Sprintf("%s/refusal_%t/commit_%t", evidence, refusal, commit)
@@ -60,7 +60,8 @@ func TestMusicBrainzRecordingMergeConcurrentEvidencePostgreSQL(t *testing.T) {
 					db := testpostgres.OpenMigrated(t)
 					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 					defer cancel()
-					repo, source := seedMusicBrainzMergeSource(t, ctx, db)
+					_, source := seedMusicBrainzMergeSource(t, ctx, db)
+					repo := NewProviderCacheRepository(CheckMusicBrainzBindingSQL(t, db))
 					_, position, owner, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
 					var epoch uuid.UUID
 					if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
@@ -81,6 +82,18 @@ func TestMusicBrainzRecordingMergeConcurrentEvidencePostgreSQL(t *testing.T) {
 							var query string
 							var args []any
 							switch evidence {
+							case "configuration ABA":
+								if _, err := writer.ExecContext(ctx, `UPDATE app_setting SET setting_value='switched' WHERE setting_name='musicbrainz_config_identity'`); err != nil {
+									return err
+								}
+								query = `UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`
+								args = []any{source.ConfigurationIdentity}
+							case "source ABA":
+								if _, err := writer.ExecContext(ctx, `UPDATE provider_source SET endpoint=endpoint||'/alternate' WHERE id=?`, source.ID); err != nil {
+									return err
+								}
+								query = `UPDATE provider_source SET endpoint=? WHERE id=?`
+								args = []any{source.Endpoint, source.ID}
 							case "generation":
 								query = `UPDATE provider_response_cache SET accepted_generation=accepted_generation+1 WHERE provider_source_id=? AND cache_key=?`
 								args = []any{source.ID, "recording-lookup:" + merge.TargetMBID}

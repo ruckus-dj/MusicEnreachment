@@ -55,7 +55,7 @@ func readPublicationReconciliationSnapshotTx(
 	if err != nil {
 		return nil, fmt.Errorf("read publication reconciliation provider delta: %w", err)
 	}
-	snapshot.CurrentDecision, err = evaluatePublicationReconciliationCurrentTx(ctx, tx, facts.ReleaseID, guard, false)
+	snapshot.CurrentDecision, err = evaluatePublicationReconciliationCurrentTx(ctx, tx, facts.ReleaseID, guard)
 	if err != nil {
 		decisionErr := fmt.Errorf("evaluate current publication reconciliation: %w", err)
 		// Incomplete or incompatible quality facts can block the fallback but

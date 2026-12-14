@@ -4,7 +4,6 @@ package persistence
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -68,8 +67,8 @@ func TestPublicationProjectionIgnoresSiblingRecordingAndArtistChanges(t *testing
 		t.Fatal(err)
 	}
 	defer func() { _ = blocker.Rollback() }()
-	if err := lockMusicBrainzGraphKeysMode(ctx, blocker, source.ProviderID, false, false,
-		[]string{publicationProjectionKey("recording", recording.String()), publicationProjectionKey("artist", artist.String())}); err != nil {
+	if _, err := blocker.ExecContext(ctx, `UPDATE provider_source_entity SET name='in flight'
+		WHERE provider_source_id=? AND provider_key IN (?,?)`, source.ID, recording.String(), artist.String()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := blocker.ExecContext(ctx, `SELECT id FROM provider_artist WHERE id=? FOR UPDATE`, artist); err != nil {
@@ -79,12 +78,12 @@ func TestPublicationProjectionIgnoresSiblingRecordingAndArtistChanges(t *testing
 	if err != nil || guarded.Digest != baseline.Digest {
 		t.Fatalf("guarded read after sibling change = %v, err=%v; want baseline digest %s", guarded, err, baseline.Digest)
 	}
-	if err := lockMusicBrainzGraphKeysMode(ctx, blocker, source.ProviderID, false, false,
-		[]string{publicationProjectionKey("recording", baseline.Position.RecordingProviderKey)}); err != nil {
+	if _, err := blocker.ExecContext(ctx, `UPDATE provider_source_entity SET name='new title'
+		WHERE provider_source_id=? AND provider_key=?`, source.ID, baseline.Position.RecordingProviderKey); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := read(true); !errors.Is(err, ErrPublicationProjectionBusy) {
-		t.Fatalf("read against locked selected recording = %v, want projection busy", err)
+	if observed, err := read(true); err != nil || observed.Digest != baseline.Digest {
+		t.Fatalf("read did not retain the last committed projection: %v", err)
 	}
 }
 

@@ -52,7 +52,7 @@ func readMandatoryArtistSearchRetryCandidate(ctx context.Context, tx bun.Tx, par
 func (repository *SetupManagerRepository) retryMandatoryArtistSearch(
 	ctx context.Context, tx bun.Tx, client RiverInserter, parentID, childID uuid.UUID,
 ) (*Operation, error) {
-	scope, err := lockMandatoryArtistSearchScope(ctx, tx, childID)
+	scope, err := observeMandatoryArtistSearchCapture(ctx, tx, childID)
 	if err != nil {
 		return nil, err
 	}
@@ -60,9 +60,9 @@ func (repository *SetupManagerRepository) retryMandatoryArtistSearch(
 		return nil, ErrMandatoryArtistSearchStale
 	}
 	child := scope.Operation
-	parent, err := repository.GetOperationForUpdate(ctx, tx, parentID)
-	if err != nil {
-		return nil, err
+	parent := new(Operation)
+	if err := tx.NewSelect().Model(parent).ColumnExpr("operation.*").Where("id=?", parentID).Scan(ctx); err != nil {
+		return nil, fmt.Errorf("observe failed matching parent: %w", err)
 	}
 	if child.State != "failed" || child.FinishedAt == nil || child.RiverJobID == nil ||
 		parent.State != "failed" || parent.FinishedAt == nil || parent.RiverJobID == nil {
@@ -107,8 +107,8 @@ func (repository *SetupManagerRepository) retryMandatoryArtistSearch(
 		provider_delivery_claimed_at=NULL, provider_execution_epoch=provider_execution_epoch+1,
 		mandatory_artist_search_attempts=0, mandatory_artist_search_retry_at=NULL,
 		mandatory_artist_search_last_charged_epoch=NULL, updated_at=clock_timestamp()
-		WHERE id=? AND state='failed' AND attempt=? AND river_job_id=? AND mandatory_artist_search`,
-		inserted.Job.ID, child.ID, child.Attempt, *child.RiverJobID).Exec(ctx)
+		`+mandatoryArtistSearchCASWhere+` AND finished_at=?`,
+		append(append([]any{inserted.Job.ID}, mandatoryArtistSearchCASArgs(child)...), child.FinishedAt)...).Exec(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("advance mandatory artist search attempt: %w", err)
 	}
@@ -119,8 +119,9 @@ func (repository *SetupManagerRepository) retryMandatoryArtistSearch(
 	// this child, and only a fresh accepted response may replace it.
 	result, err = tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome=NULL, settled_at=NULL,
 		parent_failure_at=NULL
-		WHERE parent_run_id=? AND request_id=? AND terminal_outcome='failed' AND parent_failure_at=?`,
-		parent.ID, child.ID, *parent.FinishedAt).Exec(ctx)
+		WHERE parent_run_id=? AND request_id=? AND terminal_outcome='failed' AND parent_failure_at=?
+		AND cache_key=? AND accepted_artist_response IS NOT DISTINCT FROM ?::jsonb`,
+		parent.ID, child.ID, *parent.FinishedAt, child.ProviderCacheKey, scope.Receipt).Exec(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("reopen mandatory artist search dependency: %w", err)
 	}
@@ -130,37 +131,50 @@ func (repository *SetupManagerRepository) retryMandatoryArtistSearch(
 
 	// Do not queue a matching job that can only rediscover a pending search.
 	// The exact child settlement is the sole producer of the next parent wake.
-	if _, err := tx.NewRaw(`UPDATE matching_run SET state='waiting_provider', execution_epoch=execution_epoch+1,
-		current_river_job_id=NULL, updated_at=clock_timestamp() WHERE id=?`, parent.ID).Exec(ctx); err != nil {
+	result, err = tx.NewRaw(`UPDATE matching_run SET state='waiting_provider', execution_epoch=execution_epoch+1,
+		current_river_job_id=NULL, updated_at=clock_timestamp() WHERE id=? AND state='failed'
+		AND current_river_job_id=? AND active_river_job_id IS NULL AND active_river_attempt IS NULL
+		AND active_execution_epoch IS NULL AND quiesced_at IS NULL`, parent.ID, parent.RiverJobID).Exec(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("park matching parent for mandatory artist search retry: %w", err)
 	}
+	if err := requireRowsAffected(result, 1, "park matching parent"); err != nil {
+		return nil, err
+	}
+	previous := *parent
 	parent.State, parent.Stage = "queued", matchingArtistSearchRetryWaitStage
 	parent.SafeError, parent.StartedAt, parent.FinishedAt = nil, nil, nil
 	parent.BytesCompleted, parent.BytesTotal = 0, nil
 	parent.Attempt++
 	parent.RiverJobID, parent.UpdatedAt = nil, scope.Now
-	if _, err := tx.NewUpdate().Model(parent).Column("state", "stage", "attempt", "river_job_id", "safe_error",
-		"started_at", "finished_at", "bytes_completed", "bytes_total", "updated_at").WherePK().Exec(ctx); err != nil {
+	result, err = tx.NewUpdate().Model(parent).Column("state", "stage", "attempt", "river_job_id", "safe_error",
+		"started_at", "finished_at", "bytes_completed", "bytes_total", "updated_at").WherePK().
+		Where("state='failed' AND attempt=? AND river_job_id=? AND finished_at=?", previous.Attempt, previous.RiverJobID, previous.FinishedAt).Exec(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("advance matching parent for mandatory artist search retry: %w", err)
 	}
-	return parent, nil
+	if err := requireRowsAffected(result, 1, "advance matching parent"); err != nil {
+		return nil, err
+	}
+	return parent, scope.confirm(ctx, tx)
 }
 
 // bindMandatoryArtistSearchRetryWake makes the already registered wake the
 // recoverable owner of the parked retry. Ordinary parent deliveries are
-// unchanged. The caller must hold the parent operation and run locks.
+// unchanged. The caller confirms the observed run revision after both writes.
 func bindMandatoryArtistSearchRetryWake(
 	ctx context.Context, tx bun.Tx, runID, parentID uuid.UUID, jobID int64,
 ) error {
-	_, err := tx.NewRaw(`WITH parent AS (
+	result, err := tx.NewRaw(`WITH parent AS (
 		UPDATE operation SET river_job_id=?,updated_at=clock_timestamp()
 		WHERE id=? AND state='queued' AND stage=? AND river_job_id IS NULL
 		RETURNING id
 	) UPDATE matching_run SET current_river_job_id=?,updated_at=clock_timestamp()
-		FROM parent WHERE matching_run.id=? AND matching_run.operation_id=parent.id`,
+		FROM parent WHERE matching_run.id=? AND matching_run.operation_id=parent.id
+		AND matching_run.current_river_job_id IS NULL AND matching_run.state='waiting_provider'`,
 		jobID, parentID, matchingArtistSearchRetryWaitStage, jobID, runID).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("assign matching parent mandatory artist search retry wake: %w", err)
 	}
-	return nil
+	return requireRowsAffected(result, 1, "bind retry wake to parked matching parent")
 }

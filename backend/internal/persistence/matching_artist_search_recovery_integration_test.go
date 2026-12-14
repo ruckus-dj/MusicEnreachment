@@ -18,6 +18,39 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
+func TestMandatoryArtistSearchStartupRejectsConcurrentEdgeSettlement(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	run.exec(t, `DELETE FROM river_job WHERE id=?`, run.fence.RiverJobID)
+	hook := &mandatoryBudgetWriteHook{db: run.db, fence: run.fence, match: "UPDATE OPERATION SET RIVER_JOB_ID=",
+		authority: `UPDATE matching_provider_dependency SET terminal_outcome='failed',settled_at=now()
+			WHERE request_id=? RETURNING parent_run_id::text`}
+	repo := persistence.NewSetupManagerRepository(run.db.WithQueryHook(hook))
+	err := repo.RecoverMandatoryMatchingProviderDeliveries(run.ctx, run.client)
+	if !errors.Is(err, persistence.ErrMandatoryArtistSearchStale) || hook.hits != 1 || hook.err != nil {
+		t.Fatalf("recovery=%v hits=%d writer=%v", err, hook.hits, hook.err)
+	}
+	assertMandatoryArtistSearchRecovery(t, run, "running", "failed", 0, 0)
+}
+
+func TestMandatoryArtistSearchParentChangeRollsBackWake(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	hook := &mandatoryBudgetWriteHook{db: run.db, fence: run.fence, match: "UPDATE MATCHING_PROVIDER_DEPENDENCY SET TERMINAL_OUTCOME=",
+		authority: `UPDATE operation SET attempt=attempt+1 WHERE id=(
+			SELECT parent_run_id FROM matching_provider_dependency WHERE request_id=?) RETURNING id::text`}
+	repo := persistence.NewSetupManagerRepository(run.db.WithQueryHook(hook))
+	changed, err := repo.FailMandatoryArtistSearchDelivery(run.ctx, run.fence, run.client, deliverydiagnostic.Outcome{}, func(op *persistence.Operation) error {
+		message, now := "The required artist search failed.", time.Now().UTC()
+		op.State, op.Stage, op.SafeError, op.FinishedAt = "failed", "provider_fetch_failed", &message, &now
+		return nil
+	})
+	if changed || err == nil || hook.hits != 1 || hook.err != nil {
+		t.Fatalf("changed=%t err=%v hits=%d writer=%v", changed, err, hook.hits, hook.err)
+	}
+	assertMandatoryArtistSearchRecovery(t, run, "running", "", 0, 1)
+}
+
 func TestMandatoryArtistSearchStartupReplacesOnlyMissingDeliveryPostgreSQL(t *testing.T) {
 	t.Parallel()
 	run := prepareMandatoryArtistSearchBudget(t)

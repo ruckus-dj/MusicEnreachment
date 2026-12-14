@@ -11,60 +11,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
-
-func TestSourceAnalysisArtifactVersionMigrationWithPostgreSQL(t *testing.T) {
-	t.Parallel()
-	database := testpostgres.Open(t)
-	ctx := t.Context()
-	applyMigrationsThrough(t, database, operationDeliveryDiagnosticMigration)
-	workID, operationID, jobID := insertArtifactOwnershipFixture(t, ctx, database)
-	artifactID := insertSourceAnalysisArtifact(t, ctx, database, workID, operationID, 1, jobID, "album/track.flac")
-	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_artifact SET file_witness='{"legacy":true}' WHERE id=?`, artifactID); err != nil {
-		t.Fatal(err)
-	}
-
-	applyMigrationsThrough(t, database, sourceAnalysisArtifactVersionMigration)
-	var unversioned bool
-	if err := database.NewRaw(`SELECT staged_size_bytes IS NULL AND staged_mtime IS NULL
-		FROM source_analysis_artifact WHERE id=?`, artifactID).Scan(ctx, &unversioned); err != nil || !unversioned {
-		t.Fatalf("legacy artifact must have no staged version: unversioned=%t err=%v", unversioned, err)
-	}
-	var oldColumn bool
-	if err := database.NewRaw(`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public'
-		AND table_name='source_analysis_artifact' AND column_name='file_witness')`).Scan(ctx, &oldColumn); err != nil || oldColumn {
-		t.Fatalf("old file witness column must be gone: present=%t err=%v", oldColumn, err)
-	}
-
-	for _, tt := range []struct {
-		name        string
-		assignments string
-	}{
-		{name: "size only", assignments: "staged_size_bytes=12"},
-		{name: "mtime only", assignments: "staged_mtime=now()"},
-		{name: "wrong size", assignments: "staged_size_bytes=11, staged_mtime=now()"},
-		{name: "not yet ready", assignments: "state='acquiring', staged_size_bytes=12, staged_mtime=now()"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := database.ExecContext(ctx, `UPDATE source_analysis_artifact SET `+tt.assignments+` WHERE id=?`, artifactID)
-			requireArtifactConstraintCode(t, err, "23514", "source_analysis_artifact_staged_version_check")
-		})
-	}
-	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_artifact SET staged_size_bytes=12, staged_mtime=now() WHERE id=?`, artifactID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := migrations.RollbackLastGroup(ctx, database); err == nil {
-		t.Fatal("rollback discarded a retained staged version")
-	}
-	var count int
-	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_artifact WHERE id=? AND staged_size_bytes=12 AND staged_mtime IS NOT NULL`,
-		artifactID).Scan(ctx, &count); err != nil || count != 1 {
-		t.Fatalf("version was not preserved after rollback refusal: count=%d err=%v", count, err)
-	}
-}
 
 func TestSourceAnalysisArtifactOwnershipConstraintsWithPostgreSQL(t *testing.T) {
 	t.Parallel()

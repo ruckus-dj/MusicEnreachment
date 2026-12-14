@@ -104,7 +104,8 @@ func (g *musicBrainzGraphCapture) observe(ctx context.Context, tx bun.Tx, kind s
 		ProviderKey string
 		Revision    int64
 	}
-	query, owner := g.revisionSQL(`SELECT provider_key,revision FROM $table
+	query, owner := g.revisionSQL(`SELECT provider_key,
+		CASE WHEN last_writer=pg_current_xact_id_if_assigned() THEN base_revision ELSE revision END AS revision FROM $table
 		WHERE $owner=? AND entity_kind=? AND provider_key IN (?)`)
 	if err := tx.NewRaw(query, owner, kind, bun.List(missing)).Scan(ctx, &rows); err != nil {
 		return fmt.Errorf("observe MusicBrainz graph: %w", err)

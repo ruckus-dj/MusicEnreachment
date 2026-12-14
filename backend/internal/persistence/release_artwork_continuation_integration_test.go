@@ -3,6 +3,7 @@
 package persistence
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -108,6 +109,21 @@ func TestReleaseArtworkContinuationRecoveryPostgreSQL(t *testing.T) {
 				}
 			}
 			if tt.admission {
+				hook := &discographyCASRaceHook{target: "DELETE FROM LIBRARY_ARTWORK_DELIVERY D WHERE"}
+				hook.change = func(ctx context.Context) error {
+					_, err := f.db.ExecContext(ctx, `UPDATE library_artwork_delivery SET renew_on_failure=NOT renew_on_failure WHERE river_job_id=?`, first.JobID)
+					return err
+				}
+				racing := NewLibraryRepository(f.db.WithQueryHook(hook))
+				err := racing.EnqueueReleaseArtwork(ctx, f.client, LibraryEditionArtworkArgs{ReleaseMBID: f.mbid}, ReleaseArtworkInsertOpts(2))
+				if !errors.Is(err, errMusicBrainzMergeStale) || hook.err != nil || !hook.fired {
+					t.Fatalf("changed predecessor: admission=%v writer=%v fired=%t", err, hook.err, hook.fired)
+				}
+				var retained bool
+				if err := f.db.NewRaw(`SELECT count(*)=1 AND bool_and(river_job_id=?) FROM library_artwork_delivery
+					WHERE job_args->>'release_mbid'=?`, first.JobID, f.mbid).Scan(ctx, &retained); err != nil || !retained {
+					t.Fatalf("predecessor lost on rollback: %t %v", retained, err)
+				}
 				if err := f.repo.EnqueueReleaseArtwork(ctx, f.client, LibraryEditionArtworkArgs{ReleaseMBID: f.mbid}, ReleaseArtworkInsertOpts(2)); err != nil {
 					t.Fatal(err)
 				}

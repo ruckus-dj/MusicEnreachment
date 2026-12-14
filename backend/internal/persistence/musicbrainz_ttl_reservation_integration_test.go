@@ -93,7 +93,9 @@ func TestMusicBrainzReservationConcurrentAcceptancePostgreSQL(t *testing.T) {
 					},
 				}
 				err := NewProviderCacheRepository(db.WithQueryHook(&hook)).ApplySuccessfulResponse(ctx, response)
-				if hook.run != nil || err == nil || !strings.Contains(err.Error(), "reservation is stale") {
+				// The conflicting write aborts the first snapshot; the retry
+				// rejects the ticket before attempting another acceptance.
+				if hook.run != nil || err == nil || !strings.Contains(err.Error(), "refresh generation is stale") {
 					t.Fatalf("superseded response accepted: %v", err)
 				}
 			}

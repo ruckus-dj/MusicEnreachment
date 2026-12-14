@@ -9,15 +9,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestMusicBrainzGraphRevisionSparseUpgradeAndWriters(t *testing.T) {
+func TestMusicBrainzGraphRevisionWriters(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, providerLayoutRevisionMigration)
 
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -61,12 +59,7 @@ func TestMusicBrainzGraphRevisionSparseUpgradeAndWriters(t *testing.T) {
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'artist'),(?,?,?,'other')`,
 		artistID, provider, artist.ProviderKey, otherArtistID, provider, otherArtist.ProviderKey)
 	exec(`INSERT INTO local_artist(id,name) VALUES (?,'local'),(?,'other')`, owner, otherOwner)
-
-	applyMigrationsThrough(t, db, musicBrainzGraphRevisionMigration)
 	before := read()
-	if len(before) != 0 {
-		t.Fatalf("migration backfilled graph guards: %+v", before)
-	}
 	assertChanged := func(keys ...graphKey) {
 		t.Helper()
 		after := read()
@@ -145,16 +138,6 @@ func TestMusicBrainzGraphRevisionSparseUpgradeAndWriters(t *testing.T) {
 	exec(`DELETE FROM provider_release`)
 	assertChanged(release)
 
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationGroup(t, group, []string{musicBrainzGraphRevisionMigration}, "rolled back")
-	exec(`UPDATE provider_artist SET provider_key=? WHERE id=?`, uuid.NewString(), artistID)
-	applyMigrationsThrough(t, db, musicBrainzGraphRevisionMigration)
-	if rows := read(); len(rows) != 0 {
-		t.Fatalf("reapply backfilled graph guards: %+v", rows)
-	}
 }
 
 func TestMusicBrainzGraphRevisionConcurrentWriter(t *testing.T) {
@@ -167,8 +150,7 @@ func TestMusicBrainzGraphRevisionConcurrentWriter(t *testing.T) {
 		{name: "existing guard", existing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := testpostgres.Open(t)
-			applyMigrationsThrough(t, db, musicBrainzGraphRevisionMigration)
+			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			provider, source, retired := uuid.New(), uuid.New(), uuid.NewString()

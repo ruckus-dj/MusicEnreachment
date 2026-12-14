@@ -8,26 +8,24 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestOperationDiagnosticRevisionUpgradeAndRollback(t *testing.T) {
+func TestOperationDiagnosticRevisionConstraints(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, providerDeliveryResultMigration)
 
 	const insertOperation = `INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
 		VALUES (?,'matching_apply_v1','succeeded','succeeded','{}',now())`
 	existingID, newID := uuid.New(), uuid.New()
 	if _, err := db.ExecContext(ctx, insertOperation, existingID); err != nil {
-		t.Fatalf("insert operation before upgrade: %v", err)
+		t.Fatalf("insert operation in fixture: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO operation_delivery_diagnostic
 		(operation_id,operation_attempt,river_job_id,river_attempt,river_attempted_at,business_failed,terminal_failure,facts)
 		VALUES (?,1,7,2,now(),false,true,'{"reference":"d1_00000000000000000000000000000001"}')`, existingID); err != nil {
-		t.Fatalf("insert diagnostic before upgrade: %v", err)
+		t.Fatalf("insert diagnostic in fixture: %v", err)
 	}
 	readDiagnostic := func() string {
 		t.Helper()
@@ -40,10 +38,8 @@ func TestOperationDiagnosticRevisionUpgradeAndRollback(t *testing.T) {
 		return value
 	}
 	originalDiagnostic := readDiagnostic()
-
-	applyMigrationsThrough(t, db, operationDiagnosticRevisionMigration)
 	if _, err := db.ExecContext(ctx, insertOperation, newID); err != nil {
-		t.Fatalf("insert operation after upgrade: %v", err)
+		t.Fatalf("insert operation in fixture: %v", err)
 	}
 	assertRevision := func(id uuid.UUID, want int64) {
 		t.Helper()
@@ -56,7 +52,7 @@ func TestOperationDiagnosticRevisionUpgradeAndRollback(t *testing.T) {
 	assertRevision(existingID, 0)
 	assertRevision(newID, 0)
 	if got := readDiagnostic(); got != originalDiagnostic {
-		t.Fatalf("diagnostic changed on upgrade: got %s, want %s", got, originalDiagnostic)
+		t.Fatalf("diagnostic changed during insertion: got %s, want %s", got, originalDiagnostic)
 	}
 
 	const updateRevision = `UPDATE operation SET delivery_diagnostic_revision=? WHERE id=?`
@@ -83,15 +79,4 @@ func TestOperationDiagnosticRevisionUpgradeAndRollback(t *testing.T) {
 	}
 	assertRevision(existingID, positiveRevision)
 
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatalf("roll back nonzero diagnostic revision: %v", err)
-	}
-	assertMigrationGroup(t, group, []string{operationDiagnosticRevisionMigration}, "rolled back")
-	if columnExists(t, db, "operation", "delivery_diagnostic_revision") {
-		t.Fatal("diagnostic revision column remains after rollback")
-	}
-	if got := readDiagnostic(); got != originalDiagnostic {
-		t.Fatalf("diagnostic changed on rollback: got %s, want %s", got, originalDiagnostic)
-	}
 }

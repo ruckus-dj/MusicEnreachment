@@ -150,16 +150,14 @@ func TestProviderDeliveryOptimisticConcurrentRelease(t *testing.T) {
 				stale := &deliveryOptimisticHook{reserve: func() {
 					writer, cancel := context.WithTimeout(ctx, 3*time.Second)
 					defer cancel()
-					// Exercise the reservation write without BeginRefresh's
-					// separate graph guard serializing the race first.
-					if _, err := f.db.ExecContext(writer, `UPDATE provider_response_cache
-						SET generation=generation+1,fetch_order=nextval('provider_fetch_order_seq')
-						WHERE provider_source_id=? AND cache_key=?`, sourceID, key); err != nil {
+					if _, err := persistence.NewProviderCacheRepository(f.db).BeginRefresh(writer, sourceID, key, identity); err != nil {
 						t.Fatalf("supersede replay: %v", err)
 					}
 				}}
 				err = persistence.NewProviderCacheRepository(f.db.WithQueryHook(stale)).ApplySuccessfulResponse(ctx, response)
-				if err == nil || stale.reads != 1 {
+				// The conflicting cache UPDATE aborts the repeatable-read
+				// snapshot. Exactly one DB retry sees the newer reservation.
+				if err == nil || !strings.Contains(err.Error(), "refresh generation is stale") || stale.reads != 2 {
 					t.Fatalf("superseded replay: reads=%d err=%v", stale.reads, err)
 				}
 				var replays int

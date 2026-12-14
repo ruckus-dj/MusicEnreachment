@@ -38,7 +38,7 @@ func (repository *ProviderCacheRepository) ClaimMandatoryArtistSearchDelivery(ct
 	var fence ProviderDeliveryFence
 	var source ProviderSource
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := observeMandatoryArtistSearchScope(ctx, tx, id)
+		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, id)
 		if err != nil {
 			return err
 		}
@@ -79,7 +79,7 @@ func (repository *ProviderCacheRepository) ClaimMandatoryArtistSearchDelivery(ct
 		}
 		fence = ProviderDeliveryFence{OperationID: id, Attempt: attempt, RiverJobID: jobID, ExecutionEpoch: epoch}
 		source = scope.Source
-		return nil
+		return scope.confirm(ctx, tx)
 	})
 	return fence, source, err
 }
@@ -88,9 +88,9 @@ func (repository *ProviderCacheRepository) ClaimMandatoryArtistSearchDelivery(ct
 // An owned operation that has lost its matching authority returns a stale error.
 func (repository *ProviderCacheRepository) ReadMandatoryArtistSearchBudget(ctx context.Context, fence ProviderDeliveryFence) (*MandatoryArtistSearchBudget, error) {
 	var budget *MandatoryArtistSearchBudget
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		budget, err = lockMandatoryArtistSearchBudget(ctx, tx, fence)
+		budget, err = readMandatoryArtistSearchBudget(ctx, tx, fence)
 		return err
 	})
 	if err != nil {
@@ -104,7 +104,7 @@ func (repository *ProviderCacheRepository) ReadMandatoryArtistSearchBudget(ctx c
 func (repository *ProviderCacheRepository) ReserveMandatoryArtistSearchAttempt(ctx context.Context, fence ProviderDeliveryFence) (int, error) {
 	var attempts int
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := observeMandatoryArtistSearchScope(ctx, tx, fence.OperationID)
+		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
 		if err != nil {
 			return err
 		}
@@ -143,7 +143,7 @@ func (repository *ProviderCacheRepository) ReserveMandatoryArtistSearchAttempt(c
 		if !live {
 			return ErrMandatoryArtistSearchExpired
 		}
-		return nil
+		return scope.confirm(ctx, tx)
 	})
 	if err != nil {
 		return 0, err
@@ -163,7 +163,7 @@ func (repository *ProviderCacheRepository) DeferMandatoryArtistSearch(ctx contex
 	}
 	var released bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := observeMandatoryArtistSearchScope(ctx, tx, fence.OperationID)
+		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
 		if err != nil || scope == nil {
 			return err
 		}
@@ -199,7 +199,7 @@ func (repository *ProviderCacheRepository) DeferMandatoryArtistSearch(ctx contex
 			return ErrMandatoryArtistSearchExpired
 		}
 		released = true
-		return nil
+		return scope.confirm(ctx, tx)
 	})
 	return released && err == nil, err
 }
@@ -208,11 +208,11 @@ func validMandatoryArtistSearchFence(fence ProviderDeliveryFence) bool {
 	return fence.OperationID != uuid.Nil && fence.Attempt > 0 && fence.RiverJobID > 0 && fence.ExecutionEpoch > 0
 }
 
-func lockMandatoryArtistSearchBudget(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence) (*MandatoryArtistSearchBudget, error) {
+func readMandatoryArtistSearchBudget(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence) (*MandatoryArtistSearchBudget, error) {
 	if !validMandatoryArtistSearchFence(fence) {
 		return nil, ErrMandatoryArtistSearchStale
 	}
-	scope, err := lockMandatoryArtistSearchScope(ctx, tx, fence.OperationID)
+	scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
 	if err != nil || scope == nil {
 		return nil, err
 	}
@@ -226,21 +226,38 @@ func lockMandatoryArtistSearchBudget(ctx context.Context, tx bun.Tx, fence Provi
 }
 
 type mandatoryArtistSearchScope struct {
-	Operation   *Operation
-	RunID       uuid.UUID
-	ParentID    uuid.UUID
-	RunState    string
-	ParentState string
-	Source      ProviderSource
-	Outcome     sql.NullString
-	Receipt     sql.NullString
-	Now         time.Time
+	Revision      int64
+	Operation     *Operation
+	RunID         uuid.UUID
+	ParentID      uuid.UUID
+	RunState      string
+	ParentState   string
+	ParentAttempt int
+	ParentStage   string
+	Source        ProviderSource
+	Outcome       sql.NullString
+	Receipt       sql.NullString
+	Now           time.Time
 }
 
-// Only these delivery writes may defer taking the child lock until UPDATE.
-// The observed input is also the input validated against the locked authority.
-const mandatoryArtistSearchCASWhere = `
-	WHERE id=? AND mandatory_artist_search AND kind=? AND state=? AND stage=?
+// Compare the authority before our first write, even if a provisional edge
+// or wake has already advanced the revision in this transaction.
+func (scope *mandatoryArtistSearchScope) confirm(ctx context.Context, tx bun.Tx) error {
+	result, err := tx.ExecContext(ctx, `UPDATE artist_search_revision
+		SET revision=revision+1, last_writer=pg_current_xact_id(), base_revision=?
+		WHERE run_id=? AND CASE WHEN last_writer=pg_current_xact_id()
+			THEN base_revision ELSE revision END=?`, scope.Revision, scope.RunID, scope.Revision)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(ErrMandatoryArtistSearchStale, err)
+	}
+	return nil
+}
+
+const mandatoryArtistSearchCASWhere = ` WHERE ` + mandatoryArtistSearchCAS
+const mandatoryArtistSearchCAS = `id=? AND mandatory_artist_search AND kind=? AND state=? AND stage=?
 		AND input_snapshot=?::jsonb AND provider_source_id=? AND provider_configuration_identity=? AND provider_cache_key=?
 		AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
 		AND provider_delivery_claimed_at IS NOT DISTINCT FROM ?
@@ -309,10 +326,10 @@ func (scope *mandatoryArtistSearchScope) validateReservation(fence ProviderDeliv
 }
 
 // A lost CAS is classified in a new statement: the original observation can
-// predate a concurrent child writer. The outer authority and edge remain locked.
+// predate a concurrent child writer.
 func (scope *mandatoryArtistSearchScope) refreshChild(ctx context.Context, tx bun.Tx) error {
 	before := scope.Operation
-	child, err := readMandatoryArtistSearchChild(ctx, tx, before.ID, false)
+	child, err := readMandatoryArtistSearchChild(ctx, tx, before.ID)
 	if err != nil {
 		return err
 	}
@@ -339,26 +356,9 @@ func (scope *mandatoryArtistSearchScope) parentActive() bool {
 		(scope.RunState == "queued" || scope.RunState == "running" || scope.RunState == "waiting_provider")
 }
 
-// lockMandatoryArtistSearchScope retains the child lock for callers that don't
-// CAS against the observation. Call it before taking other row locks.
-func lockMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (*mandatoryArtistSearchScope, error) {
-	return readMandatoryArtistSearchScope(ctx, tx, operationID, true, true)
-}
-
-func observeMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (*mandatoryArtistSearchScope, error) {
-	return readMandatoryArtistSearchScope(ctx, tx, operationID, false, true)
-}
-
-func observeMandatoryArtistSearchCapture(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (*mandatoryArtistSearchScope, error) {
-	return readMandatoryArtistSearchScope(ctx, tx, operationID, false, false)
-}
-
-func readMandatoryArtistSearchChild(ctx context.Context, tx bun.Tx, operationID uuid.UUID, lockChild bool) (*Operation, error) {
+func readMandatoryArtistSearchChild(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (*Operation, error) {
 	child := new(Operation)
 	query := tx.NewSelect().Model(child).ColumnExpr("operation.*").Where("id=?", operationID)
-	if lockChild {
-		query.For("UPDATE")
-	}
 	if err := query.Scan(ctx); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMandatoryArtistSearchStale
 	} else if err != nil {
@@ -367,13 +367,8 @@ func readMandatoryArtistSearchChild(ctx context.Context, tx bun.Tx, operationID 
 	return child, nil
 }
 
-// Acquire output admission, source/target groups and generations, provider
-// configuration, operations, run and edge in that order. CAS callers skip the
-// child row lock here; discovery capture also skips the edge lock. The outer
-// locks remain held until the transaction completes.
 // nil, nil means unrelated; a marked child never falls through as unrelated.
-// The caller checks its own delivery identity and expected child/edge state.
-func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID uuid.UUID, lockChild, lockDependency bool) (*mandatoryArtistSearchScope, error) {
+func observeMandatoryArtistSearchCapture(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (*mandatoryArtistSearchScope, error) {
 	var mandatory bool
 	if err := tx.NewRaw(`SELECT mandatory_artist_search FROM operation WHERE id=?`, operationID).Scan(ctx, &mandatory); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMandatoryArtistSearchStale
@@ -385,31 +380,28 @@ func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID 
 	}
 	var owners []uuid.UUID
 	if err := tx.NewRaw(`SELECT run_id FROM matching_acquisition
-		WHERE intent->'initial_provider_inputs'->0->>'operation_id'=?`, operationID.String()).Scan(ctx, &owners); err != nil {
+		WHERE intent_version=2 AND intent->'initial_provider_inputs'->0->>'kind'='provider_artist_search'
+		AND intent->'initial_provider_inputs'->0->>'operation_id'=?`, operationID.String()).Scan(ctx, &owners); err != nil {
 		return nil, fmt.Errorf("find mandatory artist search owner: %w", err)
 	}
 	if len(owners) != 1 {
 		return nil, ErrMandatoryArtistSearchStale
 	}
 	scope := &mandatoryArtistSearchScope{RunID: owners[0]}
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+	if err := tx.NewRaw(`SELECT revision FROM artist_search_revision WHERE run_id=?`, scope.RunID).Scan(ctx, &scope.Revision); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrMandatoryArtistSearchStale
+	} else if err != nil {
 		return nil, err
 	}
-	if err := lockMatchingRunSources(ctx, tx, scope.RunID); err != nil {
-		if errors.Is(err, ErrMatchingTargetNeedsRefresh) {
-			return nil, ErrMandatoryArtistSearchStale
-		}
-		return nil, err
-	}
-	source, err := readCurrentArtistSource(ctx, tx, true)
+	source, err := readCurrentArtistSource(ctx, tx, false)
 	if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
 		return nil, ErrMandatoryArtistSearchStale
 	}
 	if err != nil {
-		return nil, fmt.Errorf("lock mandatory artist search source: %w", err)
+		return nil, fmt.Errorf("read mandatory artist search source: %w", err)
 	}
 	scope.Source = source
-	child, err := readMandatoryArtistSearchChild(ctx, tx, operationID, lockChild)
+	child, err := readMandatoryArtistSearchChild(ctx, tx, operationID)
 	if err != nil {
 		return nil, err
 	}
@@ -435,10 +427,10 @@ func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID 
 	} else if err != nil {
 		return nil, fmt.Errorf("find mandatory artist search parent: %w", err)
 	}
-	if err := tx.NewRaw(`SELECT state FROM operation WHERE id=? AND kind='matching_evaluation_v1' FOR UPDATE`, scope.ParentID).Scan(ctx, &scope.ParentState); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.NewRaw(`SELECT state, attempt, stage FROM operation WHERE id=? AND kind='matching_evaluation_v1'`, scope.ParentID).Scan(ctx, &scope.ParentState, &scope.ParentAttempt, &scope.ParentStage); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMandatoryArtistSearchStale
 	} else if err != nil {
-		return nil, fmt.Errorf("lock mandatory artist search parent: %w", err)
+		return nil, fmt.Errorf("read mandatory artist search parent: %w", err)
 	}
 	var version int
 	err = tx.NewRaw(`SELECT run.fence_version, run.state
@@ -455,8 +447,7 @@ func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID 
 				'operation_id',?::text,'kind',?::text,'cache_key',?::text,'input',?::jsonb))
 			AND EXISTS (SELECT 1 FROM matching_acquisition_phase phase
 				WHERE phase.run_id=run.id AND phase.revision=0 AND phase.phase='admitted'
-					AND phase.output->>'canonical_mode'='canonical_artist_v1')
-		FOR UPDATE OF run, acquisition`,
+					AND phase.output->>'canonical_mode'='canonical_artist_v1')`,
 		scope.RunID, scope.ParentID, source.ID, source.ConfigurationIdentity,
 		string(child.InputSnapshot), string(child.InputSnapshot), child.ID.String(), child.Kind,
 		*child.ProviderCacheKey, string(child.InputSnapshot)).Scan(ctx, &version, &scope.RunState)
@@ -464,10 +455,10 @@ func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID 
 		return nil, ErrMandatoryArtistSearchStale
 	}
 	if err != nil {
-		return nil, fmt.Errorf("lock frozen mandatory artist search authority: %w", err)
+		return nil, fmt.Errorf("read frozen mandatory artist search authority: %w", err)
 	}
 	if version == 2 {
-		if err := validateMatchingRunFenceCurrentTarget(ctx, tx, scope.RunID); err != nil {
+		if err := checkMatchingRunFence(ctx, tx, scope.RunID, 2, false, false, true, nil, false); err != nil {
 			if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
 				return nil, ErrMandatoryArtistSearchStale
 			}
@@ -496,9 +487,6 @@ func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID 
 	}
 	query := `SELECT terminal_outcome, accepted_artist_response::text FROM matching_provider_dependency
 		WHERE parent_run_id=? AND request_id=? AND cache_key=?`
-	if lockDependency {
-		query += ` FOR UPDATE`
-	}
 	if err := tx.NewRaw(query,
 		scope.RunID, child.ID, *child.ProviderCacheKey).Scan(ctx, &scope.Outcome, &scope.Receipt); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMandatoryArtistSearchStale

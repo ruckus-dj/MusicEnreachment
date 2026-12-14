@@ -79,7 +79,8 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+		evidence := musicBrainzGraphCapture{sourceID: source.ID}
+		if err := evidence.observe(ctx, tx, input.Kind, input.OldMBID, input.TargetMBID); err != nil {
 			return err
 		}
 		var valid bool
@@ -94,25 +95,6 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		if !valid {
 			return fmt.Errorf("source configuration changed: %w", errMusicBrainzMergeStale)
-		}
-		var locked uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM provider_source WHERE id=? FOR SHARE NOWAIT`, source.ID).Scan(ctx, &locked); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("source removed: %w", errMusicBrainzMergeStale)
-			}
-			return err
-		}
-		// Recheck source identity after protecting the source row. The exact
-		// old and target graph keys below protect direct issue/cache writes.
-		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_source WHERE id=? AND provider_id=? AND namespace=? AND endpoint=? AND configuration_identity=?)`,
-			source.ID, source.ProviderID, source.Namespace, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &valid); err != nil {
-			return err
-		}
-		if !valid {
-			return fmt.Errorf("source configuration changed: %w", errMusicBrainzMergeStale)
-		}
-		if err := lockMusicBrainzBindingScope(ctx, tx, source.ProviderID, input.Kind, input.OldMBID, input.TargetMBID); err != nil {
-			return err
 		}
 		var existing, existingIdentity string
 		var existingSource uuid.UUID
@@ -136,10 +118,6 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		graph := musicBrainzGraphCapture{providerID: source.ProviderID}
 		if err := graph.observe(ctx, tx, input.Kind, input.OldMBID, input.TargetMBID); err != nil {
-			return err
-		}
-		evidence := musicBrainzGraphCapture{sourceID: source.ID}
-		if err := evidence.observe(ctx, tx, input.Kind, input.OldMBID, input.TargetMBID); err != nil {
 			return err
 		}
 		var witness bool
@@ -348,18 +326,13 @@ func readMusicBrainzMergePredecessors(ctx context.Context, tx bun.Tx, merge musi
 		merge.ProviderID, merge.Kind, merge.OldMBID, merge.TargetMBID).Scan(ctx, &inbound); err != nil {
 		return nil, fmt.Errorf("read inbound MusicBrainz aliases: %w", err)
 	}
-	keys := make([]string, 0, len(inbound))
 	identities := make([]string, 0, len(inbound))
 	var predecessors []string
 	for _, alias := range inbound {
-		keys = append(keys, musicBrainzGraphKey(merge.Kind, alias.OldMBID))
 		identities = append(identities, alias.OldMBID)
 		if alias.TargetMBID == merge.OldMBID {
 			predecessors = append(predecessors, alias.OldMBID)
 		}
-	}
-	if err := lockMusicBrainzGraphKeysMode(ctx, tx, merge.ProviderID, false, true, keys); err != nil {
-		return nil, err
 	}
 	if merge.Graph != nil {
 		if err := merge.Graph.observe(ctx, tx, merge.Kind, identities...); err != nil {

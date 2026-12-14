@@ -3,6 +3,585 @@
 SET LOCAL check_function_bodies = false;
 
 --
+-- Name: advance_catalog_edge_revision(text, uuid, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_catalog_edge_revision(scope text, owner_id uuid, observed bigint) RETURNS void
+    LANGUAGE plpgsql
+    AS $_$
+DECLARE
+    affected integer;
+    current_xid xid8 := pg_current_xact_id();
+BEGIN
+    -- Other trigger calls in this transaction may have provisioned or already
+    -- advanced this guard. Do not adopt a newer value written by anyone else.
+    UPDATE public.catalog_edge_revision AS r
+    SET revision = nextval('public.catalog_edge_revision_seq'),
+        base_revision = CASE WHEN r.last_writer = current_xid THEN r.base_revision ELSE r.revision END,
+        last_writer = current_xid
+    WHERE r.scope = $1 AND r.owner_id = $2
+        AND (r.revision = observed OR r.last_writer = current_xid);
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> 1 THEN
+        RAISE EXCEPTION 'catalog edge revision for %/% is missing or stale', scope, owner_id
+            USING ERRCODE = '40001';
+    END IF;
+END;
+$_$;
+
+
+--
+-- Name: advance_catalog_edge_revisions(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_catalog_edge_revisions() RETURNS trigger
+    LANGUAGE plpgsql STABLE
+    AS $$
+DECLARE
+    key_scope text;
+    reverse_scope text;
+    old_owner uuid;
+    new_owner uuid;
+    old_reverse uuid;
+    new_reverse uuid;
+    guard record;
+BEGIN
+    CASE TG_TABLE_NAME
+        WHEN 'release_track' THEN
+            key_scope := 'edition';
+            reverse_scope := 'recording_positions';
+            IF TG_OP = 'UPDATE' THEN
+                IF (OLD.release_id, OLD.track_id) IS DISTINCT FROM (NEW.release_id, NEW.track_id) THEN
+                    old_owner := OLD.release_id;
+                    new_owner := NEW.release_id;
+                END IF;
+                IF OLD.recording_id IS DISTINCT FROM NEW.recording_id THEN
+                    old_reverse := OLD.recording_id;
+                    new_reverse := NEW.recording_id;
+                END IF;
+            ELSIF TG_OP = 'INSERT' THEN
+                new_owner := NEW.release_id;
+                new_reverse := NEW.recording_id;
+            ELSE
+                old_owner := OLD.release_id;
+                old_reverse := OLD.recording_id;
+            END IF;
+        WHEN 'provider_local_recording' THEN
+            key_scope := 'recording_binding';
+            reverse_scope := 'provider_recording';
+            IF TG_OP <> 'INSERT' THEN
+                old_owner := OLD.local_recording_id;
+                old_reverse := OLD.provider_recording_id;
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                new_owner := NEW.local_recording_id;
+                new_reverse := NEW.provider_recording_id;
+            END IF;
+        WHEN 'provider_local_release' THEN
+            key_scope := 'provider_release';
+            IF TG_OP <> 'INSERT' THEN old_owner := OLD.provider_release_id; END IF;
+            IF TG_OP <> 'DELETE' THEN new_owner := NEW.provider_release_id; END IF;
+        WHEN 'provider_local_track' THEN
+            key_scope := 'provider_track';
+            reverse_scope := 'track_binding';
+            IF TG_OP <> 'INSERT' THEN
+                old_owner := OLD.provider_track_id;
+                old_reverse := OLD.local_track_id;
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                new_owner := NEW.provider_track_id;
+                new_reverse := NEW.local_track_id;
+            END IF;
+        WHEN 'provider_release_track' THEN
+            key_scope := 'provider_track';
+            new_owner := NEW.id;
+    END CASE;
+
+    FOR guard IN
+        SELECT keys.scope, keys.owner_id, r.revision
+        FROM (
+            SELECT DISTINCT scope, owner_id
+            FROM (VALUES (key_scope, old_owner), (key_scope, new_owner),
+                         (reverse_scope, old_reverse), (reverse_scope, new_reverse)) AS candidates(scope, owner_id)
+            WHERE owner_id IS NOT NULL
+        ) keys
+        LEFT JOIN public.catalog_edge_revision r USING (scope, owner_id)
+        ORDER BY keys.scope, keys.owner_id
+    LOOP
+        PERFORM public.advance_catalog_edge_revision(guard.scope, guard.owner_id, guard.revision);
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: advance_manual_track_revision(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_manual_track_revision() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    before_id uuid;
+    after_id uuid;
+BEGIN
+    IF TG_TABLE_NAME = 'local_track' THEN
+        INSERT INTO public.manual_track_revision(track_id) VALUES (NEW.id);
+        RETURN NULL;
+    END IF;
+    IF TG_OP='UPDATE' AND NEW IS NOT DISTINCT FROM OLD THEN RETURN NULL; END IF;
+    IF TG_TABLE_NAME IN ('track_source','release_track') THEN
+        IF TG_OP <> 'INSERT' THEN before_id := OLD.track_id; END IF;
+        IF TG_OP <> 'DELETE' THEN after_id := NEW.track_id; END IF;
+    ELSE
+        IF TG_OP <> 'INSERT' THEN
+            SELECT track_id INTO before_id FROM public.release_track WHERE id=OLD.position_id;
+        END IF;
+        IF TG_OP <> 'DELETE' THEN
+            SELECT track_id INTO after_id FROM public.release_track WHERE id=NEW.position_id;
+        END IF;
+    END IF;
+    UPDATE public.manual_track_revision SET revision=revision+1 WHERE track_id IN (before_id,after_id);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: advance_musicbrainz_evidence_revision(uuid, text, text, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_musicbrainz_evidence_revision(provider_source_id uuid, entity_kind text, provider_key text, observed bigint) RETURNS void
+    LANGUAGE plpgsql
+    AS $_$
+DECLARE
+    affected integer;
+    current_xid xid8 := pg_current_xact_id();
+BEGIN
+    IF observed = 0 THEN
+        INSERT INTO public.musicbrainz_evidence_revision
+            (provider_source_id, entity_kind, provider_key, revision, last_writer, base_revision)
+        VALUES ($1, $2, $3, nextval('public.catalog_edge_revision_seq'), current_xid, 0)
+        ON CONFLICT ON CONSTRAINT musicbrainz_evidence_revision_pkey DO NOTHING;
+        GET DIAGNOSTICS affected = ROW_COUNT;
+        IF affected = 1 THEN
+            RETURN;
+        END IF;
+    END IF;
+
+    -- Multiple writes by this transaction advance the same guard but retain
+    -- the revision (or absence) before its first mutation.
+    UPDATE public.musicbrainz_evidence_revision AS r
+    SET revision = nextval('public.catalog_edge_revision_seq'),
+        base_revision = CASE WHEN r.last_writer = current_xid THEN r.base_revision ELSE r.revision END,
+        last_writer = current_xid
+    WHERE (r.provider_source_id, r.entity_kind, r.provider_key) = ($1, $2, $3)
+      AND (r.revision = observed OR r.last_writer = current_xid);
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> 1 THEN
+        RAISE EXCEPTION 'MusicBrainz evidence revision for %/%/% is missing or stale', $1, $2, $3
+            USING ERRCODE = '40001';
+    END IF;
+END;
+$_$;
+
+
+--
+-- Name: advance_musicbrainz_evidence_revisions(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_musicbrainz_evidence_revisions() RETURNS trigger
+    LANGUAGE plpgsql STABLE
+    AS $_$
+DECLARE
+    old_source uuid;
+    new_source uuid;
+    old_provider uuid;
+    new_provider uuid;
+    old_kind text;
+    new_kind text;
+    old_key text;
+    new_key text;
+    old_target text;
+    new_target text;
+    guard record;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN old_source := OLD.provider_source_id; END IF;
+    IF TG_OP <> 'DELETE' THEN new_source := NEW.provider_source_id; END IF;
+
+    CASE TG_TABLE_NAME
+        WHEN 'provider_response_cache' THEN
+            -- Generation and fetch_order alone reserve work; they do not
+            -- replace the accepted response. Preserve the exact lookup key.
+            IF TG_OP = 'UPDATE' AND
+               (OLD.provider_source_id, OLD.provider_id, OLD.cache_key, OLD.payload, OLD.fetched_at,
+                OLD.revision, OLD.accepted_generation, OLD.accepted_payload_sha256, OLD.accepted_configuration_identity)
+               IS NOT DISTINCT FROM
+               (NEW.provider_source_id, NEW.provider_id, NEW.cache_key, NEW.payload, NEW.fetched_at,
+                NEW.revision, NEW.accepted_generation, NEW.accepted_payload_sha256, NEW.accepted_configuration_identity) THEN
+                RETURN NULL;
+            END IF;
+            IF TG_OP <> 'INSERT' AND (OLD.payload IS NOT NULL OR OLD.accepted_generation IS NOT NULL) THEN
+                old_kind := split_part(OLD.cache_key, '-lookup:', 1);
+                old_key := NULLIF(substr(OLD.cache_key, length(old_kind) + length('-lookup:') + 1), '');
+            END IF;
+            IF TG_OP <> 'DELETE' AND (NEW.payload IS NOT NULL OR NEW.accepted_generation IS NOT NULL) THEN
+                new_kind := split_part(NEW.cache_key, '-lookup:', 1);
+                new_key := NULLIF(substr(NEW.cache_key, length(new_kind) + length('-lookup:') + 1), '');
+            END IF;
+        WHEN 'provider_source_entity' THEN
+            -- updated_at is row bookkeeping; last_successful_check_at is
+            -- evidence freshness and does participate in the guard.
+            IF TG_OP = 'UPDATE' AND
+               (OLD.provider_source_id, OLD.provider_id, OLD.entity_kind, OLD.provider_key, OLD.name,
+                OLD.fields, OLD.field_evidence, OLD.raw_source, OLD.authority, OLD.complete,
+                OLD.fetch_order, OLD.content_revision, OLD.last_successful_check_at) IS NOT DISTINCT FROM
+               (NEW.provider_source_id, NEW.provider_id, NEW.entity_kind, NEW.provider_key, NEW.name,
+                NEW.fields, NEW.field_evidence, NEW.raw_source, NEW.authority, NEW.complete,
+                NEW.fetch_order, NEW.content_revision, NEW.last_successful_check_at) THEN
+                RETURN NULL;
+            END IF;
+            IF TG_OP <> 'INSERT' THEN
+                old_kind := OLD.entity_kind;
+                old_key := OLD.provider_key;
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                new_kind := NEW.entity_kind;
+                new_key := NEW.provider_key;
+            END IF;
+        WHEN 'musicbrainz_lookup_issue' THEN
+            IF TG_OP = 'UPDATE' AND OLD IS NOT DISTINCT FROM NEW THEN RETURN NULL; END IF;
+            IF TG_OP <> 'INSERT' THEN
+                old_kind := OLD.entity_kind;
+                old_key := OLD.mbid::text;
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                new_kind := NEW.entity_kind;
+                new_key := NEW.mbid::text;
+            END IF;
+            -- Pending-target readers depend on the redirect membership and
+            -- freshness threshold, not on conflict classification or counters.
+            IF TG_OP <> 'UPDATE' OR
+               (OLD.provider_source_id, OLD.configuration_identity, OLD.entity_kind, OLD.mbid,
+                OLD.status, OLD.replacement_mbid, OLD.observed_at) IS DISTINCT FROM
+               (NEW.provider_source_id, NEW.configuration_identity, NEW.entity_kind, NEW.mbid,
+                NEW.status, NEW.replacement_mbid, NEW.observed_at) THEN
+                IF TG_OP <> 'INSERT' AND OLD.status = 'replacement_pending' THEN
+                    old_target := OLD.replacement_mbid::text;
+                END IF;
+                IF TG_OP <> 'DELETE' AND NEW.status = 'replacement_pending' THEN
+                    new_target := NEW.replacement_mbid::text;
+                END IF;
+            END IF;
+    END CASE;
+
+    IF TG_TABLE_NAME <> 'musicbrainz_lookup_issue' THEN
+        IF old_key IS NOT NULL THEN old_provider := OLD.provider_id; END IF;
+        IF new_key IS NOT NULL THEN new_provider := NEW.provider_id; END IF;
+    END IF;
+
+    FOR guard IN
+        SELECT keys.provider_source_id, keys.entity_kind, keys.provider_key, COALESCE(r.revision, 0) AS revision
+        FROM (
+            SELECT DISTINCT provider_source_id, entity_kind, provider_key
+            FROM (VALUES (old_source, old_kind, old_key, old_provider), (new_source, new_kind, new_key, new_provider),
+                         (old_source, old_kind, old_target, old_provider), (new_source, new_kind, new_target, new_provider))
+                AS candidates(provider_source_id, entity_kind, provider_key, provider_id)
+            WHERE entity_kind IN ('artist', 'release', 'recording') AND provider_key IS NOT NULL
+              AND (TG_TABLE_NAME = 'musicbrainz_lookup_issue' OR public.is_musicbrainz_evidence_provider(provider_id))
+              AND (TG_TABLE_NAME <> 'provider_response_cache' OR (
+                   provider_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                   AND provider_key <> '00000000-0000-0000-0000-000000000000'
+              ))
+        ) keys
+        LEFT JOIN public.musicbrainz_evidence_revision r USING (provider_source_id, entity_kind, provider_key)
+        ORDER BY keys.provider_source_id, keys.entity_kind, keys.provider_key
+    LOOP
+        PERFORM public.advance_musicbrainz_evidence_revision(
+            guard.provider_source_id, guard.entity_kind, guard.provider_key, guard.revision);
+    END LOOP;
+    RETURN NULL;
+END;
+$_$;
+
+
+--
+-- Name: advance_musicbrainz_graph_revision(uuid, text, text, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_musicbrainz_graph_revision(provider_id uuid, entity_kind text, provider_key text, observed bigint) RETURNS void
+    LANGUAGE plpgsql
+    AS $_$
+DECLARE
+    affected integer;
+    current_xid xid8 := pg_current_xact_id();
+BEGIN
+    IF observed = 0 THEN
+        INSERT INTO public.musicbrainz_graph_revision
+            (provider_id, entity_kind, provider_key, revision, last_writer, base_revision)
+        VALUES ($1, $2, $3, nextval('public.catalog_edge_revision_seq'), current_xid, 0)
+        ON CONFLICT ON CONSTRAINT musicbrainz_graph_revision_pkey DO NOTHING;
+        GET DIAGNOSTICS affected = ROW_COUNT;
+        IF affected = 1 THEN
+            RETURN;
+        END IF;
+    END IF;
+
+    -- A conflict against an absent key is only safe if we wrote it ourselves.
+    -- Preserve the version before the first change in this transaction.
+    UPDATE public.musicbrainz_graph_revision AS r
+    SET revision = nextval('public.catalog_edge_revision_seq'),
+        base_revision = CASE WHEN r.last_writer = current_xid THEN r.base_revision ELSE r.revision END,
+        last_writer = current_xid
+    WHERE (r.provider_id, r.entity_kind, r.provider_key) = ($1, $2, $3)
+      AND (r.revision = observed OR r.last_writer = current_xid);
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> 1 THEN
+        RAISE EXCEPTION 'MusicBrainz graph revision for %/%/% is missing or stale', $1, $2, $3
+            USING ERRCODE = '40001';
+    END IF;
+END;
+$_$;
+
+
+--
+-- Name: advance_musicbrainz_graph_revisions(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_musicbrainz_graph_revisions() RETURNS trigger
+    LANGUAGE plpgsql STABLE
+    AS $$
+DECLARE
+    old_provider uuid;
+    new_provider uuid;
+    old_kind text := TG_ARGV[0];
+    new_kind text := TG_ARGV[0];
+    old_key text;
+    new_key text;
+    old_target text;
+    new_target text;
+    guard record;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN old_provider := OLD.provider_id; END IF;
+    IF TG_OP <> 'DELETE' THEN new_provider := NEW.provider_id; END IF;
+
+    CASE TG_TABLE_NAME
+        WHEN 'musicbrainz_accepted_alias' THEN
+            IF TG_OP = 'UPDATE' AND
+               (OLD.provider_id, OLD.entity_kind, OLD.old_mbid, OLD.target_mbid) IS NOT DISTINCT FROM
+               (NEW.provider_id, NEW.entity_kind, NEW.old_mbid, NEW.target_mbid) THEN
+                RETURN NULL;
+            END IF;
+            IF TG_OP <> 'INSERT' THEN
+                old_kind := OLD.entity_kind;
+                old_key := OLD.old_provider_key;
+                old_target := OLD.target_provider_key;
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                new_kind := NEW.entity_kind;
+                new_key := NEW.old_provider_key;
+                new_target := NEW.target_provider_key;
+            END IF;
+        WHEN 'provider_local_artist' THEN
+            -- A registry rekey can cascade only the eligibility witness. The
+            -- registry trigger already covers that, not a change of owner.
+            IF TG_OP = 'UPDATE' AND
+               (OLD.provider_id, OLD.provider_artist_id, OLD.local_artist_id) IS NOT DISTINCT FROM
+               (NEW.provider_id, NEW.provider_artist_id, NEW.local_artist_id) THEN
+                RETURN NULL;
+            END IF;
+            IF TG_OP <> 'INSERT' THEN old_key := OLD.binding_provider_key; END IF;
+            IF TG_OP <> 'DELETE' THEN new_key := NEW.binding_provider_key; END IF;
+        WHEN 'musicbrainz_manual_entity_receipt' THEN
+            IF TG_OP = 'UPDATE' AND
+               (OLD.provider_id, OLD.entity_kind, OLD.old_provider_entity_id) IS NOT DISTINCT FROM
+               (NEW.provider_id, NEW.entity_kind, NEW.old_provider_entity_id) THEN
+                RETURN NULL;
+            END IF;
+            IF TG_OP <> 'INSERT' THEN
+                old_kind := OLD.entity_kind;
+                old_key := public.musicbrainz_graph_registry_key(old_provider, old_kind, OLD.old_provider_entity_id);
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                new_kind := NEW.entity_kind;
+                new_key := public.musicbrainz_graph_registry_key(new_provider, new_kind, NEW.old_provider_entity_id);
+            END IF;
+        WHEN 'musicbrainz_manual_release_receipt' THEN
+            IF TG_OP = 'UPDATE' AND
+               (OLD.provider_id, OLD.retired_mbid) IS NOT DISTINCT FROM (NEW.provider_id, NEW.retired_mbid) THEN
+                RETURN NULL;
+            END IF;
+            IF TG_OP <> 'INSERT' THEN old_key := OLD.retired_mbid::text; END IF;
+            IF TG_OP <> 'DELETE' THEN new_key := NEW.retired_mbid::text; END IF;
+        ELSE
+            -- Registry identity includes the row ID and exact lookup key, even
+            -- if the old and new values normalize to the same guard key.
+            IF TG_OP = 'UPDATE' AND
+               (OLD.provider_id, OLD.id, OLD.provider_key) IS NOT DISTINCT FROM
+               (NEW.provider_id, NEW.id, NEW.provider_key) THEN
+                RETURN NULL;
+            END IF;
+            IF TG_OP <> 'INSERT' THEN old_key := OLD.binding_provider_key; END IF;
+            IF TG_OP <> 'DELETE' THEN new_key := NEW.binding_provider_key; END IF;
+    END CASE;
+
+    FOR guard IN
+        SELECT keys.provider_id, keys.entity_kind, keys.provider_key, COALESCE(r.revision, 0) AS revision
+        FROM (
+            SELECT DISTINCT provider_id, entity_kind, provider_key
+            FROM (VALUES (old_provider, old_kind, old_key), (old_provider, old_kind, old_target),
+                         (new_provider, new_kind, new_key), (new_provider, new_kind, new_target))
+                AS candidates(provider_id, entity_kind, provider_key)
+            WHERE provider_key IS NOT NULL
+        ) keys
+        LEFT JOIN public.musicbrainz_graph_revision r USING (provider_id, entity_kind, provider_key)
+        ORDER BY keys.provider_id, keys.entity_kind, keys.provider_key
+    LOOP
+        PERFORM public.advance_musicbrainz_graph_revision(
+            guard.provider_id, guard.entity_kind, guard.provider_key, guard.revision);
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: advance_provider_layout_revisions(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_provider_layout_revisions() RETURNS trigger
+    LANGUAGE plpgsql STABLE
+    AS $$
+DECLARE
+    old_release uuid;
+    new_release uuid;
+    old_recording uuid;
+    new_recording uuid;
+    old_track uuid;
+    new_track uuid;
+    guard record;
+BEGIN
+    CASE TG_TABLE_NAME
+        WHEN 'provider_release' THEN
+            new_release := NEW.id;
+        WHEN 'provider_recording' THEN
+            new_recording := NEW.id;
+        ELSE
+            IF TG_OP <> 'INSERT' THEN
+                old_release := OLD.release_id;
+                old_recording := OLD.recording_id;
+            END IF;
+            IF TG_OP <> 'DELETE' THEN
+                new_release := NEW.release_id;
+                new_recording := NEW.recording_id;
+            END IF;
+            IF TG_TABLE_NAME = 'provider_source_release_track' THEN
+                IF TG_OP <> 'INSERT' THEN old_track := OLD.track_id; END IF;
+                IF TG_OP <> 'DELETE' THEN new_track := NEW.track_id; END IF;
+            ELSIF TG_OP = 'UPDATE' THEN
+                -- On identity change the old guard is retired; advance only
+                -- the new guard, which the earlier owner trigger provisioned.
+                new_track := NEW.id;
+            END IF;
+    END CASE;
+
+    FOR guard IN
+        SELECT keys.scope, keys.owner_id, r.revision
+        FROM (
+            SELECT DISTINCT scope, owner_id
+            FROM (VALUES ('release_layout', old_release), ('release_layout', new_release),
+                         ('recording_layout', old_recording), ('recording_layout', new_recording),
+                         ('track_layout', old_track), ('track_layout', new_track)) AS candidates(scope, owner_id)
+            WHERE owner_id IS NOT NULL
+        ) keys
+        LEFT JOIN public.catalog_edge_revision r USING (scope, owner_id)
+        ORDER BY keys.scope, keys.owner_id
+    LOOP
+        PERFORM public.advance_catalog_edge_revision(guard.scope, guard.owner_id, guard.revision);
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: advance_publication_owner_revision(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_publication_owner_revision() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    INSERT INTO public.publication_owner_revision AS r(position_id, revision)
+    SELECT id, 1 FROM public.release_track
+    WHERE id = CASE WHEN TG_OP = 'DELETE' THEN OLD.position_id ELSE NEW.position_id END
+    ON CONFLICT (position_id) DO UPDATE SET revision = r.revision + 1;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: advance_release_track_edition_revisions(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_release_track_edition_revisions() RETURNS trigger
+    LANGUAGE plpgsql STABLE
+    AS $$
+DECLARE
+    old_track uuid;
+    new_track uuid;
+    guard record;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        old_track := OLD.track_id;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        new_track := NEW.track_id;
+    END IF;
+
+    FOR guard IN
+        SELECT keys.track_id, r.revision
+        FROM (SELECT old_track AS track_id UNION SELECT new_track) keys
+        LEFT JOIN public.track_edition_revision r USING (track_id)
+        WHERE keys.track_id IS NOT NULL
+        ORDER BY keys.track_id
+    LOOP
+        PERFORM public.advance_track_edition_revision(guard.track_id, guard.revision);
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: advance_track_edition_revision(uuid, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.advance_track_edition_revision(affected_track uuid, observed bigint) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    affected integer;
+    current_xid xid8 := pg_current_xact_id();
+BEGIN
+    -- This statement can see earlier writes by its own trigger calls,
+    -- including provisioning a new guard. It must not adopt a newer value
+    -- written by any other transaction.
+    UPDATE public.track_edition_revision
+    SET revision = revision + 1, last_writer = current_xid
+    WHERE track_id = affected_track AND (revision = observed OR last_writer = current_xid);
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> 1 THEN
+        RAISE EXCEPTION 'track edition revision for % is missing or stale', affected_track
+            USING ERRCODE = '40001';
+    END IF;
+END;
+$$;
+
+
+--
 -- Name: assert_local_recording_has_release_track(uuid); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -934,7 +1513,9 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'incoming source cleanup frontier does not exactly cover original items' USING ERRCODE='23514';
     END IF;
-    SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.item_id),'[]'::jsonb) INTO resolutions
+    -- Keep legacy proof JSON identical when there is no new evidence.
+    SELECT coalesce(jsonb_agg(CASE WHEN r.no_mutation_at IS NULL THEN to_jsonb(r)-'no_mutation_at'
+        ELSE to_jsonb(r) END ORDER BY r.item_id),'[]'::jsonb) INTO resolutions
     FROM public.source_cleanup_explicit_retry_resolution r
     WHERE r.retry_id=grant_row.id AND r.recovery_operation_id=p_recovery_operation_id
       AND r.application_attempt=returned_claim.application_attempt AND r.river_job_id=returned_claim.river_job_id
@@ -968,7 +1549,10 @@ BEGIN
           AND claim_uuid=returned_claim.claim_uuid;
         found_resolution := FOUND;
         IF found_resolution THEN
-            IF resolution_row.completed_at IS NULL THEN
+            IF resolution_row.no_mutation_at IS NOT NULL THEN
+                -- A definitive no-op contributes no new mutation evidence.
+                NULL;
+            ELSIF resolution_row.completed_at IS NULL THEN
                 IF item_kind NOT IN ('original_native_completed','native_removed','absent_after_explicit_retry') THEN
                     item_kind := 'uncertain';
                     item_started := resolution_row.started_at;
@@ -1007,6 +1591,39 @@ BEGIN
         'returned_delivery_token',returned_claim.delivery_token);
     RETURN result;
 END $$;
+
+
+--
+-- Name: derive_musicbrainz_binding_identity(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.derive_musicbrainz_binding_identity() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    CASE TG_TABLE_NAME
+        WHEN 'provider_local_artist' THEN
+            SELECT a.binding_provider_key INTO NEW.binding_provider_key
+            FROM public.provider_artist a
+            WHERE (a.provider_id, a.id) = (NEW.provider_id, NEW.provider_artist_id);
+        WHEN 'provider_local_release' THEN
+            SELECT r.binding_provider_key INTO NEW.binding_provider_key
+            FROM public.provider_release r
+            WHERE (r.provider_id, r.id) = (NEW.provider_id, NEW.provider_release_id);
+        WHEN 'provider_local_recording' THEN
+            SELECT r.binding_provider_key INTO NEW.binding_provider_key
+            FROM public.provider_recording r
+            WHERE (r.provider_id, r.id) = (NEW.provider_id, NEW.provider_recording_id);
+        WHEN 'provider_local_track' THEN
+            -- The release owns the track binding's eligibility, not the recording.
+            SELECT t.release_id, r.binding_provider_key INTO NEW.binding_release_id, NEW.binding_provider_key
+            FROM public.provider_release_track t
+            JOIN public.provider_release r ON (r.provider_id, r.id) = (t.provider_id, t.release_id)
+            WHERE (t.provider_id, t.id) = (NEW.provider_id, NEW.provider_track_id);
+    END CASE;
+    RETURN NEW;
+END;
+$$;
 
 
 --
@@ -1139,15 +1756,41 @@ $$;
 CREATE FUNCTION public.guard_matching_artist_response() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
+DECLARE
+    child_attempt integer;
+    child_state text;
+    delivery jsonb;
 BEGIN
-    IF OLD.accepted_artist_response IS NOT NULL AND (
-        NEW.accepted_artist_response IS DISTINCT FROM OLD.accepted_artist_response
-        OR NEW.parent_run_id IS DISTINCT FROM OLD.parent_run_id
-        OR NEW.request_id IS DISTINCT FROM OLD.request_id
-    ) THEN
-        RAISE EXCEPTION 'accepted artist matching response is immutable';
+    IF OLD.accepted_artist_response IS NULL THEN
+        RETURN NEW;
     END IF;
-    RETURN NEW;
+    IF NEW.parent_run_id IS NOT DISTINCT FROM OLD.parent_run_id
+        AND NEW.request_id IS NOT DISTINCT FROM OLD.request_id
+        AND NEW.accepted_artist_response IS NOT DISTINCT FROM OLD.accepted_artist_response THEN
+        RETURN NEW;
+    END IF;
+
+    -- Only the frozen owner of a mandatory search can retire old evidence.
+    -- Other artist responses and settled successes stay immutable.
+    IF NEW.parent_run_id = OLD.parent_run_id AND NEW.request_id = OLD.request_id
+        AND NEW.cache_key = OLD.cache_key AND NEW.terminal_outcome IS NULL THEN
+        SELECT child.attempt, child.state INTO child_attempt, child_state
+        FROM public.operation child
+        JOIN public.matching_acquisition acquisition ON acquisition.run_id=OLD.parent_run_id
+        WHERE child.id=OLD.request_id AND child.mandatory_artist_search
+            AND acquisition.intent->'initial_provider_inputs'->0->>'operation_id'=child.id::text;
+        IF FOUND THEN
+            delivery := jsonb_build_object('operation_id', OLD.request_id, 'attempt', child_attempt);
+            IF OLD.accepted_artist_response->'search_delivery' IS DISTINCT FROM delivery AND (
+                (OLD.terminal_outcome='failed' AND child_state='queued' AND NEW.accepted_artist_response IS NULL)
+                OR (OLD.terminal_outcome IS NULL AND child_state='running'
+                    AND NEW.accepted_artist_response->'search_delivery'=delivery)
+            ) THEN
+                RETURN NEW;
+            END IF;
+        END IF;
+    END IF;
+    RAISE EXCEPTION 'accepted artist matching response is immutable';
 END;
 $$;
 
@@ -1199,6 +1842,239 @@ $$;
 
 
 --
+-- Name: invalidate_artist_search(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.invalidate_artist_search() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    runs uuid[];
+    groups uuid[];
+    works uuid[];
+    variants uuid[];
+    locations uuid[];
+BEGIN
+    CASE TG_TABLE_NAME
+    WHEN 'matching_acquisition' THEN
+        IF TG_OP <> 'DELETE' AND NEW.intent_version=2 AND NEW.current_phase='admitted' THEN
+            INSERT INTO public.artist_search_revision(run_id) VALUES (NEW.run_id)
+            ON CONFLICT (run_id) DO NOTHING;
+        END IF;
+        runs := ARRAY[OLD.run_id,NEW.run_id];
+    WHEN 'matching_run' THEN runs := ARRAY[OLD.id];
+    WHEN 'matching_delivery','matching_run_target','matching_acquisition_phase' THEN
+        runs := ARRAY[OLD.run_id,NEW.run_id];
+    WHEN 'matching_provider_dependency' THEN runs := ARRAY[OLD.parent_run_id,NEW.parent_run_id];
+    WHEN 'operation' THEN
+        SELECT array_agg(id) INTO runs FROM public.matching_run WHERE operation_id=OLD.id;
+    WHEN 'incoming_group' THEN groups := ARRAY[OLD.id,NEW.id];
+    WHEN 'incoming_matching_generation','incoming_group_matching_authority',
+         'incoming_group_member','incoming_group_member_location' THEN
+        groups := ARRAY[OLD.group_id,NEW.group_id];
+    WHEN 'source_root' THEN
+        SELECT array_agg(DISTINCT group_id) INTO groups FROM public.incoming_group_member_location
+        WHERE source_root_id=OLD.id;
+    WHEN 'source_location' THEN locations := ARRAY[OLD.id,NEW.id];
+    WHEN 'source_analysis_work' THEN
+        locations := ARRAY[OLD.current_location_id,NEW.current_location_id];
+        works := ARRAY[OLD.id,NEW.id];
+    WHEN 'source_analysis_step','source_work_variant_identity' THEN works := ARRAY[OLD.work_id,NEW.work_id];
+    WHEN 'track_source' THEN variants := ARRAY[OLD.media_variant_id,NEW.media_variant_id];
+    WHEN 'media_variant' THEN
+        variants := ARRAY[OLD.id];
+        SELECT array_agg(work_id) INTO works FROM public.source_analysis_step
+        WHERE success_probe_variant_id=OLD.id OR success_sha_variant_id=OLD.id;
+    WHEN 'media_metadata_result' THEN
+        SELECT array_agg(work_id) INTO works FROM public.source_analysis_step WHERE success_metadata_result_id=OLD.id;
+    WHEN 'media_fingerprint_result' THEN
+        SELECT array_agg(work_id) INTO works FROM public.source_analysis_step WHERE success_fingerprint_result_id=OLD.id;
+    WHEN 'provider_source' THEN
+        SELECT array_agg(r.id) INTO runs FROM public.artist_search_revision v
+        JOIN public.matching_run r ON r.id=v.run_id WHERE r.provider_source_id=OLD.id;
+    WHEN 'provider' THEN
+        IF OLD.code IS NOT DISTINCT FROM NEW.code THEN RETURN NULL; END IF;
+        SELECT array_agg(r.id) INTO runs FROM public.artist_search_revision v
+        JOIN public.matching_run r ON r.id=v.run_id
+        JOIN public.provider_source s ON s.id=r.provider_source_id WHERE s.provider_id=OLD.id;
+    WHEN 'app_setting' THEN
+        IF TG_OP='UPDATE' AND (OLD.setting_name,OLD.setting_value) IS NOT DISTINCT FROM
+            (NEW.setting_name,NEW.setting_value) THEN RETURN NULL; END IF;
+        IF NOT (ARRAY[OLD.setting_name,NEW.setting_name] &&
+            ARRAY['musicbrainz_config_identity','musicbrainz_mode','musicbrainz_base_url']) THEN RETURN NULL; END IF;
+        SELECT array_agg(run_id) INTO runs FROM public.artist_search_revision;
+    END CASE;
+    IF variants IS NOT NULL THEN
+        SELECT works || array_agg(work_id) INTO works FROM public.source_work_variant_identity
+        WHERE media_variant_id=ANY(variants);
+    END IF;
+    IF works IS NOT NULL THEN
+        SELECT locations || array_agg(current_location_id) INTO locations FROM public.source_analysis_work WHERE id=ANY(works);
+        SELECT array_agg(DISTINCT group_id) INTO groups FROM public.incoming_group_member_location WHERE work_id=ANY(works);
+    END IF;
+    IF locations IS NOT NULL THEN
+        SELECT groups || array_agg(DISTINCT group_id) INTO groups FROM public.incoming_group_member_location
+        WHERE location_id=ANY(locations);
+    END IF;
+    IF groups IS NOT NULL THEN
+        SELECT array_agg(current_run_id) INTO runs FROM public.incoming_matching_generation WHERE group_id=ANY(groups);
+    END IF;
+    IF TG_TABLE_NAME='incoming_matching_generation' THEN
+        runs := runs || ARRAY[OLD.current_run_id,NEW.current_run_id];
+    END IF;
+    IF runs IS NOT NULL THEN
+        UPDATE public.artist_search_revision v
+        SET base_revision=CASE WHEN last_writer=pg_current_xact_id() THEN base_revision ELSE revision END,
+            last_writer=pg_current_xact_id(), revision=revision+1
+        WHERE v.run_id=ANY(runs);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: invalidate_musicbrainz_source_evidence(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.invalidate_musicbrainz_source_evidence() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    sources uuid[];
+BEGIN
+    IF TG_TABLE_NAME = 'app_setting' THEN
+        IF TG_OP = 'UPDATE' AND (OLD.setting_name,OLD.setting_value) IS NOT DISTINCT FROM
+            (NEW.setting_name,NEW.setting_value) THEN RETURN NULL; END IF;
+        IF TG_OP <> 'INSERT' AND OLD.setting_name = 'musicbrainz_config_identity' THEN
+            SELECT array_agg(id) INTO sources FROM public.provider_source
+                WHERE configuration_identity = OLD.setting_value;
+        END IF;
+        IF TG_OP <> 'DELETE' AND NEW.setting_name = 'musicbrainz_config_identity' THEN
+            SELECT sources || array_agg(id) INTO sources FROM public.provider_source
+                WHERE configuration_identity = NEW.setting_value;
+        END IF;
+    ELSIF TG_TABLE_NAME = 'provider_source' THEN
+        IF TG_OP = 'UPDATE' AND (OLD.id,OLD.provider_id,OLD.namespace,OLD.endpoint,OLD.configuration_identity)
+            IS NOT DISTINCT FROM (NEW.id,NEW.provider_id,NEW.namespace,NEW.endpoint,NEW.configuration_identity)
+            THEN RETURN NULL; END IF;
+        sources := ARRAY[OLD.id];
+    ELSE
+        IF OLD.code <> 'musicbrainz' OR OLD.code = NEW.code THEN RETURN NULL; END IF;
+        SELECT array_agg(id) INTO sources FROM public.provider_source WHERE provider_id=OLD.id;
+    END IF;
+    IF sources IS NOT NULL THEN
+        UPDATE public.musicbrainz_evidence_revision
+        SET base_revision=CASE WHEN last_writer=pg_current_xact_id() THEN base_revision ELSE revision END,
+            last_writer=pg_current_xact_id(), revision=nextval('public.catalog_edge_revision_seq')
+        WHERE provider_source_id=ANY(sources);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: is_musicbrainz_evidence_provider(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.is_musicbrainz_evidence_provider(evidence_provider_id uuid) RETURNS boolean
+    LANGUAGE sql
+    AS $_$
+    SELECT EXISTS (SELECT 1 FROM public.provider WHERE id = $1 AND code = 'musicbrainz');
+$_$;
+
+
+--
+-- Name: maintain_catalog_edge_revision_owner(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.maintain_catalog_edge_revision_owner() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    initial_revision bigint;
+BEGIN
+    IF TG_OP = 'TRUNCATE' THEN
+        DELETE FROM public.catalog_edge_revision WHERE scope = TG_ARGV[0];
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        DELETE FROM public.catalog_edge_revision WHERE scope = TG_ARGV[0] AND owner_id = OLD.id;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        initial_revision := nextval('public.catalog_edge_revision_seq');
+        INSERT INTO public.catalog_edge_revision (scope, owner_id, revision, base_revision)
+        VALUES (TG_ARGV[0], NEW.id, initial_revision, initial_revision);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: maintain_musicbrainz_alias_eligibility(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.maintain_musicbrainz_alias_eligibility() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        UPDATE public.musicbrainz_binding_eligibility
+        SET bindable = true
+        WHERE (provider_id, entity_kind, provider_key, bindable) =
+              (OLD.provider_id, OLD.entity_kind, OLD.old_provider_key, false);
+        -- The provider's own cascading delete can already have removed the identity.
+        IF NOT FOUND AND EXISTS (SELECT 1 FROM public.provider WHERE id = OLD.provider_id) THEN
+            RAISE foreign_key_violation USING CONSTRAINT = 'musicbrainz_alias_old_retired_fk',
+                MESSAGE = 'deleted MusicBrainz alias had no retired identity';
+        END IF;
+        RETURN NULL;
+    END IF;
+
+    IF TG_OP = 'UPDATE' THEN
+        IF (NEW.provider_id, NEW.entity_kind, NEW.old_mbid) IS DISTINCT FROM
+           (OLD.provider_id, OLD.entity_kind, OLD.old_mbid) THEN
+            RAISE check_violation USING MESSAGE = 'a MusicBrainz alias source identity is immutable';
+        END IF;
+        IF NEW.target_mbid = OLD.target_mbid THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+
+    PERFORM public.provision_musicbrainz_binding_identity(NEW.provider_id, NEW.entity_kind, NEW.target_provider_key);
+    IF TG_OP = 'INSERT' THEN
+        -- Called after the real INSERT (not ON CONFLICT DO NOTHING) and after
+        -- the caller has moved exact old bindings and flattened incoming aliases.
+        INSERT INTO public.musicbrainz_binding_eligibility (provider_id, entity_kind, provider_key, bindable)
+        SELECT NEW.provider_id, NEW.entity_kind, NEW.old_provider_key, false
+        WHERE NOT EXISTS (
+            SELECT 1 FROM public.musicbrainz_binding_eligibility
+            WHERE (provider_id, entity_kind, provider_key) = (NEW.provider_id, NEW.entity_kind, NEW.old_provider_key)
+        )
+        ON CONFLICT (provider_id, entity_kind, provider_key) DO NOTHING;
+        IF FOUND THEN
+            RETURN NULL;
+        END IF;
+
+        -- The FKs reject this change if either kind of reference still exists,
+        -- including references won by concurrent writers.
+        UPDATE public.musicbrainz_binding_eligibility
+        SET bindable = false
+        WHERE (provider_id, entity_kind, provider_key, bindable) =
+              (NEW.provider_id, NEW.entity_kind, NEW.old_provider_key, true);
+        IF NOT FOUND THEN
+            RAISE foreign_key_violation USING CONSTRAINT = 'musicbrainz_alias_old_retired_fk',
+                MESSAGE = 'MusicBrainz alias source identity was not bindable';
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: matching_run_retirement_is_authorized(uuid); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1207,6 +2083,21 @@ CREATE FUNCTION public.matching_run_retirement_is_authorized(target_run uuid) RE
     AS $$
     SELECT EXISTS (SELECT 1 FROM matching_run_retirement_authorization
                     WHERE run_id = target_run AND transaction_id = pg_current_xact_id())
+$$;
+
+
+--
+-- Name: musicbrainz_graph_registry_key(uuid, text, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.musicbrainz_graph_registry_key(identity_provider uuid, kind text, entity_id uuid) RETURNS text
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT binding_provider_key FROM public.provider_artist
+    WHERE kind = 'artist' AND (provider_id, id) = (identity_provider, entity_id)
+    UNION ALL
+    SELECT binding_provider_key FROM public.provider_recording
+    WHERE kind = 'recording' AND (provider_id, id) = (identity_provider, entity_id);
 $$;
 
 
@@ -2070,8 +2961,9 @@ $$;
 --
 
 CREATE FUNCTION public.notify_pending_publication_update_after_attempt_delete() RETURNS trigger
-    LANGUAGE plpgsql SET search_path = pg_catalog, public
-AS $notify$
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public'
+    AS $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM public.publication_reconciliation_request request
@@ -2085,7 +2977,7 @@ BEGIN
     END IF;
     RETURN OLD;
 END;
-$notify$;
+$$;
 
 
 --
@@ -2904,6 +3796,147 @@ $$;
 
 
 --
+-- Name: protect_ordinary_publication_install_attempt(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_ordinary_publication_install_attempt() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (to_jsonb(OLD) - 'phase') IS DISTINCT FROM (to_jsonb(NEW) - 'phase')
+       AND EXISTS (SELECT 1 FROM public.publication_ordinary_install_permit WHERE operation_id=OLD.operation_id) THEN
+        RAISE EXCEPTION 'ordinary publication installation is unresolved'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'publication_ordinary_install_pending';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: protect_ordinary_publication_install_current(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_ordinary_publication_install_current() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND (OLD.position_id, OLD.epoch, OLD.generation, OLD.relative_path, OLD.ownership)
+        IS NOT DISTINCT FROM (NEW.position_id, NEW.epoch, NEW.generation, NEW.relative_path, NEW.ownership) THEN
+        RETURN NEW;
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.publication_ordinary_install_permit p
+        WHERE p.epoch=OLD.epoch AND (p.position_id=OLD.position_id OR p.predecessor_position_id=OLD.position_id
+            OR p.relative_path=OLD.relative_path OR p.predecessor_relative_path=OLD.relative_path)) THEN
+        RAISE EXCEPTION 'ordinary publication installation is unresolved'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'publication_ordinary_install_pending';
+    END IF;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: protect_ordinary_publication_install_member(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_ordinary_publication_install_member() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.publication_ordinary_install_permit WHERE operation_id=OLD.operation_id) THEN
+        RAISE EXCEPTION 'ordinary publication installation is unresolved'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'publication_ordinary_install_pending';
+    END IF;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: protect_ordinary_publication_install_receipt(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_ordinary_publication_install_receipt() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (to_jsonb(OLD) - 'recovery_river_job_id' - 'automatic_recovery_rearmed')
+       IS DISTINCT FROM (to_jsonb(NEW) - 'recovery_river_job_id' - 'automatic_recovery_rearmed')
+       OR (OLD.automatic_recovery_rearmed AND NOT NEW.automatic_recovery_rearmed) THEN
+        RAISE EXCEPTION 'ordinary publication installation receipt is immutable'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'publication_ordinary_install_pending';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: protect_prepared_publication_install_attempt(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_prepared_publication_install_attempt() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (to_jsonb(OLD) - 'phase') IS DISTINCT FROM (to_jsonb(NEW) - 'phase')
+       AND EXISTS (SELECT 1 FROM public.publication_prepared_install_permit WHERE operation_id=OLD.operation_id) THEN
+        RAISE EXCEPTION 'prepared publication installation is unresolved' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: protect_prepared_publication_install_current(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_prepared_publication_install_current() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND (OLD.position_id, OLD.epoch, OLD.generation, OLD.relative_path, OLD.ownership)
+        IS NOT DISTINCT FROM (NEW.position_id, NEW.epoch, NEW.generation, NEW.relative_path, NEW.ownership) THEN
+        RETURN NEW;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.publication_install_endpoint
+        WHERE epoch=OLD.epoch AND permit_kind='prepared' AND (
+            (endpoint_kind='position' AND endpoint_value=OLD.position_id::text)
+            OR (endpoint_kind='path' AND endpoint_value=OLD.relative_path))
+    ) THEN
+        RAISE EXCEPTION 'prepared publication installation is unresolved'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'publication_prepared_install_pending';
+    END IF;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: protect_prepared_publication_install_receipt(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.protect_prepared_publication_install_receipt() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (to_jsonb(OLD) - 'automatic_recovery_rearmed') IS DISTINCT FROM (to_jsonb(NEW) - 'automatic_recovery_rearmed')
+       OR (OLD.automatic_recovery_rearmed AND NOT NEW.automatic_recovery_rearmed) THEN
+        RAISE EXCEPTION 'prepared publication installation receipt is immutable'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'publication_prepared_install_pending';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: protect_source_cleanup_explicit_retry_binding(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3081,9 +4114,14 @@ BEGIN
         IF FOUND AND grant_row.consumed_application_attempt=OLD.application_attempt
            AND grant_row.consumed_river_job_id=OLD.river_job_id AND grant_row.consumed_claim_uuid=OLD.claim_uuid
            AND staged IS NOT NULL AND staged->'original_binding'=grant_row.binding
-           AND EXISTS (SELECT 1 FROM jsonb_array_elements(staged->'latest_resolutions') AS e(value) WHERE e.value=to_jsonb(OLD)) THEN
+           AND EXISTS (SELECT 1 FROM jsonb_array_elements(staged->'latest_resolutions') AS e(value)
+                WHERE e.value=CASE WHEN OLD.no_mutation_at IS NULL THEN to_jsonb(OLD)-'no_mutation_at' ELSE to_jsonb(OLD) END) THEN
              SELECT e.value INTO folded_item FROM jsonb_array_elements(staged->'folded_items') AS e(value) WHERE e.value->>'item_id'=OLD.item_id::text;
-            IF OLD.completed_at IS NULL THEN
+            IF OLD.no_mutation_at IS NOT NULL THEN
+                -- The canonical staged fold has already verified that this
+                -- resolution preserved the incoming frontier.
+                IF folded_item IS NOT NULL THEN RETURN OLD; END IF;
+            ELSIF OLD.completed_at IS NULL THEN
                 IF folded_item IS NOT NULL AND folded_item->>'kind' IN ('uncertain','native_removed','absent_after_explicit_retry','original_native_completed') THEN RETURN OLD; END IF;
             ELSIF OLD.resolution_kind='original_native_completed' AND folded_item->>'kind'='original_native_completed'
                OR OLD.resolution_kind='native_removed' AND folded_item->>'kind'='native_removed'
@@ -3119,14 +4157,59 @@ BEGIN
         OLD.river_job_id, OLD.claim_uuid, OLD.started_at) THEN
         RAISE EXCEPTION 'source cleanup retry resolution identity and start are immutable' USING ERRCODE='23514';
     END IF;
-    IF OLD.completed_at IS NOT NULL OR OLD.resolution_kind IS NOT NULL THEN
-        RAISE EXCEPTION 'completed source cleanup retry resolution is immutable' USING ERRCODE='23514';
+    IF OLD.completed_at IS NOT NULL OR OLD.resolution_kind IS NOT NULL OR OLD.no_mutation_at IS NOT NULL THEN
+        RAISE EXCEPTION 'terminal source cleanup retry resolution is immutable' USING ERRCODE='23514';
     END IF;
-    IF NEW.completed_at IS NULL OR NEW.resolution_kind IS NULL THEN
+    IF NEW.no_mutation_at IS NULL AND (NEW.completed_at IS NULL OR NEW.resolution_kind IS NULL) THEN
         RAISE EXCEPTION 'source cleanup retry resolution completion must be atomic' USING ERRCODE='23514';
     END IF;
     RETURN NEW;
 END $$;
+
+
+--
+-- Name: provision_musicbrainz_binding_identity(uuid, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.provision_musicbrainz_binding_identity(identity_provider uuid, identity_kind text, identity_key text) RETURNS void
+    LANGUAGE sql
+    AS $$
+    INSERT INTO public.musicbrainz_binding_eligibility (provider_id, entity_kind, provider_key)
+    SELECT identity_provider, identity_kind, identity_key
+    WHERE NOT EXISTS (
+        SELECT 1 FROM public.musicbrainz_binding_eligibility
+        WHERE (provider_id, entity_kind, provider_key) = (identity_provider, identity_kind, identity_key)
+    )
+    ON CONFLICT (provider_id, entity_kind, provider_key) DO NOTHING;
+$$;
+
+
+--
+-- Name: provision_musicbrainz_registry_identity(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.provision_musicbrainz_registry_identity() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.provision_musicbrainz_binding_identity(NEW.provider_id, TG_ARGV[0], NEW.binding_provider_key);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: provision_track_edition_revision(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.provision_track_edition_revision() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    INSERT INTO public.track_edition_revision (track_id, revision) VALUES (NEW.id, 1);
+    RETURN NULL;
+END;
+$$;
 
 
 --
@@ -3235,6 +4318,19 @@ CREATE FUNCTION public.reject_matching_run_retirement_authorization_mutation() R
 BEGIN
     IF TG_OP = 'DELETE' AND OLD.transaction_id = pg_current_xact_id() THEN RETURN OLD; END IF;
     RAISE EXCEPTION 'matching run retirement authorizations are write-once';
+END;
+$$;
+
+
+--
+-- Name: reject_musicbrainz_alias_issue_target_change(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.reject_musicbrainz_alias_issue_target_change() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE check_violation USING MESSAGE = 'a MusicBrainz alias issue target is immutable';
 END;
 $$;
 
@@ -3427,6 +4523,38 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+
+
+--
+-- Name: sync_publication_install_endpoints(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sync_publication_install_endpoints() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        DELETE FROM public.publication_install_endpoint
+            WHERE operation_id=OLD.operation_id AND permit_kind=TG_ARGV[0];
+        RETURN OLD;
+    END IF;
+
+    INSERT INTO public.publication_install_endpoint(epoch, operation_id, permit_kind, endpoint_kind, endpoint_value, endpoint_digest)
+    SELECT NEW.epoch, NEW.operation_id, TG_ARGV[0], e.kind, e.value, sha256(convert_to(e.value, 'UTF8'))
+    FROM (
+        VALUES ('position', NEW.position_id::text),
+               ('position', NEW.install_scope #>> '{Predecessor,PositionID}'),
+               ('canonical', NEW.install_scope #>> '{Target,CanonicalKey}'),
+               ('canonical', NEW.install_scope #>> '{Predecessor,CanonicalKey}'),
+               ('path', NEW.install_scope #>> '{Target,RelativePath}'),
+               ('path', NEW.install_scope #>> '{Predecessor,RelativePath}')
+    ) AS e(kind, value)
+    WHERE e.value IS NOT NULL
+    GROUP BY e.kind, e.value
+    ORDER BY e.kind, sha256(convert_to(e.value, 'UTF8')), e.value;
+    RETURN NEW;
+END;
+$$;
 
 
 --
@@ -3746,24 +4874,63 @@ END),
 
 
 --
+-- Name: artist_search_revision; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.artist_search_revision (
+    run_id uuid NOT NULL,
+    revision bigint DEFAULT 1 NOT NULL,
+    last_writer xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    base_revision bigint DEFAULT 0 NOT NULL
+);
+
+
+--
 -- Name: automatic_publication_outcome; Type: TABLE; Schema: public; Owner: -
 --
 
 CREATE TABLE public.automatic_publication_outcome (
-    -- Manual confirmations own a grant UUID even without a matching operation.
     apply_operation_id uuid NOT NULL,
     output_epoch uuid NOT NULL,
     release_id uuid NOT NULL,
     position_id uuid NOT NULL,
-    state text NOT NULL CHECK (state IN ('admitted', 'superseded', 'blocked')),
-    reason text NOT NULL DEFAULT '',
-    warning text NOT NULL DEFAULT '',
+    state text NOT NULL,
+    reason text DEFAULT ''::text NOT NULL,
+    warning text DEFAULT ''::text NOT NULL,
     publication_operation_id uuid,
-    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (apply_operation_id, position_id),
-    CHECK ((state = 'admitted') = (publication_operation_id IS NOT NULL)),
-    CHECK ((state = 'blocked') = (reason <> ''))
+    recorded_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT automatic_publication_outcome_check CHECK (((state = 'admitted'::text) = (publication_operation_id IS NOT NULL))),
+    CONSTRAINT automatic_publication_outcome_check1 CHECK (((state = 'blocked'::text) = (reason <> ''::text))),
+    CONSTRAINT automatic_publication_outcome_state_check CHECK ((state = ANY (ARRAY['admitted'::text, 'superseded'::text, 'blocked'::text])))
 );
+
+
+--
+-- Name: catalog_edge_revision; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.catalog_edge_revision (
+    scope text NOT NULL,
+    owner_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    last_writer xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    base_revision bigint NOT NULL,
+    CONSTRAINT catalog_edge_revision_base_revision_check CHECK ((base_revision > 0)),
+    CONSTRAINT catalog_edge_revision_revision_check CHECK ((revision > 0)),
+    CONSTRAINT catalog_edge_revision_scope_check CHECK ((scope = ANY (ARRAY['edition'::text, 'recording_binding'::text, 'recording_positions'::text, 'provider_release'::text, 'provider_recording'::text, 'provider_track'::text, 'track_binding'::text, 'release_layout'::text, 'recording_layout'::text, 'track_layout'::text])))
+);
+
+
+--
+-- Name: catalog_edge_revision_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.catalog_edge_revision_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
 
 
 --
@@ -3840,11 +5007,81 @@ CREATE TABLE public.cover_art_archive_resume (
     total_size_bytes bigint NOT NULL,
     data bytea NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    generation uuid DEFAULT gen_random_uuid() NOT NULL,
     CONSTRAINT cover_art_archive_resume_data_check CHECK (((octet_length(data) > 0) AND (octet_length(data) < total_size_bytes))),
     CONSTRAINT cover_art_archive_resume_etag_check CHECK ((etag ~ '^"[^"]{1,250}"$'::text)),
     CONSTRAINT cover_art_archive_resume_image_id_check CHECK ((image_id ~ '^[1-9][0-9]*$'::text)),
     CONSTRAINT cover_art_archive_resume_mime_check CHECK ((mime = ANY (ARRAY['image/png'::text, 'image/jpeg'::text]))),
     CONSTRAINT cover_art_archive_resume_size_check CHECK (((total_size_bytes > 0) AND (total_size_bytes <= 67108864)))
+);
+
+
+--
+-- Name: cover_art_original_request_budget; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cover_art_original_request_budget (
+    release_mbid uuid NOT NULL,
+    original_id text NOT NULL,
+    epoch bigint DEFAULT 1 NOT NULL,
+    request_count integer DEFAULT 0 NOT NULL,
+    claim_token uuid,
+    claim_expires_at timestamp with time zone,
+    representation_mime text,
+    representation_etag text,
+    representation_total_bytes bigint,
+    confirmed_prefix_bytes bigint DEFAULT 0 CONSTRAINT cover_art_original_request_budg_confirmed_prefix_bytes_not_null NOT NULL,
+    no_progress_streak integer DEFAULT 0 NOT NULL,
+    retry_at timestamp with time zone,
+    reason text,
+    state text DEFAULT 'pending'::text NOT NULL,
+    last_failure_reason text,
+    last_failure_stage text,
+    last_failure_http_status integer,
+    last_failure_duration_ms integer,
+    last_failure_duration_basis text,
+    CONSTRAINT cover_art_original_request_budget_confirmed_prefix_bytes_check CHECK ((confirmed_prefix_bytes >= 0)),
+    CONSTRAINT cover_art_original_request_budget_epoch_check CHECK ((epoch > 0)),
+    CONSTRAINT cover_art_original_request_budget_no_progress_streak_check CHECK ((no_progress_streak >= 0)),
+    CONSTRAINT cover_art_original_request_budget_original_id_check CHECK (((original_id = ''::text) OR ((original_id ~ '^[1-9][0-9]{0,19}$'::text) AND ((length(original_id) < 20) OR ((original_id COLLATE "C") <= '18446744073709551615'::text))))),
+    CONSTRAINT cover_art_original_request_budget_release_mbid_check CHECK ((release_mbid <> '00000000-0000-0000-0000-000000000000'::uuid)),
+    CONSTRAINT cover_art_original_request_budget_request_count_check CHECK (((request_count >= 0) AND (request_count <= 30))),
+    CONSTRAINT cover_art_original_request_budget_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'exhausted'::text, 'succeeded'::text]))),
+    CONSTRAINT cover_art_original_request_claim_shape CHECK (((claim_expires_at IS NULL) OR ((claim_token IS NOT NULL) AND (claim_token <> '00000000-0000-0000-0000-000000000000'::uuid) AND (request_count > 0) AND (state = 'pending'::text)))),
+    CONSTRAINT cover_art_original_request_last_failure_shape CHECK ((((last_failure_reason IS NULL) AND (last_failure_stage IS NULL) AND (last_failure_http_status IS NULL) AND (last_failure_duration_ms IS NULL) AND (last_failure_duration_basis IS NULL)) OR ((last_failure_reason IS NOT NULL) AND (original_id <> ''::text) AND (state <> 'succeeded'::text) AND (last_failure_reason = ANY (ARRAY['http_deadline'::text, 'http_status'::text, 'network_error'::text, 'cancelled'::text, 'invalid_response'::text, 'write_error'::text, 'deadline_exceeded'::text])) AND ((last_failure_stage IS NULL) OR (last_failure_stage = ANY (ARRAY['http_request'::text, 'processing_response'::text]))) AND ((last_failure_http_status IS NULL) OR ((last_failure_http_status >= 200) AND (last_failure_http_status <= 299)) OR ((last_failure_http_status >= 400) AND (last_failure_http_status <= 599))) AND (((last_failure_duration_ms IS NULL) AND (last_failure_duration_basis IS NULL)) OR ((last_failure_duration_ms IS NOT NULL) AND (last_failure_duration_basis IS NOT NULL) AND ((last_failure_duration_ms >= 0) AND (last_failure_duration_ms <= 86400000)) AND (last_failure_duration_basis = ANY (ARRAY['http_exchange'::text, 'response_body'::text]))))))),
+    CONSTRAINT cover_art_original_request_limit_shape CHECK (((request_count < 30) OR (claim_expires_at IS NOT NULL) OR (state <> 'pending'::text))),
+    CONSTRAINT cover_art_original_request_witness_shape CHECK ((((representation_mime IS NULL) AND (representation_etag IS NULL) AND (representation_total_bytes IS NULL) AND (confirmed_prefix_bytes = 0)) OR ((original_id <> ''::text) AND (representation_mime IS NOT NULL) AND (representation_mime = ANY (ARRAY['image/png'::text, 'image/jpeg'::text])) AND (representation_etag IS NOT NULL) AND ((octet_length(representation_etag) >= 3) AND (octet_length(representation_etag) <= 252)) AND ((representation_etag COLLATE "C") ~ '^"[^"[:cntrl:] ]+"$'::text) AND (representation_total_bytes IS NOT NULL) AND (representation_total_bytes <= 67108864) AND (confirmed_prefix_bytes < representation_total_bytes))))
+);
+
+
+--
+-- Name: cover_art_original_request_progress; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cover_art_original_request_progress (
+    release_mbid uuid NOT NULL,
+    original_id text NOT NULL,
+    mime text NOT NULL,
+    etag text NOT NULL COLLATE pg_catalog."C",
+    total_size_bytes bigint NOT NULL,
+    confirmed_prefix_bytes bigint CONSTRAINT cover_art_original_request_prog_confirmed_prefix_bytes_not_null NOT NULL,
+    CONSTRAINT cover_art_original_request_progress_check CHECK (((confirmed_prefix_bytes > 0) AND (confirmed_prefix_bytes < total_size_bytes))),
+    CONSTRAINT cover_art_original_request_progress_etag_check CHECK ((((octet_length(etag) >= 3) AND (octet_length(etag) <= 252)) AND (etag ~ '^"[^"[:cntrl:] ]+"$'::text))),
+    CONSTRAINT cover_art_original_request_progress_mime_check CHECK ((mime = ANY (ARRAY['image/png'::text, 'image/jpeg'::text]))),
+    CONSTRAINT cover_art_original_request_progress_original_id_check CHECK ((original_id <> ''::text)),
+    CONSTRAINT cover_art_original_request_progress_total_size_bytes_check CHECK ((total_size_bytes <= 67108864))
+);
+
+
+--
+-- Name: cover_art_original_request_used_token; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cover_art_original_request_used_token (
+    release_mbid uuid NOT NULL,
+    original_id text NOT NULL,
+    token uuid NOT NULL,
+    CONSTRAINT cover_art_original_request_used_token_token_check CHECK ((token <> '00000000-0000-0000-0000-000000000000'::uuid))
 );
 
 
@@ -3859,11 +5096,17 @@ CREATE TABLE public.genre_catalog (
     last_attempt_at timestamp with time zone,
     last_error text,
     configuration_identity text DEFAULT ''::text NOT NULL,
-    refresh_request jsonb DEFAULT '{"status": "idle"}'::jsonb NOT NULL,
     refresh_due_at timestamp with time zone,
     published_configuration_identity text,
+    refresh_status text DEFAULT 'idle'::text NOT NULL,
+    refresh_job_id bigint,
+    refresh_operation_id uuid,
+    refresh_token text,
+    refresh_configuration_identity text,
+    refresh_started_identity text,
     CONSTRAINT genre_catalog_items_check CHECK ((jsonb_typeof(items) = 'array'::text)),
-    CONSTRAINT genre_catalog_refresh_request_check CHECK ((jsonb_typeof(refresh_request) = 'object'::text)),
+    CONSTRAINT genre_catalog_refresh_delivery_check CHECK (((refresh_status <> ALL (ARRAY['queued'::text, 'running'::text])) OR ((refresh_job_id IS NOT NULL) AND (refresh_job_id > 0) AND (refresh_operation_id IS NOT NULL) AND (refresh_operation_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (refresh_token IS NOT NULL) AND (refresh_token <> ''::text)))),
+    CONSTRAINT genre_catalog_refresh_status_check CHECK ((refresh_status = ANY (ARRAY['idle'::text, 'queued'::text, 'running'::text, 'finished'::text]))),
     CONSTRAINT genre_catalog_singleton_check CHECK (singleton)
 );
 
@@ -3971,6 +5214,18 @@ CREATE TABLE public.incoming_grouping_state (
 
 
 --
+-- Name: incoming_match_calculation_start_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.incoming_match_calculation_start_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
 -- Name: incoming_match_canonical_dependency; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4018,63 +5273,28 @@ CREATE TABLE public.incoming_match_evaluation (
     target_capture_digest bytea,
     canonical_dependencies jsonb,
     canonical_review_stale boolean DEFAULT false NOT NULL,
-    result_kind text DEFAULT 'legacy' NOT NULL,
+    result_kind text DEFAULT 'legacy'::text NOT NULL,
     calc_order bigint,
     current_artist_input jsonb,
     current_fallback_input jsonb,
     CONSTRAINT incoming_match_evaluation_canonical_dependencies_check CHECK (((canonical_dependencies IS NULL) OR (jsonb_typeof(canonical_dependencies) = 'object'::text))),
     CONSTRAINT incoming_match_evaluation_evaluation_evidence_check CHECK ((jsonb_typeof(evaluation_evidence) = 'object'::text)),
-    CONSTRAINT incoming_match_evaluation_result_kind_check CHECK ((
-        (result_kind = 'legacy' AND fence_version IN (1, 2)
-            AND provider_fences IS NOT NULL AND calc_order IS NULL
-            AND current_artist_input IS NULL AND current_fallback_input IS NULL)
-        OR
-        (result_kind = 'artist_current_v1' AND fence_version = 3
-            AND calc_order > 0 AND length(btrim(evaluation_revision)) > 0
-            AND current_fallback_input IS NULL
-            AND jsonb_typeof(current_artist_input) = 'object'
-            AND jsonb_typeof(current_artist_input->'release_ids') = 'array'
-            AND jsonb_typeof(current_artist_input->'active_group_revision') = 'string'
-            AND length(btrim(current_artist_input->>'active_group_revision')) > 0
-            AND current_artist_input->>'target_sha256' ~ '^[0-9a-f]{64}$'
-            AND current_artist_input->>'effective_graph_sha256' ~ '^[0-9a-f]{64}$'
-            AND provider_fences IS NULL AND cache_key IS NULL AND cache_revision IS NULL
-            AND provider_snapshot_revision IS NULL AND canonical_dependencies IS NULL
-            AND NOT canonical_review_stale)
-        OR
-        (result_kind = 'fallback_current_v1' AND fence_version = 3
-            AND calc_order > 0 AND length(btrim(evaluation_revision)) > 0
-            AND current_artist_input IS NULL
-            AND jsonb_typeof(current_fallback_input) = 'object'
-            AND jsonb_typeof(current_fallback_input->'active_group_revision') = 'string'
-            AND length(btrim(current_fallback_input->>'active_group_revision')) > 0
-            AND current_fallback_input->>'target_sha256' ~ '^[0-9a-f]{64}$'
-            AND current_fallback_input->>'plan_sha256' ~ '^[0-9a-f]{64}$'
-            AND jsonb_typeof(current_fallback_input->'scored_stages') = 'array'
-            AND jsonb_typeof(current_fallback_input->'selected_stage_index') IN ('number', 'null')
-            AND CASE current_fallback_input->>'completion'
-                WHEN 'exhausted' THEN jsonb_typeof(current_fallback_input->'terminal_inventory') = 'object'
-                WHEN 'full_edition' THEN jsonb_typeof(current_fallback_input->'terminal_inventory') = 'null'
-                WHEN 'no_query' THEN jsonb_typeof(current_fallback_input->'terminal_inventory') = 'null'
-                ELSE false
-            END
-            AND provider_fences IS NULL AND cache_key IS NULL AND cache_revision IS NULL
-            AND provider_snapshot_revision IS NULL AND canonical_dependencies IS NULL
-            AND NOT canonical_review_stale)
-    ) IS TRUE),
     CONSTRAINT incoming_match_evaluation_grouping_epoch_check CHECK ((grouping_epoch >= 0)),
     CONSTRAINT incoming_match_evaluation_matching_authority_mode_check CHECK ((matching_authority_mode = ANY (ARRAY['automatic'::text, 'manual_review'::text]))),
     CONSTRAINT incoming_match_evaluation_matching_authority_revision_check CHECK ((matching_authority_revision >= 0)),
     CONSTRAINT incoming_match_evaluation_policy_version_check CHECK ((length(btrim(policy_version)) > 0)),
     CONSTRAINT incoming_match_evaluation_provider_fences_check CHECK ((jsonb_typeof(provider_fences) = 'object'::text)),
     CONSTRAINT incoming_match_evaluation_provider_snapshot_revision_check CHECK ((length(btrim(provider_snapshot_revision)) > 0)),
+    CONSTRAINT incoming_match_evaluation_result_kind_check CHECK (((((result_kind = 'legacy'::text) AND (fence_version = ANY (ARRAY[1, 2])) AND (provider_fences IS NOT NULL) AND (calc_order IS NULL) AND (current_artist_input IS NULL) AND (current_fallback_input IS NULL)) OR ((result_kind = 'artist_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_fallback_input IS NULL) AND (jsonb_typeof(current_artist_input) = 'object'::text) AND (jsonb_typeof((current_artist_input -> 'release_ids'::text)) = 'array'::text) AND (jsonb_typeof((current_artist_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_artist_input ->> 'active_group_revision'::text))) > 0) AND ((current_artist_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_artist_input ->> 'effective_graph_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS NULL) AND (provider_snapshot_revision IS NULL) AND (canonical_dependencies IS NULL) AND (NOT canonical_review_stale)) OR ((result_kind = 'fallback_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_artist_input IS NULL) AND (jsonb_typeof(current_fallback_input) = 'object'::text) AND (jsonb_typeof((current_fallback_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_fallback_input ->> 'active_group_revision'::text))) > 0) AND ((current_fallback_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_fallback_input ->> 'plan_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (jsonb_typeof((current_fallback_input -> 'scored_stages'::text)) = 'array'::text) AND (jsonb_typeof((current_fallback_input -> 'selected_stage_index'::text)) = ANY (ARRAY['number'::text, 'null'::text])) AND
+CASE (current_fallback_input ->> 'completion'::text)
+    WHEN 'exhausted'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'object'::text)
+    WHEN 'full_edition'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'null'::text)
+    WHEN 'no_query'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'null'::text)
+    ELSE false
+END AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS NULL) AND (provider_snapshot_revision IS NULL) AND (canonical_dependencies IS NULL) AND (NOT canonical_review_stale))) IS TRUE)),
     CONSTRAINT incoming_match_evaluation_target_capture_digest_length CHECK (((target_capture_digest IS NULL) OR (octet_length(target_capture_digest) = 32))),
     CONSTRAINT incoming_match_evaluation_target_capture_pair CHECK (((target_capture IS NULL) = (target_capture_digest IS NULL))),
-    CONSTRAINT incoming_match_evaluation_target_fence CHECK (
-        (fence_version = 1 AND target_run_id IS NULL AND target_capture IS NULL AND target_capture_digest IS NULL)
-        OR (fence_version = 2 AND target_run_id IS NOT NULL AND target_capture IS NOT NULL AND target_capture_digest IS NOT NULL)
-        OR (fence_version = 3 AND target_run_id IS NOT NULL AND target_capture IS NULL AND target_capture_digest IS NULL)
-    )
+    CONSTRAINT incoming_match_evaluation_target_fence CHECK ((((fence_version = 1) AND (target_run_id IS NULL) AND (target_capture IS NULL) AND (target_capture_digest IS NULL)) OR ((fence_version = 2) AND (target_run_id IS NOT NULL) AND (target_capture IS NOT NULL) AND (target_capture_digest IS NOT NULL)) OR ((fence_version = 3) AND (target_run_id IS NOT NULL) AND (target_capture IS NULL) AND (target_capture_digest IS NULL))))
 );
 
 
@@ -4133,15 +5353,13 @@ CREATE TABLE public.incoming_matching_generation (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     requested_generation bigint DEFAULT 0 NOT NULL,
     reconciled_generation bigint DEFAULT 0 NOT NULL,
-    committed_current_artist_order bigint DEFAULT 0 NOT NULL,
-    CONSTRAINT incoming_matching_generation_artist_order_check CHECK (committed_current_artist_order >= 0),
+    committed_current_artist_order bigint DEFAULT 0 CONSTRAINT incoming_matching_generatio_committed_current_artist_o_not_null NOT NULL,
+    CONSTRAINT incoming_matching_generation_artist_order_check CHECK ((committed_current_artist_order >= 0)),
     CONSTRAINT incoming_matching_generation_high_water_check CHECK ((high_water >= 0)),
     CONSTRAINT incoming_matching_generation_reconciled_generation_check CHECK ((reconciled_generation >= 0)),
     CONSTRAINT incoming_matching_generation_reconciled_lte_requested CHECK ((reconciled_generation <= requested_generation)),
     CONSTRAINT incoming_matching_generation_requested_generation_check CHECK ((requested_generation >= 0))
 );
-
-CREATE SEQUENCE public.incoming_match_calculation_start_seq AS bigint;
 
 
 --
@@ -4213,11 +5431,25 @@ CREATE TABLE public.library_artist_photo (
 --
 
 CREATE TABLE public.library_artwork_delivery (
-    river_job_id bigint PRIMARY KEY,
-    job_kind text NOT NULL CHECK (job_kind IN ('library_artist_photo_v1', 'library_edition_artwork_v1')),
+    river_job_id bigint NOT NULL,
+    job_kind text NOT NULL,
     job_args jsonb NOT NULL,
-    priority integer NOT NULL CHECK (priority BETWEEN 1 AND 4),
-    renew_on_failure boolean NOT NULL DEFAULT false
+    priority integer NOT NULL,
+    renew_on_failure boolean DEFAULT false NOT NULL,
+    gallery_image_ids jsonb,
+    gallery_cursor integer DEFAULT '-1'::integer NOT NULL,
+    front_attempted boolean DEFAULT false NOT NULL,
+    front_prepared boolean DEFAULT false NOT NULL,
+    selected_image_id text,
+    selected_attempted_at timestamp with time zone,
+    committed_attempted_at timestamp with time zone,
+    continuation_owed boolean DEFAULT false NOT NULL,
+    next_wake_at timestamp with time zone,
+    CONSTRAINT library_artwork_delivery_job_kind_check CHECK ((job_kind = ANY (ARRAY['library_artist_photo_v1'::text, 'library_edition_artwork_v1'::text]))),
+    CONSTRAINT library_artwork_delivery_priority_check CHECK (((priority >= 1) AND (priority <= 4))),
+    CONSTRAINT library_artwork_front_preparation CHECK (((NOT front_prepared) OR front_attempted)),
+    CONSTRAINT library_artwork_gallery_cursor CHECK (((gallery_cursor >= '-1'::integer) AND ((gallery_image_ids IS NOT NULL) OR (gallery_cursor = '-1'::integer)) AND ((gallery_image_ids IS NULL) OR ((jsonb_typeof(gallery_image_ids) = 'array'::text) AND (jsonb_array_length(gallery_image_ids) <= 500) AND (gallery_cursor < jsonb_array_length(gallery_image_ids)))))),
+    CONSTRAINT library_artwork_gallery_selection CHECK (((selected_image_id IS NULL) = (selected_attempted_at IS NULL)))
 );
 
 
@@ -4442,6 +5674,16 @@ CREATE TABLE public.manual_picker_search_result (
 
 
 --
+-- Name: manual_track_revision; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.manual_track_revision (
+    track_id uuid NOT NULL,
+    revision bigint DEFAULT 1 NOT NULL
+);
+
+
+--
 -- Name: matching_acquisition; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4505,7 +5747,7 @@ CREATE TABLE public.matching_apply_request (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     schema_version integer NOT NULL,
     CONSTRAINT matching_apply_request_evaluation_revision_check CHECK ((evaluation_revision <> ''::text)),
-    CONSTRAINT matching_apply_request_schema_version CHECK (schema_version = 3)
+    CONSTRAINT matching_apply_request_schema_version CHECK ((schema_version = 3))
 );
 
 
@@ -4520,7 +5762,11 @@ CREATE TABLE public.matching_delivery (
     registered_at timestamp with time zone DEFAULT now() NOT NULL,
     consumed_at timestamp with time zone,
     operation_attempt integer NOT NULL,
-    CONSTRAINT matching_delivery_attempt_positive CHECK ((operation_attempt > 0))
+    claimed_execution_epoch bigint,
+    claimed_attempted_at timestamp with time zone,
+    CONSTRAINT matching_delivery_attempt_positive CHECK ((operation_attempt > 0)),
+    CONSTRAINT matching_delivery_check CHECK (((claimed_attempted_at IS NULL) OR (claimed_execution_epoch IS NOT NULL))),
+    CONSTRAINT matching_delivery_claimed_execution_epoch_check CHECK ((claimed_execution_epoch > 0))
 );
 
 
@@ -4563,8 +5809,8 @@ CREATE TABLE public.matching_fallback_request_registration (
     CONSTRAINT matching_fallback_request_registration_cache_key_check CHECK ((length(btrim(cache_key)) > 0)),
     CONSTRAINT matching_fallback_request_registration_canonical_input_check CHECK ((jsonb_typeof(canonical_input) = 'object'::text)),
     CONSTRAINT matching_fallback_request_registration_input_sha256_check CHECK ((octet_length(input_sha256) = 32)),
-    CONSTRAINT matching_fallback_request_registration_kind_check CHECK (kind IN ('provider_release_search', 'provider_recording_search')),
-    CONSTRAINT matching_fallback_request_registration_role_check CHECK (role = 'search'),
+    CONSTRAINT matching_fallback_request_registration_kind_check CHECK ((kind = ANY (ARRAY['provider_release_search'::text, 'provider_recording_search'::text]))),
+    CONSTRAINT matching_fallback_request_registration_role_check CHECK ((role = 'search'::text)),
     CONSTRAINT matching_fallback_request_registration_stage_index_check CHECK ((stage_index >= 0))
 );
 
@@ -4605,13 +5851,17 @@ CREATE TABLE public.matching_fallback_search_receipt (
     CONSTRAINT matching_fallback_search_receipt_stage_index_check CHECK ((stage_index >= 0))
 );
 
--- Domain data for a successfully accepted fallback search. Neither the old
--- response receipt nor the delivering job owns this fact.
+
+--
+-- Name: matching_fallback_stage_fact; Type: TABLE; Schema: public; Owner: -
+--
+
 CREATE TABLE public.matching_fallback_stage_fact (
     run_id uuid NOT NULL,
-    stage_index integer NOT NULL CHECK (stage_index >= 0),
-    fact jsonb NOT NULL CHECK (jsonb_typeof(fact) = 'object'),
-    PRIMARY KEY (run_id, stage_index)
+    stage_index integer NOT NULL,
+    fact jsonb NOT NULL,
+    CONSTRAINT matching_fallback_stage_fact_fact_check CHECK ((jsonb_typeof(fact) = 'object'::text)),
+    CONSTRAINT matching_fallback_stage_fact_stage_index_check CHECK ((stage_index >= 0))
 );
 
 
@@ -4636,19 +5886,20 @@ CREATE TABLE public.matching_local_recheck (
 --
 
 CREATE TABLE public.matching_local_recheck_handoff (
-    recheck_id uuid PRIMARY KEY,
-    id uuid NOT NULL UNIQUE,
-    due_at timestamptz NOT NULL,
+    recheck_id uuid NOT NULL,
+    id uuid NOT NULL,
+    due_at timestamp with time zone NOT NULL,
     provider_source_id uuid NOT NULL,
     provider_id uuid NOT NULL,
     endpoint text NOT NULL,
     configuration_identity text NOT NULL,
     threshold text NOT NULL,
     local_digest text NOT NULL,
-    failure text NOT NULL CHECK (failure IN ('', 'outage', 'incomplete')),
+    failure text NOT NULL,
     retrieval jsonb,
-    CHECK ((failure = '') = (retrieval IS NOT NULL)),
-    CHECK (retrieval IS NULL OR (jsonb_typeof(retrieval) = 'object' AND octet_length(retrieval::text) <= 2097152))
+    CONSTRAINT matching_local_recheck_handoff_check CHECK (((failure = ''::text) = (retrieval IS NOT NULL))),
+    CONSTRAINT matching_local_recheck_handoff_failure_check CHECK ((failure = ANY (ARRAY[''::text, 'outage'::text, 'incomplete'::text]))),
+    CONSTRAINT matching_local_recheck_handoff_retrieval_check CHECK (((retrieval IS NULL) OR ((jsonb_typeof(retrieval) = 'object'::text) AND (octet_length((retrieval)::text) <= 2097152))))
 );
 
 
@@ -4701,16 +5952,7 @@ CREATE TABLE public.matching_provider_dependency (
     settled_at timestamp with time zone,
     accepted_artist_response jsonb,
     parent_failure_at timestamp with time zone,
-    current_calculation_recording_used boolean DEFAULT false NOT NULL,
-    CONSTRAINT matching_provider_dependency_parent_failure_check CHECK (
-        parent_failure_at IS NULL OR (
-            terminal_outcome IS NOT DISTINCT FROM 'failed'
-            AND settled_at IS NOT NULL AND settled_at <= parent_failure_at
-        )
-    ),
-    CONSTRAINT matching_provider_dependency_recording_use_check CHECK (
-        NOT current_calculation_recording_used OR cache_key LIKE 'recording-lookup:%'
-    ),
+    current_calculation_recording_used boolean DEFAULT false CONSTRAINT matching_provider_dependenc_current_calculation_record_not_null NOT NULL,
     CONSTRAINT matching_artist_response_shape CHECK (((((accepted_artist_response IS NULL) OR (((jsonb_typeof(accepted_artist_response) = 'object'::text) AND (jsonb_typeof((accepted_artist_response -> 'payload'::text)) = 'object'::text) AND ((accepted_artist_response ->> 'kind'::text) = ANY (ARRAY['provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_release_lookup'::text])) AND ((accepted_artist_response ->> 'cache_key'::text) = cache_key) AND ((NOT (accepted_artist_response ? 'revision'::text)) OR (jsonb_typeof((accepted_artist_response -> 'revision'::text)) = 'string'::text)) AND
 CASE
     WHEN ((accepted_artist_response ->> 'kind'::text) = 'provider_release_lookup'::text) THEN ((jsonb_typeof((accepted_artist_response -> 'projection'::text)) = 'object'::text) AND (jsonb_typeof(((accepted_artist_response -> 'projection'::text) -> 'Source'::text)) = 'object'::text) AND (jsonb_typeof(((accepted_artist_response -> 'projection'::text) -> 'Releases'::text)) = 'array'::text) AND (jsonb_typeof(((accepted_artist_response -> 'projection'::text) -> 'Responses'::text)) = 'object'::text))
@@ -4742,6 +5984,8 @@ CASE
 END) IS TRUE))),
     CONSTRAINT matching_provider_dependency_cache_key_check CHECK ((length(btrim(cache_key)) > 0)),
     CONSTRAINT matching_provider_dependency_check CHECK (((terminal_outcome IS NULL) = (settled_at IS NULL))),
+    CONSTRAINT matching_provider_dependency_parent_failure_check CHECK (((parent_failure_at IS NULL) OR ((NOT (terminal_outcome IS DISTINCT FROM 'failed'::text)) AND (settled_at IS NOT NULL) AND (settled_at <= parent_failure_at)))),
+    CONSTRAINT matching_provider_dependency_recording_use_check CHECK (((NOT current_calculation_recording_used) OR (cache_key ~~ 'recording-lookup:%'::text))),
     CONSTRAINT matching_provider_dependency_terminal_outcome_check CHECK (((terminal_outcome IS NULL) OR (terminal_outcome = ANY (ARRAY['succeeded'::text, 'failed'::text]))))
 );
 
@@ -4771,6 +6015,7 @@ CREATE TABLE public.matching_run (
     active_execution_epoch bigint,
     fence_version integer DEFAULT 1 NOT NULL,
     quiesced_at timestamp with time zone,
+    provider_wake_generation bigint DEFAULT 0 NOT NULL,
     CONSTRAINT matching_run_active_claim_complete CHECK ((((active_river_job_id IS NULL) AND (active_river_attempt IS NULL) AND (active_execution_epoch IS NULL)) OR ((active_river_job_id IS NOT NULL) AND (active_river_attempt IS NOT NULL) AND (active_execution_epoch IS NOT NULL)))),
     CONSTRAINT matching_run_execution_epoch_check CHECK ((execution_epoch >= 0)),
     CONSTRAINT matching_run_fence_version_check CHECK ((fence_version = ANY (ARRAY[1, 2]))),
@@ -4781,6 +6026,7 @@ CREATE TABLE public.matching_run (
     CONSTRAINT matching_run_plan_digest_check CHECK ((octet_length(plan_digest) = 32)),
     CONSTRAINT matching_run_policy_version_check CHECK ((length(btrim(policy_version)) > 0)),
     CONSTRAINT matching_run_provider_configuration_identity_check CHECK ((length(btrim(provider_configuration_identity)) > 0)),
+    CONSTRAINT matching_run_provider_wake_generation_check CHECK ((provider_wake_generation >= 0)),
     CONSTRAINT matching_run_quiescence_has_no_active_owner CHECK (((quiesced_at IS NULL) OR ((active_river_job_id IS NULL) AND (active_river_attempt IS NULL) AND (active_execution_epoch IS NULL)))),
     CONSTRAINT matching_run_state_check CHECK ((state = ANY (ARRAY['queued'::text, 'running'::text, 'waiting_provider'::text, 'waiting_policy'::text, 'succeeded'::text, 'failed'::text])))
 );
@@ -4928,6 +6174,148 @@ CREATE TABLE public.media_variant (
 
 
 --
+-- Name: musicbrainz_accepted_alias; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.musicbrainz_accepted_alias (
+    provider_id uuid NOT NULL,
+    entity_kind text NOT NULL,
+    old_mbid uuid NOT NULL,
+    target_mbid uuid NOT NULL,
+    issue_target_mbid uuid NOT NULL,
+    provider_source_id uuid NOT NULL,
+    configuration_identity text NOT NULL,
+    issue_fetch_order bigint NOT NULL,
+    old_provider_key text GENERATED ALWAYS AS ((old_mbid)::text) STORED NOT NULL,
+    target_provider_key text GENERATED ALWAYS AS ((target_mbid)::text) STORED NOT NULL,
+    old_bindable boolean GENERATED ALWAYS AS (false) STORED NOT NULL,
+    target_bindable boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
+    CONSTRAINT musicbrainz_accepted_alias_check CHECK ((old_mbid <> target_mbid)),
+    CONSTRAINT musicbrainz_accepted_alias_configuration_identity_check CHECK ((configuration_identity <> ''::text)),
+    CONSTRAINT musicbrainz_accepted_alias_entity_kind_check CHECK ((entity_kind = ANY (ARRAY['artist'::text, 'release'::text, 'recording'::text]))),
+    CONSTRAINT musicbrainz_accepted_alias_issue_fetch_order_check CHECK ((issue_fetch_order > 0))
+);
+
+
+--
+-- Name: musicbrainz_binding_eligibility; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.musicbrainz_binding_eligibility (
+    provider_id uuid NOT NULL,
+    entity_kind text NOT NULL,
+    provider_key text NOT NULL,
+    bindable boolean DEFAULT true NOT NULL,
+    retired_mbid uuid GENERATED ALWAYS AS (
+CASE
+    WHEN (NOT bindable) THEN (provider_key)::uuid
+    ELSE NULL::uuid
+END) STORED,
+    CONSTRAINT musicbrainz_binding_eligibility_check CHECK ((bindable OR (provider_key = (retired_mbid)::text))),
+    CONSTRAINT musicbrainz_binding_eligibility_entity_kind_check CHECK ((entity_kind = ANY (ARRAY['artist'::text, 'release'::text, 'recording'::text])))
+);
+
+
+--
+-- Name: musicbrainz_evidence_revision; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.musicbrainz_evidence_revision (
+    provider_source_id uuid NOT NULL,
+    entity_kind text NOT NULL,
+    provider_key text NOT NULL,
+    revision bigint NOT NULL,
+    last_writer xid8 NOT NULL,
+    base_revision bigint NOT NULL,
+    CONSTRAINT musicbrainz_evidence_revision_base_revision_check CHECK ((base_revision >= 0)),
+    CONSTRAINT musicbrainz_evidence_revision_entity_kind_check CHECK ((entity_kind = ANY (ARRAY['artist'::text, 'release'::text, 'recording'::text]))),
+    CONSTRAINT musicbrainz_evidence_revision_revision_check CHECK ((revision > 0))
+);
+
+
+--
+-- Name: musicbrainz_graph_revision; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.musicbrainz_graph_revision (
+    provider_id uuid NOT NULL,
+    entity_kind text NOT NULL,
+    provider_key text NOT NULL,
+    revision bigint NOT NULL,
+    last_writer xid8 NOT NULL,
+    base_revision bigint NOT NULL,
+    CONSTRAINT musicbrainz_graph_revision_base_revision_check CHECK ((base_revision >= 0)),
+    CONSTRAINT musicbrainz_graph_revision_entity_kind_check CHECK ((entity_kind = ANY (ARRAY['artist'::text, 'release'::text, 'recording'::text]))),
+    CONSTRAINT musicbrainz_graph_revision_revision_check CHECK ((revision > 0))
+);
+
+
+--
+-- Name: musicbrainz_lookup_issue; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.musicbrainz_lookup_issue (
+    provider_source_id uuid NOT NULL,
+    configuration_identity text NOT NULL,
+    entity_kind text NOT NULL,
+    mbid uuid NOT NULL,
+    status text NOT NULL,
+    replacement_mbid uuid,
+    merge_conflict_reason text,
+    merge_conflict_fetch_order bigint,
+    observed_at timestamp with time zone NOT NULL,
+    generation bigint NOT NULL,
+    fetch_order bigint NOT NULL,
+    CONSTRAINT musicbrainz_lookup_issue_check CHECK ((((status = 'not_found'::text) AND (replacement_mbid IS NULL)) OR ((status = 'replacement_pending'::text) AND (replacement_mbid IS NOT NULL) AND (replacement_mbid <> mbid)))),
+    CONSTRAINT musicbrainz_lookup_issue_configuration_identity_check CHECK ((configuration_identity <> ''::text)),
+    CONSTRAINT musicbrainz_lookup_issue_entity_kind_check CHECK ((entity_kind = ANY (ARRAY['artist'::text, 'release'::text, 'recording'::text]))),
+    CONSTRAINT musicbrainz_lookup_issue_fetch_order_check CHECK ((fetch_order > 0)),
+    CONSTRAINT musicbrainz_lookup_issue_generation_check CHECK ((generation > 0)),
+    CONSTRAINT musicbrainz_lookup_issue_merge_conflict_reason_check CHECK (((merge_conflict_reason IS NULL) OR (merge_conflict_reason <> ''::text))),
+    CONSTRAINT musicbrainz_lookup_issue_status_check CHECK ((status = ANY (ARRAY['not_found'::text, 'replacement_pending'::text])))
+);
+
+
+--
+-- Name: musicbrainz_manual_entity_receipt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.musicbrainz_manual_entity_receipt (
+    preview_digest text NOT NULL,
+    provider_id uuid NOT NULL,
+    entity_kind text NOT NULL,
+    old_provider_entity_id uuid CONSTRAINT musicbrainz_manual_entity_recei_old_provider_entity_id_not_null NOT NULL,
+    intent jsonb NOT NULL,
+    confirmed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT musicbrainz_manual_entity_receipt_entity_kind_check CHECK ((entity_kind = ANY (ARRAY['artist'::text, 'recording'::text]))),
+    CONSTRAINT musicbrainz_manual_entity_receipt_intent_check CHECK ((jsonb_typeof(intent) = 'object'::text)),
+    CONSTRAINT musicbrainz_manual_entity_receipt_preview_digest_check CHECK ((preview_digest ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: musicbrainz_manual_release_receipt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.musicbrainz_manual_release_receipt (
+    request_id uuid NOT NULL,
+    provider_id uuid NOT NULL,
+    source_id uuid NOT NULL,
+    configuration_identity text CONSTRAINT musicbrainz_manual_release_rece_configuration_identity_not_null NOT NULL,
+    local_release_id uuid NOT NULL,
+    retired_mbid uuid NOT NULL,
+    target_mbid uuid NOT NULL,
+    preview_digest text NOT NULL,
+    intent jsonb NOT NULL,
+    confirmed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT musicbrainz_manual_release_receipt_check CHECK ((retired_mbid <> target_mbid)),
+    CONSTRAINT musicbrainz_manual_release_receipt_configuration_identity_check CHECK ((configuration_identity <> ''::text)),
+    CONSTRAINT musicbrainz_manual_release_receipt_intent_check CHECK ((jsonb_typeof(intent) = 'object'::text)),
+    CONSTRAINT musicbrainz_manual_release_receipt_preview_digest_check CHECK ((preview_digest ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
 -- Name: obsolete_publication_output_cleanup; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4986,21 +6374,35 @@ CREATE TABLE public.operation (
     provider_explicit_refresh boolean DEFAULT false NOT NULL,
     provider_delivery_claimed_at timestamp with time zone,
     provider_execution_epoch integer DEFAULT 0 NOT NULL,
+    mandatory_artist_search boolean DEFAULT false NOT NULL,
+    mandatory_artist_search_attempts integer DEFAULT 0 NOT NULL,
+    mandatory_artist_search_retry_at timestamp with time zone,
+    mandatory_artist_search_last_charged_epoch bigint,
+    provider_result_epoch bigint,
+    provider_result_order bigint,
+    provider_result_generation bigint,
+    provider_result_digest bytea,
+    provider_result_kind text,
+    provider_result_revision bigint DEFAULT 0 NOT NULL,
+    delivery_diagnostic_revision bigint DEFAULT 0 NOT NULL,
     CONSTRAINT operation_analysis_target_shape CHECK (((kind <> 'analyze_source'::text) OR ((target_installation_id IS NULL) AND ((state <> ALL (ARRAY['queued'::text, 'running'::text])) OR (target_source_root_id IS NOT NULL))))),
     CONSTRAINT operation_attempt_check CHECK ((attempt > 0)),
     CONSTRAINT operation_bytes_completed_check CHECK ((bytes_completed >= 0)),
     CONSTRAINT operation_check CHECK (((bytes_total IS NULL) OR (bytes_total >= bytes_completed))),
+    CONSTRAINT operation_delivery_diagnostic_revision_check CHECK ((delivery_diagnostic_revision >= 0)),
     CONSTRAINT operation_failed_has_error CHECK (((state <> 'failed'::text) OR (safe_error IS NOT NULL))),
     CONSTRAINT operation_finished_at_matches_state CHECK ((((state = ANY (ARRAY['queued'::text, 'running'::text])) AND (finished_at IS NULL)) OR ((state = ANY (ARRAY['failed'::text, 'succeeded'::text])) AND (finished_at IS NOT NULL)))),
     CONSTRAINT operation_kind_check CHECK ((kind = ANY (ARRAY['install'::text, 'activate'::text, 'delete'::text, 'delete_library_v1'::text, 'move_tools_root'::text, 'scan_source'::text, 'analyze_source'::text, 'cleanup_source_analysis_artifacts'::text, 'provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text, 'matching_evaluation_v1'::text, 'matching_apply_v1'::text, 'publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text, 'obsolete_publication_output_cleanup_v1'::text, 'refresh_genre_catalog_v1'::text, 'prepare_publication_lyrics_v1'::text]))),
     CONSTRAINT operation_library_deletion_residual_subset CHECK (((kind <> 'delete_library_v1'::text) OR (public.valid_library_deletion_residual(input_snapshot, state) IS TRUE))),
     CONSTRAINT operation_library_deletion_shape CHECK (((kind <> 'delete_library_v1'::text) OR (((target_installation_id IS NULL) AND (target_source_root_id IS NULL) AND (target_source_location_id IS NULL) AND (source_analysis_mode IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (provider_source_id IS NULL) AND (provider_configuration_identity IS NULL) AND (provider_cache_key IS NULL) AND (provider_explicit_refresh IS FALSE) AND (jsonb_typeof(input_snapshot) = 'object'::text) AND (input_snapshot ?& ARRAY['schema_version'::text, 'scope'::text, 'scope_digest'::text, 'confirmation_digest'::text, 'ownership_witnesses'::text, 'residual_publication_ids'::text, 'dependencies'::text]) AND ((input_snapshot - ARRAY['schema_version'::text, 'scope'::text, 'scope_digest'::text, 'confirmation_digest'::text, 'ownership_witnesses'::text, 'residual_publication_ids'::text, 'dependencies'::text]) = '{}'::jsonb) AND ((input_snapshot ->> 'schema_version'::text) = '2'::text) AND (jsonb_typeof((input_snapshot -> 'scope'::text)) = 'object'::text) AND (jsonb_typeof((input_snapshot -> 'dependencies'::text)) = 'object'::text) AND (jsonb_typeof((input_snapshot -> 'ownership_witnesses'::text)) = 'array'::text) AND (jsonb_typeof((input_snapshot -> 'residual_publication_ids'::text)) = 'array'::text) AND (length((input_snapshot ->> 'scope_digest'::text)) = 64) AND ((input_snapshot ->> 'scope_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND (length((input_snapshot ->> 'confirmation_digest'::text)) = 64) AND ((input_snapshot ->> 'confirmation_digest'::text) ~ '^[0-9a-f]{64}$'::text)) IS TRUE))),
     CONSTRAINT operation_library_deletion_target_shape CHECK (((kind <> 'delete_library_v1'::text) OR (((jsonb_typeof((input_snapshot -> 'scope'::text)) = 'object'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'publication_ids'::text)) = 'array'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'manual_receipt_request_ids'::text)) = 'array'::text) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'publication_ids'::text)) IS TRUE) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'manual_receipt_request_ids'::text)) IS TRUE) AND (length(((input_snapshot -> 'scope'::text) ->> 'dependency_digest'::text)) = 64) AND (((input_snapshot -> 'scope'::text) ->> 'dependency_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND (((((input_snapshot -> 'scope'::text) ->> 'kind'::text) = ANY (ARRAY['publication'::text, 'release'::text])) AND ((input_snapshot -> 'scope'::text) ?& ARRAY['release_id'::text, 'kind'::text, 'publication_ids'::text, 'manual_receipt_request_ids'::text, 'dependency_digest'::text]) AND (((input_snapshot -> 'scope'::text) - ARRAY['release_id'::text, 'kind'::text, 'publication_ids'::text, 'manual_receipt_request_ids'::text, 'dependency_digest'::text]) = '{}'::jsonb) AND (((input_snapshot -> 'scope'::text) ->> 'release_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND ((((input_snapshot -> 'scope'::text) ->> 'kind'::text) = 'release'::text) OR ((jsonb_array_length(((input_snapshot -> 'scope'::text) -> 'publication_ids'::text)) = 1) AND (jsonb_array_length(((input_snapshot -> 'scope'::text) -> 'manual_receipt_request_ids'::text)) = 0)))) OR ((((input_snapshot -> 'scope'::text) ->> 'kind'::text) = 'artist'::text) AND ((input_snapshot -> 'scope'::text) ?& ARRAY['artist_id'::text, 'artist_release_ids'::text, 'artist_reference_release_ids'::text, 'warning_release_ids'::text, 'kind'::text, 'publication_ids'::text, 'manual_receipt_request_ids'::text, 'dependency_digest'::text]) AND (((input_snapshot -> 'scope'::text) - ARRAY['artist_id'::text, 'artist_release_ids'::text, 'artist_reference_release_ids'::text, 'warning_release_ids'::text, 'kind'::text, 'publication_ids'::text, 'manual_receipt_request_ids'::text, 'dependency_digest'::text]) = '{}'::jsonb) AND (((input_snapshot -> 'scope'::text) ->> 'artist_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'artist_release_ids'::text)) = 'array'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'artist_reference_release_ids'::text)) = 'array'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'warning_release_ids'::text)) = 'array'::text) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'artist_release_ids'::text)) IS TRUE) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'artist_reference_release_ids'::text)) IS TRUE) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'warning_release_ids'::text)) IS TRUE)))) IS TRUE))),
+    CONSTRAINT operation_mandatory_artist_search_budget_check CHECK (((((mandatory_artist_search_attempts = 0) AND (mandatory_artist_search_last_charged_epoch IS NULL)) OR (((mandatory_artist_search_attempts >= 1) AND (mandatory_artist_search_attempts <= 3)) AND (mandatory_artist_search_last_charged_epoch IS NOT NULL) AND ((mandatory_artist_search_last_charged_epoch >= 1) AND (mandatory_artist_search_last_charged_epoch <= provider_execution_epoch)))) AND ((NOT mandatory_artist_search) OR (kind = 'provider_artist_search'::text)) AND (mandatory_artist_search OR ((mandatory_artist_search_attempts = 0) AND (mandatory_artist_search_retry_at IS NULL))))),
     CONSTRAINT operation_mutation_has_target_installation CHECK (((kind = ANY (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text, 'obsolete_publication_output_cleanup_v1'::text, 'refresh_genre_catalog_v1'::text, 'delete_library_v1'::text])) OR (kind = ANY (ARRAY['move_tools_root'::text, 'scan_source'::text, 'analyze_source'::text, 'cleanup_source_analysis_artifacts'::text, 'provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text, 'matching_evaluation_v1'::text, 'matching_apply_v1'::text, 'prepare_publication_lyrics_v1'::text])) OR (state <> ALL (ARRAY['queued'::text, 'running'::text])) OR (target_installation_id IS NOT NULL))),
     CONSTRAINT operation_normalized_analysis_shape CHECK ((((kind <> 'analyze_source'::text) OR (state <> ALL (ARRAY['queued'::text, 'running'::text])) OR (source_analysis_mode IS NOT NULL)) AND (((source_analysis_mode IS NULL) OR ((kind = 'analyze_source'::text) AND (((state = ANY (ARRAY['queued'::text, 'running'::text])) AND (target_source_root_id IS NOT NULL) AND (((source_analysis_mode = 'batch'::text) AND (target_source_location_id IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL)) OR ((source_analysis_mode = 'single_step'::text) AND (target_source_location_id IS NOT NULL) AND (target_work_id IS NOT NULL) AND (target_step = ANY (ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text]))))) OR ((state = ANY (ARRAY['succeeded'::text, 'failed'::text])) AND (target_source_root_id IS NULL) AND (target_source_location_id IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL))))) IS TRUE))),
     CONSTRAINT operation_obsolete_output_cleanup_shape_check CHECK ((((kind <> 'obsolete_publication_output_cleanup_v1'::text) OR ((input_snapshot = jsonb_build_object('operation_id', (id)::text)) AND (source_analysis_mode IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (target_installation_id IS NULL) AND (target_source_root_id IS NULL) AND (target_source_location_id IS NULL) AND (provider_source_id IS NULL) AND (provider_configuration_identity IS NULL) AND (provider_cache_key IS NULL) AND (NOT rerun_target) AND (NOT tools_read_required) AND (NOT provider_explicit_refresh))) IS TRUE)),
     CONSTRAINT operation_provider_execution_epoch_check CHECK ((provider_execution_epoch >= 0)),
     CONSTRAINT operation_provider_intent CHECK ((((kind = ANY (ARRAY['provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text])) AND (provider_source_id IS NOT NULL) AND (COALESCE(provider_configuration_identity, ''::text) <> ''::text) AND (COALESCE(provider_cache_key, ''::text) <> ''::text)) OR ((kind <> ALL (ARRAY['provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text])) AND (provider_source_id IS NULL) AND (provider_configuration_identity IS NULL) AND (provider_cache_key IS NULL) AND (provider_explicit_refresh = false)))),
+    CONSTRAINT operation_provider_result_check CHECK (((((provider_result_revision = 0) AND (provider_result_epoch IS NULL) AND (provider_result_order IS NULL) AND (provider_result_generation IS NULL) AND (provider_result_digest IS NULL) AND (provider_result_kind IS NULL)) OR ((provider_result_revision > 0) AND ((provider_result_epoch >= 1) AND (provider_result_epoch <= provider_execution_epoch)) AND (provider_result_order > 0) AND (provider_result_generation > 0) AND (octet_length(provider_result_digest) = 32) AND (provider_result_kind = ANY (ARRAY['response'::text, 'discovery'::text, 'issue'::text])))) IS TRUE)),
     CONSTRAINT operation_publication_snapshot_check CHECK ((((kind <> ALL (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text])) OR ((jsonb_typeof(input_snapshot) = 'object'::text) AND ((input_snapshot -
 CASE
     WHEN (kind = 'retry_publication_sources_v1'::text) THEN ARRAY['version'::text, 'position_id'::text, 'output_epoch'::text, 'original_operation_id'::text, 'original_claim_uuid'::text]
@@ -5030,6 +6432,29 @@ CREATE TABLE public.operation_completion_receipt (
     created_at timestamp with time zone NOT NULL,
     updated_at timestamp with time zone NOT NULL,
     finished_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: operation_delivery_diagnostic; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.operation_delivery_diagnostic (
+    operation_id uuid NOT NULL,
+    operation_attempt integer NOT NULL,
+    river_job_id bigint NOT NULL,
+    river_attempt integer NOT NULL,
+    river_attempted_at timestamp with time zone NOT NULL,
+    provider_execution_epoch integer,
+    business_failed boolean NOT NULL,
+    terminal_failure boolean NOT NULL,
+    facts jsonb NOT NULL,
+    CONSTRAINT operation_delivery_diagnostic_check CHECK (((provider_execution_epoch IS NULL) OR (business_failed AND terminal_failure))),
+    CONSTRAINT operation_delivery_diagnostic_facts_check CHECK (((jsonb_typeof(facts) = 'object'::text) AND (octet_length((facts)::text) <= 2048))),
+    CONSTRAINT operation_delivery_diagnostic_operation_attempt_check CHECK ((operation_attempt > 0)),
+    CONSTRAINT operation_delivery_diagnostic_provider_execution_epoch_check CHECK ((provider_execution_epoch > 0)),
+    CONSTRAINT operation_delivery_diagnostic_river_attempt_check CHECK ((river_attempt > 0)),
+    CONSTRAINT operation_delivery_diagnostic_river_job_id_check CHECK ((river_job_id > 0))
 );
 
 
@@ -5113,6 +6538,7 @@ CREATE TABLE public.provider_artist (
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     raw_source jsonb DEFAULT '{}'::jsonb NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    binding_provider_key text GENERATED ALWAYS AS (lower(provider_key)) STORED NOT NULL,
     CONSTRAINT provider_artist_metadata_check CHECK ((jsonb_typeof(metadata) = 'object'::text)),
     CONSTRAINT provider_artist_raw_source_check CHECK ((jsonb_typeof(raw_source) = ANY (ARRAY['object'::text, 'array'::text])))
 );
@@ -5123,12 +6549,13 @@ CREATE TABLE public.provider_artist (
 --
 
 CREATE TABLE public.provider_artist_card_delivery (
-    river_job_id bigint PRIMARY KEY,
+    river_job_id bigint NOT NULL,
     provider_source_id uuid NOT NULL,
     configuration_identity text NOT NULL,
     artist_mbid uuid NOT NULL,
-    renew_on_failure boolean NOT NULL DEFAULT false
+    renew_on_failure boolean DEFAULT false NOT NULL
 );
+
 
 --
 -- Name: provider_artist_discography; Type: TABLE; Schema: public; Owner: -
@@ -5145,6 +6572,7 @@ CREATE TABLE public.provider_artist_discography (
     release_hints jsonb NOT NULL,
     content_revision bigint NOT NULL,
     last_verified_at timestamp with time zone NOT NULL,
+    receipt_capture_count bigint DEFAULT 0 NOT NULL,
     CONSTRAINT provider_artist_discography_configuration_identity_check CHECK ((length(btrim(configuration_identity)) > 0)),
     CONSTRAINT provider_artist_discography_membership_check CHECK (((content_revision > 0) AND public.valid_artist_discography_release_mbids(release_mbids) AND
 CASE
@@ -5155,6 +6583,7 @@ CASE
     WHEN (jsonb_typeof(release_hints) = 'array'::text) THEN (jsonb_array_length(release_hints) = release_count)
     ELSE false
 END)),
+    CONSTRAINT provider_artist_discography_receipt_capture_count_check CHECK ((receipt_capture_count >= 0)),
     CONSTRAINT provider_artist_discography_release_count_check CHECK ((release_count >= 0))
 );
 
@@ -5198,6 +6627,9 @@ CREATE TABLE public.provider_local_artist (
     method text NOT NULL,
     policy_version text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    binding_provider_key text NOT NULL,
+    binding_entity_kind text GENERATED ALWAYS AS ('artist'::text) STORED NOT NULL,
+    binding_requires_live boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
     CONSTRAINT provider_local_artist_check CHECK ((((method = 'manual'::text) AND (policy_version IS NULL)) OR ((method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
     CONSTRAINT provider_local_artist_method_check CHECK ((method = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
@@ -5214,6 +6646,9 @@ CREATE TABLE public.provider_local_recording (
     method text NOT NULL,
     policy_version text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    binding_provider_key text NOT NULL,
+    binding_entity_kind text GENERATED ALWAYS AS ('recording'::text) STORED NOT NULL,
+    binding_requires_live boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
     CONSTRAINT provider_local_recording_check CHECK ((((method = 'manual'::text) AND (policy_version IS NULL)) OR ((method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
     CONSTRAINT provider_local_recording_method_check CHECK ((method = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
@@ -5230,6 +6665,9 @@ CREATE TABLE public.provider_local_release (
     method text NOT NULL,
     policy_version text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    binding_provider_key text NOT NULL,
+    binding_entity_kind text GENERATED ALWAYS AS ('release'::text) STORED NOT NULL,
+    binding_requires_live boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
     CONSTRAINT provider_local_release_check CHECK ((((method = 'manual'::text) AND (policy_version IS NULL)) OR ((method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
     CONSTRAINT provider_local_release_method_check CHECK ((method = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
@@ -5246,6 +6684,10 @@ CREATE TABLE public.provider_local_track (
     method text NOT NULL,
     policy_version text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    binding_release_id uuid NOT NULL,
+    binding_provider_key text NOT NULL,
+    binding_entity_kind text GENERATED ALWAYS AS ('release'::text) STORED NOT NULL,
+    binding_requires_live boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
     CONSTRAINT provider_local_track_check CHECK ((((method = 'manual'::text) AND (policy_version IS NULL)) OR ((method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
     CONSTRAINT provider_local_track_method_check CHECK ((method = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
@@ -5263,7 +6705,6 @@ CREATE TABLE public.provider_musicbrainz_enrichment (
     content_revision bigint NOT NULL,
     next_offset integer DEFAULT 0 NOT NULL,
     settled_at timestamp with time zone,
-    -- No foreign key to River: deletion of a delivery is itself recoverable.
     outstanding_deliveries jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT provider_musicbrainz_enrichment_content_revision_check CHECK ((content_revision > 0)),
     CONSTRAINT provider_musicbrainz_enrichment_next_offset_check CHECK ((next_offset >= 0)),
@@ -5296,6 +6737,7 @@ CREATE TABLE public.provider_recording (
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     raw_source jsonb DEFAULT '{}'::jsonb NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    binding_provider_key text GENERATED ALWAYS AS (lower(provider_key)) STORED NOT NULL,
     CONSTRAINT provider_recording_metadata_check CHECK ((jsonb_typeof(metadata) = 'object'::text)),
     CONSTRAINT provider_recording_raw_source_check CHECK ((jsonb_typeof(raw_source) = ANY (ARRAY['object'::text, 'array'::text])))
 );
@@ -5313,6 +6755,7 @@ CREATE TABLE public.provider_release (
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     raw_source jsonb DEFAULT '{}'::jsonb NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    binding_provider_key text GENERATED ALWAYS AS (lower(provider_key)) STORED NOT NULL,
     CONSTRAINT provider_release_metadata_check CHECK ((jsonb_typeof(metadata) = 'object'::text)),
     CONSTRAINT provider_release_raw_source_check CHECK ((jsonb_typeof(raw_source) = ANY (ARRAY['object'::text, 'array'::text])))
 );
@@ -5379,11 +6822,17 @@ CREATE TABLE public.provider_response_cache (
     accepted_generation bigint,
     accepted_payload_sha256 bytea,
     accepted_configuration_identity text,
+    lookup_issue_generation bigint,
+    lookup_issue_status text,
+    lookup_issue_replacement uuid,
+    delivery_replay_count bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT provider_response_cache_accepted_configuration_check CHECK (((accepted_configuration_identity IS NULL) OR ((accepted_configuration_identity <> ''::text) AND (accepted_generation IS NOT NULL)))),
     CONSTRAINT provider_response_cache_accepted_payload_check CHECK ((((accepted_generation IS NULL) AND (accepted_payload_sha256 IS NULL)) OR ((accepted_generation IS NOT NULL) AND (accepted_generation > 0) AND (accepted_payload_sha256 IS NOT NULL) AND (octet_length(accepted_payload_sha256) = 32)))),
-    CONSTRAINT provider_response_cache_accepted_configuration_check CHECK ((accepted_configuration_identity IS NULL OR (accepted_configuration_identity <> '' AND accepted_generation IS NOT NULL))),
     CONSTRAINT provider_response_cache_check CHECK (((payload IS NULL) = (fetched_at IS NULL))),
+    CONSTRAINT provider_response_cache_delivery_replay_count_check CHECK ((delivery_replay_count >= 0)),
     CONSTRAINT provider_response_cache_fetch_order_check CHECK ((fetch_order >= 0)),
     CONSTRAINT provider_response_cache_generation_check CHECK ((generation >= 0)),
+    CONSTRAINT provider_response_cache_lookup_issue_check CHECK ((((lookup_issue_generation IS NULL) AND (lookup_issue_status IS NULL) AND (lookup_issue_replacement IS NULL)) OR ((lookup_issue_generation IS NOT NULL) AND (lookup_issue_generation > 0) AND (lookup_issue_generation IS DISTINCT FROM accepted_generation) AND (lookup_issue_status IS NOT NULL) AND (((lookup_issue_status = 'not_found'::text) AND (lookup_issue_replacement IS NULL)) OR ((lookup_issue_status = 'replacement_pending'::text) AND (lookup_issue_replacement IS NOT NULL)))))),
     CONSTRAINT provider_response_cache_payload_check CHECK (((payload IS NULL) OR (jsonb_typeof(payload) = ANY (ARRAY['object'::text, 'array'::text]))))
 );
 
@@ -5531,7 +6980,7 @@ CREATE TABLE public.publication_automatic_album (
     local_receipt_request_id uuid,
     receipt_operation_id uuid GENERATED ALWAYS AS (
 CASE
-    WHEN (local_layout IS NULL AND manual_receipt_request_id IS NULL AND local_receipt_request_id IS NULL) THEN apply_operation_id
+    WHEN ((local_layout IS NULL) AND (manual_receipt_request_id IS NULL) AND (local_receipt_request_id IS NULL)) THEN apply_operation_id
     ELSE NULL::uuid
 END) STORED,
     local_operation_id uuid GENERATED ALWAYS AS (
@@ -5540,15 +6989,80 @@ CASE
     ELSE NULL::uuid
 END) STORED,
     album_delivery uuid NOT NULL,
-    CONSTRAINT publication_automatic_album_confirmation_check CHECK (
-        num_nonnulls(local_layout, manual_receipt_request_id, local_receipt_request_id) <= 1
-    ),
+    CONSTRAINT publication_automatic_album_confirmation_check CHECK ((num_nonnulls(local_layout, manual_receipt_request_id, local_receipt_request_id) <= 1)),
     CONSTRAINT publication_automatic_album_local_layout_check CHECK (((local_layout IS NULL) OR (((jsonb_typeof(local_layout) = 'object'::text) AND (jsonb_typeof((local_layout -> 'layout_target'::text)) = 'object'::text) AND ((local_layout -> 'layout_target'::text) ?& ARRAY['schema_version'::text, 'target'::text, 'captures'::text, 'grouping_revision'::text, 'pair_threshold'::text, 'policy_version'::text]) AND (jsonb_typeof((local_layout -> 'catalog_digest'::text)) = 'string'::text) AND ((local_layout ->> 'catalog_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND
 CASE
     WHEN (jsonb_typeof((local_layout -> 'sources'::text)) = 'array'::text) THEN ((jsonb_array_length((local_layout -> 'sources'::text)) > 0) AND (NOT jsonb_path_exists(local_layout, '$."sources"[*]?(@.type() != "object")'::jsonpath)))
     ELSE false
 END) IS TRUE))),
+    CONSTRAINT publication_automatic_album_scope_authorization_only CHECK ((NOT jsonb_path_exists(scope, '$[*]?(((exists (@."first_cover_demand") || exists (@."first_lyrics_demand")) || exists (@."first_lyrics_lookup")) || exists (@."prerequisites"))'::jsonpath))),
     CONSTRAINT publication_automatic_album_scope_check CHECK ((((jsonb_typeof(scope) = 'array'::text) AND (jsonb_array_length(scope) > 0)) IS TRUE))
+);
+
+
+--
+-- Name: publication_automatic_album_cover_demand; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_automatic_album_cover_demand (
+    apply_operation_id uuid CONSTRAINT publication_automatic_album_cover_d_apply_operation_id_not_null NOT NULL,
+    album_delivery uuid CONSTRAINT publication_automatic_album_cover_deman_album_delivery_not_null NOT NULL,
+    position_id uuid NOT NULL,
+    edition_id uuid NOT NULL,
+    job_id bigint,
+    exhausted boolean DEFAULT false NOT NULL,
+    fallback boolean DEFAULT false NOT NULL,
+    CONSTRAINT publication_automatic_album_cover_demand_job_id_check CHECK (((job_id IS NULL) OR (job_id > 0)))
+);
+
+
+--
+-- Name: publication_automatic_album_legacy_position; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_automatic_album_legacy_position (
+    apply_operation_id uuid CONSTRAINT publication_automatic_album_legacy__apply_operation_id_not_null NOT NULL,
+    album_delivery uuid CONSTRAINT publication_automatic_album_legacy_posi_album_delivery_not_null NOT NULL,
+    position_id uuid CONSTRAINT publication_automatic_album_legacy_positio_position_id_not_null NOT NULL,
+    position_job_id bigint,
+    done boolean DEFAULT false NOT NULL,
+    failed boolean DEFAULT false NOT NULL
+);
+
+
+--
+-- Name: publication_automatic_album_lyrics_demand; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_automatic_album_lyrics_demand (
+    apply_operation_id uuid CONSTRAINT publication_automatic_album_lyrics__apply_operation_id_not_null NOT NULL,
+    album_delivery uuid CONSTRAINT publication_automatic_album_lyrics_dema_album_delivery_not_null NOT NULL,
+    position_id uuid NOT NULL,
+    demanded boolean DEFAULT true NOT NULL,
+    lookup_key text,
+    job_id bigint,
+    job_delivery uuid,
+    exhausted boolean DEFAULT false NOT NULL,
+    CONSTRAINT publication_automatic_album_lyrics_demand_check CHECK (((job_id IS NULL) = (job_delivery IS NULL))),
+    CONSTRAINT publication_automatic_album_lyrics_demand_check1 CHECK (((lookup_key IS NOT NULL) OR ((job_id IS NULL) AND (NOT exhausted)))),
+    CONSTRAINT publication_automatic_album_lyrics_demand_job_id_check CHECK (((job_id IS NULL) OR (job_id > 0)))
+);
+
+
+--
+-- Name: publication_automatic_album_position; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_automatic_album_position (
+    apply_operation_id uuid CONSTRAINT publication_automatic_album_positio_apply_operation_id_not_null NOT NULL,
+    position_id uuid NOT NULL,
+    album_delivery uuid NOT NULL,
+    position_job_id bigint,
+    done boolean DEFAULT false NOT NULL,
+    failed boolean DEFAULT false NOT NULL,
+    CONSTRAINT publication_automatic_album_position_check CHECK ((done OR (position_job_id IS NOT NULL))),
+    CONSTRAINT publication_automatic_album_position_check1 CHECK (((NOT failed) OR done)),
+    CONSTRAINT publication_automatic_album_position_position_job_id_check CHECK (((position_job_id IS NULL) OR (position_job_id > 0)))
 );
 
 
@@ -5597,17 +7111,27 @@ CREATE TABLE public.publication_execution_claim (
 
 CREATE TABLE public.publication_first_lyrics_result (
     position_id uuid NOT NULL,
-    lookup_key text NOT NULL CHECK (lookup_key ~ '^[0-9a-f]{64}$'),
     outcome text NOT NULL,
     lyrics text,
     lyrics_sha256 bytea,
-    PRIMARY KEY (position_id, lookup_key),
-    CONSTRAINT publication_first_lyrics_result_outcome_check CHECK (
-        (outcome = 'found' AND lyrics IS NOT NULL AND lyrics <> ''
-            AND lyrics_sha256 IS NOT NULL AND octet_length(lyrics_sha256) = 32)
-        OR (outcome IN ('not_found', 'no_synced_lyrics', 'instrumental')
-            AND lyrics IS NULL AND lyrics_sha256 IS NULL)
-    )
+    CONSTRAINT publication_first_lyrics_result_outcome_check CHECK ((((outcome = 'found'::text) AND (lyrics IS NOT NULL) AND (lyrics <> ''::text) AND (lyrics_sha256 IS NOT NULL) AND (octet_length(lyrics_sha256) = 32)) OR ((outcome = ANY (ARRAY['not_found'::text, 'no_synced_lyrics'::text, 'instrumental'::text])) AND (lyrics IS NULL) AND (lyrics_sha256 IS NULL))))
+);
+
+
+--
+-- Name: publication_install_endpoint; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_install_endpoint (
+    epoch uuid NOT NULL,
+    operation_id uuid NOT NULL,
+    permit_kind text NOT NULL,
+    endpoint_kind text NOT NULL,
+    endpoint_value text NOT NULL,
+    endpoint_digest bytea NOT NULL,
+    CONSTRAINT publication_install_endpoint_endpoint_kind_check CHECK ((endpoint_kind = ANY (ARRAY['position'::text, 'canonical'::text, 'path'::text]))),
+    CONSTRAINT publication_install_endpoint_endpoint_value_check CHECK ((endpoint_value <> ''::text)),
+    CONSTRAINT publication_install_endpoint_permit_kind_check CHECK ((permit_kind = ANY (ARRAY['ordinary'::text, 'prepared'::text])))
 );
 
 
@@ -5705,6 +7229,79 @@ CREATE TABLE public.publication_namespace_state (
 
 
 --
+-- Name: publication_ordinary_install_permit; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_ordinary_install_permit (
+    token uuid NOT NULL,
+    operation_id uuid NOT NULL,
+    position_id uuid NOT NULL,
+    epoch uuid NOT NULL,
+    candidate_generation uuid CONSTRAINT publication_ordinary_install_perm_candidate_generation_not_null NOT NULL,
+    application_attempt integer CONSTRAINT publication_ordinary_install_permi_application_attempt_not_null NOT NULL,
+    river_job_id bigint NOT NULL,
+    river_attempt integer NOT NULL,
+    recovery_river_job_id bigint,
+    claim_uuid uuid NOT NULL,
+    boot_uuid uuid NOT NULL,
+    delivery_token text NOT NULL,
+    relative_path text NOT NULL,
+    predecessor_position_id uuid,
+    predecessor_relative_path text,
+    receipt jsonb NOT NULL,
+    install_scope jsonb NOT NULL,
+    automatic_recovery_rearmed boolean DEFAULT false CONSTRAINT publication_ordinary_instal_automatic_recovery_rearmed_not_null NOT NULL,
+    CONSTRAINT publication_ordinary_install_permit_application_attempt_check CHECK ((application_attempt > 0)),
+    CONSTRAINT publication_ordinary_install_permit_check CHECK (((recovery_river_job_id > 0) AND (recovery_river_job_id <> river_job_id))),
+    CONSTRAINT publication_ordinary_install_permit_check1 CHECK (((predecessor_position_id IS NULL) = (predecessor_relative_path IS NULL))),
+    CONSTRAINT publication_ordinary_install_permit_delivery_token_check CHECK ((delivery_token <> ''::text)),
+    CONSTRAINT publication_ordinary_install_permit_relative_path_check CHECK ((relative_path <> ''::text)),
+    CONSTRAINT publication_ordinary_install_permit_river_attempt_check CHECK ((river_attempt > 0)),
+    CONSTRAINT publication_ordinary_install_permit_river_job_id_check CHECK ((river_job_id > 0))
+);
+
+
+--
+-- Name: publication_owner_revision; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_owner_revision (
+    position_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    acknowledged_revision bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT publication_owner_revision_revision_check CHECK ((revision > 0))
+);
+
+
+--
+-- Name: publication_prepared_install_permit; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_prepared_install_permit (
+    token uuid NOT NULL,
+    operation_id uuid NOT NULL,
+    position_id uuid NOT NULL,
+    epoch uuid NOT NULL,
+    candidate_generation uuid CONSTRAINT publication_prepared_install_perm_candidate_generation_not_null NOT NULL,
+    application_attempt integer CONSTRAINT publication_prepared_install_permi_application_attempt_not_null NOT NULL,
+    river_job_id bigint NOT NULL,
+    river_attempt integer NOT NULL,
+    claim_uuid uuid NOT NULL,
+    boot_uuid uuid NOT NULL,
+    delivery_token text NOT NULL,
+    native_authorized boolean NOT NULL,
+    candidate_receipt jsonb NOT NULL,
+    result_receipt jsonb NOT NULL,
+    install_scope jsonb NOT NULL,
+    automatic_recovery_rearmed boolean DEFAULT false CONSTRAINT publication_prepared_instal_automatic_recovery_rearmed_not_null NOT NULL,
+    CONSTRAINT publication_prepared_install_permit_application_attempt_check CHECK ((application_attempt > 0)),
+    CONSTRAINT publication_prepared_install_permit_delivery_token_check CHECK ((delivery_token <> ''::text)),
+    CONSTRAINT publication_prepared_install_permit_river_attempt_check CHECK ((river_attempt > 0)),
+    CONSTRAINT publication_prepared_install_permit_river_job_id_check CHECK ((river_job_id > 0))
+);
+
+
+--
 -- Name: publication_reconciliation_dirty_scope; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5714,11 +7311,9 @@ CREATE TABLE public.publication_reconciliation_dirty_scope (
     scope text NOT NULL,
     generation bigint NOT NULL,
     provider_delta jsonb,
-    CONSTRAINT publication_reconciliation_musicbrainz_delta_check CHECK (
-        provider_delta IS NULL OR (scope = 'musicbrainz_metadata' AND jsonb_typeof(provider_delta) = 'object')
-    ),
     CONSTRAINT publication_reconciliation_dirty_scope_generation_check CHECK ((generation > 0)),
-    CONSTRAINT publication_reconciliation_dirty_scope_scope_check CHECK ((scope <> ''::text))
+    CONSTRAINT publication_reconciliation_dirty_scope_scope_check CHECK ((scope <> ''::text)),
+    CONSTRAINT publication_reconciliation_musicbrainz_delta_check CHECK (((provider_delta IS NULL) OR ((scope = 'musicbrainz_metadata'::text) AND (jsonb_typeof(provider_delta) = 'object'::text))))
 );
 
 
@@ -5731,8 +7326,60 @@ CREATE TABLE public.publication_reconciliation_request (
     position_id uuid NOT NULL,
     requested_generation bigint DEFAULT 0 CONSTRAINT publication_reconciliation_reques_requested_generation_not_null NOT NULL,
     reconciled_generation bigint DEFAULT 0 CONSTRAINT publication_reconciliation_reque_reconciled_generation_not_null NOT NULL,
+    requires_current boolean DEFAULT false NOT NULL,
     CONSTRAINT publication_reconciliation_request_check CHECK (((reconciled_generation >= 0) AND (reconciled_generation <= requested_generation))),
     CONSTRAINT publication_reconciliation_request_requested_generation_check CHECK ((requested_generation >= 0))
+);
+
+
+--
+-- Name: publication_result_receipt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_result_receipt (
+    operation_id uuid NOT NULL,
+    application_attempt integer NOT NULL,
+    position_id uuid NOT NULL,
+    output_epoch uuid NOT NULL,
+    generation uuid NOT NULL,
+    recorded_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    receipt_order bigint NOT NULL,
+    CONSTRAINT publication_result_receipt_application_attempt_check CHECK ((application_attempt > 0))
+);
+
+
+--
+-- Name: TABLE publication_result_receipt; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.publication_result_receipt IS 'Append-only proof of a new track generation settled successfully. No historical backfill.';
+
+
+--
+-- Name: COLUMN publication_result_receipt.recorded_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.publication_result_receipt.recorded_at IS 'Database clock at receipt insertion in the settlement transaction, not filesystem or transaction commit time.';
+
+
+--
+-- Name: COLUMN publication_result_receipt.receipt_order; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.publication_result_receipt.receipt_order IS 'Deterministic tie-breaker for recorded_at, not concurrent commit order.';
+
+
+--
+-- Name: publication_result_receipt_receipt_order_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.publication_result_receipt ALTER COLUMN receipt_order ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.publication_result_receipt_receipt_order_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
 );
 
 
@@ -5814,6 +7461,43 @@ END) STORED,
     CONSTRAINT publication_source_hold_receipt_pair_check CHECK (((receipt_track_source_id IS NULL) = (receipt_track_id IS NULL))),
     CONSTRAINT publication_source_hold_relative_path_check CHECK ((relative_path <> ''::text)),
     CONSTRAINT publication_source_hold_size_check CHECK ((size_bytes >= 0))
+);
+
+
+--
+-- Name: publication_workspace; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_workspace (
+    id uuid NOT NULL,
+    root_path text NOT NULL,
+    relative_path text NOT NULL,
+    kind text NOT NULL,
+    operation_id uuid NOT NULL,
+    application_attempt integer NOT NULL,
+    river_job_id bigint NOT NULL,
+    river_attempt integer NOT NULL,
+    claim_uuid uuid NOT NULL,
+    epoch uuid NOT NULL,
+    position_id uuid NOT NULL,
+    candidate_generation uuid NOT NULL,
+    directory_created boolean DEFAULT false NOT NULL,
+    marker_size_bytes bigint,
+    marker_mtime timestamp with time zone,
+    cleanup_phase text DEFAULT 'pending'::text NOT NULL,
+    payload_file_name text,
+    payload_size_bytes bigint,
+    payload_mtime timestamp with time zone,
+    payload_sha256 text,
+    CONSTRAINT publication_workspace_application_attempt_check CHECK ((application_attempt > 0)),
+    CONSTRAINT publication_workspace_cleanup_phase CHECK (((cleanup_phase = ANY (ARRAY['pending'::text, 'payload_unlink'::text, 'marker_unlink'::text])) AND ((cleanup_phase <> 'payload_unlink'::text) OR (payload_file_name IS NOT NULL)))),
+    CONSTRAINT publication_workspace_kind_check CHECK ((kind = ANY (ARRAY['ordinary'::text, 'prepared'::text]))),
+    CONSTRAINT publication_workspace_marker_checkpoint CHECK ((((marker_size_bytes IS NULL) AND (marker_mtime IS NULL)) OR (directory_created AND (marker_size_bytes IS NOT NULL) AND (marker_size_bytes >= 0) AND (marker_mtime IS NOT NULL)))),
+    CONSTRAINT publication_workspace_payload_receipt CHECK ((((payload_file_name IS NULL) AND (payload_size_bytes IS NULL) AND (payload_mtime IS NULL) AND (payload_sha256 IS NULL)) OR ((payload_file_name IS NOT NULL) AND ((octet_length(payload_file_name) >= 1) AND (octet_length(payload_file_name) <= 255)) AND (lower(payload_file_name) <> ALL (ARRAY['.'::text, '..'::text, '.writer'::text])) AND (payload_file_name !~ '[/\\:]'::text) AND (payload_size_bytes IS NOT NULL) AND (payload_size_bytes >= 0) AND (payload_mtime IS NOT NULL) AND isfinite(payload_mtime) AND (payload_sha256 IS NOT NULL) AND (payload_sha256 ~ '^[0-9a-f]{64}$'::text)))),
+    CONSTRAINT publication_workspace_relative_path_check CHECK ((relative_path <> ''::text)),
+    CONSTRAINT publication_workspace_river_attempt_check CHECK ((river_attempt > 0)),
+    CONSTRAINT publication_workspace_river_job_id_check CHECK ((river_job_id > 0)),
+    CONSTRAINT publication_workspace_root_path_check CHECK ((root_path <> ''::text))
 );
 
 
@@ -5933,25 +7617,17 @@ CREATE TABLE public.scan_pipeline_album (
     manual_failure_reason text,
     manual_failure_release_id uuid,
     manual_failure_position_id uuid,
-    CONSTRAINT scan_pipeline_album_lyrics_failure_check CHECK (
-        lyrics_failure_release_id IS NULL OR (failed AND completed_at IS NOT NULL AND artwork_failure_reason IS NULL)
-    ),
-    CONSTRAINT scan_pipeline_album_manual_failure_check CHECK (
-        CASE WHEN manual_failure_reason IS NULL THEN
-            manual_failure_release_id IS NULL AND manual_failure_position_id IS NULL
-        ELSE
-            manual_failure_reason IN ('automatic_album_manual_source_required', 'automatic_album_manual_lyrics_required')
-            AND manual_failure_release_id IS NOT NULL AND manual_failure_position_id IS NOT NULL
-            AND completed_at IS NOT NULL AND NOT failed
-            AND artwork_failure_reason IS NULL AND lyrics_failure_release_id IS NULL
-        END
-    ),
     CONSTRAINT scan_pipeline_album_artwork_failure_check CHECK (
-        CASE WHEN artwork_failure_reason IS NULL THEN artwork_failure_release_id IS NULL
-        ELSE artwork_failure_reason = 'automatic_album_cover_unavailable'
-            AND artwork_failure_release_id IS NOT NULL AND failed AND completed_at IS NOT NULL
-        END
-    )
+CASE
+    WHEN (artwork_failure_reason IS NULL) THEN (artwork_failure_release_id IS NULL)
+    ELSE ((artwork_failure_reason = 'automatic_album_cover_unavailable'::text) AND (artwork_failure_release_id IS NOT NULL) AND failed AND (completed_at IS NOT NULL))
+END),
+    CONSTRAINT scan_pipeline_album_lyrics_failure_check CHECK (((lyrics_failure_release_id IS NULL) OR (failed AND (completed_at IS NOT NULL) AND (artwork_failure_reason IS NULL)))),
+    CONSTRAINT scan_pipeline_album_manual_failure_check CHECK (
+CASE
+    WHEN (manual_failure_reason IS NULL) THEN ((manual_failure_release_id IS NULL) AND (manual_failure_position_id IS NULL))
+    ELSE ((manual_failure_reason = ANY (ARRAY['automatic_album_manual_source_required'::text, 'automatic_album_manual_lyrics_required'::text])) AND (manual_failure_release_id IS NOT NULL) AND (manual_failure_position_id IS NOT NULL) AND (completed_at IS NOT NULL) AND (NOT failed) AND (artwork_failure_reason IS NULL) AND (lyrics_failure_release_id IS NULL))
+END)
 );
 
 
@@ -6059,15 +7735,15 @@ CREATE TABLE public.scan_pipeline_publication (
 -- Name: scan_pipeline_publication_request; Type: TABLE; Schema: public; Owner: -
 --
 
--- Scan provenance is independent of River deliveries and request row retention.
 CREATE TABLE public.scan_pipeline_publication_request (
     parent_operation_id uuid NOT NULL,
     output_epoch uuid NOT NULL,
     position_id uuid NOT NULL,
-    generation bigint NOT NULL CHECK (generation > 0),
-    settled_at timestamptz,
-    manual boolean NOT NULL DEFAULT false CHECK (NOT manual OR settled_at IS NOT NULL),
-    PRIMARY KEY (parent_operation_id, output_epoch, position_id, generation)
+    generation bigint NOT NULL,
+    settled_at timestamp with time zone,
+    manual boolean DEFAULT false NOT NULL,
+    CONSTRAINT scan_pipeline_publication_request_check CHECK (((NOT manual) OR (settled_at IS NOT NULL))),
+    CONSTRAINT scan_pipeline_publication_request_generation_check CHECK ((generation > 0))
 );
 
 
@@ -6118,15 +7794,16 @@ CREATE TABLE public.source_analysis_artifact (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     requested_steps text[] DEFAULT '{}'::text[] NOT NULL,
     requested_steps_known boolean DEFAULT false NOT NULL,
-    file_witness jsonb,
+    staged_size_bytes bigint,
+    staged_mtime timestamp with time zone,
     CONSTRAINT source_analysis_artifact_check CHECK ((((state = 'cleanup_failed'::text) AND (cleanup_error IS NOT NULL) AND (cleanup_error <> ''::text) AND (cleanup_at IS NOT NULL)) OR ((state <> 'cleanup_failed'::text) AND (cleanup_error IS NULL) AND (cleanup_at IS NULL)))),
-    CONSTRAINT source_analysis_artifact_file_witness_check CHECK (file_witness IS NULL OR jsonb_typeof(file_witness) = 'object'),
     CONSTRAINT source_analysis_artifact_owner_operation_attempt_check CHECK ((owner_operation_attempt > 0)),
     CONSTRAINT source_analysis_artifact_relative_output_path_check CHECK (((relative_output_path <> ''::text) AND (relative_output_path !~ '(^/|(^|/)\.\.?(/|$))'::text))),
     CONSTRAINT source_analysis_artifact_requested_steps_check CHECK ((requested_steps <@ ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text])),
     CONSTRAINT source_analysis_artifact_requested_steps_order CHECK ((((array_position(requested_steps, 'sha256'::text) IS NULL) OR (array_position(requested_steps, 'probe'::text) IS NULL) OR (array_position(requested_steps, 'sha256'::text) < array_position(requested_steps, 'probe'::text))) AND ((array_position(requested_steps, 'sha256'::text) IS NULL) OR (array_position(requested_steps, 'fingerprint'::text) IS NULL) OR (array_position(requested_steps, 'sha256'::text) < array_position(requested_steps, 'fingerprint'::text))) AND ((array_position(requested_steps, 'sha256'::text) IS NULL) OR (array_position(requested_steps, 'metadata'::text) IS NULL) OR (array_position(requested_steps, 'sha256'::text) < array_position(requested_steps, 'metadata'::text))) AND ((array_position(requested_steps, 'probe'::text) IS NULL) OR (array_position(requested_steps, 'fingerprint'::text) IS NULL) OR (array_position(requested_steps, 'probe'::text) < array_position(requested_steps, 'fingerprint'::text))) AND ((array_position(requested_steps, 'probe'::text) IS NULL) OR (array_position(requested_steps, 'metadata'::text) IS NULL) OR (array_position(requested_steps, 'probe'::text) < array_position(requested_steps, 'metadata'::text))) AND ((array_position(requested_steps, 'fingerprint'::text) IS NULL) OR (array_position(requested_steps, 'metadata'::text) IS NULL) OR (array_position(requested_steps, 'fingerprint'::text) < array_position(requested_steps, 'metadata'::text))))),
     CONSTRAINT source_analysis_artifact_requested_steps_unique CHECK (((cardinality(array_positions(requested_steps, 'sha256'::text)) <= 1) AND (cardinality(array_positions(requested_steps, 'probe'::text)) <= 1) AND (cardinality(array_positions(requested_steps, 'fingerprint'::text)) <= 1) AND (cardinality(array_positions(requested_steps, 'metadata'::text)) <= 1))),
     CONSTRAINT source_analysis_artifact_source_size_bytes_check CHECK ((source_size_bytes >= 0)),
+    CONSTRAINT source_analysis_artifact_staged_version_check CHECK ((((staged_size_bytes IS NULL) AND (staged_mtime IS NULL)) OR ((staged_size_bytes IS NOT NULL) AND (staged_mtime IS NOT NULL) AND (staged_size_bytes = source_size_bytes) AND (state <> 'acquiring'::text)))),
     CONSTRAINT source_analysis_artifact_state_check CHECK ((state = ANY (ARRAY['acquiring'::text, 'ready'::text, 'cleanup_eligible'::text, 'cleanup_failed'::text]))),
     CONSTRAINT source_analysis_artifact_unknown_requested_steps_empty CHECK ((requested_steps_known OR (cardinality(requested_steps) = 0)))
 );
@@ -6338,11 +8015,13 @@ CREATE TABLE public.source_cleanup_explicit_retry_resolution (
     started_at timestamp with time zone NOT NULL,
     completed_at timestamp with time zone,
     resolution_kind text,
+    no_mutation_at timestamp with time zone,
     CONSTRAINT source_cleanup_explicit_retry_resolut_application_attempt_check CHECK ((application_attempt > 0)),
     CONSTRAINT source_cleanup_explicit_retry_resolution_claim_uuid_check CHECK ((claim_uuid <> '00000000-0000-0000-0000-000000000000'::uuid)),
     CONSTRAINT source_cleanup_explicit_retry_resolution_resolution_kind_check CHECK ((resolution_kind = ANY (ARRAY['native_removed'::text, 'absent_after_explicit_retry'::text, 'original_native_completed'::text]))),
     CONSTRAINT source_cleanup_explicit_retry_resolution_river_job_id_check CHECK ((river_job_id > 0)),
-    CONSTRAINT source_cleanup_retry_resolution_completion_shape CHECK (((((completed_at IS NULL) AND (resolution_kind IS NULL)) OR ((completed_at IS NOT NULL) AND (completed_at >= started_at) AND (resolution_kind IS NOT NULL))) IS TRUE))
+    CONSTRAINT source_cleanup_retry_resolution_completion_shape CHECK (((((completed_at IS NULL) AND (resolution_kind IS NULL)) OR ((completed_at IS NOT NULL) AND (completed_at >= started_at) AND (resolution_kind IS NOT NULL))) IS TRUE)),
+    CONSTRAINT source_cleanup_retry_resolution_no_mutation_shape CHECK (((no_mutation_at IS NULL) OR (isfinite(no_mutation_at) AND (no_mutation_at >= started_at) AND (completed_at IS NULL) AND (resolution_kind IS NULL))))
 );
 
 
@@ -6623,6 +8302,18 @@ CREATE TABLE public.track_artist (
 
 
 --
+-- Name: track_edition_revision; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.track_edition_revision (
+    track_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    last_writer xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    CONSTRAINT track_edition_revision_revision_check CHECK ((revision >= 1))
+);
+
+
+--
 -- Name: track_publication; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6675,62 +8366,19 @@ CREATE TABLE public.track_publication_attempt (
     source_republish_start jsonb,
     manual_rewrite_start jsonb,
     execution_start jsonb,
-    CONSTRAINT track_publication_attempt_execution_start_check CHECK (
-        execution_start IS NULL OR jsonb_typeof(execution_start) = 'object'
-    ),
-    CONSTRAINT track_publication_attempt_source_republish_start_check CHECK (
-        source_republish_start IS NULL OR (
-            jsonb_typeof(source_republish_start) = 'object'
-            AND intent_kind = 'audio' AND expected_generation IS NOT NULL
-            AND frozen_inputs->>'version' = '4'
-        )
-    ),
-    CONSTRAINT track_publication_attempt_manual_rewrite_start_check CHECK (
-        manual_rewrite_start IS NULL OR (
-            jsonb_typeof(manual_rewrite_start) = 'object'
-            AND intent_kind = 'rewrite' AND expected_generation IS NOT NULL
-            AND frozen_inputs->>'version' = '1'
-            AND (frozen_inputs ? 'manual_lyrics' OR frozen_inputs ? 'manual_cover')
-        )
-    ),
-    CONSTRAINT track_publication_attempt_current_first_scope_check CHECK (
-        current_first_scope IS NULL OR (
-            jsonb_typeof(current_first_scope) = 'object'
-            AND intent_kind = 'audio' AND expected_generation IS NULL
-        )
-    ),
-    CONSTRAINT track_publication_attempt_current_first_start_check CHECK (
-        (current_first_start IS NULL OR (
-            current_first_scope IS NOT NULL AND jsonb_typeof(current_first_start) = 'object'
-        ))
-        AND (current_first_scope IS NULL OR prepared_candidate IS NULL OR current_first_start IS NOT NULL)
-    ),
+    CONSTRAINT track_publication_attempt_current_first_scope_check CHECK (((current_first_scope IS NULL) OR ((jsonb_typeof(current_first_scope) = 'object'::text) AND (intent_kind = 'audio'::text) AND (expected_generation IS NULL)))),
+    CONSTRAINT track_publication_attempt_current_first_start_check CHECK ((((current_first_start IS NULL) OR ((current_first_scope IS NOT NULL) AND (jsonb_typeof(current_first_start) = 'object'::text))) AND ((current_first_scope IS NULL) OR (prepared_candidate IS NULL) OR (current_first_start IS NOT NULL)))),
+    CONSTRAINT track_publication_attempt_execution_start_check CHECK (((execution_start IS NULL) OR (jsonb_typeof(execution_start) = 'object'::text))),
     CONSTRAINT track_publication_attempt_frozen_inputs_phase_check CHECK (((frozen_inputs IS NOT NULL) AND (jsonb_typeof(frozen_inputs) = 'object'::text))),
     CONSTRAINT track_publication_attempt_intent_kind_check CHECK ((intent_kind = ANY (ARRAY['audio'::text, 'rewrite'::text, 'delete'::text, 'reorganize'::text]))),
+    CONSTRAINT track_publication_attempt_manual_rewrite_start_check CHECK (((manual_rewrite_start IS NULL) OR ((jsonb_typeof(manual_rewrite_start) = 'object'::text) AND (intent_kind = 'rewrite'::text) AND (expected_generation IS NOT NULL) AND ((frozen_inputs ->> 'version'::text) = '1'::text) AND ((frozen_inputs ? 'manual_lyrics'::text) OR (frozen_inputs ? 'manual_cover'::text))))),
     CONSTRAINT track_publication_attempt_matching_confidence_check CHECK (((matching_confidence IS NULL) OR ((matching_confidence >= (0)::double precision) AND (matching_confidence <= (1)::double precision)))),
     CONSTRAINT track_publication_attempt_namespace_manifest_object_check CHECK ((jsonb_typeof(namespace_manifest) = 'object'::text)),
     CONSTRAINT track_publication_attempt_phase_check CHECK ((phase = ANY (ARRAY['queued'::text, 'preparing'::text, 'staged'::text, 'validated'::text, 'exposing'::text]))),
-    CONSTRAINT track_publication_attempt_prepared_candidate_object CHECK (
-        prepared_candidate IS NULL OR (
-            jsonb_typeof(prepared_candidate) = 'object'
-            AND prepared_candidate ?& ARRAY['output_path', 'directory_name', 'file_name', 'result', 'inputs_digest']
-            AND prepared_candidate - ARRAY['output_path', 'directory_name', 'file_name', 'result', 'inputs_digest'] = '{}'::jsonb
-            AND jsonb_typeof(prepared_candidate -> 'output_path') = 'string'
-            AND prepared_candidate ->> 'output_path' <> ''
-            AND jsonb_typeof(prepared_candidate -> 'directory_name') = 'string'
-            AND jsonb_typeof(prepared_candidate -> 'file_name') = 'string'
-            AND jsonb_typeof(prepared_candidate -> 'result') = 'object'
-            AND jsonb_typeof(prepared_candidate -> 'inputs_digest') = 'string'
-            AND prepared_candidate ->> 'directory_name' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-            AND prepared_candidate ->> 'file_name' NOT IN ('', '.', '..')
-            AND length(prepared_candidate ->> 'file_name') <= 255
-            AND position('/' IN (prepared_candidate ->> 'file_name')) = 0
-            AND position(chr(92) IN (prepared_candidate ->> 'file_name')) = 0
-            AND prepared_candidate ->> 'inputs_digest' ~ '^[0-9a-f]{64}$'
-        )
-    ),
+    CONSTRAINT track_publication_attempt_prepared_candidate_object CHECK (((prepared_candidate IS NULL) OR ((jsonb_typeof(prepared_candidate) = 'object'::text) AND (prepared_candidate ?& ARRAY['output_path'::text, 'directory_name'::text, 'file_name'::text, 'result'::text, 'inputs_digest'::text]) AND ((prepared_candidate - ARRAY['output_path'::text, 'directory_name'::text, 'file_name'::text, 'result'::text, 'inputs_digest'::text]) = '{}'::jsonb) AND (jsonb_typeof((prepared_candidate -> 'output_path'::text)) = 'string'::text) AND ((prepared_candidate ->> 'output_path'::text) <> ''::text) AND (jsonb_typeof((prepared_candidate -> 'directory_name'::text)) = 'string'::text) AND (jsonb_typeof((prepared_candidate -> 'file_name'::text)) = 'string'::text) AND (jsonb_typeof((prepared_candidate -> 'result'::text)) = 'object'::text) AND (jsonb_typeof((prepared_candidate -> 'inputs_digest'::text)) = 'string'::text) AND ((prepared_candidate ->> 'directory_name'::text) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND ((prepared_candidate ->> 'file_name'::text) <> ALL (ARRAY[''::text, '.'::text, '..'::text])) AND (length((prepared_candidate ->> 'file_name'::text)) <= 255) AND (POSITION(('/'::text) IN ((prepared_candidate ->> 'file_name'::text))) = 0) AND (POSITION((chr(92)) IN ((prepared_candidate ->> 'file_name'::text))) = 0) AND ((prepared_candidate ->> 'inputs_digest'::text) ~ '^[0-9a-f]{64}$'::text)))),
     CONSTRAINT track_publication_attempt_prepared_lyrics_object CHECK (((prepared_lyrics IS NULL) OR ((jsonb_typeof(prepared_lyrics) = 'object'::text) AND (prepared_lyrics ?& ARRAY['source'::text, 'lyrics'::text, 'sha256'::text, 'warning_code'::text]) AND (jsonb_typeof((prepared_lyrics -> 'source'::text)) = 'string'::text) AND (jsonb_typeof((prepared_lyrics -> 'lyrics'::text)) = 'string'::text) AND (jsonb_typeof((prepared_lyrics -> 'sha256'::text)) = 'string'::text) AND (jsonb_typeof((prepared_lyrics -> 'warning_code'::text)) = 'string'::text)))),
-    CONSTRAINT track_publication_attempt_resume_mode_check CHECK ((resume_mode = ANY (ARRAY['prepare'::text, 'inspect_source_republish_target'::text])))
+    CONSTRAINT track_publication_attempt_resume_mode_check CHECK ((resume_mode = ANY (ARRAY['prepare'::text, 'inspect_source_republish_target'::text]))),
+    CONSTRAINT track_publication_attempt_source_republish_start_check CHECK (((source_republish_start IS NULL) OR ((jsonb_typeof(source_republish_start) = 'object'::text) AND (intent_kind = 'audio'::text) AND (expected_generation IS NOT NULL) AND ((frozen_inputs ->> 'version'::text) = '4'::text))))
 );
 
 
@@ -6780,6 +8428,30 @@ ALTER TABLE ONLY public.artist_discography_checkpoint
 
 
 --
+-- Name: artist_search_revision artist_search_revision_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.artist_search_revision
+    ADD CONSTRAINT artist_search_revision_pkey PRIMARY KEY (run_id);
+
+
+--
+-- Name: automatic_publication_outcome automatic_publication_outcome_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.automatic_publication_outcome
+    ADD CONSTRAINT automatic_publication_outcome_pkey PRIMARY KEY (apply_operation_id, position_id);
+
+
+--
+-- Name: catalog_edge_revision catalog_edge_revision_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.catalog_edge_revision
+    ADD CONSTRAINT catalog_edge_revision_pkey PRIMARY KEY (scope, owner_id);
+
+
+--
 -- Name: cover_art_archive_image cover_art_archive_image_original_identity_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6809,6 +8481,30 @@ ALTER TABLE ONLY public.cover_art_archive_release
 
 ALTER TABLE ONLY public.cover_art_archive_resume
     ADD CONSTRAINT cover_art_archive_resume_pkey PRIMARY KEY (release_mbid, image_id, mime);
+
+
+--
+-- Name: cover_art_original_request_budget cover_art_original_request_budget_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cover_art_original_request_budget
+    ADD CONSTRAINT cover_art_original_request_budget_pkey PRIMARY KEY (release_mbid, original_id);
+
+
+--
+-- Name: cover_art_original_request_progress cover_art_original_request_progress_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cover_art_original_request_progress
+    ADD CONSTRAINT cover_art_original_request_progress_pkey PRIMARY KEY (release_mbid, original_id, mime, etag, total_size_bytes);
+
+
+--
+-- Name: cover_art_original_request_used_token cover_art_original_request_used_token_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cover_art_original_request_used_token
+    ADD CONSTRAINT cover_art_original_request_used_token_pkey PRIMARY KEY (release_mbid, original_id, token);
 
 
 --
@@ -6956,6 +8652,14 @@ ALTER TABLE ONLY public.library_artist_photo
 
 
 --
+-- Name: library_artwork_delivery library_artwork_delivery_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.library_artwork_delivery
+    ADD CONSTRAINT library_artwork_delivery_pkey PRIMARY KEY (river_job_id);
+
+
+--
 -- Name: library_recording_search_result library_recording_search_result_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7084,6 +8788,14 @@ ALTER TABLE ONLY public.manual_picker_search_result
 
 
 --
+-- Name: manual_track_revision manual_track_revision_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.manual_track_revision
+    ADD CONSTRAINT manual_track_revision_pkey PRIMARY KEY (track_id);
+
+
+--
 -- Name: matching_acquisition_phase matching_acquisition_phase_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7177,6 +8889,30 @@ ALTER TABLE ONLY public.matching_fallback_search_receipt
 
 ALTER TABLE ONLY public.matching_fallback_search_receipt
     ADD CONSTRAINT matching_fallback_search_receipt_request_id_key UNIQUE (request_id);
+
+
+--
+-- Name: matching_fallback_stage_fact matching_fallback_stage_fact_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.matching_fallback_stage_fact
+    ADD CONSTRAINT matching_fallback_stage_fact_pkey PRIMARY KEY (run_id, stage_index);
+
+
+--
+-- Name: matching_local_recheck_handoff matching_local_recheck_handoff_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.matching_local_recheck_handoff
+    ADD CONSTRAINT matching_local_recheck_handoff_id_key UNIQUE (id);
+
+
+--
+-- Name: matching_local_recheck_handoff matching_local_recheck_handoff_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.matching_local_recheck_handoff
+    ADD CONSTRAINT matching_local_recheck_handoff_pkey PRIMARY KEY (recheck_id);
 
 
 --
@@ -7332,6 +9068,78 @@ ALTER TABLE ONLY public.media_variant
 
 
 --
+-- Name: musicbrainz_accepted_alias musicbrainz_accepted_alias_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_accepted_alias
+    ADD CONSTRAINT musicbrainz_accepted_alias_pkey PRIMARY KEY (provider_id, entity_kind, old_mbid);
+
+
+--
+-- Name: musicbrainz_binding_eligibility musicbrainz_binding_eligibili_provider_id_entity_kind_provi_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_binding_eligibility
+    ADD CONSTRAINT musicbrainz_binding_eligibili_provider_id_entity_kind_provi_key UNIQUE (provider_id, entity_kind, provider_key, bindable);
+
+
+--
+-- Name: musicbrainz_binding_eligibility musicbrainz_binding_eligibility_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_binding_eligibility
+    ADD CONSTRAINT musicbrainz_binding_eligibility_pkey PRIMARY KEY (provider_id, entity_kind, provider_key);
+
+
+--
+-- Name: musicbrainz_evidence_revision musicbrainz_evidence_revision_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_evidence_revision
+    ADD CONSTRAINT musicbrainz_evidence_revision_pkey PRIMARY KEY (provider_source_id, entity_kind, provider_key);
+
+
+--
+-- Name: musicbrainz_graph_revision musicbrainz_graph_revision_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_graph_revision
+    ADD CONSTRAINT musicbrainz_graph_revision_pkey PRIMARY KEY (provider_id, entity_kind, provider_key);
+
+
+--
+-- Name: musicbrainz_lookup_issue musicbrainz_lookup_issue_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_lookup_issue
+    ADD CONSTRAINT musicbrainz_lookup_issue_pkey PRIMARY KEY (provider_source_id, configuration_identity, entity_kind, mbid);
+
+
+--
+-- Name: musicbrainz_manual_entity_receipt musicbrainz_manual_entity_receipt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_manual_entity_receipt
+    ADD CONSTRAINT musicbrainz_manual_entity_receipt_pkey PRIMARY KEY (preview_digest);
+
+
+--
+-- Name: musicbrainz_manual_release_receipt musicbrainz_manual_release_receipt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_manual_release_receipt
+    ADD CONSTRAINT musicbrainz_manual_release_receipt_pkey PRIMARY KEY (request_id);
+
+
+--
+-- Name: provider_release_track musicbrainz_track_registry_release_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_release_track
+    ADD CONSTRAINT musicbrainz_track_registry_release_key UNIQUE (provider_id, id, release_id);
+
+
+--
 -- Name: obsolete_publication_output_cleanup obsolete_publication_output_cleanup_claim_unique; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7377,6 +9185,14 @@ END) WITH &&) WHERE (((state = ANY (ARRAY['queued'::text, 'running'::text])) AND
 
 ALTER TABLE ONLY public.operation_completion_receipt
     ADD CONSTRAINT operation_completion_receipt_pkey PRIMARY KEY (operation_id);
+
+
+--
+-- Name: operation_delivery_diagnostic operation_delivery_diagnostic_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.operation_delivery_diagnostic
+    ADD CONSTRAINT operation_delivery_diagnostic_pkey PRIMARY KEY (operation_id);
 
 
 --
@@ -7436,6 +9252,14 @@ ALTER TABLE ONLY public.position_source_authority
 
 
 --
+-- Name: provider_artist_card_delivery provider_artist_card_delivery_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_artist_card_delivery
+    ADD CONSTRAINT provider_artist_card_delivery_pkey PRIMARY KEY (river_job_id);
+
+
+--
 -- Name: provider_artist_discography_lease provider_artist_discography_lease_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7457,6 +9281,14 @@ ALTER TABLE ONLY public.provider_artist_discography
 
 ALTER TABLE ONLY public.provider_artist
     ADD CONSTRAINT provider_artist_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: provider_artist provider_artist_provider_id_id_binding_provider_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_artist
+    ADD CONSTRAINT provider_artist_provider_id_id_binding_provider_key_key UNIQUE (provider_id, id, binding_provider_key);
 
 
 --
@@ -7580,6 +9412,14 @@ ALTER TABLE ONLY public.provider_recording
 
 
 --
+-- Name: provider_recording provider_recording_provider_id_id_binding_provider_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_recording
+    ADD CONSTRAINT provider_recording_provider_id_id_binding_provider_key_key UNIQUE (provider_id, id, binding_provider_key);
+
+
+--
 -- Name: provider_recording provider_recording_provider_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7609,6 +9449,14 @@ ALTER TABLE ONLY public.provider_release_artist_credit
 
 ALTER TABLE ONLY public.provider_release
     ADD CONSTRAINT provider_release_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: provider_release provider_release_provider_id_id_binding_provider_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_release
+    ADD CONSTRAINT provider_release_provider_id_id_binding_provider_key_key UNIQUE (provider_id, id, binding_provider_key);
 
 
 --
@@ -7732,11 +9580,51 @@ ALTER TABLE ONLY public.publication_attempt_cover_input
 
 
 --
+-- Name: publication_automatic_album_cover_demand publication_automatic_album_cover_demand_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album_cover_demand
+    ADD CONSTRAINT publication_automatic_album_cover_demand_pkey PRIMARY KEY (apply_operation_id, album_delivery);
+
+
+--
+-- Name: publication_automatic_album publication_automatic_album_delivery_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album
+    ADD CONSTRAINT publication_automatic_album_delivery_key UNIQUE (apply_operation_id, album_delivery);
+
+
+--
+-- Name: publication_automatic_album_legacy_position publication_automatic_album_legacy_position_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album_legacy_position
+    ADD CONSTRAINT publication_automatic_album_legacy_position_pkey PRIMARY KEY (apply_operation_id, album_delivery, position_id);
+
+
+--
+-- Name: publication_automatic_album_lyrics_demand publication_automatic_album_lyrics_demand_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album_lyrics_demand
+    ADD CONSTRAINT publication_automatic_album_lyrics_demand_pkey PRIMARY KEY (apply_operation_id, album_delivery, position_id);
+
+
+--
 -- Name: publication_automatic_album publication_automatic_album_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.publication_automatic_album
     ADD CONSTRAINT publication_automatic_album_pkey PRIMARY KEY (apply_operation_id);
+
+
+--
+-- Name: publication_automatic_album_position publication_automatic_album_position_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album_position
+    ADD CONSTRAINT publication_automatic_album_position_pkey PRIMARY KEY (apply_operation_id, position_id);
 
 
 --
@@ -7777,6 +9665,14 @@ ALTER TABLE ONLY public.publication_execution_claim
 
 ALTER TABLE ONLY public.publication_execution_claim
     ADD CONSTRAINT publication_execution_claim_pkey PRIMARY KEY (operation_id, application_attempt);
+
+
+--
+-- Name: publication_first_lyrics_result publication_first_lyrics_result_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_first_lyrics_result
+    ADD CONSTRAINT publication_first_lyrics_result_pkey PRIMARY KEY (position_id);
 
 
 --
@@ -7852,6 +9748,62 @@ ALTER TABLE ONLY public.publication_namespace_state
 
 
 --
+-- Name: publication_ordinary_install_permit publication_ordinary_install_permit_operation_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_ordinary_install_permit
+    ADD CONSTRAINT publication_ordinary_install_permit_operation_id_key UNIQUE (operation_id);
+
+
+--
+-- Name: publication_ordinary_install_permit publication_ordinary_install_permit_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_ordinary_install_permit
+    ADD CONSTRAINT publication_ordinary_install_permit_pkey PRIMARY KEY (token);
+
+
+--
+-- Name: publication_ordinary_install_permit publication_ordinary_install_permit_position_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_ordinary_install_permit
+    ADD CONSTRAINT publication_ordinary_install_permit_position_id_key UNIQUE (position_id);
+
+
+--
+-- Name: publication_owner_revision publication_owner_revision_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_owner_revision
+    ADD CONSTRAINT publication_owner_revision_pkey PRIMARY KEY (position_id);
+
+
+--
+-- Name: publication_prepared_install_permit publication_prepared_install_permit_operation_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_prepared_install_permit
+    ADD CONSTRAINT publication_prepared_install_permit_operation_id_key UNIQUE (operation_id);
+
+
+--
+-- Name: publication_prepared_install_permit publication_prepared_install_permit_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_prepared_install_permit
+    ADD CONSTRAINT publication_prepared_install_permit_pkey PRIMARY KEY (token);
+
+
+--
+-- Name: publication_prepared_install_permit publication_prepared_install_permit_position_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_prepared_install_permit
+    ADD CONSTRAINT publication_prepared_install_permit_position_id_key UNIQUE (position_id);
+
+
+--
 -- Name: publication_reconciliation_dirty_scope publication_reconciliation_dirty_scope_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7865,6 +9817,22 @@ ALTER TABLE ONLY public.publication_reconciliation_dirty_scope
 
 ALTER TABLE ONLY public.publication_reconciliation_request
     ADD CONSTRAINT publication_reconciliation_request_pkey PRIMARY KEY (output_epoch, position_id);
+
+
+--
+-- Name: publication_result_receipt publication_result_receipt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_result_receipt
+    ADD CONSTRAINT publication_result_receipt_pkey PRIMARY KEY (operation_id, application_attempt);
+
+
+--
+-- Name: publication_result_receipt publication_result_receipt_receipt_order_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_result_receipt
+    ADD CONSTRAINT publication_result_receipt_receipt_order_key UNIQUE (receipt_order);
 
 
 --
@@ -7913,6 +9881,22 @@ ALTER TABLE ONLY public.publication_source_hold
 
 ALTER TABLE ONLY public.publication_source_hold
     ADD CONSTRAINT publication_source_hold_uuid_key UNIQUE (hold_uuid);
+
+
+--
+-- Name: publication_workspace publication_workspace_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_workspace
+    ADD CONSTRAINT publication_workspace_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: publication_workspace publication_workspace_root_path_relative_path_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_workspace
+    ADD CONSTRAINT publication_workspace_root_path_relative_path_key UNIQUE (root_path, relative_path);
 
 
 --
@@ -8049,6 +10033,14 @@ ALTER TABLE ONLY public.scan_pipeline_operation_end
 
 ALTER TABLE ONLY public.scan_pipeline_publication
     ADD CONSTRAINT scan_pipeline_publication_pkey PRIMARY KEY (parent_operation_id, operation_id);
+
+
+--
+-- Name: scan_pipeline_publication_request scan_pipeline_publication_request_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.scan_pipeline_publication_request
+    ADD CONSTRAINT scan_pipeline_publication_request_pkey PRIMARY KEY (parent_operation_id, output_epoch, position_id, generation);
 
 
 --
@@ -8380,6 +10372,14 @@ ALTER TABLE ONLY public.track_artist
 
 
 --
+-- Name: track_edition_revision track_edition_revision_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.track_edition_revision
+    ADD CONSTRAINT track_edition_revision_pkey PRIMARY KEY (track_id);
+
+
+--
 -- Name: track_publication_attempt track_publication_attempt_operation_epoch_unique; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8444,13 +10444,50 @@ ALTER TABLE ONLY public.track_source
 
 
 --
+-- Name: artist_search_fingerprint; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artist_search_fingerprint ON public.source_analysis_step USING btree (success_fingerprint_result_id) WHERE (success_fingerprint_result_id IS NOT NULL);
+
+
+--
+-- Name: artist_search_initial_owner; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX artist_search_initial_owner ON public.matching_acquisition USING btree (((((intent -> 'initial_provider_inputs'::text) -> 0) ->> 'operation_id'::text))) WHERE ((intent_version = 2) AND ((((intent -> 'initial_provider_inputs'::text) -> 0) ->> 'kind'::text) = 'provider_artist_search'::text));
+
+
+--
+-- Name: artist_search_location_root; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artist_search_location_root ON public.incoming_group_member_location USING btree (source_root_id, group_id);
+
+
+--
+-- Name: artist_search_probe; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artist_search_probe ON public.source_analysis_step USING btree (success_probe_variant_id) WHERE (success_probe_variant_id IS NOT NULL);
+
+
+--
+-- Name: artist_search_sha; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX artist_search_sha ON public.source_analysis_step USING btree (success_sha_variant_id) WHERE (success_sha_variant_id IS NOT NULL);
+
+
+--
 -- Name: automatic_publication_outcome_recent; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX automatic_publication_outcome_recent
-    ON public.automatic_publication_outcome (output_epoch,
-        (CASE WHEN state = 'blocked' THEN 0 WHEN warning <> '' THEN 1 ELSE 2 END),
-        recorded_at DESC, apply_operation_id, position_id);
+CREATE INDEX automatic_publication_outcome_recent ON public.automatic_publication_outcome USING btree (output_epoch, (
+CASE
+    WHEN (state = 'blocked'::text) THEN 0
+    WHEN (warning <> ''::text) THEN 1
+    ELSE 2
+END), recorded_at DESC, apply_operation_id, position_id);
 
 
 --
@@ -8506,9 +10543,7 @@ CREATE UNIQUE INDEX incoming_matching_reconcile_current_pending_idx ON public.in
 -- Name: incoming_matching_reconcile_dispatched_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX incoming_matching_reconcile_dispatched_idx
-    ON public.incoming_matching_reconcile_event (registered_job_id)
-    WHERE state = 'dispatched';
+CREATE INDEX incoming_matching_reconcile_dispatched_idx ON public.incoming_matching_reconcile_event USING btree (registered_job_id) WHERE (state = 'dispatched'::text);
 
 
 --
@@ -8530,6 +10565,13 @@ CREATE UNIQUE INDEX incoming_matching_reconcile_source_unique ON public.incoming
 --
 
 CREATE UNIQUE INDEX incoming_matching_reconcile_startup_open_unique ON public.incoming_matching_reconcile_event USING btree (reason) WHERE ((reason = 'startup'::text) AND (state = ANY (ARRAY['pending'::text, 'dispatched'::text])));
+
+
+--
+-- Name: library_artwork_edition_recovery_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX library_artwork_edition_recovery_idx ON public.library_artwork_delivery USING btree (((job_args ->> 'release_mbid'::text)), river_job_id DESC) WHERE ((job_kind = 'library_edition_artwork_v1'::text) AND (COALESCE((job_args ->> 'front_only'::text), 'false'::text) = 'false'::text));
 
 
 --
@@ -8645,6 +10687,48 @@ CREATE UNIQUE INDEX media_metadata_result_current_sha256_idx ON public.media_met
 
 
 --
+-- Name: musicbrainz_accepted_alias_target_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX musicbrainz_accepted_alias_target_idx ON public.musicbrainz_accepted_alias USING btree (provider_id, entity_kind, target_mbid);
+
+
+--
+-- Name: musicbrainz_alias_old_identity_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX musicbrainz_alias_old_identity_idx ON public.musicbrainz_accepted_alias USING btree (provider_id, entity_kind, old_provider_key);
+
+
+--
+-- Name: musicbrainz_alias_target_identity_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX musicbrainz_alias_target_identity_idx ON public.musicbrainz_accepted_alias USING btree (provider_id, entity_kind, target_provider_key);
+
+
+--
+-- Name: musicbrainz_manual_entity_receipt_retired_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX musicbrainz_manual_entity_receipt_retired_idx ON public.musicbrainz_manual_entity_receipt USING btree (provider_id, entity_kind, old_provider_entity_id);
+
+
+--
+-- Name: musicbrainz_manual_release_receipt_retired_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX musicbrainz_manual_release_receipt_retired_idx ON public.musicbrainz_manual_release_receipt USING btree (provider_id, retired_mbid);
+
+
+--
+-- Name: musicbrainz_retired_identity_alias_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX musicbrainz_retired_identity_alias_idx ON public.musicbrainz_binding_eligibility USING btree (provider_id, entity_kind, retired_mbid) WHERE (retired_mbid IS NOT NULL);
+
+
+--
 -- Name: obsolete_publication_output_cleanup_state_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8736,10 +10820,59 @@ CREATE INDEX provider_artist_lower_provider_key_idx ON public.provider_artist US
 
 
 --
+-- Name: provider_local_artist_provider_id_binding_provider_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_local_artist_provider_id_binding_provider_key_idx ON public.provider_local_artist USING btree (provider_id, binding_provider_key);
+
+
+--
+-- Name: provider_local_recording_provider_id_binding_provider_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_local_recording_provider_id_binding_provider_key_idx ON public.provider_local_recording USING btree (provider_id, binding_provider_key);
+
+
+--
+-- Name: provider_local_release_provider_id_binding_provider_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_local_release_provider_id_binding_provider_key_idx ON public.provider_local_release USING btree (provider_id, binding_provider_key);
+
+
+--
+-- Name: provider_local_track_provider_id_binding_provider_key_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_local_track_provider_id_binding_provider_key_idx ON public.provider_local_track USING btree (provider_id, binding_provider_key);
+
+
+--
+-- Name: provider_local_track_provider_id_binding_release_id_binding_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_local_track_provider_id_binding_release_id_binding_idx ON public.provider_local_track USING btree (provider_id, binding_release_id, binding_provider_key);
+
+
+--
+-- Name: provider_musicbrainz_enrichment_outstanding_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_musicbrainz_enrichment_outstanding_idx ON public.provider_musicbrainz_enrichment USING btree (provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid) WHERE (outstanding_deliveries <> '{}'::jsonb);
+
+
+--
 -- Name: provider_musicbrainz_enrichment_pending_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX provider_musicbrainz_enrichment_pending_idx ON public.provider_musicbrainz_enrichment USING btree (provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid) WHERE (settled_at IS NULL);
+
+
+--
+-- Name: provider_release_track_provider_recording_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_release_track_provider_recording_idx ON public.provider_release_track USING btree (provider_id, recording_id);
 
 
 --
@@ -8757,10 +10890,45 @@ CREATE UNIQUE INDEX provider_source_release_track_position_idx ON public.provide
 
 
 --
+-- Name: provider_source_release_track_provider_recording_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_source_release_track_provider_recording_idx ON public.provider_source_release_track USING btree (provider_id, recording_id);
+
+
+--
+-- Name: provider_source_release_track_provider_release_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_source_release_track_provider_release_idx ON public.provider_source_release_track USING btree (provider_id, release_id);
+
+
+--
+-- Name: publication_automatic_album_cover_demand_job_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX publication_automatic_album_cover_demand_job_idx ON public.publication_automatic_album_cover_demand USING btree (job_id) WHERE (NOT exhausted);
+
+
+--
 -- Name: publication_automatic_album_local_operation_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX publication_automatic_album_local_operation_idx ON public.publication_automatic_album USING btree (local_operation_id) WHERE (local_operation_id IS NOT NULL);
+
+
+--
+-- Name: publication_automatic_album_lyrics_demand_job_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX publication_automatic_album_lyrics_demand_job_idx ON public.publication_automatic_album_lyrics_demand USING btree (job_id) WHERE (NOT exhausted);
+
+
+--
+-- Name: publication_automatic_album_position_active_job_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX publication_automatic_album_position_active_job_idx ON public.publication_automatic_album_position USING btree (position_job_id) WHERE (NOT done);
 
 
 --
@@ -8806,12 +10974,17 @@ CREATE INDEX publication_execution_claim_state_idx ON public.publication_executi
 
 
 --
--- Name: provider_musicbrainz_enrichment_outstanding_idx; Type: INDEX; Schema: public; Owner: -
+-- Name: publication_install_endpoint_operation_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX provider_musicbrainz_enrichment_outstanding_idx
-    ON public.provider_musicbrainz_enrichment (provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid)
-    WHERE outstanding_deliveries <> '{}'::jsonb;
+CREATE INDEX publication_install_endpoint_operation_idx ON public.publication_install_endpoint USING btree (operation_id, permit_kind);
+
+
+--
+-- Name: publication_install_endpoint_unique; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX publication_install_endpoint_unique ON public.publication_install_endpoint USING btree (epoch, endpoint_kind, endpoint_digest);
 
 
 --
@@ -8836,6 +11009,27 @@ CREATE INDEX publication_namespace_reservation_position_idx ON public.publicatio
 
 
 --
+-- Name: publication_ordinary_install_predecessor_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX publication_ordinary_install_predecessor_idx ON public.publication_ordinary_install_permit USING btree (predecessor_position_id) WHERE (predecessor_position_id IS NOT NULL);
+
+
+--
+-- Name: publication_ordinary_install_target_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX publication_ordinary_install_target_idx ON public.publication_ordinary_install_permit USING btree (epoch, relative_path);
+
+
+--
+-- Name: publication_prepared_install_permit_epoch_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX publication_prepared_install_permit_epoch_idx ON public.publication_prepared_install_permit USING btree (epoch);
+
+
+--
 -- Name: publication_source_cleanup_request_position_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8854,6 +11048,13 @@ CREATE INDEX publication_source_hold_receipt_track_source_idx ON public.publicat
 --
 
 CREATE INDEX publication_source_hold_source_idx ON public.publication_source_hold USING btree (source_root_id, source_location_id, work_id, media_variant_id);
+
+
+--
+-- Name: publication_workspace_cleanup_page_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX publication_workspace_cleanup_page_idx ON public.publication_workspace USING btree (kind, id);
 
 
 --
@@ -8902,9 +11103,7 @@ CREATE INDEX scan_pipeline_publication_child ON public.scan_pipeline_publication
 -- Name: scan_pipeline_publication_request_pending; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX scan_pipeline_publication_request_pending
-    ON public.scan_pipeline_publication_request (output_epoch, position_id, generation)
-    WHERE settled_at IS NULL;
+CREATE INDEX scan_pipeline_publication_request_pending ON public.scan_pipeline_publication_request USING btree (output_epoch, position_id, generation) WHERE (settled_at IS NULL);
 
 
 --
@@ -9020,6 +11219,13 @@ CREATE INDEX track_publication_attempt_phase_idx ON public.track_publication_att
 
 
 --
+-- Name: track_publication_attempt_workspace_path_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX track_publication_attempt_workspace_path_idx ON public.track_publication_attempt USING btree (((prepared_candidate ->> 'output_path'::text)), ((prepared_candidate ->> 'directory_name'::text))) WHERE (prepared_candidate IS NOT NULL);
+
+
+--
 -- Name: track_publication_epoch_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9047,17 +11253,564 @@ CREATE UNIQUE INDEX track_source_one_selected_idx ON public.track_source USING b
 CREATE INDEX track_source_source_metadata_result_idx ON public.track_source USING btree (source_metadata_result_id) WHERE (source_metadata_result_id IS NOT NULL);
 
 
--- Seed the fresh instance before installing its change-notification triggers.
-INSERT INTO public.genre_catalog (singleton) VALUES (true);
-INSERT INTO public.incoming_grouping_state (singleton, revision, needs_refresh) VALUES (true, 0, true);
-INSERT INTO public.publication_namespace_state (singleton, output_epoch) VALUES (true, gen_random_uuid());
-INSERT INTO public.provider (id, code) VALUES ('00000000-0000-4000-8000-000000000001', 'local');
+--
+-- Name: musicbrainz_accepted_alias 00_musicbrainz_alias_eligibility; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "00_musicbrainz_alias_eligibility" AFTER INSERT OR DELETE OR UPDATE ON public.musicbrainz_accepted_alias FOR EACH ROW EXECUTE FUNCTION public.maintain_musicbrainz_alias_eligibility();
+
+
+--
+-- Name: provider_artist 00_musicbrainz_registry_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "00_musicbrainz_registry_identity" AFTER INSERT OR UPDATE OF provider_id, provider_key ON public.provider_artist FOR EACH ROW EXECUTE FUNCTION public.provision_musicbrainz_registry_identity('artist');
+
+
+--
+-- Name: provider_recording 00_musicbrainz_registry_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "00_musicbrainz_registry_identity" AFTER INSERT OR UPDATE OF provider_id, provider_key ON public.provider_recording FOR EACH ROW EXECUTE FUNCTION public.provision_musicbrainz_registry_identity('recording');
+
+
+--
+-- Name: provider_release 00_musicbrainz_registry_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER "00_musicbrainz_registry_identity" AFTER INSERT OR UPDATE OF provider_id, provider_key ON public.provider_release FOR EACH ROW EXECUTE FUNCTION public.provision_musicbrainz_registry_identity('release');
+
+
+--
+-- Name: provider_local_recording advance_catalog_edge_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions AFTER INSERT OR DELETE ON public.provider_local_recording FOR EACH ROW EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: provider_local_release advance_catalog_edge_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions AFTER INSERT OR DELETE ON public.provider_local_release FOR EACH ROW EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: provider_local_track advance_catalog_edge_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions AFTER INSERT OR DELETE ON public.provider_local_track FOR EACH ROW EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: release_track advance_catalog_edge_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions AFTER INSERT OR DELETE ON public.release_track FOR EACH ROW EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: provider_local_recording advance_catalog_edge_revisions_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions_on_update AFTER UPDATE ON public.provider_local_recording FOR EACH ROW WHEN ((((old.provider_id IS DISTINCT FROM new.provider_id) OR (old.provider_recording_id IS DISTINCT FROM new.provider_recording_id)) OR (old.local_recording_id IS DISTINCT FROM new.local_recording_id))) EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: provider_local_release advance_catalog_edge_revisions_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions_on_update AFTER UPDATE ON public.provider_local_release FOR EACH ROW WHEN ((((old.provider_id IS DISTINCT FROM new.provider_id) OR (old.provider_release_id IS DISTINCT FROM new.provider_release_id)) OR (old.local_release_id IS DISTINCT FROM new.local_release_id))) EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: provider_local_track advance_catalog_edge_revisions_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions_on_update AFTER UPDATE ON public.provider_local_track FOR EACH ROW WHEN ((((old.provider_id IS DISTINCT FROM new.provider_id) OR (old.provider_track_id IS DISTINCT FROM new.provider_track_id)) OR (old.local_track_id IS DISTINCT FROM new.local_track_id))) EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: provider_release_track advance_catalog_edge_revisions_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions_on_update AFTER UPDATE ON public.provider_release_track FOR EACH ROW WHEN (((old.id = new.id) AND ((old.release_id IS DISTINCT FROM new.release_id) OR (old.recording_id IS DISTINCT FROM new.recording_id)))) EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: release_track advance_catalog_edge_revisions_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_catalog_edge_revisions_on_update AFTER UPDATE ON public.release_track FOR EACH ROW WHEN ((((old.release_id IS DISTINCT FROM new.release_id) OR (old.track_id IS DISTINCT FROM new.track_id)) OR (old.recording_id IS DISTINCT FROM new.recording_id))) EXECUTE FUNCTION public.advance_catalog_edge_revisions();
+
+
+--
+-- Name: musicbrainz_lookup_issue advance_musicbrainz_evidence_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_evidence_revisions AFTER INSERT OR DELETE OR UPDATE ON public.musicbrainz_lookup_issue FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_evidence_revisions();
+
+
+--
+-- Name: provider_response_cache advance_musicbrainz_evidence_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_evidence_revisions AFTER INSERT OR DELETE OR UPDATE OF provider_source_id, provider_id, cache_key, payload, fetched_at, revision, accepted_generation, accepted_payload_sha256, accepted_configuration_identity ON public.provider_response_cache FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_evidence_revisions();
+
+
+--
+-- Name: provider_source_entity advance_musicbrainz_evidence_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_evidence_revisions AFTER INSERT OR DELETE OR UPDATE ON public.provider_source_entity FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_evidence_revisions();
+
+
+--
+-- Name: musicbrainz_accepted_alias advance_musicbrainz_graph_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_graph_revisions AFTER INSERT OR DELETE OR UPDATE OF provider_id, entity_kind, old_mbid, target_mbid ON public.musicbrainz_accepted_alias FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_graph_revisions();
+
+
+--
+-- Name: musicbrainz_manual_entity_receipt advance_musicbrainz_graph_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_graph_revisions AFTER INSERT OR DELETE OR UPDATE OF provider_id, entity_kind, old_provider_entity_id ON public.musicbrainz_manual_entity_receipt FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_graph_revisions();
+
+
+--
+-- Name: musicbrainz_manual_release_receipt advance_musicbrainz_graph_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_graph_revisions AFTER INSERT OR DELETE OR UPDATE OF provider_id, retired_mbid ON public.musicbrainz_manual_release_receipt FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_graph_revisions('release');
+
+
+--
+-- Name: provider_artist advance_musicbrainz_graph_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_graph_revisions AFTER INSERT OR DELETE OR UPDATE OF id, provider_id, provider_key ON public.provider_artist FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_graph_revisions('artist');
+
+
+--
+-- Name: provider_local_artist advance_musicbrainz_graph_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_graph_revisions AFTER INSERT OR DELETE OR UPDATE OF provider_id, provider_artist_id, local_artist_id ON public.provider_local_artist FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_graph_revisions('artist');
+
+
+--
+-- Name: provider_recording advance_musicbrainz_graph_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_graph_revisions AFTER INSERT OR DELETE OR UPDATE OF id, provider_id, provider_key ON public.provider_recording FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_graph_revisions('recording');
+
+
+--
+-- Name: provider_release advance_musicbrainz_graph_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_musicbrainz_graph_revisions AFTER INSERT OR DELETE OR UPDATE OF id, provider_id, provider_key ON public.provider_release FOR EACH ROW EXECUTE FUNCTION public.advance_musicbrainz_graph_revisions('release');
+
+
+--
+-- Name: release_track advance_release_track_edition_revisions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_release_track_edition_revisions AFTER INSERT OR DELETE ON public.release_track FOR EACH ROW EXECUTE FUNCTION public.advance_release_track_edition_revisions();
+
+
+--
+-- Name: release_track advance_release_track_edition_revisions_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER advance_release_track_edition_revisions_on_update AFTER UPDATE ON public.release_track FOR EACH ROW WHEN (((((((old.id IS DISTINCT FROM new.id) OR (old.release_id IS DISTINCT FROM new.release_id)) OR (old.track_id IS DISTINCT FROM new.track_id)) OR (old.recording_id IS DISTINCT FROM new.recording_id)) OR (old.medium IS DISTINCT FROM new.medium)) OR (old."position" IS DISTINCT FROM new."position"))) EXECUTE FUNCTION public.advance_release_track_edition_revisions();
+
 
 --
 -- Name: app_setting app_setting_data_change; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER app_setting_data_change AFTER INSERT OR DELETE OR UPDATE ON public.app_setting FOR EACH ROW EXECUTE FUNCTION public.notify_app_setting_data_change();
+
+
+--
+-- Name: app_setting artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.app_setting FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: incoming_group artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.incoming_group FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: incoming_group_matching_authority artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.incoming_group_matching_authority FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: incoming_group_member artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.incoming_group_member FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: incoming_group_member_location artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.incoming_group_member_location FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: incoming_matching_generation artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.incoming_matching_generation FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: matching_acquisition artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.matching_acquisition FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: matching_acquisition_phase artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.matching_acquisition_phase FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: matching_delivery artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.matching_delivery FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: matching_provider_dependency artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.matching_provider_dependency FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: matching_run artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER UPDATE ON public.matching_run FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: matching_run_target artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.matching_run_target FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: media_fingerprint_result artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER DELETE OR UPDATE ON public.media_fingerprint_result FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: media_metadata_result artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER DELETE OR UPDATE ON public.media_metadata_result FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: media_variant artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER DELETE OR UPDATE ON public.media_variant FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: operation artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER UPDATE ON public.operation FOR EACH ROW WHEN ((old.kind = 'matching_evaluation_v1'::text)) EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: provider artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER UPDATE OF code ON public.provider FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: provider_source artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER DELETE OR UPDATE ON public.provider_source FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: source_analysis_step artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.source_analysis_step FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: source_analysis_work artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.source_analysis_work FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: source_location artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.source_location FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: source_root artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER DELETE OR UPDATE ON public.source_root FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: source_work_variant_identity artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.source_work_variant_identity FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: track_source artist_search_invalidation; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER artist_search_invalidation AFTER INSERT OR DELETE OR UPDATE ON public.track_source FOR EACH ROW EXECUTE FUNCTION public.invalidate_artist_search();
+
+
+--
+-- Name: local_release catalog_edge_owner_edition; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_edition AFTER INSERT OR DELETE ON public.local_release FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('edition');
+
+
+--
+-- Name: local_release catalog_edge_owner_edition_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_edition_identity AFTER UPDATE ON public.local_release FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('edition');
+
+
+--
+-- Name: local_release catalog_edge_owner_edition_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_edition_truncate AFTER TRUNCATE ON public.local_release FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('edition');
+
+
+--
+-- Name: provider_recording catalog_edge_owner_provider_recording; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_recording AFTER INSERT OR DELETE ON public.provider_recording FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_recording');
+
+
+--
+-- Name: provider_recording catalog_edge_owner_provider_recording_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_recording_identity AFTER UPDATE ON public.provider_recording FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_recording');
+
+
+--
+-- Name: provider_recording catalog_edge_owner_provider_recording_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_recording_truncate AFTER TRUNCATE ON public.provider_recording FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_recording');
+
+
+--
+-- Name: provider_release catalog_edge_owner_provider_release; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_release AFTER INSERT OR DELETE ON public.provider_release FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_release');
+
+
+--
+-- Name: provider_release catalog_edge_owner_provider_release_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_release_identity AFTER UPDATE ON public.provider_release FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_release');
+
+
+--
+-- Name: provider_release catalog_edge_owner_provider_release_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_release_truncate AFTER TRUNCATE ON public.provider_release FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_release');
+
+
+--
+-- Name: provider_release_track catalog_edge_owner_provider_track; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_track AFTER INSERT OR DELETE ON public.provider_release_track FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_track');
+
+
+--
+-- Name: provider_release_track catalog_edge_owner_provider_track_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_track_identity AFTER UPDATE ON public.provider_release_track FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_track');
+
+
+--
+-- Name: provider_release_track catalog_edge_owner_provider_track_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_provider_track_truncate AFTER TRUNCATE ON public.provider_release_track FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('provider_track');
+
+
+--
+-- Name: local_recording catalog_edge_owner_recording_binding; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_binding AFTER INSERT OR DELETE ON public.local_recording FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_binding');
+
+
+--
+-- Name: local_recording catalog_edge_owner_recording_binding_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_binding_identity AFTER UPDATE ON public.local_recording FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_binding');
+
+
+--
+-- Name: local_recording catalog_edge_owner_recording_binding_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_binding_truncate AFTER TRUNCATE ON public.local_recording FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_binding');
+
+
+--
+-- Name: provider_recording catalog_edge_owner_recording_layout; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_layout AFTER INSERT OR DELETE ON public.provider_recording FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_layout');
+
+
+--
+-- Name: provider_recording catalog_edge_owner_recording_layout_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_layout_identity AFTER UPDATE ON public.provider_recording FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_layout');
+
+
+--
+-- Name: provider_recording catalog_edge_owner_recording_layout_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_layout_truncate AFTER TRUNCATE ON public.provider_recording FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_layout');
+
+
+--
+-- Name: local_recording catalog_edge_owner_recording_positions; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_positions AFTER INSERT OR DELETE ON public.local_recording FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_positions');
+
+
+--
+-- Name: local_recording catalog_edge_owner_recording_positions_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_positions_identity AFTER UPDATE ON public.local_recording FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_positions');
+
+
+--
+-- Name: local_recording catalog_edge_owner_recording_positions_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_recording_positions_truncate AFTER TRUNCATE ON public.local_recording FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('recording_positions');
+
+
+--
+-- Name: provider_release catalog_edge_owner_release_layout; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_release_layout AFTER INSERT OR DELETE ON public.provider_release FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('release_layout');
+
+
+--
+-- Name: provider_release catalog_edge_owner_release_layout_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_release_layout_identity AFTER UPDATE ON public.provider_release FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('release_layout');
+
+
+--
+-- Name: provider_release catalog_edge_owner_release_layout_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_release_layout_truncate AFTER TRUNCATE ON public.provider_release FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('release_layout');
+
+
+--
+-- Name: local_track catalog_edge_owner_track_binding; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_track_binding AFTER INSERT OR DELETE ON public.local_track FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('track_binding');
+
+
+--
+-- Name: local_track catalog_edge_owner_track_binding_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_track_binding_identity AFTER UPDATE ON public.local_track FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('track_binding');
+
+
+--
+-- Name: local_track catalog_edge_owner_track_binding_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_track_binding_truncate AFTER TRUNCATE ON public.local_track FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('track_binding');
+
+
+--
+-- Name: provider_release_track catalog_edge_owner_track_layout; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_track_layout AFTER INSERT OR DELETE ON public.provider_release_track FOR EACH ROW EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('track_layout');
+
+
+--
+-- Name: provider_release_track catalog_edge_owner_track_layout_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_track_layout_identity AFTER UPDATE ON public.provider_release_track FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('track_layout');
+
+
+--
+-- Name: provider_release_track catalog_edge_owner_track_layout_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER catalog_edge_owner_track_layout_truncate AFTER TRUNCATE ON public.provider_release_track FOR EACH STATEMENT EXECUTE FUNCTION public.maintain_catalog_edge_revision_owner('track_layout');
 
 
 --
@@ -9107,6 +11860,27 @@ CREATE TRIGGER incoming_match_evaluation_location_data_change AFTER INSERT OR DE
 --
 
 CREATE TRIGGER incoming_match_evaluation_member_data_change AFTER INSERT OR DELETE OR UPDATE ON public.incoming_match_evaluation_member FOR EACH ROW EXECUTE FUNCTION public.notify_incoming_match_evaluation_member_data_change();
+
+
+--
+-- Name: provider invalidate_musicbrainz_provider; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER invalidate_musicbrainz_provider AFTER UPDATE OF code ON public.provider FOR EACH ROW EXECUTE FUNCTION public.invalidate_musicbrainz_source_evidence();
+
+
+--
+-- Name: app_setting invalidate_musicbrainz_settings; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER invalidate_musicbrainz_settings AFTER INSERT OR DELETE OR UPDATE ON public.app_setting FOR EACH ROW EXECUTE FUNCTION public.invalidate_musicbrainz_source_evidence();
+
+
+--
+-- Name: provider_source invalidate_musicbrainz_source; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER invalidate_musicbrainz_source AFTER DELETE OR UPDATE ON public.provider_source FOR EACH ROW EXECUTE FUNCTION public.invalidate_musicbrainz_source_evidence();
 
 
 --
@@ -9201,6 +11975,41 @@ CREATE TRIGGER manual_picker_search_result_immutable BEFORE UPDATE ON public.man
 
 
 --
+-- Name: position_source_authority manual_track_authority; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER manual_track_authority AFTER INSERT OR DELETE OR UPDATE ON public.position_source_authority FOR EACH ROW EXECUTE FUNCTION public.advance_manual_track_revision();
+
+
+--
+-- Name: local_track manual_track_created; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER manual_track_created AFTER INSERT ON public.local_track FOR EACH ROW EXECUTE FUNCTION public.advance_manual_track_revision();
+
+
+--
+-- Name: track_publication manual_track_current; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER manual_track_current AFTER INSERT OR DELETE OR UPDATE OF generation ON public.track_publication FOR EACH ROW EXECUTE FUNCTION public.advance_manual_track_revision();
+
+
+--
+-- Name: release_track manual_track_metadata; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER manual_track_metadata AFTER UPDATE OF metadata_revision ON public.release_track FOR EACH ROW EXECUTE FUNCTION public.advance_manual_track_revision();
+
+
+--
+-- Name: track_source manual_track_source; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER manual_track_source AFTER INSERT OR DELETE OR UPDATE ON public.track_source FOR EACH ROW EXECUTE FUNCTION public.advance_manual_track_revision();
+
+
+--
 -- Name: matching_acquisition_phase matching_acquisition_phase_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9292,6 +12101,48 @@ CREATE TRIGGER media_probe_cache_association_valid BEFORE INSERT OR UPDATE ON pu
 
 
 --
+-- Name: musicbrainz_accepted_alias musicbrainz_alias_issue_target_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER musicbrainz_alias_issue_target_immutable BEFORE UPDATE ON public.musicbrainz_accepted_alias FOR EACH ROW WHEN ((old.issue_target_mbid IS DISTINCT FROM new.issue_target_mbid)) EXECUTE FUNCTION public.reject_musicbrainz_alias_issue_target_change();
+
+
+--
+-- Name: provider_local_artist musicbrainz_binding_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER musicbrainz_binding_identity BEFORE INSERT OR UPDATE OF provider_id, provider_artist_id, binding_provider_key ON public.provider_local_artist FOR EACH ROW EXECUTE FUNCTION public.derive_musicbrainz_binding_identity();
+
+
+--
+-- Name: provider_local_recording musicbrainz_binding_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER musicbrainz_binding_identity BEFORE INSERT OR UPDATE OF provider_id, provider_recording_id, binding_provider_key ON public.provider_local_recording FOR EACH ROW EXECUTE FUNCTION public.derive_musicbrainz_binding_identity();
+
+
+--
+-- Name: provider_local_release musicbrainz_binding_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER musicbrainz_binding_identity BEFORE INSERT OR UPDATE OF provider_id, provider_release_id, binding_provider_key ON public.provider_local_release FOR EACH ROW EXECUTE FUNCTION public.derive_musicbrainz_binding_identity();
+
+
+--
+-- Name: provider_local_track musicbrainz_binding_identity; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER musicbrainz_binding_identity BEFORE INSERT OR UPDATE OF provider_id, provider_track_id, binding_release_id, binding_provider_key ON public.provider_local_track FOR EACH ROW EXECUTE FUNCTION public.derive_musicbrainz_binding_identity();
+
+
+--
+-- Name: track_publication_attempt notify_pending_publication_update_after_attempt_delete; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER notify_pending_publication_update_after_attempt_delete AFTER DELETE ON public.track_publication_attempt FOR EACH ROW EXECUTE FUNCTION public.notify_pending_publication_update_after_attempt_delete();
+
+
+--
 -- Name: operation operation_change_notify; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9320,10 +12171,101 @@ CREATE CONSTRAINT TRIGGER operation_tool_read_hold_guard AFTER INSERT OR DELETE 
 
 
 --
+-- Name: track_publication_attempt protect_ordinary_publication_install_attempt; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER protect_ordinary_publication_install_attempt BEFORE UPDATE ON public.track_publication_attempt FOR EACH ROW EXECUTE FUNCTION public.protect_ordinary_publication_install_attempt();
+
+
+--
+-- Name: track_publication protect_ordinary_publication_install_current; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER protect_ordinary_publication_install_current BEFORE DELETE OR UPDATE ON public.track_publication FOR EACH ROW EXECUTE FUNCTION public.protect_ordinary_publication_install_current();
+
+
+--
+-- Name: matching_local_recheck_publication protect_ordinary_publication_install_member; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER protect_ordinary_publication_install_member BEFORE DELETE OR UPDATE ON public.matching_local_recheck_publication FOR EACH ROW EXECUTE FUNCTION public.protect_ordinary_publication_install_member();
+
+
+--
+-- Name: publication_ordinary_install_permit protect_ordinary_publication_install_receipt; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER protect_ordinary_publication_install_receipt BEFORE UPDATE ON public.publication_ordinary_install_permit FOR EACH ROW EXECUTE FUNCTION public.protect_ordinary_publication_install_receipt();
+
+
+--
+-- Name: track_publication_attempt protect_prepared_publication_install_attempt; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER protect_prepared_publication_install_attempt BEFORE UPDATE ON public.track_publication_attempt FOR EACH ROW EXECUTE FUNCTION public.protect_prepared_publication_install_attempt();
+
+
+--
+-- Name: track_publication protect_prepared_publication_install_current; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER protect_prepared_publication_install_current BEFORE DELETE OR UPDATE ON public.track_publication FOR EACH ROW EXECUTE FUNCTION public.protect_prepared_publication_install_current();
+
+
+--
+-- Name: publication_prepared_install_permit protect_prepared_publication_install_receipt; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER protect_prepared_publication_install_receipt BEFORE UPDATE ON public.publication_prepared_install_permit FOR EACH ROW EXECUTE FUNCTION public.protect_prepared_publication_install_receipt();
+
+
+--
 -- Name: provider_artist_discography provider_artist_discography_data_change; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER provider_artist_discography_data_change AFTER INSERT OR DELETE OR UPDATE ON public.provider_artist_discography FOR EACH ROW EXECUTE FUNCTION public.notify_provider_artist_discography_data_change();
+
+
+--
+-- Name: provider_release_track provider_layout_revision; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER provider_layout_revision AFTER INSERT OR DELETE ON public.provider_release_track FOR EACH ROW EXECUTE FUNCTION public.advance_provider_layout_revisions();
+
+
+--
+-- Name: provider_source_release_track provider_layout_revision; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER provider_layout_revision AFTER INSERT OR DELETE ON public.provider_source_release_track FOR EACH ROW EXECUTE FUNCTION public.advance_provider_layout_revisions();
+
+
+--
+-- Name: provider_recording provider_layout_revision_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER provider_layout_revision_on_update AFTER UPDATE ON public.provider_recording FOR EACH ROW WHEN (((old.id = new.id) AND ((old.provider_id IS DISTINCT FROM new.provider_id) OR (old.provider_key IS DISTINCT FROM new.provider_key)))) EXECUTE FUNCTION public.advance_provider_layout_revisions();
+
+
+--
+-- Name: provider_release provider_layout_revision_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER provider_layout_revision_on_update AFTER UPDATE ON public.provider_release FOR EACH ROW WHEN (((old.id = new.id) AND ((old.provider_id IS DISTINCT FROM new.provider_id) OR (old.provider_key IS DISTINCT FROM new.provider_key)))) EXECUTE FUNCTION public.advance_provider_layout_revisions();
+
+
+--
+-- Name: provider_release_track provider_layout_revision_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER provider_layout_revision_on_update AFTER UPDATE ON public.provider_release_track FOR EACH ROW WHEN ((old.* IS DISTINCT FROM new.*)) EXECUTE FUNCTION public.advance_provider_layout_revisions();
+
+
+--
+-- Name: provider_source_release_track provider_layout_revision_on_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER provider_layout_revision_on_update AFTER UPDATE ON public.provider_source_release_track FOR EACH ROW WHEN ((old.* IS DISTINCT FROM new.*)) EXECUTE FUNCTION public.advance_provider_layout_revisions();
 
 
 --
@@ -9369,6 +12311,13 @@ CREATE TRIGGER provider_source_release_track_data_change AFTER INSERT OR DELETE 
 
 
 --
+-- Name: local_track provision_track_edition_revision; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER provision_track_edition_revision AFTER INSERT ON public.local_track FOR EACH ROW EXECUTE FUNCTION public.provision_track_edition_revision();
+
+
+--
 -- Name: publication_attempt_cover_input publication_attempt_cover_input_immutable; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9401,15 +12350,6 @@ CREATE TRIGGER publication_cover_derivative_immutable BEFORE DELETE OR UPDATE ON
 --
 
 CREATE TRIGGER publication_namespace_state_data_change AFTER INSERT OR DELETE OR UPDATE ON public.publication_namespace_state FOR EACH ROW EXECUTE FUNCTION public.notify_publication_namespace_state_data_change();
-
-
---
--- Name: track_publication_attempt notify_pending_publication_update_after_attempt_delete; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER notify_pending_publication_update_after_attempt_delete
-    AFTER DELETE ON public.track_publication_attempt FOR EACH ROW
-    EXECUTE FUNCTION public.notify_pending_publication_update_after_attempt_delete();
 
 
 --
@@ -9459,6 +12399,20 @@ CREATE CONSTRAINT TRIGGER publication_operation_owner_retry_operation AFTER INSE
 --
 
 CREATE TRIGGER publication_root_abandonment_immutable BEFORE DELETE OR UPDATE ON public.publication_root_abandonment FOR EACH ROW EXECUTE FUNCTION public.reject_publication_root_abandonment_mutation();
+
+
+--
+-- Name: track_publication_attempt reconciliation_attempt_revision; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER reconciliation_attempt_revision AFTER INSERT OR DELETE ON public.track_publication_attempt FOR EACH ROW EXECUTE FUNCTION public.advance_publication_owner_revision();
+
+
+--
+-- Name: track_publication reconciliation_current_revision; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER reconciliation_current_revision AFTER INSERT OR DELETE OR UPDATE OF generation ON public.track_publication FOR EACH ROW EXECUTE FUNCTION public.advance_publication_owner_revision();
 
 
 --
@@ -9700,6 +12654,20 @@ CREATE TRIGGER source_work_variant_identity_requires_live_identity BEFORE INSERT
 
 
 --
+-- Name: publication_ordinary_install_permit sync_ordinary_publication_install_endpoints; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER sync_ordinary_publication_install_endpoints AFTER INSERT OR DELETE ON public.publication_ordinary_install_permit FOR EACH ROW EXECUTE FUNCTION public.sync_publication_install_endpoints('ordinary');
+
+
+--
+-- Name: publication_prepared_install_permit sync_prepared_publication_install_endpoints; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER sync_prepared_publication_install_endpoints AFTER INSERT OR DELETE ON public.publication_prepared_install_permit FOR EACH ROW EXECUTE FUNCTION public.sync_publication_install_endpoints('prepared');
+
+
+--
 -- Name: track_artist track_artist_data_change; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9729,6 +12697,14 @@ ALTER TABLE ONLY public.artist_discography_checkpoint
 
 
 --
+-- Name: artist_search_revision artist_search_revision_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.artist_search_revision
+    ADD CONSTRAINT artist_search_revision_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
+
+
+--
 -- Name: cover_art_archive_image cover_art_archive_image_release_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -9750,6 +12726,22 @@ ALTER TABLE ONLY public.cover_art_archive_release
 
 ALTER TABLE ONLY public.cover_art_archive_resume
     ADD CONSTRAINT cover_art_archive_resume_release_fkey FOREIGN KEY (release_mbid) REFERENCES public.cover_art_archive_release(release_mbid) ON DELETE CASCADE;
+
+
+--
+-- Name: cover_art_original_request_progress cover_art_original_request_progre_release_mbid_original_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cover_art_original_request_progress
+    ADD CONSTRAINT cover_art_original_request_progre_release_mbid_original_id_fkey FOREIGN KEY (release_mbid, original_id) REFERENCES public.cover_art_original_request_budget(release_mbid, original_id);
+
+
+--
+-- Name: cover_art_original_request_used_token cover_art_original_request_used_t_release_mbid_original_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cover_art_original_request_used_token
+    ADD CONSTRAINT cover_art_original_request_used_t_release_mbid_original_id_fkey FOREIGN KEY (release_mbid, original_id) REFERENCES public.cover_art_original_request_budget(release_mbid, original_id);
 
 
 --
@@ -9929,6 +12921,14 @@ ALTER TABLE ONLY public.manual_picker_search_result
 
 
 --
+-- Name: manual_track_revision manual_track_revision_track_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.manual_track_revision
+    ADD CONSTRAINT manual_track_revision_track_id_fkey FOREIGN KEY (track_id) REFERENCES public.local_track(id) ON DELETE CASCADE;
+
+
+--
 -- Name: matching_acquisition_phase matching_acquisition_phase_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10031,9 +13031,6 @@ ALTER TABLE ONLY public.matching_fallback_search_receipt
 ALTER TABLE ONLY public.matching_fallback_search_receipt
     ADD CONSTRAINT matching_fallback_search_receipt_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY public.matching_fallback_stage_fact
-    ADD CONSTRAINT matching_fallback_stage_fact_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
-
 
 --
 -- Name: matching_fallback_search_receipt matching_fallback_search_receipt_run_id_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -10044,11 +13041,11 @@ ALTER TABLE ONLY public.matching_fallback_search_receipt
 
 
 --
--- Name: matching_local_recheck matching_local_recheck_local_apply_operation_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: matching_fallback_stage_fact matching_fallback_stage_fact_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.matching_local_recheck
-    ADD CONSTRAINT matching_local_recheck_local_apply_operation_fk FOREIGN KEY (local_apply_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
+ALTER TABLE ONLY public.matching_fallback_stage_fact
+    ADD CONSTRAINT matching_fallback_stage_fact_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
 
 
 --
@@ -10057,6 +13054,14 @@ ALTER TABLE ONLY public.matching_local_recheck
 
 ALTER TABLE ONLY public.matching_local_recheck_handoff
     ADD CONSTRAINT matching_local_recheck_handoff_recheck_id_fkey FOREIGN KEY (recheck_id) REFERENCES public.matching_local_recheck(id) ON DELETE CASCADE;
+
+
+--
+-- Name: matching_local_recheck matching_local_recheck_local_apply_operation_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.matching_local_recheck
+    ADD CONSTRAINT matching_local_recheck_local_apply_operation_fk FOREIGN KEY (local_apply_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
 
 
 --
@@ -10172,6 +13177,110 @@ ALTER TABLE ONLY public.media_probe_cache
 
 
 --
+-- Name: musicbrainz_accepted_alias musicbrainz_accepted_alias_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_accepted_alias
+    ADD CONSTRAINT musicbrainz_accepted_alias_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.provider(id) ON DELETE CASCADE;
+
+
+--
+-- Name: musicbrainz_accepted_alias musicbrainz_alias_old_retired_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_accepted_alias
+    ADD CONSTRAINT musicbrainz_alias_old_retired_fk FOREIGN KEY (provider_id, entity_kind, old_provider_key, old_bindable) REFERENCES public.musicbrainz_binding_eligibility(provider_id, entity_kind, provider_key, bindable);
+
+
+--
+-- Name: musicbrainz_accepted_alias musicbrainz_alias_target_eligible_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_accepted_alias
+    ADD CONSTRAINT musicbrainz_alias_target_eligible_fk FOREIGN KEY (provider_id, entity_kind, target_provider_key, target_bindable) REFERENCES public.musicbrainz_binding_eligibility(provider_id, entity_kind, provider_key, bindable);
+
+
+--
+-- Name: provider_local_artist musicbrainz_artist_binding_eligible_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_artist
+    ADD CONSTRAINT musicbrainz_artist_binding_eligible_fk FOREIGN KEY (provider_id, binding_entity_kind, binding_provider_key, binding_requires_live) REFERENCES public.musicbrainz_binding_eligibility(provider_id, entity_kind, provider_key, bindable);
+
+
+--
+-- Name: musicbrainz_binding_eligibility musicbrainz_binding_eligibility_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_binding_eligibility
+    ADD CONSTRAINT musicbrainz_binding_eligibility_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.provider(id) ON DELETE CASCADE;
+
+
+--
+-- Name: musicbrainz_lookup_issue musicbrainz_lookup_issue_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_lookup_issue
+    ADD CONSTRAINT musicbrainz_lookup_issue_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id) ON DELETE CASCADE;
+
+
+--
+-- Name: musicbrainz_manual_entity_receipt musicbrainz_manual_entity_receipt_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_manual_entity_receipt
+    ADD CONSTRAINT musicbrainz_manual_entity_receipt_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.provider(id) ON DELETE CASCADE;
+
+
+--
+-- Name: musicbrainz_manual_release_receipt musicbrainz_manual_release_receipt_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_manual_release_receipt
+    ADD CONSTRAINT musicbrainz_manual_release_receipt_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.provider(id) ON DELETE CASCADE;
+
+
+--
+-- Name: musicbrainz_manual_release_receipt musicbrainz_manual_release_receipt_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_manual_release_receipt
+    ADD CONSTRAINT musicbrainz_manual_release_receipt_source_id_fkey FOREIGN KEY (source_id) REFERENCES public.provider_source(id) ON DELETE CASCADE;
+
+
+--
+-- Name: provider_local_recording musicbrainz_recording_binding_eligible_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_recording
+    ADD CONSTRAINT musicbrainz_recording_binding_eligible_fk FOREIGN KEY (provider_id, binding_entity_kind, binding_provider_key, binding_requires_live) REFERENCES public.musicbrainz_binding_eligibility(provider_id, entity_kind, provider_key, bindable);
+
+
+--
+-- Name: provider_local_release musicbrainz_release_binding_eligible_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_release
+    ADD CONSTRAINT musicbrainz_release_binding_eligible_fk FOREIGN KEY (provider_id, binding_entity_kind, binding_provider_key, binding_requires_live) REFERENCES public.musicbrainz_binding_eligibility(provider_id, entity_kind, provider_key, bindable);
+
+
+--
+-- Name: musicbrainz_binding_eligibility musicbrainz_retired_identity_alias_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.musicbrainz_binding_eligibility
+    ADD CONSTRAINT musicbrainz_retired_identity_alias_fk FOREIGN KEY (provider_id, entity_kind, retired_mbid) REFERENCES public.musicbrainz_accepted_alias(provider_id, entity_kind, old_mbid);
+
+
+--
+-- Name: provider_local_track musicbrainz_track_binding_eligible_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_track
+    ADD CONSTRAINT musicbrainz_track_binding_eligible_fk FOREIGN KEY (provider_id, binding_entity_kind, binding_provider_key, binding_requires_live) REFERENCES public.musicbrainz_binding_eligibility(provider_id, entity_kind, provider_key, bindable);
+
+
+--
 -- Name: obsolete_publication_output_cleanup obsolete_publication_output_cleanup_claim_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10209,6 +13318,14 @@ ALTER TABLE ONLY public.obsolete_publication_output_cleanup
 
 ALTER TABLE ONLY public.obsolete_publication_output_cleanup
     ADD CONSTRAINT obsolete_publication_output_cleanup_reservation_fkey FOREIGN KEY (namespace_claim_id, position_id, generation) REFERENCES public.publication_namespace_reservation(namespace_claim_id, position_id, generation) ON DELETE RESTRICT;
+
+
+--
+-- Name: operation_delivery_diagnostic operation_delivery_diagnostic_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.operation_delivery_diagnostic
+    ADD CONSTRAINT operation_delivery_diagnostic_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE CASCADE;
 
 
 --
@@ -10292,6 +13409,14 @@ ALTER TABLE ONLY public.position_source_authority
 
 
 --
+-- Name: provider_artist_card_delivery provider_artist_card_delivery_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_artist_card_delivery
+    ADD CONSTRAINT provider_artist_card_delivery_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id) ON DELETE CASCADE;
+
+
+--
 -- Name: provider_artist_discography_lease provider_artist_discography_lease_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10324,6 +13449,14 @@ ALTER TABLE ONLY public.provider_local_artist
 
 
 --
+-- Name: provider_local_artist provider_local_artist_provider_id_provider_artist_id_bindi_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_artist
+    ADD CONSTRAINT provider_local_artist_provider_id_provider_artist_id_bindi_fkey FOREIGN KEY (provider_id, provider_artist_id, binding_provider_key) REFERENCES public.provider_artist(provider_id, id, binding_provider_key) ON UPDATE CASCADE;
+
+
+--
 -- Name: provider_local_artist provider_local_artist_provider_id_provider_artist_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10337,6 +13470,14 @@ ALTER TABLE ONLY public.provider_local_artist
 
 ALTER TABLE ONLY public.provider_local_recording
     ADD CONSTRAINT provider_local_recording_local_recording_id_fkey FOREIGN KEY (local_recording_id) REFERENCES public.local_recording(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: provider_local_recording provider_local_recording_provider_id_provider_recording_i_fkey1; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_recording
+    ADD CONSTRAINT provider_local_recording_provider_id_provider_recording_i_fkey1 FOREIGN KEY (provider_id, provider_recording_id, binding_provider_key) REFERENCES public.provider_recording(provider_id, id, binding_provider_key) ON UPDATE CASCADE;
 
 
 --
@@ -10356,6 +13497,14 @@ ALTER TABLE ONLY public.provider_local_release
 
 
 --
+-- Name: provider_local_release provider_local_release_provider_id_provider_release_id_bin_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_release
+    ADD CONSTRAINT provider_local_release_provider_id_provider_release_id_bin_fkey FOREIGN KEY (provider_id, provider_release_id, binding_provider_key) REFERENCES public.provider_release(provider_id, id, binding_provider_key) ON UPDATE CASCADE;
+
+
+--
 -- Name: provider_local_release provider_local_release_provider_id_provider_release_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10372,6 +13521,22 @@ ALTER TABLE ONLY public.provider_local_track
 
 
 --
+-- Name: provider_local_track provider_local_track_provider_id_binding_release_id_bindin_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_track
+    ADD CONSTRAINT provider_local_track_provider_id_binding_release_id_bindin_fkey FOREIGN KEY (provider_id, binding_release_id, binding_provider_key) REFERENCES public.provider_release(provider_id, id, binding_provider_key) ON UPDATE CASCADE;
+
+
+--
+-- Name: provider_local_track provider_local_track_provider_id_provider_track_id_binding_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_local_track
+    ADD CONSTRAINT provider_local_track_provider_id_provider_track_id_binding_fkey FOREIGN KEY (provider_id, provider_track_id, binding_release_id) REFERENCES public.provider_release_track(provider_id, id, release_id) ON UPDATE CASCADE;
+
+
+--
 -- Name: provider_local_track provider_local_track_provider_id_provider_track_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10385,9 +13550,6 @@ ALTER TABLE ONLY public.provider_local_track
 
 ALTER TABLE ONLY public.provider_musicbrainz_enrichment
     ADD CONSTRAINT provider_musicbrainz_enrichment_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.provider_artist_card_delivery
-    ADD CONSTRAINT provider_artist_card_delivery_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id) ON DELETE CASCADE;
 
 
 --
@@ -10559,11 +13721,59 @@ ALTER TABLE ONLY public.publication_attempt_cover_input
 
 
 --
+-- Name: publication_automatic_album_legacy_position publication_automatic_album__apply_operation_id_album_del_fkey1; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album_legacy_position
+    ADD CONSTRAINT publication_automatic_album__apply_operation_id_album_del_fkey1 FOREIGN KEY (apply_operation_id, album_delivery) REFERENCES public.publication_automatic_album(apply_operation_id, album_delivery) ON UPDATE CASCADE ON DELETE CASCADE;
+
+
+--
+-- Name: publication_automatic_album_cover_demand publication_automatic_album_c_apply_operation_id_album_del_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album_cover_demand
+    ADD CONSTRAINT publication_automatic_album_c_apply_operation_id_album_del_fkey FOREIGN KEY (apply_operation_id, album_delivery) REFERENCES public.publication_automatic_album(apply_operation_id, album_delivery) ON UPDATE CASCADE ON DELETE CASCADE;
+
+
+--
+-- Name: publication_automatic_album_lyrics_demand publication_automatic_album_l_apply_operation_id_album_del_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album_lyrics_demand
+    ADD CONSTRAINT publication_automatic_album_l_apply_operation_id_album_del_fkey FOREIGN KEY (apply_operation_id, album_delivery) REFERENCES public.publication_automatic_album(apply_operation_id, album_delivery) ON UPDATE CASCADE ON DELETE CASCADE;
+
+
+--
 -- Name: publication_automatic_album publication_automatic_album_local_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.publication_automatic_album
     ADD CONSTRAINT publication_automatic_album_local_operation_id_fkey FOREIGN KEY (local_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: publication_automatic_album publication_automatic_album_local_receipt_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album
+    ADD CONSTRAINT publication_automatic_album_local_receipt_request_id_fkey FOREIGN KEY (local_receipt_request_id) REFERENCES public.local_matching_receipt(request_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: publication_automatic_album publication_automatic_album_manual_receipt_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album
+    ADD CONSTRAINT publication_automatic_album_manual_receipt_request_id_fkey FOREIGN KEY (manual_receipt_request_id) REFERENCES public.manual_matching_receipt(request_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: publication_automatic_album_position publication_automatic_album_position_apply_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_automatic_album_position
+    ADD CONSTRAINT publication_automatic_album_position_apply_operation_id_fkey FOREIGN KEY (apply_operation_id) REFERENCES public.publication_automatic_album(apply_operation_id) ON DELETE CASCADE;
 
 
 --
@@ -10573,12 +13783,6 @@ ALTER TABLE ONLY public.publication_automatic_album
 ALTER TABLE ONLY public.publication_automatic_album
     ADD CONSTRAINT publication_automatic_album_receipt_operation_id_fkey FOREIGN KEY (receipt_operation_id) REFERENCES public.matching_apply_receipt(apply_operation_id) ON DELETE RESTRICT;
 
-ALTER TABLE ONLY public.publication_automatic_album
-    ADD CONSTRAINT publication_automatic_album_manual_receipt_request_id_fkey FOREIGN KEY (manual_receipt_request_id) REFERENCES public.manual_matching_receipt(request_id) ON DELETE RESTRICT;
-
-ALTER TABLE ONLY public.publication_automatic_album
-    ADD CONSTRAINT publication_automatic_album_local_receipt_request_id_fkey FOREIGN KEY (local_receipt_request_id) REFERENCES public.local_matching_receipt(request_id) ON DELETE RESTRICT;
-
 
 --
 -- Name: publication_execution_claim publication_execution_claim_operation_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -10587,9 +13791,13 @@ ALTER TABLE ONLY public.publication_automatic_album
 ALTER TABLE ONLY public.publication_execution_claim
     ADD CONSTRAINT publication_execution_claim_operation_fkey FOREIGN KEY (operation_id, application_attempt, river_job_id) REFERENCES public.operation(id, attempt, river_job_id) ON DELETE RESTRICT;
 
+
+--
+-- Name: publication_first_lyrics_result publication_first_lyrics_result_position_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
 ALTER TABLE ONLY public.publication_first_lyrics_result
-    ADD CONSTRAINT publication_first_lyrics_result_position_id_fkey
-    FOREIGN KEY (position_id) REFERENCES public.release_track(id) ON DELETE CASCADE;
+    ADD CONSTRAINT publication_first_lyrics_result_position_id_fkey FOREIGN KEY (position_id) REFERENCES public.release_track(id) ON DELETE CASCADE;
 
 
 --
@@ -10622,6 +13830,30 @@ ALTER TABLE ONLY public.publication_namespace_reservation
 
 ALTER TABLE ONLY public.publication_namespace_reservation
     ADD CONSTRAINT publication_namespace_reservation_position_fkey FOREIGN KEY (position_id) REFERENCES public.release_track(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: publication_ordinary_install_permit publication_ordinary_install_permit_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_ordinary_install_permit
+    ADD CONSTRAINT publication_ordinary_install_permit_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.track_publication_attempt(operation_id);
+
+
+--
+-- Name: publication_owner_revision publication_owner_revision_position_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_owner_revision
+    ADD CONSTRAINT publication_owner_revision_position_id_fkey FOREIGN KEY (position_id) REFERENCES public.release_track(id) ON DELETE CASCADE;
+
+
+--
+-- Name: publication_prepared_install_permit publication_prepared_install_permit_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.publication_prepared_install_permit
+    ADD CONSTRAINT publication_prepared_install_permit_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.track_publication_attempt(operation_id);
 
 
 --
@@ -11201,6 +14433,14 @@ ALTER TABLE ONLY public.track_artist
 
 
 --
+-- Name: track_edition_revision track_edition_revision_track_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.track_edition_revision
+    ADD CONSTRAINT track_edition_revision_track_id_fkey FOREIGN KEY (track_id) REFERENCES public.local_track(id) ON DELETE CASCADE;
+
+
+--
 -- Name: track_publication_attempt track_publication_attempt_operation_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11247,67 +14487,7 @@ ALTER TABLE ONLY public.track_source
 ALTER TABLE ONLY public.track_source
     ADD CONSTRAINT track_source_track_id_fkey FOREIGN KEY (track_id) REFERENCES public.local_track(id) ON DELETE CASCADE;
 
-
--- Reversible direct MusicBrainz lookup observations; accepted data remains intact.
--- Direct lookup outcomes are separate from accepted content and freshness.
-CREATE TABLE public.musicbrainz_lookup_issue (
-    provider_source_id uuid NOT NULL REFERENCES public.provider_source(id) ON DELETE CASCADE,
-    configuration_identity text NOT NULL CHECK (configuration_identity <> ''),
-    entity_kind text NOT NULL CHECK (entity_kind IN ('artist', 'release', 'recording')),
-    mbid uuid NOT NULL,
-    status text NOT NULL CHECK (status IN ('not_found', 'replacement_pending')),
-    replacement_mbid uuid,
-    merge_conflict_reason text CHECK (merge_conflict_reason IS NULL OR merge_conflict_reason <> ''),
-    merge_conflict_fetch_order bigint,
-    observed_at timestamp with time zone NOT NULL,
-    generation bigint NOT NULL CHECK (generation > 0),
-    fetch_order bigint NOT NULL CHECK (fetch_order > 0),
-    PRIMARY KEY (provider_source_id, configuration_identity, entity_kind, mbid),
-    CHECK ((status = 'not_found' AND replacement_mbid IS NULL) OR
-           (status = 'replacement_pending' AND replacement_mbid IS NOT NULL AND replacement_mbid <> mbid))
-);
-
--- Provider-wide accepted identities retain the observation that authorized them.
-CREATE TABLE public.musicbrainz_accepted_alias (
-    provider_id uuid NOT NULL REFERENCES public.provider(id) ON DELETE CASCADE,
-    entity_kind text NOT NULL CHECK (entity_kind IN ('artist', 'release', 'recording')),
-    old_mbid uuid NOT NULL,
-    target_mbid uuid NOT NULL,
-    issue_target_mbid uuid NOT NULL,
-    provider_source_id uuid NOT NULL,
-    configuration_identity text NOT NULL CHECK (configuration_identity <> ''),
-    issue_fetch_order bigint NOT NULL CHECK (issue_fetch_order > 0),
-    PRIMARY KEY (provider_id, entity_kind, old_mbid),
-    CHECK (old_mbid <> target_mbid)
-);
-CREATE INDEX musicbrainz_accepted_alias_target_idx ON public.musicbrainz_accepted_alias (provider_id, entity_kind, target_mbid);
-
--- Explicit user corrections are not provider aliases. The receipt is also a
--- durable retirement witness for the withdrawn release key.
-CREATE TABLE public.musicbrainz_manual_release_receipt (
-    request_id uuid PRIMARY KEY,
-    provider_id uuid NOT NULL REFERENCES public.provider(id) ON DELETE CASCADE,
-    source_id uuid NOT NULL REFERENCES public.provider_source(id) ON DELETE CASCADE,
-    configuration_identity text NOT NULL CHECK (configuration_identity <> ''),
-    local_release_id uuid NOT NULL,
-    retired_mbid uuid NOT NULL,
-    target_mbid uuid NOT NULL,
-    preview_digest text NOT NULL CHECK (preview_digest ~ '^[0-9a-f]{64}$'),
-    intent jsonb NOT NULL CHECK (jsonb_typeof(intent) = 'object'),
-    confirmed_at timestamptz NOT NULL DEFAULT now(),
-    CHECK (retired_mbid <> target_mbid)
-);
-CREATE INDEX musicbrainz_manual_release_receipt_retired_idx
-    ON public.musicbrainz_manual_release_receipt (provider_id, retired_mbid);
-
--- A manual rematch retires the prior local binding without creating a provider alias.
-CREATE TABLE public.musicbrainz_manual_entity_receipt (
-    preview_digest text PRIMARY KEY CHECK (preview_digest ~ '^[0-9a-f]{64}$'),
-    provider_id uuid NOT NULL REFERENCES public.provider(id) ON DELETE CASCADE,
-    entity_kind text NOT NULL CHECK (entity_kind IN ('artist', 'recording')),
-    old_provider_entity_id uuid NOT NULL,
-    intent jsonb NOT NULL CHECK (jsonb_typeof(intent) = 'object'),
-    confirmed_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX musicbrainz_manual_entity_receipt_retired_idx
-    ON public.musicbrainz_manual_entity_receipt (provider_id, entity_kind, old_provider_entity_id);
+INSERT INTO public.genre_catalog (singleton) VALUES (true);
+INSERT INTO public.incoming_grouping_state (singleton, revision, needs_refresh) VALUES (true, 0, true);
+INSERT INTO public.publication_namespace_state (singleton, output_epoch) VALUES (true, gen_random_uuid());
+INSERT INTO public.provider (id, code) VALUES ('00000000-0000-4000-8000-000000000001', 'local');

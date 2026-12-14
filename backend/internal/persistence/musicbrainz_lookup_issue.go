@@ -114,9 +114,6 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	if providerID != ticket.ProviderID || identity != ticket.ConfigurationIdentity || providerCode != "musicbrainz" {
 		return fmt.Errorf("record MusicBrainz lookup issue: source configuration changed")
 	}
-	if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, false, musicBrainzGraphKey(kind, mbid)); err != nil {
-		return fmt.Errorf("record MusicBrainz lookup issue: lock lookup identity: %w", err)
-	}
 	graph := musicBrainzGraphCapture{providerID: providerID}
 	var conflictReason, classifiedOrder any
 	if issue.Status == MusicBrainzLookupReplacementPending {

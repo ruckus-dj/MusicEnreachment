@@ -143,7 +143,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseRematchCandidate(ctx cont
 		if err != nil {
 			return err
 		}
-		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state, musicBrainzManualSnapshot)
+		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state, nil)
 		if err != nil {
 			return err
 		}
@@ -228,7 +228,7 @@ func (repository *LibraryRepository) previewMusicBrainzManualRelease(ctx context
 		if err != nil {
 			return err
 		}
-		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state, musicBrainzManualSnapshot)
+		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state, nil)
 		if err != nil {
 			return err
 		}
@@ -254,20 +254,18 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 	if err != nil {
 		return fmt.Errorf("encode musicbrainz manual release rematch intent: %w", err)
 	}
-	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		replayed, err := readMusicBrainzManualReleaseReplay(ctx, tx, requestID, previewDigest, intent)
 		if err != nil || replayed {
 			return err
 		}
-		state, err := lockMusicBrainzManualReleaseScope(ctx, tx, input)
+		state, err := observeMusicBrainzManualReleaseScope(ctx, tx, input)
 		if err != nil {
 			return err
 		}
-		replayed, err = readMusicBrainzManualReleaseReplay(ctx, tx, requestID, previewDigest, intent)
-		if err != nil || replayed {
-			return err
-		}
-		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state, musicBrainzManualConfirmation)
+		var proof manualRematchProof
+		proof.graph.providerID = input.Source.ProviderID
+		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state, &proof.graph)
 		if err != nil {
 			return err
 		}
@@ -277,6 +275,13 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 		}
 		if actual != previewDigest {
 			return errMusicBrainzManualReleaseConflict
+		}
+		if err := proof.observe(ctx, tx, musicBrainzMergeContext{
+			ProviderID: input.Source.ProviderID, ProviderSourceID: input.Source.ID, Kind: "release",
+			OldMBID: input.OldMBID.String(), TargetMBID: input.TargetMBID.String(),
+			OldProviderEntityID: state.OldProviderID, TargetProviderEntityID: state.TargetProviderID, OldOwnerID: input.LocalID,
+		}); err != nil {
+			return err
 		}
 		before, err := readMusicBrainzManualReleaseBindingPositions(ctx, tx, input, state)
 		if err != nil {
@@ -301,9 +306,12 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 		if err := requestPublicationBindingChanges(ctx, tx, append(before, after...), nil); err != nil {
 			return err
 		}
+		if err := proof.confirm(ctx, tx, state.Tracks); err != nil {
+			return err
+		}
 		return notifyMusicBrainzLookupIssueChange(ctx, tx, input.Source.ProviderID, "release", input.TargetMBID.String())
 	})
-	if isMusicBrainzEligibilityViolation(err) || isMusicBrainzBindingKeyConflict(err) || isMatchingWriteContention(err) {
+	if errors.Is(err, errMusicBrainzMergeStale) || isMusicBrainzEligibilityViolation(err) || isMusicBrainzBindingKeyConflict(err) || isMatchingWriteContention(err) {
 		return errors.Join(errMusicBrainzManualReleaseConflict, err)
 	}
 	return err
@@ -352,7 +360,7 @@ func readMusicBrainzManualReleaseReplay(ctx context.Context, tx bun.Tx, id uuid.
 	return true, nil
 }
 
-func lockMusicBrainzManualReleaseScope(
+func observeMusicBrainzManualReleaseScope(
 	ctx context.Context, tx bun.Tx, input musicBrainzManualReleaseInput,
 ) (musicBrainzManualReleaseState, error) {
 	var state musicBrainzManualReleaseState
@@ -362,35 +370,11 @@ func lockMusicBrainzManualReleaseScope(
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return state, err
 	}
-	// Confirmation compares live source associations and source authority with
-	// the preview.
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-		return state, err
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-		return state, err
-	}
-	source := input.Source
-	err := tx.NewRaw(musicBrainzManualRematchSourceSQL+` FOR SHARE OF s`,
-		source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &state.SourceID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return state, errMusicBrainzManualReleaseConflict
-	}
-	if err != nil {
-		return state, fmt.Errorf("lock source for manual musicbrainz release rematch: %w", err)
-	}
-	state.Configuration, state.LocalID = source.ConfigurationIdentity, input.LocalID
-	if err := lockMusicBrainzBindingScope(ctx, tx, source.ProviderID, "release", input.OldMBID.String(), input.TargetMBID.String()); err != nil {
-		return state, fmt.Errorf("lock bindings for manual musicbrainz release rematch: %w", err)
-	}
-	if err := tx.NewRaw(musicBrainzManualRematchOutputEpochSQL).Scan(ctx, &state.OutputEpoch); err != nil {
-		return state, fmt.Errorf("read publication namespace for manual musicbrainz release rematch: %w", err)
-	}
-	return state, nil
+	return readMusicBrainzManualRematchScope(ctx, tx, input.Source, input.LocalID)
 }
 
 func readMusicBrainzManualReleaseState(ctx context.Context, tx bun.Tx, input musicBrainzManualReleaseInput,
-	state musicBrainzManualReleaseState, mode musicBrainzManualReadMode,
+	state musicBrainzManualReleaseState, graph *musicBrainzGraphCapture,
 ) (musicBrainzManualReleaseState, error) {
 	source := input.Source
 	err := tx.NewRaw(`SELECT old.id,issue.fetch_order `+libraryMusicBrainzIssueSource+libraryMusicBrainzRematchBinding+`
@@ -431,7 +415,7 @@ func readMusicBrainzManualReleaseState(ctx context.Context, tx bun.Tx, input mus
 		return state, nil
 	}
 	tracks, reason, err := planMusicBrainzManualReleaseTracks(ctx, tx, source.ID, source.ProviderID,
-		state.OldProviderID, state.TargetProviderID, state.LocalID, input.TargetMBID.String(), input.Assignments, mode)
+		state.OldProviderID, state.TargetProviderID, state.LocalID, input.TargetMBID.String(), input.Assignments, graph)
 	if err != nil {
 		return state, err
 	}

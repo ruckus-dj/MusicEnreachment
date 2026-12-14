@@ -13,22 +13,18 @@ import (
 
 func TestCoverArtOriginalLastFailureMigrationKeepsHistoryUnknown(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, releaseArtworkContinuationMigration)
 	edition := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO cover_art_original_request_budget
 		(release_mbid, original_id, request_count, state, reason) VALUES (?, '41', 30, 'exhausted', 'request_limit')`, edition); err != nil {
-		t.Fatal(err)
-	}
-	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	var unknown bool
 	if err := db.NewRaw(`SELECT last_failure_reason IS NULL AND last_failure_stage IS NULL
 		AND last_failure_http_status IS NULL AND last_failure_duration_ms IS NULL AND last_failure_duration_basis IS NULL
 		FROM cover_art_original_request_budget WHERE release_mbid=?`, edition).Scan(ctx, &unknown); err != nil || !unknown {
-		t.Fatalf("migration backfilled a wire observation: %v, %v", unknown, err)
+		t.Fatalf("default fabricated a wire observation: %v, %v", unknown, err)
 	}
 	for _, invalid := range []struct {
 		name             string
@@ -57,11 +53,9 @@ func TestCoverArtOriginalLastFailureMigrationKeepsHistoryUnknown(t *testing.T) {
 		last_failure_duration_ms=300, last_failure_duration_basis='response_body' WHERE release_mbid=?`, edition); err != nil {
 		t.Fatal(err)
 	}
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil {
+		t.Fatal("rollback discarded cover history")
 	}
-	assertMigrationGroup(t, group, migrationNamesFrom(t, coverArtOriginalLastFailureMigration), "rolled back failure migration")
 	var count int
 	if err := db.NewRaw(`SELECT request_count FROM cover_art_original_request_budget WHERE release_mbid=?`, edition).
 		Scan(ctx, &count); err != nil || count != 30 {

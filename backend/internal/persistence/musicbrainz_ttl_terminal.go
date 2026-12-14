@@ -98,7 +98,7 @@ func (repository *SetupManagerRepository) RecoverTerminalMusicBrainzTTL(ctx cont
 		var err error
 		switch {
 		case operation.MandatoryArtistSearch:
-			changed, err = repository.recoverMandatoryArtistSearchDelivery(ctx, operation, repository.riverInserter, false)
+			changed, err = repository.recoverMandatoryArtistSearchDelivery(ctx, operation, repository.riverInserter, false, candidate.Job)
 			if err != nil {
 				// A mandatory wake/receipt failure must not block unrelated
 				// lookup and TTL owners in the same catch-up pass.

@@ -236,10 +236,14 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 			return fmt.Errorf("apply automatic Local fallback: request automatic album publication: %w", err)
 		}
 		positions := make([]uuid.UUID, 0, len(incumbent.Sources))
+		var addedTracks []uuid.UUID
 		for _, source := range incumbent.Sources {
 			positions = append(positions, source.ReleaseTrackID)
+			if source.TrackSourceInserted {
+				addedTracks = append(addedTracks, source.LocalTrackID)
+			}
 		}
-		if err := bindings.request(ctx, tx, positions); err != nil {
+		if err := bindings.requestWithSources(ctx, tx, positions, addedTracks); err != nil {
 			return err
 		}
 		if err := recordScanPipelineMatchingAdmission(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration, operationID); err != nil {

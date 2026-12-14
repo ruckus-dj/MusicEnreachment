@@ -16,7 +16,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestMusicBrainzGraphScopeExcludesOnlyOverlappingGraphWriters(t *testing.T) {
+func TestMusicBrainzGraphScopeRejectsOnlyOverlappingGraphChanges(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
@@ -41,7 +41,8 @@ func TestMusicBrainzGraphScopeExcludesOnlyOverlappingGraphWriters(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer func() { _ = fence.Rollback() }()
-	if err := lockMusicBrainzBindingScope(ctx, fence, provider, "artist", oldMBID, targetMBID); err != nil {
+	proof := musicBrainzGraphCapture{providerID: provider}
+	if err := proof.observe(ctx, fence, "artist", oldMBID, targetMBID); err != nil {
 		t.Fatal(err)
 	}
 	writer, err := db.BeginTx(ctx, nil)
@@ -49,29 +50,14 @@ func TestMusicBrainzGraphScopeExcludesOnlyOverlappingGraphWriters(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer func() { _ = writer.Rollback() }()
-	if err := lockMusicBrainzGraphKeysMode(ctx, writer, provider, true, true, []string{musicBrainzGraphKey("artist", oldMBID)}); !errors.Is(err, errMusicBrainzMergeStale) {
-		t.Fatalf("absent parent graph lock = %v, want contention", err)
-	}
-	if err := lockMusicBrainzGraphKeysMode(ctx, writer, provider, true, true, []string{musicBrainzGraphKey("recording", oldMBID)}); err != nil {
+	independent := musicBrainzGraphCapture{providerID: provider}
+	if err := independent.observe(ctx, fence, "recording", oldMBID); err != nil {
 		t.Fatalf("same MBID in a different kind was blocked: %v", err)
 	}
 	if _, err := writer.ExecContext(ctx, `SET LOCAL lock_timeout='100ms'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := lockMusicBrainzBindingScope(ctx, writer, provider, "artist", unrelatedMBID, uuid.NewString()); err != nil {
-		t.Fatalf("disjoint merge in same artist graph was blocked: %v", err)
-	}
-	// Reserve the registry writer's entire graph, including a predecessor that
-	// does not have a parent row yet.
-	if _, err := writer.ExecContext(ctx, `SAVEPOINT before_registry_write`); err != nil {
-		t.Fatal(err)
-	}
-	graph := ProviderGraph{Artists: []ProviderArtist{{ID: uuid.New(), ProviderKey: oldMBID}}}
-	var pgerr *pgconn.PgError
-	if err := lockProviderGraphWriteKeys(ctx, writer, provider, "", graph); !errors.As(err, &pgerr) || pgerr.Code != "55P03" {
-		t.Fatalf("phantom predecessor registry write = %v, want lock_not_available", err)
-	}
-	if _, err := writer.ExecContext(ctx, `ROLLBACK TO SAVEPOINT before_registry_write`); err != nil {
+	if _, err := writer.ExecContext(ctx, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'New')`, uuid.New(), provider, oldMBID); err != nil {
 		t.Fatal(err)
 	}
 	const bind = `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`
@@ -83,6 +69,15 @@ func TestMusicBrainzGraphScopeExcludesOnlyOverlappingGraphWriters(t *testing.T) 
 	}
 	if _, err := writer.ExecContext(ctx, bind, provider, target, local); err != nil {
 		t.Fatalf("eligible binding was blocked by the application graph scope: %v", err)
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := independent.advance(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	if err := proof.advance(ctx, fence); !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("accepted stale graph: %v", err)
 	}
 }
 
@@ -233,10 +228,8 @@ func TestMusicBrainzProviderWritesOnSameSourceUseEntityScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = fence.Rollback() }()
-	if _, err := fence.ExecContext(ctx, `SELECT id FROM provider_source WHERE id=? FOR SHARE`, source.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := lockProviderGraphWriteKeys(ctx, fence, provider.ID, first.Ticket.CacheKey, first.Graph); err != nil {
+	proof, err := observeProviderCards(ctx, fence, source.ID, first.Graph)
+	if err != nil {
 		t.Fatal(err)
 	}
 	independent, cancelIndependent := context.WithTimeout(ctx, 3*time.Second)
@@ -244,12 +237,15 @@ func TestMusicBrainzProviderWritesOnSameSourceUseEntityScope(t *testing.T) {
 	if err := cache.ApplySuccessfulResponse(independent, second); err != nil {
 		t.Fatalf("unrelated response was blocked on the same source: %v", err)
 	}
-	overlapping, cancelOverlapping := context.WithTimeout(ctx, 200*time.Millisecond)
+	overlapping, cancelOverlapping := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelOverlapping()
-	if err := cache.ApplySuccessfulResponse(overlapping, first); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("overlapping response should wait for its entity lock: %v", err)
+	if err := cache.ApplySuccessfulResponse(overlapping, first); err != nil {
+		t.Fatalf("overlapping response blocked: %v", err)
 	}
-	if err := fence.Commit(); err != nil {
+	if err := proof.advance(ctx, fence); !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("stale proof accepted: %v", err)
+	}
+	if err := fence.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if err := cache.ApplySuccessfulResponse(ctx, first); err != nil {

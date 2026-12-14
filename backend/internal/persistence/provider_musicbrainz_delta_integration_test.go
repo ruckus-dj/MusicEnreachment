@@ -12,6 +12,94 @@ import (
 	"github.com/uptrace/bun"
 )
 
+func TestMusicBrainzLatentDeltaSurvivesFirstAttemptABAPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newPublicationExecutionFixture(t)
+	repo := NewSetupManagerRepository(f.db)
+	epoch, position := f.guard.Epoch, f.guard.ExpectedPositionID
+	var attempt TrackPublicationAttempt
+	if err := f.db.NewSelect().Model(&attempt).Where("operation_id=?", f.guard.OperationID).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	finish := func() {
+		t.Helper()
+		if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE operation SET state='succeeded', stage='succeeded', finished_at=now() WHERE id=?`, f.guard.OperationID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish()
+	delta := PublicationMusicBrainzDelta{ProviderSourceID: uuid.New(), ReleaseKey: "release", TrackKey: "track",
+		BeforeTags: map[string][]string{"TITLE": {"old"}}, AfterTags: map[string][]string{"TITLE": {"new"}}}
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return writeMusicBrainzPublicationDelta(ctx, tx, epoch, position, delta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position); err != nil || pending != nil {
+		t.Fatalf("latent metadata authorized FIRST: %+v %v", pending, err)
+	}
+	var release uuid.UUID
+	var revision, generation int64
+	if err := f.db.NewRaw(`SELECT p.release_id,v.revision,r.requested_generation FROM release_track p
+		JOIN publication_owner_revision v ON v.position_id=p.id
+		JOIN publication_reconciliation_request r ON r.position_id=p.id AND r.output_epoch=?
+		WHERE p.id=? AND r.requires_current`, epoch, position).Scan(ctx, &release, &revision, &generation); err != nil {
+		t.Fatal(err)
+	}
+	start := func() {
+		t.Helper()
+		if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE operation SET state='queued', stage='queued', finished_at=NULL WHERE id=?`, f.guard.OperationID); err != nil {
+				return err
+			}
+			_, err := tx.NewInsert().Model(&attempt).Exec(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start()
+	finish()
+	guard := PendingPublicationUpdate{OutputEpoch: epoch, PositionID: position, ObservedGeneration: generation}
+	if ok, err := repo.acknowledgeObservedPublication(ctx, guard, release, uuid.Nil, revision); ok || err != nil {
+		t.Fatalf("acknowledged stale absence: %t %v", ok, err)
+	}
+	var title string
+	if err := f.db.NewRaw(`SELECT provider_delta->'after_tags'->'TITLE'->>0 FROM publication_reconciliation_dirty_scope
+		WHERE output_epoch=? AND position_id=? AND generation=? AND scope=?`, epoch, position, generation,
+		musicbrainzMetadataReconciliationScope).Scan(ctx, &title); err != nil || title != "new" {
+		t.Fatalf("latent delta lost: %q %v", title, err)
+	}
+	// With ordinary demand, absence itself is sufficient to ACK. Only the
+	// changed owner revision distinguishes the two empty observations.
+	start()
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return requestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"source_selection"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	finish()
+	if err := f.db.NewRaw(`SELECT revision FROM publication_owner_revision WHERE position_id=?`, position).Scan(ctx, &revision); err != nil {
+		t.Fatal(err)
+	}
+	guard.ObservedGeneration++
+	start()
+	finish()
+	if ok, err := repo.acknowledgeObservedPublication(ctx, guard, release, uuid.Nil, revision); ok || err != nil {
+		t.Fatalf("acknowledged stale ordinary demand: %t %v", ok, err)
+	}
+	if ok, err := repo.AcknowledgePublicationReconciliationUnpublished(ctx, release, guard); !ok || err != nil {
+		t.Fatalf("fresh absence refused: %t %v", ok, err)
+	}
+}
+
 func TestMusicBrainzPublicationDeltaPersistencePostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

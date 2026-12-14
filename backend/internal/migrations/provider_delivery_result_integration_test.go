@@ -13,11 +13,10 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestProviderDeliveryResultUpgradeAndRollback(t *testing.T) {
+func TestProviderDeliveryResultConstraints(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, lookupOutcomeMigration)
 	_, source := evidenceFixture(t, db)
 	id := uuid.New()
 	exec := func(query string, args ...any) {
@@ -29,8 +28,6 @@ func TestProviderDeliveryResultUpgradeAndRollback(t *testing.T) {
 	exec(`INSERT INTO operation
 		(id,kind,state,stage,input_snapshot,provider_source_id,provider_configuration_identity,provider_cache_key,provider_execution_epoch)
 		VALUES (?,'provider_release_lookup','running','running','{}',?,'config','release-lookup:fixture',2)`, id, source)
-
-	applyMigrationsThrough(t, db, providerDeliveryResultMigration)
 	assertOperation := func(predicate string) {
 		t.Helper()
 		var ok bool
@@ -76,7 +73,7 @@ func TestProviderDeliveryResultUpgradeAndRollback(t *testing.T) {
 
 	exec(update+`attempt=attempt+1 WHERE id=?`, id)
 	exec(update+`provider_execution_epoch=provider_execution_epoch+1 WHERE id=?`, id)
-	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard retained provider delivery results") {
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot roll back application baseline") {
 		t.Fatalf("rollback with retained result = %v", err)
 	}
 	assertOperation(`state='running' AND attempt=2 AND provider_execution_epoch=3
@@ -86,15 +83,4 @@ func TestProviderDeliveryResultUpgradeAndRollback(t *testing.T) {
 
 	exec(update+`provider_result_revision=0,provider_result_epoch=NULL,provider_result_order=NULL,
 		provider_result_generation=NULL,provider_result_digest=NULL,provider_result_kind=NULL WHERE id=?`, id)
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationGroup(t, group, []string{providerDeliveryResultMigration}, "rolled back")
-	assertOperation(`attempt=2 AND provider_execution_epoch=3`)
-	var columns int
-	if err := db.NewRaw(`SELECT count(*) FROM information_schema.columns
-		WHERE table_schema='public' AND table_name='operation' AND column_name LIKE 'provider_result_%'`).Scan(ctx, &columns); err != nil || columns != 0 {
-		t.Fatalf("result columns after rollback = %d, %v", columns, err)
-	}
 }

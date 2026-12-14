@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -188,9 +189,35 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 			VALUES (?,?,'artist',?,1,1,1,now(),?::jsonb)`, source, provider, key.ArtistMBID, string(payload))
 		cached := &ProviderCachedResponse{ProviderSourceID: source, ProviderID: provider, CacheKey: lookup, Payload: payload}
 		delivery := ProviderDeliveryFence{OperationID: request, Attempt: 1, RiverJobID: 82, ExecutionEpoch: 1}
+		for _, change := range []string{"accepted generation", "projection"} {
+			hook := &discographyCASRaceHook{target: "UPDATE OPERATION SET UPDATED_AT"}
+			hook.change = func(ctx context.Context) error {
+				if change == "projection" {
+					_, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET content_revision=content_revision+1
+						WHERE provider_source_id=? AND provider_key=?`, source, key.ArtistMBID)
+					return err
+				}
+				ticket, err := cache.BeginRefresh(ctx, source, lookup, "current")
+				if err != nil {
+					return err
+				}
+				_, err = db.ExecContext(ctx, `UPDATE provider_response_cache SET accepted_generation=?
+					WHERE provider_source_id=? AND cache_key=?`, ticket.Generation, source, lookup)
+				return err
+			}
+			captured, err := NewProviderCacheRepository(db.WithQueryHook(hook)).CaptureMatchingArtistResponseReuse(ctx, delivery, cached)
+			if !hook.fired || hook.err != nil || captured || !errors.Is(err, errMusicBrainzMergeStale) {
+				t.Fatalf("%s: fired=%t writer=%v captured=%t err=%v", change, hook.fired, hook.err, captured, err)
+			}
+		}
 		for _, commit := range []bool{true, false} {
 			hook := &discographyCASRaceHook{target: "UPDATE OPERATION SET UPDATED_AT"}
 			hook.change = func(ctx context.Context) error {
+				if !commit {
+					if _, err := cache.BeginRefresh(ctx, source, lookup, "current"); err != nil {
+						return err
+					}
+				}
 				tx, err := db.BeginTx(ctx, nil)
 				if err != nil {
 					return err

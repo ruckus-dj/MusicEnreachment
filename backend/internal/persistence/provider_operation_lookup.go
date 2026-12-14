@@ -73,6 +73,7 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, configLock); err != nil {
 			return fmt.Errorf("lock provider configuration: %w", err)
 		}
+		var rematch manualRematchProof
 		if intent.RematchCandidate {
 			var sourceID, providerID uuid.UUID
 			err := tx.NewRaw(`SELECT s.id,s.provider_id FROM provider_source s JOIN provider p ON p.id=s.provider_id
@@ -85,8 +86,15 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 			if err != nil {
 				return fmt.Errorf("lock rematch provider source: %w", err)
 			}
+			rematch.graph.providerID, rematch.evidence.sourceID = providerID, sourceID
+			observe := func(kind, key string) error {
+				if err := rematch.graph.observe(ctx, tx, kind, key); err != nil {
+					return err
+				}
+				return rematch.evidence.observe(ctx, tx, kind, key)
+			}
 			if scope := operation.RematchAdmission; scope != nil {
-				if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, true, musicBrainzGraphKey("release", scope.OldMBID.String())); err != nil {
+				if err := observe("release", scope.OldMBID.String()); err != nil {
 					return err
 				}
 				if err := repository.ValidateMusicBrainzReleaseBindingTx(ctx, tx, MusicBrainzReleaseBinding{
@@ -102,7 +110,7 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 				}
 			} else {
 				scope := operation.EntityRematchAdmission
-				if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, true, musicBrainzGraphKey(scope.Kind, scope.OldMBID.String())); err != nil {
+				if err := observe(scope.Kind, scope.OldMBID.String()); err != nil {
 					return err
 				}
 				if err := authorizeLibraryMusicBrainzRematchTx(ctx, tx, scope.Kind, scope.LocalID, scope.OldMBID, sourceID, *operation.ProviderConfigurationIdentity); err != nil {
@@ -140,7 +148,13 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 			Scan(ctx)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			return repository.createOperationAndEnqueueTx(ctx, tx, operation, client, args, nil)
+			if err := repository.createOperationAndEnqueueTx(ctx, tx, operation, client, args, nil); err != nil {
+				return err
+			}
+			if intent.RematchCandidate {
+				return rematch.confirm(ctx, tx, nil)
+			}
+			return nil
 		case err != nil:
 			return fmt.Errorf("read active provider operation: %w", err)
 		default:

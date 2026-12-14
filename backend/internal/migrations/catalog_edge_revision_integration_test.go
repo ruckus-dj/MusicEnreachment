@@ -6,15 +6,13 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestCatalogEdgeRevisionPopulatedUpgradeAndWriters(t *testing.T) {
+func TestCatalogEdgeRevisionWriters(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, trackEditionRevisionMigration)
 
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -54,8 +52,6 @@ func TestCatalogEdgeRevisionPopulatedUpgradeAndWriters(t *testing.T) {
 		VALUES (?,?,?,'manual')`, provider, providerRecording, recording)
 	exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
 		VALUES (?,?,?,'manual')`, provider, providerTrack, track)
-
-	applyMigrationsThrough(t, db, catalogEdgeRevisionMigration)
 	type key struct {
 		scope string
 		id    uuid.UUID
@@ -71,7 +67,7 @@ func TestCatalogEdgeRevisionPopulatedUpgradeAndWriters(t *testing.T) {
 		t.Helper()
 		var rows []guard
 		if err := db.NewRaw(`SELECT scope, owner_id, revision, base_revision, last_writer::text
-			FROM catalog_edge_revision`).Scan(ctx, &rows); err != nil {
+			FROM catalog_edge_revision WHERE scope NOT IN ('track_layout','release_layout','recording_layout')`).Scan(ctx, &rows); err != nil {
 			t.Fatal(err)
 		}
 		result := make(map[key]guard, len(rows))
@@ -90,13 +86,13 @@ func TestCatalogEdgeRevisionPopulatedUpgradeAndWriters(t *testing.T) {
 	expected := []key{edition, otherEdition, rec, otherRec, pos, otherPos, pr, otherPR, prec, otherPRec, pt, otherPT, tr, otherTR}
 	before := read()
 	if len(before) != len(expected) {
-		t.Fatalf("backfilled %d guards; want %d", len(before), len(expected))
+		t.Fatalf("initialized %d guards; want %d", len(before), len(expected))
 	}
 	tokens := make(map[int64]bool)
 	for _, k := range expected {
 		g := before[k]
-		if g.Revision <= 0 || tokens[g.Revision] || g.Revision != g.BaseRevision {
-			t.Fatalf("invalid backfill for %v: %+v", k, g)
+		if g.Revision <= 0 || tokens[g.Revision] {
+			t.Fatalf("invalid initialization for %v: %+v", k, g)
 		}
 		tokens[g.Revision] = true
 	}
@@ -183,7 +179,7 @@ func TestCatalogEdgeRevisionPopulatedUpgradeAndWriters(t *testing.T) {
 	if g := provisioned[newPos]; g.BaseRevision <= 0 || g.Revision <= g.BaseRevision {
 		t.Fatalf("same-statement position insert did not advance new guard: %+v", g)
 	}
-	if g := provisioned[newRec]; g.Revision <= 0 || g.Revision != g.BaseRevision {
+	if g := provisioned[newRec]; g.Revision <= 0 {
 		t.Fatalf("new recording has invalid binding guard: %+v", g)
 	}
 	before = provisioned
@@ -207,22 +203,4 @@ func TestCatalogEdgeRevisionPopulatedUpgradeAndWriters(t *testing.T) {
 	_, err = db.ExecContext(ctx, `SELECT public.advance_catalog_edge_revision('track_binding', ?, ?)`, track, before[tr].Revision)
 	assertTrackEditionSQLState(t, err, "40001")
 
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatalf("rollback populated catalog edge revision: %v", err)
-	}
-	assertMigrationGroup(t, group, []string{catalogEdgeRevisionMigration}, "rolled back")
-	for _, relation := range []string{"catalog_edge_revision", "catalog_edge_revision_seq"} {
-		if relationName(t, db, relation) != nil {
-			t.Errorf("%s remains after rollback", relation)
-		}
-	}
-	// Existing graphs and their binding constraints survive rollback.
-	exec(`UPDATE provider_local_track SET local_track_id=? WHERE provider_track_id=?`, track, otherProviderTrack)
-	var bindings int
-	if err := db.NewRaw(`SELECT count(*) FROM provider_local_track
-		WHERE provider_track_id=? AND binding_release_id=? AND local_track_id=?`,
-		otherProviderTrack, providerRelease, track).Scan(ctx, &bindings); err != nil || bindings != 1 {
-		t.Fatalf("retained bindings = %d, %v; want 1", bindings, err)
-	}
 }

@@ -4,11 +4,93 @@ package persistence
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
+
+func TestNoopReconciliationConcurrentCurrentPostgreSQL(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		name := "rollback"
+		if commit {
+			name = "commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			repo, parent, epoch, position := pendingPublicationFixture(t)
+			ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+			defer cancel()
+			seedBindingReconciliationCurrent(t, repo, epoch, position, uuid.New())
+			guard := requestBindingReconciliation(t, repo, epoch, position, publicationBindingChangeScope)
+			snapshot, err := repo.ReadPublicationReconciliationSnapshot(ctx, guard)
+			if err != nil || snapshot == nil || snapshot.CurrentDecision.Noop == nil {
+				t.Fatalf("read no-op: %+v %v", snapshot, err)
+			}
+			writer, pid := beginPublicationNamespaceBlocker(t, ctx, repo.db)
+			if _, err := writer.ExecContext(ctx, `UPDATE track_publication SET generation=? WHERE position_id=?`, uuid.New(), position); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				ack, err := repo.AcknowledgePublicationReconciliationNoop(ctx, guard, snapshot.CurrentDecision.Noop)
+				if err == nil && ack == commit {
+					err = errors.New("ack did not follow the CURRENT writer outcome")
+				}
+				done <- err
+			}()
+			waitForPublicationNamespaceBlocker(t, ctx, repo.db, pid, done)
+			if commit {
+				err = writer.Commit()
+			} else {
+				err = writer.Rollback()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var pending bool
+			if err := repo.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope
+				WHERE output_epoch=? AND position_id=?)`, epoch, position).Scan(ctx, &pending); err != nil || pending != commit {
+				t.Fatalf("pending=%t err=%v", pending, err)
+			}
+		})
+	}
+}
+
+func TestMatchingSharedTrackDemandPostgreSQL(t *testing.T) {
+	t.Parallel()
+	repo, ctx, epoch, position := pendingPublicationFixture(t)
+	release := seedReleaseCoverRelease(t, repo.db, ctx)
+	sibling := uuid.New()
+	var track uuid.UUID
+	if err := repo.db.NewRaw(`INSERT INTO release_track(id,release_id,track_id,position)
+		SELECT ?,?,track_id,1 FROM release_track WHERE id=? RETURNING track_id`, sibling, release, position).Scan(ctx, &track); err != nil {
+		t.Fatal(err)
+	}
+	changes := make(matchingBindingChanges)
+	changes.add("track", localProviderID, track, uuid.New())
+	if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return changes.requestWithSources(ctx, tx, []uuid.UUID{position}, []uuid.UUID{track, track})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var generation int64
+	var latent, audio bool
+	if err := repo.db.NewRaw(`SELECT requested_generation, requires_current, EXISTS(
+		SELECT 1 FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND scope='source_selection')
+		FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`,
+		epoch, sibling, epoch, sibling).Scan(ctx, &generation, &latent, &audio); err != nil || generation != 1 || !latent || !audio {
+		t.Fatalf("generation=%d latent=%t audio=%t err=%v", generation, latent, audio, err)
+	}
+	if pending, err := repo.ListPendingPublicationUpdates(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("source addition authorized first publication: %+v %v", pending, err)
+	}
+}
 
 func TestUnpublishedPublicationReconciliationRejectsLateCurrentPostgreSQL(t *testing.T) {
 	t.Parallel()

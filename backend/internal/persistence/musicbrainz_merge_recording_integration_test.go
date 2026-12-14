@@ -93,10 +93,8 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 	exec(`INSERT INTO provider_source_release_track(provider_source_id,provider_id,track_id,release_id,recording_id,
 		medium,position,displayed_number,authority,fetch_order) VALUES (?,?,?,?,?,0,0,'1',3,1)`,
 		secondary.ID, providerID, track, release, first)
-	lockGraph := func(ctx context.Context, tx bun.Tx) error {
-		if err := lockMusicBrainzBindingScope(ctx, tx, providerID, merge.Kind, merge.OldMBID, merge.TargetMBID); err != nil {
-			return err
-		}
+	observeGraph := func(ctx context.Context, tx bun.Tx) error {
+		merge.Graph = &musicBrainzGraphCapture{providerID: providerID}
 		_, err := readMusicBrainzMergePredecessors(ctx, tx, merge)
 		return err
 	}
@@ -105,17 +103,19 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		t.Fatal(err)
 	}
 	defer func() { _ = holder.Rollback() }()
-	if err := lockMusicBrainzGraphKeys(ctx, holder, providerID, true, musicBrainzGraphKey("recording", firstKey.String())); err != nil {
+	if err := observeGraph(ctx, holder); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RunInTx(ctx, nil, lockGraph); !errors.Is(err, errMusicBrainzMergeStale) {
-		t.Fatalf("flatten under a predecessor graph reader: %v, want stale", err)
+	exec(`UPDATE musicbrainz_graph_revision SET revision=nextval('catalog_edge_revision_seq')
+		WHERE provider_id=? AND entity_kind='recording' AND provider_key=?`, providerID, firstKey.String())
+	if err := merge.Graph.advance(ctx, holder); !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("flatten after predecessor change: %v, want stale", err)
 	}
 	if err := holder.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockGraph(ctx, tx); err != nil {
+		if err := observeGraph(ctx, tx); err != nil {
 			return err
 		}
 		scope, err := observeMusicBrainzMergeCompatibilityScope(ctx, tx, merge)

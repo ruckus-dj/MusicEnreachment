@@ -15,14 +15,15 @@ import (
 
 // Intervene at the actual child write, not at an earlier authority read.
 type mandatoryBudgetWriteHook struct {
-	db       *bun.DB
-	fence    persistence.ProviderDeliveryFence
-	match    string
-	rollback bool
-	charge   bool
-	expire   bool
-	hits     int
-	err      error
+	db        *bun.DB
+	fence     persistence.ProviderDeliveryFence
+	match     string
+	rollback  bool
+	charge    bool
+	expire    bool
+	authority string
+	hits      int
+	err       error
 }
 
 func (h *mandatoryBudgetWriteHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
@@ -39,7 +40,10 @@ func (h *mandatoryBudgetWriteHook) BeforeQuery(ctx context.Context, event *bun.Q
 		return ctx
 	}
 	defer func() { _ = tx.Rollback() }()
-	if h.expire {
+	if h.authority != "" {
+		var id string
+		err = tx.NewRaw(h.authority, h.fence.OperationID).Scan(writer, &id)
+	} else if h.expire {
 		_, err = tx.ExecContext(writer, `UPDATE operation SET provider_delivery_claimed_at=clock_timestamp()-interval '6 minutes'
 			WHERE id=?`, h.fence.OperationID)
 	} else if h.charge {
@@ -56,6 +60,35 @@ func (h *mandatoryBudgetWriteHook) BeforeQuery(ctx context.Context, event *bun.Q
 }
 
 func (*mandatoryBudgetWriteHook) AfterQuery(context.Context, *bun.QueryEvent) {}
+
+func TestMandatoryArtistSearchAuthorityDuringDebitPostgreSQL(t *testing.T) {
+	const owner = `SELECT parent_run_id FROM matching_provider_dependency WHERE request_id=?`
+	for name, query := range map[string]string{
+		"parent": `UPDATE operation SET attempt=attempt+1 WHERE id=(` + owner + `) RETURNING id::text`,
+		"target": `UPDATE incoming_matching_generation SET requested_generation=requested_generation+1
+			WHERE current_run_id=(` + owner + `) RETURNING group_id::text`,
+		"source": `UPDATE provider_source SET endpoint='https://other.invalid'
+			WHERE id=(SELECT provider_source_id FROM operation WHERE id=?) RETURNING id::text`,
+	} {
+		for _, rollback := range []bool{false, true} {
+			t.Run(name+map[bool]string{true: "/rollback", false: "/commit"}[rollback], func(t *testing.T) {
+				t.Parallel()
+				run := prepareMandatoryArtistSearchBudget(t)
+				hook := &mandatoryBudgetWriteHook{db: run.db, fence: run.fence, rollback: rollback, authority: query,
+					match: "UPDATE OPERATION SET MANDATORY_ARTIST_SEARCH_ATTEMPTS="}
+				count, err := persistence.NewProviderCacheRepository(run.db.WithQueryHook(hook)).ReserveMandatoryArtistSearchAttempt(run.ctx, run.fence)
+				if hook.err != nil || hook.hits != 1 || (rollback && (err != nil || count != 1)) ||
+					(!rollback && (!errors.Is(err, persistence.ErrMandatoryArtistSearchStale) || count != 0)) {
+					t.Fatalf("charge=%d err=%v hits=%d writer=%v", count, err, hook.hits, hook.err)
+				}
+				var saved int
+				if err := run.db.NewRaw(`SELECT mandatory_artist_search_attempts FROM operation WHERE id=?`, run.fence.OperationID).Scan(run.ctx, &saved); err != nil || saved != count {
+					t.Fatalf("saved=%d err=%v", saved, err)
+				}
+			})
+		}
+	}
+}
 
 func TestMandatoryArtistSearchChildWriteEpochRacePostgreSQL(t *testing.T) {
 	for _, action := range []string{"claim", "charge", "defer"} {

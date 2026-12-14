@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -24,11 +23,12 @@ const (
 )
 
 // PublicationReconciliationNoop is an ephemeral evaluation capability. It is
-// never persisted; acknowledgement repeats the observed decision in its transaction.
+// never persisted. Only the exact request and CURRENT may be acknowledged.
 type PublicationReconciliationNoop struct {
 	guard             PendingPublicationUpdate
 	releaseID         uuid.UUID
 	currentGeneration uuid.UUID
+	ownerRevision     int64
 	action            PublicationReconciliationAction
 	digest            string
 }
@@ -44,19 +44,21 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationNo
 	if witness == nil || witness.guard != guard {
 		return false, fmt.Errorf("acknowledge publication no-op: invalid witness")
 	}
-	var acknowledged bool
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		decision, err := evaluatePublicationReconciliationCurrentTx(ctx, tx, witness.releaseID, guard, true)
-		if err != nil {
-			return err
-		}
-		if decision.Noop == nil || *decision.Noop != *witness {
-			return nil
-		}
-		acknowledged, err = repository.AcknowledgePendingPublicationUpdateWith(ctx, tx, guard)
+	// Manual changes need not schedule automatic work. Check their digest
+	// without holding any input through the acknowledgement transaction.
+	var decision PublicationReconciliationDecision
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		decision, err = evaluatePublicationReconciliationCurrentTx(ctx, tx, witness.releaseID, guard)
 		return err
 	})
-	return acknowledged && err == nil, err
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrPublicationAdmissionConflict) {
+		return false, nil
+	}
+	if err != nil || decision.Noop == nil || *decision.Noop != *witness {
+		return false, err
+	}
+	return repository.acknowledgeObservedPublication(ctx, guard, witness.releaseID, witness.currentGeneration, witness.ownerRevision)
 }
 
 type reconciliationPosition struct {
@@ -65,19 +67,9 @@ type reconciliationPosition struct {
 	RecordingID *uuid.UUID `bun:"recording_id,type:uuid,nullzero"`
 }
 
-// Planning validates the pending generation inside a read-only snapshot before
-// calling this evaluator. Acknowledgement instead locks and revalidates it last.
-func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, guard PendingPublicationUpdate, lockInputs bool) (PublicationReconciliationDecision, error) {
+func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, guard PendingPublicationUpdate) (PublicationReconciliationDecision, error) {
 	if releaseID == uuid.Nil || guard.PositionID == uuid.Nil {
 		return PublicationReconciliationDecision{}, fmt.Errorf("evaluate publication reconciliation: position and release are required")
-	}
-	if lockInputs {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return PublicationReconciliationDecision{}, err
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return PublicationReconciliationDecision{}, err
-		}
 	}
 	var selector reconciliationPosition
 	if err := tx.NewRaw(`SELECT release_id,track_id,recording_id FROM release_track WHERE id=?`, guard.PositionID).Scan(ctx, &selector); err != nil {
@@ -85,11 +77,6 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 	}
 	if selector.ReleaseID != releaseID || selector.TrackID == uuid.Nil {
 		return PublicationReconciliationDecision{}, ErrPublicationAdmissionConflict
-	}
-	if lockInputs {
-		if err := lockPublicationReconciliationOwners(ctx, tx, guard.PositionID, selector); err != nil {
-			return PublicationReconciliationDecision{}, err
-		}
 	}
 	var activeConfiguration string
 	err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &activeConfiguration)
@@ -106,9 +93,6 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 	}
 	var epoch uuid.UUID
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
-		if lockInputs {
-			err = errors.Join(err, ErrPublicationAdmissionConflict)
-		}
 		return PublicationReconciliationDecision{}, err
 	}
 	if epoch != guard.OutputEpoch {
@@ -126,9 +110,6 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 	var format string
 	if !bindingCheckOnly {
 		formatQuery := `SELECT setting_value FROM app_setting WHERE setting_name='publication_format'`
-		if lockInputs {
-			formatQuery += ` FOR SHARE`
-		}
 		if err := tx.NewRaw(formatQuery).Scan(ctx, &format); err != nil {
 			return PublicationReconciliationDecision{}, err
 		}
@@ -138,9 +119,6 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 	}
 	var current TrackPublication
 	currentQuery := tx.NewSelect().Model(&current).Where("position_id=?", guard.PositionID)
-	if lockInputs {
-		currentQuery.For("UPDATE")
-	}
 	if err := currentQuery.Scan(ctx); err != nil {
 		return PublicationReconciliationDecision{}, err
 	}
@@ -151,10 +129,9 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 		return PublicationReconciliationDecision{}, ErrPublicationAdmissionConflict
 	}
 	var retained bool
-	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication_attempt WHERE position_id=?)`, guard.PositionID).Scan(ctx, &retained); err != nil {
-		if lockInputs {
-			err = errors.Join(err, ErrPublicationAdmissionConflict)
-		}
+	var revision int64
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication_attempt WHERE position_id=?),
+		COALESCE((SELECT revision FROM publication_owner_revision WHERE position_id=?),0)`, guard.PositionID, guard.PositionID).Scan(ctx, &retained, &revision); err != nil {
 		return PublicationReconciliationDecision{}, err
 	}
 	if retained {
@@ -169,7 +146,7 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 	}
 	if bindingCheckOnly {
 		return publicationReconciliationNoopDecision(
-			ctx, tx, guard, releaseID, current.Generation, BindingCheckedWithoutAutomaticAction, lockInputs,
+			guard, releaseID, current.Generation, revision, BindingCheckedWithoutAutomaticAction,
 			selector, bindings, owners, bindingFacts,
 		)
 	}
@@ -180,22 +157,11 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 	audioWitness := musicbrainzMetadataReconciliationScope
 	if hasAudioWork {
 		authorityQuery := tx.NewSelect().Model(&authority).Where("position_id=?", guard.PositionID)
-		if lockInputs {
-			authorityQuery.For("UPDATE")
-		}
 		if err := authorityQuery.Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				err = fmt.Errorf("evaluate publication reconciliation: current source authority is required: %w", err)
 			}
 			return PublicationReconciliationDecision{}, err
-		}
-		if lockInputs && authority.Mode == "automatic" {
-			if err := lockPublicationTrackSources(ctx, tx, selector.TrackID, false); err != nil {
-				return PublicationReconciliationDecision{}, err
-			}
-			if err := lockPublicationSourceCandidateFacts(ctx, tx, selector.TrackID); err != nil {
-				return PublicationReconciliationDecision{}, err
-			}
 		}
 		audioRequired, audioWitness, err = publicationReconciliationAudioUpgradeRequired(
 			ctx, tx, selector.TrackID, current, authority, publication.AudioPublicationFormat(format),
@@ -209,28 +175,18 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 		action = AudioUpgradeRequired
 	}
 	return publicationReconciliationNoopDecision(
-		ctx, tx, guard, releaseID, current.Generation, action, lockInputs,
+		guard, releaseID, current.Generation, revision, action,
 		current, authority, format, activeConfiguration, bindings, owners, audioWitness, publication.QualityPolicyVersion, bindingFacts,
 	)
 }
 
 func publicationReconciliationNoopDecision(
-	ctx context.Context,
-	tx bun.Tx,
 	guard PendingPublicationUpdate,
 	releaseID, currentGeneration uuid.UUID,
+	revision int64,
 	action PublicationReconciliationAction,
-	lockInputs bool,
 	facts ...any,
 ) (PublicationReconciliationDecision, error) {
-	// The pending generation lock is last, after domain and policy facts. No-op ACK
-	// subsequently reuses this exact guard, not a newer requested generation.
-	if lockInputs {
-		pending, err := lockPendingPublicationUpdate(ctx, tx, guard)
-		if err != nil || !pending {
-			return PublicationReconciliationDecision{}, errors.Join(err, ErrPublicationAdmissionConflict)
-		}
-	}
 	if action == AudioUpgradeRequired {
 		return PublicationReconciliationDecision{Action: action}, nil
 	}
@@ -242,32 +198,10 @@ func publicationReconciliationNoopDecision(
 	return PublicationReconciliationDecision{
 		Action: action,
 		Noop: &PublicationReconciliationNoop{
-			guard: guard, releaseID: releaseID, currentGeneration: currentGeneration, action: action,
+			guard: guard, releaseID: releaseID, currentGeneration: currentGeneration, ownerRevision: revision, action: action,
 			digest: hex.EncodeToString(digest[:]),
 		},
 	}, nil
-}
-
-func lockPublicationReconciliationOwners(ctx context.Context, tx bun.Tx, positionID uuid.UUID, selector reconciliationPosition) error {
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-		return err
-	}
-	// No projection data participates in this decision. Close the binding
-	// predicates from the local FK side, even when there is no provider row.
-	if err := lockPublicationLocalBinding(ctx, tx, "release", selector.ReleaseID); err != nil {
-		return err
-	}
-	position, err := lockPublicationPosition(ctx, tx, selector.ReleaseID, positionID)
-	if err != nil || !reflect.DeepEqual(position, selector) {
-		return errors.Join(err, ErrPublicationAdmissionConflict)
-	}
-	if err := lockPublicationLocalBinding(ctx, tx, "track", position.TrackID); err != nil {
-		return err
-	}
-	if position.RecordingID != nil {
-		return lockPublicationLocalBinding(ctx, tx, "recording", *position.RecordingID)
-	}
-	return nil
 }
 
 type reconciliationBinding struct {

@@ -10,16 +10,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
-func TestTrackEditionRevisionUpgradeAndRollback(t *testing.T) {
+func TestTrackEditionRevisionConstraints(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, musicBrainzBindingEligibilityMigration)
 
 	// The first guard sorts before the second so a missing second guard
 	// exercises rollback of an already advanced first guard.
@@ -40,9 +38,7 @@ func TestTrackEditionRevisionUpgradeAndRollback(t *testing.T) {
 	exec(`WITH recording AS (INSERT INTO local_recording(id) VALUES (?) RETURNING id)
 		INSERT INTO release_track(id,release_id,track_id,position,recording_id)
 		SELECT ?,?,?,1,id FROM recording`, recording, position, release, first)
-
-	applyMigrationsThrough(t, db, trackEditionRevisionMigration)
-	assertTrackEditionRevision(t, db, first, 1)
+	assertTrackEditionRevision(t, db, first, 2)
 	assertTrackEditionRevision(t, db, second, 1)
 	exec(`WITH track AS (INSERT INTO local_track(id,title) VALUES (?,'unrelated') RETURNING id)
 		INSERT INTO release_track(release_id,track_id,position) SELECT ?,id,99 FROM track`, unrelated, release)
@@ -56,15 +52,15 @@ func TestTrackEditionRevisionUpgradeAndRollback(t *testing.T) {
 	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`, uuid.New(), first, variant)
 	exec(`UPDATE track_source SET selected=true WHERE track_id=?`, first)
 	exec(`DELETE FROM track_source WHERE track_id=?`, first)
-	assertTrackEditionRevision(t, db, first, 1)
+	assertTrackEditionRevision(t, db, first, 2)
 
 	exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,2),(?,?,?,3)`,
 		otherPosition, release, first, uuid.New(), release, first)
-	assertTrackEditionRevision(t, db, first, 3)
+	assertTrackEditionRevision(t, db, first, 4)
 	exec(`UPDATE release_track SET recording_id=?, position=position+10 WHERE track_id=?`, recording, first)
-	assertTrackEditionRevision(t, db, first, 6)
-	exec(`UPDATE release_track SET track_id=? WHERE id=?`, second, position)
 	assertTrackEditionRevision(t, db, first, 7)
+	exec(`UPDATE release_track SET track_id=? WHERE id=?`, second, position)
+	assertTrackEditionRevision(t, db, first, 8)
 	assertTrackEditionRevision(t, db, second, 2)
 	exec(`UPDATE release_track SET medium=1 WHERE id=?`, position)
 	assertTrackEditionRevision(t, db, second, 3)
@@ -91,7 +87,7 @@ func TestTrackEditionRevisionUpgradeAndRollback(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	assertTrackEditionRevision(t, db, first, 10)
+	assertTrackEditionRevision(t, db, first, 11)
 
 	_, err = db.ExecContext(ctx, `UPDATE track_edition_revision SET revision=0 WHERE track_id=?`, first)
 	assertTrackEditionSQLState(t, err, "23514")
@@ -107,23 +103,11 @@ func TestTrackEditionRevisionUpgradeAndRollback(t *testing.T) {
 	exec(`DELETE FROM track_edition_revision WHERE track_id=?`, second)
 	_, err = db.ExecContext(ctx, `UPDATE release_track SET track_id=? WHERE id=?`, second, otherPosition)
 	assertTrackEditionSQLState(t, err, "40001")
-	assertTrackEditionRevision(t, db, first, 10)
+	assertTrackEditionRevision(t, db, first, 11)
 	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM release_track WHERE id=? AND track_id=?)`, otherPosition, first).Scan(ctx, &exists); err != nil || !exists {
 		t.Fatalf("failed move changed release_track: %t, %v", exists, err)
 	}
 
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationGroup(t, group, []string{trackEditionRevisionMigration}, "rolled back track edition revision")
-	if relationName(t, db, "track_edition_revision") != nil {
-		t.Fatal("track edition revision table remains after rollback")
-	}
-	exec(`UPDATE release_track SET track_id=? WHERE id=?`, second, otherPosition)
-	applyMigrationsThrough(t, db, trackEditionRevisionMigration)
-	assertTrackEditionRevision(t, db, first, 1)
-	assertTrackEditionRevision(t, db, second, 1)
 }
 
 func TestTrackEditionRevisionRejectsSnapshotBeforeWait(t *testing.T) {

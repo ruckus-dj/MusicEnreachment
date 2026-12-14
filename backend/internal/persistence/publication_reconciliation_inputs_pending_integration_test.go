@@ -279,17 +279,16 @@ func TestMusicBrainzRefreshIncludesConcurrentFirstPublicationBinding(t *testing.
 		VALUES (?,?,?,'manual')`, fixture.source.ProviderID, trackParent, localTrack); err != nil {
 		t.Fatal(err)
 	}
-	assertConcurrentFirstProviderRefresh(t, ctx, fixture, binder, "FROM provider_release WHERE", "During a concurrent binding")
+	assertConcurrentFirstProviderRefresh(t, ctx, fixture, binder, "UPDATE catalog_edge_revision", "During a concurrent binding")
 }
 
-func TestMusicBrainzRefreshWaitsForPositionBeforeFirstEligibility(t *testing.T) {
+func TestMusicBrainzRefreshRecordsLatentDeltaBeforeFirstEligibility(t *testing.T) {
 	fixture := prepareConcurrentFirstProviderRefresh(t)
 	f := fixture.f
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	// Hide FIRST eligibility before the race without changing its local
-	// binding. Then make the retained FIRST visible under the same position
-	// row lock used by the production admission path.
+	// binding. Make FIRST visible only after the provider writer commits.
 	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt SET expected_generation=? WHERE operation_id=?`,
 		uuid.New(), f.guard.OperationID); err != nil {
 		t.Fatal(err)
@@ -299,13 +298,20 @@ func TestMusicBrainzRefreshWaitsForPositionBeforeFirstEligibility(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer func() { _ = admission.Rollback() }()
-	if _, err := lockPublicationPosition(ctx, admission, fixture.release, fixture.position); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := admission.ExecContext(ctx, `UPDATE track_publication_attempt SET expected_generation=NULL WHERE operation_id=?`, f.guard.OperationID); err != nil {
 		t.Fatal(err)
 	}
-	assertConcurrentFirstProviderRefresh(t, ctx, fixture, admission, "FROM release_track WHERE id IN", "During concurrent FIRST admission")
+	const title = "During concurrent FIRST admission"
+	refreshBoundPublicationProvider(t, ctx, fixture, title)
+	var latent bool
+	if err := f.db.NewRaw(`SELECT requires_current FROM publication_reconciliation_request
+		WHERE output_epoch=? AND position_id=?`, f.guard.Epoch, fixture.position).Scan(ctx, &latent); err != nil || !latent {
+		t.Fatalf("latent metadata request=%t err=%v", latent, err)
+	}
+	if err := admission.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	assertFirstProviderDelta(t, ctx, fixture, title)
 }
 
 func prepareConcurrentFirstProviderRefresh(t *testing.T) pendingGraphFixture {
@@ -360,6 +366,12 @@ func assertConcurrentFirstProviderRefresh(t *testing.T, ctx context.Context, fix
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	assertFirstProviderDelta(t, ctx, fixture, title)
+}
+
+func assertFirstProviderDelta(t *testing.T, ctx context.Context, fixture pendingGraphFixture, title string) {
+	t.Helper()
+	f := fixture.f
 	if committed, err := fixture.repo.CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); err != nil || !committed {
 		t.Fatalf("settle first publication = %v, %v", committed, err)
 	}
@@ -402,17 +414,26 @@ func TestFirstPublicationFencesProviderOnlyArtistRefresh(t *testing.T) {
 	}
 	assertGuard := func(key string, wantConflict bool) {
 		t.Helper()
-		writer, err := f.db.BeginTx(ctx, nil)
+		reader, err := f.db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = writer.Rollback() }()
-		if err := lockMusicBrainzGraphKeys(ctx, writer, fixture.source.ProviderID, false, musicBrainzGraphKey("artist", key)); err != nil {
+		defer func() { _ = reader.Rollback() }()
+		var proof musicBrainzGraphCapture
+		if err := observeFirstPublicationProjection(ctx, reader, fixture.release, fixture.position, &proof); err != nil {
 			t.Fatal(err)
 		}
 		err = f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			return lockFirstPublicationAdmissionReadGuards(ctx, tx, fixture.release, false, fixture.position)
+			writer := musicBrainzGraphCapture{sourceID: fixture.source.ID}
+			if err := writer.observe(ctx, tx, "artist", key); err != nil {
+				return err
+			}
+			return writer.advance(ctx, tx)
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = validatePublicationProjection(ctx, reader, &proof)
 		if wantConflict && !errors.Is(err, errPublicationProjectionChanged) || !wantConflict && err != nil {
 			t.Fatalf("FIRST guard for artist %q = %v; want conflict %v", key, err, wantConflict)
 		}

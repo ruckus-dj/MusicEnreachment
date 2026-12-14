@@ -16,44 +16,9 @@ import (
 	"github.com/uptrace/bun/migrate"
 )
 
-const initialSchemaMigration = "20261212000100"
-const automaticAlbumPositionMigration = "20261212000200"
-const firstLyricsPositionResultMigration = "20261212000300"
-const automaticAlbumCoordinationMigration = "20261212000400"
-const preparedPublicationInstallMigration = "20261212000500"
-const ordinaryPublicationInstallMigration = "20261212000600"
-const genreCatalogRefreshLifecycleMigration = "20261212000700"
-const operationDeliveryDiagnosticMigration = "20261213000100"
-const sourceAnalysisArtifactVersionMigration = "20261213000200"
-const publicationWorkspaceMigration = "20261213000300"
-const publicationWorkspaceBootstrapMigration = "20261213000400"
-const publicationWorkspaceCleanupMigration = "20261213000500"
-const sourceCleanupRetryNoMutationMigration = "20261213000600"
-const publicationInstallEndpointsMigration = "20261213000700"
-const publicationNativeRecoveryRearmMigration = "20261213000800"
-const mandatoryArtistSearchBudgetMigration = "20261213000900"
-const mandatoryArtistSearchReceiptMigration = "20261213001000"
-const coverArtOriginalRequestBudgetMigration = "20261213001100"
-const coverArtOriginalRequestProgressMigration = "20261213001200"
-const coverArtArchiveResumeGenerationMigration = "20261213001300"
-const releaseArtworkContinuationMigration = "20261213001400"
-const coverArtOriginalLastFailureMigration = "20261213001500"
-const publicationResultReceiptMigration = "20261213001600"
-const publicationReconciliationRequiresCurrentMigration = "20261214000100"
-const musicBrainzBindingEligibilityMigration = "20261214000200"
-const trackEditionRevisionMigration = "20261214000300"
-const catalogEdgeRevisionMigration = "20261214000400"
-const providerLayoutRevisionMigration = "20261214000500"
-const musicBrainzGraphRevisionMigration = "20261214000600"
-const musicBrainzEvidenceRevisionMigration = "20261214000700"
-const lookupOutcomeMigration = "20261214000800"
-const providerDeliveryResultMigration = "20261214000900"
-const operationDiagnosticRevisionMigration = "20261214001000"
-const matchingWakeGenerationMigration = "20261214001100"
-const matchingDeliveryClaimMigration = "20261214001200"
-const discographyReceiptCountMigration = "20261214001300"
+const initialSchemaMigration = "20261214001400"
 
-var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration, operationDeliveryDiagnosticMigration, sourceAnalysisArtifactVersionMigration, publicationWorkspaceMigration, publicationWorkspaceBootstrapMigration, publicationWorkspaceCleanupMigration, sourceCleanupRetryNoMutationMigration, publicationInstallEndpointsMigration, publicationNativeRecoveryRearmMigration, mandatoryArtistSearchBudgetMigration, mandatoryArtistSearchReceiptMigration, coverArtOriginalRequestBudgetMigration, coverArtOriginalRequestProgressMigration, coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration, publicationResultReceiptMigration, publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration, lookupOutcomeMigration, providerDeliveryResultMigration, operationDiagnosticRevisionMigration, matchingWakeGenerationMigration, matchingDeliveryClaimMigration, discographyReceiptCountMigration}
+var currentMigrationNames = []string{initialSchemaMigration}
 
 func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	t.Parallel()
@@ -344,15 +309,17 @@ func TestCoverProjectionOutcomeConstraintAndBaselineRollback(t *testing.T) {
 
 func TestBaselineRollbackRefusesFinishedGenreCatalogEvidence(t *testing.T) {
 	for name, update := range map[string]string{
-		"successful refresh": `UPDATE genre_catalog SET items='["retained"]'::jsonb, updated_at=now(), last_attempt_at=now(), configuration_identity='config-A', refresh_request='{"status":"finished"}'::jsonb WHERE singleton=true`,
-		"failed refresh":     `UPDATE genre_catalog SET last_attempt_at=now(), last_error='provider unavailable', configuration_identity='config-A', refresh_request='{"status":"finished"}'::jsonb WHERE singleton=true`,
+		"successful refresh": `UPDATE genre_catalog SET items='["retained"]'::jsonb, updated_at=now(), last_attempt_at=now(), configuration_identity='config-A', refresh_status='finished' WHERE singleton=true`,
+		"failed refresh":     `UPDATE genre_catalog SET last_attempt_at=now(), last_error='provider unavailable', configuration_identity='config-A', refresh_status='finished' WHERE singleton=true`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			db := testpostgres.Open(t)
 			testpostgres.Reset(t, db)
 			ctx := context.Background()
-			applyMigrationsThrough(t, db, initialSchemaMigration)
+			if err := migrations.Apply(ctx, db); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := db.ExecContext(ctx, update); err != nil {
 				t.Fatalf("seed finished catalog evidence: %v", err)
 			}
@@ -370,7 +337,7 @@ func TestBaselineRollbackRefusesFinishedGenreCatalogEvidence(t *testing.T) {
 				t.Fatalf("baseline history after refused rollback = %d, %v; want it retained", history, err)
 			}
 			var retained bool
-			if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM genre_catalog WHERE refresh_request->>'status'='finished')`).Scan(ctx, &retained); err != nil || !retained {
+			if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM genre_catalog WHERE refresh_status='finished')`).Scan(ctx, &retained); err != nil || !retained {
 				t.Fatalf("finished catalog evidence retained = %v, %v", retained, err)
 			}
 		})
@@ -397,15 +364,6 @@ func assertMigrationInventory(t *testing.T, collection *migrate.Migrations, want
 			t.Fatalf("discovered migration %d = %q, want %q", i, got[i].Name, name)
 		}
 	}
-}
-
-func migrationNamesFrom(t *testing.T, first string) []string {
-	t.Helper()
-	index := slices.Index(currentMigrationNames, first)
-	if index < 0 {
-		t.Fatalf("migration %q is not in currentMigrationNames", first)
-	}
-	return slices.Clone(currentMigrationNames[index:])
 }
 
 func assertMigrationGroup(t *testing.T, group *migrate.MigrationGroup, want []string, direction string) {

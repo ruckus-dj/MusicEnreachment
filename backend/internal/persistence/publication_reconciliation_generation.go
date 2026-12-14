@@ -68,14 +68,27 @@ func readPublicationReconciliationContextTx(ctx context.Context, tx bun.Tx, guar
 // domain/admission resources, including the position fence against concurrent
 // attempt admission, before updating the generation.
 func (repository *SetupManagerRepository) AcknowledgePendingPublicationUpdateWith(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate) (bool, error) {
+	return acknowledgePublicationGeneration(ctx, tx, guard, uuid.Nil, uuid.Nil)
+}
+
+func acknowledgePublicationGeneration(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate, release, current uuid.UUID) (bool, error) {
 	if tx.Tx == nil {
 		return false, fmt.Errorf("acknowledge publication reconciliation: transaction is required")
 	}
 	if !guard.validPendingUpdate() {
 		return false, fmt.Errorf("publication reconciliation requires a valid pending generation fence")
 	}
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		return false, fmt.Errorf("acknowledge publication reconciliation: acquire output admission gate: %w", err)
+	var proof string
+	args := []any{guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration}
+	if release != uuid.Nil {
+		proof = ` AND EXISTS (SELECT 1 FROM release_track WHERE id=r.position_id AND release_id=?)`
+		args = append(args, release)
+		if current == uuid.Nil {
+			proof += ` AND NOT EXISTS (SELECT 1 FROM track_publication WHERE position_id=r.position_id)`
+		} else {
+			proof += ` AND EXISTS (SELECT 1 FROM track_publication WHERE position_id=r.position_id AND epoch=r.output_epoch AND generation=?)`
+			args = append(args, current)
+		}
 	}
 	result, err := tx.NewRaw(`UPDATE publication_reconciliation_request r
 		SET reconciled_generation=r.requested_generation
@@ -84,8 +97,8 @@ func (repository *SetupManagerRepository) AcknowledgePendingPublicationUpdateWit
 		  AND EXISTS (SELECT 1 FROM publication_namespace_state ns
 			WHERE ns.singleton=true AND ns.output_epoch=r.output_epoch)
 		  AND `+publicationReconciliationCurrentSatisfied+`
-		  AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)`,
-		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Exec(ctx)
+		  AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)`+proof,
+		args...).Exec(ctx)
 	if err != nil {
 		return false, fmt.Errorf("acknowledge publication reconciliation generation: %w", err)
 	}
@@ -109,6 +122,42 @@ func (repository *SetupManagerRepository) AcknowledgePendingPublicationUpdateWit
 	return err == nil, err
 }
 
+// Each committed change of CURRENT or attempt ownership advances this
+// position's revision, independently of demand. An absent row can only be
+// created, never overwritten. A losing demand CAS rolls back this proof too.
+func (repository *SetupManagerRepository) acknowledgeObservedPublication(ctx context.Context, guard PendingPublicationUpdate, release, current uuid.UUID, revision int64) (bool, error) {
+	stale := errors.New("publication ownership changed")
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var result sql.Result
+		var err error
+		if revision == 0 {
+			result, err = tx.ExecContext(ctx, `INSERT INTO publication_owner_revision(position_id,revision,acknowledged_revision)
+				SELECT id,1,1 FROM release_track WHERE id=? AND release_id=?
+				ON CONFLICT (position_id) DO NOTHING`, guard.PositionID, release)
+		} else {
+			result, err = tx.ExecContext(ctx, `UPDATE publication_owner_revision SET acknowledged_revision=revision
+				WHERE position_id=? AND revision=?`, guard.PositionID, revision)
+		}
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return stale
+		}
+		ok, err := acknowledgePublicationGeneration(ctx, tx, guard, release, current)
+		if err == nil && !ok {
+			return stale
+		}
+		return err
+	})
+	if errors.Is(err, stale) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // AcknowledgePublicationReconciliationUnpublished records that no publication
 // exists yet. Reconciliation is not authority to create the first publication;
 // the user must confirm its preview explicitly.
@@ -116,43 +165,18 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationUn
 	if releaseID == uuid.Nil {
 		return false, fmt.Errorf("acknowledge unpublished publication reconciliation: release is required")
 	}
-	var acknowledged bool
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("acknowledge unpublished publication reconciliation: lock output gate: %w", err)
-		}
-		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
-			return fmt.Errorf("acknowledge unpublished publication reconciliation: lock output epoch: %w", err)
-		}
-		if epoch != guard.OutputEpoch {
-			return nil
-		}
-		var actualRelease uuid.UUID
-		if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=? FOR SHARE`, guard.PositionID).Scan(ctx, &actualRelease); err != nil {
-			return fmt.Errorf("acknowledge unpublished publication reconciliation: lock position: %w", err)
-		}
-		if actualRelease != releaseID {
-			return nil
-		}
-		// CURRENT and the attempt can both be absent. The exact release_track
-		// row above is their shared anchor with admission and settlement; the
-		// epoch lock excludes wide namespace changes, not other positions.
-		var current, retained bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE position_id=?)`, guard.PositionID).Scan(ctx, &current); err != nil {
-			return fmt.Errorf("acknowledge unpublished publication reconciliation: recheck CURRENT: %w", err)
-		}
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication_attempt WHERE position_id=?)`, guard.PositionID).Scan(ctx, &retained); err != nil {
-			return fmt.Errorf("acknowledge unpublished publication reconciliation: recheck retained attempt: %w", err)
-		}
-		if current || retained {
-			return nil
-		}
-		var err error
-		acknowledged, err = repository.AcknowledgePendingPublicationUpdateWith(ctx, tx, guard)
-		return err
-	})
-	return acknowledged && err == nil, err
+	var revision int64
+	err := repository.db.NewRaw(`SELECT COALESCE((SELECT revision FROM publication_owner_revision WHERE position_id=?),0)
+		WHERE NOT EXISTS (SELECT 1 FROM track_publication_attempt WHERE position_id=?)
+		AND NOT EXISTS (SELECT 1 FROM track_publication WHERE position_id=?)`,
+		guard.PositionID, guard.PositionID, guard.PositionID).Scan(ctx, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return repository.acknowledgeObservedPublication(ctx, guard, releaseID, uuid.Nil, revision)
 }
 
 func lockPublicationReconciliationRequest(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID) (bool, error) {

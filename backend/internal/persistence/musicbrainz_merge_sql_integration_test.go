@@ -28,6 +28,29 @@ func (log *mergeEditionSQL) AfterQuery(_ context.Context, event *bun.QueryEvent)
 	log.queries = append(log.queries, strings.Join(strings.Fields(query), " "))
 }
 
+func CheckMusicBrainzBindingSQL(t *testing.T, db *bun.DB) *bun.DB {
+	t.Helper()
+	log := new(mergeEditionSQL)
+	t.Cleanup(func() {
+		if len(log.queries) == 0 {
+			t.Error("no binding queries recorded")
+		}
+		for _, query := range log.queries {
+			assertOptimisticBindingSQL(t, query)
+		}
+	})
+	return db.WithQueryHook(log)
+}
+
+func assertOptimisticBindingSQL(t *testing.T, query string) {
+	t.Helper()
+	for _, clause := range []string{" for update", " for no key update", " for share", " for key share", " nowait", "musicbrainz-config"} {
+		if strings.Contains(query, clause) {
+			t.Errorf("blocking binding read: %s", query)
+		}
+	}
+}
+
 func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -40,20 +63,7 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 		t.Helper()
 		var writes, edges, graph, evidence int
 		for _, query := range log.queries {
-			// Match whole names so the remaining provider graph checks are
-			// distinguishable from the bindings and local topology.
-			for _, table := range []string{"release_track", "local_track", "local_recording", "local_release",
-				"provider_local_recording", "provider_local_release", "provider_local_track", "provider_release_track",
-				"provider_release", "provider_recording", "provider_source_release_track"} {
-				if !strings.Contains(query, " "+table+" ") {
-					continue
-				}
-				for _, clause := range []string{" for update", " for no key update", " for share", " for key share", " nowait"} {
-					if strings.Contains(query, clause) {
-						t.Errorf("blocking edition read: %s", query)
-					}
-				}
-			}
+			assertOptimisticBindingSQL(t, query)
 			if strings.Contains(query, "update track_edition_revision ") {
 				writes++
 			}

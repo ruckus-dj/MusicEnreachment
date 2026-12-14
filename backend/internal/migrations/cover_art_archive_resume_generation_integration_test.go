@@ -14,9 +14,9 @@ import (
 
 func TestCoverArtArchiveResumeGenerationMigrationPreservesCheckpoints(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, coverArtOriginalRequestProgressMigration)
+
 	release := uuid.New()
 	data := []byte{1, 2, 3}
 	updatedAt := time.Now().UTC().Truncate(time.Microsecond).Add(-12 * time.Hour)
@@ -36,18 +36,16 @@ func TestCoverArtArchiveResumeGenerationMigrationPreservesCheckpoints(t *testing
 		FROM cover_art_archive_resume png JOIN cover_art_archive_resume jpeg USING (release_mbid,image_id)
 		WHERE release_mbid=? AND png.mime='image/png' AND jpeg.mime='image/jpeg'`, release).
 		Scan(ctx, &png, &jpeg); err != nil || png == uuid.Nil || jpeg == uuid.Nil || png == jpeg {
-		t.Fatalf("expected distinct backfilled generations, got %s and %s: %v", png, jpeg, err)
+		t.Fatalf("expected distinct default generations, got %s and %s: %v", png, jpeg, err)
 	}
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil {
+		t.Fatal("rollback discarded resume checkpoint")
 	}
-	assertMigrationGroup(t, group, migrationNamesFrom(t, coverArtArchiveResumeGenerationMigration), "rolled back migrations")
 	var got []byte
 	var written time.Time
 	if err := db.NewRaw(`SELECT data, updated_at FROM cover_art_archive_resume
 		WHERE release_mbid=? AND image_id='42' AND mime='image/png'`, release).
 		Scan(ctx, &got, &written); err != nil || !bytes.Equal(got, data) || !written.Equal(updatedAt) {
-		t.Fatalf("migration round trip changed prefix bytes or TTL: %v, %v, %v", got, written, err)
+		t.Fatalf("rollback refusal changed prefix bytes or TTL: %v, %v, %v", got, written, err)
 	}
 }

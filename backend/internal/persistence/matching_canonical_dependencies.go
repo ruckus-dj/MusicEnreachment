@@ -358,15 +358,22 @@ func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, dep
 	if sourceIdentity != identity || code != "musicbrainz" {
 		return ErrMatchingCanonicalDependenciesStale
 	}
-	graphKeys := make([]string, 0, len(deps.Entities)+len(deps.Discographies))
+	graph := musicBrainzGraphCapture{providerID: providerID}
+	evidence := musicBrainzGraphCapture{sourceID: deps.Scope.ProviderSourceID}
+	keys := make(map[string][]string)
 	for _, ref := range deps.Entities {
-		graphKeys = append(graphKeys, musicBrainzGraphKey(ref.Kind, ref.MBID))
+		keys[ref.Kind] = append(keys[ref.Kind], ref.MBID)
 	}
 	for _, ref := range deps.Discographies {
-		graphKeys = append(graphKeys, musicBrainzGraphKey("artist", ref.ArtistMBID))
+		keys["artist"] = append(keys["artist"], ref.ArtistMBID)
 	}
-	if err := lockMusicBrainzGraphKeysMode(ctx, tx, providerID, true, true, graphKeys); err != nil {
-		return err
+	for kind, ids := range keys {
+		if err := graph.observe(ctx, tx, kind, ids...); err != nil {
+			return err
+		}
+		if err := evidence.observe(ctx, tx, kind, ids...); err != nil {
+			return err
+		}
 	}
 	for start := 0; start < len(deps.Entities); {
 		end := start + 1
@@ -381,8 +388,8 @@ func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, dep
 			Key      string        `bun:"provider_key"`
 			Revision sql.NullInt64 `bun:"content_revision"`
 		}
-		if err := tx.NewRaw(`SELECT provider_key,content_revision FROM provider_source_entity WHERE provider_source_id=? AND entity_kind=? AND provider_key IN (?) ORDER BY provider_key FOR SHARE`, deps.Scope.ProviderSourceID, deps.Entities[start].Kind, bun.List(ids)).Scan(ctx, &rows); err != nil {
-			return fmt.Errorf("lock matching canonical entities: %w", err)
+		if err := tx.NewRaw(`SELECT provider_key,content_revision FROM provider_source_entity WHERE provider_source_id=? AND entity_kind=? AND provider_key IN (?) ORDER BY provider_key`, deps.Scope.ProviderSourceID, deps.Entities[start].Kind, bun.List(ids)).Scan(ctx, &rows); err != nil {
+			return fmt.Errorf("read matching canonical entities: %w", err)
 		}
 		revisions := make(map[string]sql.NullInt64, len(rows))
 		for _, row := range rows {
@@ -441,6 +448,14 @@ func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, dep
 			if !found || !revision.Valid || revision.Int64 != ref.ContentRevision {
 				return ErrMatchingCanonicalDependenciesStale
 			}
+		}
+	}
+	for _, proof := range []*musicBrainzGraphCapture{&graph, &evidence} {
+		if err := proof.advance(ctx, tx); err != nil {
+			if errors.Is(err, errMusicBrainzMergeStale) {
+				return errors.Join(ErrMatchingCanonicalDependenciesStale, err)
+			}
+			return err
 		}
 	}
 	return nil

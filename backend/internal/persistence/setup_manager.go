@@ -1059,9 +1059,7 @@ func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLo
 func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, outcome *deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
 	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		// Mandatory settlements need the ordered target/configuration/row
-		// locks before the generic provider path acquires any of them.
-		scope, scopeErr := lockMandatoryArtistSearchScope(ctx, tx, id)
+		scope, scopeErr := observeMandatoryArtistSearchCapture(ctx, tx, id)
 		if scopeErr != nil && !errors.Is(scopeErr, ErrMandatoryArtistSearchStale) {
 			return scopeErr
 		}
@@ -1082,15 +1080,6 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 				if scopeErr == nil {
 					return nil // The classification changed; don't bypass the ordered locks.
 				}
-				// A stale mandatory child can still retire its frozen edge.
-				locked, err := repository.GetOperationForUpdate(ctx, tx, id)
-				if err != nil {
-					return err
-				}
-				if !locked.MandatoryArtistSearch {
-					return nil
-				}
-				operation = locked
 			}
 		}
 		if !isProviderOperationKind(operation.Kind) || operation.Attempt != attempt || operation.RiverJobID == nil || *operation.RiverJobID != riverJobID || operation.ProviderExecutionEpoch != epoch {
@@ -1104,11 +1093,11 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 				return err
 			}
 		}
-		var observed Operation
-		if ordinary {
-			observed = providerTransitionObservation(operation)
-		}
+		observed := providerTransitionObservation(operation)
 		wasActive := operation.State == "queued" || operation.State == "running"
+		if !ordinary && (!wasActive || (scope != nil && scope.Outcome.Valid)) {
+			return nil
+		}
 		if err := transition(operation); err != nil {
 			return err
 		}
@@ -1142,8 +1131,17 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 					return err
 				}
 			}
-		} else if _, err := update.WherePK().Exec(ctx); err != nil {
-			return fmt.Errorf("transition provider operation delivery: %w", err)
+		} else {
+			returned := new(Operation)
+			err := update.Where(mandatoryArtistSearchCAS, mandatoryArtistSearchCASArgs(&observed)...).
+				Returning("operation.*").Scan(ctx, returned)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("transition mandatory provider operation delivery: %w", err)
+			}
+			operation = returned
 		}
 		if wasActive && operation.State == "failed" {
 			if err := recordMusicBrainzTTLFailure(ctx, tx, operation); err != nil {

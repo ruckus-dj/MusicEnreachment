@@ -9,18 +9,15 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestMatchingDeliveryClaimUpgradeAndRollback(t *testing.T) {
+func TestMatchingDeliveryClaimConstraints(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	db := testpostgres.Open(t)
-	applyMigrationsThrough(t, db, matchingWakeGenerationMigration)
+	db := testpostgres.OpenMigrated(t)
 	runID := insertUnquiescedMatchingRunTimestampFixture(t, ctx, db)
 	if _, err := db.ExecContext(ctx, `INSERT INTO public.matching_delivery (run_id, river_job_id, operation_attempt)
 		VALUES (?,10,1)`, runID); err != nil {
-		t.Fatalf("seed pre-migration delivery: %v", err)
+		t.Fatalf("seed first delivery: %v", err)
 	}
-
-	applyMigrationsThrough(t, db, matchingDeliveryClaimMigration)
 	if _, err := db.ExecContext(ctx, `INSERT INTO public.matching_delivery (run_id, river_job_id, operation_attempt)
 		VALUES (?,11,1)`, runID); err != nil {
 		t.Fatalf("register delivery without claim history: %v", err)
@@ -68,13 +65,8 @@ func TestMatchingDeliveryClaimUpgradeAndRollback(t *testing.T) {
 	if err := db.NewRaw(snapshot, runID).Scan(ctx, &before); err != nil {
 		t.Fatalf("read run and deliveries before rollback: %v", err)
 	}
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatalf("roll back delivery claim migration: %v", err)
-	}
-	assertMigrationGroup(t, group, []string{matchingDeliveryClaimMigration}, "rolled back")
-	if columnExists(t, db, "matching_delivery", "claimed_execution_epoch") {
-		t.Fatal("delivery claim column survived rollback")
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil {
+		t.Fatal("rollback discarded matching delivery")
 	}
 	var after string
 	if err := db.NewRaw(snapshot, runID).Scan(ctx, &after); err != nil || after != before {

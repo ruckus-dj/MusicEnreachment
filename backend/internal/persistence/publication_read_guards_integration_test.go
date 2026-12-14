@@ -76,15 +76,18 @@ func TestPublicationProjectionGuardCoordinatesWithRefreshForAbsentGraph(t *testi
 		t.Fatal(err)
 	}
 	defer func() { _ = reader.Rollback() }()
-	if err := lockPublicationProjectionRead(ctx, reader, provider, musicBrainzGraphKey("release", wanted)); err != nil {
+	proof := musicBrainzGraphCapture{sourceID: provider}
+	if err := proof.observe(ctx, reader, "release", wanted); err != nil {
 		t.Fatal(err)
 	}
 	write := func(cacheKey string) error {
 		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout='300ms'`); err != nil {
+			kind, key, _ := musicBrainzDirectLookupKey(cacheKey)
+			writer := musicBrainzGraphCapture{sourceID: provider}
+			if err := writer.observe(ctx, tx, kind, key); err != nil {
 				return err
 			}
-			return lockProviderGraphWriteKeys(ctx, tx, provider, cacheKey, ProviderGraph{})
+			return writer.advance(ctx, tx)
 		})
 	}
 	if err := write("release-lookup:" + other); err != nil {
@@ -93,7 +96,15 @@ func TestPublicationProjectionGuardCoordinatesWithRefreshForAbsentGraph(t *testi
 	if err := write("recording-lookup:" + wanted); err != nil {
 		t.Fatalf("same MBID in a different kind was blocked: %v", err)
 	}
-	assertPublicationLockTimeout(t, write("release-lookup:"+wanted))
+	if err := validatePublicationProjection(ctx, reader, &proof); err != nil {
+		t.Fatal(err)
+	}
+	if err := write("release-lookup:" + wanted); err != nil {
+		t.Fatal(err)
+	}
+	if err := validatePublicationProjection(ctx, reader, &proof); !errors.Is(err, errPublicationProjectionChanged) {
+		t.Fatalf("accepted stale projection: %v", err)
+	}
 	if err := reader.Commit(); err != nil {
 		t.Fatal(err)
 	}

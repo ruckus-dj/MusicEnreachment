@@ -15,7 +15,7 @@ import (
 
 func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) {
 	for _, tt := range []struct {
-		kind, legacyColumns, legacyValues string
+		kind, columns, values string
 	}{
 		{"ordinary", "relative_path,receipt", "'album/track.flac','{}'"},
 		{"prepared", "native_authorized,candidate_receipt,result_receipt", "true,'{}','{}'"},
@@ -23,8 +23,7 @@ func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) 
 		t.Run(tt.kind, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			db := testpostgres.Open(t)
-			applyMigrationsThrough(t, db, sourceCleanupRetryNoMutationMigration)
+			db := testpostgres.OpenMigrated(t)
 			operation, position, release, track, epoch, generation, token := uuid.New(), uuid.New(), uuid.New(),
 				uuid.New(), uuid.New(), uuid.New(), uuid.New()
 			artist := uuid.New()
@@ -53,8 +52,8 @@ func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) 
 			}
 			table := "publication_" + tt.kind + "_install_permit"
 			insertPrefix := `INSERT INTO ` + table + ` (token,operation_id,position_id,epoch,candidate_generation,
-				application_attempt,river_job_id,river_attempt,claim_uuid,boot_uuid,delivery_token,` + tt.legacyColumns
-			valuePrefix := ` VALUES (?,?,?,?,?,1,1,1,?,?,'delivery',` + tt.legacyValues
+				application_attempt,river_job_id,river_attempt,claim_uuid,boot_uuid,delivery_token,` + tt.columns
+			valuePrefix := ` VALUES (?,?,?,?,?,1,1,1,?,?,'delivery',` + tt.values
 			args := []any{token, operation, position, epoch, generation, uuid.New(), uuid.New()}
 			exec := func(query string, args ...any) {
 				t.Helper()
@@ -62,20 +61,9 @@ func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) 
 					t.Fatal(err)
 				}
 			}
-			exec(insertPrefix+`)`+valuePrefix+`)`, args...)
-			if err := migrations.Apply(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot migrate unresolved publication installations") {
-				t.Fatalf("migration with unresolved permit = %v", err)
-			}
-			if columnExists(t, db, table, "install_scope") {
-				t.Fatal("refused migration left a partial schema")
-			}
-			exec(`DELETE FROM `+table+` WHERE token=?`, token)
-			if err := migrations.Apply(ctx, db); err != nil {
-				t.Fatal(err)
-			}
 			scope := `{"Root":"/output","Target":{"PositionID":"` + position.String() + `","CanonicalKey":"album/track.flac","RelativePath":"album/track.flac"}}`
 			exec(insertPrefix+`,install_scope)`+valuePrefix+`,?::jsonb)`, append(args, scope)...)
-			if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard unresolved publication installation endpoints") {
+			if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot roll back application baseline") {
 				t.Fatalf("rollback with unresolved permit = %v", err)
 			}
 			exec(`UPDATE `+table+` SET automatic_recovery_rearmed=true WHERE token=?`, token)
@@ -85,7 +73,7 @@ func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) 
 			if _, err := db.ExecContext(ctx, `UPDATE `+table+` SET river_attempt=2 WHERE token=?`, token); err == nil {
 				t.Fatal("receipt became mutable after consuming the rearm budget")
 			}
-			if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard a consumed automatic native publication recovery budget") {
+			if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot roll back application baseline") {
 				t.Fatalf("rollback with consumed rearm budget = %v", err)
 			}
 			var pending int
@@ -93,11 +81,6 @@ func TestPublicationInstallEndpointMigrationRefusesPendingPermits(t *testing.T) 
 				t.Fatalf("endpoint custody after refusal = %d, %v", pending, err)
 			}
 			exec(`DELETE FROM `+table+` WHERE token=?`, token)
-			group, err := migrations.RollbackLastGroup(ctx, db)
-			if err != nil {
-				t.Fatal(err)
-			}
-			assertMigrationGroup(t, group, migrationNamesFrom(t, publicationInstallEndpointsMigration), "rolled back migrations")
 		})
 	}
 }

@@ -17,7 +17,7 @@ import (
 func (repository *SetupManagerRepository) FailMandatoryArtistSearchDelivery(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
 	settled := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := lockMandatoryArtistSearchScope(ctx, tx, fence.OperationID)
+		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
 		if err != nil {
 			return err
 		}
@@ -33,6 +33,7 @@ func (repository *SetupManagerRepository) FailMandatoryArtistSearchDelivery(ctx 
 			return ErrMandatoryArtistSearchDeliveryChanged
 		}
 		child := scope.Operation
+		observed := providerTransitionObservation(child)
 		if err := transition(child); err != nil {
 			return err
 		}
@@ -41,10 +42,15 @@ func (repository *SetupManagerRepository) FailMandatoryArtistSearchDelivery(ctx 
 		}
 		child.UpdatedAt = scope.Now
 		child.ProviderDeliveryClaimedAt = nil
-		if _, err := tx.NewUpdate().Model(child).
+		result, err := tx.NewUpdate().Model(child).
 			Column("state", "stage", "safe_error", "finished_at", "updated_at", "provider_delivery_claimed_at").
-			WherePK().Exec(ctx); err != nil {
+			Where(mandatoryArtistSearchCAS, mandatoryArtistSearchCASArgs(&observed)...).
+			Where("provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'").Exec(ctx)
+		if err != nil {
 			return fmt.Errorf("fail mandatory artist search operation: %w", err)
+		}
+		if err := requireRowsAffected(result, 1, "fail mandatory artist search"); err != nil {
+			return errors.Join(ErrMandatoryArtistSearchDeliveryChanged, err)
 		}
 		if err := settleMandatoryArtistSearchDependency(ctx, tx, client, child, scope); err != nil {
 			return err
@@ -65,19 +71,26 @@ func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, clien
 	if child.ProviderCacheKey == nil {
 		return nil
 	}
+	var frozen mandatoryArtistSearchScope
 	var runID uuid.UUID
 	if scope != nil {
 		runID = scope.RunID
 	} else {
 		var err error
-		runID, err = lockFrozenMandatoryArtistSearchOwner(ctx, tx, child)
+		runID, err = readFrozenMandatoryArtistSearchOwner(ctx, tx, child, &frozen.Revision)
 		if err != nil || runID == uuid.Nil {
 			return err
 		}
+		frozen.RunID = runID
 	}
-	result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now()
-		WHERE parent_run_id=? AND request_id=? AND cache_key=? AND terminal_outcome IS NULL`,
-		child.State, runID, child.ID, *child.ProviderCacheKey).Exec(ctx)
+	query := `UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now()
+		WHERE parent_run_id=? AND request_id=? AND cache_key=? AND terminal_outcome IS NULL`
+	args := []any{child.State, runID, child.ID, *child.ProviderCacheKey}
+	if scope != nil {
+		query += ` AND accepted_artist_response IS NOT DISTINCT FROM ?::jsonb`
+		args = append(args, scope.Receipt)
+	}
+	result, err := tx.NewRaw(query, args...).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("settle mandatory artist search dependency: %w", err)
 	}
@@ -85,8 +98,17 @@ func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, clien
 	if err != nil {
 		return fmt.Errorf("read mandatory artist search settlement result: %w", err)
 	}
-	if changed == 0 || scope == nil || !scope.parentActive() {
-		return nil
+	if scope == nil {
+		if changed == 0 {
+			return nil
+		}
+		return frozen.confirm(ctx, tx)
+	}
+	if !scope.parentActive() {
+		return scope.confirm(ctx, tx)
+	}
+	if changed != 1 {
+		return ErrMandatoryArtistSearchDeliveryChanged
 	}
 	if client == nil {
 		return errors.New("mandatory artist search settlement requires a River client")
@@ -99,27 +121,35 @@ func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, clien
 		return errors.New("enqueue mandatory artist search wake: River returned an invalid delivery")
 	}
 	result, err = tx.NewRaw(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt)
-		SELECT ?, ?, attempt FROM operation WHERE id=?`, runID, inserted.Job.ID, scope.ParentID).Exec(ctx)
+		SELECT ?, ?, attempt FROM operation WHERE id=? AND attempt=? AND state=? AND stage=?`,
+		runID, inserted.Job.ID, scope.ParentID, scope.ParentAttempt, scope.ParentState, scope.ParentStage).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("register mandatory artist search wake: %w", err)
 	}
 	if err := requireRowsAffected(result, 1, "register mandatory artist search wake"); err != nil {
 		return err
 	}
-	return bindMandatoryArtistSearchRetryWake(ctx, tx, runID, scope.ParentID, inserted.Job.ID)
+	if scope.ParentStage == matchingArtistSearchRetryWaitStage {
+		if err := bindMandatoryArtistSearchRetryWake(ctx, tx, runID, scope.ParentID, inserted.Job.ID); err != nil {
+			return err
+		}
+	}
+	return scope.confirm(ctx, tx)
 }
 
 // Stale configuration, target or parent state do not erase the saved owner.
 // If the immutable registration itself is ambiguous or has drifted, don't
 // mutate an edge based on the child ID alone.
-func lockFrozenMandatoryArtistSearchOwner(ctx context.Context, tx bun.Tx, child *Operation) (uuid.UUID, error) {
+func readFrozenMandatoryArtistSearchOwner(ctx context.Context, tx bun.Tx, child *Operation, revision *int64) (uuid.UUID, error) {
 	var runID uuid.UUID
 	var plan, planDigest, intent, intentDigest []byte
 	err := tx.NewRaw(`WITH owners AS (
 		SELECT run_id FROM matching_acquisition
-		WHERE intent->'initial_provider_inputs'->0->>'operation_id'=?::text
+		WHERE intent_version=2 AND intent->'initial_provider_inputs'->0->>'kind'='provider_artist_search'
+		AND intent->'initial_provider_inputs'->0->>'operation_id'=?::text
 	)
-	SELECT run.id,run.immutable_plan,run.plan_digest,acquisition.intent,acquisition.intent_digest FROM matching_run run
+	SELECT run.id,run.immutable_plan,run.plan_digest,acquisition.intent,acquisition.intent_digest,v.revision FROM matching_run run
+	JOIN artist_search_revision v ON v.run_id=run.id
 	JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
 	WHERE run.id=(SELECT run_id FROM owners LIMIT 1) AND (SELECT count(*) FROM owners)=1
 		AND run.immutable_plan->>'intent'='automatic_artist_acquisition'
@@ -133,14 +163,14 @@ func lockFrozenMandatoryArtistSearchOwner(ctx context.Context, tx bun.Tx, child 
 		AND EXISTS (SELECT 1 FROM matching_acquisition_phase phase
 			WHERE phase.run_id=run.id AND phase.revision=0 AND phase.phase='admitted'
 				AND phase.output->>'canonical_mode'='canonical_artist_v1')
-	FOR UPDATE OF run, acquisition`, child.ID.String(), child.ProviderSourceID, child.ProviderConfigurationIdentity,
+	`, child.ID.String(), child.ProviderSourceID, child.ProviderConfigurationIdentity,
 		string(child.InputSnapshot), string(child.InputSnapshot), child.ID.String(), child.Kind,
-		child.ProviderCacheKey, string(child.InputSnapshot)).Scan(ctx, &runID, &plan, &planDigest, &intent, &intentDigest)
+		child.ProviderCacheKey, string(child.InputSnapshot)).Scan(ctx, &runID, &plan, &planDigest, &intent, &intentDigest, revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, nil
 	}
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("lock frozen mandatory artist search owner: %w", err)
+		return uuid.Nil, fmt.Errorf("read frozen mandatory artist search owner: %w", err)
 	}
 	var frozen MatchingAcquisitionIntent
 	if json.Unmarshal(intent, &frozen) != nil || validateCanonicalMatchingAcquisitionIntent(frozen, intentDigest, planDigest, plan) != nil {

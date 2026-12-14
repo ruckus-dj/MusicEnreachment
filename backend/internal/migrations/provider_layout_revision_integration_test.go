@@ -9,16 +9,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
-func TestProviderLayoutRevisionPopulatedUpgradeAndWriters(t *testing.T) {
+func TestProviderLayoutRevisionWriters(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, catalogEdgeRevisionMigration)
 
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -70,21 +68,11 @@ func TestProviderLayoutRevisionPopulatedUpgradeAndWriters(t *testing.T) {
 		medium,position,displayed_number,authority,fetch_order) VALUES (?,?,?,?,?,0,0,'1',1,1)`,
 		source, provider, track.OwnerID, release.OwnerID, recording.OwnerID)
 
-	oldGuards := read()
-	applyMigrationsThrough(t, db, providerLayoutRevisionMigration)
 	before := read()
 	expected := []key{release, otherRelease, recording, otherRecording, track}
-	if len(before) != len(oldGuards)+len(expected) {
-		t.Fatalf("backfilled %d guards; want %d", len(before)-len(oldGuards), len(expected))
-	}
 	for _, k := range expected {
-		if g := before[k]; g.Revision <= 0 || g.Revision != g.BaseRevision {
-			t.Fatalf("invalid backfill for %v: %+v", k, g)
-		}
-	}
-	for k, g := range oldGuards {
-		if before[k] != g {
-			t.Errorf("existing guard %v changed during backfill: before %+v, after %+v", k, g, before[k])
+		if g := before[k]; g.Revision <= 0 {
+			t.Fatalf("invalid initialization for %v: %+v", k, g)
 		}
 	}
 
@@ -132,7 +120,7 @@ func TestProviderLayoutRevisionPopulatedUpgradeAndWriters(t *testing.T) {
 	// A registry insert creates the track guard without advancing it.
 	insertTrack(otherTrack, otherRelease, otherRecording)
 	inserted := read()
-	if g := inserted[otherTrack]; g.Revision <= 0 || g.Revision != g.BaseRevision {
+	if g := inserted[otherTrack]; g.Revision <= 0 {
 		t.Fatalf("registry insert did not only provision the track guard: %+v", g)
 	}
 	before[otherTrack] = inserted[otherTrack]
@@ -174,24 +162,6 @@ func TestProviderLayoutRevisionPopulatedUpgradeAndWriters(t *testing.T) {
 	assertChanged(release, recording, track)
 	assertProviderLayoutRejectsStaleWriter(t, db, track.OwnerID)
 
-	wantAfterRollback := read()
-	for _, k := range expected {
-		delete(wantAfterRollback, k)
-	}
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationGroup(t, group, []string{providerLayoutRevisionMigration}, "rolled back")
-	if got := read(); !maps.Equal(got, wantAfterRollback) {
-		t.Fatalf("guards after rollback = %+v, want %+v", got, wantAfterRollback)
-	}
-	exec(`UPDATE provider_source_release_track SET position=3 WHERE track_id=?`, track.OwnerID)
-	exec(`UPDATE provider_release_track SET release_id=?,recording_id=? WHERE id=?`, otherRelease.OwnerID, otherRecording.OwnerID, track.OwnerID)
-	trackBinding := key{"provider_track", track.OwnerID}
-	if got := read()[trackBinding]; got.Revision <= wantAfterRollback[trackBinding].Revision {
-		t.Fatalf("binding trigger did not survive rollback: %+v", got)
-	}
 }
 
 func assertProviderLayoutRejectsStaleWriter(t *testing.T, db *bun.DB, track uuid.UUID) {

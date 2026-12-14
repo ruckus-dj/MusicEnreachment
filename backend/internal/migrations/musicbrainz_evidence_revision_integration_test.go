@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -50,11 +49,10 @@ func readEvidenceRevision(t *testing.T, ctx context.Context, db *bun.DB, source 
 	return revision, base
 }
 
-func TestMusicBrainzEvidenceRevisionSparseUpgradeAndWriters(t *testing.T) {
+func TestMusicBrainzEvidenceRevisionWriters(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, musicBrainzGraphRevisionMigration)
 	provider, source := evidenceFixture(t, db)
 	key, moved := uuid.NewString(), uuid.NewString()
 	exec := func(query string, args ...any) {
@@ -67,15 +65,6 @@ func TestMusicBrainzEvidenceRevisionSparseUpgradeAndWriters(t *testing.T) {
 	exec(insertEvidenceCache, source, provider, "release-lookup:"+key)
 	exec(insertEvidenceIssue, source, key)
 
-	applyMigrationsThrough(t, db, musicBrainzEvidenceRevisionMigration)
-	assertSparse := func() {
-		t.Helper()
-		var count int
-		if err := db.NewRaw(`SELECT count(*) FROM musicbrainz_evidence_revision`).Scan(ctx, &count); err != nil || count != 0 {
-			t.Fatalf("migration backfilled evidence guards: count %d, error %v", count, err)
-		}
-	}
-	assertSparse()
 	change := func(kind, key, query string, args ...any) {
 		t.Helper()
 		before, _ := readEvidenceRevision(t, ctx, db, source, kind, key)
@@ -105,7 +94,6 @@ func TestMusicBrainzEvidenceRevisionSparseUpgradeAndWriters(t *testing.T) {
 	unchanged("artist", key, `INSERT INTO provider_response_cache(provider_source_id,provider_id,cache_key,generation,fetch_order)
 		VALUES (?,?,?,1,1)`, source, provider, "artist-lookup:"+key)
 	unchanged("artist", key, `DELETE FROM provider_response_cache WHERE cache_key=?`, "artist-lookup:"+key)
-	assertSparse()
 
 	change("release", key, `UPDATE provider_source_entity SET fields='{"tracks":[]}',field_evidence='{"tracks":{"authority":3}}'`)
 	change("release", key, `UPDATE provider_source_entity SET content_revision=1,last_successful_check_at=now()`)
@@ -148,40 +136,12 @@ func TestMusicBrainzEvidenceRevisionSparseUpgradeAndWriters(t *testing.T) {
 		(provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order)
 		VALUES (?,'config','release',?,'replacement_pending',?,now(),1,1)`, source, key, otherTarget)
 
-	snapshot := func() string {
-		t.Helper()
-		var result string
-		err := db.NewRaw(`SELECT jsonb_build_array(
-			(SELECT jsonb_agg(e ORDER BY provider_key) FROM provider_source_entity e),
-			(SELECT jsonb_agg(c ORDER BY cache_key) FROM provider_response_cache c),
-			(SELECT jsonb_agg(i ORDER BY mbid) FROM musicbrainz_lookup_issue i)
-		)::text`).Scan(ctx, &result)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result
-	}
-	before := snapshot()
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationGroup(t, group, []string{musicBrainzEvidenceRevisionMigration}, "rolled back")
-	if relationName(t, db, "musicbrainz_evidence_revision") != nil || snapshot() != before {
-		t.Fatal("populated rollback retained the guard table or changed evidence")
-	}
-	exec(`UPDATE provider_source_entity SET name='after rollback'`)
-	exec(`UPDATE provider_response_cache SET accepted_generation=2`)
-	exec(`UPDATE musicbrainz_lookup_issue SET fetch_order=2`)
-	applyMigrationsThrough(t, db, musicBrainzEvidenceRevisionMigration)
-	assertSparse()
 }
 
 func TestMusicBrainzEvidenceRevisionProviderScopeAndSourceCascade(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, musicBrainzEvidenceRevisionMigration)
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := db.ExecContext(ctx, query, args...); err != nil {
@@ -274,16 +234,14 @@ func TestMusicBrainzEvidenceRevisionConcurrentWriter(t *testing.T) {
 		{name: "card update waits before trigger", sameRowWait: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := testpostgres.Open(t)
+			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			applyMigrationsThrough(t, db, musicBrainzGraphRevisionMigration)
 			provider, source := evidenceFixture(t, db)
 			key := uuid.NewString()
 			if _, err := db.ExecContext(ctx, insertEvidenceCard, source, provider, key); err != nil {
 				t.Fatal(err)
 			}
-			applyMigrationsThrough(t, db, musicBrainzEvidenceRevisionMigration)
 			if tc.cacheFirst {
 				if _, err := db.ExecContext(ctx, insertEvidenceIssue, source, key); err != nil {
 					t.Fatal(err)

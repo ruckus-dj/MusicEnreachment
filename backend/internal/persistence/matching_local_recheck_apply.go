@@ -376,7 +376,13 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		}
 		// Binding writes may also affect sibling positions. The positions
 		// whose assignment changed get only the observed-generation request.
-		if err := bindings.request(ctx, tx, positions); err != nil {
+		var addedTracks []uuid.UUID
+		for _, association := range transfer.Associations {
+			if association.DestinationCreated {
+				addedTracks = append(addedTracks, association.DestinationLocalTrackID)
+			}
+		}
+		if err := bindings.requestWithSources(ctx, tx, positions, addedTracks); err != nil {
 			return err
 		}
 		_, err = recordObservedPublicationReconciliationRequests(ctx, tx, plan.Observation.Epoch, transition.generations, []string{publicationBindingChangeScope})

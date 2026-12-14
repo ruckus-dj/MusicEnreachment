@@ -14,12 +14,7 @@ import (
 func TestPublicationWorkspaceMigrationWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	db := testpostgres.Open(t)
-	applyMigrationsThrough(t, db, sourceAnalysisArtifactVersionMigration)
-	if relationName(t, db, "publication_workspace") != nil {
-		t.Fatal("publication workspace table already present in prior migrations")
-	}
-	applyMigrationsThrough(t, db, publicationWorkspaceMigration)
+	db := testpostgres.OpenMigrated(t)
 
 	leaf := "analysis/.publication-staging/" + uuid.NewString()
 	insert := func(root string) error {
@@ -37,7 +32,7 @@ func TestPublicationWorkspaceMigrationWithPostgreSQL(t *testing.T) {
 	if err := insert("/old-media"); err != nil {
 		t.Fatalf("registration path under a distinct root was rejected: %v", err)
 	}
-	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard live publication workspace registrations") {
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot roll back application baseline") {
 		t.Fatalf("rollback with live registrations = %v; want refusal", err)
 	}
 	var count int
@@ -51,20 +46,16 @@ func TestPublicationWorkspaceMigrationWithPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{publicationWorkspaceMigration}, "rolled back")
+	assertMigrationGroup(t, group, currentMigrationNames, "rolled back")
 	if relationName(t, db, "publication_workspace") != nil {
 		t.Fatal("publication workspace table still present after rollback")
-	}
-	if relationName(t, db, "source_analysis_artifact") == nil {
-		t.Fatal("previous migration's source analysis artifact table was removed")
 	}
 }
 
 func TestPublicationWorkspaceBootstrapMigrationWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	db := testpostgres.Open(t)
-	applyMigrationsThrough(t, db, publicationWorkspaceMigration)
+	db := testpostgres.OpenMigrated(t)
 
 	insert := func() uuid.UUID {
 		t.Helper()
@@ -78,7 +69,6 @@ func TestPublicationWorkspaceBootstrapMigrationWithPostgreSQL(t *testing.T) {
 		return id
 	}
 	oldID := insert()
-	applyMigrationsThrough(t, db, publicationWorkspaceBootstrapMigration)
 
 	var unconfirmed bool
 	if err := db.NewRaw(`SELECT NOT directory_created AND marker_size_bytes IS NULL AND marker_mtime IS NULL
@@ -101,7 +91,7 @@ func TestPublicationWorkspaceBootstrapMigrationWithPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := migrations.RollbackLastGroup(ctx, db); err == nil ||
-			!strings.Contains(err.Error(), "cannot discard live publication workspace bootstrap checkpoints") {
+			!strings.Contains(err.Error(), "cannot roll back application baseline") {
 			t.Fatalf("rollback after %s = %v; want refusal", update, err)
 		}
 	}
@@ -110,25 +100,12 @@ func TestPublicationWorkspaceBootstrapMigrationWithPostgreSQL(t *testing.T) {
 		FROM publication_workspace WHERE id=?`, id).Scan(ctx, &retained); err != nil || !retained {
 		t.Fatalf("checkpoint retained = %t, %v", retained, err)
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM publication_workspace WHERE id=?`, id); err != nil {
-		t.Fatal(err)
-	}
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationGroup(t, group, []string{publicationWorkspaceBootstrapMigration}, "rolled back")
-	var count int
-	if err := db.NewRaw(`SELECT count(*) FROM publication_workspace WHERE id=?`, oldID).Scan(ctx, &count); err != nil || count != 1 {
-		t.Fatalf("unconfirmed registration retained = %d, %v", count, err)
-	}
 }
 
 func TestPublicationWorkspaceCleanupMigrationWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	db := testpostgres.Open(t)
-	applyMigrationsThrough(t, db, publicationWorkspaceBootstrapMigration)
+	db := testpostgres.OpenMigrated(t)
 	id := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO publication_workspace
 		(id,root_path,relative_path,kind,operation_id,application_attempt,river_job_id,river_attempt,claim_uuid,epoch,position_id,candidate_generation)
@@ -136,12 +113,11 @@ func TestPublicationWorkspaceCleanupMigrationWithPostgreSQL(t *testing.T) {
 		uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()); err != nil {
 		t.Fatal(err)
 	}
-	applyMigrationsThrough(t, db, publicationWorkspaceCleanupMigration)
 	var unconfirmed bool
 	if err := db.NewRaw(`SELECT cleanup_phase='pending' AND NOT directory_created
 		AND payload_file_name IS NULL AND payload_size_bytes IS NULL AND payload_mtime IS NULL AND payload_sha256 IS NULL
 		FROM publication_workspace WHERE id=?`, id).Scan(ctx, &unconfirmed); err != nil || !unconfirmed {
-		t.Fatalf("migration inferred cleanup evidence for an old row: %t, %v", unconfirmed, err)
+		t.Fatalf("new registration has unexpected cleanup evidence: %t, %v", unconfirmed, err)
 	}
 	for _, update := range []string{
 		`cleanup_phase='unknown'`,
@@ -171,21 +147,11 @@ func TestPublicationWorkspaceCleanupMigrationWithPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := migrations.RollbackLastGroup(ctx, db); err == nil ||
-			!strings.Contains(err.Error(), "cannot discard live publication workspace cleanup authority") {
+			!strings.Contains(err.Error(), "cannot roll back application baseline") {
 			t.Fatalf("rollback after %s = %v; want refusal", tt.write, err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE publication_workspace SET `+tt.clear+` WHERE id=?`, id); err != nil {
 			t.Fatal(err)
 		}
-	}
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationGroup(t, group, []string{publicationWorkspaceCleanupMigration}, "rolled back")
-	var count int
-	if err := db.NewRaw(`SELECT count(*) FROM publication_workspace WHERE id=? AND NOT directory_created`, id).
-		Scan(ctx, &count); err != nil || count != 1 {
-		t.Fatalf("unconfirmed registration not retained: %d, %v", count, err)
 	}
 }

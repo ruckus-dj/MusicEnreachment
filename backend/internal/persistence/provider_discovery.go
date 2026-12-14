@@ -144,8 +144,10 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply successful discovery: acquire output admission gate: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return fmt.Errorf("apply successful discovery: lock configuration: %w", err)
+		if mandatory == nil {
+			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+				return fmt.Errorf("apply successful discovery: lock configuration: %w", err)
+			}
 		}
 		var identity string
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
@@ -184,8 +186,12 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		}
 		var source ProviderSource
 		var code string
-		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity,provider.code
-			FROM provider_source source JOIN provider ON provider.id=source.provider_id WHERE source.id=? FOR SHARE OF source`, ticket.ProviderSourceID).
+		sourceQuery := `SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity,provider.code
+			FROM provider_source source JOIN provider ON provider.id=source.provider_id WHERE source.id=?`
+		if mandatory == nil {
+			sourceQuery += ` FOR SHARE OF source`
+		}
+		if err := tx.NewRaw(sourceQuery, ticket.ProviderSourceID).
 			Scan(ctx, &source.ID, &source.ProviderID, &source.Endpoint, &source.ConfigurationIdentity, &code); err != nil {
 			return fmt.Errorf("apply successful discovery: read source: %w", err)
 		}
@@ -196,9 +202,6 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 			if err := beforeGraph(ctx, tx); err != nil {
 				return err
 			}
-		}
-		if err := lockProviderGraphWriteKeys(ctx, tx, source.ProviderID, ticket.CacheKey, response.Graph); err != nil {
-			return err
 		}
 		// A database retry is not a newer provider observation.
 		if *fetchOrder == 0 {
@@ -232,6 +235,9 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		if mandatory != nil {
 			if err := captureMandatoryArtistSearch(ctx, tx, mandatory, response.Payload, nullablePointer(response.Revision)); err != nil {
 				return fmt.Errorf("apply successful discovery: capture mandatory artist search: %w", err)
+			}
+			if err := mandatory.confirm(ctx, tx); err != nil {
+				return err
 			}
 			// A lock wait at either late write can outlast the claim even
 			// when the competing transaction leaves the row unchanged.

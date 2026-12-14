@@ -106,7 +106,7 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 				exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider.ID, oldProvider, local)
 			}
 			exec(`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,?,?,'not_found',now(),1,1)`, source.ID, source.ConfigurationIdentity, kind, old)
-			repo := persistence.NewLibraryRepository(db)
+			repo := persistence.NewLibraryRepository(persistence.CheckMusicBrainzBindingSQL(t, db))
 			intent := persistence.LibraryMusicBrainzRematchIntent{Kind: kind, LocalID: local, OldMBID: old, TargetMBID: target, Source: persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity}, FreshAfter: time.Now().Add(-time.Hour)}
 			candidate, err := repo.ReadLibraryMusicBrainzRematchCandidate(ctx, intent)
 			if err != nil {

@@ -57,24 +57,6 @@ func lockFirstPublicationAdmissionReadGuards(ctx context.Context, tx bun.Tx, rel
 	if _, err := tx.ExecContext(ctx, `SELECT artist_id FROM release_artist WHERE release_id=? ORDER BY position FOR SHARE`, releaseID); err != nil {
 		return err
 	}
-	var releaseKey string
-	if err := tx.NewRaw(releaseMusicBrainzEditionQuery+`?`, releaseID).Scan(ctx, &releaseKey); err != nil && err != sql.ErrNoRows {
-		return err
-	}
-	var source catalogProviderSource
-	if releaseKey != "" {
-		var found bool
-		var err error
-		source, found, err = catalogMusicBrainzSource(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if found {
-			if err := lockPublicationProjectionRead(ctx, tx, source.ProviderID, publicationProjectionKey("release", releaseKey)); err != nil {
-				return err
-			}
-		}
-	}
 	positionIDs = slices.Clone(positionIDs)
 	slices.SortFunc(positionIDs, func(a, b uuid.UUID) int { return slices.Compare(a[:], b[:]) })
 	for _, id := range slices.Compact(positionIDs) {
@@ -102,28 +84,30 @@ func lockFirstPublicationAdmissionReadGuards(ctx context.Context, tx bun.Tx, rel
 				return err
 			}
 		}
-		if source.ID != uuid.Nil {
-			edge, err := readFirstPublicationMusicBrainzEdge(ctx, tx, source, releaseID, id)
-			if err != nil {
-				return err
-			}
-			if edge != nil {
-				if err := lockPublicationProjectionRead(ctx, tx, source.ProviderID, publicationProjectionKey("recording", edge.RecordingKey)); err != nil {
-					return err
-				}
-			}
-			if err := lockFirstPublicationCreditProjection(ctx, tx, source, releaseKey, edge); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }
 
-// The release and selected recording projection locks stabilize the credit
-// membership while we guard artist cards, including artist-only provider
-// credits and the selected embedded position. No sibling recording is needed.
-func lockFirstPublicationCreditProjection(ctx context.Context, tx bun.Tx, source catalogProviderSource, releaseKey string, edge *firstPublicationMusicBrainzEdge) error {
+func observeFirstPublicationProjection(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, evidence *musicBrainzGraphCapture) error {
+	var releaseKey string
+	if err := tx.NewRaw(releaseMusicBrainzEditionQuery+`?`, releaseID).Scan(ctx, &releaseKey); err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if releaseKey == "" {
+		return nil
+	}
+	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	if err != nil || !found {
+		return err
+	}
+	evidence.sourceID = source.ID
+	if err := evidence.observe(ctx, tx, "release", releaseKey); err != nil {
+		return err
+	}
+	edge, err := readFirstPublicationMusicBrainzEdge(ctx, tx, source, releaseID, positionID)
+	if err != nil {
+		return err
+	}
 	var artistKeys []string
 	if err := tx.NewRaw(`SELECT DISTINCT artist.provider_key FROM provider_source_release_artist_credit credit
 		JOIN provider_release release ON release.provider_id=credit.provider_id AND release.id=credit.release_id
@@ -133,6 +117,9 @@ func lockFirstPublicationCreditProjection(ctx context.Context, tx bun.Tx, source
 		return err
 	}
 	if edge != nil {
+		if err := evidence.observe(ctx, tx, "recording", edge.RecordingKey); err != nil {
+			return err
+		}
 		var more []string
 		if err := tx.NewRaw(`SELECT DISTINCT lower(credit->'artist'->>'id')
 			FROM (SELECT entity.fields->'artist-credit' AS credits FROM provider_source_entity entity
@@ -152,16 +139,17 @@ func lockFirstPublicationCreditProjection(ctx context.Context, tx bun.Tx, source
 		}
 		artistKeys = append(artistKeys, more...)
 	}
-	for i, artist := range artistKeys {
-		artistKeys[i] = publicationProjectionKey("artist", artist)
-	}
-	return lockPublicationProjectionRead(ctx, tx, source.ProviderID, artistKeys...)
+	return evidence.observe(ctx, tx, "artist", artistKeys...)
 }
 
 // Desired credit overrides may refer to artists outside the factual credit
 // edges. Discover exactly those hydrated identities from the snapshot, then
 // validate that the context did not change while acquiring their locks.
 func readGuardedFirstPublicationContext(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, result **LibraryFirstPublicationContext) error {
+	var evidence musicBrainzGraphCapture
+	if err := observeFirstPublicationProjection(ctx, tx, releaseID, positionID, &evidence); err != nil {
+		return err
+	}
 	var initial *LibraryFirstPublicationContext
 	if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, positionID, &initial, true); err != nil {
 		return err
@@ -181,7 +169,7 @@ func readGuardedFirstPublicationContext(ctx context.Context, tx bun.Tx, releaseI
 	}
 	if len(artists) == 0 {
 		*result = initial
-		return nil
+		return validatePublicationProjection(ctx, tx, &evidence)
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_artist WHERE id IN (?) ORDER BY id FOR UPDATE NOWAIT`, bun.List(artists)); err != nil {
 		return err
@@ -198,7 +186,7 @@ func readGuardedFirstPublicationContext(ctx context.Context, tx bun.Tx, releaseI
 	if !reflect.DeepEqual(initial, *result) {
 		return fmt.Errorf("guard first publication context: snapshot changed: %w", ErrPublicationAdmissionConflict)
 	}
-	return nil
+	return validatePublicationProjection(ctx, tx, &evidence)
 }
 
 // Lock the FK parent to close the empty-set race, then the existing edge

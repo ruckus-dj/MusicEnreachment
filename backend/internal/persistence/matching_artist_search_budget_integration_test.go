@@ -174,7 +174,7 @@ func TestMandatoryArtistSearchBudgetRetainsCountAndDeadlinePostgreSQL(t *testing
 		run.admission.OriginalRunID).Scan(ctx, &deliveries); err != nil || deliveries != 1 {
 		t.Fatalf("retry woke matching prematurely: deliveries=%d, err=%v", deliveries, err)
 	}
-	if _, err := migrations.RollbackLastGroup(ctx, run.db); err == nil || !strings.Contains(err.Error(), "cannot discard mandatory artist search retry authority") {
+	if _, err := migrations.RollbackLastGroup(ctx, run.db); err == nil || !strings.Contains(err.Error(), "cannot roll back application baseline") {
 		t.Fatalf("rollback with consumed budget: %v", err)
 	}
 	assertMandatoryArtistSearchBudget(t, run, fence, persistence.MandatoryArtistSearchMaxAttempts, &past)

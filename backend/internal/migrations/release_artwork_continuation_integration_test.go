@@ -13,9 +13,8 @@ import (
 
 func TestReleaseArtworkContinuationMigrationGuardsRollback(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, coverArtArchiveResumeGenerationMigration)
 	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +26,7 @@ func TestReleaseArtworkContinuationMigrationGuardsRollback(t *testing.T) {
 	}
 	denyRollback := func() {
 		t.Helper()
-		if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot remove live release artwork continuation or retry schedules") {
+		if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot roll back application baseline") {
 			t.Fatalf("rollback with live continuation authority: %v", err)
 		}
 	}
@@ -40,9 +39,11 @@ func TestReleaseArtworkContinuationMigrationGuardsRollback(t *testing.T) {
 		VALUES (?, '41', clock_timestamp()+interval '1 minute')`, release)
 	denyRollback()
 	exec(`UPDATE cover_art_original_request_budget SET retry_at=clock_timestamp()-interval '1 second' WHERE release_mbid=?`, release)
+	denyRollback()
+	exec(`DELETE FROM cover_art_original_request_budget WHERE release_mbid=?`, release)
 	group, err := migrations.RollbackLastGroup(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, migrationNamesFrom(t, releaseArtworkContinuationMigration), "rolled back continuation migration")
+	assertMigrationGroup(t, group, currentMigrationNames, "rolled back continuation migration")
 }

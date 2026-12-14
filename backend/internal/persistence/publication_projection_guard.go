@@ -18,19 +18,14 @@ var errPublicationProjectionChanged = errors.New("publication provider projectio
 // projection key needed to read the current publication inputs.
 var ErrPublicationProjectionBusy = errors.New("publication provider projection is busy")
 
-func publicationProjectionKey(kind, key string) string {
-	return musicBrainzGraphKey(kind, key)
-}
-
-func lockPublicationProjectionRead(ctx context.Context, tx bun.Tx, providerID uuid.UUID, keys ...string) error {
-	// Callers may hold a publication position, album or epoch that a
-	// projection writer needs later for reconciliation. Lose the race rather
-	// than waiting while holding an authority the writer needs to commit.
-	if err := lockMusicBrainzGraphKeysMode(ctx, tx, providerID, true, true, keys); err != nil {
+// A publication reads the accepted projection; it never owns those keys.
+// Changes after a coherent observation remain the producer's next iteration.
+func validatePublicationProjection(ctx context.Context, tx bun.Tx, evidence *musicBrainzGraphCapture) error {
+	if err := evidence.validateCardWrites(ctx, tx); err != nil {
 		if errors.Is(err, errMusicBrainzMergeStale) {
-			err = errors.Join(ErrPublicationProjectionBusy, err)
+			return errors.Join(ErrPublicationAdmissionConflict, errPublicationProjectionChanged, err)
 		}
-		return fmt.Errorf("guard publication provider projection: %w", errors.Join(ErrPublicationAdmissionConflict, errPublicationProjectionChanged, err))
+		return err
 	}
 	return nil
 }
@@ -94,8 +89,9 @@ func publicationProjectionArtistKeys(release MatchingRelease, track MatchingRele
 // readPublicationProviderProjection preserves the release layout for totals
 // and matching, but hydrates independent recording data only for trackKey.
 func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source ProviderSource, releaseKey, trackKey string, lockRows bool) (ProviderMatchingSnapshot, error) {
+	evidence := musicBrainzGraphCapture{sourceID: source.ID}
 	if lockRows {
-		if err := lockPublicationProjectionRead(ctx, tx, source.ProviderID, publicationProjectionKey("release", releaseKey)); err != nil {
+		if err := evidence.observe(ctx, tx, "release", releaseKey); err != nil {
 			return ProviderMatchingSnapshot{}, err
 		}
 	}
@@ -124,9 +120,7 @@ func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source Pr
 	}
 	if position.RecordingProviderKey != "" {
 		if lockRows {
-			// Guard even an absent recording projection before discovering any
-			// of its artist keys. The release guard already fixes the position.
-			if err := lockPublicationProjectionRead(ctx, tx, source.ProviderID, publicationProjectionKey("recording", position.RecordingProviderKey)); err != nil {
+			if err := evidence.observe(ctx, tx, "recording", position.RecordingProviderKey); err != nil {
 				return ProviderMatchingSnapshot{}, err
 			}
 		}
@@ -136,15 +130,11 @@ func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source Pr
 	}
 	artists := publicationProjectionArtistKeys(*release, position, recordings)
 	if lockRows && len(artists) != 0 {
-		keys := make([]string, 0, len(artists))
-		for _, artist := range artists {
-			keys = append(keys, publicationProjectionKey("artist", artist))
-		}
-		if err := lockPublicationProjectionRead(ctx, tx, source.ProviderID, keys...); err != nil {
+		if err := evidence.observe(ctx, tx, "artist", artists...); err != nil {
 			return ProviderMatchingSnapshot{}, err
 		}
 		// Relational release credits can fall back to artist projection names.
-		// Refresh those names now that the artist dependencies are locked.
+		// Refresh those names after observing the artist dependencies.
 		var confirmed []MatchingRelease
 		if err := readMatchingReleases(ctx, tx, source.ID, source.ProviderID, []string{releaseKey}, &confirmed); err != nil {
 			return ProviderMatchingSnapshot{}, fmt.Errorf("confirm publication release credits: %w", err)
@@ -166,7 +156,7 @@ func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source Pr
 		applyMatchingTrackProjections([]MatchingRelease{selectedRelease}, snapshot.ProjectionEntities)
 		*selected = selectedRelease.Tracks[0]
 	}
-	return snapshot, nil
+	return snapshot, validatePublicationProjection(ctx, tx, &evidence)
 }
 
 func readPublicationProjectionEntities(ctx context.Context, tx bun.Tx, source ProviderSource, kind string, keys []string, result *[]MatchingProjectionEntity) error {

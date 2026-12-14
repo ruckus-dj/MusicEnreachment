@@ -37,6 +37,7 @@ type musicBrainzPublicationBefore struct {
 }
 
 type musicBrainzPublicationCapture struct {
+	edges     []catalogEdgeObservation
 	epoch     uuid.UUID
 	root      ProviderSourceEntity
 	template  string
@@ -50,8 +51,8 @@ const providerTrackArtistCredits = `(CASE WHEN jsonb_typeof(track->'artist-credi
 	CASE WHEN jsonb_typeof(track->'recording'->'artist-credit')='array'
 	THEN track->'recording'->'artist-credit' ELSE '[]'::jsonb END)`
 
-// Capture positions with CURRENT or a retained first attempt, before changing
-// the source graph. The caller holds the output gate and graph write keys.
+// Include latent positions: FIRST can be invisible in this snapshot. Binding
+// writers independently schedule the union of their before/after owners.
 func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, source ProviderSource, root ProviderSourceEntity) (*musicBrainzPublicationCapture, error) {
 	keys := acceptedProviderSourceChanges{}
 	switch root.Kind {
@@ -65,25 +66,16 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 	default:
 		return nil, nil
 	}
-	if err := lockProviderRefreshBindingRoots(ctx, tx, ticket, root); err != nil {
-		return nil, err
-	}
 	epoch, positions, err := providerRefreshPotentialPublicationPositions(ctx, tx, ticket, keys)
 	if err != nil {
 		return nil, err
 	}
 	capture := &musicBrainzPublicationCapture{epoch: epoch, root: root, positions: make(map[uuid.UUID]musicBrainzPublicationBefore)}
+	if err := capture.observeBindings(ctx, tx, ticket); err != nil {
+		return nil, err
+	}
 	if len(positions) == 0 {
 		return capture, nil
-	}
-	// Lock potential members before the eligibility read below. Admission
-	// publishes FIRST ownership under the same position row lock. Thus an
-	// admission that won the race is visible, even if it wasn't eligible
-	// when we resolved bindings; an admission that loses must read our
-	// committed graph before publishing its attempt.
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM release_track WHERE id IN (?) ORDER BY id FOR UPDATE`,
-		bun.List(positions)); err != nil {
-		return nil, fmt.Errorf("guard provider refresh publication positions: %w", err)
 	}
 	err = tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`,
 		appsettings.PublicationPathTemplateKey).Scan(ctx, &capture.template)
@@ -117,7 +109,7 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 				continue
 			}
 			container, extension = audio.Facts.Container, strings.TrimPrefix(path.Ext(currentPath), ".")
-		} else {
+		} else if len(inputsRaw) != 0 {
 			input, err := DecodePublicationInputs(inputsRaw)
 			if err != nil || input.Audio == nil {
 				continue
@@ -129,6 +121,10 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 				continue
 			}
 			container, extension = plan.OutputContainer, plan.Extension
+		} else {
+			// Compare tokens with a common suffix and no container-specific
+			// filtering. Only the eventual CURRENT determines output format.
+			extension = "audio"
 		}
 		var provider *PublicationProviderTagContext
 		var pending bool
@@ -166,67 +162,43 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 	return capture, nil
 }
 
-// A binding INSERT has to key-share its provider parent. Protect the exact
-// provider parents before scanning membership, including parents that don't
-// yet have local bindings. If a binding committed while waiting, the following
-// READ COMMITTED statement sees it; after we win, new bindings cannot enter
-// until the accepted graph is visible. Its graph key also fences a newly
-// admitted publication that reads this provider evidence.
-func lockProviderRefreshBindingRoots(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, root ProviderSourceEntity) error {
-	var releaseIDs, recordingIDs []uuid.UUID
-	switch root.Kind {
-	case "release":
-		if err := tx.NewRaw(`SELECT id FROM provider_release WHERE provider_id=? AND provider_key=? ORDER BY id FOR UPDATE`,
-			ticket.ProviderID, root.ProviderKey).Scan(ctx, &releaseIDs); err != nil {
-			return fmt.Errorf("guard provider refresh release binding roots: %w", err)
-		}
-	case "recording":
-		if err := tx.NewRaw(`SELECT id FROM provider_recording WHERE provider_id=? AND provider_key=? ORDER BY id FOR UPDATE`,
-			ticket.ProviderID, root.ProviderKey).Scan(ctx, &recordingIDs); err != nil {
-			return fmt.Errorf("guard provider refresh recording binding roots: %w", err)
-		}
-	case "artist":
-		// Release credits and position-scoped embedded credits can both
-		// refer to an artist without any local artist binding.
-		if err := tx.NewRaw(`SELECT release.id FROM provider_release release WHERE release.provider_id=? AND (
-			EXISTS (SELECT 1 FROM provider_source_release_artist_credit credit
-				JOIN provider_artist artist ON artist.provider_id=credit.provider_id AND artist.id=credit.artist_id
-				WHERE credit.provider_source_id=? AND credit.provider_id=release.provider_id
-				AND credit.release_id=release.id AND artist.provider_key=?)
-			OR EXISTS (SELECT 1 FROM provider_source_entity entity
-				CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(entity.fields->'normalized_tracks')='array'
-					THEN entity.fields->'normalized_tracks' ELSE '[]'::jsonb END) AS track
-				CROSS JOIN LATERAL jsonb_array_elements(`+providerTrackArtistCredits+`) AS credit
-				WHERE entity.provider_source_id=? AND entity.provider_id=release.provider_id
-				AND entity.entity_kind='release' AND entity.provider_key=release.provider_key
-				AND lower(credit->'artist'->>'id')=?))
-			ORDER BY release.id FOR UPDATE`, ticket.ProviderID, ticket.ProviderSourceID, root.ProviderKey,
-			ticket.ProviderSourceID, root.ProviderKey).Scan(ctx, &releaseIDs); err != nil {
-			return fmt.Errorf("guard provider refresh artist release binding roots: %w", err)
-		}
-		if err := tx.NewRaw(`SELECT recording.id FROM provider_recording recording
-			JOIN provider_source_entity entity ON entity.provider_id=recording.provider_id AND entity.provider_key=recording.provider_key
-			WHERE entity.provider_source_id=? AND entity.provider_id=? AND entity.entity_kind='recording'
-			AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(entity.fields->'artist-credit')='array'
-				THEN entity.fields->'artist-credit' ELSE '[]'::jsonb END) AS credit WHERE lower(credit->'artist'->>'id')=?)
-			ORDER BY recording.id FOR UPDATE OF recording`, ticket.ProviderSourceID, ticket.ProviderID, root.ProviderKey).
-			Scan(ctx, &recordingIDs); err != nil {
-			return fmt.Errorf("guard provider refresh artist recording binding roots: %w", err)
-		}
-	}
-	if len(releaseIDs) == 0 && len(recordingIDs) == 0 {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT track.id FROM provider_release_track track
-		WHERE track.provider_id=? AND (track.release_id IN (?) OR track.recording_id IN (?) OR EXISTS (
-			SELECT 1 FROM provider_source_release_track source_track WHERE source_track.provider_source_id=?
-			AND source_track.provider_id=track.provider_id AND source_track.track_id=track.id
-			AND source_track.present AND source_track.recording_id IN (?)))
-		ORDER BY track.id FOR UPDATE`, ticket.ProviderID, bun.List(releaseIDs), bun.List(recordingIDs),
-		ticket.ProviderSourceID, bun.List(recordingIDs)); err != nil {
-		return fmt.Errorf("guard provider refresh track binding roots: %w", err)
-	}
-	return nil
+// An uncommitted binding may be absent from the position scan. Compare the
+// inverse edges even when that scan was empty, including provider-only credits.
+func (capture *musicBrainzPublicationCapture) observeBindings(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket) error {
+	return tx.NewRaw(`WITH input AS (
+		SELECT ?::uuid AS provider_id, ?::uuid AS source_id, ?::text AS kind, ?::text AS key
+	), credits AS (
+		SELECT e.entity_kind,e.provider_key FROM input i JOIN provider_source_entity e
+			ON i.kind='artist' AND e.provider_source_id=i.source_id AND e.entity_kind IN ('recording','release')
+		WHERE EXISTS (
+			SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.fields->'artist-credit')='array'
+				THEN e.fields->'artist-credit' ELSE '[]'::jsonb END) credit WHERE lower(credit->'artist'->>'id')=i.key
+		) OR EXISTS (
+			SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.fields->'normalized_tracks')='array'
+				THEN e.fields->'normalized_tracks' ELSE '[]'::jsonb END) track
+			CROSS JOIN LATERAL jsonb_array_elements(`+providerTrackArtistCredits+`) credit
+			WHERE lower(credit->'artist'->>'id')=i.key
+		)
+		UNION ALL SELECT kind,key FROM input
+	), releases AS (
+		SELECT r.id FROM input i JOIN provider_release r USING(provider_id)
+		JOIN credits c ON c.entity_kind='release' AND c.provider_key=r.provider_key
+		UNION SELECT c.release_id FROM input i JOIN provider_artist a
+			ON i.kind='artist' AND a.provider_id=i.provider_id AND a.provider_key=i.key
+			JOIN provider_source_release_artist_credit c ON c.provider_source_id=i.source_id AND c.artist_id=a.id
+	), recordings AS (
+		SELECT r.id FROM input i JOIN provider_recording r USING(provider_id)
+		JOIN credits c ON c.entity_kind='recording' AND c.provider_key=r.provider_key
+	), edges(scope,owner_id) AS (
+		SELECT 'provider_release',id FROM releases
+		UNION SELECT 'provider_recording',id FROM recordings
+		UNION SELECT 'provider_track',id FROM provider_release_track
+			WHERE release_id IN (SELECT id FROM releases) OR recording_id IN (SELECT id FROM recordings)
+		UNION SELECT 'provider_track',track_id FROM provider_source_release_track
+			WHERE provider_source_id=? AND present AND recording_id IN (SELECT id FROM recordings)
+	)
+	SELECT scope,owner_id,revision FROM edges JOIN catalog_edge_revision USING(scope,owner_id)
+	ORDER BY scope,owner_id`, ticket.ProviderID, ticket.ProviderSourceID, capture.root.Kind, capture.root.ProviderKey, ticket.ProviderSourceID).Scan(ctx, &capture.edges)
 }
 
 func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, source ProviderSource, accepted acceptedProviderSourceChanges, capture *musicBrainzPublicationCapture) error {
@@ -334,7 +306,7 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 			return err
 		}
 	}
-	return nil
+	return advanceCatalogEdgeRevisions(ctx, tx, capture.edges)
 }
 
 func publicationDeltaTagsEqual(left, right []string) bool {
@@ -342,20 +314,15 @@ func publicationDeltaTagsEqual(left, right []string) bool {
 }
 
 func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID, delta PublicationMusicBrainzDelta) error {
-	// Lock an existing request before its dirty scopes, matching admission and
-	// acknowledgement. Don't create a request merely to compare a candidate.
-	if _, err := lockPublicationReconciliationRequest(ctx, tx, epoch, position); err != nil {
-		return err
-	}
-	// A refresh can be admitted or settle after the initial provider projection
-	// was captured. Only observations after locking its request can prune work.
+	// The provider transaction uses repeatable read. Never prune against an
+	// absent CURRENT: a first attempt can be committing in another transaction.
 	var metadataRaw []byte
 	var unsettled bool
-	err := tx.NewRaw(`SELECT p.actual_metadata,a.operation_id IS NOT NULL
+	err := tx.NewRaw(`SELECT p.actual_metadata,p.position_id IS NULL OR a.operation_id IS NOT NULL
 		FROM release_track position
 		LEFT JOIN track_publication p ON p.epoch=? AND p.position_id=position.id
 		LEFT JOIN track_publication_attempt a ON a.epoch=? AND a.position_id=position.id
-		WHERE position.id=? AND (p.position_id IS NOT NULL OR (a.operation_id IS NOT NULL AND a.expected_generation IS NULL))`,
+		WHERE position.id=?`,
 		epoch, epoch, position).Scan(ctx, &metadataRaw, &unsettled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -368,8 +335,9 @@ func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, pos
 		return nil
 	}
 	var oldRaw []byte
-	err = tx.NewRaw(`SELECT provider_delta FROM publication_reconciliation_dirty_scope
-		WHERE output_epoch=? AND position_id=? AND scope=? FOR UPDATE`, epoch, position, musicbrainzMetadataReconciliationScope).Scan(ctx, &oldRaw)
+	var oldGeneration int64
+	err = tx.NewRaw(`SELECT provider_delta,generation FROM publication_reconciliation_dirty_scope
+		WHERE output_epoch=? AND position_id=? AND scope=?`, epoch, position, musicbrainzMetadataReconciliationScope).Scan(ctx, &oldRaw, &oldGeneration)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -436,9 +404,12 @@ func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, pos
 		if len(oldRaw) == 0 {
 			return nil
 		}
-		_, err := tx.NewRaw(`DELETE FROM publication_reconciliation_dirty_scope
-			WHERE output_epoch=? AND position_id=? AND scope=?`, epoch, position, musicbrainzMetadataReconciliationScope).Exec(ctx)
-		return err
+		result, err := tx.NewRaw(`DELETE FROM publication_reconciliation_dirty_scope
+			WHERE output_epoch=? AND position_id=? AND scope=? AND generation=?`, epoch, position, musicbrainzMetadataReconciliationScope, oldGeneration).Exec(ctx)
+		if err != nil {
+			return err
+		}
+		return requireRowsAffected(result, 1, "cancel observed provider delta")
 	}
 	data, err := json.Marshal(delta)
 	if err != nil {
@@ -447,9 +418,12 @@ func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, pos
 	if err := requestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{musicbrainzMetadataReconciliationScope}); err != nil {
 		return err
 	}
-	_, err = tx.NewRaw(`UPDATE publication_reconciliation_dirty_scope SET provider_delta=?::jsonb
+	result, err := tx.NewRaw(`UPDATE publication_reconciliation_dirty_scope SET provider_delta=?::jsonb
 		WHERE output_epoch=? AND position_id=? AND scope=?`, string(data), epoch, position, musicbrainzMetadataReconciliationScope).Exec(ctx)
-	return err
+	if err != nil {
+		return err
+	}
+	return requireRowsAffected(result, 1, "attach provider delta to new generation")
 }
 
 func sameMusicBrainzDeltaAuthority(delta PublicationMusicBrainzDelta, source uuid.UUID, endpoint, configuration, release, track string) bool {

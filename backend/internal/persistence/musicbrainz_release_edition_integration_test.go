@@ -174,11 +174,6 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 						result, err = attachment.ExecContext(writer, `INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,1)`, newPosition, local, newTrack, newRecording)
 					}
 				case "alias_delete", "alias_insert":
-					if err := lockMusicBrainzGraphKeys(writer, attachment, source.ProviderID, false,
-						musicBrainzGraphKey("recording", recordingAliasKey),
-						musicBrainzGraphKey("recording", targetRecordingKey)); err != nil {
-						return "", err
-					}
 					if tc.mutation == "alias_delete" {
 						result, err = attachment.ExecContext(writer, `DELETE FROM musicbrainz_accepted_alias
 							WHERE provider_id=? AND entity_kind='recording' AND old_mbid=?`, source.ProviderID, recordingAliasKey)

@@ -97,8 +97,8 @@ func (repository *LibraryRepository) recoverLibraryArtworkDelivery(ctx context.C
 		var attempted *time.Time
 		query := `SELECT state,attempted_at FROM river_job WHERE id=?`
 		if edition != "" {
-			// Full-edition admission and execution both take the edition lock
-			// first. Other artwork jobs retain their existing River lock order.
+			// Recovery and execution coordinate on the edition. Concurrent
+			// admission instead compares the exact continuation it consumes.
 			query += ` FOR UPDATE`
 		}
 		err = tx.NewRaw(query, id).Scan(ctx, &state, &attempted)

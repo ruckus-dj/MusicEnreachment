@@ -15,9 +15,8 @@ import (
 
 func TestPublicationReconciliationRequiresCurrentMigration(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, publicationResultReceiptMigration)
 
 	var epoch uuid.UUID
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state`).Scan(ctx, &epoch); err != nil {
@@ -89,12 +88,12 @@ func TestPublicationReconciliationRequiresCurrentMigration(t *testing.T) {
 	assertRollbackRefused := func(reason string) {
 		t.Helper()
 		if _, err := migrations.RollbackLastGroup(ctx, db); err == nil ||
-			!strings.Contains(err.Error(), "cannot discard pending publication reconciliation that requires a current publication") {
+			!strings.Contains(err.Error(), "cannot roll back application baseline") {
 			t.Fatalf("rollback with %s = %v; want a refusal", reason, err)
 		}
 		assertRequiresCurrent(latentPosition, true)
 		var history int
-		if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, publicationReconciliationRequiresCurrentMigration).
+		if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, initialSchemaMigration).
 			Scan(ctx, &history); err != nil || history != 1 {
 			t.Fatalf("migration history after refusal = %d, %v; want one row", history, err)
 		}
@@ -112,14 +111,6 @@ func TestPublicationReconciliationRequiresCurrentMigration(t *testing.T) {
 	assertRequest(latentPosition, 2, 2, 2)
 
 	exec(`DELETE FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=?`, epoch, latentPosition)
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatalf("rollback after settlement: %v", err)
-	}
-	assertMigrationGroup(t, group, migrationNamesFrom(t, publicationReconciliationRequiresCurrentMigration), "rolled back")
-	if columnExists(t, db, "publication_reconciliation_request", "requires_current") {
-		t.Fatal("requires_current remains after rollback")
-	}
 	assertRequest(latentPosition, 2, 2, 0)
 	assertRequest(legacyPosition, 3, 0, 3)
 }

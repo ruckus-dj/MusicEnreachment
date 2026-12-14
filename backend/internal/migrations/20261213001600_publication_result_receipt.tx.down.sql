@@ -1,1 +1,0 @@
-DROP TABLE publication_result_receipt;

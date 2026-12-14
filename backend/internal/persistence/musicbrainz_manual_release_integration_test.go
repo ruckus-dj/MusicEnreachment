@@ -228,7 +228,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		}
 	}
 	assertProtection("before rematch")
-	repo := NewLibraryRepository(db)
+	repo := NewLibraryRepository(CheckMusicBrainzBindingSQL(t, db))
 	intent := LibraryReleaseRematchIntent{Source: AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity}, LocalID: local, OldMBID: old, TargetMBID: target, FreshAfter: time.Now().Add(-time.Hour), Assignments: []LibraryReleaseRematchAssignment{{PositionID: position, TargetTrackID: graph.Tracks[0].ID}}}
 	candidate, err := repo.ReadLibraryReleaseRematchCandidate(ctx, intent)
 	if err != nil {
@@ -335,6 +335,24 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		t.Fatalf("failed rematch committed reconciliation demand: requests=%d err=%v", requests, err)
 	}
 	repo.WithArtistPhotoJobs(client)
+	hook := &discographyCASRaceHook{target: "UPDATE MANUAL_TRACK_REVISION"}
+	hook.change = func(ctx context.Context) error {
+		_, err := db.ExecContext(ctx, `UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, position)
+		return err
+	}
+	racing := NewLibraryRepository(db.WithQueryHook(hook))
+	racing.WithArtistPhotoJobs(client)
+	if err := racing.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, ErrLibraryReleaseRematchConflict) || !hook.fired || hook.err != nil {
+		t.Fatalf("concurrent metadata change: fired=%t writer=%v err=%v", hook.fired, hook.err, err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`,
+		epoch, position).Scan(ctx, &requests); err != nil || requests != 0 {
+		t.Fatalf("stale rematch retained demand: requests=%d err=%v", requests, err)
+	}
+	confirmation.PreviewDigest, err = repo.PreviewLibraryReleaseRematch(ctx, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
 	writerCtx, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
 	if err := repo.ConfirmLibraryReleaseRematch(writerCtx, intent, confirmation); err != nil {

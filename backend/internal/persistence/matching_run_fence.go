@@ -178,6 +178,10 @@ func validateMatchingRunFenceForObsolescence(ctx context.Context, tx bun.Tx, run
 }
 
 func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, runID uuid.UUID, fenceVersion int, requireFreshGrouping, allowAdvancedRequest, requireCurrentCapture bool, manualContext *manualReviewFenceContext) error {
+	return checkMatchingRunFence(ctx, tx, runID, fenceVersion, requireFreshGrouping, allowAdvancedRequest, requireCurrentCapture, manualContext, true)
+}
+
+func checkMatchingRunFence(ctx context.Context, tx bun.Tx, runID uuid.UUID, fenceVersion int, requireFreshGrouping, allowAdvancedRequest, requireCurrentCapture bool, manualContext *manualReviewFenceContext, locking bool) error {
 	if fenceVersion != 2 {
 		return fmt.Errorf("matching run fence version is unsupported")
 	}
@@ -249,8 +253,12 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 		CaptureDigest     []byte          `bun:"target_capture_digest"`
 		RequestGeneration *int64          `bun:"reconciliation_generation"`
 	}
+	var targetLock, generationLock, groupLock string
+	if locking {
+		targetLock, generationLock, groupLock = " FOR UPDATE", " FOR SHARE", " FOR NO KEY UPDATE"
+	}
 	if err := tx.NewRaw(`SELECT group_id,captured_group_revision,target_capture,target_capture_digest,reconciliation_generation
-			FROM matching_run_target WHERE run_id=? ORDER BY group_id FOR UPDATE`, runID).Scan(ctx, &targets); err != nil {
+			FROM matching_run_target WHERE run_id=? ORDER BY group_id`+targetLock, runID).Scan(ctx, &targets); err != nil {
 		return fmt.Errorf("validate matching target fence: read immutable targets: %w", err)
 	}
 	if len(targets) != 1 || len(targets[0].Capture) == 0 || len(targets[0].CaptureDigest) != sha256.Size {
@@ -259,7 +267,7 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 	target := targets[0]
 	if target.RequestGeneration != nil {
 		var requested int64
-		if err := tx.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=? FOR SHARE`, target.GroupID).Scan(ctx, &requested); err != nil || (requested != *target.RequestGeneration && (!allowAdvancedRequest || requested <= *target.RequestGeneration)) {
+		if err := tx.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`+generationLock, target.GroupID).Scan(ctx, &requested); err != nil || (requested != *target.RequestGeneration && (!allowAdvancedRequest || requested <= *target.RequestGeneration)) {
 			return matchConflict("target_request_generation", slog.String("group_id", target.GroupID.String()), slog.Bool("generation_unavailable", err != nil),
 				slog.Int64("expected_generation", *target.RequestGeneration), slog.Int64("observed_generation", requested))
 		}
@@ -272,7 +280,12 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 	if json.Unmarshal(storedCanonical, &original) != nil || original.SchemaVersion != 2 || original.GroupID != target.GroupID || original.GroupRevision != target.Revision {
 		return fmt.Errorf("validate matching target fence: immutable target capture is invalid")
 	}
-	authority, err := lockIncomingGroupMatchingAuthority(ctx, tx, target.GroupID)
+	var authority IncomingGroupMatchingAuthority
+	if locking {
+		authority, err = lockIncomingGroupMatchingAuthority(ctx, tx, target.GroupID)
+	} else {
+		authority, err = readIncomingGroupMatchingAuthority(ctx, tx, target.GroupID, false)
+	}
 	if err != nil {
 		return err
 	}
@@ -289,7 +302,7 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 		Revision string `bun:"revision"`
 	}
 	// Match delivery's group lock without upgrading it against FK key shares.
-	if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR NO KEY UPDATE`, target.GroupID).Scan(ctx, &group); err != nil {
+	if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=?`+groupLock, target.GroupID).Scan(ctx, &group); err != nil {
 		return ErrIncomingMatchConflict
 	}
 	if !requireCurrentCapture {
@@ -308,7 +321,7 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 	if len(activity.ActiveReady) == 0 {
 		return matchConflict("target_no_active_ready_members", slog.String("group_id", target.GroupID.String()), slog.Int("ready_count", activity.ReadyCount))
 	}
-	current, err := captureAutomaticArtistTarget(ctx, tx, target.GroupID, group.Revision, captureAuthorityRevision, activity.ActiveReady, activity.ReadyCount)
+	current, err := readAutomaticArtistTarget(ctx, tx, target.GroupID, group.Revision, captureAuthorityRevision, activity.ActiveReady, activity.ReadyCount, locking)
 	if err != nil {
 		return fmt.Errorf("validate matching target fence: capture current target: %w", err)
 	}

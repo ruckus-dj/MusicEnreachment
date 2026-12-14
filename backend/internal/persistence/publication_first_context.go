@@ -707,6 +707,20 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 	var credits []uuid.UUID
 	var genres []librarymetadata.GenreReference
 	var err error
+	var projection musicBrainzGraphCapture
+	observe := func(kind, key string) error {
+		if !locked {
+			return nil
+		}
+		if projection.sourceID == uuid.Nil {
+			source, found, err := catalogMusicBrainzSource(ctx, tx)
+			if err != nil || !found {
+				return err
+			}
+			projection.sourceID = source.ID
+		}
+		return projection.observe(ctx, tx, kind, key)
+	}
 	switch providerCode {
 	case "local":
 		genres, err = firstPublicationProviderMetadataGenres(recording.Metadata)
@@ -725,10 +739,8 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 			credits = append(credits, credit.ArtistID)
 		}
 	case "musicbrainz":
-		if locked {
-			if err := lockPublicationProjectionRead(ctx, tx, recording.ProviderID, publicationProjectionKey("recording", recording.ProviderKey)); err != nil {
-				return nil, nil, err
-			}
+		if err := observe("recording", recording.ProviderKey); err != nil {
+			return nil, nil, err
 		}
 		fields, evidence, found, err := firstPublicationAcceptedMBEntity(ctx, tx, recording.ProviderID, recording.ProviderKey, "recording")
 		if err != nil {
@@ -784,10 +796,8 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 		case "local":
 			artistGenres, err = firstPublicationProviderMetadataGenres(artist.Metadata)
 		case "musicbrainz":
-			if locked {
-				if err := lockPublicationProjectionRead(ctx, tx, artist.ProviderID, publicationProjectionKey("artist", artist.ProviderKey)); err != nil {
-					return nil, nil, err
-				}
+			if err := observe("artist", artist.ProviderKey); err != nil {
+				return nil, nil, err
 			}
 			fields, evidence, found, readErr := firstPublicationAcceptedMBEntity(ctx, tx, artist.ProviderID, artist.ProviderKey, "artist")
 			if readErr != nil {
@@ -809,7 +819,7 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 		}
 		artists = append(artists, linkedArtist)
 	}
-	return genres, artists, nil
+	return genres, artists, validatePublicationProjection(ctx, tx, &projection)
 }
 
 func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerID uuid.UUID, providerKey, kind string) (map[string]json.RawMessage, map[string]ProviderFieldEvidence, bool, error) {

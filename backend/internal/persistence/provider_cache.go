@@ -341,11 +341,8 @@ func (repository *ProviderCacheRepository) BeginRefresh(ctx context.Context, sou
 		if providerCode == "musicbrainz" && isMusicBrainzDiscoveryKey(cacheKey) {
 			return fmt.Errorf("begin provider refresh: MusicBrainz discovery is request-owned")
 		}
-		if kind, mbid, ok := musicBrainzDirectLookupKey(cacheKey); providerCode == "musicbrainz" && ok {
-			if err := lockMusicBrainzGraphKeys(ctx, tx, source.ProviderID, true, musicBrainzGraphKey(kind, mbid)); err != nil {
-				return err
-			}
-		}
+		// Reservation changes neither the graph nor accepted evidence. Only
+		// the cache ticket competes with a response or fenced replay.
 		var generation, fetchOrder int64
 		if err := tx.NewRaw(`INSERT INTO provider_response_cache
 			(provider_source_id, provider_id, cache_key, generation, fetch_order)
@@ -719,17 +716,11 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 	kind, mbid, direct := musicBrainzDirectLookupKey(ticket.CacheKey)
 	musicBrainzSource := false
 	started := time.Now()
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	// Compare before/after projections within one catalogue snapshot. A
+	// conflicting demand write retries the database work, not the HTTP call.
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply successful provider response: acquire output admission gate: %w", err)
-		}
-		if _, _, direct := musicBrainzDirectLookupKey(ticket.CacheKey); direct {
-			// Ordinary refreshes share the compatibility gate with other
-			// scoped writers. The graph and publication capture fence the
-			// affected binding roots and positions below.
-			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-				return fmt.Errorf("apply successful provider response: lock publication facts: %w", err)
-			}
 		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 			return fmt.Errorf("apply successful provider response: lock configuration: %w", err)
@@ -809,9 +800,6 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 		}
 		if err := validateDirectRecordingObservation(response, providerCode, deliveryKind); err != nil {
-			return err
-		}
-		if err := lockProviderGraphWriteKeys(ctx, tx, source.ProviderID, ticket.CacheKey, response.Graph); err != nil {
 			return err
 		}
 		var currentGeneration, currentFetchOrder int64

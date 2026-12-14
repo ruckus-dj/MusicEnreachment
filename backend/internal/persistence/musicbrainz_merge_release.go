@@ -269,13 +269,11 @@ func musicBrainzMergedRecordingKeysEqual(ctx context.Context, tx bun.Tx,
 		}
 		normalized = append(normalized, strings.ToLower(key))
 	}
-	// Automatic acceptance verifies these versions at finalization, even when
-	// the comparison finds a conflict. Manual confirmation still uses locks.
+	// Both automatic acceptance and manual confirmation check the observed
+	// recording identities at finalization.
 	var err error
 	if graph != nil {
 		err = graph.observe(ctx, tx, "recording", normalized...)
-	} else {
-		err = lockMusicBrainzManualRecordingKeys(ctx, tx, providerID, normalized)
 	}
 	if err != nil {
 		return false, err

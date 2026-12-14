@@ -13,11 +13,10 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestLookupOutcomeUpgradeAndRollback(t *testing.T) {
+func TestLookupOutcomeConstraints(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.Open(t)
+	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	applyMigrationsThrough(t, db, musicBrainzEvidenceRevisionMigration)
 	provider, source := evidenceFixture(t, db)
 	old, firstTarget, terminal := uuid.New(), uuid.New(), uuid.New()
 	cacheKey := "release-lookup:" + old.String()
@@ -31,8 +30,6 @@ func TestLookupOutcomeUpgradeAndRollback(t *testing.T) {
 	exec(`INSERT INTO musicbrainz_lookup_issue
 		(provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order)
 		VALUES (?,'config','release',?,'replacement_pending',?,now(),2,2)`, source, old, firstTarget)
-
-	applyMigrationsThrough(t, db, lookupOutcomeMigration)
 	assertCache := func(predicate string, args ...any) {
 		t.Helper()
 		var ok bool
@@ -111,22 +108,9 @@ func TestLookupOutcomeUpgradeAndRollback(t *testing.T) {
 		t.Fatalf("retarget preserved original issue target = %t, %v", preserved, err)
 	}
 
-	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard retained lookup issue outcomes") {
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot roll back application baseline") {
 		t.Fatalf("rollback with retained markers = %v", err)
 	}
 	assertCache(`lookup_issue_generation=5`)
 	exec(`UPDATE provider_response_cache SET lookup_issue_generation=NULL,lookup_issue_status=NULL,lookup_issue_replacement=NULL`)
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertMigrationGroup(t, group, []string{lookupOutcomeMigration}, "rolled back")
-	assertCache(`accepted_generation=4`)
-	var columns int
-	if err := db.NewRaw(`SELECT count(*) FROM information_schema.columns
-		WHERE table_schema='public' AND table_name='provider_response_cache'
-		AND column_name IN ('lookup_issue_generation','lookup_issue_status','lookup_issue_replacement')`).Scan(ctx, &columns); err != nil || columns != 0 {
-		t.Fatalf("lookup marker columns after rollback = %d, %v", columns, err)
-	}
-	exec(rewriteIssueTarget, terminal, provider, old)
 }

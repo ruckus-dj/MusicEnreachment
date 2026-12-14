@@ -160,7 +160,7 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 	})
 }
 
-func TestUnpublishedReconciliationPinsExactPositionPostgreSQL(t *testing.T) {
+func TestUnpublishedReconciliationRejectsConcurrentCurrentPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -182,13 +182,9 @@ func TestUnpublishedReconciliationPinsExactPositionPostgreSQL(t *testing.T) {
 		t.Fatalf("read second pending update: %v, %v", second, err)
 	}
 	tx, pid := beginPublicationNamespaceBlocker(t, ctx, db)
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT output_epoch FROM publication_namespace_state WHERE singleton FOR SHARE`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, positions[0]); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication
+		(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+		VALUES (?,?,?,'first.flac','{}','{}','{}','{}',1,now())`, positions[0], epoch, uuid.New()); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -204,11 +200,6 @@ func TestUnpublishedReconciliationPinsExactPositionPostgreSQL(t *testing.T) {
 	defer stop()
 	if acked, err := repo.AcknowledgePublicationReconciliationUnpublished(waitCtx, release, *second); err != nil || !acked {
 		t.Fatalf("independent position was not acknowledged: %t, %v", acked, err)
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication
-		(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'first.flac','{}','{}','{}','{}',1,now())`, positions[0], epoch, uuid.New()); err != nil {
-		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)

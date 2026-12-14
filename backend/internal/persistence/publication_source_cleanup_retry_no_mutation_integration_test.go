@@ -446,13 +446,8 @@ func replaceFailedRetryForTest(t *testing.T, f retryResolutionFixture, guard Pub
 
 func assertRetryNoMutationRollbackBlocked(t *testing.T, f retryResolutionFixture) {
 	t.Helper()
-	// Scope the normal rollback command to this migration, as it would be on
-	// a database upgraded from the preceding release.
-	if _, err := f.fixture.db.ExecContext(f.ctx, `UPDATE bun_migrations SET group_id=(SELECT max(group_id)+1 FROM bun_migrations) WHERE name='20261213000600'`); err != nil {
-		t.Fatal(err)
-	}
 	before := replacementRollbackSnapshot(t, f)
-	if _, err := migrations.RollbackLastGroup(f.ctx, f.fixture.db); err == nil || !strings.Contains(err.Error(), "cannot discard live source cleanup retry no-mutation evidence") {
+	if _, err := migrations.RollbackLastGroup(f.ctx, f.fixture.db); err == nil || !strings.Contains(err.Error(), "cannot roll back application baseline") {
 		t.Fatalf("rollback with live terminal no-op did not refuse: %v", err)
 	}
 	after := replacementRollbackSnapshot(t, f)
@@ -470,9 +465,8 @@ func assertRetryNoMutationRollbackPreservesTransferredProof(t *testing.T, f retr
 	if err := f.fixture.db.NewRaw(query, f.originalID).Scan(f.ctx, &before); err != nil {
 		t.Fatal(err)
 	}
-	group, err := migrations.RollbackLastGroup(f.ctx, f.fixture.db)
-	if err != nil || len(group.Migrations) != 1 || group.Migrations[0].Name != "20261213000600" {
-		t.Fatalf("rollback after folding live no-op evidence=%+v,%v", group, err)
+	if _, err := migrations.RollbackLastGroup(f.ctx, f.fixture.db); err == nil {
+		t.Fatal("rollback discarded transferred proof")
 	}
 	if err := f.fixture.db.NewRaw(query, f.originalID).Scan(f.ctx, &after); err != nil || before != after {
 		t.Fatalf("rollback changed retained frontier proof: %v", err)
