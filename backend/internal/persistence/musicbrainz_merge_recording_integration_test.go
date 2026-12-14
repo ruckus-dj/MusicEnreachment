@@ -100,7 +100,8 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		if _, err := readMusicBrainzMergePredecessors(ctx, tx, merge); err != nil {
 			return err
 		}
-		return lockMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
+		_, err := lockMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
+		return err
 	}
 	holder, err := db.BeginTx(ctx, nil)
 	if err != nil {

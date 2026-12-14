@@ -5,7 +5,6 @@ package persistence
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -122,13 +121,38 @@ func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.
 	}
 	mergeRepo, mergeSource := seedMusicBrainzMergeSource(t, ctx, db)
 	merge := seedMusicBrainzRecordingMerge(t, ctx, db, mergeSource, recordingID)
+	moving := make(chan struct{})
+	finish := make(chan struct{})
+	merged := make(chan error, 1)
 	first := FirstPublicationAdmission{PublicationAdmission: request, PreviewDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PrepareFirst: func(_ context.Context, _ FirstPublicationAdmissionSnapshot, _ PublicationAdmission) ([]PublicationNamespaceNode, error) {
-		// P3 baseline: FIRST has locked the position but does not yet have a
-		// retained attempt. A merge must defer before trying to move the binding.
-		mergeCtx, stop := context.WithTimeout(ctx, 3*time.Second)
-		defer stop()
-		if conflict, err := mergeRepo.acceptMusicBrainzMerge(mergeCtx, merge, moveMusicBrainzRecordingBinding); !errors.Is(err, errMusicBrainzMergeStale) || conflict != "" {
-			return nil, fmt.Errorf("merge with FIRST preparing: conflict=%q, err=%w", conflict, err)
+		// The merge must get past its topology reads while FIRST is open.
+		// FIRST can still delay the actual binding UPDATE until P3. Do not
+		// wait for that write inside the transaction that can delay it.
+		go func() {
+			conflict, err := mergeRepo.acceptMusicBrainzMerge(ctx, merge, func(ctx context.Context, tx bun.Tx, state musicBrainzMergeContext) (string, error) {
+				close(moving)
+				reason, err := moveMusicBrainzRecordingBinding(ctx, tx, state)
+				if err != nil || reason != "" {
+					return reason, err
+				}
+				select {
+				case <-finish:
+					return "", nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			})
+			if conflict != "" {
+				err = fmt.Errorf("unexpected merge conflict: %s", conflict)
+			}
+			merged <- err
+		}()
+		select {
+		case <-moving:
+		case err := <-merged:
+			return nil, fmt.Errorf("merge stopped before binding transfer: %v", err)
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 		// P3 baseline: the uncommitted admission still fences source changes.
 		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, insertSource, newAssociationID, trackID, newVariantID))
@@ -154,8 +178,9 @@ func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.
 	}
 	// A retained FIRST attempt owns its frozen output, not the underlying
 	// binding. The merge must succeed and persist catch-up demand atomically.
-	if conflict, err := mergeRepo.acceptMusicBrainzMerge(ctx, merge, moveMusicBrainzRecordingBinding); err != nil || conflict != "" {
-		t.Fatalf("merge with retained FIRST: conflict=%q, err=%v", conflict, err)
+	close(finish)
+	if err := <-merged; err != nil {
+		t.Fatalf("merge with retained FIRST: %v", err)
 	}
 	var requestedGeneration, dirtyGeneration int64
 	var requiresCurrent bool
