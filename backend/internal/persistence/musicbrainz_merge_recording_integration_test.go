@@ -93,14 +93,11 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 	exec(`INSERT INTO provider_source_release_track(provider_source_id,provider_id,track_id,release_id,recording_id,
 		medium,position,displayed_number,authority,fetch_order) VALUES (?,?,?,?,?,0,0,'1',3,1)`,
 		secondary.ID, providerID, track, release, first)
-	lockScope := func(ctx context.Context, tx bun.Tx) error {
+	lockGraph := func(ctx context.Context, tx bun.Tx) error {
 		if err := lockMusicBrainzBindingScope(ctx, tx, providerID, merge.Kind, merge.OldMBID, merge.TargetMBID); err != nil {
 			return err
 		}
-		if _, err := readMusicBrainzMergePredecessors(ctx, tx, merge); err != nil {
-			return err
-		}
-		_, err := lockMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
+		_, err := readMusicBrainzMergePredecessors(ctx, tx, merge)
 		return err
 	}
 	holder, err := db.BeginTx(ctx, nil)
@@ -111,26 +108,33 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 	if err := lockMusicBrainzGraphKeys(ctx, holder, providerID, true, musicBrainzGraphKey("recording", firstKey.String())); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RunInTx(ctx, nil, lockScope); !errors.Is(err, errMusicBrainzMergeStale) {
+	if err := db.RunInTx(ctx, nil, lockGraph); !errors.Is(err, errMusicBrainzMergeStale) {
 		t.Fatalf("flatten under a predecessor graph reader: %v, want stale", err)
 	}
 	if err := holder.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockScope(ctx, tx); err != nil {
+		if err := lockGraph(ctx, tx); err != nil {
 			return err
 		}
-		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, `UPDATE provider_source_release_track
-			SET present=false WHERE provider_source_id=? AND track_id=?`, secondary.ID, track))
-		reason, err := moveMusicBrainzRecordingBinding(ctx, tx, merge)
-		if err == nil && reason != "local_recording_conflict" {
-			t.Errorf("merge with an incompatible source-only position: %q", reason)
+		scope, err := observeMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
+		if err != nil {
+			return err
 		}
-		return err
-	}); err != nil {
-		t.Fatal(err)
+		reason, err := moveMusicBrainzRecordingBinding(ctx, tx, merge)
+		if err != nil || reason != "local_recording_conflict" {
+			t.Fatalf("merge with an incompatible source-only position: %q, %v", reason, err)
+		}
+		if err := publicationGuardWriteWithTimeout(ctx, db, `UPDATE provider_source_release_track
+			SET present=false WHERE provider_source_id=? AND track_id=?`, secondary.ID, track); err != nil {
+			t.Fatalf("remove secondary projection during merge: %v", err)
+		}
+		return scope.advance(ctx, tx)
+	}); !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("stale conflict after removing secondary projection: %v", err)
 	}
+	exec(`UPDATE provider_source_release_track SET present=true WHERE provider_source_id=? AND track_id=?`, secondary.ID, track)
 	var position, epoch uuid.UUID
 	if err := db.NewRaw(`SELECT id FROM release_track WHERE track_id=?`, trackID).Scan(ctx, &position); err != nil {
 		t.Fatal(err)

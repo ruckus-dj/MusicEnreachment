@@ -77,6 +77,7 @@ func TestEmbeddedMigrationInventoryHasUniquePrefixesAndUpDownPairs(t *testing.T)
 		"20261214000200": "musicbrainz_binding_eligibility",
 		"20261214000300": "track_edition_revision",
 		"20261214000400": "catalog_edge_revision",
+		"20261214000500": "provider_layout_revision",
 	}
 	if len(pairs) != len(expected) {
 		t.Fatalf("found %d embedded migrations; want %d", len(pairs), len(expected))

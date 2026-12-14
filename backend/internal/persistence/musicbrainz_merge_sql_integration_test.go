@@ -43,7 +43,8 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 			// Match whole names so the remaining provider graph checks are
 			// distinguishable from the bindings and local topology.
 			for _, table := range []string{"release_track", "local_track", "local_recording", "local_release",
-				"provider_local_recording", "provider_local_release", "provider_local_track", "provider_release_track"} {
+				"provider_local_recording", "provider_local_release", "provider_local_track", "provider_release_track",
+				"provider_release", "provider_recording", "provider_source_release_track"} {
 				if !strings.Contains(query, " "+table+" ") {
 					continue
 				}

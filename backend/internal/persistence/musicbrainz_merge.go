@@ -192,7 +192,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			if err != nil {
 				return err
 			}
-			compatibilityScope, err = lockMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
+			compatibilityScope, err = observeMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
 			if err != nil {
 				return err
 			}

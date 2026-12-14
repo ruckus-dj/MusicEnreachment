@@ -228,7 +228,7 @@ func TestMusicBrainzMergeFirstPositionInEmptyEdition(t *testing.T) {
 		VALUES (?,?,?,'manual')`, source.ProviderID, state.OldProviderEntityID, local)
 	attempt := func(first bool) error {
 		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			scope, err := lockMusicBrainzMergeCompatibilityScope(ctx, tx, state)
+			scope, err := observeMusicBrainzMergeCompatibilityScope(ctx, tx, state)
 			if err != nil {
 				return err
 			}

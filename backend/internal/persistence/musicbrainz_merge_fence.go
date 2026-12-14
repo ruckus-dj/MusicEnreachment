@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -37,18 +36,15 @@ func (scope musicBrainzMergeCompatibilityScope) advance(ctx context.Context, tx 
 	return advanceCatalogEdgeRevisions(ctx, tx, scope.catalogEdges)
 }
 
-// Keep the provider root and source projection guards. Discover the remaining
-// compatibility closure and observe all its revisions in one plain snapshot.
-func lockMusicBrainzMergeCompatibilityScope(
+// Capture the registry, source projections, bindings and positions with their
+// revisions in one snapshot. A source may assign a different recording than
+// the registry, including a predecessor visible only on an inactive source.
+func observeMusicBrainzMergeCompatibilityScope(
 	ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext,
 ) (musicBrainzMergeCompatibilityScope, error) {
 	var scope musicBrainzMergeCompatibilityScope
 	if merge.Kind == "artist" {
 		return scope, nil
-	}
-	rootIDs, sourceTracks, err := lockMusicBrainzMergeProviderEdges(ctx, tx, merge)
-	if err != nil {
-		return scope, fmt.Errorf("fence affected MusicBrainz edges: %w", err)
 	}
 
 	// Compare the initial root bindings in the revision snapshot itself. A
@@ -63,35 +59,56 @@ func lockMusicBrainzMergeCompatibilityScope(
 		Revision int64
 	}
 	if err := tx.NewRaw(`WITH input AS (
-			SELECT ?::text AS kind, ?::uuid AS provider_id, ?::uuid[] AS root_ids, ?::uuid[] AS source_tracks
+			SELECT ?::text AS kind, ?::uuid AS provider_id
 		), captured(provider_key, entity_id, owner_id) AS (
 			VALUES (?::text, ?::uuid, ?::uuid), (?::text, ?::uuid, ?::uuid)
+		), root_keys AS (
+			SELECT provider_key FROM captured
+			UNION
+			SELECT a.old_mbid::text FROM musicbrainz_accepted_alias a JOIN input i USING (provider_id)
+			WHERE a.entity_kind=i.kind AND a.target_mbid IN (SELECT provider_key::uuid FROM captured)
 		), local_bindings AS (
 			SELECT r.provider_key, r.id AS entity_id, b.local_release_id AS owner_id
 			FROM input i JOIN provider_release r ON i.kind='release' AND r.provider_id=i.provider_id
 			LEFT JOIN provider_local_release b ON (b.provider_id,b.provider_release_id)=(r.provider_id,r.id)
-			WHERE r.id=ANY(i.root_ids) OR r.provider_key IN (SELECT provider_key FROM captured)
+			WHERE r.provider_key IN (SELECT provider_key FROM root_keys)
 			UNION ALL
 			SELECT r.provider_key, r.id, b.local_recording_id
 			FROM input i JOIN provider_recording r ON i.kind='recording' AND r.provider_id=i.provider_id
 			LEFT JOIN provider_local_recording b ON (b.provider_id,b.provider_recording_id)=(r.provider_id,r.id)
-			WHERE r.id=ANY(i.root_ids) OR r.provider_key IN (SELECT provider_key FROM captured)
+			WHERE r.provider_key IN (SELECT provider_key FROM root_keys)
+		), roots AS (
+			SELECT kind, provider_id, entity_id, owner_id FROM local_bindings CROSS JOIN input
 		), owners AS (
-			SELECT DISTINCT owner_id FROM local_bindings WHERE owner_id IS NOT NULL
+			SELECT DISTINCT owner_id FROM roots WHERE owner_id IS NOT NULL
 		), registry_tracks AS (
-			SELECT t.id FROM provider_release_track t JOIN input i ON i.provider_id=t.provider_id
-			WHERE (i.kind='release' AND t.release_id=ANY(i.root_ids))
-			   OR (i.kind='recording' AND t.recording_id=ANY(i.root_ids))
-			   OR t.id=ANY(i.source_tracks)
+			SELECT t.id FROM roots r JOIN provider_release_track t USING (provider_id)
+			WHERE r.kind='release' AND t.release_id=r.entity_id
+			UNION
+			SELECT t.id FROM roots r JOIN provider_release_track t USING (provider_id)
+			WHERE r.kind='recording' AND t.recording_id=r.entity_id
+			UNION
+			SELECT t.track_id FROM roots r JOIN provider_source_release_track t USING (provider_id)
+			WHERE r.kind='release' AND t.release_id=r.entity_id
+			UNION
+			SELECT t.track_id FROM roots r JOIN provider_source_release_track t USING (provider_id)
+			WHERE r.kind='recording' AND t.recording_id=r.entity_id
 		), tracks AS (
 			SELECT b.local_track_id AS id FROM provider_local_track b JOIN input i USING (provider_id)
 			WHERE b.provider_track_id IN (SELECT id FROM registry_tracks)
 			UNION
-			SELECT p.track_id FROM release_track p CROSS JOIN input i
-			WHERE (i.kind='release' AND p.release_id IN (SELECT owner_id FROM owners))
-			   OR (i.kind='recording' AND p.recording_id IN (SELECT owner_id FROM owners))
+			SELECT p.track_id FROM roots r JOIN release_track p ON p.release_id=r.owner_id WHERE r.kind='release'
+			UNION
+			SELECT p.track_id FROM roots r JOIN release_track p ON p.recording_id=r.owner_id WHERE r.kind='recording'
+		), affected_tracks AS (
+			SELECT id FROM registry_tracks
+			UNION
+			SELECT b.provider_track_id FROM provider_local_track b JOIN input i USING (provider_id)
+			WHERE b.local_track_id IN (SELECT id FROM tracks)
 		), catalog_keys(scope, owner_id) AS (
-			SELECT 'provider_' || kind, unnest(root_ids) FROM input
+			SELECT 'provider_' || kind, entity_id FROM roots
+			UNION
+			SELECT kind || '_layout', entity_id FROM roots
 			UNION
 			SELECT 'edition', owner_id FROM owners WHERE (SELECT kind FROM input)='release'
 			UNION
@@ -104,10 +121,9 @@ func lockMusicBrainzMergeCompatibilityScope(
 			UNION
 			SELECT 'track_binding', id FROM tracks
 			UNION
-			SELECT 'provider_track', id FROM registry_tracks
+			SELECT 'provider_track', id FROM affected_tracks
 			UNION
-			SELECT 'provider_track', b.provider_track_id FROM provider_local_track b JOIN input i USING (provider_id)
-			WHERE b.local_track_id IN (SELECT id FROM tracks)
+			SELECT 'track_layout', id FROM affected_tracks
 		)
 		SELECT k.scope, k.owner_id, COALESCE(r.revision,0) AS revision
 		FROM catalog_keys k LEFT JOIN public.catalog_edge_revision r USING (scope,owner_id)
@@ -120,7 +136,7 @@ func lockMusicBrainzMergeCompatibilityScope(
 		WHERE NULLIF(c.entity_id, ?::uuid) IS DISTINCT FROM b.entity_id
 		   OR NULLIF(c.owner_id, ?::uuid) IS DISTINCT FROM b.owner_id
 		ORDER BY scope, owner_id`,
-		merge.Kind, merge.ProviderID, uuidArray(rootIDs), uuidArray(sourceTracks),
+		merge.Kind, merge.ProviderID,
 		merge.OldMBID, merge.OldProviderEntityID, merge.OldOwnerID,
 		merge.TargetMBID, merge.TargetProviderEntityID, merge.TargetOwnerID, uuid.Nil, uuid.Nil).Scan(ctx, &rows); err != nil {
 		return scope, fmt.Errorf("observe MusicBrainz compatibility revisions: %w", err)
@@ -168,43 +184,4 @@ func advanceMusicBrainzTrackEditionRevisions(ctx context.Context, tx bun.Tx, obs
 			n, len(observed), errMusicBrainzMergeStale)
 	}
 	return nil
-}
-
-// Retain the root membership and source projection guards until those edges
-// have their own revision protocol. Use NOWAIT for writers in reverse order.
-func lockMusicBrainzMergeProviderEdges(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) ([]uuid.UUID, []uuid.UUID, error) {
-	registry := "provider_release"
-	if merge.Kind == "recording" {
-		registry = "provider_recording"
-	}
-	var ids, sourceTracks []uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM `+registry+` r WHERE provider_id=? AND (id IN (?,?) OR EXISTS (
-		SELECT 1 FROM musicbrainz_accepted_alias a WHERE a.provider_id=r.provider_id AND a.entity_kind=?
-		AND a.old_mbid::text=r.provider_key AND a.target_mbid IN (?::uuid,?::uuid)))
-		ORDER BY id FOR UPDATE NOWAIT`, merge.ProviderID, merge.OldProviderEntityID, merge.TargetProviderEntityID,
-		merge.Kind, merge.OldMBID, merge.TargetMBID).Scan(ctx, &ids); err != nil {
-		return nil, nil, err
-	}
-	if !slices.Contains(ids, merge.TargetProviderEntityID) ||
-		(merge.OldProviderEntityID != uuid.Nil && !slices.Contains(ids, merge.OldProviderEntityID)) {
-		return nil, nil, fmt.Errorf("provider %s changed before fencing: %w", merge.Kind, errMusicBrainzMergeStale)
-	}
-
-	if merge.Kind == "recording" {
-		// Track bindings are provider-wide. Any source can project a
-		// predecessor recording onto a track with a different registry ID.
-		if err := tx.NewRaw(`SELECT track_id FROM provider_source_release_track
-			WHERE provider_id=? AND recording_id=ANY(?::uuid[])
-			ORDER BY provider_source_id,track_id FOR UPDATE NOWAIT`, merge.ProviderID, uuidArray(ids)).Scan(ctx, &sourceTracks); err != nil {
-			return nil, nil, err
-		}
-	} else {
-		if err := tx.NewRaw(`SELECT track_id FROM provider_source_release_track
-			WHERE provider_source_id=? AND provider_id=? AND release_id IN (?,?)
-			ORDER BY track_id FOR UPDATE NOWAIT`, merge.ProviderSourceID, merge.ProviderID,
-			merge.OldProviderEntityID, merge.TargetProviderEntityID).Scan(ctx, &sourceTracks); err != nil {
-			return nil, nil, err
-		}
-	}
-	return ids, sourceTracks, nil
 }
