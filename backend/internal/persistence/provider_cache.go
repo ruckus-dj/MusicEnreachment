@@ -741,27 +741,15 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 		if currentIdentity != ticket.ConfigurationIdentity {
 			return fmt.Errorf("apply successful provider response: configuration changed")
 		}
-		var deliveryKind string
+		var delivery providerDeliveryObservation
 		if response.Delivery != nil {
-			fence := response.Delivery
-			if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
-				return fmt.Errorf("apply successful provider response: invalid operation delivery fence")
-			}
-			var kind, state, configurationIdentity, cacheKey string
-			var attempt int
-			var executionEpoch int64
-			var riverJobID sql.NullInt64
-			var sourceID uuid.UUID
-			if err := tx.NewRaw(`SELECT kind, state, attempt, river_job_id, provider_source_id, provider_configuration_identity, provider_cache_key, provider_execution_epoch
-					FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &riverJobID, &sourceID, &configurationIdentity, &cacheKey, &executionEpoch); err != nil {
+			var err error
+			delivery, err = observeProviderDelivery(ctx, tx, ticket, *response.Delivery)
+			if err != nil {
 				return fmt.Errorf("apply successful provider response: read operation delivery: %w", err)
 			}
-			if !isProviderOperationKind(kind) || state != "running" || attempt != fence.Attempt || !riverJobID.Valid || riverJobID.Int64 != fence.RiverJobID || executionEpoch != fence.ExecutionEpoch ||
-				sourceID != ticket.ProviderSourceID || configurationIdentity != ticket.ConfigurationIdentity || cacheKey != ticket.CacheKey {
-				return fmt.Errorf("apply successful provider response: operation delivery is stale")
-			}
-			deliveryKind = kind
 		}
+		deliveryKind := delivery.kind
 		var source ProviderSource
 		var providerCode string
 		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity,provider.code
@@ -994,6 +982,26 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 		}
 		if response.Delivery != nil {
+			// A replay skipped the original cache claim. Bind its downstream
+			// receipts to the still-current reservation before saving them.
+			if replayed {
+				result, err := tx.ExecContext(ctx, `UPDATE provider_response_cache
+					SET delivery_replay_count=delivery_replay_count+1
+					WHERE provider_source_id=? AND provider_id=? AND cache_key=? AND generation=? AND fetch_order=?
+					AND accepted_generation=generation AND accepted_payload_sha256=?`,
+					ticket.ProviderSourceID, ticket.ProviderID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder, wireHash[:])
+				if err != nil {
+					return fmt.Errorf("record delivery replay: %w", err)
+				}
+				if n, err := result.RowsAffected(); err != nil {
+					return fmt.Errorf("count delivery replays: %w", err)
+				} else if n != 1 {
+					return errProviderReservationSettled
+				}
+			}
+			if err := delivery.save(ctx, tx, ticket, "response", response.Payload); err != nil {
+				return err
+			}
 			if err := captureMatchingArtistResponse(ctx, tx, *response.Delivery, source, ticket.CacheKey,
 				response.Payload, nullablePointer(response.Revision)); err != nil {
 				return fmt.Errorf("apply successful provider response: capture accepted artist response: %w", err)

@@ -45,6 +45,11 @@ func TestMandatoryArtistSearchReplayPrecedesRetryAndExhaustionPostgreSQL(t *test
 	if replayed, err := run.cache.ReplayMatchingArtistResponse(ctx, run.fence); replayed || err != nil {
 		t.Fatalf("mandatory receipt fell through to legacy replay: replayed=%v, err=%v", replayed, err)
 	}
+	// Isolate the older dependency guard from the newer delivery receipt.
+	// The production replay below must still work without the latter.
+	run.exec(t, `UPDATE operation SET provider_result_revision=0,provider_result_epoch=NULL,
+		provider_result_order=NULL,provider_result_generation=NULL,provider_result_digest=NULL,
+		provider_result_kind=NULL WHERE id=?`, run.operation.ID)
 	if _, err := migrations.RollbackLastGroup(ctx, run.db); err == nil ||
 		!strings.Contains(err.Error(), "cannot discard pending mandatory artist search receipt authority") {
 		t.Fatalf("rollback refused pending receipt incorrectly: %v", err)

@@ -69,6 +69,13 @@ type Operation struct {
 	ProviderExplicitRefresh   bool                                      `bun:"provider_explicit_refresh"`
 	ProviderDeliveryClaimedAt *time.Time                                `bun:"provider_delivery_claimed_at,nullzero"`
 	ProviderExecutionEpoch    int64                                     `bun:"provider_execution_epoch"`
+	// Written only by the conditional result acceptance, never by a generic transition.
+	ProviderResultRevision   int64   `bun:"provider_result_revision,scanonly" json:"-"`
+	ProviderResultEpoch      *int64  `bun:"provider_result_epoch,scanonly" json:"-"`
+	ProviderResultOrder      *int64  `bun:"provider_result_order,scanonly" json:"-"`
+	ProviderResultGeneration *int64  `bun:"provider_result_generation,scanonly" json:"-"`
+	ProviderResultKind       *string `bun:"provider_result_kind,scanonly" json:"-"`
+	ProviderResultDigest     []byte  `bun:"provider_result_digest,scanonly" json:"-"`
 	// Mandatory artist search authority is read-only to generic operations.
 	MandatoryArtistSearch                 bool       `bun:"mandatory_artist_search,scanonly" json:"-"`
 	MandatoryArtistSearchAttempts         int        `bun:"mandatory_artist_search_attempts,scanonly" json:"-"`

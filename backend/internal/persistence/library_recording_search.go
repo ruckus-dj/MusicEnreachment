@@ -45,22 +45,11 @@ type libraryRecordingSearchPayload struct {
 
 // captureLibraryRecordingSearchResult is called inside the discovery delivery
 // transaction, after that transaction has verified the current configuration.
-func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence, ticket ProviderRefreshTicket, payload json.RawMessage) error {
-	var kind, state, identity, key string
-	var sourceID uuid.UUID
-	var attempt int
-	var jobID sql.NullInt64
-	var epoch int64
-	var input []byte
-	err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_execution_epoch,provider_source_id,
-		provider_configuration_identity,provider_cache_key,input_snapshot FROM operation WHERE id=? FOR SHARE`,
-		fence.OperationID).Scan(ctx, &kind, &state, &attempt, &jobID, &epoch, &sourceID, &identity, &key, &input)
-	if err != nil {
-		return fmt.Errorf("capture library recording search: read operation: %w", err)
-	}
-	if kind != "provider_recording_search" {
+func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, delivery providerDeliveryObservation, ticket ProviderRefreshTicket, payload json.RawMessage) error {
+	if delivery.kind != "provider_recording_search" {
 		return nil
 	}
+	fence := delivery.fence
 	var dependency bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=?)`, fence.OperationID).Scan(ctx, &dependency); err != nil {
 		return err
@@ -68,19 +57,15 @@ func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, fence P
 	if dependency {
 		return nil
 	}
-	if state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID ||
-		epoch != fence.ExecutionEpoch || sourceID != ticket.ProviderSourceID || identity != ticket.ConfigurationIdentity || key != ticket.CacheKey {
-		return errors.New("capture library recording search: delivery does not own response")
-	}
 	var intent struct {
 		SchemaVersion int    `json:"schema_version"`
 		Query         string `json:"query"`
 		Offset        int    `json:"offset"`
 		Limit         int    `json:"limit"`
 	}
-	if json.Unmarshal(input, &intent) != nil || intent.SchemaVersion != 1 || strings.TrimSpace(intent.Query) == "" ||
+	if json.Unmarshal([]byte(delivery.input), &intent) != nil || intent.SchemaVersion != 1 || strings.TrimSpace(intent.Query) == "" ||
 		intent.Offset < 0 || intent.Limit < 1 || intent.Limit > 100 ||
-		key != fmt.Sprintf("recording-search:%d:%d:%s", intent.Offset, intent.Limit, intent.Query) {
+		ticket.CacheKey != fmt.Sprintf("recording-search:%d:%d:%s", intent.Offset, intent.Limit, intent.Query) {
 		return errors.New("capture library recording search: invalid operation intent")
 	}
 	var result libraryRecordingSearchPayload
@@ -101,7 +86,7 @@ func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, fence P
 	_, err = tx.NewRaw(`INSERT INTO library_recording_search_result
 		(operation_id,provider_id,provider_source_id,configuration_identity,cache_key,payload)
 		VALUES (?,?,?,?,?,?::jsonb) ON CONFLICT (operation_id) DO NOTHING`,
-		fence.OperationID, ticket.ProviderID, sourceID, identity, key, string(minimal)).Exec(ctx)
+		fence.OperationID, ticket.ProviderID, ticket.ProviderSourceID, ticket.ConfigurationIdentity, ticket.CacheKey, string(minimal)).Exec(ctx)
 	return err
 }
 

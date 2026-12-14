@@ -44,7 +44,11 @@ func TestLibraryRecordingSearchResultsBelongToOperations(t *testing.T) {
 	capture := func(index int, title string, epoch int64) error {
 		body := json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[{"id":"00000000-0000-4000-8000-000000000001","title":%q,"length":120000,"artist-credit":[{"name":"Search credit","artist":{"id":"00000000-0000-4000-8000-000000000002","name":"Artist"}}],"extra":"not retained"}],"extra":"not retained"}`, title))
 		return db.RunInTx(ctx, &sql.TxOptions{}, func(ctx context.Context, tx bun.Tx) error {
-			return captureLibraryRecordingSearchResult(ctx, tx, ProviderDeliveryFence{OperationID: ids[index], Attempt: 1, RiverJobID: int64(index + 1), ExecutionEpoch: epoch}, ticket, body)
+			delivery, err := observeProviderDelivery(ctx, tx, ticket, ProviderDeliveryFence{OperationID: ids[index], Attempt: 1, RiverJobID: int64(index + 1), ExecutionEpoch: epoch})
+			if err != nil {
+				return err
+			}
+			return captureLibraryRecordingSearchResult(ctx, tx, delivery, ticket, body)
 		})
 	}
 	for i, title := range []string{"First", "Second"} {

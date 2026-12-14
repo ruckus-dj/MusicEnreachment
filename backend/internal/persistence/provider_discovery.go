@@ -140,22 +140,14 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 				return err
 			}
 		}
+		var delivery providerDeliveryObservation
 		if response.Delivery != nil {
-			fence := response.Delivery
-			if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
-				return fmt.Errorf("apply successful discovery: invalid operation delivery fence")
-			}
-			var operationKind, state, operationIdentity, key string
-			var attempt int
-			var epoch int64
-			var jobID sql.NullInt64
-			var sourceID uuid.UUID
-			if err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_source_id,provider_configuration_identity,provider_cache_key,provider_execution_epoch
-				FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, &operationKind, &state, &attempt, &jobID, &sourceID, &operationIdentity, &key, &epoch); err != nil {
+			var err error
+			delivery, err = observeProviderDelivery(ctx, tx, ticket, *response.Delivery)
+			if err != nil {
 				return fmt.Errorf("apply successful discovery: read operation delivery: %w", err)
 			}
-			if operationKind != kind || state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID ||
-				epoch != fence.ExecutionEpoch || sourceID != ticket.ProviderSourceID || operationIdentity != ticket.ConfigurationIdentity || key != ticket.CacheKey {
+			if delivery.kind != kind {
 				return fmt.Errorf("apply successful discovery: operation delivery is stale")
 			}
 		}
@@ -196,6 +188,11 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		if err := applyProviderGraph(ctx, tx, ticket, response.Graph, accepted); err != nil {
 			return fmt.Errorf("apply successful discovery: save graph: %w", err)
 		}
+		if response.Delivery != nil {
+			if err := delivery.save(ctx, tx, ticket, "discovery", response.Payload); err != nil {
+				return err
+			}
+		}
 		if afterGraph != nil {
 			if err := afterGraph(ctx, tx); err != nil {
 				return err
@@ -216,7 +213,7 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 			if err := repository.captureAutomaticFallbackSearchReceipt(ctx, tx, fence, ticket, response.Payload, response.Revision); err != nil {
 				return fmt.Errorf("apply successful discovery: capture fallback response: %w", err)
 			}
-			if err := captureLibraryRecordingSearchResult(ctx, tx, fence, ticket, response.Payload); err != nil {
+			if err := captureLibraryRecordingSearchResult(ctx, tx, delivery, ticket, response.Payload); err != nil {
 				return fmt.Errorf("apply successful discovery: capture library recording response: %w", err)
 			}
 		}
