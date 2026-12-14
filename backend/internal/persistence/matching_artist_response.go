@@ -498,22 +498,21 @@ func validCanonicalHeaderReceipt(receipt MatchingArtistResponse, sourceID uuid.U
 }
 
 func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence, source ProviderSource, key string, payload []byte, revision *string) error {
-	var rows []struct {
+	type dependency struct {
 		RunID    uuid.UUID      `bun:"parent_run_id"`
 		Kind     string         `bun:"kind"`
 		Existing sql.NullString `bun:"accepted_artist_response"`
 	}
-	if err := tx.NewRaw(`SELECT dependency.parent_run_id,child.kind,dependency.accepted_artist_response::text AS accepted_artist_response `+artistResponseScope+`
+	const readDependencies = `SELECT dependency.parent_run_id,child.kind,dependency.accepted_artist_response::text AS accepted_artist_response ` + artistResponseScope + `
 		AND dependency.request_id=? AND dependency.cache_key=? AND dependency.terminal_outcome IS NULL
 		AND NOT child.mandatory_artist_search
 		AND child.state='running' AND child.attempt=? AND child.river_job_id=? AND child.provider_execution_epoch=?
-		AND run.provider_source_id=? AND run.provider_configuration_identity=?
-		FOR UPDATE OF dependency`, fence.OperationID, key, fence.Attempt, fence.RiverJobID,
-		fence.ExecutionEpoch, source.ID, source.ConfigurationIdentity).Scan(ctx, &rows); err != nil {
-		return fmt.Errorf("lock accepted artist matching dependency: %w", err)
-	}
-	if len(rows) == 0 {
-		return nil
+		AND run.provider_source_id=? AND run.provider_configuration_identity=?`
+	args := []any{fence.OperationID, key, fence.Attempt, fence.RiverJobID,
+		fence.ExecutionEpoch, source.ID, source.ConfigurationIdentity}
+	var rows []dependency
+	if err := tx.NewRaw(readDependencies+` ORDER BY dependency.parent_run_id`, args...).Scan(ctx, &rows); err != nil {
+		return fmt.Errorf("read accepted artist matching dependencies: %w", err)
 	}
 	for _, row := range rows {
 		role := ""
@@ -527,50 +526,17 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 				return errors.New("accepted artist lookup has no canonical role")
 			}
 		}
+		expected := MatchingArtistResponse{Kind: row.Kind, CacheKey: key, Payload: payload, Revision: revision}
 		if row.Existing.Valid {
-			var saved MatchingArtistResponse
-			if json.Unmarshal([]byte(row.Existing.String), &saved) != nil || saved.Kind != row.Kind || saved.CacheKey != key {
-				return errors.New("accepted artist matching response conflicts with saved response")
-			}
-			if saved.Role == "canonical_header" {
-				headerRole, err := canonicalArtistLookupRole(ctx, tx, row.RunID, fence.OperationID, key, true)
-				if err != nil {
-					return err
-				}
-				if headerRole != saved.Role || !validCanonicalHeaderReceipt(saved, source.ID, source.ConfigurationIdentity) {
-					return errors.New("accepted canonical header receipt is invalid")
-				}
-				continue
-			}
-			if saved.Role != "" || !matchingJSONEqual(saved.Payload, payload) || !equalOptionalString(saved.Revision, revision) {
-				return errors.New("accepted artist matching response conflicts with saved response")
-			}
-			if saved.Kind == "provider_release_lookup" {
-				projection := saved.Projection
-				releaseKey := strings.TrimPrefix(key, "release-lookup:")
-				if !validReleaseLookupReuse(key, saved.Payload) || projection == nil ||
-					projection.Source.ID != source.ID || projection.Source.ConfigurationIdentity != source.ConfigurationIdentity ||
-					len(projection.Releases) != 1 || projection.Releases[0].ProviderKey != releaseKey || !projection.Releases[0].Complete ||
-					projection.Responses[key] == nil || !matchingJSONEqual(projection.Responses[key].Payload, saved.Payload) ||
-					!equalOptionalString(projection.Responses[key].Revision, saved.Revision) {
-					return errors.New("accepted artist matching lookup receipt is invalid")
-				}
-			}
-			if saved.Kind == "provider_artist_lookup" {
-				id := strings.TrimPrefix(key, "artist-lookup:")
-				if saved.Canonical == nil || saved.Canonical.SchemaVersion != MatchingCanonicalDependenciesSchemaVersion ||
-					saved.Canonical.Scope.ProviderSourceID != source.ID ||
-					saved.Canonical.Scope.ConfigurationIdentity != source.ConfigurationIdentity ||
-					len(saved.Canonical.Entities) != 1 || saved.Canonical.Entities[0].Kind != "artist" ||
-					saved.Canonical.Entities[0].MBID != id || saved.Canonical.Entities[0].ContentRevision <= 0 ||
-					musicbrainz.ValidateLookupPayload("artist", id, saved.Payload) != nil {
-					return errors.New("accepted artist card receipt is invalid")
-				}
+			if err := validateCapturedMatchingArtistResponse(
+				ctx, tx, row.RunID, fence.OperationID, source, row.Existing.String, expected,
+			); err != nil {
+				return err
 			}
 			continue
 		}
 		// Different runs can register the same operation for different roles.
-		receipt := MatchingArtistResponse{Kind: row.Kind, CacheKey: key, Payload: payload, Revision: revision}
+		receipt := expected
 		if receipt.Kind == "provider_artist_lookup" {
 			id := strings.TrimPrefix(key, "artist-lookup:")
 			parsed, err := uuid.Parse(id)
@@ -640,14 +606,89 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 			return err
 		}
 		result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
-			WHERE parent_run_id=? AND request_id=?
-				AND (accepted_artist_response IS NULL OR accepted_artist_response=?::jsonb)`,
-			string(raw), row.RunID, fence.OperationID, string(raw)).Exec(ctx)
+			WHERE parent_run_id=? AND request_id=? AND cache_key=?
+				AND terminal_outcome IS NULL AND accepted_artist_response IS NULL`,
+			string(raw), row.RunID, fence.OperationID, key).Exec(ctx)
 		if err != nil {
 			return err
 		}
-		if count, err := result.RowsAffected(); err != nil || count != 1 {
+		count, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count captured artist matching dependencies: %w", err)
+		}
+		if count == 1 {
+			continue
+		}
+		if count != 0 {
+			return fmt.Errorf("captured %d artist matching dependencies for one binding", count)
+		}
+		// The guarded write may have waited for a concurrent receipt. Check
+		// the same live binding with a fresh read, without rewriting the winner.
+		var winner dependency
+		err = tx.NewRaw(readDependencies+` AND dependency.parent_run_id=?`,
+			append(args, row.RunID)...).Scan(ctx, &winner)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("accepted artist matching response lost its dependency")
+		}
+		if err != nil {
+			return fmt.Errorf("read winning artist matching dependency: %w", err)
+		}
+		if winner.Kind != row.Kind || !winner.Existing.Valid {
 			return errors.New("accepted artist matching response conflicts with saved response")
+		}
+		// Compare against the delivered response, not the derived receipt:
+		// header receipts omit payload and revision and retain their own version.
+		if err := validateCapturedMatchingArtistResponse(
+			ctx, tx, row.RunID, fence.OperationID, source, winner.Existing.String, expected,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateCapturedMatchingArtistResponse(
+	ctx context.Context, tx bun.Tx, runID, requestID uuid.UUID, source ProviderSource,
+	encoded string, expected MatchingArtistResponse,
+) error {
+	var saved MatchingArtistResponse
+	key := expected.CacheKey
+	if json.Unmarshal([]byte(encoded), &saved) != nil || saved.Kind != expected.Kind || saved.CacheKey != key {
+		return errors.New("accepted artist matching response conflicts with saved response")
+	}
+	if saved.Role == "canonical_header" {
+		headerRole, err := canonicalArtistLookupRole(ctx, tx, runID, requestID, key, true)
+		if err != nil {
+			return err
+		}
+		if headerRole != saved.Role || !validCanonicalHeaderReceipt(saved, source.ID, source.ConfigurationIdentity) {
+			return errors.New("accepted canonical header receipt is invalid")
+		}
+		return nil
+	}
+	if saved.Role != "" || !matchingJSONEqual(saved.Payload, expected.Payload) || !equalOptionalString(saved.Revision, expected.Revision) {
+		return errors.New("accepted artist matching response conflicts with saved response")
+	}
+	if saved.Kind == "provider_release_lookup" {
+		projection := saved.Projection
+		releaseKey := strings.TrimPrefix(key, "release-lookup:")
+		if !validReleaseLookupReuse(key, saved.Payload) || projection == nil ||
+			projection.Source.ID != source.ID || projection.Source.ConfigurationIdentity != source.ConfigurationIdentity ||
+			len(projection.Releases) != 1 || projection.Releases[0].ProviderKey != releaseKey || !projection.Releases[0].Complete ||
+			projection.Responses[key] == nil || !matchingJSONEqual(projection.Responses[key].Payload, saved.Payload) ||
+			!equalOptionalString(projection.Responses[key].Revision, saved.Revision) {
+			return errors.New("accepted artist matching lookup receipt is invalid")
+		}
+	}
+	if saved.Kind == "provider_artist_lookup" {
+		id := strings.TrimPrefix(key, "artist-lookup:")
+		if saved.Canonical == nil || saved.Canonical.SchemaVersion != MatchingCanonicalDependenciesSchemaVersion ||
+			saved.Canonical.Scope.ProviderSourceID != source.ID ||
+			saved.Canonical.Scope.ConfigurationIdentity != source.ConfigurationIdentity ||
+			len(saved.Canonical.Entities) != 1 || saved.Canonical.Entities[0].Kind != "artist" ||
+			saved.Canonical.Entities[0].MBID != id || saved.Canonical.Entities[0].ContentRevision <= 0 ||
+			musicbrainz.ValidateLookupPayload("artist", id, saved.Payload) != nil {
+			return errors.New("accepted artist card receipt is invalid")
 		}
 	}
 	return nil

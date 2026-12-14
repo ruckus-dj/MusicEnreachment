@@ -1,0 +1,125 @@
+//go:build integration
+
+package persistence
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
+)
+
+func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigrated(t)
+	cache := NewProviderCacheRepository(db)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source, provider, op := uuid.New(), uuid.New(), uuid.New()
+	key := ArtistDiscographyKey{ProviderSourceID: source, ConfigurationIdentity: "current", ArtistMBID: uuid.NewString()}
+	cacheKey := "artist-discography:" + key.ArtistMBID
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity','current')`)
+	exec(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider)
+	exec(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
+		VALUES (?,?,'musicbrainz','https://musicbrainz.test','current')`, source, provider)
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,
+		provider_source_id,provider_configuration_identity,provider_cache_key)
+		VALUES (?,'provider_artist_release_browse','running','fetching','{"discography":true}',1,81,3,?,'current',?)`, op, source, cacheKey)
+	exec(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,
+		release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
+		VALUES (?,?,'current',?,0,now(),'[]','[]',1,now())`, source, provider, key.ArtistMBID)
+	register := func() uuid.UUID {
+		t.Helper()
+		parent := uuid.New()
+		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot)
+			VALUES (?,'matching_evaluation_v1','running','waiting_provider','{}')`, parent)
+		exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
+			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
+			VALUES (?,?,?,?,'{"intent":"automatic_artist_acquisition","mode":"automatic"}',1,1,?,'current','test','waiting_provider')`,
+			parent, parent, parent.String(), make([]byte, 32), source)
+		exec(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase)
+			VALUES (?,2,'{"layout_target":{}}',?,'admitted')`, parent, make([]byte, 32))
+		exec(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+			VALUES (?,0,'admitted','{}','{"canonical_mode":"canonical_artist_v1"}','[]')`, parent)
+		exec(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`, parent, op, cacheKey)
+		return parent
+	}
+	parent := register()
+	register()
+	fence := ProviderDeliveryFence{OperationID: op, Attempt: 1, RiverJobID: 81, ExecutionEpoch: 3}
+	snapshot, err := cache.ReadArtistDiscography(ctx, key)
+	if err != nil || snapshot == nil {
+		t.Fatalf("snapshot: %+v %v", snapshot, err)
+	}
+	// Sequence values survive rollback. Reject the second write regardless
+	// of which parent happens to be first in the batch.
+	exec(`CREATE SEQUENCE receipt_writes`)
+	exec(`CREATE FUNCTION count_receipt_writes() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('receipt_writes')=2 THEN RETURN NULL; END IF;
+			RETURN NEW;
+		END $$`)
+	exec(`CREATE TRIGGER count_receipt_writes BEFORE UPDATE OF accepted_artist_response
+		ON matching_provider_dependency FOR EACH ROW EXECUTE FUNCTION count_receipt_writes()`)
+	check := func(wantCount, wantWrites int) {
+		t.Helper()
+		var count, writes, distinct int
+		err := db.NewRaw(`SELECT count(accepted_artist_response),count(DISTINCT accepted_artist_response),
+			(SELECT last_value FROM receipt_writes) FROM matching_provider_dependency WHERE request_id=?`, op).
+			Scan(ctx, &count, &distinct, &writes)
+		if err != nil || count != wantCount || writes != wantWrites || distinct > 1 {
+			t.Fatalf("receipts=%d distinct=%d writes=%d err=%v, want %d receipts and %d writes", count, distinct, writes, err, wantCount, wantWrites)
+		}
+	}
+	if err := cache.CaptureMatchingArtistDiscography(ctx, fence, *snapshot); err == nil {
+		t.Fatal("second rejected receipt did not abort the batch")
+	}
+	check(0, 2)
+	if err := cache.CaptureMatchingArtistDiscography(ctx, fence, *snapshot); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 4)
+	exec(`DELETE FROM provider_artist_discography WHERE provider_source_id=?`, source)
+	register()
+	for range 2 {
+		if err := cache.CaptureMatchingArtistDiscography(ctx, fence, ArtistDiscographySnapshot{Key: key}); err != nil {
+			t.Fatal(err)
+		}
+		check(3, 5)
+	}
+	t.Run("header winner keeps its own version", func(t *testing.T) {
+		request, release := uuid.New(), uuid.NewString()
+		lookup := "release-lookup:" + release
+		exec(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+			VALUES (?,1,'artist_release_headers','{}',jsonb_build_object('canonical_mode','canonical_artist_v1',
+				'lookups',jsonb_build_array(jsonb_build_object('release_id',?::text,'request_id',?::text,'cache_key',?::text))),'[]')`,
+			parent, release, request, lookup)
+		winner := MatchingArtistResponse{Kind: "provider_release_lookup", CacheKey: lookup, Role: "canonical_header",
+			Canonical: &MatchingCanonicalDependencies{
+				SchemaVersion: MatchingCanonicalDependenciesSchemaVersion,
+				Scope:         MatchingCanonicalScope{ProviderSourceID: source, ConfigurationIdentity: "current"},
+				Entities:      []MatchingCanonicalEntityRef{{Kind: "release", MBID: release, ContentRevision: 7}},
+			}}
+		raw, err := json.Marshal(winner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revision := "new"
+		delivered := MatchingArtistResponse{Kind: winner.Kind, CacheKey: lookup, Payload: json.RawMessage(`{"title":"new"}`), Revision: &revision}
+		err = db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return validateCapturedMatchingArtistResponse(ctx, tx, parent, request,
+				ProviderSource{ID: source, ConfigurationIdentity: "current"}, string(raw), delivered)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}

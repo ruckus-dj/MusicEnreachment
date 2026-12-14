@@ -302,3 +302,169 @@ func TestMatchingDiscographyRedeliveryReplaysCapturedReceiptPostgreSQL(t *testin
 		t.Fatalf("receipt changed: %+v %v", saved, err)
 	}
 }
+
+func TestMatchingDiscographyCaptureConcurrentDependencyWinnerPostgreSQL(t *testing.T) {
+	for _, scenario := range []string{"terminal commit", "terminal rollback", "compatible receipt", "incompatible receipt"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			run := prepareAutomaticArtistDeliveryWithSetup(t, json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`), false,
+				func(ctx context.Context, db *bun.DB, fixture *incomingMatchFixture) {
+					identity := uuid.NewString()
+					if _, err := db.NewRaw(`UPDATE provider_source SET configuration_identity=? WHERE id=?`, identity, fixture.source).Exec(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.NewRaw(`UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`, identity).Exec(ctx); err != nil {
+						t.Fatal(err)
+					}
+				})
+			ctx, db := run.ctx, run.db
+			var source struct {
+				ProviderID uuid.UUID `bun:"provider_id"`
+				Identity   string    `bun:"configuration_identity"`
+				Endpoint   string    `bun:"endpoint"`
+			}
+			if err := db.NewRaw(`SELECT provider_id,configuration_identity,endpoint FROM provider_source WHERE id=?`, run.source.source).Scan(ctx, &source); err != nil {
+				t.Fatal(err)
+			}
+			artist := uuid.NewString()
+			key := "artist-discography:" + artist
+			op := &persistence.Operation{
+				ID: uuid.New(), Kind: "provider_artist_release_browse", State: "queued", Stage: "queued",
+				InputSnapshot: json.RawMessage(fmt.Sprintf(`{"schema_version":1,"mbid":%q,"discography":true}`, artist)),
+				Attempt:       1, ProviderSourceID: &run.source.source, ProviderID: &source.ProviderID,
+				ProviderConfigurationIdentity: &source.Identity, ProviderEndpoint: source.Endpoint, ProviderCacheKey: &key,
+			}
+			client := openScanEnqueueRiver(t, db)
+			if err := run.repository.CreateOperationAndEnqueue(ctx, op, client, service.ProviderFetchOperationArgs{OperationID: op.ID, Discography: true}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.NewRaw(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`, run.admission.OriginalRunID, op.ID, key).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *op.RiverJobID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			epoch, claimed, err := run.repository.ClaimProviderOperationDelivery(ctx, op.ID, 1, *op.RiverJobID)
+			if err != nil || !claimed {
+				t.Fatalf("claim: %t %v", claimed, err)
+			}
+			if changed, err := run.repository.TransitionProviderOperationForDelivery(ctx, op.ID, 1, *op.RiverJobID, epoch, func(op *persistence.Operation) error {
+				op.State, op.Stage = "running", "fetching"
+				return nil
+			}); err != nil || !changed {
+				t.Fatalf("start: %t %v", changed, err)
+			}
+			if _, err := db.NewRaw(`INSERT INTO provider_artist_discography
+				(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
+				VALUES (?,?,?,?,0,now(),'[]','[]',1,now())`, run.source.source, source.ProviderID, source.Identity, artist).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			snapshotKey := persistence.ArtistDiscographyKey{ProviderSourceID: run.source.source, ConfigurationIdentity: source.Identity, ArtistMBID: artist}
+			snapshot, err := run.cache.ReadArtistDiscography(ctx, snapshotKey)
+			if err != nil || snapshot == nil {
+				t.Fatalf("read catalog: %v", err)
+			}
+			payload, err := json.Marshal(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := persistence.MatchingArtistResponse{Kind: op.Kind, CacheKey: key, Payload: payload}
+			if scenario == "incompatible receipt" {
+				receipt.Payload = json.RawMessage(`{"incompatible":true}`)
+			}
+			raw, err := json.Marshal(receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var blocker int
+			if err := tx.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &blocker); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(scenario, "terminal") {
+				_, err = tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome='failed',settled_at=now() WHERE request_id=?`, op.ID).Exec(ctx)
+			} else {
+				_, err = tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb WHERE request_id=?`, string(raw), op.ID).Exec(ctx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var winnerCTID string
+			if err := tx.NewRaw(`SELECT ctid::text FROM matching_provider_dependency WHERE request_id=?`, op.ID).Scan(ctx, &winnerCTID); err != nil {
+				t.Fatal(err)
+			}
+			fence := persistence.ProviderDeliveryFence{OperationID: op.ID, Attempt: 1, RiverJobID: *op.RiverJobID, ExecutionEpoch: epoch}
+			captureCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- run.cache.CaptureMatchingArtistDiscography(captureCtx, fence, *snapshot) }()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				var blocked bool
+				err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))
+					AND query LIKE '%UPDATE matching_provider_dependency SET accepted_artist_response%')`, blocker).Scan(ctx, &blocked)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("capture returned before dependency lock: %v", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					var query string
+					_ = db.NewRaw(`SELECT COALESCE((SELECT query FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)) LIMIT 1),'')`, blocker).Scan(ctx, &query)
+					t.Fatalf("capture did not wait for dependency winner; blocked query: %s", query)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if scenario == "terminal rollback" {
+				err = tx.Rollback()
+			} else {
+				err = tx.Commit()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+			wantError := scenario == "terminal commit" || scenario == "incompatible receipt"
+			if (err != nil) != wantError {
+				t.Fatalf("capture error=%v, want error=%t", err, wantError)
+			}
+			var state struct {
+				Terminal *string `bun:"terminal_outcome"`
+				Receipt  []byte  `bun:"accepted_artist_response"`
+				CTID     string  `bun:"tuple_id"`
+			}
+			if err := db.NewRaw(`SELECT terminal_outcome,accepted_artist_response,ctid::text AS tuple_id
+				FROM matching_provider_dependency WHERE request_id=?`, op.ID).Scan(ctx, &state); err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "terminal commit":
+				if state.Terminal == nil || *state.Terminal != "failed" || len(state.Receipt) != 0 {
+					t.Fatalf("terminal winner changed: %+v", state)
+				}
+			case "terminal rollback":
+				if state.Terminal != nil || len(state.Receipt) == 0 {
+					t.Fatalf("rollback prevented capture: %+v", state)
+				}
+				var saved persistence.MatchingArtistResponse
+				if err := json.Unmarshal(state.Receipt, &saved); err != nil || !sameJSON(saved.Payload, payload) {
+					t.Fatalf("captured receipt=%s err=%v", state.Receipt, err)
+				}
+			default:
+				if state.Terminal != nil || !sameJSON(state.Receipt, raw) || state.CTID != winnerCTID {
+					t.Fatalf("receipt winner rewritten or changed: %+v winner ctid=%s", state, winnerCTID)
+				}
+			}
+		})
+	}
+}
