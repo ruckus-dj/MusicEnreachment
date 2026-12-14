@@ -112,7 +112,7 @@ func TestMusicBrainzBindingEligibilityMigrationPopulated(t *testing.T) {
 			if err != nil {
 				t.Fatalf("rollback eligibility: %v", err)
 			}
-			assertMigrationGroup(t, group, []string{musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration}, "rolled back")
+			assertMigrationGroup(t, group, []string{musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration, lookupOutcomeMigration}, "rolled back")
 			assertRetained()
 			if columnExists(t, db, "provider_local_artist", "binding_provider_key") {
 				t.Fatal("binding witness remains after rollback")

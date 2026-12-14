@@ -802,16 +802,11 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		var cachedPayload []byte
 		var cachedRevision sql.NullString
 		if err := tx.NewRaw(`SELECT generation, fetch_order, accepted_generation, accepted_payload_sha256, payload, revision FROM provider_response_cache
-			WHERE provider_source_id = ? AND cache_key = ? FOR UPDATE`, ticket.ProviderSourceID, ticket.CacheKey).Scan(ctx, &currentGeneration, &currentFetchOrder, &acceptedGeneration, &acceptedHash, &cachedPayload, &cachedRevision); err != nil {
+			WHERE provider_source_id = ? AND provider_id=? AND cache_key = ?`, ticket.ProviderSourceID, ticket.ProviderID, ticket.CacheKey).Scan(ctx, &currentGeneration, &currentFetchOrder, &acceptedGeneration, &acceptedHash, &cachedPayload, &cachedRevision); err != nil {
 			return fmt.Errorf("apply successful provider response: read refresh generation: %w", err)
 		}
 		if currentGeneration != ticket.Generation || currentFetchOrder != ticket.FetchOrder {
 			return fmt.Errorf("apply successful provider response: refresh generation is stale")
-		}
-		if providerCode == "musicbrainz" {
-			if err := reconcileMusicBrainzLookupIssueOnSuccess(ctx, tx, ticket, directEntity != nil); err != nil {
-				return err
-			}
 		}
 		wireHash := sha256.Sum256(response.Payload)
 		replayed := acceptedGeneration.Valid && acceptedGeneration.Int64 == ticket.Generation
@@ -827,14 +822,35 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 			}
 		}
 		equal := !replayed && directEntity != nil && !decision.Changed
-		if equal {
-			if len(cachedPayload) == 0 {
-				return fmt.Errorf("apply successful provider response: equal content has no accepted payload")
+		if equal && len(cachedPayload) == 0 {
+			return fmt.Errorf("apply successful provider response: equal content has no accepted payload")
+		}
+		if !replayed {
+			claimErr := claimProviderSuccess(ctx, tx, response, wireHash[:], equal, directEntity != nil)
+			if errors.Is(claimErr, errProviderReservationSettled) {
+				// A concurrent identical delivery may have won after our read.
+				// Reuse its accepted content, never the losing wire payload.
+				err := tx.NewRaw(`SELECT payload,revision FROM provider_response_cache
+					WHERE provider_source_id=? AND provider_id=? AND cache_key=? AND generation=? AND fetch_order=?
+					AND accepted_generation=generation AND accepted_payload_sha256=?`,
+					ticket.ProviderSourceID, ticket.ProviderID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder,
+					wireHash[:]).Scan(ctx, &cachedPayload, &cachedRevision)
+				if errors.Is(err, sql.ErrNoRows) {
+					return claimErr
+				}
+				if err != nil {
+					return fmt.Errorf("read concurrent provider receipt: %w", err)
+				}
+				replayed = true
+			} else if claimErr != nil {
+				return claimErr
 			}
-			if _, err := tx.NewRaw(`UPDATE provider_response_cache SET accepted_generation=?, accepted_payload_sha256=?,
-				accepted_configuration_identity=?
-				WHERE provider_source_id=? AND cache_key=?`, ticket.Generation, wireHash[:], ticket.ConfigurationIdentity, ticket.ProviderSourceID, ticket.CacheKey).Exec(ctx); err != nil {
-				return fmt.Errorf("apply successful provider response: save accepted ticket: %w", err)
+			// A separate statement sees any issue committed before our cache
+			// claim. Replaying a receipt must not clear a later observation.
+			if !replayed && providerCode == "musicbrainz" {
+				if err := reconcileMusicBrainzLookupIssueOnSuccess(ctx, tx, ticket, directEntity != nil); err != nil {
+					return err
+				}
 			}
 		}
 		if replayed || equal {
@@ -843,15 +859,6 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		}
 		acceptedPayload = append([]byte(nil), response.Payload...)
 		if !replayed && !equal {
-			var acceptedConfiguration any
-			if directEntity != nil {
-				acceptedConfiguration = ticket.ConfigurationIdentity
-			}
-			if _, err := tx.NewRaw(`UPDATE provider_response_cache SET payload = ?::jsonb, fetched_at = ?, revision = NULLIF(?, ''),
-				accepted_generation = ?, accepted_payload_sha256 = ?, accepted_configuration_identity = ?
-				WHERE provider_source_id = ? AND cache_key = ? AND generation = ? AND fetch_order = ?`, string(response.Payload), response.FetchedAt, response.Revision, ticket.Generation, wireHash[:], acceptedConfiguration, ticket.ProviderSourceID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
-				return fmt.Errorf("apply successful provider response: save response: %w", err)
-			}
 			if directEntity == nil && strings.HasPrefix(ticket.CacheKey, "release-lookup:") {
 				artworkKey := "release-url-lookup-v1:" + strings.TrimPrefix(ticket.CacheKey, "release-lookup:")
 				if _, err := tx.NewRaw(`DELETE FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
@@ -1041,6 +1048,42 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		slog.DebugContext(ctx, "musicbrainz direct write completed", "kind", kind, "mbid", mbid, "transaction_duration_ms", time.Since(started).Milliseconds())
 	}
 	return acceptedPayload, nil
+}
+
+var errProviderReservationSettled = errors.New("apply successful provider response: reservation is stale or already settled")
+
+// Equal content consumes the new generation and wire digest, but keeps the
+// original payload, revision and fetch time. A lookup issue and a successful
+// response compete on this same reservation even after a merge removes the issue.
+func claimProviderSuccess(ctx context.Context, tx bun.Tx, response ProviderSuccessfulResponse, digest []byte, equal, canonical bool) error {
+	ticket := response.Ticket
+	var configuration any
+	if canonical {
+		configuration = ticket.ConfigurationIdentity
+	}
+	query := `UPDATE provider_response_cache SET accepted_generation=generation,
+		accepted_payload_sha256=?, accepted_configuration_identity=?`
+	args := []any{digest, configuration}
+	if !equal {
+		query += `,payload=?::jsonb,fetched_at=?,revision=NULLIF(?,'')`
+		args = append(args, string(response.Payload), response.FetchedAt, response.Revision)
+	}
+	query += ` WHERE provider_source_id=? AND provider_id=? AND cache_key=? AND generation=? AND fetch_order=?
+		AND (accepted_generation IS NULL OR accepted_generation<generation)
+		AND (lookup_issue_generation IS NULL OR lookup_issue_generation<generation)`
+	args = append(args, ticket.ProviderSourceID, ticket.ProviderID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder)
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("apply successful provider response: save response: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("apply successful provider response: count accepted response: %w", err)
+	}
+	if n != 1 {
+		return errProviderReservationSettled
+	}
+	return nil
 }
 
 // The companion represents effective source relations, not the most recent

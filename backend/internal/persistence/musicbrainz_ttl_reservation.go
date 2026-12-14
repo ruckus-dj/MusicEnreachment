@@ -22,15 +22,29 @@ const (
 	MusicBrainzReserveRematchCandidate
 )
 
-// ReserveMusicBrainzCardIfNeeded checks current evidence and reserves its
-// generation under the same entity lock used by response acceptance. The
-// transaction is committed before the caller sends any network request.
+// ReserveMusicBrainzCardIfNeeded checks current evidence and reserves a
+// generation only if the graph and evidence used in the decision still hold.
+// The transaction commits before the caller sends any network request.
 func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string, mode MusicBrainzReservationMode) (ProviderRefreshTicket, bool, error) {
-	var ticket ProviderRefreshTicket
 	if sourceID == uuid.Nil || identity == "" || !validCanonicalKey(MatchingCanonicalKey{Kind: kind, MBID: mbid}) ||
 		mode < MusicBrainzReserveTTL || mode > MusicBrainzReserveRematchCandidate || (mode == MusicBrainzReserveInitialRelease && kind != "release") {
-		return ticket, false, errors.New("invalid MusicBrainz conditional reservation")
+		return ProviderRefreshTicket{}, false, errors.New("invalid MusicBrainz conditional reservation")
 	}
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		ticket, fresh, err := repository.tryReserveMusicBrainzCard(ctx, sourceID, identity, kind, mbid, mode)
+		if err == nil {
+			return ticket, fresh, nil
+		}
+		if attempt == maxAttempts || ctx.Err() != nil ||
+			(!errors.Is(err, errMusicBrainzMergeStale) && !isMatchingWriteContention(err)) {
+			return ProviderRefreshTicket{}, false, err
+		}
+	}
+}
+
+func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string, mode MusicBrainzReservationMode) (ProviderRefreshTicket, bool, error) {
+	var ticket ProviderRefreshTicket
 	var fresh bool
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
@@ -52,8 +66,21 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 		if source.ConfigurationIdentity != identity || code != "musicbrainz" {
 			return errors.New("reserve MusicBrainz card: source changed")
 		}
-		if err := lockMusicBrainzGraphKeys(ctx, tx, source.ProviderID, true, musicBrainzGraphKey(kind, mbid)); err != nil {
+		graph := musicBrainzGraphCapture{providerID: source.ProviderID}
+		evidence := musicBrainzGraphCapture{sourceID: source.ID}
+		if err := graph.observe(ctx, tx, kind, mbid); err != nil {
 			return err
+		}
+		if err := evidence.observe(ctx, tx, kind, mbid); err != nil {
+			return err
+		}
+		var releaseBindings []catalogEdgeObservation
+		if mode == MusicBrainzReserveTTL && kind == "release" {
+			var err error
+			releaseBindings, err = observeMusicBrainzTTLReleaseEndpoints(ctx, tx, &graph, sourceID, identity, mbid)
+			if err != nil {
+				return err
+			}
 		}
 		hours := appsettings.DefaultMusicBrainzMetadataTTLHours
 		if mode != MusicBrainzReserveInitialRelease {
@@ -138,7 +165,7 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 			}
 		}
 		if fresh {
-			return nil
+			return validateFreshMusicBrainzReservation(ctx, tx, graph, evidence, releaseBindings, kind, mbid)
 		}
 		cacheKey := kind + "-lookup:" + mbid
 		var generation, fetchOrder int64
@@ -149,8 +176,88 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 			RETURNING generation,fetch_order`, sourceID, source.ProviderID, cacheKey).Scan(ctx, &generation, &fetchOrder); err != nil {
 			return fmt.Errorf("reserve MusicBrainz card: reserve generation: %w", err)
 		}
+		// Take the cache row before advancing revisions, like response acceptance.
+		// A stale decision rolls back the generation rather than publishing a ticket.
+		if err := advanceCatalogEdgeRevisions(ctx, tx, releaseBindings); err != nil {
+			return err
+		}
+		if err := graph.advance(ctx, tx); err != nil {
+			return err
+		}
+		if err := evidence.advance(ctx, tx); err != nil {
+			return err
+		}
 		ticket = ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: source.ProviderID, CacheKey: cacheKey, Generation: generation, FetchOrder: fetchOrder, ConfigurationIdentity: identity}
 		return nil
 	})
 	return ticket, fresh, err
+}
+
+// The target's evidence revision protects the inbound pending bucket, but a
+// manual release retirement can change whether an old endpoint counts without
+// changing the issue. A live rebind can also undo retirement without deleting
+// the receipt. Capture both the logical release and its live binding revision.
+func observeMusicBrainzTTLReleaseEndpoints(ctx context.Context, tx bun.Tx, graph *musicBrainzGraphCapture, sourceID uuid.UUID, identity, mbid string) ([]catalogEdgeObservation, error) {
+	keys := []string{mbid}
+	var oldKeys []string
+	if err := tx.NewRaw(`SELECT mbid::text FROM musicbrainz_lookup_issue
+		WHERE provider_source_id=? AND configuration_identity=? AND entity_kind='release'
+		AND status='replacement_pending' AND replacement_mbid=?::uuid`,
+		sourceID, identity, mbid).Scan(ctx, &oldKeys); err != nil {
+		return nil, fmt.Errorf("observe MusicBrainz pending release endpoints: %w", err)
+	}
+	if err := graph.observe(ctx, tx, "release", oldKeys...); err != nil {
+		return nil, err
+	}
+	keys = append(keys, oldKeys...)
+	var bindings []catalogEdgeObservation
+	if err := tx.NewRaw(`SELECT DISTINCT r.scope,r.owner_id,r.revision FROM musicbrainz_manual_release_receipt retired
+		JOIN provider_release p ON p.provider_id=retired.provider_id AND p.provider_key=retired.retired_mbid::text
+		JOIN catalog_edge_revision r ON r.scope='provider_release' AND r.owner_id=p.id
+		WHERE retired.provider_id=? AND retired.retired_mbid IN (?)`,
+		graph.providerID, bun.List(keys)).Scan(ctx, &bindings); err != nil {
+		return nil, fmt.Errorf("observe MusicBrainz release binding revisions: %w", err)
+	}
+	return bindings, nil
+}
+
+// Read all current revisions in one statement. Matching revisions mean the
+// earlier reads agree with this snapshot, including keys still absent; unlike
+// the reservation path this doesn't take revision write locks or create rows.
+func validateFreshMusicBrainzReservation(ctx context.Context, tx bun.Tx, graph, evidence musicBrainzGraphCapture, bindings []catalogEdgeObservation, kind, mbid string) error {
+	keys := make([]string, 0, len(graph.observed))
+	revisions := make([]int64, 0, len(graph.observed))
+	for key, revision := range graph.observed {
+		keys = append(keys, key.key)
+		revisions = append(revisions, revision)
+	}
+	query := `SELECT NOT EXISTS (
+		SELECT 1 FROM unnest(ARRAY[?]::text[],ARRAY[?]::bigint[]) AS e(provider_key,revision)
+		LEFT JOIN musicbrainz_graph_revision r ON r.provider_id=? AND r.entity_kind=? AND r.provider_key=e.provider_key
+		WHERE COALESCE(r.revision,0)<>e.revision
+	) AND COALESCE((SELECT revision FROM musicbrainz_evidence_revision
+		WHERE provider_source_id=? AND entity_kind=? AND provider_key=?),0)=?`
+	args := []any{bun.List(keys), bun.List(revisions), graph.providerID, kind, evidence.sourceID, kind, mbid,
+		evidence.observed[graphIdentity{kind, mbid}]}
+	if len(bindings) != 0 {
+		ids := make([]uuid.UUID, 0, len(bindings))
+		versions := make([]int64, 0, len(bindings))
+		for _, binding := range bindings {
+			ids = append(ids, binding.OwnerID)
+			versions = append(versions, binding.Revision)
+		}
+		query += ` AND NOT EXISTS (
+			SELECT 1 FROM unnest(ARRAY[?]::uuid[],ARRAY[?]::bigint[]) AS e(owner_id,revision)
+			LEFT JOIN catalog_edge_revision r ON r.scope='provider_release' AND r.owner_id=e.owner_id
+			WHERE r.revision IS DISTINCT FROM e.revision)`
+		args = append(args, bun.List(ids), bun.List(versions))
+	}
+	var valid bool
+	if err := tx.NewRaw(query, args...).Scan(ctx, &valid); err != nil {
+		return fmt.Errorf("validate fresh MusicBrainz reservation: %w", err)
+	}
+	if !valid {
+		return fmt.Errorf("validate fresh MusicBrainz reservation: %w", errMusicBrainzMergeStale)
+	}
+	return nil
 }

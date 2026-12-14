@@ -122,21 +122,15 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, false, musicBrainzGraphKey(kind, mbid)); err != nil {
 		return fmt.Errorf("record MusicBrainz lookup issue: lock lookup identity: %w", err)
 	}
-	var generation, order int64
-	var accepted sql.NullInt64
-	if err := tx.NewRaw(`SELECT generation,fetch_order,accepted_generation FROM provider_response_cache WHERE provider_source_id=? AND provider_id=? AND cache_key=? FOR UPDATE`, ticket.ProviderSourceID, ticket.ProviderID, ticket.CacheKey).Scan(ctx, &generation, &order, &accepted); err != nil {
-		return fmt.Errorf("record MusicBrainz lookup issue: read reservation: %w", err)
-	}
-	if generation != ticket.Generation || order != ticket.FetchOrder || (accepted.Valid && accepted.Int64 >= ticket.Generation) {
-		return fmt.Errorf("record MusicBrainz lookup issue: reservation is stale or already accepted")
-	}
+	graph := musicBrainzGraphCapture{providerID: providerID}
 	var conflictReason, classifiedOrder any
 	if issue.Status == MusicBrainzLookupReplacementPending {
+		if err := graph.observe(ctx, tx, kind, mbid); err != nil {
+			return err
+		}
 		var terminal, original string
-		// A merge of the terminal may flatten this inbound alias without
-		// taking its old MBID lock. Freeze the existing edge as well.
 		err := tx.NewRaw(`SELECT target_mbid::text,issue_target_mbid::text
-			FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid=? FOR SHARE`,
+			FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid=?`,
 			ticket.ProviderID, kind, mbid).Scan(ctx, &terminal, &original)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("record MusicBrainz lookup issue: read accepted alias: %w", err)
@@ -151,10 +145,14 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 			}
 		}
 	}
+	claimed, err := claimMusicBrainzLookupIssue(ctx, tx, ticket, issue)
+	if err != nil || !claimed {
+		return err
+	}
 	result, err := tx.NewRaw(`INSERT INTO musicbrainz_lookup_issue (provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order,merge_conflict_reason,merge_conflict_fetch_order)
    VALUES (?,?,?,?,?,NULLIF(?, '')::uuid,?,?,?,?,?)
    ON CONFLICT (provider_source_id,configuration_identity,entity_kind,mbid) DO UPDATE SET status=EXCLUDED.status,replacement_mbid=EXCLUDED.replacement_mbid,observed_at=EXCLUDED.observed_at,generation=EXCLUDED.generation,fetch_order=EXCLUDED.fetch_order,merge_conflict_reason=EXCLUDED.merge_conflict_reason,merge_conflict_fetch_order=EXCLUDED.merge_conflict_fetch_order
-   WHERE musicbrainz_lookup_issue.fetch_order < EXCLUDED.fetch_order OR (musicbrainz_lookup_issue.fetch_order = EXCLUDED.fetch_order AND musicbrainz_lookup_issue.status = EXCLUDED.status AND musicbrainz_lookup_issue.replacement_mbid IS NOT DISTINCT FROM EXCLUDED.replacement_mbid)`, ticket.ProviderSourceID, ticket.ConfigurationIdentity, kind, mbid, issue.Status, issue.ReplacementMBID, issue.ObservedAt, ticket.Generation, ticket.FetchOrder, conflictReason, classifiedOrder).Exec(ctx)
+   WHERE musicbrainz_lookup_issue.fetch_order < EXCLUDED.fetch_order`, ticket.ProviderSourceID, ticket.ConfigurationIdentity, kind, mbid, issue.Status, issue.ReplacementMBID, issue.ObservedAt, ticket.Generation, ticket.FetchOrder, conflictReason, classifiedOrder).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("record MusicBrainz lookup issue: save observation: %w", err)
 	}
@@ -165,7 +163,44 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	if n != 1 {
 		return fmt.Errorf("record MusicBrainz lookup issue: conflicting or stale observation")
 	}
+	if err := graph.advance(ctx, tx); err != nil {
+		return err
+	}
 	return notifyMusicBrainzLookupIssueChange(ctx, tx, ticket.ProviderID, kind, mbid)
+}
+
+// Keep the first outcome on the reservation, not just on the issue: an
+// accepted merge removes the issue and must not let a replay recreate it.
+func claimMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, issue MusicBrainzLookupIssue) (bool, error) {
+	result, err := tx.ExecContext(ctx, `UPDATE provider_response_cache
+		SET lookup_issue_generation=generation,lookup_issue_status=?,lookup_issue_replacement=NULLIF(?,'')::uuid
+		WHERE provider_source_id=? AND provider_id=? AND cache_key=? AND generation=? AND fetch_order=?
+		AND (accepted_generation IS NULL OR accepted_generation<generation)
+		AND (lookup_issue_generation IS NULL OR lookup_issue_generation<generation)`,
+		issue.Status, issue.ReplacementMBID, ticket.ProviderSourceID, ticket.ProviderID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder)
+	if err != nil {
+		return false, fmt.Errorf("claim lookup issue outcome: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("count claimed lookup outcomes: %w", err)
+	}
+	if n == 1 {
+		return true, nil
+	}
+	var replay bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_response_cache
+		WHERE provider_source_id=? AND provider_id=? AND cache_key=? AND generation=? AND fetch_order=?
+		AND lookup_issue_generation=generation AND lookup_issue_status=?
+		AND lookup_issue_replacement IS NOT DISTINCT FROM NULLIF(?,'')::uuid)`,
+		ticket.ProviderSourceID, ticket.ProviderID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder,
+		issue.Status, issue.ReplacementMBID).Scan(ctx, &replay); err != nil {
+		return false, fmt.Errorf("check lookup issue replay: %w", err)
+	}
+	if !replay {
+		return false, errors.New("record MusicBrainz lookup issue: stale reservation or conflicting outcome")
+	}
+	return false, nil
 }
 
 func notifyMusicBrainzLookupIssueChange(ctx context.Context, tx bun.Tx, providerID uuid.UUID, kind, mbid string) error {

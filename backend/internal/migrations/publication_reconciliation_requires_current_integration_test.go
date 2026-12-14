@@ -116,7 +116,7 @@ func TestPublicationReconciliationRequiresCurrentMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rollback after settlement: %v", err)
 	}
-	assertMigrationGroup(t, group, []string{publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration}, "rolled back")
+	assertMigrationGroup(t, group, []string{publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration, lookupOutcomeMigration}, "rolled back")
 	if columnExists(t, db, "publication_reconciliation_request", "requires_current") {
 		t.Fatal("requires_current remains after rollback")
 	}
