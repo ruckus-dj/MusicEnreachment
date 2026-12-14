@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"reflect"
 	"slices"
@@ -87,7 +88,9 @@ func TestMatchingRecheckNoOpProofCurrentAndProjection(t *testing.T) {
 	}}}
 	destinations := map[uuid.UUID]uuid.UUID{member: fixture.position}
 	plan := MatchingRecheckPublicationPlan{NoOps: []MatchingRecheckNoOpProof{proof}}
-	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	// No-op validation needs neither row locks nor a write to the publication
+	// slot. PostgreSQL rejects both in this read-only transaction.
+	if err := f.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		return validateMatchingRecheckPublicationPlanTx(ctx, tx, incumbent, destinations, f.guard.Epoch, plan)
 	}); err != nil {
 		t.Fatalf("same-position plan rejected unchanged no-op: %v", err)

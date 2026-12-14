@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -124,6 +126,13 @@ func (repository *SetupManagerRepository) ReadPublicationAssetPreparation(ctx co
 }
 
 func readPublicationAssetPreparation(ctx context.Context, tx bun.Tx, operationID uuid.UUID, jobID int64, riverAttempt int) (*PublicationAssetPreparation, error) {
+	var expectedAttemptedAt *time.Time
+	if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
+		if !stamp.Valid() || stamp.JobID != jobID || stamp.Attempt != riverAttempt {
+			return nil, errors.New("publication asset execution stamp does not match the delivery")
+		}
+		expectedAttemptedAt = &stamp.AttemptedAt
+	}
 	attempt := new(TrackPublicationAttempt)
 	if err := tx.NewSelect().Model(attempt).Where("operation_id=?", operationID).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -147,14 +156,16 @@ func readPublicationAssetPreparation(ctx context.Context, tx bun.Tx, operationID
 	}
 	var kind, queue, state string
 	var attemptNumber int
-	if err := tx.NewRaw(`SELECT kind,queue,state,attempt FROM river_job WHERE id=? AND args->>'operation_id'=?`, jobID, operationID.String()).
-		Scan(ctx, &kind, &queue, &state, &attemptNumber); err != nil {
+	var attemptedAt *time.Time
+	if err := tx.NewRaw(`SELECT kind,queue,state,attempt,attempted_at FROM river_job WHERE id=? AND args=jsonb_build_object('operation_id',?::text)`, jobID, operationID.String()).
+		Scan(ctx, &kind, &queue, &state, &attemptNumber, &attemptedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("read publication asset preparation: read River job: %w", err)
 	}
-	if kind != (publication.AssetsArgs{}).Kind() || queue != publication.AssetsQueue || state != "running" || attemptNumber != riverAttempt {
+	if kind != (publication.AssetsArgs{}).Kind() || queue != publication.AssetsQueue || state != "running" || attemptNumber != riverAttempt ||
+		!samePublicationExecutionTime(attemptedAt, expectedAttemptedAt) {
 		return nil, nil
 	}
 	input, err := DecodePublicationInputs(attempt.FrozenInputs)
@@ -169,7 +180,7 @@ func readPublicationAssetPreparation(ctx context.Context, tx bun.Tx, operationID
 		Input: input, Current: current,
 		Guard: PublicationDeliveryGuard{
 			OperationID: operationID, ApplicationAttempt: operation.Attempt,
-			RiverJobID: jobID, RiverAttempt: riverAttempt,
+			RiverJobID: jobID, RiverAttempt: riverAttempt, RiverAttemptedAt: expectedAttemptedAt,
 			Epoch: attempt.Epoch, CandidateGeneration: attempt.CandidateGeneration,
 			ExpectedPositionID: attempt.PositionID,
 		},
@@ -290,60 +301,18 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		return false, fmt.Errorf("commit publication asset preparation: %w", err)
 	}
 	changed := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		// Lock order: output gate, epoch, position, attempt, operation,
-		// River job, execution claim. The asset phase never owns a claim.
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("commit publication asset preparation: acquire output admission: %w", err)
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		snapshot, err := readPublicationHandoffAttempt(ctx, tx, guard)
+		if err != nil {
+			return err
 		}
-		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("commit publication asset preparation: lock epoch: %w", err)
-		}
-		if epoch != guard.Epoch {
+		attempt := &snapshot.TrackPublicationAttempt
+		if attempt.Phase != "queued" || attempt.PreparedLyrics != nil {
 			return nil
 		}
-		var position uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? FOR UPDATE`, guard.ExpectedPositionID).Scan(ctx, &position); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("commit publication asset preparation: lock position: %w", err)
-		}
-		attempt := new(TrackPublicationAttempt)
-		if err := tx.NewSelect().Model(attempt).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("commit publication asset preparation: lock attempt: %w", err)
-		}
-		operation := new(Operation)
-		if err := tx.NewSelect().Model(operation).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("commit publication asset preparation: lock operation: %w", err)
-		}
-		var riverKind, riverQueue, riverState string
-		var riverAttempt int
-		if err := tx.NewRaw(`SELECT kind,queue,state,attempt FROM river_job WHERE id=? AND args->>'operation_id'=? FOR UPDATE`, guard.RiverJobID, guard.OperationID.String()).
-			Scan(ctx, &riverKind, &riverQueue, &riverState, &riverAttempt); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("commit publication asset preparation: lock River job: %w", err)
-		}
-		if operation.Kind != "publish_track_v1" || operation.State != "queued" || operation.Attempt != guard.ApplicationAttempt ||
-			operation.RiverJobID == nil || *operation.RiverJobID != guard.RiverJobID ||
-			attempt.PositionID != guard.ExpectedPositionID || attempt.Epoch != guard.Epoch ||
-			attempt.CandidateGeneration != guard.CandidateGeneration || attempt.Phase != "queued" ||
-			attempt.PreparedLyrics != nil ||
-			riverKind != (publication.AssetsArgs{}).Kind() || riverQueue != publication.AssetsQueue ||
-			riverState != "running" || riverAttempt != guard.RiverAttempt {
-			return nil
+		operation, err := readPublicationAssetHandoffRoute(ctx, tx, guard)
+		if err != nil {
+			return err
 		}
 		var claimed bool
 		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_execution_claim WHERE operation_id=?)`, guard.OperationID).
@@ -377,22 +346,35 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 
 		// Validate source ownership before inserting any successor delivery. A
 		// stale or inconsistent hold must not leave an orphan track job dirty.
-		hold := new(PublicationSourceHold)
-		holdErr := tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx)
-		if holdErr != nil && !errors.Is(holdErr, sql.ErrNoRows) {
-			return fmt.Errorf("commit publication asset preparation: lock source hold: %w", holdErr)
+		hold, err := readPublicationHandoffHold(ctx, tx, guard)
+		if err != nil {
+			return err
 		}
 		switch {
-		case input.Audio != nil && errors.Is(holdErr, sql.ErrNoRows):
+		case input.Audio == nil && hold != nil:
 			return ErrPublicationAssetPreparationConflict
-		case input.Audio == nil && holdErr == nil:
-			return ErrPublicationAssetPreparationConflict
-		case holdErr == nil && (hold.ApplicationAttempt != guard.ApplicationAttempt || hold.RiverJobID != guard.RiverJobID || hold.Epoch != attempt.Epoch):
-			return ErrPublicationAssetPreparationConflict
-		case holdErr == nil && input.Audio != nil && !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio):
+		case input.Audio != nil && (!publicationHandoffHoldOwned(hold, guard) || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio)):
 			return ErrPublicationAssetPreparationConflict
 		}
 
+		initialAuthority, err := json.Marshal(current.InitialLyrics)
+		if err != nil {
+			return fmt.Errorf("commit publication asset preparation: encode initial lyrics authority: %w", err)
+		}
+		// Transfer only the derived lyrics authority used by the receipt. The
+		// confirmed source, namespace and other command inputs stay unchanged.
+		if err := updatePublicationHandoffAttempt(ctx, tx, guard, snapshot, `prepared_lyrics=?::jsonb,
+			frozen_inputs=CASE WHEN ? THEN jsonb_set(frozen_inputs,'{initial_lyrics}',?::jsonb) ELSE frozen_inputs END`,
+			string(encoded), current.InitialLyrics != nil, string(initialAuthority)); err != nil {
+			return err
+		}
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_execution_claim WHERE operation_id=?)`, guard.OperationID).
+			Scan(ctx, &claimed); err != nil {
+			return err
+		}
+		if claimed {
+			return ErrPublicationAssetPreparationConflict
+		}
 		trackQueue, err := publicationTrackQueue(ctx, tx, guard.OperationID, attempt, input, false)
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: resolve install queue: %w", err)
@@ -404,45 +386,28 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		if result == nil || result.Job == nil || result.Job.ID <= 0 {
 			return errors.New("commit publication asset preparation: insert River job returned no job")
 		}
-		if holdErr == nil {
-			if _, err := tx.NewRaw(releasePublicationHoldSQL, guard.OperationID).Exec(ctx); err != nil {
-				return fmt.Errorf("commit publication asset preparation: release source hold identity: %w", err)
-			}
+		if err := deletePublicationHandoffHold(ctx, tx, hold); err != nil {
+			return err
 		}
-		updated, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET river_job_id=?, updated_at=now()
-			WHERE id=? AND kind='publish_track_v1' AND state='queued' AND attempt=? AND river_job_id=?`),
-			result.Job.ID, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		if err := routePublicationAssetHandoff(ctx, tx, guard, operation, result.Job.ID, hold); err != nil {
+			return err
+		}
+		if err := writePublicationAssetHandoffExecution(ctx, tx, guard); err != nil {
+			return err
+		}
+		latest, err := readPublicationAssetCurrentInput(ctx, tx, attempt, input)
 		if err != nil {
-			return fmt.Errorf("commit publication asset preparation: update operation: %w", err)
+			return err
 		}
-		if affected, err := updated.RowsAffected(); err != nil || affected != 1 {
-			return fmt.Errorf("commit publication asset preparation: update operation: rows=%d err=%v", affected, err)
-		}
-		initialAuthority, err := json.Marshal(current.InitialLyrics)
-		if err != nil {
-			return fmt.Errorf("commit publication asset preparation: encode initial lyrics authority: %w", err)
-		}
-		// Transfer only the derived lyrics authority used by the receipt. The
-		// confirmed source, namespace and other command inputs stay unchanged.
-		frozen, err := tx.NewRaw(`UPDATE track_publication_attempt SET prepared_lyrics=?::jsonb,
-			frozen_inputs=CASE WHEN ? THEN jsonb_set(frozen_inputs,'{initial_lyrics}',?::jsonb) ELSE frozen_inputs END
-			WHERE operation_id=? AND prepared_lyrics IS NULL AND `+publicationAttemptWithoutInstall,
-			string(encoded), current.InitialLyrics != nil, string(initialAuthority), guard.OperationID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("commit publication asset preparation: freeze lyrics receipt: %w", err)
-		}
-		if affected, err := frozen.RowsAffected(); err != nil || affected != 1 {
-			return fmt.Errorf("commit publication asset preparation: freeze lyrics receipt: rows=%d err=%v", affected, err)
-		}
-		if holdErr == nil {
-			hold.RiverJobID = result.Job.ID
-			if _, err := tx.NewInsert().Model(hold).Exec(ctx); err != nil {
-				return fmt.Errorf("commit publication asset preparation: transfer source hold identity: %w", err)
-			}
+		if !reflect.DeepEqual(current, latest) {
+			return ErrPublicationAssetInputsChanged
 		}
 		changed = true
 		return nil
 	})
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errPublicationHandoffSuperseded) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -451,7 +416,8 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 
 func validatePublicationAssetGuard(guard PublicationDeliveryGuard) error {
 	if guard.OperationID == uuid.Nil || guard.ApplicationAttempt <= 0 || guard.RiverJobID <= 0 || guard.RiverAttempt <= 0 ||
-		guard.Epoch == uuid.Nil || guard.CandidateGeneration == uuid.Nil || guard.ExpectedPositionID == uuid.Nil {
+		guard.Epoch == uuid.Nil || guard.CandidateGeneration == uuid.Nil || guard.ExpectedPositionID == uuid.Nil ||
+		guard.RiverAttemptedAt != nil && guard.RiverAttemptedAt.IsZero() {
 		return errInvalidPublicationDeliveryGuard
 	}
 	return nil

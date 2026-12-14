@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
@@ -18,8 +20,9 @@ func TestPublicationAssetPreparationCommitPostgreSQL(t *testing.T) {
 	ctx := context.Background()
 	f := newPublicationExecutionFixture(t)
 	pubSourceProtectionHoldWithFixture(t, f)
-	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET kind=?,queue=?,state='running',attempt=1,args=jsonb_build_object('operation_id',?::text) WHERE id=?`,
-		(publication.AssetsArgs{}).Kind(), publication.AssetsQueue, f.guard.OperationID, f.guard.RiverJobID); err != nil {
+	firstStart := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET kind=?,queue=?,state='running',attempt=1,attempted_at=?,args=jsonb_build_object('operation_id',?::text) WHERE id=?`,
+		(publication.AssetsArgs{}).Kind(), publication.AssetsQueue, firstStart, f.guard.OperationID, f.guard.RiverJobID); err != nil {
 		t.Fatal(err)
 	}
 	var hold PublicationSourceHold
@@ -54,7 +57,9 @@ func TestPublicationAssetPreparationCommitPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	repository := NewSetupManagerRepository(f.db)
-	capture, err := repository.ReadPublicationAssetPreparation(ctx, f.guard.OperationID, f.guard.RiverJobID, 1)
+	firstStamp := deliverydiagnostic.ExecutionStamp{JobID: f.guard.RiverJobID, Attempt: 1, AttemptedAt: firstStart}
+	firstCtx := deliverydiagnostic.WithExecutionStamp(ctx, firstStamp)
+	capture, err := repository.ReadPublicationAssetPreparation(firstCtx, f.guard.OperationID, f.guard.RiverJobID, 1)
 	if err != nil || capture == nil {
 		t.Fatalf("read publication asset preparation = %+v, %v", capture, err)
 	}
@@ -69,10 +74,42 @@ func TestPublicationAssetPreparationCommitPostgreSQL(t *testing.T) {
 	prepared := PublicationPreparedLyrics{
 		Source: "lrclib", Lyrics: lyrics, SHA256: hex.EncodeToString(digest[:]),
 	}
+	// River can snooze a job and pick it up again at the same integer attempt.
+	// The old callback must not read the new execution or hand off its result.
+	secondStamp := firstStamp
+	secondStamp.AttemptedAt = firstStart.Add(time.Second)
+	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET attempted_at=? WHERE id=?`, secondStamp.AttemptedAt, f.guard.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	if stale, err := repository.ReadPublicationAssetPreparation(firstCtx, f.guard.OperationID, f.guard.RiverJobID, 1); err != nil || stale != nil {
+		t.Fatalf("read equal-attempt stale asset execution = %+v, %v; want nil, nil", stale, err)
+	}
 	inserter := new(publicationAdmissionInserter)
-	changed, err := repository.CommitPublicationAssetPreparation(ctx, inserter, capture.Guard, capture.Current, prepared)
+	if changed, err := repository.CommitPublicationAssetPreparation(firstCtx, inserter, capture.Guard, capture.Current, prepared); err != nil || changed || inserter.args != nil {
+		t.Fatalf("commit equal-attempt stale asset execution = %t, %v; inserted args = %+v", changed, err, inserter.args)
+	}
+	secondCtx := deliverydiagnostic.WithExecutionStamp(ctx, secondStamp)
+	capture, err = repository.ReadPublicationAssetPreparation(secondCtx, f.guard.OperationID, f.guard.RiverJobID, 1)
+	if err != nil || capture == nil {
+		t.Fatalf("read replacement asset execution = %+v, %v", capture, err)
+	}
+	// A position reader/author must not block this delivery-specific handoff.
+	positionTx, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = positionTx.Rollback() }()
+	if _, err := positionTx.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR NO KEY UPDATE`, f.guard.ExpectedPositionID); err != nil {
+		t.Fatal(err)
+	}
+	handoffCtx, cancel := context.WithTimeout(secondCtx, 5*time.Second)
+	defer cancel()
+	changed, err := repository.CommitPublicationAssetPreparation(handoffCtx, inserter, capture.Guard, capture.Current, prepared)
 	if err != nil || !changed {
 		t.Fatalf("commit publication asset preparation = %t, %v", changed, err)
+	}
+	if err := positionTx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 	if inserter.args == nil || inserter.args.Kind() != (publication.TrackArgs{}).Kind() {
 		t.Fatalf("handoff River args = %#v, want track installation", inserter.args)

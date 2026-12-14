@@ -34,7 +34,7 @@ func TestPublicationRejectsChangedSourceAfterCandidatePreparationPostgreSQL(t *t
 	for _, changed := range []string{"size", "mtime"} {
 		t.Run(changed, func(t *testing.T) {
 			scenario := publicationDeliveryScenario{
-				run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, _ []byte) {
+				run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, _ []byte) {
 					// The harness has already prepared the staged candidate. The
 					// installer must still recheck the held source and refuse to
 					// adopt bytes that no longer match the frozen inventory facts.
@@ -45,7 +45,7 @@ func TestPublicationRejectsChangedSourceAfterCandidatePreparationPostgreSQL(t *t
 					if err != nil || attempt == nil {
 						t.Fatalf("read rejected publication attempt = %+v, %v", attempt, err)
 					}
-					err = executor.ExecutePublicationDelivery(ctx, operationID, riverJobID, 1)
+					err = executor.ExecutePublicationDelivery(deliveryCtx, operationID, riverJobID, 1)
 					if err == nil || !strings.Contains(err.Error(), "held publication source changed") {
 						t.Fatalf("changed source delivery error = %v, want safe freshness rejection", err)
 					}
@@ -124,7 +124,7 @@ func mutatePublicationSourceForFreshnessTest(sourceFile, changed string) error {
 }
 
 func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPostgreSQL(t *testing.T) {
-	testPublicationSourceExecution(t, "Track.flac", true, false, publicationDeliveryScenario{run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, sourceBytes []byte) {
+	testPublicationSourceExecution(t, "Track.flac", true, false, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, sourceBytes []byte) {
 		writer := &countingPublicationMetadataWriter{delegate: metadata.Writer{}}
 		executor.metadata = writer
 		if _, err := db.ExecContext(ctx, `CREATE FUNCTION reject_test_publication_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected publication settlement failure'; END $$`); err != nil {
@@ -138,7 +138,7 @@ func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPost
 			_, _ = db.ExecContext(context.Background(), `DROP FUNCTION IF EXISTS reject_test_publication_insert()`)
 		}()
 
-		err := executor.ExecutePublicationDelivery(ctx, operationID, riverJobID, 1)
+		err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, riverJobID, 1)
 		if err == nil || !strings.Contains(err.Error(), "injected publication settlement failure") {
 			t.Fatalf("first delivery error = %v, want injected publication settlement failure", err)
 		}
@@ -160,10 +160,8 @@ func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPost
 		if _, err := db.ExecContext(ctx, `DROP FUNCTION reject_test_publication_insert()`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET attempt=2,state='running' WHERE id=?`, riverJobID); err != nil {
-			t.Fatal(err)
-		}
-		if err := executor.ExecutePublicationDelivery(ctx, operationID, riverJobID, 2); err != nil {
+		deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, riverJobID, 2)
+		if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, riverJobID, 2); err != nil {
 			t.Fatalf("retry delivery: %v", err)
 		}
 		if writer.calls != 0 {
@@ -172,7 +170,7 @@ func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPost
 		if err := os.Remove(sourceFile); err != nil {
 			t.Fatal(err)
 		}
-		if err := executor.ExecutePublicationDelivery(ctx, operationID, riverJobID, 2); err != nil {
+		if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, riverJobID, 2); err != nil {
 			t.Fatalf("completed delivery redelivery: %v", err)
 		}
 		if writer.calls != 0 {
@@ -186,8 +184,8 @@ func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPost
 }
 
 func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgreSQL(t *testing.T) {
-	testPublicationSourceExecution(t, "Track.flac", true, false, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, firstOperationID uuid.UUID, firstRiverJobID int64, sourceFile, output, target string, _ []byte) {
-		if err := executor.ExecutePublicationDelivery(ctx, firstOperationID, firstRiverJobID, 1); err != nil {
+	testPublicationSourceExecution(t, "Track.flac", true, false, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, firstOperationID uuid.UUID, firstRiverJobID int64, sourceFile, output, target string, _ []byte) {
+		if err := executor.ExecutePublicationDelivery(deliveryCtx, firstOperationID, firstRiverJobID, 1); err != nil {
 			t.Fatalf("first publication delivery: %v", err)
 		}
 		firstOperation, err := manager.GetOperation(ctx, firstOperationID)
@@ -309,7 +307,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		updateComment("current before first execution")
 		priorBoot := uuid.New()
 		afterPublicationToolsResolved(executor, func() { panic("simulated process interruption before candidate installation") })
-		if err := executor.ExecutePublicationDelivery(ctx, beforeMoveAttempt.OperationID, beforeMoveJobID, 1); !errors.Is(err, ErrPublicationExecutionPanic) {
+		beforeMoveCtx := startStampedPublicationTestDelivery(t, ctx, db, beforeMoveJobID, 1)
+		if err := executor.ExecutePublicationDelivery(beforeMoveCtx, beforeMoveAttempt.OperationID, beforeMoveJobID, 1); !errors.Is(err, ErrPublicationExecutionPanic) {
 			t.Fatalf("before-move interrupted delivery error = %v", err)
 		}
 		updateComment("current on retry")
@@ -327,12 +326,10 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := os.WriteFile(filepath.Join(partial, "partial"), []byte("partial candidate"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, beforeMoveJobID); err != nil {
-			t.Fatal(err)
-		}
+		beforeMoveCtx = startStampedPublicationTestDelivery(t, ctx, db, beforeMoveJobID, 1)
 		executor = NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{})
 		executor.metadata = writer
-		if err := executor.ExecutePublicationDelivery(ctx, beforeMoveAttempt.OperationID, beforeMoveJobID, 1); err != nil {
+		if err := executor.ExecutePublicationDelivery(beforeMoveCtx, beforeMoveAttempt.OperationID, beforeMoveJobID, 1); err != nil {
 			t.Fatalf("before-move source-backed recovery: %v", err)
 		}
 		if writer.calls != 1 {
@@ -360,7 +357,11 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_test_source_republish_current_update BEFORE UPDATE ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_test_source_republish_current_update()`); err != nil {
 			t.Fatal(err)
 		}
-		err = executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1)
+		delayed := &delayedPublicationReturn{SetupManagerRepository: manager}
+		installer := *executor
+		installer.repository = delayed
+		afterMoveCtx := startStampedPublicationTestDelivery(t, ctx, db, afterMoveJobID, 1)
+		err = installer.ExecutePublicationDelivery(afterMoveCtx, afterMoveAttempt.OperationID, afterMoveJobID, 1)
 		if err == nil || !strings.Contains(err.Error(), "injected source-republish CURRENT update failure") {
 			t.Fatalf("after-move settlement error = %v; want injected CURRENT update failure", err)
 		}
@@ -408,22 +409,17 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			!errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
 			t.Fatalf("missing delivery is not writer quiescence: %+v, %v", retried, err)
 		}
-		// In this fixture the interrupted executor has exited. Supply the
-		// independent quiescence proof rather than inferring it from River.
-		if _, err := db.ExecContext(ctx, `UPDATE publication_execution_claim SET state='quiescent'
-			WHERE operation_id=? AND river_job_id=?`, afterMoveAttempt.OperationID, afterMoveJobID); err != nil {
+		if err := manager.MarkPublicationDeliveryReturned(ctx, delayed.guard); err != nil {
 			t.Fatal(err)
 		}
 		retried, err := manager.RetryPublicationOperationAndEnqueue(ctx, afterMoveAttempt.OperationID, client)
 		if err != nil || retried == nil || retried.RiverJobID == nil || *retried.RiverJobID == afterMoveJobID {
 			t.Fatalf("recreate missing source-republish delivery: %+v, %v", retried, err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *retried.RiverJobID); err != nil {
-			t.Fatal(err)
-		}
+		replacementCtx := startStampedPublicationTestDelivery(t, ctx, db, *retried.RiverJobID, 1)
 		restarted := *executor
 		restarted.bootUUID = uuid.New()
-		if err := restarted.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, *retried.RiverJobID, 1); err != nil {
+		if err := restarted.ExecutePublicationDelivery(replacementCtx, afterMoveAttempt.OperationID, *retried.RiverJobID, 1); err != nil {
 			t.Fatalf("recover exact installed file from replacement delivery: %v", err)
 		}
 		recoveredInfo, err := os.Stat(filepath.Join(output, filepath.FromSlash(target)))
@@ -522,7 +518,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_test_source_republish_current_update BEFORE UPDATE ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_test_source_republish_current_update()`); err != nil {
 			t.Fatal(err)
 		}
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "injected source-republish CURRENT update failure") {
+		afterMoveCtx = startStampedPublicationTestDelivery(t, ctx, db, afterMoveJobID, 1)
+		if err := executor.ExecutePublicationDelivery(afterMoveCtx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "injected source-republish CURRENT update failure") {
 			t.Fatalf("external-target setup settlement error = %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_test_source_republish_current_update ON track_publication`); err != nil {
@@ -553,12 +550,10 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := os.Chtimes(finalPath, driftedMtime, driftedMtime); err != nil {
 			t.Fatalf("drift old CURRENT mtime: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, afterMoveJobID); err != nil {
-			t.Fatal(err)
-		}
+		afterMoveCtx = startStampedPublicationTestDelivery(t, ctx, db, afterMoveJobID, 1)
 		executor = NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{})
 		executor.metadata = writer
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
+		if err := executor.ExecutePublicationDelivery(afterMoveCtx, afterMoveAttempt.OperationID, afterMoveJobID, 1); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
 			t.Fatalf("interrupted source-republish target mismatch error = %v", err)
 		}
 		attempt, err = manager.ReadPublicationAttempt(ctx, afterMoveAttempt.OperationID)
@@ -572,10 +567,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := os.Rename(retainedPath, finalPath); err != nil {
 			t.Fatalf("restore exact installed file before retry: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2 WHERE id=?`, afterMoveJobID); err != nil {
-			t.Fatal(err)
-		}
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 2); err != nil {
+		afterMoveCtx = startStampedPublicationTestDelivery(t, ctx, db, afterMoveJobID, 2)
+		if err := executor.ExecutePublicationDelivery(afterMoveCtx, afterMoveAttempt.OperationID, afterMoveJobID, 2); err != nil {
 			t.Fatalf("externally modified target source-backed recovery retry: %v", err)
 		}
 		if writer.calls != 4 {
@@ -600,7 +593,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_test_source_republish_current_update BEFORE UPDATE ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_test_source_republish_current_update()`); err != nil {
 			t.Fatal(err)
 		}
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "injected source-republish CURRENT update failure") {
+		afterMoveCtx = startStampedPublicationTestDelivery(t, ctx, db, afterMoveJobID, 1)
+		if err := executor.ExecutePublicationDelivery(afterMoveCtx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "injected source-republish CURRENT update failure") {
 			t.Fatalf("source-gone setup settlement error = %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_test_source_republish_current_update ON track_publication`); err != nil {
@@ -612,15 +606,13 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := os.Remove(sourceFile); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, afterMoveJobID); err != nil {
-			t.Fatal(err)
-		}
+		afterMoveCtx = startStampedPublicationTestDelivery(t, ctx, db, afterMoveJobID, 1)
 		executor = NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{})
 		executor.metadata = writer
 		afterPublicationToolsResolved(executor, func() {
 			t.Error("receipt-only recovery resolved tools unnecessarily")
 		})
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err != nil {
+		if err := executor.ExecutePublicationDelivery(afterMoveCtx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err != nil {
 			t.Fatalf("source-free after-move inspection recovery: %v", err)
 		}
 		if writer.calls != 5 {
@@ -634,7 +626,7 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err != nil || assets.Cover.State != persistence.PublicationAssetAbsent || assets.Lyrics.State != persistence.PublicationAssetAbsent {
 			t.Fatalf("recovered actual optional-asset outcomes = %+v, %v", assets, err)
 		}
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err != nil {
+		if err := executor.ExecutePublicationDelivery(afterMoveCtx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err != nil {
 			t.Fatalf("completed source-free redelivery: %v", err)
 		}
 		if writer.calls != 5 {

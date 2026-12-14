@@ -7,33 +7,11 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
-// pinCurrentPublicationTools replaces the hold only after a worker-start
-// snapshot selects a verified pair under the tools move and package guards.
-func pinCurrentPublicationTools(ctx context.Context, tx bun.Tx, operationID uuid.UUID, tools []SourceAnalysisToolSelection) error {
-	if err := validateFrozenPublicationTools(tools); err != nil {
-		return err
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE operation_tool_read_hold SET installation_id=? WHERE operation_id=?`,
-		tools[0].InstallationID, operationID)
-	if err != nil {
-		return fmt.Errorf("pin current publication tools: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected != 1 {
-		return ErrPublicationAdmissionConflict
-	}
-	return validateSourceAnalysisOwnership(ctx, tx, operationID)
-}
-
-// PublicationToolsForDelivery returns only the tool pair frozen in this exact
-// attempt, while holding the same coordination fences used by tool mutators.
+// PublicationToolsForDelivery reads the frozen pair, its hold, and its root
+// from one snapshot. It does not acquire tool or output mutation gates.
 func (repository *SetupManagerRepository) PublicationToolsForDelivery(ctx context.Context, guard PublicationDeliveryGuard) ([]SourceAnalysisToolSelection, *ToolInstallation, string, bool, error) {
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
 		return nil, nil, "", false, err
@@ -42,23 +20,22 @@ func (repository *SetupManagerRepository) PublicationToolsForDelivery(ctx contex
 	var installation *ToolInstallation
 	var root string
 	valid := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("resolve publication tools: acquire output admission: %w", err)
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var unresolvedReset bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM output_reset_journal WHERE state <> 'finished')`).Scan(ctx, &unresolvedReset); err != nil {
+			return fmt.Errorf("resolve publication tools: check unresolved output reset: %w", err)
 		}
-		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
-			return fmt.Errorf("resolve publication tools: lock tools root: %w", err)
+		if unresolvedReset {
+			return errors.New("resolve publication tools: output reset recovery is required")
 		}
-		if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
-			return fmt.Errorf("resolve publication tools: lock package: %w", err)
-		}
-		attempt, _, _, ok, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "resolve publication tools")
+		snapshot, err := readLivePublicationDelivery(ctx, tx, guard, "resolve publication tools", true)
 		if err != nil {
 			return err
 		}
-		if !ok || (attempt.Phase != "preparing" && attempt.Phase != "staged") {
+		if snapshot == nil || (snapshot.Attempt.Phase != "preparing" && snapshot.Attempt.Phase != "staged") {
 			return nil
 		}
+		attempt := &snapshot.Attempt
 		input, err := publicationExecutionInputs(attempt)
 		if err != nil {
 			return fmt.Errorf("resolve publication tools: decode frozen inputs: %w", err)

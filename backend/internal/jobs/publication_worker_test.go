@@ -37,19 +37,39 @@ func (executor publicationPreparationExecutorFunc) ExecutePublicationPreparation
 
 func TestPublicationWorkerDispatchesIdentity(t *testing.T) {
 	opID := uuid.New()
+	started := time.Now().UTC().Truncate(time.Microsecond)
 	called := false
-	worker := NewPublicationWorker(publicationExecutorFunc(func(_ context.Context, gotID uuid.UUID, jobID int64, attempt int) error {
+	worker := NewPublicationWorker(publicationExecutorFunc(func(ctx context.Context, gotID uuid.UUID, jobID int64, attempt int) error {
 		called = true
 		if gotID != opID || jobID != 44 || attempt != 2 {
 			t.Fatalf("unexpected delivery identity: %s %d %d", gotID, jobID, attempt)
 		}
+		if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); !ok || stamp.JobID != jobID ||
+			stamp.Attempt != attempt || !stamp.AttemptedAt.Equal(started) {
+			t.Fatalf("unexpected execution stamp: %+v", stamp)
+		}
 		return nil
 	}), nil)
-	if err := worker.Work(context.Background(), publicationWorkerTestJob(opID, 44, 2)); err != nil {
+	job := publicationWorkerTestJob(opID, 44, 2)
+	job.State = rivertype.JobStateRunning
+	job.AttemptedAt = &started
+	if err := worker.Work(context.Background(), job); err != nil {
 		t.Fatal(err)
 	}
 	if !called {
 		t.Fatal("executor was not called")
+	}
+}
+
+func TestPublicationWorkerRejectsRunningJobWithoutTimestamp(t *testing.T) {
+	worker := NewPublicationWorker(publicationExecutorFunc(func(context.Context, uuid.UUID, int64, int) error {
+		t.Fatal("executor was called without an actual execution stamp")
+		return nil
+	}), nil)
+	job := publicationWorkerTestJob(uuid.New(), 44, 2)
+	job.State = rivertype.JobStateRunning
+	if err := worker.Work(t.Context(), job); err == nil {
+		t.Fatal("running job without attempted_at was accepted")
 	}
 }
 

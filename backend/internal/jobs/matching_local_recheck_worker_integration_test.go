@@ -588,6 +588,9 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		}
 	}
 	runner := localRecheck.WithPublicationAdmission(publications, client)
+	if restartMove {
+		runner.WithPublicationAdmission(matchingMoveAdmissionProbe{LibraryPublications: publications, fixture: fixture}, client)
+	}
 	recheckPhase.Store(true)
 	switch mode {
 	case localRecheckProviderGenerationRace, localRecheckProviderDestinationRace:
@@ -1470,7 +1473,7 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 			t.Fatal(err)
 		}
 	}
-	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, publications, lyricsDecision, associationID, metadataID, selected, policy, oldJobID)
+	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, client, lyricsDecision, associationID, metadataID, selected, policy, oldJobID)
 	assertManualSettlement(lyricsDecision)
 	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',policy_version=NULL WHERE id=?`, metadataID, associationID); err != nil {
 		t.Fatal(err)

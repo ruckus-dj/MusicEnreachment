@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -118,7 +119,7 @@ func TestAudioUpgradePublicationCrashChild(t *testing.T) {
 	var request struct {
 		URL          string
 		OperationID  string
-		JobID        int64
+		Stamp        deliverydiagnostic.ExecutionStamp
 		CallbackFile string
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
@@ -140,20 +141,21 @@ func TestAudioUpgradePublicationCrashChild(t *testing.T) {
 	crashRepository := &audioUpgradeCrashRepository{SetupManagerRepository: repository, callbackFile: request.CallbackFile, counts: callbacks}
 	executor := newPublicationExecutor(crashRepository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), &countedPublicationCommandRunner{runner: commands, counts: callbacks})
 	executor.metadata = countedPublicationMetadataWriter{counts: callbacks}
-	if err := executor.ExecutePublicationDelivery(context.Background(), operationID, request.JobID, 1); err != nil {
+	ctx := deliverydiagnostic.WithExecutionStamp(t.Context(), request.Stamp)
+	if err := executor.ExecutePublicationDelivery(ctx, operationID, request.Stamp.JobID, request.Stamp.Attempt); err != nil {
 		t.Fatalf("execute child publication until crash boundary: %v", err)
 	}
 	t.Fatal("child publication unexpectedly returned before crash boundary")
 }
 
-func runAudioUpgradeCrashChild(t *testing.T, db *bun.DB, operationID uuid.UUID, jobID int64, callbackFile string) {
+func runAudioUpgradeCrashChild(t *testing.T, db *bun.DB, operationID uuid.UUID, stamp deliverydiagnostic.ExecutionStamp, callbackFile string) {
 	t.Helper()
 	request, err := json.Marshal(struct {
 		URL          string
 		OperationID  string
-		JobID        int64
+		Stamp        deliverydiagnostic.ExecutionStamp
 		CallbackFile string
-	}{URL: testpostgres.URL(t, db), OperationID: operationID.String(), JobID: jobID, CallbackFile: callbackFile})
+	}{URL: testpostgres.URL(t, db), OperationID: operationID.String(), Stamp: stamp, CallbackFile: callbackFile})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +339,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 	scenario := publicationDeliveryScenario{
 		beforeAdmission:     beforeAdmission,
 		preparationCommands: preparationCommands,
-		run: func(ctx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, _ *PublicationExecutor, operationID uuid.UUID, firstJob int64, source, output, target string, _ []byte) {
+		run: func(ctx, deliveryCtx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, _ *PublicationExecutor, operationID uuid.UUID, firstJob int64, source, output, target string, _ []byte) {
 			settingsRepo := persistence.NewSettingsRepository(db)
 			registry := settings.New(settingsRepo, nil)
 			binariesForDelivery = toolsManagedExecutables{ffmpeg: managedFFmpeg, ffprobe: managedFFprobe}
@@ -346,7 +348,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				t.Fatal(err)
 			}
 			executor := NewPublicationExecutor(repository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands)
-			if err := executor.ExecutePublicationDelivery(ctx, operationID, firstJob, 1); err != nil {
+			if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, firstJob, 1); err != nil {
 				t.Fatalf("execute initial publication with managed real tools: %v", err)
 			}
 			attempt, err := repository.ReadPublicationAttempt(ctx, operationID)
@@ -570,11 +572,13 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				t.Fatalf("read admitted upgrade operation: %+v, %v", upgradeOp, err)
 			}
 			upgradeJob := *upgradeOp.RiverJobID
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, upgradeJob); err != nil {
-				t.Fatal(err)
+			crashCtx := startStampedPublicationTestDelivery(t, ctx, db, upgradeJob, 1)
+			crashStamp, ok := deliverydiagnostic.ExecutionStampFromContext(crashCtx)
+			if !ok {
+				t.Fatal("crash fixture has no execution stamp")
 			}
 			callbackFile := filepath.Join(t.TempDir(), "audio-upgrade-crash-callbacks.json")
-			runAudioUpgradeCrashChild(t, db, upgradeOperation, upgradeJob, callbackFile)
+			runAudioUpgradeCrashChild(t, db, upgradeOperation, crashStamp, callbackFile)
 			var callbacks publicationRecoveryCallbackCounts
 			callbackBytes, err := os.ReadFile(callbackFile)
 			if err != nil {
@@ -630,13 +634,11 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=false WHERE id=?`, *association); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2,attempted_at=now() WHERE id=?`, upgradeJob); err != nil {
-				t.Fatal(err)
-			}
+			upgradeCtx := startStampedPublicationTestDelivery(t, ctx, db, upgradeJob, 2)
 			recoveryCommands := &countedPublicationCommandRunner{runner: commands, counts: &callbacks}
 			upgradeExecutor := NewPublicationExecutor(repository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), recoveryCommands)
 			upgradeExecutor.metadata = countedPublicationMetadataWriter{counts: &callbacks}
-			if err := upgradeExecutor.ExecutePublicationDelivery(ctx, upgradeOperation, upgradeJob, 2); err != nil {
+			if err := upgradeExecutor.ExecutePublicationDelivery(upgradeCtx, upgradeOperation, upgradeJob, 2); err != nil {
 				t.Fatalf("adopt interrupted real-media audio upgrade without its source: %v", err)
 			}
 			if callbacks != callbacksBeforeRecovery {
@@ -744,10 +746,8 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				t.Fatalf("read changed-path republish operation: %+v, %v", republishOp, err)
 			}
 			republishJob := *republishOp.RiverJobID
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, republishJob); err != nil {
-				t.Fatal(err)
-			}
-			if err := upgradeExecutor.ExecutePublicationDelivery(ctx, republishOperation, republishJob, 1); err != nil {
+			republishCtx := startStampedPublicationTestDelivery(t, ctx, db, republishJob, 1)
+			if err := upgradeExecutor.ExecutePublicationDelivery(republishCtx, republishOperation, republishJob, 1); err != nil {
 				t.Fatalf("execute real changed-path source republish: %v", err)
 			}
 			newContext, err := repository.ReadLibraryPublicationContext(ctx, fixtureReleaseID, positionID)
@@ -889,12 +889,13 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				jobKind != (publication.TrackArgs{}).Kind() || jobQueue != publication.Queue {
 				t.Fatalf("admitted upgrade River job = %q/%q, %v", jobKind, jobQueue, err)
 			}
-			if _, err := db.NewRaw(`UPDATE river_job SET queue=?,state='running',attempt=1,attempted_at=now() WHERE id=?`, publication.PreparationQueue, *receiptOp.RiverJobID).Exec(ctx); err != nil {
+			if _, err := db.NewRaw(`UPDATE river_job SET queue=? WHERE id=?`, publication.PreparationQueue, *receiptOp.RiverJobID).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}
 			receiptExecutor := NewPublicationExecutor(repository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).
 				WithPreparedCandidateInserter(inserter)
-			if err := receiptExecutor.ExecutePublicationPreparationDelivery(ctx, op, *receiptOp.RiverJobID, 1); err != nil {
+			prepareCtx := startStampedPublicationTestDelivery(t, ctx, db, *receiptOp.RiverJobID, 1)
+			if err := receiptExecutor.ExecutePublicationPreparationDelivery(prepareCtx, op, *receiptOp.RiverJobID, 1); err != nil {
 				t.Fatalf("prepare matching-receipt upgrade: %v", err)
 			}
 			prepared, err := repository.ReadPublicationAttempt(ctx, op)
@@ -931,10 +932,8 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			}
 			deliver := func(executor *PublicationExecutor, attempt int) error {
 				t.Helper()
-				if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=?,attempted_at=now() WHERE id=?`, attempt, installJob).Exec(ctx); err != nil {
-					t.Fatal(err)
-				}
-				return executor.ExecutePublicationDelivery(ctx, op, installJob, attempt)
+				installCtx := startStampedPublicationTestDelivery(t, ctx, db, installJob, attempt)
+				return executor.ExecutePublicationDelivery(installCtx, op, installJob, attempt)
 			}
 			installAttempt := 1
 			if !changedExtension {

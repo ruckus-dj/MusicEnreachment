@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 
@@ -14,6 +15,9 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
+
+const deleteAttemptAndWakePendingSQL = `WITH released AS (
+	DELETE FROM track_publication_attempt WHERE operation_id=? RETURNING epoch,position_id` + wakeReleasedPublicationSQL
 
 func TestPendingPublicationWakeAfterAttemptDeletion(t *testing.T) {
 	t.Parallel()
@@ -95,6 +99,31 @@ func TestFirstPublicationReturnWakesConcurrentReconciliationDemand(t *testing.T)
 	fixture := newPublicationExecutionFixture(t)
 	db, guard := fixture.db, fixture.guard
 	repo := NewSetupManagerRepository(db)
+	insertAbandonmentNamespaceFixture(t, fixture)
+	installationID := uuid.New()
+	verification, _, _ := publicationFFmpegVersionFixture()
+	verified := time.Now().UTC()
+	if err := repo.CreateInstallation(ctx, &ToolInstallation{
+		ID: installationID, PackageKind: "ffmpeg", PlatformGOOS: runtime.GOOS, PlatformGOARCH: runtime.GOARCH,
+		SourceName: "fixture", ReleaseIdentity: "return-fixture", RelativePath: "ffmpeg/return-fixture",
+		State: "ready", ExecutableVerificationOutput: verification, Version: "ffmpeg 7.0 + ffprobe 7.0",
+		ArtifactIdentities: []byte(`{}`), VerifiedAt: &verified,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE operation SET tools_read_required=true WHERE id=?`, guard.OperationID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO operation_tool_read_hold(operation_id,installation_id) VALUES (?,?)`,
+			guard.OperationID, installationID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if outcome, err := repo.ClaimPublicationDelivery(ctx, guard); err != nil || outcome != PublicationDeliveryAcquired {
+		t.Fatalf("claim returning delivery: %v, %v", outcome, err)
+	}
 	listener, err := pgx.Connect(ctx, testpostgres.URL(t, db))
 	if err != nil {
 		t.Fatal(err)
@@ -113,17 +142,17 @@ func TestFirstPublicationReturnWakesConcurrentReconciliationDemand(t *testing.T)
 			t.Fatalf("reconciliation wake = %+v, %v; want %s", wake, err, expectedWake)
 		}
 	}
-	var attempt TrackPublicationAttempt
-	if err := db.NewSelect().Model(&attempt).Where("operation_id=?", guard.OperationID).Scan(ctx); err != nil {
-		t.Fatal(err)
-	}
-	attempt.CurrentFirstScope = &CurrentFirstPublicationScope{}
 	returnTx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = returnTx.Rollback() }()
-	if err := returnCurrentFirstPublicationTx(ctx, returnTx, &attempt, nil, true); err != nil {
+	delivery, err := readPublicationStartDelivery(ctx, returnTx, guard, "test first publication return")
+	if err != nil || delivery == nil {
+		t.Fatalf("read returning delivery: %+v, %v", delivery, err)
+	}
+	delivery.Attempt.CurrentFirstScope = &CurrentFirstPublicationScope{}
+	if err := returnCurrentFirstStartTx(ctx, returnTx, delivery, nil, installationID, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	// The deletion trigger did not see pending demand. The mutation commits

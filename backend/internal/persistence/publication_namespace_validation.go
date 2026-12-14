@@ -13,6 +13,10 @@ import (
 )
 
 func validatePublicationRewriteNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, relativePath string) error {
+	return checkPublicationRewriteNamespace(ctx, tx, attempt, relativePath, true)
+}
+
+func checkPublicationRewriteNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, relativePath string, lock bool) error {
 	var manifest struct {
 		Version int                        `json:"version"`
 		Nodes   []PublicationNamespaceNode `json:"nodes"`
@@ -33,10 +37,14 @@ func validatePublicationRewriteNamespace(ctx context.Context, tx bun.Tx, attempt
 	if target == nil {
 		return sql.ErrNoRows
 	}
-	return validatePublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, relativePath)
+	return checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, relativePath, lock)
 }
 
 func validatePublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, targetCanonicalKey, targetRelativePath string) error {
+	return checkPublicationTargetNamespace(ctx, tx, attempt, targetCanonicalKey, targetRelativePath, true)
+}
+
+func checkPublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, targetCanonicalKey, targetRelativePath string, lock bool) error {
 	var manifest struct {
 		Version int                        `json:"version"`
 		Nodes   []PublicationNamespaceNode `json:"nodes"`
@@ -80,7 +88,11 @@ func validatePublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt 
 			// same album or artist directory can pin the same ancestor.
 			mode = "SHARE"
 		}
-		err := tx.NewSelect().Model(&claim).Where("epoch=? AND key_digest=?", attempt.Epoch, digest[:]).For(mode).Scan(ctx)
+		query := tx.NewSelect().Model(&claim).Where("epoch=? AND key_digest=?", attempt.Epoch, digest[:])
+		if lock {
+			query.For(mode)
+		}
+		err := query.Scan(ctx)
 		if err != nil {
 			return err
 		}
@@ -113,8 +125,11 @@ func validatePublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt 
 			return sql.ErrNoRows
 		}
 		var reserved int
-		if err := tx.NewRaw(`SELECT 1 FROM publication_namespace_reservation
-			WHERE namespace_claim_id=? AND position_id=? AND generation=? FOR SHARE`,
+		reservation := `SELECT 1 FROM publication_namespace_reservation WHERE namespace_claim_id=? AND position_id=? AND generation=?`
+		if lock {
+			reservation += ` FOR SHARE`
+		}
+		if err := tx.NewRaw(reservation,
 			claim.ID, attempt.PositionID, attempt.CandidateGeneration).Scan(ctx, &reserved); err != nil {
 			return err
 		}

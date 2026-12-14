@@ -98,19 +98,19 @@ func (guard PendingPublicationUpdate) validPendingUpdate() bool {
 	return guard.OutputEpoch != uuid.Nil && guard.PositionID != uuid.Nil && guard.ObservedGeneration > 0
 }
 
-func lockPendingPublicationUpdate(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate) (bool, error) {
+func pendingPublicationUpdateCurrent(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate) (bool, error) {
 	if !guard.validPendingUpdate() {
 		return false, errors.New("publication reconciliation requires a valid pending generation fence")
 	}
-	current, err := lockPublicationReconciliationRequest(ctx, tx, guard.OutputEpoch, guard.PositionID)
-	if err != nil || !current {
-		return false, err
-	}
 	var actionable bool
-	err = tx.NewRaw(`SELECT r.requested_generation=? AND r.reconciled_generation<r.requested_generation
+	err := tx.NewRaw(`SELECT r.requested_generation=? AND r.reconciled_generation<r.requested_generation
+		AND r.output_epoch=(SELECT output_epoch FROM publication_namespace_state WHERE singleton)
 		AND `+publicationReconciliationCurrentSatisfied+`
 		AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)
 		FROM publication_reconciliation_request r WHERE r.output_epoch=? AND r.position_id=?`,
 		guard.ObservedGeneration, guard.OutputEpoch, guard.PositionID).Scan(ctx, &actionable)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	return actionable, err
 }

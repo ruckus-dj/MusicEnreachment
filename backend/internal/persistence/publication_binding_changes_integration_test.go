@@ -187,7 +187,7 @@ func TestLocalRecordingArtistBindingPositionsPostgreSQL(t *testing.T) {
 			if !slices.Equal(got, []uuid.UUID{position}) {
 				t.Errorf("affected positions = %v, want only %v", got, position)
 			}
-			genres, err := readFirstPublicationLocalProviderGenres(ctx, tx, release, position, false)
+			genres, err := readFirstPublicationLocalProviderGenres(ctx, tx, release, position)
 			if err != nil {
 				return err
 			}

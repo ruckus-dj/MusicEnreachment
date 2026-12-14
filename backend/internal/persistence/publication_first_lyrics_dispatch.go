@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -26,7 +27,7 @@ type automaticFirstLyricsLookup struct {
 var ErrAutomaticAlbumFirstLyricsUnavailable = errors.New("automatic album lyrics unavailable; review lyrics manually or retry publication")
 
 // CurrentFirstLyricsLookupKey derives a provider key (or local resolution)
-// from a locked, current snapshot. The callback never queries a provider.
+// from a consistent snapshot. The callback never queries a provider.
 type CurrentFirstLyricsLookupKey func(context.Context, *LibraryFirstPublicationContext, map[string]string) (string, error)
 
 // EnqueueAutomaticAlbumFirstLyrics schedules exact lookup work without a
@@ -37,21 +38,9 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 	}
 	requested := false
 	settled := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if currentKey != nil {
-			// Any terminal decision must use the exact current requirements,
-			// not the request list captured before this transaction.
-			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-				return err
-			}
-			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-				return err
-			}
-			if err := lockFirstPublicationPlanningInputs(ctx, tx); err != nil {
-				return err
-			}
-		}
-		row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, request.ApplyOperationID, request.Delivery)
+	var transitions []func(context.Context, bun.Tx) error
+	err := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, request.ApplyOperationID, request.Delivery)
 		if err != nil {
 			return err
 		}
@@ -66,15 +55,6 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 				return ErrPublicationAdmissionConflict
 			}
 		}
-		if currentKey != nil {
-			positions := make([]uuid.UUID, 0, len(scope))
-			for _, position := range scope {
-				positions = append(positions, position.PositionID)
-			}
-			if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, row.ReleaseID, false, positions...); err != nil {
-				return err
-			}
-		}
 		for _, position := range scope {
 			if position.Prerequisites != nil && !position.consumedCurrent() {
 				// Don't reinterpret an initialized legacy handoff. A dispatch
@@ -84,11 +64,19 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 			}
 		}
 		var exhausted, pending bool
+		seen := make(map[uuid.UUID]string, len(lookups))
 		for _, lookup := range lookups {
 			if lookup.ApplyOperationID != request.ApplyOperationID || lookup.Delivery != request.Delivery ||
 				len(request.PositionWorkIDs(lookup.PositionID)) == 0 || !validSHA256(lookup.LookupKey) {
 				return ErrPublicationAdmissionConflict
 			}
+			if key, exists := seen[lookup.PositionID]; exists {
+				if key != lookup.LookupKey {
+					return ErrPublicationAdmissionConflict
+				}
+				continue
+			}
+			seen[lookup.PositionID] = lookup.LookupKey
 			result, err := readPublicationFirstLyricsResult(ctx, tx, lookup.PositionID)
 			if err != nil {
 				return err
@@ -101,6 +89,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 				return ErrPublicationAdmissionConflict
 			}
 			if previous := position.FirstLyricsLookup; previous != nil && previous.Key == lookup.LookupKey {
+				reuse := true
 				if !previous.Exhausted {
 					active, err := automaticFirstLyricsDeliveryActive(ctx, tx, row.ApplyOperationID, position.PositionID, previous)
 					if err != nil {
@@ -111,36 +100,37 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 						if err != nil {
 							return err
 						}
-						previous.Exhausted = exists
-						if !exists {
-							position.FirstLyricsLookup = nil
-						}
-						if err := saveAutomaticFirstLyricsLookup(ctx, tx, row, position.PositionID, position.FirstLyricsLookup); err != nil {
-							return err
+						if exists {
+							old := *previous
+							transitions = append(transitions, func(ctx context.Context, tx bun.Tx) error {
+								return changeAutomaticFirstLyricsLookup(ctx, tx, row, position.PositionID, old, true)
+							})
+							previous.Exhausted = true
+						} else {
+							// Replace a pruned job directly, comparing its exact identity.
+							reuse = false
 						}
 					}
 				}
-				if position.FirstLyricsLookup != nil {
+				if reuse {
 					exhausted = exhausted || previous.Exhausted
 					pending = pending || !previous.Exhausted
 					continue
 				}
 			}
-			// The locked exact demand above owns deduplication. River's
-			// running-job uniqueness would swallow a replacement wake if a job
-			// released its unneeded query but had not yet returned.
-			job, err := client.InsertTx(ctx, tx.Tx, lookup, &river.InsertOpts{Queue: publication.AssetsQueue})
-			if err != nil {
-				return fmt.Errorf("enqueue automatic album first lyrics: %w", err)
-			}
-			if job == nil || job.Job == nil || job.Job.ID <= 0 {
-				return errors.New("enqueue automatic album first lyrics: missing job identity")
-			}
-			registered := automaticFirstLyricsLookup{Key: lookup.LookupKey, JobID: job.Job.ID, JobDelivery: row.Delivery}
-			if err := registerAutomaticFirstLyricsLookup(ctx, tx, row, lookup.PositionID, registered); err != nil {
-				return err
-			}
-			position.FirstLyricsLookup = &registered
+			transitions = append(transitions, func(ctx context.Context, tx bun.Tx) error {
+				// The conditional demand write owns deduplication. Losing it
+				// also rolls back this River insert.
+				job, err := client.InsertTx(ctx, tx.Tx, lookup, &river.InsertOpts{Queue: publication.AssetsQueue})
+				if err != nil {
+					return fmt.Errorf("enqueue automatic album first lyrics: %w", err)
+				}
+				if job == nil || job.Job == nil || job.Job.ID <= 0 {
+					return errors.New("enqueue automatic album first lyrics: missing job identity")
+				}
+				registered := automaticFirstLyricsLookup{Key: lookup.LookupKey, JobID: job.Job.ID, JobDelivery: row.Delivery}
+				return replaceAutomaticFirstLyricsLookup(ctx, tx, row, lookup.PositionID, position.FirstLyricsLookup, registered)
+			})
 			pending = true
 		}
 		requested = true
@@ -161,33 +151,59 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 					}
 				}
 			}
-			if len(blocked) == 0 {
-				return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
-			}
-			if err := settleExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, blocked); err != nil {
-				return err
-			}
-			for _, position := range scope {
-				if !position.consumedCurrent() {
-					return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, AutomaticAlbumFirstLyricsArgs{
-						ApplyOperationID: row.ApplyOperationID, PositionID: position.PositionID,
-					}, client)
+			transitions = append(transitions, func(ctx context.Context, tx bun.Tx) error {
+				if currentKey != nil && len(blocked) != 0 {
+					latest, err := confirmExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, currentKey)
+					if err != nil {
+						return err
+					}
+					if !reflect.DeepEqual(latest, blocked) {
+						return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
+					}
 				}
-			}
-			settled = true
+				if len(blocked) == 0 {
+					return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
+				}
+				if err := settleExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, blocked); err != nil {
+					return err
+				}
+				for _, position := range scope {
+					if !position.consumedCurrent() {
+						return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, AutomaticAlbumFirstLyricsArgs{
+							ApplyOperationID: row.ApplyOperationID, PositionID: position.PositionID,
+						}, client)
+					}
+				}
+				settled = true
+				return nil
+			})
 		case !pending:
 			// Facts arrived after the dispatcher read its inputs. This pass
 			// cannot admit them, but the next dispatch reads the results.
-			if err := wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client); err != nil {
-				return err
-			}
+			transitions = append(transitions, func(ctx context.Context, tx bun.Tx) error {
+				return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
+			})
 		}
 		return nil
 	})
+	if err == nil && len(transitions) != 0 {
+		err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+			for _, transition := range transitions {
+				if err := transition(ctx, tx); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
 	if err == nil && settled {
 		return true, ErrAutomaticAlbumFirstLyricsUnavailable
 	}
 	return requested, err
+}
+
+func automaticAlbumPlanningSnapshotOptions() *sql.TxOptions {
+	return &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 }
 
 func confirmExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition, currentKey CurrentFirstLyricsLookupKey) ([]uuid.UUID, error) {
@@ -204,17 +220,13 @@ func confirmExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, r
 		if position.consumedCurrent() {
 			continue
 		}
-		var id uuid.UUID
-		err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? AND release_id=? FOR UPDATE`, position.PositionID, row.ReleaseID).Scan(ctx, &id)
-		if errors.Is(err, sql.ErrNoRows) {
+		var snapshot *LibraryFirstPublicationContext
+		err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, position.PositionID, &snapshot)
+		if errors.Is(err, ErrPublicationPositionNotFound) {
 			continue
 		}
 		if err != nil {
 			return nil, fmt.Errorf("confirm exhausted first lyrics position: %w", err)
-		}
-		var snapshot *LibraryFirstPublicationContext
-		if err := readGuardedFirstPublicationContext(ctx, tx, row.ReleaseID, position.PositionID, &snapshot); err != nil {
-			return nil, err
 		}
 		if snapshot.Library.ActiveEpoch != row.OutputEpoch || snapshot.Library.Current != nil || snapshot.Library.ActiveAttempt != nil {
 			continue
@@ -251,13 +263,102 @@ func automaticAlbumLyricsDemandAt(scope []automaticAlbumScopePosition, positionI
 	return nil
 }
 
+// Dispatch reads use one MVCC snapshot and do not reserve catalog or grant
+// rows. Only the exact transition takes write locks.
+func readAutomaticAlbumDispatchSnapshot(ctx context.Context, tx bun.Tx, applyID, delivery uuid.UUID) (*automaticAlbumPrerequisiteRow, []automaticAlbumScopePosition, error) {
+	var row automaticAlbumPrerequisiteRow
+	err := tx.NewRaw(`SELECT apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout
+		FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?`, applyID, delivery).Scan(ctx, &row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("read automatic album dispatch grant: %w", err)
+	}
+	var scope []automaticAlbumScopePosition
+	if err := json.Unmarshal(row.Scope, &scope); err != nil {
+		return nil, nil, fmt.Errorf("decode automatic album dispatch scope: %w", err)
+	}
+	if err := readAutomaticAlbumPositions(ctx, tx, &row, scope); err != nil {
+		return nil, nil, err
+	}
+	if err := readAutomaticAlbumAssetDemands(ctx, tx, &row, scope); err != nil {
+		return nil, nil, err
+	}
+	return &row, scope, nil
+}
+
+// d identifies the exact demand or candidate position and album its parent.
+const automaticAlbumDispatchPositionAvailableSQL = `
+	album.scope @> jsonb_build_array(jsonb_build_object('position_id',d.position_id::text))
+	AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+		WHERE p.apply_operation_id=d.apply_operation_id AND p.position_id=d.position_id
+		AND (p.done OR p.album_delivery=d.album_delivery))
+	AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
+		WHERE p.apply_operation_id=d.apply_operation_id AND p.album_delivery=d.album_delivery AND p.position_id=d.position_id)`
+
+func replaceAutomaticFirstLyricsLookup(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, previous *automaticFirstLyricsLookup, next automaticFirstLyricsLookup) error {
+	if previous != nil {
+		result, err := tx.NewRaw(`UPDATE publication_automatic_album_lyrics_demand d
+			SET demanded=true,lookup_key=?,job_id=?,job_delivery=?,exhausted=false
+			FROM publication_automatic_album album
+			WHERE album.apply_operation_id=d.apply_operation_id AND album.album_delivery=d.album_delivery
+				AND d.apply_operation_id=? AND d.album_delivery=? AND d.position_id=?
+				AND album.release_id=? AND album.output_epoch=?
+				AND d.lookup_key=? AND COALESCE(d.job_id,0)=? AND COALESCE(d.job_delivery,?::uuid)=?::uuid AND d.exhausted=?
+				AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=d.position_id)
+				AND `+automaticAlbumDispatchPositionAvailableSQL,
+			next.Key, next.JobID, next.JobDelivery, row.ApplyOperationID, row.Delivery, positionID, row.ReleaseID, row.OutputEpoch,
+			previous.Key, previous.JobID, uuid.Nil, previous.JobDelivery, previous.Exhausted).Exec(ctx)
+		return checkAutomaticAlbumDispatchWrite(result, err, "replace automatic first lyrics lookup")
+	}
+	// A released lookup keeps its demand row but has no lookup key or job.
+	result, err := tx.NewRaw(`INSERT INTO publication_automatic_album_lyrics_demand AS demand
+		(apply_operation_id,album_delivery,position_id,demanded,lookup_key,job_id,job_delivery,exhausted)
+		SELECT d.apply_operation_id,d.album_delivery,d.position_id,true,?,?,?,false
+		FROM (VALUES (?::uuid,?::uuid,?::uuid)) d(apply_operation_id,album_delivery,position_id)
+		JOIN publication_automatic_album album USING (apply_operation_id,album_delivery)
+		WHERE album.release_id=? AND album.output_epoch=? AND `+automaticAlbumDispatchPositionAvailableSQL+`
+			AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=d.position_id)
+		ON CONFLICT (apply_operation_id,album_delivery,position_id) DO UPDATE SET
+			demanded=true,lookup_key=EXCLUDED.lookup_key,job_id=EXCLUDED.job_id,
+			job_delivery=EXCLUDED.job_delivery,exhausted=false
+		WHERE demand.lookup_key IS NULL AND demand.job_id IS NULL AND demand.job_delivery IS NULL AND NOT demand.exhausted`,
+		next.Key, next.JobID, next.JobDelivery, row.ApplyOperationID, row.Delivery, positionID,
+		row.ReleaseID, row.OutputEpoch).Exec(ctx)
+	return checkAutomaticAlbumDispatchWrite(result, err, "register automatic first lyrics lookup")
+}
+
+func changeAutomaticFirstLyricsLookup(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, old automaticFirstLyricsLookup, exhausted bool) error {
+	result, err := tx.NewRaw(`UPDATE publication_automatic_album_lyrics_demand d SET exhausted=?
+		FROM publication_automatic_album album
+		WHERE album.apply_operation_id=d.apply_operation_id AND album.album_delivery=d.album_delivery
+			AND d.apply_operation_id=? AND d.album_delivery=? AND d.position_id=?
+			AND album.release_id=? AND album.output_epoch=?
+			AND d.lookup_key=? AND d.job_id=? AND d.job_delivery=? AND d.exhausted=?
+			AND `+automaticAlbumDispatchPositionAvailableSQL,
+		exhausted, row.ApplyOperationID, row.Delivery, positionID, row.ReleaseID, row.OutputEpoch,
+		old.Key, old.JobID, old.JobDelivery, old.Exhausted).Exec(ctx)
+	return checkAutomaticAlbumDispatchWrite(result, err, "mark automatic first lyrics lookup exhausted")
+}
+
+func checkAutomaticAlbumDispatchWrite(result sql.Result, err error, operation string) error {
+	if err != nil {
+		return fmt.Errorf("%s: %w", operation, err)
+	}
+	if err := requireRowsAffected(result, 1, operation); err != nil {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
+	}
+	return nil
+}
+
 func settleExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition, blocked []uuid.UUID) error {
 	for _, positionID := range blocked {
 		position := automaticAlbumLyricsDemandAt(scope, positionID)
 		if position.consumedCurrent() {
 			continue
 		}
-		if err := insertAutomaticAlbumPosition(ctx, tx, row, positionID, 0, true, true); err != nil {
+		if err := insertBlockedAutomaticAlbumDispatchPosition(ctx, tx, row, positionID, position.FirstLyricsLookup); err != nil {
 			return err
 		}
 		position.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true, Failed: true}
@@ -265,7 +366,7 @@ func settleExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, ro
 			return err
 		}
 	}
-	return finishAutomaticAlbumPositionsTx(ctx, tx, row, scope)
+	return finishAutomaticAlbumDispatchPositions(ctx, tx, row, scope)
 }
 
 // ExhaustAutomaticAlbumFirstLyrics records a terminal delivery, not a lyrics
@@ -282,68 +383,77 @@ func (repository *SetupManagerRepository) ReleaseAutomaticAlbumFirstLyrics(ctx c
 }
 
 func (repository *SetupManagerRepository) finishAutomaticAlbumFirstLyrics(ctx context.Context, args AutomaticAlbumFirstLyricsArgs, execution AutomaticAlbumJobExecution, client RiverInserter, exhausted bool) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		delivery, err := automaticAlbumFirstLyricsDelivery(ctx, tx, args.ApplyOperationID, true)
-		if err != nil || delivery == uuid.Nil {
-			return err
-		}
-		row := &automaticAlbumPrerequisiteRow{ApplyOperationID: args.ApplyOperationID, Delivery: delivery}
-		lookup, err := lockAutomaticFirstLyricsLookup(ctx, tx, row, args.PositionID)
-		if err != nil || lookup == nil {
-			return err
-		}
-		if lookup.JobID != execution.ID || lookup.Key != args.LookupKey || lookup.JobDelivery != args.Delivery {
-			return nil
-		}
-		var id int64
-		err = tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND kind=? AND queue=? AND state='running'
-			AND attempt=? AND attempted_at IS NOT DISTINCT FROM ? AND args->>'apply_operation_id'=?
-			AND args->>'delivery'=? AND args->>'position_id'=? AND args->>'lookup_key'=? FOR UPDATE`,
-			execution.ID, args.Kind(), publication.AssetsQueue, execution.Attempt, execution.AttemptedAt,
-			args.ApplyOperationID.String(), args.Delivery.String(), args.PositionID.String(), args.LookupKey).Scan(ctx, &id)
+	const jobMatch = `SELECT 1 FROM river_job j WHERE j.id=? AND j.kind=? AND j.queue=?
+		AND j.state='running' AND j.attempt=? AND j.attempted_at IS NOT DISTINCT FROM ?
+		AND j.args->>'apply_operation_id'=? AND j.args->>'delivery'=? AND j.args->>'position_id'=? AND j.args->>'lookup_key'=?`
+	jobArgs := []any{execution.ID, args.Kind(), publication.AssetsQueue, execution.Attempt, execution.AttemptedAt,
+		args.ApplyOperationID.String(), args.Delivery.String(), args.PositionID.String(), args.LookupKey}
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// The payload can predate a redispatch, but the demand must still own
+		// that exact job and belong to the live grant for this position.
+		writeArgs := []any{exhausted, args.PositionID, args.ApplyOperationID, args.PositionID,
+			args.LookupKey, execution.ID, args.Delivery}
+		var positionID uuid.UUID
+		err := tx.NewRaw(`WITH decision AS (
+			SELECT ? AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=?) AS exhausted
+		)
+		UPDATE publication_automatic_album_lyrics_demand d
+		SET exhausted=decision.exhausted,lookup_key=CASE WHEN decision.exhausted THEN d.lookup_key END,
+			job_id=CASE WHEN decision.exhausted THEN d.job_id END,
+			job_delivery=CASE WHEN decision.exhausted THEN d.job_delivery END
+		FROM publication_automatic_album album, decision
+		WHERE album.apply_operation_id=d.apply_operation_id AND album.album_delivery=d.album_delivery
+			AND d.apply_operation_id=? AND d.position_id=? AND d.lookup_key=? AND d.job_id=? AND d.job_delivery=?
+			AND NOT d.exhausted AND `+automaticAlbumDispatchPositionAvailableSQL+`
+			AND EXISTS (`+jobMatch+`)
+		RETURNING d.position_id`, append(writeArgs, jobArgs...)...).Scan(ctx, &positionID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("exhaust automatic first lyrics: lock delivery: %w", err)
+			return fmt.Errorf("finish automatic first lyrics delivery: %w", err)
 		}
-		result, err := readPublicationFirstLyricsResult(ctx, tx, args.PositionID)
-		if err != nil {
-			return err
-		}
-		if result == nil && exhausted {
-			lookup.Exhausted = true
-		} else {
-			lookup = nil
-		}
-		if err := saveAutomaticFirstLyricsLookup(ctx, tx, row, args.PositionID, lookup); err != nil {
+		if err := recheckAutomaticAlbumAssetExecution(ctx, tx, jobMatch, jobArgs); err != nil {
 			return err
 		}
 		return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, args, client)
 	})
+	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
+		return nil
+	}
+	return err
+}
+
+func recheckAutomaticAlbumAssetExecution(ctx context.Context, tx bun.Tx, jobMatch string, jobArgs []any) error {
+	// A demand write can wait on another writer. Recheck the execution in a
+	// fresh statement instead of holding a River row lock across the handoff.
+	var live bool
+	if err := tx.NewRaw(`SELECT EXISTS (`+jobMatch+`)`, jobArgs...).Scan(ctx, &live); err != nil {
+		return fmt.Errorf("recheck automatic album asset execution: %w", err)
+	}
+	if !live {
+		return ErrPublicationAlbumDeliveryStale
+	}
+	return nil
 }
 
 // ReadAutomaticAlbumFirstLyricsRequest follows the current delivery for the
 // logical album; an intervening redispatch does not renew lyrics budgets.
 func (repository *SetupManagerRepository) ReadAutomaticAlbumFirstLyricsRequest(ctx context.Context, applyID uuid.UUID) (*PublicationAutoAlbumRequest, error) {
-	delivery, err := automaticAlbumFirstLyricsDelivery(ctx, repository.db, applyID, false)
-	if err != nil || delivery == uuid.Nil {
-		return nil, err
-	}
-	return repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery)
-}
-
-func automaticAlbumFirstLyricsDelivery(ctx context.Context, db bun.IDB, applyID uuid.UUID, pin bool) (uuid.UUID, error) {
-	var delivery uuid.UUID
-	query := `SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?`
-	if pin {
-		query += ` FOR SHARE`
-	}
-	err := db.NewRaw(query, applyID).Scan(ctx, &delivery)
-	if errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, nil
-	}
-	return delivery, err
+	var request *PublicationAutoAlbumRequest
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var delivery uuid.UUID
+		err := tx.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &delivery)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		request, err = readPublicationAutoAlbum(ctx, automaticAlbumReadSnapshot{tx}, applyID, delivery)
+		return err
+	})
+	return request, err
 }
 
 // HasAutomaticAlbumCurrentAssetDemand distinguishes already-routed current

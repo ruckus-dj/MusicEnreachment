@@ -60,7 +60,7 @@ func TestFirstPublicationPersistsAndPublishesOrderedGenresPostgreSQL(t *testing.
 				t.Fatalf("saving desired genres unexpectedly created CURRENT publication(s): %d", currentCount)
 			}
 		},
-		run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, sourceBytes []byte) {
+		run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, sourceBytes []byte) {
 			attempt, err := manager.ReadPublicationAttempt(ctx, operationID)
 			if err != nil || attempt == nil {
 				t.Fatalf("read admitted publication attempt = %+v, %v", attempt, err)
@@ -72,7 +72,7 @@ func TestFirstPublicationPersistsAndPublishesOrderedGenresPostgreSQL(t *testing.
 			if got := inputs.DesiredTags["GENRE"]; !reflect.DeepEqual(got, wantNames) {
 				t.Fatalf("frozen GENRE values = %#v, want %#v", got, wantNames)
 			}
-			if err := executor.ExecutePublicationDelivery(ctx, operationID, riverJobID, 1); err != nil {
+			if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, riverJobID, 1); err != nil {
 				t.Fatalf("execute first publication: %v", err)
 			}
 

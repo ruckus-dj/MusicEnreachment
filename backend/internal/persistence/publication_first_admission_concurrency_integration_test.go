@@ -4,7 +4,9 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -12,15 +14,36 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
-// The actual admission snapshot fences a new association for its track, but
-// does not prevent an unrelated provider projection from being written.
+type pausedFirstInserter struct {
+	publicationAdmissionInserter
+	beforeReturn func(context.Context) error
+}
+
+func (i *pausedFirstInserter) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	result, err := i.publicationAdmissionInserter.InsertTx(ctx, tx, args, opts)
+	if err != nil {
+		return nil, err
+	}
+	return result, i.beforeReturn(ctx)
+}
+
+// Pause the real write transaction after namespace reservation, not just the
+// planner. Neither an FK check nor a binding writer may wait for admission.
 func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.T) {
 	t.Parallel()
+	for _, scenario := range []string{"commit", "rollback", "template", "cover"} {
+		t.Run(scenario, func(t *testing.T) { testPausedFirstAdmission(t, scenario) })
+	}
+}
+
+func testPausedFirstAdmission(t *testing.T, scenario string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -127,90 +150,113 @@ func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.
 	}
 	mergeRepo, mergeSource := seedMusicBrainzMergeSource(t, ctx, db)
 	merge := seedMusicBrainzRecordingMerge(t, ctx, db, mergeSource, recordingID)
-	moving := make(chan struct{})
-	finish := make(chan struct{})
-	merged := make(chan error, 1)
-	first := FirstPublicationAdmission{PublicationAdmission: request, PreviewDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PrepareFirst: func(_ context.Context, _ FirstPublicationAdmissionSnapshot, _ PublicationAdmission) ([]PublicationNamespaceNode, error) {
-		// The merge must get past its topology reads while FIRST is open.
-		// FIRST can still delay the actual binding UPDATE until P3. Do not
-		// wait for that write inside the transaction that can delay it.
-		go func() {
-			conflict, err := mergeRepo.acceptMusicBrainzMerge(ctx, merge, func(ctx context.Context, tx bun.Tx, state musicBrainzMergeContext) (string, error) {
-				close(moving)
-				reason, err := moveMusicBrainzRecordingBinding(ctx, tx, state)
-				if err != nil || reason != "" {
-					return reason, err
-				}
-				select {
-				case <-finish:
-					return "", nil
-				case <-ctx.Done():
-					return "", ctx.Err()
-				}
-			})
-			if conflict != "" {
-				err = fmt.Errorf("unexpected merge conflict: %s", conflict)
-			}
-			merged <- err
-		}()
-		select {
-		case <-moving:
-		case err := <-merged:
-			return nil, fmt.Errorf("merge stopped before binding transfer: %v", err)
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	sibling := uuid.New()
+	if scenario == "commit" {
+		siblingTrack := uuid.New()
+		if _, err := db.ExecContext(ctx, `WITH neighbor AS (
+			INSERT INTO local_track(id,title) VALUES (?,'neighbor') RETURNING id
+		), linked AS (
+			INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
+			SELECT ?,id,?,true,true,'manual','{}' FROM neighbor
+		) INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,?,id,1 FROM neighbor`,
+			siblingTrack, uuid.New(), variantID, sibling, releaseID); err != nil {
+			t.Fatal(err)
 		}
-		// P3 baseline: the uncommitted admission still fences source changes.
-		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, insertSource, newAssociationID, trackID, newVariantID))
+	}
+	injected := errors.New("roll back FIRST after independent writers committed")
+	inserter := &pausedFirstInserter{beforeReturn: func(parent context.Context) error {
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		conflict, err := mergeRepo.acceptMusicBrainzMerge(ctx, merge, moveMusicBrainzRecordingBinding)
+		if err != nil {
+			return fmt.Errorf("merge during admission: %w", err)
+		}
+		if conflict != "" {
+			return fmt.Errorf("unexpected merge conflict: %s", conflict)
+		}
+		if _, err := trackSourceWrite(db, insertSource, newAssociationID, trackID, newVariantID).Exec(ctx); err != nil {
+			return fmt.Errorf("insert association during admission: %w", err)
+		}
 		if err := publicationGuardWriteWithTimeout(ctx, db, `INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order)
 			VALUES (?,?,'release','release-key',0,1)`, providerSourceID, providerID); err != nil {
-			return nil, fmt.Errorf("unrelated provider source insert failed: %w", err)
+			return fmt.Errorf("unrelated provider source insert failed: %w", err)
+		}
+		if scenario == "rollback" {
+			return injected
+		}
+		// A second position of this release can use the same verified source
+		// and tool without waiting for the first operation to commit.
+		neighbor := request
+		neighbor.PositionID, neighbor.CandidateGeneration = sibling, uuid.New()
+		source := *request.Source
+		source.HoldUUID = uuid.New()
+		neighbor.Source = &source
+		neighbor.NamespaceManifest = []PublicationNamespaceNode{{CanonicalKey: "neighbor.flac", RelativePath: "neighbor.flac", NodeKind: "file"}}
+		if _, err := repo.AdmitPublication(ctx, neighbor, &publicationAdmissionInserter{}); err != nil {
+			return fmt.Errorf("admit neighboring track: %w", err)
+		}
+		return nil
+	}}
+	first := FirstPublicationAdmission{PublicationAdmission: request, PreviewDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PrepareFirst: func(ctx context.Context, _ FirstPublicationAdmissionSnapshot, _ PublicationAdmission) ([]PublicationNamespaceNode, error) {
+		switch scenario {
+		case "template":
+			if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value)
+				VALUES ('publication_path_template','changed/{title}') ON CONFLICT(setting_name)
+				DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+				return nil, err
+			}
+		case "cover":
+			if _, err := db.ExecContext(ctx, `INSERT INTO release_publication_cover(release_id,revision)
+				VALUES (?,2) ON CONFLICT(release_id) DO UPDATE SET revision=release_publication_cover.revision+1`, releaseID); err != nil {
+				return nil, err
+			}
 		}
 		return []PublicationNamespaceNode{{CanonicalKey: "root", RelativePath: "root", NodeKind: "dir", DirectoryScope: "root"}, {CanonicalKey: "root/final.flac", RelativePath: "root/final.flac", NodeKind: "file"}}, nil
 	}}
-	if _, err := repo.AdmitFirstPublicationFromPreview(ctx, first, new(publicationAdmissionInserter)); err != nil {
+	operationID, err := repo.AdmitFirstPublicationFromPreview(ctx, first, inserter)
+	if scenario == "template" || scenario == "cover" {
+		if !errors.Is(err, ErrPublicationAdmissionConflict) || inserter.id != 0 {
+			t.Fatalf("changed %s did not invalidate planning before enqueue: job=%d err=%v", scenario, inserter.id, err)
+		}
+		return
+	}
+	if scenario == "rollback" {
+		if !errors.Is(err, injected) {
+			t.Fatalf("expected injected enqueue rollback, got %v", err)
+		}
+		var leaked bool
+		if err := db.NewRaw(`SELECT EXISTS(SELECT FROM track_publication_attempt WHERE position_id=?
+			UNION ALL SELECT FROM publication_owner_revision WHERE position_id=?
+			UNION ALL SELECT FROM publication_namespace_reservation WHERE position_id=?
+			UNION ALL SELECT FROM river_job WHERE id=?)`, positionID, positionID, positionID, inserter.id).Scan(ctx, &leaked); err != nil || leaked {
+			t.Fatalf("rolled-back admission left ownership or work: leaked=%v err=%v", leaked, err)
+		}
+	} else if err != nil {
 		t.Fatal(err)
+	} else {
+		var retained bool
+		if err := db.NewRaw(`SELECT EXISTS(SELECT FROM track_publication_attempt a JOIN operation o ON o.id=a.operation_id
+		WHERE a.position_id=? AND a.epoch=? AND a.candidate_generation=? AND a.operation_id=? AND a.frozen_inputs=?::jsonb
+		AND a.phase='queued' AND o.state='queued' AND o.river_job_id=?)`, positionID, epoch, request.CandidateGeneration, operationID, string(frozen), inserter.id).Scan(ctx, &retained); err != nil || !retained {
+			t.Fatalf("FIRST lost its frozen attempt or delivery: %v", err)
+		}
 	}
-	var retainedOperation uuid.UUID
-	if err := db.NewRaw(`SELECT operation_id FROM track_publication_attempt WHERE position_id=? AND epoch=?`, positionID, epoch).Scan(ctx, &retainedOperation); err != nil {
-		t.Fatalf("read retained FIRST operation: %v", err)
-	}
-	var retainedAttemptBefore, retainedOperationBefore string
-	if err := db.NewRaw(`SELECT to_jsonb(a)::text FROM track_publication_attempt a WHERE a.position_id=? AND a.epoch=?`, positionID, epoch).Scan(ctx, &retainedAttemptBefore); err != nil {
-		t.Fatalf("read retained FIRST attempt: %v", err)
-	}
-	if err := db.NewRaw(`SELECT to_jsonb(o)::text FROM operation o WHERE o.id=?`, retainedOperation).Scan(ctx, &retainedOperationBefore); err != nil {
-		t.Fatalf("read retained FIRST operation snapshot: %v", err)
-	}
-	// A retained FIRST attempt owns its frozen output, not the underlying
-	// binding. The merge must succeed and persist catch-up demand atomically.
-	close(finish)
-	if err := <-merged; err != nil {
-		t.Fatalf("merge with retained FIRST: %v", err)
-	}
-	var requestedGeneration, dirtyGeneration int64
+	// The merge committed before FIRST, so it could not see the attempt.
+	// Its demand must survive admission without authorizing a first publish
+	// of its own. Settlement makes it actionable when CURRENT appears.
+	var requestedGeneration, dirtyGeneration, reconciledGeneration int64
 	var requiresCurrent bool
-	if err := db.NewRaw(`SELECT r.requested_generation,r.requires_current,d.generation
+	if err := db.NewRaw(`SELECT r.requested_generation,r.requires_current,d.generation,r.reconciled_generation
 		FROM publication_reconciliation_request r JOIN publication_reconciliation_dirty_scope d
 		ON d.output_epoch=r.output_epoch AND d.position_id=r.position_id AND d.scope='binding_change'
 		WHERE r.output_epoch=? AND r.position_id=?`, epoch, positionID).
-		Scan(ctx, &requestedGeneration, &requiresCurrent, &dirtyGeneration); err != nil ||
-		requestedGeneration != 1 || dirtyGeneration != requestedGeneration || requiresCurrent {
-		t.Fatalf("merge did not persist visible binding demand: generation=%d dirty=%d requires_current=%v err=%v",
-			requestedGeneration, dirtyGeneration, requiresCurrent, err)
+		Scan(ctx, &requestedGeneration, &requiresCurrent, &dirtyGeneration, &reconciledGeneration); err != nil ||
+		requestedGeneration != 1 || dirtyGeneration != requestedGeneration || reconciledGeneration != 0 || !requiresCurrent {
+		t.Fatalf("expected outstanding binding demand: generation=%d dirty=%d reconciled=%d requires_current=%v err=%v",
+			requestedGeneration, dirtyGeneration, reconciledGeneration, requiresCurrent, err)
 	}
-	var retainedAttemptAfter, retainedOperationAfter string
-	if err := db.NewRaw(`SELECT to_jsonb(a)::text FROM track_publication_attempt a WHERE a.position_id=? AND a.epoch=?`, positionID, epoch).Scan(ctx, &retainedAttemptAfter); err != nil {
-		t.Fatalf("merge changed retained FIRST attempt: %v", err)
-	}
-	if err := db.NewRaw(`SELECT to_jsonb(o)::text FROM operation o WHERE o.id=?`, retainedOperation).Scan(ctx, &retainedOperationAfter); err != nil {
-		t.Fatalf("read retained FIRST operation after merge: %v", err)
-	}
-	if retainedAttemptAfter != retainedAttemptBefore || retainedOperationAfter != retainedOperationBefore {
-		t.Fatalf("merge changed retained FIRST: operation unchanged=%v attempt unchanged=%v",
-			retainedOperationAfter == retainedOperationBefore, retainedAttemptAfter == retainedAttemptBefore)
-	}
-	if err := publicationGuardWriteWithTimeout(ctx, db, insertSource, newAssociationID, trackID, newVariantID); err != nil {
-		t.Fatalf("association insert remained blocked after admission commit: %v", err)
+	var linked bool
+	if err := db.NewRaw(`SELECT EXISTS(SELECT FROM track_source WHERE id=? AND track_id=? AND media_variant_id=?)`, newAssociationID, trackID, newVariantID).Scan(ctx, &linked); err != nil || !linked {
+		t.Fatalf("concurrent association lost: %v", err)
 	}
 }

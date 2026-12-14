@@ -51,17 +51,9 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 		return false, errors.New("enqueue automatic first cover: missing position or client")
 	}
 	requested, failed := false, false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockFirstPublicationPlanningInputs(ctx, tx); err != nil {
-			return err
-		}
-		row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, request.ApplyOperationID, request.Delivery)
+	var dispatch func(context.Context, bun.Tx) error
+	err := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, request.ApplyOperationID, request.Delivery)
 		if err != nil {
 			return err
 		}
@@ -70,9 +62,6 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 		}
 		if len(scope) == 0 || len(scope) != len(request.Scope) || row.ReleaseID != request.ReleaseID || row.OutputEpoch != request.OutputEpoch {
 			return ErrPublicationAdmissionConflict
-		}
-		if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, row.ReleaseID, false, positionID); err != nil {
-			return err
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
@@ -88,7 +77,10 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 			return ErrPublicationAdmissionConflict
 		}
 		demand := row.FirstCoverDemand
-		fallback := false
+		fallback, exhausted := false, false
+		if demand != nil && demand.EditionID == editionID {
+			exhausted = demand.Exhausted
+		}
 		if demand != nil && demand.EditionID == editionID && demand.JobID > 0 && !demand.Exhausted {
 			state, err := automaticFirstCoverDeliveryState(ctx, tx, row, demand)
 			if err != nil {
@@ -98,36 +90,19 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 				requested = true
 				return nil
 			}
-			fallback, demand.Exhausted = nextAutomaticFirstCoverDelivery(state, demand)
-			if !demand.Exhausted {
-				demand.JobID = 0
-			}
-		}
-		if demand != nil && demand.Exhausted {
-			// A derivative repair can be committed without changing the
-			// selection. That selection is fenced by admission; protect
-			// only the exact derivative, even if its cache row is absent.
-			var digest []byte
-			err := tx.NewRaw(`SELECT selected_sha256 FROM release_publication_cover
-				WHERE release_id=? AND selected_sha256 IS NOT NULL`, row.ReleaseID).Scan(ctx, &digest)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("read current first cover digest: %w", err)
-			}
-			if len(digest) != 0 {
-				if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended(?, 0))`,
-					publicationCoverDerivativeWriteKey(digest, PublicationCoverTransformVersion)); err != nil {
-					return fmt.Errorf("guard current first cover derivative: %w", err)
-				}
-			}
+			fallback, exhausted = nextAutomaticFirstCoverDelivery(state, demand)
 		}
 		var current *LibraryFirstPublicationContext
-		if err := readGuardedFirstPublicationContext(ctx, tx, row.ReleaseID, positionID, &current); err != nil {
+		if err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, positionID, &current); err != nil {
 			return err
+		}
+		if current.Library.ActiveEpoch != row.OutputEpoch {
+			return ErrPublicationAdmissionConflict
 		}
 		if current.ArtworkEditionMBID != editionID {
 			return ErrPublicationAlbumEditionChanged
 		}
-		ready, err := automaticAlbumCurrentCover(ctx, tx, current)
+		ready, err := automaticAlbumSnapshotCover(ctx, tx, current)
 		if err != nil {
 			return err
 		}
@@ -136,23 +111,75 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 			// terminal settlement. The current fact outranks old attempt state.
 			return ErrPublicationAlbumArtworkChanged
 		}
-		if demand != nil && demand.Exhausted && demand.EditionID == editionID {
-			if err := recordUnconsumedAutomaticPositionOutcomes(ctx, tx, row, scope, automaticPositionBlocked, string(ScanPipelineAutomaticAlbumCoverUnavailable)); err != nil {
+		dispatch = func(ctx context.Context, tx bun.Tx) error {
+			live, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, row.ApplyOperationID, row.Delivery)
+			if err != nil {
 				return err
 			}
-			if err := settleCurrentFirstCoverFailure(ctx, tx, row); err != nil {
+			if live == nil {
+				return ErrPublicationAlbumDeliveryStale
+			}
+			if !reflect.DeepEqual(live, row) {
+				return ErrPublicationAdmissionConflict
+			}
+			for _, position := range scope {
+				if position.Prerequisites != nil && !position.consumedCurrent() {
+					requested = position.Prerequisites.CurrentData
+					return nil
+				}
+			}
+			if target := automaticAlbumLyricsDemandAt(scope, positionID); target == nil || target.consumedCurrent() {
+				return ErrPublicationAdmissionConflict
+			}
+			if demand != nil && demand.JobID > 0 && !demand.Exhausted && demand.EditionID == editionID {
+				state, err := automaticFirstCoverDeliveryState(ctx, tx, row, demand)
+				if err != nil {
+					return err
+				}
+				if automaticFirstCoverDeliveryActive(state) {
+					requested = true
+					return nil
+				}
+				fallback, exhausted = nextAutomaticFirstCoverDelivery(state, demand)
+			}
+			// A producer may have resolved the prerequisite between planning
+			// and its transition. Check current facts without reserving them.
+			var latest *LibraryFirstPublicationContext
+			if err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, positionID, &latest); err != nil {
 				return err
 			}
-			failed = true
+			if latest.ArtworkEditionMBID != editionID {
+				return ErrPublicationAlbumEditionChanged
+			}
+			if latest.Library.ActiveEpoch != row.OutputEpoch {
+				return ErrPublicationAdmissionConflict
+			}
+			ready, err := automaticAlbumSnapshotCover(ctx, tx, latest)
+			if err != nil {
+				return err
+			}
+			if ready {
+				return ErrPublicationAlbumArtworkChanged
+			}
+			if exhausted {
+				if err := settleCurrentFirstCoverFailure(ctx, tx, row); err != nil {
+					return err
+				}
+				if err := recordUnconsumedAutomaticPositionOutcomes(ctx, tx, row, scope, automaticPositionBlocked, string(ScanPipelineAutomaticAlbumCoverUnavailable)); err != nil {
+					return err
+				}
+				failed = true
+			} else if err := insertAutomaticFirstCoverDelivery(ctx, tx, row, positionID, editionID, fallback, client); err != nil {
+				return err
+			}
 			requested = true
 			return nil
 		}
-		if err := insertAutomaticFirstCoverDelivery(ctx, tx, row, positionID, editionID, fallback, client); err != nil {
-			return err
-		}
-		requested = true
 		return nil
 	})
+	if err == nil && dispatch != nil {
+		err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, dispatch)
+	}
 	if err == nil && failed {
 		return true, ErrAutomaticAlbumFirstCoverUnavailable
 	}
@@ -170,9 +197,35 @@ func insertAutomaticFirstCoverDelivery(ctx context.Context, tx bun.Tx, row *auto
 	if job == nil || job.Job == nil || job.Job.ID <= 0 {
 		return errors.New("enqueue automatic first cover: missing job identity")
 	}
-	return saveAutomaticFirstCoverDemand(ctx, tx, row, automaticFirstCoverDemand{
+	return replaceAutomaticFirstCoverDemand(ctx, tx, row, automaticFirstCoverDemand{
 		EditionID: editionID, PositionID: positionID, JobID: job.Job.ID, Fallback: fallback,
 	})
+}
+
+func replaceAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, next automaticFirstCoverDemand) error {
+	old := row.FirstCoverDemand
+	if old == nil {
+		result, err := tx.NewRaw(`INSERT INTO publication_automatic_album_cover_demand
+			(apply_operation_id,album_delivery,position_id,edition_id,job_id,exhausted,fallback)
+			SELECT d.apply_operation_id,d.album_delivery,d.position_id,?,NULLIF(?,0),?,?
+			FROM (VALUES (?::uuid,?::uuid,?::uuid)) d(apply_operation_id,album_delivery,position_id)
+			JOIN publication_automatic_album album USING (apply_operation_id,album_delivery)
+			WHERE album.release_id=? AND album.output_epoch=? AND `+automaticAlbumDispatchPositionAvailableSQL+`
+			ON CONFLICT (apply_operation_id,album_delivery) DO NOTHING`, next.EditionID, next.JobID, next.Exhausted,
+			next.Fallback, row.ApplyOperationID, row.Delivery, next.PositionID, row.ReleaseID, row.OutputEpoch).Exec(ctx)
+		return checkAutomaticAlbumDispatchWrite(result, err, "register automatic first cover demand")
+	}
+	result, err := tx.NewRaw(`UPDATE publication_automatic_album_cover_demand demand
+		SET position_id=d.position_id,edition_id=?,job_id=NULLIF(?,0),exhausted=?,fallback=?
+		FROM (VALUES (?::uuid,?::uuid,?::uuid)) d(apply_operation_id,album_delivery,position_id)
+		JOIN publication_automatic_album album USING (apply_operation_id,album_delivery)
+		WHERE demand.apply_operation_id=d.apply_operation_id AND demand.album_delivery=d.album_delivery
+			AND album.release_id=? AND album.output_epoch=? AND demand.position_id=? AND demand.edition_id=?
+			AND demand.job_id IS NOT DISTINCT FROM NULLIF(?,0) AND demand.exhausted=? AND demand.fallback=?
+			AND `+automaticAlbumDispatchPositionAvailableSQL, next.EditionID, next.JobID, next.Exhausted, next.Fallback,
+		row.ApplyOperationID, row.Delivery, next.PositionID, row.ReleaseID, row.OutputEpoch, old.PositionID, old.EditionID,
+		old.JobID, old.Exhausted, old.Fallback).Exec(ctx)
+	return checkAutomaticAlbumDispatchWrite(result, err, "replace automatic first cover demand")
 }
 
 func nextAutomaticFirstCoverDelivery(state string, demand *automaticFirstCoverDemand) (fallback, exhausted bool) {
@@ -233,8 +286,8 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstCoverDeliveries(c
 	}
 	var result error
 	for _, owner := range owners {
-		err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, owner.ApplyID, owner.Delivery)
+		err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+			row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, owner.ApplyID, owner.Delivery)
 			if err != nil || row == nil || len(scope) == 0 {
 				return err
 			}
@@ -250,8 +303,9 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstCoverDeliveries(c
 			if !exhausted {
 				return insertAutomaticFirstCoverDelivery(ctx, tx, row, demand.PositionID, demand.EditionID, fallback, client)
 			}
-			demand.Exhausted = exhausted
-			if err := saveAutomaticFirstCoverDemand(ctx, tx, row, *demand); err != nil {
+			next := *demand
+			next.Exhausted = exhausted
+			if err := replaceAutomaticFirstCoverDemand(ctx, tx, row, next); err != nil {
 				return err
 			}
 			return enqueueAutomaticAlbumDispatcherWake(ctx, tx, PublicationAutoAlbumArgs{
@@ -264,19 +318,32 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstCoverDeliveries(c
 }
 
 func settleCurrentFirstCoverFailure(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow) error {
-	_, err := tx.NewRaw(`WITH demand AS (
-		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?
-		RETURNING apply_operation_id,release_id
+	demand := row.FirstCoverDemand
+	var changed bool
+	err := tx.NewRaw(`WITH closed AS (
+		DELETE FROM publication_automatic_album album USING publication_automatic_album_cover_demand d
+		WHERE album.apply_operation_id=? AND album.album_delivery=? AND album.release_id=? AND album.output_epoch=?
+			AND d.apply_operation_id=album.apply_operation_id AND d.album_delivery=album.album_delivery
+			AND d.position_id=? AND d.edition_id=? AND COALESCE(d.job_id,0)=? AND d.exhausted=? AND d.fallback=?
+			AND `+automaticAlbumDispatchPositionAvailableSQL+`
+		RETURNING album.apply_operation_id,album.release_id
 	), settled AS (
 		UPDATE scan_pipeline_album album SET completed_at=clock_timestamp(),failed=true,
-			artwork_failure_reason=?,artwork_failure_release_id=demand.release_id
-		FROM demand WHERE album.apply_operation_id=demand.apply_operation_id AND album.completed_at IS NULL
+			artwork_failure_reason=?,artwork_failure_release_id=closed.release_id
+		FROM closed WHERE album.apply_operation_id=closed.apply_operation_id AND album.completed_at IS NULL
 		RETURNING 1
+	), notified AS (
+		SELECT pg_notify(?, '') FROM settled
 	)
-	SELECT pg_notify(?, '') WHERE EXISTS (SELECT 1 FROM settled)`,
-		row.ApplyOperationID, row.Delivery, ScanPipelineAutomaticAlbumCoverUnavailable, PipelineChangeChannel).Exec(ctx)
+	SELECT EXISTS (SELECT 1 FROM closed) FROM (SELECT count(*) FROM notified) notification`,
+		row.ApplyOperationID, row.Delivery, row.ReleaseID, row.OutputEpoch, demand.PositionID, demand.EditionID,
+		demand.JobID, demand.Exhausted, demand.Fallback, ScanPipelineAutomaticAlbumCoverUnavailable,
+		PipelineChangeChannel).Scan(ctx, &changed)
 	if err != nil {
 		return fmt.Errorf("settle automatic first cover and scan attribution: %w", err)
+	}
+	if !changed {
+		return ErrPublicationAdmissionConflict
 	}
 	return nil
 }
@@ -285,64 +352,51 @@ func settleCurrentFirstCoverFailure(ctx context.Context, tx bun.Tx, row *automat
 // dispatcher re-reads current cover facts even on a terminal notification.
 func (repository *SetupManagerRepository) FinishAutomaticAlbumFirstCover(ctx context.Context, args AutomaticAlbumFirstCoverArgs, execution AutomaticAlbumJobExecution, exhausted bool, client RiverInserter, diagnostic *deliverydiagnostic.DeliveryOutput) error {
 	var diagnosticSaved bool
+	jobMatch := `SELECT 1 FROM river_job j WHERE j.id=? AND j.kind=? AND j.queue IN ` + automaticFirstCoverQueuesSQL + `
+		AND j.attempt=? AND j.attempted_at IS NOT DISTINCT FROM ? AND j.state='running'
+		AND j.args->>'apply_operation_id'=? AND j.args->>'delivery'=? AND j.args->>'release_id'=?
+		AND j.args->>'edition_id'=? AND j.args->>'position_id'=?
+		AND COALESCE(j.args->'fallback','false'::jsonb)=to_jsonb(?::boolean)`
+	jobArgs := []any{execution.ID, args.Kind(), execution.Attempt, execution.AttemptedAt,
+		args.ApplyOperationID.String(), args.Delivery.String(), args.ReleaseID.String(),
+		args.EditionID.String(), args.PositionID.String(), args.Fallback}
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		row := &automaticAlbumPrerequisiteRow{ApplyOperationID: args.ApplyOperationID, Delivery: args.Delivery, ReleaseID: args.ReleaseID}
-		var id uuid.UUID
-		err := tx.NewRaw(`SELECT apply_operation_id FROM publication_automatic_album
-			WHERE apply_operation_id=? AND album_delivery=? AND release_id=? FOR SHARE`,
-			row.ApplyOperationID, row.Delivery, row.ReleaseID).Scan(ctx, &id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("pin automatic first cover grant: %w", err)
-		}
-		demand, err := readAutomaticFirstCoverDemand(ctx, tx, row, true)
-		if err != nil {
-			return err
-		}
-		if demand == nil || demand.EditionID != args.EditionID || demand.PositionID != args.PositionID || demand.Fallback != args.Fallback ||
-			demand.JobID != execution.ID || demand.Exhausted {
-			return nil
-		}
-		var jobID int64
-		err = tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND kind=? AND queue IN `+automaticFirstCoverQueuesSQL+` AND attempt=?
-			AND attempted_at IS NOT DISTINCT FROM ? AND state='running'
-			AND args->>'apply_operation_id'=? AND args->>'delivery'=? AND args->>'release_id'=?
-			AND args->>'edition_id'=? AND args->>'position_id'=?
-			AND COALESCE(args->'fallback','false'::jsonb)=to_jsonb(?::boolean) FOR UPDATE`,
-			execution.ID, args.Kind(), execution.Attempt, execution.AttemptedAt,
-			args.ApplyOperationID.String(), args.Delivery.String(), args.ReleaseID.String(),
-			args.EditionID.String(), args.PositionID.String(), args.Fallback).Scan(ctx, &jobID)
+		writeArgs := []any{exhausted, exhausted, args.ApplyOperationID, args.Delivery, args.ReleaseID,
+			args.EditionID, args.PositionID, args.Fallback, execution.ID}
+		var positionID uuid.UUID
+		err := tx.NewRaw(`UPDATE publication_automatic_album_cover_demand d
+			SET exhausted=?,job_id=CASE WHEN ? THEN d.job_id END
+			FROM publication_automatic_album album
+			WHERE d.apply_operation_id=album.apply_operation_id AND d.album_delivery=album.album_delivery
+			AND d.apply_operation_id=? AND d.album_delivery=? AND album.release_id=?
+			AND d.edition_id=? AND d.position_id=? AND d.fallback=? AND d.job_id=? AND NOT d.exhausted
+			AND `+automaticAlbumDispatchPositionAvailableSQL+`
+			AND EXISTS (`+jobMatch+`)
+			RETURNING d.position_id`, append(writeArgs, jobArgs...)...).Scan(ctx, &positionID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("finish automatic first cover delivery: %w", err)
 		}
-		if exhausted {
-			demand.Exhausted = true
-		} else {
-			// A resolved producer no longer owns work. If the front or
-			// selection changes before dispatch, admit a fresh acquisition
-			// without using that producer's job outcome as readiness.
-			demand.JobID = 0
-		}
-		if err := saveAutomaticFirstCoverDemand(ctx, tx, row, *demand); err != nil {
+		if err := recheckAutomaticAlbumAssetExecution(ctx, tx, jobMatch, jobArgs); err != nil {
 			return err
 		}
 		if diagnostic != nil {
 			output := *diagnostic
-			output.Object = &deliverydiagnostic.WorkObject{Kind: "position", ID: demand.PositionID}
+			output.Object = &deliverydiagnostic.WorkObject{Kind: "position", ID: positionID}
 			diagnosticSaved, err = writeDetachedFailureDiagnosticTx(ctx, tx.Tx, execution.ID, output)
 			if err != nil {
 				return err
 			}
 		}
 		return enqueueAutomaticAlbumDispatcherWake(ctx, tx, PublicationAutoAlbumArgs{
-			ApplyOperationID: row.ApplyOperationID, Delivery: row.Delivery,
+			ApplyOperationID: args.ApplyOperationID, Delivery: args.Delivery,
 		}, client)
 	})
+	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
+		return nil
+	}
 	if err == nil && diagnosticSaved {
 		deliverydiagnostic.ReportCommittedRiverFailure(ctx, diagnostic.Facts)
 	}
@@ -354,7 +408,30 @@ func enqueueAutomaticAlbumDispatcherWake(ctx context.Context, tx bun.Tx, args Pu
 	if err != nil {
 		return err
 	}
-	return handOffAutomaticAlbumJob(ctx, tx, args.ApplyOperationID, jobID)
+	result, err := tx.NewRaw(`UPDATE scan_pipeline_album scan SET job_id=?
+		WHERE scan.apply_operation_id=? AND scan.completed_at IS NULL
+			AND EXISTS (SELECT 1 FROM publication_automatic_album album
+				WHERE album.apply_operation_id=scan.apply_operation_id AND album.album_delivery=?)`,
+		jobID, args.ApplyOperationID, args.Delivery).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("hand off exact automatic album dispatcher wake: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read automatic album dispatcher wake attribution count: %w", err)
+	}
+	if count == 0 {
+		// Not all grants have scan attribution. Only a live grant can wake.
+		var live bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_automatic_album
+			WHERE apply_operation_id=? AND album_delivery=?)`, args.ApplyOperationID, args.Delivery).Scan(ctx, &live); err != nil {
+			return err
+		}
+		if !live {
+			return ErrPublicationAlbumDeliveryStale
+		}
+	}
+	return nil
 }
 
 func insertAutomaticAlbumDispatcherWake(ctx context.Context, tx bun.Tx, args PublicationAutoAlbumArgs, client RiverInserter) (int64, error) {

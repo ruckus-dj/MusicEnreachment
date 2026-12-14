@@ -184,6 +184,13 @@ func lockMatchingRecheckMovedCurrentWith(
 	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember,
 	matchesCurrent func(TrackPublication, PublicationCurrentWitness, uuid.UUID) bool,
 ) (TrackPublication, matchingRecheckPublicationPredecessorWitness, error) {
+	return checkMatchingRecheckMovedCurrent(ctx, tx, member, matchesCurrent, true)
+}
+
+func checkMatchingRecheckMovedCurrent(
+	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember,
+	matchesCurrent func(TrackPublication, PublicationCurrentWitness, uuid.UUID) bool, lock bool,
+) (TrackPublication, matchingRecheckPublicationPredecessorWitness, error) {
 	var current TrackPublication
 	var witness matchingRecheckPublicationPredecessorWitness
 	if member.PredecessorPositionID == nil || member.PredecessorGeneration == nil || member.PredecessorClaimID == nil ||
@@ -194,29 +201,36 @@ func lockMatchingRecheckMovedCurrentWith(
 		witness.Current.RelativePath != witness.RelativePath || witness.Current.Generation != witness.Generation {
 		return current, witness, ErrPublicationAdmissionConflict
 	}
-	if err := tx.NewSelect().Model(&current).Where("position_id=?", witness.PositionID).For("UPDATE").Scan(ctx); err != nil {
+	query := tx.NewSelect().Model(&current).Where("position_id=?", witness.PositionID)
+	if lock {
+		query.For("UPDATE")
+	}
+	if err := query.Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return current, witness, ErrPublicationAdmissionConflict
 		}
-		return current, witness, fmt.Errorf("lock matching predecessor current: %w", err)
+		return current, witness, fmt.Errorf("read matching predecessor current: %w", err)
 	}
 	if !matchesCurrent(current, witness.Current, witness.OutputEpoch) {
 		return current, witness, ErrPublicationAdmissionConflict
 	}
 	var claim uuid.UUID
-	if err := tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
+	claimQuery := `SELECT c.id FROM publication_namespace_claim c
 		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
 		WHERE c.id=? AND c.epoch=? AND c.owner_position_id=? AND c.relative_path=?
 		AND c.node_kind='file' AND r.position_id=? AND r.generation=?
 		AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=c.owner_position_id)
 		AND NOT EXISTS (SELECT 1 FROM publication_root_abandonment a WHERE a.epoch=c.epoch AND c.id=ANY(a.namespace_claim_ids))
-		AND NOT EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=c.id)
-		FOR UPDATE OF c,r`, witness.NamespaceClaimID, witness.OutputEpoch, witness.PositionID,
+		AND NOT EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=c.id)`
+	if lock {
+		claimQuery += ` FOR UPDATE OF c,r`
+	}
+	if err := tx.NewRaw(claimQuery, witness.NamespaceClaimID, witness.OutputEpoch, witness.PositionID,
 		witness.RelativePath, witness.PositionID, witness.Generation).Scan(ctx, &claim); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return current, witness, ErrPublicationAdmissionConflict
 		}
-		return current, witness, fmt.Errorf("lock matching predecessor file claim: %w", err)
+		return current, witness, fmt.Errorf("read matching predecessor file claim: %w", err)
 	}
 	return current, witness, nil
 }

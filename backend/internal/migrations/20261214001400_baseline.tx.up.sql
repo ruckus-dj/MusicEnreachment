@@ -2276,6 +2276,7 @@ CREATE TABLE public.publication_execution_claim (
     application_attempt integer NOT NULL,
     river_job_id bigint NOT NULL,
     river_attempt integer NOT NULL,
+    river_attempted_at timestamptz,
     claim_uuid uuid NOT NULL,
     boot_uuid uuid NOT NULL,
     delivery_token text NOT NULL,
@@ -2380,6 +2381,7 @@ CREATE TABLE public.publication_namespace_claim (
     node_kind text NOT NULL,
     owner_position_id uuid,
     directory_scope_key text,
+    release_revision bigint DEFAULT 0 NOT NULL,
     CONSTRAINT publication_namespace_claim_canonical_key_check CHECK ((canonical_key <> ''::text)),
     CONSTRAINT publication_namespace_claim_digest_size_check CHECK ((octet_length(key_digest) = 32)),
     CONSTRAINT publication_namespace_claim_node_kind_check CHECK ((node_kind = ANY (ARRAY['file'::text, 'dir'::text]))),
@@ -7498,7 +7500,7 @@ ALTER TABLE ONLY public.publication_automatic_album
 --
 
 ALTER TABLE ONLY public.publication_execution_claim
-    ADD CONSTRAINT publication_execution_claim_operation_fkey FOREIGN KEY (operation_id, application_attempt, river_job_id) REFERENCES public.operation(id, attempt, river_job_id) ON DELETE RESTRICT;
+    ADD CONSTRAINT publication_execution_claim_operation_fkey FOREIGN KEY (operation_id, application_attempt, river_job_id) REFERENCES public.operation(id, attempt, river_job_id) ON DELETE RESTRICT DEFERRABLE INITIALLY IMMEDIATE;
 
 
 --
@@ -8199,6 +8201,15 @@ ALTER TABLE ONLY public.track_source
 CREATE TABLE public.track_source_visibility (
     media_variant_id uuid PRIMARY KEY REFERENCES public.media_variant(id) ON DELETE CASCADE,
     links bigint NOT NULL CHECK (links >= 0)
+);
+
+-- Serialize admission of publication holds and cleanup owners by their two
+-- independent identities. Durable ownership remains in the owner tables.
+CREATE TABLE public.publication_source_lifecycle (
+    identity_kind text NOT NULL CHECK (identity_kind IN ('location', 'work')),
+    identity_id uuid NOT NULL,
+    revision bigint NOT NULL CHECK (revision > 0),
+    PRIMARY KEY (identity_kind, identity_id)
 );
 
 INSERT INTO public.genre_catalog (singleton) VALUES (true);

@@ -12,15 +12,15 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
-// validateAndLockPublicationSource takes the exact source rows after the
-// caller joins source-mutation coordination.
-func validateAndLockPublicationSource(ctx context.Context, tx bun.IDB, position uuid.UUID, source PublicationSourceSelection, frozen PublicationAudioInput) error {
-	if err := validateAndLockPublicationSourceIdentity(ctx, tx, source, frozen); err != nil {
+// validatePublicationSource reads the selected source without locking evidence rows.
+func validatePublicationSource(ctx context.Context, tx bun.IDB, position uuid.UUID, source PublicationSourceSelection, frozen PublicationAudioInput) error {
+	if err := validatePublicationSourceIdentity(ctx, tx, source, frozen); err != nil {
 		return err
 	}
 	if err := validateSelectedPublicationSource(ctx, tx, position, source.WorkID, frozen.MediaVariantID); err != nil {
@@ -29,13 +29,13 @@ func validateAndLockPublicationSource(ctx context.Context, tx bun.IDB, position 
 	return validateSelectedPublicationMetadata(ctx, tx, position, source.WorkID, frozen)
 }
 
-// validateAndLockReceiptPublicationSource is the receipt-scoped variant used by a
+// validateReceiptPublicationSourceFacts is the receipt-scoped variant used by a
 // version-2 audio upgrade that froze the exact track_source association recorded
 // by a matching confirmation. It applies the ordinary root, work, path, cleanup,
 // canonical-variant and probe evidence, then pins that exact association instead
 // of requiring the global selection bit. This path never updates track_source.
-func validateAndLockReceiptPublicationSource(ctx context.Context, tx bun.IDB, position uuid.UUID, source PublicationSourceSelection, frozen PublicationAudioInput, trackSourceID uuid.UUID) error {
-	if err := validateAndLockPublicationSourceIdentity(ctx, tx, source, frozen); err != nil {
+func validateReceiptPublicationSourceFacts(ctx context.Context, tx bun.IDB, position uuid.UUID, source PublicationSourceSelection, frozen PublicationAudioInput, trackSourceID uuid.UUID) error {
+	if err := validatePublicationSourceIdentity(ctx, tx, source, frozen); err != nil {
 		return err
 	}
 	if err := validateReceiptPublicationSource(ctx, tx, position, source.WorkID, frozen.MediaVariantID, trackSourceID); err != nil {
@@ -44,19 +44,17 @@ func validateAndLockReceiptPublicationSource(ctx context.Context, tx bun.IDB, po
 	return validateReceiptPublicationMetadata(ctx, tx, position, source.WorkID, frozen, trackSourceID)
 }
 
-func validateAndLockPublicationSourceIdentity(ctx context.Context, tx bun.IDB, source PublicationSourceSelection, frozen PublicationAudioInput) error {
+func validatePublicationSourceIdentity(ctx context.Context, tx bun.IDB, source PublicationSourceSelection, frozen PublicationAudioInput) error {
 	var root SourceRoot
-	// This validation never changes the root. Keep a configuration/unmount
-	// update out without serializing independent source files under one root.
-	if err := tx.NewSelect().Model(&root).Where("id=?", source.RootID).For("SHARE").Scan(ctx); err != nil {
-		return fmt.Errorf("admit publication: lock source root: %w", err)
+	if err := tx.NewSelect().Model(&root).Where("id=?", source.RootID).Scan(ctx); err != nil {
+		return fmt.Errorf("admit publication: read source root: %w", err)
 	}
 	if root.Status != SourceRootStatusAvailable || root.ConfiguredPath != frozen.ConfiguredRootPath || root.InventoryPath == nil || *root.InventoryPath != frozen.InventoryRootPath {
 		return fmt.Errorf("admit publication: source root changed")
 	}
 	var location SourceLocation
-	if err := tx.NewSelect().Model(&location).Where("id=? AND source_root_id=?", source.LocationID, source.RootID).For("UPDATE").Scan(ctx); err != nil {
-		return fmt.Errorf("admit publication: lock source location: %w", err)
+	if err := tx.NewSelect().Model(&location).Where("id=? AND source_root_id=?", source.LocationID, source.RootID).Scan(ctx); err != nil {
+		return fmt.Errorf("admit publication: read source location: %w", err)
 	}
 	if location.RelativePath != frozen.RelativePath ||
 		!fileversion.Same(location.SizeBytes, location.Mtime, frozen.SizeBytes, frozen.MTime) ||
@@ -64,8 +62,8 @@ func validateAndLockPublicationSourceIdentity(ctx context.Context, tx bun.IDB, s
 		return fmt.Errorf("admit publication: source location changed: %w", ErrPublicationAdmissionConflict)
 	}
 	var work SourceAnalysisWork
-	if err := tx.NewSelect().Model(&work).Where("id=?", source.WorkID).For("UPDATE").Scan(ctx); err != nil {
-		return fmt.Errorf("admit publication: lock source work: %w", err)
+	if err := tx.NewSelect().Model(&work).Where("id=?", source.WorkID).Scan(ctx); err != nil {
+		return fmt.Errorf("admit publication: read source work: %w", err)
 	}
 	if work.InvalidatedAt != nil || work.CurrentLocationID == nil || *work.CurrentLocationID != source.LocationID ||
 		work.LocationID != source.LocationID || work.SourceRootID != source.RootID ||
@@ -74,9 +72,6 @@ func validateAndLockPublicationSourceIdentity(ctx context.Context, tx bun.IDB, s
 		!fileversion.Same(work.SizeBytes, work.Mtime, frozen.SizeBytes, frozen.MTime) {
 		return fmt.Errorf("admit publication: source work changed")
 	}
-	// Cleanup writers hold both of these exact identities before inserting an
-	// owner. Check after both locks so the absence is stable even when the
-	// cleanup writer and publication reader share the compatibility gate.
 	var cleanupOwned bool
 	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM source_cleanup_owner WHERE work_id=? OR source_location_id=?)`, source.WorkID, source.LocationID).Scan(ctx, &cleanupOwned); err != nil {
 		return fmt.Errorf("admit publication: check source cleanup owner: %w", err)
@@ -85,13 +80,14 @@ func validateAndLockPublicationSourceIdentity(ctx context.Context, tx bun.IDB, s
 		return fmt.Errorf("admit publication: source is owned by cleanup: %w", ErrPublicationAdmissionConflict)
 	}
 	var canonical uuid.UUID
-	if err := tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=? FOR SHARE`, source.WorkID).Scan(ctx, &canonical); err != nil {
-		return fmt.Errorf("admit publication: lock canonical source variant: %w", err)
+	if err := tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?`, source.WorkID).Scan(ctx, &canonical); err != nil {
+		return fmt.Errorf("admit publication: read canonical source variant: %w", err)
 	}
 	if canonical != frozen.MediaVariantID {
 		return fmt.Errorf("admit publication: canonical source variant changed")
 	}
-	return validateSelectedPublicationProbe(ctx, tx, source, frozen)
+	_, err := readSelectedPublicationProbe(ctx, tx, frozen)
+	return err
 }
 
 func validateSelectedPublicationSource(ctx context.Context, tx bun.IDB, position, workID, mediaVariantID uuid.UUID) error {
@@ -99,8 +95,8 @@ func validateSelectedPublicationSource(ctx context.Context, tx bun.IDB, position
 	err := tx.NewRaw(`SELECT association.id FROM release_track position
 		JOIN track_source association ON association.track_id=position.track_id
 		JOIN source_work_variant_identity identity ON identity.media_variant_id=association.media_variant_id
-		WHERE position.id=? AND identity.work_id=? AND association.media_variant_id=? AND association.selected=true
-		FOR SHARE OF association`, position, workID, mediaVariantID).Scan(ctx, &associationID)
+		WHERE position.id=? AND identity.work_id=? AND association.media_variant_id=? AND association.selected=true`,
+		position, workID, mediaVariantID).Scan(ctx, &associationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("admit publication: source variant is not selected for this position")
 	}
@@ -118,8 +114,8 @@ func validateReceiptPublicationSource(ctx context.Context, tx bun.IDB, position,
 	err := tx.NewRaw(`SELECT association.id FROM release_track position
 		JOIN track_source association ON association.track_id=position.track_id
 		JOIN source_work_variant_identity identity ON identity.media_variant_id=association.media_variant_id
-		WHERE position.id=? AND identity.work_id=? AND association.media_variant_id=? AND association.id=? AND association.compatible IS TRUE
-		FOR SHARE OF association`, position, workID, mediaVariantID, trackSourceID).Scan(ctx, &associationID)
+		WHERE position.id=? AND identity.work_id=? AND association.media_variant_id=? AND association.id=? AND association.compatible IS TRUE`,
+		position, workID, mediaVariantID, trackSourceID).Scan(ctx, &associationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("receipt source association is no longer compatible for this position: %w", ErrPublicationAdmissionConflict)
 	}
@@ -163,9 +159,9 @@ func validatePublicationAssociationMetadata(ctx context.Context, tx bun.IDB, pos
 			FROM release_track position JOIN track_source association ON association.track_id=position.track_id
 			JOIN source_work_variant_identity identity ON identity.media_variant_id=association.media_variant_id
 			JOIN media_metadata_result result ON result.id=association.source_metadata_result_id
-			WHERE position.id=? AND identity.work_id=? AND association.media_variant_id=? AND `+scope+`
-			FOR SHARE OF association,result`, args...).Scan(ctx, &observed); err != nil {
-			return fmt.Errorf("admit publication: lock %s source metadata: %w", label, err)
+			WHERE position.id=? AND identity.work_id=? AND association.media_variant_id=? AND `+scope,
+			args...).Scan(ctx, &observed); err != nil {
+			return fmt.Errorf("admit publication: read %s source metadata: %w", label, err)
 		}
 		var tags map[string][]string
 		if json.Unmarshal(observed.Tags, &tags) != nil || tags == nil || observed.ID != frozen.AnalysedMetadata.MetadataResultID || observed.WinningResultID != frozen.AnalysedMetadata.WinningResultID || !reflect.DeepEqual(tags, frozen.AnalysedMetadata.Tags) {
@@ -183,30 +179,176 @@ func validatePublicationAssociationMetadata(ctx context.Context, tx bun.IDB, pos
 	return nil
 }
 
-func validateSelectedPublicationProbe(ctx context.Context, tx bun.IDB, source PublicationSourceSelection, frozen PublicationAudioInput) error {
-	var selectedProbe *uuid.UUID
-	if err := tx.NewRaw(`SELECT success_probe_variant_id FROM source_analysis_step WHERE work_id=? AND step='probe' AND state='succeeded'`, source.WorkID).Scan(ctx, &selectedProbe); err != nil {
-		return fmt.Errorf("admit publication: read selected successful probe: %w", err)
-	}
-	if selectedProbe == nil || *selectedProbe != frozen.ProbeResultID {
-		return fmt.Errorf("admit publication: probe result is not the selected successful probe")
-	}
+func readSelectedPublicationProbe(ctx context.Context, tx bun.IDB, frozen PublicationAudioInput) (SourceMediaVariant, error) {
 	var probe SourceMediaVariant
 	if err := tx.NewRaw(`SELECT result.* FROM source_analysis_step step JOIN media_variant result ON result.id=step.success_probe_variant_id
-		WHERE step.work_id=? AND step.step='probe' AND step.state='succeeded' AND step.success_probe_variant_id=? FOR SHARE OF step,result`, source.WorkID, *selectedProbe).Scan(ctx, &probe); err != nil {
-		return fmt.Errorf("admit publication: lock selected probe result: %w", err)
+		WHERE step.work_id=? AND step.step='probe' AND step.state='succeeded' AND step.success_probe_variant_id=?`,
+		frozen.WorkID, frozen.ProbeResultID).Scan(ctx, &probe); err != nil {
+		return SourceMediaVariant{}, fmt.Errorf("admit publication: read selected probe result: %w", err)
 	}
 	if probe.SizeBytes != frozen.SizeBytes || probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion != frozen.AnalysisPolicyVersion || probe.FFProbeVersion == nil || *probe.FFProbeVersion != frozen.FFProbeVersion {
-		return fmt.Errorf("admit publication: selected probe provenance does not match frozen analysis")
+		return SourceMediaVariant{}, fmt.Errorf("admit publication: selected probe provenance does not match frozen analysis")
 	}
 	actual, err := publicationAudioFactsFromProbe(probe, frozen.AudioFacts.StreamIndex)
 	if err != nil {
-		return fmt.Errorf("admit publication: verify selected probe result: %w", err)
+		return SourceMediaVariant{}, fmt.Errorf("admit publication: verify selected probe result: %w", err)
 	}
 	if !reflect.DeepEqual(actual, frozen.AudioFacts) {
-		return fmt.Errorf("admit publication: frozen audio facts do not match selected probe result")
+		return SourceMediaVariant{}, fmt.Errorf("admit publication: frozen audio facts do not match selected probe result")
+	}
+	return probe, nil
+}
+
+// advancePublicationSourceLifecycle orders admission writes by both source
+// identities. Read the opposing durable owner in a separate statement after
+// this DML: it may have committed while the upsert was waiting.
+func advancePublicationSourceLifecycle(ctx context.Context, tx bun.Tx, locations, works []uuid.UUID) error {
+	result, err := tx.NewRaw(`INSERT INTO publication_source_lifecycle AS scope (identity_kind,identity_id,revision)
+		SELECT keys.identity_kind,keys.identity_id,COALESCE(previous.revision,0)+1 FROM (
+			SELECT 'location' AS identity_kind, unnest(ARRAY[?]::uuid[]) AS identity_id
+			UNION ALL SELECT 'work', unnest(ARRAY[?]::uuid[])
+		) keys LEFT JOIN publication_source_lifecycle previous USING (identity_kind,identity_id)
+		ORDER BY keys.identity_kind,keys.identity_id
+		ON CONFLICT (identity_kind,identity_id) DO UPDATE SET revision=EXCLUDED.revision
+		WHERE scope.revision=EXCLUDED.revision-1`,
+		bun.List(locations), bun.List(works)).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("advance publication source lifecycle: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count publication source revisions: %w", err)
+	}
+	if n != int64(len(locations)+len(works)) {
+		return fmt.Errorf("publication source ownership changed: %w", ErrPublicationAdmissionConflict)
 	}
 	return nil
+}
+
+// insertPublicationSourceHold binds the source evidence to the real hold write.
+// The lifecycle DML excludes cleanup owners independently of this snapshot.
+func insertPublicationSourceHold(ctx context.Context, tx bun.Tx, hold PublicationSourceHold, request PublicationAdmission, track uuid.UUID, input PublicationInputs) error {
+	if hold.HoldUUID == uuid.Nil {
+		return fmt.Errorf("admit publication: source hold UUID is required")
+	}
+	frozen := *input.Audio
+	probe, err := readSelectedPublicationProbe(ctx, tx, frozen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("admit publication: selected probe changed: %w", ErrPublicationAdmissionConflict)
+	}
+	if err != nil {
+		return err
+	}
+	match, args, err := publicationSourceHoldMatch(hold, request.PositionID, track, frozen, probe)
+	if err != nil {
+		return err
+	}
+	if frozen.ApprovedAssociationID != nil {
+		match += ` AND association.id=?`
+		args = append(args, frozen.ApprovedAssociationID)
+	}
+	if first := request.firstAdmission; first != nil && first.sourceSelection != nil {
+		match += ` AND association.id=? AND association.compatible IS TRUE`
+		args = append(args, first.sourceSelection.AssociationID)
+	}
+	if republish := input.SourceRepublish; republish != nil {
+		match += ` AND association.id=? AND association.compatible IS TRUE`
+		args = append(args, republish.Association.ID)
+	}
+	if err := advancePublicationSourceLifecycle(ctx, tx, []uuid.UUID{frozen.LocationID}, []uuid.UUID{frozen.WorkID}); err != nil {
+		return err
+	}
+	var associationID uuid.UUID
+	if err := tx.NewRaw(`SELECT association.id `+match, args...).Scan(ctx, &associationID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("admit publication: source hold evidence changed: %w", ErrPublicationAdmissionConflict)
+		}
+		return fmt.Errorf("admit publication: read source hold evidence: %w", err)
+	}
+	match += ` AND association.id=?`
+	args = append(args, associationID)
+
+	result, err := tx.NewRaw(`INSERT INTO publication_source_hold(operation_id,application_attempt,river_job_id,
+		epoch,hold_uuid,source_root_id,source_location_id,work_id,media_variant_id,configured_path,inventory_path,
+		relative_path,size_bytes,mtime,receipt_track_source_id,receipt_track_id)
+		SELECT ?::uuid,?,?::bigint,?::uuid,?::uuid,root.id,loc.id,work.id,identity.media_variant_id,
+			root.configured_path,root.inventory_path,loc.relative_path,loc.size_bytes,loc.mtime,?::uuid,?::uuid `+match,
+		append([]any{hold.OperationID, hold.ApplicationAttempt, hold.RiverJobID, hold.Epoch, hold.HoldUUID,
+			hold.ReceiptTrackSourceID, hold.ReceiptTrackID}, args...)...).Exec(ctx)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			switch pgErr.ConstraintName {
+			case "publication_source_hold_root_fkey", "publication_source_hold_location_fkey",
+				"publication_source_hold_work_fkey", "publication_source_hold_variant_fkey",
+				"publication_source_hold_receipt_pin_fkey":
+				return fmt.Errorf("admit publication: source disappeared while creating hold: %w: %w", ErrPublicationAdmissionConflict, err)
+			}
+		}
+		return fmt.Errorf("admit publication: create source hold: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("admit publication: count source holds: %w", err)
+	}
+	if count != 1 {
+		return fmt.Errorf("admit publication: source hold evidence changed: %w", ErrPublicationAdmissionConflict)
+	}
+
+	// INSERT's snapshot predates any wait for its FK checks. If source
+	// invalidation won that race, see it now and roll back the hold and attempt.
+	var current bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 `+match+`)`, args...).Scan(ctx, &current); err != nil {
+		return fmt.Errorf("admit publication: recheck inserted source hold: %w", err)
+	}
+	if !current {
+		return fmt.Errorf("admit publication: source changed while creating hold: %w", ErrPublicationAdmissionConflict)
+	}
+	return nil
+}
+
+func publicationSourceHoldMatch(hold PublicationSourceHold, position, track uuid.UUID, frozen PublicationAudioInput, probe SourceMediaVariant) (string, []any, error) {
+	match := `FROM source_root root
+		JOIN source_location loc ON loc.source_root_id=root.id
+		JOIN source_analysis_work work ON work.source_root_id=root.id AND work.location_id=loc.id AND work.current_location_id=loc.id
+		JOIN source_work_variant_identity identity ON identity.work_id=work.id AND identity.media_variant_id=loc.media_variant_id
+		JOIN source_analysis_step step ON step.work_id=work.id AND step.step='probe' AND step.state='succeeded'
+		JOIN media_variant probe ON probe.id=step.success_probe_variant_id
+		JOIN track_source association ON association.media_variant_id=identity.media_variant_id
+		JOIN release_track position ON position.track_id=association.track_id
+		LEFT JOIN media_metadata_result metadata ON metadata.id=association.source_metadata_result_id
+		WHERE root.id=? AND loc.id=? AND work.id=? AND identity.media_variant_id=? AND position.id=? AND position.track_id=?
+		AND root.status=? AND root.configured_path=? AND root.inventory_path=?
+		AND work.invalidated_at IS NULL AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
+		AND loc.relative_path=? AND loc.size_bytes=? AND loc.mtime=?
+		AND work.relative_path=loc.relative_path AND work.size_bytes=loc.size_bytes AND work.mtime=loc.mtime
+		AND probe.id=? AND probe.size_bytes=loc.size_bytes AND probe.analysis_policy_version=? AND probe.ffprobe_version=?
+		AND probe.ffprobe_json=?::jsonb AND probe.inspected_at=? AND probe.applied_operation_id=? AND probe.audio_stream_count=?
+		AND NOT EXISTS (SELECT 1 FROM source_cleanup_owner owner WHERE owner.work_id=work.id OR owner.source_location_id=loc.id)`
+	args := []any{frozen.RootID, frozen.LocationID, frozen.WorkID, frozen.MediaVariantID, position, track,
+		SourceRootStatusAvailable, frozen.ConfiguredRootPath, frozen.InventoryRootPath,
+		frozen.RelativePath, frozen.SizeBytes, fileversion.NormalizeMTime(frozen.MTime),
+		frozen.ProbeResultID, frozen.AnalysisPolicyVersion, frozen.FFProbeVersion,
+		string(probe.FFProbeJSON), probe.InspectedAt, probe.AppliedOperationID, probe.AudioStreamCount}
+	if hold.ReceiptTrackSourceID == nil {
+		match += ` AND association.selected IS TRUE`
+	} else {
+		match += ` AND association.id=? AND association.track_id=? AND association.compatible IS TRUE`
+		args = append(args, hold.ReceiptTrackSourceID, hold.ReceiptTrackID)
+	}
+	if metadata := frozen.AnalysedMetadata; metadata != nil {
+		duration, err := exactStoredMetadataDuration(probe.FFProbeJSON)
+		if err != nil || !reflect.DeepEqual(duration, metadata.DurationSeconds) {
+			return "", nil, fmt.Errorf("admit publication: source metadata duration changed: %w", ErrPublicationAdmissionConflict)
+		}
+		tags, err := json.Marshal(metadata.Tags)
+		if err != nil {
+			return "", nil, fmt.Errorf("admit publication: encode source metadata witness: %w", err)
+		}
+		match += ` AND metadata.id=? AND metadata.winning_result_id=? AND metadata.observed_tags=?::jsonb`
+		args = append(args, metadata.MetadataResultID, metadata.WinningResultID, string(tags))
+	}
+	return match, args, nil
 }
 
 type publicationFFProbeDocument struct {
@@ -492,21 +634,12 @@ func validateReceiptPublicationHoldPin(ctx context.Context, tx bun.IDB, guard Pu
 	return nil
 }
 
-// CheckPublicationSourceHoldForDelivery validates a source hold before any
-// epoch/output locks are taken. A false result means the delivery is stale.
+// CheckPublicationSourceHoldForDelivery reads the hold, source and exact
+// delivery in one snapshot. A false result means the delivery is stale.
 func (repository *SetupManagerRepository) CheckPublicationSourceHoldForDelivery(ctx context.Context, guard PublicationDeliveryGuard, holdUUID uuid.UUID) (PublicationSourceHold, bool, error) {
 	var result PublicationSourceHold
 	valid := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("check publication source hold: acquire output admission: %w", err)
-		}
-		// The root, location, work, and selected probe row locks below fence
-		// analysis for this exact input. Keep compatibility with wide source
-		// association/cleanup writers until their authority is scoped too.
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return fmt.Errorf("check publication source hold: lock source mutation compatibility: %w", err)
-		}
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var hold PublicationSourceHold
 		if err := tx.NewSelect().Model(&hold).Where("operation_id=? AND application_attempt=? AND river_job_id=? AND hold_uuid=?", guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, holdUUID).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -537,7 +670,7 @@ func (repository *SetupManagerRepository) CheckPublicationSourceHoldForDelivery(
 		if hold.Epoch != guard.Epoch || publicationAttempt.Epoch != guard.Epoch || publicationAttempt.PositionID != guard.ExpectedPositionID || publicationAttempt.CandidateGeneration != guard.CandidateGeneration || !publicationSourceMatchesInput(source, *input.Audio) {
 			return nil
 		}
-		if err := validateAndLockPublicationSourceIdentity(ctx, tx, source, *input.Audio); err != nil {
+		if err := validatePublicationSourceIdentity(ctx, tx, source, *input.Audio); err != nil {
 			return err
 		}
 		if trackSourceID := publicationReceiptTrackSourceID(input); trackSourceID != nil {
@@ -554,11 +687,11 @@ func (repository *SetupManagerRepository) CheckPublicationSourceHoldForDelivery(
 		} else if err := validateSelectedPublicationSource(ctx, tx, publicationAttempt.PositionID, source.WorkID, source.MediaVariantID); err != nil {
 			return err
 		}
-		_, _, _, guarded, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check publication source hold")
+		delivery, err := readLivePublicationDelivery(ctx, tx, guard, "check publication source hold", true)
 		if err != nil {
 			return err
 		}
-		if !guarded {
+		if delivery == nil {
 			return nil
 		}
 		result, valid = hold, true

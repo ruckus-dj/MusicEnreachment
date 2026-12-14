@@ -318,19 +318,11 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery
 type automaticAlbumReadSnapshot struct{ bun.IDB }
 
 func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest) error {
-	return checkPublicationAutoAlbum(ctx, tx, admission, expected, true)
-}
-
-func checkPublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest, locking bool) error {
 	if admission.Source == nil || !slices.Contains(expected.PositionWorkIDs(admission.PositionID), admission.Source.WorkID) ||
 		expected.ReleaseID != admission.ExpectedReleaseID || expected.OutputEpoch != admission.ExpectedEpoch {
 		return ErrPublicationAdmissionConflict
 	}
-	var db bun.IDB = tx
-	if !locking {
-		db = automaticAlbumReadSnapshot{tx}
-	}
-	current, err := readPublicationAutoAlbum(ctx, db, expected.ApplyOperationID, expected.Delivery)
+	current, err := readPublicationAutoAlbum(ctx, automaticAlbumReadSnapshot{tx}, expected.ApplyOperationID, expected.Delivery)
 	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
 		return ErrPublicationAdmissionConflict
 	}
@@ -341,7 +333,7 @@ func checkPublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publica
 		return ErrPublicationAdmissionConflict
 	}
 	if expected.LocalLayout != nil {
-		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected, locking)
+		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected, false)
 	}
 	position := expected.position(admission.PositionID)
 	if expected.ConfirmationID != uuid.Nil {
@@ -350,7 +342,7 @@ func checkPublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publica
 		}
 		return validatePublicationAutoAlbumSource(ctx, tx, admission, expected, position)
 	}
-	threshold, err := readMatchingLayoutPairThreshold(ctx, tx, locking)
+	threshold, err := readMatchingLayoutPairThreshold(ctx, tx, false)
 	if err != nil {
 		return err
 	}

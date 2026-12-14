@@ -57,7 +57,7 @@ DECLARE
         'publication_ordinary_install_permit', 'publication_owner_revision', 'publication_prepared_install_permit',
         'publication_reconciliation_dirty_scope', 'publication_reconciliation_request', 'publication_result_receipt',
         'publication_root_abandonment', 'publication_source_cleanup_hold_wait', 'publication_source_cleanup_request',
-        'publication_source_hold', 'publication_workspace', 'recording_artist',
+        'publication_source_hold', 'publication_source_lifecycle', 'publication_workspace', 'recording_artist',
         'release_artist', 'release_medium', 'release_publication_cover',
         'release_track', 'scan_pipeline_album', 'scan_pipeline_analysis',
         'scan_pipeline_folder', 'scan_pipeline_match_admission', 'scan_pipeline_match_followup',
@@ -162,8 +162,9 @@ BEGIN
     LOOP
         -- Derivatives are a regenerable cache. Any publication receipt that
         -- relies on one is protected by the guard on its own table.
+        -- Source lifecycle revisions do not own files or retain deliveries.
         IF relation_name IN ('genre_catalog', 'incoming_grouping_state', 'publication_namespace_state', 'provider',
-                             'publication_cover_derivative') THEN
+                             'publication_cover_derivative', 'publication_source_lifecycle') THEN
             CONTINUE;
         END IF;
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM public.%I)', relation_name) INTO populated;

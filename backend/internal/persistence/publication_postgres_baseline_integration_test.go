@@ -68,7 +68,7 @@ func TestPublicationR31PostgreSQLBaseline(t *testing.T) {
 	t.Logf("r31 workload unique_positions=%d seeded_delivery_rows=%d automatic_album_position_v1=%d publication_auto_album_v1=%d publish_track_v1=%d cover_dependency_delivery_rows=%d active=%d ready=%d waiting_dependency=%d",
 		positions, positionRows+plannerRows+trackRows+coverRows, positionRows, plannerRows, trackRows, coverRows, workload.Active, workload.Ready, workload.WaitingDependency)
 
-	f.baselineTrackLockWait(ctx, repo, replacement)
+	f.baselineTrackPositionIndependence(ctx, repo, replacement)
 	f.baselinePlannerNowait(ctx, repo, planner, plannerJob)
 	f.baselinePositionVersionConflict(ctx, repo, AutomaticAlbumPositionArgs{
 		ApplyOperationID: children.parent, Delivery: children.delivery, PositionID: f.positions[2],
@@ -225,6 +225,7 @@ func (f publicationWorkloadFixture) baselineTrackClaims(ctx context.Context, rep
 	if queued.Phase != "queued" || queued.ExpectedGeneration != nil {
 		f.t.Fatal("claim fixture did not start in the queued first-publication phase")
 	}
+	stampPublicationExecution(f.t, f.db, &f.guard)
 	claim(f.guard, PublicationDeliveryAcquired)
 	preparing := readDurable()
 	queued.Phase = "preparing" // The first claim must advance queued -> preparing.
@@ -238,8 +239,7 @@ func (f publicationWorkloadFixture) baselineTrackClaims(ctx context.Context, rep
 		guard.RiverAttempt++
 		guard.ClaimUUID, guard.DeliveryToken = uuid.New(), uuid.NewString()
 		// Seed a new delivery of the same River job, not a new job row.
-		f.exec(`UPDATE river_job SET attempt=?,attempted_at=? WHERE id=?`,
-			guard.RiverAttempt, f.asOf.Add(time.Duration(guard.RiverAttempt)*time.Second), guard.RiverJobID)
+		stampPublicationExecution(f.t, f.db, &guard)
 		claim(guard, PublicationDeliveryAcquired)
 		if readDurable() != preparing {
 			f.t.Fatal("reacquisition changed the durable phase or generation")
@@ -255,82 +255,25 @@ func (f publicationWorkloadFixture) baselineTrackClaims(ctx context.Context, rep
 	return guard
 }
 
-func (f publicationWorkloadFixture) baselineTrackLockWait(ctx context.Context, repo *SetupManagerRepository, guard PublicationDeliveryGuard) {
+func (f publicationWorkloadFixture) baselineTrackPositionIndependence(ctx context.Context, repo *SetupManagerRepository, guard PublicationDeliveryGuard) {
 	f.t.Helper()
-	holder, pid := beginPublicationNamespaceBlocker(f.t, ctx, f.db)
+	holder, _ := beginPublicationNamespaceBlocker(f.t, ctx, f.db)
 	defer func() { _ = holder.Rollback() }()
-	if _, err := holder.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, guard.ExpectedPositionID); err != nil {
-		f.t.Fatalf("hold release_track row: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
+	if _, err := holder.ExecContext(ctx, `UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, guard.ExpectedPositionID); err != nil {
+		f.t.Fatalf("hold an uncommitted position edit: %v", err)
 	}
-
-	type result struct {
-		outcome PublicationDeliveryClaimOutcome
-		err     error
-		elapsed time.Duration
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	outcome, err := repo.ClaimPublicationDelivery(probeCtx, guard)
+	if err != nil || outcome != PublicationDeliveryAlreadyOwned {
+		f.t.Fatalf("claim replay while an uncommitted position edit holds the row = %q, %v", outcome, err)
 	}
-	done := make(chan result, 1)
-	go func() {
-		defer close(done)
-		start := time.Now()
-		outcome, err := repo.ClaimPublicationDelivery(ctx, guard)
-		done <- result{outcome, err, time.Since(start)}
-	}()
-	defer func() {
-		_ = holder.Rollback()
-		<-done // Joins on failure; reads the closed channel on success.
-	}()
-
-	// PostgreSQL waits on the holder's transaction ID, not on a relation
-	// lock. The waiter's granted tuple lock identifies the actual row
-	// relation; querying just wait_event would not identify that relation.
-	// Hold until the sampled server lock wait passes a fixed 25 ms floor.
-	var evidence struct {
-		WaitType, WaitEvent, Relation, LockType, Mode string
-		QueryUS, WaitUS                               int64
+	if live, err := repo.CheckPublicationDelivery(probeCtx, guard); err != nil || !live {
+		f.t.Fatalf("delivery check while an uncommitted position edit holds the row = %t, %v", live, err)
 	}
-	tick := time.NewTicker(5 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		err := f.db.NewRaw(`SELECT a.wait_event_type AS wait_type,a.wait_event,tuple.relation::regclass::text AS relation,
-			waiting.locktype AS lock_type,waiting.mode,
-			(extract(epoch FROM (statement_timestamp()-a.query_start))*1000000)::bigint AS query_us,
-			(extract(epoch FROM (statement_timestamp()-waiting.waitstart))*1000000)::bigint AS wait_us
-			FROM pg_stat_activity a
-			JOIN pg_locks tuple ON tuple.pid=a.pid AND tuple.locktype='tuple' AND tuple.granted
-			JOIN pg_locks waiting ON waiting.pid=a.pid AND NOT waiting.granted
-			JOIN pg_locks blocking ON blocking.pid=? AND blocking.granted
-				AND blocking.locktype=waiting.locktype AND blocking.transactionid=waiting.transactionid
-			WHERE a.datname=current_database() AND blocking.pid=ANY(pg_blocking_pids(a.pid))
-				AND tuple.relation='release_track'::regclass AND waiting.waitstart IS NOT NULL
-				AND starts_with(a.query,'SELECT id FROM release_track WHERE id=')
-				AND statement_timestamp()-waiting.waitstart >= interval '25 milliseconds'`,
-			pid).Scan(ctx, &evidence)
-		if err == nil {
-			break
-		}
-		if err != sql.ErrNoRows {
-			f.t.Fatalf("sample PostgreSQL wait: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
-		}
-		select {
-		case <-ctx.Done():
-			f.t.Fatal("PostgreSQL did not confirm the expected claim lock wait")
-		case <-tick.C:
-		}
-	}
-	if evidence.WaitType != "Lock" || evidence.WaitEvent != "transactionid" ||
-		evidence.Relation != "release_track" || evidence.LockType != "transactionid" ||
-		evidence.Mode != "ShareLock" || evidence.WaitUS < 25_000 || evidence.QueryUS < evidence.WaitUS {
-		f.t.Fatalf("unexpected PostgreSQL lock evidence: %+v", evidence)
-	}
-	if err := holder.Commit(); err != nil {
-		f.t.Fatalf("release track row: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
-	}
-	got := <-done
-	if got.err != nil || got.outcome != PublicationDeliveryAlreadyOwned {
-		f.t.Fatalf("resumed claim = %q, sqlstate=%s", got.outcome, deliverydiagnostic.SQLStateOf(got.err))
-	}
-	f.t.Logf("r31 lock kind=publish_track_v1 statement=claim_lock_position relation=%s wait_type=%s wait_event=%s lock_type=%s mode=%s server_statement_elapsed_lower_bound_us=%d server_lock_wait_lower_bound_us=%d client_repository_call_us=%d claim_calls=1 outcome=already_owned queue_wait=unmeasured worker_execution=unmeasured",
-		evidence.Relation, evidence.WaitType, evidence.WaitEvent, evidence.LockType, evidence.Mode, evidence.QueryUS, evidence.WaitUS, got.elapsed.Microseconds())
+	f.t.Logf("r31 lock kind=publish_track_v1 relation=release_track position_edit=uncommitted claim_calls=1 outcome=already_owned live=true client_probe_us=%d",
+		time.Since(start).Microseconds())
 }
 
 func (f publicationWorkloadFixture) baselinePlannerNowait(ctx context.Context, repo *SetupManagerRepository, args PublicationAutoAlbumArgs, id int64) {
@@ -382,15 +325,20 @@ func (f publicationWorkloadFixture) baselinePositionVersionConflict(ctx context.
 		WHERE apply_operation_id=? AND position_id=?`, args.ApplyOperationID, args.PositionID).Scan(ctx, &done); err != nil || done {
 		f.t.Fatalf("establish unfinished child snapshot: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
 	}
-	// The production completion transaction changes the row after the older
-	// snapshot. PostgreSQL rejects the old snapshot's attempt to lock it.
+	// Completion changes the row after the older snapshot. The old snapshot
+	// can still read readiness, but cannot consume that version.
 	if err := repo.CompleteAutomaticAlbumReadyPosition(ctx, args, execution, false, nil); err != nil {
 		f.t.Fatalf("commit competing child completion: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
 	}
-	ready, err := lockAutomaticAlbumReadyPosition(ctx, snapshot, args, execution)
+	ready, err := readAutomaticAlbumReadyPosition(ctx, snapshot, args, execution)
+	if err != nil || ready == nil {
+		f.t.Fatalf("read-only probe did not see readiness in its older snapshot: sqlstate=%s ready=%t", deliverydiagnostic.SQLStateOf(err), ready != nil)
+	}
+	operationID := uuid.New()
+	err = completeAutomaticAlbumReadyPositionTx(ctx, snapshot, args, execution, "", &operationID)
 	state := deliverydiagnostic.SQLStateOf(err)
-	if state != "40001" || !strings.HasPrefix(err.Error(), "lock automatic album position:") || ready != nil {
-		f.t.Fatalf("expected a stale MVCC version conflict: sqlstate=%s ready=%t", state, ready != nil)
+	if state != "40001" || !strings.HasPrefix(err.Error(), "consume ready automatic album position:") {
+		f.t.Fatalf("expected a stale MVCC version conflict on consumption: sqlstate=%s", state)
 	}
 	if err := snapshot.Rollback(); err != nil {
 		f.t.Fatalf("rollback child snapshot: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
@@ -398,7 +346,7 @@ func (f publicationWorkloadFixture) baselinePositionVersionConflict(ctx context.
 	if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, args, execution); err != nil || ready != nil {
 		f.t.Fatalf("fresh read did not see consumed child: sqlstate=%s ready=%t", deliverydiagnostic.SQLStateOf(err), ready != nil)
 	}
-	f.t.Logf("r31 stale_version probe=controlled_repeatable_read kind=automatic_album_position_v1 statement=lock_automatic_album_position relation=publication_automatic_album_position sqlstate=%s count=1 action=rollback_then_fresh_read_consumed production_worker_sqlstate=unmeasured", state)
+	f.t.Logf("r31 stale_version probe=controlled_repeatable_read kind=automatic_album_position_v1 statement=consume_ready_automatic_album_position relation=publication_automatic_album_position sqlstate=%s count=1 action=rollback_then_fresh_read_consumed production_worker_sqlstate=unmeasured", state)
 }
 
 func (f publicationWorkloadFixture) baselineAlbumExecution(ctx context.Context, id int64) AutomaticAlbumJobExecution {

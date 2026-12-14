@@ -5,63 +5,37 @@ package persistence
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
-	"github.com/uptrace/bun"
 )
 
-func TestOrdinaryPublicationDeliverySharesEpochButFencesItsClaimPostgreSQL(t *testing.T) {
+func TestOrdinaryPublicationDeliveryReadDoesNotWaitForClaimWriterPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	repo := NewSetupManagerRepository(db)
 	first := newPublicationExecutionFixtureWithDatabase(t, db, "epoch-first")
-	second := newPublicationExecutionFixtureWithDatabase(t, db, "epoch-second")
-	for _, delivery := range []publicationExecutionFixture{first, second} {
-		if outcome, err := repo.ClaimPublicationDelivery(ctx, delivery.guard); err != nil || outcome != PublicationDeliveryAcquired {
-			t.Fatalf("claim publication delivery: %v, %v", outcome, err)
-		}
+	if outcome, err := repo.ClaimPublicationDelivery(ctx, first.guard); err != nil || outcome != PublicationDeliveryAcquired {
+		t.Fatalf("claim publication delivery: %v, %v", outcome, err)
 	}
-
-	blocker, pid := beginPublicationNamespaceBlocker(t, ctx, db)
-	if _, _, _, live, err := lockAndValidatePublicationDelivery(ctx, blocker, first.guard, "hold ordinary delivery"); err != nil || !live {
-		t.Fatalf("lock first delivery: live=%t, err=%v", live, err)
-	}
-	// The default guard for an unrelated live delivery must coexist with the
-	// first one's epoch and exact row locks.
-	check := func(ctx context.Context, fixture publicationExecutionFixture, wantLive bool) error {
-		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			_, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, fixture.guard, "check ordinary delivery")
-			if err == nil && live != wantLive {
-				err = fmt.Errorf("delivery live=%t, want %t", live, wantLive)
-			}
-			return err
-		})
-	}
-	checkCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	if err := check(checkCtx, second, true); err != nil {
-		t.Fatal(err)
-	}
-
-	// A second delivery check for the same key waits, then rejects the
-	// claim that was returned while it was waiting.
-	result := make(chan error, 1)
-	go func() { result <- check(ctx, first, false) }()
-	waitForPublicationNamespaceBlocker(t, ctx, db, pid, result)
+	blocker, _ := beginPublicationNamespaceBlocker(t, ctx, db)
 	if _, err := blocker.ExecContext(ctx, `UPDATE publication_execution_claim SET state='quiescent'
 		WHERE operation_id=? AND application_attempt=?`, first.guard.OperationID, first.guard.ApplicationAttempt); err != nil {
 		t.Fatal(err)
 	}
+	checkCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	if live, err := repo.CheckPublicationDelivery(checkCtx, first.guard); err != nil || !live {
+		t.Fatalf("read waited for or observed an uncommitted claim: live=%t, err=%v", live, err)
+	}
 	if err := blocker.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-result; err != nil {
-		t.Fatal(err)
+	if live, err := repo.CheckPublicationDelivery(checkCtx, first.guard); err != nil || live {
+		t.Fatalf("read accepted the committed quiescent claim: live=%t, err=%v", live, err)
 	}
 }
 

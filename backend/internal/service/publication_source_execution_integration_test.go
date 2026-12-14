@@ -145,7 +145,7 @@ type publicationDeliveryScenario struct {
 	// skipStagedPreparation preserves a fixture that deliberately repurposes the
 	// admitted first-publication attempt as a serial matching recheck move.
 	skipStagedPreparation bool
-	run                   func(context.Context, *bun.DB, *persistence.SetupManagerRepository, *PublicationExecutor, uuid.UUID, int64, string, string, string, []byte)
+	run                   func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, jobID int64, source, output, target string, original []byte)
 }
 
 func testPublicationSourceExecution(t *testing.T, target string, confirmation ...any) {
@@ -605,14 +605,14 @@ func testPublicationSourceExecution(t *testing.T, target string, confirmation ..
 			}
 		}
 		executor := NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).WithPreparedCandidateInserter(libraryPublicationTestInserter{})
-		riverJobID = startPreparedPublicationFixture(t, ctx, db, manager, registry, executor, operationID, riverJobID, skipStagedPreparation)
+		riverJobID, deliveryCtx := startPreparedPublicationFixture(t, ctx, db, manager, registry, executor, operationID, riverJobID, skipStagedPreparation)
 		for _, option := range confirmation {
 			if scenario, ok := option.(publicationDeliveryScenario); ok {
-				scenario.run(ctx, db, manager, executor, operationID, riverJobID, sourceFile, scenarioOutput, target, sourceBytes)
+				scenario.run(ctx, deliveryCtx, db, manager, executor, operationID, riverJobID, sourceFile, scenarioOutput, target, sourceBytes)
 				return
 			}
 		}
-		err = executor.ExecutePublicationDelivery(ctx, operationID, riverJobID, 1)
+		err = executor.ExecutePublicationDelivery(deliveryCtx, operationID, riverJobID, 1)
 		if err != nil {
 			t.Fatal(err)
 		}

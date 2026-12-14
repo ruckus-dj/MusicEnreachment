@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"reflect"
 
 	"github.com/google/uuid"
@@ -24,50 +23,86 @@ type CurrentSourceRepublishStart struct {
 type CurrentSourceRepublishPlanner func(context.Context, FirstPublicationAdmissionSnapshot, PublicationInputs, string, func(string) (*PublicationLyricsLookup, error)) (*CurrentSourceRepublishStart, error)
 
 func (repository *SetupManagerRepository) StartCurrentSourceRepublish(ctx context.Context, guard PublicationDeliveryGuard, inspectedTarget bool) (*CurrentSourceRepublishStart, error) {
-	var result *CurrentSourceRepublishStart
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockToolsMoveReaders(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
-			return err
-		}
-		attempt, op, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "start current source republish")
+	delivery, snapshot, err := repository.readCurrentSourceRepublishStart(ctx, guard, "start current source republish",
+		func(s *publicationDeliverySnapshot) bool {
+			attempt := &s.Attempt
+			inspect := attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget
+			return attempt.Phase == "preparing" && (s.Operation.Stage == "preparing" || inspect) && (!inspect || inspectedTarget)
+		})
+	if err != nil {
+		return nil, err
+	}
+	if delivery == nil {
+		return nil, ErrPublicationAdmissionConflict
+	}
+	start, err := planCurrentSourceRepublishSnapshot(ctx, snapshot, guard)
+	if err != nil || start == nil {
 		if err != nil {
+			return nil, err
+		}
+		return nil, ErrPublicationAdmissionConflict
+	}
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := savePublicationStartReceipt(ctx, tx, delivery, "source_republish_start", start); err != nil {
 			return err
 		}
-		if !live || claim.State != "executing" || attempt.Phase != "preparing" ||
-			(op.Stage != "preparing" && attempt.ResumeMode != PublicationResumeModeInspectSourceRepublishTarget) ||
-			attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget && !inspectedTarget {
-			return ErrPublicationAdmissionConflict
-		}
-		start, err := loadCurrentSourceRepublishPlan(ctx, tx, attempt, guard)
-		if err != nil {
+		if err := checkCurrentSourceRepublishStart(ctx, tx, delivery, snapshot, start); err != nil {
 			return err
 		}
-		if start == nil {
-			return ErrPublicationAdmissionConflict
-		}
-		if err := pinCurrentPublicationTools(ctx, tx, attempt.OperationID, start.Inputs.Tools); err != nil {
+		if err := pinPublicationStartTools(ctx, tx, guard.OperationID, snapshot.toolHold, start.Inputs.Tools); err != nil {
 			return err
 		}
-		attempt.SourceRepublishStart = start
-		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "source_republish_start"); err != nil {
+		if err := checkPublicationStartTools(ctx, tx, start.Inputs.SourceRepublish.OutputRoot, start.ToolsRoot,
+			start.Inputs.Tools, ""); err != nil {
 			return err
 		}
-		result = start
-		return nil
+		return checkPublicationStartDelivery(ctx, tx, delivery)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("start current source republish: %w", err)
+		return nil, err
 	}
-	return result, nil
+	return start, nil
+}
+
+func (repository *SetupManagerRepository) readCurrentSourceRepublishStart(ctx context.Context, guard PublicationDeliveryGuard,
+	action string, eligible func(*publicationDeliverySnapshot) bool,
+) (*publicationDeliverySnapshot, *currentSourceRepublishSnapshot, error) {
+	if err := validatePublicationDeliveryGuard(guard); err != nil {
+		return nil, nil, err
+	}
+	var delivery *publicationDeliverySnapshot
+	var snapshot *currentSourceRepublishSnapshot
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		delivery, err = readPublicationStartDelivery(ctx, tx, guard, action)
+		if err != nil || delivery == nil {
+			return err
+		}
+		if !eligible(delivery) {
+			delivery = nil
+			return nil
+		}
+		snapshot, err = readCurrentSourceRepublishSnapshot(ctx, tx, &delivery.Attempt, guard)
+		return err
+	})
+	return delivery, snapshot, err
+}
+
+func checkCurrentSourceRepublishStart(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot,
+	snapshot *currentSourceRepublishSnapshot, start *CurrentSourceRepublishStart,
+) error {
+	current, err := readCurrentSourceRepublishSnapshot(ctx, tx, &delivery.Attempt, delivery.guard)
+	if err != nil {
+		return err
+	}
+	if !sameSourceRepublishSnapshot(snapshot, current) {
+		return ErrPublicationAdmissionConflict
+	}
+	live, err := checkCurrentSourceRepublishAuthority(ctx, tx, &delivery.Attempt, delivery.guard, start, snapshot.hold, false)
+	if err != nil || !live {
+		return errors.Join(err, ErrPublicationAdmissionConflict)
+	}
+	return nil
 }
 
 // RecordCurrentSourceRepublishCandidate persists exact evidence before the
@@ -76,39 +111,68 @@ func (repository *SetupManagerRepository) RecordCurrentSourceRepublishCandidate(
 	if !validSourceRepublishCandidateEvidence(&identity) {
 		return errors.New("source republish candidate identity is invalid")
 	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+	delivery, snapshot, err := repository.readCurrentSourceRepublishStart(ctx, guard, "record source republish candidate",
+		func(s *publicationDeliverySnapshot) bool {
+			start := s.Attempt.SourceRepublishStart
+			return s.Attempt.Phase == "preparing" && start != nil && start.Candidate == nil
+		})
+	if err != nil {
+		return err
+	}
+	if delivery == nil {
+		return ErrPublicationAdmissionConflict
+	}
+	current, err := planCurrentSourceRepublishSnapshot(ctx, snapshot, guard)
+	if err != nil {
+		return err
+	}
+	start := *delivery.Attempt.SourceRepublishStart
+	if !sameCurrentSourceRepublishPlan(&start, current) {
+		return ErrPublicationAdmissionConflict
+	}
+	start.Candidate = &identity
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := savePublicationStartReceipt(ctx, tx, delivery, "source_republish_start", &start); err != nil {
 			return err
 		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
-		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "record source republish candidate")
-		if err != nil {
-			return err
-		}
-		if !live || attempt.Phase != "preparing" || attempt.SourceRepublishStart == nil {
-			return ErrPublicationAdmissionConflict
-		}
-		if attempt.SourceRepublishStart.Candidate != nil {
-			return ErrPublicationAdmissionConflict
-		}
-		current, err := loadCurrentSourceRepublishPlan(ctx, tx, attempt, guard)
-		if err != nil {
-			return err
-		}
-		if !sameCurrentSourceRepublishPlan(attempt.SourceRepublishStart, current) {
-			return ErrPublicationAdmissionConflict
-		}
-		attempt.SourceRepublishStart.Candidate = &identity
-		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "source_republish_start"); err != nil {
-			return fmt.Errorf("record source republish candidate: %w", err)
-		}
-		return nil
+		return checkCurrentSourceRepublishStart(ctx, tx, delivery, snapshot, &start)
 	})
 }
 
 func loadCurrentSourceRepublishPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*CurrentSourceRepublishStart, error) {
+	snapshot, err := readCurrentSourceRepublishSnapshot(ctx, tx, attempt, guard)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := planCurrentSourceRepublishSnapshot(ctx, snapshot, guard)
+	if err != nil || plan == nil {
+		return nil, err
+	}
+	if live, err := checkCurrentSourceRepublishAuthority(ctx, tx, attempt, guard, plan, snapshot.hold, true); !live || err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+type currentSourceRepublishSnapshot struct {
+	library  FirstPublicationAdmissionSnapshot
+	admitted PublicationInputs
+	target   string
+	lyrics   map[string]*PublicationLyricsLookup
+	hold     *PublicationSourceHold
+	toolHold uuid.UUID
+}
+
+func sameSourceRepublishSnapshot(left, right *currentSourceRepublishSnapshot) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	l, r := *left, *right
+	l.library, r.library = FirstPublicationAdmissionSnapshot{}, FirstPublicationAdmissionSnapshot{}
+	return reflect.DeepEqual(l, r) && samePublicationStartPlanningLibrary(left.library, right.library)
+}
+
+func readCurrentSourceRepublishSnapshot(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*currentSourceRepublishSnapshot, error) {
 	admitted, err := DecodePublicationInputs(attempt.FrozenInputs)
 	if err != nil {
 		return nil, err
@@ -121,19 +185,19 @@ func loadCurrentSourceRepublishPlan(ctx context.Context, tx bun.Tx, attempt *Tra
 	if *attempt.ExpectedGeneration != authority.Current.Generation || authority.SourceAuthority.PositionID != attempt.PositionID {
 		return nil, nil
 	}
-	var snapshot FirstPublicationAdmissionSnapshot
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, authority.Cover.ReleaseID, attempt.PositionID, &snapshot.Context); err != nil {
+	snapshot := &currentSourceRepublishSnapshot{admitted: admitted}
+	if err := readLibraryFirstPublicationContextTx(ctx, tx, authority.Cover.ReleaseID, attempt.PositionID, &snapshot.library.Context); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	library := snapshot.Context.Library
+	library := snapshot.library.Context.Library
 	if library.Current == nil || library.ActiveAttempt == nil || library.ActiveAttempt.ID != attempt.OperationID {
 		return nil, nil
 	}
 	var liveAuthority PositionSourceAuthority
-	if err := tx.NewSelect().Model(&liveAuthority).Where("position_id=?", attempt.PositionID).For("SHARE").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&liveAuthority).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -142,23 +206,54 @@ func loadCurrentSourceRepublishPlan(ctx context.Context, tx bun.Tx, attempt *Tra
 	if !sourceRepublishCurrent(library.Current.Record, liveAuthority, admitted, attempt.Epoch) {
 		return nil, nil
 	}
-	var values []AppSetting
-	if err := tx.NewSelect().Model(&values).Scan(ctx); err != nil {
-		return nil, err
-	}
-	snapshot.Settings = make(map[string]string, len(values))
-	for _, setting := range values {
-		snapshot.Settings[setting.Name] = setting.Value
-	}
-	if err := tx.NewSelect().Model(&snapshot.Installations).Where("package_kind='ffmpeg' AND state='ready'").Scan(ctx); err != nil {
+	if err := readPublicationPlanningSettings(ctx, tx, &snapshot.library); err != nil {
 		return nil, err
 	}
 	target, err := firstPublicationManifestFileNode(attempt)
 	if err != nil {
 		return nil, err
 	}
-	plan, err := (*guard.PlanSourceRepublish)(ctx, snapshot, admitted, target.RelativePath, func(key string) (*PublicationLyricsLookup, error) {
-		return readPublicationLyricsLookup(ctx, tx, key)
+	snapshot.target = target.RelativePath
+	snapshot.hold, err = readPublicationHandoffHold(ctx, tx, guard)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.toolHold, err = readPublicationStartToolHold(ctx, tx, guard.OperationID)
+	if err != nil {
+		return nil, err
+	}
+	var lookups []PublicationLyricsLookup
+	if err := tx.NewSelect().Model(&lookups).
+		Where("position_id=? AND current_generation=? AND source_authority_revision=? AND association_id=?",
+			attempt.PositionID, authority.Current.Generation, authority.SourceAuthority.Revision, authority.Association.ID).
+		Scan(ctx); err != nil {
+		return nil, err
+	}
+	snapshot.lyrics = make(map[string]*PublicationLyricsLookup, len(lookups))
+	for i := range lookups {
+		lookup := &lookups[i]
+		snapshot.lyrics[lookup.LookupKey] = lookup
+	}
+	return snapshot, nil
+}
+
+func planCurrentSourceRepublishSnapshot(ctx context.Context, snapshot *currentSourceRepublishSnapshot, guard PublicationDeliveryGuard) (*CurrentSourceRepublishStart, error) {
+	if snapshot == nil {
+		return nil, nil
+	}
+	admitted := snapshot.admitted
+	authority := admitted.SourceRepublish
+	plan, err := (*guard.PlanSourceRepublish)(ctx, snapshot.library, admitted, snapshot.target, func(key string) (*PublicationLyricsLookup, error) {
+		if key == "" {
+			return nil, errors.New("read publication lyrics lookup: key is required")
+		}
+		lookup := snapshot.lyrics[key]
+		if lookup != nil {
+			if err := validatePublicationLyricsLookupRow(lookup); err != nil {
+				return nil, err
+			}
+		}
+		return lookup, nil
 	})
 	if err != nil || plan == nil {
 		return nil, err
@@ -171,27 +266,79 @@ func loadCurrentSourceRepublishPlan(ctx context.Context, tx bun.Tx, attempt *Tra
 		plan.Inputs.Audio.AudioFacts.StreamIndex != admitted.Audio.AudioFacts.StreamIndex {
 		return nil, nil
 	}
-	var hold PublicationSourceHold
-	if err := tx.NewSelect().Model(&hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if hold.ApplicationAttempt != guard.ApplicationAttempt || hold.RiverJobID != guard.RiverJobID ||
-		hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(hold, *plan.Inputs.Audio) {
-		return nil, nil
-	}
-	if live, err := checkPreparedPublicationSourceTx(ctx, tx, guard, plan.Inputs, hold, false); err != nil || !live {
-		return nil, err
-	}
-	if _, err := validateSourceRepublishAttemptNamespace(ctx, tx, attempt, plan.Inputs); err != nil {
-		if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
-	}
 	return plan, nil
+}
+
+func checkCurrentSourceRepublishAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt,
+	guard PublicationDeliveryGuard, plan *CurrentSourceRepublishStart, hold *PublicationSourceHold, lock bool,
+) (bool, error) {
+	if lock {
+		var current PublicationSourceHold
+		err := tx.NewSelect().Model(&current).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		hold = &current
+	}
+	if !publicationHandoffHoldOwned(hold, guard) || !publicationSourceHoldMatchesFrozenAudio(*hold, *plan.Inputs.Audio) {
+		return false, nil
+	}
+	live, err := checkPreparedPublicationSourceTx(ctx, tx, guard, plan.Inputs, *hold, false)
+	if err != nil || !live {
+		return false, err
+	}
+	if _, err := checkSourceRepublishAttemptNamespace(ctx, tx, attempt, plan.Inputs, lock); err != nil {
+		if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// CompleteUnchangedCurrentSourceRepublish consumes only the exact command and
+// unused reservations. The caller has verified the existing native file.
+func (repository *SetupManagerRepository) CompleteUnchangedCurrentSourceRepublish(ctx context.Context, guard PublicationDeliveryGuard, observed PublicationFileIdentity) (bool, error) {
+	delivery, snapshot, err := repository.readCurrentSourceRepublishStart(ctx, guard, "complete unchanged source republish",
+		func(s *publicationDeliverySnapshot) bool {
+			attempt := &s.Attempt
+			start := attempt.SourceRepublishStart
+			return start != nil && start.Unchanged && start.Candidate == nil && attempt.ResumeMode == PublicationResumeModePrepare &&
+				start.Inputs.SourceRepublish != nil && start.Inputs.SourceRepublish.Mode == "ordinary" &&
+				sameJSONValue(mustPublicationJSON(observed), mustPublicationJSON(start.Inputs.SourceRepublish.Current.Ownership))
+		})
+	if err != nil || delivery == nil {
+		return false, err
+	}
+	attempt := &delivery.Attempt
+	start := attempt.SourceRepublishStart
+	plan, err := planCurrentSourceRepublishSnapshot(ctx, snapshot, guard)
+	if err != nil || !sameCurrentSourceRepublishPlan(start, plan) {
+		return false, err
+	}
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := checkCurrentSourceRepublishStart(ctx, tx, delivery, snapshot, start); err != nil {
+			return err
+		}
+		if err := finishPublicationStart(ctx, tx, delivery, snapshot.hold, snapshot.toolHold, "succeeded", "succeeded", nil); err != nil {
+			return err
+		}
+		// Unchanged is possible only for the existing CURRENT path. Its
+		// reservation still owns all namespace claims after this deletion.
+		result, err := tx.ExecContext(ctx, `DELETE FROM publication_namespace_reservation WHERE position_id=? AND generation=?`,
+			attempt.PositionID, attempt.CandidateGeneration)
+		if err != nil {
+			return err
+		}
+		if count, err := result.RowsAffected(); err != nil || count == 0 {
+			return errors.Join(err, ErrPublicationAdmissionConflict)
+		}
+		return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
+	})
+	return err == nil, err
 }
 
 func sameCurrentSourceRepublishPlan(left, right *CurrentSourceRepublishStart) bool {
@@ -201,61 +348,6 @@ func sameCurrentSourceRepublishPlan(left, right *CurrentSourceRepublishStart) bo
 	l, r := *left, *right
 	l.Candidate, r.Candidate = nil, nil
 	return sameJSONValue(mustPublicationJSON(l), mustPublicationJSON(r))
-}
-
-// CompleteUnchangedCurrentSourceRepublish consumes only the exact command and
-// unused reservations. The caller has verified the existing native file.
-func (repository *SetupManagerRepository) CompleteUnchangedCurrentSourceRepublish(ctx context.Context, guard PublicationDeliveryGuard, observed PublicationFileIdentity) (bool, error) {
-	completed := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
-		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "complete unchanged source republish")
-		if err != nil || !live {
-			return err
-		}
-		start := attempt.SourceRepublishStart
-		if start == nil || !start.Unchanged || start.Candidate != nil || attempt.ResumeMode != PublicationResumeModePrepare ||
-			start.Inputs.SourceRepublish == nil || start.Inputs.SourceRepublish.Mode != "ordinary" ||
-			!sameJSONValue(mustPublicationJSON(observed), mustPublicationJSON(start.Inputs.SourceRepublish.Current.Ownership)) {
-			return nil
-		}
-		current, err := loadCurrentSourceRepublishPlan(ctx, tx, attempt, guard)
-		if err != nil || !sameCurrentSourceRepublishPlan(start, current) {
-			return err
-		}
-		for _, query := range []string{
-			`DELETE FROM publication_execution_claim WHERE operation_id=?`,
-			releasePublicationHoldSQL,
-			`DELETE FROM operation_tool_read_hold WHERE operation_id=?`,
-			releasePublicationAttemptSQL,
-			operationWriteSQL(`UPDATE operation SET state='succeeded', stage='succeeded', finished_at=now(),
-				updated_at=now(), tools_read_required=false WHERE id=?`),
-		} {
-			if _, err := tx.ExecContext(ctx, query, attempt.OperationID); err != nil {
-				return err
-			}
-		}
-		if err := validateSourceAnalysisOwnership(ctx, tx, attempt.OperationID); err != nil {
-			return err
-		}
-		if err := validatePublicationOperationOwnership(ctx, tx, attempt.OperationID); err != nil {
-			return err
-		}
-		// Unchanged is possible only for the existing CURRENT path. Its
-		// reservation still owns all namespace claims after this deletion.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_namespace_reservation WHERE position_id=? AND generation=?`,
-			attempt.PositionID, attempt.CandidateGeneration); err != nil {
-			return err
-		}
-		completed = true
-		return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
-	})
-	return completed, err
 }
 
 func isCurrentSourceRepublishRecovery(attempt *TrackPublicationAttempt) bool {
@@ -268,17 +360,6 @@ func sourceRepublishCandidateNeedsInspection(attempt *TrackPublicationAttempt) b
 
 func validSourceRepublishCandidateEvidence(identity *PublicationFileIdentity) bool {
 	return identity != nil && identity.SizeBytes != nil && *identity.SizeBytes > 0 && identity.MTime != nil && validSHA256(identity.SHA256)
-}
-
-func markSourceRepublishInspectionMode(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt) error {
-	if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
-		return nil
-	}
-	attempt.ResumeMode = PublicationResumeModeInspectSourceRepublishTarget
-	if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "resume_mode"); err != nil {
-		return fmt.Errorf("claim publication delivery: preserve source republish recovery evidence: %w", err)
-	}
-	return nil
 }
 
 func lockCurrentSourceRepublishAssociation(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (bool, error) {

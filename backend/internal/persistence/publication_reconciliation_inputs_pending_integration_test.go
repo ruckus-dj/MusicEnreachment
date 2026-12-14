@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -441,4 +442,58 @@ func TestFirstPublicationFencesProviderOnlyArtistRefresh(t *testing.T) {
 	assertGuard(artist, true)
 	assertGuard(embeddedArtist, true)
 	assertGuard(uuid.NewString(), false)
+}
+
+func observeFirstPublicationProjection(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, evidence *musicBrainzGraphCapture) error {
+	var releaseKey string
+	if err := tx.NewRaw(releaseMusicBrainzEditionQuery+`?`, releaseID).Scan(ctx, &releaseKey); err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if releaseKey == "" {
+		return nil
+	}
+	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	if err != nil || !found {
+		return err
+	}
+	evidence.sourceID = source.ID
+	if err := evidence.observe(ctx, tx, "release", releaseKey); err != nil {
+		return err
+	}
+	edge, err := readFirstPublicationMusicBrainzEdge(ctx, tx, source, releaseID, positionID)
+	if err != nil {
+		return err
+	}
+	var artistKeys []string
+	if err := tx.NewRaw(`SELECT DISTINCT artist.provider_key FROM provider_source_release_artist_credit credit
+		JOIN provider_release release ON release.provider_id=credit.provider_id AND release.id=credit.release_id
+		JOIN provider_artist artist ON artist.provider_id=credit.provider_id AND artist.id=credit.artist_id
+		WHERE credit.provider_source_id=? AND credit.provider_id=? AND release.provider_key=?`,
+		source.ID, source.ProviderID, releaseKey).Scan(ctx, &artistKeys); err != nil {
+		return err
+	}
+	if edge != nil {
+		if err := evidence.observe(ctx, tx, "recording", edge.RecordingKey); err != nil {
+			return err
+		}
+		var more []string
+		if err := tx.NewRaw(`SELECT DISTINCT lower(credit->'artist'->>'id')
+			FROM (SELECT entity.fields->'artist-credit' AS credits FROM provider_source_entity entity
+				WHERE entity.provider_source_id=? AND entity.provider_id=? AND entity.entity_kind='recording' AND entity.provider_key=?
+				UNION ALL
+				SELECT `+providerTrackArtistCredits+` FROM provider_source_entity entity
+				CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(entity.fields->'normalized_tracks')='array'
+					THEN entity.fields->'normalized_tracks' ELSE '[]'::jsonb END) AS track
+				WHERE entity.provider_source_id=? AND entity.provider_id=? AND entity.entity_kind='release' AND entity.provider_key=?
+					AND track->>'medium'=?::text AND track->>'position'=?::text
+					AND lower(track->>'recording_provider_key')=?
+			) position_credits
+			CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(credits)='array' THEN credits ELSE '[]'::jsonb END) AS credit
+			WHERE credit->'artist'->>'id' IS NOT NULL`, source.ID, source.ProviderID, edge.RecordingKey,
+			source.ID, source.ProviderID, releaseKey, edge.Medium, edge.Position, edge.RecordingKey).Scan(ctx, &more); err != nil {
+			return err
+		}
+		artistKeys = append(artistKeys, more...)
+	}
+	return evidence.observe(ctx, tx, "artist", artistKeys...)
 }

@@ -77,7 +77,7 @@ func TestProviderRewriteReplansLatestGenerationWithinAdmittedTarget(t *testing.T
 	attempt := &TrackPublicationAttempt{Epoch: f.guard.Epoch, PositionID: fixture.position}
 	live := old.Clone()
 	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return planCurrentProviderTags(ctx, tx, attempt, fixture.release, current.Record.RelativePath, &live)
+		return projectCurrentProviderTags(ctx, tx, attempt, fixture.release, current.Record.RelativePath, &live, nil)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestProviderRewriteReplansLatestGenerationWithinAdmittedTarget(t *testing.T
 		t.Fatalf("provider rewrite did not replan the latest accepted delta: %+v / %v", live.ProviderTags.Refresh, live.DesiredTags)
 	}
 	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return planCurrentProviderTags(ctx, tx, attempt, fixture.release, "not-the-approved-path.flac", &live)
+		return projectCurrentProviderTags(ctx, tx, attempt, fixture.release, "not-the-approved-path.flac", &live, nil)
 	}); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("provider rewrite accepted an unreserved target: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestProviderRewriteReplansLatestGenerationWithinAdmittedTarget(t *testing.T
 	}
 	retry := live.Clone()
 	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return planCurrentProviderTags(ctx, tx, attempt, fixture.release, current.Record.RelativePath, &retry)
+		return projectCurrentProviderTags(ctx, tx, attempt, fixture.release, current.Record.RelativePath, &retry, nil)
 	}); !errors.Is(err, errCurrentProviderRefreshPathChanged) {
 		t.Fatalf("new path was not returned for canonical replanning: %v", err)
 	}

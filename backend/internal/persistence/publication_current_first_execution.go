@@ -146,71 +146,64 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
 		return nil, false, err
 	}
-	var result *TrackPublicationAttempt
+	var delivery *publicationDeliverySnapshot
+	var snapshot *currentFirstPlanSnapshot
 	returned := false
 	diagnosticSaved := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		delivery, err = readPublicationStartDelivery(ctx, tx, guard, "start current first publication")
+		if err != nil || delivery == nil {
 			return err
 		}
-		var explicit bool
-		err := tx.NewRaw(`SELECT COALESCE((current_first_scope->>'explicit_release_id')::uuid<>?, false)
-			FROM track_publication_attempt WHERE operation_id=?`, uuid.Nil, guard.OperationID).Scan(ctx, &explicit)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+		attempt := &delivery.Attempt
+		if attempt.Phase != "preparing" || delivery.Operation.Stage != "preparing" || attempt.CurrentFirstScope == nil ||
+			attempt.PreparedCandidate != nil || delivery.Queue != publication.PreparationQueue {
+			return ErrPublicationAdmissionConflict
 		}
+		if !sourceReady && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+			return ErrPublicationAdmissionConflict
+		}
+		snapshot, err = readCurrentFirstPlanSnapshot(ctx, tx, attempt, guard)
+		return err
+	})
+	if err != nil || delivery == nil {
 		if err != nil {
-			return err
+			err = currentFirstPublicationStartError(err)
 		}
-		// The automatic handback deletes only this attempt's hold, and its
-		// current plan fences candidate facts by source identity.
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockToolsMoveReaders(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return err
-		}
-		if !explicit {
-			if err := lockCurrentFirstReturnAlbum(ctx, tx, guard.OperationID); err != nil {
+		return nil, false, err
+	}
+	attempt := &delivery.Attempt
+	explicit := attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil
+	start, planErr := planCurrentFirstSnapshot(ctx, snapshot, attempt, guard)
+	needsLyrics := errors.Is(planErr, ErrCurrentFirstPublicationLyricsNeedPreparation) && explicit
+	manualTakeover := errors.Is(planErr, ErrCurrentFirstPublicationManualTakeover)
+	if planErr != nil && !needsLyrics && !manualTakeover {
+		return nil, false, currentFirstPublicationStartError(planErr)
+	}
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if needsLyrics {
+			current, err := readCurrentFirstPlanSnapshot(ctx, tx, attempt, guard)
+			if err != nil {
 				return err
 			}
-		}
-		attempt, op, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "start current first publication")
-		if err != nil || !live {
-			return err
-		}
-		if attempt.Phase != "preparing" || op.Stage != "preparing" || attempt.CurrentFirstScope == nil || attempt.PreparedCandidate != nil {
-			return ErrPublicationAdmissionConflict
-		}
-		if explicit != (attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil) {
-			return ErrPublicationAdmissionConflict
-		}
-		var queue string
-		if err := tx.NewRaw(`SELECT queue FROM river_job WHERE id=?`, guard.RiverJobID).Scan(ctx, &queue); err != nil {
-			return err
-		}
-		if queue != publication.PreparationQueue {
-			return ErrPublicationAdmissionConflict
-		}
-		if !sourceReady && explicit {
-			return ErrPublicationAdmissionConflict
-		}
-		start, err := loadCurrentFirstPlan(ctx, tx, attempt, guard)
-		if errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) && explicit {
-			if err := requeueCurrentFirstLyrics(ctx, tx, attempt, op, guard, client); err != nil {
+			if !sameCurrentFirstPlanSnapshot(snapshot, current) {
+				return ErrPublicationAdmissionConflict
+			}
+			if err := requeueCurrentFirstLyrics(ctx, tx, delivery, client); err != nil {
 				return err
 			}
 			returned = true
 			return nil
 		}
-		if err != nil && !errors.Is(err, ErrCurrentFirstPublicationManualTakeover) {
-			return err
+		if start != nil {
+			live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false, false)
+			if err != nil {
+				return err
+			}
+			if !live {
+				start = nil
+			}
 		}
 		if start == nil || !sourceReady {
 			if explicit {
@@ -220,28 +213,55 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 			}
 			// Snapshot the returning track's still-bound delivery before
 			// rearming dispatcher work and releasing the track's claim.
-			manualTakeover := errors.Is(err, ErrCurrentFirstPublicationManualTakeover)
-			diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
+			if err := checkPublicationStartDelivery(ctx, tx, delivery); err != nil {
+				return err
+			}
+			current, err := readCurrentFirstPlanSnapshot(ctx, tx, attempt, guard)
 			if err != nil {
 				return err
 			}
-			if err := returnCurrentFirstPublicationTx(ctx, tx, attempt, client, manualTakeover); err != nil {
+			if !sameCurrentFirstPlanSnapshot(snapshot, current) {
+				return ErrPublicationAdmissionConflict
+			}
+			hold, err := readPublicationHandoffHold(ctx, tx, guard)
+			if err != nil {
+				return err
+			}
+			toolHold, err := readPublicationStartToolHold(ctx, tx, guard.OperationID)
+			if err != nil {
+				return err
+			}
+			if snapshot != nil && (!reflect.DeepEqual(snapshot.hold, hold) || snapshot.toolHold != toolHold) {
+				return ErrPublicationAdmissionConflict
+			}
+			if err := returnCurrentFirstStartTx(ctx, tx, delivery, hold, toolHold, client, manualTakeover); err != nil {
+				return err
+			}
+			diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
+			if err != nil {
 				return err
 			}
 			returned = true
 			return nil
 		}
-		if explicit {
-			if err := pinCurrentPublicationTools(ctx, tx, attempt.OperationID, start.Inputs.Tools); err != nil {
-				return err
-			}
-		}
-		attempt.CurrentFirstStart = start
-		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "current_first_start"); err != nil {
+		if err := savePublicationStartReceipt(ctx, tx, delivery, "current_first_start", start); err != nil {
 			return err
 		}
-		result = attempt
-		return nil
+		current, err := readCurrentFirstPlanSnapshot(ctx, tx, attempt, guard)
+		if err != nil {
+			return err
+		}
+		if !sameCurrentFirstPlanSnapshot(snapshot, current) {
+			return ErrPublicationAdmissionConflict
+		}
+		if err := pinPublicationStartTools(ctx, tx, attempt.OperationID, snapshot.toolHold, start.Inputs.Tools); err != nil {
+			return err
+		}
+		live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false, false)
+		if err != nil || !live {
+			return errors.Join(err, ErrPublicationAdmissionConflict)
+		}
+		return checkPublicationStartDelivery(ctx, tx, delivery)
 	})
 	if err != nil {
 		return nil, false, currentFirstPublicationStartError(err)
@@ -249,7 +269,11 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 	if diagnosticSaved {
 		deliverydiagnostic.ReportCommittedFailure(ctx, publicationReturnDiagnostic)
 	}
-	return result, returned, nil
+	if returned {
+		return nil, true, nil
+	}
+	attempt.CurrentFirstStart = start
+	return attempt, false, nil
 }
 
 func currentFirstPublicationStartError(err error) error {
@@ -269,7 +293,40 @@ func currentFirstPublicationStartError(err error) error {
 	return wrapped
 }
 
-func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*CurrentFirstPublicationStart, error) {
+func checkCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, lock bool) (*CurrentFirstPublicationStart, error) {
+	snapshot, err := readCurrentFirstPlanSnapshot(ctx, tx, attempt, guard)
+	if err != nil {
+		return nil, err
+	}
+	start, err := planCurrentFirstSnapshot(ctx, snapshot, attempt, guard)
+	if err != nil || start == nil {
+		return start, err
+	}
+	if live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false, lock); err != nil || !live {
+		return nil, err
+	}
+	return start, nil
+}
+
+type currentFirstPlanSnapshot struct {
+	library    FirstPublicationAdmissionSnapshot
+	admitted   PublicationInputs
+	lyrics     *PublicationFirstLyricsResult
+	coverReady bool
+	hold       *PublicationSourceHold
+	toolHold   uuid.UUID
+}
+
+func sameCurrentFirstPlanSnapshot(left, right *currentFirstPlanSnapshot) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	l, r := *left, *right
+	l.library, r.library = FirstPublicationAdmissionSnapshot{}, FirstPublicationAdmissionSnapshot{}
+	return reflect.DeepEqual(l, r) && samePublicationStartPlanningLibrary(left.library, right.library)
+}
+
+func readCurrentFirstPlanSnapshot(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*currentFirstPlanSnapshot, error) {
 	scope := attempt.CurrentFirstScope
 	if scope == nil || scope.Version != 1 || scope.PositionID != attempt.PositionID ||
 		scope.ReleaseID() == uuid.Nil || scope.AssociationID == uuid.Nil || guard.PlanCurrentFirst == nil {
@@ -283,42 +340,65 @@ func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicat
 	if err != nil || admitted.Audio == nil {
 		return nil, errors.Join(err, errors.New("current first publication source witness is unavailable"))
 	}
-	var snapshot FirstPublicationAdmissionSnapshot
-	if explicit {
-		err = readLibraryFirstPublicationContextTx(ctx, tx, scope.ReleaseID(), scope.PositionID, &snapshot.Context)
-	} else {
-		if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, scope.ReleaseID(), false, scope.PositionID); err != nil {
-			return nil, err
-		}
-		err = readGuardedFirstPublicationContext(ctx, tx, scope.ReleaseID(), scope.PositionID, &snapshot.Context)
-	}
+	snapshot := &currentFirstPlanSnapshot{admitted: admitted, coverReady: true}
+	err = readLibraryFirstPublicationContextTx(ctx, tx, scope.ReleaseID(), scope.PositionID, &snapshot.library.Context)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	if snapshot.Context.Library.Current != nil || snapshot.Context.Library.ActiveAttempt == nil ||
-		snapshot.Context.Library.ActiveAttempt.ID != attempt.OperationID {
+	if snapshot.library.Context.Library.Current != nil || snapshot.library.Context.Library.ActiveAttempt == nil ||
+		snapshot.library.Context.Library.ActiveAttempt.ID != attempt.OperationID {
 		return nil, nil
 	}
-	var values []AppSetting
-	if err := tx.NewSelect().Model(&values).Scan(ctx); err != nil {
+	if err := readPublicationPlanningSettings(ctx, tx, &snapshot.library); err != nil {
 		return nil, err
+	}
+	snapshot.lyrics, err = readPublicationFirstLyricsResult(ctx, tx, scope.PositionID)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.hold, err = readPublicationHandoffHold(ctx, tx, guard)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.toolHold, err = readPublicationStartToolHold(ctx, tx, attempt.OperationID)
+	if err != nil {
+		return nil, err
+	}
+	if !explicit {
+		snapshot.coverReady, err = automaticAlbumSnapshotCover(ctx, tx, snapshot.library.Context)
+	}
+	return snapshot, err
+}
+
+func readPublicationPlanningSettings(ctx context.Context, tx bun.Tx, snapshot *FirstPublicationAdmissionSnapshot) error {
+	var values []AppSetting
+	if err := tx.NewSelect().Model(&values).Where("setting_name IN (?)", bun.List(publicationPlanningKeys)).Scan(ctx); err != nil {
+		return err
 	}
 	snapshot.Settings = make(map[string]string, len(values))
 	for _, setting := range values {
 		snapshot.Settings[setting.Name] = setting.Value
 	}
-	if err := tx.NewSelect().Model(&snapshot.Installations).Where("package_kind='ffmpeg' AND state='ready'").Scan(ctx); err != nil {
-		return nil, err
+	return tx.NewSelect().Model(&snapshot.Installations).
+		Where("package_kind='ffmpeg' AND state='ready'").Order("id").Scan(ctx)
+}
+
+func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSnapshot, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*CurrentFirstPublicationStart, error) {
+	if snapshot == nil {
+		return nil, nil
 	}
+	scope := attempt.CurrentFirstScope
+	explicit := scope.ExplicitReleaseID != uuid.Nil
+	admitted := snapshot.admitted
 	intent := CurrentFirstPublicationIntent{
 		Audio: *admitted.Audio, SourceMode: admitted.SourceAuthorityMode, Format: admitted.Format,
 		PreparedLyrics: attempt.PreparedLyrics,
 	}
-	plan, err := (*guard.PlanCurrentFirst)(ctx, *scope, snapshot, intent, func(string) (*PublicationFirstLyricsResult, error) {
-		return readPublicationFirstLyricsResult(ctx, tx, scope.PositionID)
+	plan, err := (*guard.PlanCurrentFirst)(ctx, *scope, snapshot.library, intent, func(string) (*PublicationFirstLyricsResult, error) {
+		return snapshot.lyrics, nil
 	})
 	if err != nil || plan == nil {
 		return nil, err
@@ -332,23 +412,10 @@ func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicat
 		(!explicit && !slices.Contains(scope.Album.PositionWorkIDs(scope.PositionID), plan.Source.WorkID)) {
 		return nil, nil
 	}
-	if !explicit {
-		var held bool
-		if err := tx.NewRaw(`SELECT count(*)=1 AND bool_and(installation_id=?) FROM operation_tool_read_hold WHERE operation_id=?`,
-			plan.Inputs.Tools[0].InstallationID, attempt.OperationID).Scan(ctx, &held); err != nil || !held {
-			return nil, err
-		}
+	if !explicit && (!snapshot.coverReady || snapshot.toolHold != plan.Inputs.Tools[0].InstallationID) {
+		return nil, nil
 	}
-	if live, err := currentFirstHeldAuthority(ctx, tx, attempt, guard, plan.Inputs, false); err != nil || !live {
-		return nil, err
-	}
-	if !explicit {
-		ready, err := automaticAlbumCurrentCover(ctx, tx, snapshot.Context)
-		if err != nil || !ready {
-			return nil, err
-		}
-	}
-	cover := snapshot.Context.EffectiveCoverInput
+	cover := snapshot.library.Context.EffectiveCoverInput
 	if cover.State == "value" && cover.Derivative.State == "" {
 		return nil, nil
 	}
@@ -363,8 +430,18 @@ func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicat
 }
 
 func currentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs, settling bool) (bool, error) {
+	return checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, input, settling, true)
+}
+
+func checkCurrentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs, settling, lock bool) (bool, error) {
 	var hold PublicationSourceHold
-	err := tx.NewSelect().Model(&hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx)
+	query := tx.NewSelect().Model(&hold).Where("operation_id=?", guard.OperationID)
+	var associationLock string
+	if lock {
+		query.For("UPDATE")
+		associationLock = " FOR SHARE OF a"
+	}
+	err := query.Scan(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -387,7 +464,7 @@ func currentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPub
 	var association uuid.UUID
 	err = tx.NewRaw(`SELECT a.id FROM release_track p JOIN track_source a ON a.track_id=p.track_id
 		WHERE p.id=? AND p.release_id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible
-		AND (? OR a.decision_method='automatic') FOR SHARE OF a`, attempt.PositionID, scope.ReleaseID(),
+		AND (? OR a.decision_method='automatic')`+associationLock, attempt.PositionID, scope.ReleaseID(),
 		scope.AssociationID, input.Audio.MediaVariantID, scope.ExplicitReleaseID != uuid.Nil).Scan(ctx, &association)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -395,12 +472,13 @@ func currentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPub
 	if err != nil {
 		return false, err
 	}
-	if live, err := checkPreparedPublicationSourceTx(ctx, tx, guard, input, hold, settling); err != nil || !live {
+	live, err := checkPreparedPublicationSourceTx(ctx, tx, guard, input, hold, settling)
+	if err != nil || !live {
 		return false, err
 	}
 	target, err := firstPublicationManifestFileNode(attempt)
 	if err == nil {
-		err = validatePublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath)
+		err = checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath, lock)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

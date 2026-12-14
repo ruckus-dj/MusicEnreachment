@@ -9,6 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -50,6 +52,14 @@ func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[public
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if job.State == rivertype.JobStateRunning && (job.AttemptedAt == nil || job.AttemptedAt.IsZero()) {
+		return errors.New("publication River execution timestamp is missing")
+	}
+	if job.AttemptedAt != nil {
+		ctx = deliverydiagnostic.WithExecutionStamp(ctx, deliverydiagnostic.ExecutionStamp{
+			JobID: job.ID, Attempt: job.Attempt, AttemptedAt: *job.AttemptedAt,
+		})
 	}
 	var err error
 	if job.Queue == publication.PreparationQueue {

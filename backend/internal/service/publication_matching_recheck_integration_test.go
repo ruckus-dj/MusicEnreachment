@@ -89,7 +89,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 	t.Helper()
 	testPublicationSourceExecution(t, "Track.flac", true, publicationDeliveryScenario{
 		skipStagedPreparation: true,
-		run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, jobID int64, source, output, target string, original []byte) {
+		run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, jobID int64, source, output, target string, original []byte) {
 			client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
 			if err != nil {
 				t.Fatal(err)
@@ -213,7 +213,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			}
 			delivery := 1
 			if !samePath {
-				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+				if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 					t.Fatalf("marked move without a receipt did not fail closed: %v", err)
 				}
 				if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
@@ -240,8 +240,8 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 					t.Fatal(err)
 				}
 				for range 2 {
-					exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
-					if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); err == nil {
+					deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
+					if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); err == nil {
 						t.Fatal("adopted an occupied different-path destination")
 					}
 					delivery++
@@ -272,8 +272,8 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 					before:                 func() { setTrackMetadata(manualGenre) },
 					probe:                  func(*persistence.OrdinaryPublicationInstallReceipt) { t.Error("manual genre change was permitted") },
 				}
-				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
-				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+				deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
+				if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 					t.Fatalf("changed manual genre did not reject a fresh install: %v", err)
 				}
 				if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
@@ -346,12 +346,12 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 						}
 						contender := *executor
 						contender.repository, contender.coordinator, contender.bootUUID = manager, publication.NewCoordinator(), uuid.New()
-						if err := contender.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, errSimplePublicationStagingBusy) {
+						if err := contender.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); !errors.Is(err, errSimplePublicationStagingBusy) {
 							t.Errorf("competing process did not defer to native lease: %v", err)
 						}
 					},
 				}
-				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, context.Canceled) {
+				if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); !errors.Is(err, context.Canceled) {
 					t.Fatalf("interrupted native move before rename: %v", err)
 				}
 				if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, original) {
@@ -359,22 +359,22 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				}
 				executor.repository = &matchingInstallAbortAcknowledgementLoss{manager}
 				delivery++
-				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+				deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
 				if legacyAmbiguousPermit {
-					assertMatchingAmbiguousPermitRemainsPending(t, ctx, db, executor, operationID, jobID, delivery, destination, permit)
+					assertMatchingAmbiguousPermitRemainsPending(t, deliveryCtx, db, executor, operationID, jobID, delivery, destination, permit)
 					return
 				}
 				var snooze *river.JobSnoozeError
-				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.As(err, &snooze) {
+				if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); !errors.As(err, &snooze) {
 					t.Fatalf("unmoved permit was not retired for fresh admission: %v", err)
 				}
 				delivery++
 			}
 			exec(`CREATE FUNCTION reject_matching_permit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected matching admission rollback'; END $$`)
 			exec(`CREATE TRIGGER reject_matching_permit BEFORE INSERT ON publication_ordinary_install_permit FOR EACH ROW EXECUTE FUNCTION reject_matching_permit()`)
-			exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+			deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
 			executor.repository = manager
-			if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallNotAdmitted) {
+			if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallNotAdmitted) {
 				t.Fatalf("permit rollback did not reject permission: %v", err)
 			}
 			rolledBack, err := manager.ReadPublicationAttempt(ctx, operationID)
@@ -392,7 +392,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			delivery++
 			exec(`CREATE FUNCTION reject_matching_install() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected matching settlement failure'; END $$`)
 			exec(`CREATE TRIGGER reject_matching_install BEFORE INSERT ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_matching_install()`)
-			exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+			deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
 			executor.repository = &matchingInstallAdmissionProbe{
 				SetupManagerRepository: manager,
 				probe: func(admitted *persistence.OrdinaryPublicationInstallReceipt) {
@@ -402,7 +402,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 					}
 				},
 			}
-			if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); err == nil || !strings.Contains(err.Error(), "injected matching settlement failure") {
+			if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); err == nil || !strings.Contains(err.Error(), "injected matching settlement failure") {
 				t.Fatalf("replacement did not reach injected result failure: %v", err)
 			}
 			executor.repository = manager
@@ -432,12 +432,12 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				foreign[0] ^= 0xff
 				writeOrdinaryVersionTestFile(t, destination, string(foreign), installedInfo.ModTime())
 				delivery++
-				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+				deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
 				holdOld, err := executor.coordinator.Acquire(ctx, publicationWriterResources(attempt.Epoch, uuid.New(), oldKey))
 				if err != nil {
 					t.Fatal(err)
 				}
-				waitCtx, stop := context.WithTimeout(ctx, time.Second)
+				waitCtx, stop := context.WithTimeout(deliveryCtx, time.Second)
 				blocked := executor.ExecutePublicationDelivery(waitCtx, operationID, jobID, delivery)
 				stop()
 				holdOld()
@@ -445,8 +445,8 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 					t.Fatalf("recovery inspected the wrong target bytes before acquiring the old-path fence: %v", blocked)
 				}
 				delivery++
-				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
-				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
+				deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
+				if err := executor.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending) {
 					t.Fatalf("different bytes at the retained version did not remain unresolved: %v", err)
 				}
 				if data, err := os.ReadFile(destination); err != nil || !bytes.Equal(data, foreign) {
@@ -461,7 +461,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			exec(`UPDATE track_source SET selected=false WHERE id=?`, approvedAssociation)
 			exec(`DROP TRIGGER reject_matching_install ON track_publication`)
 			delivery++
-			exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+			deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
 			// A successor process has no in-memory evidence from the first delivery.
 			freshManager := persistence.NewSetupManagerRepository(db)
 			freshManager.SetRiverInserter(client)
@@ -479,7 +479,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 					assertWriterKeys(fresh.coordinator)
 				},
 			}
-			if err := fresh.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); err != nil {
+			if err := fresh.ExecutePublicationDelivery(deliveryCtx, operationID, jobID, delivery); err != nil {
 				t.Fatalf("recover replaced matching output: %v", err)
 			}
 			if recoveryChecks != 1 {

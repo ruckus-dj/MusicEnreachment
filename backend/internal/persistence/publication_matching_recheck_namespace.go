@@ -217,9 +217,8 @@ func validateMatchingRecheckNamespacePredecessorStateTx(
 	return nil
 }
 
-// validateMatchingRecheckNamespacePredecessorAvailabilityTx locks and validates
-// the predecessor claim of a different-path member. It proves the claim is not
-// already consumed by an open cross member or a committed different-path move.
+// Both position revisions have already been claimed. A different-path member
+// also needs the exact predecessor claim, not just an unoccupied destination.
 func validateMatchingRecheckNamespacePredecessorAvailabilityTx(
 	ctx context.Context, tx bun.Tx, request PublicationAdmission,
 ) error {
@@ -228,11 +227,11 @@ func validateMatchingRecheckNamespacePredecessorAvailabilityTx(
 		return fmt.Errorf("admit publication: matching recheck predecessor is missing: %w", ErrPublicationAdmissionConflict)
 	}
 	var claim PublicationNamespaceClaim
-	if err := tx.NewSelect().Model(&claim).Where("id=? AND epoch=?", predecessor.PredecessorClaimID, request.ExpectedEpoch).For("UPDATE").Scan(ctx, &claim); err != nil {
+	if err := tx.NewSelect().Model(&claim).Where("id=? AND epoch=?", predecessor.PredecessorClaimID, request.ExpectedEpoch).Scan(ctx, &claim); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("admit publication: predecessor claim is missing: %w", ErrPublicationAdmissionConflict)
 		}
-		return fmt.Errorf("admit publication: lock predecessor claim: %w", err)
+		return fmt.Errorf("admit publication: read predecessor claim: %w", err)
 	}
 	return validateMatchingRecheckNamespacePredecessorStateTx(ctx, tx, claim, *predecessor, nil, nil)
 }

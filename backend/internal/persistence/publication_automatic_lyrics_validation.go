@@ -18,9 +18,17 @@ func validateAutomaticLyricsRetryCurrentAuthority(ctx context.Context, tx bun.Tx
 }
 
 func validatePublicationLyricsCurrentAuthority(ctx context.Context, tx bun.Tx, positionID uuid.UUID, expectedRevision int64, desired *librarymetadata.FieldValue) (bool, error) {
+	return checkPublicationLyricsCurrentAuthority(ctx, tx, positionID, expectedRevision, desired, true)
+}
+
+func checkPublicationLyricsCurrentAuthority(ctx context.Context, tx bun.Tx, positionID uuid.UUID, expectedRevision int64, desired *librarymetadata.FieldValue, lock bool) (bool, error) {
 	var raw []byte
 	var revision int64
-	if err := tx.NewRaw(`SELECT metadata,metadata_revision FROM release_track WHERE id=? FOR UPDATE`, positionID).Scan(ctx, &raw, &revision); err != nil {
+	query := `SELECT metadata,metadata_revision FROM release_track WHERE id=?`
+	if lock {
+		query += ` FOR UPDATE`
+	}
+	if err := tx.NewRaw(query, positionID).Scan(ctx, &raw, &revision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -67,11 +75,11 @@ func validateAutomaticLyricsRetryAdmission(ctx context.Context, tx bun.Tx, reque
 	}
 	var raw []byte
 	var revision int64
-	if err := tx.NewRaw(`SELECT metadata,metadata_revision FROM release_track WHERE id=? FOR UPDATE`, request.PositionID).Scan(ctx, &raw, &revision); err != nil {
+	if err := tx.NewRaw(`SELECT metadata,metadata_revision FROM release_track WHERE id=?`, request.PositionID).Scan(ctx, &raw, &revision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("admit automatic lyrics retry: position metadata not found: %w", ErrPublicationAdmissionConflict)
 		}
-		return fmt.Errorf("admit automatic lyrics retry: lock position metadata: %w", err)
+		return fmt.Errorf("admit automatic lyrics retry: read position metadata: %w", err)
 	}
 	if revision != request.metadataRevision {
 		return fmt.Errorf("admit automatic lyrics retry: metadata revision changed: %w", ErrPublicationAdmissionConflict)

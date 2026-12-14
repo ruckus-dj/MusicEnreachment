@@ -15,6 +15,52 @@ import (
 	"github.com/uptrace/bun"
 )
 
+func TestFirstCoverDispatchFinishesOnlyExactExecutionPostgreSQL(t *testing.T) {
+	f, library, album := newCoverFactWakeFixture(t)
+	ctx := t.Context()
+	args := AutomaticAlbumFirstCoverArgs{
+		ApplyOperationID: album.ApplyOperationID, Delivery: album.Delivery, ReleaseID: f.release,
+		PositionID: f.positions[0], EditionID: uuid.New(),
+	}
+	var execution AutomaticAlbumJobExecution
+	if err := f.db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
+		VALUES (?,?,?::jsonb,'running',1,clock_timestamp()) RETURNING id,attempt,attempted_at`,
+		args.Kind(), LibraryFirstCoversQueue, string(mustJSON(args))).Scan(ctx, &execution.ID, &execution.Attempt, &execution.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE publication_automatic_album_cover_demand SET edition_id=?,job_id=? WHERE apply_operation_id=?`,
+		args.EditionID, execution.ID, args.ApplyOperationID)
+	blocker, _ := beginPublicationNamespaceBlocker(t, ctx, f.db)
+	defer func() { _ = blocker.Rollback() }()
+	if _, err := blocker.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, execution.ID); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewSetupManagerRepository(f.db)
+	transitionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stale := execution
+	stale.Attempt++
+	for _, delivery := range []struct {
+		args      AutomaticAlbumFirstCoverArgs
+		execution AutomaticAlbumJobExecution
+		want      bool
+	}{
+		{args: args, execution: stale, want: false},
+		{args: args, execution: execution, want: true},
+	} {
+		err := repo.FinishAutomaticAlbumFirstCover(transitionCtx, delivery.args, delivery.execution, true, library.firstCoverWakes, nil)
+		if err != nil {
+			t.Fatalf("finish cover execution (want exhausted=%t): %v", delivery.want, err)
+		}
+		var exhausted bool
+		if err := f.db.NewRaw(`SELECT exhausted FROM publication_automatic_album_cover_demand
+			WHERE apply_operation_id=? AND album_delivery=? AND position_id=? AND job_id=?`,
+			args.ApplyOperationID, args.Delivery, args.PositionID, execution.ID).Scan(ctx, &exhausted); err != nil || exhausted != delivery.want {
+			t.Fatalf("finished cover = %t, %v; want %t", exhausted, err, delivery.want)
+		}
+	}
+}
+
 func TestCoverFactWakeExcludesIneligibleJobsPostgreSQL(t *testing.T) {
 	f, library, args := newCoverFactWakeFixture(t)
 	ctx := t.Context()

@@ -2,6 +2,8 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -17,6 +19,82 @@ const advanceReleasedOwnersSQL = `INSERT INTO publication_owner_revision AS r(po
 const releasePublicationAttemptSQL = `WITH released AS (
 	DELETE FROM track_publication_attempt WHERE operation_id=? RETURNING position_id
 ) ` + advanceReleasedOwnersSQL
+
+// Compare the destination settings (including absent keys) and cover receipt
+// in the slot write. Catalog projections instead leave independent demand.
+const audioPlanningWitnessSQL = `jsonb_build_array(
+	(SELECT jsonb_object_agg(setting_name,setting_value) FROM app_setting WHERE setting_name IN (?)),
+	(SELECT jsonb_build_array(revision,mode,selected_generation,selected_mime,selected_sha256,selected_size,
+		pending_generation,acquisition_owner) FROM release_publication_cover WHERE release_id=?))`
+
+func claimPublicationSlot(ctx context.Context, tx bun.Tx, position, release, track uuid.UUID, observed int64, witness string) error {
+	var result sql.Result
+	var err error
+	args := []any{position, release, track}
+	condition := ""
+	if witness != "" {
+		condition = ` AND ` + audioPlanningWitnessSQL + `=?::jsonb`
+		args = append(args, bun.List(publicationPlanningKeys), release, witness)
+	}
+	if observed == 0 {
+		result, err = tx.ExecContext(ctx, `INSERT INTO publication_owner_revision(position_id,revision)
+			SELECT id,1 FROM release_track WHERE id=? AND release_id=? AND track_id=?`+condition+`
+			ON CONFLICT (position_id) DO NOTHING`, args...)
+	} else {
+		result, err = tx.ExecContext(ctx, `UPDATE publication_owner_revision r SET revision=r.revision+1
+			FROM release_track p WHERE r.position_id=p.id AND p.id=? AND p.release_id=? AND p.track_id=?`+condition+`
+			AND r.revision=?`, append(args, observed)...)
+	}
+	if err != nil {
+		return fmt.Errorf("claim publication slot: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
+	}
+	return nil
+}
+
+// A cross-position move owns both slots until its membership is settled.
+// Claim them in position order so competing moves use the same write order.
+func claimAdmissionSlots(ctx context.Context, tx bun.Tx, request PublicationAdmission, release, track uuid.UUID, revision int64) error {
+	destination := request.PositionID
+	predecessor := request.namespacePredecessor
+	if predecessor == nil {
+		predecessor = request.namespaceAdoption
+	}
+	if predecessor == nil || predecessor.PredecessorPositionID == destination {
+		return claimPublicationSlot(ctx, tx, destination, release, track, revision, request.planningWitness)
+	}
+	previous := predecessor.PredecessorPositionID
+	var oldRelease, oldTrack uuid.UUID
+	var oldRevision int64
+	err := tx.NewRaw(`SELECT p.release_id,p.track_id,COALESCE(r.revision,0)
+		FROM release_track p JOIN track_publication c ON c.position_id=p.id
+		LEFT JOIN publication_owner_revision r ON r.position_id=p.id
+		WHERE p.id=? AND c.epoch=? AND c.generation=?
+		AND NOT EXISTS (SELECT FROM track_publication_attempt a WHERE a.position_id=p.id)`,
+		previous, request.ExpectedEpoch, predecessor.PredecessorGeneration).Scan(ctx, &oldRelease, &oldTrack, &oldRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrPublicationAdmissionConflict
+	}
+	if err != nil {
+		return fmt.Errorf("observe predecessor slot: %w", err)
+	}
+	used, err := matchingRecheckPublicationUsesPosition(ctx, tx, request.ExpectedEpoch, previous)
+	if err != nil || used {
+		return errors.Join(err, ErrPublicationAdmissionConflict)
+	}
+	if previous.String() < destination.String() {
+		if err := claimPublicationSlot(ctx, tx, previous, oldRelease, oldTrack, oldRevision, ""); err != nil {
+			return err
+		}
+		return claimPublicationSlot(ctx, tx, destination, release, track, revision, request.planningWitness)
+	}
+	if err := claimPublicationSlot(ctx, tx, destination, release, track, revision, request.planningWitness); err != nil {
+		return err
+	}
+	return claimPublicationSlot(ctx, tx, previous, oldRelease, oldTrack, oldRevision, "")
+}
 
 func advancePublicationOwner(ctx context.Context, tx bun.Tx, position uuid.UUID) error {
 	result, err := tx.NewRaw(`INSERT INTO publication_owner_revision AS r(position_id,revision)

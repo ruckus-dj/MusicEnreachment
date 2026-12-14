@@ -342,7 +342,7 @@ func providerGenreAuthorityInput(t *testing.T, snapshot *PublicationProviderTagC
 
 func validateProviderGenreAuthorityInput(ctx context.Context, fixture pendingGraphFixture, input PublicationInputs) error {
 	return fixture.f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return validatePublicationProviderTagAuthorityTx(ctx, tx, fixture.release, fixture.position, input)
+		return checkPublicationProviderTagAuthority(ctx, tx, fixture.release, fixture.position, input, false)
 	})
 }
 

@@ -3,10 +3,13 @@
 package persistence
 
 import (
+	"context"
 	"errors"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/uptrace/bun"
 )
 
 func TestPublicationRetryRequiresExactQuiescentWriter(t *testing.T) {
@@ -84,8 +87,56 @@ func TestPublicationRetryRequiresExactQuiescentWriter(t *testing.T) {
 	}
 }
 
+func TestPublicationRetryCannotDeleteReplacedQuiescentClaim(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newPublicationExecutionFixture(t)
+	repo := NewSetupManagerRepository(f.db)
+	if outcome, err := repo.ClaimPublicationDelivery(ctx, f.guard); err != nil || outcome != PublicationDeliveryAcquired {
+		t.Fatalf("claim = %q, %v", outcome, err)
+	}
+	if err := repo.MarkPublicationDeliveryReturned(ctx, f.guard); err != nil {
+		t.Fatal(err)
+	}
+	newToken := f.guard.DeliveryToken + "-replacement"
+	err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		claim, err := readPublicationRetryClaim(ctx, tx, f.guard.OperationID)
+		if err != nil {
+			return err
+		}
+		if claim.State != "quiescent" || claim.RetrySnapshot == "" {
+			return errors.New("fixture did not capture a quiescent claim")
+		}
+		if _, err := f.db.ExecContext(ctx, `UPDATE publication_execution_claim SET delivery_token=? WHERE operation_id=?`,
+			newToken, f.guard.OperationID); err != nil {
+			return err
+		}
+		return claim.delete(ctx, tx)
+	})
+	if !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("delete replaced claim = %v, want conflict", err)
+	}
+	var token string
+	if err := f.db.NewRaw(`SELECT delivery_token FROM publication_execution_claim WHERE operation_id=?`, f.guard.OperationID).
+		Scan(ctx, &token); err != nil || token != newToken {
+		t.Fatalf("changed claim was not preserved: %q, %v", token, err)
+	}
+}
+
 func TestOrdinaryPublicationRetryDoesNotInventQuiescenceOrReplaceChangedEvidence(t *testing.T) {
 	t.Parallel()
+	t.Run("missing River row", func(t *testing.T) {
+		t.Parallel()
+		testOrdinaryPublicationRetryQuiescence(t, true)
+	})
+	t.Run("retained terminal job", func(t *testing.T) {
+		t.Parallel()
+		testOrdinaryPublicationRetryQuiescence(t, false)
+	})
+}
+
+func testOrdinaryPublicationRetryQuiescence(t *testing.T, missing bool) {
+	t.Helper()
 	ctx := t.Context()
 	f, repo, input, observation := prepareManualLyricsCommitFixture(t)
 	guard := f.guard
@@ -110,10 +161,17 @@ func TestOrdinaryPublicationRetryDoesNotInventQuiescenceOrReplaceChangedEvidence
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec(`DELETE FROM river_job WHERE id=?`, guard.RiverJobID)
+	riverState := "discarded"
+	wantJobs := 1
+	if missing {
+		exec(`DELETE FROM river_job WHERE id=?`, guard.RiverJobID)
+		riverState, wantJobs = "missing", 0
+	} else {
+		exec(`UPDATE river_job SET state='discarded',finalized_at=now(),queue=? WHERE id=?`, publication.Queue, guard.RiverJobID)
+	}
 	candidate := TerminalPublicationCandidate{
 		OperationID: guard.OperationID, ApplicationAttempt: guard.ApplicationAttempt,
-		RiverJobID: guard.RiverJobID, RiverState: "missing",
+		RiverJobID: guard.RiverJobID, RiverState: riverState,
 	}
 	if changed, err := repo.FailTerminalPublication(ctx, candidate); !changed || err != nil {
 		t.Fatalf("terminal = %t, %v", changed, err)
@@ -138,22 +196,40 @@ func TestOrdinaryPublicationRetryDoesNotInventQuiescenceOrReplaceChangedEvidence
 			t.Fatalf("changed F3 receipt: %+v, %v", pending, err)
 		}
 		var jobs int
-		if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE args->>'operation_id'=?`, guard.OperationID.String()).Scan(ctx, &jobs); err != nil || jobs != 0 {
+		if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE args->>'operation_id'=?`, guard.OperationID.String()).Scan(ctx, &jobs); err != nil || jobs != wantJobs {
 			t.Fatalf("retry wrote replacement jobs: %d, %v", jobs, err)
 		}
 	}
+	stale := guard
+	stale.ClaimUUID = uuid.New()
+	if err := repo.MarkPublicationDeliveryReturned(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
 	assertDenied("executing")
-	// Fixture for an exact, independently established quiescence proof.
-	exec(`UPDATE publication_execution_claim SET state='quiescent' WHERE operation_id=?`, guard.OperationID)
+	if err := repo.MarkPublicationDeliveryReturned(ctx, guard); err != nil {
+		t.Fatal(err)
+	}
+	if !missing {
+		exec(`UPDATE river_job SET attempted_at=clock_timestamp() WHERE id=?`, guard.RiverJobID)
+		assertDenied("quiescent")
+		exec(`UPDATE river_job SET attempted_at=(SELECT river_attempted_at FROM publication_execution_claim WHERE operation_id=?) WHERE id=?`,
+			guard.OperationID, guard.RiverJobID)
+	}
 	exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='output_directory'`, t.TempDir())
 	assertDenied("quiescent")
 	exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='output_directory'`, root)
 	got, err := repo.RetryPublicationOperationAndEnqueue(ctx, guard.OperationID, client)
 	if err != nil || got == nil || got.State != "running" || got.Attempt != guard.ApplicationAttempt ||
-		got.RiverJobID == nil || *got.RiverJobID == guard.RiverJobID {
+		got.RiverJobID == nil || (*got.RiverJobID != guard.RiverJobID) != missing {
 		t.Fatalf("quiescent inspection retry = %+v, %v", got, err)
 	}
-	guard.RiverJobID, guard.RiverAttempt = *got.RiverJobID, 1
+	job, err := client.JobGet(ctx, *got.RiverJobID)
+	if err != nil || string(job.State) != "available" || job.Queue != publication.Queue {
+		t.Fatalf("inspection delivery = %+v, %v", job, err)
+	}
+	if missing {
+		guard.RiverJobID, guard.RiverAttempt = *got.RiverJobID, 1
+	}
 	pending, err := repo.PendingOrdinaryPublicationInstall(ctx, guard)
 	if err != nil || pending == nil || !SameOrdinaryPublicationInstallReceipt(*pending, *admitted) {
 		t.Fatalf("retry did not retain the exact F3 receipt: %+v, %v", pending, err)

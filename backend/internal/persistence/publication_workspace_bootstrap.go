@@ -50,26 +50,24 @@ func (repository *SetupManagerRepository) confirmPublicationWorkspaceBootstrap(
 		return err
 	}
 	args = append(args, publicationWorkspaceCustodyArgs(guard, kind, workspace)...)
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, action)
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		snapshot, err := readLivePublicationDelivery(ctx, tx, guard, action, true)
 		if err != nil {
 			return err
 		}
-		if !live || attempt.Phase != "preparing" || attempt.PreparedCandidate != nil {
+		if snapshot == nil || snapshot.Attempt.Phase != "preparing" || snapshot.Attempt.PreparedCandidate != nil {
 			return ErrPublicationAdmissionConflict
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE publication_workspace `+update+publicationWorkspaceCustodyPredicate, args...)
+		args = append(args, snapshot.auxiliaryWriteScopeArgs()...)
+		result, err := tx.ExecContext(ctx, `UPDATE publication_workspace `+update+publicationWorkspaceCustodyPredicate+
+			` AND `+publicationDeliveryAuxiliaryWriteScope, args...)
 		if err != nil {
 			return fmt.Errorf("%s: update checkpoint: %w", action, err)
 		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("%s: count updated checkpoints: %w", action, err)
+		if err := publicationWorkspaceRequireChange(result, action); err != nil {
+			return err
 		}
-		if count != 1 {
-			return ErrPublicationAdmissionConflict
-		}
-		return nil
+		return snapshot.checkAuxiliaryWriteScope(ctx, tx, "", nil)
 	})
 }
 

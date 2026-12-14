@@ -404,13 +404,13 @@ func decodePersistedMatchingDecision(evidence json.RawMessage) (persistedMatchin
 func applyPersistedMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, bindings matchingBindingChanges, capturedMetadata ...map[uuid.UUID]capturedMatchingSourceMetadata) ([]uuid.UUID, error) {
 	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, policy, nil, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int, _ bool) error {
 		return attachMatchingDecisionSources(ctx, tx, member, localTrackID, policy, capturedMetadata)
-	}, bindings)
+	}, bindings, false)
 }
 
 type matchingPositionMaterialized func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int, trackCreated bool) error
 
-func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, onRelease func(uuid.UUID, bool) error, onPosition matchingPositionMaterialized, bindings matchingBindingChanges) ([]uuid.UUID, error) {
-	authority := materializationAuthority{method: "automatic", policyVersion: &policy, bindings: bindings}
+func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, onRelease func(uuid.UUID, bool) error, onPosition matchingPositionMaterialized, bindings matchingBindingChanges, snapshotBindings bool) ([]uuid.UUID, error) {
+	authority := materializationAuthority{method: "automatic", policyVersion: &policy, bindings: bindings, snapshotBindings: snapshotBindings}
 	if len(decision.Assignments) != len(group.Members) {
 		return nil, fmt.Errorf("apply matching evaluation: assignments do not cover every group member")
 	}
@@ -754,9 +754,19 @@ type materializationAuthority struct {
 	// taking ownership. This does not relax the track_source authority check.
 	reuseManualLocalCatalog bool
 	bindings                matchingBindingChanges
+	// Local recheck validates the exact transfer bindings and commits against
+	// the observed reconciliation generation instead of freezing these rows.
+	snapshotBindings bool
 	// Current manual matching must materialize the canonical recording IDs
 	// included in the confirmed digest, not a subsequently redirected alias.
 	recordingAliases map[uuid.UUID]uuid.UUID
+}
+
+func (authority materializationAuthority) bindingReadSuffix() string {
+	if authority.snapshotBindings {
+		return ""
+	}
+	return " FOR UPDATE"
 }
 
 func (authority materializationAuthority) resolveRecording(ctx context.Context, tx bun.Tx, providerID, id uuid.UUID) (uuid.UUID, error) {
@@ -855,7 +865,7 @@ func ensureLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerRele
 	}
 	var localID uuid.UUID
 	var method string
-	err := tx.NewRaw(`SELECT local_release_id, method FROM provider_local_release WHERE provider_id=? AND provider_release_id=? FOR UPDATE`, providerID, providerReleaseID).Scan(ctx, &localID, &method)
+	err := tx.NewRaw(`SELECT local_release_id, method FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`+authority.bindingReadSuffix(), providerID, providerReleaseID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
 			if _, err := tx.NewRaw(`UPDATE provider_local_release SET method='manual', policy_version=NULL WHERE provider_id=? AND provider_release_id=?`, providerID, providerReleaseID).Exec(ctx); err != nil {
@@ -1026,7 +1036,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 	}
 	var localID uuid.UUID
 	var method string
-	err = tx.NewRaw(`SELECT local_track_id, method FROM provider_local_track WHERE provider_id=? AND provider_track_id=? FOR UPDATE`, providerID, providerTrackID).Scan(ctx, &localID, &method)
+	err = tx.NewRaw(`SELECT local_track_id, method FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`+authority.bindingReadSuffix(), providerID, providerTrackID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
 			if _, err := tx.NewRaw(`UPDATE provider_local_track SET method='manual', policy_version=NULL WHERE provider_id=? AND provider_track_id=?`, providerID, providerTrackID).Exec(ctx); err != nil {
@@ -1050,7 +1060,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 	}
 	var recordingCreated bool
 	var recordingID uuid.UUID
-	err = tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &recordingID)
+	err = tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=?`+authority.bindingReadSuffix(), providerID, providerRecordingID).Scan(ctx, &recordingID)
 	if errors.Is(err, sql.ErrNoRows) {
 		recordingID = uuid.New()
 		if err := insertLocalCatalogOwner(ctx, tx, "local_recording", recordingID, `INSERT INTO local_recording(id,title) VALUES (?,?)`, recordingID, recordingTitle); err != nil {
@@ -1135,7 +1145,7 @@ func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, pr
 func ensureManualRecordingAuthority(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, authority materializationAuthority) error {
 	var localID uuid.UUID
 	var method string
-	err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID, &method)
+	err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=?`+authority.bindingReadSuffix(), providerID, providerRecordingID).Scan(ctx, &localID, &method)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

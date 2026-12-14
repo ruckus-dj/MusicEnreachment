@@ -8,6 +8,7 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -46,164 +47,208 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 	if chooseTools == nil {
 		return nil, ErrPublicationAdmissionConflict
 	}
-	var result *TrackPublicationAttempt
+	var delivery *publicationDeliverySnapshot
+	var snapshot *currentExecutionSnapshot
 	diagnosticSaved := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockToolsMoveReaders(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
-			return err
-		}
-		attempt, op, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "plan current publication execution")
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		delivery, err = readPublicationStartDelivery(ctx, tx, guard, "plan current publication execution")
 		if err != nil {
 			return err
 		}
-		if !live || attempt.Phase != "preparing" || op.Stage != "preparing" ||
-			attempt.PreparedCandidate != nil || attempt.CurrentFirstScope != nil {
+		if delivery == nil || delivery.Attempt.Phase != "preparing" || delivery.Operation.Stage != "preparing" ||
+			delivery.Attempt.PreparedCandidate != nil || delivery.Attempt.CurrentFirstScope != nil {
 			return ErrPublicationAdmissionConflict
 		}
-		input, err := DecodePublicationInputs(attempt.FrozenInputs)
-		if err != nil {
-			return err
-		}
-		target, err := firstPublicationManifestFileNode(attempt)
-		if err != nil {
-			return err
-		}
-		var release, track uuid.UUID
-		if err := tx.NewRaw(`SELECT release_id,track_id FROM release_track WHERE id=?`, attempt.PositionID).Scan(ctx, &release, &track); err != nil {
-			return err
-		}
-		var output, tools, activeID, format string
-		if err := tx.NewRaw(`SELECT
-			COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='output_directory'),''),
-			COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='tools_directory'),''),
-			COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='active_ffmpeg_installation_id'),''),
-			COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='publication_format'),'')`).
-			Scan(ctx, &output, &tools, &activeID, &format); err != nil {
-			return err
-		}
-		if !filepath.IsAbs(output) || filepath.Clean(output) != filepath.Clean(openedOutput) {
-			return ErrPublicationAdmissionConflict
-		}
-		if input.ProviderTags != nil {
-			err := planCurrentProviderTags(ctx, tx, attempt, release, target.RelativePath, &input)
-			if errors.Is(err, errCurrentProviderRefreshPathChanged) {
-				// This delivery has not installed anything. Release only its
-				// reservation and let reconciliation plan the new canonical path.
-				diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
-				if err != nil {
-					return err
-				}
-				return finishUnpreparedProviderRefresh(ctx, tx, attempt, false)
-			}
-			if err != nil {
-				return err
-			}
-			if refresh := input.ProviderTags.Refresh; refresh != nil && target.RelativePath == input.ProviderTags.Current.RelativePath &&
-				sameJSONValue(mustPublicationJSON(input.DesiredTags), mustPublicationJSON(input.ProviderTags.Current.Tags)) {
-				return completeUnchangedProviderRefresh(ctx, tx, attempt, input)
-			}
-		}
-		id, err := uuid.Parse(activeID)
-		if err != nil || !filepath.IsAbs(tools) {
-			return ErrPublicationAdmissionConflict
-		}
-		var installation ToolInstallation
-		if err := tx.NewSelect().Model(&installation).Where("id=?", id).Scan(ctx); err != nil {
-			return err
-		}
-		input.Tools, err = chooseTools(&installation)
-		if err != nil {
-			return err
-		}
-		if err := validatePublicationInstallation(&installation, input.Tools); err != nil {
-			return err
-		}
-		attempt.ExecutionStart = &CurrentPublicationExecutionStart{
-			Version: 1, OutputRoot: filepath.Clean(output), ToolsRoot: filepath.Clean(tools), ReleaseID: release,
-		}
-		switch {
-		case input.ProviderTags != nil:
-			// Provider tags were projected before selecting native tools so
-			// that a no-op does not require an active installation.
-		case input.AudioUpgrade != nil:
-			if err := planCurrentAudioUpgrade(ctx, tx, attempt, guard, track, target.RelativePath, publication.AudioPublicationFormat(format), &input); err != nil {
-				return err
-			}
-		default:
-			member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
-			if err != nil {
-				return err
-			}
-			if member == nil || member.PredecessorPositionID == nil || *member.PredecessorPositionID == attempt.PositionID || checkMoveQuality == nil {
-				return ErrPublicationAdmissionConflict
-			}
-			if err := planCurrentMatchingMove(ctx, tx, attempt, guard, member, release, target.RelativePath, publication.AudioPublicationFormat(format), &input, checkMoveQuality); err != nil {
-				if errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) {
-					return requeueCurrentFirstLyrics(ctx, tx, attempt, op, guard, client)
-				}
-				return err
-			}
-		}
-		if err := input.Validate(); err != nil {
-			return err
-		}
-		if err := pinCurrentPublicationTools(ctx, tx, attempt.OperationID, input.Tools); err != nil {
-			return err
-		}
-		attempt.ExecutionStart.Inputs = input
-		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "execution_start"); err != nil {
-			return err
-		}
-		result = attempt
-		return nil
+		snapshot, err = readCurrentExecutionSnapshot(ctx, tx, delivery, openedOutput)
+		return err
 	})
-	if err == nil && diagnosticSaved {
+	if err != nil {
+		return nil, err
+	}
+	start := snapshot.start
+	if snapshot.disposition != "returned" && snapshot.disposition != "unchanged" {
+		start.Inputs.Tools, err = chooseTools(&snapshot.installation)
+		if err != nil {
+			return nil, err
+		}
+		if err := validatePublicationInstallation(&snapshot.installation, start.Inputs.Tools); err != nil {
+			return nil, err
+		}
+		if snapshot.quality != nil {
+			if checkMoveQuality == nil {
+				return nil, ErrPublicationAdmissionConflict
+			}
+			quality := *snapshot.quality
+			if err := checkMoveQuality(&quality.transform, quality.facts, quality.previous, quality.format); err != nil {
+				return nil, err
+			}
+		}
+		if err := start.Inputs.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if snapshot.disposition == "" {
+			if err := savePublicationStartReceipt(ctx, tx, delivery, "execution_start", &start); err != nil {
+				return err
+			}
+		}
+		current, err := readCurrentExecutionSnapshot(ctx, tx, delivery, openedOutput)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(snapshot, current) {
+			return ErrPublicationAdmissionConflict
+		}
+		switch snapshot.disposition {
+		case "returned", "unchanged":
+			unchanged := snapshot.disposition == "unchanged"
+			if err := finishUnpreparedProviderRefresh(ctx, tx, delivery, snapshot, unchanged); err != nil {
+				return err
+			}
+			if !unchanged {
+				diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
+			}
+			return err
+		case "lyrics":
+			return requeueCurrentFirstLyrics(ctx, tx, delivery, client)
+		}
+		if err := pinPublicationStartTools(ctx, tx, guard.OperationID, snapshot.toolHold, start.Inputs.Tools); err != nil {
+			return err
+		}
+		if err := checkPublicationStartTools(ctx, tx, start.OutputRoot, start.ToolsRoot, start.Inputs.Tools, snapshot.format); err != nil {
+			return err
+		}
+		return checkPublicationStartDelivery(ctx, tx, delivery)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if diagnosticSaved {
 		deliverydiagnostic.ReportCommittedFailure(ctx, publicationReturnDiagnostic)
 	}
-	return result, err
+	if snapshot.disposition != "" {
+		return nil, nil
+	}
+	delivery.Attempt.ExecutionStart = &start
+	return &delivery.Attempt, nil
 }
 
-// A refresh whose latest same-path projection is already CURRENT requires no
-// filesystem mutation. Retire only that refresh, leaving newer or unrelated
-// reconciliation scopes pending.
-func completeUnchangedProviderRefresh(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) error {
-	if err := validatePublicationRewriteNamespace(ctx, tx, attempt, input.ProviderTags.Current.RelativePath); err != nil {
-		return err
-	}
-	found, err := lockPublicationReconciliationRequest(ctx, tx, attempt.Epoch, attempt.PositionID)
-	if err != nil || !found {
-		return errors.Join(err, ErrPublicationAdmissionConflict)
-	}
-	if err := settleMusicBrainzPublicationDeltaTx(ctx, tx, attempt.Epoch, attempt.PositionID, input.ProviderTags); err != nil {
-		return err
-	}
-	return finishUnpreparedProviderRefresh(ctx, tx, attempt, true)
+type currentExecutionSnapshot struct {
+	start        CurrentPublicationExecutionStart
+	disposition  string
+	format       string
+	installation ToolInstallation
+	quality      *currentMoveQuality
+	hold         *PublicationSourceHold
+	toolHold     uuid.UUID
+	delta        json.RawMessage
 }
 
-func finishUnpreparedProviderRefresh(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, unchanged bool) error {
-	if attempt.PreparedCandidate != nil || attempt.ExecutionStart != nil && attempt.ExecutionStart.NativeResult != nil {
-		return ErrPublicationAdmissionConflict
+type currentMoveQuality struct {
+	transform publication.AudioTransformPlan
+	facts     PersistedAudioFacts
+	previous  TrackPublication
+	format    publication.AudioPublicationFormat
+}
+
+func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot, openedOutput string) (*currentExecutionSnapshot, error) {
+	attempt := delivery.Attempt
+	input, err := DecodePublicationInputs(attempt.FrozenInputs)
+	if err != nil {
+		return nil, err
 	}
-	for _, query := range []string{
-		`DELETE FROM publication_execution_claim WHERE operation_id=?`,
-		`DELETE FROM operation_tool_read_hold WHERE operation_id=?`,
-		releasePublicationAttemptSQL,
-	} {
-		if _, err := tx.ExecContext(ctx, query, attempt.OperationID); err != nil {
-			return err
+	target, err := firstPublicationManifestFileNode(&attempt)
+	if err != nil {
+		return nil, err
+	}
+	var release, track uuid.UUID
+	if err := tx.NewRaw(`SELECT release_id,track_id FROM release_track WHERE id=?`, attempt.PositionID).Scan(ctx, &release, &track); err != nil {
+		return nil, err
+	}
+	output, tools, activeID, format, err := readPublicationStartSettings(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(output) || filepath.Clean(output) != filepath.Clean(openedOutput) {
+		return nil, ErrPublicationAdmissionConflict
+	}
+	snapshot := &currentExecutionSnapshot{format: format}
+	snapshot.hold, err = readPublicationHandoffHold(ctx, tx, delivery.guard)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.toolHold, err = readPublicationStartToolHold(ctx, tx, attempt.OperationID)
+	if err != nil {
+		return nil, err
+	}
+	attempt.ExecutionStart = &snapshot.start
+	snapshot.start = CurrentPublicationExecutionStart{
+		Version: 1, OutputRoot: filepath.Clean(output), ToolsRoot: filepath.Clean(tools), ReleaseID: release,
+	}
+	if input.ProviderTags != nil {
+		err := projectCurrentProviderTags(ctx, tx, &attempt, release, target.RelativePath, &input, &snapshot.delta)
+		if errors.Is(err, errCurrentProviderRefreshPathChanged) {
+			snapshot.disposition = "returned"
+		} else if err != nil {
+			return nil, err
+		} else if input.ProviderTags.Refresh != nil && target.RelativePath == input.ProviderTags.Current.RelativePath &&
+			sameJSONValue(mustPublicationJSON(input.DesiredTags), mustPublicationJSON(input.ProviderTags.Current.Tags)) {
+			if err := checkPublicationRewriteNamespace(ctx, tx, &attempt, target.RelativePath, false); err != nil {
+				return nil, err
+			}
+			snapshot.disposition = "unchanged"
+		}
+		if snapshot.disposition != "" {
+			snapshot.start.Inputs = input
+			return snapshot, nil
 		}
 	}
-	if err := releaseUninstalledPublicationNamespaceTx(ctx, tx, attempt); err != nil {
-		return err
+	id, err := uuid.Parse(activeID)
+	if err != nil || !filepath.IsAbs(tools) {
+		return nil, ErrPublicationAdmissionConflict
+	}
+	if err := tx.NewSelect().Model(&snapshot.installation).Where("id=?", id).Scan(ctx); err != nil {
+		return nil, err
+	}
+	switch {
+	case input.ProviderTags != nil:
+	case input.AudioUpgrade != nil:
+		if err := planCurrentAudioUpgrade(ctx, tx, &attempt, delivery.guard, track, target.RelativePath, publication.AudioPublicationFormat(format), &input); err != nil {
+			return nil, err
+		}
+	default:
+		member, err := readMatchingRecheckNamespaceMember(ctx, tx, attempt.OperationID)
+		if err != nil {
+			return nil, err
+		}
+		if member == nil || member.PredecessorPositionID == nil || *member.PredecessorPositionID == attempt.PositionID {
+			return nil, ErrPublicationAdmissionConflict
+		}
+		snapshot.quality = new(currentMoveQuality)
+		captureQuality := func(transform *publication.AudioTransformPlan, facts PersistedAudioFacts, previous TrackPublication, format publication.AudioPublicationFormat) error {
+			*snapshot.quality = currentMoveQuality{transform: *transform, facts: facts, previous: previous, format: format}
+			return nil
+		}
+		err = planCurrentMatchingMove(ctx, tx, &attempt, delivery.guard, member, release, target.RelativePath, publication.AudioPublicationFormat(format), &input, captureQuality)
+		if errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) {
+			snapshot.disposition = "lyrics"
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	if err := checkPublicationTargetNamespace(ctx, tx, &attempt, target.CanonicalKey, target.RelativePath, false); err != nil {
+		return nil, err
+	}
+	snapshot.start.Inputs = input
+	return snapshot, nil
+}
+
+func finishUnpreparedProviderRefresh(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot, snapshot *currentExecutionSnapshot, unchanged bool) error {
+	attempt := &delivery.Attempt
+	if attempt.PreparedCandidate != nil || attempt.ExecutionStart != nil && attempt.ExecutionStart.NativeResult != nil {
+		return ErrPublicationAdmissionConflict
 	}
 	state, stage := "succeeded", "succeeded"
 	var safeError any
@@ -211,14 +256,18 @@ func finishUnpreparedProviderRefresh(ctx context.Context, tx bun.Tx, attempt *Tr
 		state, stage = "failed", CurrentFirstPublicationReturnedStage
 		safeError = "The publication path changed before preparation. No publication was installed."
 	}
-	if _, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state=?, stage=?, safe_error=?, finished_at=now(),
-		updated_at=now(), tools_read_required=false WHERE id=?`), state, stage, safeError, attempt.OperationID); err != nil {
+	if err := finishPublicationStart(ctx, tx, delivery, snapshot.hold, snapshot.toolHold, state, stage, safeError); err != nil {
 		return err
 	}
-	if err := validatePublicationOperationOwnership(ctx, tx, attempt.OperationID); err != nil {
-		return err
+	if unchanged {
+		refresh := snapshot.start.Inputs.ProviderTags.Refresh
+		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_reconciliation_dirty_scope
+			WHERE output_epoch=? AND position_id=? AND scope=? AND provider_delta=?::jsonb AND generation<=?`,
+			attempt.Epoch, attempt.PositionID, musicbrainzMetadataReconciliationScope, string(snapshot.delta), refresh.ObservedGeneration); err != nil {
+			return err
+		}
 	}
-	if err := validateSourceAnalysisOwnership(ctx, tx, attempt.OperationID); err != nil {
+	if err := releasePublicationStartNamespace(ctx, tx, attempt); err != nil {
 		return err
 	}
 	return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
@@ -237,23 +286,35 @@ func (repository *SetupManagerRepository) RecordCurrentPublicationNativeResult(c
 		result.Observation.PayloadSHA256 != identity.SHA256 || result.RecordedNativeRecovery || result.PreparedCandidateRecovery {
 		return ErrPublicationAdmissionConflict
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "record publication candidate result")
+	var delivery *publicationDeliverySnapshot
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		delivery, err = readPublicationStartDelivery(ctx, tx, guard, "record publication candidate result")
 		if err != nil {
 			return err
 		}
-		if !live || attempt.ExecutionStart == nil || attempt.PreparedCandidate != nil ||
+		if delivery == nil {
+			return ErrPublicationAdmissionConflict
+		}
+		attempt := &delivery.Attempt
+		if attempt.ExecutionStart == nil || attempt.PreparedCandidate != nil ||
 			attempt.ExecutionStart.NativeResult != nil || !publicationResultPathMatches(attempt.NamespaceManifest, result.Observation.RelativePath) ||
 			!sameJSONValue(mustPublicationJSON(attempt.ExecutionStart.Inputs), mustPublicationJSON(input)) {
 			return ErrPublicationAdmissionConflict
 		}
-		attempt.ExecutionStart.NativeResult = &result
-		err = updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "execution_start")
+		return nil
+	})
+	if err != nil {
 		return err
+	}
+	start := *delivery.Attempt.ExecutionStart
+	start.NativeResult = &result
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return savePublicationStartReceipt(ctx, tx, delivery, "execution_start", &start)
 	})
 }
 
-func planCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, release uuid.UUID, target string, input *PublicationInputs) error {
+func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, release uuid.UUID, target string, input *PublicationInputs, observedDelta *json.RawMessage) error {
 	provider := input.ProviderTags
 	var current TrackPublication
 	if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
@@ -308,6 +369,9 @@ func planCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPubli
 			WHERE scope.output_epoch=? AND scope.position_id=? AND scope.scope=?`,
 			attempt.Epoch, attempt.PositionID, musicbrainzMetadataReconciliationScope).Scan(ctx, &raw, &generation); err != nil {
 			return err
+		}
+		if observedDelta != nil {
+			*observedDelta = raw
 		}
 		if json.Unmarshal(raw, &delta) != nil || !sameMusicBrainzDeltaAuthority(delta, provider.ProviderSourceID, provider.Endpoint,
 			provider.ConfigurationIdentity, refresh.ReleaseKey, refresh.TrackKey) {
@@ -425,14 +489,14 @@ func validateCurrentExecutionSource(ctx context.Context, tx bun.Tx, attempt *Tra
 	guard PublicationDeliveryGuard, input PublicationInputs,
 ) error {
 	var hold PublicationSourceHold
-	if err := tx.NewSelect().Model(&hold).Where("operation_id=?", attempt.OperationID).For("UPDATE").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&hold).Where("operation_id=?", attempt.OperationID).Scan(ctx); err != nil {
 		return err
 	}
 	if input.Audio == nil || hold.ApplicationAttempt != guard.ApplicationAttempt || hold.RiverJobID != guard.RiverJobID ||
 		hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(hold, *input.Audio) {
 		return ErrPublicationAdmissionConflict
 	}
-	if err := lockApprovedPublicationSourceAssociation(ctx, tx, attempt.PositionID, *input.Audio); err != nil {
+	if err := checkApprovedPublicationSourceAssociation(ctx, tx, attempt.PositionID, *input.Audio, ""); err != nil {
 		return err
 	}
 	current, err := checkPreparedPublicationSourceTx(ctx, tx, guard, input, hold, false)
@@ -443,13 +507,17 @@ func validateCurrentExecutionSource(ctx context.Context, tx bun.Tx, attempt *Tra
 }
 
 func lockApprovedPublicationSourceAssociation(ctx context.Context, tx bun.Tx, position uuid.UUID, audio PublicationAudioInput) error {
+	return checkApprovedPublicationSourceAssociation(ctx, tx, position, audio, " FOR SHARE OF a")
+}
+
+func checkApprovedPublicationSourceAssociation(ctx context.Context, tx bun.Tx, position uuid.UUID, audio PublicationAudioInput, lock string) error {
 	if audio.ApprovedAssociationID == nil {
 		return nil
 	}
 	var selected uuid.UUID
 	err := tx.NewRaw(`SELECT a.id FROM release_track p JOIN track_source a ON a.track_id=p.track_id
-		WHERE p.id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible
-		FOR SHARE OF a`, position, *audio.ApprovedAssociationID, audio.MediaVariantID).Scan(ctx, &selected)
+		WHERE p.id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible`+lock,
+		position, *audio.ApprovedAssociationID, audio.MediaVariantID).Scan(ctx, &selected)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrPublicationAdmissionConflict
 	}
@@ -464,7 +532,7 @@ func planCurrentMatchingMove(ctx context.Context, tx bun.Tx, attempt *TrackPubli
 		member.PositionID != attempt.PositionID || member.OutputEpoch != attempt.Epoch || member.CandidateGeneration != attempt.CandidateGeneration {
 		return ErrPublicationAdmissionConflict
 	}
-	previous, witness, err := lockMatchingRecheckMovedCurrentTx(ctx, tx, member)
+	previous, witness, err := checkMatchingRecheckMovedCurrent(ctx, tx, member, publicationCurrentMatchesWitness, false)
 	if err != nil {
 		return err
 	}

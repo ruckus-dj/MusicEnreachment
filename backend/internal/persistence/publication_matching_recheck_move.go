@@ -65,21 +65,21 @@ func readMatchingRecheckMovesTx(
 			return nil, ErrPublicationAdmissionConflict
 		}
 		move := matchingRecheckMove{destination: destination}
-		err := tx.NewSelect().Model(&move.previous).Where("position_id=?", source.ReleaseTrackID).For("UPDATE").Scan(ctx)
+		err := tx.NewSelect().Model(&move.previous).Where("position_id=?", source.ReleaseTrackID).Scan(ctx)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue // No predecessor: first publication remains manual.
 		}
 		if err != nil {
-			return nil, fmt.Errorf("lock matching move predecessor: %w", err)
+			return nil, fmt.Errorf("read matching move predecessor: %w", err)
 		}
 		if move.previous.Epoch != epoch {
 			return nil, ErrPublicationAdmissionConflict
 		}
-		if err := tx.NewSelect().Model(&move.authority).Where("position_id=?", source.ReleaseTrackID).For("UPDATE").Scan(ctx); err != nil {
+		if err := tx.NewSelect().Model(&move.authority).Where("position_id=?", source.ReleaseTrackID).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, ErrPublicationAdmissionConflict
 			}
-			return nil, fmt.Errorf("lock matching move predecessor source: %w", err)
+			return nil, fmt.Errorf("read matching move predecessor source: %w", err)
 		}
 		if move.authority.Mode != "automatic" || move.authority.PublicationEpoch != epoch ||
 			move.authority.PublicationGeneration != move.previous.Generation {
@@ -116,36 +116,54 @@ func admitMatchingRecheckMoveTx(
 	if err := tx.NewRaw(`SELECT c.* FROM publication_namespace_claim c
 		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
 		WHERE c.epoch=? AND c.owner_position_id=? AND c.node_kind='file' AND c.relative_path=?
-		AND r.position_id=? AND r.generation=? FOR UPDATE OF c,r`,
+		AND r.position_id=? AND r.generation=?`,
 		previous.Epoch, previous.PositionID, previous.RelativePath, previous.PositionID, previous.Generation).Scan(ctx, &claim); err != nil {
-		return fmt.Errorf("lock matching move predecessor claim: %w", err)
+		return fmt.Errorf("read matching move predecessor claim: %w", err)
 	}
 	var releaseID uuid.UUID
 	if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, move.destination).Scan(ctx, &releaseID); err != nil {
 		return fmt.Errorf("read matching move destination release: %w", err)
 	}
-	if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, releaseID, true, move.destination); err != nil {
-		return fmt.Errorf("guard matching move publication inputs: %w", err)
+	var planningWitness string
+	if err := tx.NewRaw(`SELECT `+audioPlanningWitnessSQL+`::text`, bun.List(publicationPlanningKeys), releaseID).Scan(ctx, &planningWitness); err != nil {
+		return fmt.Errorf("read matching move settings and cover witness: %w", err)
+	}
+	// Freeze protection before planning, not after a concurrent catalog writer
+	// may have changed what the plan was based on.
+	protection, err := readMatchingRecheckProtection(ctx, tx, releaseID, move.destination)
+	if err != nil {
+		return err
 	}
 	var contextSnapshot *LibraryFirstPublicationContext
-	if err := readGuardedFirstPublicationContext(ctx, tx, releaseID, move.destination, &contextSnapshot); err != nil {
+	if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, move.destination, &contextSnapshot); err != nil {
 		return fmt.Errorf("read matching move publication context: %w", err)
 	}
 	if contextSnapshot == nil || contextSnapshot.Library == nil || contextSnapshot.Library.ActiveEpoch != previous.Epoch ||
 		contextSnapshot.Library.Current != nil || contextSnapshot.Library.ActiveAttempt != nil {
 		return ErrPublicationAdmissionConflict
 	}
-	var settings []AppSetting
-	if err := tx.NewSelect().Model(&settings).Scan(ctx); err != nil {
-		return fmt.Errorf("read matching move publication settings: %w", err)
+	var witnessParts [2]json.RawMessage
+	if err := json.Unmarshal([]byte(planningWitness), &witnessParts); err != nil {
+		return fmt.Errorf("decode matching move planning witness: %w", err)
 	}
-	options := make(map[string]string, len(settings))
-	for _, setting := range settings {
-		options[setting.Name] = setting.Value
+	var options map[string]string
+	if err := json.Unmarshal(witnessParts[0], &options); err != nil {
+		return fmt.Errorf("decode matching move publication settings: %w", err)
 	}
 	var installations []ToolInstallation
 	if err := tx.NewSelect().Model(&installations).Where("package_kind='ffmpeg' AND state='ready'").Scan(ctx); err != nil {
 		return fmt.Errorf("read matching move publication installations: %w", err)
+	}
+	// The first-publication context read the cover separately. Check that it
+	// came from the observed planning inputs, then carry the exact witness to
+	// the slot CAS instead of locking cover and settings writers.
+	var unchanged bool
+	if err := tx.NewRaw(`SELECT `+audioPlanningWitnessSQL+`=?::jsonb`,
+		bun.List(publicationPlanningKeys), releaseID, planningWitness).Scan(ctx, &unchanged); err != nil {
+		return fmt.Errorf("check matching move settings and cover witness: %w", err)
+	}
+	if !unchanged {
+		return ErrPublicationAdmissionConflict
 	}
 	adoption := matchingRecheckNamespaceAdoption{
 		PredecessorPositionID: previous.PositionID, PredecessorGeneration: previous.Generation, PredecessorClaimID: claim.ID,
@@ -156,9 +174,9 @@ func admitMatchingRecheckMoveTx(
 	}
 	var associationID uuid.UUID
 	if err := tx.NewRaw(`SELECT s.id FROM track_source s JOIN release_track p ON p.track_id=s.track_id
-		WHERE p.id=? AND s.media_variant_id=? AND s.decision_method='automatic' AND s.compatible IS TRUE FOR UPDATE OF s`,
+		WHERE p.id=? AND s.media_variant_id=? AND s.decision_method='automatic' AND s.compatible IS TRUE`,
 		move.destination, move.source.MediaVariantID).Scan(ctx, &associationID); err != nil {
-		return fmt.Errorf("lock matching move destination association: %w", err)
+		return fmt.Errorf("read matching move destination association: %w", err)
 	}
 	for _, association := range contextSnapshot.SourceAssociations {
 		if association.ID != associationID && (association.Selected || association.DecisionMethod == "manual") {
@@ -179,6 +197,7 @@ func admitMatchingRecheckMoveTx(
 		request.sourceRepublishAdmission != nil || request.namespaceAdoption != nil {
 		return ErrPublicationAdmissionConflict
 	}
+	request.planningWitness = planningWitness
 	cover, err := readEffectiveReleaseCoverInput(ctx, tx, releaseID, contextSnapshot.EffectiveCover)
 	if err != nil {
 		return fmt.Errorf("read matching move effective cover: %w", err)
@@ -228,11 +247,20 @@ func admitMatchingRecheckMoveTx(
 	if err != nil {
 		return err
 	}
-	if err := recordScanPipelineRecheckPublication(ctx, tx, recheckID, operationID); err != nil {
-		return err
+	// The predecessor slot is now claimed. Check the exact source authority
+	// used to choose the move rather than taking a read lock on that row.
+	var sourceUnchanged bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM position_source_authority
+		WHERE position_id=? AND revision=? AND mode='automatic' AND publication_epoch=?
+		AND publication_generation=? AND source_location_id=? AND media_variant_id=?)`,
+		previous.PositionID, move.authority.Revision, previous.Epoch, previous.Generation,
+		move.source.SourceLocationID, move.source.MediaVariantID).Scan(ctx, &sourceUnchanged); err != nil {
+		return fmt.Errorf("recheck matching move predecessor source: %w", err)
 	}
-	protection, err := readMatchingRecheckProtection(ctx, tx, releaseID, move.destination)
-	if err != nil {
+	if !sourceUnchanged {
+		return ErrPublicationAdmissionConflict
+	}
+	if err := recordScanPipelineRecheckPublication(ctx, tx, recheckID, operationID); err != nil {
 		return err
 	}
 	witness, err := matchingRecheckMoveWitness(previous, claim.ID, protection)

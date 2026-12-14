@@ -146,6 +146,28 @@ func TestMatchingLocalRecheckMoveFrozenPublicationAfterRestartPostgreSQL(t *test
 	})
 }
 
+type matchingMoveAdmissionProbe struct {
+	*service.LibraryPublications
+	fixture analysisDispatchFixture
+}
+
+func (probe matchingMoveAdmissionProbe) PrepareMatchingRecheckMovedPublication(ctx context.Context, snapshot persistence.MatchingRecheckMoveSnapshot) (persistence.PublicationAdmission, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	// Planning must not block a writer of publication settings. Keep the
+	// existing value so this restart test can proceed with the same plan.
+	key := settings.ActiveFFmpegInstallationKey
+	if err := probe.fixture.settings.Set(probeCtx, key, snapshot.Settings[key]); err != nil {
+		return persistence.PublicationAdmission{}, fmt.Errorf("write settings during matching move planning: %w", err)
+	}
+	// The predecessor is committed, so another transaction need not wait for
+	// planning to finish to acquire the locks used by ordinary row writes.
+	if _, err := probe.fixture.database.ExecContext(probeCtx, `SELECT id FROM release_track WHERE id=? FOR NO KEY UPDATE NOWAIT`, snapshot.Predecessor.PositionID); err != nil {
+		return persistence.PublicationAdmission{}, fmt.Errorf("access predecessor during matching move planning: %w", err)
+	}
+	return probe.LibraryPublications.PrepareMatchingRecheckMovedPublication(ctx, snapshot)
+}
+
 // rebindMatchingRecheckRelease retargets the position's live MusicBrainz
 // release binding and requests reconciliation. It returns the replacement
 // release, the requested reconciliation generation, and the release key that

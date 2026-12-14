@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -22,9 +23,15 @@ var (
 // inputs that made the positions runnable. An already initialized legacy
 // handoff must finish in its own mode.
 func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx context.Context, request PublicationAutoAlbumRequest, positions []uuid.UUID, client RiverInserter) (bool, error) {
+	type slot struct {
+		positionID uuid.UUID
+		runnable   bool
+	}
+	var plan []slot
+	var grant *automaticAlbumPrerequisiteRow
 	dispatched := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, request.ApplyOperationID, request.Delivery)
+	err := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, request.ApplyOperationID, request.Delivery)
 		if err != nil {
 			return err
 		}
@@ -53,24 +60,42 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 		for _, position := range positions {
 			selected[position] = true
 		}
-		for i := range scope {
-			position := scope[i].PositionID
-			if !selected[position] {
-				if !scope[i].consumedCurrent() {
-					if err := insertAutomaticAlbumPosition(ctx, tx, row, position, 0, true, false); err != nil {
-						return err
-					}
-					if err := recordAutomaticPositionOutcome(ctx, tx, row, position, automaticPositionSuperseded, "", nil); err != nil {
-						return err
-					}
+		for _, position := range scope {
+			runnable := selected[position.PositionID]
+			delete(selected, position.PositionID)
+			if position.consumedCurrent() {
+				if runnable {
+					return ErrPublicationAdmissionConflict
 				}
 				continue
 			}
-			delete(selected, position)
-			if scope[i].consumedCurrent() {
-				return ErrPublicationAdmissionConflict
+			plan = append(plan, slot{position.PositionID, runnable})
+		}
+		if len(selected) != 0 {
+			return ErrPublicationAdmissionConflict
+		}
+		grant = row
+		return nil
+	})
+	if err != nil || grant == nil {
+		return dispatched, err
+	}
+
+	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := recheckAutomaticAlbumDispatchAuthority(ctx, tx, grant); err != nil {
+			return err
+		}
+		for _, slot := range plan {
+			if !slot.runnable {
+				if err := insertCurrentAutomaticAlbumDispatchPosition(ctx, tx, grant, slot.positionID, 0); err != nil {
+					return err
+				}
+				if err := recordAutomaticPositionOutcome(ctx, tx, grant, slot.positionID, automaticPositionSuperseded, "", nil); err != nil {
+					return err
+				}
+				continue
 			}
-			args := AutomaticAlbumPositionArgs{ApplyOperationID: row.ApplyOperationID, Delivery: row.Delivery, PositionID: position}
+			args := AutomaticAlbumPositionArgs{ApplyOperationID: grant.ApplyOperationID, Delivery: grant.Delivery, PositionID: slot.positionID}
 			job, err := client.InsertTx(ctx, tx.Tx, args, automaticAlbumResumeInsertOpts())
 			if err != nil {
 				return fmt.Errorf("dispatch current automatic album position: %w", err)
@@ -78,48 +103,121 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 			if job == nil || job.Job == nil || job.Job.ID <= 0 {
 				return errors.New("dispatch current automatic album position: missing job identity")
 			}
-			if err := insertAutomaticAlbumPosition(ctx, tx, row, position, job.Job.ID, false, false); err != nil {
+			if err := insertCurrentAutomaticAlbumDispatchPosition(ctx, tx, grant, slot.positionID, job.Job.ID); err != nil {
 				return err
 			}
 		}
-		if len(selected) != 0 {
-			return ErrPublicationAdmissionConflict
-		}
-		dispatched = true
-		return nil
+		// If a child INSERT waited on its parent FK, use a fresh statement
+		// snapshot to reject a grant or planner execution replaced meanwhile.
+		return recheckAutomaticAlbumDispatchAuthority(ctx, tx, grant)
 	})
-	return dispatched, err
+	return err == nil, err
+}
+
+func automaticAlbumDispatchGrantProof(ctx context.Context, row *automaticAlbumPrerequisiteRow) (string, []any) {
+	var layout any
+	if row.LocalLayout != nil {
+		layout = string(row.LocalLayout)
+	}
+	proof := `album.release_id=? AND album.output_epoch=?
+		AND album.scope=?::jsonb AND album.local_layout IS NOT DISTINCT FROM ?::jsonb`
+	args := []any{row.ReleaseID, row.OutputEpoch, string(row.Scope), layout}
+	// River workers carry an exact execution stamp. Direct repository calls
+	// have no planner execution and are fenced by the grant and child writes.
+	if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
+		proof += ` AND EXISTS (SELECT 1 FROM river_job j WHERE j.id=? AND j.kind=? AND j.queue=?
+			AND j.state='running' AND j.attempt=? AND j.attempted_at=?
+			AND j.args->>'apply_operation_id'=album.apply_operation_id::text AND j.args->>'delivery'=album.album_delivery::text)`
+		args = append(args, stamp.JobID, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue, stamp.Attempt, stamp.AttemptedAt)
+	}
+	return proof, args
+}
+
+func insertCurrentAutomaticAlbumDispatchPosition(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, jobID int64) error {
+	proof, proofArgs := automaticAlbumDispatchGrantProof(ctx, row)
+	args := append([]any{jobID, jobID == 0, row.ApplyOperationID, row.Delivery, positionID}, proofArgs...)
+	result, err := tx.NewRaw(`INSERT INTO publication_automatic_album_position
+		(apply_operation_id,position_id,album_delivery,position_job_id,done,failed)
+		SELECT d.apply_operation_id,d.position_id,d.album_delivery,NULLIF(?,0),?,false
+		FROM (VALUES (?::uuid,?::uuid,?::uuid)) d(apply_operation_id,album_delivery,position_id)
+		JOIN publication_automatic_album album USING (apply_operation_id,album_delivery)
+		WHERE `+proof+` AND `+automaticAlbumDispatchPositionAvailableSQL+`
+		ON CONFLICT (apply_operation_id,position_id) DO NOTHING`, args...).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("register current automatic album position: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read registered automatic album position change: %w", err)
+	}
+	if changed != 1 {
+		if err := recheckAutomaticAlbumDispatchAuthority(ctx, tx, row); err != nil {
+			return err
+		}
+		return ErrPublicationAdmissionConflict
+	}
+	return nil
+}
+
+func recheckAutomaticAlbumDispatchAuthority(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow) error {
+	proof, proofArgs := automaticAlbumDispatchGrantProof(ctx, row)
+	args := append([]any{row.ApplyOperationID, row.Delivery}, proofArgs...)
+	var current bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_automatic_album album
+		WHERE album.apply_operation_id=? AND album.album_delivery=? AND `+proof+`)`, args...).Scan(ctx, &current); err != nil {
+		return fmt.Errorf("recheck automatic album dispatch authority: %w", err)
+	}
+	if !current {
+		return ErrPublicationAlbumDeliveryStale
+	}
+	return nil
 }
 
 // RedispatchCurrentAutomaticAlbumPosition returns unresolved demand to the
 // dispatcher. The position job must not prepare assets. Changing the delivery
 // invalidates other unstarted positions while preserving admitted publications.
 func (repository *SetupManagerRepository) RedispatchCurrentAutomaticAlbumPosition(ctx context.Context, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, client RiverInserter) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		// Delivery rotation takes the parent lock first and never upgrades a
-		// shared grant lock held by an in-flight child.
-		var applyID uuid.UUID
-		err := tx.NewRaw(`SELECT apply_operation_id FROM publication_automatic_album
-			WHERE apply_operation_id=? AND album_delivery=? FOR UPDATE`, args.ApplyOperationID, args.Delivery).Scan(ctx, &applyID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		row, err := lockRunningAutomaticAlbumPosition(ctx, tx, args, execution)
-		if err != nil || row == nil {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		ready, err := readAutomaticAlbumReadyPosition(ctx, tx, args, execution)
+		if err != nil || ready == nil {
 			return err
 		}
 		if client == nil {
 			return ErrPublicationAdmissionConflict
 		}
-		return resumeAutomaticAlbumDispatcher(ctx, tx, client, row.ApplyOperationID, row.Delivery)
+		nextDelivery, err := advanceAutomaticAlbumDelivery(ctx, tx, args.ApplyOperationID, args.Delivery)
+		if err != nil || nextDelivery == uuid.Nil {
+			return err
+		}
+		// Rotate parent first, then consume the exact unresolved child. If it
+		// lost authority after the probe, undo the rotation and FK cascades.
+		retired, err := retireRunningAutomaticAlbumPosition(ctx, tx, args, execution, nextDelivery)
+		if err != nil {
+			return err
+		}
+		if !retired {
+			return ErrPublicationAlbumDeliveryStale
+		}
+		if err := finishAutomaticAlbumDispatcherResume(ctx, tx, client, args.ApplyOperationID, args.Delivery, nextDelivery); err != nil {
+			return err
+		}
+		var running bool
+		if err := tx.NewRaw(`SELECT `+runningAutomaticAlbumPositionJobSQL, runningAutomaticAlbumPositionJobArgs(args, execution)...).Scan(ctx, &running); err != nil {
+			return fmt.Errorf("recheck redispatched automatic album position job: %w", err)
+		}
+		if !running {
+			return ErrPublicationAlbumDeliveryStale
+		}
+		return nil
 	})
+	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
+		return nil
+	}
+	return err
 }
 
 // ReadAutomaticAlbumConsumedPositions returns admission bookkeeping, separate
-// from request identity. The locked dispatch transaction checks it again.
+// from request identity. Dispatch rechecks availability when it writes.
 func (repository *SetupManagerRepository) ReadAutomaticAlbumConsumedPositions(ctx context.Context, applyID, delivery uuid.UUID) ([]uuid.UUID, error) {
 	var positions []uuid.UUID
 	err := repository.db.NewRaw(`SELECT ledger.position_id FROM publication_automatic_album album
@@ -133,10 +231,16 @@ func (repository *SetupManagerRepository) ReadAutomaticAlbumConsumedPositions(ct
 // used as-is, without preparing artwork. A missing row is not a provider
 // answer. Unlinked releases can omit artwork only with no saved source image.
 func (repository *SetupManagerRepository) ReadAutomaticAlbumCurrentCover(ctx context.Context, snapshot *LibraryFirstPublicationContext) (bool, error) {
-	return automaticAlbumCurrentCover(ctx, repository.db, snapshot)
+	var ready bool
+	err := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		ready, err = automaticAlbumSnapshotCover(ctx, tx, snapshot)
+		return err
+	})
+	return ready, err
 }
 
-func automaticAlbumCurrentCover(ctx context.Context, db bun.IDB, snapshot *LibraryFirstPublicationContext) (bool, error) {
+func automaticAlbumSnapshotCover(ctx context.Context, db bun.IDB, snapshot *LibraryFirstPublicationContext) (bool, error) {
 	if snapshot == nil || snapshot.EffectiveCoverInput.ReleaseID == uuid.Nil {
 		return false, nil
 	}
@@ -159,7 +263,7 @@ func automaticAlbumCurrentCover(ctx context.Context, db bun.IDB, snapshot *Libra
 	}
 	var needsFallbackProof bool
 	if snapshot.ArtworkEditionMBID != uuid.Nil {
-		front, err := readAutomaticFirstCoverFront(ctx, db, snapshot.ArtworkEditionMBID)
+		front, err := readAutomaticFirstCoverFrontSnapshot(ctx, db, snapshot.ArtworkEditionMBID)
 		if err != nil {
 			return false, fmt.Errorf("read current automatic album front: %w", err)
 		}
@@ -169,14 +273,6 @@ func automaticAlbumCurrentCover(ctx context.Context, db bun.IDB, snapshot *Libra
 		// Downloading a front later does not change a committed fallback
 		// selection. Applying that image is a separate release-cover action.
 		needsFallbackProof = !automaticFirstFrontDefinitivelyAbsent(front)
-	}
-	if tx, locked := db.(bun.Tx); locked {
-		// The guarded admission/dispatch snapshot already locked the release.
-		// Source cover ranking reaches the whole release, not just this
-		// position, even though its selected cover row was separately pinned.
-		if err := lockPublicationReleaseCoverSources(ctx, tx, input.ReleaseID); err != nil {
-			return false, fmt.Errorf("guard saved source cover ranking: %w", err)
-		}
 	}
 	if input.State == "value" || needsFallbackProof {
 		decision, err := readAutomaticFirstSourceCoverDecision(ctx, db, input.ReleaseID)
@@ -225,12 +321,20 @@ type automaticFirstCoverFront struct {
 }
 
 func readAutomaticFirstCoverFront(ctx context.Context, db bun.IDB, editionID uuid.UUID) (automaticFirstCoverFront, error) {
+	return queryAutomaticFirstCoverFront(ctx, db, editionID, true)
+}
+
+func readAutomaticFirstCoverFrontSnapshot(ctx context.Context, db bun.IDB, editionID uuid.UUID) (automaticFirstCoverFront, error) {
+	return queryAutomaticFirstCoverFront(ctx, db, editionID, false)
+}
+
+func queryAutomaticFirstCoverFront(ctx context.Context, db bun.IDB, editionID uuid.UUID, reserve bool) (automaticFirstCoverFront, error) {
 	var front automaticFirstCoverFront
 	query := `SELECT r.front_status,r.front_checked_at,r.front_error,r.front_absence_verified,COALESCE(r.front_sha256,i.sha256) AS digest
 		FROM cover_art_archive_release r LEFT JOIN cover_art_archive_image i
 		ON i.release_mbid=r.release_mbid AND i.image_id=r.front_image_id AND i.original_mime=r.front_image_mime
 		WHERE r.release_mbid=?`
-	if _, locking := db.(bun.Tx); locking {
+	if reserve {
 		// All CAA writers use this exact unique key. Materializing the
 		// default fences a first front observation just like an existing row.
 		if _, err := db.ExecContext(ctx, `INSERT INTO cover_art_archive_release(release_mbid) VALUES (?) ON CONFLICT (release_mbid) DO NOTHING`, editionID); err != nil {

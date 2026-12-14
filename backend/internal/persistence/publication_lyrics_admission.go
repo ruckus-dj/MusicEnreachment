@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,7 +15,7 @@ import (
 
 // ManualLyricsAdmission couples a rewrite snapshot to the metadata revision
 // that the caller reviewed. FrozenInputs is treated as a claim and is rebuilt
-// from the locked publication and metadata rows before it is persisted.
+// from the admitted CURRENT generation and position metadata snapshot.
 type ManualLyricsAdmission struct {
 	PublicationAdmission
 	ExpectedReleaseID        uuid.UUID
@@ -54,12 +55,12 @@ func validateManualLyricsAdmission(ctx context.Context, tx bun.Tx, request Publi
 	}
 	var metadata []byte
 	var revision int64
-	err := tx.NewRaw(`SELECT metadata,metadata_revision FROM release_track WHERE id=? FOR UPDATE`, request.PositionID).Scan(ctx, &metadata, &revision)
+	err := tx.NewRaw(`SELECT metadata,metadata_revision FROM release_track WHERE id=?`, request.PositionID).Scan(ctx, &metadata, &revision)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("admit manual lyrics rewrite: position metadata not found: %w", ErrPublicationAdmissionConflict)
 		}
-		return fmt.Errorf("admit manual lyrics rewrite: lock current metadata: %w", err)
+		return fmt.Errorf("admit manual lyrics rewrite: read current metadata: %w", err)
 	}
 	if revision != request.metadataRevision {
 		return fmt.Errorf("admit manual lyrics rewrite: metadata revision changed: %w", ErrPublicationAdmissionConflict)

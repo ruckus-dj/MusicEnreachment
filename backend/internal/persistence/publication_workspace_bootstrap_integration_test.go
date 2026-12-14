@@ -3,6 +3,7 @@
 package persistence
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -119,16 +120,40 @@ func TestPublicationWorkspaceBootstrapPostgreSQL(t *testing.T) {
 		})
 	}
 
-	workspace, err := repository.RegisterPublicationWorkspace(ctx, f.guard, PublicationWorkspaceOrdinary, root)
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	rootWriter, _ := beginPublicationNamespaceBlocker(t, waitCtx, f.db)
+	if _, err := rootWriter.ExecContext(waitCtx, `UPDATE app_setting SET setting_value=? WHERE setting_name='output_directory'`, root+"-other"); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := repository.RegisterPublicationWorkspace(waitCtx, f.guard, PublicationWorkspaceOrdinary, root)
 	if err != nil {
+		t.Fatalf("register against the committed root while its writer is open: %v", err)
+	}
+	if err := rootWriter.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if err := repository.ConfirmPublicationWorkspaceDirectory(ctx, f.guard, PublicationWorkspaceOrdinary, workspace); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET attempt=2 WHERE id=?`, f.guard.RiverJobID); err != nil {
+	blocker, pid := beginPublicationNamespaceBlocker(t, waitCtx, f.db)
+	if _, err := blocker.ExecContext(waitCtx, `SELECT id FROM publication_workspace WHERE id=? FOR UPDATE`, workspace.ID); err != nil {
 		t.Fatal(err)
 	}
+	done := make(chan error, 1)
+	go func() {
+		done <- repository.ConfirmPublicationWorkspaceMarker(waitCtx, f.guard, PublicationWorkspaceOrdinary, workspace, stamp)
+	}()
+	waitForPublicationNamespaceBlocker(t, waitCtx, f.db, pid, done)
+	if _, err := blocker.ExecContext(waitCtx, `UPDATE river_job SET attempt=2 WHERE id=?`, f.guard.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := blocker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	assertConflict(t, <-done)
+	assertCheckpoint(t, workspace, true, false)
+
 	retry := f.guard
 	retry.RiverAttempt = 2
 	retry.ClaimUUID, retry.BootUUID, retry.DeliveryToken = uuid.New(), uuid.New(), uuid.NewString()

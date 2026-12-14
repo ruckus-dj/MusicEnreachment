@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
@@ -91,23 +93,26 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanup(ctx cont
 	if request.PositionID == uuid.Nil || request.ExpectedEpoch == uuid.Nil || request.ExpectedGeneration == uuid.Nil || client == nil {
 		return result, fmt.Errorf("admit publication source cleanup: position, publication witness, and River client are required")
 	}
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("admit publication source cleanup: lock output gate: %w", err)
-		}
-		if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
-			return fmt.Errorf("admit publication source cleanup: lock policy gate: %w", err)
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return fmt.Errorf("admit publication source cleanup: lock source mutation compatibility: %w", err)
-		}
-		admissionResult, err := repository.admitPublicationSourceCleanupTx(ctx, tx, request, client, nil)
-		result = admissionResult
-		if err != nil {
+	var err error
+	for range 3 {
+		err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return fmt.Errorf("admit publication source cleanup: lock output gate: %w", err)
+			}
+			if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
+				return fmt.Errorf("admit publication source cleanup: lock policy gate: %w", err)
+			}
+			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+				return fmt.Errorf("admit publication source cleanup: lock source mutation compatibility: %w", err)
+			}
+			admissionResult, err := repository.admitPublicationSourceCleanupTx(ctx, tx, request, client)
+			result = admissionResult
 			return err
+		})
+		if !isPublicationCleanupAdmissionRace(err) {
+			break
 		}
-		return nil
-	})
+	}
 	return result, err
 }
 
@@ -304,11 +309,7 @@ func verifyCleanupCandidateFacts(ctx context.Context, tx bun.IDB, candidates []P
 	return nil
 }
 
-func insertCleanupOwner(ctx context.Context, tx bun.IDB, op *Operation, request PublicationSourceCleanupAdmission, epoch uuid.UUID, c PublicationSourceCleanupCandidate) error {
-	snapshot, err := capturePublicationSourceCleanupSnapshot(ctx, tx, c)
-	if err != nil {
-		return err
-	}
+func insertCleanupOwner(ctx context.Context, tx bun.IDB, op *Operation, request PublicationSourceCleanupAdmission, epoch uuid.UUID, snapshot publicationSourceCleanupSnapshot) error {
 	encoded, err := json.Marshal(snapshot)
 	if err != nil {
 		return err
@@ -320,8 +321,83 @@ func insertCleanupOwner(ctx context.Context, tx bun.IDB, op *Operation, request 
 	if op.RiverJobID == nil {
 		return fmt.Errorf("river job identity is required")
 	}
-	_, err = tx.NewRaw(`INSERT INTO source_cleanup_owner(item_id,operation_id,application_attempt,river_job_id,owner_uuid,source_root_id,source_location_id,work_id) VALUES (?,?,?,?,?,?,?,?)`, itemID, op.ID, op.Attempt, *op.RiverJobID, uuid.New(), c.SourceRootID, c.SourceLocationID, c.WorkID).Exec(ctx)
-	return err
+	result, err := tx.NewRaw(`INSERT INTO source_cleanup_owner(item_id,operation_id,application_attempt,
+		river_job_id,owner_uuid,source_root_id,source_location_id,work_id)
+		SELECT ?::uuid,?::uuid,?,?::bigint,?::uuid,root.id,loc.id,work.id
+		FROM source_root root
+		JOIN source_location loc ON loc.source_root_id=root.id
+		JOIN source_analysis_work work ON work.source_root_id=root.id AND work.location_id=loc.id AND work.current_location_id=loc.id
+		JOIN source_work_variant_identity identity ON identity.work_id=work.id AND identity.media_variant_id=loc.media_variant_id
+		WHERE root.id=? AND loc.id=? AND work.id=? AND identity.media_variant_id=?
+		AND root.configured_path=? AND root.inventory_path=?
+		AND loc.relative_path=? AND loc.size_bytes=? AND loc.mtime=?::timestamptz
+		AND work.invalidated_at IS NULL AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
+		AND work.relative_path=loc.relative_path AND work.size_bytes=loc.size_bytes AND work.mtime=loc.mtime
+		AND EXISTS (SELECT 1 FROM track_publication p WHERE p.position_id=? AND p.epoch=? AND p.generation=?)`,
+		itemID, op.ID, op.Attempt, *op.RiverJobID, uuid.New(), snapshot.SourceRootID, snapshot.SourceLocationID, snapshot.WorkID,
+		snapshot.MediaVariantID, snapshot.ConfiguredPath, snapshot.InventoryPath, snapshot.RelativePath,
+		snapshot.SizeBytes, snapshot.Mtime, request.PositionID, epoch, request.ExpectedGeneration).Exec(ctx)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			switch pgErr.ConstraintName {
+			case "source_cleanup_owner_source_location_id_key", "source_cleanup_owner_work_id_key":
+				return errPublicationCleanupScopeChanged
+			}
+		}
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return errPublicationCleanupScopeChanged
+	}
+	return nil
+}
+
+// Owner arbitration can wait for an in-flight hold transaction. Check the
+// source and borrower evidence again without taking discovery locks. Native
+// removal still uses its own immediate pre-unlink revalidation.
+func recheckCleanupAdmissionSnapshots(ctx context.Context, tx bun.IDB, request PublicationSourceCleanupAdmission, sources []publicationSourceCleanupSnapshot) error {
+	current := PublicationSourceCleanupAssessment{PositionID: request.PositionID}
+	if err := readPublicationSourceCleanupAssessmentTx(ctx, tx, request.PositionID, &current); err != nil {
+		return fmt.Errorf("recheck publication cleanup sources: %w", err)
+	}
+	if err := filterHandledSourceCleanupAssessment(ctx, tx, &current); err != nil {
+		return err
+	}
+	if current.Epoch != request.ExpectedEpoch || current.Generation != request.ExpectedGeneration || len(current.Candidates) != len(sources) {
+		return errPublicationCleanupScopeChanged
+	}
+	for _, blocker := range cleanupAdmissionBlockers(current, request.ExpectedEpoch) {
+		if blocker != "source is protected by a publication hold" {
+			return errPublicationCleanupScopeChanged
+		}
+	}
+	// Our own owners appear as holds to the assessment. The lifecycle write
+	// has independently ruled out actual publication holds on these keys.
+	for i, candidate := range current.Candidates {
+		observed, err := capturePublicationSourceCleanupSnapshot(ctx, tx, candidate)
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errCleanupCandidateConflict) {
+			return errPublicationCleanupScopeChanged
+		}
+		if err != nil {
+			return err
+		}
+		if !cleanupSnapshotEqual(sources[i], observed) {
+			return errPublicationCleanupScopeChanged
+		}
+	}
+	busy, err := hasExistingSourceAnalysisWorkHold(ctx, tx, current.Candidates)
+	if err != nil {
+		return fmt.Errorf("recheck publication cleanup analysis holds: %w", err)
+	}
+	if busy {
+		return errPublicationCleanupScopeChanged
+	}
+	return nil
 }
 
 func capturePublicationSourceCleanupSnapshot(ctx context.Context, tx bun.IDB, c PublicationSourceCleanupCandidate) (publicationSourceCleanupSnapshot, error) {

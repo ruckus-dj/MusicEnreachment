@@ -10,11 +10,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
 )
 
 // FirstPublicationAdmissionSnapshot is the authoritative database view supplied
-// to the service planner while the admission transaction holds its read guards.
+// to the service planner after releasing the read transaction.
 type FirstPublicationAdmissionSnapshot struct {
 	Context       *LibraryFirstPublicationContext
 	Settings      map[string]string
@@ -87,8 +88,8 @@ type firstPublicationAdmissionHook struct {
 	confirmedOutputRoot      string
 }
 
-// AdmitFirstPublicationFromPreview binds native namespace planning to this same
-// transaction's first-publication snapshot and existing admission/reservation path.
+// AdmitFirstPublicationFromPreview plans from one snapshot, then reserves
+// the concrete namespace and delivery in the admission transaction.
 func (repository *SetupManagerRepository) AdmitFirstPublicationFromPreview(ctx context.Context, first FirstPublicationAdmission, client RiverInserter) (uuid.UUID, error) {
 	return repository.admitFirstPublicationFromPreview(ctx, first, client, false)
 }
@@ -216,8 +217,8 @@ func applyTrackSourceSelection(ctx context.Context, tx bun.Tx, position uuid.UUI
 		return uuid.Nil, false, fmt.Errorf("%s: read selected track: %w", errorContext, err)
 	}
 	var current []TrackSource
-	if err := tx.NewSelect().Model(&current).Where("track_id=?", trackID).Order("id ASC").For("UPDATE").Scan(ctx); err != nil && err != sql.ErrNoRows {
-		return uuid.Nil, false, fmt.Errorf("%s: lock source associations: %w", errorContext, err)
+	if err := tx.NewSelect().Model(&current).Where("track_id=?", trackID).Order("id ASC").Scan(ctx); err != nil && err != sql.ErrNoRows {
+		return uuid.Nil, false, fmt.Errorf("%s: read source associations: %w", errorContext, err)
 	}
 	if len(current) != len(selection.Associations) || selection.AssociationID == uuid.Nil {
 		return uuid.Nil, false, fmt.Errorf("%s: source association witness changed: %w", errorContext, ErrPublicationAdmissionConflict)
@@ -284,50 +285,122 @@ func applyTrackSourceSelection(ctx context.Context, tx bun.Tx, position uuid.UUI
 	if !changed {
 		return trackID, false, nil
 	}
-	if _, err := trackSourceWrite(tx, `UPDATE track_source SET selected=false, updated_at=now() WHERE track_id=? AND id<>? AND selected=true`, trackID, selection.AssociationID).Exec(ctx); err != nil {
-		return uuid.Nil, false, fmt.Errorf("%s: deselect prior source associations: %w", errorContext, err)
-	}
-	if _, err := trackSourceWrite(tx, `UPDATE track_source SET selected=true, updated_at=now() WHERE id=? AND selected=false`, selection.AssociationID).Exec(ctx); err != nil {
-		return uuid.Nil, false, fmt.Errorf("%s: select source association: %w", errorContext, err)
+	// Release only the observed selection, never a choice made by another
+	// writer. The unique selected-track index arbitrates an absent predecessor.
+	for _, selectNext := range []bool{false, true} {
+		for _, row := range current {
+			if (row.ID == selection.AssociationID) != selectNext || row.Selected == selectNext {
+				continue
+			}
+			result, err := trackSourceWrite(tx, `UPDATE track_source SET selected=?,updated_at=now()
+				WHERE id=? AND track_id=? AND media_variant_id=? AND selected=? AND updated_at=?
+				AND source_metadata_result_id IS NOT DISTINCT FROM ? AND compatible=? AND decision_method=?
+				AND policy_version IS NOT DISTINCT FROM ? AND metadata=?::jsonb`,
+				selectNext, row.ID, trackID, row.MediaVariantID, row.Selected, row.UpdatedAt,
+				row.SourceMetadataResultID, row.Compatible, row.DecisionMethod, row.PolicyVersion, row.Metadata).Exec(ctx)
+			if err != nil {
+				var pg *pgconn.PgError
+				if errors.As(err, &pg) && pg.ConstraintName == "track_source_one_selected_idx" {
+					return uuid.Nil, false, errors.Join(err, ErrPublicationAdmissionConflict)
+				}
+				return uuid.Nil, false, fmt.Errorf("%s: change selected source: %w", errorContext, err)
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				return uuid.Nil, false, errors.Join(err, ErrPublicationAdmissionConflict)
+			}
+		}
 	}
 	return trackID, true, nil
 }
 
-func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx context.Context, tx bun.Tx, request PublicationAdmission) ([]PublicationNamespaceNode, error) {
+func validateFirstAdmissionGrant(ctx context.Context, tx bun.Tx, request PublicationAdmission) error {
 	hook := request.firstAdmission
-	if hook == nil || hook.prepare == nil {
-		return nil, fmt.Errorf("admit first publication: missing planner")
-	}
-	currentAlbum := hook.automaticAlbumPosition != nil && hook.automaticAlbumPosition.CurrentData
 	if hook.receipt != nil {
 		if request.Source == nil {
-			return nil, fmt.Errorf("admit first publication: matching receipt requires an explicit source: %w", ErrPublicationAdmissionConflict)
+			return fmt.Errorf("admit first publication: matching receipt requires an explicit source: %w", ErrPublicationAdmissionConflict)
 		}
 		if err := readMatchingReceiptPublicationSource(ctx, tx, request.ExpectedReleaseID, request.PositionID, request.Source.MediaVariantID, *hook.receipt); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if hook.automaticAlbum != nil {
 		if err := validatePublicationAutoAlbum(ctx, tx, request, hook.automaticAlbum); err != nil {
-			return nil, err
+			return err
 		}
 		if hook.automaticAlbumPosition != nil {
 			expected := hook.automaticAlbumPosition
-			ready, err := lockAutomaticAlbumReadyPosition(ctx, tx, AutomaticAlbumPositionArgs{
+			ready, err := readAutomaticAlbumReadyPosition(ctx, tx, AutomaticAlbumPositionArgs{
 				ApplyOperationID: hook.automaticAlbum.ApplyOperationID,
 				Delivery:         hook.automaticAlbum.Delivery,
 				PositionID:       request.PositionID,
 			}, expected.Execution)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if ready == nil {
-				return nil, fmt.Errorf("admit first publication: automatic album position changed: %w", ErrPublicationAdmissionConflict)
+				return fmt.Errorf("admit first publication: automatic album position changed: %w", ErrPublicationAdmissionConflict)
 			}
 		}
 	}
+	return nil
+}
+
+// Snapshot the catalog without retaining a connection while the native planner
+// runs. The write transaction separately validates the grant, source and slot.
+func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context, request *PublicationAdmission, input PublicationInputs) ([]PublicationNamespaceNode, error) {
+	var prepare PrepareFirstPublicationAdmission
+	if request.firstAdmission != nil {
+		prepare = request.firstAdmission.prepare
+	} else {
+		prepare = request.sourceRepublishAdmission.prepare
+	}
+	if prepare == nil {
+		return nil, ErrPublicationAdmissionConflict
+	}
+	var snapshot *FirstPublicationAdmissionSnapshot
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		snapshot, err = readAudioAdmissionSnapshot(ctx, tx, *request, input)
+		if err != nil {
+			return err
+		}
+		return tx.NewRaw(`SELECT `+audioPlanningWitnessSQL+`::text`, bun.List(publicationPlanningKeys), request.ExpectedReleaseID).Scan(ctx, &request.planningWitness)
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Detach every mutable request component before handing it to service code.
+	plannerRequest := *request
+	plannerRequest.planningWitness = ""
+	plannerRequest.firstAdmission = nil
+	plannerRequest.sourceRepublishAdmission = nil
+	plannerRequest.reconciliationGuard = nil
+	plannerRequest.FrozenInputs = append(json.RawMessage(nil), request.FrozenInputs...)
+	plannerRequest.Tools = append([]SourceAnalysisToolSelection(nil), request.Tools...)
+	plannerRequest.NamespaceManifest = append([]PublicationNamespaceNode(nil), request.NamespaceManifest...)
+	if request.ExpectedGeneration != nil {
+		generation := *request.ExpectedGeneration
+		plannerRequest.ExpectedGeneration = &generation
+	}
+	if request.Source != nil {
+		source := *request.Source
+		plannerRequest.Source = &source
+	}
+	manifest, err := prepare(ctx, *snapshot, plannerRequest)
+	if err != nil {
+		return nil, fmt.Errorf("admit first publication: prepare native namespace: %w", err)
+	}
+	if err := validatePublicationManifest(manifest); err != nil {
+		return nil, err
+	}
+	return manifest, nil
+}
+
+func readAudioAdmissionSnapshot(ctx context.Context, tx bun.Tx, request PublicationAdmission, input PublicationInputs) (*FirstPublicationAdmissionSnapshot, error) {
+	hook := request.firstAdmission
+	currentAlbum := hook != nil && hook.automaticAlbumPosition != nil && hook.automaticAlbumPosition.CurrentData
 	var snapshot FirstPublicationAdmissionSnapshot
-	if err := readGuardedFirstPublicationContext(ctx, tx, request.ExpectedReleaseID, request.PositionID, &snapshot.Context); err != nil {
+	if err := readLibraryFirstPublicationContextTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, &snapshot.Context); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("admit first publication: context changed: %w", ErrPublicationAdmissionConflict)
 		}
@@ -382,6 +455,12 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 		return nil, fmt.Errorf("admit first publication: read namespace claims: %w", err)
 	}
 	snapshot.Claims = claims
+	if hook == nil {
+		if err := validateSourceRepublishSnapshot(ctx, tx, request, input); err != nil {
+			return nil, err
+		}
+		return &snapshot, nil
+	}
 	snapshot.PreviewDigest = hook.digest
 	authoritativeCoverInput, err := readEffectiveReleaseCoverInput(ctx, tx, request.ExpectedReleaseID, snapshot.Context.EffectiveCover)
 	if err != nil {
@@ -389,27 +468,8 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 	}
 	authoritativeCoverInput.PositionID = request.PositionID
 	snapshot.CoverInput = clonePublicationAttemptCoverInput(authoritativeCoverInput)
-	// Detach every mutable request component before handing it to service code.
-	plannerRequest := request
-	plannerRequest.firstAdmission = nil
-	plannerRequest.reconciliationGuard = nil
-	plannerRequest.FrozenInputs = append(json.RawMessage(nil), request.FrozenInputs...)
-	plannerRequest.Tools = append([]SourceAnalysisToolSelection(nil), request.Tools...)
-	plannerRequest.NamespaceManifest = append([]PublicationNamespaceNode(nil), request.NamespaceManifest...)
-	if request.ExpectedGeneration != nil {
-		generation := *request.ExpectedGeneration
-		plannerRequest.ExpectedGeneration = &generation
-	}
-	if request.Source != nil {
-		source := *request.Source
-		plannerRequest.Source = &source
-	}
-	manifest, err := hook.prepare(ctx, snapshot, plannerRequest)
-	if err != nil {
-		return nil, fmt.Errorf("admit first publication: prepare native namespace: %w", err)
-	}
 	if currentAlbum {
-		ready, err := automaticAlbumCurrentCover(ctx, tx, snapshot.Context)
+		ready, err := automaticAlbumSnapshotCover(ctx, tx, snapshot.Context)
 		if err != nil {
 			return nil, err
 		}
@@ -417,12 +477,8 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 			return nil, ErrAutomaticAlbumCurrentCoverNotReady
 		}
 	}
-	if err := validatePublicationManifest(manifest); err != nil {
-		return nil, err
-	}
-	coverInput := authoritativeCoverInput
-	hook.coverInput = &coverInput
-	return manifest, nil
+	hook.coverInput = &authoritativeCoverInput
+	return &snapshot, nil
 }
 
 func validFirstPublicationPreviewDigest(digest string) bool {

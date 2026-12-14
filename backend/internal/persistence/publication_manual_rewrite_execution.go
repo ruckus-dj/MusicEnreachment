@@ -40,38 +40,37 @@ func validManualRewriteIdentity(identity *PublicationFileIdentity) bool {
 func (repository *SetupManagerRepository) StartCurrentManualRewrite(ctx context.Context, guard PublicationDeliveryGuard, openedOutput string,
 	chooseTools ManualRewriteToolSelector,
 ) (*CurrentManualRewriteStart, error) {
-	var start *CurrentManualRewriteStart
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockToolsMoveReaders(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
-			return err
-		}
-		attempt, operation, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "start current manual rewrite")
+	if err := validatePublicationDeliveryGuard(guard); err != nil {
+		return nil, err
+	}
+	if chooseTools == nil {
+		return nil, ErrPublicationAdmissionConflict
+	}
+	var delivery *publicationDeliverySnapshot
+	var input PublicationInputs
+	var output, tools, activeID string
+	var held uuid.UUID
+	var installation ToolInstallation
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		delivery, err = readPublicationStartDelivery(ctx, tx, guard, "start current manual rewrite")
 		if err != nil {
 			return err
 		}
-		if !live || attempt.Phase != "preparing" || operation.Stage != "preparing" || attempt.PreparedCandidate != nil {
+		if delivery == nil || delivery.Attempt.Phase != "preparing" || delivery.Operation.Stage != "preparing" ||
+			delivery.Attempt.PreparedCandidate != nil {
 			return ErrPublicationAdmissionConflict
 		}
-		input, err := DecodePublicationInputs(attempt.FrozenInputs)
+		input, err = DecodePublicationInputs(delivery.Attempt.FrozenInputs)
 		if err != nil {
 			return err
 		}
-		input, live, err = currentManualRewriteInputs(ctx, tx, attempt, input)
+		var live bool
+		input, live, err = checkCurrentManualRewriteInputs(ctx, tx, &delivery.Attempt, input, false)
 		if err != nil || !live {
 			return errors.Join(err, ErrPublicationAdmissionConflict)
 		}
-		var output, tools, activeID string
-		err = tx.NewRaw(`SELECT
-			COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='output_directory'),''),
-			COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='tools_directory'),''),
-			COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='active_ffmpeg_installation_id'),'')`).
-			Scan(ctx, &output, &tools, &activeID)
+		output, tools, activeID, _, err = readPublicationStartSettings(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -79,38 +78,64 @@ func (repository *SetupManagerRepository) StartCurrentManualRewrite(ctx context.
 		if err != nil || !filepath.IsAbs(output) || filepath.Clean(output) != filepath.Clean(openedOutput) || !filepath.IsAbs(tools) {
 			return ErrPublicationAdmissionConflict
 		}
-		var installation ToolInstallation
 		if err := tx.NewSelect().Model(&installation).Where("id=?", id).Scan(ctx); err != nil {
 			return err
 		}
-		input.Tools, err = chooseTools(&installation)
-		if err != nil {
-			return err
-		}
-		if err := input.Validate(); err != nil || len(input.Tools) == 0 || input.Tools[0].InstallationID != installation.ID {
-			return errors.Join(err, ErrPublicationAdmissionConflict)
-		}
-		if err := validatePublicationInstallation(&installation, input.Tools); err != nil {
-			return err
-		}
-		if err := pinCurrentPublicationTools(ctx, tx, attempt.OperationID, input.Tools); err != nil {
-			return err
-		}
-		start = &CurrentManualRewriteStart{Version: 1, OutputRoot: filepath.Clean(output), ToolsRoot: filepath.Clean(tools), Inputs: input}
-		attempt.ManualRewriteStart = start
-		err = updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "manual_rewrite_start")
+		held, err = readPublicationStartToolHold(ctx, tx, guard.OperationID)
 		return err
 	})
-	return start, err
+	if err != nil {
+		return nil, err
+	}
+	input.Tools, err = chooseTools(&installation)
+	if err != nil {
+		return nil, err
+	}
+	if err := input.Validate(); err != nil {
+		return nil, errors.Join(err, ErrPublicationAdmissionConflict)
+	}
+	if err := validatePublicationInstallation(&installation, input.Tools); err != nil {
+		return nil, err
+	}
+	start := &CurrentManualRewriteStart{Version: 1, OutputRoot: filepath.Clean(output), ToolsRoot: filepath.Clean(tools), Inputs: input}
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := savePublicationStartReceipt(ctx, tx, delivery, "manual_rewrite_start", start); err != nil {
+			return err
+		}
+		if err := pinPublicationStartTools(ctx, tx, guard.OperationID, held, input.Tools); err != nil {
+			return err
+		}
+		if err := checkManualRewriteStartInputs(ctx, tx, &delivery.Attempt, start); err != nil {
+			return err
+		}
+		if err := checkPublicationStartTools(ctx, tx, start.OutputRoot, start.ToolsRoot, input.Tools, ""); err != nil {
+			return err
+		}
+		return checkPublicationStartDelivery(ctx, tx, delivery)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return start, nil
 }
 
 func currentManualRewriteInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (PublicationInputs, bool, error) {
+	return checkCurrentManualRewriteInputs(ctx, tx, attempt, input, true)
+}
+
+func checkCurrentManualRewriteInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs, lock bool) (PublicationInputs, bool, error) {
 	if !validManualRewriteExecution(input) || attempt.IntentKind != input.IntentKind ||
 		attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != input.Rewrite.CurrentGeneration {
 		return PublicationInputs{}, false, nil
 	}
 	var current TrackPublication
-	if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+	query := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID)
+	var locked string
+	if lock {
+		query.For("UPDATE")
+		locked = " FOR UPDATE"
+	}
+	if err := query.Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PublicationInputs{}, false, nil
 		}
@@ -122,13 +147,13 @@ func currentManualRewriteInputs(ctx context.Context, tx bun.Tx, attempt *TrackPu
 	}
 	if input.ManualLyrics != nil {
 		if !manualLyricsRewriteMatchesCurrent(current, attempt.Epoch, *input.Rewrite) ||
-			!manualLyricsResultCurrent(ctx, tx, attempt.PositionID, *input.ManualLyrics, current) {
+			!checkManualLyricsResultCurrent(ctx, tx, attempt.PositionID, *input.ManualLyrics, current, locked) {
 			return PublicationInputs{}, false, nil
 		}
-	} else if !manualCoverResultCurrent(ctx, tx, attempt.PositionID, *input.ManualCover) {
+	} else if !checkManualCoverResultCurrent(ctx, tx, attempt.PositionID, *input.ManualCover, locked) {
 		return PublicationInputs{}, false, nil
 	}
-	if err := validatePublicationRewriteNamespace(ctx, tx, attempt, input.Rewrite.RelativePath); err != nil {
+	if err := checkPublicationRewriteNamespace(ctx, tx, attempt, input.Rewrite.RelativePath, lock); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PublicationInputs{}, false, nil
 		}
@@ -155,27 +180,42 @@ func currentManualRewriteInputs(ctx context.Context, tx bun.Tx, attempt *TrackPu
 	return input, true, nil
 }
 
+func checkManualRewriteStartInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, start *CurrentManualRewriteStart) error {
+	input, live, err := checkCurrentManualRewriteInputs(ctx, tx, attempt, start.Inputs, false)
+	if err != nil || !live || !sameJSONValue(mustPublicationJSON(input), mustPublicationJSON(start.Inputs)) {
+		return errors.Join(err, ErrPublicationAdmissionConflict)
+	}
+	return nil
+}
+
 // RecordCurrentManualRewriteCandidate grants recovery authority only for the
 // exact validated candidate, before the same-path replacement.
 func (repository *SetupManagerRepository) RecordCurrentManualRewriteCandidate(ctx context.Context, guard PublicationDeliveryGuard, identity PublicationFileIdentity) error {
 	if !validManualRewriteIdentity(&identity) {
 		return errors.New("manual rewrite candidate identity is invalid")
 	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "record manual rewrite candidate")
+	var delivery *publicationDeliverySnapshot
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		delivery, err = readPublicationStartDelivery(ctx, tx, guard, "record manual rewrite candidate")
 		if err != nil {
 			return err
 		}
-		if !live || attempt.Phase != "preparing" || attempt.ManualRewriteStart == nil || attempt.ManualRewriteStart.Candidate != nil {
+		if delivery == nil || delivery.Attempt.Phase != "preparing" || delivery.Attempt.ManualRewriteStart == nil ||
+			delivery.Attempt.ManualRewriteStart.Candidate != nil {
 			return ErrPublicationAdmissionConflict
 		}
-		start := attempt.ManualRewriteStart
-		input, live, err := currentManualRewriteInputs(ctx, tx, attempt, start.Inputs)
-		if err != nil || !live || !sameJSONValue(mustPublicationJSON(input), mustPublicationJSON(start.Inputs)) {
-			return errors.Join(err, ErrPublicationAdmissionConflict)
-		}
-		start.Candidate = &identity
-		err = updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "manual_rewrite_start")
+		return checkManualRewriteStartInputs(ctx, tx, &delivery.Attempt, delivery.Attempt.ManualRewriteStart)
+	})
+	if err != nil {
 		return err
+	}
+	start := *delivery.Attempt.ManualRewriteStart
+	start.Candidate = &identity
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := savePublicationStartReceipt(ctx, tx, delivery, "manual_rewrite_start", start); err != nil {
+			return err
+		}
+		return checkManualRewriteStartInputs(ctx, tx, &delivery.Attempt, &start)
 	})
 }

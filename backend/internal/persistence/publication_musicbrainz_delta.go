@@ -46,7 +46,7 @@ func readPublicationMusicBrainzDeltaTx(ctx context.Context, tx bun.Tx, guard Pen
 	if tx.Tx == nil {
 		return nil, fmt.Errorf("read MusicBrainz publication delta: transaction is required")
 	}
-	current, err := lockPendingPublicationUpdate(ctx, tx, guard)
+	current, err := pendingPublicationUpdateCurrent(ctx, tx, guard)
 	if err != nil || !current {
 		return nil, err
 	}

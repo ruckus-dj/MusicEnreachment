@@ -191,6 +191,10 @@ func matchingLocalRecheckAssignmentSuperseded(ctx context.Context, tx bun.Tx, in
 }
 
 func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID, lock bool) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
+	return readMatchingLocalRecheckTargetTx(ctx, tx, id, lock, lock)
+}
+
+func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UUID, lockCatalog, lockThreshold bool) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
 	var incumbent matchingLocalRecheckSnapshot
 	var row struct {
 		Snapshot  json.RawMessage `bun:"incumbent_snapshot"`
@@ -211,7 +215,7 @@ func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID
 		return nil, incumbent, errors.New("local matching recheck incumbent is invalid")
 	}
 	releaseIDs := []uuid.UUID{incumbent.ProviderReleaseID}
-	if lock {
+	if lockCatalog {
 		if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, releaseIDs, false); err != nil {
 			return nil, incumbent, err
 		}
@@ -223,7 +227,7 @@ func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID
 	if len(local.Releases) != 1 || local.Releases[0].ID != incumbent.ProviderReleaseID {
 		return nil, incumbent, ErrIncomingMatchConflict
 	}
-	thresholdText, err := readMatchingLayoutPairThreshold(ctx, tx, lock)
+	thresholdText, err := readMatchingLayoutPairThreshold(ctx, tx, lockThreshold)
 	if err != nil {
 		return nil, incumbent, err
 	}
@@ -387,6 +391,10 @@ func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignmen
 }
 
 func lockMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, expected MatchingLocalRecheckTarget) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
+	return lockMatchingLocalRecheckTargetTx(ctx, tx, expected, true)
+}
+
+func lockMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, expected MatchingLocalRecheckTarget, lockThreshold bool) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
 	var incumbent matchingLocalRecheckSnapshot
 	var next time.Time
 	err := tx.NewRaw(`SELECT next_recheck_at FROM matching_local_recheck
@@ -408,7 +416,7 @@ func lockMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, expected Mat
 			return nil, incumbent, ErrIncomingMatchConflict
 		}
 	}
-	current, incumbent, err := readMatchingLocalRecheckTarget(ctx, tx, expected.ID, true)
+	current, incumbent, err := readMatchingLocalRecheckTargetTx(ctx, tx, expected.ID, true, lockThreshold)
 	if err != nil {
 		return nil, incumbent, err
 	}

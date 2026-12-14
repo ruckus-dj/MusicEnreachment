@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -49,14 +48,15 @@ func (repository *SetupManagerRepository) RegisterPublicationWorkspace(
 	}
 
 	var workspace PublicationWorkspace
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, action)
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		snapshot, err := readLivePublicationDelivery(ctx, tx, guard, action, true)
 		if err != nil {
 			return err
 		}
-		if !live || attempt.Phase != "preparing" || attempt.PreparedCandidate != nil {
+		if snapshot == nil || snapshot.Attempt.Phase != "preparing" || snapshot.Attempt.PreparedCandidate != nil {
 			return ErrPublicationAdmissionConflict
 		}
+		attempt := &snapshot.Attempt
 		target, err := firstPublicationManifestFileNode(attempt)
 		if err != nil {
 			return fmt.Errorf("%s: invalid target manifest: %w", action, ErrPublicationAdmissionConflict)
@@ -76,32 +76,26 @@ func (repository *SetupManagerRepository) RegisterPublicationWorkspace(
 			}
 		}
 
-		var root string
-		err = tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='output_directory' FOR SHARE`).Scan(ctx, &root)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrPublicationAdmissionConflict
-		}
-		if err != nil {
-			return fmt.Errorf("%s: read output root: %w", action, err)
-		}
-		if root != expectedRoot {
-			return ErrPublicationAdmissionConflict
-		}
-
 		id := uuid.New()
 		relativePath := path.Join(path.Dir(target.RelativePath), ".publication-delivery-"+id.String())
 		if kind == PublicationWorkspacePrepared {
 			relativePath = path.Join("analysis", ".publication-staging", id.String())
 		}
-		workspace = PublicationWorkspace{ID: id, RootPath: root, RelativePath: relativePath}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO publication_workspace
+		workspace = PublicationWorkspace{ID: id, RootPath: expectedRoot, RelativePath: relativePath}
+		const rootPredicate = ` AND EXISTS (SELECT 1 FROM app_setting WHERE setting_name='output_directory' AND setting_value=?)`
+		args := append(publicationWorkspaceCustodyArgs(guard, kind, workspace), snapshot.auxiliaryWriteScopeArgs()...)
+		args = append(args, expectedRoot)
+		result, err := tx.ExecContext(ctx, `INSERT INTO publication_workspace
 			(id,root_path,relative_path,kind,operation_id,application_attempt,river_job_id,river_attempt,claim_uuid,epoch,position_id,candidate_generation)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, workspace.ID, workspace.RootPath, workspace.RelativePath, kind,
-			guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID,
-			guard.Epoch, guard.ExpectedPositionID, guard.CandidateGeneration); err != nil {
+			SELECT ?::uuid,?,?,?,?::uuid,?,?,?,?::uuid,?::uuid,?::uuid,?::uuid
+			WHERE `+publicationDeliveryAuxiliaryWriteScope+rootPredicate, args...)
+		if err != nil {
 			return fmt.Errorf("%s: insert registration: %w", action, err)
 		}
-		return nil
+		if err := publicationWorkspaceRequireChange(result, action); err != nil {
+			return err
+		}
+		return snapshot.checkAuxiliaryWriteScope(ctx, tx, rootPredicate, []any{expectedRoot})
 	})
 	if err != nil {
 		return PublicationWorkspace{}, err

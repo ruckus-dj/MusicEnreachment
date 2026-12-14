@@ -8,6 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -39,6 +41,14 @@ func (worker *PublicationAssetWorker) Work(ctx context.Context, job *river.Job[p
 	if worker == nil || worker.preparer == nil || job == nil || job.JobRow == nil ||
 		job.Args.OperationID == uuid.Nil || job.ID < 1 || job.Attempt < 1 {
 		return errors.New("publication asset worker or delivery identity is incomplete")
+	}
+	if job.State == rivertype.JobStateRunning && (job.AttemptedAt == nil || job.AttemptedAt.IsZero()) {
+		return errors.New("publication asset River execution timestamp is missing")
+	}
+	if job.AttemptedAt != nil {
+		ctx = deliverydiagnostic.WithExecutionStamp(ctx, deliverydiagnostic.ExecutionStamp{
+			JobID: job.ID, Attempt: job.Attempt, AttemptedAt: *job.AttemptedAt,
+		})
 	}
 	workCtx, cancel := context.WithTimeout(ctx, publicationAssetWaitBudget)
 	defer cancel()

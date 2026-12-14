@@ -604,7 +604,7 @@ func matchingLocalRecheckValidateOwnedSourceTx(
 ) error {
 	var boundTrackID uuid.UUID
 	err := tx.NewRaw(`SELECT local_track_id FROM provider_local_track
-		WHERE provider_id=? AND provider_track_id=? FOR SHARE`,
+		WHERE provider_id=? AND provider_track_id=?`,
 		localProviderID, source.ProviderTrackID).Scan(ctx, &boundTrackID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("transfer Local recheck sources: Local provider track binding is missing: %w", ErrIncomingMatchConflict)
@@ -622,7 +622,7 @@ func matchingLocalRecheckValidateOwnedSourceTx(
 		Position  int       `bun:"position"`
 	}
 	err = tx.NewRaw(`SELECT release_id,medium,position FROM provider_release_track
-		WHERE provider_id=? AND id=? AND present IS TRUE FOR SHARE`,
+		WHERE provider_id=? AND id=? AND present IS TRUE`,
 		localProviderID, source.ProviderTrackID).Scan(ctx, &providerTrack)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("transfer Local recheck sources: Local provider track is missing: %w", ErrIncomingMatchConflict)
@@ -641,7 +641,7 @@ func matchingLocalRecheckValidateOwnedSourceTx(
 		Position  int       `bun:"position"`
 	}
 	err = tx.NewRaw(`SELECT release_id,track_id,medium,position FROM release_track
-		WHERE id=? FOR SHARE`, source.ReleaseTrackID).Scan(ctx, &position)
+		WHERE id=?`, source.ReleaseTrackID).Scan(ctx, &position)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("transfer Local recheck sources: incumbent library position is missing: %w", ErrIncomingMatchConflict)
 	}
@@ -664,6 +664,45 @@ type matchingLocalRecheckProvenPosition struct {
 	binding        MatchingLocalRecheckTransferMusicBrainzBinding
 }
 
+// Recheck the exact mappings used by the transfer after claiming the observed
+// reconciliation generations. A later binding writer leaves its own demand.
+func validateMatchingRecheckTransferBindings(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot, providerSourceID uuid.UUID, associations []MatchingLocalRecheckTransferAssociation) error {
+	proven := make(map[uuid.UUID]matchingLocalRecheckProvenPosition, len(associations))
+	owned := make(map[uuid.UUID]bool, len(associations))
+	for _, association := range associations {
+		id := association.DestinationReleaseTrackID
+		position, ok := proven[id]
+		if !ok {
+			var err error
+			position, err = matchingLocalRecheckProvenMusicBrainzPositionTx(ctx, tx, providerSourceID, id)
+			if err != nil {
+				return err
+			}
+			proven[id] = position
+		}
+		actual, expected := position.binding, association.DestinationBinding
+		if !sameOptionalString(actual.PolicyVersion, expected.PolicyVersion) {
+			return ErrIncomingMatchConflict
+		}
+		actual.PolicyVersion = expected.PolicyVersion
+		if actual != expected {
+			return ErrIncomingMatchConflict
+		}
+		if association.Owned && association.Retention != MatchingLocalRecheckRetainedForeign {
+			owned[association.TrackSourceID] = true
+		}
+	}
+	for _, source := range incumbent.Sources {
+		if owned[source.TrackSourceID] {
+			if err := matchingLocalRecheckValidateOwnedSourceTx(ctx, tx, incumbent, source); err != nil {
+				return err
+			}
+			delete(owned, source.TrackSourceID)
+		}
+	}
+	return nil
+}
+
 // matchingLocalRecheckProvenMusicBrainzPositionTx proves that the exact library
 // position already has an established MusicBrainz binding. Matching ordinals
 // alone never prove it: the position's own local release must be bound to the
@@ -676,7 +715,7 @@ func matchingLocalRecheckProvenMusicBrainzPositionTx(
 ) (matchingLocalRecheckProvenPosition, error) {
 	var result matchingLocalRecheckProvenPosition
 	err := tx.NewRaw(`SELECT release_id,track_id,medium,position FROM release_track
-		WHERE id=? FOR SHARE`, releaseTrackID).Scan(ctx,
+		WHERE id=?`, releaseTrackID).Scan(ctx,
 		&result.LocalReleaseID, &result.LocalTrackID, &result.Medium, &result.Position)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, fmt.Errorf("transfer Local recheck sources: destination library position is missing: %w", ErrIncomingMatchConflict)
@@ -705,10 +744,10 @@ func matchingLocalRecheckProvenMusicBrainzPositionTx(
 			ON track.provider_id=binding.provider_id AND track.track_id=binding.provider_track_id
 		WHERE track.provider_source_id=? AND release_binding.local_release_id=?
 			AND track.release_id=release_binding.provider_release_id
+			AND release_binding.method='automatic'
 			AND track.present IS TRUE
 			AND track.medium=? AND track.position=?
-		ORDER BY binding.provider_id,track.track_id
-		FOR SHARE OF release_binding,binding,track,provider`,
+		ORDER BY binding.provider_id,track.track_id`,
 		result.LocalTrackID, providerSourceID, result.LocalReleaseID, result.Medium, result.Position).Scan(ctx, &rows)
 	if err != nil {
 		return result, fmt.Errorf("transfer Local recheck sources: read MusicBrainz position binding: %w", err)

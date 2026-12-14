@@ -7,43 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/uptrace/bun"
 )
 
-type publicationSourceCleanupAdmissionScope struct {
-	candidates []PublicationSourceCleanupCandidate
-	positions  map[uuid.UUID]bool
-}
-
 var errPublicationCleanupScopeChanged = errors.New("publication cleanup source or borrower scope changed")
 
-func lockPublicationSourceCleanupAdmissionScope(ctx context.Context, tx bun.Tx, position uuid.UUID) (*publicationSourceCleanupAdmissionScope, error) {
-	assessment := PublicationSourceCleanupAssessment{PositionID: position}
-	if err := readPublicationSourceCleanupAssessmentTx(ctx, tx, position, &assessment); err != nil {
-		return nil, fmt.Errorf("discover publication cleanup sources: %w", err)
-	}
-	if err := filterHandledSourceCleanupAssessment(ctx, tx, &assessment); err != nil {
-		return nil, err
-	}
-	if err := lockCleanupCandidateRows(ctx, tx, assessment.Candidates); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, errPublicationCleanupScopeChanged
-		}
-		return nil, fmt.Errorf("lock publication cleanup source identities: %w", err)
-	}
-	positions, err := lockCleanupBorrowerPositions(ctx, tx, position, assessment.Candidates)
-	if err != nil {
-		return nil, fmt.Errorf("lock publication cleanup borrower positions: %w", err)
-	}
-	return &publicationSourceCleanupAdmissionScope{candidates: assessment.Candidates, positions: positions}, nil
-}
-
 // The caller owns the output and policy gates and the source compatibility
-// fence. Request consumption also locks the source scope before its request row.
-func (repository *SetupManagerRepository) admitPublicationSourceCleanupTx(ctx context.Context, tx bun.Tx, request PublicationSourceCleanupAdmission, client RiverInserter, scope *publicationSourceCleanupAdmissionScope) (PublicationSourceCleanupAdmissionResult, error) {
+// fence. The checked owner writes arbitrate publication/cleanup ownership.
+func (repository *SetupManagerRepository) admitPublicationSourceCleanupTx(ctx context.Context, tx bun.Tx, request PublicationSourceCleanupAdmission, client RiverInserter) (PublicationSourceCleanupAdmissionResult, error) {
 	result := PublicationSourceCleanupAdmissionResult{}
 	if request.PositionID == uuid.Nil || request.ExpectedEpoch == uuid.Nil || request.ExpectedGeneration == uuid.Nil || client == nil {
 		return result, fmt.Errorf("admit publication source cleanup: position, publication witness, and River client are required")
@@ -65,12 +40,6 @@ func (repository *SetupManagerRepository) admitPublicationSourceCleanupTx(ctx co
 		result.Blockers = []string{"publication source removal is disabled"}
 		return result, nil
 	}
-	if scope == nil {
-		scope, err = lockPublicationSourceCleanupAdmissionScope(ctx, tx, request.PositionID)
-		if err != nil {
-			return result, err
-		}
-	}
 	var epoch uuid.UUID
 	// Reset is the only epoch writer and is excluded by output admission.
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
@@ -78,13 +47,10 @@ func (repository *SetupManagerRepository) admitPublicationSourceCleanupTx(ctx co
 	}
 	assessment := PublicationSourceCleanupAssessment{PositionID: request.PositionID}
 	if err := readPublicationSourceCleanupAssessmentTx(ctx, tx, request.PositionID, &assessment); err != nil {
-		return result, fmt.Errorf("admit publication source cleanup: recheck sources: %w", err)
+		return result, fmt.Errorf("admit publication source cleanup: read sources: %w", err)
 	}
 	if err := filterHandledSourceCleanupAssessment(ctx, tx, &assessment); err != nil {
 		return result, err
-	}
-	if !cleanupCandidateScopeCovers(scope.candidates, assessment.Candidates, scope.positions) {
-		return result, errPublicationCleanupScopeChanged
 	}
 	if len(assessment.Candidates) == 0 {
 		result.Blockers = uniquePublicationCleanupStrings(assessment.Blockers)
@@ -131,6 +97,46 @@ func (repository *SetupManagerRepository) admitPublicationSourceCleanupTx(ctx co
 		}
 		return result, err
 	}
+	sources := make([]publicationSourceCleanupSnapshot, 0, len(assessment.Candidates))
+	locations := make([]uuid.UUID, 0, len(assessment.Candidates))
+	works := make([]uuid.UUID, 0, len(assessment.Candidates))
+	for _, candidate := range assessment.Candidates {
+		frozen, err := capturePublicationSourceCleanupSnapshot(ctx, tx, candidate)
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errCleanupCandidateConflict) {
+			return result, errPublicationCleanupScopeChanged
+		}
+		if err != nil {
+			return result, err
+		}
+		sources = append(sources, frozen)
+		locations = append(locations, candidate.SourceLocationID)
+		works = append(works, candidate.WorkID)
+	}
+	locations, works = distinctSelectionIDs(locations), distinctSelectionIDs(works)
+	if err := advancePublicationSourceLifecycle(ctx, tx, locations, works); err != nil {
+		if errors.Is(err, ErrPublicationAdmissionConflict) {
+			return result, errPublicationCleanupScopeChanged
+		}
+		return result, err
+	}
+	// Recheck after the lifecycle write, in a fresh statement, so a holder
+	// that committed while the write waited is never missed.
+	var held bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM publication_source_hold WHERE source_location_id IN (?) OR work_id IN (?)
+	)`, bun.List(locations), bun.List(works)).Scan(ctx, &held); err != nil {
+		return result, fmt.Errorf("recheck publication source cleanup holds: %w", err)
+	}
+	if held {
+		return result, errPublicationCleanupHoldRace
+	}
+	owned, err = hasExistingCleanupOwner(ctx, tx, assessment.Candidates)
+	if err != nil {
+		return result, err
+	}
+	if owned {
+		return result, errPublicationCleanupScopeChanged
+	}
 	opID := uuid.New()
 	snapshot, err := json.Marshal(publicationSourceCleanupOperationSnapshot{Version: 1, PositionID: request.PositionID, OutputEpoch: epoch})
 	if err != nil {
@@ -140,10 +146,13 @@ func (repository *SetupManagerRepository) admitPublicationSourceCleanupTx(ctx co
 	if err := repository.enqueueOwnedCleanupOperationTx(ctx, tx, op, client, publicationSourceCleanupJobArgs{OperationID: opID}); err != nil {
 		return result, fmt.Errorf("admit publication source cleanup: enqueue operation: %w", err)
 	}
-	for _, candidate := range assessment.Candidates {
-		if err := insertCleanupOwner(ctx, tx, op, request, epoch, candidate); err != nil {
+	for _, source := range sources {
+		if err := insertCleanupOwner(ctx, tx, op, request, epoch, source); err != nil {
 			return result, fmt.Errorf("admit publication source cleanup: create owner: %w", err)
 		}
+	}
+	if err := recheckCleanupAdmissionSnapshots(ctx, tx, request, sources); err != nil {
+		return result, err
 	}
 	if err := validatePublicationOperationOwnership(ctx, tx, opID); err != nil {
 		return result, fmt.Errorf("admit publication source cleanup: %w", err)
@@ -185,16 +194,11 @@ func (repository *SetupManagerRepository) requestSourceCleanupTx(ctx context.Con
 	if repository.riverInserter == nil {
 		return fmt.Errorf("enqueue publication source cleanup request: River client is required")
 	}
-	// A replacement is a different witness, even when it uses the same position.
-	var oldOrigin uuid.UUID
-	err = tx.NewRaw(`SELECT originating_operation_id FROM publication_source_cleanup_request WHERE position_id=? AND output_epoch=? FOR UPDATE`, positionID, epoch).Scan(ctx, &oldOrigin)
-	if err != nil && err != sql.ErrNoRows {
-		return fmt.Errorf("lock superseded source cleanup request: %w", err)
-	}
-	if _, err := tx.NewRaw(`DELETE FROM publication_source_cleanup_hold_wait WHERE origin_id IN
-		(SELECT originating_operation_id FROM publication_source_cleanup_request WHERE position_id=? AND output_epoch=?)`,
+	// Result commit owns the publication slot. Retire the superseded request
+	// and its cascading hold waits instead of locking a read of the old one.
+	if _, err := tx.NewRaw(`DELETE FROM publication_source_cleanup_request WHERE position_id=? AND output_epoch=?`,
 		positionID, epoch).Exec(ctx); err != nil {
-		return fmt.Errorf("clear superseded source cleanup hold waits: %w", err)
+		return fmt.Errorf("retire superseded source cleanup request: %w", err)
 	}
 	_, err = tx.NewRaw(`INSERT INTO publication_source_cleanup_request
 		(originating_operation_id,position_id,output_epoch,publication_generation)
@@ -217,7 +221,11 @@ func (repository *SetupManagerRepository) ConsumePublicationSourceCleanupRequest
 	return repository.consumePublicationSourceCleanupRequest(ctx, originID, client, false, 0, false)
 }
 
-var errPublicationCleanupHoldRace = errors.New("publication cleanup hold released during wait registration")
+var errPublicationCleanupHoldRace = errors.New("publication hold changed during cleanup admission or wait registration")
+
+func isPublicationCleanupAdmissionRace(err error) bool {
+	return errors.Is(err, errPublicationCleanupHoldRace) || errors.Is(err, errPublicationCleanupScopeChanged)
+}
 
 func (repository *SetupManagerRepository) consumePublicationSourceCleanupRequest(ctx context.Context, originID uuid.UUID, client RiverInserter, recovery bool, terminalJobID int64, holdResume bool) (PublicationSourceCleanupAdmissionResult, error) {
 	// Recheck in a fresh transaction, preserving the original delivery and any
@@ -225,7 +233,7 @@ func (repository *SetupManagerRepository) consumePublicationSourceCleanupRequest
 	var lastErr error
 	for range 3 {
 		result, err := repository.consumePublicationSourceCleanupRequestAttempt(ctx, originID, client, recovery, terminalJobID, holdResume)
-		if !errors.Is(err, errPublicationCleanupHoldRace) && !errors.Is(err, errPublicationCleanupScopeChanged) {
+		if !isPublicationCleanupAdmissionRace(err) {
 			return result, err
 		}
 		lastErr = err
@@ -249,11 +257,14 @@ func (repository *SetupManagerRepository) consumePublicationSourceCleanupRequest
 			return fmt.Errorf("consume publication source cleanup request: lock source mutation compatibility: %w", err)
 		}
 		var request struct {
-			PositionID uuid.UUID `bun:"position_id"`
-			Epoch      uuid.UUID `bun:"output_epoch"`
-			Generation uuid.UUID `bun:"publication_generation"`
+			PositionID    uuid.UUID  `bun:"position_id"`
+			Epoch         uuid.UUID  `bun:"output_epoch"`
+			Generation    uuid.UUID  `bun:"publication_generation"`
+			Waiting       bool       `bun:"waiting_for_analysis"`
+			LastAttempted *time.Time `bun:"last_attempted_at"`
 		}
-		err := tx.NewRaw(`SELECT position_id,output_epoch,publication_generation FROM publication_source_cleanup_request WHERE originating_operation_id=?`, originID).Scan(ctx, &request)
+		err := tx.NewRaw(`SELECT position_id,output_epoch,publication_generation,waiting_for_analysis,last_attempted_at
+			FROM publication_source_cleanup_request WHERE originating_operation_id=?`, originID).Scan(ctx, &request)
 		if err == sql.ErrNoRows {
 			return nil
 		}
@@ -263,26 +274,6 @@ func (repository *SetupManagerRepository) consumePublicationSourceCleanupRequest
 		var namespaceEpoch uuid.UUID
 		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &namespaceEpoch); err != nil {
 			return fmt.Errorf("read current publication namespace: %w", err)
-		}
-		scope, err := lockPublicationSourceCleanupAdmissionScope(ctx, tx, request.PositionID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		var lockedRequest struct {
-			PositionID uuid.UUID `bun:"position_id"`
-			Epoch      uuid.UUID `bun:"output_epoch"`
-			Generation uuid.UUID `bun:"publication_generation"`
-			Waiting    bool      `bun:"waiting_for_analysis"`
-		}
-		err = tx.NewRaw(`SELECT position_id,output_epoch,publication_generation,waiting_for_analysis FROM publication_source_cleanup_request WHERE originating_operation_id=? FOR UPDATE`, originID).Scan(ctx, &lockedRequest)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("lock current publication source cleanup request: %w", err)
-		}
-		if lockedRequest.PositionID != request.PositionID || lockedRequest.Epoch != request.Epoch || lockedRequest.Generation != request.Generation {
-			return nil
 		}
 		if holdResume {
 			var ready bool
@@ -297,7 +288,7 @@ func (repository *SetupManagerRepository) consumePublicationSourceCleanupRequest
 			}
 		}
 		if recovery {
-			if lockedRequest.Waiting {
+			if request.Waiting {
 				return nil
 			}
 			var holdWaiting bool
@@ -349,11 +340,21 @@ func (repository *SetupManagerRepository) consumePublicationSourceCleanupRequest
 			_, deleteErr := tx.NewRaw(`DELETE FROM publication_source_cleanup_request WHERE originating_operation_id=?`, originID).Exec(ctx)
 			return deleteErr
 		}
-		// AdmitPublicationSourceCleanupTx reuses all existing source/borrower checks.
-		if scope == nil {
-			return errPublicationCleanupScopeChanged
+		// Record the actual consumption attempt only for this exact request.
+		// A replaced request or a concurrent change must not consume this one.
+		var claimed uuid.UUID
+		err = tx.NewRaw(`UPDATE publication_source_cleanup_request SET last_attempted_at=clock_timestamp()
+			WHERE originating_operation_id=? AND position_id=? AND output_epoch=? AND publication_generation=?
+			  AND waiting_for_analysis=? AND last_attempted_at IS NOT DISTINCT FROM ?
+			RETURNING originating_operation_id`,
+			originID, request.PositionID, request.Epoch, request.Generation, request.Waiting, request.LastAttempted).Scan(ctx, &claimed)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
 		}
-		result, err = repository.admitPublicationSourceCleanupTx(ctx, tx, PublicationSourceCleanupAdmission{PositionID: request.PositionID, ExpectedEpoch: request.Epoch, ExpectedGeneration: request.Generation}, client, scope)
+		if err != nil {
+			return fmt.Errorf("record publication source cleanup attempt: %w", err)
+		}
+		result, err = repository.admitPublicationSourceCleanupTx(ctx, tx, PublicationSourceCleanupAdmission{PositionID: request.PositionID, ExpectedEpoch: request.Epoch, ExpectedGeneration: request.Generation}, client)
 		if err != nil {
 			return err
 		}

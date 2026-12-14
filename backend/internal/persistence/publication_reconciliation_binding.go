@@ -125,7 +125,7 @@ func readPublicationBindingChangeFacts(
 	if err != nil {
 		return nil, err
 	}
-	facts.LocalGenres, err = readFirstPublicationLocalProviderGenres(ctx, tx, selector.ReleaseID, positionID, false)
+	facts.LocalGenres, err = readFirstPublicationLocalProviderGenres(ctx, tx, selector.ReleaseID, positionID)
 	if err != nil {
 		return nil, err
 	}

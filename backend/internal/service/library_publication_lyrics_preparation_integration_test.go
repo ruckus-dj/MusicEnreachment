@@ -25,10 +25,10 @@ import (
 // confirmation never authorizes lyrics content the preview did not show.
 func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testing.T) {
 	testPublicationSourceExecution(t, "Track.flac", true, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(
-		ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor,
+		ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor,
 		firstOperationID uuid.UUID, firstRiverJobID int64, _ string, _ string, _ string, _ []byte,
 	) {
-		if err := executor.ExecutePublicationDelivery(ctx, firstOperationID, firstRiverJobID, 1); err != nil {
+		if err := executor.ExecutePublicationDelivery(deliveryCtx, firstOperationID, firstRiverJobID, 1); err != nil {
 			t.Fatalf("execute first publication fixture: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result

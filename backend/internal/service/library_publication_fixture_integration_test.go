@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -43,7 +44,7 @@ func (libraryPublicationTestInserter) InsertTx(ctx context.Context, tx *sql.Tx, 
 // installation and recovery code with a manually controlled River delivery. It
 // completes every queued stage that must run before the installer, including a
 // first-audio preparation delivery, so callers receive a started installer job.
-func startPreparedPublicationFixture(t *testing.T, ctx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, registry *settings.Registry, executor *PublicationExecutor, operationID uuid.UUID, assetJobID int64, skipStagedPreparation bool) int64 {
+func startPreparedPublicationFixture(t *testing.T, ctx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, registry *settings.Registry, executor *PublicationExecutor, operationID uuid.UUID, assetJobID int64, skipStagedPreparation bool) (int64, context.Context) {
 	t.Helper()
 	operation, err := repository.GetOperation(ctx, operationID)
 	if err != nil || operation == nil || operation.RiverJobID == nil {
@@ -54,11 +55,13 @@ func startPreparedPublicationFixture(t *testing.T, ctx context.Context, db *bun.
 		t.Fatalf("read fixture publication job: %v", err)
 	}
 	if *operation.RiverJobID == assetJobID && kind == (publication.AssetsArgs{}).Kind() {
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=? AND queue=?`, assetJobID, publication.AssetsQueue); err != nil {
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: assetJobID, Attempt: 1}
+		if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=? AND queue=? RETURNING attempted_at`,
+			assetJobID, publication.AssetsQueue).Scan(ctx, &stamp.AttemptedAt); err != nil {
 			t.Fatal(err)
 		}
 		preparer := NewPublicationAssetPreparer(repository, libraryPublicationTestInserter{}, NewPublicationLyricsResolver(registry, nil), registry, tools.Platform{}, nil)
-		if err := preparer.PreparePublicationAssets(ctx, operationID, assetJobID, 1); err != nil {
+		if err := preparer.PreparePublicationAssets(deliverydiagnostic.WithExecutionStamp(ctx, stamp), operationID, assetJobID, 1); err != nil {
 			t.Fatalf("prepare publication fixture assets: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, assetJobID); err != nil {
@@ -78,15 +81,12 @@ func startPreparedPublicationFixture(t *testing.T, ctx context.Context, db *bun.
 			// This fixture repurposes the admitted operation as a serial recovery
 			// shape. Keep it on the installer pool and let the scenario drive the
 			// whole publication itself.
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET queue=?,state='running',attempt=1,attempted_at=now() WHERE id=?`, publication.Queue, jobID); err != nil {
+			if _, err := db.ExecContext(ctx, `UPDATE river_job SET queue=? WHERE id=?`, publication.Queue, jobID); err != nil {
 				t.Fatal(err)
 			}
-			return jobID
+			return jobID, startStampedPublicationTestDelivery(t, ctx, db, jobID, 1)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=? AND queue=?`, jobID, publication.PreparationQueue); err != nil {
-			t.Fatal(err)
-		}
-		if err := executor.ExecutePublicationPreparationDelivery(ctx, operationID, jobID, 1); err != nil {
+		if err := executor.ExecutePublicationPreparationDelivery(startStampedPublicationTestDelivery(t, ctx, db, jobID, 1), operationID, jobID, 1); err != nil {
 			t.Fatalf("prepare publication fixture candidate: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, jobID); err != nil {
@@ -98,12 +98,18 @@ func startPreparedPublicationFixture(t *testing.T, ctx context.Context, db *bun.
 		}
 		jobID = *operation.RiverJobID
 	}
-	result, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=? AND queue=?`, jobID, publication.Queue)
-	if err != nil {
-		t.Fatal(err)
+	return jobID, startStampedPublicationTestDelivery(t, ctx, db, jobID, 1)
+}
+
+// Capture the timestamp at simulated pickup, not by reading the current
+// River row when invoking a potentially obsolete callback.
+func startStampedPublicationTestDelivery(t *testing.T, ctx context.Context, db *bun.DB, jobID int64, attempt int) context.Context {
+	t.Helper()
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: attempt}
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=?,
+		attempted_at=GREATEST(clock_timestamp(),attempted_at+interval '1 microsecond')
+		WHERE id=? RETURNING attempted_at`, attempt, jobID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+		t.Fatalf("start stamped publication delivery: %v", err)
 	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		t.Fatalf("start publication fixture delivery: %d rows, %v", count, err)
-	}
-	return jobID
+	return deliverydiagnostic.WithExecutionStamp(ctx, stamp)
 }

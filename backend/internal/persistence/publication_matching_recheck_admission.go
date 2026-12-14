@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
 
@@ -153,6 +154,7 @@ func admitMatchingRecheckPublicationsTx(
 	epoch uuid.UUID,
 	publications []matchingRecheckPreparedPublication,
 	client RiverInserter,
+	threshold *string,
 ) error {
 	if manager == nil || manager.db == nil || recheckID == uuid.Nil {
 		return fmt.Errorf("admit matching recheck publications: admission scope is incomplete: %w", ErrIncomingMatchConflict)
@@ -170,14 +172,17 @@ func admitMatchingRecheckPublicationsTx(
 			return fmt.Errorf("admit matching recheck publication: encode frozen inputs: %w", err)
 		}
 		publication.admission.FrozenInputs = frozen
+		protection, err := readMatchingRecheckProtection(ctx, tx, publication.admission.ExpectedReleaseID, publication.admission.PositionID)
+		if err != nil {
+			return fmt.Errorf("admit matching recheck publication: freeze local protection: %w", err)
+		}
 		operationID, err := manager.admitPublicationTx(ctx, tx, publication.admission, publication.input, uuid.New(), client)
 		if err != nil {
 			return fmt.Errorf("admit matching recheck publication: %w", err)
 		}
-		// Read the predecessor claim after the generic admission has taken the
-		// epoch and namespace locks, so the bridge never introduces a
-		// claim-before-epoch lock order.
-		predecessor, err := lockMatchingRecheckPublicationPredecessorTx(ctx, tx, publication, epoch)
+		// Admission has claimed the slot and reserved the namespace. Read back
+		// the exact predecessor for the receipt without locking it again.
+		predecessor, err := readMatchingRecheckPublicationPredecessorTx(ctx, tx, publication, epoch, protection)
 		if err != nil {
 			return err
 		}
@@ -189,8 +194,8 @@ func admitMatchingRecheckPublicationsTx(
 		}
 	}
 	updated, err := tx.NewRaw(`UPDATE matching_local_recheck SET state='publishing'
-		WHERE id=? AND state='waiting' AND next_recheck_at=?`,
-		recheckID, expectedNext).Exec(ctx)
+		WHERE id=? AND state='waiting' AND next_recheck_at=? AND `+matchingRecheckThresholdCondition,
+		recheckID, expectedNext, appsettings.MatchingPairThresholdKey, threshold).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("admit matching recheck publications: claim recheck: %w", err)
 	}
@@ -284,7 +289,7 @@ func validateMatchingRecheckPublicationPlanTx(
 			return fmt.Errorf("admit matching recheck publications: read same-position release: %w", err)
 		}
 		var current TrackPublication
-		err := tx.NewSelect().Model(&current).Where("position_id=?", position).For("UPDATE").Scan(ctx)
+		err := tx.NewSelect().Model(&current).Where("position_id=?", position).Scan(ctx)
 		if errors.Is(err, sql.ErrNoRows) {
 			if _, exists := admissions[position]; exists {
 				return fmt.Errorf("admit matching recheck publications: position has no CURRENT to rewrite: %w", ErrPublicationAdmissionConflict)
@@ -336,7 +341,7 @@ func validateMatchingRecheckPublicationPlanTx(
 	return nil
 }
 
-// validateMatchingRecheckNoOpProofTx re-proves a no-op against the locked CURRENT
+// validateMatchingRecheckNoOpProofTx re-proves a no-op against the observed CURRENT
 // row and the accepted provider authority. Matching ordinals alone never prove
 // it: the accepted projection must still produce exactly the recorded tag set
 // and must change nothing.
@@ -354,7 +359,7 @@ func validateMatchingRecheckNoOpProofTx(
 	}
 	var snapshot *PublicationProviderTagContext
 	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, proof.PositionID,
-		proof.Endpoint, proof.ConfigurationIdentity, true, &snapshot); err != nil {
+		proof.Endpoint, proof.ConfigurationIdentity, false, &snapshot); err != nil {
 		return fmt.Errorf("admit matching recheck publications: read no-op accepted context: %w", err)
 	}
 	if snapshot == nil || snapshot.ReleaseOwner.ID != releaseID || snapshot.PositionOwner.Owner.ID != proof.PositionID ||
@@ -384,11 +389,11 @@ func validateMatchingRecheckNoOpProofTx(
 	return nil
 }
 
-// lockMatchingRecheckPublicationPredecessorTx rechecks the exact predecessor
+// readMatchingRecheckPublicationPredecessorTx rechecks the exact predecessor
 // generation, owning file claim and same-path target. Only a same-path install
 // is authorized here; cross-position moves need their own grant.
-func lockMatchingRecheckPublicationPredecessorTx(
-	ctx context.Context, tx bun.Tx, publication matchingRecheckPreparedPublication, epoch uuid.UUID,
+func readMatchingRecheckPublicationPredecessorTx(
+	ctx context.Context, tx bun.Tx, publication matchingRecheckPreparedPublication, epoch uuid.UUID, protection string,
 ) (matchingRecheckPublicationPredecessor, error) {
 	admission := publication.admission
 	if admission.ExpectedGeneration == nil || *admission.ExpectedGeneration == uuid.Nil {
@@ -410,7 +415,7 @@ func lockMatchingRecheckPublicationPredecessorTx(
 		JOIN publication_namespace_claim c ON c.id=r.namespace_claim_id
 		WHERE r.position_id=? AND r.generation=? AND c.epoch=? AND c.node_kind='file'
 			AND c.owner_position_id=? AND c.relative_path=?
-		ORDER BY c.id FOR UPDATE OF c`,
+		ORDER BY c.id`,
 		admission.PositionID, *admission.ExpectedGeneration, epoch, admission.PositionID,
 		provider.Current.RelativePath).Scan(ctx, &rows); err != nil {
 		return matchingRecheckPublicationPredecessor{}, fmt.Errorf("admit matching recheck publications: read predecessor claim: %w", err)
@@ -431,10 +436,6 @@ func lockMatchingRecheckPublicationPredecessorTx(
 	}
 	if !found {
 		return matchingRecheckPublicationPredecessor{}, fmt.Errorf("admit matching recheck publications: namespace target is not the predecessor: %w", ErrPublicationAdmissionConflict)
-	}
-	protection, err := readMatchingRecheckProtection(ctx, tx, admission.ExpectedReleaseID, admission.PositionID)
-	if err != nil {
-		return matchingRecheckPublicationPredecessor{}, fmt.Errorf("admit matching recheck publication: freeze local protection: %w", err)
 	}
 	contract, err := matchingRecheckProviderTagContractDigest(publication.input)
 	if err != nil {

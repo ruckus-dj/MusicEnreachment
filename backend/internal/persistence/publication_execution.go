@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
@@ -16,10 +16,14 @@ import (
 // frozen attempt it is permitted to execute. It is a database claim only; a
 // caller must also coordinate local mutators and prove filesystem ownership.
 type PublicationDeliveryGuard struct {
-	OperationID         uuid.UUID
-	ApplicationAttempt  int
-	RiverJobID          int64
-	RiverAttempt        int
+	OperationID        uuid.UUID
+	ApplicationAttempt int
+	RiverJobID         int64
+	RiverAttempt       int
+	// River workers provide the actual execution timestamp and dispatch route.
+	// A nil timestamp matches only an unstamped River row and claim.
+	RiverAttemptedAt    *time.Time
+	RiverQueue          string
 	ClaimUUID           uuid.UUID
 	BootUUID            uuid.UUID
 	DeliveryToken       string
@@ -48,276 +52,192 @@ const (
 
 var errInvalidPublicationDeliveryGuard = errors.New("invalid publication delivery guard")
 
-// ClaimPublicationDelivery durably claims a queued delivery or a River retry
-// of the same still-live operation. A retry or redelivery gets a new delivery
-// identity while retaining the attempt's frozen inputs and other admission
-// state. A fresh identity replaces a claim from the same or an older River
-// attempt, but never a newer one.
+// ClaimPublicationDelivery durably claims a queued delivery or redelivery of
+// the same application attempt while retaining its frozen inputs.
 func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.Context, guard PublicationDeliveryGuard) (PublicationDeliveryClaimOutcome, error) {
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
 		return PublicationDeliveryBlocked, err
 	}
 	outcome := PublicationDeliveryBlocked
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		// Lock order: output gate, epoch, position, attempt, operation, River job, claim.
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("claim publication delivery: acquire output admission: %w", err)
-		}
-		var epoch uuid.UUID
-		// Claiming changes only this position's delivery state, not the namespace.
-		// Keep the fence against namespace writers without serializing other claims.
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim publication delivery: read namespace epoch: %w", err)
-		}
-		if epoch != guard.Epoch {
-			return nil
-		}
-
-		var lockedPosition uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? FOR UPDATE`, guard.ExpectedPositionID).Scan(ctx, &lockedPosition); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim publication delivery: lock position: %w", err)
-		}
-
-		attempt := new(TrackPublicationAttempt)
-		if err := tx.NewSelect().Model(attempt).Where("operation_id = ?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim publication delivery: lock publication attempt: %w", err)
-		}
-		op := new(Operation)
-		if err := tx.NewSelect().Model(op).Where("id = ?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim publication delivery: lock operation: %w", err)
-		}
-		var riverKind, riverState string
-		var riverAttempt int
-		if err := tx.NewRaw(`SELECT kind, state, attempt FROM river_job WHERE id=? FOR UPDATE`, guard.RiverJobID).Scan(ctx, &riverKind, &riverState, &riverAttempt); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim publication delivery: lock River job: %w", err)
-		}
-		if op.Kind != "publish_track_v1" || (op.State != "queued" && op.State != "running") ||
-			op.Attempt != guard.ApplicationAttempt || op.RiverJobID == nil || *op.RiverJobID != guard.RiverJobID ||
-			riverKind != (publication.TrackArgs{}).Kind() || riverState != "running" || riverAttempt != guard.RiverAttempt ||
-			attempt.PositionID != guard.ExpectedPositionID || attempt.Epoch != guard.Epoch ||
-			attempt.CandidateGeneration != guard.CandidateGeneration {
-			return nil
+		s, err := observePublicationDelivery(ctx, tx, guard, "claim publication delivery")
+		if err != nil || s == nil {
+			return err
 		}
 		if err := validatePublicationOperationOwnership(ctx, tx, guard.OperationID); err != nil {
 			return err
 		}
-		if !publicationAttemptReadyForTrackDelivery(attempt) {
-			return nil
-		}
-		ordinary, err := readOrdinaryPublicationInstall(ctx, tx, guard)
-		if err != nil {
-			return err
-		}
-		if ordinary != nil && ordinary.Receipt.Token != guard.OrdinaryInstallLeaseToken ||
-			ordinary == nil && guard.OrdinaryInstallLeaseToken != uuid.Nil {
-			return ErrOrdinaryPublicationInstallPending
-		}
-		var nativePending bool
-		if attempt.PreparedCandidate != nil {
-			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_prepared_install_permit WHERE position_id=?)`, attempt.PositionID).Scan(ctx, &nativePending); err != nil {
-				return err
-			}
-		}
-		if (nativePending || guard.PreparedCandidateLeaseDirectory != "") &&
-			(attempt.PreparedCandidate == nil || attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory) {
-			return nil
-		}
-
-		var currentGeneration *uuid.UUID
-		err = tx.NewRaw(`SELECT generation FROM track_publication WHERE position_id=?`, guard.ExpectedPositionID).Scan(ctx, &currentGeneration)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("claim publication delivery: read current publication: %w", err)
-		}
-		if !sameOptionalUUID(currentGeneration, attempt.ExpectedGeneration) {
-			if ordinary != nil {
-				return ErrOrdinaryPublicationInstallPending
-			}
-			return nil
-		}
-
-		var existing []PublicationExecutionClaim
-		err = tx.NewSelect().Model(&existing).Where("operation_id = ?", guard.OperationID).For("UPDATE").Scan(ctx)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("claim publication delivery: read existing claim: %w", err)
-		}
-		if len(existing) > 0 {
-			claim := existing[0]
-			if ordinary != nil {
-				if op.State != "running" || claim.ApplicationAttempt != guard.ApplicationAttempt ||
-					claim.RiverJobID != guard.RiverJobID || claim.RiverAttempt > guard.RiverAttempt || claim.Epoch != guard.Epoch ||
-					(claim.State != "executing" && claim.State != "quiescent") {
-					return ErrOrdinaryPublicationInstallPending
-				}
-				if !publicationClaimMatches(claim, guard) || claim.State != "executing" {
-					if err := replacePublicationExecutionClaim(ctx, tx, claim, guard); err != nil {
-						return err
-					}
-				}
-				outcome = PublicationDeliveryInterrupted
-				return nil
-			}
-			if publicationClaimMatches(claim, guard) && claim.State == "executing" {
-				outcome = PublicationDeliveryAlreadyOwned
-				if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
-					if version, err := frozenPublicationInputVersion(attempt.FrozenInputs); err != nil {
-						return fmt.Errorf("claim publication delivery: read recovery input version: %w", err)
-					} else if version != PublicationSourceRepublishInputsVersion {
-						return errors.New("claim publication delivery: recovery mode requires v4 frozen inputs")
-					}
-					outcome = PublicationDeliverySourceRepublishRecovery
-				}
-				return nil
-			}
-			// A running delivery of this exact operation and application attempt may
-			// replace its prior delivery identity regardless of that claim's state.
-			// River returns interrupted jobs at the same attempt after shutdown, so
-			// an equal attempt is a legitimate redelivery; only an older attempt is
-			// stale. The River row was locked and matched to guard above.
-			if op.State != "running" ||
-				claim.ApplicationAttempt != guard.ApplicationAttempt ||
-				claim.RiverJobID != guard.RiverJobID || claim.RiverAttempt > guard.RiverAttempt || claim.Epoch != guard.Epoch ||
-				len(attempt.FrozenInputs) == 0 {
-				return nil
-			}
-			version, err := frozenPublicationInputVersion(attempt.FrozenInputs)
-			if err != nil {
-				return fmt.Errorf("claim publication delivery: read frozen input version: %w", err)
-			}
-			if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget || sourceRepublishCandidateNeedsInspection(attempt) {
-				if version != PublicationSourceRepublishInputsVersion || (claim.State != "executing" && claim.State != "quiescent") {
-					return nil
-				}
-				if err := markSourceRepublishInspectionMode(ctx, tx, attempt); err != nil {
-					return err
-				}
-				if err := replacePublicationExecutionClaim(ctx, tx, claim, guard); err != nil {
-					return err
-				}
-				outcome = PublicationDeliverySourceRepublishRecovery
-				return nil
-			}
-			if claim.State == "executing" && claim.BootUUID != guard.BootUUID {
-				if version == PublicationSourceRepublishInputsVersion && attempt.SourceRepublishStart == nil {
-					result, err := tx.NewRaw(`UPDATE track_publication_attempt SET resume_mode=?
-						WHERE operation_id=? AND resume_mode=? AND `+publicationAttemptWithoutInstall, PublicationResumeModeInspectSourceRepublishTarget,
-						guard.OperationID, PublicationResumeModePrepare).Exec(ctx)
-					if err != nil {
-						return fmt.Errorf("claim publication delivery: persist source-republish recovery mode: %w", err)
-					}
-					if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-						return fmt.Errorf("claim publication delivery: persist source-republish recovery mode: rows=%d err=%v", affected, err)
-					}
-					if err := replacePublicationExecutionClaim(ctx, tx, claim, guard); err != nil {
-						return err
-					}
-					outcome = PublicationDeliverySourceRepublishRecovery
-					return nil
-				}
-			}
-			if _, err := tx.NewRaw(`UPDATE publication_execution_claim
-					SET river_attempt=?, claim_uuid=?, boot_uuid=?, delivery_token=?, state='executing'
-					WHERE operation_id=? AND application_attempt=?`, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID,
-				guard.DeliveryToken, guard.OperationID, guard.ApplicationAttempt).Exec(ctx); err != nil {
-				return fmt.Errorf("claim publication delivery: replace prior delivery: %w", err)
-			}
-			if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET stage='preparing', updated_at=now() WHERE id=? AND state='running'`), guard.OperationID).Exec(ctx); err != nil {
-				return fmt.Errorf("claim publication delivery: restart operation preparation: %w", err)
-			}
-			if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='preparing' WHERE operation_id=?`, guard.OperationID).Exec(ctx); err != nil {
-				return fmt.Errorf("claim publication delivery: restart attempt preparation: %w", err)
-			}
-			outcome = PublicationDeliveryAcquired
-			if claim.State == "quiescent" && version == PublicationSourceRepublishInputsVersion &&
-				attempt.ResumeMode == PublicationResumeModePrepare {
-				outcome = PublicationDeliveryReprepare
-			} else if claim.State == "executing" && claim.BootUUID != guard.BootUUID {
-				outcome = PublicationDeliveryInterrupted
-			}
-			return nil
-		}
-		if ordinary != nil {
-			return ErrOrdinaryPublicationInstallPending
-		}
-		// A running operation without its durable claim cannot safely be borrowed.
-		if op.State != "queued" || attempt.Phase != "queued" {
-			return nil
-		}
-		if sourceRepublishCandidateNeedsInspection(attempt) {
-			if err := markSourceRepublishInspectionMode(ctx, tx, attempt); err != nil {
-				return err
-			}
-		}
-		if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
-			version, err := frozenPublicationInputVersion(attempt.FrozenInputs)
-			if err != nil {
-				return fmt.Errorf("claim publication delivery: read recovery input version: %w", err)
-			}
-			if version != PublicationSourceRepublishInputsVersion {
-				return nil
-			}
-		}
-		claim := PublicationExecutionClaim{
-			OperationID: guard.OperationID, ApplicationAttempt: guard.ApplicationAttempt,
-			RiverJobID: guard.RiverJobID, RiverAttempt: guard.RiverAttempt,
-			ClaimUUID: guard.ClaimUUID, BootUUID: guard.BootUUID,
-			DeliveryToken: guard.DeliveryToken, Epoch: guard.Epoch, State: "executing",
-		}
-		if _, err := tx.NewInsert().Model(&claim).Exec(ctx); err != nil {
-			return fmt.Errorf("claim publication delivery: insert claim: %w", err)
-		}
-		if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
-			if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running', started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND state='queued'`), guard.OperationID).Exec(ctx); err != nil {
-				return fmt.Errorf("claim publication delivery: start recovery operation: %w", err)
-			}
-			if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='preparing' WHERE operation_id=? AND phase='queued'`, guard.OperationID).Exec(ctx); err != nil {
-				return fmt.Errorf("claim publication delivery: prepare recovery attempt: %w", err)
-			}
-			outcome = PublicationDeliverySourceRepublishRecovery
-			return nil
-		}
-		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running', stage='preparing', started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND state='queued'`), guard.OperationID).Exec(ctx); err != nil {
-			return fmt.Errorf("claim publication delivery: start operation: %w", err)
-		}
-		if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='preparing' WHERE operation_id=? AND phase='queued'`, guard.OperationID).Exec(ctx); err != nil {
-			return fmt.Errorf("claim publication delivery: prepare publication attempt: %w", err)
-		}
-		outcome = PublicationDeliveryAcquired
-		return nil
+		outcome, err = s.claimDelivery(ctx, tx)
+		return err
 	})
+	if errors.Is(err, errPublicationDeliveryChanged) {
+		return PublicationDeliveryBlocked, nil
+	}
 	if err != nil {
 		return PublicationDeliveryBlocked, err
 	}
 	return outcome, nil
 }
 
-func replacePublicationExecutionClaim(ctx context.Context, tx bun.Tx, old PublicationExecutionClaim, guard PublicationDeliveryGuard) error {
-	result, err := tx.NewRaw(`UPDATE publication_execution_claim
-		SET river_job_id=?, river_attempt=?, claim_uuid=?, boot_uuid=?, delivery_token=?, epoch=?, state='executing'
-		WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=?
-		AND boot_uuid=? AND delivery_token=? AND epoch=? AND state IN ('executing','quiescent')`,
-		guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch,
-		old.OperationID, old.ApplicationAttempt, old.RiverJobID, old.RiverAttempt, old.ClaimUUID,
-		old.BootUUID, old.DeliveryToken, old.Epoch).Exec(ctx)
+func (s *publicationDeliverySnapshot) claimDelivery(ctx context.Context, tx bun.Tx) (PublicationDeliveryClaimOutcome, error) {
+	guard, attempt, op, claim := s.guard, &s.Attempt, &s.Operation, s.Claim
+	ordinary, err := readOrdinaryPublicationInstall(ctx, tx, guard)
 	if err != nil {
-		return fmt.Errorf("claim publication delivery: acquire successor claim: %w", err)
+		return PublicationDeliveryBlocked, err
 	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		return fmt.Errorf("claim publication delivery: acquire successor claim: rows=%d err=%v", affected, err)
+	if ordinary != nil && ordinary.Receipt.Token != guard.OrdinaryInstallLeaseToken ||
+		ordinary == nil && guard.OrdinaryInstallLeaseToken != uuid.Nil {
+		return PublicationDeliveryBlocked, ErrOrdinaryPublicationInstallPending
+	}
+	nativePending := s.preparedRow != nil && attempt.PreparedCandidate != nil
+	if (nativePending || guard.PreparedCandidateLeaseDirectory != "") &&
+		(attempt.PreparedCandidate == nil || attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory) {
+		return PublicationDeliveryBlocked, nil
+	}
+	if !sameOptionalUUID(s.generation, attempt.ExpectedGeneration) {
+		if ordinary != nil {
+			return PublicationDeliveryBlocked, ErrOrdinaryPublicationInstallPending
+		}
+		return PublicationDeliveryBlocked, nil
+	}
+
+	sameClaim := op.State == "running" && claim != nil && publicationClaimMatches(*claim, guard)
+	sameRoute := claim != nil && op.State == "running" && claim.ApplicationAttempt == guard.ApplicationAttempt &&
+		claim.RiverJobID == guard.RiverJobID && claim.Epoch == guard.Epoch
+	successor := sameRoute && s.isSuccessorExecution(*claim)
+	if ordinary != nil {
+		// Missing-delivery recovery transfers a quiescent claim to the
+		// permit's exact new River route before that job has ever run.
+		// Its first stamped pickup may consume that unstarted claim.
+		if !successor && sameRoute && s.recoveryJob != nil && *s.recoveryJob == guard.RiverJobID &&
+			claim.State == "quiescent" && claim.RiverAttempt == 1 && claim.RiverAttemptedAt == nil &&
+			claim.ClaimUUID != guard.ClaimUUID && guard.RiverAttemptedAt != nil {
+			successor = true
+		}
+		if !sameRoute || (!sameClaim && !successor) || (claim.State != "executing" && claim.State != "quiescent") {
+			return PublicationDeliveryBlocked, ErrOrdinaryPublicationInstallPending
+		}
+		if sameClaim && claim.State == "executing" {
+			return PublicationDeliveryInterrupted, nil
+		}
+		if !successor {
+			return PublicationDeliveryBlocked, ErrOrdinaryPublicationInstallPending
+		}
+		return PublicationDeliveryInterrupted, s.persistClaim(ctx, tx, attempt.Phase, attempt.ResumeMode, op.Stage)
+	}
+	inspect := attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget
+	if sameClaim && claim.State == "executing" {
+		if !inspect {
+			return PublicationDeliveryAlreadyOwned, nil
+		}
+		version, err := frozenPublicationInputVersion(attempt.FrozenInputs)
+		if err != nil {
+			return PublicationDeliveryBlocked, fmt.Errorf("%s: read recovery input version: %w", s.action, err)
+		}
+		if version != PublicationSourceRepublishInputsVersion {
+			return PublicationDeliveryBlocked, errors.New("claim publication delivery: recovery mode requires v4 frozen inputs")
+		}
+		return PublicationDeliverySourceRepublishRecovery, nil
+	}
+
+	inspect = inspect || sourceRepublishCandidateNeedsInspection(attempt)
+	if claim == nil {
+		// A running operation without its durable claim cannot safely be borrowed.
+		if op.State != "queued" || attempt.Phase != "queued" {
+			return PublicationDeliveryBlocked, nil
+		}
+		if inspect {
+			version, err := frozenPublicationInputVersion(attempt.FrozenInputs)
+			if err != nil {
+				return PublicationDeliveryBlocked, fmt.Errorf("%s: read recovery input version: %w", s.action, err)
+			}
+			if version != PublicationSourceRepublishInputsVersion {
+				return PublicationDeliveryBlocked, nil
+			}
+			return PublicationDeliverySourceRepublishRecovery, s.persistClaim(ctx, tx, "preparing", PublicationResumeModeInspectSourceRepublishTarget, op.Stage)
+		}
+		return PublicationDeliveryAcquired, s.persistClaim(ctx, tx, "preparing", attempt.ResumeMode, "preparing")
+	}
+	if !successor || len(attempt.FrozenInputs) == 0 {
+		return PublicationDeliveryBlocked, nil
+	}
+	version, err := frozenPublicationInputVersion(attempt.FrozenInputs)
+	if err != nil {
+		return PublicationDeliveryBlocked, fmt.Errorf("%s: read frozen input version: %w", s.action, err)
+	}
+	if inspect && (version != PublicationSourceRepublishInputsVersion || (claim.State != "executing" && claim.State != "quiescent")) {
+		return PublicationDeliveryBlocked, nil
+	}
+	interrupted := claim.State == "executing" && claim.BootUUID != guard.BootUUID
+	if inspect || interrupted && version == PublicationSourceRepublishInputsVersion && attempt.SourceRepublishStart == nil {
+		return PublicationDeliverySourceRepublishRecovery, s.persistClaim(ctx, tx, attempt.Phase, PublicationResumeModeInspectSourceRepublishTarget, op.Stage)
+	}
+	outcome := PublicationDeliveryAcquired
+	if claim.State == "quiescent" && version == PublicationSourceRepublishInputsVersion && attempt.ResumeMode == PublicationResumeModePrepare {
+		outcome = PublicationDeliveryReprepare
+	} else if interrupted {
+		outcome = PublicationDeliveryInterrupted
+	}
+	return outcome, s.persistClaim(ctx, tx, "preparing", attempt.ResumeMode, "preparing")
+}
+
+func (s *publicationDeliverySnapshot) isSuccessorExecution(old PublicationExecutionClaim) bool {
+	if old.ClaimUUID == s.guard.ClaimUUID {
+		return false
+	}
+	if old.RiverAttempt != s.guard.RiverAttempt {
+		return old.RiverAttempt < s.guard.RiverAttempt
+	}
+	// River can reuse the integer attempt after a snooze. The persisted
+	// execution time, not merely a different boot or token, proves redelivery.
+	return s.guard.RiverAttemptedAt != nil && old.RiverAttemptedAt != nil &&
+		s.attemptedAt != nil && s.attemptedAt.After(*old.RiverAttemptedAt)
+}
+
+func (s *publicationDeliverySnapshot) persistClaim(ctx context.Context, tx bun.Tx, phase, resumeMode, stage string) error {
+	if phase != s.Attempt.Phase || resumeMode != s.Attempt.ResumeMode {
+		if resumeMode != s.Attempt.ResumeMode && (s.ordinaryRow != nil || s.preparedRow != nil) {
+			return errPublicationDeliveryChanged
+		}
+		if err := s.writeAttempt(ctx, tx, "phase=?,resume_mode=?", phase, resumeMode); err != nil {
+			return err
+		}
+	}
+	operationChanged := s.Operation.State == "queued" || s.Operation.Stage != stage
+	if operationChanged {
+		if err := s.writeOperation(ctx, tx, "state='running',stage=?,started_at=COALESCE(started_at,now()),updated_at=now()", stage); err != nil {
+			return err
+		}
+	}
+	if err := s.writeRiver(ctx, tx, "claimed"); err != nil {
+		return err
+	}
+	guard := s.guard
+	var written uuid.UUID
+	if s.Claim == nil {
+		if err := s.scanWrite(ctx, tx, "insert claim", `INSERT INTO publication_execution_claim
+			(operation_id,application_attempt,river_job_id,river_attempt,river_attempted_at,claim_uuid,boot_uuid,delivery_token,epoch,state)
+			VALUES (?,?,?,?,?,?,?,?,?,'executing') ON CONFLICT (operation_id,application_attempt) DO NOTHING RETURNING claim_uuid`,
+			&written, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.RiverAttemptedAt,
+			guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch); err != nil {
+			return err
+		}
+	} else {
+		if err := s.scanWrite(ctx, tx, "replace claim", `UPDATE publication_execution_claim
+			SET river_attempt=?,river_attempted_at=?,claim_uuid=?,boot_uuid=?,delivery_token=?,state='executing'
+			WHERE operation_id=? AND application_attempt=? AND to_jsonb(publication_execution_claim)=?::jsonb RETURNING claim_uuid`,
+			&written, guard.RiverAttempt, guard.RiverAttemptedAt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken,
+			guard.OperationID, guard.ApplicationAttempt, s.claimRow); err != nil {
+			return err
+		}
+	}
+	if err := s.checkScope(ctx, tx); err != nil {
+		return err
+	}
+	if !operationChanged {
+		// A successor can change delivery authority without changing the
+		// operation stage. Wake its readers without rewriting the operation.
+		return notifyOperationChange(ctx, tx, guard.OperationID)
 	}
 	return nil
 }
@@ -348,7 +268,8 @@ func (repository *SetupManagerRepository) ReadPublicationAttempt(ctx context.Con
 func validatePublicationDeliveryGuard(guard PublicationDeliveryGuard) error {
 	if guard.OperationID == uuid.Nil || guard.ApplicationAttempt <= 0 || guard.RiverJobID <= 0 || guard.RiverAttempt <= 0 ||
 		guard.ClaimUUID == uuid.Nil || guard.BootUUID == uuid.Nil || guard.DeliveryToken == "" || guard.Epoch == uuid.Nil ||
-		guard.CandidateGeneration == uuid.Nil || guard.ExpectedPositionID == uuid.Nil {
+		guard.CandidateGeneration == uuid.Nil || guard.ExpectedPositionID == uuid.Nil ||
+		guard.RiverAttemptedAt != nil && guard.RiverAttemptedAt.IsZero() {
 		return errInvalidPublicationDeliveryGuard
 	}
 	return nil
@@ -357,6 +278,11 @@ func validatePublicationDeliveryGuard(guard PublicationDeliveryGuard) error {
 func publicationClaimMatches(claim PublicationExecutionClaim, guard PublicationDeliveryGuard) bool {
 	return claim.OperationID == guard.OperationID && claim.ApplicationAttempt == guard.ApplicationAttempt &&
 		claim.RiverJobID == guard.RiverJobID && claim.RiverAttempt == guard.RiverAttempt &&
+		samePublicationExecutionTime(claim.RiverAttemptedAt, guard.RiverAttemptedAt) &&
 		claim.ClaimUUID == guard.ClaimUUID && claim.BootUUID == guard.BootUUID &&
 		claim.DeliveryToken == guard.DeliveryToken && claim.Epoch == guard.Epoch
+}
+
+func samePublicationExecutionTime(a, b *time.Time) bool {
+	return a == nil && b == nil || a != nil && b != nil && a.Equal(*b)
 }

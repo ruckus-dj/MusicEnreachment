@@ -120,11 +120,13 @@ func readPublicationProviderTagContextForPositionTxWithAvailability(ctx context.
 	if releaseID == uuid.Nil || positionID == uuid.Nil || endpoint == "" || expectedIdentity == "" {
 		return fmt.Errorf("read publication provider tag context: required identity is missing")
 	}
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		return fmt.Errorf("read publication provider tag context: acquire output gate: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-		return fmt.Errorf("read publication provider tag context: lock configuration: %w", err)
+	if lockRows {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return fmt.Errorf("read publication provider tag context: acquire output gate: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+			return fmt.Errorf("read publication provider tag context: lock configuration: %w", err)
+		}
 	}
 	var binding struct {
 		ReleaseKey string `bun:"release_key"`
@@ -165,11 +167,13 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 	if releaseID == uuid.Nil || positionID == uuid.Nil || endpoint == "" || expectedIdentity == "" || releaseKey == "" || trackKey == "" {
 		return fmt.Errorf("read publication provider tag context: required identity is missing")
 	}
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		return fmt.Errorf("read publication provider tag context: acquire output gate: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-		return fmt.Errorf("read publication provider tag context: lock configuration: %w", err)
+	if lockRows {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return fmt.Errorf("read publication provider tag context: acquire output gate: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+			return fmt.Errorf("read publication provider tag context: lock configuration: %w", err)
+		}
 	}
 	var source ProviderSource
 	if err := tx.NewRaw(`SELECT id,provider_id,namespace,endpoint,configuration_identity FROM provider_source

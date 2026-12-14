@@ -213,26 +213,16 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 	if err != nil {
 		return false, fmt.Errorf("commit publication prepared candidate: encode candidate: %w", err)
 	}
-	changed := false
-	err = repository.db.RunInTx(ctx, firstCandidateTransactionOptions(guard), func(ctx context.Context, tx bun.Tx) error {
-		// Match the prepared install's lock order. Current first publication
-		// guards its held source and reserved namespace without taking the
-		// exclusive epoch and source fences needed by older admission paths.
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("commit publication prepared candidate: acquire output admission: %w", err)
-		}
+	var delivery *publicationDeliverySnapshot
+	var hold *PublicationSourceHold
+	err = repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
 		currentFirst := guard.PlanCurrentFirst != nil
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return fmt.Errorf("commit publication prepared candidate: lock source mutations: %w", err)
-		}
-		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
+		observed, err := readLivePublicationDelivery(ctx, tx, guard, "commit publication prepared candidate", true)
+		if err != nil || observed == nil {
 			return err
 		}
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "commit publication prepared candidate")
-		if err != nil || !live {
-			return err
-		}
-		if claim.State != "executing" || attempt.Phase != "preparing" || attempt.PreparedCandidate != nil {
+		attempt := &observed.Attempt
+		if observed.Operation.Stage != "preparing" || attempt.Phase != "preparing" || attempt.PreparedCandidate != nil {
 			return nil
 		}
 		if currentFirst != (attempt.CurrentFirstScope != nil) {
@@ -269,14 +259,10 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 				candidate.Result.SourceRepublishOptionalResult != nil || candidate.Result.ObsoleteOutputCleanup != nil || candidate.Result.ObsoleteOutputAbsent != nil) {
 			return fmt.Errorf("commit publication prepared candidate: invalid provider refresh evidence: %w", ErrPublicationAdmissionConflict)
 		}
-		current, err := checkPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input, false, false)
-		if err != nil {
-			return err
-		}
-		if !current {
-			return nil
-		}
-		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
+		if input.ProviderTags != nil {
+			if err := readProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
+				return err
+			}
 			var publication TrackPublication
 			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				return err
@@ -285,21 +271,30 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 				return fmt.Errorf("commit publication prepared candidate: provider refresh changed preserved content: %w", ErrPublicationAdmissionConflict)
 			}
 		}
-		var hold *PublicationSourceHold
-		if input.Audio != nil {
-			hold = new(PublicationSourceHold)
-			holdErr := tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx)
-			if errors.Is(holdErr, sql.ErrNoRows) {
-				return nil
-			}
-			if holdErr != nil {
-				return fmt.Errorf("commit publication prepared candidate: lock source hold: %w", holdErr)
-			}
-			if hold.ApplicationAttempt != guard.ApplicationAttempt || hold.RiverJobID != guard.RiverJobID ||
-				hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio) {
-				return nil
-			}
+		hold, err = readPublicationHandoffHold(ctx, tx, guard)
+		if err != nil {
+			return err
 		}
+		if input.Audio != nil && (!publicationHandoffHoldOwned(hold, guard) || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio)) ||
+			input.Audio == nil && hold != nil {
+			return nil
+		}
+		current, err := readPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
+		if err != nil || !current {
+			return err
+		}
+		delivery = observed
+		return nil
+	})
+	if err != nil || delivery == nil {
+		return false, err
+	}
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		snapshot := publicationHandoffAttempt{TrackPublicationAttempt: delivery.Attempt, Receipt: delivery.attemptRow}
+		if err := updatePublicationHandoffAttempt(ctx, tx, guard, &snapshot, `prepared_candidate=?::jsonb,phase='queued'`, string(encoded)); err != nil {
+			return err
+		}
+		delivery.attemptRow = snapshot.Receipt
 		workspace := PublicationWorkspace{
 			ID:           uuid.MustParse(candidate.DirectoryName),
 			RootPath:     candidate.OutputPath,
@@ -316,60 +311,18 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
 			return errors.New("commit publication prepared candidate: insert River job returned no job")
 		}
-		// The old claim and hold reference the preparation job. Remove them
-		// before changing the operation's river identity, then reinsert the hold
-		// against the installation job after the operation update.
-		deleted, err := tx.NewRaw(`DELETE FROM publication_execution_claim
-			WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND claim_uuid=?`,
-			guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("commit publication prepared candidate: remove preparation claim: %w", err)
-		}
-		if affected, err := deleted.RowsAffected(); err != nil || affected != 1 {
-			return fmt.Errorf("commit publication prepared candidate: remove preparation claim: rows=%d err=%v", affected, err)
-		}
-		if _, err := tx.NewRaw(releasePublicationHoldSQL, guard.OperationID).Exec(ctx); err != nil {
-			return fmt.Errorf("commit publication prepared candidate: release preparation source hold: %w", err)
-		}
-		updated, err := tx.NewRaw(operationWriteSQL(`UPDATE operation
-			SET river_job_id=?, state='queued', stage='queued', updated_at=now()
-			WHERE id=? AND kind='publish_track_v1' AND state='running' AND attempt=? AND river_job_id=?`),
-			inserted.Job.ID, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("commit publication prepared candidate: update operation: %w", err)
-		}
-		if affected, err := updated.RowsAffected(); err != nil || affected != 1 {
-			return fmt.Errorf("commit publication prepared candidate: update operation: rows=%d err=%v", affected, err)
-		}
-		frozen, err := tx.NewRaw(`UPDATE track_publication_attempt
-			SET prepared_candidate=?::jsonb, phase='queued'
-			WHERE operation_id=? AND phase='preparing' AND prepared_candidate IS NULL AND `+publicationAttemptWithoutInstall,
-			string(encoded), guard.OperationID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("commit publication prepared candidate: store prepared candidate: %w", err)
-		}
-		if affected, err := frozen.RowsAffected(); err != nil || affected != 1 {
-			return fmt.Errorf("commit publication prepared candidate: store prepared candidate: rows=%d err=%v", affected, err)
-		}
-		if hold != nil {
-			hold.RiverJobID = inserted.Job.ID
-			if _, err := tx.NewInsert().Model(hold).Exec(ctx); err != nil {
-				return fmt.Errorf("commit publication prepared candidate: transfer source hold identity: %w", err)
-			}
-		}
-		changed = true
-		return nil
+		return finishPublicationPreparationHandoff(ctx, tx, delivery, inserted.Job.ID, hold, "candidate_handed_off")
 	})
-	if err != nil {
-		return false, err
+	if errors.Is(err, errPublicationHandoffSuperseded) || errors.Is(err, errPublicationDeliveryChanged) {
+		return false, nil
 	}
-	return changed, nil
+	return err == nil, err
 }
 
 // CheckFirstPublicationCandidateCurrent verifies that a claimed first-audio
 // delivery may still install. It re-reads the exact selected source, source
 // metadata, cover selection, initial-lyrics authority, and namespace
-// reservation under the same guards used by first-publication admission.
+// reservation in one advisory snapshot. Install admission checks them again.
 func (repository *SetupManagerRepository) CheckFirstPublicationCandidateCurrent(
 	ctx context.Context,
 	guard PublicationDeliveryGuard,
@@ -381,25 +334,20 @@ func (repository *SetupManagerRepository) CheckFirstPublicationCandidateCurrent(
 		return false, err
 	}
 	current := false
-	err := repository.db.RunInTx(ctx, firstCandidateTransactionOptions(guard), func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("check first publication candidate: acquire output admission: %w", err)
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return fmt.Errorf("check first publication candidate: lock source mutations: %w", err)
-		}
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check first publication candidate")
-		if err != nil || !live {
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		delivery, err := readLivePublicationDelivery(ctx, tx, guard, "check first publication candidate", true)
+		if err != nil || delivery == nil {
 			return err
 		}
-		if claim.State != "executing" || attempt.Phase != "preparing" {
+		attempt := &delivery.Attempt
+		if attempt.Phase != "preparing" {
 			return nil
 		}
 		input, err := publicationExecutionInputs(attempt)
 		if err != nil || !publicationFirstAudioCandidateInput(attempt, input) {
 			return nil
 		}
-		current, err = checkFirstPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input, false, false)
+		current, err = readPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
 		return err
 	})
 	return current, err
@@ -410,23 +358,18 @@ func (repository *SetupManagerRepository) CheckFirstPublicationCandidateCurrent(
 // takes the separate receipt settlement route without this freshness check.
 func (repository *SetupManagerRepository) CheckProjectedPublicationCandidateCurrent(ctx context.Context, guard PublicationDeliveryGuard) (bool, error) {
 	current := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
-		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		if err := readProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
 			if errors.Is(err, ErrPublicationAdmissionConflict) {
 				return nil
 			}
 			return err
 		}
-		attempt, _, _, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check projected publication candidate")
-		if err != nil || !live || attempt.PreparedCandidate == nil || attempt.ExecutionStart == nil {
+		delivery, err := readLivePublicationDelivery(ctx, tx, guard, "check projected publication candidate", true)
+		if err != nil || delivery == nil || delivery.Attempt.PreparedCandidate == nil || delivery.Attempt.ExecutionStart == nil {
 			return err
 		}
+		attempt := &delivery.Attempt
 		input := attempt.ExecutionStart.Inputs
 		if input.AudioUpgrade != nil {
 			var format string
@@ -437,7 +380,7 @@ func (repository *SetupManagerRepository) CheckProjectedPublicationCandidateCurr
 				return nil
 			}
 		}
-		current, err = checkPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input, false, false)
+		current, err = readPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
 		return err
 	})
 	return current && err == nil, err
@@ -479,12 +422,20 @@ func validateUpgradeCandidateResult(input PublicationInputs, result PublicationR
 }
 
 func checkPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs, settling, ordered bool) (bool, error) {
+	return checkPreparedPublicationCandidateAuthority(ctx, tx, attempt, guard, input, settling, ordered, true)
+}
+
+func readPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs) (bool, error) {
+	return checkPreparedPublicationCandidateAuthority(ctx, tx, attempt, guard, input, false, false, false)
+}
+
+func checkPreparedPublicationCandidateAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs, settling, ordered, lock bool) (bool, error) {
 	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 		if !publicationPreparedCandidateInput(attempt, input) {
 			return false, nil
 		}
 		var current TrackPublication
-		if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+		if err := publicationCandidateRead(tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID), lock).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}
@@ -494,27 +445,27 @@ func checkPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, 
 			return false, nil
 		}
 		var oldClaim PublicationNamespaceClaim
-		if err := tx.NewSelect().Model(&oldClaim).Where("epoch=? AND relative_path=? AND node_kind='file' AND owner_position_id=?", current.Epoch, current.RelativePath, current.PositionID).For("UPDATE").Scan(ctx); err != nil {
+		if err := publicationCandidateRead(tx.NewSelect().Model(&oldClaim).Where("epoch=? AND relative_path=? AND node_kind='file' AND owner_position_id=?", current.Epoch, current.RelativePath, current.PositionID), lock).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}
 			return false, err
 		}
 		var oldReservation PublicationNamespaceReservation
-		if err := tx.NewSelect().Model(&oldReservation).Where("namespace_claim_id=? AND position_id=? AND generation=?", oldClaim.ID, current.PositionID, current.Generation).For("UPDATE").Scan(ctx); err != nil {
+		if err := publicationCandidateRead(tx.NewSelect().Model(&oldReservation).Where("namespace_claim_id=? AND position_id=? AND generation=?", oldClaim.ID, current.PositionID, current.Generation), lock).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}
 			return false, err
 		}
-		err := validatePublicationRewriteNamespace(ctx, tx, attempt, input.ProviderTags.Refresh.TargetRelativePath)
+		err := checkPublicationRewriteNamespace(ctx, tx, attempt, input.ProviderTags.Refresh.TargetRelativePath, lock)
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
 		return err == nil, err
 	}
 	if input.AudioUpgrade == nil {
-		return checkFirstPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input, settling, ordered)
+		return checkFirstPublicationCandidateAuthority(ctx, tx, attempt, guard, input, settling, ordered, lock)
 	}
 	if !publicationPreparedCandidateInput(attempt, input) {
 		return false, nil
@@ -524,7 +475,7 @@ func checkPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, 
 		return false, err
 	}
 	hold := new(PublicationSourceHold)
-	if err := tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+	if err := publicationCandidateRead(tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID), lock).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -542,14 +493,14 @@ func checkPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, 
 		}
 	}
 	var current TrackPublication
-	if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+	if err := publicationCandidateRead(tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID), lock).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
 	}
 	var authority PositionSourceAuthority
-	if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+	if err := publicationCandidateRead(tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID), lock).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -559,18 +510,16 @@ func checkPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, 
 		return false, nil
 	}
 	var oldClaim PublicationNamespaceClaim
-	if err := tx.NewSelect().Model(&oldClaim).
-		Where("epoch=? AND relative_path=? AND node_kind='file' AND owner_position_id=?", current.Epoch, current.RelativePath, current.PositionID).
-		For("UPDATE").Scan(ctx); err != nil {
+	if err := publicationCandidateRead(tx.NewSelect().Model(&oldClaim).
+		Where("epoch=? AND relative_path=? AND node_kind='file' AND owner_position_id=?", current.Epoch, current.RelativePath, current.PositionID), lock).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
 	}
 	var oldReservation PublicationNamespaceReservation
-	if err := tx.NewSelect().Model(&oldReservation).
-		Where("namespace_claim_id=? AND position_id=? AND generation=?", oldClaim.ID, current.PositionID, current.Generation).
-		For("UPDATE").Scan(ctx); err != nil {
+	if err := publicationCandidateRead(tx.NewSelect().Model(&oldReservation).
+		Where("namespace_claim_id=? AND position_id=? AND generation=?", oldClaim.ID, current.PositionID, current.Generation), lock).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -578,12 +527,19 @@ func checkPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, 
 	}
 	target, err := firstPublicationManifestFileNode(attempt)
 	if err == nil {
-		err = validatePublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath)
+		err = checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath, lock)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+func publicationCandidateRead(query *bun.SelectQuery, lock bool) *bun.SelectQuery {
+	if lock {
+		query.For("UPDATE")
+	}
+	return query
 }
 
 func firstPublicationManifestFileNode(attempt *TrackPublicationAttempt) (*PublicationNamespaceNode, error) {
@@ -612,16 +568,13 @@ func firstPublicationManifestFileNode(attempt *TrackPublicationAttempt) (*Public
 	return file, nil
 }
 
-// checkFirstPublicationCandidateCurrentTx validates one ordinary first-audio
-// attempt. The caller must already hold the output and source compatibility
-// gates before locking the attempt and its exact source/cover authorities.
-func checkFirstPublicationCandidateCurrentTx(
+func checkFirstPublicationCandidateAuthority(
 	ctx context.Context,
 	tx bun.Tx,
 	attempt *TrackPublicationAttempt,
 	guard PublicationDeliveryGuard,
 	input PublicationInputs,
-	settling, ordered bool,
+	settling, ordered, lock bool,
 ) (bool, error) {
 	if !publicationFirstAudioCandidateInput(attempt, input) {
 		return false, nil
@@ -633,7 +586,7 @@ func checkFirstPublicationCandidateCurrentTx(
 			// plan based on values that arrived after the native mutation.
 			return currentFirstHeldAuthority(ctx, tx, attempt, guard, input, true)
 		}
-		current, err := loadCurrentFirstPlan(ctx, tx, attempt, guard)
+		current, err := checkCurrentFirstPlan(ctx, tx, attempt, guard, lock)
 		if errors.Is(err, ErrCurrentFirstPublicationManualTakeover) || errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) {
 			return false, nil
 		}
@@ -658,20 +611,24 @@ func checkFirstPublicationCandidateCurrentTx(
 		if err != nil {
 			return false, fmt.Errorf("check first publication candidate: read cover selection: %w", err)
 		}
-		if err := lockReleaseCoverBaseline(ctx, tx, receipt.ReleaseID); err != nil {
-			return false, err
-		}
-		var settingsLocked bool
-		if err := tx.NewRaw(`SELECT pg_try_advisory_xact_lock_shared(?,?)`, toolsCoordinationNamespace, toolsMoveGateKey).Scan(ctx, &settingsLocked); err != nil {
-			return false, err
-		}
-		if !settingsLocked {
-			return false, ErrPublicationAdmissionConflict
+		formatQuery := `SELECT setting_value FROM app_setting WHERE setting_name='publication_format'`
+		if lock {
+			if err := lockReleaseCoverBaseline(ctx, tx, receipt.ReleaseID); err != nil {
+				return false, err
+			}
+			var settingsLocked bool
+			if err := tx.NewRaw(`SELECT pg_try_advisory_xact_lock_shared(?,?)`, toolsCoordinationNamespace, toolsMoveGateKey).Scan(ctx, &settingsLocked); err != nil {
+				return false, err
+			}
+			if !settingsLocked {
+				return false, ErrPublicationAdmissionConflict
+			}
+			formatQuery += ` FOR SHARE`
 		}
 		// The admitted namespace is frozen authority: a later path-template edit
 		// must not retarget an attempt. Only the audio format participates.
 		var configuredFormat string
-		formatErr := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='publication_format' FOR SHARE`).Scan(ctx, &configuredFormat)
+		formatErr := tx.NewRaw(formatQuery).Scan(ctx, &configuredFormat)
 		if formatErr != nil && !errors.Is(formatErr, sql.ErrNoRows) {
 			return false, fmt.Errorf("check first publication candidate: read publication format: %w", formatErr)
 		}
@@ -680,7 +637,7 @@ func checkFirstPublicationCandidateCurrentTx(
 		}
 	}
 	hold := new(PublicationSourceHold)
-	holdErr := tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx)
+	holdErr := publicationCandidateRead(tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID), lock).Scan(ctx)
 	if errors.Is(holdErr, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -695,7 +652,7 @@ func checkFirstPublicationCandidateCurrentTx(
 		return false, err
 	}
 	if !ordered {
-		coverCurrent, err := lockFirstAudioCoverSelection(ctx, tx, receipt)
+		coverCurrent, err := checkFirstAudioCoverSelection(ctx, tx, receipt, lock)
 		if err != nil {
 			return false, fmt.Errorf("check first publication candidate: validate cover selection: %w", err)
 		}
@@ -703,8 +660,8 @@ func checkFirstPublicationCandidateCurrentTx(
 			return false, nil
 		}
 		if input.InitialLyrics != nil {
-			lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
-				input.InitialLyrics.ExpectedMetadataRevision, input.InitialLyrics.Desired)
+			lyricsCurrent, err := checkPublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
+				input.InitialLyrics.ExpectedMetadataRevision, input.InitialLyrics.Desired, lock)
 			if err != nil {
 				return false, fmt.Errorf("check first publication candidate: validate initial lyrics authority: %w", err)
 			}
@@ -720,7 +677,7 @@ func checkFirstPublicationCandidateCurrentTx(
 		}
 		return false, err
 	}
-	if err := validatePublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath); err != nil {
+	if err := checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath, lock); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -766,9 +723,9 @@ func checkPreparedPublicationSourceTx(ctx context.Context, tx bun.Tx, guard Publ
 	}
 	var err error
 	if receipt != nil {
-		err = validateAndLockReceiptPublicationSource(ctx, tx, guard.ExpectedPositionID, source, *input.Audio, *receipt)
+		err = validateReceiptPublicationSourceFacts(ctx, tx, guard.ExpectedPositionID, source, *input.Audio, *receipt)
 	} else {
-		err = validateAndLockPublicationSource(ctx, tx, guard.ExpectedPositionID, source, *input.Audio)
+		err = validatePublicationSource(ctx, tx, guard.ExpectedPositionID, source, *input.Audio)
 	}
 	if publicationCandidateAuthorityMismatch(err) {
 		return false, nil

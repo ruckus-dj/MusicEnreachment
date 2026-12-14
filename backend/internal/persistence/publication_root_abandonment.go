@@ -424,94 +424,29 @@ func (repository *SetupManagerRepository) MarkPublicationDeliveryReturned(ctx co
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
 		return err
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("return publication delivery: lock output admission: %w", err)
-		}
-		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
-			return fmt.Errorf("return publication delivery: lock epoch: %w", err)
-		}
-		// Find the position without locking the attempt first, preserving the
-		// publication order: epoch, position, attempt, operation, job, claim.
-		var positionID uuid.UUID
-		if err := tx.NewRaw(`SELECT position_id FROM track_publication_attempt WHERE operation_id=?`, guard.OperationID).Scan(ctx, &positionID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil // A successful commit has already retired the attempt/claim.
-			}
-			return fmt.Errorf("return publication delivery: read attempt position: %w", err)
-		}
-		if positionID != guard.ExpectedPositionID {
-			return nil
-		}
-		var lockedPosition uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? FOR UPDATE`, positionID).Scan(ctx, &lockedPosition); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("return publication delivery: lock position: %w", err)
-		}
-		var attempt TrackPublicationAttempt
-		if err := tx.NewSelect().Model(&attempt).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("return publication delivery: lock attempt: %w", err)
-		}
-		var op Operation
-		if err := tx.NewSelect().Model(&op).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("return publication delivery: lock operation: %w", err)
-		}
-		if op.Kind != "publish_track_v1" || op.Attempt != guard.ApplicationAttempt || op.RiverJobID == nil || *op.RiverJobID != guard.RiverJobID ||
-			attempt.Epoch != guard.Epoch || attempt.PositionID != guard.ExpectedPositionID || attempt.CandidateGeneration != guard.CandidateGeneration {
-			return nil
-		}
-		var nativeInstallPending bool
-		if err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM publication_prepared_install_permit WHERE operation_id=?
-			UNION ALL SELECT 1 FROM publication_ordinary_install_permit WHERE operation_id=?
-		)`, guard.OperationID, guard.OperationID).Scan(ctx, &nativeInstallPending); err != nil {
-			return fmt.Errorf("return publication delivery: read pending native install: %w", err)
-		}
-		if nativeInstallPending {
-			// Returning the callback does not prove that the file stayed private.
-			return nil
-		}
-		// Lock the job when it still exists, but do not require it to be running,
-		// current, or even retained: the stored execution claim is the returned
-		// delivery's fence after the worker has quiesced.
-		var lockedJobID int64
-		if err := tx.NewRaw(`SELECT id FROM river_job WHERE id=? FOR UPDATE`, guard.RiverJobID).Scan(ctx, &lockedJobID); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("return publication delivery: lock River job: %w", err)
-		}
-		var claim PublicationExecutionClaim
-		if err := tx.NewSelect().Model(&claim).Where("operation_id=? AND application_attempt=?", guard.OperationID, guard.ApplicationAttempt).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil // Commit or a successor delivery removed/replaced this claim.
-			}
-			return fmt.Errorf("return publication delivery: lock execution claim: %w", err)
-		}
-		if !publicationClaimMatches(claim, guard) {
-			return nil // Never return a successor's claim.
-		}
-		if claim.State == "quiescent" {
-			return nil
-		}
-		if claim.State != "executing" {
-			return nil
-		}
-		if _, err := tx.NewRaw(`UPDATE publication_execution_claim SET state='quiescent'
-			WHERE operation_id=? AND application_attempt=? AND state='executing'
-			AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=?
-			AND delivery_token=? AND epoch=?`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID,
-			guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch).Exec(ctx); err != nil {
-			return fmt.Errorf("return publication delivery: record quiescence: %w", err)
-		}
-		return nil
-	})
+	// The callback can outlive River retention. Only the exact writer has
+	// stopped: this says nothing about rename. An outstanding install permit
+	// still owns the workspace and requires inspection, not a private retry.
+	result, err := repository.db.ExecContext(ctx, `UPDATE publication_execution_claim c SET state='quiescent'
+		FROM track_publication_attempt a JOIN operation o ON o.id=a.operation_id
+		WHERE c.operation_id=? AND c.application_attempt=? AND c.state='executing'
+		AND c.river_job_id=? AND c.river_attempt=? AND c.river_attempted_at IS NOT DISTINCT FROM ?
+		AND c.claim_uuid=? AND c.boot_uuid=? AND c.delivery_token=? AND c.epoch=?
+		AND o.id=c.operation_id AND o.kind='publish_track_v1' AND o.attempt=c.application_attempt
+		AND o.river_job_id=c.river_job_id AND a.epoch=c.epoch AND a.position_id=? AND a.candidate_generation=?`,
+		guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.RiverAttemptedAt,
+		guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch, guard.ExpectedPositionID, guard.CandidateGeneration)
+	if err != nil {
+		return fmt.Errorf("return publication delivery: record quiescence: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("return publication delivery: check quiescence: %w", err)
+	}
+	if n > 1 {
+		return fmt.Errorf("return publication delivery: changed %d claims", n)
+	}
+	return nil // Zero is a stale or already returned callback.
 }
 
 // CheckPublicationTargetReplacement permits replacement unless the exact

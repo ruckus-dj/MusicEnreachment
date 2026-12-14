@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -38,6 +39,7 @@ type t11FirstPublication struct {
 	manager      *persistence.SetupManagerRepository
 	registry     *settings.Registry
 	publications *LibraryPublications
+	deliveries   *sync.Map // fixture pickup stamps keyed by job and attempt
 
 	releaseID, positionID, trackID, artistID, variantID, epoch uuid.UUID
 	output, sourceFile, target                                 string
@@ -115,7 +117,8 @@ func runT11FirstPublication(t *testing.T, run func(*t11FirstPublication), templa
 		}
 		fixture = &t11FirstPublication{
 			t: t, ctx: ctx, db: db, manager: manager, registry: registry, publications: publications,
-			releaseID: releaseID, positionID: positionID, trackID: trackID, artistID: artistID, variantID: variantID, epoch: epoch,
+			deliveries: &sync.Map{},
+			releaseID:  releaseID, positionID: positionID, trackID: trackID, artistID: artistID, variantID: variantID, epoch: epoch,
 			output: output, operationID: operationID,
 		}
 		fixture.prepareAssets(t)
@@ -178,12 +181,13 @@ func (fixture *t11FirstPublication) prepareAssets(t *testing.T) {
 	}
 	switch {
 	case kind == (publication.AssetsArgs{}).Kind():
-		fixture.startRiverJob(t, *operation.RiverJobID, 1, queue)
+		stamp := fixture.startStampedRiverJob(t, *operation.RiverJobID, 1, queue)
 		preparer := NewPublicationAssetPreparer(
 			fixture.manager, libraryPublicationTestInserter{},
 			NewPublicationLyricsResolver(fixture.registry, nil), fixture.registry, tools.Platform{}, nil,
 		)
-		if err := preparer.PreparePublicationAssets(fixture.ctx, operationID, *operation.RiverJobID, 1); err != nil {
+		if err := preparer.PreparePublicationAssets(deliverydiagnostic.WithExecutionStamp(fixture.ctx, stamp),
+			operationID, *operation.RiverJobID, 1); err != nil {
 			t.Fatalf("prepare fixture publication assets: %v", err)
 		}
 		if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, *operation.RiverJobID); err != nil {
@@ -243,7 +247,8 @@ func (fixture *t11FirstPublication) addSecond(t *testing.T, title, template stri
 	}
 	second := &t11FirstPublication{
 		t: fixture.t, ctx: fixture.ctx, db: fixture.db, manager: fixture.manager, registry: fixture.registry, publications: fixture.publications,
-		releaseID: fixture.releaseID, positionID: positionID, trackID: trackID, artistID: fixture.artistID, variantID: fixture.variantID,
+		deliveries: fixture.deliveries,
+		releaseID:  fixture.releaseID, positionID: positionID, trackID: trackID, artistID: fixture.artistID, variantID: fixture.variantID,
 		epoch: fixture.epoch, output: fixture.output, operationID: operationID,
 	}
 	second.prepareAssets(t)
@@ -251,15 +256,20 @@ func (fixture *t11FirstPublication) addSecond(t *testing.T, title, template stri
 	return second
 }
 
+func (fixture *t11FirstPublication) startStampedRiverJob(t *testing.T, jobID int64, attempt int, queue string) deliverydiagnostic.ExecutionStamp {
+	t.Helper()
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: attempt}
+	if err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=?,attempted_at=now() WHERE id=? AND queue=? RETURNING attempted_at`,
+		attempt, jobID, queue).Scan(fixture.ctx, &stamp.AttemptedAt); err != nil {
+		t.Fatalf("start fixture River job %d in queue %q: %v", jobID, queue, err)
+	}
+	fixture.deliveries.Store(publicationTestDeliveryKey{jobID, attempt}, stamp)
+	return stamp
+}
+
 func (fixture *t11FirstPublication) startRiverJob(t *testing.T, jobID int64, attempt int, queue string) {
 	t.Helper()
-	result, err := fixture.db.ExecContext(fixture.ctx, `UPDATE river_job SET state='running',attempt=?,attempted_at=now() WHERE id=? AND queue=?`, attempt, jobID, queue)
-	if err != nil {
-		t.Fatalf("start fixture River job %d: %v", jobID, err)
-	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		t.Fatalf("start fixture River job %d rows=%d queue=%q err=%v", jobID, affected, queue, err)
-	}
+	fixture.startStampedRiverJob(t, jobID, attempt, queue)
 }
 
 func (fixture *t11FirstPublication) startPreparation(t *testing.T) {
@@ -302,12 +312,42 @@ func (fixture *t11FirstPublication) stagingDirectory(t *testing.T, attempt *pers
 	return filepath.Join(fixture.output, publicationStagingTechnicalDir, publicationStagingDir, attempt.PreparedCandidate.DirectoryName)
 }
 
-func (fixture *t11FirstPublication) newExecutor(coordinator *publication.Coordinator, runner PublicationCommandRunner, boot uuid.UUID) *PublicationExecutor {
-	return NewPublicationExecutor(
+type publicationTestDeliveryKey struct {
+	jobID   int64
+	attempt int
+}
+
+type stampedPublicationTestExecutor struct {
+	*PublicationExecutor
+	deliveries *sync.Map
+}
+
+func (executor *stampedPublicationTestExecutor) deliveryContext(ctx context.Context, jobID int64, attempt int) context.Context {
+	// Explicit stamps let tests simulate a stale worker. Otherwise use the
+	// stamp captured when the fixture picked up this delivery, never the DB row.
+	if _, explicit := deliverydiagnostic.ExecutionStampFromContext(ctx); !explicit {
+		if stamp, ok := executor.deliveries.Load(publicationTestDeliveryKey{jobID, attempt}); ok {
+			return deliverydiagnostic.WithExecutionStamp(ctx, stamp.(deliverydiagnostic.ExecutionStamp))
+		}
+	}
+	return ctx
+}
+
+func (executor *stampedPublicationTestExecutor) ExecutePublicationDelivery(ctx context.Context, operationID uuid.UUID, jobID int64, attempt int) error {
+	return executor.PublicationExecutor.ExecutePublicationDelivery(executor.deliveryContext(ctx, jobID, attempt), operationID, jobID, attempt)
+}
+
+func (executor *stampedPublicationTestExecutor) ExecutePublicationPreparationDelivery(ctx context.Context, operationID uuid.UUID, jobID int64, attempt int) error {
+	return executor.PublicationExecutor.ExecutePublicationPreparationDelivery(executor.deliveryContext(ctx, jobID, attempt), operationID, jobID, attempt)
+}
+
+func (fixture *t11FirstPublication) newExecutor(coordinator *publication.Coordinator, runner PublicationCommandRunner, boot uuid.UUID) *stampedPublicationTestExecutor {
+	executor := NewPublicationExecutor(
 		fixture.manager, fixture.registry,
 		tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH},
 		coordinator, boot, runner,
 	).WithPreparedCandidateInserter(libraryPublicationTestInserter{})
+	return &stampedPublicationTestExecutor{PublicationExecutor: executor, deliveries: fixture.deliveries}
 }
 
 func (fixture *t11FirstPublication) assertNoCurrent(t *testing.T) {
@@ -1097,6 +1137,18 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 	}
 }
 
+// Delay only the callback, not the native work. Losing River must not prove
+// quiescence. Delivering this exact callback must not remove the permit.
+type delayedPublicationReturn struct {
+	*persistence.SetupManagerRepository
+	guard persistence.PublicationDeliveryGuard
+}
+
+func (r *delayedPublicationReturn) MarkPublicationDeliveryReturned(_ context.Context, guard persistence.PublicationDeliveryGuard) error {
+	r.guard = guard
+	return nil
+}
+
 func TestRetryFirstPublicationRestoresMissingInstallerAfterRename(t *testing.T) {
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
@@ -1115,7 +1167,10 @@ func TestRetryFirstPublicationRestoresMissingInstallerAfterRename(t *testing.T) 
 		`); err != nil {
 			t.Fatal(err)
 		}
-		installErr := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, oldJob, 1)
+		delayed := &delayedPublicationReturn{SetupManagerRepository: fixture.manager}
+		installer := *executor.PublicationExecutor
+		installer.repository = delayed
+		installErr := installer.ExecutePublicationDelivery(executor.deliveryContext(fixture.ctx, oldJob, 1), fixture.operationID, oldJob, 1)
 		if installErr == nil || !strings.Contains(installErr.Error(), "injected lost installer settlement failure") {
 			t.Fatalf("interrupted install = %v, want an admitted rename followed by failed settlement", installErr)
 		}
@@ -1146,10 +1201,7 @@ func TestRetryFirstPublicationRestoresMissingInstallerAfterRename(t *testing.T) 
 			!errors.Is(err, persistence.ErrPreparedPublicationInstallPending) {
 			t.Fatalf("missing installer is not writer quiescence: %+v, %v", retried, err)
 		}
-		// In this fixture the interrupted installer has exited. Supply the
-		// independent quiescence proof rather than inferring it from River.
-		if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE publication_execution_claim SET state='quiescent'
-			WHERE operation_id=? AND river_job_id=?`, fixture.operationID, oldJob); err != nil {
+		if err := fixture.manager.MarkPublicationDeliveryReturned(fixture.ctx, delayed.guard); err != nil {
 			t.Fatal(err)
 		}
 		retried, err := fixture.manager.RetryPublicationOperationAndEnqueue(fixture.ctx, fixture.operationID, client)
@@ -1200,8 +1252,8 @@ func TestPublicationPreparationCancelLeavesLeaseFencedOrphanPostgreSQL(t *testin
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}, started: make(chan struct{}, 1)}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
-		fixture.startPreparation(t)
-		ctx, cancel := context.WithCancel(fixture.ctx)
+		stamp := fixture.startStampedRiverJob(t, fixture.riverJobID, 1, publication.PreparationQueue)
+		ctx, cancel := context.WithCancel(deliverydiagnostic.WithExecutionStamp(fixture.ctx, stamp))
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {

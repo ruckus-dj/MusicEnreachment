@@ -95,7 +95,7 @@ func (transition *matchingRecheckTransition) validateDestinationSlots(ctx contex
 	for _, row := range rows {
 		slot := transition.destinations[row.ID]
 		if row.ReleaseID != transition.releaseID || row.Medium != slot.Medium || row.Position != slot.Position {
-			return fmt.Errorf("apply Local recheck: destination slot moved before position lock: %w", ErrPublicationAdmissionConflict)
+			return fmt.Errorf("apply Local recheck: destination slot changed: %w", ErrPublicationAdmissionConflict)
 		}
 	}
 	return nil

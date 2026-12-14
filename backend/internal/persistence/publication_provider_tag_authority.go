@@ -13,13 +13,13 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func validatePublicationProviderTagAuthorityTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, input PublicationInputs) error {
+func checkPublicationProviderTagAuthority(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, input PublicationInputs, lock bool) error {
 	if !validProviderTagRewrite(input) {
 		return fmt.Errorf("validate provider-tag authority: invalid frozen contract: %w", ErrPublicationAdmissionConflict)
 	}
 	provider := input.ProviderTags
 	var snapshot *PublicationProviderTagContext
-	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, positionID, provider.Endpoint, provider.ConfigurationIdentity, true, &snapshot); err != nil {
+	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, positionID, provider.Endpoint, provider.ConfigurationIdentity, lock, &snapshot); err != nil {
 		return fmt.Errorf("validate provider-tag authority: read accepted context: %w", err)
 	}
 	protection, err := BuildPublicationProviderTagProtection(snapshot)
@@ -97,6 +97,14 @@ func lockProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard Publ
 }
 
 func lockProviderTagDeliveryAuthorityForLoad(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, allowRetainedCandidateLoad bool) error {
+	return checkProviderTagDeliveryAuthority(ctx, tx, guard, allowRetainedCandidateLoad, true)
+}
+
+func readProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard) error {
+	return checkProviderTagDeliveryAuthority(ctx, tx, guard, false, false)
+}
+
+func checkProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, allowRetainedCandidateLoad, lock bool) error {
 	var selector struct {
 		Effective          string     `bun:"effective"`
 		MarkedAdmission    *string    `bun:"marked_admission"`
@@ -161,5 +169,5 @@ func lockProviderTagDeliveryAuthorityForLoad(ctx context.Context, tx bun.Tx, gua
 		// proves settlement of the exact native rename already performed.
 		return nil
 	}
-	return validatePublicationProviderTagAuthorityTx(ctx, tx, selector.ReleaseID, guard.ExpectedPositionID, input)
+	return checkPublicationProviderTagAuthority(ctx, tx, selector.ReleaseID, guard.ExpectedPositionID, input, lock)
 }

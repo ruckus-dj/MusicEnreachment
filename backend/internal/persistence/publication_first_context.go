@@ -128,7 +128,7 @@ func (repository *SetupManagerRepository) ReadLibraryFirstPublicationContext(ctx
 // readLibraryFirstPublicationContextTx reads the same factual inputs as the
 // public snapshot reader, but allows admission to consume them in its existing
 // transaction rather than opening a nested transaction.
-func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID, out **LibraryFirstPublicationContext, locked ...bool) error {
+func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID, out **LibraryFirstPublicationContext) error {
 	var library *LibraryPublicationContext
 	if err := readLibraryPublicationContextTx(ctx, tx, releaseID, positionID, &library); err != nil {
 		return err
@@ -307,7 +307,7 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	}
 	applyFirstPublicationProviderFacts(result)
 	applyFirstPublicationPathTokens(result)
-	if err := resolveFirstPublicationGenres(ctx, txValue, result, releaseID, positionID, len(locked) != 0 && locked[0]); err != nil {
+	if err := resolveFirstPublicationGenres(ctx, txValue, result, releaseID, positionID); err != nil {
 		return err
 	}
 	if err := readFirstPublicationSources(ctx, tx, position.TrackID, &result.Sources, &result.SourceAssociations, &result.DefaultSourceBlockers, &result.UnusableAutomaticSourceWorkIDs); err != nil {
@@ -318,9 +318,6 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 }
 
 func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID, result *LibraryFirstPublicationContext) error {
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-		return fmt.Errorf("lock MusicBrainz configuration for publication release: %w", err)
-	}
 	facts := newFirstPublicationProviderFacts()
 	accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
 	if err != nil {
@@ -517,12 +514,12 @@ func resolveFirstPublicationOptionalFields(result *LibraryFirstPublicationContex
 	return nil
 }
 
-func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *LibraryFirstPublicationContext, releaseID, positionID uuid.UUID, locked bool) error {
+func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *LibraryFirstPublicationContext, releaseID, positionID uuid.UUID) error {
 	found, err := resolveFirstPublicationLocalGenres(result, librarymetadata.ScopePosition, librarymetadata.ScopeTrack, librarymetadata.ScopeRecording)
 	if err != nil || found {
 		return err
 	}
-	localProvider, err := readFirstPublicationLocalProviderGenres(ctx, tx, releaseID, positionID, locked)
+	localProvider, err := readFirstPublicationLocalProviderGenres(ctx, tx, releaseID, positionID)
 	if err != nil {
 		return fmt.Errorf("read first publication Local provider genres: %w", err)
 	}
@@ -560,7 +557,7 @@ func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *Libra
 		}
 		return setFirstPublicationGenres(result, genres, librarymetadata.ScopeArtist, field, explicitEmpty)
 	}
-	provider, err := readFirstPublicationProviderGenres(ctx, tx, releaseID, positionID, locked)
+	provider, err := readFirstPublicationProviderGenres(ctx, tx, releaseID, positionID)
 	if err != nil {
 		return fmt.Errorf("read first publication provider genres: %w", err)
 	}
@@ -620,7 +617,7 @@ func firstPublicationGenreArtistDigest(artists []FirstPublicationGenreArtist) (s
 	return hex.EncodeToString(digest[:]), nil
 }
 
-func readFirstPublicationLocalProviderGenres(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, locked bool) (*firstPublicationLinkedProviderGenres, error) {
+func readFirstPublicationLocalProviderGenres(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID) (*firstPublicationLinkedProviderGenres, error) {
 	var release struct {
 		ID       uuid.UUID       `bun:"id,type:uuid"`
 		Metadata json.RawMessage `bun:"metadata,type:jsonb"`
@@ -654,15 +651,12 @@ func readFirstPublicationLocalProviderGenres(ctx context.Context, tx bun.Tx, rel
 		JOIN release_track local_track ON local_track.track_id=track_binding.local_track_id AND local_track.id=? AND local_track.release_id=?
 		JOIN provider_recording recording ON recording.id=provider_track.recording_id
 		WHERE track_binding.provider_id=? AND track_binding.local_track_id=local_track.track_id`
-	if locked {
-		query += ` FOR SHARE OF provider_track, recording NOWAIT`
-	}
 	err = tx.NewRaw(query, release.ID, positionID, releaseID, localProviderID).Scan(ctx, &recording)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("read linked Local recording: %w", err)
 	}
 	if err == nil {
-		result.Recording, result.Artists, err = readFirstPublicationLinkedProviderRecordingGenres(ctx, tx, recording, locked)
+		result.Recording, result.Artists, err = readFirstPublicationLinkedProviderRecordingGenres(ctx, tx, recording)
 		if err != nil {
 			return nil, err
 		}
@@ -699,7 +693,7 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 	ProviderID  uuid.UUID       `bun:"provider_id,type:uuid"`
 	ProviderKey string          `bun:"provider_key"`
 	Metadata    json.RawMessage `bun:"metadata,type:jsonb"`
-}, locked bool) ([]librarymetadata.GenreReference, []firstPublicationLinkedProviderArtist, error) {
+}) ([]librarymetadata.GenreReference, []firstPublicationLinkedProviderArtist, error) {
 	var providerCode string
 	if err := tx.NewRaw(`SELECT code FROM provider WHERE id=?`, recording.ProviderID).Scan(ctx, &providerCode); err != nil {
 		return nil, nil, fmt.Errorf("read linked recording provider: %w", err)
@@ -707,20 +701,6 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 	var credits []uuid.UUID
 	var genres []librarymetadata.GenreReference
 	var err error
-	var projection musicBrainzGraphCapture
-	observe := func(kind, key string) error {
-		if !locked {
-			return nil
-		}
-		if projection.sourceID == uuid.Nil {
-			source, found, err := catalogMusicBrainzSource(ctx, tx)
-			if err != nil || !found {
-				return err
-			}
-			projection.sourceID = source.ID
-		}
-		return projection.observe(ctx, tx, kind, key)
-	}
 	switch providerCode {
 	case "local":
 		genres, err = firstPublicationProviderMetadataGenres(recording.Metadata)
@@ -739,9 +719,6 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 			credits = append(credits, credit.ArtistID)
 		}
 	case "musicbrainz":
-		if err := observe("recording", recording.ProviderKey); err != nil {
-			return nil, nil, err
-		}
 		fields, evidence, found, err := firstPublicationAcceptedMBEntity(ctx, tx, recording.ProviderID, recording.ProviderKey, "recording")
 		if err != nil {
 			return nil, nil, err
@@ -775,17 +752,8 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 			Metadata    json.RawMessage `bun:"metadata,type:jsonb"`
 		}
 		query := `SELECT id,provider_id,provider_key,metadata FROM provider_artist WHERE id=?`
-		if locked {
-			query += ` FOR UPDATE NOWAIT`
-		}
 		if err := tx.NewRaw(query, artistID).Scan(ctx, &artist); err != nil {
 			return nil, nil, fmt.Errorf("read linked recording artist: %w", err)
-		}
-		if locked {
-			if _, err := tx.ExecContext(ctx, `SELECT local_artist_id FROM provider_local_artist
-				WHERE provider_id=? AND provider_artist_id=? FOR SHARE NOWAIT`, artist.ProviderID, artist.ID); err != nil {
-				return nil, nil, err
-			}
 		}
 		var artistGenres []librarymetadata.GenreReference
 		var artistProviderCode string
@@ -796,9 +764,6 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 		case "local":
 			artistGenres, err = firstPublicationProviderMetadataGenres(artist.Metadata)
 		case "musicbrainz":
-			if err := observe("artist", artist.ProviderKey); err != nil {
-				return nil, nil, err
-			}
 			fields, evidence, found, readErr := firstPublicationAcceptedMBEntity(ctx, tx, artist.ProviderID, artist.ProviderKey, "artist")
 			if readErr != nil {
 				return nil, nil, readErr
@@ -819,15 +784,12 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 		}
 		artists = append(artists, linkedArtist)
 	}
-	return genres, artists, validatePublicationProjection(ctx, tx, &projection)
+	return genres, artists, nil
 }
 
 func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerID uuid.UUID, providerKey, kind string) (map[string]json.RawMessage, map[string]ProviderFieldEvidence, bool, error) {
 	if providerKey == "" {
 		return nil, nil, false, nil
-	}
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-		return nil, nil, false, fmt.Errorf("lock MusicBrainz configuration for linked genres: %w", err)
 	}
 	txValue, ok := tx.(bun.Tx)
 	if !ok {
@@ -1097,12 +1059,9 @@ func setFirstPublicationGenres(result *LibraryFirstPublicationContext, genres []
 	return nil
 }
 
-func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID, locked ...bool) (*PublicationProviderTagContext, error) {
+func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID) (*PublicationProviderTagContext, error) {
 	if releaseID == uuid.Nil || positionID == uuid.Nil {
 		return nil, nil
-	}
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-		return nil, fmt.Errorf("lock MusicBrainz configuration for publication genres: %w", err)
 	}
 	txValue, ok := tx.(bun.Tx)
 	if !ok {
@@ -1116,7 +1075,7 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 		return nil, nil
 	}
 	var result *PublicationProviderTagContext
-	if err := readPublicationProviderTagContextForPositionTx(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, len(locked) != 0 && locked[0], &result); err != nil {
+	if err := readPublicationProviderTagContextForPositionTx(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, false, &result); err != nil {
 		if (errors.Is(err, ErrPublicationAdmissionConflict) && !errors.Is(err, errPublicationProjectionChanged)) || errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}

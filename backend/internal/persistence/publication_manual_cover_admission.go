@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -67,14 +65,17 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 		if err := repository.lockReleaseCoverAdmission(ctx, tx, epoch, tools); err != nil {
 			return err
 		}
-		positions, err := lockReleaseCoverPublicationPositions(ctx, tx, releaseID)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT release_id FROM release_publication_cover WHERE release_id=? FOR UPDATE`, releaseID); err != nil {
-			return err
-		}
 		cover, err := readReleaseCover(ctx, tx, releaseID)
+		if errors.Is(err, sql.ErrNoRows) {
+			var exists bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM local_release WHERE id=?)`, releaseID).Scan(ctx, &exists); err != nil {
+				return err
+			}
+			if !exists {
+				return ErrLibraryReleaseNotFound
+			}
+			return ErrReleaseCoverConflict
+		}
 		if err != nil {
 			return err
 		}
@@ -86,6 +87,9 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 				return ErrReleaseCoverConflict
 			}
 		} else {
+			// Promote before reading CURRENT. The cover write orders this batch
+			// with first installers that still need to validate the previous
+			// cover. One that settles first is visible in the batch.
 			if err := applyPendingReleaseCoverTx(ctx, tx, cover, generation); err != nil {
 				return err
 			}
@@ -96,17 +100,24 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 			if err := coverWaker.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID}); err != nil {
 				return err
 			}
-			cover, err = readReleaseCover(ctx, tx, releaseID)
+			cover.Revision++
+		}
+		var positions []TrackPublication
+		if err := tx.NewRaw(`SELECT p.* FROM track_publication p JOIN release_track t ON t.id=p.position_id
+			WHERE t.release_id=? ORDER BY p.position_id`, releaseID).Scan(ctx, &positions); err != nil {
+			return fmt.Errorf("read published release positions: %w", err)
+		}
+		summary := EffectiveReleaseCoverSummary{Revision: cover.Revision, Mode: cover.Mode, State: "value", Generation: &generation}
+		var receipt PublicationAttemptCoverInput
+		if len(positions) != 0 {
+			receipt, err = readEffectiveReleaseCoverInput(ctx, tx, releaseID, summary)
 			if err != nil {
 				return err
 			}
 		}
 		result.Revision, result.SelectedGeneration = cover.Revision, generation
-		for _, positionID := range positions {
-			var current TrackPublication
-			if err := tx.NewSelect().Model(&current).Where("position_id=?", positionID).For("UPDATE").Scan(ctx); err != nil {
-				return err
-			}
+		for _, current := range positions {
+			positionID := current.PositionID
 			if current.Epoch != epoch {
 				return ErrPublicationAdmissionConflict
 			}
@@ -144,15 +155,38 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 			if _, err := repository.admitPublicationTx(ctx, tx, request, input, operationID, client); err != nil {
 				return err
 			}
-			receipt, err := readEffectiveReleaseCoverInput(ctx, tx, releaseID, EffectiveReleaseCoverSummary{Revision: cover.Revision, Mode: cover.Mode, State: "value", Generation: cover.SelectedGeneration})
-			if err != nil {
-				return err
-			}
 			receipt.OperationID, receipt.PositionID = operationID, positionID
 			if err := insertPublicationAttemptCoverInput(ctx, tx, receipt); err != nil {
 				return err
 			}
 			result.Operations = append(result.Operations, ReleaseCoverPositionOperation{PositionID: positionID, OperationID: operationID, CandidateGeneration: candidate})
+		}
+		// An already-authorized installer may finish recording CURRENT while
+		// we enqueue the batch. Do not commit a partial rewrite of the release.
+		var published []uuid.UUID
+		if err := tx.NewRaw(`SELECT p.position_id FROM track_publication p JOIN release_track t ON t.id=p.position_id
+			WHERE t.release_id=? ORDER BY p.position_id`, releaseID).Scan(ctx, &published); err != nil {
+			return fmt.Errorf("recheck published release positions: %w", err)
+		}
+		if len(published) != len(positions) {
+			return fmt.Errorf("published release position set changed: %w", ErrPublicationAdmissionConflict)
+		}
+		for i, position := range published {
+			if position != positions[i].PositionID {
+				return fmt.Errorf("published release position set changed: %w", ErrPublicationAdmissionConflict)
+			}
+		}
+		if retry {
+			// Retry does not write cover authority. Reject a change that
+			// committed while the batch was assembled, without a read lock.
+			actual, err := readEffectiveReleaseCoverSummary(ctx, tx, releaseID)
+			if err != nil {
+				return err
+			}
+			if actual.Revision != summary.Revision || actual.Mode != summary.Mode ||
+				actual.State != summary.State || !sameOptionalUUID(actual.Generation, summary.Generation) {
+				return ErrReleaseCoverConflict
+			}
 		}
 		return nil
 	})
@@ -163,9 +197,8 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 }
 
 func (repository *SetupManagerRepository) lockReleaseCoverAdmission(ctx context.Context, tx bun.Tx, epoch uuid.UUID, tools []SourceAnalysisToolSelection) error {
-	// Match admission's output -> source -> tools -> provider configuration
-	// -> installation -> epoch order. The per-position admissions reacquire
-	// these same transaction locks while holding the release and its positions.
+	// Acquire the shared lifecycle gates before writing cover authority. Each
+	// position admission owns only its own slot and pins the installation.
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return err
 	}
@@ -185,14 +218,6 @@ func (repository *SetupManagerRepository) lockReleaseCoverAdmission(ctx context.
 	if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
 		return err
 	}
-	if repository.publicationScorer != nil {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return err
-		}
-	}
-	if err := lockCompatibleInstallations(ctx, tx, []uuid.UUID{tools[0].InstallationID}); err != nil {
-		return err
-	}
 	var installation ToolInstallation
 	if err := tx.NewSelect().Model(&installation).Where("id=?", tools[0].InstallationID).Scan(ctx); err != nil {
 		return err
@@ -201,48 +226,11 @@ func (repository *SetupManagerRepository) lockReleaseCoverAdmission(ctx context.
 		return err
 	}
 	var actual uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &actual); err != nil {
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &actual); err != nil {
 		return err
 	}
 	if actual != epoch {
 		return ErrPublicationAdmissionConflict
 	}
 	return nil
-}
-
-func lockReleaseCoverPublicationPositions(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) ([]uuid.UUID, error) {
-	// Installers lock position before reading or materializing cover. Include
-	// unpublished positions here so a concurrent first install either enters
-	// the batch, or runs after it and observes the new cover authority.
-	var locked []uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR UPDATE`, releaseID).Scan(ctx, &locked); err != nil {
-		return nil, fmt.Errorf("lock release positions: %w", err)
-	}
-	// The FK parent closes insertion into the set. Do not wait on a catalog
-	// editor that may already own the release and be waiting for a position.
-	var release uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE NOWAIT`, releaseID).Scan(ctx, &release); err != nil {
-		var pgErr *pgconn.PgError
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			return nil, ErrLibraryReleaseNotFound
-		case errors.As(err, &pgErr) && pgErr.Code == "55P03":
-			return nil, fmt.Errorf("lock release position set: %w", ErrPublicationAdmissionConflict)
-		default:
-			return nil, fmt.Errorf("lock release position set: %w", err)
-		}
-	}
-	var current []uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? ORDER BY id`, releaseID).Scan(ctx, &current); err != nil {
-		return nil, fmt.Errorf("validate release position set: %w", err)
-	}
-	if !slices.Equal(locked, current) {
-		return nil, fmt.Errorf("release position set changed: %w", ErrPublicationAdmissionConflict)
-	}
-	var published []uuid.UUID
-	if err := tx.NewRaw(`SELECT p.position_id FROM track_publication p JOIN release_track t ON t.id=p.position_id
-		WHERE t.release_id=? ORDER BY p.position_id FOR UPDATE OF p`, releaseID).Scan(ctx, &published); err != nil {
-		return nil, fmt.Errorf("lock release publications: %w", err)
-	}
-	return published, nil
 }

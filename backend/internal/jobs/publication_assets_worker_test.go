@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -59,6 +60,26 @@ func TestPublicationAssetWorkerCancelsAConflictedDelivery(t *testing.T) {
 	var cancel *river.JobCancelError
 	if err := worker.Work(t.Context(), publicationAssetTestJob()); !errors.As(err, &cancel) {
 		t.Fatalf("conflicted delivery error = %v; want cancellation for terminal recovery", err)
+	}
+}
+
+func TestPublicationAssetWorkerPassesExactExecutionStamp(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 12, 14, 10, 0, 0, 123000, time.UTC)
+	job := publicationAssetTestJob()
+	job.State = rivertype.JobStateRunning
+	job.AttemptedAt = &start
+	called := false
+	worker := NewPublicationAssetWorker(assetPrepareFunc(func(ctx context.Context, _ uuid.UUID, jobID int64, attempt int) error {
+		called = true
+		stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+		if !ok || stamp.JobID != jobID || stamp.Attempt != attempt || !stamp.AttemptedAt.Equal(start) {
+			t.Errorf("asset execution stamp = %+v, found = %t", stamp, ok)
+		}
+		return nil
+	}), nil)
+	if err := worker.Work(t.Context(), job); err != nil || !called {
+		t.Fatalf("run asset worker: called = %t, err = %v", called, err)
 	}
 }
 

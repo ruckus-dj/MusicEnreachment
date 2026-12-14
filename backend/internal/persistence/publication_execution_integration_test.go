@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -105,17 +106,27 @@ func TestPublicationDeliveryLifecyclePostgreSQL(t *testing.T) {
 		run  func(*testing.T, *bun.DB)
 	}{
 		{"claim and replay", runPublicationDeliveryClaimAcquiresAndPersistsTransition},
-		{"claim shares namespace epoch", runPublicationDeliveryClaimSharesNamespaceEpoch},
-		{"stale fences and replacement", runPublicationDeliveryClaimBlocksStaleFencesButReplacesSameAttemptIdentity},
+		{"claim does not wait for namespace or position", runPublicationDeliveryClaimDoesNotWaitForNamespaceOrPosition},
+		{"stale fences and duplicate execution", runPublicationDeliveryClaimBlocksStaleFencesAndDuplicateExecution},
 		{"running River identity", runPublicationDeliveryReclaimsEqualRiverAttemptWithRunningJob},
 		{"retry preparation", runPublicationDeliveryRetryReplacesExecutingClaimAndRestartsPreparation},
 		{"concurrent claims", runPublicationDeliveryConcurrentEqualAttemptClaimsSerializeToOneLiveGuard},
+		{"exact conditional writes", runPublicationDeliverySnapshotCASRollsBackOnLoss},
 	} {
 		t.Run(scenario.name, func(t *testing.T) { scenario.run(t, db) })
 	}
 }
 
-func runPublicationDeliveryClaimSharesNamespaceEpoch(t *testing.T, db *bun.DB) {
+func stampPublicationExecution(t *testing.T, db *bun.DB, guard *PublicationDeliveryGuard) {
+	t.Helper()
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=?,attempted_at=
+		GREATEST(clock_timestamp(), attempted_at + interval '1 microsecond')
+		WHERE id=? RETURNING attempted_at`, guard.RiverAttempt, guard.RiverJobID).Scan(t.Context(), &guard.RiverAttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runPublicationDeliveryClaimDoesNotWaitForNamespaceOrPosition(t *testing.T, db *bun.DB) {
 	f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -124,16 +135,19 @@ func runPublicationDeliveryClaimSharesNamespaceEpoch(t *testing.T, db *bun.DB) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE publication_namespace_state SET output_epoch=? WHERE singleton`, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE release_track SET position=1 WHERE id=?`, f.guard.ExpectedPositionID); err != nil {
 		t.Fatal(err)
 	}
 
 	repository := NewSetupManagerRepository(f.db)
 	if outcome, err := repository.ClaimPublicationDelivery(ctx, f.guard); err != nil || outcome != PublicationDeliveryAcquired {
-		t.Fatalf("claim with a shared epoch holder = %q, %v", outcome, err)
+		t.Fatalf("claim with uncommitted namespace and position changes = %q, %v", outcome, err)
 	}
 	if live, err := repository.CheckPublicationDelivery(ctx, f.guard); err != nil || !live {
-		t.Fatalf("check with a shared epoch holder = %t, %v", live, err)
+		t.Fatalf("check with uncommitted namespace and position changes = %t, %v", live, err)
 	}
 }
 
@@ -166,10 +180,11 @@ func runPublicationDeliveryClaimAcquiresAndPersistsTransition(t *testing.T, db *
 	}
 }
 
-func runPublicationDeliveryClaimBlocksStaleFencesButReplacesSameAttemptIdentity(t *testing.T, db *bun.DB) {
+func runPublicationDeliveryClaimBlocksStaleFencesAndDuplicateExecution(t *testing.T, db *bun.DB) {
 	f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 	ctx := context.Background()
 	repo := NewSetupManagerRepository(f.db)
+	stampPublicationExecution(t, db, &f.guard)
 	if got, err := repo.ClaimPublicationDelivery(ctx, f.guard); err != nil || got != PublicationDeliveryAcquired {
 		t.Fatalf("initial claim = %q, %v", got, err)
 	}
@@ -178,6 +193,7 @@ func runPublicationDeliveryClaimBlocksStaleFencesButReplacesSameAttemptIdentity(
 		change func(*PublicationDeliveryGuard)
 	}{
 		{"job attempt", func(g *PublicationDeliveryGuard) { g.RiverAttempt++ }},
+		{"missing execution timestamp", func(g *PublicationDeliveryGuard) { g.RiverAttemptedAt = nil }},
 		{"application attempt", func(g *PublicationDeliveryGuard) { g.ApplicationAttempt++ }},
 		{"epoch", func(g *PublicationDeliveryGuard) { g.Epoch = uuid.New() }},
 		{"candidate", func(g *PublicationDeliveryGuard) { g.CandidateGeneration = uuid.New() }},
@@ -191,12 +207,24 @@ func runPublicationDeliveryClaimBlocksStaleFencesButReplacesSameAttemptIdentity(
 			if err != nil || outcome != PublicationDeliveryBlocked {
 				t.Fatalf("stale claim = %q, %v", outcome, err)
 			}
+			if live, err := repo.CheckPublicationDelivery(ctx, guard); err != nil || live {
+				t.Fatalf("stale guard is live = %t, %v", live, err)
+			}
 		})
 	}
-	// A fresh identity from the same boot replaces an executing claim without
-	// treating the prior delivery as interrupted.
+	// A new token alone does not grant ownership of the same execution.
 	fresh := f.guard
 	fresh.ClaimUUID, fresh.DeliveryToken = uuid.New(), uuid.NewString()
+	if outcome, err := repo.ClaimPublicationDelivery(ctx, fresh); err != nil || outcome != PublicationDeliveryBlocked {
+		t.Fatalf("duplicate execution = %q, %v", outcome, err)
+	}
+	stampPublicationExecution(t, db, &fresh)
+	if outcome, err := repo.ClaimPublicationDelivery(ctx, f.guard); err != nil || outcome != PublicationDeliveryBlocked {
+		t.Fatalf("stale worker with the same River attempt = %q, %v", outcome, err)
+	}
+	if ok, err := repo.CheckPublicationDelivery(ctx, f.guard); err != nil || ok {
+		t.Fatalf("old execution before claim replacement is live: %t, %v", ok, err)
+	}
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, fresh); err != nil || outcome != PublicationDeliveryAcquired {
 		t.Fatalf("same-attempt replacement = %q, %v", outcome, err)
 	}
@@ -204,7 +232,8 @@ func runPublicationDeliveryClaimBlocksStaleFencesButReplacesSameAttemptIdentity(
 	if err := f.db.NewSelect().Model(&claim).Where("operation_id=?", f.guard.OperationID).Scan(ctx, &claim); err != nil {
 		t.Fatal(err)
 	}
-	if claim.ClaimUUID != fresh.ClaimUUID || claim.BootUUID != fresh.BootUUID || claim.DeliveryToken != fresh.DeliveryToken || claim.State != "executing" {
+	if claim.ClaimUUID != fresh.ClaimUUID || claim.BootUUID != fresh.BootUUID || claim.DeliveryToken != fresh.DeliveryToken ||
+		claim.State != "executing" || !samePublicationExecutionTime(claim.RiverAttemptedAt, fresh.RiverAttemptedAt) {
 		t.Fatalf("replacement claim = %+v", claim)
 	}
 	if ok, err := repo.CheckPublicationDelivery(ctx, f.guard); err != nil || ok {
@@ -219,6 +248,7 @@ func runPublicationDeliveryReclaimsEqualRiverAttemptWithRunningJob(t *testing.T,
 	f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 	ctx := context.Background()
 	repo := NewSetupManagerRepository(f.db)
+	stampPublicationExecution(t, db, &f.guard)
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, f.guard); err != nil || outcome != PublicationDeliveryAcquired {
 		t.Fatalf("initial claim = %q, %v", outcome, err)
 	}
@@ -231,9 +261,7 @@ func runPublicationDeliveryReclaimsEqualRiverAttemptWithRunningJob(t *testing.T,
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, redelivery); err != nil || outcome != PublicationDeliveryBlocked {
 		t.Fatalf("claim with returned River job = %q, %v", outcome, err)
 	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='running' WHERE id=?`, f.guard.RiverJobID); err != nil {
-		t.Fatal(err)
-	}
+	stampPublicationExecution(t, db, &redelivery)
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, redelivery); err != nil || outcome != PublicationDeliveryInterrupted {
 		t.Fatalf("same-attempt reclaim = %q, %v", outcome, err)
 	}
@@ -340,6 +368,10 @@ func runPublicationDeliveryRetryReplacesExecutingClaimAndRestartsPreparation(t *
 	}
 	quiescentRedelivery := retry
 	quiescentRedelivery.ClaimUUID, quiescentRedelivery.DeliveryToken = uuid.New(), uuid.NewString()
+	// A retry with an unknown old execution time cannot prove a successor
+	// at the same attempt number. The next numbered attempt is unambiguous.
+	quiescentRedelivery.RiverAttempt++
+	stampPublicationExecution(t, db, &quiescentRedelivery)
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, quiescentRedelivery); err != nil || outcome != PublicationDeliveryAcquired {
 		t.Fatalf("quiescent same-boot redelivery = %q, %v", outcome, err)
 	}
@@ -349,6 +381,7 @@ func runPublicationDeliveryConcurrentEqualAttemptClaimsSerializeToOneLiveGuard(t
 	f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 	ctx := context.Background()
 	repo := NewSetupManagerRepository(f.db)
+	stampPublicationExecution(t, db, &f.guard)
 	guards := []PublicationDeliveryGuard{f.guard, f.guard}
 	guards[1].ClaimUUID, guards[1].BootUUID, guards[1].DeliveryToken = uuid.New(), uuid.New(), uuid.NewString()
 	results := make([]PublicationDeliveryClaimOutcome, 2)
@@ -365,8 +398,7 @@ func runPublicationDeliveryConcurrentEqualAttemptClaimsSerializeToOneLiveGuard(t
 	}
 	close(start)
 	wg.Wait()
-	// The first claim acquires; the competing identity replaces its executing
-	// claim and reports interruption because it belongs to another boot.
+	// A second claimant of the same actual River execution cannot take over.
 	var claims []PublicationExecutionClaim
 	if err := f.db.NewSelect().Model(&claims).Where("operation_id=?", f.guard.OperationID).Scan(ctx); err != nil {
 		t.Fatal(err)
@@ -379,8 +411,8 @@ func runPublicationDeliveryConcurrentEqualAttemptClaimsSerializeToOneLiveGuard(t
 		if errs[i] != nil {
 			t.Fatalf("concurrent claim %d: %v", i, errs[i])
 		}
-		if results[i] != PublicationDeliveryAcquired && results[i] != PublicationDeliveryInterrupted {
-			t.Fatalf("concurrent claim %d outcome = %q, want acquired or interrupted", i, results[i])
+		if results[i] != PublicationDeliveryAcquired && results[i] != PublicationDeliveryBlocked {
+			t.Fatalf("concurrent claim %d outcome = %q, want acquired or blocked", i, results[i])
 		}
 		mutable, err := repo.CheckPublicationDelivery(ctx, guards[i])
 		if err != nil {
@@ -396,15 +428,74 @@ func runPublicationDeliveryConcurrentEqualAttemptClaimsSerializeToOneLiveGuard(t
 	if live != 1 {
 		t.Fatalf("live guards = %d, want exactly one of %+v", live, results)
 	}
-	acquired, interrupted := 0, 0
+	acquired, blocked := 0, 0
 	for _, outcome := range results {
 		if outcome == PublicationDeliveryAcquired {
 			acquired++
-		} else if outcome == PublicationDeliveryInterrupted {
-			interrupted++
+		} else if outcome == PublicationDeliveryBlocked {
+			blocked++
 		}
 	}
-	if acquired != 1 || interrupted != 1 {
-		t.Fatalf("concurrent outcomes = %+v, want one acquired and one interrupted", results)
+	if acquired != 1 || blocked != 1 {
+		t.Fatalf("concurrent outcomes = %+v, want one acquired and one blocked", results)
+	}
+}
+
+func runPublicationDeliverySnapshotCASRollsBackOnLoss(t *testing.T, db *bun.DB) {
+	for _, race := range []struct {
+		name string
+		stmt string
+		job  bool
+	}{
+		{"operation stage", `UPDATE operation SET stage='validated' WHERE id=?`, false},
+		{"River route", `UPDATE river_job SET queue='publication-preparation' WHERE id=?`, true},
+		{"River execution", `UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=?`, true},
+		{"claim state", `UPDATE publication_execution_claim SET state='quiescent' WHERE operation_id=?`, false},
+	} {
+		t.Run(race.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
+			stampPublicationExecution(t, db, &f.guard)
+			repo := NewSetupManagerRepository(db)
+			if outcome, err := repo.ClaimPublicationDelivery(ctx, f.guard); err != nil || outcome != PublicationDeliveryAcquired {
+				t.Fatalf("initial claim = %q, %v", outcome, err)
+			}
+			err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				s, err := readLivePublicationDelivery(ctx, tx, f.guard, "test publication handoff CAS", true)
+				if err != nil || s == nil {
+					t.Fatalf("read live delivery: %v, %v", s != nil, err)
+				}
+				var id any = f.guard.OperationID
+				if race.job {
+					id = f.guard.RiverJobID
+				}
+				if _, err := db.ExecContext(ctx, race.stmt, id); err != nil {
+					return err
+				}
+				if err := s.writeAttempt(ctx, tx, "phase='validated'"); err != nil {
+					return err
+				}
+				if err := s.writeOperation(ctx, tx, "stage='installing'"); err != nil {
+					return err
+				}
+				if err := s.writeRiver(ctx, tx, "handed_off"); err != nil {
+					return err
+				}
+				return s.deleteClaim(ctx, tx)
+			})
+			if !errors.Is(err, errPublicationDeliveryChanged) {
+				t.Fatalf("stale snapshot write: %v", err)
+			}
+			var phase, stage, milestone string
+			if err := db.NewRaw(`SELECT a.phase,o.stage,j.metadata->'melotrove_publication_delivery'->>'milestone'
+				FROM track_publication_attempt a JOIN operation o ON o.id=a.operation_id
+				JOIN river_job j ON j.id=o.river_job_id WHERE a.operation_id=?`, f.guard.OperationID).
+				Scan(ctx, &phase, &stage, &milestone); err != nil {
+				t.Fatal(err)
+			}
+			if phase != "preparing" || stage == "installing" || milestone != "claimed" {
+				t.Fatalf("losing CAS wrote phase=%s stage=%s milestone=%s", phase, stage, milestone)
+			}
+		})
 	}
 }

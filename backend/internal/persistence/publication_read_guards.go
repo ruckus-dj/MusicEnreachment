@@ -4,12 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"reflect"
 	"slices"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
-	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -28,16 +26,15 @@ func lockFirstPublicationPlanningInputs(ctx context.Context, tx bun.Tx) error {
 	return err
 }
 
+var publicationPlanningKeys = []string{
+	appsettings.ToolsDirectoryKey, appsettings.OutputDirectoryKey, appsettings.OutputCaseSensitiveKey,
+	appsettings.OutputUnicodeNormalizationKey, appsettings.PublicationFormatKey, appsettings.PublicationPathTemplateKey,
+	appsettings.PublicationAutoCompleteAlbumsKey, appsettings.LRCLIBEnabledKey, appsettings.ActiveFFmpegInstallationKey,
+	appsettings.ActiveFPCalcInstallationKey, appsettings.MatchingPairThresholdKey,
+}
+
 func firstPublicationPlanningSetting(name string) bool {
-	switch name {
-	case appsettings.ToolsDirectoryKey, appsettings.OutputDirectoryKey, appsettings.OutputCaseSensitiveKey,
-		appsettings.OutputUnicodeNormalizationKey, appsettings.PublicationFormatKey, appsettings.PublicationPathTemplateKey,
-		appsettings.PublicationAutoCompleteAlbumsKey, appsettings.LRCLIBEnabledKey, appsettings.ActiveFFmpegInstallationKey,
-		appsettings.ActiveFPCalcInstallationKey, appsettings.MatchingPairThresholdKey:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(publicationPlanningKeys, name)
 }
 
 // Callers participate in source-mutation coordination, but independent
@@ -86,107 +83,6 @@ func lockFirstPublicationAdmissionReadGuards(ctx context.Context, tx bun.Tx, rel
 		}
 	}
 	return nil
-}
-
-func observeFirstPublicationProjection(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, evidence *musicBrainzGraphCapture) error {
-	var releaseKey string
-	if err := tx.NewRaw(releaseMusicBrainzEditionQuery+`?`, releaseID).Scan(ctx, &releaseKey); err != nil && err != sql.ErrNoRows {
-		return err
-	}
-	if releaseKey == "" {
-		return nil
-	}
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
-	if err != nil || !found {
-		return err
-	}
-	evidence.sourceID = source.ID
-	if err := evidence.observe(ctx, tx, "release", releaseKey); err != nil {
-		return err
-	}
-	edge, err := readFirstPublicationMusicBrainzEdge(ctx, tx, source, releaseID, positionID)
-	if err != nil {
-		return err
-	}
-	var artistKeys []string
-	if err := tx.NewRaw(`SELECT DISTINCT artist.provider_key FROM provider_source_release_artist_credit credit
-		JOIN provider_release release ON release.provider_id=credit.provider_id AND release.id=credit.release_id
-		JOIN provider_artist artist ON artist.provider_id=credit.provider_id AND artist.id=credit.artist_id
-		WHERE credit.provider_source_id=? AND credit.provider_id=? AND release.provider_key=?`,
-		source.ID, source.ProviderID, releaseKey).Scan(ctx, &artistKeys); err != nil {
-		return err
-	}
-	if edge != nil {
-		if err := evidence.observe(ctx, tx, "recording", edge.RecordingKey); err != nil {
-			return err
-		}
-		var more []string
-		if err := tx.NewRaw(`SELECT DISTINCT lower(credit->'artist'->>'id')
-			FROM (SELECT entity.fields->'artist-credit' AS credits FROM provider_source_entity entity
-				WHERE entity.provider_source_id=? AND entity.provider_id=? AND entity.entity_kind='recording' AND entity.provider_key=?
-				UNION ALL
-				SELECT `+providerTrackArtistCredits+` FROM provider_source_entity entity
-				CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(entity.fields->'normalized_tracks')='array'
-					THEN entity.fields->'normalized_tracks' ELSE '[]'::jsonb END) AS track
-				WHERE entity.provider_source_id=? AND entity.provider_id=? AND entity.entity_kind='release' AND entity.provider_key=?
-					AND track->>'medium'=?::text AND track->>'position'=?::text
-					AND lower(track->>'recording_provider_key')=?
-			) position_credits
-			CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(credits)='array' THEN credits ELSE '[]'::jsonb END) AS credit
-			WHERE credit->'artist'->>'id' IS NOT NULL`, source.ID, source.ProviderID, edge.RecordingKey,
-			source.ID, source.ProviderID, releaseKey, edge.Medium, edge.Position, edge.RecordingKey).Scan(ctx, &more); err != nil {
-			return err
-		}
-		artistKeys = append(artistKeys, more...)
-	}
-	return evidence.observe(ctx, tx, "artist", artistKeys...)
-}
-
-// Desired credit overrides may refer to artists outside the factual credit
-// edges. Discover exactly those hydrated identities from the snapshot, then
-// validate that the context did not change while acquiring their locks.
-func readGuardedFirstPublicationContext(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, result **LibraryFirstPublicationContext) error {
-	var evidence musicBrainzGraphCapture
-	if err := observeFirstPublicationProjection(ctx, tx, releaseID, positionID, &evidence); err != nil {
-		return err
-	}
-	var initial *LibraryFirstPublicationContext
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, positionID, &initial, true); err != nil {
-		return err
-	}
-	var artists []uuid.UUID
-	for _, credits := range [][]librarymetadata.ArtistCredit{
-		initial.ReleasePrimaryCredits, initial.PositionPrimaryCredits, initial.Tags.Release.Artist, initial.Tags.Position.Artist,
-	} {
-		for _, credit := range credits {
-			if id, err := uuid.Parse(credit.ArtistID); err == nil {
-				artists = append(artists, id)
-			}
-		}
-	}
-	for _, artist := range initial.GenreArtists {
-		artists = append(artists, artist.ArtistID)
-	}
-	if len(artists) == 0 {
-		*result = initial
-		return validatePublicationProjection(ctx, tx, &evidence)
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_artist WHERE id IN (?) ORDER BY id FOR UPDATE NOWAIT`, bun.List(artists)); err != nil {
-		return err
-	}
-	if err := lockPublicationArtistBindings(ctx, tx, artists); err != nil {
-		return err
-	}
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, positionID, result, true); err != nil {
-		return err
-	}
-	// Unrelated namespace activity is not a change to the catalog/source
-	// witness. Admission will arbitrate the actual keys it uses at reservation.
-	initial.NamespaceClaims = (*result).NamespaceClaims
-	if !reflect.DeepEqual(initial, *result) {
-		return fmt.Errorf("guard first publication context: snapshot changed: %w", ErrPublicationAdmissionConflict)
-	}
-	return validatePublicationProjection(ctx, tx, &evidence)
 }
 
 // Lock the FK parent to close the empty-set race, then the existing edge

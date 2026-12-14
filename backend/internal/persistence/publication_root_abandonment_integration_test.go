@@ -266,9 +266,7 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 	redelivery := f.guard
 	redelivery.RiverAttempt++
 	redelivery.ClaimUUID, redelivery.BootUUID, redelivery.DeliveryToken = uuid.New(), uuid.New(), uuid.NewString()
-	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET attempt=? WHERE id=?`, redelivery.RiverAttempt, f.guard.RiverJobID); err != nil {
-		t.Fatal(err)
-	}
+	stampPublicationExecution(t, f.db, &redelivery)
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, redelivery); err != nil || outcome != PublicationDeliverySourceRepublishRecovery {
 		t.Fatalf("interrupted v4 delivery = %q, %v; want source-republish recovery", outcome, err)
 	}
@@ -314,6 +312,7 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 	}
 	reprepare := redelivery
 	reprepare.ClaimUUID, reprepare.BootUUID, reprepare.DeliveryToken = uuid.New(), uuid.New(), uuid.NewString()
+	stampPublicationExecution(t, f.db, &reprepare)
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, reprepare); err != nil || outcome != PublicationDeliveryReprepare {
 		t.Fatalf("quiescent v4 preparation retry = %q, %v; want reprepare", outcome, err)
 	}
@@ -340,9 +339,7 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 	if _, err := f.db.ExecContext(ctx, `UPDATE publication_execution_claim SET boot_uuid=? WHERE operation_id=? AND state='executing'`, oldBoot, f.guard.OperationID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET attempt=? WHERE id=?`, nextRecovery.RiverAttempt, f.guard.RiverJobID); err != nil {
-		t.Fatal(err)
-	}
+	stampPublicationExecution(t, f.db, &nextRecovery)
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, nextRecovery); err != nil || outcome != PublicationDeliverySourceRepublishRecovery {
 		t.Fatalf("cross-boot interruption after reprepare = %q, %v; want source-republish recovery", outcome, err)
 	}
@@ -352,6 +349,7 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 	}
 	secondRecovery := redelivery
 	secondRecovery.ClaimUUID, secondRecovery.BootUUID, secondRecovery.DeliveryToken = uuid.New(), uuid.New(), uuid.NewString()
+	stampPublicationExecution(t, f.db, &secondRecovery)
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, secondRecovery); err != nil || outcome != PublicationDeliverySourceRepublishRecovery {
 		t.Fatalf("sticky source-republish recovery claim = %q, %v", outcome, err)
 	}

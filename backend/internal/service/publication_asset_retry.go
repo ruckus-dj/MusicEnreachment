@@ -96,7 +96,7 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 			if err != nil {
 				return false, err
 			}
-			return fresh != nil && fresh.Guard == capture.Guard && reflect.DeepEqual(fresh.Current, capture.Current) &&
+			return fresh != nil && reflect.DeepEqual(fresh.Guard, capture.Guard) && reflect.DeepEqual(fresh.Current, capture.Current) &&
 				sameSimplePublicationInputs(fresh.Input, capture.Input), nil
 		})
 	if err != nil {

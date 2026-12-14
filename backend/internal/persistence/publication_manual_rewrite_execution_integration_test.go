@@ -69,7 +69,33 @@ func TestManualRewriteStartReadsCurrentAndBindsRecoveryPostgreSQL(t *testing.T) 
 	if _, err := repository.StartCurrentManualRewrite(ctx, f.guard, filepath.Join(outputRoot, "wrong"), chooseTools); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("start changed output root: %v", err)
 	}
-	start, err := repository.StartCurrentManualRewrite(ctx, f.guard, outputRoot, chooseTools)
+	// With one connection the planner can write only if the read snapshot
+	// has been released. The resulting operation witness must prevent the
+	// worker from persisting its otherwise-valid plan or switching tool holds.
+	poolSize := f.db.Stats().MaxOpenConnections
+	f.db.SetMaxOpenConns(1)
+	start, err := repository.StartCurrentManualRewrite(ctx, f.guard, outputRoot, func(installation *ToolInstallation) ([]SourceAnalysisToolSelection, error) {
+		changeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if _, err := f.db.ExecContext(changeCtx, `UPDATE operation SET bytes_completed=bytes_completed+1 WHERE id=?`, f.guard.OperationID); err != nil {
+			return nil, err
+		}
+		return chooseTools(installation)
+	})
+	f.db.SetMaxOpenConns(poolSize)
+	if start != nil || !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("start after delivery witness changed = %+v, %v", start, err)
+	}
+	before, err := repository.ReadPublicationAttempt(ctx, f.guard.OperationID)
+	if err != nil || before == nil || before.ManualRewriteStart != nil {
+		t.Fatalf("rejected start changed the attempt = %+v, %v", before, err)
+	}
+	var held uuid.UUID
+	if err := f.db.NewRaw(`SELECT installation_id FROM operation_tool_read_hold WHERE operation_id=?`, f.guard.OperationID).
+		Scan(ctx, &held); err != nil || held != oldID {
+		t.Fatalf("rejected start changed the tool hold = %s, %v", held, err)
+	}
+	start, err = repository.StartCurrentManualRewrite(ctx, f.guard, outputRoot, chooseTools)
 	if err != nil || start == nil {
 		t.Fatalf("start manual rewrite: %v / %v", start, err)
 	}
@@ -79,13 +105,28 @@ func TestManualRewriteStartReadsCurrentAndBindsRecoveryPostgreSQL(t *testing.T) 
 		!reflect.DeepEqual(start.Inputs.Rewrite, admitted.Rewrite) {
 		t.Fatalf("worker plan changed rewrite scope or retained stale facts: %+v", start)
 	}
-	input, valid, err := repository.PublicationManualLyricsPreparationInputs(ctx, f.guard)
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	blocker, _ := beginPublicationNamespaceBlocker(t, readCtx, f.db)
+	if err := lockOutputAdmissionGateExclusive(readCtx, blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := lockToolsMoveGateExclusive(readCtx, blocker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blocker.ExecContext(readCtx, `SELECT position_id FROM track_publication WHERE position_id=? FOR UPDATE`, f.guard.ExpectedPositionID); err != nil {
+		t.Fatal(err)
+	}
+	input, valid, err := repository.PublicationManualLyricsPreparationInputs(readCtx, f.guard)
 	if err != nil || !valid || !reflect.DeepEqual(input, start.Inputs) {
 		t.Fatalf("worker plan read = %+v, %v, %v", input, valid, err)
 	}
-	pinned, _, root, valid, err := repository.PublicationToolsForDelivery(ctx, f.guard)
+	pinned, _, root, valid, err := repository.PublicationToolsForDelivery(readCtx, f.guard)
 	if err != nil || !valid || root != toolsRoot || !reflect.DeepEqual(pinned, start.Inputs.Tools) {
 		t.Fatalf("worker tool pin = %+v, %q, %v, %v", pinned, root, valid, err)
+	}
+	if err := blocker.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 	result := PublicationResult{Observation: observation, InstalledOwnership: PublicationCurrentOwnership{
 		Version:  PublicationCurrentOwnershipVersion,

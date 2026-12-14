@@ -21,8 +21,7 @@ type SourceRepublishRetainAdmission struct {
 }
 
 type sourceRepublishAdmissionHook struct {
-	prepare  PrepareFirstPublicationAdmission
-	manifest []PublicationNamespaceNode
+	prepare PrepareFirstPublicationAdmission
 }
 
 type admittedSourceRepublishDestination struct {
@@ -58,41 +57,7 @@ func (repository *SetupManagerRepository) AdmitSourceRepublishRetainingSelection
 	return repository.AdmitPublication(ctx, request, client)
 }
 
-// prepareSourceRepublishAdmission plans from a fresh snapshot after the epoch
-// row and the same read guards used by first-publication admission are held.
-func (repository *SetupManagerRepository) prepareSourceRepublishAdmission(ctx context.Context, tx bun.Tx, request PublicationAdmission) error {
-	hook := request.sourceRepublishAdmission
-	if hook == nil || hook.prepare == nil {
-		return fmt.Errorf("admit source republish: missing planner: %w", ErrPublicationAdmissionConflict)
-	}
-	var snapshot FirstPublicationAdmissionSnapshot
-	if err := readGuardedFirstPublicationContext(ctx, tx, request.ExpectedReleaseID, request.PositionID, &snapshot.Context); err != nil {
-		if err == sql.ErrNoRows {
-			return fmt.Errorf("admit source republish: context changed: %w", ErrPublicationAdmissionConflict)
-		}
-		return fmt.Errorf("admit source republish: read context: %w", err)
-	}
-	snapshot.Settings = make(map[string]string)
-	var settings []AppSetting
-	if err := tx.NewSelect().Model(&settings).Scan(ctx); err != nil {
-		return fmt.Errorf("admit source republish: read settings: %w", err)
-	}
-	for _, setting := range settings {
-		snapshot.Settings[setting.Name] = setting.Value
-	}
-	snapshot.Installations = make([]ToolInstallation, 0)
-	if err := tx.NewSelect().Model(&snapshot.Installations).Where("package_kind = ? AND state = ?", "ffmpeg", "ready").Scan(ctx); err != nil && err != sql.ErrNoRows {
-		return fmt.Errorf("admit source republish: read ffmpeg installations: %w", err)
-	}
-	claims, err := readPublicationNamespaceClaims(ctx, tx, request.ExpectedEpoch)
-	if err != nil {
-		return fmt.Errorf("admit source republish: read namespace claims: %w", err)
-	}
-	snapshot.Claims = claims
-	input, err := DecodePublicationInputs(request.FrozenInputs)
-	if err != nil || input.SourceRepublish == nil {
-		return fmt.Errorf("admit source republish: invalid frozen inputs: %w", ErrPublicationAdmissionConflict)
-	}
+func validateSourceRepublishSnapshot(ctx context.Context, tx bun.Tx, request PublicationAdmission, input PublicationInputs) error {
 	cover, err := readReleaseCover(ctx, tx, input.SourceRepublish.Cover.ReleaseID)
 	if err == sql.ErrNoRows {
 		cover = ReleaseCover{ReleaseID: input.SourceRepublish.Cover.ReleaseID, Revision: 1, Mode: "automatic"}
@@ -102,31 +67,10 @@ func (repository *SetupManagerRepository) prepareSourceRepublishAdmission(ctx co
 	if !sourceRepublishCoverAuthorityMatches(input.SourceRepublish.Cover, cover) {
 		return fmt.Errorf("admit source republish: selected cover authority changed: %w", ErrPublicationAdmissionConflict)
 	}
-	currentClaim, err := readSourceRepublishCurrentNamespaceClaim(ctx, tx, request, input)
-	if err != nil {
+	if _, err := readSourceRepublishCurrentNamespaceClaim(ctx, tx, request, input); err != nil {
 		return err
 	}
-	plannerRequest := request
-	plannerRequest.sourceRepublishAdmission = nil
-	plannerRequest.FrozenInputs = append(json.RawMessage(nil), request.FrozenInputs...)
-	plannerRequest.Tools = append([]SourceAnalysisToolSelection(nil), request.Tools...)
-	plannerRequest.NamespaceManifest = append([]PublicationNamespaceNode(nil), request.NamespaceManifest...)
-	if request.Source != nil {
-		source := *request.Source
-		plannerRequest.Source = &source
-	}
-	manifest, err := hook.prepare(ctx, snapshot, plannerRequest)
-	if err != nil {
-		return fmt.Errorf("admit source republish: prepare namespace: %w", err)
-	}
-	if err := validatePublicationManifest(manifest); err != nil {
-		return err
-	}
-	if err := validateSourceRepublishNamespacePlan(ctx, tx, request, input, manifest, currentClaim, nil); err != nil {
-		return err
-	}
-	hook.manifest = manifest
-	return nil
+	return validateSourceRepublishAdmissionTx(ctx, tx, request, input, request.ExpectedEpoch)
 }
 
 func readSourceRepublishCurrentNamespaceClaim(ctx context.Context, tx bun.Tx, request PublicationAdmission, input PublicationInputs) (PublicationNamespaceClaim, error) {
@@ -240,6 +184,16 @@ func validateSourceRepublishAttemptNamespace(
 	attempt *TrackPublicationAttempt,
 	input PublicationInputs,
 ) (PublicationNamespaceClaim, error) {
+	return checkSourceRepublishAttemptNamespace(ctx, tx, attempt, input, true)
+}
+
+func checkSourceRepublishAttemptNamespace(
+	ctx context.Context,
+	tx bun.Tx,
+	attempt *TrackPublicationAttempt,
+	input PublicationInputs,
+	lock bool,
+) (PublicationNamespaceClaim, error) {
 	if attempt == nil || !validSourceRepublishPreparation(input) || input.SourceRepublish == nil || attempt.ExpectedGeneration == nil ||
 		*attempt.ExpectedGeneration != input.SourceRepublish.Current.Generation || attempt.Epoch == uuid.Nil {
 		return PublicationNamespaceClaim{}, fmt.Errorf("validate source republish namespace: invalid attempt baseline: %w", ErrPublicationAdmissionConflict)
@@ -269,7 +223,7 @@ func validateSourceRepublishAttemptNamespace(
 	if files != 1 {
 		return PublicationNamespaceClaim{}, fmt.Errorf("validate source republish namespace: manifest must contain exactly one destination file: %w", ErrPublicationAdmissionConflict)
 	}
-	if err := validatePublicationTargetNamespace(ctx, tx, attempt, destination.CanonicalKey, destination.RelativePath); err != nil {
+	if err := checkPublicationTargetNamespace(ctx, tx, attempt, destination.CanonicalKey, destination.RelativePath, lock); err != nil {
 		return PublicationNamespaceClaim{}, fmt.Errorf("validate source republish namespace: candidate does not reserve exact manifest destination: %w", err)
 	}
 	admittedDestination := &admittedSourceRepublishDestination{
@@ -295,11 +249,11 @@ func validateSourceRepublishAdmissionTx(ctx context.Context, tx bun.Tx, request 
 		return fmt.Errorf("admit source republish: invalid source-republish inputs: %w", ErrPublicationAdmissionConflict)
 	}
 	var current TrackPublication
-	if err := tx.NewSelect().Model(&current).Where("position_id = ?", request.PositionID).For("UPDATE").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&current).Where("position_id = ?", request.PositionID).Scan(ctx); err != nil {
 		return fmt.Errorf("admit source republish: read current publication: %w", err)
 	}
 	var authority PositionSourceAuthority
-	if err := tx.NewSelect().Model(&authority).Where("position_id = ?", request.PositionID).For("UPDATE").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&authority).Where("position_id = ?", request.PositionID).Scan(ctx); err != nil {
 		return fmt.Errorf("admit source republish: read source authority: %w", err)
 	}
 	if !sourceRepublishCurrent(current, authority, input, epoch) {

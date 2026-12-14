@@ -52,12 +52,24 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 
 	blocker, _ := beginPublicationNamespaceBlocker(t, ctx, db)
 	defer func() { _ = blocker.Rollback() }()
-	if ready, err := lockAutomaticAlbumReadyPosition(ctx, blocker, args[0], executions[0]); err != nil || ready == nil {
+	if ready, err := lockRunningAutomaticAlbumPosition(ctx, blocker, args[0], executions[0]); err != nil || ready == nil {
 		t.Fatalf("lock first child: %v, %v", ready, err)
 	}
 	repo := NewSetupManagerRepository(db)
 	siblingCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
+	if err := db.RunInTx(siblingCtx, nil, func(ctx context.Context, tx bun.Tx) error {
+		ready, err := readAutomaticAlbumReadyPosition(ctx, tx, args[0], executions[0])
+		if err != nil {
+			return err
+		}
+		if ready == nil {
+			return errors.New("locked child is no longer ready")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read transactional readiness of already locked child: %v", err)
+	}
 	if ready, err := repo.ReadAutomaticAlbumReadyPosition(siblingCtx, args[0], executions[0]); err != nil || ready == nil {
 		t.Fatalf("read-only readiness waited on the already locked child: %v, %v", ready, err)
 	}
@@ -99,6 +111,80 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 	assertAutomaticAlbumDiagnostic(t, ctx, db, executions[0], &want)
 	if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, args[0], executions[0]); err != nil || ready != nil {
 		t.Fatalf("finished child retains dispatch authority: %v, %v", ready, err)
+	}
+}
+
+func TestFirstAutomaticAlbumAdmissionConsumesExactReadyPositionPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	releaseID, positions, epoch := seedPublicationNamespaceConcurrency(t, ctx, db)
+	row := automaticAlbumPrerequisiteRow{ApplyOperationID: uuid.New(), Delivery: uuid.New(), ReleaseID: releaseID, OutputEpoch: epoch}
+	args := AutomaticAlbumPositionArgs{ApplyOperationID: row.ApplyOperationID, Delivery: row.Delivery, PositionID: positions[0]}
+	var execution AutomaticAlbumJobExecution
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := seedAutomaticAlbumDiagnosticGrant(ctx, tx, row, []PublicationAutoAlbumPosition{{PositionID: args.PositionID}}); err != nil {
+			return err
+		}
+		if err := tx.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
+			VALUES (?,?,?::jsonb,'running',1,clock_timestamp()) RETURNING id,attempt,attempted_at`,
+			args.Kind(), PublicationAutoAlbumQueue, string(mustJSON(args))).Scan(ctx, &execution.ID, &execution.Attempt, &execution.AttemptedAt); err != nil {
+			return err
+		}
+		return insertAutomaticAlbumPosition(ctx, tx, &row, args.PositionID, execution.ID, false, false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	blocker, _ := beginPublicationNamespaceBlocker(t, ctx, db)
+	defer func() { _ = blocker.Rollback() }()
+	if _, err := blocker.ExecContext(ctx, `SELECT apply_operation_id FROM publication_automatic_album WHERE apply_operation_id=? FOR UPDATE`, row.ApplyOperationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blocker.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, execution.ID); err != nil {
+		t.Fatal(err)
+	}
+	operationID := uuid.New()
+	admissionCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	consume := func(args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution) error {
+		return db.RunInTx(admissionCtx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return completeAutomaticAlbumReadyPositionTx(ctx, tx, args, execution, "", &operationID)
+		})
+	}
+	otherAttemptedAt := execution.AttemptedAt.Add(time.Second)
+	otherDelivery := args
+	otherDelivery.Delivery = uuid.New()
+	for _, tt := range []struct {
+		name string
+		args AutomaticAlbumPositionArgs
+		job  AutomaticAlbumJobExecution
+	}{
+		{"job id", args, AutomaticAlbumJobExecution{execution.ID + 1, execution.Attempt, execution.AttemptedAt}},
+		{"attempt", args, AutomaticAlbumJobExecution{execution.ID, execution.Attempt + 1, execution.AttemptedAt}},
+		{"attempted at", args, AutomaticAlbumJobExecution{execution.ID, execution.Attempt, &otherAttemptedAt}},
+		{"grant delivery", otherDelivery, execution},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := consume(tt.args, tt.job); !errors.Is(err, ErrPublicationAdmissionConflict) {
+				t.Fatalf("stale authorization consumed the ready position: %v", err)
+			}
+		})
+	}
+	if err := consume(args, execution); err != nil {
+		t.Fatalf("valid admission could not consume the ready position without locking the grant and job: %v", err)
+	}
+	if err := consume(args, execution); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("second admission did not reject the consumed position: %v", err)
+	}
+	var admitted bool
+	if err := db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM publication_automatic_album_position p JOIN automatic_publication_outcome o USING (apply_operation_id,position_id)
+		WHERE p.apply_operation_id=? AND p.position_id=? AND p.done AND NOT p.failed
+			AND o.state='admitted' AND o.publication_operation_id=?)`, row.ApplyOperationID, args.PositionID, operationID).
+		Scan(ctx, &admitted); err != nil || !admitted {
+		t.Fatalf("admission did not atomically settle the ledger and outcome: %t, %v", admitted, err)
 	}
 }
 
@@ -204,7 +290,7 @@ func assertAutomaticAlbumDiagnostic(t *testing.T, ctx context.Context, db *bun.D
 	}
 }
 
-func TestAutomaticAlbumPrerequisitesLockBeforePositionPostgreSQL(t *testing.T) {
+func TestAutomaticAlbumDispatchReplayDoesNotLockPlanningInputsPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -271,41 +357,24 @@ func TestAutomaticAlbumPrerequisitesLockBeforePositionPostgreSQL(t *testing.T) {
 		}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			writer, pid := beginPublicationNamespaceBlocker(t, ctx, db)
+			writer, _ := beginPublicationNamespaceBlocker(t, ctx, db)
 			defer func() { _ = writer.Rollback() }()
-			// Pause a prerequisite writer after its album lock. Wait until
-			// PostgreSQL confirms the dispatcher is queued behind it.
+			// The existing handoff makes these replays read-only. They
+			// must finish even while another transaction holds these rows.
 			if _, err := writer.ExecContext(ctx, `SELECT apply_operation_id FROM publication_automatic_album
 				WHERE apply_operation_id=? FOR UPDATE`, request.ApplyOperationID); err != nil {
 				t.Fatal(err)
 			}
-			done := make(chan error, 1)
-			go func() { done <- tt.run(ctx) }()
-			waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
-			// NOWAIT makes the old reverse edge fail deterministically instead
-			// of making the test depend on PostgreSQL's deadlock victim choice.
-			if _, err := writer.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR KEY SHARE NOWAIT`, position.PositionID); err != nil {
-				t.Fatalf("waiting on the album must not hold the prerequisite writer's position: %v", err)
-			}
-			if _, err := writer.ExecContext(ctx, `SELECT release_id FROM release_publication_cover WHERE release_id=? FOR UPDATE NOWAIT`, releaseID); err != nil {
-				t.Fatalf("waiting on the album must not hold cover authority: %v", err)
-			}
-			if err := writer.Commit(); err != nil {
+			if _, err := writer.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, position.PositionID); err != nil {
 				t.Fatal(err)
 			}
-			if err := <-done; !errors.Is(err, tt.want) {
+			if _, err := writer.ExecContext(ctx, `SELECT release_id FROM release_publication_cover WHERE release_id=? FOR UPDATE`, releaseID); err != nil {
+				t.Fatal(err)
+			}
+			replayCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+			if err := tt.run(replayCtx); !errors.Is(err, tt.want) {
 				t.Fatalf("dispatcher returned %v, want %v", err, tt.want)
-			}
-
-			// Ordinary position contention must still fail immediately.
-			holder, _ := beginPublicationNamespaceBlocker(t, ctx, db)
-			defer func() { _ = holder.Rollback() }()
-			if _, err := holder.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, position.PositionID); err != nil {
-				t.Fatal(err)
-			}
-			var pgErr *pgconn.PgError
-			if err := tt.run(ctx); !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
-				t.Fatalf("locked position must fail with NOWAIT, got %v", err)
 			}
 		})
 	}
@@ -324,6 +393,14 @@ func TestAutomaticAlbumPrerequisitesLockBeforePositionPostgreSQL(t *testing.T) {
 		defer stop()
 		if err := verify(verifyCtx); !errors.Is(err, ErrPublicationAdmissionConflict) {
 			t.Fatalf("verification must reject stale authority without claiming grant or position, got %v", err)
+		}
+		if err := db.RunInTx(verifyCtx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return validatePublicationAutoAlbum(ctx, tx, PublicationAdmission{
+				PositionID: position.PositionID, ExpectedReleaseID: request.ReleaseID, ExpectedEpoch: request.OutputEpoch,
+				Source: &PublicationSourceSelection{WorkID: position.WorkIDs[0]},
+			}, &request)
+		}); !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("admission must reject stale authority without claiming grant or position, got %v", err)
 		}
 	})
 }

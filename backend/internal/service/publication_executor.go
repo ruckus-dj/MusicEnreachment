@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -122,6 +123,13 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	if operationID == uuid.Nil || riverJobID <= 0 || riverAttempt <= 0 {
 		return errors.New("publication delivery identity is invalid")
 	}
+	var attemptedAt *time.Time
+	if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
+		if !stamp.Valid() || stamp.JobID != riverJobID || stamp.Attempt != riverAttempt {
+			return errors.New("publication execution stamp does not match the delivery")
+		}
+		attemptedAt = &stamp.AttemptedAt
+	}
 	var releaseReset func()
 	if !prepare {
 		var err error
@@ -234,9 +242,12 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	}()
 	guard := persistence.PublicationDeliveryGuard{
 		OperationID: operationID, ApplicationAttempt: operation.Attempt,
-		RiverJobID: riverJobID, RiverAttempt: riverAttempt,
+		RiverJobID: riverJobID, RiverAttempt: riverAttempt, RiverAttemptedAt: attemptedAt, RiverQueue: publication.Queue,
 		ClaimUUID: uuid.New(), BootUUID: executor.bootUUID, DeliveryToken: uuid.NewString(),
 		Epoch: attempt.Epoch, CandidateGeneration: attempt.CandidateGeneration, ExpectedPositionID: attempt.PositionID,
+	}
+	if prepare {
+		guard.RiverQueue = publication.PreparationQueue
 	}
 	if attempt.CurrentFirstScope != nil {
 		planner := persistence.CurrentFirstPublicationPlanner(executor.planCurrentFirstExecution)

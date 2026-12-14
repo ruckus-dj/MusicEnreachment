@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -98,11 +99,13 @@ func installIndependentFirstPublication(t *testing.T, ctx context.Context, fixtu
 	worker := NewPublicationWorker(executor, nil)
 	deliver := func(jobID int64, queue string) {
 		t.Helper()
-		if _, err := fixture.database.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp() WHERE id=?`, jobID).Exec(ctx); err != nil {
+		var started time.Time
+		if err := fixture.database.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+			WHERE id=? AND queue=? RETURNING attempted_at`, jobID, queue).Scan(ctx, &started); err != nil {
 			t.Fatal(err)
 		}
 		if err := worker.Work(ctx, &river.Job[publication.TrackArgs]{
-			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1, Queue: queue},
+			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1, Queue: queue, State: rivertype.JobStateRunning, AttemptedAt: &started},
 			Args:   publication.TrackArgs{OperationID: operationID},
 		}); err != nil {
 			t.Fatalf("deliver %s: %v", queue, err)

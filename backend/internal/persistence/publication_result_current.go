@@ -196,6 +196,10 @@ func readFirstAudioCoverChoice(ctx context.Context, tx bun.IDB, operationID uuid
 }
 
 func lockFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt PublicationAttemptCoverInput) (bool, error) {
+	return checkFirstAudioCoverSelection(ctx, tx, receipt, true)
+}
+
+func checkFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt PublicationAttemptCoverInput, lock bool) (bool, error) {
 	if receipt.ReleaseID == uuid.Nil {
 		return false, nil
 	}
@@ -203,7 +207,14 @@ func lockFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt Publi
 		return false, nil
 	}
 	var selected *uuid.UUID
-	err := tx.NewRaw(`SELECT selected_generation FROM release_publication_cover WHERE release_id=? FOR SHARE`, receipt.ReleaseID).Scan(ctx, &selected)
+	query := `SELECT selected_generation FROM release_publication_cover WHERE release_id=?`
+	if lock {
+		query += ` FOR SHARE`
+	}
+	err := tx.NewRaw(query, receipt.ReleaseID).Scan(ctx, &selected)
+	if errors.Is(err, sql.ErrNoRows) && !lock {
+		return receipt.State == "absent", nil
+	}
 	if errors.Is(err, sql.ErrNoRows) && receipt.State == "absent" {
 		if err := lockReleaseCoverBaseline(ctx, tx, receipt.ReleaseID); err != nil {
 			return false, err

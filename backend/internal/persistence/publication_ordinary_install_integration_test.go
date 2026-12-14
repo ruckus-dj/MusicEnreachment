@@ -136,7 +136,9 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	}
 
 	successor := guard
+	successor.RiverAttempt++
 	successor.ClaimUUID, successor.BootUUID, successor.DeliveryToken = uuid.New(), uuid.New(), uuid.NewString()
+	stampPublicationExecution(t, f.db, &successor)
 	if outcome, err := repository.ClaimPublicationDelivery(ctx, successor); outcome != PublicationDeliveryBlocked || !errors.Is(err, ErrOrdinaryPublicationInstallPending) {
 		t.Fatalf("claim without exact lease = %s, %v", outcome, err)
 	}

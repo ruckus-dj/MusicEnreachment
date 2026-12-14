@@ -84,15 +84,16 @@ type TrackPublicationAttempt struct {
 // PublicationExecutionClaim fences one durable operation delivery.
 type PublicationExecutionClaim struct {
 	bun.BaseModel      `bun:"table:publication_execution_claim"`
-	OperationID        uuid.UUID `bun:"operation_id,pk,type:uuid"`
-	ApplicationAttempt int       `bun:"application_attempt,pk"`
-	RiverJobID         int64     `bun:"river_job_id"`
-	RiverAttempt       int       `bun:"river_attempt"`
-	ClaimUUID          uuid.UUID `bun:"claim_uuid,type:uuid"`
-	BootUUID           uuid.UUID `bun:"boot_uuid,type:uuid"`
-	DeliveryToken      string    `bun:"delivery_token"`
-	Epoch              uuid.UUID `bun:"epoch,type:uuid"`
-	State              string    `bun:"state"`
+	OperationID        uuid.UUID  `bun:"operation_id,pk,type:uuid"`
+	ApplicationAttempt int        `bun:"application_attempt,pk"`
+	RiverJobID         int64      `bun:"river_job_id"`
+	RiverAttempt       int        `bun:"river_attempt"`
+	RiverAttemptedAt   *time.Time `bun:"river_attempted_at"`
+	ClaimUUID          uuid.UUID  `bun:"claim_uuid,type:uuid"`
+	BootUUID           uuid.UUID  `bun:"boot_uuid,type:uuid"`
+	DeliveryToken      string     `bun:"delivery_token"`
+	Epoch              uuid.UUID  `bun:"epoch,type:uuid"`
+	State              string     `bun:"state"`
 }
 
 // PublicationNamespaceClaim reserves a canonical output key in an epoch.
@@ -106,6 +107,7 @@ type PublicationNamespaceClaim struct {
 	NodeKind          string     `bun:"node_kind"`
 	OwnerPositionID   *uuid.UUID `bun:"owner_position_id,type:uuid,nullzero"`
 	DirectoryScopeKey *string    `bun:"directory_scope_key,nullzero"`
+	ReleaseRevision   int64      `bun:"release_revision,scanonly"`
 	Abandoned         bool       `bun:"abandoned,scanonly"`
 }
 

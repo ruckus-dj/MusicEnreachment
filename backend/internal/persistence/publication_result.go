@@ -1093,13 +1093,17 @@ func validAbsentObsoleteOutputProof(proof *PublicationObsoleteOutputAbsent, sour
 }
 
 func manualCoverResultCurrent(ctx context.Context, tx bun.Tx, positionID uuid.UUID, frozen PublicationManualCoverInput) bool {
+	return checkManualCoverResultCurrent(ctx, tx, positionID, frozen, " FOR UPDATE")
+}
+
+func checkManualCoverResultCurrent(ctx context.Context, tx bun.Tx, positionID uuid.UUID, frozen PublicationManualCoverInput, lock string) bool {
 	var revision int64
-	if err := tx.NewRaw(`SELECT metadata_revision FROM release_track WHERE id=? FOR UPDATE`, positionID).Scan(ctx, &revision); err != nil {
+	if err := tx.NewRaw(`SELECT metadata_revision FROM release_track WHERE id=?`+lock, positionID).Scan(ctx, &revision); err != nil {
 		return false
 	}
 	var mode string
 	var selected *uuid.UUID
-	err := tx.NewRaw(`SELECT mode,selected_generation FROM release_publication_cover WHERE release_id=? FOR UPDATE`, frozen.ReleaseID).Scan(ctx, &mode, &selected)
+	err := tx.NewRaw(`SELECT mode,selected_generation FROM release_publication_cover WHERE release_id=?`+lock, frozen.ReleaseID).Scan(ctx, &mode, &selected)
 	return err == nil && manualCoverAuthorityMatches(mode, selected, frozen)
 }
 
@@ -1198,9 +1202,13 @@ func publicationResultFileNode(raw json.RawMessage, resultPath string) (Publicat
 }
 
 func manualLyricsResultCurrent(ctx context.Context, tx bun.Tx, positionID uuid.UUID, manual PublicationManualLyricsInput, current TrackPublication) bool {
+	return checkManualLyricsResultCurrent(ctx, tx, positionID, manual, current, " FOR UPDATE")
+}
+
+func checkManualLyricsResultCurrent(ctx context.Context, tx bun.Tx, positionID uuid.UUID, manual PublicationManualLyricsInput, current TrackPublication, lock string) bool {
 	var revision int64
 	var metadata string
-	if err := tx.NewRaw(`SELECT metadata_revision,metadata::text FROM release_track WHERE id=? FOR UPDATE`, positionID).Scan(ctx, &revision, &metadata); err != nil {
+	if err := tx.NewRaw(`SELECT metadata_revision,metadata::text FROM release_track WHERE id=?`+lock, positionID).Scan(ctx, &revision, &metadata); err != nil {
 		return false
 	}
 	if revision != manual.ExpectedMetadataRevision || manual.ConfirmedCurrentGeneration != current.Generation {

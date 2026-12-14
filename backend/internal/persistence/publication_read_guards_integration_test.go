@@ -138,7 +138,7 @@ func TestPublicationNoopRejectsChangedBindingWithoutLosingPendingWork(t *testing
 	}
 }
 
-func TestPublicationAdmissionRechecksMatchingBridgeAfterPositionLock(t *testing.T) {
+func TestPublicationAdmissionRejectsConcurrentMatchingBridge(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -150,7 +150,7 @@ func TestPublicationAdmissionRechecksMatchingBridgeAfterPositionLock(t *testing.
 		t.Fatal(err)
 	}
 	bridge, pid := beginPublicationNamespaceBlocker(t, ctx, fixture.db)
-	if _, err := bridge.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, old.PositionID); err != nil {
+	if err := advancePublicationOwner(ctx, bridge, old.PositionID); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -173,7 +173,7 @@ func TestPublicationAdmissionRechecksMatchingBridgeAfterPositionLock(t *testing.
 	if err := bridge.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) || !strings.Contains(err.Error(), "unsettled matching recheck") {
+	if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) || !strings.Contains(err.Error(), "position ownership changed") {
 		t.Fatalf("publication admission passed stale membership predicate: %v", err)
 	}
 }

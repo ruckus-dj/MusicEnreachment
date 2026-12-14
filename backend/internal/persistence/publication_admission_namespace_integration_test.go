@@ -79,6 +79,81 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 		})
 	}
 
+	t.Run("directory scope cannot change on reuse", func(t *testing.T) {
+		if err := reserve(ctx, request(positions[0], "scoped/first.flac")); err != nil {
+			t.Fatal(err)
+		}
+		next := request(positions[1], "scoped/next.flac")
+		next.NamespaceManifest[0].DirectoryScope = "different owner scope"
+		if err := reserve(ctx, next); !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("reserve with a different directory scope: %v", err)
+		}
+	})
+
+	t.Run("owner transfer wins before reservation", func(t *testing.T) {
+		if err := reserve(ctx, request(positions[0], "transferred.flac")); err != nil {
+			t.Fatal(err)
+		}
+		tx, pid := beginPublicationNamespaceBlocker(t, ctx, db)
+		if _, err := tx.ExecContext(ctx, `UPDATE publication_namespace_claim SET owner_position_id=?
+			WHERE epoch=? AND canonical_key='transferred.flac'`, positions[1], epoch); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- reserve(ctx, request(positions[0], "transferred.flac")) }()
+		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("old owner reserved re-bound claim: %v", err)
+		}
+	})
+
+	t.Run("cleanup authority wins before reservation", func(t *testing.T) {
+		const path = "cleanup-owned.flac"
+		original := request(positions[0], path)
+		if err := reserve(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+		tx, pid := beginPublicationNamespaceBlocker(t, ctx, db)
+		var claimID uuid.UUID
+		// Model cleanup admission's existing claim fence and durable authority.
+		if err := tx.NewRaw(`SELECT id FROM publication_namespace_claim
+			WHERE epoch=? AND canonical_key=? FOR UPDATE`, epoch, path).Scan(ctx, &claimID); err != nil {
+			t.Fatal(err)
+		}
+		operationID := uuid.New()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot)
+			VALUES (?,?,'queued','queued',jsonb_build_object('operation_id',?::text))`,
+			operationID, ObsoletePublicationOutputCleanupOperationKind, operationID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO obsolete_publication_output_cleanup
+			(operation_id,epoch,position_id,generation,relative_path,native_path,namespace_claim_id,file_size,modified_at,state)
+			VALUES (?,?,?,?,?,?,?,0,now(),'queued')`,
+			operationID, epoch, original.PositionID, original.CandidateGeneration, path, "/music/"+path, claimID); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- reserve(ctx, request(original.PositionID, path)) }()
+		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("reserved a file after cleanup took ownership: %v", err)
+		}
+		var retained int
+		if err := db.NewRaw(`SELECT count(*) FROM publication_namespace_reservation WHERE namespace_claim_id=?`,
+			claimID).Scan(ctx, &retained); err != nil {
+			t.Fatal(err)
+		}
+		if retained != 1 {
+			t.Fatalf("cleanup-owned claim has %d reservations, want 1", retained)
+		}
+	})
+
 	t.Run("old descendant prevents conflicting file", func(t *testing.T) {
 		old := request(positions[0], "orphan/child.flac")
 		if err := reserve(ctx, old); err != nil {
@@ -126,6 +201,27 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 		}
 	})
 
+	t.Run("replaces a retired file with a directory", func(t *testing.T) {
+		original := request(positions[0], "retiring-file")
+		if err := reserve(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+		tx, pid := beginPublicationNamespaceBlocker(t, ctx, db)
+		attempt := &TrackPublicationAttempt{Epoch: epoch, PositionID: original.PositionID, CandidateGeneration: original.CandidateGeneration}
+		if err := releaseUninstalledPublicationNamespaceTx(ctx, tx, attempt); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- reserve(ctx, request(positions[1], "retiring-file/new.flac")) }()
+		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("reserve a directory at a retired file path: %v", err)
+		}
+	})
+
 	t.Run("retirement preserves concurrent shared directory reservation", func(t *testing.T) {
 		original := request(positions[0], "shared-retire/old.flac")
 		if err := reserve(ctx, original); err != nil {
@@ -156,6 +252,77 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 		}
 		if retained != 2 {
 			t.Fatalf("retirement left %d of 2 new reservations", retained)
+		}
+		var revision int64
+		if err := db.NewRaw(`SELECT release_revision FROM publication_namespace_claim
+			WHERE epoch=? AND canonical_key='shared-retire'`, epoch).Scan(ctx, &revision); err != nil {
+			t.Fatal(err)
+		}
+		if revision != 1 {
+			t.Fatalf("shared claim release revision = %d, want 1", revision)
+		}
+	})
+
+	t.Run("a retained directory remains reusable during a return", func(t *testing.T) {
+		first := request(positions[0], "retained-return/first.flac")
+		if err := reserve(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		if err := reserve(ctx, request(positions[1], "retained-return/second.flac")); err != nil {
+			t.Fatal(err)
+		}
+		tx, _ := beginPublicationNamespaceBlocker(t, ctx, db)
+		if err := releaseUninstalledPublicationNamespaceTx(ctx, tx, &TrackPublicationAttempt{
+			Epoch: epoch, PositionID: first.PositionID, CandidateGeneration: first.CandidateGeneration,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := reserve(waitCtx, request(positions[1], "retained-return/third.flac")); err != nil {
+			t.Fatalf("independent file did not reserve while a return retained the directory: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("concurrent final returns retire their shared directory", func(t *testing.T) {
+		first := request(positions[0], "last-return/first.flac")
+		second := request(positions[1], "last-return/second.flac")
+		for _, req := range []PublicationAdmission{first, second} {
+			if err := reserve(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		release := func(tx bun.Tx, req PublicationAdmission) error {
+			return releaseUninstalledPublicationNamespaceTx(ctx, tx, &TrackPublicationAttempt{
+				Epoch: epoch, PositionID: req.PositionID, CandidateGeneration: req.CandidateGeneration,
+			})
+		}
+		tx, pid := beginPublicationNamespaceBlocker(t, ctx, db)
+		if err := release(tx, first); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- db.RunInTx(ctx, nil, func(_ context.Context, tx bun.Tx) error { return release(tx, second) })
+		}()
+		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		var remaining int
+		if err := db.NewRaw(`SELECT count(*) FROM publication_namespace_claim
+			WHERE epoch=? AND (canonical_key='last-return' OR starts_with(canonical_key,'last-return/'))`,
+			epoch).Scan(ctx, &remaining); err != nil {
+			t.Fatal(err)
+		}
+		if remaining != 0 {
+			t.Fatalf("%d claims remain after both returns", remaining)
 		}
 	})
 }

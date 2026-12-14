@@ -40,7 +40,7 @@ func validateMusicBrainzRefreshPathTemplateTx(ctx context.Context, tx bun.Tx, in
 		WHERE setting_name IN ('output_directory','output_case_sensitive','output_unicode_normalization',
 			'tools_directory','publication_format','publication_path_template',
 			'active_ffmpeg_installation_id','active_fpcalc_installation_id')
-		ORDER BY setting_name FOR SHARE`).Scan(ctx, &rows); err != nil {
+		ORDER BY setting_name`).Scan(ctx, &rows); err != nil {
 		return fmt.Errorf("read MusicBrainz refresh planning settings: %w", err)
 	}
 	values := make(map[string]string, len(rows))

@@ -27,14 +27,17 @@ func (repository *SetupManagerRepository) PublicationManualLyricsPreparationInpu
 func (repository *SetupManagerRepository) publicationPreparationInputs(ctx context.Context, guard PublicationDeliveryGuard, manualLyricsFLAC bool) (PublicationInputs, bool, error) {
 	var input PublicationInputs
 	valid := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockProviderTagDeliveryAuthorityForLoad(ctx, tx, guard, true); err != nil {
+	// Input loading is an observation, not permission to install. Use a single
+	// coherent snapshot for the frozen inputs and their supporting authorities.
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		if err := checkProviderTagDeliveryAuthority(ctx, tx, guard, true, false); err != nil {
 			return err
 		}
-		attempt, operation, _, ok, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "read publication preparation inputs")
-		if err != nil || !ok || attempt.Phase != "preparing" || operation.Stage != "preparing" {
+		snapshot, err := readLivePublicationDelivery(ctx, tx, guard, "read publication preparation inputs", true)
+		if err != nil || snapshot == nil || snapshot.Attempt.Phase != "preparing" || snapshot.Operation.Stage != "preparing" {
 			return err
 		}
+		attempt := &snapshot.Attempt
 		decoded, err := publicationExecutionInputs(attempt)
 		if err != nil {
 			return fmt.Errorf("read publication preparation inputs: decode frozen inputs: %w", err)
@@ -43,9 +46,9 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 			return fmt.Errorf("read publication preparation inputs: frozen publication contract is admitted but not executable")
 		}
 		if attempt.ManualRewriteStart != nil {
-			// Use the worker-start projection, but prove the same scoped
-			// CURRENT is still authoritative until the native rename.
-			current, live, err := currentManualRewriteInputs(ctx, tx, attempt, decoded)
+			// Use the worker-start projection only if it still matches
+			// CURRENT in this snapshot. Install revalidates it before renaming.
+			current, live, err := checkCurrentManualRewriteInputs(ctx, tx, attempt, decoded, false)
 			if err != nil || !live || !sameJSONValue(mustPublicationJSON(current), mustPublicationJSON(decoded)) {
 				return err
 			}
@@ -57,14 +60,14 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 				return nil
 			}
 			var current TrackPublication
-			if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
 				return fmt.Errorf("read source-republish preparation CURRENT: %w", err)
 			}
 			var authority PositionSourceAuthority
-			if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -73,15 +76,15 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 			if !sourceRepublishCurrent(current, authority, decoded, guard.Epoch) {
 				return nil
 			}
-			lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
-				decoded.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, decoded.SourceRepublish.LyricsAuthority.Desired)
+			lyricsCurrent, err := checkPublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
+				decoded.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, decoded.SourceRepublish.LyricsAuthority.Desired, false)
 			if err != nil {
 				return fmt.Errorf("read source-republish preparation lyrics authority: %w", err)
 			}
 			if !lyricsCurrent {
 				return nil
 			}
-			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, decoded.SourceRepublish.Cover)
+			coverCurrent, err := readSourceRepublishPreparationCoverAuthority(ctx, tx, attempt.PositionID, decoded.SourceRepublish.Cover)
 			if err != nil {
 				return fmt.Errorf("read source-republish preparation cover authority: %w", err)
 			}
@@ -91,7 +94,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 		}
 		if decoded.ProviderTags != nil {
 			var current TrackPublication
-			if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -106,18 +109,18 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 				return nil
 			}
 			var current TrackPublication
-			if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
-				return fmt.Errorf("read publication preparation inputs: lock audio upgrade CURRENT: %w", err)
+				return fmt.Errorf("read publication preparation inputs: read audio upgrade CURRENT: %w", err)
 			}
 			var authority PositionSourceAuthority
-			if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
-				return fmt.Errorf("read publication preparation inputs: lock audio upgrade authority: %w", err)
+				return fmt.Errorf("read publication preparation inputs: read audio upgrade authority: %w", err)
 			}
 			if !automaticAudioUpgradeCurrent(current, authority, decoded, guard.Epoch) {
 				return nil
@@ -138,7 +141,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 				return nil
 			}
 			var current TrackPublication
-			if err := tx.NewSelect().Model(&current).Where("position_id=?", guard.ExpectedPositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&current).Where("position_id=?", guard.ExpectedPositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -147,7 +150,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 			if !manualLyricsRewriteMatchesCurrent(current, guard.Epoch, *decoded.Rewrite) {
 				return nil
 			}
-			if err := validatePublicationRewriteNamespace(ctx, tx, attempt, decoded.Rewrite.RelativePath); err != nil {
+			if err := checkPublicationRewriteNamespace(ctx, tx, attempt, decoded.Rewrite.RelativePath, false); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -167,6 +170,23 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 		return PublicationInputs{}, false, errors.New("read publication preparation inputs: frozen inputs are invalid")
 	}
 	return input.Clone(), true, nil
+}
+
+func readSourceRepublishPreparationCoverAuthority(ctx context.Context, tx bun.Tx, positionID uuid.UUID, frozen PublicationRepublishCover) (bool, error) {
+	var releaseID uuid.UUID
+	err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, positionID).Scan(ctx, &releaseID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || releaseID != frozen.ReleaseID {
+		return false, err
+	}
+	cover, err := readReleaseCover(ctx, tx, releaseID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// An absent row means the implicit default, not a row to materialize.
+		cover, err = ReleaseCover{ReleaseID: releaseID, Revision: 1, Mode: "automatic"}, nil
+	}
+	return err == nil && sourceRepublishCoverAuthorityMatches(frozen, cover), err
 }
 
 func validManualLyricsRewrite(input PublicationInputs) bool {

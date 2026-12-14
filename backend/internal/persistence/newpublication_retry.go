@@ -20,55 +20,32 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 	}
 	var retried *Operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("retry publication: lock output admission gate: %w", err)
-		}
-		captured := new(Operation)
-		if err := tx.NewSelect().Model(captured).Where("id=?", id).Scan(ctx); err != nil {
+		operation := new(Operation)
+		if err := tx.NewSelect().Model(operation).Where("id=?", id).Scan(ctx); err != nil {
 			return fmt.Errorf("retry publication: read operation: %w", err)
 		}
-		if captured.Kind != "publish_track_v1" || captured.State != "failed" {
+		if operation.Kind != "publish_track_v1" || operation.State != "failed" {
 			return errors.New("retry publication: only a failed publication can be retried")
 		}
-		var positionID, epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT position_id,epoch FROM track_publication_attempt WHERE operation_id=?`, id).Scan(ctx, &positionID, &epoch); err != nil {
-			return fmt.Errorf("retry publication: read frozen attempt identity: %w", err)
+		previous := *operation
+		snapshot, err := readPublicationRetrySnapshot(ctx, tx, id)
+		if err != nil {
+			return fmt.Errorf("retry publication: read frozen attempt: %w", err)
 		}
+		attempt := snapshot.TrackPublicationAttempt
+		positionID, epoch := attempt.PositionID, attempt.Epoch
 		var currentEpoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &currentEpoch); err != nil {
-			return fmt.Errorf("retry publication: lock namespace epoch: %w", err)
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &currentEpoch); err != nil {
+			return fmt.Errorf("retry publication: read namespace epoch: %w", err)
 		}
 		if currentEpoch != epoch {
 			return errors.New("retry publication: output namespace changed since admission")
 		}
-		var lockedPosition uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? FOR UPDATE`, positionID).Scan(ctx, &lockedPosition); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return errors.New("retry publication: publication position no longer exists")
-			}
-			return fmt.Errorf("retry publication: lock position: %w", err)
-		}
-		attempt := new(TrackPublicationAttempt)
-		if err := tx.NewSelect().Model(attempt).Where("operation_id=?", id).For("UPDATE").Scan(ctx); err != nil {
-			return fmt.Errorf("retry publication: lock attempt: %w", err)
-		}
-		operation, err := repository.GetOperationForUpdate(ctx, tx, id)
-		if err != nil {
-			return fmt.Errorf("retry publication: lock operation: %w", err)
-		}
-		if operation.Kind != "publish_track_v1" || operation.State != "failed" ||
-			operation.Attempt != captured.Attempt || !sameScanJobID(operation.RiverJobID, captured.RiverJobID) ||
-			attempt.PositionID != positionID || attempt.Epoch != epoch ||
-			(attempt.IntentKind != "audio" && attempt.IntentKind != "rewrite") ||
+		if (attempt.IntentKind != "audio" && attempt.IntentKind != "rewrite") ||
 			len(attempt.FrozenInputs) == 0 || len(attempt.NamespaceManifest) == 0 {
 			return errors.New("retry publication: failed attempt is not a retryable simple publication")
 		}
-		var nativePending, preparedPending bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_ordinary_install_permit WHERE operation_id=?),
-			EXISTS(SELECT 1 FROM publication_prepared_install_permit WHERE operation_id=?)`, id, id).
-			Scan(ctx, &nativePending, &preparedPending); err != nil {
-			return fmt.Errorf("retry publication: read pending installation: %w", err)
-		}
+		preparedPending := snapshot.PreparedSnapshot != ""
 		var currentGeneration *uuid.UUID
 		readErr := tx.NewRaw(`SELECT generation FROM track_publication WHERE position_id=?`, positionID).Scan(ctx, &currentGeneration)
 		if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
@@ -77,10 +54,10 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		if !sameOptionalUUID(currentGeneration, attempt.ExpectedGeneration) {
 			return errors.New("retry publication: current publication generation changed")
 		}
-		if nativePending {
+		if snapshot.OrdinarySnapshot != "" {
 			// Keep the native permit on the same application attempt. Only
 			// rebind a missing delivery when the old writer proved quiescent.
-			if err := retryOrdinaryPublicationInstallation(ctx, tx, client, operation, attempt); err != nil {
+			if err := retryOrdinaryPublicationInstallation(ctx, tx, client, operation, snapshot); err != nil {
 				return err
 			}
 			if err := validatePublicationOperationOwnership(ctx, tx, id); err != nil {
@@ -118,40 +95,34 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			return errors.New("retry publication: failed operation has no registered River job")
 		}
 
-		var riverJob struct {
-			Kind      string `bun:"kind"`
-			Queue     string `bun:"queue"`
-			State     string `bun:"state"`
-			Attempt   int    `bun:"attempt"`
-			ArgsMatch bool   `bun:"args_match"`
+		riverJob, err := readPublicationRetryJob(ctx, tx, id, *operation.RiverJobID)
+		if err != nil {
+			return fmt.Errorf("retry publication: read previous River job: %w", err)
 		}
-		err = tx.NewRaw(`SELECT kind,queue,state,attempt,args = jsonb_build_object('operation_id', ?::text) AS args_match
-			FROM river_job WHERE id=? FOR UPDATE`, id.String(), *operation.RiverJobID).Scan(ctx, &riverJob)
-		if errors.Is(err, sql.ErrNoRows) {
-			riverJob.State = "missing"
-		} else if err != nil {
-			return fmt.Errorf("retry publication: lock previous River job: %w", err)
-		}
-		if riverJob.State != "missing" && riverJob.State != "completed" && riverJob.State != "cancelled" && riverJob.State != "discarded" {
+		if riverJob.State != "missing" && !riverJob.terminal() {
 			return errors.New("retry publication: previous River job is not terminal")
 		}
-		var claim PublicationExecutionClaim
-		claimErr := tx.NewSelect().Model(&claim).Where("operation_id=?", id).For("UPDATE").Scan(ctx)
-		if claimErr != nil && !errors.Is(claimErr, sql.ErrNoRows) {
-			return fmt.Errorf("retry publication: lock previous execution claim: %w", claimErr)
+		if riverJob.State != "missing" && !riverJob.ArgsMatch {
+			return errors.New("retry publication: original River delivery arguments do not match")
 		}
-		if claimErr == nil && (claim.State != "quiescent" || claim.ApplicationAttempt != operation.Attempt ||
+		claim, err := readPublicationRetryClaim(ctx, tx, id)
+		if err != nil {
+			return fmt.Errorf("retry publication: read previous execution claim: %w", err)
+		}
+		hasClaim := claim.RetrySnapshot != ""
+		if hasClaim && (claim.State != "quiescent" || claim.ApplicationAttempt != operation.Attempt ||
 			claim.RiverJobID != *operation.RiverJobID || claim.Epoch != attempt.Epoch ||
 			claim.RiverAttempt <= 0 || claim.ClaimUUID == uuid.Nil || claim.BootUUID == uuid.Nil || claim.DeliveryToken == "" ||
 			riverJob.State != "missing" && (riverJob.Kind != (publication.TrackArgs{}).Kind() ||
-				claim.RiverAttempt > riverJob.Attempt)) {
+				claim.RiverAttempt > riverJob.Attempt ||
+				claim.RiverAttempt == riverJob.Attempt && !samePublicationExecutionTime(claim.RiverAttemptedAt, riverJob.AttemptedAt))) {
 			if preparedPending {
 				return ErrPreparedPublicationInstallPending
 			}
 			return errors.New("retry publication: previous publication writer is not proved quiescent for this delivery")
 		}
 		if preparedPending {
-			if claimErr != nil || attempt.PreparedCandidate == nil || attempt.PreparedCandidate.Validate() != nil ||
+			if !hasClaim || attempt.PreparedCandidate == nil || attempt.PreparedCandidate.Validate() != nil ||
 				attempt.PreparedCandidate.InputsDigest != PublicationPreparedCandidateInputsDigest(attempt) {
 				return ErrPreparedPublicationInstallPending
 			}
@@ -163,34 +134,34 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 				SELECT 1 FROM publication_prepared_install_permit p
 				JOIN app_setting s ON s.setting_name='output_directory' AND s.setting_value=p.install_scope->>'Root'
 				WHERE p.operation_id=? AND p.position_id=? AND p.epoch=? AND p.candidate_generation=?
+				  AND p.application_attempt<=? AND p.token<>? AND to_jsonb(p)=?::jsonb
 				  AND p.native_authorized AND p.candidate_receipt=?::jsonb
 				  AND p.install_scope->>'Root'=? AND p.install_scope #>> '{Target,PositionID}'=p.position_id::text
 				  AND p.install_scope #>> '{Target,RelativePath}'=p.result_receipt #>> '{Observation,relative_path}'
 				  AND p.install_scope #>> '{Target,RelativePath}'=?
-			)`, id, attempt.PositionID, attempt.Epoch, attempt.CandidateGeneration,
+			)`, id, attempt.PositionID, attempt.Epoch, attempt.CandidateGeneration, operation.Attempt, uuid.Nil, snapshot.PreparedSnapshot,
 				string(mustPublicationJSON(attempt.PreparedCandidate)), attempt.PreparedCandidate.OutputPath,
 				attempt.PreparedCandidate.Result.Observation.RelativePath).Scan(ctx, &exact); err != nil || !exact {
 				return errors.Join(ErrPreparedPublicationInstallPending, err)
 			}
-			if err := validatePublicationRewriteNamespace(ctx, tx, attempt, attempt.PreparedCandidate.Result.Observation.RelativePath); err != nil {
+			if err := checkPublicationRewriteNamespace(ctx, tx, attempt, attempt.PreparedCandidate.Result.Observation.RelativePath, false); err != nil {
 				return errors.Join(ErrPreparedPublicationInstallPending, err)
 			}
+			snapshot.outputRoot = attempt.PreparedCandidate.OutputPath
 		}
 		if inspectionInput != nil {
-			if claimErr != nil && !recoverableMissingSourceRepublishDelivery(attempt, *inspectionInput) {
+			if !hasClaim && !recoverableMissingSourceRepublishDelivery(attempt, *inspectionInput) {
 				return errors.New("retry publication: source-republish recovery has no exact candidate evidence")
 			}
-			if claimErr == nil && riverJob.State != "missing" && riverJob.Attempt != claim.RiverAttempt {
+			if hasClaim && riverJob.State != "missing" && riverJob.Attempt != claim.RiverAttempt {
 				return errors.New("retry publication: terminal source-republish delivery does not match recovery claim")
 			}
 		}
-		held := new(PublicationSourceHold)
-		err = tx.NewSelect().Model(held).Where("operation_id=?", id).For("UPDATE").Scan(ctx)
-		if errors.Is(err, sql.ErrNoRows) {
-			held = nil
-		} else if err != nil {
-			return fmt.Errorf("retry publication: lock source hold: %w", err)
-		} else if held.ApplicationAttempt != operation.Attempt || held.RiverJobID != *operation.RiverJobID || held.Epoch != attempt.Epoch {
+		held, err := readPublicationRetryHold(ctx, tx, id)
+		if err != nil {
+			return fmt.Errorf("retry publication: read source hold: %w", err)
+		}
+		if held != nil && (held.ApplicationAttempt != operation.Attempt || held.RiverJobID != *operation.RiverJobID || held.Epoch != attempt.Epoch) {
 			return errors.New("retry publication: source hold does not match the failed delivery")
 		}
 		var receiptMarker *uuid.UUID
@@ -208,21 +179,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		} else if held == nil || held.ReceiptTrackSourceID == nil || *held.ReceiptTrackSourceID != *receiptMarker || held.ReceiptTrackID == nil {
 			return errors.New("retry publication: source hold does not match the frozen receipt pin")
 		}
-		if _, err := tx.NewRaw(`DELETE FROM publication_execution_claim WHERE operation_id=?`, id).Exec(ctx); err != nil {
-			return fmt.Errorf("retry publication: clear obsolete execution claim: %w", err)
-		}
-		if held != nil {
-			if _, err := tx.NewRaw(releasePublicationHoldSQL, id).Exec(ctx); err != nil {
-				return fmt.Errorf("retry publication: release previous source-hold identity: %w", err)
-			}
-		}
-		if err := preserveScanPipelineOperationEnd(ctx, tx, operation); err != nil {
-			return err
-		}
 		preparedCandidate := attempt.PreparedCandidate != nil
-		if riverJob.State != "missing" && !riverJob.ArgsMatch {
-			return errors.New("retry publication: original River delivery arguments do not match")
-		}
 		var jobID int64
 		switch {
 		case riverJob.State == "missing":
@@ -230,7 +187,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			if err != nil {
 				return err
 			}
-			if retryInput.Audio != nil && (held == nil || !publicationSourceHoldMatchesFrozenAudio(*held, *retryInput.Audio)) {
+			if retryInput.Audio != nil && (held == nil || !publicationSourceHoldMatchesFrozenAudio(held.PublicationSourceHold, *retryInput.Audio)) {
 				return errors.New("retry publication: missing delivery has no retained source hold")
 			}
 			jobID, err = insertMissingPublicationDelivery(ctx, tx, client, attempt)
@@ -259,7 +216,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 				if err != nil {
 					return fmt.Errorf("retry publication: insert handoff River job: %w", err)
 				}
-				if result == nil || result.Job == nil {
+				if result == nil || result.Job == nil || result.Job.ID <= 0 {
 					return errors.New("retry publication: River handoff job is missing")
 				}
 				jobID = result.Job.ID
@@ -278,25 +235,32 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			}
 			validQueue := riverJob.Queue == trackQueue || preparedCandidate && riverJob.Queue == publication.Queue ||
 				trackInput.AudioUpgrade != nil && riverJob.Queue == publication.PreparationQueue
+			if preparedPending {
+				validQueue = riverJob.Queue == publication.Queue
+			}
 			if !validQueue {
 				return errors.New("retry publication: original track delivery has an unexpected queue")
 			}
 		default:
 			return errors.New("retry publication: original River delivery has an unexpected kind")
 		}
-		if jobID == 0 {
-			retrier, ok := client.(RiverRetrier)
-			if !ok {
-				return errors.New("retry publication: transactional River retry is unavailable")
+		rearm := jobID == 0
+		if rearm {
+			jobID = riverJob.ID
+		} else if jobID == riverJob.ID {
+			return errors.New("retry publication: replacement River job reused the previous identity")
+		}
+		if err := snapshot.queue(ctx, tx); err != nil {
+			return err
+		}
+		if err := claim.delete(ctx, tx); err != nil {
+			return err
+		}
+		moveHold := !preparedPending || !rearm
+		if moveHold {
+			if err := held.delete(ctx, tx); err != nil {
+				return err
 			}
-			job, err := retrier.JobRetryTx(ctx, tx.Tx, *operation.RiverJobID)
-			if err != nil {
-				return fmt.Errorf("retry publication: rearm River job: %w", err)
-			}
-			if job == nil || job.ID != *operation.RiverJobID || string(job.State) != "available" {
-				return errors.New("retry publication: River job was not rearmed")
-			}
-			jobID = job.ID
 		}
 		operation.State = "queued"
 		operation.Stage = "queued"
@@ -306,28 +270,38 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		operation.BytesCompleted = 0
 		operation.BytesTotal = nil
 		operation.RiverJobID = &jobID
-		operation.Attempt++
+		if !preparedPending {
+			operation.Attempt++
+		}
 		if err := tx.NewRaw(`SELECT clock_timestamp()`).Scan(ctx, &operation.UpdatedAt); err != nil {
 			return fmt.Errorf("retry publication: read database clock: %w", err)
 		}
-		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).
-			Column("state", "stage", "safe_error", "started_at", "finished_at", "bytes_completed", "bytes_total", "river_job_id", "attempt", "updated_at").
-			WherePK()); err != nil {
-			return fmt.Errorf("retry publication: update operation: %w", err)
+		remainingHold := held
+		if moveHold {
+			remainingHold = nil
 		}
-		if preparedCandidate {
-			if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='queued' WHERE operation_id=?`, id).Exec(ctx); err != nil {
-				return fmt.Errorf("retry publication: queue frozen attempt: %w", err)
-			}
-		} else if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='queued' WHERE operation_id=?`, id).Exec(ctx); err != nil {
-			return fmt.Errorf("retry publication: queue frozen attempt: %w", err)
+		columns := []string{"state", "stage", "safe_error", "started_at", "finished_at", "bytes_completed", "bytes_total", "updated_at"}
+		if !preparedPending {
+			columns = append(columns, "attempt")
 		}
-		if held != nil {
-			held.ApplicationAttempt = operation.Attempt
-			held.RiverJobID = jobID
-			if _, err := tx.NewInsert().Model(held).Exec(ctx); err != nil {
-				return fmt.Errorf("retry publication: transfer source hold: %w", err)
+		if !rearm {
+			columns = append(columns, "river_job_id")
+		}
+		if err := snapshot.updateOperation(ctx, tx, previous, operation, riverJob, publicationRetryClaim{}, remainingHold, columns...); err != nil {
+			return err
+		}
+		if rearm {
+			if err := riverJob.rearm(ctx, tx, id); err != nil {
+				return err
 			}
+		}
+		if moveHold {
+			if err := held.transfer(ctx, tx, operation); err != nil {
+				return err
+			}
+		}
+		if err := preserveScanPipelineOperationEnd(ctx, tx, &previous); err != nil {
+			return err
 		}
 		if err := validateSourceAnalysisOwnership(ctx, tx, operation.ID); err != nil {
 			return fmt.Errorf("retry publication: %w", err)
@@ -344,38 +318,35 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 	return retried, nil
 }
 
-func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation, attempt *TrackPublicationAttempt) error {
-	if operation.RiverJobID == nil {
+func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation, snapshot *publicationRetrySnapshot) error {
+	if operation.RiverJobID == nil || snapshot.PreparedSnapshot != "" {
 		return ErrOrdinaryPublicationInstallPending
 	}
+	previous := *operation
+	attempt := snapshot.TrackPublicationAttempt
 	oldJobID := *operation.RiverJobID
 	var minRiverAttempt int
-	err := tx.NewRaw(`SELECT CASE WHEN recovery_river_job_id IS NULL THEN river_attempt ELSE 1 END
-		FROM publication_ordinary_install_permit WHERE operation_id=? AND application_attempt=? AND position_id=?
-		AND epoch=? AND candidate_generation=? AND COALESCE(recovery_river_job_id,river_job_id)=?`,
+	var capturedReceipt string
+	err := tx.NewRaw(`SELECT CASE WHEN recovery_river_job_id IS NULL THEN river_attempt ELSE 1 END,receipt::text
+		FROM publication_ordinary_install_permit p WHERE operation_id=? AND application_attempt=? AND position_id=?
+		AND epoch=? AND candidate_generation=? AND COALESCE(recovery_river_job_id,river_job_id)=? AND to_jsonb(p)=?::jsonb`,
 		operation.ID, operation.Attempt, attempt.PositionID, attempt.Epoch, attempt.CandidateGeneration,
-		oldJobID).Scan(ctx, &minRiverAttempt)
+		oldJobID, snapshot.OrdinarySnapshot).Scan(ctx, &minRiverAttempt, &capturedReceipt)
 	if err != nil {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
-	var jobAttempt int
-	var jobState string
-	var jobQueue string
-	var jobMatches bool
-	err = tx.NewRaw(`SELECT attempt,state,queue,kind=? AND args=jsonb_build_object('operation_id', ?::text)
-		FROM river_job WHERE id=? FOR UPDATE`, (publication.TrackArgs{}).Kind(), operation.ID.String(), oldJobID).
-		Scan(ctx, &jobAttempt, &jobState, &jobQueue, &jobMatches)
-	missing := errors.Is(err, sql.ErrNoRows)
-	if !missing && (err != nil || !jobMatches || jobAttempt < minRiverAttempt ||
-		(jobState != "cancelled" && jobState != "discarded" && jobState != "completed")) {
+	job, err := readPublicationRetryJob(ctx, tx, operation.ID, oldJobID)
+	missing := job.State == "missing"
+	if err != nil || !missing && (!job.ArgsMatch || job.Kind != (publication.TrackArgs{}).Kind() ||
+		job.Attempt < minRiverAttempt || !job.terminal()) {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
-	var claim PublicationExecutionClaim
-	err = tx.NewSelect().Model(&claim).Where("operation_id=? AND application_attempt=?", operation.ID, operation.Attempt).For("UPDATE").Scan(ctx)
-	if err != nil || claim.RiverJobID != oldJobID || claim.RiverAttempt < minRiverAttempt ||
-		(!missing && claim.RiverAttempt > jobAttempt) || claim.Epoch != attempt.Epoch ||
+	claim, err := readPublicationRetryClaim(ctx, tx, operation.ID)
+	if err != nil || claim.ApplicationAttempt != operation.Attempt || claim.RiverJobID != oldJobID || claim.RiverAttempt < minRiverAttempt ||
+		!missing && (claim.RiverAttempt > job.Attempt ||
+			claim.RiverAttempt == job.Attempt && !samePublicationExecutionTime(claim.RiverAttemptedAt, job.AttemptedAt)) || claim.Epoch != attempt.Epoch ||
 		claim.ClaimUUID == uuid.Nil || claim.BootUUID == uuid.Nil || claim.DeliveryToken == "" ||
-		(claim.State != "executing" && claim.State != "quiescent") || (missing && claim.State != "quiescent") {
+		claim.State != "quiescent" {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
 	oldGuard := PublicationDeliveryGuard{
@@ -384,106 +355,97 @@ func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client
 		ExpectedPositionID: attempt.PositionID,
 	}
 	record, err := readOrdinaryPublicationInstall(ctx, tx, oldGuard)
-	if err != nil || record == nil {
+	if err != nil || record == nil || !sameJSONValue(mustPublicationJSON(record), []byte(capturedReceipt)) {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
 	input, err := publicationExecutionInputs(attempt)
 	if err != nil || !publicationAttemptReadyForTrackDelivery(attempt) || attempt.PreparedCandidate != nil {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
-	if err := revalidateOrdinaryPublicationRetry(ctx, tx, attempt, input, record); err != nil {
+	if err := revalidateOrdinaryPublicationRetry(ctx, tx, snapshot, input, record); err != nil {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
 	queue, err := publicationTrackQueue(ctx, tx, operation.ID, attempt, input, false)
-	if err != nil || !missing && jobQueue != queue {
+	if err != nil || !missing && job.Queue != queue {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
-	hold := new(PublicationSourceHold)
-	err = tx.NewSelect().Model(hold).Where("operation_id=?", operation.ID).For("UPDATE").Scan(ctx)
-	if errors.Is(err, sql.ErrNoRows) && input.Audio == nil {
-		hold = nil
-	} else if err != nil || hold.ApplicationAttempt != operation.Attempt || hold.RiverJobID != oldJobID ||
-		hold.Epoch != attempt.Epoch || input.Audio == nil || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio) {
+	hold, err := readPublicationRetryHold(ctx, tx, operation.ID)
+	if err != nil || (hold == nil) != (input.Audio == nil) ||
+		hold != nil && (hold.ApplicationAttempt != operation.Attempt || hold.RiverJobID != oldJobID ||
+			hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(hold.PublicationSourceHold, *input.Audio)) {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
 	if hold != nil && (!sameOptionalUUID(hold.ReceiptTrackSourceID, publicationReceiptTrackSourceID(input)) ||
 		(hold.ReceiptTrackSourceID == nil) != (hold.ReceiptTrackID == nil)) {
 		return ErrOrdinaryPublicationInstallPending
 	}
-	if err := preserveScanPipelineOperationEnd(ctx, tx, operation); err != nil {
-		return err
-	}
+	remainingClaim, remainingHold := claim, hold
 	if missing {
 		inserted, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: operation.ID}, publication.TrackInsertOpts(queue))
 		if err != nil || inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 || inserted.Job.ID == oldJobID {
 			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 		}
 		jobID := inserted.Job.ID
-		result, err := tx.ExecContext(ctx, `UPDATE publication_ordinary_install_permit SET recovery_river_job_id=?
-			WHERE operation_id=? AND token=? AND application_attempt=? AND position_id=? AND epoch=?
-				AND candidate_generation=? AND COALESCE(recovery_river_job_id,river_job_id)=? AND receipt=?::jsonb`,
-			jobID, operation.ID, record.Receipt.Token, operation.Attempt, attempt.PositionID, attempt.Epoch,
-			attempt.CandidateGeneration, oldJobID, string(mustPublicationJSON(record)))
+		err = tx.NewRaw(`UPDATE publication_ordinary_install_permit p SET recovery_river_job_id=?
+			WHERE operation_id=? AND token=? AND to_jsonb(p)=?::jsonb RETURNING to_jsonb(p)::text`,
+			jobID, operation.ID, record.Receipt.Token, snapshot.OrdinarySnapshot).Scan(ctx, &snapshot.OrdinarySnapshot)
 		if err != nil {
-			return fmt.Errorf("rebind ordinary publication installation: %w", err)
-		}
-		if err := requireRowsAffected(result, 1, "rebind ordinary publication installation"); err != nil {
 			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 		}
 		// The claim and source hold have immediate composite FKs to the
 		// operation's delivery. Move both through saved copies atomically.
-		if hold != nil {
-			if _, err := tx.ExecContext(ctx, releasePublicationHoldSQL, operation.ID); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=?`,
-			operation.ID, operation.Attempt); err != nil {
-			return err
-		}
-		operation.RiverJobID = &jobID
-	} else {
-		retrier, ok := client.(RiverRetrier)
-		if !ok {
-			return ErrOrdinaryPublicationInstallPending
-		}
-		job, err := retrier.JobRetryTx(ctx, tx.Tx, oldJobID)
-		if err != nil || job == nil || job.ID != oldJobID || string(job.State) != "available" {
+		if err := claim.delete(ctx, tx); err != nil {
 			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 		}
+		if err := hold.delete(ctx, tx); err != nil {
+			return err
+		}
+		remainingClaim, remainingHold = publicationRetryClaim{}, nil
+		operation.RiverJobID = &jobID
 	}
 	operation.State, operation.Stage = "running", "preparing"
 	operation.SafeError, operation.FinishedAt = nil, nil
 	if err := tx.NewRaw(`SELECT clock_timestamp()`).Scan(ctx, &operation.UpdatedAt); err != nil {
 		return err
 	}
-	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "river_job_id", "updated_at").WherePK()); err != nil {
-		return err
+	columns := []string{"state", "stage", "safe_error", "finished_at", "updated_at"}
+	if missing {
+		columns = append(columns, "river_job_id")
+	}
+	if err := snapshot.updateOperation(ctx, tx, previous, operation, job, remainingClaim, remainingHold, columns...); err != nil {
+		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
+	}
+	if !missing {
+		if err := job.rearm(ctx, tx, operation.ID); err != nil {
+			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
+		}
 	}
 	if missing {
-		claim.RiverJobID, claim.RiverAttempt = *operation.RiverJobID, 1
-		if _, err := tx.NewInsert().Model(&claim).Exec(ctx); err != nil {
+		claim.RiverJobID, claim.RiverAttempt, claim.RiverAttemptedAt = *operation.RiverJobID, 1, nil
+		result, err := tx.NewInsert().Model(&claim.PublicationExecutionClaim).On("CONFLICT DO NOTHING").Exec(ctx)
+		if err := publicationRetryWrite(result, err, 1, "transfer exact quiescent publication claim"); err != nil {
 			return err
 		}
-		if hold != nil {
-			hold.RiverJobID = *operation.RiverJobID
-			if _, err := tx.NewInsert().Model(hold).Exec(ctx); err != nil {
-				return err
-			}
+		if err := hold.transfer(ctx, tx, operation); err != nil {
+			return err
 		}
+	}
+	if err := preserveScanPipelineOperationEnd(ctx, tx, &previous); err != nil {
+		return err
 	}
 	return validateSourceAnalysisOwnership(ctx, tx, operation.ID)
 }
 
 // A retry can only make the original receipt inspectable again. Check its
 // database witnesses without treating the candidate as proof of a rename.
-func revalidateOrdinaryPublicationRetry(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs, record *ordinaryPublicationInstallRecord) error {
+func revalidateOrdinaryPublicationRetry(ctx context.Context, tx bun.Tx, snapshot *publicationRetrySnapshot, input PublicationInputs, record *ordinaryPublicationInstallRecord) error {
+	attempt := snapshot.TrackPublicationAttempt
 	result := record.Receipt.Result
 	target, err := publicationResultFileNode(attempt.NamespaceManifest, result.Observation.RelativePath)
 	if err != nil {
 		return err
 	}
-	if err := validatePublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath); err != nil {
+	if err := checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath, false); err != nil {
 		return err
 	}
 	endpoint := publicationInstallEndpoint{PositionID: attempt.PositionID, CanonicalKey: target.CanonicalKey, RelativePath: target.RelativePath}
@@ -494,7 +456,7 @@ func revalidateOrdinaryPublicationRetry(ctx context.Context, tx bun.Tx, attempt 
 			return err
 		}
 	}
-	scope, err := loadPublicationInstallScope(ctx, tx, attempt, endpoint, input, previous, record.Receipt.OutputRoot)
+	scope, err := readPublicationRetryInstallScope(ctx, tx, attempt, endpoint, input, previous, record.Receipt.OutputRoot)
 	if err != nil {
 		return err
 	}
@@ -514,6 +476,7 @@ func revalidateOrdinaryPublicationRetry(ctx context.Context, tx bun.Tx, attempt 
 			return ErrPublicationAdmissionConflict
 		}
 	}
+	snapshot.outputRoot, snapshot.predecessor = scope.Root, previous
 	return nil
 }
 
