@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -678,6 +679,35 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 // ApplySuccessfulResponseWithAcceptedPayload returns the payload accepted by the
 // same transaction, which may be an earlier payload when content is unchanged.
 func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPayload(ctx context.Context, response ProviderSuccessfulResponse) ([]byte, error) {
+	var accepted []byte
+	err := retryProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
+		var err error
+		accepted, err = repository.applyProviderResponse(ctx, attempt)
+		return err
+	})
+	return accepted, err
+}
+
+// Retry only a known rollback. Reuse the same HTTP response, ticket and
+// delivery fence, but take new database observations and discard remapped IDs
+// from the failed attempt. Never repeat an uncertain commit or a stale ticket.
+func retryProviderProjection(ctx context.Context, response ProviderSuccessfulResponse, save func(ProviderSuccessfulResponse) error) error {
+	for attempt := 1; ; attempt++ {
+		current := response
+		current.Graph.Artists = slices.Clone(response.Graph.Artists)
+		current.Graph.Releases = slices.Clone(response.Graph.Releases)
+		current.Graph.Recordings = slices.Clone(response.Graph.Recordings)
+		current.Graph.Tracks = slices.Clone(response.Graph.Tracks)
+		current.Graph.Credits = slices.Clone(response.Graph.Credits)
+		err := save(current)
+		if err == nil || attempt == 3 || ctx.Err() != nil ||
+			(!errors.Is(err, errMusicBrainzMergeStale) && !isMatchingWriteContention(err)) {
+			return err
+		}
+	}
+}
+
+func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Context, response ProviderSuccessfulResponse) ([]byte, error) {
 	ticket := response.Ticket
 	if ticket.ProviderSourceID == uuid.Nil || ticket.ProviderID == uuid.Nil || ticket.CacheKey == "" || ticket.Generation < 1 || ticket.FetchOrder < 1 || ticket.ConfigurationIdentity == "" || response.FetchedAt.IsZero() {
 		return nil, fmt.Errorf("apply successful provider response: refresh ticket and fetch time are required")
@@ -814,6 +844,14 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 			return fmt.Errorf("apply successful provider response: accepted refresh payload conflicts with ticket")
 		}
 		var decision providerContentDecision
+		var cards musicBrainzGraphCapture
+		if !replayed && musicBrainzSource {
+			var err error
+			cards, err = observeProviderCards(ctx, tx, ticket.ProviderSourceID, response.Graph)
+			if err != nil {
+				return err
+			}
+		}
 		if !replayed && directEntity != nil {
 			var err error
 			decision, err = inspectProviderContent(ctx, tx, ticket, *directEntity)
@@ -1039,6 +1077,9 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 				return fmt.Errorf("apply successful provider response: request publication reconciliation: %w", err)
 			}
 		}
+		if !replayed {
+			return cards.validateCardWrites(ctx, tx)
+		}
 		return nil
 	})
 	if err != nil {
@@ -1236,24 +1277,35 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 		if err != nil {
 			return acceptedProviderSourceChanges{}, fmt.Errorf("source entity source: %w", err)
 		}
-		initialRaw := raw
-		if entity.Kind == "release" {
-			// Collection fields are installed only after their shared winner is chosen.
-			initialRaw = "{}"
-		}
-		_, err = tx.NewRaw(`INSERT INTO provider_source_entity
-			(provider_source_id, provider_id, entity_kind, provider_key, name, fields, field_evidence, raw_source, authority, complete, fetch_order)
-			VALUES (?, ?, ?, ?, '', '{}'::jsonb, '{}'::jsonb, ?::jsonb, ?, false, ?)
-			ON CONFLICT (provider_source_id, entity_kind, provider_key) DO NOTHING`,
-			ticket.ProviderSourceID, ticket.ProviderID, entity.Kind, entity.ProviderKey, initialRaw, entity.Authority, ticket.FetchOrder).Exec(ctx)
-		if err != nil {
-			return acceptedProviderSourceChanges{}, err
-		}
-		var currentFields, currentEvidence, currentRaw string
+		const snapshotColumns = `fields::text, field_evidence::text, raw_source::text, content_revision, name, authority, complete, fetch_order`
+		var currentFields, currentEvidence, currentRaw, currentName string
 		var contentRevision sql.NullInt64
-		if err := tx.NewRaw(`SELECT fields, field_evidence, raw_source, content_revision FROM provider_source_entity
-			WHERE provider_source_id=? AND entity_kind=? AND provider_key=? FOR UPDATE`, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Scan(ctx, &currentFields, &currentEvidence, &currentRaw, &contentRevision); err != nil {
-			return acceptedProviderSourceChanges{}, err
+		var currentAuthority int
+		var currentComplete bool
+		var currentFetchOrder int64
+		snapshot := []any{&currentFields, &currentEvidence, &currentRaw, &contentRevision, &currentName, &currentAuthority, &currentComplete, &currentFetchOrder}
+		err = tx.NewRaw(`SELECT `+snapshotColumns+` FROM provider_source_entity
+			WHERE provider_source_id=? AND provider_id=? AND entity_kind=? AND provider_key=?`,
+			ticket.ProviderSourceID, ticket.ProviderID, entity.Kind, entity.ProviderKey).Scan(ctx, snapshot...)
+		if errors.Is(err, sql.ErrNoRows) {
+			initialRaw := raw
+			if entity.Kind == "release" {
+				// Collection fields are installed only after their shared winner is chosen.
+				initialRaw = "{}"
+			}
+			err = tx.NewRaw(`INSERT INTO provider_source_entity
+				(provider_source_id, provider_id, entity_kind, provider_key, name, fields, field_evidence, raw_source, authority, complete, fetch_order)
+				VALUES (?, ?, ?, ?, '', '{}'::jsonb, '{}'::jsonb, ?::jsonb, ?, false, ?)
+				ON CONFLICT (provider_source_id, entity_kind, provider_key) DO NOTHING RETURNING `+snapshotColumns,
+				ticket.ProviderSourceID, ticket.ProviderID, entity.Kind, entity.ProviderKey, initialRaw, entity.Authority, ticket.FetchOrder).Scan(ctx, snapshot...)
+			if errors.Is(err, sql.ErrNoRows) {
+				return acceptedProviderSourceChanges{}, fmt.Errorf("source entity appeared after projection read: %w", errMusicBrainzMergeStale)
+			}
+			if err != nil {
+				return acceptedProviderSourceChanges{}, fmt.Errorf("initialize source entity projection: %w", err)
+			}
+		} else if err != nil {
+			return acceptedProviderSourceChanges{}, fmt.Errorf("read source entity projection: %w", err)
 		}
 		if contentRevision.Valid && ticket.CacheKey != entity.Kind+"-lookup:"+entity.ProviderKey {
 			continue
@@ -1373,17 +1425,40 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 		if err != nil {
 			return acceptedProviderSourceChanges{}, err
 		}
-		if changed {
-			if _, err := tx.NewRaw(`UPDATE provider_source_entity SET fields=?::jsonb, field_evidence=?::jsonb,
-				name=COALESCE(NULLIF((?::jsonb->>'name'), ''), name), raw_source=?::jsonb,
-				authority=GREATEST(authority, ?), complete=complete OR ?, fetch_order=GREATEST(fetch_order, ?), updated_at=now()
-				WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`, string(encodedFields), string(encodedEvidence), string(encodedFields), raw,
-				entity.Authority, entity.Complete, ticket.FetchOrder, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Exec(ctx); err != nil {
-				return acceptedProviderSourceChanges{}, err
+		if changed || (entity.Complete && !currentComplete) {
+			// Compare the original projection, not the maps mutated during
+			// winner selection. An accepted field or collection requires a
+			// successful write before downstream code may publish it.
+			set := `complete=true`
+			var args []any
+			if changed {
+				// Don't send an identical raw document both as a value and
+				// as part of the original projection in the predicate.
+				var rawUpdate any
+				if raw != currentRaw {
+					rawUpdate = raw
+				}
+				set = `fields=?::jsonb, field_evidence=?::jsonb,
+					name=COALESCE(NULLIF((?::jsonb->>'name'), ''), name), raw_source=COALESCE(?::jsonb, raw_source),
+					authority=GREATEST(authority, ?), complete=complete OR ?, fetch_order=GREATEST(fetch_order, ?), updated_at=now()`
+				args = []any{string(encodedFields), string(encodedEvidence), string(encodedFields), rawUpdate,
+					entity.Authority, entity.Complete, ticket.FetchOrder}
 			}
-		} else if entity.Complete {
-			if _, err := tx.NewRaw(`UPDATE provider_source_entity SET complete=true WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Exec(ctx); err != nil {
-				return acceptedProviderSourceChanges{}, err
+			args = append(args, ticket.ProviderSourceID, ticket.ProviderID, entity.Kind, entity.ProviderKey,
+				currentFields, currentEvidence, currentRaw, contentRevision, currentName, currentAuthority, currentComplete, currentFetchOrder)
+			result, err := tx.NewRaw(`UPDATE provider_source_entity SET `+set+`
+				WHERE provider_source_id=? AND provider_id=? AND entity_kind=? AND provider_key=?
+				AND fields::text=? AND field_evidence::text=? AND raw_source::text=? AND content_revision IS NOT DISTINCT FROM ?::bigint
+				AND name=? AND authority=? AND complete=? AND fetch_order=?`, args...).Exec(ctx)
+			if err != nil {
+				return acceptedProviderSourceChanges{}, fmt.Errorf("update source entity projection: %w", err)
+			}
+			count, err := result.RowsAffected()
+			if err != nil {
+				return acceptedProviderSourceChanges{}, fmt.Errorf("read source entity projection update count: %w", err)
+			}
+			if count != 1 {
+				return acceptedProviderSourceChanges{}, fmt.Errorf("source entity projection update matched %d rows: %w", count, errMusicBrainzMergeStale)
 			}
 		}
 		if acceptedFieldChanged {

@@ -62,6 +62,13 @@ func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx co
 }
 
 func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.Context, response ProviderSuccessfulResponse, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error) error {
+	var fetchOrder int64
+	return retryProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
+		return repository.applyDiscoveryAttempt(ctx, attempt, &fetchOrder, beforeSource, beforeGraph, afterGraph)
+	})
+}
+
+func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Context, response ProviderSuccessfulResponse, fetchOrder *int64, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error) error {
 	ticket := response.Ticket
 	kind := ""
 	for prefix, operation := range map[string]string{
@@ -170,10 +177,18 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 		if err := lockProviderGraphWriteKeys(ctx, tx, source.ProviderID, ticket.CacheKey, response.Graph); err != nil {
 			return err
 		}
-		if err := tx.NewRaw(`SELECT nextval('provider_fetch_order_seq')`).Scan(ctx, &ticket.FetchOrder); err != nil {
-			return fmt.Errorf("apply successful discovery: allocate fetch order: %w", err)
+		// A database retry is not a newer provider observation.
+		if *fetchOrder == 0 {
+			if err := tx.NewRaw(`SELECT nextval('provider_fetch_order_seq')`).Scan(ctx, fetchOrder); err != nil {
+				return fmt.Errorf("apply successful discovery: allocate fetch order: %w", err)
+			}
 		}
+		ticket.FetchOrder = *fetchOrder
 		ticket.Generation = 1
+		cards, err := observeProviderCards(ctx, tx, ticket.ProviderSourceID, response.Graph)
+		if err != nil {
+			return err
+		}
 		accepted, err := applyProviderSourceGraph(ctx, tx, ticket, response.Graph)
 		if err != nil {
 			return fmt.Errorf("apply successful discovery: save source projection: %w", err)
@@ -208,6 +223,6 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 		if err := requestProviderRefreshPublicationReconciliation(ctx, tx, ticket, accepted); err != nil {
 			return fmt.Errorf("apply successful discovery: request publication reconciliation: %w", err)
 		}
-		return nil
+		return cards.validateCardWrites(ctx, tx)
 	})
 }

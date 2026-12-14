@@ -17,16 +17,17 @@ import (
 	"github.com/uptrace/bun"
 )
 
-type concurrentProviderReceipt struct {
-	run func()
+type afterProviderRead struct {
+	query string
+	run   func()
 }
 
-func (*concurrentProviderReceipt) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+func (*afterProviderRead) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
 	return ctx
 }
 
-func (hook *concurrentProviderReceipt) AfterQuery(_ context.Context, event *bun.QueryEvent) {
-	if hook.run != nil && event.Err == nil && strings.Contains(event.Query, "SELECT generation, fetch_order, accepted_generation") {
+func (hook *afterProviderRead) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if hook.run != nil && event.Err == nil && strings.Contains(event.Query, hook.query) {
 		run := hook.run
 		hook.run = nil
 		run()
@@ -45,7 +46,7 @@ func TestProviderCacheConcurrentIdenticalReceipt(t *testing.T) {
 	}
 	response := ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now(), Payload: json.RawMessage(`{"value":1}`)}
 	var winner []byte
-	hook := &concurrentProviderReceipt{run: func() {
+	hook := &afterProviderRead{query: "SELECT generation, fetch_order, accepted_generation", run: func() {
 		writer, stop := context.WithTimeout(ctx, 3*time.Second)
 		defer stop()
 		winner, err = repo.ApplySuccessfulResponseWithAcceptedPayload(writer, response)

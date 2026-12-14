@@ -22,6 +22,48 @@ type musicBrainzGraphCapture struct {
 	observed   map[graphIdentity]int64
 }
 
+// A response can contain many cards. Batch the initial reads by kind before
+// any card or cache write can change the evidence being compared.
+func observeProviderCards(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, graph ProviderGraph) (musicBrainzGraphCapture, error) {
+	capture := musicBrainzGraphCapture{sourceID: sourceID}
+	grouped := make(map[string][]string)
+	for _, entity := range graph.Entities {
+		grouped[entity.Kind] = append(grouped[entity.Kind], entity.ProviderKey)
+	}
+	for kind, keys := range grouped {
+		if err := capture.observe(ctx, tx, kind, keys...); err != nil {
+			return capture, err
+		}
+	}
+	return capture, nil
+}
+
+// Every effective cache/card mutation already conditionally advances its
+// evidence row in the same transaction. Compare the pre-write version for
+// those rows; skipped cards require no write and must not invalidate peers.
+func (g *musicBrainzGraphCapture) validateCardWrites(ctx context.Context, tx bun.Tx) error {
+	if len(g.observed) == 0 {
+		return nil
+	}
+	kinds, keys, versions := g.columns()
+	var stale bool
+	err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM unnest(ARRAY[?]::text[],ARRAY[?]::text[],ARRAY[?]::bigint[])
+			AS e(entity_kind,provider_key,revision)
+		LEFT JOIN musicbrainz_evidence_revision r ON r.provider_source_id=?
+			AND (r.entity_kind,r.provider_key)=(e.entity_kind,e.provider_key)
+		WHERE COALESCE(CASE WHEN r.last_writer=pg_current_xact_id_if_assigned()
+			THEN r.base_revision ELSE r.revision END,0)<>e.revision
+	)`, bun.List(kinds), bun.List(keys), bun.List(versions), g.sourceID).Scan(ctx, &stale)
+	if err != nil {
+		return fmt.Errorf("validate source card writes: %w", err)
+	}
+	if stale {
+		return fmt.Errorf("source card changed during projection: %w", errMusicBrainzMergeStale)
+	}
+	return nil
+}
+
 // Logical identities are shared across a provider, accepted evidence is not.
 // Both tables use the same sparse revision protocol. Only these fixed SQL
 // identifiers vary; owner IDs and keys are always query parameters.
@@ -44,7 +86,12 @@ func (g *musicBrainzGraphCapture) remember(id graphIdentity, revision int64) {
 func (g *musicBrainzGraphCapture) observe(ctx context.Context, tx bun.Tx, kind string, keys ...string) error {
 	var missing []string
 	for _, key := range keys {
-		id := graphIdentity{kind, strings.ToLower(key)}
+		// Registry binding keys are normalized; source cards use the exact
+		// provider key, including any noncanonical discovery identifier.
+		if g.sourceID == uuid.Nil {
+			key = strings.ToLower(key)
+		}
+		id := graphIdentity{kind, key}
 		if _, ok := g.observed[id]; !ok {
 			missing = append(missing, id.key)
 			g.remember(id, 0)
@@ -68,12 +115,7 @@ func (g *musicBrainzGraphCapture) observe(ctx context.Context, tx bun.Tx, kind s
 	return nil
 }
 
-// The two writes are disjoint: only a previously absent key that the move
-// did not create can be inserted. Never recreate a lost positive revision.
-func (g *musicBrainzGraphCapture) advance(ctx context.Context, tx bun.Tx) error {
-	if len(g.observed) == 0 {
-		return nil
-	}
+func (g *musicBrainzGraphCapture) columns() ([]string, []string, []int64) {
 	kinds := make([]string, 0, len(g.observed))
 	keys := make([]string, 0, len(g.observed))
 	versions := make([]int64, 0, len(g.observed))
@@ -82,6 +124,16 @@ func (g *musicBrainzGraphCapture) advance(ctx context.Context, tx bun.Tx) error 
 		keys = append(keys, id.key)
 		versions = append(versions, revision)
 	}
+	return kinds, keys, versions
+}
+
+// The two writes are disjoint: only a previously absent key that the move
+// did not create can be inserted. Never recreate a lost positive revision.
+func (g *musicBrainzGraphCapture) advance(ctx context.Context, tx bun.Tx) error {
+	if len(g.observed) == 0 {
+		return nil
+	}
+	kinds, keys, versions := g.columns()
 	var matched int
 	query, owner := g.revisionSQL(`WITH expected AS (
 			SELECT ?::uuid AS $owner, e.* FROM unnest(ARRAY[?]::text[],ARRAY[?]::text[],ARRAY[?]::bigint[])

@@ -26,14 +26,14 @@ func providerEffectiveName(entity ProviderSourceEntity, incoming map[string]json
 	}
 }
 
-// inspectProviderContent runs under the provider source lock, before the graph
-// writer changes the source projection. PostgreSQL performs the final comparison
+// The caller observes source evidence before inspecting the card and validates
+// it after writing the projection. PostgreSQL performs the final comparison
 // so JSON numbers and objects follow jsonb equality rather than byte equality.
 func inspectProviderContent(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, entity ProviderSourceEntity) (providerContentDecision, error) {
 	var fields string
 	var revision sql.NullInt64
 	err := tx.NewRaw(`SELECT fields, content_revision FROM provider_source_entity
-		WHERE provider_source_id=? AND entity_kind=? AND provider_key=? FOR UPDATE`,
+		WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`,
 		ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Scan(ctx, &fields, &revision)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !revision.Valid) {
 		return providerContentDecision{Changed: true}, nil
@@ -110,22 +110,27 @@ func providerContentFields(entity ProviderSourceEntity, currentJSON []byte) ([]b
 }
 
 func recordProviderContent(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, entity ProviderSourceEntity, decision providerContentDecision, checkedAt time.Time) error {
-	if !decision.Changed {
-		_, err := tx.NewRaw(`UPDATE provider_source_entity
-			SET last_successful_check_at=GREATEST(last_successful_check_at, ?)
-			WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`,
-			checkedAt, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("record provider content check: %w", err)
-		}
-		return nil
+	revision := decision.PreviousRevision
+	if decision.Changed {
+		revision++
 	}
-	revision := decision.PreviousRevision + 1
-	if _, err := tx.NewRaw(`UPDATE provider_source_entity
-		SET content_revision=?, last_successful_check_at=?
-		WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`,
-		revision, checkedAt, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Exec(ctx); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE provider_source_entity
+		SET content_revision=?, last_successful_check_at=GREATEST(last_successful_check_at,?)
+		WHERE provider_source_id=? AND provider_id=? AND entity_kind=? AND provider_key=?
+		AND content_revision IS NOT DISTINCT FROM NULLIF(?::bigint,0)`,
+		revision, checkedAt, ticket.ProviderSourceID, ticket.ProviderID, entity.Kind, entity.ProviderKey, decision.PreviousRevision)
+	if err != nil {
 		return fmt.Errorf("record provider content revision: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count provider content revisions: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("provider content changed before acceptance: %w", errMusicBrainzMergeStale)
+	}
+	if !decision.Changed {
+		return nil
 	}
 	if _, err := tx.NewRaw(`INSERT INTO provider_source_entity_change
 		(provider_source_id, entity_kind, provider_key, content_revision, changed_at)
