@@ -70,7 +70,7 @@ type MatchingLocalRecheckContinuationOwner struct {
 type matchingLocalRecheckRepository interface {
 	RetireExactSupersededMatchingLocalRecheck(context.Context, uuid.UUID, time.Time) (bool, error)
 	ReadExactDueMatchingLocalRecheck(context.Context, uuid.UUID, time.Time) (*persistence.MatchingLocalRecheckTarget, error)
-	ReadMatchingLocalRecheckPublicationCandidates(context.Context, persistence.MatchingLocalRecheckTarget, persistence.MatchingLayoutDecision, uuid.UUID) ([]persistence.MatchingLocalRecheckPublicationCandidate, error)
+	ReadMatchingLocalRecheckPublicationCandidates(context.Context, persistence.MatchingLocalRecheckTarget, persistence.MatchingLayoutDecision, uuid.UUID) (persistence.MatchingLocalRecheckPublicationPreflight, error)
 	RetainMatchingLocalAssignment(context.Context, persistence.MatchingLocalRecheckTarget, []persistence.MatchingProviderLayoutEvidence) error
 	PostponeMatchingLocalRecheck(context.Context, persistence.MatchingLocalRecheckTarget, time.Time) error
 	ApplyMatchingLocalRecheck(context.Context, persistence.MatchingLocalRecheckTarget, []persistence.MatchingProviderLayoutEvidence, persistence.MatchingLayoutDecision, persistence.MatchingRecheckPublicationPlan, persistence.RiverInserter) error
@@ -369,7 +369,7 @@ func (service *MatchingLocalRecheckService) retain(ctx context.Context, target p
 func (service *MatchingLocalRecheckService) apply(ctx context.Context, target persistence.MatchingLocalRecheckTarget, evidence []persistence.MatchingProviderLayoutEvidence, decision persistence.MatchingLayoutDecision) error {
 	plan, err := service.publicationPlan(ctx, target, decision, evidence[len(evidence)-1].ProviderSourceID)
 	if err != nil {
-		if errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+		if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 			return service.postpone(ctx, target, matchingLocalRecheckRetryDelay)
 		}
 		return fmt.Errorf("prepare same-position republication for Local matching recheck %s: %w", target.ID, err)
@@ -399,24 +399,24 @@ func (service *MatchingLocalRecheckService) apply(ctx context.Context, target pe
 	return nil
 }
 
-// publicationPlan runs the bounded, read-only same-position preflight. With the
-// bridge disabled it returns an empty plan, so a winning comparison that meets
-// an existing CURRENT still postpones instead of claiming a no-op it did not
-// prove.
+// publicationPlan takes the read-only preflight snapshot even when the bridge is
+// disabled. Without the bridge it prepares no publications, so a winning
+// comparison that meets an existing CURRENT still postpones.
 func (service *MatchingLocalRecheckService) publicationPlan(ctx context.Context, target persistence.MatchingLocalRecheckTarget, decision persistence.MatchingLayoutDecision, providerSourceID uuid.UUID) (persistence.MatchingRecheckPublicationPlan, error) {
 	plan := persistence.MatchingRecheckPublicationPlan{}
+	if service.publications != nil && service.river == nil {
+		return plan, errors.New("same-position republication requires a River inserter")
+	}
+	preflight, err := service.repository.ReadMatchingLocalRecheckPublicationCandidates(ctx, target, decision, providerSourceID)
+	if err != nil {
+		return plan, fmt.Errorf("read Local recheck publication preflight: %w", err)
+	}
+	plan.Observation = preflight.Observation
 	if service.publications == nil {
 		return plan, nil
 	}
-	if service.river == nil {
-		return plan, errors.New("same-position republication requires a River inserter")
-	}
 	plan.PrepareMove = service.publications.PrepareMatchingRecheckMovedPublication
-	candidates, err := service.repository.ReadMatchingLocalRecheckPublicationCandidates(ctx, target, decision, providerSourceID)
-	if err != nil {
-		return plan, fmt.Errorf("read same-position CURRENT candidates: %w", err)
-	}
-	for _, candidate := range candidates {
+	for _, candidate := range preflight.Candidates {
 		preparation, err := service.publications.PrepareMatchingRecheckPublication(ctx, candidate.ReleaseID, candidate.PositionID, candidate.Generation)
 		if err != nil {
 			return plan, fmt.Errorf("prepare same-position publication at %s: %w", candidate.PositionID, err)

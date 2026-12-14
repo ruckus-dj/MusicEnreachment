@@ -50,6 +50,7 @@ type MatchingRecheckNoOpProof struct {
 // same-position CURRENT coverage itself and rejects any entry that does not
 // match that derivation.
 type MatchingRecheckPublicationPlan struct {
+	Observation  MatchingRecheckObservation
 	Publications []PublicationAdmission
 	NoOps        []MatchingRecheckNoOpProof
 	PrepareMove  PrepareMatchingRecheckMovedPublication

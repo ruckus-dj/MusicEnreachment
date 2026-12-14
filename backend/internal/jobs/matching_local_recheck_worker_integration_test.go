@@ -41,7 +41,22 @@ const (
 	localRecheckProviderOutage
 	localRecheckProviderIncomplete
 	localRecheckProviderRedelivery
+	localRecheckProviderGenerationRace
+	localRecheckProviderDestinationRace
 )
+
+func TestMatchingLocalRecheckDestinationMappingRacePostgreSQL(t *testing.T) {
+	runLocalFallbackAndMusicBrainzRecovery(t, "different position", localRecheckProviderDestinationRace)
+}
+
+func TestMatchingLocalRecheckReconciliationGenerationRacePostgreSQL(t *testing.T) {
+	for _, scenario := range []string{"same position", "different position"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			runLocalFallbackAndMusicBrainzRecovery(t, scenario, localRecheckProviderGenerationRace)
+		})
+	}
+}
 
 func TestLocalFallbackAndMusicBrainzRecoveryPostgreSQL(t *testing.T) {
 	for _, name := range []string{"without CURRENT", "same position", "different position", "manual decision before apply"} {
@@ -238,7 +253,13 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	matchingWorker := NewMatchingEvaluationWorker(fixture.setup, evaluator, operations).
 		WithAcquisition(service.NewMatchingAcquisitionService(fixture.setup, fetch, inserter))
 	providerWorker := NewProviderFetchWorker(fetch, operations)
-	localRecheck := service.NewMatchingLocalRecheckService(candidates, fetch)
+	racingCandidates := &generationRaceRecheckRepository{IncomingMatchCandidateRepository: candidates, db: db, setup: fixture.setup, t: t, destinationRace: mode == localRecheckProviderDestinationRace, expectNewDestination: mode == localRecheckProviderGenerationRace && scenario == "different position"}
+	var localRecheck *service.MatchingLocalRecheckService
+	if mode == localRecheckProviderGenerationRace || mode == localRecheckProviderDestinationRace {
+		localRecheck = service.NewMatchingLocalRecheckService(racingCandidates, fetch)
+	} else {
+		localRecheck = service.NewMatchingLocalRecheckService(candidates, fetch)
+	}
 	platform := tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}
 	publicationService := service.NewLibraryPublications(fixture.setup, fixture.registry, inserter, platform)
 	publicationAssets := service.NewPublicationAssetPreparer(fixture.setup, inserter,
@@ -520,6 +541,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	var outputPath, outputHash string
 	if scenario != "without CURRENT" {
 		outputPath, outputHash = seedLocalRecheckCurrent(t, ctx, fixture, position)
+		racingCandidates.position = position
 		switch scenario {
 		case "same position":
 			if _, err := fetch.LookupRelease(ctx, releaseMBID); err != nil {
@@ -533,6 +555,39 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	runner := localRecheck.WithPublicationAdmission(publications, client)
 	recheckPhase.Store(true)
 	switch mode {
+	case localRecheckProviderGenerationRace, localRecheckProviderDestinationRace:
+		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
+		if !racingCandidates.called || !errors.Is(racingCandidates.applyErr, persistence.ErrPublicationAdmissionConflict) {
+			t.Fatalf("stale reconciliation plan: called=%v err=%v", racingCandidates.called, racingCandidates.applyErr)
+		}
+		if racingCandidates.before != racingCandidates.after {
+			t.Fatalf("stale apply changed durable publication or matching state:\nbefore %s\nafter  %s", racingCandidates.before, racingCandidates.after)
+		}
+		// The service postpones an admission conflict. Advance the exact new
+		// due delivery and drive a fresh preflight against the committed request.
+		var retry time.Time
+		if err := db.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=now() WHERE id=? RETURNING next_recheck_at`, recheckID).Scan(ctx, &retry); err != nil {
+			t.Fatal(err)
+		}
+		job := matchingLocalRecheckDueJob(t, ctx, fixture, recheckID)
+		args, err := json.Marshal(persistence.MatchingLocalRecheckDueArgs{RecheckID: recheckID, DueAt: retry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET args=?::jsonb,scheduled_at=? WHERE id=?`, string(args), retry, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		dispatchMatchingLocalRecheck(t, ctx, fixture, runner, recheckID)
+		var retryFetchID int64
+		if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND (args->>'recheck_id')::uuid=? ORDER BY id DESC LIMIT 1`,
+			persistence.MatchingLocalRecheckFetchJobKind, recheckID).Scan(ctx, &retryFetchID); err != nil {
+			t.Fatal(err)
+		}
+		retryFetch := executeMatchingLocalRecheckFetch(t, ctx, fixture, runner, retryFetchID)
+		executeMatchingLocalRecheckSettlement(t, ctx, fixture, runner, recheckID, retryFetch.Due)
+		if !racingCandidates.retried || racingCandidates.retryErr != nil {
+			t.Fatalf("fresh reconciliation plan: retried=%v err=%v", racingCandidates.retried, racingCandidates.retryErr)
+		}
 	case localRecheckProviderBlocked:
 		driveBlockedMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID, recheckEntered, recheckRelease, nil)
 	case localRecheckProviderRetarget, localRecheckProviderRetargetCapture:
@@ -618,6 +673,140 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	if result.Local || !result.MusicBrainz || result.Recheck || result.Veto || result.Attempt || result.Published {
 		t.Fatalf("strictly better MusicBrainz result did not transfer the assignment without publishing: %+v", result)
 	}
+}
+
+// The request is committed after the service's preflight and before the real
+// repository starts its transaction. No scheduling or timing race is required.
+type generationRaceRecheckRepository struct {
+	*persistence.IncomingMatchCandidateRepository
+	db                   *bun.DB
+	setup                *persistence.SetupManagerRepository
+	t                    *testing.T
+	destinationRace      bool
+	expectNewDestination bool
+	position             uuid.UUID
+	called               bool
+	retried              bool
+	retryErr             error
+	applyErr             error
+	before               string
+	after                string
+}
+
+func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
+	ctx context.Context, target persistence.MatchingLocalRecheckTarget,
+	evidence []persistence.MatchingProviderLayoutEvidence, decision persistence.MatchingLayoutDecision,
+	plan persistence.MatchingRecheckPublicationPlan, client persistence.RiverInserter,
+) error {
+	if repo.called {
+		repo.retried = true
+		if repo.expectNewDestination {
+			if plan.Observation.DestinationLocalReleaseID != uuid.Nil || len(plan.Observation.DestinationSlots) != 0 || decision.ProviderReleaseID == nil || len(evidence) == 0 {
+				repo.retryErr = fmt.Errorf("fresh plan did not observe a missing destination: %+v", plan.Observation)
+				return repo.retryErr
+			}
+			var exists bool
+			if err := repo.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_local_release WHERE provider_id=? AND provider_release_id=?)`,
+				evidence[len(evidence)-1].ProviderID, *decision.ProviderReleaseID).Scan(ctx, &exists); err != nil || exists {
+				repo.retryErr = fmt.Errorf("fresh destination mapping already exists=%v: %v", exists, err)
+				return repo.retryErr
+			}
+		}
+		repo.retryErr = repo.IncomingMatchCandidateRepository.ApplyMatchingLocalRecheck(ctx, target, evidence, decision, plan, client)
+		if repo.retryErr == nil && repo.expectNewDestination {
+			var created bool
+			err := repo.db.NewRaw(`SELECT EXISTS(
+				SELECT 1 FROM provider_local_release binding
+				JOIN release_track position ON position.release_id=binding.local_release_id
+				JOIN matching_local_recheck_publication receipt ON receipt.position_id=position.id
+				WHERE binding.provider_id=? AND binding.provider_release_id=? AND receipt.recheck_id=?
+				AND receipt.predecessor_position_id=? AND position.id<>receipt.predecessor_position_id)`,
+				evidence[len(evidence)-1].ProviderID, *decision.ProviderReleaseID, target.ID, repo.position).Scan(ctx, &created)
+			if err != nil || !created {
+				repo.retryErr = fmt.Errorf("fresh apply did not create and admit mapped destination: created=%v: %v", created, err)
+			}
+		}
+		return repo.retryErr
+	}
+	repo.called = true
+	var err error
+	if repo.destinationRace {
+		if plan.Observation.DestinationLocalReleaseID != uuid.Nil || len(plan.Observation.DestinationSlots) != 0 {
+			return fmt.Errorf("expected preflight to observe a missing destination: %+v", plan.Observation)
+		}
+		release, track, recording, position := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+		err = repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			for _, statement := range []struct {
+				query string
+				args  []any
+			}{
+				{`INSERT INTO local_release(id,title) VALUES (?,'Fixture Album')`, []any{release}},
+				{`INSERT INTO local_track(id,title,metadata)
+					SELECT ?,'Fixture Track',metadata FROM local_track WHERE id=(SELECT track_id FROM release_track WHERE id=?)`, []any{track, repo.position}},
+				{`INSERT INTO local_recording(id,title) VALUES (?,'Fixture Track')`, []any{recording}},
+				{`INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,0)`, []any{position, release, track, recording}},
+				{`INSERT INTO release_artist(release_id,artist_id,position,name,name_join_phrase)
+					SELECT ?,artist_id,position,name,name_join_phrase FROM release_artist
+					WHERE release_id=(SELECT release_id FROM release_track WHERE id=?)`, []any{release, repo.position}},
+				{`INSERT INTO recording_artist(recording_id,artist_id,position,name,name_join_phrase)
+					SELECT ?,artist_id,position,name,name_join_phrase FROM recording_artist
+					WHERE recording_id=(SELECT recording_id FROM release_track WHERE id=?)`, []any{recording, repo.position}},
+			} {
+				if _, err := tx.NewRaw(statement.query, statement.args...).Exec(ctx); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		bindRecheckPositionToMusicBrainz(repo.t, ctx, repo.db, position, "44444444-4444-4444-8444-444444444444")
+	} else {
+		err = repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			var epoch uuid.UUID
+			if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
+				return err
+			}
+			return repo.setup.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{repo.position}, []string{"binding_change"})
+		})
+		if err != nil {
+			return err
+		}
+	}
+	snapshot := func() (string, error) {
+		var value string
+		err := repo.db.NewRaw(`SELECT jsonb_build_object(
+			'sources', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM track_source t),
+			'rechecks', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM matching_local_recheck t),
+			'holds', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_local_recheck_source t),
+			'positions', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM release_track t),
+			'release_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_release t),
+			'track_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_track t),
+			'recording_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_recording t),
+			'artist_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_artist t),
+			'grants', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_automatic_album t),
+			'current', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM track_publication t),
+			'attempts', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM track_publication_attempt t),
+			'receipts', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_apply_receipt t),
+			'recheck_publications', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_local_recheck_publication t),
+			'requests', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_reconciliation_request t),
+			'dirty_scopes', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_reconciliation_dirty_scope t),
+			'publication_jobs', (SELECT coalesce(jsonb_agg(t.id ORDER BY t.id), '[]'::jsonb) FROM river_job t WHERE t.kind LIKE 'publication%'),
+			'operations', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM operation t)
+		)::text`).Scan(ctx, &value)
+		return value, err
+	}
+	repo.before, err = snapshot()
+	if err != nil {
+		return err
+	}
+	repo.applyErr = repo.IncomingMatchCandidateRepository.ApplyMatchingLocalRecheck(ctx, target, evidence, decision, plan, client)
+	repo.after, err = snapshot()
+	if err != nil {
+		return err
+	}
+	return repo.applyErr
 }
 
 type abortLocalRecheckSettlement struct {

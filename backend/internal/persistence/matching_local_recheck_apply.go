@@ -24,21 +24,27 @@ type MatchingLocalRecheckPublicationCandidate struct {
 	RelativePath string
 }
 
-// ReadMatchingLocalRecheckPublicationCandidates enumerates, at most once per
-// incumbent position, the CURRENT publications a winning comparison would have
-// to account for. The caller prepares one bounded publication or no-op proof per
-// candidate; the winning transaction re-derives the authoritative coverage and
-// rejects any mismatch.
+// MatchingLocalRecheckPublicationPreflight contains same-position candidates
+// and the output state observed in the same read-only snapshot.
+type MatchingLocalRecheckPublicationPreflight struct {
+	Candidates  []MatchingLocalRecheckPublicationCandidate
+	Observation MatchingRecheckObservation
+}
+
+// ReadMatchingLocalRecheckPublicationCandidates enumerates the same-position
+// CURRENT publications and observes reconciliation generations for the full
+// incumbent and potential destination scope. The winning transaction
+// re-derives the authoritative coverage and rejects stale observations.
 func (repository *IncomingMatchCandidateRepository) ReadMatchingLocalRecheckPublicationCandidates(
 	ctx context.Context, expected MatchingLocalRecheckTarget, decision MatchingLayoutDecision, providerSourceID uuid.UUID,
-) ([]MatchingLocalRecheckPublicationCandidate, error) {
+) (MatchingLocalRecheckPublicationPreflight, error) {
 	if repository == nil || repository.db == nil {
-		return nil, errors.New("read Local recheck publication candidates: repository is unavailable")
+		return MatchingLocalRecheckPublicationPreflight{}, errors.New("read Local recheck publication candidates: repository is unavailable")
 	}
 	if expected.ID == uuid.Nil || decision.ProviderReleaseID == nil || providerSourceID == uuid.Nil {
-		return nil, ErrIncomingMatchConflict
+		return MatchingLocalRecheckPublicationPreflight{}, ErrIncomingMatchConflict
 	}
-	candidates := make([]MatchingLocalRecheckPublicationCandidate, 0)
+	preflight := MatchingLocalRecheckPublicationPreflight{Candidates: make([]MatchingLocalRecheckPublicationCandidate, 0)}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var stored struct {
 			State    string          `bun:"state"`
@@ -48,7 +54,7 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingLocalRecheckPubl
 		err := tx.NewRaw(`SELECT state,next_recheck_at,incumbent_snapshot
 			FROM matching_local_recheck WHERE id=?`, expected.ID).Scan(ctx, &stored)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return ErrIncomingMatchConflict
 		}
 		if err != nil {
 			return fmt.Errorf("read Local recheck publication candidates: read obligation: %w", err)
@@ -68,6 +74,11 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingLocalRecheckPubl
 		if epoch == uuid.Nil {
 			return ErrIncomingMatchConflict
 		}
+		observation, err := readMatchingRecheckObservationTx(ctx, tx, incumbent, *decision.ProviderReleaseID, epoch)
+		if err != nil {
+			return err
+		}
+		preflight.Observation = observation
 		seen := make(map[uuid.UUID]bool, len(incumbent.Sources))
 		tracks := make(map[uuid.UUID]uuid.UUID, len(decision.Assignments))
 		for _, assignment := range decision.Assignments {
@@ -117,7 +128,7 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingLocalRecheckPubl
 			if err != nil {
 				return fmt.Errorf("read Local recheck publication candidates: read CURRENT: %w", err)
 			}
-			candidates = append(candidates, MatchingLocalRecheckPublicationCandidate{
+			preflight.Candidates = append(preflight.Candidates, MatchingLocalRecheckPublicationCandidate{
 				PositionID: position, ReleaseID: releaseID,
 				Generation: current.Generation, RelativePath: current.RelativePath,
 			})
@@ -125,9 +136,57 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingLocalRecheckPubl
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return MatchingLocalRecheckPublicationPreflight{}, err
 	}
-	return candidates, nil
+	return preflight, nil
+}
+
+func readMatchingRecheckObservationTx(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot, providerReleaseID, epoch uuid.UUID) (MatchingRecheckObservation, error) {
+	observation := MatchingRecheckObservation{
+		Epoch:            epoch,
+		Generations:      make(map[uuid.UUID]int64, len(incumbent.Sources)),
+		DestinationSlots: make(map[MatchingRecheckSlot]uuid.UUID),
+	}
+	for _, source := range incumbent.Sources {
+		observation.Generations[source.ReleaseTrackID] = absentPublicationRequestGeneration
+	}
+	err := tx.NewRaw(`SELECT binding.local_release_id FROM provider_local_release binding
+		JOIN provider p ON p.id=binding.provider_id AND p.code='musicbrainz'
+		WHERE binding.provider_release_id=?`, providerReleaseID).Scan(ctx, &observation.DestinationLocalReleaseID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return MatchingRecheckObservation{}, fmt.Errorf("read Local recheck observation: read selected release mapping: %w", err)
+	}
+	if observation.DestinationLocalReleaseID != uuid.Nil {
+		var slots []struct {
+			ID       uuid.UUID `bun:"id"`
+			Medium   int       `bun:"medium"`
+			Position int       `bun:"position"`
+		}
+		if err := tx.NewRaw(`SELECT id,medium,position FROM release_track WHERE release_id=?`,
+			observation.DestinationLocalReleaseID).Scan(ctx, &slots); err != nil {
+			return MatchingRecheckObservation{}, fmt.Errorf("read Local recheck observation: read selected release positions: %w", err)
+		}
+		for _, slot := range slots {
+			observation.DestinationSlots[MatchingRecheckSlot{Medium: slot.Medium, Position: slot.Position}] = slot.ID
+			observation.Generations[slot.ID] = absentPublicationRequestGeneration
+		}
+	}
+	positions := make([]uuid.UUID, 0, len(observation.Generations))
+	for position := range observation.Generations {
+		positions = append(positions, position)
+	}
+	var requests []struct {
+		PositionID uuid.UUID `bun:"position_id"`
+		Generation int64     `bun:"requested_generation"`
+	}
+	if err := tx.NewRaw(`SELECT position_id,requested_generation FROM publication_reconciliation_request
+		WHERE output_epoch=? AND position_id IN (?)`, epoch, bun.List(positions)).Scan(ctx, &requests); err != nil {
+		return MatchingRecheckObservation{}, fmt.Errorf("read Local recheck observation: read requested generations: %w", err)
+	}
+	for _, request := range requests {
+		observation.Generations[request.PositionID] = request.Generation
+	}
+	return observation, nil
 }
 
 // ApplyMatchingLocalRecheck applies a strictly winning comparison calculated by
@@ -206,13 +265,17 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent); err != nil {
 			return err
 		}
-		positions := make([]uuid.UUID, 0, len(target.Assignments)+len(incumbent.Sources))
-		for _, source := range incumbent.Sources {
-			positions = append(positions, source.ReleaseTrackID)
-		}
 		var epoch uuid.UUID
 		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
 			return err
+		}
+		transition, err := newMatchingRecheckTransition(plan.Observation, epoch, incumbent)
+		if err != nil {
+			return err
+		}
+		positions := make([]uuid.UUID, 0, len(target.Assignments)+len(incumbent.Sources))
+		for _, source := range incumbent.Sources {
+			positions = append(positions, source.ReleaseTrackID)
 		}
 		var guardRelease func(uuid.UUID, bool) error
 		if plan.PrepareMove != nil {
@@ -235,7 +298,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 			}
 		}
 		bindings := make(matchingBindingChanges)
-		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision, guardRelease, bindings)
+		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision, guardRelease, bindings, transition)
 		if err != nil {
 			return fmt.Errorf("materialize matching recheck positions: %w", err)
 		}
@@ -261,6 +324,9 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		}
 		if blocked {
 			return ErrPublicationAdmissionConflict
+		}
+		if err := transition.validateDestinationSlots(ctx, tx); err != nil {
+			return err
 		}
 		if err := validateMatchingRecheckPublicationPlanTx(ctx, tx, incumbent, destinations, epoch, plan); err != nil {
 			return fmt.Errorf("validate matching recheck publication plan: %w", err)
@@ -290,28 +356,31 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 				return err
 			}
 		}
-		// The recovery plan already handles incumbent and destination
-		// positions. Other consumers get a binding-only request.
-		if err := bindings.request(ctx, tx, positions); err != nil {
-			return err
-		}
-		if len(prepared) > 0 || len(moves) > 0 {
+		publishing := len(prepared) > 0 || len(moves) > 0
+		if publishing {
 			if err := admitMatchingRecheckPublicationsTx(ctx, tx, manager, target.ID, target.Next, epoch, prepared, client); err != nil {
 				return err
 			}
-			return deleteLocalAutomaticAlbumGrantTx(ctx, tx, incumbent.LocalApplyOperationID)
 		}
 		if err := deleteLocalAutomaticAlbumGrantTx(ctx, tx, incumbent.LocalApplyOperationID); err != nil {
 			return err
 		}
-		rows, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, target.ID)
-		if err != nil {
-			return fmt.Errorf("apply Local recheck: count settled obligation: %w", err)
+		if !publishing {
+			rows, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, target.ID)
+			if err != nil {
+				return fmt.Errorf("apply Local recheck: count settled obligation: %w", err)
+			}
+			if rows != 1 {
+				return ErrIncomingMatchConflict
+			}
 		}
-		if rows != 1 {
-			return ErrIncomingMatchConflict
+		// Binding writes may also affect sibling positions. The positions
+		// whose assignment changed get only the observed-generation request.
+		if err := bindings.request(ctx, tx, positions); err != nil {
+			return err
 		}
-		return nil
+		_, err = recordObservedPublicationReconciliationRequests(ctx, tx, plan.Observation.Epoch, transition.generations, []string{publicationBindingChangeScope})
+		return err
 	})
 }
 
@@ -354,6 +423,7 @@ func prepareMatchingRecheckMoveCoverGuard(ctx context.Context, tx bun.Tx, epoch 
 
 func materializeMatchingRecheckPositions(
 	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision, guardRelease func(uuid.UUID, bool) error, bindings matchingBindingChanges,
+	transition *matchingRecheckTransition,
 ) (map[uuid.UUID]uuid.UUID, error) {
 	evaluation, err := BuildFrozenMatchingLayoutEvaluation(&decision, FrozenMatchingReviewReleases(snapshot.Releases))
 	if err != nil {
@@ -373,17 +443,33 @@ func materializeMatchingRecheckPositions(
 		AcceptedProjectionRevision: snapshot.AcceptedProjectionRevision,
 	}
 	destinations := make(map[uuid.UUID]uuid.UUID, len(group.Members))
-	_, err = materializeMatchingDecision(ctx, tx, client, group, persisted, fence, MatchingLayoutPolicyVersion, guardRelease,
-		func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int) error {
+	validateRelease := func(id uuid.UUID, created bool) error {
+		if err := transition.acceptRelease(id, created); err != nil {
+			return err
+		}
+		if guardRelease != nil {
+			return guardRelease(id, created)
+		}
+		return nil
+	}
+	_, err = materializeMatchingDecision(ctx, tx, client, group, persisted, fence, MatchingLayoutPolicyVersion, validateRelease,
+		func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int, trackCreated bool) error {
 			var id uuid.UUID
-			if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? AND track_id=? AND medium=? AND position=?`,
-				releaseID, trackID, medium, position).Scan(ctx, &id); err != nil {
+			err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? AND track_id=? AND medium=? AND position=?`,
+				releaseID, trackID, medium, position).Scan(ctx, &id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrPublicationAdmissionConflict
+			}
+			if err != nil {
 				return fmt.Errorf("read exact musicbrainz recovery destination: %w", err)
+			}
+			if err := transition.acceptPosition(id, MatchingRecheckSlot{Medium: medium, Position: position}, trackCreated); err != nil {
+				return err
 			}
 			destinations[member.FileMemberID] = id
 			return nil
 		}, bindings)
-	return destinations, err
+	return destinations, matchingRecheckMaterializationConflict(err)
 }
 
 // lockMatchingRecheckManualAuthority checks for manual protection. A mutating

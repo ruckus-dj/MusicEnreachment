@@ -1,11 +1,15 @@
 package persistence
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
 )
 
@@ -38,6 +42,31 @@ func requestPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch 
 }
 
 func recordPublicationReconciliationRequests(ctx context.Context, tx bun.Tx, epoch uuid.UUID, positions []uuid.UUID, scopes []string) ([]uuid.UUID, error) {
+	return recordPublicationReconciliationBatch(ctx, tx, epoch, positions, nil, scopes)
+}
+
+const absentPublicationRequestGeneration int64 = -1
+
+// recordObservedPublicationReconciliationRequests records demand only for the
+// observed request generations (-1 means no request row). The caller must roll
+// back the entire transaction on error, including on a partial match.
+func recordObservedPublicationReconciliationRequests(ctx context.Context, tx bun.Tx, epoch uuid.UUID, observed map[uuid.UUID]int64, scopes []string) ([]uuid.UUID, error) {
+	positions := make([]uuid.UUID, 0, len(observed))
+	for position, generation := range observed {
+		if generation < absentPublicationRequestGeneration {
+			return nil, fmt.Errorf("request publication reconciliation: invalid observed generation %d", generation)
+		}
+		positions = append(positions, position)
+	}
+	slices.SortFunc(positions, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	generations := make([]int64, len(positions))
+	for i, position := range positions {
+		generations[i] = observed[position]
+	}
+	return recordPublicationReconciliationBatch(ctx, tx, epoch, positions, generations, scopes)
+}
+
+func recordPublicationReconciliationBatch(ctx context.Context, tx bun.Tx, epoch uuid.UUID, positions []uuid.UUID, generations []int64, scopes []string) ([]uuid.UUID, error) {
 	if tx.Tx == nil || epoch == uuid.Nil || len(positions) == 0 || len(scopes) == 0 {
 		return nil, fmt.Errorf("request publication reconciliation: epoch, positions, and scopes are required")
 	}
@@ -65,6 +94,9 @@ func recordPublicationReconciliationRequests(ctx context.Context, tx bun.Tx, epo
 		return nil, fmt.Errorf("request publication reconciliation: read current output epoch: %w", err)
 	}
 	if currentEpoch != epoch {
+		if generations != nil {
+			return nil, fmt.Errorf("request publication reconciliation: supplied output epoch is stale: %w", ErrPublicationAdmissionConflict)
+		}
 		return nil, fmt.Errorf("request publication reconciliation: supplied output epoch is stale")
 	}
 	var requests []struct {
@@ -73,23 +105,12 @@ func recordPublicationReconciliationRequests(ctx context.Context, tx bun.Tx, epo
 		DirtyScopeCount      int64     `bun:"dirty_scope_count"`
 	}
 	// Classify both kinds of ownership in one snapshot, including queued or
-	// failed first attempts. Upsert in position order; a latent event cannot
-	// hide ordinary demand that is still outstanding when we win the row.
-	if err := tx.NewRaw(`WITH targets AS (
-		SELECT rt.id AS position_id,
-			NOT EXISTS (SELECT 1 FROM track_publication p WHERE p.position_id=rt.id AND p.epoch=?)
+	// failed first attempts. A latent event cannot hide ordinary demand that
+	// is still outstanding when we win the row.
+	const eligibility = `NOT EXISTS (SELECT 1 FROM track_publication p WHERE p.position_id=rt.id AND p.epoch=?)
 			AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a
-				WHERE a.position_id=rt.id AND a.epoch=? AND a.expected_generation IS NULL) AS event_requires_current
-		FROM release_track rt WHERE rt.id IN (?)
-	), requests AS (
-		INSERT INTO publication_reconciliation_request AS r(output_epoch,position_id,requested_generation,requires_current)
-		SELECT ?::uuid,position_id,1,event_requires_current FROM targets ORDER BY position_id
-		ON CONFLICT (output_epoch,position_id) DO UPDATE
-		SET requested_generation=r.requested_generation+1,
-			requires_current=EXCLUDED.requires_current AND
-				(r.requires_current OR r.reconciled_generation=r.requested_generation)
-		RETURNING output_epoch,position_id,requested_generation
-	), dirty_scopes AS (
+				WHERE a.position_id=rt.id AND a.epoch=? AND a.expected_generation IS NULL) AS event_requires_current`
+	const dirtyScopes = `, dirty_scopes AS (
 		INSERT INTO publication_reconciliation_dirty_scope(output_epoch,position_id,scope,generation)
 		SELECT output_epoch,position_id,scope,requested_generation
 		FROM requests CROSS JOIN unnest(ARRAY[?]::text[]) AS scopes(scope)
@@ -98,9 +119,74 @@ func recordPublicationReconciliationRequests(ctx context.Context, tx bun.Tx, epo
 		RETURNING 1
 	)
 	SELECT position_id,event_requires_current,(SELECT count(*) FROM dirty_scopes) AS dirty_scope_count FROM requests
-	JOIN targets USING(position_id) ORDER BY position_id`,
-		epoch, epoch, bun.List(positions), epoch, bun.List(scopes)).Scan(ctx, &requests); err != nil {
+	JOIN targets USING(position_id) ORDER BY position_id`
+
+	var err error
+	if generations == nil {
+		err = tx.NewRaw(`WITH targets AS (
+			SELECT rt.id AS position_id,`+eligibility+`
+			FROM release_track rt WHERE rt.id IN (?)
+		), requests AS (
+			INSERT INTO publication_reconciliation_request AS r(output_epoch,position_id,requested_generation,requires_current)
+			SELECT ?::uuid,position_id,1,event_requires_current FROM targets ORDER BY position_id
+			ON CONFLICT (output_epoch,position_id) DO UPDATE
+			SET requested_generation=r.requested_generation+1,
+				requires_current=EXCLUDED.requires_current AND
+					(r.requires_current OR r.reconciled_generation=r.requested_generation)
+			RETURNING output_epoch,position_id,requested_generation
+		)`+dirtyScopes, epoch, epoch, bun.List(positions), epoch, bun.List(scopes)).Scan(ctx, &requests)
+	} else {
+		// A generation observation can only update the observed row, never
+		// insert if it was concurrently removed. For absence, the snapshot
+		// excludes existing rows and the unique index catches racing inserts.
+		err = tx.NewRaw(`WITH targets AS (
+			SELECT rt.id AS position_id,observed.generation,`+eligibility+`
+			FROM unnest(ARRAY[?]::uuid[], ARRAY[?]::bigint[]) AS observed(position_id,generation)
+			JOIN release_track rt ON rt.id=observed.position_id
+		), updated AS (
+			UPDATE publication_reconciliation_request AS r
+			SET requested_generation=r.requested_generation+1,
+				requires_current=t.event_requires_current AND
+					(r.requires_current OR r.reconciled_generation=r.requested_generation)
+			FROM targets t
+			WHERE r.output_epoch=? AND r.position_id=t.position_id
+				AND t.generation>=0 AND r.requested_generation=t.generation
+			RETURNING r.output_epoch,r.position_id,r.requested_generation
+		), inserted AS (
+			INSERT INTO publication_reconciliation_request(output_epoch,position_id,requested_generation,requires_current)
+			SELECT ?::uuid,t.position_id,1,t.event_requires_current FROM targets t
+			WHERE t.generation=? AND NOT EXISTS (
+				SELECT 1 FROM publication_reconciliation_request r WHERE r.output_epoch=? AND r.position_id=t.position_id
+			)
+			ORDER BY t.position_id
+			ON CONFLICT (output_epoch,position_id) DO NOTHING
+			RETURNING output_epoch,position_id,requested_generation
+		), requests AS (
+			SELECT * FROM updated UNION ALL SELECT * FROM inserted
+		)`+dirtyScopes, epoch, epoch, bun.List(positions), bun.List(generations),
+			epoch, epoch, absentPublicationRequestGeneration, epoch, bun.List(scopes)).Scan(ctx, &requests)
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if generations != nil && errors.As(err, &pgErr) {
+			// The UPDATE can visit rows in planner order despite sorted
+			// inputs. Treat competing writers as a retry of the whole tx.
+			switch pgErr.Code {
+			case "40P01", "40001":
+				return nil, fmt.Errorf("request publication reconciliation: %w: %w", ErrPublicationAdmissionConflict, err)
+			case "23503":
+				if pgErr.ConstraintName == "publication_reconciliation_request_position_id_fkey" {
+					return nil, fmt.Errorf("request publication reconciliation: position was deleted: %w", ErrPublicationAdmissionConflict)
+				}
+			}
+		}
 		return nil, fmt.Errorf("request publication reconciliation generation and dirty scopes: %w", err)
+	}
+	// Both observed mutation branches return disjoint subsets of the unique
+	// observed positions. Count every returned row, including latent targets.
+	if generations != nil && len(requests) != len(positions) {
+		return nil, fmt.Errorf("request publication reconciliation: matched %d of %d observed positions: %w",
+			len(requests), len(positions), ErrPublicationAdmissionConflict)
 	}
 	visible := make([]uuid.UUID, 0, len(requests))
 	if len(requests) == 0 {

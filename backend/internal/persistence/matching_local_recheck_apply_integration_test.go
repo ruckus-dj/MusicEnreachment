@@ -1,0 +1,86 @@
+//go:build integration
+
+package persistence
+
+import (
+	"maps"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+)
+
+func TestMatchingLocalRecheckPreflightObservesPositionsWithoutCurrentPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigrated(t)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var epoch uuid.UUID
+	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
+		t.Fatal(err)
+	}
+	provider, providerRelease, incumbentProviderRelease, providerSource := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	incumbentRelease, destinationRelease, track := uuid.New(), uuid.New(), uuid.New()
+	incumbent, destinationZero, destinationAbsent := uuid.New(), uuid.New(), uuid.New()
+	exec(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider)
+	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Destination')`,
+		providerRelease, provider, providerRelease.String())
+	exec(`WITH releases AS (
+			INSERT INTO local_release(id,title) VALUES (?,'Incumbent'),(?,'Destination') RETURNING id
+		), artist AS (
+			INSERT INTO local_artist(id,name) VALUES (?,'Artist') RETURNING id,name
+		)
+		INSERT INTO release_artist(release_id,position,artist_id,name)
+		SELECT releases.id,0,artist.id,artist.name FROM releases CROSS JOIN artist`, incumbentRelease, destinationRelease, uuid.New())
+	exec(`INSERT INTO local_track(id,title) VALUES (?,'Track')`, track)
+	exec(`INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,0),(?,?,?,1,0)`,
+		incumbent, incumbentRelease, track, destinationZero, destinationRelease, track, destinationAbsent, destinationRelease, track)
+	exec(`INSERT INTO publication_reconciliation_request(output_epoch,position_id,requested_generation,reconciled_generation)
+		VALUES (?,?,7,7),(?,?,0,0)`, epoch, incumbent, epoch, destinationZero)
+
+	operation := uuid.New()
+	target := MatchingLocalRecheckTarget{ID: uuid.New(), Next: time.Now().UTC().Truncate(time.Microsecond)}
+	snapshot := matchingLocalRecheckSnapshot{
+		Version: 1, LocalApplyOperationID: operation, ProviderReleaseID: incumbentProviderRelease, LocalReleaseID: incumbentRelease,
+		PolicyVersion: MatchingLayoutPolicyVersion,
+		Sources:       []matchingLocalRecheckSnapshotSource{{ReleaseTrackID: incumbent}},
+	}
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,started_at,finished_at)
+		VALUES (?,'matching_apply_v1','succeeded','succeeded','{}'::jsonb,1,now(),now())`, operation)
+	exec(`INSERT INTO matching_local_recheck(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot)
+		VALUES (?,?,'waiting',?,?::jsonb)`, target.ID, operation, target.Next, string(mustJSON(snapshot)))
+
+	repo := NewIncomingMatchCandidateRepository(db)
+	decision := MatchingLayoutDecision{Status: MatchingLayoutDecisionSelected, ProviderReleaseID: &providerRelease}
+	assertPreflight := func(release uuid.UUID, slots map[MatchingRecheckSlot]uuid.UUID, generations map[uuid.UUID]int64) {
+		t.Helper()
+		got, err := repo.ReadMatchingLocalRecheckPublicationCandidates(ctx, target, decision, providerSource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Candidates) != 0 || got.Observation.Epoch != epoch ||
+			got.Observation.DestinationLocalReleaseID != release ||
+			!maps.Equal(got.Observation.DestinationSlots, slots) || !maps.Equal(got.Observation.Generations, generations) {
+			t.Fatalf("preflight = %+v, want no candidates, epoch %s, release %s, slots %v, generations %v",
+				got, epoch, release, slots, generations)
+		}
+	}
+	assertPreflight(uuid.Nil, nil, map[uuid.UUID]int64{incumbent: 7})
+	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`,
+		provider, providerRelease, destinationRelease)
+	assertPreflight(destinationRelease, map[MatchingRecheckSlot]uuid.UUID{
+		{Medium: 0, Position: 0}: destinationZero,
+		{Medium: 1, Position: 0}: destinationAbsent,
+	}, map[uuid.UUID]int64{
+		incumbent:         7,
+		destinationZero:   0,
+		destinationAbsent: absentPublicationRequestGeneration,
+	})
+}

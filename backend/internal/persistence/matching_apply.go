@@ -402,12 +402,12 @@ func decodePersistedMatchingDecision(evidence json.RawMessage) (persistedMatchin
 // applyPersistedMatchingDecision materializes one persisted unique decision and
 // returns the release positions whose publication inputs it changed.
 func applyPersistedMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, bindings matchingBindingChanges, capturedMetadata ...map[uuid.UUID]capturedMatchingSourceMetadata) ([]uuid.UUID, error) {
-	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, policy, nil, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int) error {
+	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, policy, nil, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int, _ bool) error {
 		return attachMatchingDecisionSources(ctx, tx, member, localTrackID, policy, capturedMetadata)
 	}, bindings)
 }
 
-type matchingPositionMaterialized func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int) error
+type matchingPositionMaterialized func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int, trackCreated bool) error
 
 func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, onRelease func(uuid.UUID, bool) error, onPosition matchingPositionMaterialized, bindings matchingBindingChanges) ([]uuid.UUID, error) {
 	authority := materializationAuthority{method: "automatic", policyVersion: &policy, bindings: bindings}
@@ -633,7 +633,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 		} else if err := reactivateProviderArtistCredits(ctx, tx, fence.ProviderID, credits); err != nil {
 			return nil, fmt.Errorf("apply matching evaluation: reactivate retained position artists: %w", err)
 		}
-		if err := onPosition(member, localReleaseID, localTrackID, medium, position); err != nil {
+		if err := onPosition(member, localReleaseID, localTrackID, medium, position, trackCreated); err != nil {
 			return nil, err
 		}
 	}
@@ -1062,8 +1062,12 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: map provider track: %w", err)
 	}
 	authority.bindings.add("track", providerID, localID, providerTrackID)
-	if _, err := tx.NewRaw(`INSERT INTO release_track(release_id,medium,position,track_id,recording_id,displayed_number,duration_ms) VALUES (?,?,?,?,?,?,?)`, releaseID, medium, position, localID, recordingID, values.DisplayedNumber, values.DurationMS).Exec(ctx); err != nil {
+	inserted, err := tx.NewRaw(`INSERT INTO release_track(release_id,medium,position,track_id,recording_id,displayed_number,duration_ms) VALUES (?,?,?,?,?,?,?)`, releaseID, medium, position, localID, recordingID, values.DisplayedNumber, values.DurationMS).Exec(ctx)
+	if err != nil {
 		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: add local release track: %w", err)
+	}
+	if count, err := inserted.RowsAffected(); err != nil || count != 1 {
+		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: verify new release track: %w", errors.Join(err, ErrIncomingMatchConflict))
 	}
 	if err := upsertMatchingReleaseMedium(ctx, tx, releaseID, medium, values.MediumTitle, values.MediumFormat); err != nil {
 		return uuid.Nil, uuid.Nil, false, false, err
