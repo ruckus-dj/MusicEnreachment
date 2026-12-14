@@ -25,9 +25,7 @@ func TestMatchingWakeGenerationUpgradeAndRollback(t *testing.T) {
 		t.Fatalf("read matching run before upgrade: %v", err)
 	}
 
-	if err := migrations.Apply(ctx, db); err != nil {
-		t.Fatalf("apply wake generation migration: %v", err)
-	}
+	applyMigrationsThrough(t, db, matchingWakeGenerationMigration)
 	newRunID := insertUnquiescedMatchingRunTimestampFixture(t, ctx, db)
 	var defaultedRows int
 	if err := db.NewRaw(`SELECT count(*) FROM public.matching_run WHERE id IN (?,?)

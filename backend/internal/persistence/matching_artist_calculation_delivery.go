@@ -67,12 +67,11 @@ func (repository *SetupManagerRepository) ClaimCurrentArtistCalculationDelivery(
 ) (*CurrentArtistCalculationDelivery, error) {
 	var delivery *CurrentArtistCalculationDelivery
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		operation, run, err := repository.lockCurrentArtistRoute(ctx, tx, runID, jobID, (CurrentArtistCalculationJobArgs{}).Kind(), riverAttempt, false, false)
-		if err != nil || operation == nil {
+		observed, err := observeCurrentClaim(ctx, tx, runID, jobID, (CurrentArtistCalculationJobArgs{}).Kind(), riverAttempt, false)
+		if err != nil || observed == nil {
 			return err
 		}
-		if (run.State != "queued" && run.State != "running") ||
-			(run.ActiveRiverAttempt != nil && *run.ActiveRiverAttempt == riverAttempt) {
+		if observed.runState != "queued" && observed.runState != "running" {
 			return nil
 		}
 		phase, err := readCurrentArtistDeliveryPhase(ctx, tx, runID)
@@ -86,24 +85,20 @@ func (repository *SetupManagerRepository) ClaimCurrentArtistCalculationDelivery(
 		if err != nil {
 			return err
 		}
-		claim := MatchingDeliveryClaim{ExecutionEpoch: run.ExecutionEpoch + 1, RiverAttempt: riverAttempt}
-		now := time.Now().UTC()
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state='running',execution_epoch=?,active_river_job_id=?,
-			active_river_attempt=?,active_execution_epoch=?,updated_at=? WHERE id=?`,
-			claim.ExecutionEpoch, jobID, riverAttempt, claim.ExecutionEpoch, now, runID).Exec(ctx); err != nil {
-			return fmt.Errorf("claim current artist run: %w", err)
+		claim, err := observed.claim(ctx, tx, phase.Name, phase.Revision)
+		if err != nil {
+			return err
 		}
-		operation.State, operation.UpdatedAt = "running", now
-		if operation.StartedAt == nil {
-			operation.StartedAt = &now
-		}
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "started_at", "updated_at").WherePK().Exec(ctx); err != nil {
-			return fmt.Errorf("claim current artist operation: %w", err)
-		}
-		delivery = &CurrentArtistCalculationDelivery{GroupID: phase.GroupID, ReleaseIDs: selection.ReleaseIDs, Attempt: operation.Attempt, Claim: claim}
+		delivery = &CurrentArtistCalculationDelivery{GroupID: phase.GroupID, ReleaseIDs: selection.ReleaseIDs, Attempt: observed.attempt, Claim: claim}
 		return nil
 	})
-	return delivery, err
+	if errors.Is(err, errMatchingClaimLost) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return delivery, nil
 }
 
 // SettleCurrentArtistCalculationWithoutResult consumes only the exact compute

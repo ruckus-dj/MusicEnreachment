@@ -27,6 +27,170 @@ import (
 
 var errCurrentArtistTestPublication = errors.New("persistent test publication failure")
 
+// Intervene after the phase observation, before the claim's first route write.
+// The writer uses a separate transaction and must never wait on route row locks.
+type currentArtistClaimRaceHook struct {
+	db       *sql.DB
+	runID    uuid.UUID
+	jobID    int64
+	query    string
+	rollback bool
+	seen     int
+	err      error
+}
+
+func (*currentArtistClaimRaceHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+func (hook *currentArtistClaimRaceHook) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if event.Err != nil || hook.seen != 0 || !strings.Contains(event.Query, "SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output") {
+		return
+	}
+	hook.seen++
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tx, err := hook.db.BeginTx(ctx, nil)
+	if err != nil {
+		hook.err = err
+		return
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, hook.query, hook.runID, hook.jobID)
+	if err == nil {
+		var count int64
+		count, err = result.RowsAffected()
+		if err == nil && count != 1 {
+			err = fmt.Errorf("racing writer affected %d rows", count)
+		}
+	}
+	if err == nil && !hook.rollback {
+		err = tx.Commit()
+	}
+	hook.err = err
+}
+
+func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.T) {
+	for _, mutation := range []struct {
+		name, query string
+	}{
+		{"same attempt new attempted_at", `UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=$2 AND $1::uuid IS NOT NULL`},
+		{"consumed delivery", `UPDATE matching_delivery SET consumed_at=clock_timestamp() WHERE run_id=$1 AND river_job_id=$2`},
+		{"quiesced run", `UPDATE matching_run SET quiesced_at=now() WHERE id=$1 AND $2::bigint IS NOT NULL`},
+	} {
+		for _, rollback := range []bool{false, true} {
+			name := mutation.name + "/commit"
+			if rollback {
+				name = mutation.name + "/rollback"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := t.Context()
+				db := testpostgres.OpenMigratedWithRiver(t)
+				fixture := newIncomingMatchFixture(t, ctx, db)
+				runID := uuid.New()
+				exec := func(query string, args ...any) {
+					t.Helper()
+					if _, err := db.ExecContext(ctx, query, args...); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var jobID int64
+				if err := db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
+					VALUES ('matching_artist_calculation_v1',?,jsonb_build_object('operation_id',?::text),'running',1,clock_timestamp()) RETURNING id`,
+					persistence.MatchingLocalQueue, runID).Scan(ctx, &jobID); err != nil {
+					t.Fatal(err)
+				}
+				evaluation := fixture.evaluation(nil)
+				exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id)
+					VALUES (?,'matching_evaluation_v1','queued','queued','{}',1,?)`, runID, jobID)
+				exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
+					grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,
+					state,execution_epoch,current_river_job_id)
+					VALUES (?,?,?,?,'{"mode":"automatic"}',?,?,?,?,?,'queued',1,?)`,
+					runID, runID, runID.String(), make([]byte, 32), fixture.groupingEpoch, fixture.groupingEpoch,
+					fixture.source, evaluation.Provider.ConfigurationIdentity, evaluation.PolicyVersion, jobID)
+				exec(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation)
+					VALUES (?,?,'not a current input',1)`, runID, fixture.group.ID)
+				exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, runID, jobID)
+				exec(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase,revision)
+					VALUES (?,2,'{}',?,'artist_current_calculation',0)`, runID, make([]byte, 32))
+				exec(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+					VALUES (?,0,'artist_current_calculation','{"release_ids":[]}','{}','[]')`, runID)
+
+				snapshot := func() string {
+					t.Helper()
+					var state string
+					if err := db.NewRaw(`SELECT jsonb_build_array(to_jsonb(o),to_jsonb(r)-'quiesced_at',to_jsonb(d)-'consumed_at')::text
+						FROM matching_run r JOIN operation o ON o.id=r.id
+						JOIN matching_delivery d ON d.run_id=r.id AND d.river_job_id=? WHERE r.id=?`, jobID, runID).Scan(ctx, &state); err != nil {
+						t.Fatal(err)
+					}
+					return state
+				}
+				before := snapshot()
+				hook := &currentArtistClaimRaceHook{db: db.DB, runID: runID, jobID: jobID, query: mutation.query, rollback: rollback}
+				db.AddQueryHook(hook)
+				delivery, err := persistence.NewSetupManagerRepository(db).ClaimCurrentArtistCalculationDelivery(ctx, runID, jobID, 1)
+				if hook.err != nil || hook.seen != 1 {
+					t.Fatalf("racing writer: phase observations=%d err=%v (route must not lock observed rows)", hook.seen, hook.err)
+				}
+				if err != nil {
+					t.Fatalf("claim: %v", err)
+				}
+				var runState, operationState string
+				var epoch int64
+				var activeJob, activeEpoch, claimedEpoch sql.NullInt64
+				var activeAttempt sql.NullInt64
+				var consumed, quiesced bool
+				if err := db.NewRaw(`SELECT r.state,o.state,r.execution_epoch,r.active_river_job_id,r.active_river_attempt,
+					r.active_execution_epoch,d.claimed_execution_epoch,d.consumed_at IS NOT NULL,r.quiesced_at IS NOT NULL
+					FROM matching_run r JOIN operation o ON o.id=r.id JOIN matching_delivery d ON d.run_id=r.id AND d.river_job_id=?
+					WHERE r.id=?`, jobID, runID).Scan(ctx, &runState, &operationState, &epoch, &activeJob, &activeAttempt, &activeEpoch, &claimedEpoch, &consumed, &quiesced); err != nil {
+					t.Fatal(err)
+				}
+				if !rollback {
+					if after := snapshot(); after != before {
+						t.Errorf("committed racing writer left provisional route changes:\nbefore %s\nafter  %s", before, after)
+					}
+					if delivery != nil || runState != "queued" || operationState != "queued" || epoch != 1 ||
+						activeJob.Valid || activeAttempt.Valid || activeEpoch.Valid || claimedEpoch.Valid ||
+						consumed != (mutation.name == "consumed delivery") || quiesced != (mutation.name == "quiesced run") {
+						t.Fatalf("committed writer left claim changes: delivery=%+v run=%s operation=%s epoch=%d active=%v/%v/%v claimed=%v consumed=%v quiesced=%v",
+							delivery, runState, operationState, epoch, activeJob, activeAttempt, activeEpoch, claimedEpoch, consumed, quiesced)
+					}
+				} else if delivery == nil || runState != "running" || operationState != "running" || epoch != 2 ||
+					!activeJob.Valid || activeJob.Int64 != jobID || !activeAttempt.Valid || activeAttempt.Int64 != 1 ||
+					!activeEpoch.Valid || activeEpoch.Int64 != epoch || !claimedEpoch.Valid || claimedEpoch.Int64 != epoch ||
+					consumed || quiesced || delivery.Claim.ExecutionEpoch != epoch || delivery.Claim.RiverAttempt != 1 {
+					t.Fatalf("rolled-back writer prevented claim: delivery=%+v run=%s operation=%s epoch=%d active=%v/%v/%v claimed=%v consumed=%v quiesced=%v",
+						delivery, runState, operationState, epoch, activeJob, activeAttempt, activeEpoch, claimedEpoch, consumed, quiesced)
+				}
+				if rollback && mutation.name == "same attempt new attempted_at" {
+					repo := persistence.NewSetupManagerRepository(db)
+					var start time.Time
+					if err := db.NewRaw(`SELECT claimed_attempted_at FROM matching_delivery WHERE river_job_id=?`, jobID).Scan(ctx, &start); err != nil {
+						t.Fatal(err)
+					}
+					stamp := deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: 1, AttemptedAt: start}
+					check := func(want int64) {
+						t.Helper()
+						got, err := repo.ClaimCurrentArtistCalculationDelivery(deliverydiagnostic.WithExecutionStamp(ctx, stamp), runID, jobID, 1)
+						if err != nil || (want == 0 && got != nil) || (want > 0 && (got == nil || got.Claim.ExecutionEpoch != want)) {
+							t.Fatalf("claim at %v: got=%+v err=%v want epoch=%d", stamp.AttemptedAt, got, err, want)
+						}
+					}
+					check(0)
+					exec(`UPDATE river_job SET attempted_at=? WHERE id=?`, start.Add(time.Second), jobID)
+					check(0)
+					stamp.AttemptedAt = start.Add(time.Second)
+					check(epoch + 1)
+					check(0)
+				}
+			})
+		}
+	}
+}
+
 type currentArtistWakeGenerationHook struct {
 	db      *sql.DB
 	runID   uuid.UUID

@@ -70,12 +70,9 @@ func (repository *SetupManagerRepository) claimCurrentFallbackDelivery(ctx conte
 		kind, phase = (CurrentFallbackCalculationJobArgs{}).Kind(), MatchingAcquisitionCurrentFallbackCalculation
 	}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		op, run, err := repository.lockCurrentArtistRoute(ctx, tx, runID, jobID, kind, riverAttempt, false, !scoring)
-		if err != nil || op == nil {
+		observed, err := observeCurrentClaim(ctx, tx, runID, jobID, kind, riverAttempt, !scoring)
+		if err != nil || observed == nil {
 			return err
-		}
-		if run.ActiveRiverAttempt != nil && *run.ActiveRiverAttempt >= riverAttempt {
-			return nil
 		}
 		route, err := readCurrentFallbackCalculationRoute(ctx, tx, runID)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && route.Phase != phase {
@@ -84,30 +81,21 @@ func (repository *SetupManagerRepository) claimCurrentFallbackDelivery(ctx conte
 		if err != nil {
 			return fmt.Errorf("claim current fallback route: %w", err)
 		}
-		claim := MatchingDeliveryClaim{ExecutionEpoch: run.ExecutionEpoch + 1, RiverAttempt: riverAttempt}
-		now := time.Now().UTC()
-		if old := *run.CurrentRiverJobID; old != jobID {
-			if err := consumeCurrentArtistDelivery(ctx, tx, op, old, now); err != nil {
-				return err
-			}
+		claim, err := observed.claim(ctx, tx, route.Phase, route.Revision)
+		if err != nil {
+			return err
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state='running',execution_epoch=?,current_river_job_id=?,active_river_job_id=?,
-			active_river_attempt=?,active_execution_epoch=?,updated_at=? WHERE id=?`,
-			claim.ExecutionEpoch, jobID, jobID, riverAttempt, claim.ExecutionEpoch, now, runID).Exec(ctx); err != nil {
-			return fmt.Errorf("claim current fallback run: %w", err)
-		}
-		op.State, op.UpdatedAt, op.RiverJobID = "running", now, &jobID
-		if op.StartedAt == nil {
-			op.StartedAt = &now
-		}
-		if _, err := tx.NewUpdate().Model(op).Column("state", "started_at", "updated_at", "river_job_id").WherePK().Exec(ctx); err != nil {
-			return fmt.Errorf("claim current fallback operation: %w", err)
-		}
-		delivery = &CurrentFallbackCalculationDelivery{Attempt: op.Attempt, Claim: claim, JobID: jobID, Revision: route.Revision,
-			RetryFresh: !scoring && op.Stage == currentFallbackRetryFreshStage}
+		delivery = &CurrentFallbackCalculationDelivery{Attempt: observed.attempt, Claim: claim, JobID: jobID, Revision: route.Revision,
+			RetryFresh: !scoring && observed.stage == currentFallbackRetryFreshStage}
 		return nil
 	})
-	return delivery, err
+	if errors.Is(err, errMatchingClaimLost) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return delivery, nil
 }
 
 // DispatchCurrentFallbackCalculationForDelivery consumes an acquisition
