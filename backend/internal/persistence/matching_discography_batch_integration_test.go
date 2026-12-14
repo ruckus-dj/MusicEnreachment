@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"testing"
 
@@ -168,6 +169,66 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+	})
+	t.Run("cached artist delivery replacement", func(t *testing.T) {
+		request := uuid.New()
+		lookup := "artist-lookup:" + key.ArtistMBID
+		payload := json.RawMessage(`{"id":"` + key.ArtistMBID + `","name":"Artist","sort-name":"Artist"}`)
+		digest := sha256.Sum256(payload)
+		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,
+			provider_source_id,provider_configuration_identity,provider_cache_key)
+			VALUES (?,'provider_artist_lookup','running','fetching','{}',1,82,1,?,'current',?)`, request, source, lookup)
+		exec(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`, parent, request, lookup)
+		exec(`INSERT INTO provider_response_cache(provider_source_id,provider_id,cache_key,payload,fetched_at,generation,fetch_order,
+			accepted_generation,accepted_payload_sha256,accepted_configuration_identity)
+			VALUES (?,?,?,?::jsonb,now(),1,1,1,?,'current')`, source, provider, lookup, string(payload), digest[:])
+		exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,authority,
+			fetch_order,content_revision,last_successful_check_at,raw_source)
+			VALUES (?,?,'artist',?,1,1,1,now(),?::jsonb)`, source, provider, key.ArtistMBID, string(payload))
+		cached := &ProviderCachedResponse{ProviderSourceID: source, ProviderID: provider, CacheKey: lookup, Payload: payload}
+		delivery := ProviderDeliveryFence{OperationID: request, Attempt: 1, RiverJobID: 82, ExecutionEpoch: 1}
+		for _, commit := range []bool{true, false} {
+			hook := &discographyCASRaceHook{target: "UPDATE OPERATION SET UPDATED_AT"}
+			hook.change = func(ctx context.Context) error {
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback() }()
+				if _, err := tx.ExecContext(ctx, `UPDATE operation SET provider_execution_epoch=provider_execution_epoch+1 WHERE id=?`, request); err != nil {
+					return err
+				}
+				if commit {
+					return tx.Commit()
+				}
+				return tx.Rollback()
+			}
+			racing := NewProviderCacheRepository(db.WithQueryHook(hook))
+			captured, err := racing.CaptureMatchingArtistResponseReuse(ctx, delivery, cached)
+			if !hook.fired || hook.err != nil || hook.lockingRead != "" || captured == commit || (err != nil) != commit {
+				t.Fatalf("commit=%t fired=%t writer=%v locking read=%s captured=%t err=%v",
+					commit, hook.fired, hook.err, hook.lockingRead, captured, err)
+			}
+			var stored bool
+			if err := db.NewRaw(`SELECT accepted_artist_response IS NOT NULL FROM matching_provider_dependency
+				WHERE request_id=?`, request).Scan(ctx, &stored); err != nil || stored != captured {
+				t.Fatalf("stored=%t captured=%t err=%v", stored, captured, err)
+			}
+			delivery.ExecutionEpoch = 2
+		}
+		version := func() string {
+			t.Helper()
+			var v string
+			if err := db.NewRaw(`SELECT o.ctid::text || '/' || d.ctid::text FROM operation o
+				JOIN matching_provider_dependency d ON o.id=d.request_id WHERE o.id=?`, request).Scan(ctx, &v); err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+		before := version()
+		if captured, err := cache.CaptureMatchingArtistResponseReuse(ctx, delivery, cached); !captured || err != nil || before != version() {
+			t.Fatalf("cached replay changed operation or receipt: captured=%t err=%v", captured, err)
 		}
 	})
 }

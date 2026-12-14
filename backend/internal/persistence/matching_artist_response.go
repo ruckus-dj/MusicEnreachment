@@ -738,8 +738,8 @@ func validateCapturedMatchingArtistResponse(
 	return nil
 }
 
-// CaptureMatchingArtistResponseReuse freezes cache reuse under the same source
-// lock order as accepting a new response.
+// CaptureMatchingArtistResponseReuse confirms delivery only when a dependency
+// needs a new receipt. Source and cache authority remain separate from it.
 func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ctx context.Context, fence ProviderDeliveryFence, expected *ProviderCachedResponse) (bool, error) {
 	var needed bool
 	if err := repository.db.NewRaw(`SELECT EXISTS(SELECT 1 `+artistResponseScope+`
@@ -751,16 +751,23 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ct
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return err
 		}
-		var operationID uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM operation WHERE id=? AND state='running' AND attempt=? AND river_job_id=?
-			AND provider_execution_epoch=? FOR UPDATE`, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch).
-			Scan(ctx, &operationID); err != nil {
-			return fmt.Errorf("lock artist matching response delivery: %w", err)
+		if expected == nil {
+			return errors.New("artist matching response is missing")
+		}
+		const owner = `id=? AND state='running' AND NOT mandatory_artist_search
+			AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
+			AND provider_source_id=? AND provider_cache_key=?`
+		args := []any{fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch,
+			expected.ProviderSourceID, expected.CacheKey}
+		var kind, identity, input string
+		if err := tx.NewRaw(`SELECT kind,provider_configuration_identity,input_snapshot::text FROM operation WHERE `+owner,
+			args...).Scan(ctx, &kind, &identity, &input); err != nil {
+			return fmt.Errorf("observe artist matching response delivery: %w", err)
 		}
 		var source ProviderSource
 		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity FROM provider_source source
 			JOIN app_setting config ON config.setting_name='musicbrainz_config_identity' AND config.setting_value=source.configuration_identity
-			WHERE source.id=? FOR SHARE OF source`, expected.ProviderSourceID).Scan(ctx, &source); err != nil {
+			WHERE source.id=? AND source.configuration_identity=? FOR SHARE OF source`, expected.ProviderSourceID, identity).Scan(ctx, &source); err != nil {
 			return fmt.Errorf("lock artist matching response source: %w", err)
 		}
 		var cached ProviderCachedResponse
@@ -789,17 +796,32 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ct
 				return errors.New("artist matching response accepted projection is missing")
 			}
 		}
-		if err := captureMatchingArtistResponse(ctx, tx, fence, source, expected.CacheKey, cached.Payload, cached.Revision); err != nil {
+		batch := artistReceiptBatch{confirm: func() error {
+			result, err := tx.NewRaw(`UPDATE operation SET updated_at=clock_timestamp() WHERE `+owner+`
+				AND kind=? AND provider_configuration_identity=? AND input_snapshot=?::jsonb`,
+				append(args, kind, identity, input)...).Exec(ctx)
+			if err != nil {
+				return fmt.Errorf("confirm artist matching response delivery: %w", err)
+			}
+			return requireRowsAffected(result, 1, "artist matching response lost its delivery")
+		}}
+		if err := batch.capture(ctx, tx, fence, source, expected.CacheKey, cached.Payload, cached.Revision); err != nil {
 			return err
 		}
 		receipt, err := getMatchingArtistResponse(ctx, tx, uuid.Nil, fence.OperationID, expected.CacheKey, &fence)
-		if err == nil && receipt == nil {
+		if err != nil {
+			return err
+		}
+		if receipt == nil {
 			return errors.New("artist matching response lost its delivery")
 		}
-		captured = receipt != nil
-		return err
+		captured = true
+		return batch.replayStatus()
 	})
-	return captured, err
+	if errors.Is(err, errArtistReceiptAlreadyCaptured) {
+		return true, nil
+	}
+	return captured && err == nil, err
 }
 
 // acceptedArtistCardRevision requires both an accepted direct response and its
