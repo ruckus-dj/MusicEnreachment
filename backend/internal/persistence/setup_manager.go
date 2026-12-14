@@ -944,25 +944,25 @@ func (repository *ProviderCacheRepository) ReleaseBusyArtistDiscographyDelivery(
 // TransitionProviderOperationForDelivery applies a transition only for the
 // currently claimed execution, fencing work from an expired lease.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, false, nil, nil, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, false, nil, transition)
 }
 
 // TransitionProviderOperationForDeliveryWithMatchingWake also settles matching
 // dependencies and records durable parent wake deliveries in the same commit.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDeliveryWithMatchingWake(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, nil, nil, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, nil, transition)
 }
 
 // TransitionLibraryRecordingSearchReplay checks the owned result's current
 // MusicBrainz authority in the same transaction that commits the transition.
 func (repository *SetupManagerRepository) TransitionLibraryRecordingSearchReplay(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, true, nil, nil, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, true, nil, transition)
 }
 
 // FailProviderOperationForDelivery commits the failure and its diagnostic
 // together for the current provider delivery.
 func (repository *SetupManagerRepository) FailProviderOperationForDelivery(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
-	changed, err := repository.transitionProviderOperationForDelivery(ctx, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, client, false, &outcome, nil, transition)
+	changed, err := repository.transitionProviderOperationForDelivery(ctx, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, client, false, &outcome, transition)
 	if err != nil {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -989,12 +989,77 @@ func (repository *SetupManagerRepository) releaseUnsettledProviderOperationFailu
 // FailProviderOperationWithMusicBrainzLookupIssue records the observation and
 // settles the delivery, its cooldown, and matching dependencies in one commit.
 func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLookupIssue(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, ticket ProviderRefreshTicket, issue MusicBrainzLookupIssue, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, client, false, &outcome, func(ctx context.Context, tx bun.Tx) error {
-		return recordMusicBrainzLookupIssue(ctx, tx, ticket, &fence, issue)
-	}, transition)
+	kind, _, ok := musicBrainzDirectLookupKey(ticket.CacheKey)
+	if !ok {
+		return false, errors.New("fail MusicBrainz lookup: invalid direct lookup key")
+	}
+	const deliveryMatch = `id=? AND kind=? AND state='running' AND attempt=? AND river_job_id=?
+		AND provider_execution_epoch=? AND provider_source_id=? AND provider_configuration_identity=?
+		AND provider_cache_key=? AND NOT mandatory_artist_search`
+	identity := []any{fence.OperationID, "provider_" + kind + "_lookup", fence.Attempt, fence.RiverJobID,
+		fence.ExecutionEpoch, ticket.ProviderSourceID, ticket.ConfigurationIdentity, ticket.CacheKey}
+	changed := false
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		operation := new(Operation)
+		err := tx.NewRaw(`SELECT operation.* FROM operation WHERE `+deliveryMatch, identity...).Scan(ctx, operation)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("observe MusicBrainz lookup failure delivery: %w", err)
+		}
+		delivery := providerDeliveryObservation{
+			fence: fence, kind: operation.Kind,
+			input: string(operation.InputSnapshot), revision: operation.ProviderResultRevision,
+		}
+		if err := transition(operation); err != nil {
+			return err
+		}
+		if operation.State != "failed" {
+			return errors.New("record provider operation failure: operation must transition to failed")
+		}
+
+		// Match the success path's cache-to-operation write order. Recording
+		// the issue checks and saves the observed result revision; the terminal
+		// CAS must not compare the revision from before that write.
+		if err := recordMusicBrainzLookupIssue(ctx, tx, ticket, &delivery, issue); err != nil {
+			return err
+		}
+		args := []any{operation.Stage, operation.SafeError, operation.FinishedAt, time.Now().UTC()}
+		args = append(args, identity...)
+		args = append(args, delivery.input)
+		operation = new(Operation)
+		// The primary-key predicate allows at most one returned row; zero
+		// must abort the transaction, including the issue and its receipt.
+		err = tx.NewRaw(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=?,updated_at=?
+			WHERE `+deliveryMatch+` AND input_snapshot=?::jsonb RETURNING operation.*`, args...).Scan(ctx, operation)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("fail MusicBrainz lookup: operation delivery is stale")
+		}
+		if err != nil {
+			return fmt.Errorf("transition MusicBrainz lookup failure delivery: %w", err)
+		}
+		if err := recordMusicBrainzTTLFailure(ctx, tx, operation); err != nil {
+			return err
+		}
+		if err := settleMatchingProviderDependencies(ctx, tx, client, operation); err != nil {
+			return err
+		}
+		if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
+			if err := lockProviderFailureRiverExecution(ctx, tx, operation.ID, stamp); err != nil {
+				return err
+			}
+			if err := writeProviderOperationDiagnosticTx(ctx, tx, operation, stamp, outcome); err != nil {
+				return fmt.Errorf("record provider operation diagnostic: %w", err)
+			}
+		}
+		changed = true
+		return nil
+	})
+	return changed && err == nil, err
 }
 
-func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, outcome *deliverydiagnostic.Outcome, beforeTransition func(context.Context, bun.Tx) error, transition func(*Operation) error) (bool, error) {
+func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, outcome *deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
 	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		// Mandatory settlements need the ordered target/configuration/row
@@ -1022,11 +1087,6 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 		}
 		if libraryReplay {
 			if err := validateLibraryRecordingSearchReplay(ctx, tx, operation); err != nil {
-				return err
-			}
-		}
-		if beforeTransition != nil {
-			if err := beforeTransition(ctx, tx); err != nil {
 				return err
 			}
 		}

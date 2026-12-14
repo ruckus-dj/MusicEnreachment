@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -64,11 +65,18 @@ func musicBrainzDirectLookupKey(key string) (string, string, bool) {
 // it never changes the last accepted response or normalized provider graph.
 func (repository *ProviderCacheRepository) RecordMusicBrainzLookupIssue(ctx context.Context, ticket ProviderRefreshTicket, fence *ProviderDeliveryFence, issue MusicBrainzLookupIssue) error {
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		return recordMusicBrainzLookupIssue(ctx, tx, ticket, fence, issue)
+		if fence == nil {
+			return recordMusicBrainzLookupIssue(ctx, tx, ticket, nil, issue)
+		}
+		delivery, err := observeProviderDelivery(ctx, tx, ticket, *fence)
+		if err != nil {
+			return fmt.Errorf("record MusicBrainz lookup issue: read delivery: %w", err)
+		}
+		return recordMusicBrainzLookupIssue(ctx, tx, ticket, &delivery, issue)
 	})
 }
 
-func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, fence *ProviderDeliveryFence, issue MusicBrainzLookupIssue) error {
+func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, delivery *providerDeliveryObservation, issue MusicBrainzLookupIssue) error {
 	kind, mbid, ok := musicBrainzDirectLookupKey(ticket.CacheKey)
 	if !ok || ticket.ProviderSourceID == uuid.Nil || ticket.ProviderID == uuid.Nil || ticket.ConfigurationIdentity == "" || ticket.Generation < 1 || ticket.FetchOrder < 1 || issue.ObservedAt.IsZero() {
 		return fmt.Errorf("record MusicBrainz lookup issue: invalid ticket or observation")
@@ -95,21 +103,8 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	if currentIdentity != ticket.ConfigurationIdentity {
 		return fmt.Errorf("record MusicBrainz lookup issue: configuration changed")
 	}
-	if fence != nil {
-		if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
-			return fmt.Errorf("record MusicBrainz lookup issue: invalid delivery fence")
-		}
-		var operationKind, state, identity, key string
-		var attempt int
-		var job sql.NullInt64
-		var epoch int64
-		var source uuid.UUID
-		if err := tx.NewRaw(`SELECT kind, state, attempt, river_job_id, provider_source_id, provider_configuration_identity, provider_cache_key, provider_execution_epoch FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, &operationKind, &state, &attempt, &job, &source, &identity, &key, &epoch); err != nil {
-			return fmt.Errorf("record MusicBrainz lookup issue: read delivery: %w", err)
-		}
-		if !isProviderOperationKind(operationKind) || state != "running" || attempt != fence.Attempt || !job.Valid || job.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch || source != ticket.ProviderSourceID || identity != ticket.ConfigurationIdentity || key != ticket.CacheKey {
-			return fmt.Errorf("record MusicBrainz lookup issue: delivery is stale")
-		}
+	if delivery != nil && delivery.kind != "provider_"+kind+"_lookup" {
+		return errors.New("record MusicBrainz lookup issue: delivery kind differs from ticket")
 	}
 	var providerID uuid.UUID
 	var identity, providerCode string
@@ -146,8 +141,27 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 		}
 	}
 	claimed, err := claimMusicBrainzLookupIssue(ctx, tx, ticket, issue)
-	if err != nil || !claimed {
+	if err != nil {
 		return err
+	}
+	if delivery != nil {
+		if !claimed {
+			if err := recordLookupIssueReplay(ctx, tx, ticket, issue); err != nil {
+				return err
+			}
+		}
+		// ObservedAt and classification are not part of the provider's
+		// answer. A repeated redirect still owns the same outcome.
+		payload, err := json.Marshal([2]string{issue.Status, issue.ReplacementMBID})
+		if err != nil {
+			return err
+		}
+		if err := delivery.save(ctx, tx, ticket, "issue", payload); err != nil {
+			return err
+		}
+	}
+	if !claimed {
+		return nil
 	}
 	result, err := tx.NewRaw(`INSERT INTO musicbrainz_lookup_issue (provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order,merge_conflict_reason,merge_conflict_fetch_order)
    VALUES (?,?,?,?,?,NULLIF(?, '')::uuid,?,?,?,?,?)
@@ -167,6 +181,27 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 		return err
 	}
 	return notifyMusicBrainzLookupIssueChange(ctx, tx, ticket.ProviderID, kind, mbid)
+}
+
+func recordLookupIssueReplay(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, issue MusicBrainzLookupIssue) error {
+	result, err := tx.ExecContext(ctx, `UPDATE provider_response_cache
+		SET delivery_replay_count=delivery_replay_count+1
+		WHERE provider_source_id=? AND provider_id=? AND cache_key=? AND generation=? AND fetch_order=?
+		AND lookup_issue_generation=generation AND lookup_issue_status=?
+		AND lookup_issue_replacement IS NOT DISTINCT FROM NULLIF(?,'')::uuid`,
+		ticket.ProviderSourceID, ticket.ProviderID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder,
+		issue.Status, issue.ReplacementMBID)
+	if err != nil {
+		return fmt.Errorf("record lookup issue replay: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count lookup issue replays: %w", err)
+	}
+	if n != 1 {
+		return errProviderReservationSettled
+	}
+	return nil
 }
 
 // Keep the first outcome on the reservation, not just on the issue: an
