@@ -5,7 +5,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { consumeJSONLines, createAggregator, runGoTests } from "./run-go-tests.mjs";
+import { consumeJSONLines, createAggregator, prepareGoCache, runGoTests } from "./run-go-tests.mjs";
 
 test("JSON event aggregation reports package elapsed and conservative runtime", () => {
 	const aggregate = createAggregator();
@@ -36,6 +36,56 @@ test("stream parser handles chunk boundaries and a final unterminated line", asy
 	input.end('"Package":"p"}');
 	await done;
 	assert.deepEqual(lines, ['{"Action":"pass","Package":"p"}']);
+});
+
+test("go cache is reused while it stays under the budget", async (t) => {
+	const tmp = await mkdtemp(path.join(tmpdir(), "go-cache-"));
+	t.after(() => rm(tmp, { recursive: true, force: true }));
+	const cleaned = [];
+	const result = prepareGoCache({
+		env: {},
+		tmpdir: tmp,
+		budgetBytes: 1024 ** 3,
+		measureKiB: () => 1024,
+		cleanCache: (dir) => cleaned.push(dir),
+	});
+	assert.equal(result.dir, path.join(tmp, "melotrove-go-cache"));
+	assert.equal(result.trimmed, false);
+	assert.deepEqual(cleaned, []);
+});
+
+test("go cache above the budget is cleared in place, never copied", async (t) => {
+	const tmp = await mkdtemp(path.join(tmpdir(), "go-cache-"));
+	t.after(() => rm(tmp, { recursive: true, force: true }));
+	const cleaned = [];
+	const result = prepareGoCache({
+		env: {},
+		tmpdir: tmp,
+		budgetBytes: 1024 ** 3,
+		measureKiB: () => 2 * 1024 * 1024,
+		cleanCache: (dir) => cleaned.push(dir),
+	});
+	assert.equal(result.dir, path.join(tmp, "melotrove-go-cache"));
+	assert.equal(result.trimmed, true);
+	assert.deepEqual(cleaned, [result.dir]);
+});
+
+test("the runner never manages an externally supplied Go cache", () => {
+	const dir = path.join(tmpdir(), "explicit");
+	const result = prepareGoCache({ env: { GOCACHE: dir }, measureKiB: assert.fail, cleanCache: assert.fail });
+	assert.deepEqual(result, { dir, trimmed: false, sizeKiB: null });
+});
+
+test("cache maintenance skips unknown sizes and surfaces failed cleanup", async (t) => {
+	const tmp = await mkdtemp(path.join(tmpdir(), "go-cache-"));
+	t.after(() => rm(tmp, { recursive: true, force: true }));
+	const options = { env: {}, tmpdir: tmp, budgetBytes: 1024, cleanCache: assert.fail };
+	for (const size of [null, 1]) {
+		assert.equal(prepareGoCache({ ...options, measureKiB: () => size }).trimmed, false);
+	}
+	assert.throws(() => prepareGoCache({
+		...options, measureKiB: () => 2, cleanCache: () => { throw new Error("cleanup failed"); },
+	}), /cleanup failed/);
 });
 
 function fakeProcess({ code = 0, signal = null, json = "", stderr = "", error } = {}) {
@@ -86,6 +136,7 @@ test("runner finalizes artifacts on success and includes the final JSON line", a
 	const result = await runGoTests({
 		root: f.root,
 		spawnProcess: (...args) => { invokedWith = args; process.nextTick(fake.finish); return fake.child; },
+		prepareCache: () => ({ dir: "/go-cache-under-test" }),
 		stdout: f.output,
 		stderr: f.errors,
 		propagateSignal: assert.fail,
@@ -104,6 +155,7 @@ test("runner finalizes artifacts on success and includes the final JSON line", a
 	]);
 	assert.deepEqual(invokedWith[2], {
 		cwd: path.join(f.root, "backend"),
+		env: { ...process.env, GOCACHE: "/go-cache-under-test" },
 		stdio: ["inherit", "pipe", "pipe"],
 	});
 	assert.equal(result.packages.p.status, "pass");
@@ -116,7 +168,7 @@ test("runner replays complete diagnostics on nonzero exit after artifacts finish
 	const diagnostic = JSON.stringify({ Package: "p", Action: "output", Output: "FAIL detail\n" });
 	const fake = fakeProcess({ code: 7, json: `${diagnostic}\n`, stderr: "compiler diagnostic\n" });
 	let exitCode;
-	await runGoTests({ root: f.root, spawnProcess: () => { process.nextTick(fake.finish); return fake.child; }, stdout: f.output, stderr: f.errors, setExitCode: (code) => { exitCode = code; } });
+	await runGoTests({ root: f.root, prepareCache: () => ({ dir: f.root }), spawnProcess: () => { process.nextTick(fake.finish); return fake.child; }, stdout: f.output, stderr: f.errors, setExitCode: (code) => { exitCode = code; } });
 	assert.equal(exitCode, 7);
 	assert.match(f.stdoutText, /FAIL detail/);
 	assert.match(f.stderrText, /compiler diagnostic/);
@@ -128,7 +180,7 @@ test("runner finalizes artifacts after spawn errors", async (t) => {
 	const f = await fixture(t);
 	const expected = new Error("missing go");
 	const fake = fakeProcess({ error: expected });
-	await assert.rejects(runGoTests({ root: f.root, spawnProcess: () => { process.nextTick(fake.finish); return fake.child; }, stdout: f.output, stderr: f.errors }), expected);
+	await assert.rejects(runGoTests({ root: f.root, prepareCache: () => ({ dir: f.root }), spawnProcess: () => { process.nextTick(fake.finish); return fake.child; }, stdout: f.output, stderr: f.errors }), expected);
 	assert.ok(await readFile(path.join(f.root, "build/test-results/go.jsonl")));
 	assert.ok(await readFile(path.join(f.root, "build/test-results/go-summary.json")));
 });
@@ -140,6 +192,7 @@ test("runner forwards parent cancellation and propagates it after child close", 
 	let propagated;
 	const running = runGoTests({
 		root: f.root,
+		prepareCache: () => ({ dir: f.root }),
 		spawnProcess: () => { process.nextTick(() => signals.emit("SIGTERM")); return fake.child; },
 		signals,
 		stdout: f.output,

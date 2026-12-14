@@ -1,11 +1,51 @@
-import { createReadStream, createWriteStream } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createReadStream, createWriteStream, mkdirSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import os from "node:os";
 import path from "node:path";
+
+export const defaultCacheBudgetBytes = 12 * 1024 ** 3;
+
+export function goCacheDir(env = process.env, tmpdir = os.tmpdir()) {
+	return env.GOCACHE || path.join(tmpdir, "melotrove-go-cache");
+}
+
+function measureDirectoryKiB(dir) {
+	const measured = spawnSync("du", ["-sk", dir], { encoding: "utf8" });
+	if (measured.status !== 0) return null;
+	const size = Number.parseInt(measured.stdout, 10);
+	return Number.isSafeInteger(size) && size >= 0 ? size : null;
+}
+
+function clearGoCache(dir, env) {
+	const result = spawnSync("go", ["clean", "-cache"], {
+		env: { ...process.env, ...env, GOCACHE: dir },
+		stdio: "inherit",
+	});
+	if (result.error) throw result.error;
+	if (result.status !== 0) throw new Error(`go clean -cache failed: ${result.signal ?? result.status}`);
+}
+
+export function prepareGoCache({
+	env = process.env,
+	tmpdir = os.tmpdir(),
+	budgetBytes = defaultCacheBudgetBytes,
+	measureKiB = measureDirectoryKiB,
+	cleanCache = clearGoCache,
+} = {}) {
+	const dir = goCacheDir(env, tmpdir);
+	// Only the runner's private cache is ours to trim.
+	if (env.GOCACHE) return { dir, trimmed: false, sizeKiB: null };
+	mkdirSync(dir, { recursive: true });
+	const sizeKiB = measureKiB(dir);
+	if (sizeKiB === null || sizeKiB * 1024 <= budgetBytes) return { dir, trimmed: false, sizeKiB };
+	cleanCache(dir, env);
+	return { dir, trimmed: true, sizeKiB };
+}
 
 export function createAggregator() {
 	const packages = {};
@@ -90,7 +130,10 @@ export async function runGoTests({
 	stderr = process.stderr,
 	propagateSignal = (signal) => process.kill(process.pid, signal),
 	setExitCode = (code) => { process.exitCode = code; },
+	cacheBudgetBytes = defaultCacheBudgetBytes,
+	prepareCache = prepareGoCache,
 } = {}) {
+	const gocache = prepareCache({ budgetBytes: cacheBudgetBytes }).dir;
 	const outputDir = path.resolve(root, "build/test-results");
 	await mkdir(outputDir, { recursive: true });
 	const jsonPath = path.join(outputDir, "go.jsonl");
@@ -112,7 +155,11 @@ export async function runGoTests({
 			"8",
 			"./...",
 		],
-		{ cwd: path.join(root, "backend"), stdio: ["inherit", "pipe", "pipe"] },
+		{
+			cwd: path.join(root, "backend"),
+			env: { ...process.env, GOCACHE: gocache },
+			stdio: ["inherit", "pipe", "pipe"],
+		},
 	);
 	let captureFailure;
 	let captureKillSent = false;
