@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,14 +17,14 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestMusicBrainzMergeFencesAffectedPublicationAndVariantsPostgreSQL(t *testing.T) {
+func TestMusicBrainzMergeFencesPositionsWithoutFencingSourcesPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 	owner, release, track, position := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	variant, otherVariant := uuid.New(), uuid.New()
+	variant, otherVariant, standalone := uuid.New(), uuid.New(), uuid.New()
 	exec := musicBrainzMergeTestExec(t, ctx, db)
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		for _, stmt := range []struct {
@@ -45,32 +46,90 @@ func TestMusicBrainzMergeFencesAffectedPublicationAndVariantsPostgreSQL(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1),(?,2)`, variant, otherVariant)
+	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1),(?,2),(?,3)`, variant, otherVariant, standalone)
 	const insertSource = `INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`
-	exec(insertSource, uuid.New(), track, variant)
+	association := uuid.New()
+	exec(insertSource, association, track, variant)
 	primary := seedMusicBrainzRecordingMerge(t, ctx, db, source, owner)
 	unrelated := seedMusicBrainzRecordingMerge(t, ctx, db, source, uuid.Nil)
+	writeOne := func(ctx context.Context, tx bun.Tx, query string, args ...any) error {
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return fmt.Errorf("wrote %d rows, want 1: %s", n, query)
+		}
+		return nil
+	}
+	const updateVariantSize = `UPDATE media_variant SET size_bytes=? WHERE id=? AND size_bytes=1`
 
-	// If a new Local hold owns the associated variant first, defer and do
-	// not turn transient row-lock contention into a persisted conflict.
-	holder, err := db.BeginTx(ctx, nil)
-	if err != nil {
+	// Pause after the variant validation statement, before admission resumes.
+	// Deleting the unreferenced variant would block even on a validation key
+	// share lock. Keep the affected variant write open through the merge.
+	injected := errors.New("roll back binding move")
+	rollbackSource := errors.New("roll back provisional source writes")
+	var ran bool
+	var mergeErr error
+	validation := db.WithQueryHook(mergeHoldVariantValidationHook{after: func(ctx context.Context) {
+		ran = true
+		mergeCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		err := db.RunInTx(mergeCtx, nil, func(ctx context.Context, tx bun.Tx) error {
+			var deleted uuid.UUID
+			if err := tx.NewRaw(`DELETE FROM media_variant WHERE id=? AND size_bytes=3 RETURNING id`, standalone).
+				Scan(ctx, &deleted); err != nil || deleted != standalone {
+				return fmt.Errorf("delete unreferenced variant during validation: id=%s, err=%w", deleted, err)
+			}
+			if err := writeOne(ctx, tx, updateVariantSize, 4, variant); err != nil {
+				return fmt.Errorf("update associated variant during validation: %w", err)
+			}
+			conflict, err := repo.acceptMusicBrainzMerge(ctx, primary, func(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (string, error) {
+				if conflict, err := moveMusicBrainzRecordingBinding(ctx, tx, merge); conflict != "" || err != nil {
+					return conflict, err
+				}
+				return "", injected
+			})
+			if conflict != "" || !errors.Is(err, injected) {
+				return fmt.Errorf("merge during variant validation: conflict=%q, err=%w", conflict, err)
+			}
+			return rollbackSource
+		})
+		if !errors.Is(err, rollbackSource) {
+			mergeErr = fmt.Errorf("source writer did not reach rollback during variant validation: %w", err)
+		}
+	}})
+	if err := validation.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			return err
+		}
+		return validateMatchingLocalRecheckHoldVariants(ctx, tx, []uuid.UUID{variant, variant, otherVariant, standalone})
+	}); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = holder.Rollback() }()
-	if err := lockNewMatchingLocalRecheckHolds(ctx, holder, []uuid.UUID{variant}); err != nil {
-		t.Fatal(err)
+	if !ran || mergeErr != nil {
+		t.Fatalf("merge did not reach rollback during variant validation: ran=%v, err=%v", ran, mergeErr)
 	}
-	if conflict, err := repo.acceptMusicBrainzMerge(ctx, primary, moveMusicBrainzRecordingBinding); !errors.Is(err, errMusicBrainzMergeStale) || conflict != "" {
-		t.Fatalf("merge racing a variant hold = %q, %v; want transient deferral", conflict, err)
+	var restored bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM media_variant WHERE id=? AND size_bytes=3)`, standalone).
+		Scan(ctx, &restored); err != nil || !restored {
+		t.Fatalf("standalone variant deletion escaped rollback: restored=%v, err=%v", restored, err)
 	}
-	var conflictStored bool
-	if err := db.NewRaw(`SELECT merge_conflict_reason IS NOT NULL FROM musicbrainz_lookup_issue
-		WHERE provider_source_id=? AND mbid=?`, source.ID, primary.OldMBID).Scan(ctx, &conflictStored); err != nil || conflictStored {
-		t.Fatalf("variant contention changed the redirect: conflict=%v, err=%v", conflictStored, err)
-	}
-	if err := holder.Rollback(); err != nil {
-		t.Fatal(err)
+	var oldBound, redirectUnchanged, aliased bool
+	if err := db.NewRaw(`SELECT
+		EXISTS (SELECT 1 FROM provider_local_recording b JOIN provider_recording r ON r.id=b.provider_recording_id
+			WHERE b.provider_id=? AND b.local_recording_id=? AND r.provider_key=?),
+		EXISTS (SELECT 1 FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND mbid=?
+			AND status='replacement_pending' AND merge_conflict_reason IS NULL),
+		EXISTS (SELECT 1 FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind='recording' AND old_mbid=?)`,
+		source.ProviderID, owner, primary.OldMBID, source.ID, primary.OldMBID, source.ProviderID, primary.OldMBID).
+		Scan(ctx, &oldBound, &redirectUnchanged, &aliased); err != nil || !oldBound || !redirectUnchanged || aliased {
+		t.Fatalf("failed merge escaped rollback: old bound=%v redirect unchanged=%v alias=%v err=%v",
+			oldBound, redirectUnchanged, aliased, err)
 	}
 
 	// No attempt/source exists for these insertions before the merge locks its
@@ -103,10 +162,22 @@ func TestMusicBrainzMergeFencesAffectedPublicationAndVariantsPostgreSQL(t *testi
 			return "", fmt.Errorf("unrelated merge while first merge is open: conflict=%q, err=%w", conflict, err)
 		}
 		assertPublicationLockTimeout(t, insertFirstAttempt(ctx))
-		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, insertSource, uuid.New(), track, otherVariant))
-		assertPublicationLockTimeout(t, db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			return lockNewMatchingLocalRecheckHolds(ctx, tx, []uuid.UUID{variant})
-		}))
+		// In the reverse order, a source writer can update an existing association
+		// and variant, add another source, and validate both variants.
+		if err := db.RunInTx(otherCtx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := writeOne(ctx, tx, `UPDATE track_source SET compatible=false WHERE id=? AND compatible`, association); err != nil {
+				return err
+			}
+			if err := writeOne(ctx, tx, updateVariantSize, 5, variant); err != nil {
+				return err
+			}
+			if err := writeOne(ctx, tx, insertSource, uuid.New(), track, otherVariant); err != nil {
+				return err
+			}
+			return validateMatchingLocalRecheckHoldVariants(ctx, tx, []uuid.UUID{variant, otherVariant})
+		}); err != nil {
+			return "", fmt.Errorf("source writer while affected merge is open: %w", err)
+		}
 		return moveMusicBrainzRecordingBinding(ctx, tx, merge)
 	}); err != nil || conflict != "" {
 		t.Fatalf("accept fenced merge: conflict=%q, err=%v", conflict, err)
@@ -114,7 +185,20 @@ func TestMusicBrainzMergeFencesAffectedPublicationAndVariantsPostgreSQL(t *testi
 	if err := insertFirstAttempt(ctx); err != nil {
 		t.Fatal(err)
 	}
-	exec(insertSource, uuid.New(), track, otherVariant)
+}
+
+type mergeHoldVariantValidationHook struct {
+	after func(context.Context)
+}
+
+func (mergeHoldVariantValidationHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+func (hook mergeHoldVariantValidationHook) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
+	if event.Err == nil && strings.Contains(event.Query, "FROM media_variant WHERE id=ANY(") {
+		hook.after(ctx)
+	}
 }
 
 // A retained first attempt owns its frozen output, not the underlying binding.

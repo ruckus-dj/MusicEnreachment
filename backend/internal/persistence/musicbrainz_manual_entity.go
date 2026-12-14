@@ -87,6 +87,8 @@ func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent Lib
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return state, err
 	}
+	// This scope has no exact position fences. Keep the compatibility gate
+	// against Local recheck receipt admission and source-side catalog writers.
 	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 		return state, err
 	}

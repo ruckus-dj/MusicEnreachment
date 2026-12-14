@@ -194,6 +194,40 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	// Retain a Local recheck hold before attaching its variant to the position.
+	// Work and location IDs can outlive inventory, but the root remains valid.
+	holdOperation, recheck, root, variant := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	work, location := uuid.New(), uuid.New()
+	rootPath := t.TempDir()
+	targetPath, err := matchingLocalRecheckUnlinkTarget(rootPath, "album/track.flac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO source_root(id,configured_path,display_name,processing_mode) VALUES (?,?,'held root','in_place')`, root, rootPath)
+	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,10)`, variant)
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'matching_apply_v1','succeeded','succeeded','{}'::jsonb,now())`, holdOperation)
+	exec(`INSERT INTO matching_local_recheck(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot) VALUES (?,?,'waiting',now(),'{"version":1}'::jsonb)`, recheck, holdOperation)
+	exec(`INSERT INTO matching_local_recheck_source(recheck_id,work_id,source_location_id,source_root_id,media_variant_id,unlink_target) VALUES (?,?,?,?,?,?)`, recheck, work, location, root, variant, targetPath)
+	exec(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method) VALUES (?,?,?,false,true,'manual')`, uuid.New(), localTrack, variant)
+	assertProtection := func(stage string) {
+		t.Helper()
+		for _, test := range []struct {
+			name           string
+			work, location uuid.UUID
+			target         string
+			want           bool
+		}{
+			{"exact source", work, location, rootPath + "/different.flac", true},
+			{"overlapping unlink target", uuid.New(), uuid.New(), targetPath, true},
+			{"unrelated source", uuid.New(), uuid.New(), rootPath + "/different.flac", false},
+		} {
+			got, err := matchingLocalRecheckProtectsSource(ctx, db, test.work, test.location, test.target)
+			if err != nil || got != test.want {
+				t.Fatalf("%s: %s protection=%v, want %v: %v", stage, test.name, got, test.want, err)
+			}
+		}
+	}
+	assertProtection("before rematch")
 	repo := NewLibraryRepository(db)
 	intent := LibraryReleaseRematchIntent{Source: AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity}, LocalID: local, OldMBID: old, TargetMBID: target, FreshAfter: time.Now().Add(-time.Hour), Assignments: []LibraryReleaseRematchAssignment{{PositionID: position, TargetTrackID: graph.Tracks[0].ID}}}
 	candidate, err := repo.ReadLibraryReleaseRematchCandidate(ctx, intent)
@@ -289,6 +323,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, injected) {
 		t.Fatalf("artwork admission did not fail the binding transaction: %v", err)
 	}
+	assertProtection("failed rematch")
 	var rolledBackBinding uuid.UUID
 	if err := db.NewRaw(`SELECT provider_release_id FROM provider_local_release WHERE local_release_id=?`, local).
 		Scan(ctx, &rolledBackBinding); err != nil || rolledBackBinding != oldRelease {
@@ -305,6 +340,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	if err := repo.ConfirmLibraryReleaseRematch(writerCtx, intent, confirmation); err != nil {
 		t.Fatal(err)
 	}
+	assertProtection("committed rematch")
 	var generation, dirtyGeneration int64
 	var requiresCurrent bool
 	if err := db.NewRaw(`SELECT r.requested_generation,r.requires_current,d.generation
@@ -317,15 +353,16 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
+	assertProtection("replay")
 	var replayGeneration int64
 	var operations, attempts int
 	var unchanged bool
-	if err := db.NewRaw(`SELECT r.requested_generation,(SELECT count(*) FROM operation),
+	if err := db.NewRaw(`SELECT r.requested_generation,(SELECT count(*) FROM operation WHERE id<>?),
 		(SELECT count(*) FROM track_publication_attempt),
 		EXISTS (SELECT 1 FROM track_publication_attempt WHERE operation_id=? AND position_id=? AND epoch=?
 		AND candidate_generation=? AND frozen_inputs='{"fixture":"frozen"}'::jsonb AND namespace_manifest='{"fixture":"path"}'::jsonb)
 		FROM publication_reconciliation_request r WHERE r.output_epoch=? AND r.position_id=?`,
-		operation, position, epoch, candidateGeneration, epoch, position).
+		holdOperation, operation, position, epoch, candidateGeneration, epoch, position).
 		Scan(ctx, &replayGeneration, &operations, &attempts, &unchanged); err != nil || replayGeneration != generation || operations != 1 || attempts != 1 || !unchanged {
 		t.Fatalf("replay or rematch altered retained operation: generation=%d operations=%d attempts=%d unchanged=%v err=%v",
 			replayGeneration, operations, attempts, unchanged, err)

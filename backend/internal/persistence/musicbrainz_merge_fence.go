@@ -24,8 +24,8 @@ func musicBrainzMergeLockError(err error) error {
 // absent FK children; the locks on existing children also prevent removal and
 // retargeting. Use NOWAIT because matching, publication and provider refresh
 // can already hold some of the rows in the opposite order.
-// Retained generic attempts do not require these locks. Local recheck holds
-// and catalog edge writers still use the corresponding rows to coordinate.
+// These locks protect position scope for pending Local recheck receipts and
+// catalog compatibility, not source holds or retained generic attempts.
 func lockMusicBrainzMergePublicationScope(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) error {
 	var boundTracks []uuid.UUID
 	var err error
@@ -61,17 +61,15 @@ func lockMusicBrainzMergePublicationScope(ctx context.Context, tx bun.Tx, merge 
 			recordings = append(recordings, *position.RecordingID)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_track WHERE id=ANY(?::uuid[]) ORDER BY id FOR UPDATE NOWAIT`,
-		uuidArray(tracks)); err != nil {
-		return fmt.Errorf("fence new MusicBrainz track sources: %w", err)
-	}
 	if merge.Kind == "release" {
 		// Moving a release binding also proves that the track is not shared
-		// with another edition and reads its local recording binding.
+		// with another edition (including one added concurrently) and reads
+		// its local recording binding.
 		for _, sql := range []struct {
 			query string
 			args  []any
 		}{
+			{`SELECT id FROM local_track WHERE id=ANY(?::uuid[]) ORDER BY id FOR UPDATE NOWAIT`, []any{uuidArray(tracks)}},
 			{`SELECT id FROM release_track WHERE track_id=ANY(?::uuid[]) ORDER BY id FOR SHARE NOWAIT`, []any{uuidArray(tracks)}},
 			{`SELECT id FROM local_recording WHERE id=ANY(?::uuid[]) ORDER BY id FOR UPDATE NOWAIT`, []any{uuidArray(recordings)}},
 			{`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND local_recording_id=ANY(?::uuid[])
@@ -82,18 +80,6 @@ func lockMusicBrainzMergePublicationScope(ctx context.Context, tx bun.Tx, merge 
 			}
 		}
 	}
-	if len(tracks) > 0 {
-		var variants []uuid.UUID
-		if err := tx.NewRaw(`SELECT media_variant_id FROM track_source WHERE track_id=ANY(?::uuid[])
-			ORDER BY id FOR SHARE NOWAIT`, uuidArray(tracks)).Scan(ctx, &variants); err != nil {
-			return fmt.Errorf("fence affected MusicBrainz track associations: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT id FROM media_variant WHERE id=ANY(?::uuid[])
-			ORDER BY source_sha256 NULLS LAST,id FOR UPDATE NOWAIT`, uuidArray(variants)); err != nil {
-			return fmt.Errorf("fence new Local recheck holds on affected variants: %w", err)
-		}
-	}
-
 	// Refuse any scope expansion before the retained-authority and binding
 	// checks. In particular, never accept on a position we didn't lock.
 	var expanded bool

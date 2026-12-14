@@ -113,6 +113,10 @@ func runLocalFallbackAndMusicBrainzRecoveryFailure(t *testing.T, mode localReche
 }
 
 func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, mode localRecheckProviderMode, failureDelay time.Duration) {
+	runLocalFallbackAndMusicBrainzRecoveryWithHook(t, scenario, mode, failureDelay, nil)
+}
+
+func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario string, mode localRecheckProviderMode, failureDelay time.Duration, afterFallback func(context.Context, analysisDispatchFixture, *persistence.ProviderCacheRepository, uuid.UUID)) {
 	t.Helper()
 	fixture := newAnalysisDispatchFixtureWithMetadata(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
@@ -388,6 +392,10 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		JOIN matching_local_recheck_source s ON s.recheck_id=r.id WHERE s.work_id=? AND s.source_location_id=? AND r.state='waiting'`,
 		fixture.work.ID, fixture.track.ID).Scan(ctx, &recheckID, &associationID, &position, &localApplyID, &localReleaseID, &providerTrackID); err != nil {
 		t.Fatalf("read applied Local fallback and exact source veto: %v", err)
+	}
+	if afterFallback != nil {
+		afterFallback(ctx, fixture, providerCache, recheckID)
+		return
 	}
 	var automaticAlbumWakeID int64
 	if scenario == "without CURRENT" {

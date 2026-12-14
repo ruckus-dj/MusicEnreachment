@@ -78,9 +78,6 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return err
 		}
@@ -198,7 +195,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 				return err
 			}
 			if blocked {
-				return fmt.Errorf("retained Local recheck authority: %w", errMusicBrainzMergeStale)
+				return fmt.Errorf("pending Local recheck publication: %w", errMusicBrainzMergeStale)
 			}
 			if merge.OldOwnerID != uuid.Nil && merge.TargetOwnerID != uuid.Nil && merge.OldOwnerID != merge.TargetOwnerID {
 				conflict = "distinct_local_" + input.Kind + "_owners"

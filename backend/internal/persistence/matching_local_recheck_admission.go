@@ -499,7 +499,7 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 		sourceByKey[key] = source
 		variantIDs = append(variantIDs, source.MediaVariantID)
 	}
-	if err := lockNewMatchingLocalRecheckHolds(ctx, tx, variantIDs); err != nil {
+	if err := validateMatchingLocalRecheckHoldVariants(ctx, tx, variantIDs); err != nil {
 		return uuid.Nil, err
 	}
 
@@ -656,20 +656,19 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	return recheckID, nil
 }
 
-// matching_local_recheck_source has no FK to media_variant. Pin the variants
-// explicitly before validating and recording a new hold so an automatic
-// MusicBrainz merge cannot observe its absence and then race this insert.
-func lockNewMatchingLocalRecheckHolds(ctx context.Context, tx bun.Tx, variantIDs []uuid.UUID) error {
+// matching_local_recheck_source has no FK to media_variant. Check that the
+// captured variants exist without adding a lock to the admission's source
+// evidence and cleanup protections.
+func validateMatchingLocalRecheckHoldVariants(ctx context.Context, tx bun.Tx, variantIDs []uuid.UUID) error {
 	distinct := make(map[uuid.UUID]struct{}, len(variantIDs))
 	for _, id := range variantIDs {
 		distinct[id] = struct{}{}
 	}
-	var locked []uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM media_variant WHERE id=ANY(?::uuid[])
-		ORDER BY source_sha256 NULLS LAST,id FOR KEY SHARE NOWAIT`, uuidArray(variantIDs)).Scan(ctx, &locked); err != nil {
-		return fmt.Errorf("create Local recheck: fence source holds: %w", mapMatchingLocalCatalogLockError(err))
+	var count int
+	if err := tx.NewRaw(`SELECT count(*) FROM media_variant WHERE id=ANY(?::uuid[])`, uuidArray(variantIDs)).Scan(ctx, &count); err != nil {
+		return fmt.Errorf("create Local recheck: check hold variants: %w", err)
 	}
-	if len(locked) != len(distinct) {
+	if count != len(distinct) {
 		return fmt.Errorf("create Local recheck: hold variant disappeared: %w", ErrIncomingMatchConflict)
 	}
 	return nil

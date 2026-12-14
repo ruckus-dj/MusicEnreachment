@@ -16,17 +16,14 @@ func mergeFreshAfter(t time.Time) any {
 	return t
 }
 
-// Local rechecks own separate matching receipts and source holds. A generic
-// publication attempt only owns its frozen output, not the live bindings.
+// Pending Local recheck receipts still depend on the live bindings at both
+// positions. Source holds protect cleanup, not bindings, and generic attempts
+// only own their frozen output.
 func musicBrainzMergePublicationBlocked(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (bool, error) {
 	var blocked bool
-	err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM release_track p WHERE `+musicBrainzMergeAffectedPositions+` AND (
+	err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM release_track p WHERE `+musicBrainzMergeAffectedPositions+` AND
 			EXISTS (SELECT 1 FROM matching_local_recheck_publication r
 				WHERE (r.position_id=p.id OR r.predecessor_position_id=p.id) AND r.committed_at IS NULL)
-			OR EXISTS (SELECT 1 FROM track_source src
-				JOIN matching_local_recheck_source held ON held.media_variant_id=src.media_variant_id
-				WHERE src.track_id=p.track_id)
-		)
 	)`, musicBrainzMergeAffectedPositionArgs(merge)...).Scan(ctx, &blocked)
 	if err != nil {
 		return false, fmt.Errorf("check Local recheck authority for MusicBrainz merge: %w", err)
