@@ -276,13 +276,14 @@ func followUpObsoleteMatchingDelivery(ctx context.Context, tx bun.Tx, runID uuid
 }
 
 type matchingClaimRun struct {
-	State              string     `bun:"state"`
-	ExecutionEpoch     int64      `bun:"execution_epoch"`
-	ActiveRiverJobID   *int64     `bun:"active_river_job_id"`
-	ActiveRiverAttempt *int       `bun:"active_river_attempt"`
-	ActiveEpoch        *int64     `bun:"active_execution_epoch"`
-	CurrentRiverJobID  *int64     `bun:"current_river_job_id"`
-	QuiescedAt         *time.Time `bun:"quiesced_at"`
+	ProviderWakeGeneration int64      `bun:"provider_wake_generation"`
+	State                  string     `bun:"state"`
+	ExecutionEpoch         int64      `bun:"execution_epoch"`
+	ActiveRiverJobID       *int64     `bun:"active_river_job_id"`
+	ActiveRiverAttempt     *int       `bun:"active_river_attempt"`
+	ActiveEpoch            *int64     `bun:"active_execution_epoch"`
+	CurrentRiverJobID      *int64     `bun:"current_river_job_id"`
+	QuiescedAt             *time.Time `bun:"quiesced_at"`
 }
 
 // IsMatchingDeliveryCurrent checks whether an acquisition call still belongs to

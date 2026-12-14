@@ -29,9 +29,7 @@ type failureOptimisticHook struct {
 
 func (h *failureOptimisticHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
 	q := strings.ToUpper(event.Query)
-	// Settlement separately reads matching_run with an operation subquery;
-	// its OF run clause targets the parent run, not the delivery operation.
-	if strings.Contains(q, "SELECT ") && strings.Contains(q, "OPERATION") && !strings.HasSuffix(strings.TrimSpace(q), "FOR UPDATE OF RUN") &&
+	if strings.Contains(q, "SELECT ") && strings.Contains(q, "OPERATION") &&
 		(strings.Contains(q, "FOR UPDATE") || strings.Contains(q, "FOR SHARE") ||
 			strings.Contains(q, "FOR NO KEY UPDATE") || strings.Contains(q, "FOR KEY SHARE")) {
 		h.locking = append(h.locking, event.Query)

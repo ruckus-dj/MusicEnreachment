@@ -4,10 +4,14 @@ package persistence_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -22,6 +26,41 @@ import (
 )
 
 var errCurrentArtistTestPublication = errors.New("persistent test publication failure")
+
+type currentArtistWakeGenerationHook struct {
+	db      *sql.DB
+	runID   uuid.UUID
+	enabled bool
+	seen    int
+	err     error
+}
+
+func (*currentArtistWakeGenerationHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+func (hook *currentArtistWakeGenerationHook) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if !hook.enabled || event.Err != nil || !strings.Contains(event.Query, "SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output") {
+		return
+	}
+	hook.seen++
+	if hook.seen != 1 {
+		return
+	}
+	// This must commit independently after the observation and before the route
+	// claim. The timeout makes an unintended row lock fail instead of hanging.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	result, err := hook.db.ExecContext(ctx, `UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1 WHERE id=$1`, hook.runID)
+	if err == nil {
+		var rows int64
+		rows, err = result.RowsAffected()
+		if err == nil && rows != 1 {
+			err = fmt.Errorf("generation update affected %d rows", rows)
+		}
+	}
+	hook.err = err
+}
 
 type failingCurrentArtistPublisher struct {
 	*persistence.SetupManagerRepository
@@ -226,7 +265,31 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					t.Fatalf("replayed delivery replaced wake %d with %d", wakeID, replayID)
 				}
 				writeCard("before second dispatch", 3)
+				var beforeDeliveries, beforeConsumed, beforeWakes int
+				if err := db.NewRaw(`SELECT count(*), count(*) FILTER (WHERE consumed_at IS NOT NULL),
+					(SELECT count(*) FROM river_job WHERE kind=? AND args->>'operation_id'=?)
+					FROM matching_delivery WHERE run_id=?`, wakeKind, runID.String(), runID).
+					Scan(ctx, &beforeDeliveries, &beforeConsumed, &beforeWakes); err != nil {
+					t.Fatal(err)
+				}
+				hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, enabled: true}
+				db.AddQueryHook(hook)
 				runWake(wakeID)
+				hook.enabled = false
+				if hook.err != nil || hook.seen < 2 {
+					t.Fatalf("generation intervention: phase observations=%d err=%v", hook.seen, hook.err)
+				}
+				var afterDeliveries, afterConsumed, afterWakes int
+				if err := db.NewRaw(`SELECT count(*), count(*) FILTER (WHERE consumed_at IS NOT NULL),
+					(SELECT count(*) FROM river_job WHERE kind=? AND args->>'operation_id'=?)
+					FROM matching_delivery WHERE run_id=?`, wakeKind, runID.String(), runID).
+					Scan(ctx, &afterDeliveries, &afterConsumed, &afterWakes); err != nil {
+					t.Fatal(err)
+				}
+				if afterDeliveries != beforeDeliveries+1 || afterConsumed != beforeConsumed+1 || afterWakes != beforeWakes {
+					t.Fatalf("retry changed deliveries/consumptions/wakes %d/%d/%d -> %d/%d/%d",
+						beforeDeliveries, beforeConsumed, beforeWakes, afterDeliveries, afterConsumed, afterWakes)
+				}
 				// The inputs are allowed to change between queueing and start.
 				writeCard("at actual worker start", 4)
 			}

@@ -39,11 +39,12 @@ type currentArtistSelection struct {
 }
 
 type currentArtistDeliveryPhase struct {
-	GroupID  uuid.UUID       `bun:"group_id"`
-	Name     string          `bun:"phase"`
-	Revision int64           `bun:"revision"`
-	Input    json.RawMessage `bun:"input"`
-	Output   json.RawMessage `bun:"output"`
+	ProviderWakeGeneration int64           `bun:"provider_wake_generation"`
+	GroupID                uuid.UUID       `bun:"group_id"`
+	Name                   string          `bun:"phase"`
+	Revision               int64           `bun:"revision"`
+	Input                  json.RawMessage `bun:"input"`
+	Output                 json.RawMessage `bun:"output"`
 }
 
 type currentArtistWait struct {
@@ -160,7 +161,7 @@ func (repository *SetupManagerRepository) SettleCurrentArtistCalculationWithoutR
 
 func readCurrentArtistDeliveryPhase(ctx context.Context, tx bun.Tx, runID uuid.UUID) (currentArtistDeliveryPhase, error) {
 	var phase currentArtistDeliveryPhase
-	err := tx.NewRaw(`SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output
+	err := tx.NewRaw(`SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output, run.provider_wake_generation
 		FROM matching_acquisition acquisition
 		JOIN matching_run run ON run.id=acquisition.run_id
 		JOIN matching_acquisition_phase phase ON phase.run_id=run.id AND phase.revision=acquisition.revision AND phase.phase=acquisition.current_phase
@@ -238,6 +239,19 @@ func (repository *SetupManagerRepository) ContinueCurrentArtistCalculationForWak
 func (repository *SetupManagerRepository) dispatchCurrentArtistCalculation(
 	ctx context.Context, client RiverInserter, runID uuid.UUID, dispatch currentArtistDispatch,
 ) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		changed, err := repository.tryDispatchCurrentArtistCalculation(ctx, client, runID, dispatch)
+		if attempt == 3 || ctx.Err() != nil || !errors.Is(err, errArtistWakeAdvanced) {
+			return changed, err
+		}
+	}
+}
+
+var errArtistWakeAdvanced = errors.New("matching provider wake changed during input read")
+
+func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
+	ctx context.Context, client RiverInserter, runID uuid.UUID, dispatch currentArtistDispatch,
+) (bool, error) {
 	if client == nil {
 		return false, errors.New("dispatch current artist calculation: River client is required")
 	}
@@ -312,6 +326,11 @@ func (repository *SetupManagerRepository) dispatchCurrentArtistCalculation(
 		default:
 			if run.State != "waiting_provider" {
 				return nil
+			}
+			// A provider may have reused this queued wake while we were
+			// starting. Discard old inputs before consuming either delivery.
+			if phase.ProviderWakeGeneration != run.ProviderWakeGeneration {
+				return errArtistWakeAdvanced
 			}
 		}
 		now := time.Now().UTC()
@@ -438,7 +457,7 @@ func (repository *SetupManagerRepository) lockCurrentArtistRoute(
 		(operation.State != "queued" && operation.State != "running") {
 		return nil, run, nil
 	}
-	err = tx.NewRaw(`SELECT state,execution_epoch,active_river_job_id,active_river_attempt,active_execution_epoch,current_river_job_id,quiesced_at
+	err = tx.NewRaw(`SELECT state,execution_epoch,active_river_job_id,active_river_attempt,active_execution_epoch,current_river_job_id,quiesced_at,provider_wake_generation
 		FROM matching_run WHERE id=? FOR UPDATE`, runID).Scan(ctx, &run)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, run, nil

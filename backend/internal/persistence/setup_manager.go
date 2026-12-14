@@ -1152,18 +1152,16 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 }
 
 type matchingDependencyWake struct {
-	RunID    uuid.UUID `bun:"parent_run_id"`
-	SkipWake bool      `bun:"skip_wake"`
+	RunID       uuid.UUID `bun:"parent_run_id"`
+	OperationID uuid.UUID `bun:"operation_id"`
+	Generation  int64     `bun:"-"`
 }
 
 func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation) error {
 	if operation.MandatoryArtistSearch {
 		return errors.New("mandatory artist search requires exact dependency settlement")
 	}
-	// Coordinate with obsolete-run classification before settling dependency rows.
-	// The classifier locks matching_run before writing quiesced_at; taking the same
-	// row lock here fences a fresh wake when the parent is quiesced or has
-	// completed. Provider outcome settlement remains truthful either way.
+	// Direct dependencies and incidental card recipients can overlap.
 	parentIDs := `SELECT dependency.parent_run_id FROM matching_provider_dependency dependency
 		WHERE dependency.request_id=? AND dependency.terminal_outcome IS NULL`
 	args := []any{operation.ID}
@@ -1221,50 +1219,110 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 			operation.Kind, operation.ProviderCacheKey, operation.Kind, operation.ProviderCacheKey)
 	}
 	parents := make([]matchingDependencyWake, 0)
-	if err := tx.NewRaw(`SELECT run.id AS parent_run_id,
-			(run.quiesced_at IS NOT NULL OR run.state='succeeded' OR EXISTS (
-				SELECT 1 FROM matching_acquisition acquisition
-				JOIN operation current ON current.id=run.operation_id
-				JOIN matching_delivery delivery ON delivery.run_id=run.id AND delivery.operation_attempt=current.attempt
-				JOIN river_job wake ON wake.id=delivery.river_job_id
-				WHERE acquisition.run_id=run.id AND acquisition.current_phase='artist_current_calculation'
-					AND run.state='waiting_provider' AND delivery.consumed_at IS NULL
-					AND wake.kind='matching_evaluation_v1' AND wake.state IN ('available','pending')
-					AND wake.args=jsonb_build_object('operation_id', current.id::text)
-			)) AS skip_wake
+	if err := tx.NewRaw(`SELECT run.id AS parent_run_id,run.operation_id
 		FROM matching_run run JOIN (`+parentIDs+`) parent ON parent.parent_run_id=run.id
-		ORDER BY run.id FOR UPDATE OF run`, args...).Scan(ctx, &parents); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("lock matching parents for dependency settlement: %w", err)
+		ORDER BY run.id`, args...).Scan(ctx, &parents); err != nil {
+		return fmt.Errorf("observe matching parents for dependency settlement: %w", err)
 	}
-	if _, err := tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now()
-		WHERE request_id=? AND terminal_outcome IS NULL`, operation.State, operation.ID).Exec(ctx); err != nil {
+	ready := make(map[uuid.UUID]bool, len(parents))
+	for i := range parents {
+		parent := &parents[i]
+		ready[parent.RunID] = false
+		// Publish one request per eligible run, in stable order. Quiescence
+		// and completion suppress the wake, never the child outcome.
+		err := tx.NewRaw(`UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1
+			WHERE id=? AND operation_id=? AND quiesced_at IS NULL AND state<>'succeeded'
+			RETURNING provider_wake_generation`, parent.RunID, parent.OperationID).Scan(ctx, &parent.Generation)
+		if errors.Is(err, sql.ErrNoRows) {
+			var inactive bool
+			if err := tx.NewRaw(`SELECT quiesced_at IS NOT NULL OR state='succeeded'
+				FROM matching_run WHERE id=? AND operation_id=?`, parent.RunID, parent.OperationID).Scan(ctx, &inactive); err != nil {
+				return fmt.Errorf("verify inactive matching parent: %w", err)
+			}
+			if !inactive {
+				return errors.New("matching dependency parent changed during settlement")
+			}
+		} else if err != nil {
+			return fmt.Errorf("request matching parent wake: %w", err)
+		}
+	}
+	var settled []uuid.UUID
+	if err := tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now()
+		WHERE request_id=? AND terminal_outcome IS NULL RETURNING parent_run_id`, operation.State, operation.ID).Scan(ctx, &settled); err != nil {
 		return fmt.Errorf("settle matching provider dependencies: %w", err)
+	}
+	for _, id := range settled {
+		if _, ok := ready[id]; !ok {
+			return errors.New("unobserved matching dependency during settlement")
+		}
+		ready[id] = true
 	}
 	if len(parents) == 0 {
 		return nil
 	}
-	if client == nil {
-		return fmt.Errorf("matching dependency settlement requires a River client")
+	if len(settled) < len(parents) {
+		// The direct edges are now terminal. Re-evaluate only incidental
+		// recipients: a parent may have advanced while we were observing it.
+		var incidental []uuid.UUID
+		if err := tx.NewRaw(parentIDs, args...).Scan(ctx, &incidental); err != nil {
+			return fmt.Errorf("verify incidental matching wakes: %w", err)
+		}
+		for _, id := range incidental {
+			ready[id] = true
+		}
 	}
 	for _, parent := range parents {
-		if parent.SkipWake {
+		if parent.Generation == 0 || !ready[parent.RunID] {
 			continue
 		}
-		var parentID uuid.UUID
-		if err := tx.NewRaw(`SELECT operation_id FROM matching_run WHERE id=?`, parent.RunID).Scan(ctx, &parentID); err != nil {
-			return fmt.Errorf("load matching parent for dependency wake: %w", err)
+		if client == nil {
+			return errors.New("matching dependency settlement requires a River client")
 		}
-		inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: parentID}, nil)
-		if err != nil {
-			return fmt.Errorf("enqueue matching dependency wake: %w", err)
-		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt)
-				SELECT ?, ?, attempt FROM operation WHERE id=? ON CONFLICT (river_job_id) DO NOTHING`, parent.RunID, inserted.Job.ID, parentID).Exec(ctx); err != nil {
-			return fmt.Errorf("record matching dependency wake: %w", err)
+		if err := parent.enqueue(ctx, tx, client); err != nil {
+			return err
 		}
 	}
 	return nil
 }
+
+func (parent matchingDependencyWake) enqueue(ctx context.Context, tx bun.Tx, client RiverInserter) error {
+	// Never wait on a dispatcher holding the job while we own the run.
+	// A wake starting during settlement checks the run generation again
+	// before consuming its input snapshot.
+	var queued bool
+	err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM matching_run run
+			JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
+			JOIN operation current ON current.id=run.operation_id
+			JOIN matching_delivery delivery ON delivery.run_id=run.id AND delivery.operation_attempt=current.attempt
+			JOIN river_job candidate ON candidate.id=delivery.river_job_id
+			WHERE run.id=? AND acquisition.current_phase='artist_current_calculation'
+				AND run.state='waiting_provider' AND delivery.consumed_at IS NULL
+				AND candidate.kind='matching_evaluation_v1' AND candidate.state IN ('available','pending')
+				AND candidate.queue=? AND candidate.args=jsonb_build_object('operation_id',current.id::text)
+			)`, parent.RunID, MatchingLocalQueue).Scan(ctx, &queued)
+	if err != nil {
+		return fmt.Errorf("coalesce matching dependency wake: %w", err)
+	}
+	if queued {
+		return nil
+	}
+	inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: parent.OperationID}, nil)
+	if err != nil {
+		return fmt.Errorf("enqueue matching dependency wake: %w", err)
+	}
+	if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
+		return errors.New("missing matching dependency wake job")
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt)
+		SELECT ?, ?, attempt FROM operation WHERE id=? ON CONFLICT (river_job_id) DO NOTHING`,
+		parent.RunID, inserted.Job.ID, parent.OperationID)
+	if err != nil {
+		return fmt.Errorf("record matching dependency wake: %w", err)
+	}
+	return requireRowsAffected(result, 1, "register matching dependency wake")
+}
+
 func isProviderOperationKind(kind string) bool {
 	switch kind {
 	case "provider_release_lookup", "provider_recording_lookup", "provider_release_search", "provider_recording_search", "provider_artist_search", "provider_artist_lookup", "provider_artist_release_browse", "provider_acoustid_lookup", MatchingApplyOperationKind:
