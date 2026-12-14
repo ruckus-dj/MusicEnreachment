@@ -70,7 +70,7 @@ func moveMusicBrainzReleaseBinding(ctx context.Context, tx bun.Tx, merge musicBr
 	if merge.OldProviderEntityID == uuid.Nil {
 		return "", nil
 	}
-	reason, err := moveMusicBrainzMergedReleaseTracks(ctx, tx, merge.ProviderSourceID,
+	reason, err := moveMusicBrainzMergedReleaseTracks(ctx, tx, merge.Graph, merge.ProviderSourceID,
 		merge.ProviderID, merge.OldProviderEntityID, merge.TargetProviderEntityID, merge.OldOwnerID, merge.OldMBID, merge.TargetMBID)
 	if reason != "" || err != nil || merge.OldOwnerID == uuid.Nil {
 		return reason, err
@@ -95,6 +95,7 @@ func moveMusicBrainzReleaseBinding(ctx context.Context, tx bun.Tx, merge musicBr
 // and matching write fences. It changes only provider bindings, and only
 // after every local position has an exact, collision-free destination.
 func moveMusicBrainzMergedReleaseTracks(ctx context.Context, tx bun.Tx,
+	graph *musicBrainzGraphCapture,
 	sourceID, providerID, oldReleaseID, targetReleaseID, localReleaseID uuid.UUID, oldMBID, targetMBID string,
 ) (string, error) {
 	const unverified = "release_positions_unverified"
@@ -131,11 +132,11 @@ func moveMusicBrainzMergedReleaseTracks(ctx context.Context, tx bun.Tx,
 		return "", nil
 	}
 
-	old, err := readMusicBrainzReleaseMergeTracks(ctx, tx, sourceID, providerID, oldReleaseID, oldMBID)
+	old, err := readMusicBrainzReleaseMergeTracks(ctx, tx, graph, sourceID, providerID, oldReleaseID, oldMBID)
 	if err != nil {
 		return "", err
 	}
-	target, err := readMusicBrainzReleaseMergeTracks(ctx, tx, sourceID, providerID, targetReleaseID, targetMBID)
+	target, err := readMusicBrainzReleaseMergeTracks(ctx, tx, graph, sourceID, providerID, targetReleaseID, targetMBID)
 	if err != nil {
 		return "", err
 	}
@@ -157,7 +158,8 @@ func moveMusicBrainzMergedReleaseTracks(ctx context.Context, tx bun.Tx,
 			return unverified, nil
 		}
 		if before.RecordingKey != after.RecordingKey || before.RecordingKey != position.LocalRecordingKey {
-			equal, err := musicBrainzMergedRecordingKeysEqual(ctx, tx, providerID, before.RecordingKey, after.RecordingKey, position.LocalRecordingKey)
+			equal, err := musicBrainzMergedRecordingKeysEqual(ctx, tx, graph, providerID,
+				before.RecordingKey, after.RecordingKey, position.LocalRecordingKey)
 			if err != nil {
 				return "", err
 			}
@@ -205,6 +207,7 @@ type musicBrainzReleaseMergeProvenTrack struct {
 }
 
 func readMusicBrainzReleaseMergeTracks(ctx context.Context, tx bun.Tx,
+	graph *musicBrainzGraphCapture,
 	sourceID, providerID, releaseID uuid.UUID, releaseMBID string,
 ) (map[[2]int]musicBrainzReleaseMergeProvenTrack, error) {
 	var entity struct {
@@ -236,7 +239,8 @@ func readMusicBrainzReleaseMergeTracks(ctx context.Context, tx bun.Tx,
 	seen := make(map[string]bool, len(tracks))
 	for _, track := range tracks {
 		if track.RecordingKey != track.RegistryRecordingKey {
-			equal, err := musicBrainzMergedRecordingKeysEqual(ctx, tx, providerID, track.RecordingKey, track.RegistryRecordingKey)
+			equal, err := musicBrainzMergedRecordingKeysEqual(ctx, tx, graph, providerID,
+				track.RecordingKey, track.RegistryRecordingKey)
 			if err != nil {
 				return nil, err
 			}
@@ -255,24 +259,29 @@ func readMusicBrainzReleaseMergeTracks(ctx context.Context, tx bun.Tx,
 	return result, nil
 }
 
-func musicBrainzMergedRecordingKeysEqual(ctx context.Context, tx bun.Tx, providerID uuid.UUID, keys ...string) (bool, error) {
-	scopes := make([]string, 0, len(keys))
+func musicBrainzMergedRecordingKeysEqual(ctx context.Context, tx bun.Tx,
+	graph *musicBrainzGraphCapture, providerID uuid.UUID, keys ...string,
+) (bool, error) {
 	normalized := make([]string, 0, len(keys))
 	for _, key := range keys {
 		if !providerValidMBID(key) {
 			return false, nil
 		}
-		key = strings.ToLower(key)
-		normalized = append(normalized, key)
-		scopes = append(scopes, musicBrainzGraphKey("recording", key))
+		normalized = append(normalized, strings.ToLower(key))
 	}
-	// The release scope is already held, so never wait for a recording merge.
-	// Recording merges take these keys even when flattening inbound aliases.
-	if err := lockMusicBrainzGraphKeysMode(ctx, tx, providerID, true, true, scopes); err != nil {
+	// Automatic acceptance verifies these versions at finalization, even when
+	// the comparison finds a conflict. Manual confirmation still uses locks.
+	var err error
+	if graph != nil {
+		err = graph.observe(ctx, tx, "recording", normalized...)
+	} else {
+		err = lockMusicBrainzManualRecordingKeys(ctx, tx, providerID, normalized)
+	}
+	if err != nil {
 		return false, err
 	}
 	var same bool
-	err := tx.NewRaw(`SELECT count(DISTINCT COALESCE(a.target_mbid::text,k.key))=1
+	err = tx.NewRaw(`SELECT count(DISTINCT COALESCE(a.target_mbid::text,k.key))=1
 		FROM unnest(ARRAY[?]::text[]) k(key)
 		LEFT JOIN musicbrainz_accepted_alias a ON a.provider_id=? AND a.entity_kind='recording' AND a.old_mbid=k.key::uuid`,
 		bun.List(normalized), providerID).Scan(ctx, &same)

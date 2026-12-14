@@ -1616,6 +1616,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 	}
 	// Keep the global track table as an identity registry only. Collection order
 	// and presence belong to the source projection below, never to this row.
+	aliasProof := musicBrainzGraphCapture{providerID: providerID}
 	for _, track := range graph.Tracks {
 		if track.ID == uuid.Nil || track.ReleaseID == uuid.Nil || track.RecordingID == uuid.Nil || track.Medium < 0 || track.Position < 0 {
 			return fmt.Errorf("valid release track position is required")
@@ -1649,7 +1650,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			if !accepted.exactRelease {
 				return fmt.Errorf("provider track identity conflicts with its existing provider key")
 			}
-			equal, err := acceptedRecordingAliasIDsEqual(ctx, tx, providerID, identity.RecordingID, track.RecordingID)
+			equal, err := compareRecordingAliases(ctx, tx, providerID, identity.RecordingID, track.RecordingID, &aliasProof)
 			if err != nil {
 				return err
 			}
@@ -1707,5 +1708,5 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			return err
 		}
 	}
-	return nil
+	return aliasProof.advance(ctx, tx)
 }

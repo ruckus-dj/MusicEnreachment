@@ -1,0 +1,103 @@
+package persistence
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+type graphIdentity struct {
+	kind string
+	key  string
+}
+
+// Keep the first observation, including absence. Re-reading a key during a
+// move must not replace the version used for an earlier decision.
+type musicBrainzGraphCapture struct {
+	providerID uuid.UUID
+	observed   map[graphIdentity]int64
+}
+
+func (g *musicBrainzGraphCapture) remember(id graphIdentity, revision int64) {
+	if g.observed == nil {
+		g.observed = make(map[graphIdentity]int64)
+	}
+	if _, ok := g.observed[id]; !ok {
+		g.observed[id] = revision
+	}
+}
+
+func (g *musicBrainzGraphCapture) observe(ctx context.Context, tx bun.Tx, kind string, keys ...string) error {
+	var missing []string
+	for _, key := range keys {
+		id := graphIdentity{kind, strings.ToLower(key)}
+		if _, ok := g.observed[id]; !ok {
+			missing = append(missing, id.key)
+			g.remember(id, 0)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	var rows []struct {
+		ProviderKey string
+		Revision    int64
+	}
+	if err := tx.NewRaw(`SELECT provider_key,revision FROM musicbrainz_graph_revision
+		WHERE provider_id=? AND entity_kind=? AND provider_key IN (?)`,
+		g.providerID, kind, bun.List(missing)).Scan(ctx, &rows); err != nil {
+		return fmt.Errorf("observe MusicBrainz graph: %w", err)
+	}
+	for _, row := range rows {
+		g.observed[graphIdentity{kind, row.ProviderKey}] = row.Revision
+	}
+	return nil
+}
+
+// The two writes are disjoint: only a previously absent key that the move
+// did not create can be inserted. Never recreate a lost positive revision.
+func (g *musicBrainzGraphCapture) advance(ctx context.Context, tx bun.Tx) error {
+	if len(g.observed) == 0 {
+		return nil
+	}
+	kinds := make([]string, 0, len(g.observed))
+	keys := make([]string, 0, len(g.observed))
+	versions := make([]int64, 0, len(g.observed))
+	for id, revision := range g.observed {
+		kinds = append(kinds, id.kind)
+		keys = append(keys, id.key)
+		versions = append(versions, revision)
+	}
+	var matched int
+	err := tx.NewRaw(`WITH expected AS (
+			SELECT ?::uuid AS provider_id, e.* FROM unnest(ARRAY[?]::text[],ARRAY[?]::text[],ARRAY[?]::bigint[])
+				AS e(entity_kind,provider_key,revision)
+			ORDER BY entity_kind,provider_key
+		), created AS (
+			INSERT INTO musicbrainz_graph_revision
+				(provider_id,entity_kind,provider_key,revision,last_writer,base_revision)
+			SELECT provider_id,entity_kind,provider_key,nextval('public.catalog_edge_revision_seq'),pg_current_xact_id(),0
+			FROM expected e WHERE e.revision=0 AND NOT EXISTS (
+				SELECT 1 FROM musicbrainz_graph_revision r WHERE (r.provider_id,r.entity_kind,r.provider_key)
+					=(e.provider_id,e.entity_kind,e.provider_key))
+			ON CONFLICT DO NOTHING RETURNING 1
+		), advanced AS (
+			UPDATE musicbrainz_graph_revision r SET revision=nextval('public.catalog_edge_revision_seq'),
+				last_writer=pg_current_xact_id(),base_revision=e.revision
+			FROM expected e WHERE (r.provider_id,r.entity_kind,r.provider_key)=(e.provider_id,e.entity_kind,e.provider_key)
+				AND CASE WHEN r.last_writer=pg_current_xact_id() THEN r.base_revision ELSE r.revision END=e.revision
+			RETURNING 1
+		)
+		SELECT (SELECT count(*) FROM created)+(SELECT count(*) FROM advanced)`,
+		g.providerID, bun.List(kinds), bun.List(keys), bun.List(versions)).Scan(ctx, &matched)
+	if err != nil {
+		return fmt.Errorf("advance MusicBrainz graph: %w", err)
+	}
+	if matched != len(g.observed) {
+		return fmt.Errorf("matched %d of %d MusicBrainz graph keys: %w", matched, len(g.observed), errMusicBrainzMergeStale)
+	}
+	return nil
+}

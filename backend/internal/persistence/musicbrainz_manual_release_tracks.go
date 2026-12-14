@@ -71,11 +71,15 @@ func planMusicBrainzManualReleaseTracks(ctx context.Context, tx bun.Tx,
 	if oldBindings != len(positions) {
 		return nil, unverified, nil
 	}
-	readTracks := readMusicBrainzReleaseMergeTracks
-	recordingKeysEqual := musicBrainzMergedRecordingKeysEqual
-	if mode == musicBrainzManualSnapshot {
-		readTracks = readMusicBrainzManualSnapshotTracks
-		recordingKeysEqual = musicBrainzSnapshotRecordingKeysEqual
+	readTracks := readMusicBrainzManualSnapshotTracks
+	recordingKeysEqual := musicBrainzSnapshotRecordingKeysEqual
+	if mode == musicBrainzManualConfirmation {
+		readTracks = func(ctx context.Context, tx bun.Tx, sourceID, providerID, releaseID uuid.UUID, releaseMBID string) (map[[2]int]musicBrainzReleaseMergeProvenTrack, error) {
+			return readMusicBrainzReleaseMergeTracks(ctx, tx, nil, sourceID, providerID, releaseID, releaseMBID)
+		}
+		recordingKeysEqual = func(ctx context.Context, tx bun.Tx, providerID uuid.UUID, keys ...string) (bool, error) {
+			return musicBrainzMergedRecordingKeysEqual(ctx, tx, nil, providerID, keys...)
+		}
 	}
 	target, err := readTracks(ctx, tx, sourceID, providerID, targetReleaseID, targetMBID)
 	if err != nil {
@@ -116,4 +120,13 @@ func planMusicBrainzManualReleaseTracks(ctx context.Context, tx bun.Tx,
 		return nil, "distinct_local_track_owners", nil
 	}
 	return positions, "", nil
+}
+
+func lockMusicBrainzManualRecordingKeys(ctx context.Context, tx bun.Tx, providerID uuid.UUID, keys []string) error {
+	scopes := make([]string, 0, len(keys))
+	for _, key := range keys {
+		scopes = append(scopes, musicBrainzGraphKey("recording", key))
+	}
+	// The release scope is already held, so never wait for a recording merge.
+	return lockMusicBrainzGraphKeysMode(ctx, tx, providerID, true, true, scopes)
 }

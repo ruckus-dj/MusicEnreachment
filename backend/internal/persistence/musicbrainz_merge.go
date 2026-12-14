@@ -25,6 +25,7 @@ type musicBrainzMerge struct {
 }
 
 type musicBrainzMergeContext struct {
+	Graph                  *musicBrainzGraphCapture
 	ProviderSourceID       uuid.UUID
 	ProviderID             uuid.UUID
 	ConfigurationIdentity  string
@@ -135,6 +136,10 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		graph := musicBrainzGraphCapture{providerID: source.ProviderID}
+		if err := graph.observe(ctx, tx, input.Kind, input.OldMBID, input.TargetMBID); err != nil {
+			return err
+		}
 		var witness bool
 		witnessArgs := []any{input.Kind, source.ID, source.ProviderID, input.Kind, input.TargetMBID,
 			input.TargetContentRevision, input.TargetAcceptedGeneration, mergeFreshAfter(input.FreshAfter), mergeFreshAfter(input.FreshAfter), input.TargetPayloadSHA256,
@@ -166,6 +171,12 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		var before []uuid.UUID
 		var predecessors []string
 		var compatibilityScope musicBrainzMergeCompatibilityScope
+		validate := func() error {
+			if err := compatibilityScope.advance(ctx, tx); err != nil {
+				return err
+			}
+			return graph.advance(ctx, tx)
+		}
 		var recordingCapture *musicBrainzMergeContext
 		if valid {
 			conflict = "target_is_alias_or_cycle"
@@ -174,6 +185,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			if err != nil {
 				return err
 			}
+			merge.Graph = &graph
 			if input.Kind == "recording" {
 				recordingCapture = &merge
 			}
@@ -245,7 +257,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 				return err
 			}
 			// A conflict based on obsolete topology must not be persisted.
-			return compatibilityScope.advance(ctx, tx)
+			return validate()
 		}
 		merged, err := readMusicBrainzMergeBindings(ctx, tx, input)
 		if err != nil {
@@ -311,7 +323,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		// Leave the CAS until the end: a loser rolls back the move, aliases,
 		// issue removal, and transactional publication and notification effects.
-		return compatibilityScope.advance(ctx, tx)
+		return validate()
 	})
 	if err != nil {
 		return "", fmt.Errorf("accept MusicBrainz merge: %w", musicBrainzMergeLockError(err))
@@ -332,15 +344,22 @@ func readMusicBrainzMergePredecessors(ctx context.Context, tx bun.Tx, merge musi
 		return nil, fmt.Errorf("read inbound MusicBrainz aliases: %w", err)
 	}
 	keys := make([]string, 0, len(inbound))
+	identities := make([]string, 0, len(inbound))
 	var predecessors []string
 	for _, alias := range inbound {
 		keys = append(keys, musicBrainzGraphKey(merge.Kind, alias.OldMBID))
+		identities = append(identities, alias.OldMBID)
 		if alias.TargetMBID == merge.OldMBID {
 			predecessors = append(predecessors, alias.OldMBID)
 		}
 	}
 	if err := lockMusicBrainzGraphKeysMode(ctx, tx, merge.ProviderID, false, true, keys); err != nil {
 		return nil, err
+	}
+	if merge.Graph != nil {
+		if err := merge.Graph.observe(ctx, tx, merge.Kind, identities...); err != nil {
+			return nil, err
+		}
 	}
 	return predecessors, nil
 }

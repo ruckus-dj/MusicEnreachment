@@ -166,11 +166,22 @@ func TestMatchingBindingCannotReviveConcurrentManualRetirement(t *testing.T) {
 	}
 	select {
 	case err := <-done:
-		if !errors.Is(err, ErrIncomingMatchConflict) {
-			t.Fatalf("stale matching insert = %v, want matching conflict", err)
+		// The graph trigger now detects the stale statement before the
+		// post-insert retirement check. Deliveries retry the whole transaction.
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "40001" || !errors.Is(matchingWriteConflict(err), ErrIncomingMatchConflict) {
+			t.Fatalf("stale matching insert = %v, want serialization failure and synchronous conflict", err)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO local_artist(id,name) VALUES (?,'Provisional')`, provisional); err != nil {
+			return err
+		}
+		return insertMatchingBinding(ctx, tx, "artist", provider, old, provisional, "manual", nil)
+	}); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("fresh attempt to bind retired artist = %v, want matching conflict", err)
 	}
 	var oldBound, targetBound, provisionalExists bool
 	if err := db.NewRaw(`SELECT
