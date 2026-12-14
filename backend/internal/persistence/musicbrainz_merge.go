@@ -165,7 +165,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		var before []uuid.UUID
 		var predecessors []string
-		var trackEditions []musicBrainzTrackEditionRevision
+		var compatibilityScope musicBrainzMergeCompatibilityScope
 		var recordingCapture *musicBrainzMergeContext
 		if valid {
 			conflict = "target_is_alias_or_cycle"
@@ -192,7 +192,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			if err != nil {
 				return err
 			}
-			trackEditions, err = lockMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
+			compatibilityScope, err = lockMusicBrainzMergeCompatibilityScope(ctx, tx, merge)
 			if err != nil {
 				return err
 			}
@@ -231,19 +231,6 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			}
 		}
 		if conflict != "" {
-			if recordingCapture != nil {
-				current, err := readMusicBrainzMergeBindings(ctx, tx, input)
-				if err != nil {
-					return err
-				}
-				if current != *recordingCapture {
-					return fmt.Errorf("recording binding changed during compatibility check: %w", errMusicBrainzMergeStale)
-				}
-			}
-			// A conflict based on obsolete topology must not be persisted.
-			if err := advanceMusicBrainzTrackEditionRevisions(ctx, tx, trackEditions); err != nil {
-				return err
-			}
 			args := []any{conflict, input.IssueFetchOrder, source.ID, source.ConfigurationIdentity, input.Kind, input.OldMBID, input.IssueFetchOrder, input.TargetMBID}
 			result, err := tx.ExecContext(ctx, `UPDATE musicbrainz_lookup_issue SET merge_conflict_reason=?, merge_conflict_fetch_order=?
 				WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=? AND fetch_order=?
@@ -254,7 +241,11 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			if n, err := result.RowsAffected(); err != nil || n != 1 {
 				return errors.Join(err, errMusicBrainzMergeStale)
 			}
-			return notifyMusicBrainzLookupIssueChange(ctx, tx, source.ProviderID, input.Kind, input.OldMBID)
+			if err := notifyMusicBrainzLookupIssueChange(ctx, tx, source.ProviderID, input.Kind, input.OldMBID); err != nil {
+				return err
+			}
+			// A conflict based on obsolete topology must not be persisted.
+			return compatibilityScope.advance(ctx, tx)
 		}
 		merged, err := readMusicBrainzMergeBindings(ctx, tx, input)
 		if err != nil {
@@ -320,7 +311,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		// Leave the CAS until the end: a loser rolls back the move, aliases,
 		// issue removal, and transactional publication and notification effects.
-		return advanceMusicBrainzTrackEditionRevisions(ctx, tx, trackEditions)
+		return compatibilityScope.advance(ctx, tx)
 	})
 	if err != nil {
 		return "", fmt.Errorf("accept MusicBrainz merge: %w", musicBrainzMergeLockError(err))

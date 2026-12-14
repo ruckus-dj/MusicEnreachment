@@ -36,13 +36,17 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 	_, position, _, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
 	var log mergeEditionSQL
 	repo := NewProviderCacheRepository(db.WithQueryHook(&log))
-	check := func(wantWrites int) {
+	check := func(wantWrites int, stale bool) {
 		t.Helper()
-		writes := 0
+		var writes, edges int
 		for _, query := range log.queries {
-			// A lock on a provider_release_track is a separate dependency
-			// from one on release_track. Match whole relation names.
-			if strings.Contains(query, " release_track ") || strings.Contains(query, " local_track ") {
+			// Match whole names so the remaining provider graph checks are
+			// distinguishable from the bindings and local topology.
+			for _, table := range []string{"release_track", "local_track", "local_recording", "local_release",
+				"provider_local_recording", "provider_local_release", "provider_local_track", "provider_release_track"} {
+				if !strings.Contains(query, " "+table+" ") {
+					continue
+				}
 				for _, clause := range []string{" for update", " for no key update", " for share", " for key share", " nowait"} {
 					if strings.Contains(query, clause) {
 						t.Errorf("blocking edition read: %s", query)
@@ -52,9 +56,12 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 			if strings.Contains(query, "update track_edition_revision ") {
 				writes++
 			}
+			if strings.Contains(query, "update catalog_edge_revision ") {
+				edges++
+			}
 		}
-		if writes != wantWrites {
-			t.Errorf("edition revision batches = %d, want %d", writes, wantWrites)
+		if writes != wantWrites || edges > wantWrites || (!stale && edges != wantWrites) {
+			t.Errorf("edition batches=%d edge batches=%d, want %d per type (stale=%v)", writes, edges, wantWrites, stale)
 		}
 		log.queries = nil
 	}
@@ -71,11 +78,11 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 	if !errors.Is(err, errMusicBrainzMergeStale) || reason != "" {
 		t.Fatalf("changed layout accepted: reason=%q err=%v", reason, err)
 	}
-	check(1)
+	check(1, true)                       // A failed membership comparison may short-circuit the edge batch.
 	for _, writes := range []int{1, 0} { // fresh retry, then identical replay
 		if reason, err := repo.acceptMusicBrainzMerge(ctx, merge, moveMusicBrainzRecordingBinding); err != nil || reason != "" {
 			t.Fatalf("merge with current layout: reason=%q err=%v", reason, err)
 		}
-		check(writes)
+		check(writes, false)
 	}
 }

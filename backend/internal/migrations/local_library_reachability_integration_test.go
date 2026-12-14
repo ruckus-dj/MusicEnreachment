@@ -4,10 +4,9 @@ package migrations_test
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -59,8 +58,8 @@ func TestLocalLibraryReachabilityGuardsPostgreSQL(t *testing.T) {
 	}
 	assertRejected("truncate artist links", "cannot truncate release_artist", `TRUNCATE release_artist`)
 
-	// Separate sessions race to remove distinct final recording edges. The
-	// deferred parent-row serialization must ensure at least one commit fails.
+	// With the recording_positions guard, the second deletion waits during
+	// its statement, before the deferred reachability checks run.
 	racing := uuid.New()
 	raceReleases := []uuid.UUID{uuid.New(), uuid.New()}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -86,39 +85,54 @@ func TestLocalLibraryReachabilityGuardsPostgreSQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	txs := make([]*sql.Tx, 2)
-	for i := range txs {
-		conn, err := db.DB.Conn(ctx)
-		if err != nil {
+	raceCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(raceCtx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var pid int
+	if err := tx.NewRaw(`SELECT pg_backend_pid()`).Scan(raceCtx, &pid); err != nil {
+		t.Fatal(err)
+	}
+	const deleteEdge = `DELETE FROM release_track WHERE recording_id=? AND release_id=?`
+	if _, err := tx.ExecContext(raceCtx, deleteEdge, racing, raceReleases[0]); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := db.ExecContext(raceCtx, deleteEdge, racing, raceReleases[1])
+		result <- err
+	}()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := db.NewRaw(`SELECT EXISTS (
+			SELECT FROM pg_stat_activity WHERE datname=current_database() AND ?=ANY(pg_blocking_pids(pid))
+		)`, pid).Scan(raceCtx, &waiting); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			if err := conn.Close(); err != nil {
-				t.Errorf("close race connection: %v", err)
-			}
-		})
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
+		if waiting {
+			break
 		}
-		txs[i] = tx
-		t.Cleanup(func() {
-			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-				t.Errorf("rollback race transaction: %v", err)
-			}
-		})
-		if _, err := txs[i].ExecContext(ctx, `DELETE FROM release_track WHERE recording_id=$1 AND release_id=$2`, racing, raceReleases[i]); err != nil {
-			t.Fatal(err)
+		select {
+		case err := <-result:
+			t.Fatalf("expected second deletion to wait, got %v", err)
+		case <-raceCtx.Done():
+			t.Fatal(raceCtx.Err())
+		case <-ticker.C:
 		}
 	}
-	start := make(chan struct{})
-	results := make(chan error, 2)
-	for _, tx := range txs {
-		go func(tx *sql.Tx) { <-start; results <- tx.Commit() }(tx)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
-	close(start)
-	first, second := <-results, <-results
-	if (first == nil) == (second == nil) {
-		t.Fatalf("concurrent final-edge deletions: commits returned %v and %v; expected exactly one success", first, second)
+	select {
+	case err := <-result:
+		assertTrackEditionSQLState(t, err, "40001")
+	case <-raceCtx.Done():
+		t.Fatal(raceCtx.Err())
 	}
+	assertRejected("retry of final recording edge deletion", "local recording must have at least one release track", deleteEdge, racing, raceReleases[1])
 }

@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -17,12 +18,18 @@ import (
 )
 
 func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing.T) {
-	for _, commitAttachment := range []bool{false, true} {
-		name := "rolled_back_attachment"
-		if commitAttachment {
-			name = "committed_attachment"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, mutation, conflict string
+		commit                   bool
+	}{
+		{"rolled_back_attachment", "attachment", "", false},
+		{"committed_attachment", "attachment", "shared_local_track", true},
+		{"rolled_back_recording_retarget", "retarget", "", false},
+		{"committed_recording_retarget", "retarget", "local_recording_conflict", true},
+		{"rolled_back_position_insert", "position", "", false},
+		{"committed_position_insert", "position", "release_positions_unverified", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
@@ -91,6 +98,9 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 			exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, source.ProviderID, oldRelease, local)
 			exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`, source.ProviderID, oldTrack, track)
 			exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, source.ProviderID, base.Recordings[0].ID, recording)
+			unrelated, newTrack, newRecording, newPosition := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+			exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'unrelated')`, unrelated, source.ProviderID, uuid.NewString())
+			exec(`INSERT INTO local_track(id,title) VALUES (?,'new track')`, newTrack)
 			exec(`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,generation,fetch_order,observed_at) VALUES (?,?,'release',?,'replacement_pending',?,1,1,now()-interval '1 hour')`, source.ID, source.ConfigurationIdentity, oldKey, targetKey)
 			input := musicBrainzMerge{Source: source, Kind: "release", OldMBID: oldKey, TargetMBID: targetKey, IssueFetchOrder: 1}
 			if err := db.NewRaw(`SELECT e.content_revision,c.accepted_generation,c.accepted_payload_sha256 FROM provider_source_entity e JOIN provider_response_cache c ON c.provider_source_id=e.provider_source_id WHERE e.provider_source_id=? AND e.entity_kind='release' AND e.provider_key=? AND c.cache_key=?`, source.ID, targetKey, "release-lookup:"+targetKey).Scan(ctx, &input.TargetContentRevision, &input.TargetAcceptedGeneration, &input.TargetPayloadSHA256); err != nil {
@@ -117,36 +127,55 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 					return "", err
 				}
 				defer func() { _ = attachment.Rollback() }()
-				if _, err := attachment.ExecContext(writer, `INSERT INTO release_track(release_id,track_id,recording_id,medium,position)
-					VALUES (?,?,NULL,0,0)`, other, track); err != nil {
+				var result sql.Result
+				switch tc.mutation {
+				case "attachment":
+					result, err = attachment.ExecContext(writer, `INSERT INTO release_track(release_id,track_id,recording_id,medium,position) VALUES (?,?,NULL,0,0)`, other, track)
+				case "retarget":
+					result, err = attachment.ExecContext(writer, `UPDATE provider_local_recording SET provider_recording_id=? WHERE provider_id=? AND local_recording_id=?`, unrelated, source.ProviderID, recording)
+				case "position":
+					result, err = attachment.ExecContext(writer, `INSERT INTO local_recording(id,title) VALUES (?,'new recording')`, newRecording)
+					if err == nil {
+						if n, countErr := result.RowsAffected(); countErr != nil || n != 1 {
+							return "new_recording_row_count", countErr
+						}
+						result, err = attachment.ExecContext(writer, `INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,1)`, newPosition, local, newTrack, newRecording)
+					}
+				}
+				if err != nil {
 					return "", err
 				}
+				if n, countErr := result.RowsAffected(); countErr != nil || n != 1 {
+					return "mutation_row_count", countErr
+				}
 				inserted = true
-				if commitAttachment {
+				if tc.commit {
 					err = attachment.Commit()
 				}
 				return "", err
 			})
 			if !inserted {
-				t.Fatalf("attachment not reached: conflict=%q err=%v", conflict, err)
+				t.Fatalf("%s writer did not finish before merge (possible lock): conflict=%q err=%v", tc.mutation, conflict, err)
 			}
-			if !commitAttachment {
+			if !tc.commit {
 				if err != nil || conflict != "" {
 					t.Fatalf("rolled-back attachment: conflict=%q err=%v", conflict, err)
 				}
-				var movedRelease, movedTrack uuid.UUID
-				var alias, issue, attachment, request bool
+				var movedRelease, movedTrack, recordingBinding uuid.UUID
+				var alias, issue, attachment, request, positionExists bool
 				err := db.NewRaw(`SELECT r.provider_release_id,t.provider_track_id,
 					EXISTS(SELECT 1 FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind='release' AND old_mbid=?),
 					EXISTS(SELECT 1 FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND entity_kind='release' AND mbid=?),
 					EXISTS(SELECT 1 FROM release_track WHERE release_id=? AND track_id=?),
-					EXISTS(SELECT 1 FROM publication_reconciliation_request WHERE position_id=? AND requested_generation>0)
+					EXISTS(SELECT 1 FROM publication_reconciliation_request WHERE position_id=? AND requested_generation>0),
+					(SELECT provider_recording_id FROM provider_local_recording WHERE provider_id=? AND local_recording_id=?),
+					EXISTS(SELECT 1 FROM release_track WHERE id=?)
 					FROM provider_local_release r JOIN provider_local_track t ON t.provider_id=r.provider_id
 					WHERE r.provider_id=? AND r.local_release_id=? AND t.local_track_id=?`,
-					source.ProviderID, oldKey, source.ID, oldKey, other, track, position, source.ProviderID, local, track).
-					Scan(ctx, &movedRelease, &movedTrack, &alias, &issue, &attachment, &request)
-				if err != nil || movedRelease != base.Releases[0].ID || movedTrack != base.Tracks[0].ID || !alias || issue || attachment || !request {
-					t.Fatalf("successful merge: release=%s track=%s alias=%v issue=%v attachment=%v request=%v err=%v", movedRelease, movedTrack, alias, issue, attachment, request, err)
+					source.ProviderID, oldKey, source.ID, oldKey, other, track, position, source.ProviderID, recording, newPosition, source.ProviderID, local, track).
+					Scan(ctx, &movedRelease, &movedTrack, &alias, &issue, &attachment, &request, &recordingBinding, &positionExists)
+				if err != nil || movedRelease != base.Releases[0].ID || movedTrack != base.Tracks[0].ID || !alias || issue || attachment || !request || recordingBinding != base.Recordings[0].ID || positionExists {
+					t.Fatalf("successful merge: release=%s track=%s alias=%v issue=%v attachment=%v request=%v recording=%s position=%v err=%v", movedRelease, movedTrack, alias, issue, attachment, request, recordingBinding, positionExists, err)
 				}
 				return
 			}
@@ -165,11 +194,25 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 				EXISTS(SELECT 1 FROM release_track WHERE release_id=? AND track_id=?),
 				EXISTS(SELECT 1 FROM publication_reconciliation_request WHERE position_id=? AND requested_generation>0)`,
 				source.ID, oldKey, source.ProviderID, oldKey, other, track, position).
-				Scan(ctx, &issue, &alias, &attachment, &request); err != nil || !issue || alias || !attachment || request {
+				Scan(ctx, &issue, &alias, &attachment, &request); err != nil || !issue || alias || attachment != (tc.mutation == "attachment") || request {
 				t.Fatalf("rollback state: issue=%v alias=%v attachment=%v request=%v err=%v", issue, alias, attachment, request, err)
 			}
+			var recordingBinding uuid.UUID
+			var positionExists bool
+			if err := db.NewRaw(`SELECT provider_recording_id, EXISTS(SELECT 1 FROM release_track WHERE id=? AND release_id=? AND track_id=? AND recording_id=?)
+				FROM provider_local_recording WHERE provider_id=? AND local_recording_id=?`, newPosition, local, newTrack, newRecording, source.ProviderID, recording).
+				Scan(ctx, &recordingBinding, &positionExists); err != nil {
+				t.Fatal(err)
+			}
+			wantRecording := base.Recordings[0].ID
+			if tc.mutation == "retarget" {
+				wantRecording = unrelated
+			}
+			if recordingBinding != wantRecording || positionExists != (tc.mutation == "position") {
+				t.Fatalf("competing mutation lost: recording=%s want=%s position=%v", recordingBinding, wantRecording, positionExists)
+			}
 			conflict, err = repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzReleaseBinding)
-			if err != nil || conflict != "shared_local_track" {
+			if err != nil || conflict != tc.conflict {
 				t.Fatalf("fresh merge: conflict=%q err=%v", conflict, err)
 			}
 		})
