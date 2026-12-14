@@ -230,5 +230,12 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 		if captured, err := cache.CaptureMatchingArtistResponseReuse(ctx, delivery, cached); !captured || err != nil || before != version() {
 			t.Fatalf("cached replay changed operation or receipt: captured=%t err=%v", captured, err)
 		}
+		exec(`UPDATE matching_provider_dependency SET terminal_outcome='succeeded',settled_at=now() WHERE request_id=?`, request)
+		if replay, err := cache.ReplayMatchingArtistResponse(ctx, delivery); err != nil || replay {
+			t.Errorf("settled receipt authorized replay: replay=%t err=%v", replay, err)
+		}
+		if captured, err := cache.CaptureMatchingArtistResponseReuse(ctx, delivery, cached); captured || err == nil {
+			t.Errorf("settled receipt authorized cache reuse: captured=%t err=%v", captured, err)
+		}
 	})
 }

@@ -88,6 +88,13 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistDiscography(ctx 
 			if err := batch.capture(ctx, tx, fence, source, key, receipt.Payload, receipt.Revision); err != nil {
 				return err
 			}
+			current, err := getMatchingArtistResponse(ctx, tx, uuid.Nil, fence.OperationID, key, &fence)
+			if err != nil {
+				return err
+			}
+			if current == nil {
+				return errors.New("matching discography lost its delivery")
+			}
 			return batch.replayStatus()
 		}
 		if !validMatchingDiscographySnapshot(snapshot) {
@@ -263,7 +270,7 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 		args = append(args, runID)
 	}
 	if fence != nil {
-		query += ` AND NOT child.mandatory_artist_search
+		query += ` AND dependency.terminal_outcome IS NULL AND NOT child.mandatory_artist_search
 			AND child.state='running' AND child.attempt=? AND child.river_job_id=? AND child.provider_execution_epoch=?`
 		args = append(args, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch)
 	}
