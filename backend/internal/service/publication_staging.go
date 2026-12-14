@@ -38,6 +38,9 @@ const (
 // ErrPublicationStagingBusy covers only a held staging lease or filled quota.
 var ErrPublicationStagingBusy = errors.New("publication staging capacity is occupied")
 
+// ErrPublicationStagingQuotaLocked distinguishes quota lock contention from exhausted capacity.
+var ErrPublicationStagingQuotaLocked = errors.New("publication staging quota lock is held")
+
 type publicationStagingStore interface {
 	HasPublicationPreparedCandidate(context.Context, string) (bool, error)
 }
@@ -164,25 +167,20 @@ func (executor *PublicationExecutor) allocatePreparedPublicationStaging(
 	root sourcefs.OutputDirectory,
 	outputPath string,
 ) (*publicationStagingCandidate, error) {
-	registration, err := executor.registerPublicationWorkspace(ctx, guard, persistence.PublicationWorkspacePrepared, outputPath, "")
-	if err != nil {
-		return nil, err
-	}
 	staging, err := openPublicationStaging(ctx, root, outputPath, true)
 	if err != nil {
 		return nil, err
 	}
-	work, err := staging.reserveRegistered(ctx, store, registration)
+	work, err := staging.reservePrepared(ctx, store, func() (publicationWorkspaceRegistration, error) {
+		return executor.registerPublicationWorkspace(ctx, guard, persistence.PublicationWorkspacePrepared, outputPath, "")
+	})
 	if err != nil {
 		return nil, withPublicationBootstrapCleanup(err, stagingCleanupFailure(staging.close(), deliverydiagnostic.ActionCloseStaging))
 	}
 	return work, nil
 }
 
-func (staging *publicationStaging) reserveRegistered(ctx context.Context, store publicationStagingStore, registration publicationWorkspaceRegistration) (*publicationStagingCandidate, error) {
-	if !validPublicationStagingName(registration.name()) {
-		return nil, errors.New("publication staging directory name is invalid")
-	}
+func (staging *publicationStaging) reservePrepared(ctx context.Context, store publicationStagingStore, register func() (publicationWorkspaceRegistration, error)) (*publicationStagingCandidate, error) {
 	if err := staging.verify(ctx); err != nil {
 		return nil, err
 	}
@@ -191,12 +189,12 @@ func (staging *publicationStaging) reserveRegistered(ctx context.Context, store 
 		return nil, err
 	}
 	if !acquired {
-		return nil, filedecision.WithKind(errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second)), filedecision.Wait)
+		return nil, filedecision.WithKind(errors.Join(ErrPublicationStagingQuotaLocked, ErrPublicationStagingBusy, river.JobSnooze(time.Second)), filedecision.Wait)
 	}
-	return staging.reserveWithQuota(ctx, store, registration, lock)
+	return staging.reserveWithQuota(ctx, store, register, lock)
 }
 
-func (staging *publicationStaging) reserveWithQuota(ctx context.Context, store publicationStagingStore, registration publicationWorkspaceRegistration, quota io.Closer) (_ *publicationStagingCandidate, resultErr error) {
+func (staging *publicationStaging) reserveWithQuota(ctx context.Context, store publicationStagingStore, register func() (publicationWorkspaceRegistration, error), quota io.Closer) (_ *publicationStagingCandidate, resultErr error) {
 	defer func() {
 		if quota != nil {
 			resultErr = withPublicationBootstrapCleanup(resultErr, stagingCleanupFailure(quota.Close(), deliverydiagnostic.ActionCloseStaging))
@@ -208,6 +206,15 @@ func (staging *publicationStaging) reserveWithQuota(ctx context.Context, store p
 	}
 	if count >= publicationStagingMaxDirs || reserved > publicationStagingByteBudget-publicationStagingReservation {
 		return nil, filedecision.WithKind(errors.Join(ErrPublicationStagingBusy, river.JobSnooze(5*time.Second)), filedecision.Wait)
+	}
+	// Rejected reservations leave no row. Keep quota held across registration
+	// and exclusive creation so the next reservation sees the new workspace.
+	registration, err := register()
+	if err != nil {
+		return nil, err
+	}
+	if !validPublicationStagingName(registration.name()) {
+		return nil, errors.New("publication staging directory name is invalid")
 	}
 	boot := publicationWorkspaceBootstrap{
 		parent:       staging.dir,

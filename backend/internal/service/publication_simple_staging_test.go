@@ -136,7 +136,7 @@ func TestSimplePublicationStagingNeverCreatesRecoveryLease(t *testing.T) {
 }
 
 func TestSimplePublicationStagingPrunesScratchAndOnlyCleansExactCandidate(t *testing.T) {
-	t.Parallel()
+	// This asserts immediate reacquisition, so isolate it from concurrent forks.
 	output, root, work := makeSimpleStagingTestWork(t)
 	ctx := t.Context()
 	name := filepath.Base(simpleStagingTestTarget)

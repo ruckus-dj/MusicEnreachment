@@ -108,8 +108,30 @@ func TestPublicationWorkspaceCleanupPostgreSQL(t *testing.T) {
 	wrong.RelativePath = other.RelativePath
 	assertBlocked(wrong)
 
+	ran, err := repository.WithPublicationWorkspaceCleanup(ctx, other, func(ctx context.Context, row PublicationWorkspaceCleanupRow, j PublicationWorkspaceCleanupJournal) error {
+		if row.Payload != nil {
+			t.Fatalf("unexpected payload in the initial cleanup snapshot: %+v", row.Payload)
+		}
+		identity := validPreparedCandidateForTest(t).Result.InstalledOwnership.Identity
+		if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return retainPublicationWorkspacePayload(ctx, tx, f.guard, PublicationWorkspaceOrdinary, other, "late.mka", identity)
+		}); err != nil {
+			return err
+		}
+		if err := j.Advance(ctx, row.Phase, PublicationWorkspaceCleanupPhaseMarkerUnlink); !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("advance against a changed cleanup snapshot = %v", err)
+		}
+		if err := j.Retire(ctx); !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("retire against a changed cleanup snapshot = %v", err)
+		}
+		return nil
+	})
+	if !ran || err != nil {
+		t.Fatalf("late payload retention callback = %t, %v", ran, err)
+	}
+
 	interrupted := errors.New("injected interruption")
-	ran, err := repository.WithPublicationWorkspaceCleanup(ctx, target, func(ctx context.Context, row PublicationWorkspaceCleanupRow, j PublicationWorkspaceCleanupJournal) error {
+	ran, err = repository.WithPublicationWorkspaceCleanup(ctx, target, func(ctx context.Context, row PublicationWorkspaceCleanupRow, j PublicationWorkspaceCleanupJournal) error {
 		if row.Workspace != target || row.Kind != PublicationWorkspaceOrdinary || !row.Bootstrap.DirectoryCreated ||
 			row.Bootstrap.Marker == nil || *row.Bootstrap.Marker != stamp || row.Phase != PublicationWorkspaceCleanupPhasePending ||
 			row.Payload == nil || row.Payload.FileName != "payload.mka" || row.Payload.SHA256 != digest ||
@@ -274,4 +296,187 @@ func TestPublicationWorkspaceCleanupPreparedAndPermitCustodyPostgreSQL(t *testin
 	assertEligibility(w, false)
 	exec(`UPDATE output_reset_journal SET old_root=? WHERE token=?`, root+"-unrelated", resetToken)
 	assertEligibility(w, true) // Same leaf under a different root is not the reset's path.
+}
+
+func TestPreparedPublicationWorkspaceAbortPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := preparePublicationResultFixture(t)
+	repository := NewSetupManagerRepository(f.db)
+	root := t.TempDir()
+	g := f.guard
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := f.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('output_directory',?)`, root)
+	input := publicationInputsFixture(t, "audio")
+	input.SourceAuthorityMode = "manual"
+	exec(`UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?`, string(mustPublicationJSON(input)), g.OperationID)
+	register := func() PublicationWorkspace {
+		t.Helper()
+		w, err := repository.RegisterPublicationWorkspace(ctx, g, PublicationWorkspacePrepared, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.ConfirmPublicationWorkspaceDirectory(ctx, g, PublicationWorkspacePrepared, w); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	w, markerOnly := register(), register()
+	candidate := validPreparedCandidateForTest(t)
+	candidate.OutputPath, candidate.DirectoryName = w.RootPath, w.ID.String()
+	marker := fileversion.Stamp{SizeBytes: 0, MTime: time.Unix(1_700_000_000, 123_456_000).UTC()}
+	conflict := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("want admission conflict, got %v", err)
+		}
+	}
+	conflict(t, repository.MarkPreparedPublicationWorkspaceAborted(ctx, g, candidate)) // Directory alone is insufficient.
+	for _, registered := range []PublicationWorkspace{w, markerOnly} {
+		if err := repository.ConfirmPublicationWorkspaceMarker(ctx, g, PublicationWorkspacePrepared, registered, marker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*PublicationDeliveryGuard, *PublicationPreparedCandidate)
+	}{
+		{"wrong workspace", func(_ *PublicationDeliveryGuard, c *PublicationPreparedCandidate) { c.DirectoryName = uuid.NewString() }},
+		{"wrong root", func(_ *PublicationDeliveryGuard, c *PublicationPreparedCandidate) { c.OutputPath += "-other" }},
+		{"wrong claim", func(g *PublicationDeliveryGuard, _ *PublicationPreparedCandidate) { g.ClaimUUID = uuid.New() }},
+		{"wrong River attempt", func(g *PublicationDeliveryGuard, _ *PublicationPreparedCandidate) { g.RiverAttempt++ }},
+		{"invalid payload", func(_ *PublicationDeliveryGuard, c *PublicationPreparedCandidate) {
+			c.Result.Observation.PayloadSHA256 = ""
+		}},
+		{"marker as payload", func(_ *PublicationDeliveryGuard, c *PublicationPreparedCandidate) { c.FileName = ".writer" }},
+		{"unnamed payload", func(_ *PublicationDeliveryGuard, c *PublicationPreparedCandidate) { c.FileName = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrongGuard, wrongCandidate := g, candidate
+			tc.edit(&wrongGuard, &wrongCandidate)
+			conflict(t, repository.MarkPreparedPublicationWorkspaceAborted(ctx, wrongGuard, wrongCandidate))
+		})
+	}
+	assertBlocked := func(w PublicationWorkspace) {
+		t.Helper()
+		called, err := repository.WithPublicationWorkspaceCleanup(ctx, w, func(context.Context, PublicationWorkspaceCleanupRow, PublicationWorkspaceCleanupJournal) error {
+			return errors.New("ineligible workspace reached callback")
+		})
+		if called || err != nil {
+			t.Fatalf("ineligible workspace callback = %t, %v", called, err)
+		}
+	}
+	assertBlocked(w)
+	exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='output_directory'`, root+"-other")
+	conflict(t, repository.MarkPreparedPublicationWorkspaceAborted(ctx, g, candidate))
+	exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='output_directory'`, root)
+	exec(`UPDATE publication_namespace_state SET output_epoch=? WHERE singleton`, uuid.New())
+	conflict(t, repository.MarkPreparedPublicationWorkspaceAborted(ctx, g, candidate))
+	exec(`UPDATE publication_namespace_state SET output_epoch=? WHERE singleton`, g.Epoch)
+	exec(`UPDATE track_publication_attempt SET prepared_candidate=?::jsonb WHERE operation_id=?`, string(mustPublicationJSON(candidate)), g.OperationID)
+	conflict(t, repository.MarkPreparedPublicationWorkspaceAborted(ctx, g, candidate))
+	exec(`UPDATE track_publication_attempt SET prepared_candidate=NULL WHERE operation_id=?`, g.OperationID)
+	holdPermit := func() {
+		t.Helper()
+		exec(`INSERT INTO publication_prepared_install_permit
+			(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,river_attempt,
+			 claim_uuid,boot_uuid,delivery_token,native_authorized,candidate_receipt,result_receipt,install_scope)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,false,'{}','{}','{"Target":{"CanonicalKey":"unrelated","RelativePath":"unrelated"}}')`,
+			uuid.New(), g.OperationID, g.ExpectedPositionID, g.Epoch, g.CandidateGeneration, g.ApplicationAttempt, g.RiverJobID,
+			g.RiverAttempt, g.ClaimUUID, g.BootUUID, g.DeliveryToken)
+	}
+	holdPermit()
+	conflict(t, repository.MarkPreparedPublicationWorkspaceAborted(ctx, g, candidate))
+	exec(`DELETE FROM publication_prepared_install_permit WHERE operation_id=?`, g.OperationID)
+	resetToken := uuid.New()
+	exec(`INSERT INTO output_reset_journal(token,state,old_root,new_root) VALUES (?,'preparing',?,?)`,
+		resetToken, root, root+"-new")
+	conflict(t, repository.MarkPreparedPublicationWorkspaceAborted(ctx, g, candidate))
+	exec(`DELETE FROM output_reset_journal WHERE token=?`, resetToken)
+	assertNoPublicationWorkspacePayload(t, f.db, w)
+
+	// The operation can have moved on by the time the producer learns the
+	// handoff was rolled back. The original workspace still belongs to it.
+	exec(`DELETE FROM publication_execution_claim WHERE operation_id=?`, g.OperationID)
+	assertBlocked(w) // River is still running.
+	// Recording evidence, unlike native cleanup, takes no output gate.
+	if err := WithExclusiveOutputAdmissionSession(ctx, f.db, func(*OutputResetSession) error {
+		markCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return repository.MarkPreparedPublicationWorkspaceAborted(markCtx, g, candidate)
+	}); err != nil {
+		t.Fatalf("record abort with the output gate held elsewhere: %v", err)
+	}
+	identity := candidate.Result.InstalledOwnership.Identity
+	assertPublicationWorkspacePayload(t, f.db, w, candidate.FileName, identity)
+	if err := repository.MarkPreparedPublicationWorkspaceAborted(ctx, g, PublicationPreparedCandidate{
+		OutputPath: markerOnly.RootPath, DirectoryName: markerOnly.ID.String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertNoPublicationWorkspacePayload(t, f.db, markerOnly)
+	// A marker-only abort must itself prevent a late handoff (the null
+	// payload field alone would not block retention).
+	conflict(t, f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return retainPublicationWorkspacePayload(ctx, tx, g, PublicationWorkspacePrepared, markerOnly, candidate.FileName, identity)
+	}))
+	if err := repository.RetirePublicationWorkspace(ctx, markerOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	exec(`UPDATE track_publication_attempt SET prepared_candidate=?::jsonb WHERE operation_id=?`, string(mustPublicationJSON(candidate)), g.OperationID)
+	assertBlocked(w)
+	exec(`UPDATE track_publication_attempt SET prepared_candidate=NULL WHERE operation_id=?`, g.OperationID)
+	holdPermit()
+	assertBlocked(w)
+	exec(`DELETE FROM publication_prepared_install_permit WHERE operation_id=?`, g.OperationID)
+	exec(`INSERT INTO output_reset_journal(token,state,old_root,new_root) VALUES (?,'preparing',?,?)`,
+		resetToken, root, root+"-new")
+	assertBlocked(w)
+	exec(`DELETE FROM output_reset_journal WHERE token=?`, resetToken)
+
+	interrupted := errors.New("injected interrupt after journaling")
+	called, err := repository.WithPublicationWorkspaceCleanup(ctx, w, func(ctx context.Context, row PublicationWorkspaceCleanupRow, j PublicationWorkspaceCleanupJournal) error {
+		if row.Phase != PublicationWorkspaceCleanupPhasePending || row.Bootstrap.Marker == nil || *row.Bootstrap.Marker != marker ||
+			row.Payload == nil || row.Payload.FileName != candidate.FileName || row.Payload.SHA256 != identity.SHA256 ||
+			row.Payload.Stamp.SizeBytes != *identity.SizeBytes || row.Payload.Stamp.MTime.UnixMicro() != *identity.MTime {
+			t.Fatalf("incorrect abort cleanup evidence: %+v", row)
+		}
+		if err := j.Advance(ctx, row.Phase, PublicationWorkspaceCleanupPhasePayloadUnlink); err != nil {
+			return err
+		}
+		return interrupted
+	})
+	if !called || !errors.Is(err, interrupted) {
+		t.Fatalf("interrupted cleanup = %t, %v", called, err)
+	}
+	for _, registered := range []PublicationWorkspace{w, markerOnly} {
+		called, err := NewSetupManagerRepository(f.db).WithPublicationWorkspaceCleanup(ctx, registered, func(
+			ctx context.Context, row PublicationWorkspaceCleanupRow, j PublicationWorkspaceCleanupJournal,
+		) error {
+			if registered == w {
+				if row.Phase != PublicationWorkspaceCleanupPhasePayloadUnlink || row.Payload == nil {
+					t.Fatalf("payload intent did not survive interruption: %+v", row)
+				}
+			} else {
+				if row.Phase != PublicationWorkspaceCleanupPhasePending || row.Payload != nil {
+					t.Fatalf("marker-only abort carried payload authority: %+v", row)
+				}
+				conflict(t, j.Advance(ctx, row.Phase, PublicationWorkspaceCleanupPhasePayloadUnlink))
+			}
+			if err := j.Advance(ctx, row.Phase, PublicationWorkspaceCleanupPhaseMarkerUnlink); err != nil {
+				return err
+			}
+			return j.Retire(ctx)
+		})
+		if !called || err != nil {
+			t.Fatalf("cleanup with live River job = %t, %v", called, err)
+		}
+		assertBlocked(registered)
+	}
 }

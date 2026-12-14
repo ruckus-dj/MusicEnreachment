@@ -17,7 +17,9 @@ import (
 )
 
 func (staging *publicationStaging) reserve(ctx context.Context, store publicationStagingStore, name string) (*publicationStagingCandidate, error) {
-	return staging.reserveRegistered(ctx, store, publicationWorkspaceRegistration{workspace: persistence.PublicationWorkspace{RelativePath: name}})
+	return staging.reservePrepared(ctx, store, func() (publicationWorkspaceRegistration, error) {
+		return publicationWorkspaceRegistration{workspace: persistence.PublicationWorkspace{RelativePath: name}}, nil
+	})
 }
 
 func TestPreparedStagingQuotaCloseFailureRollsBackSuccessfulBootstrap(t *testing.T) {
@@ -45,8 +47,9 @@ func TestPreparedStagingQuotaCloseFailureRollsBackSuccessfulBootstrap(t *testing
 	closeFailure := errors.New("injected quota close failure")
 	quota := &failingPublicationQuotaClose{File: lock, err: closeFailure}
 	name := uuid.NewString()
-	reg := publicationWorkspaceRegistration{workspace: persistence.PublicationWorkspace{RelativePath: name}}
-	work, err := staging.reserveWithQuota(ctx, publicationStagingReceipts{}, reg, quota)
+	work, err := staging.reserveWithQuota(ctx, publicationStagingReceipts{}, func() (publicationWorkspaceRegistration, error) {
+		return publicationWorkspaceRegistration{workspace: persistence.PublicationWorkspace{RelativePath: name}}, nil
+	}, quota)
 	if work != nil || !errors.Is(err, closeFailure) || quota.closes != 1 {
 		t.Fatalf("reservation = %v, %v; quota close calls = %d", work, err, quota.closes)
 	}
@@ -126,10 +129,9 @@ func TestPublicationStagingPreservesWritersAndReceipts(t *testing.T) {
 }
 
 func TestPublicationStagingSnoozesAtCapacity(t *testing.T) {
-	t.Parallel()
+	// Test capacity without unrelated forks transiently inheriting .quota.
 	for _, name := range []string{"count of ready files", "reserved bytes of writers"} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			staging := testPublicationStaging(t)
 			ctx := t.Context()
 			receipts := publicationStagingReceipts{}

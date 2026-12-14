@@ -13,7 +13,7 @@ import (
 )
 
 func TestRetiredPublicationStagingRemovesOnlyRecordedDirectory(t *testing.T) {
-	t.Parallel()
+	// A concurrent fork can retain the writer until exec after our Close.
 	staging := testPublicationStaging(t)
 	ctx := t.Context()
 	receipts := publicationStagingReceipts{}

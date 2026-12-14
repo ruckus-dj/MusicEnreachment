@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -56,7 +57,17 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 								t.Fatalf("register guard, kind, root = %+v, %q, %q", gotGuard, gotKind, gotRoot)
 							}
 							if scenario != "collision" {
-								requireEmptyPublicationWorkspaceRoot(t, output)
+								requireUnallocatedPublicationWorkspace(t, output, kind)
+							}
+							if kind == persistence.PublicationWorkspacePrepared {
+								quotaPath := filepath.Join(output, publicationStagingTechnicalDir, publicationStagingDir, publicationStagingQuotaLock)
+								quota, acquired, err := tools.TryPublicationStagingLeasePath(quotaPath)
+								if acquired {
+									err = errors.Join(err, quota.Close())
+								}
+								if err != nil || acquired {
+									t.Fatalf("register called without holding quota: acquired=%t, err=%v", acquired, err)
+								}
 							}
 							workspace := workspace
 							switch scenario {
@@ -164,7 +175,7 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 						if directories != 0 || markers != 0 {
 							t.Fatalf("invalid registration got checkpoints: %d / %d", directories, markers)
 						}
-						requireEmptyPublicationWorkspaceRoot(t, output)
+						requireUnallocatedPublicationWorkspace(t, output, kind)
 					}
 				})
 			}
@@ -172,8 +183,20 @@ func TestPublicationWorkspaceAllocation(t *testing.T) {
 	}
 }
 
-func requireEmptyPublicationWorkspaceRoot(t *testing.T, root string) {
+func requireUnallocatedPublicationWorkspace(t *testing.T, root string, kind persistence.PublicationWorkspaceKind) {
 	t.Helper()
+	if kind == persistence.PublicationWorkspacePrepared {
+		// Prepared work needs the shared quota infrastructure before registration,
+		// but must not have a private workspace yet.
+		for _, name := range []string{publicationStagingTechnicalDir, publicationStagingDir, publicationStagingQuotaLock} {
+			entries, err := os.ReadDir(root)
+			if err != nil || len(entries) != 1 || entries[0].Name() != name || entries[0].IsDir() != (name != publicationStagingQuotaLock) {
+				t.Fatalf("unallocated staging path %q contains %v, %v; want only %q", root, entries, err, name)
+			}
+			root = filepath.Join(root, name)
+		}
+		return
+	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
 		t.Fatalf("output root changed without valid registration: %v, %v", entries, err)
 	}

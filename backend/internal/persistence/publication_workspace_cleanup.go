@@ -104,13 +104,8 @@ func (repository *SetupManagerRepository) WithPublicationWorkspaceCleanup(
 		}()
 
 		journal := publicationWorkspaceCleanupJournal{session: session, workspace: workspace}
-		var row PublicationWorkspaceCleanupRow
-		var eligible bool
-		if err := session.RunInTx(ctx, func(tx *sql.Tx) error {
-			var err error
-			row, eligible, err = journal.readEligible(ctx, tx)
-			return err
-		}); err != nil || !eligible {
+		row, err := journal.readEligible(ctx)
+		if err != nil || journal.version == "" {
 			return err
 		}
 		journal.phase = row.Phase
@@ -131,24 +126,25 @@ type publicationWorkspaceCleanupJournal struct {
 	session   *OutputAdmissionSession
 	workspace PublicationWorkspace
 	phase     PublicationWorkspaceCleanupPhase
+	version   string // PostgreSQL row version of the facts supplied to the callback.
 }
 
-func (j *publicationWorkspaceCleanupJournal) readEligible(ctx context.Context, tx *sql.Tx) (PublicationWorkspaceCleanupRow, bool, error) {
+func (j *publicationWorkspaceCleanupJournal) readEligible(ctx context.Context) (PublicationWorkspaceCleanupRow, error) {
 	row := PublicationWorkspaceCleanupRow{Workspace: j.workspace}
 	var markerSize, payloadSize sql.NullInt64
 	var markerMTime, payloadMTime sql.NullTime
 	var payloadName, payloadDigest sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT kind,cleanup_phase,directory_created,marker_size_bytes,marker_mtime,
-		payload_file_name,payload_size_bytes,payload_mtime,payload_sha256 FROM publication_workspace
-		WHERE id=$1 AND root_path=$2 AND relative_path=$3 FOR UPDATE`,
+	err := j.session.conn.QueryRowContext(ctx, `SELECT kind,cleanup_phase,directory_created,marker_size_bytes,marker_mtime,
+		payload_file_name,payload_size_bytes,payload_mtime,payload_sha256,w.xmin::text FROM publication_workspace w
+		WHERE id=$1 AND root_path=$2 AND relative_path=$3 AND `+publicationWorkspaceCleanupEligible,
 		j.workspace.ID, j.workspace.RootPath, j.workspace.RelativePath).
 		Scan(&row.Kind, &row.Phase, &row.Bootstrap.DirectoryCreated, &markerSize, &markerMTime,
-			&payloadName, &payloadSize, &payloadMTime, &payloadDigest)
+			&payloadName, &payloadSize, &payloadMTime, &payloadDigest, &j.version)
 	if errors.Is(err, sql.ErrNoRows) {
-		return row, false, nil
+		return row, nil
 	}
 	if err != nil {
-		return row, false, fmt.Errorf("lock publication workspace cleanup row: %w", err)
+		return row, fmt.Errorf("read publication workspace cleanup row: %w", err)
 	}
 	if markerSize.Valid && markerMTime.Valid {
 		row.Bootstrap.Marker = &fileversion.Stamp{
@@ -162,22 +158,12 @@ func (j *publicationWorkspaceCleanupJournal) readEligible(ctx context.Context, t
 		}
 	}
 
-	// Use a fresh statement after locking the workspace: a handoff that
-	// committed while we waited must be visible. Do not lock producer rows
-	// here; they take their operation and claim locks before the workspace.
-	// Failed operations can keep retryable prepared authority, but a stale
-	// execution claim alone cannot keep a failed, terminal delivery alive.
-	var blocked bool
-	err = tx.QueryRowContext(ctx, `SELECT
-		EXISTS (SELECT 1 FROM output_reset_journal WHERE state <> 'finished')
-		OR EXISTS (SELECT 1 FROM river_job job WHERE job.id=w.river_job_id
-			AND job.state NOT IN ('completed','cancelled','discarded'))
-		OR EXISTS (SELECT 1 FROM operation op JOIN publication_execution_claim claim
-				ON claim.operation_id=op.id AND claim.application_attempt=op.attempt AND claim.river_job_id=op.river_job_id
-			WHERE op.id=w.operation_id AND op.state IN ('queued','running')
-				AND claim.application_attempt=w.application_attempt AND claim.river_job_id=w.river_job_id
-				AND claim.river_attempt=w.river_attempt AND claim.claim_uuid=w.claim_uuid AND claim.epoch=w.epoch
-				AND claim.state <> 'quiescent')
+	return row, nil
+}
+
+// Abort authority only overrides delivery liveness, never independent custody.
+// Failed operations can keep a retryable prepared receipt.
+const publicationWorkspaceCleanupCustodyVeto = `EXISTS (SELECT 1 FROM output_reset_journal WHERE state <> 'finished')
 		OR EXISTS (SELECT 1 FROM publication_ordinary_install_permit permit WHERE permit.operation_id=w.operation_id)
 		OR EXISTS (SELECT 1 FROM publication_prepared_install_permit permit WHERE permit.operation_id=w.operation_id)
 		OR (w.kind='prepared' AND (
@@ -187,13 +173,18 @@ func (j *publicationWorkspaceCleanupJournal) readEligible(ctx context.Context, t
 					AND attempt.prepared_candidate->>'directory_name'=w.id::text)
 			OR EXISTS (SELECT 1 FROM output_reset_journal reset
 				CROSS JOIN LATERAL jsonb_array_elements(reset.cleanup_outcomes->'publication_staging') entry
-				WHERE reset.old_root=w.root_path AND entry->>'directory_name'=w.id::text)))
-		FROM publication_workspace w WHERE w.id=$1`, j.workspace.ID).Scan(&blocked)
-	if err != nil {
-		return row, false, fmt.Errorf("check publication workspace cleanup ownership: %w", err)
-	}
-	return row, !blocked, nil
-}
+				WHERE reset.old_root=w.root_path AND entry->>'directory_name'=w.id::text)))`
+
+const publicationWorkspaceCleanupEligible = `NOT (` + publicationWorkspaceCleanupCustodyVeto + `)
+	AND (w.prepared_aborted OR NOT (
+		EXISTS (SELECT 1 FROM river_job job WHERE job.id=w.river_job_id
+			AND job.state NOT IN ('completed','cancelled','discarded'))
+		OR EXISTS (SELECT 1 FROM operation op JOIN publication_execution_claim claim
+				ON claim.operation_id=op.id AND claim.application_attempt=op.attempt AND claim.river_job_id=op.river_job_id
+			WHERE op.id=w.operation_id AND op.state IN ('queued','running')
+				AND claim.application_attempt=w.application_attempt AND claim.river_job_id=w.river_job_id
+				AND claim.river_attempt=w.river_attempt AND claim.claim_uuid=w.claim_uuid AND claim.epoch=w.epoch
+				AND claim.state <> 'quiescent')))`
 
 func (j *publicationWorkspaceCleanupJournal) Advance(ctx context.Context, from, to PublicationWorkspaceCleanupPhase) error {
 	switch {
@@ -203,45 +194,36 @@ func (j *publicationWorkspaceCleanupJournal) Advance(ctx context.Context, from, 
 	default:
 		return fmt.Errorf("invalid publication workspace cleanup transition: %w", ErrPublicationAdmissionConflict)
 	}
-	err := j.session.RunInTx(ctx, func(tx *sql.Tx) error {
-		row, eligible, err := j.readEligible(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if !eligible || row.Phase != from || from != j.phase || to == PublicationWorkspaceCleanupPhasePayloadUnlink && row.Payload == nil {
-			return ErrPublicationAdmissionConflict
-		}
-		result, err := tx.ExecContext(ctx, `UPDATE publication_workspace SET cleanup_phase=$1
-			WHERE id=$2 AND root_path=$3 AND relative_path=$4 AND cleanup_phase=$5`,
-			to, j.workspace.ID, j.workspace.RootPath, j.workspace.RelativePath, from)
-		if err != nil {
-			return fmt.Errorf("advance publication workspace cleanup: %w", err)
-		}
-		return publicationWorkspaceRequireChange(result, "advance publication workspace cleanup")
-	})
-	if err == nil {
-		j.phase = to
+	if from != j.phase {
+		return ErrPublicationAdmissionConflict
 	}
-	return err
+	// A handoff changes this same row. The version check rejects a change
+	// even if the statement's custody subqueries did not see its commit.
+	var version string
+	err := j.session.conn.QueryRowContext(ctx, `UPDATE publication_workspace w SET cleanup_phase=$1
+		WHERE id=$2 AND root_path=$3 AND relative_path=$4 AND cleanup_phase=$5 AND w.xmin::text=$6
+		AND ($1 <> 'payload_unlink' OR payload_file_name IS NOT NULL)
+		AND `+publicationWorkspaceCleanupEligible+` RETURNING w.xmin::text`,
+		to, j.workspace.ID, j.workspace.RootPath, j.workspace.RelativePath, from, j.version).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrPublicationAdmissionConflict
+	}
+	if err != nil {
+		return fmt.Errorf("advance publication workspace cleanup: %w", err)
+	}
+	j.phase, j.version = to, version
+	return nil
 }
 
 func (j *publicationWorkspaceCleanupJournal) Retire(ctx context.Context) error {
-	return j.session.RunInTx(ctx, func(tx *sql.Tx) error {
-		row, eligible, err := j.readEligible(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if !eligible || row.Phase != j.phase {
-			return ErrPublicationAdmissionConflict
-		}
-		result, err := tx.ExecContext(ctx, `DELETE FROM publication_workspace
-			WHERE id=$1 AND root_path=$2 AND relative_path=$3 AND cleanup_phase=$4`,
-			j.workspace.ID, j.workspace.RootPath, j.workspace.RelativePath, j.phase)
-		if err != nil {
-			return fmt.Errorf("retire publication workspace cleanup: %w", err)
-		}
-		return publicationWorkspaceRequireChange(result, "retire publication workspace cleanup")
-	})
+	result, err := j.session.conn.ExecContext(ctx, `DELETE FROM publication_workspace w
+		WHERE id=$1 AND root_path=$2 AND relative_path=$3 AND cleanup_phase=$4 AND w.xmin::text=$5
+		AND `+publicationWorkspaceCleanupEligible,
+		j.workspace.ID, j.workspace.RootPath, j.workspace.RelativePath, j.phase, j.version)
+	if err != nil {
+		return fmt.Errorf("retire publication workspace cleanup: %w", err)
+	}
+	return publicationWorkspaceRequireChange(result, "retire publication workspace cleanup")
 }
 
 func publicationWorkspaceRequireChange(result sql.Result, action string) error {

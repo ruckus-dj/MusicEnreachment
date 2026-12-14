@@ -188,6 +188,10 @@ func (repository *SetupManagerRepository) HasPublicationPreparedCandidate(ctx co
 	return exists, nil
 }
 
+// ErrPreparedHandoffNotCommitted is added only when the handoff write
+// transaction never reached COMMIT. A failed COMMIT reply is not proof.
+var ErrPreparedHandoffNotCommitted = errors.New("prepared publication handoff did not reach commit")
+
 // CommitPublicationPreparedCandidate atomically records one prepared private
 // candidate and hands the same operation to the single-slot installation
 // delivery. It returns false without changing anything when the preparation
@@ -199,7 +203,13 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 	client RiverInserter,
 	guard PublicationDeliveryGuard,
 	candidate PublicationPreparedCandidate,
-) (bool, error) {
+) (committed bool, resultErr error) {
+	commitAttempted := false
+	defer func() {
+		if !commitAttempted && resultErr != nil {
+			resultErr = errors.Join(ErrPreparedHandoffNotCommitted, resultErr)
+		}
+	}()
 	if repository == nil || repository.db == nil || client == nil {
 		return false, errors.New("commit publication prepared candidate: repository and River client are required")
 	}
@@ -311,9 +321,13 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
 			return errors.New("commit publication prepared candidate: insert River job returned no job")
 		}
-		return finishPublicationPreparationHandoff(ctx, tx, delivery, inserted.Job.ID, hold, "candidate_handed_off")
+		if err := finishPublicationPreparationHandoff(ctx, tx, delivery, inserted.Job.ID, hold, "candidate_handed_off"); err != nil {
+			return err
+		}
+		commitAttempted = true
+		return nil
 	})
-	if errors.Is(err, errPublicationHandoffSuperseded) || errors.Is(err, errPublicationDeliveryChanged) {
+	if !commitAttempted && (errors.Is(err, errPublicationHandoffSuperseded) || errors.Is(err, errPublicationDeliveryChanged)) {
 		return false, nil
 	}
 	return err == nil, err

@@ -767,14 +767,15 @@ func TestPublicationPreparationRestartBeforeHandoffRebuildsUncommittedFile(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		var orphan string
 		for _, entry := range entries {
 			if entry.IsDir() {
-				orphan = filepath.Join(stagingRoot, entry.Name())
+				t.Fatalf("rolled-back handoff retained %q", entry.Name())
 			}
 		}
-		if orphan == "" {
-			t.Fatal("interrupted preparation did not leave its uncommitted scratch directory")
+		// A crash can also leave an unrelated directory with no cleanup proof.
+		orphan := filepath.Join(stagingRoot, uuid.NewString())
+		if err := os.Mkdir(orphan, 0o700); err != nil {
+			t.Fatal(err)
 		}
 		_, err = fixture.db.ExecContext(fixture.ctx, `
 			DROP TRIGGER reject_candidate_handoff ON river_job;
@@ -1248,9 +1249,11 @@ func TestRecoverFirstPublicationRestoresQueuedPreparation(t *testing.T) {
 	})
 }
 
-func TestPublicationPreparationCancelLeavesLeaseFencedOrphanPostgreSQL(t *testing.T) {
+func TestPublicationPreparationCancelReclaimsOnlyAfterWriterReturnsPostgreSQL(t *testing.T) {
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
-		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}, started: make(chan struct{}, 1)}
+		// Stop before the encoder writes anything. Cancellation must not race
+		// with creation of a partial file for which we have no ownership proof.
+		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}, started: make(chan struct{}, 1), release: make(chan struct{})}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
 		stamp := fixture.startStampedRiverJob(t, fixture.riverJobID, 1, publication.PreparationQueue)
 		ctx, cancel := context.WithCancel(deliverydiagnostic.WithExecutionStamp(fixture.ctx, stamp))
@@ -1303,14 +1306,15 @@ func TestPublicationPreparationCancelLeavesLeaseFencedOrphanPostgreSQL(t *testin
 		if err != nil || operation == nil || operation.RiverJobID == nil || *operation.RiverJobID != fixture.riverJobID {
 			t.Fatalf("operation after canceled preparation = %+v, %v; want original preparation job", operation, err)
 		}
-		if _, err := os.Stat(orphan); err != nil {
-			t.Fatalf("canceled candidate directory disappeared before sweep: %v", err)
+		if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+			t.Fatalf("quiescent preparation retained its private reserve: %v", err)
 		}
 		if err := executor.SweepPublicationStaging(fixture.ctx); err != nil {
 			t.Fatalf("sweep canceled orphan: %v", err)
 		}
-		if _, err := os.Stat(orphan); err != nil {
-			t.Fatalf("orphan staging directory without cleanup authority was not preserved: %v", err)
+		var retained bool
+		if err := fixture.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_workspace WHERE id=?)`, workDirs[0]).Scan(fixture.ctx, &retained); err != nil || retained {
+			t.Fatalf("canceled workspace registration retained=%v, err=%v", retained, err)
 		}
 		if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, fixture.riverJobID); err != nil {
 			t.Fatal(err)

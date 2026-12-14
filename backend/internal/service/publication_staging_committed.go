@@ -31,23 +31,7 @@ func (work *publicationStagingCandidate) sweepSettledPublication(
 		if err := work.dir.Close(); err != nil {
 			return err
 		}
-		id, err := uuid.Parse(work.name)
-		if err != nil {
-			return err
-		}
-		workspace := persistence.PublicationWorkspace{
-			ID:           id,
-			RootPath:     filepath.Dir(filepath.Dir(work.staging.absolute)),
-			RelativePath: path.Join(publicationStagingTechnicalDir, publicationStagingDir, work.name),
-		}
-		// If River, a receipt, or another cleanup still owns the row, leave
-		// it for the scheduled janitor. Never fall back to unjournaled unlink.
-		_, err = repository.WithPublicationWorkspaceCleanup(ctx, workspace, func(
-			ctx context.Context, row persistence.PublicationWorkspaceCleanupRow, journal persistence.PublicationWorkspaceCleanupJournal,
-		) error {
-			return cleanRegisteredPublicationWorkspace(ctx, row, journal, sourcefs.NewOutputOpener())
-		})
-		return err
+		return work.cleanRegisteredWorkspace(ctx, repository)
 	}
 	// In-memory staging fixtures have no durable registration to fence.
 	if err := work.verify(ctx); err != nil {
@@ -124,4 +108,24 @@ func publicationWriterLeaseInfo(ctx context.Context, lease sourcefs.RegularFile)
 		return nil, errors.New("unexpected contents in publication writer lease marker")
 	}
 	return info, nil
+}
+
+func (work *publicationStagingCandidate) cleanRegisteredWorkspace(ctx context.Context, repository publicationWorkspaceCleanupRepository) error {
+	id, err := uuid.Parse(work.name)
+	if err != nil {
+		return err
+	}
+	workspace := persistence.PublicationWorkspace{
+		ID:           id,
+		RootPath:     filepath.Dir(filepath.Dir(work.staging.absolute)),
+		RelativePath: path.Join(publicationStagingTechnicalDir, publicationStagingDir, work.name),
+	}
+	// If River, a receipt, or another cleanup still owns the row, leave
+	// it for the scheduled janitor. Never fall back to unjournaled unlink.
+	_, err = repository.WithPublicationWorkspaceCleanup(ctx, workspace, func(
+		ctx context.Context, row persistence.PublicationWorkspaceCleanupRow, journal persistence.PublicationWorkspaceCleanupJournal,
+	) error {
+		return cleanRegisteredPublicationWorkspace(ctx, row, journal, sourcefs.NewOutputOpener())
+	})
+	return err
 }

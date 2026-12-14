@@ -30,6 +30,11 @@ type publicationCandidateStore interface {
 	AbortUnstartedPreparedPublicationInstall(context.Context, persistence.PublicationDeliveryGuard, uuid.UUID) error
 }
 
+type preparedAbortStore interface {
+	publicationWorkspaceCleanupRepository
+	MarkPreparedPublicationWorkspaceAborted(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationPreparedCandidate) error
+}
+
 func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	ctx context.Context,
 	attempt *persistence.TrackPublicationAttempt,
@@ -111,7 +116,18 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	}
 	staging := work.staging
 	defer func() { resultErr = errors.Join(resultErr, staging.close()) }()
+	scratch := make(map[string]fs.FileInfo)
+	receipt := persistence.PublicationPreparedCandidate{OutputPath: filepath.Clean(outputPath), DirectoryName: work.name}
+	private := true
 	defer func() {
+		if private && resultErr != nil && !commands.QuiescenceUnknown() {
+			if abortStore, ok := store.(preparedAbortStore); ok {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				resultErr = errors.Join(resultErr, work.abortPreparation(cleanupCtx, abortStore, guard, receipt, scratch))
+				return
+			}
+		}
 		resultErr = errors.Join(resultErr, work.dir.Close())
 		if commands.QuiescenceUnknown() {
 			// A runner that cannot prove that it returned cannot free either
@@ -132,7 +148,6 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	}
 	fileName := "candidate" + path.Ext(manifest.RelativePath)
 	privateSource := filepath.Join(work.absolute, simplePublicationPrivateInputName)
-	scratch := make(map[string]fs.FileInfo)
 	preparation.rememberScratch = func(ctx context.Context, filename string) error {
 		if filepath.Dir(filename) != work.absolute {
 			return errors.New("publication scratch file is outside private staging")
@@ -233,6 +248,21 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if digest != prepared.Observation.PayloadSHA256 || info.Size() > publicationStagingFinalBytes {
 		return errors.New("publication staging file does not match the validated candidate or exceeds its size limit")
 	}
+	size, mtime := info.Size(), fileversion.NormalizeMTime(info.ModTime()).UnixMicro()
+	receipt.FileName = fileName
+	receipt.Result.InstalledOwnership = persistence.PublicationCurrentOwnership{
+		Version:  persistence.PublicationCurrentOwnershipVersion,
+		Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest},
+	}
+	prepared.Observation.RelativePath = manifest.RelativePath
+	if prepared.CoverEmbedding != nil {
+		prepared.CoverEmbedding.Generation = guard.CandidateGeneration
+	}
+	receipt.InputsDigest = persistence.PublicationPreparedCandidateInputsDigest(attempt)
+	receipt.Result.Observation = prepared.Observation
+	receipt.Result.PreservedAudioSHA256 = prepared.PreservedAudioSHA256
+	receipt.Result.InitialLyrics = prepared.InitialLyrics
+	receipt.Result.CoverEmbedding = prepared.CoverEmbedding
 	syncer, ok := work.dir.(sourcefs.OutputRegularFileSync)
 	if !ok {
 		return errors.New("publication staging file sync is unavailable")
@@ -246,6 +276,7 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if err := work.removeMeasuredFiles(ctx, scratch, fileName, publicationStagingWriterLock); err != nil {
 		return err
 	}
+	clear(scratch)
 	if err := syncPublicationDirectories(ctx, work.dir, staging.dir, staging.analysis, root); err != nil {
 		return err
 	}
@@ -259,31 +290,12 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if err := executor.verifyPreparedPublicationRoot(ctx, root, outputPath); err != nil {
 		return err
 	}
-	size, mtime := info.Size(), fileversion.NormalizeMTime(info.ModTime()).UnixMicro()
-	prepared.Observation.RelativePath = manifest.RelativePath
-	if prepared.CoverEmbedding != nil {
-		prepared.CoverEmbedding.Generation = guard.CandidateGeneration
-	}
-	receipt := persistence.PublicationPreparedCandidate{
-		OutputPath:    filepath.Clean(outputPath),
-		DirectoryName: work.name,
-		FileName:      fileName,
-		InputsDigest:  persistence.PublicationPreparedCandidateInputsDigest(attempt),
-		Result: persistence.PublicationResult{
-			Observation:          prepared.Observation,
-			PreservedAudioSHA256: prepared.PreservedAudioSHA256,
-			InitialLyrics:        prepared.InitialLyrics,
-			CoverEmbedding:       prepared.CoverEmbedding,
-			InstalledOwnership: persistence.PublicationCurrentOwnership{
-				Version:  persistence.PublicationCurrentOwnershipVersion,
-				Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest},
-			},
-		},
-	}
+	// Once COMMIT is possible, only an explicit noncommit result can
+	// return custody to this producer. Never infer it from a missing row.
+	private = false
 	committed, err := store.CommitPublicationPreparedCandidate(ctx, executor.candidateJobs, guard, receipt)
+	private = !committed && (err == nil || errors.Is(err, persistence.ErrPreparedHandoffNotCommitted))
 	if err != nil {
-		// The receipt commit may have succeeded. Leave the private file for
-		// either the installer or an explicitly authorized cleanup.
 		return fmt.Errorf("hand off prepared publication candidate: %w", err)
 	}
 	if !committed {
@@ -295,6 +307,21 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		return river.JobCancel(persistence.ErrPublicationAdmissionConflict)
 	}
 	return nil
+}
+
+// Persist the abort while the producer still holds .writer. After closing
+// both handles, use the normal journal and reacquire custody for every unlink.
+func (work *publicationStagingCandidate) abortPreparation(ctx context.Context, store preparedAbortStore,
+	guard persistence.PublicationDeliveryGuard, receipt persistence.PublicationPreparedCandidate, scratch map[string]fs.FileInfo,
+) error {
+	err := work.removeMeasuredFiles(ctx, scratch, receipt.FileName, publicationStagingWriterLock)
+	if err == nil {
+		err = store.MarkPreparedPublicationWorkspaceAborted(ctx, guard, receipt)
+	}
+	if err = errors.Join(err, work.dir.Close(), work.lease.Close()); err != nil {
+		return fmt.Errorf("abort prepared publication workspace: %w", err)
+	}
+	return work.cleanRegisteredWorkspace(ctx, store)
 }
 
 func (executor *PublicationExecutor) installFirstPublicationCandidate(

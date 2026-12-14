@@ -120,11 +120,61 @@ func retainPublicationWorkspacePayload(
 		publicationWorkspaceCustodyArgs(guard, kind, workspace)...)
 	result, err := tx.ExecContext(ctx, `UPDATE publication_workspace
 		SET payload_file_name=?,payload_size_bytes=?,payload_mtime=?,payload_sha256=?
-		WHERE payload_file_name IS NULL AND `+publicationWorkspaceCustodyPredicate, args...)
+		WHERE payload_file_name IS NULL AND NOT prepared_aborted AND `+publicationWorkspaceCustodyPredicate, args...)
 	if err != nil {
 		return fmt.Errorf("retain publication workspace payload: %w", err)
 	}
 	return publicationWorkspaceRequireChange(result, "retain publication workspace payload")
+}
+
+// MarkPreparedPublicationWorkspaceAborted records cleanup authority after the
+// caller has ruled out a successful handoff, while it still holds the exact
+// workspace's writer marker. It does not require the producer to remain live.
+// An empty filename and identity record marker-only authority.
+func (repository *SetupManagerRepository) MarkPreparedPublicationWorkspaceAborted(
+	ctx context.Context, guard PublicationDeliveryGuard, candidate PublicationPreparedCandidate,
+) error {
+	const action = "mark prepared publication workspace aborted"
+	if err := validatePublicationDeliveryGuard(guard); err != nil {
+		return err
+	}
+	id, err := uuid.Parse(candidate.DirectoryName)
+	if err != nil || id == uuid.Nil || id.String() != candidate.DirectoryName ||
+		!filepath.IsAbs(candidate.OutputPath) || filepath.Clean(candidate.OutputPath) != candidate.OutputPath ||
+		strings.ContainsRune(candidate.OutputPath, '\x00') {
+		return fmt.Errorf("%s: invalid workspace path: %w", action, ErrPublicationAdmissionConflict)
+	}
+	workspace := PublicationWorkspace{
+		ID: id, RootPath: candidate.OutputPath,
+		RelativePath: path.Join("analysis", ".publication-staging", candidate.DirectoryName),
+	}
+	identity := candidate.Result.InstalledOwnership.Identity
+	var payloadArgs [4]any
+	if candidate.FileName != "" {
+		if err := candidate.Validate(); err != nil {
+			return fmt.Errorf("%s: invalid candidate (%v): %w", action, err, ErrPublicationAdmissionConflict)
+		}
+		stamp := fileversion.Stamp{SizeBytes: *identity.SizeBytes, MTime: time.UnixMicro(*identity.MTime)}
+		if !validPublicationWorkspacePayloadLeaf(candidate.FileName) || !stamp.Valid() {
+			return fmt.Errorf("%s: invalid payload evidence: %w", action, ErrPublicationAdmissionConflict)
+		}
+		payloadArgs = [4]any{candidate.FileName, stamp.SizeBytes, fileversion.NormalizeMTime(stamp.MTime), identity.SHA256}
+	} else if identity != (PublicationFileIdentity{}) {
+		return fmt.Errorf("%s: payload identity requires a filename: %w", action, ErrPublicationAdmissionConflict)
+	}
+
+	args := append(payloadArgs[:], publicationWorkspaceCustodyArgs(guard, PublicationWorkspacePrepared, workspace)...)
+	result, err := repository.db.ExecContext(ctx, `UPDATE publication_workspace w
+		SET prepared_aborted=true,payload_file_name=?,payload_size_bytes=?,payload_mtime=?,payload_sha256=?
+		WHERE NOT prepared_aborted AND payload_file_name IS NULL
+		AND directory_created AND marker_size_bytes=0 AND isfinite(marker_mtime)
+		AND EXISTS (SELECT 1 FROM publication_namespace_state n WHERE n.singleton AND n.output_epoch=w.epoch)
+		AND EXISTS (SELECT 1 FROM app_setting s WHERE s.setting_name='output_directory' AND s.setting_value=w.root_path)
+		AND `+publicationWorkspaceCustodyPredicate+` AND NOT (`+publicationWorkspaceCleanupCustodyVeto+`)`, args...)
+	if err != nil {
+		return fmt.Errorf("%s: %w", action, err)
+	}
+	return publicationWorkspaceRequireChange(result, action)
 }
 
 func validPublicationWorkspacePayloadLeaf(name string) bool {
@@ -146,7 +196,7 @@ func publicationWorkspaceCustodyArgs(guard PublicationDeliveryGuard, kind Public
 // receipt or an in-progress janitor row.
 func (repository *SetupManagerRepository) RetirePublicationWorkspace(ctx context.Context, workspace PublicationWorkspace) error {
 	if _, err := repository.db.ExecContext(ctx, `DELETE FROM publication_workspace WHERE id=? AND root_path=? AND relative_path=?
-		AND cleanup_phase='pending' AND payload_file_name IS NULL AND pg_try_advisory_xact_lock(?)`,
+		AND cleanup_phase='pending' AND payload_file_name IS NULL AND NOT prepared_aborted AND pg_try_advisory_xact_lock(?)`,
 		workspace.ID, workspace.RootPath, workspace.RelativePath, publicationWorkspaceCleanupLockKey(workspace.ID)); err != nil {
 		return fmt.Errorf("retire publication workspace: %w", err)
 	}
