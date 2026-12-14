@@ -14,6 +14,21 @@ import (
 
 var errMatchingClaimLost = errors.New("matching delivery ownership changed")
 
+func writeCurrentMatchingRow(ctx context.Context, tx bun.Tx, target, query string, args ...any) error {
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("%s: %w", target, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count %s: %w", target, err)
+	}
+	if n != 1 {
+		return errMatchingClaimLost
+	}
+	return nil
+}
+
 // Keep the incoming registration distinct from a parked delivery it replaces.
 type currentClaimObservation struct {
 	runID                                         uuid.UUID
@@ -74,18 +89,7 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 	claim := MatchingDeliveryClaim{ExecutionEpoch: o.epoch + 1, RiverAttempt: o.riverAttempt}
 	now := time.Now().UTC()
 	write := func(target, query string, args ...any) error {
-		result, err := tx.ExecContext(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("claim matching %s: %w", target, err)
-		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("count matching %s: %w", target, err)
-		}
-		if n != 1 {
-			return errMatchingClaimLost
-		}
-		return nil
+		return writeCurrentMatchingRow(ctx, tx, "claim matching "+target, query, args...)
 	}
 	if err := write("execution", `UPDATE river_job SET metadata=jsonb_set(metadata,'{melotrove_matching_epoch}',to_jsonb(?::bigint),true)
 		WHERE id=? AND kind=? AND queue=? AND state='running' AND attempt=? AND attempted_at IS NOT DISTINCT FROM ?

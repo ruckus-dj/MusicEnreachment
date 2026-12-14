@@ -84,7 +84,7 @@ func (repository *SetupManagerRepository) recoverMatchingRuntime(ctx context.Con
 			}
 		case MatchingAcquisitionCurrentArtistCalculation:
 			if _, err := repository.dispatchCurrentArtistCalculation(ctx, client, candidate.RunID, currentArtistDispatch{
-				JobID: *candidate.CurrentJob, Recovery: true,
+				JobID: *candidate.CurrentJob, Recovery: true, Attempt: candidate.Attempt, Revision: candidate.Revision,
 			}); err != nil {
 				return fmt.Errorf("recover matching runtime: recover current artist delivery: %w", err)
 			}

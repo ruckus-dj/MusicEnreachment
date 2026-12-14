@@ -116,23 +116,26 @@ func (repository *SetupManagerRepository) SettleCurrentArtistCalculationWithoutR
 	}
 	changed := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		operation, run, err := repository.lockCurrentArtistRoute(ctx, tx, runID, jobID, (CurrentArtistCalculationJobArgs{}).Kind(), delivery.Claim.RiverAttempt, false, false)
-		if err != nil || operation == nil {
+		route, err := observeCurrentArtistRoute(ctx, tx, runID,
+			currentArtistDispatch{JobID: jobID, RiverAttempt: delivery.Claim.RiverAttempt, Attempt: delivery.Attempt, Claim: &delivery.Claim},
+			(CurrentArtistCalculationJobArgs{}).Kind())
+		if err != nil || route == nil {
 			return err
 		}
-		if operation.Attempt != delivery.Attempt || !currentArtistClaimMatches(run, jobID, delivery.Claim) {
+		route.retryWake = false
+		phase, err := readCurrentArtistDeliveryPhase(ctx, tx, runID)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && phase.Name != MatchingAcquisitionCurrentArtistCalculation {
 			return nil
 		}
+		if err != nil {
+			return fmt.Errorf("settle current artist delivery: read phase: %w", err)
+		}
+		route.phase = phase
+		next := currentArtistTransition{state: "succeeded"}
+		now := time.Now().UTC()
 		if park {
 			if client == nil {
 				return errors.New("park current artist delivery: River client is required")
-			}
-			phase, err := readCurrentArtistDeliveryPhase(ctx, tx, runID)
-			if err != nil {
-				return fmt.Errorf("park current artist delivery: read phase: %w", err)
-			}
-			if phase.Name != MatchingAcquisitionCurrentArtistCalculation {
-				return nil
 			}
 			selection, err := phase.selection(false)
 			if err != nil {
@@ -142,15 +145,17 @@ func (repository *SetupManagerRepository) SettleCurrentArtistCalculationWithoutR
 			if err := json.Unmarshal(phase.Output, &wait); err != nil {
 				return fmt.Errorf("park current artist delivery: decode wait: %w", err)
 			}
-			if err := reconsiderCurrentArtistDelivery(ctx, tx, client, operation, jobID, phase, selection, wait, time.Now().UTC(), true); err != nil {
-				return err
-			}
-		} else if err := settleMatchingEvaluationDelivery(ctx, tx, operation, jobID, run.ExecutionEpoch, "stale"); err != nil {
+			next = reconsiderCurrentArtistDelivery(runID, selection, wait, now, true)
+		}
+		if err := route.transition(ctx, tx, client, next, now); err != nil {
 			return err
 		}
 		changed = true
 		return nil
 	})
+	if errors.Is(err, errMatchingClaimLost) {
+		return false, nil
+	}
 	return changed && err == nil, err
 }
 
@@ -196,12 +201,12 @@ func (phase currentArtistDeliveryPhase) selection(fromHydration bool) (currentAr
 }
 
 type currentArtistDispatch struct {
-	JobID          int64
-	RiverAttempt   int
-	HydrationClaim *MatchingDeliveryClaim
-	Attempt        int
-	Revision       int64
-	Recovery       bool
+	JobID        int64
+	RiverAttempt int
+	Claim        *MatchingDeliveryClaim
+	Attempt      int
+	Revision     int64
+	Recovery     bool
 }
 
 // DispatchCurrentArtistCalculationForHydration is the explicit handoff from
@@ -211,7 +216,7 @@ func (repository *SetupManagerRepository) DispatchCurrentArtistCalculationForHyd
 	ctx context.Context, client RiverInserter, runID uuid.UUID, attempt int, jobID int64, claim MatchingDeliveryClaim, revision int64,
 ) (bool, error) {
 	return repository.dispatchCurrentArtistCalculation(ctx, client, runID, currentArtistDispatch{
-		JobID: jobID, RiverAttempt: claim.RiverAttempt, HydrationClaim: &claim, Attempt: attempt, Revision: revision,
+		JobID: jobID, RiverAttempt: claim.RiverAttempt, Claim: &claim, Attempt: attempt, Revision: revision,
 	})
 }
 
@@ -234,8 +239,9 @@ func (repository *SetupManagerRepository) ContinueCurrentArtistCalculationForWak
 func (repository *SetupManagerRepository) dispatchCurrentArtistCalculation(
 	ctx context.Context, client RiverInserter, runID uuid.UUID, dispatch currentArtistDispatch,
 ) (bool, error) {
+	var execution currentArtistDispatchExecution
 	for attempt := 1; ; attempt++ {
-		changed, err := repository.tryDispatchCurrentArtistCalculation(ctx, client, runID, dispatch)
+		changed, err := repository.tryDispatchCurrentArtistCalculation(ctx, client, runID, dispatch, &execution)
 		if attempt == 3 || ctx.Err() != nil || !errors.Is(err, errArtistWakeAdvanced) {
 			return changed, err
 		}
@@ -244,8 +250,21 @@ func (repository *SetupManagerRepository) dispatchCurrentArtistCalculation(
 
 var errArtistWakeAdvanced = errors.New("matching provider wake changed during input read")
 
+type currentArtistDispatchExecution struct {
+	observed    bool
+	attemptedAt *time.Time
+}
+
+func (execution *currentArtistDispatchExecution) matches(attemptedAt *time.Time) bool {
+	if !execution.observed {
+		execution.observed, execution.attemptedAt = true, attemptedAt
+		return true
+	}
+	return sameCurrentArtistStart(execution.attemptedAt, attemptedAt)
+}
+
 func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
-	ctx context.Context, client RiverInserter, runID uuid.UUID, dispatch currentArtistDispatch,
+	ctx context.Context, client RiverInserter, runID uuid.UUID, dispatch currentArtistDispatch, execution *currentArtistDispatchExecution,
 ) (bool, error) {
 	if client == nil {
 		return false, errors.New("dispatch current artist calculation: River client is required")
@@ -258,7 +277,16 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
 			return err
 		}
-		fromHydration := dispatch.HydrationClaim != nil
+		fromHydration := dispatch.Claim != nil
+		route, err := observeCurrentArtistRoute(ctx, tx, runID, dispatch, (MatchingEvaluationWakeArgs{}).Kind())
+		if err != nil || route == nil {
+			return err
+		}
+		// A generation retry rereads the inputs; it is not permission to
+		// act for a new River execution with the same attempt number.
+		if !execution.matches(route.jobStart) {
+			return nil
+		}
 		phase, err := readCurrentArtistDeliveryPhase(ctx, tx, runID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -274,6 +302,13 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 		} else if phase.Name != MatchingAcquisitionCurrentArtistCalculation {
 			return nil
 		}
+		if dispatch.Recovery && phase.Revision != dispatch.Revision {
+			return nil
+		}
+		if route.retryWake && phase.ProviderWakeGeneration != route.run.ProviderWakeGeneration {
+			return errArtistWakeAdvanced
+		}
+		route.phase = phase
 		selection, err := phase.selection(fromHydration)
 		if err != nil {
 			return err
@@ -284,112 +319,58 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 				return fmt.Errorf("dispatch current artist calculation: decode wait: %w", err)
 			}
 		}
-		var terminalFailure bool
 		if dispatch.Recovery {
 			// Don't reread inputs to settle exhausted work: the very same
 			// input read may have been what exhausted the worker's budget.
-			var riverState string
-			if err := tx.NewRaw(`SELECT COALESCE((SELECT state::text FROM river_job WHERE id=?),'missing')`,
-				dispatch.JobID).Scan(ctx, &riverState); err != nil {
-				return fmt.Errorf("read current artist recovery outcome: %w", err)
+			var next currentArtistTransition
+			if route.jobState == "discarded" || route.jobState == "cancelled" || wait.InterruptedWakeReused {
+				next = currentArtistTransition{
+					state:   "failed",
+					failure: "Matching was interrupted before completion. Retry to evaluate the current inputs.",
+				}
+			} else {
+				// Completed-but-unconsumed and missing jobs are ambiguous.
+				// Give at most one replacement dispatcher wake, never compute.
+				wait.InterruptedWakeReused = true
+				next = currentArtistTransition{
+					state: "waiting_provider", stage: "waiting_provider", job: MatchingEvaluationWakeArgs{OperationID: runID},
+					phase: &wait, selection: selection,
+				}
 			}
-			terminalFailure = riverState == "discarded" || riverState == "cancelled" || wait.InterruptedWakeReused
-		}
-		// Read and lock live inputs before the owner rows, in publication lock
-		// order. Retain the locks through the enqueue; discard all read values.
-		var inputErr error
-		if !dispatch.Recovery {
-			_, inputErr = readCurrentArtistCalculationInputTx(ctx, tx, phase.GroupID, selection.ReleaseIDs)
-		}
-		kind := (MatchingEvaluationWakeArgs{}).Kind()
-		if dispatch.Recovery {
-			kind = "" // Either the selected compute job or its wake can be recovered.
-		}
-		operation, run, err := repository.lockCurrentArtistRoute(ctx, tx, runID, dispatch.JobID, kind, dispatch.RiverAttempt, dispatch.Recovery, !fromHydration && !dispatch.Recovery)
-		if err != nil || operation == nil {
+			err := route.transition(ctx, tx, client, next, time.Now().UTC())
+			changed = err == nil
 			return err
 		}
-		switch {
-		case fromHydration:
-			if operation.Attempt != dispatch.Attempt || !currentArtistClaimMatches(run, dispatch.JobID, *dispatch.HydrationClaim) {
-				return nil
-			}
-		case dispatch.Recovery:
-			if run.State != "queued" && run.State != "running" && run.State != "waiting_provider" {
-				return nil
-			}
-		default:
-			if run.State != "waiting_provider" {
-				return nil
-			}
-			// A provider may have reused this queued wake while we were
-			// starting. Discard old inputs before consuming either delivery.
-			if phase.ProviderWakeGeneration != run.ProviderWakeGeneration {
-				return errArtistWakeAdvanced
-			}
-		}
+		// Keep input locks in publication order, before making owner writes.
+		// Retain the locks through the enqueue; discard all read values.
+		_, inputErr := readCurrentArtistCalculationInputTx(ctx, tx, phase.GroupID, selection.ReleaseIDs)
 		now := time.Now().UTC()
-		ownedJobID := dispatch.JobID
-		if *run.CurrentRiverJobID != dispatch.JobID {
-			// A registered provider-settlement wake can expedite a park. If
-			// inputs are still missing, consume only this extra wake and keep
-			// the scheduled bounded recheck. Otherwise retire both.
-			if inputErr != nil && !currentArtistInputIncomplete(inputErr) && !currentArtistTargetStale(inputErr) {
-				return fmt.Errorf("dispatch current artist calculation: read current inputs: %w", inputErr)
-			}
-			if err := consumeCurrentArtistDelivery(ctx, tx, operation, dispatch.JobID, now); err != nil {
-				return err
-			}
-			if currentArtistInputIncomplete(inputErr) {
-				return nil
-			}
-			ownedJobID = *run.CurrentRiverJobID
-		}
-		if dispatch.Recovery {
-			// A discard or cancellation is a real terminal outcome, not a
-			// reason to give permanently failing work a fresh River budget.
-			// Completed-but-unconsumed and pruned rows have ambiguous outcomes;
-			// replace at most one per application attempt.
-			if terminalFailure {
-				if err := failCurrentArtistDelivery(ctx, tx, operation, dispatch.JobID,
-					"Matching was interrupted before completion. Retry to evaluate the current inputs."); err != nil {
-					return err
-				}
-				changed = true
-				return nil
-			}
-			wait.InterruptedWakeReused = true
-			if err := appendCurrentArtistDeliveryPhase(ctx, tx, runID, phase.Revision, selection, wait); err != nil {
-				return err
-			}
-			// Ambiguous ownership gets one replacement dispatcher wake, not
-			// a compute job or an input read in the recovery scanner. Even a
-			// persistent input reader fault now reaches a terminal delivery.
-			if err := replaceCurrentArtistDelivery(ctx, tx, client, operation, dispatch.JobID,
-				MatchingEvaluationWakeArgs{OperationID: runID}, nil, "waiting_provider", "waiting_provider", now); err != nil {
-				return err
-			}
-			changed = true
-			return nil
-		}
+		var next currentArtistTransition
 		switch {
 		case inputErr == nil:
-			if fromHydration {
-				if err := appendCurrentArtistDeliveryPhase(ctx, tx, runID, phase.Revision, selection, wait); err != nil {
-					return err
-				}
+			next = currentArtistTransition{
+				state: "queued", stage: "evaluation_queued", job: CurrentArtistCalculationJobArgs{OperationID: runID},
 			}
-			err = replaceCurrentArtistDelivery(ctx, tx, client, operation, ownedJobID, CurrentArtistCalculationJobArgs{OperationID: runID}, nil, "queued", "evaluation_queued", now)
+			if fromHydration {
+				next.phase, next.selection = &wait, selection
+			}
 		case currentArtistInputIncomplete(inputErr):
-			err = reconsiderCurrentArtistDelivery(ctx, tx, client, operation, dispatch.JobID, phase, selection, wait, now, false)
+			if route.extraWake() {
+				return route.consumeIncompleteExtraWake(ctx, tx, now)
+			}
+			next = reconsiderCurrentArtistDelivery(runID, selection, wait, now, false)
 		case currentArtistTargetStale(inputErr):
-			err = settleMatchingEvaluationDelivery(ctx, tx, operation, ownedJobID, run.ExecutionEpoch, "stale")
+			next = currentArtistTransition{state: "succeeded"}
 		default:
 			return fmt.Errorf("dispatch current artist calculation: read current inputs: %w", inputErr)
 		}
+		err = route.transition(ctx, tx, client, next, now)
 		changed = err == nil
 		return err
 	})
+	if errors.Is(err, errMatchingClaimLost) {
+		return false, nil
+	}
 	return changed && err == nil, err
 }
 
@@ -485,7 +466,10 @@ func currentArtistClaimMatches(run matchingClaimRun, jobID int64, claim Matching
 		run.ActiveRiverJobID != nil && *run.ActiveRiverJobID == jobID && run.ActiveRiverAttempt != nil && *run.ActiveRiverAttempt == claim.RiverAttempt
 }
 
-func appendCurrentArtistDeliveryPhase(ctx context.Context, tx bun.Tx, runID uuid.UUID, revision int64, selection currentArtistSelection, wait currentArtistWait) error {
+func appendCurrentArtistDeliveryPhase(
+	ctx context.Context, tx bun.Tx, runID uuid.UUID, expectedPhase string, revision int64,
+	selection currentArtistSelection, wait currentArtistWait,
+) error {
 	input, err := json.Marshal(selection)
 	if err != nil {
 		return err
@@ -494,19 +478,14 @@ func appendCurrentArtistDeliveryPhase(ctx context.Context, tx bun.Tx, runID uuid
 	if err != nil {
 		return err
 	}
-	result, err := tx.NewRaw(`UPDATE matching_acquisition SET current_phase=?,revision=revision+1 WHERE run_id=? AND revision=?`,
-		MatchingAcquisitionCurrentArtistCalculation, runID, revision).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("advance current artist cursor: %w", err)
+	if err := writeCurrentMatchingRow(ctx, tx, "advance current artist cursor",
+		`UPDATE matching_acquisition SET current_phase=?,revision=revision+1 WHERE run_id=? AND current_phase=? AND revision=?`,
+		MatchingAcquisitionCurrentArtistCalculation, runID, expectedPhase, revision); err != nil {
+		return err
 	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		return errors.New("current artist acquisition cursor changed")
-	}
-	if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
-		VALUES (?,?,?,?::jsonb,?::jsonb,'[]'::jsonb)`, runID, revision+1, MatchingAcquisitionCurrentArtistCalculation, string(input), string(output)).Exec(ctx); err != nil {
-		return fmt.Errorf("append current artist shortlist phase: %w", err)
-	}
-	return nil
+	return writeCurrentMatchingRow(ctx, tx, "append current artist shortlist phase",
+		`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+		VALUES (?,?,?,?::jsonb,?::jsonb,'[]'::jsonb)`, runID, revision+1, MatchingAcquisitionCurrentArtistCalculation, string(input), string(output))
 }
 
 func replaceCurrentArtistDelivery(
@@ -549,29 +528,27 @@ func enqueueCurrentArtistDelivery(
 }
 
 func reconsiderCurrentArtistDelivery(
-	ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation, jobID int64,
-	phase currentArtistDeliveryPhase, selection currentArtistSelection, wait currentArtistWait, now time.Time, fromCompute bool,
-) error {
+	runID uuid.UUID, selection currentArtistSelection, wait currentArtistWait, now time.Time, fromCompute bool,
+) currentArtistTransition {
 	firstWait := wait.Deadline == nil
 	if wait.Deadline == nil {
 		deadline := now.Add(matchingRecordingHydrationTimeout)
 		wait.Deadline = &deadline
 	}
 	if !now.Before(*wait.Deadline) {
-		return failLiveCurrentMatchingDelivery(ctx, tx, operation, jobID, "Current matching inputs did not become available. Retry to reconsider them.",
-			deliverydiagnostic.Facts{Reason: "retry_window_expired", RetryCondition: deliverydiagnostic.RetryDependencyReady, NextStep: deliverydiagnostic.NextCheckInputs})
+		return currentArtistTransition{
+			state: "failed", failure: "Current matching inputs did not become available. Retry to reconsider them.",
+			facts: deliverydiagnostic.Facts{Reason: "retry_window_expired", RetryCondition: deliverydiagnostic.RetryDependencyReady, NextStep: deliverydiagnostic.NextCheckInputs},
+		}
 	}
 	if fromCompute {
 		if wait.InputDisplacements >= currentArtistMaxInputDisplacements {
-			return failLiveCurrentMatchingDelivery(ctx, tx, operation, jobID, "Current matching inputs kept changing. Retry to evaluate them again.",
-				deliverydiagnostic.Facts{Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
+			return currentArtistTransition{
+				state: "failed", failure: "Current matching inputs kept changing. Retry to evaluate them again.",
+				facts: deliverydiagnostic.Facts{Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs},
+			}
 		}
 		wait.InputDisplacements++
-	}
-	if firstWait || fromCompute {
-		if err := appendCurrentArtistDeliveryPhase(ctx, tx, operation.ID, phase.Revision, selection, wait); err != nil {
-			return err
-		}
 	}
 	next := now
 	if !fromCompute {
@@ -580,8 +557,14 @@ func reconsiderCurrentArtistDelivery(
 			next = *wait.Deadline
 		}
 	}
-	return replaceCurrentArtistDelivery(ctx, tx, client, operation, jobID, MatchingEvaluationWakeArgs{OperationID: operation.ID},
-		&river.InsertOpts{Queue: MatchingLocalQueue, ScheduledAt: next}, "waiting_provider", "waiting_provider", now)
+	transition := currentArtistTransition{
+		state: "waiting_provider", stage: "waiting_provider", job: MatchingEvaluationWakeArgs{OperationID: runID},
+		opts: &river.InsertOpts{Queue: MatchingLocalQueue, ScheduledAt: next},
+	}
+	if firstWait || fromCompute {
+		transition.phase, transition.selection = &wait, selection
+	}
+	return transition
 }
 
 // Recovery has no live execution of this matching job to acknowledge.
@@ -629,7 +612,7 @@ func retryCurrentArtistCalculationTx(ctx context.Context, tx bun.Tx, client Rive
 	if err := preserveScanPipelineOperationEnd(ctx, tx, operation); err != nil {
 		return err
 	}
-	if err := appendCurrentArtistDeliveryPhase(ctx, tx, operation.ID, phase.Revision, selection, currentArtistWait{}); err != nil {
+	if err := appendCurrentArtistDeliveryPhase(ctx, tx, operation.ID, phase.Name, phase.Revision, selection, currentArtistWait{}); err != nil {
 		return err
 	}
 	operation.Attempt++

@@ -182,6 +182,14 @@ func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.
 					check(0)
 					exec(`UPDATE river_job SET attempted_at=? WHERE id=?`, start.Add(time.Second), jobID)
 					check(0)
+					// Before the new worker claims the run, the old run epoch
+					// still matches. Its registration must not authorize parking
+					// an execution that started after the calculation.
+					changed, err := repo.SettleCurrentArtistCalculationWithoutResult(ctx, openScanEnqueueRiver(t, db),
+						runID, jobID, *delivery, persistence.ErrCurrentArtistCalculationInputsChanged, true)
+					if err != nil || changed {
+						t.Fatalf("old calculation parked a restarted job: changed=%v err=%v", changed, err)
+					}
 					stamp.AttemptedAt = start.Add(time.Second)
 					check(epoch + 1)
 					check(0)
@@ -192,11 +200,13 @@ func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.
 }
 
 type currentArtistWakeGenerationHook struct {
-	db      *sql.DB
-	runID   uuid.UUID
-	enabled bool
-	seen    int
-	err     error
+	db       *sql.DB
+	runID    uuid.UUID
+	jobID    int64
+	mutation string
+	enabled  bool
+	seen     int
+	err      error
 }
 
 func (*currentArtistWakeGenerationHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
@@ -204,18 +214,36 @@ func (*currentArtistWakeGenerationHook) BeforeQuery(ctx context.Context, _ *bun.
 }
 
 func (hook *currentArtistWakeGenerationHook) AfterQuery(_ context.Context, event *bun.QueryEvent) {
-	if !hook.enabled || event.Err != nil || !strings.Contains(event.Query, "SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output") {
+	anchor := "SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output"
+	if hook.mutation == "recovery cursor" {
+		anchor = "SELECT run.id AS run_id, operation.attempt AS operation_attempt"
+	}
+	if !hook.enabled || event.Err != nil || !strings.Contains(event.Query, anchor) {
 		return
 	}
 	hook.seen++
-	if hook.seen != 1 {
+	if hook.seen != 1 || hook.mutation == "observe" {
 		return
 	}
 	// This must commit independently after the observation and before the route
 	// claim. The timeout makes an unintended row lock fail instead of hanging.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	result, err := hook.db.ExecContext(ctx, `UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1 WHERE id=$1`, hook.runID)
+	query := `UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1 WHERE id=$1 AND $2::bigint IS NOT NULL`
+	switch hook.mutation {
+	case "start":
+		query = `UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=$2 AND $1::uuid IS NOT NULL`
+	case "consumed":
+		query = `UPDATE matching_delivery SET consumed_at=clock_timestamp() WHERE run_id=$1 AND river_job_id=$2`
+	case "recovery cursor":
+		query = `WITH advanced AS (
+			UPDATE matching_acquisition SET revision=revision+1 WHERE run_id=$1 AND $2::bigint IS NOT NULL
+			RETURNING run_id,revision)
+			INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+			SELECT a.run_id,a.revision,p.phase,p.input,p.output,p.response_provenance
+			FROM advanced a JOIN matching_acquisition_phase p ON p.run_id=a.run_id AND p.revision=a.revision-1`
+	}
+	result, err := hook.db.ExecContext(ctx, query, hook.runID, hook.jobID)
 	if err == nil {
 		var rows int64
 		rows, err = result.RowsAffected()
@@ -256,8 +284,11 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 		failedState string
 		inputDrift  bool
 		expiredWait bool
+		race        string
 	}{
 		{name: "missing inputs park and recover using the same operation"},
+		{name: "wake start changes after observation", race: "start"},
+		{name: "wake consumed after observation", race: "consumed"},
 		{name: "expired input wait records a terminal matching diagnostic", expiredWait: true},
 		{name: "explicit empty shortlist computes without cards", empty: true},
 		{name: "discarded compute settles until explicit retry", empty: true, failedState: "discarded"},
@@ -277,6 +308,8 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			worker := jobs.NewCurrentArtistCalculationWorker(repository, client, service.NewOperations(repository))
+			wakeWorker := jobs.NewMatchingEvaluationWorker(repository, &service.MatchingEvaluationService{}, service.NewOperations(repository)).
+				WithAcquisition(service.NewMatchingAcquisitionService(repository, nil, client))
 			exec := func(query string, args ...any) {
 				t.Helper()
 				if _, err := db.ExecContext(ctx, query, args...); err != nil {
@@ -428,31 +461,138 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 				if replayID := jobFor(wakeKind, "waiting_provider"); replayID != wakeID {
 					t.Fatalf("replayed delivery replaced wake %d with %d", wakeID, replayID)
 				}
+				if tt.race == "" {
+					// An expedited wake can arrive before all inputs are ready.
+					// Retrying its observation may consume only that extra wake.
+					var extra int64
+					if err := db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
+						VALUES (?,?,jsonb_build_object('operation_id',?::text),'running',1,now()) RETURNING id`,
+						wakeKind, persistence.MatchingLocalQueue, runID).Scan(ctx, &extra); err != nil {
+						t.Fatal(err)
+					}
+					exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, runID, extra)
+					// Keep the new generation invisible through the initial read.
+					// Even a final ordinary SELECT would miss this settlement.
+					writer, err := db.BeginTx(ctx, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = writer.Rollback() }()
+					var pid int
+					if err := writer.NewRaw(`UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1
+						WHERE id=? RETURNING pg_backend_pid()`, runID).Scan(ctx, &pid); err != nil {
+						t.Fatal(err)
+					}
+					hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: extra, enabled: true, mutation: "observe"}
+					db.AddQueryHook(hook)
+					bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					done := make(chan error, 1)
+					go func() {
+						handled, _, err := repository.ContinueCurrentArtistCalculationForWake(bounded, client, runID, extra, 1)
+						if err == nil && !handled {
+							err = errors.New("extra wake not handled")
+						}
+						done <- err
+					}()
+					for {
+						var waiting bool
+						if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))
+							AND query ILIKE '%UPDATE matching_run%')`, pid).Scan(bounded, &waiting); err != nil {
+							t.Fatal(err)
+						}
+						if waiting {
+							break
+						}
+						select {
+						case err := <-done:
+							t.Fatalf("extra wake acknowledged before generation committed: %v", err)
+						case <-time.After(10 * time.Millisecond):
+						}
+					}
+					if err := writer.Commit(); err != nil {
+						t.Fatal(err)
+					}
+					err = <-done
+					hook.enabled = false
+					if err != nil || hook.seen != 2 {
+						t.Fatalf("extra wake: observations=%d err=%v", hook.seen, err)
+					}
+					var exact bool
+					if err := db.NewRaw(`SELECT count(*)=2 AND bool_and((consumed_at IS NOT NULL)=(river_job_id=?))
+						FROM matching_delivery WHERE run_id=? AND river_job_id IN (?,?)`, extra, runID, extra, wakeID).
+						Scan(ctx, &exact); err != nil || !exact || jobFor(wakeKind, "waiting_provider") != wakeID {
+						t.Fatalf("extra wake displaced original: exact=%t err=%v", exact, err)
+					}
+				}
 				writeCard("before second dispatch", 3)
-				var beforeDeliveries, beforeConsumed, beforeWakes int
+				var beforeDeliveries, beforeConsumed, beforeWakes, beforePhases, beforeJobs int
 				if err := db.NewRaw(`SELECT count(*), count(*) FILTER (WHERE consumed_at IS NOT NULL),
-					(SELECT count(*) FROM river_job WHERE kind=? AND args->>'operation_id'=?)
-					FROM matching_delivery WHERE run_id=?`, wakeKind, runID.String(), runID).
-					Scan(ctx, &beforeDeliveries, &beforeConsumed, &beforeWakes); err != nil {
+					(SELECT count(*) FROM river_job WHERE kind=? AND args->>'operation_id'=?),
+					(SELECT count(*) FROM matching_acquisition_phase WHERE run_id=?),
+					(SELECT count(*) FROM river_job WHERE args->>'operation_id'=?)
+					FROM matching_delivery WHERE run_id=?`, wakeKind, runID.String(), runID, runID.String(), runID).
+					Scan(ctx, &beforeDeliveries, &beforeConsumed, &beforeWakes, &beforePhases, &beforeJobs); err != nil {
 					t.Fatal(err)
 				}
-				hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, enabled: true}
+				stamp := deliverydiagnostic.ExecutionStamp{JobID: wakeID, Attempt: 1}
+				if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+					WHERE id=? RETURNING attempted_at`, wakeID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+					t.Fatal(err)
+				}
+				hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: wakeID, mutation: tt.race, enabled: true}
 				db.AddQueryHook(hook)
-				runWake(wakeID)
+				err := wakeWorker.Work(deliverydiagnostic.WithExecutionStamp(ctx, stamp), &river.Job[service.MatchingEvaluationOperationArgs]{
+					JobRow: &rivertype.JobRow{ID: wakeID, Attempt: 1},
+					Args:   service.MatchingEvaluationOperationArgs{OperationID: runID},
+				})
 				hook.enabled = false
-				if hook.err != nil || hook.seen < 2 {
-					t.Fatalf("generation intervention: phase observations=%d err=%v", hook.seen, hook.err)
+				if err != nil || hook.err != nil || hook.seen < 1 || tt.race == "" && hook.seen < 2 {
+					t.Fatalf("route intervention: phase observations=%d hook err=%v worker err=%v", hook.seen, hook.err, err)
 				}
-				var afterDeliveries, afterConsumed, afterWakes int
+				var afterDeliveries, afterConsumed, afterWakes, afterPhases, afterJobs int
 				if err := db.NewRaw(`SELECT count(*), count(*) FILTER (WHERE consumed_at IS NOT NULL),
-					(SELECT count(*) FROM river_job WHERE kind=? AND args->>'operation_id'=?)
-					FROM matching_delivery WHERE run_id=?`, wakeKind, runID.String(), runID).
-					Scan(ctx, &afterDeliveries, &afterConsumed, &afterWakes); err != nil {
+					(SELECT count(*) FROM river_job WHERE kind=? AND args->>'operation_id'=?),
+					(SELECT count(*) FROM matching_acquisition_phase WHERE run_id=?),
+					(SELECT count(*) FROM river_job WHERE args->>'operation_id'=?)
+					FROM matching_delivery WHERE run_id=?`, wakeKind, runID.String(), runID, runID.String(), runID).
+					Scan(ctx, &afterDeliveries, &afterConsumed, &afterWakes, &afterPhases, &afterJobs); err != nil {
 					t.Fatal(err)
+				}
+				if tt.race != "" {
+					wantConsumed := beforeConsumed
+					if tt.race == "consumed" {
+						wantConsumed++
+					}
+					if afterDeliveries != beforeDeliveries || afterConsumed != wantConsumed || afterWakes != beforeWakes ||
+						afterPhases != beforePhases || afterJobs != beforeJobs || jobFor(wakeKind, "waiting_provider") != wakeID {
+						t.Fatalf("stale wake left partial dispatch: deliveries=%d/%d consumed=%d/%d wakes=%d/%d phases=%d/%d jobs=%d/%d",
+							beforeDeliveries, afterDeliveries, beforeConsumed, afterConsumed, beforeWakes, afterWakes,
+							beforePhases, afterPhases, beforeJobs, afterJobs)
+					}
+					return
 				}
 				if afterDeliveries != beforeDeliveries+1 || afterConsumed != beforeConsumed+1 || afterWakes != beforeWakes {
 					t.Fatalf("retry changed deliveries/consumptions/wakes %d/%d/%d -> %d/%d/%d",
 						beforeDeliveries, beforeConsumed, beforeWakes, afterDeliveries, afterConsumed, afterWakes)
+				}
+				if err := wakeWorker.Work(deliverydiagnostic.WithExecutionStamp(ctx, stamp), &river.Job[service.MatchingEvaluationOperationArgs]{
+					JobRow: &rivertype.JobRow{ID: wakeID, Attempt: 1},
+					Args:   service.MatchingEvaluationOperationArgs{OperationID: runID},
+				}); err != nil {
+					t.Fatalf("replay wake: %v", err)
+				}
+				var replayDeliveries, replayConsumed, replayJobs, replayPhases int
+				if err := db.NewRaw(`SELECT count(*), count(*) FILTER (WHERE consumed_at IS NOT NULL),
+					(SELECT count(*) FROM river_job WHERE args->>'operation_id'=?),
+					(SELECT count(*) FROM matching_acquisition_phase WHERE run_id=?)
+					FROM matching_delivery WHERE run_id=?`, runID.String(), runID, runID).
+					Scan(ctx, &replayDeliveries, &replayConsumed, &replayJobs, &replayPhases); err != nil {
+					t.Fatal(err)
+				}
+				if replayDeliveries != afterDeliveries || replayConsumed != afterConsumed || replayJobs != afterJobs || replayPhases != afterPhases {
+					t.Fatalf("replayed wake changed deliveries/consumptions/jobs/phases: %d/%d/%d/%d -> %d/%d/%d/%d",
+						afterDeliveries, afterConsumed, afterJobs, afterPhases, replayDeliveries, replayConsumed, replayJobs, replayPhases)
 				}
 				// The inputs are allowed to change between queueing and start.
 				writeCard("at actual worker start", 4)
@@ -521,6 +661,33 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 						}
 					}
 					exec(`UPDATE river_job SET state=?,finalized_at=now() WHERE id=?`, tt.failedState, jobID)
+					if tt.failedState == "cancelled" {
+						// A new provider wake cannot invalidate a terminal
+						// recovery decision that reads no live inputs.
+						hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: jobID, enabled: true}
+						db.AddQueryHook(hook)
+						err := repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, jobID)
+						hook.enabled = false
+						op, readErr := repository.GetOperation(ctx, runID)
+						if err != nil || readErr != nil || op == nil || op.State != "failed" || hook.err != nil || hook.seen != 1 {
+							t.Fatalf("recovery after wake: op=%+v observed=%d writer=%v recovery=%v read=%v", op, hook.seen, hook.err, err, readErr)
+						}
+					}
+					if tt.failedState == "discarded" {
+						hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: jobID, mutation: "recovery cursor", enabled: true}
+						db.AddQueryHook(hook)
+						err := repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, jobID)
+						hook.enabled = false
+						if err != nil || hook.err != nil || hook.seen != 1 {
+							t.Fatalf("recovery cursor intervention: observed=%d writer=%v recovery=%v", hook.seen, hook.err, err)
+						}
+						var untouched bool
+						if err := db.NewRaw(`SELECT op.state='running' AND d.consumed_at IS NULL
+							FROM operation op JOIN matching_delivery d ON d.run_id=op.id AND d.river_job_id=op.river_job_id
+							WHERE op.id=? AND op.river_job_id=?`, runID, jobID).Scan(ctx, &untouched); err != nil || !untouched {
+							t.Fatalf("stale recovery consumed a newer phase: untouched=%t err=%v", untouched, err)
+						}
+					}
 				}
 				for range 2 {
 					if err := repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, jobID); err != nil {
