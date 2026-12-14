@@ -8,9 +8,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 )
 
-// writeTerminalOperationDiagnosticTx must run under the existing operation
-// lock and in the transaction finishing the business failure. A worker
-// using it cannot acknowledge a terminal failure from a superseded execution.
+// writeTerminalOperationDiagnosticTx must run in the transaction finishing
+// the business failure. A superseded worker cannot acknowledge that failure.
 // Direct, non-River callers have no execution identity and do not write a slot.
 func writeTerminalOperationDiagnosticTx(
 	ctx context.Context,
@@ -23,15 +22,10 @@ func writeTerminalOperationDiagnosticTx(
 	if !tracked {
 		return false, nil
 	}
-	if stamp.JobID != jobID {
+	if !stamp.Valid() || stamp.JobID != jobID {
 		return false, fmt.Errorf("terminal operation diagnostic execution does not own the job")
 	}
-	var checked int64
-	err := tx.QueryRowContext(ctx, `SELECT delivery.id FROM operation op JOIN river_job delivery ON `+
-		operationDiagnosticDeliveryMatch+` WHERE op.id=$1 AND op.attempt=$5 AND `+
-		operationDiagnosticRunningStamp+` FOR UPDATE OF delivery NOWAIT`,
-		owner.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, owner.OperationAttempt).Scan(&checked)
-	if err != nil {
+	if _, err := advanceDiagnosticRevision(ctx, tx, owner, stamp, diagnosticTerminal); err != nil {
 		return false, fmt.Errorf("verify terminal operation diagnostic execution: %w", err)
 	}
 	if _, err := saveOperationDiagnostic(ctx, tx, owner, stamp, facts.Safe(), true, true, nil); err != nil {

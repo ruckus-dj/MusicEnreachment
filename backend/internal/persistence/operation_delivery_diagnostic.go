@@ -133,37 +133,20 @@ func (store *OperationDiagnosticStore) recordAttempt(ctx context.Context, owner 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var state string
-	var revision int64
-	clearSlot := facts == (deliverydiagnostic.Facts{}) && !businessFailed
-	err = tx.QueryRowContext(ctx, `UPDATE operation SET delivery_diagnostic_revision=delivery_diagnostic_revision+1
-		WHERE id=$1 AND attempt=$2 AND river_job_id=$3 AND (state='succeeded')=$4
-		AND (NOT $4 OR EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=$1))
-		RETURNING state,delivery_diagnostic_revision`,
-		owner.OperationID, owner.OperationAttempt, stamp.JobID, clearSlot).Scan(&state, &revision)
+	action := diagnosticSave
+	if facts == (deliverydiagnostic.Facts{}) && !businessFailed {
+		action = diagnosticClear
+	}
+	state, err := advanceDiagnosticRevision(ctx, tx, owner, stamp, action)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("advance operation diagnostic revision: %w", err)
-	}
-
-	// A slot change is not a new worker output. Keep only the corresponding
-	// revision on this execution, including when success clears the slot.
-	var jobID int64
-	err = tx.QueryRowContext(ctx, `UPDATE river_job AS delivery
-		SET metadata=jsonb_set(delivery.metadata,'{melotrove_diagnostic_revision}',to_jsonb($5::bigint),true)
-		FROM operation op WHERE op.id=$1 AND `+operationDiagnosticDeliveryMatch+` AND `+operationDiagnosticRunningStamp+`
-		RETURNING delivery.id`, owner.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, revision).Scan(&jobID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("record River diagnostic revision: %w", err)
+		return false, err
 	}
 
 	var changed bool
-	if clearSlot {
+	if action == diagnosticClear {
 		changed, err = clearOperationDiagnostic(ctx, tx, owner.OperationID)
 	} else {
 		changed, err = saveOperationDiagnostic(ctx, tx, owner, stamp, facts, businessFailed, state == "failed", nil)
@@ -175,6 +158,41 @@ func (store *OperationDiagnosticStore) recordAttempt(ctx context.Context, owner 
 		return false, fmt.Errorf("commit operation diagnostic: %w", err)
 	}
 	return changed, nil
+}
+
+type diagnosticAction uint8
+
+const (
+	diagnosticSave diagnosticAction = iota
+	diagnosticClear
+	diagnosticTerminal
+)
+
+// Terminal callers own the state transition in the same transaction. Some
+// write the failure before changing the state, others immediately afterwards.
+// The middleware instead has to check the committed state for save vs clear.
+func advanceDiagnosticRevision(ctx context.Context, tx *sql.Tx, owner OperationDiagnosticOwner, stamp deliverydiagnostic.ExecutionStamp, action diagnosticAction) (string, error) {
+	var state string
+	var revision int64
+	err := tx.QueryRowContext(ctx, `UPDATE operation SET delivery_diagnostic_revision=delivery_diagnostic_revision+1
+		WHERE id=$1 AND attempt=$2 AND river_job_id=$3 AND ($5 OR (state='succeeded')=$4)
+		AND (NOT $4 OR EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=$1))
+		RETURNING state,delivery_diagnostic_revision`,
+		owner.OperationID, owner.OperationAttempt, stamp.JobID, action == diagnosticClear, action == diagnosticTerminal).Scan(&state, &revision)
+	if err != nil {
+		return "", fmt.Errorf("advance operation diagnostic revision: %w", err)
+	}
+	// A slot change is not a new worker output. Keep only the corresponding
+	// revision on this execution, including when success clears the slot.
+	var jobID int64
+	err = tx.QueryRowContext(ctx, `UPDATE river_job AS delivery
+		SET metadata=jsonb_set(delivery.metadata,'{melotrove_diagnostic_revision}',to_jsonb($5::bigint),true)
+		FROM operation op WHERE op.id=$1 AND `+operationDiagnosticDeliveryMatch+` AND `+operationDiagnosticRunningStamp+`
+		RETURNING delivery.id`, owner.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, revision).Scan(&jobID)
+	if err != nil {
+		return "", fmt.Errorf("record River diagnostic revision: %w", err)
+	}
+	return state, nil
 }
 
 // writeProviderFailureDiagnosticsTx fences the failure on River's exact execution
