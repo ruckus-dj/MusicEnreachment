@@ -38,8 +38,7 @@ export function prepareGoCache({
 	cleanCache = clearGoCache,
 } = {}) {
 	const dir = goCacheDir(env, tmpdir);
-	// Only the runner's private cache is ours to trim.
-	if (env.GOCACHE) return { dir, trimmed: false, sizeKiB: null };
+	if (!path.isAbsolute(dir)) throw new Error("GOCACHE must be an absolute path");
 	mkdirSync(dir, { recursive: true });
 	const sizeKiB = measureKiB(dir);
 	if (sizeKiB === null || sizeKiB * 1024 <= budgetBytes) return { dir, trimmed: false, sizeKiB };
@@ -215,6 +214,15 @@ export async function runGoTests({
 		path.join(outputDir, "go-summary.json"),
 		`${JSON.stringify(summary, null, 2)}\n`,
 	);
+	// A single build can exceed the budget, even when starting from an empty cache.
+	// Keep test diagnostics and cancellation authoritative if cleanup also fails.
+	let cleanupError;
+	try {
+		prepareCache({ budgetBytes: cacheBudgetBytes, env: { ...process.env, GOCACHE: gocache } });
+	} catch (error) {
+		cleanupError = error;
+		stderr.write(`Go cache cleanup failed: ${error.message}\n`);
+	}
 	if (spawnError) throw spawnError;
 	if (captureFailure) throw captureFailure;
 	const streamFailure = streamResults.find((result) => result.status === "rejected");
@@ -225,6 +233,8 @@ export async function runGoTests({
 		if (requestedSignal) propagateSignal(requestedSignal);
 		else if (exit.signal) propagateSignal(exit.signal);
 		else setExitCode(exit.code ?? 1);
+	} else if (cleanupError) {
+		throw cleanupError;
 	}
 	return summary;
 }

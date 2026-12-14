@@ -70,10 +70,16 @@ test("go cache above the budget is cleared in place, never copied", async (t) =>
 	assert.deepEqual(cleaned, [result.dir]);
 });
 
-test("the runner never manages an externally supplied Go cache", () => {
-	const dir = path.join(tmpdir(), "explicit");
-	const result = prepareGoCache({ env: { GOCACHE: dir }, measureKiB: assert.fail, cleanCache: assert.fail });
-	assert.deepEqual(result, { dir, trimmed: false, sizeKiB: null });
+test("the same budget applies to an explicit GOCACHE", async (t) => {
+	const dir = await mkdtemp(path.join(tmpdir(), "go-explicit-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const cleaned = [];
+	const result = prepareGoCache({
+		env: { GOCACHE: dir }, measureKiB: () => 13 * 1024 ** 2,
+		cleanCache: (cache) => cleaned.push(cache),
+	});
+	assert.equal(result.trimmed, true);
+	assert.deepEqual(cleaned, [dir]);
 });
 
 test("cache maintenance skips unknown sizes and surfaces failed cleanup", async (t) => {
@@ -128,6 +134,22 @@ async function fixture(t) {
 }
 
 const passEvent = `${JSON.stringify({ Package: "p", Action: "pass", Elapsed: 0.2 })}\n`;
+
+test("a failed test run still checks growth in the exact cache it used", async (t) => {
+	const f = await fixture(t);
+	const fake = fakeProcess({ code: 7 });
+	const checks = [];
+	let code;
+	await runGoTests({
+		root: f.root, cacheBudgetBytes: 1234,
+		prepareCache: (options) => { checks.push(options); return { dir: f.root }; },
+		spawnProcess: () => { process.nextTick(fake.finish); return fake.child; },
+		stdout: f.output, stderr: f.errors, setExitCode: (value) => { code = value; },
+	});
+	assert.equal(code, 7);
+	assert.deepEqual(checks.map((check) => check.budgetBytes), [1234, 1234]);
+	assert.equal(checks[1].env.GOCACHE, f.root);
+});
 
 test("runner finalizes artifacts on success and includes the final JSON line", async (t) => {
 	const f = await fixture(t);
