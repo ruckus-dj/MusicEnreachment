@@ -9,6 +9,7 @@ import (
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 // StartQueueWorkerWakeups restores completion-triggered fetching for queues
@@ -20,6 +21,7 @@ func StartQueueWorkerWakeups(
 	client *river.Client[*sql.Tx],
 	limits *QueueWorkerLimits,
 	logger *slog.Logger,
+	positions *persistence.SetupManagerRepository,
 ) func() {
 	events, unsubscribe := client.Subscribe(
 		river.EventKindJobCompleted, river.EventKindJobFailed, river.EventKindJobCancelled,
@@ -53,6 +55,16 @@ func StartQueueWorkerWakeups(
 					return
 				}
 				logDeliverySettlement(ctx, logger, event)
+				if positions != nil && event.Kind == river.EventKindJobSnoozed && event.Job.Kind == (persistence.AutomaticAlbumPositionArgs{}).Kind() {
+					// Release can commit before River has persisted the snooze.
+					// Recheck after settlement; the marker fences unrelated waits.
+					checkCtx, stop := context.WithTimeout(ctx, time.Second)
+					err := positions.WakePublicationPositionWaitForJob(checkCtx, event.Job.ID)
+					stop()
+					if err != nil && ctx.Err() == nil {
+						logger.WarnContext(ctx, "recheck snoozed publication position", "reason", classifyBackgroundError(err))
+					}
+				}
 				if flag := limits.backlogged[event.Job.Queue]; flag != nil && flag.Load() {
 					pending[event.Job.Queue] = struct{}{}
 					if flush == nil {

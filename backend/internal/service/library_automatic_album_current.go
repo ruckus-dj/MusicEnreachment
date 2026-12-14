@@ -33,6 +33,26 @@ var (
 	ErrAutomaticAlbumCurrentManualLyricsRequired = errors.New("automatic album position requires manual lyrics review")
 )
 
+// AutomaticAlbumPositionBusy identifies the unfinished publication occupying a position.
+type AutomaticAlbumPositionBusy struct {
+	OwnerOperationID uuid.UUID
+}
+
+func (err AutomaticAlbumPositionBusy) Error() string {
+	return ErrAutomaticAlbumCurrentPositionBusy.Error()
+}
+
+func (err AutomaticAlbumPositionBusy) Unwrap() error {
+	return ErrAutomaticAlbumCurrentPositionBusy
+}
+
+func automaticAlbumPositionBusy(ownerOperationID uuid.UUID) error {
+	if ownerOperationID == uuid.Nil {
+		return ErrAutomaticAlbumCurrentPositionBusy
+	}
+	return AutomaticAlbumPositionBusy{OwnerOperationID: ownerOperationID}
+}
+
 func currentAutomaticAlbumSourceChoice(snapshot *persistence.LibraryFirstPublicationContext, format publication.AudioPublicationFormat, album *persistence.PublicationAutoAlbumRequest, positionID uuid.UUID) (FirstPublicationSourceChoice, error) {
 	workIDs := album.PositionWorkIDs(positionID)
 	if len(workIDs) == 0 {

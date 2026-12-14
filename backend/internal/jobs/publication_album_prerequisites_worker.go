@@ -44,7 +44,15 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) || errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) {
+	if errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) {
+		if job.AttemptedAt != nil {
+			// River persists this marker atomically with the snooze. Without a
+			// marker the fallback still runs, but cannot be advanced by a wake.
+			_ = river.MetadataSet(ctx, persistence.PublicationPositionWaitMetadata, job.AttemptedAt.UnixMicro())
+		}
+		return snoozeDelivery(time.Minute, err)
+	}
+	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
 	if errors.Is(err, persistence.ErrPublicationAdmissionConflict) ||

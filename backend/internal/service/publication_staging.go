@@ -42,7 +42,7 @@ var ErrPublicationStagingBusy = errors.New("publication staging capacity is occu
 var ErrPublicationStagingQuotaLocked = errors.New("publication staging quota lock is held")
 
 type publicationStagingStore interface {
-	HasPublicationPreparedCandidate(context.Context, string) (bool, error)
+	PublicationPreparedDirectories(context.Context) (map[string]bool, error)
 }
 
 type publicationStaging struct {
@@ -296,17 +296,20 @@ func (staging *publicationStaging) sweep(ctx context.Context, store publicationS
 	}
 	var count int
 	var reserved int64
+	var ready map[string]bool
 	for _, entry := range entries {
 		if !validPublicationStagingName(entry.Name) {
 			continue
 		}
-		referenced, err := store.HasPublicationPreparedCandidate(ctx, entry.Name)
-		if err != nil {
-			return 0, 0, err
+		if count == 0 {
+			ready, err = store.PublicationPreparedDirectories(ctx)
+			if err != nil {
+				return 0, 0, err
+			}
 		}
 		count++
 		size := int64(publicationStagingReservation)
-		if referenced && entry.Kind == sourcefs.KindDir {
+		if ready[entry.Name] && entry.Kind == sourcefs.KindDir {
 			// Charge the smaller bound only after the writer has handed off.
 			size, err = staging.measureReservedCandidate(ctx, entry.Name)
 			if err != nil {

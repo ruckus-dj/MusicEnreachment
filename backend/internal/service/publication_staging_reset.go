@@ -153,7 +153,7 @@ func sweepRetiredPublicationCandidate(
 	if err != nil {
 		return false, err
 	}
-	if referenced, err := store.HasPublicationPreparedCandidate(ctx, work.name); err != nil || referenced {
+	if ready, err := store.PublicationPreparedDirectories(ctx); err != nil || ready[work.name] {
 		return false, err
 	}
 	mutation, canOpen := work.dir.(sourcefs.OutputMutation)

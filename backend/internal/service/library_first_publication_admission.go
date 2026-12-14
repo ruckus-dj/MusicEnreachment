@@ -126,7 +126,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 		}
 		if snapshot.Library.ActiveAttempt != nil {
-			return uuid.Nil, ErrAutomaticAlbumCurrentPositionBusy
+			return uuid.Nil, automaticAlbumPositionBusy(snapshot.Library.ActiveAttempt.ID)
 		}
 	}
 	// Artwork is prepared before the snapshot used for planning and admission.
@@ -315,7 +315,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 					return nil, persistence.ErrPublicationAdmissionConflict
 				}
 				if authoritative.Context.Library.ActiveAttempt != nil {
-					return nil, ErrAutomaticAlbumCurrentPositionBusy
+					return nil, automaticAlbumPositionBusy(authoritative.Context.Library.ActiveAttempt.ID)
 				}
 			}
 			var transactionReceiptVariantID uuid.UUID

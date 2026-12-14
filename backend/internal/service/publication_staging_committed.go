@@ -56,7 +56,7 @@ func (work *publicationStagingCandidate) sweepSettledPublication(
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	if referenced, err := store.HasPublicationPreparedCandidate(ctx, work.name); err != nil || referenced {
+	if ready, err := store.PublicationPreparedDirectories(ctx); err != nil || ready[work.name] {
 		return err
 	}
 	lease, err := tools.TryExistingPublicationStagingLease(ctx, work.dir, publicationStagingWriterLock)

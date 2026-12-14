@@ -60,6 +60,22 @@
       "en": "Resource is busy",
       "ru": "Ресурс занят"
     },
+    "album_position_busy": {
+      "en": "Another publication is in progress for this track",
+      "ru": "Другая публикация этого трека ещё выполняется"
+    },
+    "publication_staging_quota_locked": {
+      "en": "Another task is updating the publication staging quota",
+      "ru": "Другая задача обновляет квоту временного хранилища публикаций"
+    },
+    "publication_staging_capacity_full": {
+      "en": "Publication staging is full",
+      "ru": "Временное хранилище публикаций заполнено"
+    },
+    "publication_staging_writer_busy": {
+      "en": "Another task is still writing the staged publication",
+      "ru": "Другая задача ещё записывает временные файлы публикации"
+    },
     "dependency_pending": {
       "en": "Required work is not finished",
       "ru": "Нужная задача ещё не завершена"

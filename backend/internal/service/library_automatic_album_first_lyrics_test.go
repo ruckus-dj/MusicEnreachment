@@ -111,6 +111,14 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	client := libraryPublicationsTestRiver{}
 	planning := currentAlbumFirstLyricsSettings{runtime}
 	publications := newLibraryPublications(fixture, planning, client, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
+	owner := uuid.New()
+	snapshot.Library.ActiveAttempt = &persistence.LibraryPublicationOperation{ID: owner}
+	var busy AutomaticAlbumPositionBusy
+	if err := publications.AdmitAutomaticAlbum(ctx, fixture.request); !errors.Is(err, ErrAutomaticAlbumCurrentPositionBusy) ||
+		!errors.As(err, &busy) || busy.OwnerOperationID != owner {
+		t.Fatalf("dispatch busy error = %v, owner = %v, want %v", err, busy.OwnerOperationID, owner)
+	}
+	snapshot.Library.ActiveAttempt = nil
 	dispatch := func() {
 		t.Helper()
 		if err := publications.AdmitAutomaticAlbum(ctx, fixture.request); !errors.Is(err, ErrAutomaticAlbumPrerequisitesPending) {

@@ -5,6 +5,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,9 +17,63 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
+
+func TestPreparationCapacityWakeResumesExactRiverSnooze(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	repository := persistence.NewSetupManagerRepository(db)
+	var calls atomic.Int32
+	executor := publicationPreparationExecutorFunc(func(context.Context, uuid.UUID, int64, int) error {
+		if calls.Add(1) == 1 {
+			return filedecision.WithKind(errors.Join(service.ErrPublicationStagingBusy, river.JobSnooze(5*time.Second)), filedecision.Wait)
+		}
+		return nil
+	})
+	client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, NewPublicationWorker(executor, nil))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	id := uuid.New()
+	inserted, err := client.Insert(ctx, publication.TrackArgs{OperationID: id}, &river.InsertOpts{Queue: publication.PreparationQueue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedWaitingPublicationAsset(t, ctx, db, settings.New(persistence.NewSettingsRepository(db), nil), id, inserted.Job.ID)
+	events, unsubscribe := client.Subscribe(river.EventKindJobSnoozed, river.EventKindJobCompleted, river.EventKindJobFailed)
+	defer unsubscribe()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer stopRiverClient(t, client)
+	for _, kind := range []river.EventKind{river.EventKindJobSnoozed, river.EventKindJobCompleted} {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %v", kind, ctx.Err())
+		case event := <-events:
+			if event.Kind != kind || event.Job.ID != inserted.Job.ID {
+				t.Fatalf("expected %s on original job, got %s on %d", kind, event.Kind, event.Job.ID)
+			}
+			if kind == river.EventKindJobSnoozed {
+				if event.Job.State != rivertype.JobStateScheduled || time.Until(event.Job.ScheduledAt) < 20*time.Second {
+					t.Fatalf("missing capacity fallback: %s %s", event.Job.State, event.Job.ScheduledAt)
+				}
+				repository.WakePublicationStagingWaiter(ctx)
+				repository.WakePublicationStagingWaiter(ctx)
+			} else if event.Job.Attempt != 1 || calls.Load() != 2 {
+				t.Fatalf("attempt=%d executions=%d", event.Job.Attempt, calls.Load())
+			}
+		}
+	}
+}
 
 func TestPublicationWorkerFinalRefusalSettlesThroughTerminalListener(t *testing.T) {
 	t.Parallel()

@@ -232,7 +232,7 @@ func TestRiverWorkerLimitsRefillBeforePolling(t *testing.T) {
 	}
 	defer stopRiverClient(t, client)
 	defer close(release)
-	defer StartQueueWorkerWakeups(ctx, client, limits, slog.Default())()
+	defer StartQueueWorkerWakeups(ctx, client, limits, slog.Default(), nil)()
 	for i := range 3 {
 		select {
 		case <-started:

@@ -52,45 +52,67 @@ func TestPlan18CleanupErrorDoesNotMaskPrimaryFailure(t *testing.T) {
 	}
 }
 
-type busyPositionAdmitter struct{}
+type busyPositionAdmitter struct{ err error }
 
-func (busyPositionAdmitter) AdmitAutomaticAlbumPosition(
+func (admitter busyPositionAdmitter) AdmitAutomaticAlbumPosition(
 	context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution,
 ) error {
-	return service.ErrAutomaticAlbumCurrentPositionBusy
+	return admitter.err
 }
 
-func TestPlan18OccupiedPositionKeepsSnoozeReasonWithoutOperation(t *testing.T) {
+func TestPlan18OccupiedPositionLogsSnoozeReasonAndOwner(t *testing.T) {
 	t.Parallel()
 
 	const position = "26abdb2c-c4a8-426f-83d9-f54b95d10cb0"
+	const owner = "ce68596c-f880-46cf-9ac8-627c703e0e53"
 	args := persistence.AutomaticAlbumPositionArgs{PositionID: uuid.MustParse(position)}
-	var logs bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	started := time.Now()
-	job := &rivertype.JobRow{
-		ID:          42,
-		Kind:        args.Kind(),
-		Attempt:     2,
-		AttemptedAt: &started,
-		ScheduledAt: started,
-		EncodedArgs: []byte(`{"position_id":"` + position + `"}`),
-	}
-	worker := NewAutomaticAlbumPositionWorker(busyPositionAdmitter{}, nil, nil)
-	err := diagnoseDelivery(logger, nil)(t.Context(), job, func(ctx context.Context) error {
-		return worker.Work(ctx, &river.Job[persistence.AutomaticAlbumPositionArgs]{JobRow: job, Args: args})
-	})
-	var snooze *river.JobSnoozeError
-	if !errors.As(err, &snooze) || snooze.Duration <= 0 {
-		t.Fatalf("resource contention must defer delivery, got %v", err)
-	}
-	got := logs.String()
-	if !strings.Contains(got, `"reason":"resource_busy"`) ||
-		!strings.Contains(got, `"impact":"waiting"`) ||
-		!strings.Contains(got, `"retry_condition":"resource_available"`) ||
-		!strings.Contains(got, `"position_id":"`+position+`"`) ||
-		strings.Contains(got, `"operation_id"`) || strings.Contains(got, `"next_retry_at"`) {
-		t.Fatalf("unexpected execution diagnostic: %s", got)
+	for _, tt := range []struct {
+		name      string
+		err       error
+		wantOwner bool
+	}{
+		{"owner unavailable", service.ErrAutomaticAlbumCurrentPositionBusy, false},
+		{"owner known", service.AutomaticAlbumPositionBusy{OwnerOperationID: uuid.MustParse(owner)}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			started := time.Now()
+			job := &rivertype.JobRow{
+				ID:          42,
+				Kind:        args.Kind(),
+				Attempt:     2,
+				AttemptedAt: &started,
+				ScheduledAt: started,
+				EncodedArgs: []byte(`{"position_id":"` + position + `"}`),
+			}
+			worker := NewAutomaticAlbumPositionWorker(busyPositionAdmitter{err: tt.err}, nil, nil)
+			err := diagnoseDelivery(logger, nil)(t.Context(), job, func(ctx context.Context) error {
+				return worker.Work(ctx, &river.Job[persistence.AutomaticAlbumPositionArgs]{JobRow: job, Args: args})
+			})
+			var snooze *river.JobSnoozeError
+			if !errors.As(err, &snooze) || snooze.Duration <= 0 || strings.Contains(err.Error(), owner) {
+				t.Fatalf("resource contention must defer delivery without exposing the owner, got %v", err)
+			}
+			for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
+				if strings.Contains(line, `"stage":"worker_execution"`) {
+					if !strings.Contains(line, `"reason":"album_position_busy"`) ||
+						!strings.Contains(line, `"impact":"waiting"`) ||
+						!strings.Contains(line, `"retry_condition":"resource_available"`) ||
+						!strings.Contains(line, `"position_id":"`+position+`"`) ||
+						strings.Contains(line, `"owner_operation_id":"`+owner+`"`) != tt.wantOwner ||
+						strings.Contains(line, `"operation_id"`) || strings.Contains(line, `"next_retry_at"`) {
+						t.Errorf("unexpected execution diagnostic: %s", line)
+					}
+				} else if strings.Contains(line, owner) {
+					t.Errorf("owner leaked outside execution diagnostic: %s", line)
+				}
+			}
+			if !strings.Contains(logs.String(), `"stage":"worker_execution"`) {
+				t.Fatal("execution diagnostic was not logged")
+			}
+		})
 	}
 }
 

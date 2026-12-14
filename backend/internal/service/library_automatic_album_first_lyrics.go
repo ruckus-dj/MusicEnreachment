@@ -28,7 +28,7 @@ func currentFirstLyricsLookupKey(request persistence.PublicationAutoAlbumRequest
 			return "", nil
 		}
 		if snapshot.Library.ActiveAttempt != nil {
-			return "", ErrAutomaticAlbumCurrentPositionBusy
+			return "", automaticAlbumPositionBusy(snapshot.Library.ActiveAttempt.ID)
 		}
 		runtime, err := settings.ParsePublicationPlanningValues(values)
 		if err != nil {
@@ -174,7 +174,7 @@ func readAutomaticAlbumFirstLyricsLookup(
 		return nil, witness, nil
 	}
 	if snapshot.Library.ActiveAttempt != nil {
-		return nil, witness, ErrAutomaticAlbumCurrentPositionBusy
+		return nil, witness, automaticAlbumPositionBusy(snapshot.Library.ActiveAttempt.ID)
 	}
 	runtime, err := planning.ReadPublicationPlanningSettings(ctx)
 	if err != nil {

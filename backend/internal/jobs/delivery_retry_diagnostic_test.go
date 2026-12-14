@@ -68,6 +68,36 @@ func TestDeliveryWaitRequiresConfirmedDeferral(t *testing.T) {
 	}
 }
 
+func TestPublicationContentionSnoozeReasons(t *testing.T) {
+	t.Parallel()
+
+	const delay = 3 * time.Second
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"position", snoozeDelivery(delay, service.ErrAutomaticAlbumCurrentPositionBusy), "album_position_busy"},
+		{"quota lock", errors.Join(service.ErrPublicationStagingQuotaLocked, service.ErrPublicationStagingBusy, river.JobSnooze(delay)), "publication_staging_quota_locked"},
+		{"staging full", errors.Join(service.ErrPublicationStagingBusy, river.JobSnooze(delay)), "publication_staging_capacity_full"},
+		{"writer lease", errors.Join(service.ErrPublicationStagingWriterBusy, service.ErrPublicationStagingBusy, river.JobSnooze(delay)), "publication_staging_writer_busy"},
+		{"unrelated busy", snoozeDelivery(delay, persistence.ErrPreparedPublicationInstallPending), "resource_busy"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			facts, err := safeDeliveryError(t.Context(), tt.err)
+			if facts.Reason != tt.want || facts.Impact != deliverydiagnostic.ImpactWaiting ||
+				facts.RetryCondition != deliverydiagnostic.RetryResourceAvailable || facts.NextStep != deliverydiagnostic.NextWait {
+				t.Errorf("unexpected diagnostic: %+v", facts)
+			}
+			var snooze *river.JobSnoozeError
+			if !errors.As(err, &snooze) || snooze.Duration != delay {
+				t.Errorf("snooze duration changed: %v", err)
+			}
+		})
+	}
+}
+
 func TestSnoozeDoesNotReclassifyUnknownPrimaryFromCleanup(t *testing.T) {
 	t.Parallel()
 

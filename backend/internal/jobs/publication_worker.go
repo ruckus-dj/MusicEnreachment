@@ -105,6 +105,15 @@ func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[public
 			return fmt.Errorf("execute publication delivery: %w", err)
 		}
 		if hasSnooze {
+			if job.Queue == publication.PreparationQueue && job.AttemptedAt != nil &&
+				errors.Is(err, service.ErrPublicationStagingBusy) && !errors.Is(err, service.ErrPublicationStagingQuotaLocked) &&
+				!errors.Is(err, service.ErrPublicationStagingWriterBusy) && !hasCancel && kind == filedecision.Wait {
+				// River commits this marker together with the snooze. An old
+				// marker must not accelerate a later unrelated retry.
+				if river.MetadataSet(ctx, "staging_capacity_us", job.AttemptedAt.UnixMicro()) == nil {
+					return filedecision.WithKind(snoozeDelivery(30*time.Second, err), kind)
+				}
+			}
 			if kind != 0 {
 				return err
 			}

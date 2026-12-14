@@ -786,15 +786,17 @@ func Run(ctx context.Context, config Config) error {
 		jobs.RunPublicationReconciliationListener(
 			handoffContext, riverListenerPool.Config().ConnConfig,
 			func(ctx context.Context, epoch, position uuid.UUID) error {
-				return parkDuringToolInstallation(libraryPublications.ApplyPendingPublicationChanges(ctx, epoch, position))
+				return errors.Join(setupManagerRepository.WakePublicationPositionWaits(ctx, epoch, position),
+					parkDuringToolInstallation(libraryPublications.ApplyPendingPublicationChanges(ctx, epoch, position)))
 			},
 			func(ctx context.Context) error {
-				return parkDuringToolInstallation(libraryPublications.DrainPendingPublicationChanges(ctx))
+				return errors.Join(setupManagerRepository.CatchUpPublicationPositionWaits(ctx),
+					parkDuringToolInstallation(libraryPublications.DrainPendingPublicationChanges(ctx)))
 			},
 			logger,
 		)
 	}()
-	defer jobs.StartQueueWorkerWakeups(ctx, riverClient, queueLimits, logger)()
+	defer jobs.StartQueueWorkerWakeups(ctx, riverClient, queueLimits, logger, setupManagerRepository)()
 	if err := riverClient.Start(ctx); err != nil {
 		return fmt.Errorf("start River: %w", err)
 	}

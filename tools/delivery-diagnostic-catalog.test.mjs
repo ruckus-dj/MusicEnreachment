@@ -26,13 +26,27 @@ test("the generator rejects a reason that is not safe as a SQL literal", () => {
   }), /safe codes/);
 });
 
-test("current operations and both detached delivery schemas match the canonical catalog", () => {
+test("delivery reasons in OpenAPI and client schemas match the canonical catalog", () => {
   const expectedReasons = Object.keys(catalog.reasons).sort();
+  for (const [name, field, suffix] of [
+    ["DeliveryFailureCause", "reason", "Reason"],
+    ...[
+      "OperationResponse",
+      "OperationsPipelineScheduledRetry",
+      "OperationsPipelineDeliveryFailure",
+      "OperationsPipelineStageRetry",
+      "ProviderFailureDiagnostic",
+    ].map((name) => [name, "delivery_reason", "DeliveryReason"]),
+  ]) {
+    assert.deepEqual([...schemas[name].properties[field].enum].sort(), expectedReasons, `${name} OpenAPI reasons`);
+    assert.deepEqual(Object.values(client[`${name}${suffix}`]).sort(), expectedReasons, `${name} client reasons`);
+  }
+});
+
+test("current operations and both detached delivery schemas validate diagnostic detail", () => {
   const { wireKey, minimum, maximum } = catalog.parameters.httpStatus;
   for (const name of ["OperationResponse", "OperationsPipelineScheduledRetry", "OperationsPipelineDeliveryFailure"]) {
     const { properties: fields, required } = schemas[name];
-    assert.deepEqual([...fields.delivery_reason.enum].sort(), expectedReasons, `${name} OpenAPI reasons`);
-    assert.deepEqual(Object.values(client[`${name}DeliveryReason`]).sort(), expectedReasons, `${name} client reasons`);
     assert.equal(required.includes("delivery_reason"), name !== "OperationResponse");
     assert.equal(required.includes(wireKey), false);
     assert.equal(required.includes("delivery_diagnostic"), false);

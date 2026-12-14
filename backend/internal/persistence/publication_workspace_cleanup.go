@@ -78,6 +78,7 @@ func (repository *SetupManagerRepository) WithPublicationWorkspaceCleanup(
 		return false, errors.New("publication workspace cleanup requires an exact registration and callback")
 	}
 	invoked := false
+	var released bool
 	err := repository.WithOutputAdmissionSession(ctx, func(session *OutputAdmissionSession) (resultErr error) {
 		key := publicationWorkspaceCleanupLockKey(workspace.ID)
 		var locked bool
@@ -110,8 +111,13 @@ func (repository *SetupManagerRepository) WithPublicationWorkspaceCleanup(
 		}
 		journal.phase = row.Phase
 		invoked = true
-		return callback(ctx, row, &journal)
+		err = callback(ctx, row, &journal)
+		released = journal.retired && row.Kind == PublicationWorkspacePrepared && row.Bootstrap.DirectoryCreated
+		return err
 	})
+	if released {
+		repository.WakePublicationStagingWaiter(ctx)
+	}
 	return invoked, err
 }
 
@@ -123,6 +129,7 @@ func publicationWorkspaceCleanupLockKey(id uuid.UUID) int64 {
 }
 
 type publicationWorkspaceCleanupJournal struct {
+	retired   bool
 	session   *OutputAdmissionSession
 	workspace PublicationWorkspace
 	phase     PublicationWorkspaceCleanupPhase
@@ -223,7 +230,11 @@ func (j *publicationWorkspaceCleanupJournal) Retire(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("retire publication workspace cleanup: %w", err)
 	}
-	return publicationWorkspaceRequireChange(result, "retire publication workspace cleanup")
+	if err := publicationWorkspaceRequireChange(result, "retire publication workspace cleanup"); err != nil {
+		return err
+	}
+	j.retired = true
+	return nil
 }
 
 func publicationWorkspaceRequireChange(result sql.Result, action string) error {

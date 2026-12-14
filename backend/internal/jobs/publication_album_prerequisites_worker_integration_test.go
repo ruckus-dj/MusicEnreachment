@@ -12,6 +12,7 @@ import (
 	"image"
 	"image/png"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -31,6 +32,76 @@ type automaticAlbumPositionAdmitFunc func(context.Context, persistence.Automatic
 
 func (f automaticAlbumPositionAdmitFunc) AdmitAutomaticAlbumPosition(ctx context.Context, args persistence.AutomaticAlbumPositionArgs, execution persistence.AutomaticAlbumJobExecution) error {
 	return f(ctx, args, execution)
+}
+
+func TestAutomaticAlbumPositionWaitCommittedSnoozePostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	repo := persistence.NewSetupManagerRepository(db)
+	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		busy := automaticAlbumPositionAdmitFunc(func(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution) error {
+			return service.ErrAutomaticAlbumCurrentPositionBusy
+		})
+		river.AddWorker(workers, NewAutomaticAlbumPositionWorker(busy, repo, nil))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	applyID, position := uuid.New(), uuid.New()
+	_, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, applyID, uuid.NewString())
+	args := persistence.AutomaticAlbumPositionArgs{ApplyOperationID: applyID, Delivery: delivery, PositionID: position}
+	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+		VALUES (?,'matching_evaluation_v1','succeeded','succeeded','{}',now())`, applyID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE publication_automatic_album SET
+		output_epoch=(SELECT output_epoch FROM publication_namespace_state WHERE singleton),
+		scope=jsonb_build_array(jsonb_build_object('position_id',?::text)) WHERE apply_operation_id=?`,
+		position, applyID); err != nil {
+		t.Fatal(err)
+	}
+	insert, err := client.Insert(ctx, args, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO publication_automatic_album_position
+		(apply_operation_id,album_delivery,position_id,position_job_id) VALUES (?,?,?,?)`,
+		applyID, delivery, position, insert.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	events, unsubscribe := client.Subscribe(river.EventKindJobSnoozed, river.EventKindJobFailed)
+	defer unsubscribe()
+	func() {
+		if err := client.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer stopRiverClient(t, client)
+		select {
+		case event := <-events:
+			if event.Kind != river.EventKindJobSnoozed || event.Job.ID != insert.Job.ID ||
+				event.Job.State != rivertype.JobStateScheduled || event.Job.Attempt != 0 ||
+				time.Until(event.Job.ScheduledAt) < 45*time.Second {
+				t.Fatalf("unexpected position wait event: %+v", event)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}()
+
+	// No owner remains by the time the snooze commits. The event handler must
+	// advance the job before the fallback, not create a replacement.
+	if err := repo.WakePublicationPositionWaitForJob(ctx, insert.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	var due, cleared bool
+	if err := db.NewRaw(`SELECT scheduled_at<=now(),NOT jsonb_exists(metadata,?)
+		FROM river_job WHERE id=?`, persistence.PublicationPositionWaitMetadata, insert.Job.ID).Scan(ctx, &due, &cleared); err != nil || !due || !cleared {
+		t.Fatalf("position wait not accelerated: due=%t cleared=%t err=%v", due, cleared, err)
+	}
 }
 
 func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {

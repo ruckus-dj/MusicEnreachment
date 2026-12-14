@@ -112,7 +112,7 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 			continue
 		}
 		if snapshot.Library.ActiveAttempt != nil {
-			return ErrAutomaticAlbumCurrentPositionBusy
+			return automaticAlbumPositionBusy(snapshot.Library.ActiveAttempt.ID)
 		}
 		choice, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), &request, position.PositionID)
 		if err != nil {

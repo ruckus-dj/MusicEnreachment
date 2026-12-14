@@ -33,9 +33,9 @@ func (store *preparedRecoveryStore) PendingPreparedPublicationInstall(context.Co
 	return store.pending, store.pendingErr
 }
 
-func (store *preparedRecoveryStore) HasPublicationPreparedCandidate(context.Context, string) (bool, error) {
+func (store *preparedRecoveryStore) PublicationPreparedDirectories(context.Context) (map[string]bool, error) {
 	store.cleanupChecks++
-	return false, store.cleanupErr
+	return nil, store.cleanupErr
 }
 
 func (store *preparedRecoveryStore) InstallPreparedPublicationCandidate(

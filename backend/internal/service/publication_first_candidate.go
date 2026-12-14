@@ -21,6 +21,9 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+// ErrPublicationStagingWriterBusy means another delivery still holds the staging writer lease.
+var ErrPublicationStagingWriterBusy = errors.New("publication staging writer lease is held")
+
 type publicationCandidateStore interface {
 	publicationStagingStore
 	CheckFirstPublicationCandidateCurrent(context.Context, persistence.PublicationDeliveryGuard) (bool, error)
@@ -136,6 +139,13 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 			return
 		}
 		resultErr = errors.Join(resultErr, work.lease.Close())
+		if resultErr == nil {
+			// A referenced file is charged at the smaller bound only after
+			// .writer has been released.
+			if waker, ok := store.(interface{ WakePublicationStagingWaiter(context.Context) }); ok {
+				waker.WakePublicationStagingWaiter(ctx)
+			}
+		}
 	}()
 	withLease := func(run func(context.Context) (PublicationSimplePreparationResult, error)) (PublicationSimplePreparationResult, error) {
 		var prepared PublicationSimplePreparationResult
@@ -751,7 +761,7 @@ func openPreparedInstall(ctx context.Context, root sourcefs.OutputDirectory, out
 		return nil, err
 	}
 	if work.installLease == nil {
-		return nil, filedecision.WithKind(errors.Join(ErrPublicationStagingBusy, river.JobSnooze(time.Second)), filedecision.Wait)
+		return nil, filedecision.WithKind(errors.Join(ErrPublicationStagingWriterBusy, ErrPublicationStagingBusy, river.JobSnooze(time.Second)), filedecision.Wait)
 	}
 	if err := work.verify(ctx); err != nil {
 		return nil, err

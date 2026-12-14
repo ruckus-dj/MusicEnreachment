@@ -74,7 +74,7 @@ func TestMusicBrainzRestoredLimitAndLiveTransitions(t *testing.T) {
 	}
 	defer stopRiverClient(t, client)
 	defer close(release)
-	defer StartQueueWorkerWakeups(ctx, client, limits, slog.Default())()
+	defer StartQueueWorkerWakeups(ctx, client, limits, slog.Default(), nil)()
 	waitStarts := func(n int) {
 		t.Helper()
 		for range n {

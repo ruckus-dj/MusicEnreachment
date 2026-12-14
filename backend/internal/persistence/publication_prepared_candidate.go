@@ -168,24 +168,19 @@ func canonicalPublicationJSONOrNull(raw json.RawMessage) (json.RawMessage, bool)
 	return canonicalPublicationJSON(raw)
 }
 
-// HasPublicationPreparedCandidate answers whether any live attempt owns the
-// exact staging directory. The filesystem orphan sweep uses a JSON key lookup
-// so a stale on-disk directory is never removed while a delivery may still
-// write to it.
-func (repository *SetupManagerRepository) HasPublicationPreparedCandidate(ctx context.Context, directoryName string) (bool, error) {
-	if repository == nil || repository.db == nil {
-		return false, errors.New("has publication prepared candidate: repository is unavailable")
+// PublicationPreparedDirectories reads the live receipts once per quota check,
+// not once per directory while holding the filesystem lease.
+func (repository *SetupManagerRepository) PublicationPreparedDirectories(ctx context.Context) (map[string]bool, error) {
+	var names []string
+	if err := repository.db.NewRaw(`SELECT prepared_candidate->>'directory_name'
+		FROM track_publication_attempt WHERE prepared_candidate IS NOT NULL`).Scan(ctx, &names); err != nil {
+		return nil, fmt.Errorf("read prepared publication directories: %w", err)
 	}
-	if directoryName == "" {
-		return false, errors.New("has publication prepared candidate: directory name is required")
+	ready := make(map[string]bool, len(names))
+	for _, name := range names {
+		ready[name] = true
 	}
-	var exists bool
-	if err := repository.db.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM track_publication_attempt WHERE prepared_candidate->>'directory_name' = ?
-	)`, directoryName).Scan(ctx, &exists); err != nil {
-		return false, fmt.Errorf("has publication prepared candidate: %w", err)
-	}
-	return exists, nil
+	return ready, nil
 }
 
 // ErrPreparedHandoffNotCommitted is added only when the handoff write

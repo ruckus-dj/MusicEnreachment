@@ -18,6 +18,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/uptrace/bun/driver/pgdriver"
 )
 
@@ -204,7 +205,25 @@ func logDeliveryExecution(ctx context.Context, logger *slog.Logger, attrs []slog
 		slog.String("stage", "worker_execution"),
 		slog.String("reason", facts.Reason),
 		slog.Int64("duration_ms", time.Since(start).Milliseconds()))
+	if facts.Reason == "album_position_busy" {
+		if owner := deliveryPositionOwnerOperationID(err); owner != uuid.Nil {
+			attrs = append(attrs, slog.String("owner_operation_id", owner.String()))
+		}
+	}
 	logger.LogAttrs(ctx, level, "background delivery", appendDiagnosticAttrs(attrs, facts)...)
+}
+
+func deliveryPositionOwnerOperationID(err error) uuid.UUID {
+	primary, _ := deliverydiagnostic.SplitCleanup(err)
+	var snoozed deliverySnooze
+	if errors.As(primary, &snoozed) {
+		return deliveryPositionOwnerOperationID(snoozed.reason)
+	}
+	var busy service.AutomaticAlbumPositionBusy
+	if errors.As(primary, &busy) {
+		return busy.OwnerOperationID
+	}
+	return uuid.Nil
 }
 
 func appendDiagnosticAttrs(attrs []slog.Attr, facts deliverydiagnostic.Facts) []slog.Attr {
@@ -265,7 +284,8 @@ func safeDeliveryError(ctx context.Context, err error) (deliverydiagnostic.Facts
 	if errors.As(err, &snooze) {
 		facts.Impact = deliverydiagnostic.ImpactDeferred
 		switch facts.Reason {
-		case "resource_busy":
+		case "resource_busy", "album_position_busy", "publication_staging_quota_locked",
+			"publication_staging_capacity_full", "publication_staging_writer_busy":
 			facts.Impact, facts.RetryCondition = deliverydiagnostic.ImpactWaiting, deliverydiagnostic.RetryResourceAvailable
 		case "dependency_pending":
 			facts.Impact, facts.RetryCondition = deliverydiagnostic.ImpactWaiting, deliverydiagnostic.RetryDependencyReady

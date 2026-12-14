@@ -68,6 +68,9 @@ func TestApplyRequiresAnExplicitSourceRootProcessingMode(t *testing.T) {
 }
 
 func TestApplyRejectsUnknownAppliedMigrationWithoutTouchingSchema(t *testing.T) {
+	db := testpostgres.Open(t)
+	ctx := context.Background()
+	collection := loadMigrations(t)
 	for _, applied := range []struct {
 		name   string
 		reason string
@@ -87,12 +90,7 @@ func TestApplyRejectsUnknownAppliedMigrationWithoutTouchingSchema(t *testing.T) 
 		{name: "20990101000000", reason: "unknown newer migration name"},
 	} {
 		t.Run(applied.name, func(t *testing.T) {
-			t.Parallel()
-			db := testpostgres.Open(t)
 			testpostgres.Reset(t, db)
-			ctx := context.Background()
-
-			collection := loadMigrations(t)
 			migrator := migrate.NewMigrator(db, collection, migrate.WithMarkAppliedOnSuccess(true))
 			if err := migrator.Init(ctx); err != nil {
 				t.Fatalf("initialize migration history: %v", err)

@@ -120,15 +120,22 @@ func deliveryDomainReason(err error) string {
 		return "database_contention"
 	case errors.Is(err, persistence.ErrCoverArtOriginalRequestNotDue):
 		return "provider_cooldown"
+	case errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy):
+		return "album_position_busy"
+	// Quota and writer lock contention also wrap ErrPublicationStagingBusy.
+	case errors.Is(err, service.ErrPublicationStagingQuotaLocked):
+		return "publication_staging_quota_locked"
+	case errors.Is(err, service.ErrPublicationStagingWriterBusy):
+		return "publication_staging_writer_busy"
+	case errors.Is(err, service.ErrPublicationStagingBusy):
+		return "publication_staging_capacity_full"
 	case errors.Is(err, errDeliveryResourceBusy),
 		errors.Is(err, persistence.ErrCoverArtOriginalRequestBusy),
 		errors.Is(err, persistence.ErrPreparedPublicationInstallPending),
 		errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending),
-		errors.Is(err, service.ErrPublicationStagingBusy),
 		errors.Is(err, persistence.ErrToolInstallationActive),
 		errors.Is(err, persistence.ErrToolsRootMoveActive),
-		errors.Is(err, persistence.ErrArtistDiscographyBusy),
-		errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy):
+		errors.Is(err, persistence.ErrArtistDiscographyBusy):
 		return "resource_busy"
 	case errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh),
 		errors.Is(err, service.ErrMatchingGroupingDirty),

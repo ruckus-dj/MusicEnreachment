@@ -78,8 +78,8 @@ func (quota *failingPublicationQuotaClose) Close() error {
 
 type publicationStagingReceipts map[string]bool
 
-func (receipts publicationStagingReceipts) HasPublicationPreparedCandidate(_ context.Context, name string) (bool, error) {
-	return receipts[name], nil
+func (receipts publicationStagingReceipts) PublicationPreparedDirectories(context.Context) (map[string]bool, error) {
+	return receipts, nil
 }
 
 func TestPublicationStagingPreservesWritersAndReceipts(t *testing.T) {
