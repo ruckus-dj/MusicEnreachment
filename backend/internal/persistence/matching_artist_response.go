@@ -380,27 +380,59 @@ func captureMandatoryArtistSearch(ctx context.Context, tx bun.Tx, scope *mandato
 	if err != nil {
 		return err
 	}
+	const activeEdge = ` WHERE parent_run_id=? AND request_id=? AND cache_key=? AND terminal_outcome IS NULL`
 	if saved != nil {
 		if !matchingJSONEqual(saved.Payload, payload) || !equalOptionalString(saved.Revision, revision) {
 			return errors.New("mandatory artist search response conflicts with saved receipt")
 		}
-		return nil
+	} else {
+		raw, err := json.Marshal(MatchingArtistResponse{
+			SearchDelivery: &matchingArtistSearchDelivery{OperationID: child.ID, Attempt: child.Attempt},
+			Kind:           child.Kind, CacheKey: *child.ProviderCacheKey,
+			Payload: payload, Revision: revision,
+		})
+		if err != nil {
+			return err
+		}
+		// An older attempt's receipt is replaceable only if it is still
+		// exactly the one we observed before projecting this response.
+		result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb`+activeEdge+`
+			AND accepted_artist_response IS NOT DISTINCT FROM ?::jsonb`,
+			string(raw), scope.RunID, child.ID, *child.ProviderCacheKey, scope.Receipt).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("capture mandatory artist search receipt: %w", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count captured mandatory artist search receipts: %w", err)
+		}
+		if count == 1 {
+			return nil
+		}
+		if count != 0 {
+			return fmt.Errorf("captured %d mandatory artist search receipts for one dependency", count)
+		}
 	}
-	raw, err := json.Marshal(MatchingArtistResponse{
-		SearchDelivery: &matchingArtistSearchDelivery{OperationID: child.ID, Attempt: child.Attempt},
-		Kind:           child.Kind, CacheKey: *child.ProviderCacheKey,
-		Payload: payload, Revision: revision,
-	})
+
+	// A compatible winner already committed the response. No write from
+	// this attempt may survive, including the provisional graph and result.
+	current := *scope
+	err = tx.NewRaw(`SELECT accepted_artist_response::text FROM matching_provider_dependency`+activeEdge,
+		scope.RunID, child.ID, *child.ProviderCacheKey).Scan(ctx, &current.Receipt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrMandatoryArtistSearchStale
+	}
+	if err != nil {
+		return fmt.Errorf("read winning mandatory artist search receipt: %w", err)
+	}
+	winner, err := acceptedMandatoryArtistSearch(&current)
 	if err != nil {
 		return err
 	}
-	result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
-		WHERE parent_run_id=? AND request_id=? AND terminal_outcome IS NULL`,
-		string(raw), scope.RunID, child.ID).Exec(ctx)
-	if err != nil {
-		return err
+	if winner == nil || !matchingJSONEqual(winner.Payload, payload) || !equalOptionalString(winner.Revision, revision) {
+		return errors.New("mandatory artist search response conflicts with saved receipt")
 	}
-	return requireRowsAffected(result, 1, "capture mandatory artist search receipt")
+	return errArtistReceiptAlreadyCaptured
 }
 
 // settleAcceptedMandatoryArtistSearch requires a locked current scope. The

@@ -342,11 +342,15 @@ func (scope *mandatoryArtistSearchScope) parentActive() bool {
 // lockMandatoryArtistSearchScope retains the child lock for callers that don't
 // CAS against the observation. Call it before taking other row locks.
 func lockMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (*mandatoryArtistSearchScope, error) {
-	return readMandatoryArtistSearchScope(ctx, tx, operationID, true)
+	return readMandatoryArtistSearchScope(ctx, tx, operationID, true, true)
 }
 
 func observeMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (*mandatoryArtistSearchScope, error) {
-	return readMandatoryArtistSearchScope(ctx, tx, operationID, false)
+	return readMandatoryArtistSearchScope(ctx, tx, operationID, false, true)
+}
+
+func observeMandatoryArtistSearchCapture(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (*mandatoryArtistSearchScope, error) {
+	return readMandatoryArtistSearchScope(ctx, tx, operationID, false, false)
 }
 
 func readMandatoryArtistSearchChild(ctx context.Context, tx bun.Tx, operationID uuid.UUID, lockChild bool) (*Operation, error) {
@@ -365,10 +369,11 @@ func readMandatoryArtistSearchChild(ctx context.Context, tx bun.Tx, operationID 
 
 // Acquire output admission, source/target groups and generations, provider
 // configuration, operations, run and edge in that order. CAS callers skip the
-// child row lock here, but retain the outer locks until their write completes.
+// child row lock here; discovery capture also skips the edge lock. The outer
+// locks remain held until the transaction completes.
 // nil, nil means unrelated; a marked child never falls through as unrelated.
 // The caller checks its own delivery identity and expected child/edge state.
-func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID uuid.UUID, lockChild bool) (*mandatoryArtistSearchScope, error) {
+func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID uuid.UUID, lockChild, lockDependency bool) (*mandatoryArtistSearchScope, error) {
 	var mandatory bool
 	if err := tx.NewRaw(`SELECT mandatory_artist_search FROM operation WHERE id=?`, operationID).Scan(ctx, &mandatory); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMandatoryArtistSearchStale
@@ -489,12 +494,16 @@ func readMandatoryArtistSearchScope(ctx context.Context, tx bun.Tx, operationID 
 	if !current {
 		return nil, ErrMandatoryArtistSearchStale
 	}
-	if err := tx.NewRaw(`SELECT terminal_outcome, accepted_artist_response::text FROM matching_provider_dependency
-		WHERE parent_run_id=? AND request_id=? AND cache_key=? FOR UPDATE`,
+	query := `SELECT terminal_outcome, accepted_artist_response::text FROM matching_provider_dependency
+		WHERE parent_run_id=? AND request_id=? AND cache_key=?`
+	if lockDependency {
+		query += ` FOR UPDATE`
+	}
+	if err := tx.NewRaw(query,
 		scope.RunID, child.ID, *child.ProviderCacheKey).Scan(ctx, &scope.Outcome, &scope.Receipt); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMandatoryArtistSearchStale
 	} else if err != nil {
-		return nil, fmt.Errorf("lock mandatory artist search dependency: %w", err)
+		return nil, fmt.Errorf("read mandatory artist search dependency: %w", err)
 	}
 	if err := scope.readClock(ctx, tx); err != nil {
 		return nil, err

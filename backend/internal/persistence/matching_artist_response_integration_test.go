@@ -182,6 +182,159 @@ func acceptedMandatorySearchFixture(run pendingAutomaticArtistDelivery, payload 
 	}
 }
 
+func TestMandatoryDiscoveryConcurrentChildReplacementPostgreSQL(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
+			t.Parallel()
+			run := prepareMandatoryArtistSearchBudget(t)
+			if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(run.ctx, run.fence); err != nil {
+				t.Fatal(err)
+			}
+			response := acceptedMandatorySearchFixture(run, json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`))
+			hook := &mandatoryBudgetWriteHook{db: run.db, fence: run.fence, rollback: rollback, match: "UPDATE OPERATION SET PROVIDER_RESULT_REVISION"}
+			err := persistence.NewProviderCacheRepository(run.db.WithQueryHook(hook)).ApplySuccessfulDiscovery(run.ctx, response)
+			if hook.hits != 1 || hook.err != nil || (err == nil) != rollback {
+				t.Fatalf("hits=%d writer=%v capture=%v", hook.hits, hook.err, err)
+			}
+			var result, receipt bool
+			if err := run.db.NewRaw(`SELECT o.provider_result_revision>0,d.accepted_artist_response IS NOT NULL
+				FROM operation o JOIN matching_provider_dependency d ON o.id=d.request_id
+				WHERE o.id=? AND d.parent_run_id=?`, run.operation.ID, run.admission.OriginalRunID).Scan(run.ctx, &result, &receipt); err != nil || result != rollback || receipt != rollback {
+				t.Fatalf("result=%t receipt=%t err=%v", result, receipt, err)
+			}
+		})
+	}
+}
+
+func TestMandatoryDiscoveryConcurrentReceiptWinnerPostgreSQL(t *testing.T) {
+	for _, scenario := range []string{"terminal commit", "terminal rollback", "incompatible receipt", "compatible receipt"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			run := prepareMandatoryArtistSearchBudget(t)
+			ctx, db := run.ctx, run.db
+			if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, run.fence); err != nil {
+				t.Fatal(err)
+			}
+			payload := json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
+			winnerPayload := payload
+			if scenario == "incompatible receipt" {
+				winnerPayload = json.RawMessage(`{"count":1,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
+			}
+			raw, err := json.Marshal(map[string]any{
+				"kind": run.operation.Kind, "cache_key": run.operation.ProviderCacheKey, "payload": winnerPayload,
+				"search_delivery": map[string]any{"operation_id": run.operation.ID, "attempt": run.fence.Attempt},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := uuid.NewString()
+			response := acceptedMandatorySearchFixture(run, payload)
+			response.Graph = persistence.ProviderGraph{
+				Artists: []persistence.ProviderArtist{{ID: uuid.New(), ProviderKey: key}},
+				Entities: []persistence.ProviderSourceEntity{{Kind: "artist", ProviderKey: key, Name: "Discovery",
+					Authority: 1, Fields: json.RawMessage(`{"name":"Discovery"}`)}},
+			}
+			var operationVersion string
+			if err := db.NewRaw(`SELECT ctid::text FROM operation WHERE id=?`, run.operation.ID).Scan(ctx, &operationVersion); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			var blocker int
+			if err := tx.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &blocker); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(scenario, "terminal") {
+				_, err = tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome='failed',settled_at=now() WHERE request_id=?`, run.operation.ID).Exec(ctx)
+			} else {
+				_, err = tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb WHERE request_id=?`, string(raw), run.operation.ID).Exec(ctx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var winnerCTID string
+			if err := tx.NewRaw(`SELECT ctid::text FROM matching_provider_dependency WHERE request_id=?`, run.operation.ID).Scan(ctx, &winnerCTID); err != nil {
+				t.Fatal(err)
+			}
+			raceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- run.cache.ApplySuccessfulDiscovery(raceCtx, response) }()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				var blocked bool
+				if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))
+					AND query LIKE '%UPDATE matching_provider_dependency SET accepted_artist_response%')`, blocker).Scan(ctx, &blocked); err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("discovery returned before dependency update: %v", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					var query string
+					_ = db.NewRaw(`SELECT COALESCE((SELECT query FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)) LIMIT 1),'')`, blocker).Scan(ctx, &query)
+					t.Fatalf("discovery did not wait at dependency update; blocked query: %s", query)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if scenario == "terminal rollback" {
+				err = tx.Rollback()
+			} else {
+				err = tx.Commit()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+			stale := scenario == "terminal commit" || scenario == "incompatible receipt"
+			if (err != nil) != stale {
+				t.Errorf("discovery error=%v, want stale=%t", err, stale)
+			}
+			var graphExists, operationChanged bool
+			if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=?),
+				(SELECT ctid::text<>? FROM operation WHERE id=?)`,
+				*run.operation.ProviderSourceID, key, operationVersion, run.operation.ID).Scan(ctx, &graphExists, &operationChanged); err != nil {
+				t.Fatal(err)
+			}
+			wantWrite := scenario == "terminal rollback"
+			if graphExists != wantWrite || operationChanged != wantWrite {
+				t.Errorf("wantWrite=%t graphExists=%t operationChanged=%t", wantWrite, graphExists, operationChanged)
+			}
+			var state struct {
+				Terminal *string `bun:"terminal_outcome"`
+				Receipt  []byte  `bun:"accepted_artist_response"`
+				CTID     string  `bun:"tuple_id"`
+			}
+			if err := db.NewRaw(`SELECT terminal_outcome,accepted_artist_response,ctid::text AS tuple_id
+				FROM matching_provider_dependency WHERE request_id=?`, run.operation.ID).Scan(ctx, &state); err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "terminal commit":
+				if state.Terminal == nil || *state.Terminal != "failed" || len(state.Receipt) != 0 || state.CTID != winnerCTID {
+					t.Errorf("terminal winner overwritten: %+v", state)
+				}
+			case "terminal rollback":
+				if state.Terminal != nil || len(state.Receipt) == 0 {
+					t.Errorf("rollback prevented capture: %+v", state)
+				}
+			default:
+				if state.Terminal != nil || !sameJSON(state.Receipt, raw) || state.CTID != winnerCTID {
+					t.Errorf("receipt winner rewritten: %+v", state)
+				}
+			}
+		})
+	}
+}
+
 func TestMatchingDiscographyRedeliveryReplaysCapturedReceiptPostgreSQL(t *testing.T) {
 	run := prepareAutomaticArtistDeliveryWithSetup(t, json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`), false,
 		func(ctx context.Context, db *bun.DB, fixture *incomingMatchFixture) {

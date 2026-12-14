@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -73,9 +74,17 @@ func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx co
 
 func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.Context, response ProviderSuccessfulResponse, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error) error {
 	var fetchOrder int64
-	return retryProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
+	if response.Delivery != nil {
+		fence := *response.Delivery
+		response.Delivery = &fence
+	}
+	err := retryProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
 		return repository.applyDiscoveryAttempt(ctx, attempt, &fetchOrder, beforeSource, beforeGraph, afterGraph)
 	})
+	if errors.Is(err, errArtistReceiptAlreadyCaptured) {
+		return nil
+	}
+	return err
 }
 
 func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Context, response ProviderSuccessfulResponse, fetchOrder *int64, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error) error {
@@ -119,7 +128,7 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		var mandatory *mandatoryArtistSearchScope
 		if kind == "provider_artist_search" && response.Delivery != nil {
 			var err error
-			mandatory, err = lockMandatoryArtistSearchScope(ctx, tx, response.Delivery.OperationID)
+			mandatory, err = observeMandatoryArtistSearchCapture(ctx, tx, response.Delivery.OperationID)
 			if err != nil {
 				return err
 			}
@@ -127,7 +136,7 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 				if err := mandatory.validateDelivery(*response.Delivery); err != nil {
 					return err
 				}
-				if epoch := mandatory.Operation.MandatoryArtistSearchLastChargedEpoch; epoch == nil || *epoch != response.Delivery.ExecutionEpoch {
+				if !mandatory.chargedInEpoch(response.Delivery.ExecutionEpoch) {
 					return ErrMandatoryArtistSearchStale
 				}
 			}
@@ -151,7 +160,19 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 			}
 		}
 		var delivery providerDeliveryObservation
-		if response.Delivery != nil {
+		if mandatory != nil {
+			child := mandatory.Operation
+			if child.State != "running" || *child.ProviderSourceID != ticket.ProviderSourceID ||
+				*child.ProviderConfigurationIdentity != ticket.ConfigurationIdentity || *child.ProviderCacheKey != ticket.CacheKey {
+				return ErrMandatoryArtistSearchStale
+			}
+			// Use the same child observation that established matching
+			// authority, not a second read that can see a different result.
+			delivery = providerDeliveryObservation{
+				fence: *response.Delivery, kind: child.Kind, input: string(child.InputSnapshot),
+				revision: child.ProviderResultRevision, mandatory: child,
+			}
+		} else if response.Delivery != nil {
 			var err error
 			delivery, err = observeProviderDelivery(ctx, tx, ticket, *response.Delivery)
 			if err != nil {
@@ -211,6 +232,14 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		if mandatory != nil {
 			if err := captureMandatoryArtistSearch(ctx, tx, mandatory, response.Payload, nullablePointer(response.Revision)); err != nil {
 				return fmt.Errorf("apply successful discovery: capture mandatory artist search: %w", err)
+			}
+			// A lock wait at either late write can outlast the claim even
+			// when the competing transaction leaves the row unchanged.
+			if err := mandatory.readClock(ctx, tx); err != nil {
+				return err
+			}
+			if !mandatory.claimLive() {
+				return ErrMandatoryArtistSearchExpired
 			}
 		} else if response.Delivery != nil {
 			fence := *response.Delivery
