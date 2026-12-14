@@ -93,12 +93,20 @@ func recordMusicBrainzTTLFailure(ctx context.Context, tx bun.Tx, operation *Oper
 // FailInterruptedMusicBrainzTTL fences startup recovery against replacement
 // deliveries, including an operation whose captured River job was absent.
 func (repository *SetupManagerRepository) FailInterruptedMusicBrainzTTL(ctx context.Context, expected *Operation, safe string) (bool, error) {
-	return repository.failInterruptedMusicBrainzTTL(ctx, expected, safe, false)
+	if !IsMusicBrainzTTLOperation(expected) {
+		return false, errors.New("invalid interrupted MusicBrainz TTL operation")
+	}
+	// Startup already checked River liveness; unlike online recovery, it can
+	// also recover operations with no registered job.
+	return repository.failInterruptedMusicBrainzTTL(ctx, expected, safe, nil)
 }
 
-func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx context.Context, expected *Operation, safe string, requireTerminal bool) (bool, error) {
-	if safe == "" || (!requireTerminal && !IsMusicBrainzTTLOperation(expected)) ||
-		(requireTerminal && !IsRecoverableProviderTerminalOperation(expected)) {
+var errStaleTerminalProviderDelivery = errors.New("terminal provider delivery changed during recovery")
+
+func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(
+	ctx context.Context, expected *Operation, safe string, terminal *terminalProviderRiverStamp,
+) (bool, error) {
+	if safe == "" || !IsRecoverableProviderTerminalOperation(expected) {
 		return false, errors.New("invalid interrupted MusicBrainz TTL operation")
 	}
 	changed := false
@@ -110,45 +118,30 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx cont
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, configLock); err != nil {
 			return fmt.Errorf("recover provider operation: lock configuration: %w", err)
 		}
-		if requireTerminal {
-			if expected.RiverJobID == nil {
-				return nil
-			}
-			var job struct {
-				Kind        string
-				State       string
-				OperationID sql.NullString `bun:"operation_id"`
-			}
-			err := tx.NewRaw(`SELECT kind, state, args->>'operation_id' AS operation_id
-				FROM river_job WHERE id=? FOR UPDATE`, *expected.RiverJobID).Scan(ctx, &job)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("recover MusicBrainz TTL: lock terminal job: %w", err)
-			}
-			if err == nil && ((job.Kind != "provider_fetch_v1" && job.Kind != "operation_v1" && job.Kind != MusicBrainzTTLBackgroundJobKind) ||
-				(job.State != "completed" && job.State != "cancelled" && job.State != "discarded") ||
-				!job.OperationID.Valid || job.OperationID.String != expected.ID.String()) {
-				return nil
-			}
-		}
-		operation, err := repository.GetOperationForUpdate(ctx, tx, expected.ID)
-		if err != nil {
-			return err
-		}
-		if !IsRecoverableProviderTerminalOperation(operation) ||
-			IsMusicBrainzTTLOperation(operation) != IsMusicBrainzTTLOperation(expected) || operation.Kind != expected.Kind ||
-			*operation.ProviderSourceID != *expected.ProviderSourceID ||
-			*operation.ProviderConfigurationIdentity != *expected.ProviderConfigurationIdentity ||
-			*operation.ProviderCacheKey != *expected.ProviderCacheKey || operation.Attempt != expected.Attempt ||
-			operation.ProviderExecutionEpoch != expected.ProviderExecutionEpoch ||
-			(operation.RiverJobID == nil) != (expected.RiverJobID == nil) ||
-			(operation.RiverJobID != nil && *operation.RiverJobID != *expected.RiverJobID) ||
-			(operation.State != "queued" && operation.State != "running") {
+		operation := new(Operation)
+		err := tx.NewRaw(`UPDATE operation
+			SET state='failed', stage='provider_fetch_failed', safe_error=?, finished_at=now(), updated_at=now()
+			WHERE id=? AND kind=? AND attempt=? AND provider_execution_epoch=?
+			  AND river_job_id IS NOT DISTINCT FROM ?
+			  AND state IN ('queued','running') AND state=? AND stage=?
+			  AND provider_source_id=? AND provider_configuration_identity=? AND provider_cache_key=?
+			  AND input_snapshot=?::jsonb AND NOT mandatory_artist_search
+			RETURNING *`,
+			safe, expected.ID, expected.Kind, expected.Attempt, expected.ProviderExecutionEpoch,
+			expected.RiverJobID, expected.State, expected.Stage,
+			expected.ProviderSourceID, expected.ProviderConfigurationIdentity, expected.ProviderCacheKey,
+			string(expected.InputSnapshot),
+		).Scan(ctx, operation)
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
-		now := time.Now().UTC()
-		operation.State, operation.Stage, operation.SafeError, operation.FinishedAt, operation.UpdatedAt = "failed", "provider_fetch_failed", &safe, &now, now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if err != nil {
 			return fmt.Errorf("recover provider operation: fail operation: %w", err)
+		}
+		if terminal != nil {
+			if err := terminal.confirmRecovery(ctx, tx, operation); err != nil {
+				return err
+			}
 		}
 		if err := recordMusicBrainzTTLFailure(ctx, tx, operation); err != nil {
 			return err
@@ -159,5 +152,8 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx cont
 		changed = true
 		return nil
 	})
-	return changed, err
+	if errors.Is(err, errStaleTerminalProviderDelivery) {
+		return false, nil
+	}
+	return changed && err == nil, err
 }

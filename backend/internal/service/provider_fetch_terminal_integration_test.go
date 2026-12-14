@@ -88,8 +88,18 @@ func TestArtistDiscographyTerminalDiagnosticRollbackAndRedeliveryPostgreSQL(t *t
 			exec(`UPDATE river_job SET state='running',attempt=1,attempted_at=? WHERE id=?`, attemptedAt, jobID)
 			if tt.ttl {
 				// A snooze can reuse the attempt number, not the execution time.
-				exec(`UPDATE river_job SET attempted_at=? WHERE id=?`, attemptedAt.Add(time.Millisecond), jobID)
+				// Displace it only after the running transition has matched.
+				exec(`CREATE FUNCTION restart_after_running() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						NEW.attempted_at := NEW.attempted_at + interval '1 millisecond';
+						RETURN NEW;
+					END $$`)
+				exec(`CREATE TRIGGER restart_after_running BEFORE UPDATE OF metadata ON river_job
+					FOR EACH ROW WHEN (NEW.metadata#>>'{melotrove_provider_transition,state}'='running'
+						AND OLD.metadata->'melotrove_provider_transition' IS NULL)
+					EXECUTE FUNCTION restart_after_running()`)
 				err, committed := deliver(1, attemptedAt)
+				exec(`DROP TRIGGER restart_after_running ON river_job`)
 				if err == nil || committed {
 					t.Fatalf("superseded delivery: err=%v committed=%v", err, committed)
 				}

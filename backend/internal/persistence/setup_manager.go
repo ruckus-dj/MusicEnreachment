@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1060,12 +1061,12 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		// Mandatory settlements need the ordered target/configuration/row
 		// locks before the generic provider path acquires any of them.
-		scope, err := lockMandatoryArtistSearchScope(ctx, tx, id)
-		if err != nil && !errors.Is(err, ErrMandatoryArtistSearchStale) {
-			return err
+		scope, scopeErr := lockMandatoryArtistSearchScope(ctx, tx, id)
+		if scopeErr != nil && !errors.Is(scopeErr, ErrMandatoryArtistSearchStale) {
+			return scopeErr
 		}
 		// Failure cooldowns and recording search replay share the configuration
-		// fence, which precedes the operation row lock.
+		// fence, which precedes writes to the operation.
 		var operation *Operation
 		if scope != nil {
 			operation = scope.Operation
@@ -1073,18 +1074,39 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 				return fmt.Errorf("lock provider operation configuration: %w", err)
 			}
-			operation, err = repository.GetOperationForUpdate(ctx, tx, id)
-			if err != nil {
-				return err
+			operation = new(Operation)
+			if err := tx.NewSelect().Model(operation).ColumnExpr("operation.*").Where("id = ?", id).Scan(ctx); err != nil {
+				return fmt.Errorf("observe provider operation delivery: %w", err)
+			}
+			if operation.MandatoryArtistSearch {
+				if scopeErr == nil {
+					return nil // The classification changed; don't bypass the ordered locks.
+				}
+				// A stale mandatory child can still retire its frozen edge.
+				locked, err := repository.GetOperationForUpdate(ctx, tx, id)
+				if err != nil {
+					return err
+				}
+				if !locked.MandatoryArtistSearch {
+					return nil
+				}
+				operation = locked
 			}
 		}
 		if !isProviderOperationKind(operation.Kind) || operation.Attempt != attempt || operation.RiverJobID == nil || *operation.RiverJobID != riverJobID || operation.ProviderExecutionEpoch != epoch {
 			return nil
 		}
+		ordinary := scope == nil && !operation.MandatoryArtistSearch
 		if libraryReplay {
+			// The configuration gate and source lock hold replay authority
+			// while the CAS checks that the operation still has these inputs.
 			if err := validateLibraryRecordingSearchReplay(ctx, tx, operation); err != nil {
 				return err
 			}
+		}
+		var observed Operation
+		if ordinary {
+			observed = providerTransitionObservation(operation)
 		}
 		wasActive := operation.State == "queued" || operation.State == "running"
 		if err := transition(operation); err != nil {
@@ -1093,26 +1115,34 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 		if outcome != nil && (!wasActive || operation.State != "failed") {
 			return fmt.Errorf("record provider operation failure: operation must transition to failed")
 		}
-		if operation.State == "succeeded" && operation.Kind == "provider_release_lookup" {
-			var manual bool
-			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_admission WHERE lookup_operation_id=?)`, operation.ID).Scan(ctx, &manual); err != nil {
-				return fmt.Errorf("check manual lookup receipt: %w", err)
-			}
-			if manual {
-				var receipt bool
-				if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_lookup_seal seal
-					WHERE seal.lookup_operation_id=? AND seal.provider_source_id=? AND seal.configuration_identity=?
-					AND seal.cache_key=? AND seal.sealed_at IS NULL)`, operation.ID, operation.ProviderSourceID,
-					operation.ProviderConfigurationIdentity, operation.ProviderCacheKey).Scan(ctx, &receipt); err != nil {
-					return fmt.Errorf("check accepted manual lookup receipt: %w", err)
-				}
-				if !receipt {
-					return fmt.Errorf("succeed manual lookup: accepted response receipt is required")
-				}
-			}
-		}
 		operation.UpdatedAt = time.Now().UTC()
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "attempt", "started_at", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		update := tx.NewUpdate().Model(operation).
+			Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "attempt", "started_at", "finished_at", "updated_at")
+		if ordinary {
+			returned := new(Operation)
+			err := update.Where("id = ? AND kind = ? AND NOT mandatory_artist_search", observed.ID, observed.Kind).
+				Where("attempt = ? AND river_job_id = ? AND provider_execution_epoch = ?", attempt, riverJobID, epoch).
+				Where("state = ? AND stage = ? AND started_at IS NOT DISTINCT FROM ?", observed.State, observed.Stage, observed.StartedAt).
+				Where("provider_source_id IS NOT DISTINCT FROM ?", observed.ProviderSourceID).
+				Where("provider_configuration_identity IS NOT DISTINCT FROM ?", observed.ProviderConfigurationIdentity).
+				Where("provider_cache_key IS NOT DISTINCT FROM ?", observed.ProviderCacheKey).
+				Where("input_snapshot = ?::jsonb", string(observed.InputSnapshot)).
+				Where("bytes_completed = ? AND bytes_total IS NOT DISTINCT FROM ?", observed.BytesCompleted, observed.BytesTotal).
+				Where("safe_error IS NOT DISTINCT FROM ? AND finished_at IS NOT DISTINCT FROM ?", observed.SafeError, observed.FinishedAt).
+				Returning("operation.*").Scan(ctx, returned)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("transition provider operation delivery: %w", err)
+			}
+			operation = returned
+			if outcome == nil {
+				if err := recordProviderTransitionExecution(ctx, tx, operation); err != nil {
+					return err
+				}
+			}
+		} else if _, err := update.WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("transition provider operation delivery: %w", err)
 		}
 		if wasActive && operation.State == "failed" {
@@ -1121,16 +1151,12 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 			}
 		}
 		if operation.State == "succeeded" || operation.State == "failed" {
-			if operation.State == "succeeded" {
-				result, err := tx.NewRaw(`UPDATE manual_matching_lookup_seal SET sealed_at=now()
-						WHERE lookup_operation_id=? AND sealed_at IS NULL`, operation.ID).Exec(ctx)
-				if err != nil {
-					return fmt.Errorf("seal accepted manual lookup response: %w", err)
-				}
-				if _, err := result.RowsAffected(); err != nil {
-					return fmt.Errorf("seal accepted manual lookup response: %w", err)
+			if operation.State == "succeeded" && operation.Kind == "provider_release_lookup" {
+				if err := sealManualProviderLookup(ctx, tx, operation); err != nil {
+					return err
 				}
 			}
+			var err error
 			if operation.MandatoryArtistSearch {
 				err = settleMandatoryArtistSearchDependency(ctx, tx, client, operation, scope)
 			} else {
@@ -1148,7 +1174,57 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 		changed = true
 		return nil
 	})
-	return changed, err
+	if errors.Is(err, errProviderTransitionExecutionLost) && outcome == nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		fence := ProviderDeliveryFence{OperationID: id, Attempt: attempt, RiverJobID: riverJobID, ExecutionEpoch: epoch}
+		err = deliverydiagnostic.WithCleanup(err, repository.releaseUnsettledProviderOperationFailure(releaseCtx, fence))
+	}
+	return changed && err == nil, err
+}
+
+// providerTransitionObservation freezes the mutable data used by the CAS
+// before the transition callback can change it.
+func providerTransitionObservation(operation *Operation) Operation {
+	observed := *operation
+	observed.InputSnapshot = slices.Clone(operation.InputSnapshot)
+	observed.ProviderSourceID = copyTransitionValue(operation.ProviderSourceID)
+	observed.ProviderConfigurationIdentity = copyTransitionValue(operation.ProviderConfigurationIdentity)
+	observed.ProviderCacheKey = copyTransitionValue(operation.ProviderCacheKey)
+	observed.StartedAt = copyTransitionValue(operation.StartedAt)
+	observed.FinishedAt = copyTransitionValue(operation.FinishedAt)
+	observed.BytesTotal = copyTransitionValue(operation.BytesTotal)
+	observed.SafeError = copyTransitionValue(operation.SafeError)
+	return observed
+}
+
+func copyTransitionValue[T any](value *T) *T {
+	if value == nil {
+		return nil
+	}
+	return new(*value)
+}
+
+func sealManualProviderLookup(ctx context.Context, tx bun.Tx, operation *Operation) error {
+	var manual bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_admission WHERE lookup_operation_id=?)`,
+		operation.ID).Scan(ctx, &manual); err != nil {
+		return fmt.Errorf("check manual lookup receipt: %w", err)
+	}
+	if !manual {
+		return nil
+	}
+	result, err := tx.NewRaw(`UPDATE manual_matching_lookup_seal SET sealed_at=now()
+		WHERE lookup_operation_id=? AND provider_source_id=? AND configuration_identity=?
+		AND cache_key=? AND sealed_at IS NULL`,
+		operation.ID, operation.ProviderSourceID, operation.ProviderConfigurationIdentity, operation.ProviderCacheKey).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("seal accepted manual lookup response: %w", err)
+	}
+	if err := requireRowsAffected(result, 1, "seal accepted manual lookup response"); err != nil {
+		return fmt.Errorf("succeed manual lookup: accepted response receipt is required: %w", err)
+	}
+	return nil
 }
 
 type matchingDependencyWake struct {

@@ -92,6 +92,43 @@ const operationDiagnosticDeliveryMatch = `delivery.id=op.river_job_id
 const operationDiagnosticRunningStamp = `delivery.id=$2 AND delivery.attempt=$3
 	AND delivery.attempted_at=$4 AND delivery.state='running'`
 
+const providerExecutionArgs = `delivery.args=jsonb_build_object('operation_id',op.id::text) ||
+	CASE WHEN op.kind='provider_artist_release_browse' AND op.input_snapshot @> '{"discography":true}'::jsonb
+	THEN '{"discography":true}'::jsonb ELSE '{}'::jsonb END`
+
+var errProviderTransitionExecutionLost = errors.New("transition provider operation: River execution is no longer current")
+
+// Pair the operation transition with the exact execution that requested it.
+// Failures already write the execution's diagnostic in the same transaction.
+func recordProviderTransitionExecution(ctx context.Context, tx bun.Tx, op *Operation) error {
+	stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+	if !ok {
+		return nil
+	}
+	if !stamp.Valid() {
+		return errProviderTransitionExecutionLost
+	}
+	result, err := tx.Tx.ExecContext(ctx, `UPDATE river_job AS delivery
+		SET metadata=jsonb_set(delivery.metadata,'{melotrove_provider_transition}',
+			jsonb_build_object('epoch',op.provider_execution_epoch,'state',op.state,
+				'attempt',delivery.attempt,'started_at',delivery.attempted_at),true)
+		FROM operation op WHERE op.id=$1 AND `+operationDiagnosticRunningStamp+`
+			AND `+operationDiagnosticDeliveryMatch+` AND `+providerExecutionArgs+`
+			AND op.attempt=$5 AND op.provider_execution_epoch=$6 AND op.provider_execution_epoch>0`,
+		op.ID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, op.Attempt, op.ProviderExecutionEpoch)
+	if err != nil {
+		return fmt.Errorf("record provider execution transition: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("confirm provider execution transition: %w", err)
+	}
+	if rows != 1 {
+		return errProviderTransitionExecutionLost
+	}
+	return nil
+}
+
 // FindOwner snapshots verified ownership before invoking the worker. Record
 // repeats verification in conditional writes; this lookup alone authorizes no write.
 func (store *OperationDiagnosticStore) FindOwner(ctx context.Context, stamp deliverydiagnostic.ExecutionStamp, operationID uuid.UUID) (OperationDiagnosticOwner, bool, error) {
@@ -232,9 +269,7 @@ func writeProviderFailureDiagnosticsTx(ctx context.Context, tx bun.Tx, op *Opera
 		WHERE op.id=$1 AND `+operationDiagnosticRunningStamp+` AND `+operationDiagnosticDeliveryMatch+`
 			AND op.state='failed' AND op.attempt=$6 AND op.provider_execution_epoch=$7
 			AND op.provider_execution_epoch>0
-			AND delivery.args=jsonb_build_object('operation_id',op.id::text) ||
-				CASE WHEN op.kind='provider_artist_release_browse' AND op.input_snapshot @> '{"discography":true}'::jsonb
-				THEN '{"discography":true}'::jsonb ELSE '{}'::jsonb END`,
+			AND `+providerExecutionArgs,
 		op.ID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt,
 		string(raw), op.Attempt, op.ProviderExecutionEpoch)
 	if err != nil {

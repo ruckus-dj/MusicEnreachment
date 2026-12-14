@@ -123,8 +123,8 @@ func (repository *ProviderCacheRepository) HasCapturedLibraryRecordingSearchResu
 	return captured, nil
 }
 
-// validateLibraryRecordingSearchReplay runs with the configuration gate and
-// operation row already locked, and holds the source stable through commit.
+// validateLibraryRecordingSearchReplay holds the source stable under the
+// configuration gate. The caller must still confirm the observed operation.
 func validateLibraryRecordingSearchReplay(ctx context.Context, tx bun.Tx, operation *Operation) error {
 	if operation.Kind != "provider_recording_search" || operation.State != "running" ||
 		operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil || operation.ProviderCacheKey == nil {
