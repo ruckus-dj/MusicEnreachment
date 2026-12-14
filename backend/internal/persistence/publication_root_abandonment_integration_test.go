@@ -81,6 +81,28 @@ func TestDeleteSourceRootArchivesFailedPublicationWithRetainedHold(t *testing.T)
 	if _, err := f.db.ExecContext(ctx, `UPDATE publication_execution_claim SET state='quiescent' WHERE operation_id=?`, operationID); err != nil {
 		t.Fatal(err)
 	}
+	barrier := &publicationInstallWriteBarrier{match: "DELETE FROM publication_execution_claim c", before: func() {
+		if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='running',finalized_at=NULL WHERE id=?`,
+			f.guard.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	f.db.AddQueryHook(barrier)
+	err = repo.DeleteSourceRootWithCleanup(ctx, rootID, root.ConfiguredPath, locations, func(context.Context, string, []SourceAnalysisArtifact) error {
+		t.Error("root cleanup ran after River became active")
+		return nil
+	})
+	if !errors.Is(err, errPublicationDeliveryChanged) || !barrier.hit {
+		t.Fatalf("abandonment raced River execution: err=%v reached checked delete=%t", err, barrier.hit)
+	}
+	var archives int
+	if err := f.db.NewRaw(`SELECT count(*) FROM publication_root_abandonment WHERE operation_id=?`, operationID).Scan(ctx, &archives); err != nil || archives != 0 {
+		t.Fatalf("stale abandonment left %d archive rows: %v", archives, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`,
+		f.guard.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
 	injected := context.DeadlineExceeded
 	callbackReached := false
 	if err := repo.DeleteSourceRootWithCleanup(ctx, rootID, root.ConfiguredPath, locations, func(context.Context, string, []SourceAnalysisArtifact) error {
@@ -293,6 +315,24 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 	attempt, err = repo.ReadPublicationAttempt(ctx, f.guard.OperationID)
 	if err != nil || attempt.ResumeMode != PublicationResumeModeInspectSourceRepublishTarget {
 		t.Fatalf("stale missing-target guard changed resume mode: attempt:%+v err:%v", attempt, err)
+	}
+	barrier := &publicationInstallWriteBarrier{match: "UPDATE operation SET stage='preparing'", before: func() {
+		if _, err := f.db.ExecContext(ctx, `UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`,
+			f.guard.ExpectedPositionID); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	f.db.AddQueryHook(barrier)
+	if resumed, err := repo.ResumeMissingSourceRepublishPreparation(ctx, redelivery); err != nil || resumed || !barrier.hit {
+		t.Fatalf("resume raced lyrics authority: resumed=%t err=%v reached checked write=%t", resumed, err, barrier.hit)
+	}
+	attempt, err = repo.ReadPublicationAttempt(ctx, f.guard.OperationID)
+	if err != nil || attempt.ResumeMode != PublicationResumeModeInspectSourceRepublishTarget {
+		t.Fatalf("resume after authority change cleared inspection mode: attempt:%+v err:%v", attempt, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE release_track SET metadata_revision=? WHERE id=?`,
+		metadataRevision, f.guard.ExpectedPositionID); err != nil {
+		t.Fatal(err)
 	}
 	if resumed, err := repo.ResumeMissingSourceRepublishPreparation(ctx, redelivery); err != nil || !resumed {
 		t.Fatalf("live guard did not resume after missing-target proof = %t, %v", resumed, err)

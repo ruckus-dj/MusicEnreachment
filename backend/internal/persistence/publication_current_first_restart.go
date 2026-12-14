@@ -59,7 +59,7 @@ func (repository *SetupManagerRepository) RestartCurrentFirstCandidate(ctx conte
 			attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory {
 			return nil
 		}
-		current, err := checkCurrentFirstPlan(ctx, tx, attempt, guard, false)
+		current, err := checkCurrentFirstPlan(ctx, tx, attempt, guard)
 		automatic := attempt.CurrentFirstScope.ExplicitReleaseID == ([16]byte{})
 		switch {
 		case errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation):

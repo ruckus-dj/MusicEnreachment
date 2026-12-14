@@ -261,6 +261,12 @@ func publicationMatchingRecheckCrossPositionNamespaceAdoption(ctx context.Contex
 func validateMatchingRecheckNamespaceReplacementTx(
 	ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, member *publicationMatchingRecheckMember, relativePath string,
 ) error {
+	return checkMatchingReplacementScope(ctx, tx, attempt, member, relativePath, false)
+}
+
+func checkMatchingReplacementScope(
+	ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, member *publicationMatchingRecheckMember, relativePath string, installed bool,
+) error {
 	if attempt == nil || member == nil || member.OperationID != attempt.OperationID ||
 		member.OutputEpoch != attempt.Epoch || member.PositionID != attempt.PositionID ||
 		member.CandidateGeneration != attempt.CandidateGeneration || member.CommittedAt != nil ||
@@ -271,14 +277,16 @@ func validateMatchingRecheckNamespaceReplacementTx(
 	}
 	previous, witness, err := lockMatchingRecheckMovedCurrentTx(ctx, tx, member)
 	if err != nil {
-		return fmt.Errorf("check publication target replacement: lock predecessor CURRENT: %w", err)
+		return fmt.Errorf("check publication target replacement: read predecessor CURRENT: %w", err)
 	}
-	canRetire, err := matchingRecheckPredecessorCanRetireTx(ctx, tx, member, previous)
-	if err != nil {
-		return fmt.Errorf("check publication target replacement: prove predecessor retirement: %w", err)
-	}
-	if !canRetire {
-		return fmt.Errorf("check publication target replacement: predecessor CURRENT cannot be retired: %w", ErrPublicationAdmissionConflict)
+	if !installed {
+		canRetire, err := matchingRecheckPredecessorCanRetireTx(ctx, tx, member, previous)
+		if err != nil {
+			return fmt.Errorf("check publication target replacement: prove predecessor retirement: %w", err)
+		}
+		if !canRetire {
+			return fmt.Errorf("check publication target replacement: predecessor CURRENT cannot be retired: %w", ErrPublicationAdmissionConflict)
+		}
 	}
 	adoption := matchingRecheckNamespaceAdoption{
 		PredecessorPositionID: *member.PredecessorPositionID,
@@ -295,11 +303,11 @@ func validateMatchingRecheckNamespaceReplacementTx(
 		return fmt.Errorf("check publication target replacement: predecessor witness differs from the adoption: %w", ErrPublicationAdmissionConflict)
 	}
 	var claim PublicationNamespaceClaim
-	if err := tx.NewSelect().Model(&claim).Where("id=? AND epoch=?", adoption.PredecessorClaimID, attempt.Epoch).For("UPDATE").Scan(ctx, &claim); err != nil {
+	if err := tx.NewSelect().Model(&claim).Where("id=? AND epoch=?", adoption.PredecessorClaimID, attempt.Epoch).Scan(ctx, &claim); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("check publication target replacement: predecessor claim is missing: %w", ErrPublicationAdmissionConflict)
 		}
-		return fmt.Errorf("check publication target replacement: lock predecessor claim: %w", err)
+		return fmt.Errorf("check publication target replacement: read predecessor claim: %w", err)
 	}
 	consumer := &matchingRecheckNamespaceConsumer{
 		OperationID: attempt.OperationID,

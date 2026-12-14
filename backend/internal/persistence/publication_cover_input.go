@@ -162,11 +162,12 @@ func nullableCoverDigest(input PublicationAttemptCoverInput) []byte {
 func (repository *SetupManagerRepository) PublicationAttemptCoverInputForDelivery(ctx context.Context, guard PublicationDeliveryGuard) (PublicationAttemptCoverInput, bool, error) {
 	var result PublicationAttemptCoverInput
 	valid := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, _, ok, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "read publication attempt cover input")
-		if err != nil || !ok || attempt.Phase != "preparing" {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		delivery, err := readLivePublicationDelivery(ctx, tx, guard, "read publication attempt cover input", true)
+		if err != nil || delivery == nil || delivery.Attempt.Phase != "preparing" {
 			return err
 		}
+		attempt := &delivery.Attempt
 		if attempt.CurrentFirstScope != nil {
 			result, err = currentFirstStartCover(ctx, tx, attempt, true)
 			valid = err == nil

@@ -1626,16 +1626,17 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 		}
 		// A durable installer can already have changed the bytes while CURRENT
 		// still names the predecessor. Check custody before the native removal.
-		if err := checkPublicationInstallEndpointConflictsTx(
-			ctx, tx, epoch, uuid.Nil,
-			publicationInstallEndpoint{PositionID: positionID, CanonicalKey: canonicalKey, RelativePath: current.RelativePath},
-		); err != nil {
+		endpoint := publicationInstallEndpoint{PositionID: positionID, CanonicalKey: canonicalKey, RelativePath: current.RelativePath}
+		if err := readPublicationInstallEndpointConflictsTx(ctx, tx, epoch, uuid.Nil, endpoint); err != nil {
 			return fmt.Errorf("settle library deletion publication: check native install custody: %w", err)
 		}
 		// If custody is the blocker, report it rather than the generic scope
 		// blocker (for example, the installer's still-live publication attempt).
 		if scopeErr != nil {
 			return scopeErr
+		}
+		if err := reservePublicationRemovalEndpoint(ctx, tx, epoch, guard.OperationID, endpoint); err != nil {
+			return fmt.Errorf("settle library deletion publication: reserve native removal: %w", err)
 		}
 		if err := removeOriginal(ctx, append(json.RawMessage(nil), witness...)); err != nil {
 			return fmt.Errorf("settle library deletion publication: remove original output: %w", err)
@@ -1660,8 +1661,7 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 				return fmt.Errorf("settle library deletion publication: retire namespace claims: %w", err)
 			}
 		}
-		result, err := tx.NewRaw(`DELETE FROM track_publication WHERE position_id=? AND epoch=? AND generation=? AND relative_path=? AND ownership=?::jsonb
-			AND `+publicationCurrentWithoutInstall,
+		result, err := tx.NewRaw(`DELETE FROM track_publication WHERE position_id=? AND epoch=? AND generation=? AND relative_path=? AND ownership=?::jsonb`,
 			positionID, current.Epoch, current.Generation, current.RelativePath, current.Ownership).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("settle library deletion publication: delete CURRENT: %w", err)
@@ -1673,6 +1673,9 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 			return err
 		}
 		if err := settleLibraryDeletionResidual(ctx, tx, guard, operation.InputSnapshot, residualIndex); err != nil {
+			return err
+		}
+		if err := deletePublicationInstallEndpoints(ctx, tx, epoch, guard.OperationID, publicationRemovalEndpointKind); err != nil {
 			return err
 		}
 		settled = true

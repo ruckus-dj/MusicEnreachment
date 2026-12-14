@@ -71,20 +71,17 @@ func (repository *SetupManagerRepository) resumeSourceRepublishPreparation(
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
 		return false, err
 	}
-	resumed := false
+	const action = "resume source-republish preparation"
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
+		snapshot, err := readLivePublicationDelivery(ctx, tx, guard, action, true)
+		if err != nil {
 			return err
 		}
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(
-			ctx, tx, guard, "resume source-republish preparation",
-		)
-		if err != nil || !live {
-			return err
+		if snapshot == nil || snapshot.Attempt.ResumeMode != PublicationResumeModeInspectSourceRepublishTarget ||
+			snapshot.ordinaryRow != nil || snapshot.preparedRow != nil {
+			return errPublicationDeliveryChanged
 		}
-		if claim.State != "executing" || attempt.ResumeMode != PublicationResumeModeInspectSourceRepublishTarget {
-			return nil
-		}
+		attempt := &snapshot.Attempt
 
 		input, err := publicationExecutionInputs(attempt)
 		if err != nil {
@@ -93,12 +90,12 @@ func (repository *SetupManagerRepository) resumeSourceRepublishPreparation(
 		if !validSourceRepublishPreparation(input) || input.SourceRepublish == nil ||
 			attempt.IntentKind != input.IntentKind || attempt.ExpectedGeneration == nil ||
 			*attempt.ExpectedGeneration != input.SourceRepublish.Current.Generation {
-			return nil
+			return errPublicationDeliveryChanged
 		}
 		switch evidence.kind {
 		case sourceRepublishTargetObserved:
 			if !sameJSONValue(mustPublicationJSON(evidence.identity), mustPublicationJSON(input.SourceRepublish.Current.Ownership)) {
-				return nil
+				return errPublicationDeliveryChanged
 			}
 		case sourceRepublishTargetInstalledAfterReplacement:
 			if evidence.identity.SizeBytes == nil || evidence.identity.MTime == nil || evidence.identity.SHA256 == "" {
@@ -109,75 +106,88 @@ func (repository *SetupManagerRepository) resumeSourceRepublishPreparation(
 			return errors.New("resume source-republish preparation: target evidence is invalid")
 		}
 
-		var current TrackPublication
-		if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("resume source-republish preparation: read CURRENT: %w", err)
+		if attempt.SourceRepublishStart != nil && evidence.kind == sourceRepublishTargetInstalledAfterReplacement &&
+			!sameJSONValue(mustPublicationJSON(evidence.identity), mustPublicationJSON(attempt.SourceRepublishStart.Candidate)) {
+			return errPublicationDeliveryChanged
 		}
-		var authority PositionSourceAuthority
-		if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("resume source-republish preparation: read source authority: %w", err)
-		}
-		if !sourceRepublishCurrent(current, authority, input, guard.Epoch) {
-			return nil
-		}
-		if attempt.SourceRepublishStart != nil {
-			if live, err := lockCurrentSourceRepublishAssociation(ctx, tx, attempt, input); err != nil || !live {
-				return err
-			}
-			if evidence.kind == sourceRepublishTargetInstalledAfterReplacement &&
-				!sameJSONValue(mustPublicationJSON(evidence.identity), mustPublicationJSON(attempt.SourceRepublishStart.Candidate)) {
-				return nil
-			}
-		} else {
-			lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
-				input.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, input.SourceRepublish.LyricsAuthority.Desired)
-			if err != nil || !lyricsCurrent {
-				return err
-			}
-			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, input.SourceRepublish.Cover)
-			if err != nil || !coverCurrent {
-				return err
-			}
-		}
-		if _, err := validateSourceRepublishAttemptNamespace(ctx, tx, attempt, input); err != nil {
-			if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("resume source-republish preparation: validate CURRENT namespace: %w", err)
+		if err := checkSourceRepublishResumeAuthority(ctx, tx, attempt, input); err != nil {
+			return err
 		}
 
-		result, err := tx.NewRaw(`UPDATE track_publication_attempt SET resume_mode=?,phase='preparing'
-			WHERE operation_id=? AND resume_mode=? AND `+publicationAttemptWithoutInstall,
-			PublicationResumeModePrepare, guard.OperationID, PublicationResumeModeInspectSourceRepublishTarget).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("resume source-republish preparation: clear inspection mode: %w", err)
+		args := append([]any{PublicationResumeModePrepare, guard.OperationID, snapshot.attemptRow}, snapshot.auxiliaryWriteScopeArgs()...)
+		if err := snapshot.scanWrite(ctx, tx, "clear inspection mode",
+			`UPDATE track_publication_attempt SET resume_mode=?,phase='preparing'
+			WHERE operation_id=? AND to_jsonb(track_publication_attempt)=?::jsonb AND `+publicationAttemptWithoutInstall+
+				` AND `+publicationDeliveryAuxiliaryWriteScope+` RETURNING to_jsonb(track_publication_attempt)::text`,
+			&snapshot.attemptRow, args...); err != nil {
+			return err
 		}
-		if affected, err := result.RowsAffected(); err != nil {
-			return fmt.Errorf("resume source-republish preparation: count cleared inspection mode: %w", err)
-		} else if affected != 1 {
-			return nil
+		if err := snapshot.writeOperation(ctx, tx, `stage='preparing',updated_at=now()`); err != nil {
+			return err
 		}
-		operationResult, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET stage='preparing',updated_at=now()
-			WHERE id=? AND state='running'`), guard.OperationID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("resume source-republish preparation: restore preparation stage: %w", err)
+		// If either write waited, the retained catalog or delivery authority
+		// may have changed without touching the written row.
+		if err := checkSourceRepublishResumeAuthority(ctx, tx, attempt, input); err != nil {
+			return err
 		}
-		if affected, err := operationResult.RowsAffected(); err != nil {
-			return fmt.Errorf("resume source-republish preparation: count restored preparation stage: %w", err)
-		} else if affected != 1 {
-			return errors.New("resume source-republish preparation: operation is no longer running")
-		}
-		resumed = true
-		return nil
+		return snapshot.checkAuxiliaryWriteScope(ctx, tx, ` AND NOT EXISTS (
+			SELECT 1 FROM output_reset_journal WHERE state<>'finished')`, nil)
 	})
-	if err != nil {
-		return false, err
+	if errors.Is(err, errPublicationDeliveryChanged) {
+		return false, nil
 	}
-	return resumed, nil
+	return err == nil, err
+}
+
+func checkSourceRepublishResumeAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) error {
+	var current TrackPublication
+	if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errPublicationDeliveryChanged
+		}
+		return fmt.Errorf("resume source-republish preparation: read CURRENT: %w", err)
+	}
+	var authority PositionSourceAuthority
+	if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errPublicationDeliveryChanged
+		}
+		return fmt.Errorf("resume source-republish preparation: read source authority: %w", err)
+	}
+	if !sourceRepublishCurrent(current, authority, input, attempt.Epoch) {
+		return errPublicationDeliveryChanged
+	}
+	republish := input.SourceRepublish
+	if attempt.SourceRepublishStart != nil {
+		selected, err := readCurrentSourceRepublishAssociation(ctx, tx, attempt, input)
+		if err != nil {
+			return fmt.Errorf("resume source-republish preparation: read selected association: %w", err)
+		}
+		if !selected {
+			return errPublicationDeliveryChanged
+		}
+	} else {
+		lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
+			republish.LyricsAuthority.ExpectedMetadataRevision, republish.LyricsAuthority.Desired)
+		if err != nil {
+			return err
+		}
+		if !lyricsCurrent {
+			return errPublicationDeliveryChanged
+		}
+		coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, republish.Cover)
+		if err != nil {
+			return err
+		}
+		if !coverCurrent {
+			return errPublicationDeliveryChanged
+		}
+	}
+	if _, err := checkSourceRepublishAttemptNamespace(ctx, tx, attempt, input); err != nil {
+		if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
+			return errPublicationDeliveryChanged
+		}
+		return fmt.Errorf("resume source-republish preparation: validate CURRENT namespace: %w", err)
+	}
+	return nil
 }

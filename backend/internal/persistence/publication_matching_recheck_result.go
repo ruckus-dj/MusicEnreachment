@@ -31,17 +31,26 @@ type publicationMatchingRecheckMember struct {
 	CandidatePayloadSHA256 *string         `bun:"candidate_payload_sha256"`
 }
 
+const exactMatchingRecheckMember = `recheck_id=? AND operation_id=? AND output_epoch=? AND position_id=?
+	AND candidate_generation=? AND predecessor_position_id=? AND predecessor_generation=? AND predecessor_claim_id=?
+	AND same_path=? AND predecessor_snapshot=?::jsonb AND committed_at IS NOT DISTINCT FROM ?
+	AND candidate_payload_sha256 IS NOT DISTINCT FROM ?`
+
+func (member publicationMatchingRecheckMember) exactArgs() []any {
+	return []any{member.RecheckID, member.OperationID, member.OutputEpoch, member.PositionID, member.CandidateGeneration,
+		member.PredecessorPositionID, member.PredecessorGeneration, member.PredecessorClaimID,
+		member.SamePath, string(member.PredecessorSnapshot), member.CommittedAt, member.CandidatePayloadSHA256}
+}
+
 // removeMatchingRecheckPredecessorCurrentTx removes only the generation named
 // by the publishing recheck. Selection and assignment retirement is a
 // separate operation: the publication projection is not source authority.
 func removeMatchingRecheckPredecessorCurrentTx(ctx context.Context, tx bun.Tx, current TrackPublication) error {
-	if _, err := tx.NewRaw(`DELETE FROM position_source_authority
-		WHERE position_id=? AND publication_epoch=? AND publication_generation=?`,
-		current.PositionID, current.Epoch, current.Generation).Exec(ctx); err != nil {
-		return fmt.Errorf("retire matching predecessor source authority: %w", err)
-	}
-	result, err := tx.NewRaw(`DELETE FROM track_publication WHERE position_id=? AND epoch=? AND generation=? AND `+publicationCurrentWithoutInstall,
-		current.PositionID, current.Epoch, current.Generation).Exec(ctx)
+	result, err := tx.NewRaw(`DELETE FROM track_publication WHERE position_id=? AND epoch=? AND generation=?
+		AND relative_path=? AND ownership=?::jsonb
+		AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=track_publication.position_id)
+		AND `+publicationCurrentWithoutInstall,
+		current.PositionID, current.Epoch, current.Generation, current.RelativePath, string(current.Ownership)).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("retire matching predecessor current: %w", err)
 	}
@@ -51,6 +60,11 @@ func removeMatchingRecheckPredecessorCurrentTx(ctx context.Context, tx bun.Tx, c
 	}
 	if count != 1 {
 		return ErrPublicationAdmissionConflict
+	}
+	if _, err := tx.NewRaw(`DELETE FROM position_source_authority
+		WHERE position_id=? AND publication_epoch=? AND publication_generation=? AND mode='automatic'`,
+		current.PositionID, current.Epoch, current.Generation).Exec(ctx); err != nil {
+		return fmt.Errorf("retire matching predecessor source authority: %w", err)
 	}
 	return advancePublicationCurrent(ctx, tx, current.PositionID)
 }
@@ -71,8 +85,22 @@ func transferMatchingRecheckFileClaimTx(
 		AND EXISTS (
 			SELECT 1 FROM publication_namespace_reservation r
 			WHERE r.namespace_claim_id=c.id AND r.position_id=? AND r.generation=?
-		)`, member.PositionID, *member.PredecessorClaimID, previous.Epoch, previous.PositionID,
-		previous.RelativePath, member.PositionID, member.CandidateGeneration).Exec(ctx)
+		) AND EXISTS (
+			SELECT 1 FROM publication_namespace_reservation r
+			WHERE r.namespace_claim_id=c.id AND r.position_id=? AND r.generation=?
+		) AND EXISTS (
+			SELECT 1 FROM track_publication_attempt a
+			CROSS JOIN LATERAL jsonb_array_elements(a.namespace_manifest->'nodes') node
+			WHERE a.operation_id=? AND a.epoch=c.epoch AND node->>'node_kind'='file'
+				AND node->>'relative_path'=c.relative_path AND node->>'canonical_key'=c.canonical_key
+		) AND NOT EXISTS (
+			SELECT 1 FROM publication_namespace_reservation r WHERE r.namespace_claim_id=c.id
+				AND (r.position_id,r.generation) NOT IN ((?,?),(?,?))
+		) AND NOT EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=c.id)
+		  AND NOT EXISTS (SELECT 1 FROM publication_root_abandonment a WHERE a.epoch=c.epoch AND c.id=ANY(a.namespace_claim_ids))`,
+		member.PositionID, *member.PredecessorClaimID, previous.Epoch, previous.PositionID,
+		previous.RelativePath, member.PositionID, member.CandidateGeneration, previous.PositionID, previous.Generation,
+		member.OperationID, member.PositionID, member.CandidateGeneration, previous.PositionID, previous.Generation).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("transfer matching predecessor file claim: %w", err)
 	}
@@ -99,7 +127,7 @@ func transferMatchingRecheckFileClaimTx(
 
 // lockPublicationMatchingRecheckMemberTx reads the exact durable receipt that
 // owns this publication operation. An ordinary publication has no receipt and
-// returns nil. The caller already holds the standard publication result locks.
+// returns nil. Authority is checked on the actual receipt write.
 func lockPublicationMatchingRecheckMemberTx(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt) (*publicationMatchingRecheckMember, error) {
 	if attempt == nil || attempt.OperationID == uuid.Nil {
 		return nil, errors.New("read matching recheck publication receipt: attempt is missing")
@@ -107,7 +135,7 @@ func lockPublicationMatchingRecheckMemberTx(ctx context.Context, tx bun.Tx, atte
 	members := make([]publicationMatchingRecheckMember, 0, 1)
 	if err := tx.NewRaw(`SELECT recheck_id,operation_id,output_epoch,position_id,candidate_generation,
 			predecessor_position_id,predecessor_generation,predecessor_claim_id,same_path,predecessor_snapshot,committed_at,candidate_payload_sha256
-		FROM matching_local_recheck_publication WHERE operation_id=? FOR UPDATE`,
+		FROM matching_local_recheck_publication WHERE operation_id=?`,
 		attempt.OperationID).Scan(ctx, &members); err != nil {
 		return nil, fmt.Errorf("read matching recheck publication receipt: %w", err)
 	}
@@ -159,21 +187,20 @@ func (member *publicationMatchingRecheckMember) validateSettlement(
 	if err := tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
 		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
 		WHERE c.id=? AND c.epoch=? AND c.owner_position_id=? AND c.node_kind='file'
-			AND c.relative_path=? AND r.position_id=? AND r.generation=?
-		FOR UPDATE OF c`,
+			AND c.relative_path=? AND r.position_id=? AND r.generation=?`,
 		predecessor.NamespaceClaimID, predecessor.OutputEpoch, predecessor.PositionID,
 		predecessor.RelativePath, predecessor.PositionID, predecessor.Generation).Scan(ctx, &claim); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrPublicationAdmissionConflict
 		}
-		return fmt.Errorf("lock matching recheck publication predecessor claim: %w", err)
+		return fmt.Errorf("read matching recheck publication predecessor claim: %w", err)
 	}
 	return nil
 }
 
 // lockMatchingRecheckMovedCurrentTx re-reads an exact cross-position
-// predecessor and its still-owned file claim. Result settlement already holds
-// the output epoch, so no other publication can move this generation.
+// predecessor and its still-owned file claim. The legacy name is retained for
+// callers; physical custody and conditional writes provide authority.
 func lockMatchingRecheckMovedCurrentTx(
 	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember,
 ) (TrackPublication, matchingRecheckPublicationPredecessorWitness, error) {
@@ -184,12 +211,12 @@ func lockMatchingRecheckMovedCurrentWith(
 	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember,
 	matchesCurrent func(TrackPublication, PublicationCurrentWitness, uuid.UUID) bool,
 ) (TrackPublication, matchingRecheckPublicationPredecessorWitness, error) {
-	return checkMatchingRecheckMovedCurrent(ctx, tx, member, matchesCurrent, true)
+	return checkMatchingRecheckMovedCurrent(ctx, tx, member, matchesCurrent, false)
 }
 
 func checkMatchingRecheckMovedCurrent(
 	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember,
-	matchesCurrent func(TrackPublication, PublicationCurrentWitness, uuid.UUID) bool, lock bool,
+	matchesCurrent func(TrackPublication, PublicationCurrentWitness, uuid.UUID) bool, _ bool,
 ) (TrackPublication, matchingRecheckPublicationPredecessorWitness, error) {
 	var current TrackPublication
 	var witness matchingRecheckPublicationPredecessorWitness
@@ -201,11 +228,7 @@ func checkMatchingRecheckMovedCurrent(
 		witness.Current.RelativePath != witness.RelativePath || witness.Current.Generation != witness.Generation {
 		return current, witness, ErrPublicationAdmissionConflict
 	}
-	query := tx.NewSelect().Model(&current).Where("position_id=?", witness.PositionID)
-	if lock {
-		query.For("UPDATE")
-	}
-	if err := query.Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&current).Where("position_id=?", witness.PositionID).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return current, witness, ErrPublicationAdmissionConflict
 		}
@@ -222,9 +245,6 @@ func checkMatchingRecheckMovedCurrent(
 		AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=c.owner_position_id)
 		AND NOT EXISTS (SELECT 1 FROM publication_root_abandonment a WHERE a.epoch=c.epoch AND c.id=ANY(a.namespace_claim_ids))
 		AND NOT EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=c.id)`
-	if lock {
-		claimQuery += ` FOR UPDATE OF c,r`
-	}
 	if err := tx.NewRaw(claimQuery, witness.NamespaceClaimID, witness.OutputEpoch, witness.PositionID,
 		witness.RelativePath, witness.PositionID, witness.Generation).Scan(ctx, &claim); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -266,8 +286,8 @@ func matchingRecheckMoveCandidateDigest(attempt *TrackPublicationAttempt, member
 // matchingRecheckPredecessorCanRetireTx recognizes only the exact automatic
 // Local association owned by this recheck. An existing association, shared
 // track, manual authority or draft is not erased to make room for a move.
-// Read-only preflight may evaluate this in a snapshot. Mutating callers hold
-// the incumbent source, mapping, grouping and predecessor position fences.
+// Read-only preflight may evaluate this in a snapshot. The retirement DELETE
+// also checks the exact associations it is allowed to remove.
 func matchingRecheckPredecessorCanRetireTx(
 	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember, previous TrackPublication,
 ) (bool, error) {
@@ -335,17 +355,91 @@ func matchingRecheckPredecessorCanRetireTx(
 }
 
 func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember, previous TrackPublication) error {
+	canRetire, err := matchingRecheckPredecessorCanRetireTx(ctx, tx, member, previous)
+	if err != nil {
+		return err
+	}
+	if !canRetire {
+		return ErrPublicationAdmissionConflict
+	}
+	raw, incumbent, err := readMatchingRecheckRetirementIncumbent(ctx, tx, member.RecheckID)
+	if err != nil {
+		return err
+	}
+	expected := make([]uuid.UUID, 0, len(incumbent.Sources))
+	seen := make(map[uuid.UUID]bool, len(incumbent.Sources))
+	for _, source := range incumbent.Sources {
+		if source.ReleaseTrackID == previous.PositionID && source.TrackSourceInserted && !seen[source.TrackSourceID] {
+			expected = append(expected, source.TrackSourceID)
+			seen[source.TrackSourceID] = true
+		}
+	}
+	if len(expected) == 0 {
+		return ErrPublicationAdmissionConflict
+	}
+	var observed []struct {
+		Witness string
+	}
+	if err := tx.NewRaw(`SELECT to_jsonb(source)::text AS witness FROM track_source source WHERE id IN (?)`,
+		bun.List(expected)).Scan(ctx, &observed); err != nil {
+		return fmt.Errorf("observe matching predecessor associations: %w", err)
+	}
+	if len(observed) != len(expected) {
+		return ErrPublicationAdmissionConflict
+	}
+	witnesses := make([]string, 0, len(observed))
+	for _, row := range observed {
+		witnesses = append(witnesses, row.Witness)
+	}
 	var pruning sourceResultPruning
-	if _, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source source USING matching_local_recheck recheck, release_track position
-		WHERE recheck.id=? AND recheck.state='publishing' AND position.id=? AND position.track_id=source.track_id
+	removed, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source source USING matching_local_recheck recheck, release_track position
+		WHERE recheck.id=? AND recheck.state='publishing' AND recheck.incumbent_snapshot=?::jsonb
+		AND position.id=? AND position.track_id=source.track_id
 		AND source.decision_method='automatic' AND source.policy_version=?
+		AND to_jsonb(source)=ANY(ARRAY[?]::jsonb[])
+		AND NOT EXISTS (SELECT 1 FROM position_source_authority WHERE position_id=position.id AND mode='manual')
+		AND NOT EXISTS (SELECT 1 FROM release_track shared WHERE shared.track_id=source.track_id AND shared.id<>position.id)
+		AND NOT EXISTS (SELECT 1 FROM publication_source_hold WHERE receipt_track_source_id=source.id)
 		AND EXISTS (SELECT 1 FROM jsonb_array_elements(recheck.incumbent_snapshot->'sources') entry
 			WHERE entry->>'release_track_id'=position.id::text AND entry->>'track_source_id'=source.id::text
+			AND entry->>'local_track_id'=source.track_id::text
 			AND entry->>'media_variant_id'=source.media_variant_id::text AND entry->'track_source_inserted'='true'::jsonb)`,
-		member.RecheckID, previous.PositionID, MatchingLayoutPolicyVersion); err != nil {
+		member.RecheckID, raw, previous.PositionID, MatchingLayoutPolicyVersion, bun.List(witnesses))
+	if err != nil {
 		return fmt.Errorf("retire moved automatic matching association: %w", err)
 	}
-	return pruning.deleteOrphans(ctx, tx)
+	if removed != len(expected) {
+		return ErrPublicationAdmissionConflict
+	}
+	// A source-row write may have waited. Check surviving authorities in a
+	// fresh snapshot rather than treating the earlier protection read as a lock.
+	if err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent); err != nil {
+		if errors.Is(err, ErrMatchingManualProtection) {
+			return ErrPublicationAdmissionConflict
+		}
+		return err
+	}
+	var protected bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM position_source_authority WHERE position_id=? AND mode='manual'
+		UNION ALL SELECT 1 FROM release_track p JOIN track_source source ON source.track_id=p.track_id WHERE p.id=?
+		UNION ALL SELECT 1 FROM release_track p JOIN release_track shared ON shared.track_id=p.track_id
+			WHERE p.id=? AND shared.id<>p.id
+	)`, previous.PositionID, previous.PositionID, previous.PositionID).Scan(ctx, &protected); err != nil {
+		return fmt.Errorf("recheck retirement protection: %w", err)
+	}
+	if protected {
+		return ErrPublicationAdmissionConflict
+	}
+	for batch := range sourcePruningBatches(pruning.metadata) {
+		if _, err := artistSearchWrite(tx, artistSearchMetadataMutation, `DELETE FROM media_metadata_result result
+			WHERE id IN (?) AND source_sha256 IS NULL
+			AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_metadata_result_id=result.id)
+			AND NOT EXISTS (SELECT 1 FROM track_source t WHERE t.source_metadata_result_id=result.id)`, bun.List(batch)).Exec(ctx); err != nil {
+			return fmt.Errorf("prune retired matching association metadata: %w", err)
+		}
+	}
+	return nil
 }
 
 // settlePublicationMatchingRecheckResultTx marks the exact receipt committed and
@@ -353,11 +447,8 @@ func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, mem
 // the recheck releases the durable source veto in the same transaction.
 func (repository *SetupManagerRepository) settlePublicationMatchingRecheckResultTx(ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember) error {
 	result, err := tx.NewRaw(`UPDATE matching_local_recheck_publication SET committed_at=now()
-		WHERE recheck_id=? AND operation_id=? AND output_epoch=? AND position_id=? AND candidate_generation=?
-			AND predecessor_position_id=? AND predecessor_generation=? AND predecessor_claim_id=?
-			AND same_path=? AND committed_at IS NULL AND `+publicationMemberWithoutInstall,
-		member.RecheckID, member.OperationID, member.OutputEpoch, member.PositionID, member.CandidateGeneration,
-		*member.PredecessorPositionID, *member.PredecessorGeneration, *member.PredecessorClaimID, member.SamePath).Exec(ctx)
+		WHERE committed_at IS NULL AND `+exactMatchingRecheckMember+` AND `+publicationMemberWithoutInstall,
+		member.exactArgs()...).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("commit publication result: mark matching recheck receipt: %w", err)
 	}
@@ -368,14 +459,10 @@ func (repository *SetupManagerRepository) settlePublicationMatchingRecheckResult
 	if rows != 1 {
 		return fmt.Errorf("commit publication result: matching recheck receipt changed: %w", ErrPublicationAdmissionConflict)
 	}
-	// Serialize the completeness check with other receipt settlements, including
-	// the case where the last receipt is a same-path member of a mixed set.
-	var state string
-	if err := tx.NewRaw(`SELECT state FROM matching_local_recheck WHERE id=? FOR UPDATE`, member.RecheckID).Scan(ctx, &state); err != nil {
-		return fmt.Errorf("commit publication result: lock matching recheck: %w", err)
-	}
-	if state != "publishing" {
-		return ErrPublicationAdmissionConflict
+	// Advance actual set progress before taking a fresh snapshot of the other
+	// receipts. Two concurrent settlements cannot both see the other pending.
+	if err := advanceMatchingRecheckPublicationProgress(ctx, tx, member.RecheckID, member.OutputEpoch); err != nil {
+		return err
 	}
 	var pending, moved bool
 	if err := tx.NewRaw(`SELECT
@@ -394,37 +481,36 @@ func (repository *SetupManagerRepository) settlePublicationMatchingRecheckResult
 		return errors.New("commit publication result: matching recheck finalizer inserter is unavailable")
 	}
 	args := MatchingRecheckMovedFinalizeArgs{RecheckID: member.RecheckID, OutputEpoch: member.OutputEpoch}
-	if _, err := repository.riverInserter.InsertTx(ctx, tx.Tx, args, nil); err != nil {
+	delivery, err := repository.riverInserter.InsertTx(ctx, tx.Tx, args, nil)
+	if err != nil {
 		return fmt.Errorf("commit publication result: enqueue matching recheck finalizer: %w", err)
+	}
+	if delivery == nil || delivery.Job == nil || delivery.Job.ID <= 0 {
+		return errors.New("commit publication result: matching recheck finalizer job is missing")
 	}
 	return nil
 }
 
-// closeMatchingRecheckAfterPublicationReceiptsTx serializes receipt completion
-// on the recheck row so concurrent settlements cannot both leave the recheck
-// open, and refuses to release the source veto while any receipt is pending.
+func advanceMatchingRecheckPublicationProgress(ctx context.Context, tx bun.Tx, recheckID, epoch uuid.UUID) error {
+	result, err := tx.NewRaw(`UPDATE matching_local_recheck SET publication_progress=publication_progress+1
+		WHERE id=? AND state='publishing' AND `+matchingRecheckActiveEpoch, recheckID, epoch).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("advance matching recheck publication progress: %w", err)
+	}
+	if err := requireRowsAffected(result, 1, "advance matching recheck publication progress"); err != nil {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
+	}
+	return nil
+}
+
+// closeMatchingRecheckAfterPublicationReceiptsTx is reached either after the
+// last receipt advances the set or after the finalizer consumes its moved receipts.
 func closeMatchingRecheckAfterPublicationReceiptsTx(ctx context.Context, tx bun.Tx, recheckID uuid.UUID) error {
-	var state string
-	if err := tx.NewRaw(`SELECT state FROM matching_local_recheck WHERE id=? FOR UPDATE`, recheckID).Scan(ctx, &state); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("commit publication result: matching recheck is missing: %w", ErrPublicationAdmissionConflict)
-		}
-		return fmt.Errorf("commit publication result: lock matching recheck: %w", err)
-	}
-	if state != "publishing" {
-		return fmt.Errorf("commit publication result: matching recheck is not publishing: %w", ErrPublicationAdmissionConflict)
-	}
-	var pending bool
-	if err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM matching_local_recheck_publication WHERE recheck_id=? AND (committed_at IS NULL OR NOT same_path)
-	)`, recheckID).Scan(ctx, &pending); err != nil {
-		return fmt.Errorf("commit publication result: read matching recheck receipts: %w", err)
-	}
-	if pending {
-		return nil
-	}
 	removed, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck
-		WHERE id=? AND state='publishing' AND `+publicationRecheckWithoutInstall, recheckID)
+		WHERE id=? AND state='publishing' AND NOT EXISTS (
+			SELECT 1 FROM matching_local_recheck_publication WHERE recheck_id=matching_local_recheck.id
+				AND (committed_at IS NULL OR NOT same_path)
+		) AND `+publicationRecheckWithoutInstall, recheckID)
 	if err != nil {
 		return fmt.Errorf("commit publication result: close matching recheck: %w", err)
 	}

@@ -16,10 +16,6 @@ const advanceReleasedOwnersSQL = `INSERT INTO publication_owner_revision AS r(po
 	SELECT DISTINCT position_id,1 FROM released ORDER BY position_id
 	ON CONFLICT (position_id) DO UPDATE SET revision=r.revision+1`
 
-const releasePublicationAttemptSQL = `WITH released AS (
-	DELETE FROM track_publication_attempt WHERE operation_id=? RETURNING position_id
-) ` + advanceReleasedOwnersSQL
-
 // Compare the destination settings (including absent keys) and cover receipt
 // in the slot write. Catalog projections instead leave independent demand.
 const audioPlanningWitnessSQL = `jsonb_build_array(

@@ -131,3 +131,44 @@ func TestMissingRewriteDeliveriesPostgreSQL(t *testing.T) {
 		})
 	}
 }
+
+func TestMissingRewriteRestoreRollsBackOnOperationChangePostgreSQL(t *testing.T) {
+	ctx := t.Context()
+	f, repository, _, _ := prepareManualLyricsCommitFixture(t)
+	client := openPublicationRetryRiver(t, ctx, f.db)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := f.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`DELETE FROM publication_execution_claim WHERE operation_id=?`, f.guard.OperationID)
+	exec(`UPDATE track_publication_attempt SET phase='queued' WHERE operation_id=?`, f.guard.OperationID)
+	exec(`UPDATE operation SET state='queued',stage='queued',started_at=NULL WHERE id=?`, f.guard.OperationID)
+	exec(`DELETE FROM river_job WHERE id=?`, f.guard.RiverJobID)
+
+	barrier := &publicationInstallWriteBarrier{match: "UPDATE operation SET river_job_id=", before: func() {
+		exec(`UPDATE operation SET safe_error='concurrent diagnostic' WHERE id=?`, f.guard.OperationID)
+	}}
+	f.db.AddQueryHook(barrier)
+	if err := repository.RecoverMissingPublicationDeliveries(ctx, f.guard.RiverJobID, client); err != nil || !barrier.hit {
+		t.Fatalf("restore stale delivery = %v, reached checked write: %t", err, barrier.hit)
+	}
+	var jobs int
+	if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE args->>'operation_id'=?`,
+		f.guard.OperationID.String()).Scan(ctx, &jobs); err != nil || jobs != 0 {
+		t.Fatalf("stale restore left %d replacement jobs: %v", jobs, err)
+	}
+	op, err := repository.GetOperation(ctx, f.guard.OperationID)
+	if err != nil || op == nil || op.RiverJobID == nil || *op.RiverJobID != f.guard.RiverJobID ||
+		op.SafeError == nil || *op.SafeError != "concurrent diagnostic" {
+		t.Fatalf("stale restore changed operation: %+v, %v", op, err)
+	}
+	if err := repository.RecoverMissingPublicationDeliveries(ctx, f.guard.RiverJobID, client); err != nil {
+		t.Fatalf("restore current delivery: %v", err)
+	}
+	op, err = repository.GetOperation(ctx, f.guard.OperationID)
+	if err != nil || op == nil || op.RiverJobID == nil || *op.RiverJobID == f.guard.RiverJobID {
+		t.Fatalf("current restore did not bind replacement: %+v, %v", op, err)
+	}
+}

@@ -67,20 +67,25 @@ func (repository *SetupManagerRepository) abortUnstartedPreparedPublicationInsta
 	}
 	readyToCommit := false
 	err := runInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "abort unstarted prepared installation")
+		delivery, err := readLivePublicationDelivery(ctx, tx, guard, "abort unstarted prepared installation", true)
 		if err != nil {
 			return err
 		}
-		if !live || claim.State != "executing" || attempt.PreparedCandidate == nil || token == uuid.Nil ||
-			attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory {
+		if delivery == nil || delivery.preparedRow == nil || delivery.ordinaryRow != nil || token == uuid.Nil {
 			return ErrPreparedPublicationInstallPending
 		}
-		query := `DELETE FROM publication_prepared_install_permit WHERE token=? AND operation_id=?
+		attempt := &delivery.Attempt
+		if attempt.PreparedCandidate == nil || attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory {
+			return ErrPreparedPublicationInstallPending
+		}
+		query := `DELETE FROM publication_prepared_install_permit p WHERE token=? AND operation_id=?
 			AND position_id=? AND epoch=? AND candidate_generation=? AND native_authorized AND candidate_receipt=?::jsonb
+			AND to_jsonb(p)=?::jsonb
 			AND install_scope->>'Root'=? AND install_scope #>> '{Target,PositionID}'=position_id::text
-			AND install_scope #>> '{Target,RelativePath}'=?`
+			AND install_scope #>> '{Target,RelativePath}'=?
+			AND install_scope #>> '{Target,RelativePath}'=result_receipt #>> '{Observation,relative_path}'`
 		args := []any{token, guard.OperationID, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
-			string(mustPublicationJSON(attempt.PreparedCandidate)), attempt.PreparedCandidate.OutputPath,
+			string(mustPublicationJSON(attempt.PreparedCandidate)), delivery.preparedRow, attempt.PreparedCandidate.OutputPath,
 			attempt.PreparedCandidate.Result.Observation.RelativePath}
 		if freshResult != nil {
 			// A callback refusal proves non-mutation only for this delivery's
@@ -91,9 +96,25 @@ func (repository *SetupManagerRepository) abortUnstartedPreparedPublicationInsta
 				guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken)
 		}
 		res, err := tx.ExecContext(ctx, query, args...)
-		err = releasePreparedInstallEndpoints(ctx, tx, guard, res, err)
-		readyToCommit = err == nil
-		return err
+		if err := releasePreparedInstallEndpoints(ctx, tx, guard, res, err); err != nil {
+			return err
+		}
+		// Match finish's permit-before-attempt write order. Any stale
+		// delivery CAS below restores custody by rolling back the delete.
+		delivery.preparedRow = nil
+		if attempt.Phase == "exposing" {
+			if err := delivery.writeAttempt(ctx, tx, `phase='preparing'`); err != nil {
+				return errors.Join(ErrPreparedPublicationInstallPending, err)
+			}
+		}
+		if err := delivery.writeRiver(ctx, tx, "install_aborted:"+token.String()); err != nil {
+			return errors.Join(ErrPreparedPublicationInstallPending, err)
+		}
+		if err := checkPublicationInstallDeliveryWrite(ctx, tx, delivery); err != nil {
+			return errors.Join(ErrPreparedPublicationInstallPending, err)
+		}
+		readyToCommit = true
+		return nil
 	})
 	if err != nil && readyToCommit {
 		// In particular, absence is not a new admit acknowledgment. Keep the
@@ -145,7 +166,9 @@ func (repository *SetupManagerRepository) installPreparedPublicationCandidate(
 	}()
 	permit := &preparedPublicationInstall{token: uuid.New(), begin: true, recovering: result.PreparedCandidateRecovery}
 	run := func(ctx context.Context) (readyToCommit bool, err error) {
-		err = runInTx(ctx, firstCandidateTransactionOptions(guard), func(ctx context.Context, tx bun.Tx) error {
+		// File-scope and delivery checks after the conditional writes must
+		// observe changes committed while the writes waited.
+		err = runInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 			applied, err := repository.settlePublicationResultTx(ctx, tx, guard, result, permit, nil)
 			if err == nil && !applied {
 				// Do not commit any partial settlement when a late check misses.
@@ -230,8 +253,8 @@ func (repository *SetupManagerRepository) unresolvedPreparedInstall(ctx context.
 
 var errPreparedPublicationInstallNotApplied = errors.New("prepared publication install was not applied")
 
-// read runs with the position and attempt rows locked. Both the immutable
-// candidate and the concrete result (including any cleanup evidence) must match.
+// Both the immutable candidate and the concrete result (including any cleanup
+// evidence) must match. Rediscovery authorizes inspection only.
 func (permit *preparedPublicationInstall) read(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, attempt *TrackPublicationAttempt, result PublicationResult) error {
 	var existing uuid.UUID
 	var matches, owner, ordered bool
@@ -285,25 +308,44 @@ func (permit *preparedPublicationInstall) checkScope(ctx context.Context, tx bun
 	return err
 }
 
-func (permit *preparedPublicationInstall) admit(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, attempt *TrackPublicationAttempt, result PublicationResult, scope publicationInstallScope) error {
+func (permit *preparedPublicationInstall) admit(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, attempt *TrackPublicationAttempt,
+	result PublicationResult, scope publicationInstallScope, delivery *publicationDeliverySnapshot,
+) error {
 	if permit.existing {
-		return nil
+		if err := checkPublicationInstallDeliveryWrite(ctx, tx, delivery); err != nil {
+			return errors.Join(ErrPreparedPublicationInstallPending, err)
+		}
+		return checkPublicationInstallFileScope(ctx, tx, delivery, scope)
 	}
 	if permit.recovering || attempt.PreparedCandidate.DirectoryName != guard.PreparedCandidateLeaseDirectory {
 		return ErrPreparedPublicationInstallPending
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO publication_prepared_install_permit
+	if err := beginPublicationInstallWrite(ctx, tx, delivery, permit.token); err != nil {
+		return err
+	}
+	var written string
+	if err := tx.NewRaw(`INSERT INTO publication_prepared_install_permit
 		(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,river_attempt,
 		 claim_uuid,boot_uuid,delivery_token,native_authorized,candidate_receipt,result_receipt,install_scope)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?::jsonb,?::jsonb)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?::jsonb,?::jsonb)
+		ON CONFLICT DO NOTHING RETURNING to_jsonb(publication_prepared_install_permit)::text`,
 		permit.token, guard.OperationID, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
 		guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken,
 		true, string(mustPublicationJSON(attempt.PreparedCandidate)), string(mustPublicationJSON(result)),
-		string(mustPublicationJSON(scope)))
-	if err != nil {
-		return publicationInstallEndpointAdmissionError(err)
+		string(mustPublicationJSON(scope))).Scan(ctx, &written); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrPreparedPublicationInstallPending
+		}
+		return err
 	}
-	return insertPublicationInstallEndpoints(ctx, tx, guard.Epoch, guard.OperationID, "prepared", scope)
+	if err := insertPublicationInstallEndpoints(ctx, tx, guard.Epoch, guard.OperationID, "prepared", scope); err != nil {
+		return err
+	}
+	delivery.preparedRow = &written
+	if err := checkPublicationInstallDeliveryWrite(ctx, tx, delivery); err != nil {
+		return err
+	}
+	return checkPublicationInstallFileScope(ctx, tx, delivery, scope)
 }
 
 func (permit *preparedPublicationInstall) consume(

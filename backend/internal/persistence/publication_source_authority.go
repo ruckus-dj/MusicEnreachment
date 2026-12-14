@@ -17,39 +17,64 @@ func compareAndSetPositionSourceAuthorityTx(ctx context.Context, tx bun.Tx, expe
 	if authority.PositionID == uuid.Nil || authority.Revision == uuid.Nil || authority.PublicationGeneration == uuid.Nil || authority.PublicationEpoch == uuid.Nil || authority.SourceLocationID == uuid.Nil || authority.MediaVariantID == uuid.Nil || (authority.Mode != "manual" && authority.Mode != "automatic") {
 		return false, fmt.Errorf("compare position source authority: invalid authority")
 	}
-	var current struct {
-		Generation uuid.UUID `bun:"generation,type:uuid"`
-		Epoch      uuid.UUID `bun:"epoch,type:uuid"`
-	}
-	if err := tx.NewRaw(`SELECT generation,epoch FROM track_publication WHERE position_id=? FOR UPDATE`, authority.PositionID).Scan(ctx, &current); err != nil || current.Generation != authority.PublicationGeneration || current.Epoch != authority.PublicationEpoch {
-		return false, fmt.Errorf("compare position source authority: current publication changed: %w", ErrPublicationAdmissionConflict)
-	}
+	now := time.Now().UTC()
 	var result sql.Result
 	var err error
 	if expectedRevision == nil {
-		result, err = tx.NewRaw(`INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id,updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (position_id) DO NOTHING`, authority.PositionID, authority.Mode, authority.Revision, authority.PublicationEpoch, authority.PublicationGeneration, authority.SourceLocationID, authority.MediaVariantID, time.Now().UTC()).Exec(ctx)
+		result, err = tx.NewRaw(`INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id,updated_at)
+			SELECT p.position_id,?,?::uuid,p.epoch,p.generation,?::uuid,?::uuid,?::timestamptz FROM track_publication p
+			WHERE p.position_id=? AND p.epoch=? AND p.generation=?
+			ON CONFLICT (position_id) DO NOTHING`, authority.Mode, authority.Revision, authority.SourceLocationID, authority.MediaVariantID, now,
+			authority.PositionID, authority.PublicationEpoch, authority.PublicationGeneration).Exec(ctx)
 	} else {
-		result, err = tx.NewRaw(`UPDATE position_source_authority SET mode=?,revision=?,publication_epoch=?,publication_generation=?,source_location_id=?,media_variant_id=?,updated_at=? WHERE position_id=? AND revision=?`, authority.Mode, authority.Revision, authority.PublicationEpoch, authority.PublicationGeneration, authority.SourceLocationID, authority.MediaVariantID, time.Now().UTC(), authority.PositionID, *expectedRevision).Exec(ctx)
+		result, err = tx.NewRaw(`UPDATE position_source_authority AS a
+			SET mode=?,revision=?,publication_epoch=p.epoch,publication_generation=p.generation,source_location_id=?,media_variant_id=?,updated_at=?
+			FROM track_publication p
+			WHERE a.position_id=p.position_id AND a.revision=? AND p.position_id=? AND p.epoch=? AND p.generation=?`,
+			authority.Mode, authority.Revision, authority.SourceLocationID, authority.MediaVariantID, now, *expectedRevision,
+			authority.PositionID, authority.PublicationEpoch, authority.PublicationGeneration).Exec(ctx)
 	}
 	if err != nil {
 		return false, fmt.Errorf("compare position source authority: %w", err)
 	}
+	return checkPositionSourceAuthorityWrite(ctx, tx, result, authority.PositionID, authority.PublicationEpoch, authority.PublicationGeneration)
+}
+
+func checkPositionSourceAuthorityWrite(ctx context.Context, tx bun.Tx, result sql.Result, position, epoch, generation uuid.UUID) (bool, error) {
 	rows, err := result.RowsAffected()
-	if err != nil || rows != 1 {
-		return false, err
+	if err != nil {
+		return false, fmt.Errorf("count position source authority write: %w", err)
 	}
-	if err := advanceManualPosition(ctx, tx, authority.PositionID); err != nil {
-		return false, err
+	if rows > 1 {
+		return false, fmt.Errorf("write position source authority: expected at most one row, got %d", rows)
 	}
-	return true, nil
+	if rows == 1 {
+		if err := advanceManualPosition(ctx, tx, position); err != nil {
+			return false, err
+		}
+	}
+	// Settlement already owns its CURRENT write. Check the generation again
+	// after any wait on the authority or manual revision writes.
+	var current bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE position_id=? AND epoch=? AND generation=?)`,
+		position, epoch, generation).Scan(ctx, &current); err != nil {
+		return false, fmt.Errorf("check position source authority CURRENT: %w", err)
+	}
+	if !current {
+		return false, fmt.Errorf("compare position source authority: current publication changed: %w", ErrPublicationAdmissionConflict)
+	}
+	return rows == 1, nil
 }
 
 // carryPositionSourceAuthorityTx advances only an existing, generation-matched
 // current authority record. Missing legacy evidence remains unknown.
 func carryPositionSourceAuthorityTx(ctx context.Context, tx bun.Tx, previous, next TrackPublication) error {
+	if previous.PositionID != next.PositionID {
+		return fmt.Errorf("carry position source authority: current position changed: %w", ErrPublicationAdmissionConflict)
+	}
 	var authority PositionSourceAuthority
-	err := tx.NewSelect().Model(&authority).Where("position_id = ?", previous.PositionID).For("UPDATE").Scan(ctx)
-	if err == sql.ErrNoRows {
+	err := tx.NewSelect().Model(&authority).Where("position_id = ?", previous.PositionID).Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
@@ -58,9 +83,16 @@ func carryPositionSourceAuthorityTx(ctx context.Context, tx bun.Tx, previous, ne
 	if authority.PublicationEpoch != previous.Epoch || authority.PublicationGeneration != previous.Generation {
 		return fmt.Errorf("carry position source authority: current authority is stale: %w", ErrPublicationAdmissionConflict)
 	}
-	authority.PublicationEpoch = next.Epoch
-	authority.PublicationGeneration = next.Generation
-	updated, err := compareAndSetPositionSourceAuthorityTx(ctx, tx, &authority.Revision, authority)
+	result, err := tx.NewRaw(`UPDATE position_source_authority AS a
+		SET publication_epoch=p.epoch,publication_generation=p.generation,updated_at=?
+		FROM track_publication p
+		WHERE a.position_id=p.position_id AND a.revision=? AND a.publication_epoch=? AND a.publication_generation=?
+		  AND p.position_id=? AND p.epoch=? AND p.generation=?`,
+		time.Now().UTC(), authority.Revision, previous.Epoch, previous.Generation, next.PositionID, next.Epoch, next.Generation).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("carry position source authority: update authority: %w", err)
+	}
+	updated, err := checkPositionSourceAuthorityWrite(ctx, tx, result, next.PositionID, next.Epoch, next.Generation)
 	if err != nil {
 		return err
 	}

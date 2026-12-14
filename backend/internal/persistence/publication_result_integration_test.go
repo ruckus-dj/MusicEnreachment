@@ -5,7 +5,9 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -54,6 +56,50 @@ func preparePublicationResultFixtureFromExecution(t *testing.T, f publicationExe
 		t.Fatalf("claim publication delivery = %q, %v", outcome, err)
 	}
 	return f
+}
+
+func TestPublicationSettlementRejectsChangedExecutionPostgreSQL(t *testing.T) {
+	for _, target := range []string{"attempt", "River timestamp", "claim"} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			f := preparePublicationResultFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			// Pause after CURRENT has been written, but before we consume
+			// the delivery. The competing change must commit independently.
+			barrier := &publicationInstallWriteBarrier{match: "DELETE FROM track_publication_attempt a", before: func() {
+				query, id := `UPDATE track_publication_attempt SET matching_confidence=0.37 WHERE operation_id=?`, any(f.guard.OperationID)
+				switch target {
+				case "River timestamp":
+					query, id = `UPDATE river_job SET attempted_at=COALESCE(attempted_at,now())+interval '1 second' WHERE id=?`, f.guard.RiverJobID
+				case "claim":
+					query = `UPDATE publication_execution_claim SET state='quiescent' WHERE operation_id=?`
+				}
+				res, err := f.db.ExecContext(ctx, query, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := requireRowsAffected(res, 1, "change settlement authority"); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			repo := NewSetupManagerRepository(f.db.WithQueryHook(barrier))
+			ok, err := repo.CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f))
+			if !barrier.hit || ok || !errors.Is(err, ErrPublicationAdmissionConflict) {
+				t.Fatalf("paused=%t settlement=%t err=%v", barrier.hit, ok, err)
+			}
+			var intact bool
+			if err := f.db.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM operation o JOIN track_publication_attempt a ON a.operation_id=o.id
+				JOIN publication_execution_claim c ON c.operation_id=o.id
+				WHERE o.id=? AND o.state='running'
+				AND NOT EXISTS (SELECT 1 FROM track_publication WHERE position_id=a.position_id)
+				AND NOT EXISTS (SELECT 1 FROM publication_result_receipt WHERE operation_id=o.id)
+			)`, f.guard.OperationID).Scan(ctx, &intact); err != nil || !intact {
+				t.Fatalf("partial settlement: intact=%t err=%v", intact, err)
+			}
+		})
+	}
 }
 
 func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T) {

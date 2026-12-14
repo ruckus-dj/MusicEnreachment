@@ -248,6 +248,31 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 		t.Fatalf("recovery without a permit = %v, %v; callbacks=%d", committed, err, calls)
 	}
 
+	t.Run("root changes during conditional admission", func(t *testing.T) {
+		moved := t.TempDir()
+		barrier := &publicationInstallWriteBarrier{match: "INSERT INTO publication_install_endpoint", before: func() {
+			if _, err := db.ExecContext(t.Context(), `UPDATE app_setting SET setting_value=? WHERE setting_name='output_directory'`, moved); err != nil {
+				t.Fatal(err)
+			}
+		}}
+		racing := NewSetupManagerRepository(db.WithQueryHook(barrier))
+		calls := 0
+		installed, err := racing.InstallPreparedPublicationCandidate(t.Context(), guard, candidate.Result, func(context.Context) error {
+			calls++
+			return nil
+		})
+		if !barrier.hit || installed || calls != 0 || !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("admission across root change = %v, %v; reached=%v callbacks=%d", installed, err, barrier.hit, calls)
+		}
+		if token, err := base.repo.PendingPreparedPublicationInstall(t.Context(), guard); token != uuid.Nil || err != nil {
+			t.Fatalf("rejected admission retained permit %s: %v", token, err)
+		}
+		assertPublicationInstallEndpointCount(t, db, guard.OperationID, 0)
+		if _, err := db.ExecContext(t.Context(), `UPDATE app_setting SET setting_value=? WHERE setting_name='output_directory'`, candidate.OutputPath); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	lostCommit := errors.New("injected lost prepared install commit acknowledgment")
 	committed, err = base.repo.installPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
 		calls++

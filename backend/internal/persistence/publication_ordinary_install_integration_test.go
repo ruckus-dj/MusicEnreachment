@@ -121,10 +121,13 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 		t.Fatalf("second begin = %v; want pending", err)
 	}
 	err = f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		attempt := TrackPublicationAttempt{OperationID: guard.OperationID, CandidateGeneration: uuid.New()}
-		return updatePublicationAttemptWithoutInstall(ctx, tx, &attempt, "candidate_generation")
+		attempt, err := readPublicationHandoffAttempt(ctx, tx, guard)
+		if err != nil {
+			return err
+		}
+		return updatePublicationHandoffAttempt(ctx, tx, guard, attempt, "candidate_generation=?", uuid.New())
 	})
-	if !errors.Is(err, ErrPublicationAdmissionConflict) {
+	if !errors.Is(err, errPublicationHandoffSuperseded) {
 		t.Fatalf("candidate change against admitted attempt = %v", err)
 	}
 	assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 3) // Same-path endpoints are deduplicated.
@@ -258,6 +261,88 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 		t.Fatalf("failed finish or abort changed CURRENT: %s, %v", generation, err)
 	}
 }
+
+func TestOrdinaryPublicationInstallFencesRiverRestartDuringPermitWrite(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"admitted", "aborted"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			f, repository, input, observation := prepareManualLyricsCommitFixture(t)
+			guard := f.guard
+			root := t.TempDir()
+			if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('output_directory',?)`, root); err != nil {
+				t.Fatal(err)
+			}
+			workspace, err := repository.RegisterPublicationWorkspace(ctx, guard, PublicationWorkspaceOrdinary, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := ordinaryPublicationInstallFixture(input, observation, root)
+			receipt.StagingName = workspace.ID.String()
+			var admitted *OrdinaryPublicationInstallReceipt
+			if action == "aborted" {
+				admitted, err = repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
+				if err != nil || admitted == nil {
+					t.Fatalf("initial begin = %#v, %v", admitted, err)
+				}
+				guard.OrdinaryInstallLeaseToken = admitted.Token
+			}
+			successor := guard
+			successor.RiverAttempt++
+			successor.ClaimUUID, successor.BootUUID, successor.DeliveryToken = uuid.New(), uuid.New(), uuid.NewString()
+			barrier := &publicationInstallWriteBarrier{match: "install_" + action + ":", before: func() {
+				stampPublicationExecution(t, f.db, &successor)
+			}}
+			racing := NewSetupManagerRepository(f.db.WithQueryHook(barrier))
+			if action == "admitted" {
+				got, err := racing.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
+				if got != nil || !errors.Is(err, ErrOrdinaryPublicationInstallNotAdmitted) || !errors.Is(err, ErrPublicationAdmissionConflict) {
+					t.Fatalf("stale begin = %#v, %v", got, err)
+				}
+				if got, err := repository.PendingOrdinaryPublicationInstall(ctx, successor); got != nil || err != nil {
+					t.Fatalf("stale begin retained custody: %#v, %v", got, err)
+				}
+				assertNoPublicationWorkspacePayload(t, f.db, workspace)
+				assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 0)
+			} else {
+				if err := racing.AbortUnstartedOrdinaryPublicationInstall(ctx, guard, admitted.Token); !errors.Is(err, ErrOrdinaryPublicationInstallPending) {
+					t.Fatalf("stale abort = %v", err)
+				}
+				if got, err := repository.PendingOrdinaryPublicationInstall(ctx, successor); got == nil || got.Token != admitted.Token || err != nil {
+					t.Fatalf("stale abort lost custody: %#v, %v", got, err)
+				}
+				assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 3)
+				if outcome, err := repository.ClaimPublicationDelivery(ctx, successor); outcome != PublicationDeliveryInterrupted || err != nil {
+					t.Fatalf("claim inspection = %q, %v", outcome, err)
+				}
+				if err := repository.AbortUnstartedOrdinaryPublicationInstall(ctx, successor, admitted.Token); err != nil {
+					t.Fatalf("successor abort = %v", err)
+				}
+				assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 0)
+			}
+			if !barrier.hit {
+				t.Fatal("permit transition did not reach the River CAS")
+			}
+		})
+	}
+}
+
+type publicationInstallWriteBarrier struct {
+	match  string
+	before func()
+	hit    bool
+}
+
+func (b *publicationInstallWriteBarrier) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if !b.hit && strings.Contains(event.Query, b.match) {
+		b.hit = true
+		b.before()
+	}
+	return ctx
+}
+
+func (*publicationInstallWriteBarrier) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func ordinaryPublicationInstallFixture(input PublicationInputs, observation PublicationStageObservation, outputRoot string) OrdinaryPublicationInstallReceipt {
 	leaseToken := uuid.New()

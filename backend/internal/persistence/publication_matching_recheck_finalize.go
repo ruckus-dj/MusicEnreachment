@@ -32,9 +32,10 @@ type matchingRecheckMovedOutput struct {
 // A nil proof keeps the predecessor CURRENT and its associations; only the
 // recheck receipt and source veto are released.
 type matchingRecheckMovedCleanup struct {
-	member  publicationMatchingRecheckMember
-	current TrackPublication
-	proof   *ObsoletePublicationOutputCleanupAdmission
+	member    publicationMatchingRecheckMember
+	current   TrackPublication
+	proof     *ObsoletePublicationOutputCleanupAdmission
+	endpoints matchingRecheckPublicationEndpoints
 }
 
 type matchingRecheckMovedScope struct {
@@ -42,18 +43,13 @@ type matchingRecheckMovedScope struct {
 	endpoints []matchingRecheckPublicationEndpoints
 }
 
-func readMatchingRecheckMovedScope(ctx context.Context, tx bun.Tx, recheckID, epoch uuid.UUID, lock bool) (matchingRecheckMovedScope, error) {
+func readMatchingRecheckMovedScope(ctx context.Context, tx bun.Tx, recheckID, epoch uuid.UUID) (matchingRecheckMovedScope, error) {
 	var scope matchingRecheckMovedScope
 	var id uuid.UUID
 	recheckQuery := `SELECT r.id FROM matching_local_recheck r
-		JOIN publication_namespace_state ns ON ns.singleton=true AND ns.output_epoch=?
-		WHERE r.id=? AND r.state='publishing'`
+		WHERE r.id=? AND r.state='publishing' AND ` + matchingRecheckActiveEpoch
 	memberQuery := `SELECT * FROM matching_local_recheck_publication WHERE recheck_id=? ORDER BY operation_id`
-	if lock {
-		recheckQuery += ` FOR UPDATE OF r`
-		memberQuery += ` FOR UPDATE`
-	}
-	if err := tx.NewRaw(recheckQuery, epoch, recheckID).Scan(ctx, &id); err != nil {
+	if err := tx.NewRaw(recheckQuery, recheckID, epoch).Scan(ctx, &id); err != nil {
 		return scope, matchingRecheckPublicationScopeError("read publishing recheck", err)
 	}
 	if err := tx.NewRaw(memberQuery, recheckID).Scan(ctx, &scope.members); err != nil {
@@ -84,7 +80,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputs(
 	var scope matchingRecheckMovedScope
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		scope, err = readMatchingRecheckMovedScope(ctx, tx, recheckID, expectedEpoch, false)
+		scope, err = readMatchingRecheckMovedScope(ctx, tx, recheckID, expectedEpoch)
 		return err
 	})
 	if errors.Is(err, ErrPublicationAdmissionConflict) {
@@ -114,7 +110,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputs(
 			return err
 		}
 		if output.retain {
-			// Protection was already proved in the preflight. The locked
+			// Protection was already proved in the preflight. The write
 			// transaction re-checks it; a flip to retireable without a proof is
 			// only pending for this tick.
 			continue
@@ -194,7 +190,7 @@ func (repository *SetupManagerRepository) readMatchingRecheckMovedOutputs(ctx co
 	var outputs []matchingRecheckMovedOutput
 	skip := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := readMatchingRecheckMovedScope(ctx, tx, recheckID, epoch, false)
+		scope, err := readMatchingRecheckMovedScope(ctx, tx, recheckID, epoch)
 		if errors.Is(err, ErrPublicationAdmissionConflict) {
 			skip = true
 			return nil
@@ -225,8 +221,8 @@ func (repository *SetupManagerRepository) readMatchingRecheckMovedOutputs(ctx co
 			}
 			// Decide protection before requiring native proof: a protected
 			// predecessor is a definitive retention, so an unprovable output must
-			// not keep its membership pending forever. The locked transaction
-			// repeats this decision under the gates.
+			// not keep its membership pending forever. The write transaction
+			// repeats this decision before retiring the exact generation.
 			retire, err := matchingRecheckPredecessorCanRetireTx(ctx, tx, &member, current)
 			if err != nil {
 				if errors.Is(err, ErrPublicationAdmissionConflict) {
@@ -311,37 +307,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 		expectedByOperation[output.member.OperationID] = output
 	}
 
-	// Lock order: shared output admission, exact incumbent sources, output
-	// epoch, and the affected predecessor/destination endpoints.
-	// The retired predecessor output still belongs to the current output epoch.
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		return fmt.Errorf("finalize matching recheck moved outputs: lock output admission gate: %w", err)
-	}
-	if err := lockMatchingRecheckRetirementSources(ctx, tx, recheckID); err != nil {
-		return fmt.Errorf("finalize matching recheck moved outputs: guard incumbent sources: %w", err)
-	}
-	var epoch uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
-		return fmt.Errorf("finalize matching recheck moved outputs: lock output epoch: %w", err)
-	}
-	if epoch != expectedEpoch {
-		return ErrPublicationAdmissionConflict
-	}
-	var positions []uuid.UUID
-	for _, member := range scope.members {
-		if member.SamePath {
-			continue
-		}
-		if member.PredecessorPositionID == nil {
-			return ErrPublicationAdmissionConflict
-		}
-		positions = append(positions, *member.PredecessorPositionID, member.PositionID)
-	}
-	if err := lockMatchingRecheckRetirementPositions(ctx, tx, positions); err != nil {
-		return err
-	}
-
-	currentScope, err := readMatchingRecheckMovedScope(ctx, tx, recheckID, epoch, true)
+	currentScope, err := readMatchingRecheckMovedScope(ctx, tx, recheckID, expectedEpoch)
 	if err != nil {
 		return err
 	}
@@ -356,7 +322,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 			continue
 		}
 		proof, exists := proofByOperation[member.OperationID]
-		if !exists || member.CommittedAt == nil || member.SamePath || member.OutputEpoch != epoch {
+		if !exists || member.CommittedAt == nil || member.SamePath || member.OutputEpoch != expectedEpoch {
 			return ErrPublicationAdmissionConflict
 		}
 		current, witness, err := lockMatchingRecheckMovedCurrentWith(ctx, tx, member, publicationCurrentMatchesWitnessFileVersion)
@@ -380,17 +346,17 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 		if err := validateMatchingRecheckMovedOutputProof(member, current, witness, proof); err != nil {
 			return err
 		}
-		if err := lockMatchingRecheckMovedDestinationTx(ctx, tx, member, current, expectedByOperation[member.OperationID]); err != nil {
+		if err := checkMatchingRecheckMovedDestinationTx(ctx, tx, member, current, expectedByOperation[member.OperationID]); err != nil {
 			return err
 		}
 		endpoints := currentScope.endpoints[index]
-		if err := checkPublicationInstallEndpointConflictsTx(
-			ctx, tx, epoch, uuid.Nil,
+		if err := readPublicationInstallEndpointConflictsTx(
+			ctx, tx, expectedEpoch, uuid.Nil,
 			endpoints.Predecessor.installEndpoint(), endpoints.Target.installEndpoint(),
 		); err != nil {
 			return fmt.Errorf("finalize matching recheck moved outputs: check native install custody: %w", err)
 		}
-		plan = append(plan, matchingRecheckMovedCleanup{member: *member, current: current, proof: proof})
+		plan = append(plan, matchingRecheckMovedCleanup{member: *member, current: current, proof: proof, endpoints: endpoints})
 	}
 
 	// Every receipt of the recheck passed the complete-success proof. A proved
@@ -400,13 +366,13 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 		if cleanup.proof == nil {
 			continue
 		}
-		if err := removeMatchingRecheckPredecessorCurrentTx(ctx, tx, cleanup.current); err != nil {
-			return err
-		}
 		// The association helper is authorized only after
 		// matchingRecheckPredecessorCanRetireTx attested the exact owned sources,
 		// no manual authority, no shared track and no live shared recheck.
 		if err := retireMatchingRecheckMovedAssociationTx(ctx, tx, &cleanup.member, cleanup.current); err != nil {
+			return err
+		}
+		if err := removeMatchingRecheckPredecessorCurrentTx(ctx, tx, cleanup.current); err != nil {
 			return err
 		}
 		if _, err := repository.AdmitObsoletePublicationOutputCleanupTx(ctx, tx, *cleanup.proof, repository.riverInserter,
@@ -417,13 +383,39 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 	// All moved receipts are consumed by this decision; the existing close path
 	// then releases the recheck and its source veto exactly once, for both
 	// retired and protected predecessors.
-	removed, err := tx.NewRaw(`DELETE FROM matching_local_recheck_publication
-		WHERE recheck_id=? AND NOT same_path AND `+publicationMemberWithoutInstall, recheckID).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("finalize matching recheck moved outputs: consume moved receipts: %w", err)
+	for _, cleanup := range plan {
+		args := append(cleanup.member.exactArgs(), expectedEpoch)
+		removed, err := tx.NewRaw(`DELETE FROM matching_local_recheck_publication WHERE `+
+			exactMatchingRecheckMember+` AND `+matchingRecheckActiveEpoch+` AND `+publicationMemberWithoutInstall, args...).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("finalize matching recheck moved outputs: consume moved receipt: %w", err)
+		}
+		if err := requireRowsAffected(removed, 1, "consume moved matching receipt"); err != nil {
+			return errors.Join(ErrPublicationAdmissionConflict, err)
+		}
 	}
-	if err := requireRowsAffected(removed, int64(len(plan)), "consume moved matching receipts"); err != nil {
-		return errors.Join(ErrPublicationAdmissionConflict, err)
+	// Any cleanup or receipt write may have waited. Check every retained
+	// destination after those writes, rather than only when planning the cleanup.
+	for _, cleanup := range plan {
+		if cleanup.proof == nil {
+			continue
+		}
+		if err := checkMatchingRecheckMovedDestinationTx(ctx, tx, &cleanup.member, cleanup.current,
+			expectedByOperation[cleanup.member.OperationID]); err != nil {
+			return err
+		}
+		if err := readPublicationInstallEndpointConflictsTx(ctx, tx, expectedEpoch, uuid.Nil,
+			cleanup.endpoints.Predecessor.installEndpoint(), cleanup.endpoints.Target.installEndpoint()); err != nil {
+			return fmt.Errorf("finalize matching recheck moved outputs: recheck native install custody: %w", err)
+		}
+		var manuallyProtected bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM position_source_authority WHERE position_id=? AND mode='manual')`,
+			cleanup.current.PositionID).Scan(ctx, &manuallyProtected); err != nil {
+			return fmt.Errorf("check retained predecessor source authority: %w", err)
+		}
+		if manuallyProtected {
+			return ErrPublicationAdmissionConflict
+		}
 	}
 	if err := closeMatchingRecheckAfterPublicationReceiptsTx(ctx, tx, recheckID); err != nil {
 		return err
@@ -461,19 +453,19 @@ func validateMatchingRecheckMovedOutputProof(
 	return nil
 }
 
-// lockMatchingRecheckMovedDestinationTx requires the committed publication that
+// checkMatchingRecheckMovedDestinationTx requires the committed publication that
 // moved the member to remain the destination CURRENT. If it was replaced or
 // removed, retiring the old output could discard the only remaining copy.
-func lockMatchingRecheckMovedDestinationTx(
+func checkMatchingRecheckMovedDestinationTx(
 	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember, predecessor TrackPublication, checked matchingRecheckMovedOutput,
 ) error {
 	var destination TrackPublication
-	err := tx.NewSelect().Model(&destination).Where("position_id=?", member.PositionID).For("UPDATE").Scan(ctx)
+	err := tx.NewSelect().Model(&destination).Where("position_id=?", member.PositionID).Scan(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrPublicationAdmissionConflict
 	}
 	if err != nil {
-		return fmt.Errorf("lock matching recheck moved destination: %w", err)
+		return fmt.Errorf("read matching recheck moved destination: %w", err)
 	}
 	var expectedOwnership PublicationCurrentOwnership
 	if destination.PositionID != member.PositionID || destination.Epoch != member.OutputEpoch ||
@@ -495,7 +487,7 @@ func matchingRecheckMovedDestinationClaim(ctx context.Context, tx bun.Tx, destin
 	err := tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
 		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
 		WHERE c.owner_position_id=? AND c.epoch=? AND c.relative_path=? AND c.node_kind='file'
-			AND r.position_id=? AND r.generation=? FOR UPDATE OF c,r`, destination.PositionID, destination.Epoch,
+			AND r.position_id=? AND r.generation=?`, destination.PositionID, destination.Epoch,
 		destination.RelativePath, destination.PositionID, destination.Generation).Scan(ctx, &id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, fmt.Errorf("read matching recheck destination file claim: %w", err)

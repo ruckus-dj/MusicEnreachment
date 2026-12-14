@@ -18,21 +18,14 @@ func validateAutomaticLyricsRetryCurrentAuthority(ctx context.Context, tx bun.Tx
 }
 
 func validatePublicationLyricsCurrentAuthority(ctx context.Context, tx bun.Tx, positionID uuid.UUID, expectedRevision int64, desired *librarymetadata.FieldValue) (bool, error) {
-	return checkPublicationLyricsCurrentAuthority(ctx, tx, positionID, expectedRevision, desired, true)
-}
-
-func checkPublicationLyricsCurrentAuthority(ctx context.Context, tx bun.Tx, positionID uuid.UUID, expectedRevision int64, desired *librarymetadata.FieldValue, lock bool) (bool, error) {
 	var raw []byte
 	var revision int64
 	query := `SELECT metadata,metadata_revision FROM release_track WHERE id=?`
-	if lock {
-		query += ` FOR UPDATE`
-	}
 	if err := tx.NewRaw(query, positionID).Scan(ctx, &raw, &revision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
-		return false, fmt.Errorf("lock current automatic lyrics retry authority: %w", err)
+		return false, fmt.Errorf("read current automatic lyrics retry authority: %w", err)
 	}
 	if revision != expectedRevision {
 		return false, nil

@@ -62,7 +62,7 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 	}
 	result := ReleaseCoverBatchAdmission{ReleaseID: releaseID, Operations: make([]ReleaseCoverPositionOperation, 0)}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := repository.lockReleaseCoverAdmission(ctx, tx, epoch, tools); err != nil {
+		if err := checkReleaseCoverAdmission(ctx, tx, epoch, tools); err != nil {
 			return err
 		}
 		cover, err := readReleaseCover(ctx, tx, releaseID)
@@ -87,9 +87,7 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 				return ErrReleaseCoverConflict
 			}
 		} else {
-			// Promote before reading CURRENT. The cover write orders this batch
-			// with first installers that still need to validate the previous
-			// cover. One that settles first is visible in the batch.
+			// Include any FIRST settlement already committed by the time we read CURRENT.
 			if err := applyPendingReleaseCoverTx(ctx, tx, cover, generation); err != nil {
 				return err
 			}
@@ -196,27 +194,11 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 	return result, nil
 }
 
-func (repository *SetupManagerRepository) lockReleaseCoverAdmission(ctx context.Context, tx bun.Tx, epoch uuid.UUID, tools []SourceAnalysisToolSelection) error {
-	// Acquire the shared lifecycle gates before writing cover authority. Each
-	// position admission owns only its own slot and pins the installation.
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		return err
-	}
-	if repository.publicationScorer != nil {
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return err
-		}
-	}
-	if err := lockToolsMoveReaders(ctx, tx); err != nil {
-		return err
-	}
+func checkReleaseCoverAdmission(ctx context.Context, tx bun.Tx, epoch uuid.UUID, tools []SourceAnalysisToolSelection) error {
 	if moving, err := activeToolsMoveExists(ctx, tx); err != nil {
 		return err
 	} else if moving {
 		return ErrToolsRootMoveActive
-	}
-	if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
-		return err
 	}
 	var installation ToolInstallation
 	if err := tx.NewSelect().Model(&installation).Where("id=?", tools[0].InstallationID).Scan(ctx); err != nil {

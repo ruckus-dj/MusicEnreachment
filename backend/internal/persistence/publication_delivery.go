@@ -59,18 +59,6 @@ func (repository *SetupManagerRepository) CheckPublicationDelivery(ctx context.C
 	return snapshot != nil, err
 }
 
-// The legacy names are retained for callers being migrated. These helpers
-// only read a snapshot; they do not authorize a subsequent unguarded write.
-func lockAndValidatePublicationDelivery(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, action string) (*TrackPublicationAttempt, *Operation, *PublicationExecutionClaim, bool, error) {
-	s, err := readLivePublicationDelivery(ctx, tx, guard, action, true)
-	return s.models(err)
-}
-
-func lockPublicationDeliveryIdentity(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, action string) (*TrackPublicationAttempt, *Operation, *PublicationExecutionClaim, bool, error) {
-	s, err := readLivePublicationDelivery(ctx, tx, guard, action, false)
-	return s.models(err)
-}
-
 var errPublicationDeliveryChanged = fmt.Errorf("publication delivery authority changed: %w", ErrPublicationAdmissionConflict)
 
 type publicationDeliverySnapshot struct {
@@ -90,13 +78,6 @@ type publicationDeliverySnapshot struct {
 	preparedRow  *string
 	guard        PublicationDeliveryGuard
 	action       string
-}
-
-func (s *publicationDeliverySnapshot) models(err error) (*TrackPublicationAttempt, *Operation, *PublicationExecutionClaim, bool, error) {
-	if s == nil || err != nil {
-		return nil, nil, nil, false, err
-	}
-	return &s.Attempt, &s.Operation, s.Claim, true, nil
 }
 
 func readLivePublicationDelivery(ctx context.Context, db bun.IDB, guard PublicationDeliveryGuard, action string, requireCurrent bool) (*publicationDeliverySnapshot, error) {

@@ -12,11 +12,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func validatePublicationRewriteNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, relativePath string) error {
-	return checkPublicationRewriteNamespace(ctx, tx, attempt, relativePath, true)
-}
-
-func checkPublicationRewriteNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, relativePath string, lock bool) error {
+func checkPublicationRewriteNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, relativePath string) error {
 	var manifest struct {
 		Version int                        `json:"version"`
 		Nodes   []PublicationNamespaceNode `json:"nodes"`
@@ -37,14 +33,10 @@ func checkPublicationRewriteNamespace(ctx context.Context, tx bun.Tx, attempt *T
 	if target == nil {
 		return sql.ErrNoRows
 	}
-	return checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, relativePath, lock)
+	return checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, relativePath)
 }
 
-func validatePublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, targetCanonicalKey, targetRelativePath string) error {
-	return checkPublicationTargetNamespace(ctx, tx, attempt, targetCanonicalKey, targetRelativePath, true)
-}
-
-func checkPublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, targetCanonicalKey, targetRelativePath string, lock bool) error {
+func checkPublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, targetCanonicalKey, targetRelativePath string) error {
 	var manifest struct {
 		Version int                        `json:"version"`
 		Nodes   []PublicationNamespaceNode `json:"nodes"`
@@ -82,16 +74,7 @@ func checkPublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt *Tr
 		}
 		digest := sha256.Sum256([]byte(key))
 		var claim PublicationNamespaceClaim
-		mode := "UPDATE"
-		if key != targetCanonicalKey {
-			// The ancestor's identity is read-only. Independent files in the
-			// same album or artist directory can pin the same ancestor.
-			mode = "SHARE"
-		}
 		query := tx.NewSelect().Model(&claim).Where("epoch=? AND key_digest=?", attempt.Epoch, digest[:])
-		if lock {
-			query.For(mode)
-		}
 		err := query.Scan(ctx)
 		if err != nil {
 			return err
@@ -126,9 +109,6 @@ func checkPublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt *Tr
 		}
 		var reserved int
 		reservation := `SELECT 1 FROM publication_namespace_reservation WHERE namespace_claim_id=? AND position_id=? AND generation=?`
-		if lock {
-			reservation += ` FOR SHARE`
-		}
 		if err := tx.NewRaw(reservation,
 			claim.ID, attempt.PositionID, attempt.CandidateGeneration).Scan(ctx, &reserved); err != nil {
 			return err

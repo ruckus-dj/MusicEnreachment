@@ -197,7 +197,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 			return nil
 		}
 		if start != nil {
-			live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false, false)
+			live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false)
 			if err != nil {
 				return err
 			}
@@ -257,7 +257,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 		if err := pinPublicationStartTools(ctx, tx, attempt.OperationID, snapshot.toolHold, start.Inputs.Tools); err != nil {
 			return err
 		}
-		live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false, false)
+		live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false)
 		if err != nil || !live {
 			return errors.Join(err, ErrPublicationAdmissionConflict)
 		}
@@ -293,7 +293,7 @@ func currentFirstPublicationStartError(err error) error {
 	return wrapped
 }
 
-func checkCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, lock bool) (*CurrentFirstPublicationStart, error) {
+func checkCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*CurrentFirstPublicationStart, error) {
 	snapshot, err := readCurrentFirstPlanSnapshot(ctx, tx, attempt, guard)
 	if err != nil {
 		return nil, err
@@ -302,7 +302,7 @@ func checkCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublica
 	if err != nil || start == nil {
 		return start, err
 	}
-	if live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false, lock); err != nil || !live {
+	if live, err := checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, start.Inputs, false); err != nil || !live {
 		return nil, err
 	}
 	return start, nil
@@ -429,18 +429,9 @@ func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSna
 	}, nil
 }
 
-func currentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs, settling bool) (bool, error) {
-	return checkCurrentFirstHeldAuthority(ctx, tx, attempt, guard, input, settling, true)
-}
-
-func checkCurrentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs, settling, lock bool) (bool, error) {
+func checkCurrentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs, settling bool) (bool, error) {
 	var hold PublicationSourceHold
 	query := tx.NewSelect().Model(&hold).Where("operation_id=?", guard.OperationID)
-	var associationLock string
-	if lock {
-		query.For("UPDATE")
-		associationLock = " FOR SHARE OF a"
-	}
 	err := query.Scan(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -464,7 +455,7 @@ func checkCurrentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *Tra
 	var association uuid.UUID
 	err = tx.NewRaw(`SELECT a.id FROM release_track p JOIN track_source a ON a.track_id=p.track_id
 		WHERE p.id=? AND p.release_id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible
-		AND (? OR a.decision_method='automatic')`+associationLock, attempt.PositionID, scope.ReleaseID(),
+		AND (? OR a.decision_method='automatic')`, attempt.PositionID, scope.ReleaseID(),
 		scope.AssociationID, input.Audio.MediaVariantID, scope.ExplicitReleaseID != uuid.Nil).Scan(ctx, &association)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -478,7 +469,7 @@ func checkCurrentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *Tra
 	}
 	target, err := firstPublicationManifestFileNode(attempt)
 	if err == nil {
-		err = checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath, lock)
+		err = checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

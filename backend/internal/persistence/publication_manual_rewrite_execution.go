@@ -66,7 +66,7 @@ func (repository *SetupManagerRepository) StartCurrentManualRewrite(ctx context.
 			return err
 		}
 		var live bool
-		input, live, err = checkCurrentManualRewriteInputs(ctx, tx, &delivery.Attempt, input, false)
+		input, live, err = currentManualRewriteInputs(ctx, tx, &delivery.Attempt, input)
 		if err != nil || !live {
 			return errors.Join(err, ErrPublicationAdmissionConflict)
 		}
@@ -119,23 +119,15 @@ func (repository *SetupManagerRepository) StartCurrentManualRewrite(ctx context.
 	return start, nil
 }
 
+// checkCurrentManualRewriteInputs is retained for preparation callers; only
+// the checked receipt write owns authority to change the attempt.
 func currentManualRewriteInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (PublicationInputs, bool, error) {
-	return checkCurrentManualRewriteInputs(ctx, tx, attempt, input, true)
-}
-
-func checkCurrentManualRewriteInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs, lock bool) (PublicationInputs, bool, error) {
 	if !validManualRewriteExecution(input) || attempt.IntentKind != input.IntentKind ||
 		attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != input.Rewrite.CurrentGeneration {
 		return PublicationInputs{}, false, nil
 	}
 	var current TrackPublication
-	query := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID)
-	var locked string
-	if lock {
-		query.For("UPDATE")
-		locked = " FOR UPDATE"
-	}
-	if err := query.Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PublicationInputs{}, false, nil
 		}
@@ -147,13 +139,13 @@ func checkCurrentManualRewriteInputs(ctx context.Context, tx bun.Tx, attempt *Tr
 	}
 	if input.ManualLyrics != nil {
 		if !manualLyricsRewriteMatchesCurrent(current, attempt.Epoch, *input.Rewrite) ||
-			!checkManualLyricsResultCurrent(ctx, tx, attempt.PositionID, *input.ManualLyrics, current, locked) {
+			!manualLyricsResultCurrent(ctx, tx, attempt.PositionID, *input.ManualLyrics, current) {
 			return PublicationInputs{}, false, nil
 		}
-	} else if !checkManualCoverResultCurrent(ctx, tx, attempt.PositionID, *input.ManualCover, locked) {
+	} else if !manualCoverResultCurrent(ctx, tx, attempt.PositionID, *input.ManualCover) {
 		return PublicationInputs{}, false, nil
 	}
-	if err := checkPublicationRewriteNamespace(ctx, tx, attempt, input.Rewrite.RelativePath, lock); err != nil {
+	if err := checkPublicationRewriteNamespace(ctx, tx, attempt, input.Rewrite.RelativePath); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PublicationInputs{}, false, nil
 		}
@@ -181,7 +173,7 @@ func checkCurrentManualRewriteInputs(ctx context.Context, tx bun.Tx, attempt *Tr
 }
 
 func checkManualRewriteStartInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, start *CurrentManualRewriteStart) error {
-	input, live, err := checkCurrentManualRewriteInputs(ctx, tx, attempt, start.Inputs, false)
+	input, live, err := currentManualRewriteInputs(ctx, tx, attempt, start.Inputs)
 	if err != nil || !live || !sameJSONValue(mustPublicationJSON(input), mustPublicationJSON(start.Inputs)) {
 		return errors.Join(err, ErrPublicationAdmissionConflict)
 	}
@@ -191,6 +183,9 @@ func checkManualRewriteStartInputs(ctx context.Context, tx bun.Tx, attempt *Trac
 // RecordCurrentManualRewriteCandidate grants recovery authority only for the
 // exact validated candidate, before the same-path replacement.
 func (repository *SetupManagerRepository) RecordCurrentManualRewriteCandidate(ctx context.Context, guard PublicationDeliveryGuard, identity PublicationFileIdentity) error {
+	if err := validatePublicationDeliveryGuard(guard); err != nil {
+		return err
+	}
 	if !validManualRewriteIdentity(&identity) {
 		return errors.New("manual rewrite candidate identity is invalid")
 	}
@@ -216,6 +211,9 @@ func (repository *SetupManagerRepository) RecordCurrentManualRewriteCandidate(ct
 		if err := savePublicationStartReceipt(ctx, tx, delivery, "manual_rewrite_start", start); err != nil {
 			return err
 		}
-		return checkManualRewriteStartInputs(ctx, tx, &delivery.Attempt, &start)
+		if err := checkManualRewriteStartInputs(ctx, tx, &delivery.Attempt, &start); err != nil {
+			return err
+		}
+		return checkPublicationStartDelivery(ctx, tx, delivery)
 	})
 }

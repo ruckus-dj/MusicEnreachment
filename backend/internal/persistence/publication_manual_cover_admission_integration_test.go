@@ -36,21 +36,27 @@ func TestReleaseCoverBatchIncludesConcurrentFirstPublicationWithoutLockingDemand
 	if err := SavePublicationCoverDerivativeReady(ctx, db, digest[:], image); err != nil {
 		t.Fatal(err)
 	}
-	repo := NewSetupManagerRepository(db)
+	promoting, publish := make(chan struct{}), make(chan struct{})
+	barrier := &publicationInstallWriteBarrier{match: "UPDATE release_publication_cover SET revision=revision+1", before: func() {
+		close(promoting)
+		select {
+		case <-publish:
+		case <-ctx.Done():
+		}
+	}}
+	repo := NewSetupManagerRepository(db.WithQueryHook(barrier))
 	repo.SetPublicationMatchingScorer(func(IncomingGroupingCapture, PublicationProviderTagContext) (*float64, error) {
 		return nil, nil
 	})
 	tools := seedCoverAdmissionTools(t, ctx, repo)
 	// Simulate a first installer that reached the selected-cover check before
 	// apply. Its CURRENT must be included after the real cover write wins.
-	installer, pid := beginPublicationNamespaceBlocker(t, ctx, db)
-	if err := AcquireOutputAdmissionGate(ctx, installer); err != nil {
+	installer, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := installer.ExecContext(ctx, `SELECT output_epoch FROM publication_namespace_state WHERE singleton FOR SHARE`); err != nil {
-		t.Fatal(err)
-	}
-	if current, err := lockFirstAudioCoverSelection(ctx, installer, PublicationAttemptCoverInput{ReleaseID: releaseID, State: "absent"}); err != nil || !current {
+	defer func() { _ = installer.Rollback() }()
+	if current, err := checkFirstAudioCoverSelection(ctx, installer, PublicationAttemptCoverInput{ReleaseID: releaseID, State: "absent"}); err != nil || !current {
 		t.Fatalf("first installer lost old cover selection: current=%t error=%v", current, err)
 	}
 	enqueued, resume := make(chan struct{}), make(chan struct{})
@@ -74,12 +80,12 @@ func TestReleaseCoverBatchIncludesConcurrentFirstPublicationWithoutLockingDemand
 		}
 		batchDone <- err
 	}()
-	waitForPublicationNamespaceBlocker(t, ctx, db, pid, batchDone)
-	if _, err := installer.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE NOWAIT`, position); err != nil {
-		t.Fatalf("batch locked the position before the cover write: %v", err)
-	}
-	if _, err := installer.ExecContext(ctx, `SELECT id FROM local_release WHERE id=? FOR KEY SHARE NOWAIT`, releaseID); err != nil {
-		t.Fatalf("batch fenced release before the installer could take its cover FK lock: %v", err)
+	select {
+	case <-promoting:
+	case err := <-batchDone:
+		t.Fatalf("batch returned before cover promotion: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	rewrite := publicationInputsFixture(t, "rewrite").Rewrite
 	ownership := mustPublicationJSON(PublicationCurrentOwnership{Version: PublicationCurrentOwnershipVersion, Identity: rewrite.Ownership})
@@ -100,6 +106,7 @@ func TestReleaseCoverBatchIncludesConcurrentFirstPublicationWithoutLockingDemand
 	if err := installer.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	close(publish)
 	select {
 	case <-enqueued:
 	case err := <-batchDone:
@@ -203,3 +210,7 @@ func seedCoverAdmissionTools(t *testing.T, ctx context.Context, repo *SetupManag
 		{PackageKind: "ffmpeg", InstallationID: installationID, RelativePath: filepath.ToSlash(installPath), Executable: "ffprobe", Version: toolVersion, VersionBanner: ffprobeBanner},
 	}
 }
+
+const releasePublicationAttemptSQL = `WITH released AS (
+	DELETE FROM track_publication_attempt WHERE operation_id=? RETURNING position_id
+) ` + advanceReleasedOwnersSQL

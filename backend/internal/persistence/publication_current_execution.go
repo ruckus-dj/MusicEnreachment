@@ -195,7 +195,7 @@ func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publ
 			return nil, err
 		} else if input.ProviderTags.Refresh != nil && target.RelativePath == input.ProviderTags.Current.RelativePath &&
 			sameJSONValue(mustPublicationJSON(input.DesiredTags), mustPublicationJSON(input.ProviderTags.Current.Tags)) {
-			if err := checkPublicationRewriteNamespace(ctx, tx, &attempt, target.RelativePath, false); err != nil {
+			if err := checkPublicationRewriteNamespace(ctx, tx, &attempt, target.RelativePath); err != nil {
 				return nil, err
 			}
 			snapshot.disposition = "unchanged"
@@ -238,7 +238,7 @@ func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publ
 			return nil, err
 		}
 	}
-	if err := checkPublicationTargetNamespace(ctx, tx, &attempt, target.CanonicalKey, target.RelativePath, false); err != nil {
+	if err := checkPublicationTargetNamespace(ctx, tx, &attempt, target.CanonicalKey, target.RelativePath); err != nil {
 		return nil, err
 	}
 	snapshot.start.Inputs = input
@@ -496,7 +496,7 @@ func validateCurrentExecutionSource(ctx context.Context, tx bun.Tx, attempt *Tra
 		hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(hold, *input.Audio) {
 		return ErrPublicationAdmissionConflict
 	}
-	if err := checkApprovedPublicationSourceAssociation(ctx, tx, attempt.PositionID, *input.Audio, ""); err != nil {
+	if err := checkApprovedPublicationSourceAssociation(ctx, tx, attempt.PositionID, *input.Audio); err != nil {
 		return err
 	}
 	current, err := checkPreparedPublicationSourceTx(ctx, tx, guard, input, hold, false)
@@ -506,17 +506,13 @@ func validateCurrentExecutionSource(ctx context.Context, tx bun.Tx, attempt *Tra
 	return err
 }
 
-func lockApprovedPublicationSourceAssociation(ctx context.Context, tx bun.Tx, position uuid.UUID, audio PublicationAudioInput) error {
-	return checkApprovedPublicationSourceAssociation(ctx, tx, position, audio, " FOR SHARE OF a")
-}
-
-func checkApprovedPublicationSourceAssociation(ctx context.Context, tx bun.Tx, position uuid.UUID, audio PublicationAudioInput, lock string) error {
+func checkApprovedPublicationSourceAssociation(ctx context.Context, tx bun.Tx, position uuid.UUID, audio PublicationAudioInput) error {
 	if audio.ApprovedAssociationID == nil {
 		return nil
 	}
 	var selected uuid.UUID
 	err := tx.NewRaw(`SELECT a.id FROM release_track p JOIN track_source a ON a.track_id=p.track_id
-		WHERE p.id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible`+lock,
+		WHERE p.id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible`,
 		position, *audio.ApprovedAssociationID, audio.MediaVariantID).Scan(ctx, &selected)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrPublicationAdmissionConflict

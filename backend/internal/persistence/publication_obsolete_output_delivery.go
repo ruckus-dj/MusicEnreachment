@@ -103,7 +103,7 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace reservation: %w", err)
 		}
 		endpoint := publicationInstallEndpoint{PositionID: row.PositionID, CanonicalKey: claim.CanonicalKey, RelativePath: row.RelativePath}
-		conflict := checkPublicationInstallEndpointConflictsTx(ctx, tx, row.Epoch, uuid.Nil, endpoint)
+		conflict := readPublicationInstallEndpointConflictsTx(ctx, tx, row.Epoch, uuid.Nil, endpoint)
 		if conflict != nil {
 			ordinary := errors.Is(conflict, ErrOrdinaryPublicationInstallPending)
 			prepared := errors.Is(conflict, ErrPreparedPublicationInstallPending)
@@ -141,6 +141,9 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		if protected {
 			return nil
 		}
+		if err := reservePublicationRemovalEndpoint(ctx, tx, row.Epoch, operationID, endpoint); err != nil {
+			return fmt.Errorf("execute obsolete publication output cleanup: reserve native removal: %w", err)
+		}
 
 		now := time.Now().UTC()
 		operation.State, operation.Stage, operation.StartedAt, operation.FinishedAt = "running", "cleanup", &now, nil
@@ -167,7 +170,10 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return failObsoleteOutputCleanupTx(ctx, tx, operation, row, finished, safeError)
+			if err := failObsoleteOutputCleanupTx(ctx, tx, operation, row, finished, safeError); err != nil {
+				return err
+			}
+			return deletePublicationInstallEndpoints(ctx, tx, row.Epoch, operationID, publicationRemovalEndpointKind)
 		}
 		if _, err := tx.NewDelete().Model(row).WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: retire authority: %w", err)
@@ -188,7 +194,7 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: finish operation: %w", err)
 		}
-		return nil
+		return deletePublicationInstallEndpoints(ctx, tx, row.Epoch, operationID, publicationRemovalEndpointKind)
 	})
 	if err != nil {
 		return false, err

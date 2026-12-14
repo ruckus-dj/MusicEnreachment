@@ -9,7 +9,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// PublicationObsoleteOutputCandidate binds the locked CURRENT publication to
+// PublicationObsoleteOutputCandidate binds the observed CURRENT publication to
 // the exact namespace claim needed to prepare cleanup before filesystem install.
 type PublicationObsoleteOutputCandidate struct {
 	Publication      TrackPublication
@@ -26,17 +26,18 @@ func (repository *SetupManagerRepository) ReadPublicationObsoleteOutputCandidate
 		return nil, errors.New("read publication obsolete output candidate: invalid next path")
 	}
 	var candidate *PublicationObsoleteOutputCandidate
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "read publication obsolete output candidate")
-		if err != nil || !live || claim.State != "executing" || attempt.ExpectedGeneration == nil {
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		delivery, err := readLivePublicationDelivery(ctx, tx, guard, "read publication obsolete output candidate", true)
+		if err != nil || delivery == nil || delivery.Attempt.ExpectedGeneration == nil {
 			return err
 		}
+		attempt := &delivery.Attempt
 		if nextRelativePath == "" {
 			return nil
 		}
 		var current TrackPublication
-		if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
-			return fmt.Errorf("read publication obsolete output candidate: lock current publication: %w", err)
+		if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
+			return fmt.Errorf("read publication obsolete output candidate: read current publication: %w", err)
 		}
 		if current.Generation != *attempt.ExpectedGeneration || current.RelativePath == nextRelativePath {
 			return nil

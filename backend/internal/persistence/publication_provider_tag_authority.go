@@ -89,17 +89,6 @@ func sameProviderNotices(left, right []string) bool {
 	return reflect.DeepEqual(left, right)
 }
 
-// lockProviderTagDeliveryAuthority acquires the provider/owner lock prefix before
-// normal publication-domain locks. The unlocked selector grants no delivery
-// authority: callers subsequently re-read and validate the complete claim.
-func lockProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard) error {
-	return lockProviderTagDeliveryAuthorityForLoad(ctx, tx, guard, false)
-}
-
-func lockProviderTagDeliveryAuthorityForLoad(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, allowRetainedCandidateLoad bool) error {
-	return checkProviderTagDeliveryAuthority(ctx, tx, guard, allowRetainedCandidateLoad, true)
-}
-
 func readProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard) error {
 	return checkProviderTagDeliveryAuthority(ctx, tx, guard, false, false)
 }

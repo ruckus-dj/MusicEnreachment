@@ -10,36 +10,23 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// CheckPublicationResultCurrent verifies that a simple publication delivery
-// still owns its frozen inputs immediately before filesystem installation.
+// CheckPublicationResultCurrent observes a simple publication delivery's
+// frozen inputs before filesystem installation. It does not grant an install
+// right or prevent other transactions from updating those inputs.
 func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx context.Context, guard PublicationDeliveryGuard) (bool, error) {
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
 		return false, err
 	}
 	current := false
-	var options *sql.TxOptions
-	if guard.PlanSourceRepublish != nil {
-		options = &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
-	}
-	err := repository.db.RunInTx(ctx, options, func(ctx context.Context, tx bun.Tx) error {
-		if guard.PlanSourceRepublish != nil {
-			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-				return err
-			}
-			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
+	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		if err := readProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
 			return err
 		}
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check publication result freshness")
-		if err != nil || !live {
+		delivery, err := readLivePublicationDelivery(ctx, tx, guard, "check publication result freshness", true)
+		if err != nil || delivery == nil {
 			return err
 		}
-		if claim.State != "executing" {
-			return nil
-		}
+		attempt := &delivery.Attempt
 		input, err := publicationExecutionInputs(attempt)
 		if err != nil || (!input.SupportsExecution() && !validManualLyricsRewrite(input) && !validAudioUpgradeExecution(input) && !validProviderTagRewrite(input) && !validSourceRepublishPreparation(input)) || input.IntentKind != attempt.IntentKind {
 			return nil
@@ -51,7 +38,7 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 		}
 		if validProviderTagRewrite(input) {
 			var publication TrackPublication
-			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -70,14 +57,14 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 				return nil
 			}
 			var publication TrackPublication
-			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
 				return fmt.Errorf("check publication result freshness: read source-republish CURRENT: %w", err)
 			}
 			var authority PositionSourceAuthority
-			if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -112,14 +99,14 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 				return err
 			}
 			var publication TrackPublication
-			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
 				return fmt.Errorf("check publication result freshness: read current publication: %w", err)
 			}
 			var authority PositionSourceAuthority
-			if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -130,7 +117,7 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 		}
 		if input.ManualLyrics != nil {
 			var publication TrackPublication
-			err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx)
+			err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).Scan(ctx)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -181,7 +168,7 @@ func firstAudioCoverSelectionCurrent(ctx context.Context, tx bun.IDB, operationI
 	if err != nil {
 		return false, err
 	}
-	return lockFirstAudioCoverSelection(ctx, tx, receipt)
+	return checkFirstAudioCoverSelection(ctx, tx, receipt)
 }
 
 func readFirstAudioCoverChoice(ctx context.Context, tx bun.IDB, operationID uuid.UUID) (PublicationAttemptCoverInput, error) {
@@ -195,11 +182,7 @@ func readFirstAudioCoverChoice(ctx context.Context, tx bun.IDB, operationID uuid
 	return receipt, err
 }
 
-func lockFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt PublicationAttemptCoverInput) (bool, error) {
-	return checkFirstAudioCoverSelection(ctx, tx, receipt, true)
-}
-
-func checkFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt PublicationAttemptCoverInput, lock bool) (bool, error) {
+func checkFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt PublicationAttemptCoverInput) (bool, error) {
 	if receipt.ReleaseID == uuid.Nil {
 		return false, nil
 	}
@@ -208,44 +191,14 @@ func checkFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt Publ
 	}
 	var selected *uuid.UUID
 	query := `SELECT selected_generation FROM release_publication_cover WHERE release_id=?`
-	if lock {
-		query += ` FOR SHARE`
-	}
 	err := tx.NewRaw(query, receipt.ReleaseID).Scan(ctx, &selected)
-	if errors.Is(err, sql.ErrNoRows) && !lock {
-		return receipt.State == "absent", nil
-	}
-	if errors.Is(err, sql.ErrNoRows) && receipt.State == "absent" {
-		if err := lockReleaseCoverBaseline(ctx, tx, receipt.ReleaseID); err != nil {
-			return false, err
-		}
-		err = tx.NewRaw(`SELECT selected_generation FROM release_publication_cover WHERE release_id=?`, receipt.ReleaseID).Scan(ctx, &selected)
-	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return receipt.State == "absent", nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("read release cover selected generation: %w", err)
 	}
 	return firstAudioCoverSelectionMatches(receipt, selected), nil
-}
-
-// lockReleaseCoverBaseline makes the implicit default a lockable row, using
-// the same unique key as all cover writers. If another transaction creates the
-// first selection, wait for that exact release and read the winner.
-func lockReleaseCoverBaseline(ctx context.Context, tx bun.IDB, releaseID uuid.UUID) error {
-	var locked uuid.UUID
-	err := tx.NewRaw(`SELECT release_id FROM release_publication_cover WHERE release_id=? FOR SHARE`, releaseID).Scan(ctx, &locked)
-	if errors.Is(err, sql.ErrNoRows) {
-		if err := ensureReleaseCoverRow(ctx, tx, releaseID); err != nil {
-			return fmt.Errorf("materialize release cover baseline: %w", err)
-		}
-		err = tx.NewRaw(`SELECT release_id FROM release_publication_cover WHERE release_id=? FOR SHARE`, releaseID).Scan(ctx, &locked)
-	}
-	if err != nil {
-		return fmt.Errorf("lock release cover baseline: %w", err)
-	}
-	return nil
 }
 
 // firstAudioCoverSelectionMatches compares only the selected generation. A
@@ -285,8 +238,7 @@ func sourceRepublishCurrent(current TrackPublication, authority PositionSourceAu
 }
 
 // validateSourceRepublishCoverAuthorityTx compares frozen selected-cover
-// authority in the caller's guarded transaction. Implicit defaults also need
-// a per-release row so the first selection cannot race an absence check.
+// authority without materializing the implicit automatic baseline.
 func validateSourceRepublishCoverAuthorityTx(
 	ctx context.Context,
 	tx bun.Tx,
@@ -294,19 +246,20 @@ func validateSourceRepublishCoverAuthorityTx(
 	frozen PublicationRepublishCover,
 ) (bool, error) {
 	var releaseID uuid.UUID
-	if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=? FOR UPDATE`, positionID).Scan(ctx, &releaseID); err != nil {
+	if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, positionID).Scan(ctx, &releaseID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
-		return false, fmt.Errorf("lock source-republish cover position: %w", err)
+		return false, fmt.Errorf("read source-republish cover position: %w", err)
 	}
 	if releaseID != frozen.ReleaseID {
 		return false, nil
 	}
-	if err := lockReleaseCoverBaseline(ctx, tx, frozen.ReleaseID); err != nil {
-		return false, err
-	}
 	cover, err := readReleaseCover(ctx, tx, frozen.ReleaseID)
+	if errors.Is(err, sql.ErrNoRows) {
+		cover = ReleaseCover{ReleaseID: frozen.ReleaseID, Revision: 1, Mode: "automatic"}
+		err = nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("read source-republish cover authority: %w", err)
 	}

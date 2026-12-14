@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,6 +40,9 @@ type matchingRecheckAbandonment struct {
 	endpoints    []matchingRecheckPublicationEndpoints
 	predecessors []MatchingRecheckAbandonmentPredecessor
 	pending      []publicationMatchingRecheckMember
+	deliveries   []matchingRecheckAbandonmentDelivery
+	recheckRow   string
+	memberRows   string
 }
 
 func (repository *SetupManagerRepository) PreviewMatchingRecheckAbandonment(ctx context.Context, operationID uuid.UUID) (MatchingRecheckAbandonmentPreview, error) {
@@ -51,7 +54,7 @@ func (repository *SetupManagerRepository) previewMatchingRecheckAbandonment(ctx 
 	var scope matchingRecheckAbandonment
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		scope, err = readMatchingRecheckAbandonment(ctx, tx, operationID, false)
+		scope, err = readMatchingRecheckAbandonment(ctx, tx, operationID)
 		return err
 	})
 	return scope, err
@@ -81,7 +84,7 @@ func (repository *SetupManagerRepository) AbandonMatchingRecheckPublications(
 	}
 	defer unlock()
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := readMatchingRecheckAbandonment(ctx, tx, operationID, true)
+		scope, err := readMatchingRecheckAbandonment(ctx, tx, operationID)
 		if err != nil {
 			return err
 		}
@@ -91,16 +94,31 @@ func (repository *SetupManagerRepository) AbandonMatchingRecheckPublications(
 		if err := verify(ctx, scope.outputRoot, scope.predecessors); err != nil {
 			return fmt.Errorf("verify unchanged matching recheck output: %w", err)
 		}
+		scope, err = readMatchingRecheckAbandonment(ctx, tx, operationID)
+		if err != nil {
+			return err
+		}
+		if scope.preview.Revision != revision {
+			return ErrPublicationAdmissionConflict
+		}
+		for i, member := range scope.pending {
+			if err := releaseMatchingRecheckAbandonedAttempt(ctx, tx, member, scope.deliveries[i]); err != nil {
+				return err
+			}
+		}
 		removed, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck
-			WHERE id=? AND state='publishing' AND `+publicationRecheckWithoutInstall, scope.recheckID)
+			WHERE id=? AND to_jsonb(matching_local_recheck)=?::jsonb AND `+matchingRecheckActiveEpoch+` AND `+publicationRecheckWithoutInstall+`
+			AND (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.operation_id) FROM matching_local_recheck_publication m
+				WHERE m.recheck_id=matching_local_recheck.id)=?::jsonb`,
+			scope.recheckID, scope.recheckRow, scope.pending[0].OutputEpoch, scope.memberRows)
 		if err != nil {
 			return fmt.Errorf("close abandoned matching recheck: %w", err)
 		}
 		if removed != 1 {
 			return ErrPublicationAdmissionConflict
 		}
-		for _, member := range scope.pending {
-			if err := retireMatchingRecheckAbandonedAttempt(ctx, tx, member); err != nil {
+		for i, member := range scope.pending {
+			if err := deleteMatchingRecheckAbandonedOperation(ctx, tx, member, scope.deliveries[i]); err != nil {
 				return err
 			}
 		}
@@ -108,26 +126,19 @@ func (repository *SetupManagerRepository) AbandonMatchingRecheckPublications(
 	})
 }
 
-func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID uuid.UUID, lock bool) (matchingRecheckAbandonment, error) {
+func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID uuid.UUID) (matchingRecheckAbandonment, error) {
 	var scope matchingRecheckAbandonment
-	epochQuery := `SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`
-	if lock {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return scope, err
-		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return scope, err
-		}
-		epochQuery += ` FOR SHARE`
-	}
 	var epoch uuid.UUID
-	if err := tx.NewRaw(epochQuery).Scan(ctx, &epoch); err != nil {
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton`).Scan(ctx, &epoch); err != nil {
 		return scope, fmt.Errorf("read matching recheck abandonment epoch: %w", err)
 	}
-	recheckQuery := `SELECT recheck.id FROM matching_local_recheck recheck
+	recheckQuery := `SELECT recheck.id,to_jsonb(recheck)::text,
+		(SELECT jsonb_agg(to_jsonb(m) ORDER BY m.operation_id) FROM matching_local_recheck_publication m
+			WHERE m.recheck_id=recheck.id)::text
+		FROM matching_local_recheck recheck
 		JOIN matching_local_recheck_publication member ON member.recheck_id=recheck.id
 		WHERE member.operation_id=? AND member.committed_at IS NULL AND recheck.state='publishing'`
-	if err := tx.NewRaw(recheckQuery, operationID).Scan(ctx, &scope.recheckID); err != nil {
+	if err := tx.NewRaw(recheckQuery, operationID).Scan(ctx, &scope.recheckID, &scope.recheckRow, &scope.memberRows); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return scope, ErrPublicationAdmissionConflict
 		}
@@ -139,46 +150,14 @@ func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID 
 	}
 	scope.outputRoot = outputRoot
 	var members []publicationMatchingRecheckMember
-	memberQuery := `SELECT * FROM matching_local_recheck_publication WHERE recheck_id=? ORDER BY operation_id`
-	if err := tx.NewRaw(memberQuery, scope.recheckID).Scan(ctx, &members); err != nil {
+	if err := tx.NewRaw(`SELECT m.* FROM jsonb_populate_recordset(NULL::matching_local_recheck_publication,?::jsonb) m
+		ORDER BY m.operation_id`, scope.memberRows).Scan(ctx, &members); err != nil {
 		return scope, fmt.Errorf("read matching recheck abandonment members: %w", err)
-	}
-	if lock {
-		// An installer owns both positions before its delivery and receipt
-		// rows. Discover here without taking receipt/recheck locks, then
-		// revalidate membership after taking the same ordered position set.
-		var positions []uuid.UUID
-		for _, member := range members {
-			if member.OutputEpoch != epoch || member.PredecessorPositionID == nil {
-				return scope, ErrPublicationAdmissionConflict
-			}
-			positions = append(positions, member.PositionID)
-			if member.CommittedAt == nil || !member.SamePath {
-				// A committed same-path predecessor has already been
-				// retired, and its empty position may have been deleted.
-				positions = append(positions, *member.PredecessorPositionID)
-			}
-		}
-		if err := lockMatchingRecheckRetirementPositions(ctx, tx, positions); err != nil {
-			return scope, err
-		}
-		var confirmedID uuid.UUID
-		if err := tx.NewRaw(recheckQuery+` FOR UPDATE OF recheck`, operationID).Scan(ctx, &confirmedID); err != nil {
-			return scope, matchingRetirementConflict(err)
-		}
-		var confirmed []publicationMatchingRecheckMember
-		if err := tx.NewRaw(memberQuery+` FOR UPDATE`, scope.recheckID).Scan(ctx, &confirmed); err != nil {
-			return scope, fmt.Errorf("lock matching recheck abandonment members: %w", err)
-		}
-		if confirmedID != scope.recheckID || !reflect.DeepEqual(members, confirmed) {
-			return scope, ErrPublicationAdmissionConflict
-		}
 	}
 	scope.endpoints, err = readMatchingRecheckPublicationEndpoints(ctx, tx, members)
 	if err != nil {
 		return scope, err
 	}
-	var deliveries []matchingRecheckAbandonmentDelivery
 	hasCommitted := false
 	for i, member := range members {
 		if member.OutputEpoch != epoch || member.PredecessorPositionID == nil || member.PredecessorGeneration == nil || member.PredecessorClaimID == nil {
@@ -199,36 +178,17 @@ func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID 
 			continue
 		}
 		endpoints := scope.endpoints[i]
-		if lock {
-			var claims []uuid.UUID
-			if err := tx.NewRaw(`SELECT id FROM publication_namespace_claim WHERE epoch=? AND id IN (?,?)
-				ORDER BY canonical_key COLLATE "C" FOR UPDATE`,
-				epoch, endpoints.Predecessor.ClaimID, endpoints.Target.ClaimID).Scan(ctx, &claims); err != nil {
-				return scope, fmt.Errorf("lock matching recheck abandonment endpoint claims: %w", err)
-			}
-			claimCount := 2
-			if member.SamePath {
-				claimCount = 1
-			}
-			if len(claims) != claimCount {
-				return scope, ErrPublicationAdmissionConflict
-			}
-		}
 		// Native verification is read-only, but abandonment releases the
 		// unfinished member's namespace and attempt authority. Do not exempt
 		// even that member's own permit: it first needs install recovery.
-		if err := checkPublicationInstallEndpointConflictsTx(
+		if err := readPublicationInstallEndpointConflictsTx(
 			ctx, tx, epoch, uuid.Nil,
 			endpoints.Predecessor.installEndpoint(), endpoints.Target.installEndpoint(),
 		); err != nil {
 			return scope, fmt.Errorf("check matching recheck abandonment native install custody: %w", err)
 		}
 		var current TrackPublication
-		predecessor := tx.NewSelect().Model(&current).Where("position_id=?", witness.PositionID)
-		if lock {
-			predecessor.For("UPDATE")
-		}
-		if err := predecessor.Scan(ctx); err != nil {
+		if err := tx.NewSelect().Model(&current).Where("position_id=?", witness.PositionID).Scan(ctx); err != nil {
 			return scope, fmt.Errorf("read matching recheck abandonment predecessor: %w", err)
 		}
 		if !publicationCurrentMatchesWitnessFileVersion(current, witness.Current, epoch) {
@@ -238,14 +198,11 @@ func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID 
 		claimQuery := `SELECT c.id FROM publication_namespace_claim c JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
 			WHERE c.id=? AND c.epoch=? AND c.node_kind='file' AND c.owner_position_id=? AND c.relative_path=?
 			AND r.position_id=? AND r.generation=?`
-		if lock {
-			claimQuery += ` FOR UPDATE OF c,r`
-		}
 		if err := tx.NewRaw(claimQuery, witness.NamespaceClaimID, epoch, witness.PositionID,
 			witness.RelativePath, witness.PositionID, witness.Generation).Scan(ctx, &claim); err != nil {
 			return scope, fmt.Errorf("read matching recheck abandonment predecessor claim: %w", err)
 		}
-		delivery, err := readMatchingRecheckAbandonmentDelivery(ctx, tx, member, lock)
+		delivery, err := readMatchingRecheckAbandonmentDelivery(ctx, tx, member, false)
 		if err != nil {
 			return scope, err
 		}
@@ -273,7 +230,8 @@ func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID 
 				return scope, ErrPublicationAdmissionConflict
 			}
 		}
-		deliveries = append(deliveries, delivery)
+		delivery.TargetClaimID = endpoints.Target.ClaimID
+		scope.deliveries = append(scope.deliveries, delivery)
 		scope.pending = append(scope.pending, member)
 		scope.predecessors = append(scope.predecessors, pred)
 	}
@@ -281,12 +239,12 @@ func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID 
 		return scope, ErrPublicationAdmissionConflict
 	}
 	encoded, err := json.Marshal(struct {
-		RecheckID  uuid.UUID
+		Recheck    string
 		Root       string
 		Members    []publicationMatchingRecheckMember
 		Endpoints  []matchingRecheckPublicationEndpoints
 		Deliveries []matchingRecheckAbandonmentDelivery
-	}{scope.recheckID, outputRoot, members, scope.endpoints, deliveries})
+	}{scope.recheckRow, outputRoot, members, scope.endpoints, scope.deliveries})
 	if err != nil {
 		return scope, fmt.Errorf("encode matching recheck abandonment revision: %w", err)
 	}
@@ -300,21 +258,27 @@ type matchingRecheckAbandonmentDelivery struct {
 	OperationAttempt int
 	JobID            int64
 	Claims           []PublicationExecutionClaim
+	AttemptRow       string
+	OperationRow     string
+	ClaimRows        string
+	TargetClaimID    uuid.UUID
 }
 
-func readMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, member publicationMatchingRecheckMember, lock bool) (matchingRecheckAbandonmentDelivery, error) {
+func readMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, member publicationMatchingRecheckMember, _ bool) (matchingRecheckAbandonmentDelivery, error) {
 	var delivery matchingRecheckAbandonmentDelivery
 	var operation Operation
-	attemptQuery := tx.NewSelect().Model(&delivery.Attempt).Where("operation_id=?", member.OperationID)
-	operationQuery := tx.NewSelect().Model(&operation).Where("id=?", member.OperationID)
-	if lock {
-		attemptQuery.For("UPDATE")
-		operationQuery.For("UPDATE")
+	if err := tx.NewRaw(`SELECT to_jsonb(a)::text,to_jsonb(o)::text,
+		COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.application_attempt) FROM publication_execution_claim c
+			WHERE c.operation_id=o.id),'[]'::jsonb)::text
+		FROM track_publication_attempt a JOIN operation o ON o.id=a.operation_id WHERE o.id=?`, member.OperationID).
+		Scan(ctx, &delivery.AttemptRow, &delivery.OperationRow, &delivery.ClaimRows); err != nil {
+		return delivery, fmt.Errorf("observe abandoned matching recheck delivery: %w", matchingRetirementConflict(err))
 	}
-	if err := attemptQuery.Scan(ctx); err != nil {
+	if err := tx.NewRaw(`SELECT * FROM jsonb_populate_record(NULL::track_publication_attempt,?::jsonb)`, delivery.AttemptRow).
+		Scan(ctx, &delivery.Attempt); err != nil {
 		return delivery, fmt.Errorf("read abandoned matching recheck attempt: %w", err)
 	}
-	if err := operationQuery.Scan(ctx); err != nil {
+	if err := tx.NewRaw(`SELECT * FROM jsonb_populate_record(NULL::operation,?::jsonb)`, delivery.OperationRow).Scan(ctx, &operation); err != nil {
 		return delivery, fmt.Errorf("read abandoned matching recheck operation: %w", err)
 	}
 	attempt := delivery.Attempt
@@ -334,9 +298,6 @@ func readMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, memb
 	jobQuery := `SELECT id,kind,attempt,state,finalized_at,
 			(kind IN (?,?) AND args->>'operation_id'=?) IS TRUE AS matches FROM river_job
 		WHERE id=? OR (kind IN (?,?) AND args->>'operation_id'=?) ORDER BY id`
-	if lock {
-		jobQuery += ` FOR UPDATE`
-	}
 	if err := tx.NewRaw(jobQuery,
 		(publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind(), member.OperationID.String(),
 		*operation.RiverJobID, (publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind(), member.OperationID.String()).Scan(ctx, &jobs); err != nil {
@@ -356,11 +317,8 @@ func readMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, memb
 		}
 	}
 	delivery.JobID = *operation.RiverJobID
-	claimsQuery := tx.NewSelect().Model(&delivery.Claims).Where("operation_id=?", member.OperationID).Order("application_attempt")
-	if lock {
-		claimsQuery.For("UPDATE")
-	}
-	if err := claimsQuery.Scan(ctx); err != nil {
+	if err := tx.NewRaw(`SELECT c.* FROM jsonb_populate_recordset(NULL::publication_execution_claim,?::jsonb) c
+		ORDER BY c.application_attempt`, delivery.ClaimRows).Scan(ctx, &delivery.Claims); err != nil {
 		return delivery, fmt.Errorf("read abandoned matching recheck claims: %w", err)
 	}
 	quiescent := false
@@ -386,40 +344,77 @@ func readMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, memb
 	return delivery, nil
 }
 
-func retireMatchingRecheckAbandonedAttempt(ctx context.Context, tx bun.Tx, member publicationMatchingRecheckMember) error {
-	var fileClaim uuid.UUID
-	if !member.SamePath {
-		err := tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
-			WHERE c.epoch=? AND c.owner_position_id=? AND c.node_kind='file' AND r.position_id=? AND r.generation=? FOR UPDATE OF c`,
-			member.OutputEpoch, member.PositionID, member.PositionID, member.CandidateGeneration).Scan(ctx, &fileClaim)
-		if err != nil {
-			return fmt.Errorf("lock abandoned matching destination claim: %w", err)
-		}
+func releaseMatchingRecheckAbandonedAttempt(ctx context.Context, tx bun.Tx, member publicationMatchingRecheckMember, delivery matchingRecheckAbandonmentDelivery) error {
+	result, err := tx.NewRaw(`WITH released AS (
+		DELETE FROM track_publication_attempt WHERE operation_id=? AND to_jsonb(track_publication_attempt)=?::jsonb
+			AND `+publicationAttemptWithoutInstall+`
+		RETURNING position_id
+	) `+advanceReleasedOwnersSQL, member.OperationID, delivery.AttemptRow).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("release abandoned matching recheck attempt: %w", err)
 	}
-	if _, err := tx.NewRaw(`DELETE FROM publication_namespace_reservation r USING publication_namespace_claim c
-		WHERE c.id=r.namespace_claim_id AND c.epoch=? AND r.position_id=? AND r.generation=?`,
-		member.OutputEpoch, member.PositionID, member.CandidateGeneration).Exec(ctx); err != nil {
+	if err := requireRowsAffected(result, 1, "release abandoned matching recheck attempt"); err != nil {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
+	}
+
+	var released []uuid.UUID
+	if err := tx.NewRaw(`DELETE FROM publication_namespace_reservation r USING publication_namespace_claim c
+		WHERE c.id=r.namespace_claim_id AND c.epoch=? AND r.position_id=? AND r.generation=?
+		RETURNING r.namespace_claim_id`, member.OutputEpoch, member.PositionID, member.CandidateGeneration).
+		Scan(ctx, &released); err != nil {
 		return fmt.Errorf("release abandoned matching recheck candidate reservations: %w", err)
 	}
-	if fileClaim != uuid.Nil {
-		if _, err := tx.NewRaw(`DELETE FROM publication_namespace_claim c WHERE c.id=?
+	if !slices.Contains(released, delivery.TargetClaimID) {
+		return ErrPublicationAdmissionConflict
+	}
+	if !member.SamePath {
+		result, err := tx.NewRaw(`DELETE FROM publication_namespace_claim c
+			WHERE c.id=? AND c.epoch=? AND c.owner_position_id=? AND c.node_kind='file'
 			AND NOT EXISTS (SELECT 1 FROM publication_namespace_reservation r WHERE r.namespace_claim_id=c.id)
 			AND NOT EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=c.id)
 			AND NOT EXISTS (SELECT 1 FROM publication_root_abandonment a WHERE a.epoch=c.epoch AND c.id=ANY(a.namespace_claim_ids))`,
-			fileClaim).Exec(ctx); err != nil {
+			delivery.TargetClaimID, member.OutputEpoch, member.PositionID).Exec(ctx)
+		if err != nil {
 			return fmt.Errorf("release unused matching destination claim: %w", err)
+		}
+		if err := requireRowsAffected(result, 1, "release unused matching destination claim"); err != nil {
+			return errors.Join(ErrPublicationAdmissionConflict, err)
 		}
 	}
 	for _, query := range []string{
 		releasePublicationHoldSQL,
 		`DELETE FROM operation_tool_read_hold WHERE operation_id=?`,
-		`DELETE FROM publication_execution_claim WHERE operation_id=?`,
-		releasePublicationAttemptSQL,
-		operationWriteSQL(`DELETE FROM operation WHERE id=? AND state='failed'`),
 	} {
 		if _, err := tx.NewRaw(query, member.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("retire abandoned matching recheck attempt: %w", err)
 		}
+	}
+	result, err = tx.NewRaw(`DELETE FROM publication_execution_claim c USING
+		jsonb_populate_recordset(NULL::publication_execution_claim,?::jsonb) expected
+		WHERE c.operation_id=? AND c.application_attempt=expected.application_attempt
+			AND c.state='quiescent' AND to_jsonb(c)=to_jsonb(expected)`,
+		delivery.ClaimRows, member.OperationID).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("release abandoned matching recheck claims: %w", err)
+	}
+	if err := requireRowsAffected(result, int64(len(delivery.Claims)), "release abandoned matching recheck claims"); err != nil {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
+	}
+	return nil
+}
+
+func deleteMatchingRecheckAbandonedOperation(ctx context.Context, tx bun.Tx, member publicationMatchingRecheckMember, delivery matchingRecheckAbandonmentDelivery) error {
+	var removed uuid.UUID
+	err := tx.NewRaw(operationWriteReturningSQL(`DELETE FROM operation
+		WHERE id=? AND state='failed' AND to_jsonb(operation)=?::jsonb
+			AND NOT EXISTS (SELECT 1 FROM publication_execution_claim c WHERE c.operation_id=operation.id)
+			AND NOT EXISTS (SELECT 1 FROM river_job job WHERE (job.id=operation.river_job_id
+				OR (job.kind IN (?,?) AND job.args->>'operation_id'=operation.id::text))
+				AND (job.finalized_at IS NULL OR job.state NOT IN ('completed','cancelled','discarded')))`,
+		`id`, `id`), member.OperationID, delivery.OperationRow,
+		(publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind()).Scan(ctx, &removed)
+	if err != nil {
+		return fmt.Errorf("retire abandoned matching recheck operation: %w", matchingRetirementConflict(err))
 	}
 	return NotifyPublicationReconciliationPosition(ctx, tx, member.OutputEpoch, member.PositionID)
 }

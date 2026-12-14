@@ -98,7 +98,7 @@ func checkCurrentSourceRepublishStart(ctx context.Context, tx bun.Tx, delivery *
 	if !sameSourceRepublishSnapshot(snapshot, current) {
 		return ErrPublicationAdmissionConflict
 	}
-	live, err := checkCurrentSourceRepublishAuthority(ctx, tx, &delivery.Attempt, delivery.guard, start, snapshot.hold, false)
+	live, err := checkCurrentSourceRepublishAuthority(ctx, tx, &delivery.Attempt, delivery.guard, start, snapshot.hold)
 	if err != nil || !live {
 		return errors.Join(err, ErrPublicationAdmissionConflict)
 	}
@@ -148,7 +148,7 @@ func loadCurrentSourceRepublishPlan(ctx context.Context, tx bun.Tx, attempt *Tra
 	if err != nil || plan == nil {
 		return nil, err
 	}
-	if live, err := checkCurrentSourceRepublishAuthority(ctx, tx, attempt, guard, plan, snapshot.hold, true); !live || err != nil {
+	if live, err := checkCurrentSourceRepublishAuthority(ctx, tx, attempt, guard, plan, snapshot.hold); !live || err != nil {
 		return nil, err
 	}
 	return plan, nil
@@ -270,19 +270,8 @@ func planCurrentSourceRepublishSnapshot(ctx context.Context, snapshot *currentSo
 }
 
 func checkCurrentSourceRepublishAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt,
-	guard PublicationDeliveryGuard, plan *CurrentSourceRepublishStart, hold *PublicationSourceHold, lock bool,
+	guard PublicationDeliveryGuard, plan *CurrentSourceRepublishStart, hold *PublicationSourceHold,
 ) (bool, error) {
-	if lock {
-		var current PublicationSourceHold
-		err := tx.NewSelect().Model(&current).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		hold = &current
-	}
 	if !publicationHandoffHoldOwned(hold, guard) || !publicationSourceHoldMatchesFrozenAudio(*hold, *plan.Inputs.Audio) {
 		return false, nil
 	}
@@ -290,7 +279,7 @@ func checkCurrentSourceRepublishAuthority(ctx context.Context, tx bun.Tx, attemp
 	if err != nil || !live {
 		return false, err
 	}
-	if _, err := checkSourceRepublishAttemptNamespace(ctx, tx, attempt, plan.Inputs, lock); err != nil {
+	if _, err := checkSourceRepublishAttemptNamespace(ctx, tx, attempt, plan.Inputs); err != nil {
 		if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -362,11 +351,10 @@ func validSourceRepublishCandidateEvidence(identity *PublicationFileIdentity) bo
 	return identity != nil && identity.SizeBytes != nil && *identity.SizeBytes > 0 && identity.MTime != nil && validSHA256(identity.SHA256)
 }
 
-func lockCurrentSourceRepublishAssociation(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (bool, error) {
+func readCurrentSourceRepublishAssociation(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (bool, error) {
 	var associationID uuid.UUID
 	err := tx.NewRaw(`SELECT a.id FROM release_track p JOIN track_source a ON a.track_id=p.track_id
-		WHERE p.id=? AND p.release_id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible
-		FOR SHARE OF a`, attempt.PositionID, input.SourceRepublish.Cover.ReleaseID,
+		WHERE p.id=? AND p.release_id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible`, attempt.PositionID, input.SourceRepublish.Cover.ReleaseID,
 		input.SourceRepublish.Association.ID, input.Audio.MediaVariantID).Scan(ctx, &associationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

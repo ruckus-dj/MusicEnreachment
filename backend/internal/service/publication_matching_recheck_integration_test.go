@@ -459,6 +459,11 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			exec(`UPDATE local_release SET title='Changed after the rename' WHERE id=(SELECT release_id FROM release_track WHERE id=?)`, attempt.PositionID)
 			setTrackMetadata(manualGenre)
 			exec(`UPDATE track_source SET selected=false WHERE id=?`, approvedAssociation)
+			if samePath {
+				// A user protected the predecessor association after rename.
+				// The old bytes cannot be restored by refusing settlement.
+				exec(`UPDATE track_source SET decision_method='manual',policy_version=NULL WHERE id=?`, association)
+			}
 			exec(`DROP TRIGGER reject_matching_install ON track_publication`)
 			delivery++
 			deliveryCtx = startStampedPublicationTestDelivery(t, ctx, db, jobID, delivery)
@@ -506,6 +511,13 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			}
 			if data, err := os.ReadFile(source); err != nil || !bytes.Equal(data, original) {
 				t.Fatalf("matching publication modified its source: %v", err)
+			}
+			if samePath {
+				var protected bool
+				if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_source WHERE id=? AND track_id=? AND decision_method='manual')`,
+					association, track).Scan(ctx, &protected); err != nil || !protected {
+					t.Fatalf("recovery lost protected predecessor association: %t, %v", protected, err)
+				}
 			}
 			if !samePath {
 				if data, err := os.ReadFile(predecessor); err != nil || !bytes.Equal(data, original) {

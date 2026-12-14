@@ -178,21 +178,11 @@ func validateSourceRepublishNamespacePlan(ctx context.Context, tx bun.Tx, reques
 	return nil
 }
 
-func validateSourceRepublishAttemptNamespace(
-	ctx context.Context,
-	tx bun.Tx,
-	attempt *TrackPublicationAttempt,
-	input PublicationInputs,
-) (PublicationNamespaceClaim, error) {
-	return checkSourceRepublishAttemptNamespace(ctx, tx, attempt, input, true)
-}
-
 func checkSourceRepublishAttemptNamespace(
 	ctx context.Context,
 	tx bun.Tx,
 	attempt *TrackPublicationAttempt,
 	input PublicationInputs,
-	lock bool,
 ) (PublicationNamespaceClaim, error) {
 	if attempt == nil || !validSourceRepublishPreparation(input) || input.SourceRepublish == nil || attempt.ExpectedGeneration == nil ||
 		*attempt.ExpectedGeneration != input.SourceRepublish.Current.Generation || attempt.Epoch == uuid.Nil {
@@ -223,7 +213,7 @@ func checkSourceRepublishAttemptNamespace(
 	if files != 1 {
 		return PublicationNamespaceClaim{}, fmt.Errorf("validate source republish namespace: manifest must contain exactly one destination file: %w", ErrPublicationAdmissionConflict)
 	}
-	if err := checkPublicationTargetNamespace(ctx, tx, attempt, destination.CanonicalKey, destination.RelativePath, lock); err != nil {
+	if err := checkPublicationTargetNamespace(ctx, tx, attempt, destination.CanonicalKey, destination.RelativePath); err != nil {
 		return PublicationNamespaceClaim{}, fmt.Errorf("validate source republish namespace: candidate does not reserve exact manifest destination: %w", err)
 	}
 	admittedDestination := &admittedSourceRepublishDestination{

@@ -4,8 +4,7 @@ package persistence
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -13,6 +12,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -110,8 +111,8 @@ func TestObsoleteOutputCleanupRespectsInstallEndpointCustodyPostgreSQL(t *testin
 		}
 		release()
 	}
-	// Hold the actual destructive callback open and probe the same canonical
-	// endpoint lock that a different-position installer with an alias uses.
+	// Hold the actual destructive callback open and try to reserve the same
+	// canonical endpoint as a different-position installer with an alias.
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	type result struct {
 		acquired bool
@@ -146,32 +147,113 @@ func TestObsoleteOutputCleanupRespectsInstallEndpointCustodyPostgreSQL(t *testin
 	case <-time.After(10 * time.Second):
 		t.Fatal("cleanup did not reach callback")
 	}
-	digest := sha256.Sum256([]byte(old.Epoch.String() + ":canonical:" + old.RelativePath))
-	key := int32(binary.BigEndian.Uint32(digest[:]))
-	var locked bool
-	if err := f.db.NewRaw(`SELECT pg_try_advisory_xact_lock(?, ?)`,
-		publicationInstallEndpointLockNamespace, key).Scan(ctx, &locked); err != nil {
-		t.Fatalf("probe installer endpoint lock: %v", err)
+	scope := publicationInstallScope{Target: publicationInstallEndpoint{
+		PositionID: writer.guard.ExpectedPositionID, CanonicalKey: old.RelativePath, RelativePath: "Obsolete.flac",
+	}}
+	tryInsert := func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout='100ms'`); err != nil {
+			return err
+		}
+		return insertPublicationInstallEndpoints(ctx, tx, old.Epoch, writer.guard.OperationID, "ordinary", scope)
 	}
-	if locked {
-		t.Fatal("installer could acquire canonical endpoint while removal callback was active")
+	if err := f.db.RunInTx(ctx, nil, tryInsert); deliverydiagnostic.SQLStateOf(err) != "55P03" {
+		t.Fatalf("installer should wait for canonical endpoint while removal callback is active: %v", err)
 	}
-	installerDone := make(chan error, 1)
-	go func() {
-		installerDone <- f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			return checkPublicationInstallEndpointConflictsTx(ctx, tx, old.Epoch, writer.guard.OperationID,
-				publicationInstallEndpoint{PositionID: writer.guard.ExpectedPositionID, CanonicalKey: old.RelativePath, RelativePath: "Obsolete.flac"})
-		})
-	}()
 	close(unblock)
 	resultValue := <-done
 	finished = true
-	installerErr := <-installerDone
 	if !resultValue.acquired || resultValue.err != nil {
 		t.Fatalf("deliver after custody release: %+v", resultValue)
 	}
-	if installerErr != nil {
-		t.Fatalf("installer endpoint check after cleanup: %v", installerErr)
+	assertPublicationInstallEndpointCount(t, f.db, op.ID, 0)
+	if err := f.db.RunInTx(ctx, nil, tryInsert); err != nil {
+		t.Fatalf("installer endpoint admission after cleanup: %v", err)
+	}
+}
+
+type obsoleteCleanupAdmissionTestInserter struct {
+	change func(context.Context) error
+}
+
+func (i obsoleteCleanupAdmissionTestInserter) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	result, err := (obsoleteCleanupTestInserter{}).InsertTx(ctx, tx, args, opts)
+	if err != nil {
+		return nil, err
+	}
+	return result, i.change(ctx)
+}
+
+func TestObsoleteOutputCleanupAdmissionCreatesOneAuthorityPostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := newPublicationExecutionFixture(t)
+	repository := NewSetupManagerRepository(f.db)
+	ctx := t.Context()
+	old := seedObsoleteOutputForInstallCustody(t, f)
+	stale := old
+	stale.Generation = uuid.New()
+	if op, err := admitObsoleteOutputForInstallCustody(ctx, repository, stale); op != nil || !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("admit stale generation: op=%+v err=%v", op, err)
+	}
+
+	// A consumer that appears during enqueue must prevent binding the job,
+	// rolling back both the operation and the already inserted River delivery.
+	other := PublicationNamespaceReservation{
+		NamespaceClaimID: old.NamespaceClaimID, PositionID: old.PositionID, Generation: uuid.New(),
+	}
+	inserter := obsoleteCleanupAdmissionTestInserter{change: func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, err := f.db.NewInsert().Model(&other).Exec(ctx)
+		return err
+	}}
+	err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		_, err := repository.AdmitObsoletePublicationOutputCleanupTx(ctx, tx, old, inserter,
+			func(id uuid.UUID) river.JobArgs { return ObsoletePublicationOutputCleanupJobArgs{OperationID: id} }, nil)
+		return err
+	})
+	if !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("admit despite new consumer: %v", err)
+	}
+	if _, err := f.db.NewDelete().Model(&other).WherePK().Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	type admission struct {
+		op  *Operation
+		err error
+	}
+	start := make(chan struct{})
+	done := make(chan admission, 2)
+	for range 2 {
+		go func() {
+			<-start
+			op, err := admitObsoleteOutputForInstallCustody(ctx, repository, old)
+			done <- admission{op, err}
+		}()
+	}
+	close(start)
+	first, second := <-done, <-done
+	if first.err != nil {
+		first, second = second, first
+	}
+	if first.err != nil || first.op == nil || first.op.RiverJobID == nil ||
+		second.op != nil || !errors.Is(second.err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("expected one admission and one conflict: first=%+v second=%+v", first, second)
+	}
+	authority, err := repository.ReadObsoletePublicationOutputCleanup(ctx, first.op.ID)
+	if err != nil || authority == nil || authority.NamespaceClaimID != old.NamespaceClaimID ||
+		authority.Generation != old.Generation || authority.State != "queued" {
+		t.Fatalf("wrong durable authority: authority=%+v err=%v", authority, err)
+	}
+	var operations, jobs int
+	if err := f.db.NewRaw(`SELECT
+		(SELECT count(*) FROM operation WHERE kind=?),
+		(SELECT count(*) FROM river_job WHERE kind=?)`,
+		ObsoletePublicationOutputCleanupOperationKind, ObsoletePublicationOutputCleanupJobKind).Scan(ctx, &operations, &jobs); err != nil {
+		t.Fatal(err)
+	}
+	if operations != 1 || jobs != 1 {
+		t.Fatalf("failed admissions left rows: operations=%d jobs=%d", operations, jobs)
 	}
 }
 

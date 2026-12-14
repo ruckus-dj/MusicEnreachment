@@ -1040,6 +1040,7 @@ CREATE TABLE public.matching_local_recheck (
     next_recheck_at timestamp with time zone NOT NULL,
     incumbent_snapshot jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    publication_progress bigint DEFAULT 0 NOT NULL,
     CONSTRAINT matching_local_recheck_incumbent_snapshot_check CHECK ((((jsonb_typeof(incumbent_snapshot) = 'object'::text) IS TRUE) AND ((incumbent_snapshot ? 'version'::text) IS TRUE) AND ((jsonb_typeof((incumbent_snapshot -> 'version'::text)) = 'number'::text) IS TRUE) AND (((incumbent_snapshot ->> 'version'::text) = '1'::text) IS TRUE))),
     CONSTRAINT matching_local_recheck_state_check CHECK ((state = ANY (ARRAY['waiting'::text, 'publishing'::text])))
 );

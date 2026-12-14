@@ -144,7 +144,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 				attempt.PreparedCandidate.Result.Observation.RelativePath).Scan(ctx, &exact); err != nil || !exact {
 				return errors.Join(ErrPreparedPublicationInstallPending, err)
 			}
-			if err := checkPublicationRewriteNamespace(ctx, tx, attempt, attempt.PreparedCandidate.Result.Observation.RelativePath, false); err != nil {
+			if err := checkPublicationRewriteNamespace(ctx, tx, attempt, attempt.PreparedCandidate.Result.Observation.RelativePath); err != nil {
 				return errors.Join(ErrPreparedPublicationInstallPending, err)
 			}
 			snapshot.outputRoot = attempt.PreparedCandidate.OutputPath
@@ -445,7 +445,7 @@ func revalidateOrdinaryPublicationRetry(ctx context.Context, tx bun.Tx, snapshot
 	if err != nil {
 		return err
 	}
-	if err := checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath, false); err != nil {
+	if err := checkPublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath); err != nil {
 		return err
 	}
 	endpoint := publicationInstallEndpoint{PositionID: attempt.PositionID, CanonicalKey: target.CanonicalKey, RelativePath: target.RelativePath}

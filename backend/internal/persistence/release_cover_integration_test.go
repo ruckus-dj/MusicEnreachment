@@ -20,7 +20,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestFirstPublicationCoverAbsenceFencesOnlyItsReleasePostgreSQL(t *testing.T) {
+func TestFirstPublicationCoverAbsenceDoesNotBlockSelectionPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
@@ -33,10 +33,7 @@ func TestFirstPublicationCoverAbsenceFencesOnlyItsReleasePostgreSQL(t *testing.T
 		t.Fatal(err)
 	}
 	defer func() { _ = guard.Rollback() }()
-	if err := lockReleaseCoverBaseline(ctx, guard, releaseID); err != nil {
-		t.Fatal(err)
-	}
-	if current, err := lockFirstAudioCoverSelection(ctx, guard, receipt); err != nil || !current {
+	if current, err := checkFirstAudioCoverSelection(ctx, guard, receipt); err != nil || !current {
 		t.Fatalf("guard absent cover: current=%v, error=%v", current, err)
 	}
 
@@ -52,8 +49,8 @@ func TestFirstPublicationCoverAbsenceFencesOnlyItsReleasePostgreSQL(t *testing.T
 	if err := createCoverAuthority(otherReleaseID); err != nil {
 		t.Fatalf("unrelated release must not wait: %v", err)
 	}
-	if err := createCoverAuthority(releaseID); err == nil || !strings.Contains(err.Error(), "55P03") {
-		t.Fatalf("first writer for guarded release must wait: %v", err)
+	if err := createCoverAuthority(releaseID); err != nil {
+		t.Fatalf("first writer for observed release must not wait: %v", err)
 	}
 	if err := guard.Commit(); err != nil {
 		t.Fatal(err)
@@ -69,7 +66,7 @@ func TestFirstPublicationCoverAbsenceFencesOnlyItsReleasePostgreSQL(t *testing.T
 		t.Fatal(err)
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if current, err := lockFirstAudioCoverSelection(ctx, tx, receipt); err != nil || current {
+		if current, err := checkFirstAudioCoverSelection(ctx, tx, receipt); err != nil || current {
 			t.Fatalf("old absence after cover selection: current=%v, error=%v", current, err)
 		}
 		return nil

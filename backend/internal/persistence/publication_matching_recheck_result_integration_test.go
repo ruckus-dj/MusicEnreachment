@@ -158,7 +158,7 @@ func TestMatchingRecheckSamePathRetirementScopesOverlapPostgreSQL(t *testing.T) 
 	started := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- repository.InstallMatchingRecheckSamePath(ctx, first.guard, firstOld.RelativePath, func() (PublicationResult, error) {
+		done <- simulateLegacyMatchingRecheckSamePath(ctx, repository, first.guard, firstOld.RelativePath, func() (PublicationResult, error) {
 			close(started)
 			select {
 			case <-paused:
@@ -172,7 +172,7 @@ func TestMatchingRecheckSamePathRetirementScopesOverlapPostgreSQL(t *testing.T) 
 	if allowed, err := repository.CheckPublicationTargetReplacement(ctx, second.guard, secondOld.RelativePath); err != nil || !allowed {
 		t.Fatalf("independent preflight did not overlap paused install: allowed=%v error=%v", allowed, err)
 	}
-	if err := repository.InstallMatchingRecheckSamePath(ctx, second.guard, secondOld.RelativePath, func() (PublicationResult, error) {
+	if err := simulateLegacyMatchingRecheckSamePath(ctx, repository, second.guard, secondOld.RelativePath, func() (PublicationResult, error) {
 		return secondResult, nil
 	}); err != nil {
 		t.Fatalf("independent install did not overlap paused install: %v", err)
@@ -196,10 +196,11 @@ func TestMatchingRecheckSamePathRetirementScopesOverlapPostgreSQL(t *testing.T) 
 	if err := first.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)`, movedRecheck).Scan(ctx, &retained); err != nil || retained {
 		t.Fatalf("batch finalization did not retire its predecessor while first move was paused: retained=%v error=%v", retained, err)
 	}
-	assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, first.db,
-		`UPDATE track_source SET decision_method='manual',policy_version=NULL WHERE id=?`, firstSource.TrackSourceID))
-	assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, first.db,
-		`DELETE FROM source_work_variant_identity WHERE work_id=?`, firstSource.WorkID))
+	short, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if _, err := first.db.ExecContext(short, `DELETE FROM source_work_variant_identity WHERE work_id=?`, firstSource.WorkID); err != nil {
+		t.Fatalf("unrelated inventory write waited for the native callback: %v", err)
+	}
 	release()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -289,7 +290,7 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 		calls++
 		return outcome, nil
 	}
-	if err := repository.InstallMatchingRecheckSamePath(ctx, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
+	if err := simulateLegacyMatchingRecheckSamePath(ctx, repository, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
 		t.Fatalf("unrecorded target reached legacy native callback: calls=%d err=%v", calls, err)
 	}
 	// Preserve legacy exact-receipt coverage for the callback's retirement
@@ -298,7 +299,7 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='manual', policy_version=NULL WHERE id=?`, association).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.InstallMatchingRecheckSamePath(ctx, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
+	if err := simulateLegacyMatchingRecheckSamePath(ctx, repository, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
 		t.Fatalf("manual protection reached native callback: calls=%d err=%v", calls, err)
 	}
 	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic', policy_version=? WHERE id=?`, MatchingLayoutPolicyVersion, association).Exec(ctx); err != nil {
@@ -311,7 +312,7 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	if _, err := f.db.ExecContext(ctx, `UPDATE track_source SET media_variant_id=? WHERE id=?`, foreignVariant, association); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.InstallMatchingRecheckSamePath(ctx, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
+	if err := simulateLegacyMatchingRecheckSamePath(ctx, repository, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
 		t.Fatalf("changed predecessor variant reached native callback: calls=%d err=%v", calls, err)
 	}
 	if _, err := f.db.ExecContext(ctx, `UPDATE track_source SET media_variant_id=? WHERE id=?`, source.MediaVariantID, association); err != nil {
@@ -321,33 +322,23 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	started := make(chan struct{})
 	installed := make(chan error, 1)
 	go func() {
-		installed <- repository.InstallMatchingRecheckSamePath(ctx, f.guard, old.RelativePath, func() (PublicationResult, error) {
+		installed <- simulateLegacyMatchingRecheckSamePath(ctx, repository, f.guard, old.RelativePath, func() (PublicationResult, error) {
 			close(started)
 			<-unblockInstall
 			return install()
 		})
 	}()
 	awaitCoordinationSignal(t, started)
-	contender := startCoordinationTransaction(t, f.db, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return err
-		}
-		var generation uuid.UUID
-		if err := tx.NewRaw(`SELECT generation FROM track_publication WHERE position_id=?`, f.guard.ExpectedPositionID).Scan(ctx, &generation); err != nil {
-			return err
-		}
-		if generation != f.guard.CandidateGeneration {
-			return errors.New("source writer acquired the gate before settlement")
-		}
-		return nil
-	})
-	assertWaitingForPostgresLock(t, f.db, awaitCoordinationPID(t, contender.pid))
+	short, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	if err := f.db.RunInTx(short, nil, func(ctx context.Context, tx bun.Tx) error {
+		return lockSourceFingerprintMutations(ctx, tx)
+	}); err != nil {
+		t.Fatalf("source writer waited for the legacy native callback: %v", err)
+	}
 	releaseInstall()
 	if err := <-installed; err != nil || calls != 1 {
 		t.Fatalf("commit matching MOVE calls=%d err=%v", calls, err)
-	}
-	if err := <-contender.done; err != nil {
-		t.Fatal(err)
 	}
 	var correct bool
 	err := f.db.NewRaw(`SELECT
@@ -363,6 +354,70 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 		position, position, old.Generation, recheck, association, f.guard.OperationID).Scan(ctx, &correct)
 	if err != nil || !correct {
 		t.Fatalf("same-path move did not transfer exact ownership without cleanup: %v, %v", correct, err)
+	}
+}
+
+// This models legacy receipt settlement without filesystem I/O. Actual native
+// installers must acquire a durable, one-time permit before rename.
+func simulateLegacyMatchingRecheckSamePath(
+	ctx context.Context, repository *SetupManagerRepository, guard PublicationDeliveryGuard, relativePath string,
+	result func() (PublicationResult, error),
+) error {
+	if err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		delivery, member, err := readMatchingRecheckMoveDelivery(ctx, tx, guard, "check legacy matching move")
+		if err != nil || member == nil {
+			return errors.Join(ErrPublicationAdmissionConflict, err)
+		}
+		if !validSHA256(matchingRecheckMoveCandidateDigest(&delivery.Attempt, member)) {
+			return ErrPublicationAdmissionConflict
+		}
+		return validateMatchingRecheckNamespaceReplacementTx(ctx, tx, &delivery.Attempt, member, relativePath)
+	}); err != nil {
+		return err
+	}
+	proof, err := result()
+	if err != nil {
+		return err
+	}
+	committed, err := repository.CommitPublicationResult(ctx, guard, proof)
+	if !committed || err != nil {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
+	}
+	return nil
+}
+
+func TestMatchingRecheckMoveCandidateRejectsExecutionChangeWhileWritingPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	fixture := preparePublicationResultFixture(t)
+	old, claim, source, result := seedMatchingRecheckMove(t, fixture, t.TempDir(), false)
+	seedMatchingRecheckReceipt(t, fixture, seedMatchingRecheckBatch(t, fixture.db, source), old, claim, false)
+	repository := NewSetupManagerRepository(fixture.db)
+	holder, pid := beginPublicationNamespaceBlocker(t, ctx, fixture.db)
+	if _, err := holder.ExecContext(ctx, `SELECT operation_id FROM matching_local_recheck_publication
+		WHERE operation_id=? FOR UPDATE`, fixture.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.NewRaw(`UPDATE publication_execution_claim SET state='quiescent'
+		WHERE operation_id=? AND application_attempt=?`, fixture.guard.OperationID, fixture.guard.ApplicationAttempt).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- repository.RecordMatchingRecheckMoveCandidate(ctx, fixture.guard, result.Observation.RelativePath, result.Observation.PayloadSHA256)
+	}()
+	waitForPublicationNamespaceBlocker(t, ctx, fixture.db, pid, done)
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("recording a candidate after claim return: %v", err)
+	}
+	var persisted bool
+	if err := fixture.db.NewRaw(`SELECT candidate_payload_sha256 IS NOT NULL FROM matching_local_recheck_publication WHERE operation_id=?`,
+		fixture.guard.OperationID).Scan(ctx, &persisted); err != nil || persisted {
+		t.Fatalf("stale execution left a candidate proof: persisted=%v err=%v", persisted, err)
 	}
 }
 
@@ -387,7 +442,8 @@ func writeMatchingRecheckOutput(t *testing.T, root, relativePath, contents strin
 
 func TestMatchingRecheckMixedReceiptsEnqueueOnLastSamePathPostgreSQL(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	moved := preparePublicationResultFixture(t)
 	same := preparePublicationResultFixtureWithDatabase(t, moved.db, "same")
 	root := t.TempDir()
@@ -398,17 +454,29 @@ func TestMatchingRecheckMixedReceiptsEnqueueOnLastSamePathPostgreSQL(t *testing.
 	seedMatchingRecheckReceipt(t, same, recheck, sameOld, sameClaim, true)
 	repository := NewSetupManagerRepository(moved.db)
 	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, moved.db))
-	for _, fixture := range []publicationExecutionFixture{moved, same} {
-		err := moved.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, &TrackPublicationAttempt{OperationID: fixture.guard.OperationID})
-			if err != nil {
-				return err
-			}
-			return repository.settlePublicationMatchingRecheckResultTx(ctx, tx, member)
-		})
+	settle := func(tx bun.Tx, fixture publicationExecutionFixture) error {
+		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, &TrackPublicationAttempt{OperationID: fixture.guard.OperationID})
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
+		return repository.settlePublicationMatchingRecheckResultTx(ctx, tx, member)
+	}
+	holder, pid := beginPublicationNamespaceBlocker(t, ctx, moved.db)
+	if err := settle(holder, moved); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- moved.db.RunInTx(ctx, nil, func(_ context.Context, tx bun.Tx) error {
+			return settle(tx, same)
+		})
+	}()
+	waitForPublicationNamespaceBlocker(t, ctx, moved.db, pid, done)
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 	var jobs int
 	if err := moved.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'recheck_id'=? AND args->>'output_epoch'=?`,
@@ -610,6 +678,39 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 			t.Fatalf("custody did not keep predecessor and defer cleanup: retained=%t err=%v", retained, err)
 		}
 	})
+	t.Run("manual association changes while retirement waits", func(t *testing.T) {
+		holder, pid := beginPublicationNamespaceBlocker(t, ctx, first.db)
+		if _, err := holder.ExecContext(ctx, `UPDATE track_source SET decision_method='manual',policy_version=NULL WHERE id=?`,
+			firstSource.TrackSourceID); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, acquire, capture)
+		}()
+		waitForPublicationNamespaceBlocker(t, ctx, first.db, pid, done)
+		if err := holder.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrMatchingRecheckMovedOutputPending) {
+			t.Fatalf("retirement with newly committed manual protection: %v", err)
+		}
+		var retained bool
+		if err := first.db.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM track_source WHERE id=? AND decision_method='manual'
+		) AND EXISTS (
+			SELECT 1 FROM track_publication WHERE position_id=? AND generation=?
+		) AND NOT EXISTS (
+			SELECT 1 FROM obsolete_publication_output_cleanup WHERE namespace_claim_id=?
+		)`, firstSource.TrackSourceID, firstOld.PositionID, firstOld.Generation, firstClaim).
+			Scan(ctx, &retained); err != nil || !retained {
+			t.Fatalf("stale retirement changed predecessor authority: retained=%v err=%v", retained, err)
+		}
+		if _, err := first.db.ExecContext(ctx, `UPDATE track_source SET decision_method='automatic',policy_version=? WHERE id=?`,
+			MatchingLayoutPolicyVersion, firstSource.TrackSourceID); err != nil {
+			t.Fatal(err)
+		}
+	})
 	captures = 0
 	finalize()
 	if len(endpoints) != 4 {
@@ -676,13 +777,6 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		if err != nil || len(preview.Positions) != 2 {
 			t.Fatalf("preview did not use a nonlocking snapshot: %+v, %v", preview, err)
 		}
-		if err := repository.AbandonMatchingRecheckPublications(previewCtx, failed.guard.OperationID, preview.Revision, acquire,
-			func(context.Context, string, []MatchingRecheckAbandonmentPredecessor) error {
-				t.Error("abandonment verified native output while a writer owned its destination")
-				return nil
-			}); !errors.Is(err, ErrPublicationAdmissionConflict) {
-			t.Fatalf("abandonment did not fence the held endpoint before native proof: %v", err)
-		}
 		if err := holder.Rollback(); err != nil {
 			t.Fatal(err)
 		}
@@ -699,6 +793,21 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		}
 		if err := repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, strings.Repeat("0", 64), acquire, verify); !errors.Is(err, ErrPublicationAdmissionConflict) {
 			t.Fatalf("changed abandonment revision: %v", err)
+		}
+		err = repository.AbandonMatchingRecheckPublications(ctx, failed.guard.OperationID, preview.Revision, acquire,
+			func(ctx context.Context, output string, pred []MatchingRecheckAbandonmentPredecessor) error {
+				if err := verify(ctx, output, pred); err != nil {
+					return err
+				}
+				_, err := first.db.ExecContext(ctx, `UPDATE operation SET safe_error='new terminal evidence' WHERE id=?`, failed.guard.OperationID)
+				return err
+			})
+		if !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("abandonment accepted an operation changed during proof: %v", err)
+		}
+		preview, err = repository.PreviewMatchingRecheckAbandonment(ctx, failed.guard.OperationID)
+		if err != nil {
+			t.Fatal(err)
 		}
 		var want error
 		var release func()

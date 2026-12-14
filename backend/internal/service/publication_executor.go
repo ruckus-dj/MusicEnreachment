@@ -191,7 +191,9 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	if err != nil {
 		return fmt.Errorf("read publication attempt: %w", err)
 	}
-	if attempt == nil || attempt.Phase != "queued" && attempt.Phase != "preparing" {
+	// A permit advances the attempt to exposing before native work. Only
+	// installer deliveries may reopen that attempt for lease-bound recovery.
+	if attempt == nil || attempt.Phase != "queued" && attempt.Phase != "preparing" && (prepare || attempt.Phase != "exposing") {
 		return errors.New("publication attempt is unavailable")
 	}
 	admittedPhase := attempt.Phase
@@ -274,6 +276,11 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		ordinaryReceipt, err = executor.repository.PendingOrdinaryPublicationInstall(ctx, guard)
 		if err != nil {
 			return err
+		}
+		if ordinaryReceipt == nil && admittedPhase == "exposing" {
+			// An abort or finish may have committed between reading the
+			// attempt and reading its permit. Do not prepare from that view.
+			return filedecision.WithKind(river.JobSnooze(time.Second), filedecision.Wait)
 		}
 		if ordinaryReceipt != nil {
 			// Pin the private marker before acquiring the durable claim. Native

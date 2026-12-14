@@ -48,7 +48,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 		if attempt.ManualRewriteStart != nil {
 			// Use the worker-start projection only if it still matches
 			// CURRENT in this snapshot. Install revalidates it before renaming.
-			current, live, err := checkCurrentManualRewriteInputs(ctx, tx, attempt, decoded, false)
+			current, live, err := currentManualRewriteInputs(ctx, tx, attempt, decoded)
 			if err != nil || !live || !sameJSONValue(mustPublicationJSON(current), mustPublicationJSON(decoded)) {
 				return err
 			}
@@ -76,8 +76,8 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 			if !sourceRepublishCurrent(current, authority, decoded, guard.Epoch) {
 				return nil
 			}
-			lyricsCurrent, err := checkPublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
-				decoded.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, decoded.SourceRepublish.LyricsAuthority.Desired, false)
+			lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
+				decoded.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, decoded.SourceRepublish.LyricsAuthority.Desired)
 			if err != nil {
 				return fmt.Errorf("read source-republish preparation lyrics authority: %w", err)
 			}
@@ -150,7 +150,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 			if !manualLyricsRewriteMatchesCurrent(current, guard.Epoch, *decoded.Rewrite) {
 				return nil
 			}
-			if err := checkPublicationRewriteNamespace(ctx, tx, attempt, decoded.Rewrite.RelativePath, false); err != nil {
+			if err := checkPublicationRewriteNamespace(ctx, tx, attempt, decoded.Rewrite.RelativePath); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}

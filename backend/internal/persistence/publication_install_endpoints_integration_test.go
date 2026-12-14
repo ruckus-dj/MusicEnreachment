@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -50,26 +51,24 @@ func TestPublicationInstallEndpointsRejectOverlapOutsidePreparedSnapshot(t *test
 		var want error
 		release, want = seedDestructiveConsumerPermit(t, writer.db, writer.guard, false, first)
 		if err := writer.db.RunInTx(ctx, nil, func(ctx context.Context, probe bun.Tx) error {
-			return checkPublicationInstallEndpointConflictsTx(ctx, probe, writer.guard.Epoch, uuid.Nil, next.Target)
+			return readPublicationInstallEndpointConflictsTx(ctx, probe, writer.guard.Epoch, uuid.Nil, next.Target)
 		}); !errors.Is(err, want) {
 			t.Fatalf("new transaction did not see winning permit: %v", err)
 		}
-		if err := checkPublicationInstallEndpointConflictsTx(ctx, tx, writer.guard.Epoch, uuid.Nil, next.Target); err != nil {
+		if err := readPublicationInstallEndpointConflictsTx(ctx, tx, writer.guard.Epoch, uuid.Nil, next.Target); err != nil {
 			t.Fatalf("older repeatable-read snapshot saw winning permit: %v", err)
 		}
-		candidate := validPreparedCandidateForTest(t)
-		guard := preparedWriter.guard
-		guard.PreparedCandidateLeaseDirectory = candidate.DirectoryName
-		permit := preparedPublicationInstall{token: uuid.New()}
-		return permit.admit(ctx, tx, guard, &TrackPublicationAttempt{PreparedCandidate: &candidate}, candidate.Result, next)
+		return insertPublicationInstallEndpoints(ctx, tx, preparedWriter.guard.Epoch, preparedWriter.guard.OperationID, "prepared", next)
+	})
+	if deliverydiagnostic.SQLStateOf(err) != "40001" {
+		t.Fatalf("admission did not reject a committed endpoint outside its snapshot: %v", err)
+	}
+	assertPublicationInstallEndpointCount(t, writer.db, preparedWriter.guard.OperationID, 0)
+	err = writer.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return insertPublicationInstallEndpoints(ctx, tx, preparedWriter.guard.Epoch, preparedWriter.guard.OperationID, "prepared", next)
 	})
 	if !errors.Is(err, ErrPublicationAdmissionConflict) {
-		t.Fatalf("admission overlapped committed exact path outside snapshot: %v", err)
-	}
-	var retained int
-	if err := writer.db.NewRaw(`SELECT count(*) FROM publication_prepared_install_permit WHERE operation_id=?`,
-		preparedWriter.guard.OperationID).Scan(ctx, &retained); err != nil || retained != 0 {
-		t.Fatalf("conflicting permit survived: %d, %v", retained, err)
+		t.Fatalf("conditional insert did not reject a visible conflicting endpoint: %v", err)
 	}
 	assertPublicationInstallEndpointCount(t, writer.db, preparedWriter.guard.OperationID, 0)
 	assertPublicationInstallEndpointCount(t, writer.db, writer.guard.OperationID, 3)

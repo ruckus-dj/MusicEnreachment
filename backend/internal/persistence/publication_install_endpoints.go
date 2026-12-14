@@ -2,16 +2,12 @@ package persistence
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
 )
 
@@ -34,35 +30,11 @@ type publicationInstallScope struct {
 	Predecessor *publicationInstallPredecessor
 }
 
-const publicationInstallEndpointLockNamespace int32 = 0x4d544550 // "MTEP"
-
-// Call under the position/namespace locks used to validate the endpoints, with
-// all affected endpoints together. Only the exact owning permit may exclude
-// its operation. The endpoint locks order this check with concurrent admission
-// even for different positions that refer to the same physical path.
-func checkPublicationInstallEndpointConflictsTx(
+// Permit writers use the unique endpoint index as the admission fence. This
+// read only classifies conflicts visible in the current snapshot.
+func readPublicationInstallEndpointConflictsTx(
 	ctx context.Context, tx bun.Tx, epoch, operationID uuid.UUID, endpoints ...publicationInstallEndpoint,
 ) error {
-	var locks []int32
-	for _, endpoint := range endpoints {
-		add := func(kind, value string) {
-			if value != "" {
-				digest := sha256.Sum256([]byte(epoch.String() + ":" + kind + ":" + value))
-				locks = append(locks, int32(binary.BigEndian.Uint32(digest[:])))
-			}
-		}
-		if endpoint.PositionID != uuid.Nil {
-			add("position", endpoint.PositionID.String())
-		}
-		add("canonical", endpoint.CanonicalKey)
-		add("path", endpoint.RelativePath)
-	}
-	slices.Sort(locks)
-	for _, key := range slices.Compact(locks) {
-		if err := advisoryXactLock(ctx, tx, false, publicationInstallEndpointLockNamespace, key); err != nil {
-			return fmt.Errorf("lock publication installation endpoint: %w", err)
-		}
-	}
 	for _, endpoint := range endpoints {
 		position := ""
 		if endpoint.PositionID != uuid.Nil {
@@ -97,7 +69,7 @@ func loadPublicationInstallScope(
 	input PublicationInputs, previous *TrackPublication, claimedRoot string,
 ) (publicationInstallScope, error) {
 	var scope publicationInstallScope
-	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='output_directory' FOR SHARE`).Scan(ctx, &scope.Root); err != nil {
+	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='output_directory'`).Scan(ctx, &scope.Root); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return scope, ErrPublicationAdmissionConflict
 		}
@@ -134,7 +106,7 @@ func loadPublicationInstallScope(
 		!validInstalledPublicationOwnership(old.Ownership) {
 		return scope, ErrPublicationAdmissionConflict
 	}
-	if err := lockPublicationInstallPredecessorClaim(ctx, tx, previous, old); err != nil {
+	if err := readPublicationInstallPredecessorClaim(ctx, tx, previous, old); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return scope, ErrPublicationAdmissionConflict
 		}
@@ -144,13 +116,88 @@ func loadPublicationInstallScope(
 	return scope, nil
 }
 
-func lockPublicationInstallPredecessorClaim(ctx context.Context, tx bun.Tx, previous *TrackPublication, old *publicationInstallPredecessor) error {
+func readPublicationInstallPredecessorClaim(ctx context.Context, tx bun.Tx, previous *TrackPublication, old *publicationInstallPredecessor) error {
 	return tx.NewRaw(`SELECT c.id,c.canonical_key FROM publication_namespace_claim c
 		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
 		WHERE c.epoch=? AND c.owner_position_id=? AND c.relative_path=? AND c.node_kind='file'
-			AND r.position_id=c.owner_position_id AND r.generation=?
-		FOR UPDATE OF c,r`, previous.Epoch, previous.PositionID, previous.RelativePath, previous.Generation).
+			AND r.position_id=c.owner_position_id AND r.generation=?`, previous.Epoch, previous.PositionID, previous.RelativePath, previous.Generation).
 		Scan(ctx, &old.ClaimID, &old.CanonicalKey)
+}
+
+// Start the durable exposure phase before writing file custody. The attempt
+// CAS orders a fresh permit against P3 planning/handoff writes; the River CAS
+// orders it against a successor execution even when the attempt didn't change.
+func beginPublicationInstallWrite(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot, token uuid.UUID) error {
+	if delivery.ordinaryRow != nil {
+		return ErrOrdinaryPublicationInstallPending
+	}
+	if delivery.preparedRow != nil {
+		return ErrPreparedPublicationInstallPending
+	}
+	if delivery.Attempt.Phase != "exposing" {
+		if err := delivery.writeAttempt(ctx, tx, `phase='exposing'`); err != nil {
+			return err
+		}
+		delivery.Attempt.Phase = "exposing"
+	}
+	return delivery.writeRiver(ctx, tx, "install_admitted:"+token.String())
+}
+
+func checkPublicationInstallDeliveryWrite(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot) error {
+	if err := delivery.checkScope(ctx, tx); err != nil {
+		return err
+	}
+	var live bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM publication_execution_claim c WHERE operation_id=? AND application_attempt=? AND to_jsonb(c)=?::jsonb
+	)`, delivery.guard.OperationID, delivery.guard.ApplicationAttempt, delivery.claimRow).Scan(ctx, &live); err != nil {
+		return err
+	}
+	if !live {
+		return errPublicationDeliveryChanged
+	}
+	return nil
+}
+
+// Recheck file authority after the delivery and endpoint writes, so a change
+// that committed while acquiring the CAS targets is not hidden by their waits.
+// Catalog freshness is validated separately by result admission.
+func checkPublicationInstallFileScope(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot, scope publicationInstallScope) error {
+	g := delivery.guard
+	if scope.Target.PositionID != g.ExpectedPositionID {
+		return ErrPublicationAdmissionConflict
+	}
+	if err := checkPublicationTargetNamespace(ctx, tx, &delivery.Attempt, scope.Target.CanonicalKey, scope.Target.RelativePath); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrPublicationAdmissionConflict
+		}
+		return err
+	}
+	var rootMatches bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM app_setting WHERE setting_name='output_directory' AND setting_value=?)`,
+		scope.Root).Scan(ctx, &rootMatches); err != nil {
+		return err
+	}
+	if !rootMatches {
+		return ErrPublicationAdmissionConflict
+	}
+	if old := scope.Predecessor; old != nil {
+		var matches bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM track_publication p
+			JOIN publication_namespace_reservation r ON r.position_id=p.position_id AND r.generation=p.generation
+			JOIN publication_namespace_claim c ON c.id=r.namespace_claim_id AND c.epoch=p.epoch AND c.owner_position_id=p.position_id
+			WHERE p.position_id=? AND p.epoch=? AND p.generation=? AND p.relative_path=? AND p.ownership=?::jsonb
+			AND c.id=? AND c.node_kind='file' AND c.canonical_key=? AND c.relative_path=p.relative_path
+		)`, old.PositionID, g.Epoch, old.Generation, old.RelativePath, string(mustPublicationJSON(old.Ownership)),
+			old.ClaimID, old.CanonicalKey).Scan(ctx, &matches); err != nil {
+			return err
+		}
+		if !matches {
+			return ErrPublicationAdmissionConflict
+		}
+	}
+	return nil
 }
 
 func insertPublicationInstallEndpoints(
@@ -160,18 +207,31 @@ func insertPublicationInstallEndpoints(
 	if old := scope.Predecessor; old != nil {
 		predecessorPosition, predecessorKey, predecessorPath = old.PositionID.String(), old.CanonicalKey, old.RelativePath
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO publication_install_endpoint
-		(epoch, operation_id, permit_kind, endpoint_kind, endpoint_value, endpoint_digest)
-		SELECT ?, ?, ?, endpoint_kind, endpoint_value, sha256(convert_to(endpoint_value, 'UTF8'))
+	var insertedAll bool
+	err := tx.NewRaw(`WITH wanted AS (
+		SELECT endpoint_kind, endpoint_value, sha256(convert_to(endpoint_value, 'UTF8')) AS endpoint_digest
 		FROM (VALUES ('position', ?::text), ('position', ?::text), ('canonical', ?::text),
 			('canonical', ?::text), ('path', ?::text), ('path', ?::text)) AS endpoints(endpoint_kind, endpoint_value)
-		WHERE endpoint_value IS NOT NULL
-		GROUP BY endpoint_kind, endpoint_value
-		ORDER BY endpoint_kind, sha256(convert_to(endpoint_value, 'UTF8')), endpoint_value`,
-		epoch, operationID, kind, scope.Target.PositionID.String(), predecessorPosition,
-		scope.Target.CanonicalKey, predecessorKey, scope.Target.RelativePath, predecessorPath)
+		WHERE endpoint_value IS NOT NULL GROUP BY endpoint_kind, endpoint_value
+	), inserted AS (
+		INSERT INTO publication_install_endpoint
+		(epoch, operation_id, permit_kind, endpoint_kind, endpoint_value, endpoint_digest)
+		SELECT ?, ?, ?, endpoint_kind, endpoint_value, endpoint_digest FROM wanted
+		ORDER BY endpoint_kind, endpoint_digest, endpoint_value
+		ON CONFLICT (epoch, endpoint_kind, endpoint_digest) DO NOTHING RETURNING 1
+	)
+	SELECT (SELECT count(*) FROM inserted)=(SELECT count(*) FROM wanted)`,
+		scope.Target.PositionID.String(), predecessorPosition, scope.Target.CanonicalKey, predecessorKey,
+		scope.Target.RelativePath, predecessorPath, epoch, operationID, kind).Scan(ctx, &insertedAll)
 	if err != nil {
-		return fmt.Errorf("reserve publication installation endpoints: %w", publicationInstallEndpointAdmissionError(err))
+		return fmt.Errorf("reserve publication installation endpoints: %w", err)
+	}
+	if !insertedAll {
+		endpoints := []publicationInstallEndpoint{scope.Target}
+		if scope.Predecessor != nil {
+			endpoints = append(endpoints, scope.Predecessor.publicationInstallEndpoint)
+		}
+		return errors.Join(ErrPublicationAdmissionConflict, readPublicationInstallEndpointConflictsTx(ctx, tx, epoch, operationID, endpoints...))
 	}
 	return nil
 }
@@ -184,9 +244,18 @@ func deletePublicationInstallEndpoints(ctx context.Context, tx bun.Tx, epoch, op
 	return nil
 }
 
+// Destructive callbacks use the same unique custody as permit writers. Their
+// rows never commit: on success the caller releases them in its transaction,
+// and on error the transaction rolls back. The kind exists only to satisfy
+// the endpoint schema; other transactions never see a committed permit for it.
+const publicationRemovalEndpointKind = "ordinary"
+
+func reservePublicationRemovalEndpoint(ctx context.Context, tx bun.Tx, epoch, operationID uuid.UUID, endpoint publicationInstallEndpoint) error {
+	return insertPublicationInstallEndpoints(ctx, tx, epoch, operationID, publicationRemovalEndpointKind, publicationInstallScope{Target: endpoint})
+}
+
 // Check the OLD current row, as custody covers either its position or its
-// physical output path. Writers also acquire the endpoint advisory fences
-// before changing CURRENT, to order this check with concurrent admission.
+// physical output path.
 const publicationCurrentWithoutInstall = `NOT EXISTS (
 	SELECT 1 FROM publication_install_endpoint e
 	WHERE e.epoch=track_publication.epoch AND (
@@ -195,14 +264,3 @@ const publicationCurrentWithoutInstall = `NOT EXISTS (
 		OR (e.endpoint_kind='path' AND e.endpoint_digest=sha256(convert_to(track_publication.relative_path,'UTF8'))
 			AND e.endpoint_value=track_publication.relative_path))
 )`
-
-// The shared unique endpoint index also checks committed rows invisible to a
-// repeatable-read snapshot. The precheck gives a kind-specific error for any
-// visible permit; a collision at insertion still fails before native I/O.
-func publicationInstallEndpointAdmissionError(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.ConstraintName == "publication_install_endpoint_unique" {
-		return errors.Join(ErrPublicationAdmissionConflict, err)
-	}
-	return err
-}

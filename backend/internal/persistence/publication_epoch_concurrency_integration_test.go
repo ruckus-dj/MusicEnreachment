@@ -39,7 +39,7 @@ func TestOrdinaryPublicationDeliveryReadDoesNotWaitForClaimWriterPostgreSQL(t *t
 	}
 }
 
-func TestMatchingMoveCandidateEvidenceSharesEpochAndGuardsEndpointsAndClaimPostgreSQL(t *testing.T) {
+func TestMatchingMoveCandidateEvidenceReadsLockedEndpointAndRequiresClaimPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -59,11 +59,11 @@ func TestMatchingMoveCandidateEvidenceSharesEpochAndGuardsEndpointsAndClaimPostg
 	}
 	short, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
-	if _, err := repo.ReadMatchingRecheckPublicationMoveInput(short, first.guard); !errors.Is(err, ErrPublicationAdmissionConflict) {
-		t.Fatalf("read was not fenced by the predecessor position: %v", err)
+	if move, err := repo.ReadMatchingRecheckPublicationMoveInput(short, first.guard); err != nil || move == nil {
+		t.Fatalf("read waited for the predecessor position: move=%+v err=%v", move, err)
 	}
-	if err := repo.RecordMatchingRecheckMoveCandidate(short, first.guard, firstOld.RelativePath, ""); !errors.Is(err, ErrPublicationAdmissionConflict) {
-		t.Fatalf("record was not fenced by the predecessor position: %v", err)
+	if err := repo.RecordMatchingRecheckMoveCandidate(short, first.guard, firstOld.RelativePath, ""); err != nil {
+		t.Fatalf("clear did not use the committed position snapshot: %v", err)
 	}
 	if move, err := repo.ReadMatchingRecheckPublicationMoveInput(short, second.guard); err != nil || move == nil ||
 		move.PredecessorPositionID != secondOld.PositionID || !move.SamePath {
@@ -110,8 +110,8 @@ func TestSourceRepublishAdmissionSharesEpochButFencesItsPositionPostgreSQL(t *te
 		t.Fatalf("claim unrelated publication delivery: %v, %v", outcome, err)
 	}
 	blocker, _ := beginPublicationNamespaceBlocker(t, ctx, db)
-	if _, _, _, live, err := lockAndValidatePublicationDelivery(ctx, blocker, delivery.guard, "hold unrelated delivery"); err != nil || !live {
-		t.Fatalf("lock unrelated delivery: live=%t, err=%v", live, err)
+	if live, err := readLivePublicationDelivery(ctx, blocker, delivery.guard, "read unrelated delivery", true); err != nil || live == nil {
+		t.Fatalf("read unrelated delivery: live=%t, err=%v", live != nil, err)
 	}
 
 	admitCtx, stop := context.WithTimeout(ctx, 5*time.Second)

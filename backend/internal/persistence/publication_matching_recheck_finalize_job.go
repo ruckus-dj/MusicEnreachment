@@ -24,12 +24,13 @@ func (MatchingRecheckMovedFinalizeArgs) Kind() string {
 }
 
 func (MatchingRecheckMovedFinalizeArgs) InsertOpts() river.InsertOpts {
-	// Complete-success settlement and recovery both serialize on the recheck
-	// row. River uniqueness could suppress recovery behind an old terminal job.
+	// Complete-success settlement and recovery both advance publication progress.
+	// A terminal job is not delivery authority and must not suppress recovery.
 	return river.InsertOpts{Queue: MaintenanceQueue}
 }
 
 const missingMatchingRecheckMovedFinalizeDelivery = `r.state='publishing'
+	AND NOT EXISTS (SELECT 1 FROM output_reset_journal WHERE state<>'finished')
 	AND EXISTS (SELECT 1 FROM matching_local_recheck_publication p
 		WHERE p.recheck_id=r.id AND p.output_epoch=ns.output_epoch AND NOT p.same_path AND p.committed_at IS NOT NULL)
 	AND NOT EXISTS (SELECT 1 FROM matching_local_recheck_publication p
@@ -67,39 +68,40 @@ func (repository *SetupManagerRepository) RecoverMissingMatchingRecheckMovedFina
 
 func (repository *SetupManagerRepository) recoverMatchingRecheckMovedFinalizeDelivery(ctx context.Context, id uuid.UUID) error {
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		var epoch, recheckID uuid.UUID
-		err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch)
+		var epoch uuid.UUID
+		var progress int64
+		err := tx.NewRaw(`SELECT r.publication_progress,ns.output_epoch FROM matching_local_recheck r
+			CROSS JOIN publication_namespace_state ns WHERE ns.singleton AND r.id=? AND `+
+			missingMatchingRecheckMovedFinalizeDelivery, id, MatchingRecheckMovedFinalizeJobKind).Scan(ctx, &progress, &epoch)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		err = tx.NewRaw(`SELECT id FROM matching_local_recheck WHERE id=? AND state='publishing' FOR UPDATE`, id).Scan(ctx, &recheckID)
+		// Record real delivery progress on the exact set. If another recovery
+		// inserts a live job while this waits, its revision change loses this CAS.
+		var changed uuid.UUID
+		err = tx.NewRaw(`UPDATE matching_local_recheck r SET publication_progress=publication_progress+1
+			FROM publication_namespace_state ns WHERE ns.singleton AND ns.output_epoch=?
+				AND r.id=? AND r.publication_progress=? AND `+missingMatchingRecheckMovedFinalizeDelivery+`
+			RETURNING r.id`, epoch, id, progress, MatchingRecheckMovedFinalizeJobKind).Scan(ctx, &changed)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
-		}
-		// Use a fresh statement after taking the recheck lock so a concurrent
-		// inserter's newly committed job is visible before deciding to enqueue.
-		var missing bool
-		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_local_recheck r
-			CROSS JOIN publication_namespace_state ns WHERE ns.singleton=true AND r.id=? AND `+
-			missingMatchingRecheckMovedFinalizeDelivery+`)`, recheckID, MatchingRecheckMovedFinalizeJobKind).Scan(ctx, &missing); err != nil {
-			return err
-		}
-		if !missing {
-			return nil
 		}
 		if repository.riverInserter == nil {
 			return errors.New("matching recheck finalizer inserter is unavailable")
 		}
-		_, err = repository.riverInserter.InsertTx(ctx, tx.Tx, MatchingRecheckMovedFinalizeArgs{RecheckID: recheckID, OutputEpoch: epoch}, nil)
-		return err
+		delivery, err := repository.riverInserter.InsertTx(ctx, tx.Tx, MatchingRecheckMovedFinalizeArgs{RecheckID: id, OutputEpoch: epoch}, nil)
+		if err != nil {
+			return err
+		}
+		if delivery == nil || delivery.Job == nil || delivery.Job.ID <= 0 {
+			return errors.New("matching recheck finalizer job is missing")
+		}
+		return nil
 	})
 }
