@@ -77,8 +77,8 @@ func (repository *ProviderCacheRepository) ReadArtistDiscography(ctx context.Con
 	return readDiscographySnapshot(ctx, repository.db, key)
 }
 
-// lockDiscographyContext establishes the configuration, owner and source fences
-// in the same order used by page and completion writes.
+// lockDiscographyContext retains the configuration and source gates and
+// observes the owner. Lease mutations must separately confirm that owner.
 func lockDiscographyContext(ctx context.Context, tx bun.Tx, key ArtistDiscographyKey, owner ArtistDiscographyOwner) error {
 	if err := validateDiscographyKey(key); err != nil {
 		return err
@@ -93,7 +93,7 @@ func lockDiscographyContext(ctx context.Context, tx bun.Tx, key ArtistDiscograph
 	if identity != key.ConfigurationIdentity {
 		return errors.New("artist discography: configuration changed")
 	}
-	if err := lockArtistDiscographyOwner(ctx, tx, owner, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID); err != nil {
+	if err := observeArtistDiscographyOwner(ctx, tx, owner, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID); err != nil {
 		return err
 	}
 	var sourceIdentity, code string
@@ -109,7 +109,7 @@ func lockDiscographyContext(ctx context.Context, tx bun.Tx, key ArtistDiscograph
 func (repository *ProviderCacheRepository) ClaimArtistDiscography(ctx context.Context, key ArtistDiscographyKey, owner ArtistDiscographyOwner, verifiedAfter time.Time) (*ArtistDiscographyClaim, *ArtistDiscographySnapshot, error) {
 	var claim *ArtistDiscographyClaim
 	var snapshot *ArtistDiscographySnapshot
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockDiscographyContext(ctx, tx, key, owner); err != nil {
 			return err
 		}
@@ -124,65 +124,67 @@ func (repository *ProviderCacheRepository) ClaimArtistDiscography(ctx context.Co
 		snapshot = nil
 		kind, id := artistDiscographyOwnerKey(owner)
 		token := uuid.New()
-		for {
-			var previousKind string
-			var previousID uuid.UUID
-			var expired bool
-			err = tx.NewRaw(`SELECT owner_kind,owner_id,expires_at <= clock_timestamp()
-				FROM provider_artist_discography_lease WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? FOR UPDATE`,
-				key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID).Scan(ctx, &previousKind, &previousID, &expired)
-			if errors.Is(err, sql.ErrNoRows) {
-				result, err := tx.NewRaw(`INSERT INTO provider_artist_discography_lease
-					(provider_source_id,configuration_identity,artist_mbid,token,owner_kind,owner_id,expires_at)
-					VALUES (?,?,?,?,?,?,clock_timestamp()+interval '2 minutes')
-					ON CONFLICT (provider_source_id,configuration_identity,artist_mbid) DO NOTHING`,
-					key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, token, kind, id).Exec(ctx)
-				if err != nil {
-					return fmt.Errorf("claim artist discography: %w", err)
-				}
-				inserted, err := result.RowsAffected()
-				if err != nil {
-					return err
-				}
-				if inserted == 0 {
-					continue
-				}
-				break
+		var previousToken, previousID uuid.UUID
+		var previousKind string
+		var previousExpiry time.Time
+		var expired bool
+		err = tx.NewRaw(`SELECT token,owner_kind,owner_id,expires_at,expires_at <= clock_timestamp()
+			FROM provider_artist_discography_lease WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?`,
+			key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID).
+			Scan(ctx, &previousToken, &previousKind, &previousID, &previousExpiry, &expired)
+		absent := errors.Is(err, sql.ErrNoRows)
+		if err != nil && !absent {
+			return fmt.Errorf("observe artist discography lease: %w", err)
+		}
+		if !absent && !expired {
+			return ErrArtistDiscographyBusy
+		}
+		if err := confirmArtistDiscographyOwner(ctx, tx, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, owner); err != nil {
+			return err
+		}
+		if absent {
+			result, err := tx.NewRaw(`INSERT INTO provider_artist_discography_lease
+				(provider_source_id,configuration_identity,artist_mbid,token,owner_kind,owner_id,expires_at)
+				VALUES (?,?,?,?,?,?,clock_timestamp()+interval '2 minutes')
+				ON CONFLICT (provider_source_id,configuration_identity,artist_mbid) DO NOTHING`,
+				key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, token, kind, id).Exec(ctx)
+			if err := checkDiscographyLeaseWrite(result, err, "claim artist discography", ErrArtistDiscographyBusy); err != nil {
+				return err
 			}
-			if err != nil {
-				return fmt.Errorf("lock artist discography lease: %w", err)
-			}
-			if !expired {
-				return ErrArtistDiscographyBusy
-			}
-			if _, err := tx.NewRaw(`UPDATE provider_artist_discography_lease
+		} else {
+			result, err := tx.NewRaw(`UPDATE provider_artist_discography_lease
 				SET token=?,owner_kind=?,owner_id=?,expires_at=clock_timestamp()+interval '2 minutes'
-				WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?`,
-				token, kind, id, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID).Exec(ctx); err != nil {
-				return fmt.Errorf("take over artist discography lease: %w", err)
+				WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?
+				AND token=? AND owner_kind=? AND owner_id=? AND expires_at=? AND expires_at<=clock_timestamp()`,
+				token, kind, id, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID,
+				previousToken, previousKind, previousID, previousExpiry).Exec(ctx)
+			if err := checkDiscographyLeaseWrite(result, err, "take over artist discography lease", ErrArtistDiscographyBusy); err != nil {
+				return err
 			}
 			if previousKind == "inline" && (kind != previousKind || id != previousID) {
 				if err := deleteInlineDiscographyCheckpoint(ctx, tx, key, previousID); err != nil {
 					return err
 				}
 			}
-			break
 		}
-		// A prior claimant may have completed while our lease insert waited.
+		// A prior claimant may have completed since our first snapshot read.
 		snapshot, err = readDiscographySnapshot(ctx, tx, key)
 		if err != nil {
 			return err
 		}
 		if snapshot != nil && (verifiedAfter.IsZero() || !snapshot.LastVerifiedAt.Before(verifiedAfter)) {
-			_, err = tx.NewRaw(`DELETE FROM provider_artist_discography_lease WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? AND token=?`,
+			result, err := tx.NewRaw(`DELETE FROM provider_artist_discography_lease WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? AND token=?`,
 				key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, token).Exec(ctx)
-			return err
+			return checkDiscographyLeaseWrite(result, err, "release unused artist discography lease", ErrArtistDiscographyClaimStale)
 		}
 		snapshot = nil
 		claim = &ArtistDiscographyClaim{Key: key, Token: token}
 		return nil
 	})
-	return claim, snapshot, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return claim, snapshot, nil
 }
 
 // ResetArtistDiscographyProgress discards only this owner's checkpoint while
@@ -195,7 +197,7 @@ func (repository *ProviderCacheRepository) ResetArtistDiscographyProgress(ctx co
 		if err := lockDiscographyContext(ctx, tx, claim.Key, owner); err != nil {
 			return err
 		}
-		if err := lockArtistDiscographyClaim(ctx, tx, claim, owner, claim.Key); err != nil {
+		if err := renewArtistDiscographyClaim(ctx, tx, claim, owner); err != nil {
 			return err
 		}
 		kind, id := artistDiscographyOwnerKey(owner)
@@ -230,12 +232,38 @@ func (repository *ProviderCacheRepository) RenewArtistDiscographyClaim(ctx conte
 		if err := lockDiscographyContext(ctx, tx, claim.Key, owner); err != nil {
 			return err
 		}
-		if err := lockArtistDiscographyClaim(ctx, tx, claim, owner, claim.Key); err != nil {
-			return err
-		}
-		_, err := tx.NewRaw(`UPDATE provider_artist_discography_lease SET expires_at=clock_timestamp()+interval '2 minutes' WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? AND token=?`, claim.Key.ProviderSourceID, claim.Key.ConfigurationIdentity, claim.Key.ArtistMBID, claim.Token).Exec(ctx)
-		return err
+		return renewArtistDiscographyClaim(ctx, tx, claim, owner)
 	})
+}
+
+func renewArtistDiscographyClaim(ctx context.Context, tx bun.Tx, claim *ArtistDiscographyClaim, owner ArtistDiscographyOwner) error {
+	if claim.Token == uuid.Nil {
+		return ErrArtistDiscographyClaimStale
+	}
+	key := claim.Key
+	if err := confirmArtistDiscographyOwner(ctx, tx, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, owner); err != nil {
+		return err
+	}
+	kind, id := artistDiscographyOwnerKey(owner)
+	result, err := tx.NewRaw(`UPDATE provider_artist_discography_lease SET expires_at=clock_timestamp()+interval '2 minutes'
+		WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?
+		AND token=? AND owner_kind=? AND owner_id=? AND expires_at>clock_timestamp()`,
+		key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, claim.Token, kind, id).Exec(ctx)
+	return checkDiscographyLeaseWrite(result, err, "renew artist discography claim", ErrArtistDiscographyClaimStale)
+}
+
+func checkDiscographyLeaseWrite(result sql.Result, err error, action string, lost error) error {
+	if err != nil {
+		return fmt.Errorf("%s: %w", action, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count %s: %w", action, err)
+	}
+	if rows != 1 {
+		return lost
+	}
+	return nil
 }
 
 func (repository *ProviderCacheRepository) ReleaseArtistDiscographyClaim(ctx context.Context, claim *ArtistDiscographyClaim) error {

@@ -42,10 +42,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx co
 	var accepted ArtistDiscographyProgress
 	return repository.applySuccessfulDiscovery(ctx, response,
 		func(ctx context.Context, tx bun.Tx) error {
-			if err := lockArtistDiscographyOwner(ctx, tx, owner, response.Ticket.ProviderSourceID, response.Ticket.ConfigurationIdentity, artist); err != nil {
-				return err
-			}
-			return nil
+			return confirmArtistDiscographyOwner(ctx, tx, response.Ticket.ProviderSourceID, response.Ticket.ConfigurationIdentity, artist, owner)
 		},
 		func(ctx context.Context, tx bun.Tx) error {
 			key := ArtistDiscographyKey{ProviderSourceID: response.Ticket.ProviderSourceID, ConfigurationIdentity: response.Ticket.ConfigurationIdentity, ArtistMBID: artist}

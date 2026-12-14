@@ -65,7 +65,7 @@ func readArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistD
 	var total, offset int
 	var raw, rawHints []byte
 	err := tx.NewRaw(`SELECT provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys,release_hints
-		FROM artist_discography_checkpoint WHERE owner_kind=? AND owner_id=? FOR UPDATE`, kind, id).
+		FROM artist_discography_checkpoint WHERE owner_kind=? AND owner_id=?`, kind, id).
 		Scan(ctx, &savedSource, &savedIdentity, &savedArtist, &total, &offset, &raw, &rawHints)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -92,10 +92,7 @@ func readArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistD
 
 func (repository *ProviderCacheRepository) LoadArtistDiscographyProgress(ctx context.Context, owner ArtistDiscographyOwner, source uuid.UUID, identity, artist string) (*ArtistDiscographyProgress, error) {
 	var progress *ArtistDiscographyProgress
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return err
-		}
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var current string
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &current); err != nil {
 			return err
@@ -103,7 +100,7 @@ func (repository *ProviderCacheRepository) LoadArtistDiscographyProgress(ctx con
 		if current != identity {
 			return errors.New("artist discography: configuration changed")
 		}
-		if err := lockArtistDiscographyOwner(ctx, tx, owner, source, identity, artist); err != nil {
+		if err := observeArtistDiscographyOwner(ctx, tx, owner, source, identity, artist); err != nil {
 			return err
 		}
 		var err error
@@ -244,40 +241,59 @@ func saveArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistD
 	return err
 }
 
-func lockArtistDiscographyOwner(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, sourceID uuid.UUID, identity, artist string) error {
-	count := 0
-	if owner.Operation != nil {
-		count++
+const discographyOperationOwner = `id=? AND kind='provider_artist_release_browse' AND state='running'
+	AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
+	AND provider_source_id=? AND provider_configuration_identity=? AND provider_cache_key=?`
+
+func discographyOperationArgs(owner ArtistDiscographyOwner, sourceID uuid.UUID, identity, artist string) ([]any, error) {
+	fence := owner.Operation
+	if (fence == nil) == (owner.Inline == uuid.Nil) {
+		return nil, errors.New("artist discography: invalid owner")
 	}
-	if owner.Inline != uuid.Nil {
-		count++
+	if fence == nil {
+		return nil, nil
 	}
-	if count != 1 {
-		return errors.New("artist discography: invalid owner")
+	if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
+		return nil, ErrArtistDiscographyOwnerStale
 	}
-	if owner.Inline != uuid.Nil {
-		return nil
+	return []any{fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch,
+		sourceID, identity, "artist-discography:" + artist}, nil
+}
+
+func observeArtistDiscographyOwner(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, sourceID uuid.UUID, identity, artist string) error {
+	args, err := discographyOperationArgs(owner, sourceID, identity, artist)
+	if err != nil || args == nil {
+		return err
 	}
-	if fence := owner.Operation; fence != nil {
-		var kind, state, savedIdentity, key string
-		var attempt int
-		var jobID, epoch int64
-		var savedSource uuid.UUID
-		err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key
-			FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).
-			Scan(ctx, &kind, &state, &attempt, &jobID, &epoch, &savedSource, &savedIdentity, &key)
-		if err != nil {
-			return fmt.Errorf("artist discography: read operation owner: %w", err)
-		}
-		if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 ||
-			kind != "provider_artist_release_browse" || state != "running" || attempt != fence.Attempt ||
-			jobID != fence.RiverJobID || epoch != fence.ExecutionEpoch || savedSource != sourceID ||
-			savedIdentity != identity || key != "artist-discography:"+artist {
-			return ErrArtistDiscographyOwnerStale
-		}
-		return nil
+	var current bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM operation WHERE `+discographyOperationOwner+`)`, args...).Scan(ctx, &current); err != nil {
+		return fmt.Errorf("artist discography: read operation owner: %w", err)
 	}
-	return errors.New("artist discography: invalid owner")
+	if !current {
+		return ErrArtistDiscographyOwnerStale
+	}
+	return nil
+}
+
+// Record progress only for the delivery making the lease or checkpoint write.
+// The operation's retry clock is independent of the artist lease.
+func confirmArtistDiscographyOwner(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, identity, artist string, owner ArtistDiscographyOwner) error {
+	args, err := discographyOperationArgs(owner, sourceID, identity, artist)
+	if err != nil || args == nil {
+		return err
+	}
+	result, err := tx.NewRaw(`UPDATE operation SET updated_at=clock_timestamp() WHERE `+discographyOperationOwner, args...).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("artist discography: record operation progress: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("artist discography: confirm operation progress: %w", err)
+	}
+	if n != 1 {
+		return ErrArtistDiscographyOwnerStale
+	}
+	return nil
 }
 
 // IsArtistDiscographyComplete reads the completion marker fenced by the current
@@ -291,10 +307,7 @@ func (repository *ProviderCacheRepository) IsArtistDiscographyComplete(ctx conte
 		return false, fmt.Errorf("read artist discography completion: source and configuration identity are required")
 	}
 	var complete bool
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return fmt.Errorf("read artist discography completion: lock configuration: %w", err)
-		}
+	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var identity string
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
 			return fmt.Errorf("read artist discography completion: read current configuration: %w", err)
@@ -320,10 +333,7 @@ func (repository *ProviderCacheRepository) IsArtistDiscographyComplete(ctx conte
 // currently active delivery; a stale worker must not advance the handoff.
 func (repository *ProviderCacheRepository) IsArtistDiscographyCompleteForOwner(ctx context.Context, owner ArtistDiscographyOwner, sourceID uuid.UUID, identity, artist string) (bool, error) {
 	var complete bool
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return err
-		}
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var current string
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &current); err != nil {
 			return err
@@ -331,7 +341,7 @@ func (repository *ProviderCacheRepository) IsArtistDiscographyCompleteForOwner(c
 		if current != identity {
 			return errors.New("artist discography: configuration changed")
 		}
-		if err := lockArtistDiscographyOwner(ctx, tx, owner, sourceID, identity, artist); err != nil {
+		if err := observeArtistDiscographyOwner(ctx, tx, owner, sourceID, identity, artist); err != nil {
 			return err
 		}
 		return tx.NewRaw(`SELECT EXISTS(
@@ -356,7 +366,7 @@ func (repository *ProviderCacheRepository) EnqueueArtistCardForDiscographyOwner(
 		if identity != args.ConfigurationIdentity {
 			return errors.New("artist discography: configuration changed")
 		}
-		if err := lockArtistDiscographyOwner(ctx, tx, owner, args.SourceID, args.ConfigurationIdentity, args.ArtistMBID); err != nil {
+		if err := confirmArtistDiscographyOwner(ctx, tx, args.SourceID, args.ConfigurationIdentity, args.ArtistMBID, owner); err != nil {
 			return err
 		}
 		artist, err := canonicalArtistMBID(args.ArtistMBID)
@@ -422,7 +432,7 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		if completion.Owner == nil {
 			return errors.New("complete artist discography: owner is required")
 		}
-		if err := lockArtistDiscographyOwner(ctx, tx, *completion.Owner, completion.ProviderSourceID, completion.ConfigurationIdentity, artist.String()); err != nil {
+		if err := confirmArtistDiscographyOwner(ctx, tx, completion.ProviderSourceID, completion.ConfigurationIdentity, artist.String(), *completion.Owner); err != nil {
 			return err
 		}
 		var source ProviderSource

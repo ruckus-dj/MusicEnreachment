@@ -53,6 +53,32 @@ func TestArtistDiscographyReadinessRequiresMembershipPostgreSQL(t *testing.T) {
 	if err != nil || claim == nil || snapshot != nil {
 		t.Fatalf("missing catalog preparation: claim=%#v snapshot=%#v error=%v", claim, snapshot, err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO artist_discography_checkpoint
+		(owner_kind,owner_id,provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys,release_hints)
+		VALUES ('inline',?,?,'current',?,1,0,'[]','[]')`, owner.Inline, source, artist); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Rollback() }()
+	if _, err := writer.ExecContext(ctx, `UPDATE artist_discography_checkpoint SET release_total=2 WHERE owner_id=?`, owner.Inline); err != nil {
+		t.Fatal(err)
+	}
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	progress, err := cache.LoadArtistDiscographyProgress(bounded, owner, source, "current", artist.String())
+	if err != nil || progress == nil || progress.Total != 1 {
+		t.Fatalf("read committed checkpoint during concurrent write: progress=%+v err=%v", progress, err)
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	progress, err = cache.LoadArtistDiscographyProgress(ctx, owner, source, "current", artist.String())
+	if err != nil || progress == nil || progress.Total != 2 {
+		t.Fatalf("read updated checkpoint: progress=%+v err=%v", progress, err)
+	}
 	if err := cache.ReleaseArtistDiscographyClaim(ctx, claim); err != nil {
 		t.Fatal(err)
 	}
