@@ -27,6 +27,31 @@ import (
 
 const artistSearchFakeDeadline = 15 * time.Millisecond
 
+// Intervene at the actual charge, after the provider's admission checks.
+type competingArtistCharge struct {
+	db    *bun.DB
+	id    uuid.UUID
+	fired bool
+	err   error
+}
+
+func (h *competingArtistCharge) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	q := strings.Join(strings.Fields(event.Query), " ")
+	if !h.fired && strings.Contains(q, "UPDATE operation SET mandatory_artist_search_attempts=") {
+		h.fired = true
+		writer, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		var count int
+		h.err = h.db.NewRaw(`UPDATE operation SET mandatory_artist_search_attempts=1,
+			mandatory_artist_search_last_charged_epoch=provider_execution_epoch
+			WHERE id=? AND mandatory_artist_search_attempts=0 AND state='running'
+			RETURNING mandatory_artist_search_attempts`, h.id).Scan(writer, &count)
+	}
+	return ctx
+}
+
+func (*competingArtistCharge) AfterQuery(context.Context, *bun.QueryEvent) {}
+
 func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 	for _, tt := range []struct {
 		name                string
@@ -36,6 +61,7 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 		reservationFailures int
 		changeTarget        bool
 		changeBeforeReserve bool
+		competingCharge     bool
 	}{
 		{name: "three transient strikes", statuses: []int{http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout}},
 		{name: "retry after then accepted empty", statuses: []int{http.StatusTooManyRequests, http.StatusOK}},
@@ -56,6 +82,7 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 		{name: "transient journal failure", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, deferFailures: 1},
 		{name: "uncertain journal waits for claim expiry", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, deferFailures: 2},
 		{name: "reservation journal failure never dispatches", statuses: []int{http.StatusOK}, reservationFailures: 1},
+		{name: "another charge won the same execution", competingCharge: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -130,6 +157,10 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 			}
 			t.Cleanup(pool.Close)
 			cache := persistence.NewProviderCacheRepository(db)
+			charge := &competingArtistCharge{db: db}
+			if tt.competingCharge {
+				cache = persistence.NewProviderCacheRepository(db.WithQueryHook(charge))
+			}
 			gateNow := time.Now()
 			gate := musicbrainz.NewPublicRateGateWithWaiter(nil, func() time.Time { return gateNow })
 			if tt.changeBeforeReserve {
@@ -162,6 +193,27 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 				failArtistSearchJournalWrites(t, ctx, db, tt.reservationFailures, true)
 			}
 			worker := NewProviderFetchWorker(fetch, service.NewOperationsWithRiver(repository, client))
+			if tt.competingCharge {
+				charge.id = op.ID
+				job := &river.Job[service.ProviderFetchOperationArgs]{
+					JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1, MaxAttempts: 1},
+					Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
+				}
+				err := worker.Work(ctx, job)
+				var snooze *river.JobSnoozeError
+				if !charge.fired || charge.err != nil || !errors.As(err, &snooze) || requests != 0 {
+					t.Fatalf("charge fired=%v writer=%v worker=%v HTTP=%d", charge.fired, charge.err, err, requests)
+				}
+				var pending bool
+				if err := db.NewRaw(`SELECT o.state='running' AND o.mandatory_artist_search_attempts=1
+					AND o.mandatory_artist_search_last_charged_epoch=o.provider_execution_epoch
+					AND d.terminal_outcome IS NULL AND d.accepted_artist_response IS NULL
+					FROM operation o JOIN matching_provider_dependency d ON d.request_id=o.id
+					WHERE o.id=? AND d.parent_run_id=?`, op.ID, runID).Scan(ctx, &pending); err != nil || !pending {
+					t.Fatalf("duplicate charge changed winner: pending=%v err=%v", pending, err)
+				}
+				return
+			}
 			var advanceGate func()
 			if tt.publicCool {
 				advanceGate = func() { gateNow = gateNow.Add(91 * time.Second) }
