@@ -1045,13 +1045,8 @@ func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLo
 		if err := settleMatchingProviderDependencies(ctx, tx, client, operation); err != nil {
 			return err
 		}
-		if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
-			if err := lockProviderFailureRiverExecution(ctx, tx, operation.ID, stamp); err != nil {
-				return err
-			}
-			if err := writeProviderOperationDiagnosticTx(ctx, tx, operation, stamp, outcome); err != nil {
-				return fmt.Errorf("record provider operation diagnostic: %w", err)
-			}
+		if err := writeProviderFailureDiagnosticsTx(ctx, tx, operation, outcome); err != nil {
+			return err
 		}
 		changed = true
 		return nil
@@ -1145,43 +1140,14 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 			}
 		}
 		if outcome != nil {
-			// A direct fixture still settles the operation but cannot claim
-			// an exact River identity. In a worker, lock River last (NOWAIT)
-			// so contention or a stale delivery rolls back the whole failure.
-			if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
-				if err := lockProviderFailureRiverExecution(ctx, tx, operation.ID, stamp); err != nil {
-					return err
-				}
-				if err := writeProviderOperationDiagnosticTx(ctx, tx, operation, stamp, *outcome); err != nil {
-					return fmt.Errorf("record provider operation diagnostic: %w", err)
-				}
+			if err := writeProviderFailureDiagnosticsTx(ctx, tx, operation, *outcome); err != nil {
+				return err
 			}
 		}
 		changed = true
 		return nil
 	})
 	return changed, err
-}
-
-func lockProviderFailureRiverExecution(ctx context.Context, tx bun.Tx, operationID uuid.UUID, stamp deliverydiagnostic.ExecutionStamp) error {
-	if !stamp.Valid() {
-		return fmt.Errorf("record provider operation failure: invalid River execution stamp")
-	}
-	var jobID int64
-	err := tx.Tx.QueryRowContext(ctx, `SELECT delivery.id FROM operation op JOIN river_job delivery ON `+
-		operationDiagnosticDeliveryMatch+` WHERE op.id=$1 AND `+operationDiagnosticRunningStamp+`
-			AND delivery.args=jsonb_build_object('operation_id',op.id::text) ||
-				CASE WHEN op.kind='provider_artist_release_browse' AND op.input_snapshot @> '{"discography":true}'::jsonb
-				THEN '{"discography":true}'::jsonb ELSE '{}'::jsonb END
-			FOR UPDATE OF delivery NOWAIT`,
-		operationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(&jobID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("record provider operation failure: River execution is no longer current")
-	}
-	if err != nil {
-		return fmt.Errorf("lock River execution for provider operation failure: %w", err)
-	}
-	return nil
 }
 
 type matchingDependencyWake struct {

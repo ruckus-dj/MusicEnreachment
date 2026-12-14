@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,7 +53,8 @@ func TestMusicBrainzLookupIssueSettlesDurableFailureAtomicallyPostgreSQL(t *test
 	if _, err := db.ExecContext(ctx, `ALTER TABLE operation ADD CONSTRAINT fixture_issue_unwritable CHECK (stage <> 'provider_entity_not_found')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=? WHERE id=?`, attemptedAt, jobID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=?,
+		metadata=metadata || '{"fixture":"keep"}'::jsonb WHERE id=?`, attemptedAt, jobID); err != nil {
 		t.Fatal(err)
 	}
 	if err := fetch.ExecuteDurableOperation(ctx, operations, operation.ID, jobID); err == nil {
@@ -70,6 +72,11 @@ func TestMusicBrainzLookupIssueSettlesDurableFailureAtomicallyPostgreSQL(t *test
 		}
 	}
 	assertUnsettled(t)
+	var hasDiagnostic bool
+	err = db.NewRaw(`SELECT EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=?)`, operation.ID).Scan(ctx, &hasDiagnostic)
+	if err != nil || hasDiagnostic {
+		t.Fatalf("direct execution recorded an exact River diagnostic: exists=%v, err=%v", hasDiagnostic, err)
+	}
 	if _, err := db.ExecContext(ctx, `ALTER TABLE operation DROP CONSTRAINT fixture_issue_unwritable`); err != nil {
 		t.Fatal(err)
 	}
@@ -81,27 +88,85 @@ func TestMusicBrainzLookupIssueSettlesDurableFailureAtomicallyPostgreSQL(t *test
 	}
 	assertUnsettled(t)
 
-	t.Run("River row contention", func(t *testing.T) {
-		lock, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
+	for _, commit := range []bool{true, false} {
+		name := "rollback"
+		if commit {
+			name = "commit"
 		}
-		defer func() { _ = lock.Rollback() }()
-		if _, err := lock.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, jobID); err != nil {
-			t.Fatal(err)
+		if !t.Run(name, func(t *testing.T) {
+			writer, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = writer.Rollback() }()
+			var writerPID int
+			if err := writer.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&writerPID); err != nil {
+				t.Fatal(err)
+			}
+			result, err := writer.ExecContext(ctx, `UPDATE river_job SET attempted_at=? WHERE id=? AND attempted_at=?`, attemptedAt.Add(time.Second), jobID, attemptedAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				t.Fatalf("concurrent execution change affected %d rows: %v", n, err)
+			}
+			stamped, cancel := context.WithTimeout(deliverydiagnostic.WithExecutionStamp(ctx, deliverydiagnostic.ExecutionStamp{
+				JobID: jobID, Attempt: 1, AttemptedAt: attemptedAt,
+			}), 10*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- fetch.ExecuteDurableOperationDelivery(stamped, operations, operation.ID, jobID, 1, 1) }()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				var blocked bool
+				err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+				WHERE datname=current_database() AND wait_event_type='Lock'
+				AND ?=ANY(pg_blocking_pids(pid)) AND query ILIKE '%UPDATE%river_job%')`, writerPID).Scan(ctx, &blocked)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("delivery returned before blocked River write: %v", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("delivery did not block on River write")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if commit {
+				err = writer.Commit()
+			} else {
+				err = writer.Rollback()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+			if commit {
+				if err == nil {
+					t.Fatal("stale delivery settled after concurrent execution change committed")
+				}
+				assertUnsettled(t)
+				var hasDiagnostic, hasOutput bool
+				err = db.NewRaw(`SELECT EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=?),
+				EXISTS (SELECT 1 FROM river_job WHERE id=? AND metadata->'output' IS NOT NULL)`, operation.ID, jobID).Scan(ctx, &hasDiagnostic, &hasOutput)
+				if err != nil || hasDiagnostic || hasOutput {
+					t.Fatalf("stale delivery left diagnostic/output: %v/%v, %v", hasDiagnostic, hasOutput, err)
+				}
+				if _, err := db.ExecContext(ctx, `UPDATE river_job SET attempted_at=? WHERE id=?`, attemptedAt, jobID); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatalf("exact execution did not settle after concurrent change rolled back: %v", err)
+			}
+		}) {
+			return
 		}
-		stamped, cancel := context.WithTimeout(deliverydiagnostic.WithExecutionStamp(ctx, deliverydiagnostic.ExecutionStamp{
-			JobID: jobID, Attempt: 1, AttemptedAt: attemptedAt,
-		}), 3*time.Second)
-		defer cancel()
-		if err := fetch.ExecuteDurableOperationDelivery(stamped, operations, operation.ID, jobID, 1, 1); deliverydiagnostic.SQLStateOf(err) != "55P03" {
-			t.Fatalf("delivery error = %v, want immediate lock_not_available", err)
-		}
-		assertUnsettled(t)
-	})
-
-	if err := fetch.ExecuteDurableOperation(ctx, operations, operation.ID, jobID); err != nil {
-		t.Fatal(err)
 	}
 	observed, err := operations.Get(ctx, operation.ID)
 	if err != nil || observed == nil || observed.State != "failed" || observed.Stage != "provider_entity_not_found" {
@@ -111,9 +176,17 @@ func TestMusicBrainzLookupIssueSettlesDurableFailureAtomicallyPostgreSQL(t *test
 	if err != nil || issue == nil || issue.Status != persistence.MusicBrainzLookupNotFound {
 		t.Fatalf("stored issue after successful retry: %+v, %v", issue, err)
 	}
-	var hasDiagnostic bool
 	err = db.NewRaw(`SELECT EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=?)`, operation.ID).Scan(ctx, &hasDiagnostic)
-	if err != nil || hasDiagnostic {
-		t.Fatalf("direct execution recorded an exact River diagnostic: exists=%v, err=%v", hasDiagnostic, err)
+	if err != nil || !hasDiagnostic {
+		t.Fatalf("exact execution diagnostic: exists=%v, err=%v", hasDiagnostic, err)
+	}
+	var output string
+	if err := db.NewRaw(`SELECT COALESCE(metadata->'output','null'::jsonb)::text FROM river_job
+		WHERE id=? AND metadata->>'fixture'='keep'`, jobID).Scan(ctx, &output); err != nil {
+		t.Fatal(err)
+	}
+	decoded, valid := deliverydiagnostic.DecodeOutput([]byte(output), attemptedAt, 1)
+	if !valid || !decoded.Failed || strings.Contains(output, server.URL) || strings.Contains(output, mbid) {
+		t.Fatalf("missing or unsafe River output: %s", output)
 	}
 }

@@ -49,13 +49,8 @@ func (repository *SetupManagerRepository) FailMandatoryArtistSearchDelivery(ctx 
 		if err := settleMandatoryArtistSearchDependency(ctx, tx, client, child, scope); err != nil {
 			return err
 		}
-		if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
-			if err := lockProviderFailureRiverExecution(ctx, tx, child.ID, stamp); err != nil {
-				return err
-			}
-			if err := writeProviderOperationDiagnosticTx(ctx, tx, child, stamp, outcome); err != nil {
-				return fmt.Errorf("record mandatory artist search diagnostic: %w", err)
-			}
+		if err := writeProviderFailureDiagnosticsTx(ctx, tx, child, outcome); err != nil {
+			return fmt.Errorf("record mandatory artist search diagnostics: %w", err)
 		}
 		settled = true
 		return nil

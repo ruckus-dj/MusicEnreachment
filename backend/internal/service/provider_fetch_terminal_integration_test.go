@@ -27,7 +27,7 @@ func TestArtistDiscographyTerminalDiagnosticRollbackAndRedeliveryPostgreSQL(t *t
 		sqlState string
 	}{
 		{name: "foreground diagnostic write failure", sqlState: "23514"},
-		{name: "TTL River lock contention", ttl: true, sqlState: "55P03"},
+		{name: "TTL superseded River execution", ttl: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -87,20 +87,11 @@ func TestArtistDiscographyTerminalDiagnosticRollbackAndRedeliveryPostgreSQL(t *t
 
 			exec(`UPDATE river_job SET state='running',attempt=1,attempted_at=? WHERE id=?`, attemptedAt, jobID)
 			if tt.ttl {
-				lock, err := db.BeginTx(ctx, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = lock.Rollback() }()
-				if _, err := lock.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, jobID); err != nil {
-					t.Fatal(err)
-				}
+				// A snooze can reuse the attempt number, not the execution time.
+				exec(`UPDATE river_job SET attempted_at=? WHERE id=?`, attemptedAt.Add(time.Millisecond), jobID)
 				err, committed := deliver(1, attemptedAt)
-				if deliverydiagnostic.SQLStateOf(err) != tt.sqlState || committed {
-					t.Fatalf("contended delivery: err=%v committed=%v", err, committed)
-				}
-				if err := lock.Rollback(); err != nil {
-					t.Fatal(err)
+				if err == nil || committed {
+					t.Fatalf("superseded delivery: err=%v committed=%v", err, committed)
 				}
 			} else {
 				exec(`ALTER TABLE operation_delivery_diagnostic ADD CONSTRAINT fixture_diagnostic_unwritable CHECK (false)`)
@@ -109,6 +100,10 @@ func TestArtistDiscographyTerminalDiagnosticRollbackAndRedeliveryPostgreSQL(t *t
 					t.Fatalf("unwritable diagnostic: err=%v committed=%v", err, committed)
 				}
 				exec(`ALTER TABLE operation_delivery_diagnostic DROP CONSTRAINT fixture_diagnostic_unwritable`)
+			}
+			var output bool
+			if err := db.NewRaw(`SELECT jsonb_exists(metadata,'output') FROM river_job WHERE id=?`, jobID).Scan(ctx, &output); err != nil || output {
+				t.Fatalf("failed transaction left River output: output=%t err=%v", output, err)
 			}
 			current, err := repo.GetOperation(ctx, operation.ID)
 			if err != nil || current.State != "running" || current.ProviderDeliveryClaimedAt != nil || current.ProviderExecutionEpoch != 2 {

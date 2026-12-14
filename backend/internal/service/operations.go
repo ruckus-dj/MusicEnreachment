@@ -506,7 +506,7 @@ func (s *Operations) finishProviderFailure(ctx context.Context, id uuid.UUID, ou
 	}
 	s.notify(id)
 	if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok && stamp.Valid() {
-		deliverydiagnostic.ReportCommittedFailure(ctx, outcome)
+		deliverydiagnostic.ReportCommittedRiverFailure(ctx, outcome)
 	} else {
 		deliverydiagnostic.ReportFailure(ctx, outcome)
 	}

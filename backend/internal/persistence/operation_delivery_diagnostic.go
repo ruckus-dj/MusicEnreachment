@@ -164,9 +164,66 @@ func (store *OperationDiagnosticStore) Record(ctx context.Context, owner Operati
 	return changed, nil
 }
 
+// writeProviderFailureDiagnosticsTx fences the failure on River's exact execution
+// while writing its output. The caller has already transitioned the operation
+// under its provider fence. A stale delivery aborts the entire settlement.
+func writeProviderFailureDiagnosticsTx(ctx context.Context, tx bun.Tx, op *Operation, outcome deliverydiagnostic.Outcome) error {
+	stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+	if !ok {
+		return nil // Calls outside a worker have no exact River execution to record.
+	}
+	if !stamp.Valid() {
+		return errors.New("record provider operation failure: invalid River execution stamp")
+	}
+	facts := outcome.Safe()
+	if facts.Stage == "" {
+		facts.Stage = deliverydiagnostic.LastStage(ctx)
+	}
+	if facts.Reason == "" {
+		facts.Reason = deliverydiagnostic.ReasonUnknown
+	}
+	if facts.Reason == deliverydiagnostic.ReasonUnknown && facts.NextStep == "" {
+		facts.NextStep = deliverydiagnostic.NextInspectLogs
+	}
+	if facts.Impact == "" {
+		facts.Impact = deliverydiagnostic.ImpactFailed
+	}
+	output := deliverydiagnostic.DeliveryOutput{Facts: facts, Failed: true}
+	raw, err := json.Marshal(output.SafeFor(stamp))
+	if err != nil {
+		return fmt.Errorf("encode River provider failure output: %w", err)
+	}
+	// If another writer owns the River row, the UPDATE rechecks the stamp
+	// and route against the resulting row before it can replace the output.
+	result, err := tx.Tx.ExecContext(ctx, `UPDATE river_job AS delivery
+		SET metadata=jsonb_set(delivery.metadata,'{output}',$5::jsonb,true)
+		FROM operation op
+		WHERE op.id=$1 AND `+operationDiagnosticRunningStamp+` AND `+operationDiagnosticDeliveryMatch+`
+			AND op.state='failed' AND op.attempt=$6 AND op.provider_execution_epoch=$7
+			AND op.provider_execution_epoch>0
+			AND delivery.args=jsonb_build_object('operation_id',op.id::text) ||
+				CASE WHEN op.kind='provider_artist_release_browse' AND op.input_snapshot @> '{"discography":true}'::jsonb
+				THEN '{"discography":true}'::jsonb ELSE '{}'::jsonb END`,
+		op.ID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt,
+		string(raw), op.Attempt, op.ProviderExecutionEpoch)
+	if err != nil {
+		return fmt.Errorf("record River provider failure output: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("confirm River provider failure output: %w", err)
+	}
+	if rows != 1 {
+		return errors.New("record provider operation failure: River execution is no longer current")
+	}
+	if err := writeProviderOperationDiagnosticTx(ctx, tx, op, stamp, outcome); err != nil {
+		return fmt.Errorf("record provider operation diagnostic: %w", err)
+	}
+	return nil
+}
+
 // writeProviderOperationDiagnosticTx saves a confirmed provider failure in
-// the same transaction. The caller holds the operation lock and has checked
-// the provider epoch and exact running River stamp under lock.
+// the same transaction as the fenced River output and operation transition.
 func writeProviderOperationDiagnosticTx(ctx context.Context, tx bun.Tx, op *Operation, stamp deliverydiagnostic.ExecutionStamp, outcome deliverydiagnostic.Outcome) error {
 	if op == nil || op.State != "failed" || op.RiverJobID == nil || *op.RiverJobID != stamp.JobID ||
 		op.ProviderExecutionEpoch < 1 || !stamp.Valid() {
