@@ -135,7 +135,7 @@ func TestPublicationAdmissionRechecksMatchingBridgeAfterPositionLock(t *testing.
 	fixture := preparePublicationResultFixture(t)
 	old, claimID, source, _ := seedMatchingRecheckMove(t, fixture, t.TempDir(), false)
 	recheckID := seedMatchingRecheckBatch(t, fixture.db, source)
-	predecessor, err := matchingRecheckMoveWitness(old, claimID)
+	predecessor, err := matchingRecheckMoveWitness(old, claimID, "")
 	if err != nil {
 		t.Fatal(err)
 	}

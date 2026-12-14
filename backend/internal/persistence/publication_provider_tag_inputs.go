@@ -26,6 +26,7 @@ type PublicationProviderTagInput struct {
 	Patch                 map[string][]string            `json:"patch"`
 	Notices               []string                       `json:"notices,omitempty"`
 	ProtectedKeys         []string                       `json:"protected_keys"`
+	MatchingRecheckID     *uuid.UUID                     `json:"matching_recheck_id,omitempty"` // Assigned only by same-position recheck admission.
 }
 
 // PublicationProviderTagRefresh identifies a reconciliation-driven rewrite.
@@ -42,6 +43,9 @@ type PublicationProviderTagRefresh struct {
 }
 
 func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInput, desiredTags map[string][]string) error {
+	if input.MatchingRecheckID != nil && (*input.MatchingRecheckID == uuid.Nil || input.Refresh != nil) {
+		return errors.New("invalid matching recheck provider tag contract")
+	}
 	if err := input.Current.Validate(); err != nil {
 		return fmt.Errorf("invalid current witness: %w", err)
 	}

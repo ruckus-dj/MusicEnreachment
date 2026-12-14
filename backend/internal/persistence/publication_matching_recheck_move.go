@@ -190,7 +190,8 @@ func admitMatchingRecheckMoveTx(
 	if err != nil {
 		return err
 	}
-	if input.Version != PublicationInputsVersion || input.SourceAuthorityMode != "automatic" || input.Audio == nil {
+	if input.Version != PublicationInputsVersion || input.SourceAuthorityMode != "automatic" || input.Audio == nil ||
+		input.Audio.ApprovedAssociationID == nil || *input.Audio.ApprovedAssociationID != associationID {
 		return ErrPublicationAdmissionConflict
 	}
 	selection := FirstPublicationSourceSelection{AssociationID: associationID, Associations: contextSnapshot.SourceAssociations}
@@ -218,6 +219,11 @@ func admitMatchingRecheckMoveTx(
 	} else if err := request.requireMatchingRecheckNamespacePredecessor(adoption); err != nil {
 		return err
 	}
+	input.Audio.MatchingRecheckID = &recheckID
+	request.FrozenInputs, err = json.Marshal(input)
+	if err != nil {
+		return fmt.Errorf("encode matching move frozen inputs: %w", err)
+	}
 	operationID, err := manager.admitPublicationTx(ctx, tx, request, input, uuid.New(), client)
 	if err != nil {
 		return err
@@ -225,7 +231,11 @@ func admitMatchingRecheckMoveTx(
 	if err := recordScanPipelineRecheckPublication(ctx, tx, recheckID, operationID); err != nil {
 		return err
 	}
-	witness, err := matchingRecheckMoveWitness(previous, claim.ID)
+	protection, err := readMatchingRecheckProtection(ctx, tx, releaseID, move.destination)
+	if err != nil {
+		return err
+	}
+	witness, err := matchingRecheckMoveWitness(previous, claim.ID, protection)
 	if err != nil {
 		return err
 	}
@@ -239,7 +249,7 @@ func admitMatchingRecheckMoveTx(
 	return nil
 }
 
-func matchingRecheckMoveWitness(current TrackPublication, claimID uuid.UUID) ([]byte, error) {
+func matchingRecheckMoveWitness(current TrackPublication, claimID uuid.UUID, protection string) ([]byte, error) {
 	var ownership PublicationCurrentOwnership
 	var metadata PublicationCommitMetadata
 	audio, ok := publicationAudioFactsFromObservation(current.ActualAudio)
@@ -253,8 +263,72 @@ func matchingRecheckMoveWitness(current TrackPublication, claimID uuid.UUID) ([]
 	}
 	return json.Marshal(matchingRecheckPublicationPredecessorWitness{
 		Version: 1, PositionID: current.PositionID, OutputEpoch: current.Epoch, Generation: current.Generation,
-		RelativePath: current.RelativePath, NamespaceClaimID: claimID,
+		RelativePath: current.RelativePath, NamespaceClaimID: claimID, LocalProtectionDigest: protection,
 		Current: PublicationCurrentWitness{Generation: current.Generation, RelativePath: current.RelativePath,
 			Ownership: ownership.Identity, AudioFacts: audio, Assets: assets, Tags: metadata.Tags},
 	})
+}
+
+func matchingRecheckMoveContract(attempt *TrackPublicationAttempt, input PublicationInputs, member *publicationMatchingRecheckMember) bool {
+	return attempt.ExpectedGeneration == nil && attempt.CurrentFirstScope == nil &&
+		input.Version == PublicationInputsVersion && input.IntentKind == "audio" && input.SourceAuthorityMode == "automatic" &&
+		input.Audio != nil && input.Audio.ApprovedAssociationID != nil &&
+		input.Audio.MatchingRecheckID != nil && *input.Audio.MatchingRecheckID == member.RecheckID &&
+		member.PredecessorPositionID != nil && *member.PredecessorPositionID != attempt.PositionID
+}
+
+func validateMatchingRecheckMoveProtection(ctx context.Context, tx bun.Tx, release, position uuid.UUID,
+	witness matchingRecheckPublicationPredecessorWitness,
+) error {
+	if !validSHA256(witness.LocalProtectionDigest) {
+		return ErrPublicationAdmissionConflict
+	}
+	digest, err := readMatchingRecheckProtection(ctx, tx, release, position)
+	if err != nil {
+		return err
+	}
+	if digest != witness.LocalProtectionDigest {
+		return fmt.Errorf("matching move manual protection changed: %w", ErrPublicationAdmissionConflict)
+	}
+	return nil
+}
+
+// Validate freshness before a new permit, never when consuming a permit for
+// an exact installed result.
+func validateFreshMatchingRecheckMove(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs,
+	member *publicationMatchingRecheckMember, witness matchingRecheckPublicationPredecessorWitness,
+) error {
+	frozen, err := DecodePublicationInputs(attempt.FrozenInputs)
+	if err != nil {
+		return err
+	}
+	if !matchingRecheckMoveContract(attempt, frozen, member) || !matchingRecheckMoveContract(attempt, input, member) ||
+		input.Format != frozen.Format ||
+		!sameJSONValue(mustPublicationJSON(input.Audio), mustPublicationJSON(frozen.Audio)) ||
+		!sameJSONValue(mustPublicationJSON(input.DesiredTags), mustPublicationJSON(frozen.DesiredTags)) ||
+		(input.InitialLyrics == nil) != (frozen.InitialLyrics == nil) {
+		return ErrPublicationAdmissionConflict
+	}
+	var release uuid.UUID
+	var format string
+	if err := tx.NewRaw(`SELECT p.release_id,COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='publication_format'),'')
+		FROM release_track p WHERE p.id=?`, attempt.PositionID).Scan(ctx, &release, &format); err != nil {
+		return fmt.Errorf("read matching move destination and format: %w", err)
+	}
+	if format != string(input.Format) || attempt.ExecutionStart == nil || attempt.ExecutionStart.ReleaseID != release {
+		return ErrPublicationAdmissionConflict
+	}
+	if err := validateMatchingRecheckMoveProtection(ctx, tx, release, attempt.PositionID, witness); err != nil {
+		return err
+	}
+	if input.InitialLyrics != nil {
+		currentLyrics, err := readPublicationAssetCurrentInput(ctx, tx, attempt, input)
+		if err != nil {
+			return err
+		}
+		if attempt.PreparedLyrics == nil || attempt.PreparedLyrics.InputDigest != PublicationFirstLyricsInputDigest(currentLyrics) {
+			return ErrPublicationAdmissionConflict
+		}
+	}
+	return nil
 }

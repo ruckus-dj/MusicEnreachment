@@ -29,9 +29,8 @@ type CurrentPublicationExecutionStart struct {
 	NativeResult *PublicationResult            `json:"native_result,omitempty"`
 }
 
-type CurrentPublicationMoveProjection func(*LibraryFirstPublicationContext, FirstPublicationSource,
-	TrackPublication, publication.AudioPublicationFormat, publication.AudioTransformPlan,
-) (map[string][]string, *PublicationInitialLyricsInput, error)
+type CurrentPublicationMoveQualityCheck func(*publication.AudioTransformPlan, PersistedAudioFacts,
+	TrackPublication, publication.AudioPublicationFormat) error
 
 var errCurrentProviderRefreshPathChanged = errors.New("publication refresh needs a different path reservation")
 
@@ -39,7 +38,7 @@ var errCurrentProviderRefreshPathChanged = errors.New("publication refresh needs
 // coherent live snapshot. Callers must inspect possible earlier native work
 // before invoking it; a prepared receipt keeps the plan that built it.
 func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx context.Context, guard PublicationDeliveryGuard,
-	openedOutput string, chooseTools ManualRewriteToolSelector, projectMove CurrentPublicationMoveProjection, client RiverInserter,
+	openedOutput string, chooseTools ManualRewriteToolSelector, checkMoveQuality CurrentPublicationMoveQualityCheck, client RiverInserter,
 ) (*TrackPublicationAttempt, error) {
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
 		return nil, err
@@ -144,10 +143,10 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 			if err != nil {
 				return err
 			}
-			if member == nil || member.PredecessorPositionID == nil || *member.PredecessorPositionID == attempt.PositionID || projectMove == nil {
+			if member == nil || member.PredecessorPositionID == nil || *member.PredecessorPositionID == attempt.PositionID || checkMoveQuality == nil {
 				return ErrPublicationAdmissionConflict
 			}
-			if err := planCurrentMatchingMove(ctx, tx, attempt, guard, member, release, target.RelativePath, publication.AudioPublicationFormat(format), &input, projectMove); err != nil {
+			if err := planCurrentMatchingMove(ctx, tx, attempt, guard, member, release, target.RelativePath, publication.AudioPublicationFormat(format), &input, checkMoveQuality); err != nil {
 				if errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) {
 					return requeueCurrentFirstLyrics(ctx, tx, attempt, op, guard, client)
 				}
@@ -256,6 +255,12 @@ func planCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPubli
 	}
 	if !providerTagCurrent(current, *input, attempt.Epoch) {
 		return ErrPublicationAdmissionConflict
+	}
+	if receipt, err := validateMatchingRecheckProviderTagAuthority(ctx, tx, attempt, release, *input, *input, &current, true); receipt || err != nil {
+		if err == nil && target != provider.Current.RelativePath {
+			return ErrPublicationAdmissionConflict
+		}
+		return err
 	}
 	var snapshot *PublicationProviderTagContext
 	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, release, attempt.PositionID,
@@ -447,41 +452,29 @@ func lockApprovedPublicationSourceAssociation(ctx context.Context, tx bun.Tx, po
 
 func planCurrentMatchingMove(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard,
 	member *publicationMatchingRecheckMember, release uuid.UUID, target string, format publication.AudioPublicationFormat,
-	input *PublicationInputs, project CurrentPublicationMoveProjection,
+	input *PublicationInputs, checkQuality CurrentPublicationMoveQualityCheck,
 ) error {
-	if input.Audio == nil || attempt.ExpectedGeneration != nil || member.CommittedAt != nil ||
+	if !matchingRecheckMoveContract(attempt, *input, member) || format != input.Format || member.CommittedAt != nil ||
 		member.PositionID != attempt.PositionID || member.OutputEpoch != attempt.Epoch || member.CandidateGeneration != attempt.CandidateGeneration {
 		return ErrPublicationAdmissionConflict
 	}
-	previous, _, err := lockMatchingRecheckMovedCurrentTx(ctx, tx, member)
+	previous, witness, err := lockMatchingRecheckMovedCurrentTx(ctx, tx, member)
 	if err != nil {
 		return err
 	}
-	var snapshot *LibraryFirstPublicationContext
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, release, attempt.PositionID, &snapshot); err != nil {
+	if err := validateMatchingRecheckMoveProtection(ctx, tx, release, attempt.PositionID, witness); err != nil {
 		return err
 	}
-	if input.Audio.ApprovedAssociationID == nil {
-		return ErrPublicationAdmissionConflict
-	}
-	source, err := currentExecutionSource(snapshot.Sources, *input.Audio, input.Audio.ApprovedAssociationID)
-	if err != nil {
+	// A later provider binding neither changes the admitted tags nor grants a
+	// different source. Revalidate the exact source, including its probe facts.
+	if err := validateCurrentExecutionSource(ctx, tx, attempt, guard, *input); err != nil {
 		return err
 	}
-	if !source.Selected {
-		return ErrPublicationAdmissionConflict
-	}
-	source.Input.ApprovedAssociationID = input.Audio.ApprovedAssociationID
-	plan, err := publication.PlanAudioTransform(format, source.Quality.AudioSourceFacts())
+	plan, err := publication.PlanAudioTransform(format, input.Audio.AudioFacts.AudioSourceFacts())
 	if err != nil || path.Ext(target) != "."+plan.Extension || member.SamePath != (target == previous.RelativePath) {
 		return ErrPublicationAdmissionConflict
 	}
-	input.Audio, input.Format = &source.Input, format
-	input.DesiredTags, input.InitialLyrics, err = project(snapshot, source, previous, format, plan)
-	if err != nil {
-		return err
-	}
-	if err := validateCurrentExecutionSource(ctx, tx, attempt, guard, *input); err != nil {
+	if err := checkQuality(&plan, input.Audio.AudioFacts, previous, format); err != nil {
 		return err
 	}
 	if input.InitialLyrics != nil {
@@ -492,8 +485,16 @@ func planCurrentMatchingMove(ctx context.Context, tx bun.Tx, attempt *TrackPubli
 		if attempt.PreparedLyrics == nil || attempt.PreparedLyrics.InputDigest != PublicationFirstLyricsInputDigest(currentLyrics) {
 			return ErrCurrentFirstPublicationLyricsNeedPreparation
 		}
+		input.InitialLyrics = currentLyrics.InitialLyrics
 	}
-	cover := snapshot.EffectiveCoverInput
+	summary, err := readEffectiveReleaseCoverSummary(ctx, tx, release)
+	if err != nil {
+		return err
+	}
+	cover, err := readEffectiveReleaseCoverInput(ctx, tx, release, summary)
+	if err != nil {
+		return err
+	}
 	cover.OperationID, cover.PositionID = attempt.OperationID, attempt.PositionID
 	if err := validateAttemptCoverInput(cover); err != nil {
 		return err

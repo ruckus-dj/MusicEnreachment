@@ -218,7 +218,19 @@ func seedMatchingRecheckBatch(t *testing.T, db *bun.DB, sources ...matchingLocal
 
 func seedMatchingRecheckReceipt(t *testing.T, f publicationExecutionFixture, recheck uuid.UUID, old TrackPublication, claimID uuid.UUID, samePath bool) {
 	t.Helper()
-	witness, err := matchingRecheckMoveWitness(old, claimID)
+	var protection string
+	if err := f.db.RunInTx(t.Context(), nil, func(ctx context.Context, tx bun.Tx) error {
+		var release uuid.UUID
+		if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, f.guard.ExpectedPositionID).Scan(ctx, &release); err != nil {
+			return err
+		}
+		var err error
+		protection, err = readMatchingRecheckProtection(ctx, tx, release, f.guard.ExpectedPositionID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	witness, err := matchingRecheckMoveWitness(old, claimID, protection)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -56,6 +56,17 @@ func (repository *SetupManagerRepository) InstallMatchingRecheckSamePath(
 		if err := validateMatchingRecheckNamespaceReplacementTx(ctx, tx, attempt, member, relativePath); err != nil {
 			return err
 		}
+		var witness matchingRecheckPublicationPredecessorWitness
+		if err := decodeStrictJSON(member.PredecessorSnapshot, &witness); err != nil {
+			return ErrPublicationAdmissionConflict
+		}
+		var release uuid.UUID
+		if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, attempt.PositionID).Scan(ctx, &release); err != nil {
+			return err
+		}
+		if err := validateMatchingRecheckMoveProtection(ctx, tx, release, attempt.PositionID, witness); err != nil {
+			return err
+		}
 		var manifest struct {
 			Version int                        `json:"version"`
 			Nodes   []PublicationNamespaceNode `json:"nodes"`
@@ -136,8 +147,19 @@ func (repository *SetupManagerRepository) ReadMatchingRecheckPublicationMoveInpu
 	var result *MatchingRecheckPublicationMoveInput
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		attempt, member, err := lockMatchingRecheckMoveDelivery(ctx, tx, guard, "read matching move publication")
-		if err != nil || member == nil {
+		if err != nil {
 			return err
+		}
+		input, err := DecodePublicationInputs(attempt.FrozenInputs)
+		if err != nil {
+			return err
+		}
+		if input.Audio != nil && input.Audio.MatchingRecheckID != nil &&
+			(member == nil || !matchingRecheckMoveContract(attempt, input, member)) {
+			return ErrPublicationAdmissionConflict
+		}
+		if member == nil {
+			return nil
 		}
 		if member.PredecessorPositionID == nil {
 			return ErrPublicationAdmissionConflict

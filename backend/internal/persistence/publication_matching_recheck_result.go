@@ -152,6 +152,9 @@ func (member *publicationMatchingRecheckMember) validateSettlement(
 		!reflect.DeepEqual(predecessor.Current, input.ProviderTags.Current) {
 		return fmt.Errorf("matching recheck publication predecessor changed: %w", ErrPublicationAdmissionConflict)
 	}
+	if predecessor.ProviderTagContractDigest != "" && matchingRecheckProviderTagMarker(input) == nil {
+		return fmt.Errorf("matching recheck provider-tag receipt has no corresponding attempt marker: %w", ErrPublicationAdmissionConflict)
+	}
 	var claim uuid.UUID
 	if err := tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
 		JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id

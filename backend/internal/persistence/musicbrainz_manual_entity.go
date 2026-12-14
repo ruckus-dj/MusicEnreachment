@@ -87,10 +87,12 @@ func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent Lib
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return state, err
 	}
-	// This scope has no exact position fences. Keep the compatibility gate
-	// against Local recheck receipt admission and source-side catalog writers.
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-		return state, err
+	// Recording compatibility still compares mapped positions against
+	// source-side catalog writers. Artist rematches have no such check.
+	if intent.Kind == "recording" {
+		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			return state, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 		return state, err
@@ -158,15 +160,11 @@ func readMusicBrainzManualEntityState(ctx context.Context, tx bun.Tx, intent Lib
 	if err != nil {
 		return state, fmt.Errorf("read target for manual musicbrainz entity rematch: %w", err)
 	}
-	move := state.bindingScope()
 	if intent.Kind == "recording" {
-		incompatible, err := musicBrainzRecordingBindingIncompatible(ctx, tx, move)
+		incompatible, err := musicBrainzRecordingBindingIncompatible(ctx, tx, state.bindingScope())
 		if err != nil || incompatible {
 			return state, errors.Join(err, ErrLibraryReleaseRematchConflict)
 		}
-	}
-	if blocked, err := musicBrainzMergePublicationBlocked(ctx, tx, move); err != nil || blocked {
-		return state, errors.Join(err, ErrLibraryReleaseRematchConflict)
 	}
 	return state, nil
 }

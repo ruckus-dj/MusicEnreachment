@@ -411,7 +411,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	}
 	starter, currentExecution := executor.repository.(interface {
 		StartCurrentPublicationExecution(context.Context, persistence.PublicationDeliveryGuard, string,
-			persistence.ManualRewriteToolSelector, persistence.CurrentPublicationMoveProjection, persistence.RiverInserter) (*persistence.TrackPublicationAttempt, error)
+			persistence.ManualRewriteToolSelector, persistence.CurrentPublicationMoveQualityCheck, persistence.RiverInserter) (*persistence.TrackPublicationAttempt, error)
 	})
 	if attempt.CurrentFirstScope == nil && (manualRewrite || currentSourceRepublish ||
 		currentExecution && (input.ProviderTags != nil || input.AudioUpgrade != nil || input.Audio != nil && attempt.ExpectedGeneration == nil)) {
@@ -433,7 +433,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	startCurrentExecution := func() (bool, error) {
 		started, err := starter.StartCurrentPublicationExecution(ctx, guard, outputPath, func(installation *persistence.ToolInstallation) ([]persistence.SourceAnalysisToolSelection, error) {
 			return selectedFFmpegPairFromInstallation(installation, executor.platform)
-		}, projectCurrentMatchingMove, executor.candidateJobs)
+		}, matchingRecheckMovedQuality, executor.candidateJobs)
 		if err != nil {
 			return false, err
 		}
@@ -476,6 +476,11 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	}
 	input = guarded
 	if prepare || attempt.PreparedCandidate != nil {
+		if input.Audio != nil && input.Audio.MatchingRecheckID != nil {
+			// A cross-position move owns a sequential move receipt, not
+			// the ordinary first-audio preparation and install workflow.
+			return persistence.ErrPublicationAdmissionConflict
+		}
 		if prepare {
 			stop := provideractivity.ObserveExecution(ctx, provideractivity.StagePreparingFile)
 			defer func() { stop(resultErr) }()
@@ -605,22 +610,6 @@ func (executor *PublicationExecutor) readPublicationMatchingMove(ctx context.Con
 		return reader.ReadMatchingRecheckPublicationMoveInput(ctx, guard)
 	}
 	return nil, nil
-}
-
-func projectCurrentMatchingMove(snapshot *persistence.LibraryFirstPublicationContext, source persistence.FirstPublicationSource,
-	previous persistence.TrackPublication, format publication.AudioPublicationFormat, plan publication.AudioTransformPlan,
-) (map[string][]string, *persistence.PublicationInitialLyricsInput, error) {
-	if err := matchingRecheckMovedQuality(&plan, &source, previous, format); err != nil {
-		return nil, nil, err
-	}
-	tags := withFirstPublicationTitle(snapshot).Tags
-	tags.OutputContainer = plan.OutputContainer
-	var sourceTags map[string][]string
-	if source.Input.AnalysedMetadata != nil {
-		sourceTags = source.Input.AnalysedMetadata.Tags
-	}
-	projection, err := publication.ProjectSelectedSourceTags(tags, sourceTags, plan.Action)
-	return projection.Tags, initialLyricsAuthorityInput(snapshot), err
 }
 
 func (executor *PublicationExecutor) recoverOrdinaryPublication(ctx context.Context, attempt *persistence.TrackPublicationAttempt, input persistence.PublicationInputs,

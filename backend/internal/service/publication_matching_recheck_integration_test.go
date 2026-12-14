@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -31,6 +32,7 @@ import (
 
 type matchingInstallAdmissionProbe struct {
 	*persistence.SetupManagerRepository
+	before    func()
 	probe     func(*persistence.OrdinaryPublicationInstallReceipt)
 	interrupt bool
 }
@@ -38,6 +40,9 @@ type matchingInstallAdmissionProbe struct {
 func (repo *matchingInstallAdmissionProbe) BeginOrdinaryPublicationInstall(
 	ctx context.Context, guard persistence.PublicationDeliveryGuard, input persistence.PublicationInputs, receipt persistence.OrdinaryPublicationInstallReceipt,
 ) (*persistence.OrdinaryPublicationInstallReceipt, error) {
+	if repo.before != nil {
+		repo.before()
+	}
 	admitted, err := repo.SetupManagerRepository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
 	if err != nil {
 		return nil, err
@@ -122,6 +127,8 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				t.Fatal(err)
 			}
 			input.Audio.ApprovedAssociationID = &approvedAssociation
+			applied, recheck := uuid.New(), uuid.New()
+			input.Audio.MatchingRecheckID = &recheck
 			exec(`UPDATE track_publication_attempt SET current_first_scope=NULL,frozen_inputs=?::jsonb WHERE operation_id=?`, encode(input), operationID)
 			exec(`UPDATE track_source SET decision_method='automatic',policy_version=?
 				WHERE media_variant_id=? AND track_id=(SELECT track_id FROM release_track WHERE id=?)`,
@@ -179,7 +186,6 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 					VALUES (?,?,?,?,?,'file',?)`, claim, attempt.Epoch, hash[:], key, predecessorPath, position)
 			}
 			exec(`INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation) VALUES (?,?,?)`, claim, position, generation)
-			applied, recheck := uuid.New(), uuid.New()
 			exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'matching_apply_v1','succeeded','succeeded','{}',now())`, applied)
 			exec(`INSERT INTO matching_local_recheck(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot)
 				VALUES (?,?,'publishing',now(),jsonb_build_object('version',1,'sources',jsonb_build_array(jsonb_build_object(
@@ -187,14 +193,35 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				recheck, applied, position, track, association, input.Audio.MediaVariantID)
 			witness := persistence.PublicationCurrentWitness{Generation: generation, RelativePath: predecessorPath,
 				Ownership: identity, AudioFacts: input.Audio.AudioFacts, Assets: assets, Tags: capture.Tags}
+			var protection string
+			if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				var release uuid.UUID
+				if err := tx.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, attempt.PositionID).Scan(ctx, &release); err != nil {
+					return err
+				}
+				var err error
+				protection, err = persistence.ReadMatchingRecheckMoveProtectionForTest(ctx, tx, release, attempt.PositionID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			delivery := 1
+			if !samePath {
+				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+					t.Fatalf("marked move without a receipt did not fail closed: %v", err)
+				}
+				if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("move without a receipt exposed a destination: %v", err)
+				}
+				delivery++
+			}
 			exec(`INSERT INTO matching_local_recheck_publication(operation_id,recheck_id,output_epoch,position_id,candidate_generation,
 				predecessor_position_id,predecessor_generation,predecessor_claim_id,same_path,predecessor_snapshot)
 				VALUES (?,?,?,?,?,?,?,?,?,jsonb_build_object('version',1,'position_id',?::uuid,'output_epoch',?::uuid,
-					'generation',?::uuid,'namespace_claim_id',?::uuid,'relative_path',?::text,'current',?::jsonb))`,
+					'generation',?::uuid,'namespace_claim_id',?::uuid,'relative_path',?::text,'current',?::jsonb,'local_protection_digest',?::text))`,
 				operationID, recheck, attempt.Epoch, attempt.PositionID, attempt.CandidateGeneration,
-				position, generation, claim, samePath, position, attempt.Epoch, generation, claim, predecessorPath, encode(witness))
+				position, generation, claim, samePath, position, attempt.Epoch, generation, claim, predecessorPath, encode(witness), protection)
 
-			delivery := 1
 			if !samePath {
 				if err := os.WriteFile(destination, original, 0o600); err != nil {
 					t.Fatal(err)
@@ -222,6 +249,34 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			}
 			const freshAlbum = "Updated after the move was admitted"
 			exec(`UPDATE local_release SET title=? WHERE id=(SELECT release_id FROM release_track WHERE id=?)`, freshAlbum, attempt.PositionID)
+			const manualGenre = `{"local_metadata":{"version":1,"scope":"track","desired":{"genre":{
+				"state":"explicit_empty","authority":"manual","provenance":{"kind":"manual"}}}}}`
+			setTrackMetadata := func(raw string) {
+				exec(`UPDATE local_track SET metadata=?::jsonb,metadata_revision=metadata_revision+1
+					WHERE id=(SELECT track_id FROM release_track WHERE id=?)`, raw, attempt.PositionID)
+			}
+			if !samePath {
+				var originalMetadata string
+				if err := db.NewRaw(`SELECT t.metadata::text FROM local_track t JOIN release_track p ON p.track_id=t.id WHERE p.id=?`,
+					attempt.PositionID).Scan(ctx, &originalMetadata); err != nil {
+					t.Fatal(err)
+				}
+				executor.repository = &matchingInstallAdmissionProbe{
+					SetupManagerRepository: manager,
+					before:                 func() { setTrackMetadata(manualGenre) },
+					probe:                  func(*persistence.OrdinaryPublicationInstallReceipt) { t.Error("manual genre change was permitted") },
+				}
+				exec(`UPDATE river_job SET attempt=? WHERE id=?`, delivery, jobID)
+				if err := executor.ExecutePublicationDelivery(ctx, operationID, jobID, delivery); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+					t.Fatalf("changed manual genre did not reject a fresh install: %v", err)
+				}
+				if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("manual-change refusal exposed a destination: %v", err)
+				}
+				setTrackMetadata(originalMetadata)
+				delivery++
+				executor.repository = manager
+			}
 			targetNode, _, err := publicationTarget(attempt.NamespaceManifest)
 			if err != nil {
 				t.Fatal(err)
@@ -351,8 +406,8 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			}
 			projected, err := manager.ReadPublicationAttempt(ctx, operationID)
 			if err != nil || projected == nil || projected.ExecutionStart == nil ||
-				len(projected.ExecutionStart.Inputs.DesiredTags["ALBUM"]) != 1 || projected.ExecutionStart.Inputs.DesiredTags["ALBUM"][0] != freshAlbum {
-				t.Fatalf("retained receipt did not record the current execution projection: %+v, %v", projected, err)
+				!reflect.DeepEqual(projected.ExecutionStart.Inputs.DesiredTags, input.DesiredTags) {
+				t.Fatalf("retained receipt did not keep the admitted tag projection: %+v, %v", projected, err)
 			}
 			var pending int
 			if err := db.NewRaw(`SELECT count(*) FROM publication_ordinary_install_permit WHERE operation_id=?`, operationID).Scan(ctx, &pending); err != nil || pending != 1 {
@@ -392,6 +447,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				}
 			}
 			exec(`UPDATE local_release SET title='Changed after the rename' WHERE id=(SELECT release_id FROM release_track WHERE id=?)`, attempt.PositionID)
+			setTrackMetadata(manualGenre)
 			exec(`UPDATE track_source SET selected=false WHERE id=?`, approvedAssociation)
 			exec(`DROP TRIGGER reject_matching_install ON track_publication`)
 			delivery++

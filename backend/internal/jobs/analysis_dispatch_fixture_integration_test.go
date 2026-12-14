@@ -51,6 +51,7 @@ type analysisDispatchFixture struct {
 	helperPath     string
 	fpcalcID       uuid.UUID
 	metadataStep   bool
+	toolSelection  *persistence.SourceAnalysisToolSelection
 }
 
 func newAnalysisDispatchFixture(t *testing.T) analysisDispatchFixture {
@@ -308,6 +309,9 @@ func (fixture *analysisDispatchFixture) startWithScheduleAndReset(t *testing.T, 
 		PackageKind: "ffmpeg", InstallationID: fixture.installationID,
 		RelativePath: testInstallationRelativePath(fixture.platform.Platform.GOOS, "ffmpeg", analysisDispatchRelease), Executable: "ffprobe",
 		Version: "ffmpeg " + analysisDispatchRelease + " + ffprobe " + analysisDispatchRelease, VersionBanner: "ffprobe version " + analysisDispatchRelease,
+	}
+	if fixture.toolSelection != nil {
+		tool = *fixture.toolSelection
 	}
 	selectedTools := []persistence.SourceAnalysisToolSelection{tool}
 	if fixture.fpcalcID != uuid.Nil {

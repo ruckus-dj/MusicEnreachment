@@ -3,6 +3,7 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +16,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -23,6 +26,71 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
+
+// These destructive fixture mutations model lost execution authority only
+// after the real Local workflow has admitted its durable publication.
+func verifyMatchingRecheckPublicationLostAuthority(t *testing.T, ctx context.Context, fixture analysisDispatchFixture,
+	recheck, position uuid.UUID, outputPath string, missingReceipt bool,
+) {
+	t.Helper()
+	var operation uuid.UUID
+	var jobID int64
+	var currentBefore string
+	if err := fixture.database.NewRaw(`SELECT m.operation_id,o.river_job_id,to_jsonb(p)::text
+		FROM matching_local_recheck_publication m
+		JOIN operation o ON o.id=m.operation_id
+		JOIN track_publication_attempt a ON a.operation_id=o.id
+		JOIN track_publication p ON p.position_id=m.position_id AND p.generation=m.predecessor_generation
+		WHERE m.recheck_id=? AND m.position_id=? AND m.predecessor_position_id=m.position_id
+		AND a.intent_kind='rewrite' AND jsonb_typeof(a.frozen_inputs->'provider_tags')='object'`,
+		recheck, position).Scan(ctx, &operation, &jobID, &currentBefore); err != nil {
+		t.Fatalf("read admitted Local publication: %v", err)
+	}
+	fileBefore, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = fixture.database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := persistence.AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if !missingReceipt {
+			_, err := tx.NewRaw(`UPDATE release_track SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb,true),
+				metadata_revision=metadata_revision+1 WHERE id=?`,
+				`{"version":1,"scope":"position","desired":{"title":{"state":"value","value":"Manual after admission","authority":"manual","provenance":{"kind":"manual"}}}}`, position).Exec(ctx)
+			return err
+		}
+		// Keep the live binding valid: an accidental fallback to the ordinary
+		// provider rewrite would otherwise be rejected for an unrelated reason.
+		result, err := tx.NewRaw(`DELETE FROM matching_local_recheck_publication WHERE operation_id=?`, operation).Exec(ctx)
+		if err != nil {
+			return err
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			return fmt.Errorf("remove receipt: rows=%d err=%v", count, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("change publication authority: %v", err)
+	}
+	setMatchingRiverJobRunning(t, ctx, fixture.database, jobID)
+	executor := service.NewPublicationExecutor(persistence.NewSetupManagerRepository(fixture.database), fixture.registry,
+		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH},
+		publication.NewCoordinator(), uuid.New(), matchingRecheckHashCommands{})
+	worker := NewPublicationWorker(executor, nil)
+	deliveryErr := worker.Work(ctx, &river.Job[publication.TrackArgs]{JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1}, Args: publication.TrackArgs{OperationID: operation}})
+	// A refused execution can be translated to a postponement or even a
+	// handled result; durable CURRENT and its file are the safety assertion.
+	fileAfter, err := os.ReadFile(outputPath)
+	if err != nil || !bytes.Equal(fileBefore, fileAfter) {
+		t.Fatalf("lost authority modified CURRENT file: delivery=%v read=%v", deliveryErr, err)
+	}
+	var currentAfter string
+	if err := fixture.database.NewRaw(`SELECT to_jsonb(p)::text FROM track_publication p WHERE position_id=?`, position).Scan(ctx, &currentAfter); err != nil || currentAfter != currentBefore {
+		t.Fatalf("lost authority replaced CURRENT: delivery=%v read=%v before=%s after=%s", deliveryErr, err, currentBefore, currentAfter)
+	}
+}
 
 // bindRecheckPositionToMusicBrainz establishes an exact existing provider
 // binding without changing the Local assignment. The provider track UUID is
@@ -252,7 +320,7 @@ func grantMatchingMovePredecessorSource(t *testing.T, ctx context.Context, fixtu
 	}
 }
 
-func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, recheck, predecessor uuid.UUID, predecessorHash string) {
+func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, recheck, predecessor uuid.UUID, predecessorHash string, samePath bool) {
 	t.Helper()
 	var task struct {
 		OperationID uuid.UUID `bun:"operation_id"`
@@ -269,14 +337,14 @@ func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture anal
 		JOIN matching_local_recheck_source s ON s.recheck_id=r.id AND s.work_id=h.work_id AND s.source_location_id=h.source_location_id
 			AND s.media_variant_id=h.media_variant_id
 		JOIN operation_tool_read_hold tool ON tool.operation_id=m.operation_id
-		WHERE r.id=? AND r.state='publishing' AND m.predecessor_position_id=? AND m.position_id<>old.position_id AND NOT m.same_path
+		WHERE r.id=? AND r.state='publishing' AND m.predecessor_position_id=? AND m.position_id<>old.position_id AND m.same_path=?
 		AND old.ownership->'identity'->>'sha256'=?
 		AND a.position_id=m.position_id AND a.candidate_generation=m.candidate_generation
 		AND a.expected_generation IS NULL AND a.frozen_inputs->>'source_authority_mode'='automatic'
 		AND o.state='queued' AND j.kind=? AND j.queue=? AND a.intent_kind='audio'
 		AND h.work_id=? AND h.source_location_id=? AND tool.installation_id=?
 		AND NOT EXISTS(SELECT 1 FROM track_publication WHERE position_id=m.position_id)`,
-		recheck, predecessor, predecessorHash, (publication.AssetsArgs{}).Kind(), publication.AssetsQueue,
+		recheck, predecessor, samePath, predecessorHash, (publication.AssetsArgs{}).Kind(), publication.AssetsQueue,
 		fixture.work.ID, fixture.track.ID, fixture.installationID).Scan(ctx, &task); err != nil {
 		t.Fatalf("winning recheck did not atomically admit moved asset preparation and hold: %v", err)
 	}
@@ -297,7 +365,7 @@ func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture anal
 }
 
 func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Context, fixture analysisDispatchFixture,
-	coordinator *publication.Coordinator, recheck, association, position uuid.UUID, outputPath, beforeHash string,
+	coordinator *publication.Coordinator, recheck, association, position uuid.UUID, outputPath, beforeHash string, changeBinding bool,
 ) {
 	t.Helper()
 	var task struct {
@@ -319,11 +387,53 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 		recheck, position, beforeHash, fixture.work.ID).Scan(ctx, &task); err != nil {
 		t.Fatalf("same position did not admit an exact provider-tag rewrite: %v", err)
 	}
+	var generation int64
+	var frozenBefore string
+	var replacement uuid.UUID
+	var priorKey string
+	var frozen persistence.PublicationInputs
+	if changeBinding {
+		if err := fixture.database.NewRaw(`SELECT frozen_inputs::text FROM track_publication_attempt WHERE operation_id=?`, task.OperationID).Scan(ctx, &frozenBefore); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		frozen, err = persistence.DecodePublicationInputs([]byte(frozenBefore))
+		if err != nil || frozen.ProviderTags == nil || frozen.ProviderTags.ReleaseKey == "" {
+			t.Fatalf("read frozen provider authority: input=%+v err=%v", frozen.ProviderTags, err)
+		}
+		replacement, generation, priorKey = rebindMatchingRecheckRelease(t, ctx, fixture, position)
+		if priorKey != frozen.ProviderTags.ReleaseKey {
+			t.Fatalf("admitted release key %q differs from original binding %q", frozen.ProviderTags.ReleaseKey, priorKey)
+		}
+		var liveKey string
+		if err := fixture.database.NewRaw(`SELECT r.provider_key FROM provider_local_release b
+			JOIN provider_release r ON r.id=b.provider_release_id AND r.provider_id=b.provider_id
+			JOIN release_track p ON p.release_id=b.local_release_id
+			WHERE p.id=? AND b.provider_release_id=?`, position, replacement).Scan(ctx, &liveKey); err != nil || liveKey == "" || liveKey == priorKey {
+			t.Fatalf("live release key %q did not diverge from prior key %q: %v", liveKey, priorKey, err)
+		}
+		var frozenAfter string
+		if err := fixture.database.NewRaw(`SELECT frozen_inputs::text FROM track_publication_attempt WHERE operation_id=?`, task.OperationID).Scan(ctx, &frozenAfter); err != nil || frozenBefore != frozenAfter {
+			t.Fatalf("binding change modified frozen publication inputs: %v", err)
+		}
+	}
 	setMatchingRiverJobRunning(t, ctx, fixture.database, task.JobID)
-	executor := service.NewPublicationExecutor(fixture.setup, fixture.registry,
+	repository := fixture.setup
+	if changeBinding {
+		repository = persistence.NewSetupManagerRepository(fixture.database)
+		coordinator = publication.NewCoordinator()
+	}
+	executor := service.NewPublicationExecutor(repository, fixture.registry,
 		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH},
 		coordinator, uuid.New(), matchingRecheckHashCommands{})
-	if err := executor.ExecutePublicationDelivery(ctx, task.OperationID, task.JobID, 1); err != nil {
+	var deliveryErr error
+	if changeBinding {
+		worker := NewPublicationWorker(executor, nil)
+		deliveryErr = worker.Work(ctx, &river.Job[publication.TrackArgs]{JobRow: &rivertype.JobRow{ID: task.JobID, Attempt: 1}, Args: publication.TrackArgs{OperationID: task.OperationID}})
+	} else {
+		deliveryErr = executor.ExecutePublicationDelivery(ctx, task.OperationID, task.JobID, 1)
+	}
+	if err := deliveryErr; err != nil {
 		t.Fatalf("execute same-position provider-tag rewrite: %v", err)
 	}
 	var settled bool
@@ -338,5 +448,25 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 	capture, err := (metadata.Reader{}).Read(ctx, outputPath, metadata.ReadRequest{})
 	if err != nil || !slices.Equal(capture.Tags["TITLE"], []string{"Fixture Track"}) {
 		t.Fatalf("physical same-position tags=%v, %v", capture.Tags, err)
+	}
+	if changeBinding {
+		for key, expected := range frozen.ProviderTags.Patch {
+			if !slices.Equal(capture.Tags[key], expected) {
+				t.Fatalf("physical frozen tag %s=%q, want %q", key, capture.Tags[key], expected)
+			}
+		}
+		var survives bool
+		if err := fixture.database.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM publication_reconciliation_request r
+			JOIN publication_reconciliation_dirty_scope d ON d.output_epoch=r.output_epoch AND d.position_id=r.position_id
+			WHERE r.position_id=? AND r.requested_generation=? AND r.reconciled_generation<r.requested_generation
+			AND d.scope='binding_change' AND d.generation=?)
+			AND EXISTS(SELECT 1 FROM provider_local_release b JOIN release_track p ON p.release_id=b.local_release_id
+				WHERE p.id=? AND b.provider_release_id=?)
+			AND NOT EXISTS(SELECT 1 FROM matching_local_recheck_publication WHERE operation_id=?)
+			AND NOT EXISTS(SELECT 1 FROM publication_source_hold WHERE operation_id=?)`,
+			position, generation, generation, position, replacement, task.OperationID, task.OperationID).Scan(ctx, &survives); err != nil || !survives {
+			t.Fatalf("newer binding-change reconciliation demand was lost: survives=%v err=%v", survives, err)
+		}
 	}
 }

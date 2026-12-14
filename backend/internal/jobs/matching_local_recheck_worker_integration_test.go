@@ -43,7 +43,28 @@ const (
 	localRecheckProviderRedelivery
 	localRecheckProviderGenerationRace
 	localRecheckProviderDestinationRace
+	localRecheckProviderBindingChange
+	localRecheckProviderMissingReceipt
+	localRecheckProviderManualChange
+	localRecheckProviderMoveRestart
+	localRecheckProviderSamePathRestart
 )
+
+func TestMatchingLocalRecheckPublicationRejectsLostAuthorityPostgreSQL(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		mode localRecheckProviderMode
+	}{{"missing receipt", localRecheckProviderMissingReceipt}, {"manual metadata changed", localRecheckProviderManualChange}} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			runLocalFallbackAndMusicBrainzRecovery(t, "same position", test.mode)
+		})
+	}
+}
+
+func TestMatchingLocalRecheckFrozenPublicationSurvivesBindingChangePostgreSQL(t *testing.T) {
+	runLocalFallbackAndMusicBrainzRecovery(t, "same position", localRecheckProviderBindingChange)
+}
 
 func TestMatchingLocalRecheckDestinationMappingRacePostgreSQL(t *testing.T) {
 	runLocalFallbackAndMusicBrainzRecovery(t, "different position", localRecheckProviderDestinationRace)
@@ -133,7 +154,14 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 
 func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario string, mode localRecheckProviderMode, failureDelay time.Duration, afterFallback func(context.Context, analysisDispatchFixture, *persistence.ProviderCacheRepository, uuid.UUID)) {
 	t.Helper()
-	fixture := newAnalysisDispatchFixtureWithMetadata(t)
+	var fixture analysisDispatchFixture
+	samePath := mode == localRecheckProviderSamePathRestart
+	restartMove := mode == localRecheckProviderMoveRestart || samePath
+	if restartMove {
+		fixture = newMatchingMoveRealMediaFixture(t)
+	} else {
+		fixture = newAnalysisDispatchFixtureWithMetadata(t)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	analysis := fixture.startWithMetadata(t, ctx)
@@ -141,6 +169,11 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	stopRiverClient(t, fixture.client)
 	if scenario != "same position" && scenario != "manual decision before apply" {
 		prepareMatchingPublicationAdmissionFixture(t, ctx, fixture)
+		if samePath {
+			if err := fixture.settings.Set(ctx, settings.PublicationPathTemplateKey, "local.{EXT}"); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	path := filepath.Join(fixture.source, "album", "track.flac")
 	before, err := os.ReadFile(path)
@@ -272,6 +305,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		river.AddWorker(workers, NewMatchingLocalRecheckDueWorker(localRecheck))
 		river.AddWorker(workers, NewMatchingLocalRecheckFetchWorker(localRecheck))
 		river.AddWorker(workers, NewMatchingLocalRecheckSettlementWorker(localRecheck))
+		river.AddWorker(workers, &MatchingRecheckMovedFinalizeWorker{})
 		river.AddWorker(workers, &PublicationWorker{})
 		river.AddWorker(workers, &PublicationAssetWorker{})
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
@@ -635,9 +669,16 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 	switch scenario {
 	case "same position":
-		verifyMatchingRecheckSamePositionPublication(t, ctx, fixture, coordinator, recheckID, associationID, position, outputPath, outputHash)
+		if mode == localRecheckProviderMissingReceipt || mode == localRecheckProviderManualChange {
+			verifyMatchingRecheckPublicationLostAuthority(t, ctx, fixture, recheckID, position, outputPath, mode == localRecheckProviderMissingReceipt)
+		} else {
+			verifyMatchingRecheckSamePositionPublication(t, ctx, fixture, coordinator, recheckID, associationID, position, outputPath, outputHash, mode == localRecheckProviderBindingChange)
+		}
 	case "different position":
-		verifyMatchingMoveAdmission(t, ctx, fixture, client, recheckID, position, outputHash)
+		verifyMatchingMoveAdmission(t, ctx, fixture, client, recheckID, position, outputHash, samePath)
+		if restartMove {
+			verifyMatchingMoveRestart(t, ctx, fixture, client, recheckID, position, outputPath, outputHash, samePath)
+		}
 	}
 	if scenario == "without CURRENT" {
 		// A winning MusicBrainz recheck must invalidate the Local automatic

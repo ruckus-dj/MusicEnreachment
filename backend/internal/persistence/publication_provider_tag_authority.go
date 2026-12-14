@@ -96,14 +96,20 @@ func lockProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard Publ
 	return lockProviderTagDeliveryAuthorityForLoad(ctx, tx, guard, false)
 }
 
-func lockProviderTagDeliveryAuthorityForLoad(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, allowPreparedRefresh bool) error {
+func lockProviderTagDeliveryAuthorityForLoad(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, allowRetainedCandidateLoad bool) error {
 	var selector struct {
-		Frozen      string    `bun:"frozen"`
-		ReleaseID   uuid.UUID `bun:"release_id,type:uuid"`
-		HasPrepared bool      `bun:"has_prepared"`
+		Effective          string     `bun:"effective"`
+		MarkedAdmission    *string    `bun:"marked_admission"`
+		ReleaseID          uuid.UUID  `bun:"release_id,type:uuid"`
+		ExpectedGeneration *uuid.UUID `bun:"expected_generation,type:uuid"`
+		HasPrepared        bool       `bun:"has_prepared"`
+		HasNativeResult    bool       `bun:"has_native_result"`
 	}
-	err := tx.NewRaw(`SELECT COALESCE(attempt.execution_start->'inputs',attempt.frozen_inputs)::text AS frozen, position.release_id,
-		attempt.prepared_candidate IS NOT NULL AS has_prepared
+	err := tx.NewRaw(`SELECT COALESCE(attempt.execution_start->'inputs',attempt.frozen_inputs)::text AS effective,
+		CASE WHEN jsonb_exists(attempt.frozen_inputs->'provider_tags','matching_recheck_id')
+			THEN attempt.frozen_inputs::text END AS marked_admission,
+		position.release_id, attempt.expected_generation, attempt.prepared_candidate IS NOT NULL AS has_prepared,
+		COALESCE(jsonb_typeof(attempt.execution_start->'native_result')='object',false) AS has_native_result
 		FROM track_publication_attempt attempt
 		JOIN release_track position ON position.id=attempt.position_id
 		WHERE attempt.operation_id=? AND attempt.position_id=? AND attempt.epoch=? AND attempt.candidate_generation=?`,
@@ -114,14 +120,42 @@ func lockProviderTagDeliveryAuthorityForLoad(ctx context.Context, tx bun.Tx, gua
 	if err != nil {
 		return fmt.Errorf("read provider-tag delivery selector: %w", err)
 	}
-	input, err := DecodePublicationInputs([]byte(selector.Frozen))
+	input, err := DecodePublicationInputs([]byte(selector.Effective))
 	if err != nil {
 		return fmt.Errorf("read provider-tag delivery contract: %w", err)
 	}
-	if input.ProviderTags == nil {
+	admitted := input
+	if selector.MarkedAdmission != nil {
+		if *selector.MarkedAdmission != selector.Effective {
+			admitted, err = DecodePublicationInputs([]byte(*selector.MarkedAdmission))
+			if err != nil {
+				return fmt.Errorf("read admitted provider-tag delivery contract: %w", err)
+			}
+		}
+		if matchingRecheckProviderTagMarker(admitted) == nil {
+			return ErrPublicationAdmissionConflict
+		}
+	} else if matchingRecheckProviderTagMarker(input) != nil {
+		// If execution_start is present, only the immutable admission can
+		// identify a receipt. A marker introduced at worker start is invalid.
+		return ErrPublicationAdmissionConflict
+	}
+	if input.ProviderTags == nil && selector.MarkedAdmission == nil {
 		return nil
 	}
-	if allowPreparedRefresh && input.ProviderTags.Refresh != nil && selector.HasPrepared {
+	attempt := TrackPublicationAttempt{
+		OperationID: guard.OperationID, PositionID: guard.ExpectedPositionID, Epoch: guard.Epoch,
+		ExpectedGeneration: selector.ExpectedGeneration, CandidateGeneration: guard.CandidateGeneration,
+	}
+	// A retained candidate may already be installed. Loading only lets the
+	// caller inspect it; a new rename must obtain fresh authority at Begin.
+	inspectRetained := allowRetainedCandidateLoad && (selector.HasPrepared || selector.HasNativeResult)
+	if receipt, err := validateMatchingRecheckProviderTagAuthority(
+		ctx, tx, &attempt, selector.ReleaseID, admitted, input, nil, !inspectRetained,
+	); receipt || err != nil {
+		return err
+	}
+	if allowRetainedCandidateLoad && input.ProviderTags.Refresh != nil && selector.HasPrepared {
 		// Loading a retained candidate does not grant filesystem authority.
 		// Install checks live provider data just before a new rename, or
 		// proves settlement of the exact native rename already performed.

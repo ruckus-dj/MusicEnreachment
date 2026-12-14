@@ -187,15 +187,8 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			if err != nil {
 				return err
 			}
-			if err := lockMusicBrainzMergePublicationScope(ctx, tx, merge); err != nil {
+			if err := lockMusicBrainzMergeCompatibilityScope(ctx, tx, merge); err != nil {
 				return err
-			}
-			blocked, err := musicBrainzMergePublicationBlocked(ctx, tx, merge)
-			if err != nil {
-				return err
-			}
-			if blocked {
-				return fmt.Errorf("pending Local recheck publication: %w", errMusicBrainzMergeStale)
 			}
 			if merge.OldOwnerID != uuid.Nil && merge.TargetOwnerID != uuid.Nil && merge.OldOwnerID != merge.TargetOwnerID {
 				conflict = "distinct_local_" + input.Kind + "_owners"

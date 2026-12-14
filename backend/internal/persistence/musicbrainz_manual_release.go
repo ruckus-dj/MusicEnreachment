@@ -363,7 +363,7 @@ func lockMusicBrainzManualReleaseScope(
 		return state, err
 	}
 	// Confirmation compares live source associations and source authority with
-	// the preview, and checks for pending receipts before locking positions.
+	// the preview.
 	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 		return state, err
 	}
@@ -427,18 +427,6 @@ func readMusicBrainzManualReleaseState(ctx context.Context, tx bun.Tx, input mus
 	if err != nil {
 		return state, fmt.Errorf("read target for manual musicbrainz release rematch: %w", err)
 	}
-	var blocked bool
-	if err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM release_track p WHERE p.release_id=? AND
-			EXISTS (SELECT 1 FROM matching_local_recheck_publication r
-				WHERE (r.position_id=p.id OR r.predecessor_position_id=p.id) AND r.committed_at IS NULL)
-	)`, input.LocalID).Scan(ctx, &blocked); err != nil {
-		return state, fmt.Errorf("check Local recheck authority for manual musicbrainz release rematch: %w", err)
-	}
-	if blocked {
-		return state, errMusicBrainzManualReleaseConflict
-	}
-
 	if input.Assignments == nil {
 		return state, nil
 	}

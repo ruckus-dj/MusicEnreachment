@@ -140,6 +140,9 @@ func (request *PublicationAdmission) prepareAdmission(client RiverInserter) (Pub
 	if err != nil {
 		return PublicationInputs{}, fmt.Errorf("admit publication: %w", err)
 	}
+	if input.Audio != nil && input.Audio.MatchingRecheckID != nil {
+		return PublicationInputs{}, fmt.Errorf("admit publication: matching move requires internal admission: %w", ErrPublicationAdmissionConflict)
+	}
 	if input.Version == PublicationSourceRepublishInputsVersion {
 		if request.sourceRepublishAdmission == nil {
 			return PublicationInputs{}, fmt.Errorf("admit publication: source republish execution is not activated: %w", ErrPublicationAdmissionConflict)
@@ -246,7 +249,9 @@ func (repository *SetupManagerRepository) AdmitPublicationWithProviderTags(ctx c
 // contract. Generic admission deliberately cannot set this capability.
 func (request *PublicationAdmission) prepareProviderTagAdmission(client RiverInserter) (PublicationInputs, error) {
 	input, err := DecodePublicationInputs(request.FrozenInputs)
-	if err != nil || input.Version != PublicationProviderTagInputsVersion || input.ProviderTags == nil || request.IntentKind != "rewrite" || request.Source != nil || !request.ToolsReadRequired || len(request.Tools) != 2 {
+	if err != nil || input.Version != PublicationProviderTagInputsVersion || input.ProviderTags == nil ||
+		input.ProviderTags.MatchingRecheckID != nil || request.IntentKind != "rewrite" || request.Source != nil ||
+		!request.ToolsReadRequired || len(request.Tools) != 2 {
 		return PublicationInputs{}, fmt.Errorf("admit provider tag publication: invalid frozen request: %w", ErrPublicationAdmissionConflict)
 	}
 	if refresh := input.ProviderTags.Refresh; refresh != nil {

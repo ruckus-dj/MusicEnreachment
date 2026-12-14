@@ -88,6 +88,7 @@ type PublicationAutomaticLyricsRetryInput struct {
 // selected at admission. No codec classification is inferred from the path.
 type PublicationAudioInput struct {
 	ApprovedAssociationID *uuid.UUID                   `json:"approved_association_id,omitempty"`
+	MatchingRecheckID     *uuid.UUID                   `json:"matching_recheck_id,omitempty"`
 	WorkID                uuid.UUID                    `json:"work_id"`
 	RootID                uuid.UUID                    `json:"root_id"`
 	LocationID            uuid.UUID                    `json:"location_id"`
@@ -532,6 +533,10 @@ func (input PublicationInputs) Clone() PublicationInputs {
 	}
 	if input.ProviderTags != nil {
 		providerTags := *input.ProviderTags
+		if providerTags.MatchingRecheckID != nil {
+			recheck := *providerTags.MatchingRecheckID
+			providerTags.MatchingRecheckID = &recheck
+		}
 		if providerTags.Refresh != nil {
 			refresh := *providerTags.Refresh
 			refresh.AfterPathTokens = maps.Clone(refresh.AfterPathTokens)

@@ -24,44 +24,38 @@ func musicBrainzMergeLockError(err error) error {
 // absent FK children; the locks on existing children also prevent removal and
 // retargeting. Use NOWAIT because matching, publication and provider refresh
 // can already hold some of the rows in the opposite order.
-// These locks protect position scope for pending Local recheck receipts and
-// catalog compatibility, not source holds or retained generic attempts.
-func lockMusicBrainzMergePublicationScope(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) error {
-	var boundTracks []uuid.UUID
-	var err error
+func lockMusicBrainzMergeCompatibilityScope(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) error {
 	if merge.Kind == "artist" {
-		boundTracks, err = lockMusicBrainzMergeArtistEdges(ctx, tx, merge)
-	} else {
-		boundTracks, err = lockMusicBrainzMergeProviderEdges(ctx, tx, merge)
+		return nil
 	}
+	boundTracks, err := lockMusicBrainzMergeProviderEdges(ctx, tx, merge)
 	if err != nil {
 		return fmt.Errorf("fence affected MusicBrainz edges: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_track WHERE id=ANY(?::uuid[]) ORDER BY id FOR UPDATE NOWAIT`,
 		uuidArray(boundTracks)); err != nil {
-		return fmt.Errorf("fence new affected MusicBrainz positions: %w", err)
+		return fmt.Errorf("fence MusicBrainz mapped tracks: %w", err)
 	}
 
-	// Match the Local recheck bridge's position and predecessor fences before
-	// checking for its independent receipt.
+	// Recording compatibility uses positions reached by a track binding,
+	// while a release move also checks every position in the local edition.
 	var positions []struct {
-		ID          uuid.UUID
 		TrackID     uuid.UUID
 		RecordingID *uuid.UUID
 	}
-	if err := tx.NewRaw(`SELECT p.id,p.track_id,p.recording_id FROM release_track p WHERE `+musicBrainzMergeAffectedPositions+
-		` ORDER BY p.id FOR UPDATE NOWAIT`, musicBrainzMergeAffectedPositionArgs(merge)...).Scan(ctx, &positions); err != nil {
+	if err := tx.NewRaw(`SELECT p.track_id,p.recording_id FROM release_track p
+		WHERE p.track_id=ANY(?::uuid[]) OR (?='release' AND p.release_id IN (?,?))
+		ORDER BY p.id FOR UPDATE NOWAIT`, uuidArray(boundTracks), merge.Kind, merge.OldOwnerID, merge.TargetOwnerID).Scan(ctx, &positions); err != nil {
 		return fmt.Errorf("fence affected MusicBrainz positions: %w", err)
 	}
-	var positionIDs, tracks, recordings []uuid.UUID
-	for _, position := range positions {
-		positionIDs = append(positionIDs, position.ID)
-		tracks = append(tracks, position.TrackID)
-		if position.RecordingID != nil {
-			recordings = append(recordings, *position.RecordingID)
-		}
-	}
 	if merge.Kind == "release" {
+		var tracks, recordings []uuid.UUID
+		for _, position := range positions {
+			tracks = append(tracks, position.TrackID)
+			if position.RecordingID != nil {
+				recordings = append(recordings, *position.RecordingID)
+			}
+		}
 		// Moving a release binding also proves that the track is not shared
 		// with another edition (including one added concurrently) and reads
 		// its local recording binding.
@@ -79,17 +73,6 @@ func lockMusicBrainzMergePublicationScope(ctx context.Context, tx bun.Tx, merge 
 				return fmt.Errorf("fence release position compatibility: %w", err)
 			}
 		}
-	}
-	// Refuse any scope expansion before the retained-authority and binding
-	// checks. In particular, never accept on a position we didn't lock.
-	var expanded bool
-	args := append(musicBrainzMergeAffectedPositionArgs(merge), uuidArray(positionIDs))
-	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM release_track p WHERE `+musicBrainzMergeAffectedPositions+
-		` AND NOT (p.id=ANY(?::uuid[])))`, args...).Scan(ctx, &expanded); err != nil {
-		return fmt.Errorf("recheck MusicBrainz publication scope: %w", err)
-	}
-	if expanded {
-		return fmt.Errorf("MusicBrainz publication scope expanded: %w", errMusicBrainzMergeStale)
 	}
 	return nil
 }
@@ -142,33 +125,4 @@ func lockMusicBrainzMergeProviderEdges(ctx context.Context, tx bun.Tx, merge mus
 	err := tx.NewRaw(`SELECT local_track_id FROM provider_local_track WHERE provider_id=? AND provider_track_id=ANY(?::uuid[])
 		ORDER BY provider_track_id FOR UPDATE NOWAIT`, merge.ProviderID, uuidArray(providerTracks)).Scan(ctx, &boundTracks)
 	return boundTracks, err
-}
-
-func lockMusicBrainzMergeArtistEdges(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) ([]uuid.UUID, error) {
-	owners := []any{merge.OldOwnerID, merge.TargetOwnerID}
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_artist WHERE id IN (?,?) ORDER BY id FOR UPDATE NOWAIT`, owners...); err != nil {
-		return nil, err
-	}
-	var tracks []uuid.UUID
-	if err := tx.NewRaw(`SELECT track_id FROM track_artist WHERE artist_id IN (?,?) ORDER BY track_id,position FOR UPDATE NOWAIT`,
-		owners...).Scan(ctx, &tracks); err != nil {
-		return nil, err
-	}
-	for _, step := range []struct {
-		query string
-		args  []any
-	}{
-		{`SELECT release_id FROM release_artist WHERE artist_id IN (?,?) ORDER BY release_id,position FOR UPDATE NOWAIT`, owners},
-		{`SELECT recording_id FROM recording_artist WHERE artist_id IN (?,?) ORDER BY recording_id,position FOR UPDATE NOWAIT`, owners},
-		{`SELECT r.id FROM local_release r WHERE r.primary_artist_id IN (?,?) OR EXISTS (
-			SELECT 1 FROM release_artist a WHERE a.release_id=r.id AND a.artist_id IN (?,?)) ORDER BY r.id FOR UPDATE NOWAIT`,
-			[]any{merge.OldOwnerID, merge.TargetOwnerID, merge.OldOwnerID, merge.TargetOwnerID}},
-		{`SELECT r.id FROM local_recording r WHERE EXISTS (
-			SELECT 1 FROM recording_artist a WHERE a.recording_id=r.id AND a.artist_id IN (?,?)) ORDER BY r.id FOR UPDATE NOWAIT`, owners},
-	} {
-		if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {
-			return nil, err
-		}
-	}
-	return tracks, nil
 }

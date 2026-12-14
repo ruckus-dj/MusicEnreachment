@@ -305,6 +305,20 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		if err != nil {
 			return err
 		}
+		if attempt.IntentKind == "audio" && attempt.ExpectedGeneration == nil {
+			frozen, err := DecodePublicationInputs(attempt.FrozenInputs)
+			if err != nil {
+				return err
+			}
+			if frozen.Audio != nil && frozen.Audio.MatchingRecheckID != nil &&
+				(!matchingMove || member == nil || !matchingRecheckMoveContract(attempt, frozen, member) ||
+					!matchingRecheckMoveContract(attempt, input, member)) {
+				return ErrPublicationAdmissionConflict
+			}
+		}
+		if err := validateMatchingRecheckProviderTagSettlement(ctx, tx, attempt, member, input, newOrdinaryInstall); err != nil {
+			return err
+		}
 		if newOrdinaryInstall {
 			if err := recordOrdinaryInstallCandidates(ctx, tx, attempt, member, result); err != nil {
 				return err
@@ -439,6 +453,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 			if err := validateMatchingRecheckMovedResult(attempt, input, member, predecessor, witness, observation); err != nil {
 				return err
+			}
+			if newOrdinaryInstall {
+				if err := validateFreshMatchingRecheckMove(ctx, tx, attempt, input, member, witness); err != nil {
+					return err
+				}
 			}
 			matchingPredecessor = &predecessor
 			if member.SamePath {
@@ -617,7 +636,9 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			return nil
 		}
 		orderedPreparedInstall := prepared != nil && prepared.ordered
-		if !orderedPreparedInstall && !orderedOrdinaryInstall && input.Audio != nil && !sourceRepublish && input.AudioUpgrade == nil && attempt.CurrentFirstScope == nil {
+		settlingRecordedMove := matchingMove && result.RecordedNativeRecovery
+		if !orderedPreparedInstall && !orderedOrdinaryInstall && !settlingRecordedMove &&
+			input.Audio != nil && !sourceRepublish && input.AudioUpgrade == nil && attempt.CurrentFirstScope == nil {
 			// Normal installation already checked the required receipt. Check the
 			// choice again under a database lock, including inspection-only
 			// recovery after a crash before the previous result commit.
@@ -640,7 +661,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				return fmt.Errorf("commit publication result: read first-audio cover selection: %w", err)
 			}
 		}
-		if newOrdinaryInstall && input.InitialLyrics != nil {
+		if newOrdinaryInstall && input.InitialLyrics != nil && !matchingMove {
 			current, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
 				input.InitialLyrics.ExpectedMetadataRevision, input.InitialLyrics.Desired)
 			if err != nil || !current {

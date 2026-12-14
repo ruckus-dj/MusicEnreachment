@@ -17,7 +17,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestMusicBrainzMergeFencesPositionsWithoutFencingSourcesPostgreSQL(t *testing.T) {
+func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -132,9 +132,9 @@ func TestMusicBrainzMergeFencesPositionsWithoutFencingSourcesPostgreSQL(t *testi
 			oldBound, redirectUnchanged, aliased, err)
 	}
 
-	// No attempt/source exists for these insertions before the merge locks its
-	// scope. An unrelated automatic merge on the very same provider source
-	// must finish while the first one still holds all of its locks.
+	// This position shares the recording owner, not a provider track.
+	// Neither its first attempt nor an unrelated merge on the same provider
+	// source should wait for this merge to finish.
 	var epoch uuid.UUID
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 		t.Fatal(err)
@@ -161,7 +161,9 @@ func TestMusicBrainzMergeFencesPositionsWithoutFencingSourcesPostgreSQL(t *testi
 		if conflict, err := repo.acceptMusicBrainzMerge(otherCtx, unrelated, moveMusicBrainzRecordingBinding); err != nil || conflict != "" {
 			return "", fmt.Errorf("unrelated merge while first merge is open: conflict=%q, err=%w", conflict, err)
 		}
-		assertPublicationLockTimeout(t, insertFirstAttempt(ctx))
+		if err := insertFirstAttempt(otherCtx); err != nil {
+			return "", fmt.Errorf("first attempt while affected merge is open: %w", err)
+		}
 		// In the reverse order, a source writer can update an existing association
 		// and variant, add another source, and validate both variants.
 		if err := db.RunInTx(otherCtx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -182,8 +184,16 @@ func TestMusicBrainzMergeFencesPositionsWithoutFencingSourcesPostgreSQL(t *testi
 	}); err != nil || conflict != "" {
 		t.Fatalf("accept fenced merge: conflict=%q, err=%v", conflict, err)
 	}
-	if err := insertFirstAttempt(ctx); err != nil {
-		t.Fatal(err)
+	var retained bool
+	if err := db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM track_publication_attempt a
+		JOIN publication_reconciliation_request r ON r.output_epoch=a.epoch AND r.position_id=a.position_id
+		JOIN publication_reconciliation_dirty_scope d ON d.output_epoch=r.output_epoch AND d.position_id=r.position_id
+		WHERE a.operation_id=? AND a.position_id=? AND a.epoch=? AND a.phase='queued'
+		  AND d.scope='binding_change' AND d.generation=r.requested_generation
+		  AND r.requested_generation>r.reconciled_generation
+	)`, operation, position, epoch).Scan(ctx, &retained); err != nil || !retained {
+		t.Fatalf("merge lost concurrent first attempt or newer demand: retained=%v err=%v", retained, err)
 	}
 }
 

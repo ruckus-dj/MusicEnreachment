@@ -129,13 +129,15 @@ type matchingRecheckPublicationPredecessor struct {
 // matchingRecheckPublicationPredecessorWitness freezes the exact CURRENT the
 // receipt may replace. It is committed with the receipt, not inferred later.
 type matchingRecheckPublicationPredecessorWitness struct {
-	Version          int                       `json:"version"`
-	PositionID       uuid.UUID                 `json:"position_id"`
-	OutputEpoch      uuid.UUID                 `json:"output_epoch"`
-	Generation       uuid.UUID                 `json:"generation"`
-	RelativePath     string                    `json:"relative_path"`
-	NamespaceClaimID uuid.UUID                 `json:"namespace_claim_id"`
-	Current          PublicationCurrentWitness `json:"current"`
+	Version                   int                       `json:"version"`
+	PositionID                uuid.UUID                 `json:"position_id"`
+	OutputEpoch               uuid.UUID                 `json:"output_epoch"`
+	Generation                uuid.UUID                 `json:"generation"`
+	RelativePath              string                    `json:"relative_path"`
+	NamespaceClaimID          uuid.UUID                 `json:"namespace_claim_id"`
+	Current                   PublicationCurrentWitness `json:"current"`
+	LocalProtectionDigest     string                    `json:"local_protection_digest,omitempty"`
+	ProviderTagContractDigest string                    `json:"provider_tag_contract_digest,omitempty"`
 }
 
 // admitMatchingRecheckPublicationsTx admits the prepared same-position
@@ -156,6 +158,18 @@ func admitMatchingRecheckPublicationsTx(
 		return fmt.Errorf("admit matching recheck publications: admission scope is incomplete: %w", ErrIncomingMatchConflict)
 	}
 	for _, publication := range publications {
+		if !validProviderTagRewrite(publication.input) || publication.input.ProviderTags.Refresh != nil ||
+			publication.input.ProviderTags.MatchingRecheckID != nil {
+			return fmt.Errorf("admit matching recheck publication: invalid provider-tag contract: %w", ErrPublicationAdmissionConflict)
+		}
+		provider := *publication.input.ProviderTags
+		provider.MatchingRecheckID = &recheckID
+		publication.input.ProviderTags = &provider
+		frozen, err := json.Marshal(publication.input)
+		if err != nil {
+			return fmt.Errorf("admit matching recheck publication: encode frozen inputs: %w", err)
+		}
+		publication.admission.FrozenInputs = frozen
 		operationID, err := manager.admitPublicationTx(ctx, tx, publication.admission, publication.input, uuid.New(), client)
 		if err != nil {
 			return fmt.Errorf("admit matching recheck publication: %w", err)
@@ -418,14 +432,24 @@ func lockMatchingRecheckPublicationPredecessorTx(
 	if !found {
 		return matchingRecheckPublicationPredecessor{}, fmt.Errorf("admit matching recheck publications: namespace target is not the predecessor: %w", ErrPublicationAdmissionConflict)
 	}
+	protection, err := readMatchingRecheckProtection(ctx, tx, admission.ExpectedReleaseID, admission.PositionID)
+	if err != nil {
+		return matchingRecheckPublicationPredecessor{}, fmt.Errorf("admit matching recheck publication: freeze local protection: %w", err)
+	}
+	contract, err := matchingRecheckProviderTagContractDigest(publication.input)
+	if err != nil {
+		return matchingRecheckPublicationPredecessor{}, err
+	}
 	snapshot, err := json.Marshal(matchingRecheckPublicationPredecessorWitness{
-		Version:          1,
-		PositionID:       admission.PositionID,
-		OutputEpoch:      epoch,
-		Generation:       *admission.ExpectedGeneration,
-		RelativePath:     provider.Current.RelativePath,
-		NamespaceClaimID: claim.ID,
-		Current:          provider.Current,
+		Version:                   1,
+		PositionID:                admission.PositionID,
+		OutputEpoch:               epoch,
+		Generation:                *admission.ExpectedGeneration,
+		RelativePath:              provider.Current.RelativePath,
+		NamespaceClaimID:          claim.ID,
+		Current:                   provider.Current,
+		LocalProtectionDigest:     protection,
+		ProviderTagContractDigest: contract,
 	})
 	if err != nil {
 		return matchingRecheckPublicationPredecessor{}, fmt.Errorf("admit matching recheck publications: encode predecessor witness: %w", err)

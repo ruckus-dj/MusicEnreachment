@@ -83,7 +83,7 @@ func (service *LibraryPublications) PrepareMatchingRecheckMovedPublication(ctx c
 	if len(preview.Blockers) != 0 || preview.SelectedSource == nil || preview.Transform == nil {
 		return persistence.PublicationAdmission{}, persistence.ErrPublicationAdmissionConflict
 	}
-	if err := matchingRecheckMovedQuality(preview.Transform, selected, snapshot.Predecessor,
+	if err := matchingRecheckMovedQuality(preview.Transform, selected.Quality, snapshot.Predecessor,
 		publication.AudioPublicationFormat(runtimeSettings.PublicationFormat)); err != nil {
 		return persistence.PublicationAdmission{}, err
 	}
@@ -173,8 +173,8 @@ func matchingRecheckMovedSource(snapshot *persistence.LibraryFirstPublicationCon
 // matchingRecheckMovedQuality reuses the source-republish output quality
 // comparison against the exact predecessor CURRENT. An unavailable predecessor
 // witness, an unknown comparison or a would-be downgrade fails closed.
-func matchingRecheckMovedQuality(transform *publication.AudioTransformPlan, selected *persistence.FirstPublicationSource, predecessor persistence.TrackPublication, format publication.AudioPublicationFormat) error {
-	if transform == nil || selected == nil || predecessor.PositionID == uuid.Nil || predecessor.Generation == uuid.Nil ||
+func matchingRecheckMovedQuality(transform *publication.AudioTransformPlan, facts persistence.PersistedAudioFacts, predecessor persistence.TrackPublication, format publication.AudioPublicationFormat) error {
+	if transform == nil || predecessor.PositionID == uuid.Nil || predecessor.Generation == uuid.Nil ||
 		len(predecessor.ActualAudio) == 0 {
 		return persistence.ErrPublicationAdmissionConflict
 	}
@@ -184,7 +184,7 @@ func matchingRecheckMovedQuality(transform *publication.AudioTransformPlan, sele
 		return fmt.Errorf("read predecessor publication audio: %w", persistence.ErrPublicationAdmissionConflict)
 	}
 	current := &persistence.LibraryPublicationCurrent{Record: predecessor, Audio: currentAudio}
-	comparison := sourceRepublishOutputQualityComparison(transform, selected, current, format)
+	comparison := sourceRepublishOutputQualityComparison(transform, &persistence.FirstPublicationSource{Quality: facts}, current, format)
 	if comparison == publication.QualityWorse || comparison == publication.QualityUnknown {
 		return fmt.Errorf("moved publication would reduce predecessor quality: %w", persistence.ErrPublicationAdmissionConflict)
 	}
