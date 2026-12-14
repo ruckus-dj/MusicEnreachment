@@ -55,17 +55,13 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistDiscography(ctx 
 	if validateDiscographyKey(snapshot.Key) != nil {
 		return errors.New("matching discography snapshot is invalid")
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return err
 		}
-		var operationID uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM operation WHERE id=? AND kind='provider_artist_release_browse'
-			AND provider_cache_key=? AND provider_source_id=? AND provider_configuration_identity=?
-			AND state='running' AND attempt=? AND river_job_id=? AND provider_execution_epoch=? FOR UPDATE`,
-			fence.OperationID, key, snapshot.Key.ProviderSourceID, snapshot.Key.ConfigurationIdentity,
-			fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch).Scan(ctx, &operationID); err != nil {
-			return fmt.Errorf("lock matching discography delivery: %w", err)
+		owner := ArtistDiscographyOwner{Operation: &fence}
+		if err := observeArtistDiscographyOwner(ctx, tx, owner, snapshot.Key.ProviderSourceID, snapshot.Key.ConfigurationIdentity, snapshot.Key.ArtistMBID); err != nil {
+			return err
 		}
 		var source ProviderSource
 		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity FROM provider_source source
@@ -80,36 +76,51 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistDiscography(ctx 
 		if err != nil {
 			return err
 		}
+		batch := artistReceiptBatch{confirm: func() error {
+			return confirmArtistDiscographyOwner(ctx, tx, source.ID, source.ConfigurationIdentity, snapshot.Key.ArtistMBID, owner)
+		}}
 		if receipt != nil {
 			var saved ArtistDiscographySnapshot
 			if receipt.Kind != "provider_artist_release_browse" || json.Unmarshal(receipt.Payload, &saved) != nil ||
 				saved.Key != snapshot.Key || !validMatchingDiscographySnapshot(saved) {
 				return errors.New("saved matching discography receipt is invalid")
 			}
-			return captureMatchingArtistResponse(ctx, tx, fence, source, key, receipt.Payload, receipt.Revision)
+			if err := batch.capture(ctx, tx, fence, source, key, receipt.Payload, receipt.Revision); err != nil {
+				return err
+			}
+			return batch.replayStatus()
 		}
 		if !validMatchingDiscographySnapshot(snapshot) {
 			return errors.New("matching discography snapshot is invalid")
 		}
-		var locked uuid.UUID
-		if err := tx.NewRaw(`SELECT provider_source_id FROM provider_artist_discography
-			WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? FOR SHARE`,
-			snapshot.Key.ProviderSourceID, snapshot.Key.ConfigurationIdentity, snapshot.Key.ArtistMBID).Scan(ctx, &locked); err != nil {
-			return fmt.Errorf("lock matching discography snapshot: %w", err)
-		}
-		current, err := readDiscographySnapshot(ctx, tx, snapshot.Key)
+		payload, err := json.Marshal(snapshot)
 		if err != nil {
 			return err
 		}
-		if current == nil || !reflect.DeepEqual(*current, snapshot) {
-			return errors.New("matching discography snapshot changed before capture")
-		}
-		payload, err := json.Marshal(current)
-		if err != nil {
+		if err := batch.capture(ctx, tx, fence, source, key, payload, nil); err != nil {
 			return err
 		}
-		if err := captureMatchingArtistResponse(ctx, tx, fence, source, key, payload, nil); err != nil {
-			return err
+		if batch.wrote {
+			// A verification can change hints without changing membership.
+			// Check the returned version's complete projection before commit.
+			result, err := tx.NewRaw(`UPDATE provider_artist_discography SET receipt_capture_count=receipt_capture_count+1
+				WHERE provider_source_id=? AND provider_id=? AND configuration_identity=? AND artist_mbid=?
+				AND content_revision=? AND last_verified_at=? AND release_count=?`,
+				source.ID, source.ProviderID, source.ConfigurationIdentity, snapshot.Key.ArtistMBID,
+				snapshot.ContentRevision, snapshot.LastVerifiedAt, len(snapshot.ReleaseKeys)).Exec(ctx)
+			if err != nil {
+				return fmt.Errorf("record matching discography capture: %w", err)
+			}
+			if err := requireRowsAffected(result, 1, "matching discography snapshot changed before capture"); err != nil {
+				return err
+			}
+			current, err := readDiscographySnapshot(ctx, tx, snapshot.Key)
+			if err != nil {
+				return err
+			}
+			if current == nil || !reflect.DeepEqual(*current, snapshot) {
+				return errors.New("matching discography snapshot changed before capture")
+			}
 		}
 		receipt, err = getMatchingArtistResponse(ctx, tx, uuid.Nil, fence.OperationID, key, &fence)
 		if err != nil {
@@ -118,8 +129,12 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistDiscography(ctx 
 		if receipt == nil {
 			return errors.New("matching discography lost its delivery")
 		}
-		return nil
+		return batch.replayStatus()
 	})
+	if errors.Is(err, errArtistReceiptAlreadyCaptured) {
+		return nil
+	}
+	return err
 }
 
 func appendCanonicalArtistProjection(result *ProviderMatchingSnapshot, entities map[MatchingCanonicalKey]MatchingProjectionEntity,
@@ -498,6 +513,28 @@ func validCanonicalHeaderReceipt(receipt MatchingArtistResponse, sourceID uuid.U
 }
 
 func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence, source ProviderSource, key string, payload []byte, revision *string) error {
+	// Provider response writers have already confirmed the operation.
+	var batch artistReceiptBatch
+	return batch.capture(ctx, tx, fence, source, key, payload, revision)
+}
+
+type artistReceiptBatch struct {
+	confirm func() error
+	wrote   bool
+}
+
+var errArtistReceiptAlreadyCaptured = errors.New("matching artist receipt won by concurrent delivery")
+
+// If confirmation wrote operation progress but every receipt was already
+// supplied by a compatible winner, roll back the provisional progress too.
+func (batch *artistReceiptBatch) replayStatus() error {
+	if batch.confirm == nil && !batch.wrote {
+		return errArtistReceiptAlreadyCaptured
+	}
+	return nil
+}
+
+func (batch *artistReceiptBatch) capture(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence, source ProviderSource, key string, payload []byte, revision *string) error {
 	type dependency struct {
 		RunID    uuid.UUID      `bun:"parent_run_id"`
 		Kind     string         `bun:"kind"`
@@ -605,6 +642,12 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 		if err != nil {
 			return err
 		}
+		if batch.confirm != nil {
+			if err := batch.confirm(); err != nil {
+				return err
+			}
+			batch.confirm = nil
+		}
 		result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
 			WHERE parent_run_id=? AND request_id=? AND cache_key=?
 				AND terminal_outcome IS NULL AND accepted_artist_response IS NULL`,
@@ -617,6 +660,7 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 			return fmt.Errorf("count captured artist matching dependencies: %w", err)
 		}
 		if count == 1 {
+			batch.wrote = true
 			continue
 		}
 		if count != 0 {

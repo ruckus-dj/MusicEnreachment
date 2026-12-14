@@ -397,6 +397,10 @@ func TestMatchingDiscographyCaptureConcurrentDependencyWinnerPostgreSQL(t *testi
 			if err := tx.NewRaw(`SELECT ctid::text FROM matching_provider_dependency WHERE request_id=?`, op.ID).Scan(ctx, &winnerCTID); err != nil {
 				t.Fatal(err)
 			}
+			var operationVersion string
+			if err := db.NewRaw(`SELECT ctid::text FROM operation WHERE id=?`, op.ID).Scan(ctx, &operationVersion); err != nil {
+				t.Fatal(err)
+			}
 			fence := persistence.ProviderDeliveryFence{OperationID: op.ID, Attempt: 1, RiverJobID: *op.RiverJobID, ExecutionEpoch: epoch}
 			captureCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
@@ -437,6 +441,20 @@ func TestMatchingDiscographyCaptureConcurrentDependencyWinnerPostgreSQL(t *testi
 			wantError := scenario == "terminal commit" || scenario == "incompatible receipt"
 			if (err != nil) != wantError {
 				t.Fatalf("capture error=%v, want error=%t", err, wantError)
+			}
+			var count int
+			var operationChanged bool
+			if err := db.NewRaw(`SELECT d.receipt_capture_count,o.ctid::text<>?
+				FROM provider_artist_discography d JOIN operation o ON o.provider_source_id=d.provider_source_id
+				WHERE o.id=? AND d.artist_mbid=?`, operationVersion, op.ID, artist).Scan(ctx, &count, &operationChanged); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "terminal rollback" {
+				if count != 1 || !operationChanged {
+					t.Fatalf("capture not committed: count=%d operationChanged=%t", count, operationChanged)
+				}
+			} else if count != 0 || operationChanged {
+				t.Fatalf("loser committed progress: count=%d operationChanged=%t", count, operationChanged)
 			}
 			var state struct {
 				Terminal *string `bun:"terminal_outcome"`

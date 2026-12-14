@@ -408,7 +408,7 @@ func (repository *ProviderCacheRepository) IsArtistDiscographyCompleteForOwner(c
 }
 
 func (repository *ProviderCacheRepository) EnqueueArtistCardForDiscographyOwner(ctx context.Context, client RiverInserter, args MusicBrainzArtistCardArgs, owner ArtistDiscographyOwner) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 			return err
 		}
@@ -419,22 +419,40 @@ func (repository *ProviderCacheRepository) EnqueueArtistCardForDiscographyOwner(
 		if identity != args.ConfigurationIdentity {
 			return errors.New("artist discography: configuration changed")
 		}
-		if err := confirmArtistDiscographyOwner(ctx, tx, args.SourceID, args.ConfigurationIdentity, args.ArtistMBID, owner); err != nil {
-			return err
-		}
 		artist, err := canonicalArtistMBID(args.ArtistMBID)
 		if err != nil {
 			return err
 		}
+		const predecessor = `FROM provider_artist_discography d
+			JOIN provider_source s ON s.id=d.provider_source_id AND s.provider_id=d.provider_id
+				AND s.configuration_identity=d.configuration_identity
+			WHERE d.provider_source_id=? AND d.configuration_identity=? AND d.artist_mbid=?
+				AND d.last_verified_at IS NOT NULL AND d.release_hints IS NOT NULL AND d.release_mbids IS NOT NULL`
 		var revision int64
-		if err := tx.NewRaw(`SELECT content_revision FROM provider_artist_discography
-			WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?
-				AND last_verified_at IS NOT NULL AND release_hints IS NOT NULL AND release_mbids IS NOT NULL FOR SHARE`,
+		if err := tx.NewRaw(`SELECT d.content_revision `+predecessor,
 			args.SourceID, args.ConfigurationIdentity, artist).Scan(ctx, &revision); err != nil {
 			return fmt.Errorf("read discography enrichment predecessor: %w", err)
 		}
-		if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, args.SourceID, args.ConfigurationIdentity, musicBrainzEnrichmentDiscography, artist, revision, true); err != nil {
+		if err := confirmArtistDiscographyOwner(ctx, tx, args.SourceID, args.ConfigurationIdentity, args.ArtistMBID, owner); err != nil {
 			return err
+		}
+		accepted, err := upsertMusicBrainzEnrichmentIntentTx(ctx, tx, args.SourceID, args.ConfigurationIdentity, musicBrainzEnrichmentDiscography, artist, revision, true)
+		if err != nil {
+			return err
+		}
+		if !accepted {
+			return errors.New("artist discography: enrichment intent has a newer revision")
+		}
+		// Completion and dispatch write this same intent. Recheck with a fresh
+		// snapshot after winning the write, without locking the discography row
+		// that a competing completion or dispatch may already hold.
+		var current bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 `+predecessor+` AND d.content_revision=?)`,
+			args.SourceID, args.ConfigurationIdentity, artist, revision).Scan(ctx, &current); err != nil {
+			return fmt.Errorf("recheck discography enrichment predecessor: %w", err)
+		}
+		if !current {
+			return errors.New("artist discography: enrichment predecessor changed")
 		}
 		return enqueueArtistCardTx(ctx, tx, client, args)
 	})

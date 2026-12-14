@@ -33,9 +33,12 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,
 		provider_source_id,provider_configuration_identity,provider_cache_key)
 		VALUES (?,'provider_artist_release_browse','running','fetching','{"discography":true}',1,81,3,?,'current',?)`, op, source, cacheKey)
+	releaseID := uuid.NewString()
 	exec(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,
 		release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
-		VALUES (?,?,'current',?,0,now(),'[]','[]',1,now())`, source, provider, key.ArtistMBID)
+		VALUES (?,?,'current',?,1,now(),jsonb_build_array(?::text),
+			jsonb_build_array(jsonb_build_object('release_id',?::text,'title','original')),1,now())`,
+		source, provider, key.ArtistMBID, releaseID, releaseID)
 	register := func() uuid.UUID {
 		t.Helper()
 		parent := uuid.New()
@@ -58,6 +61,37 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 	snapshot, err := cache.ReadArtistDiscography(ctx, key)
 	if err != nil || snapshot == nil {
 		t.Fatalf("snapshot: %+v %v", snapshot, err)
+	}
+	for _, race := range []struct{ target, change string }{
+		{"UPDATE OPERATION SET UPDATED_AT", `UPDATE operation SET provider_execution_epoch=4 WHERE id=?`},
+		{"UPDATE PROVIDER_ARTIST_DISCOGRAPHY SET RECEIPT_CAPTURE_COUNT", `UPDATE provider_artist_discography
+			SET release_hints=jsonb_set(release_hints,'{0,title}','"replacement"') WHERE provider_source_id=?`},
+	} {
+		hook := &discographyCASRaceHook{target: race.target}
+		hook.change = func(ctx context.Context) error {
+			id := source
+			if race.target == "UPDATE OPERATION SET UPDATED_AT" {
+				id = op
+			}
+			_, err := db.ExecContext(ctx, race.change, id)
+			return err
+		}
+		racing := NewProviderCacheRepository(db.WithQueryHook(hook))
+		err := racing.CaptureMatchingArtistDiscography(ctx, fence, *snapshot)
+		if !hook.fired || hook.err != nil || hook.lockingRead != "" || err == nil {
+			t.Fatalf("race %s fired=%t writer=%v locking read=%s capture=%v", race.target, hook.fired, hook.err, hook.lockingRead, err)
+		}
+		var clean bool
+		if err := db.NewRaw(`SELECT receipt_capture_count=0 AND NOT EXISTS (
+			SELECT 1 FROM matching_provider_dependency WHERE request_id=? AND accepted_artist_response IS NOT NULL)
+			FROM provider_artist_discography WHERE provider_source_id=?`, op, source).Scan(ctx, &clean); err != nil || !clean {
+			t.Fatalf("lost authority left provisional receipts: clean=%t err=%v", clean, err)
+		}
+		fence.ExecutionEpoch = 4
+	}
+	snapshot, err = cache.ReadArtistDiscography(ctx, key)
+	if err != nil || snapshot == nil || snapshot.ReleaseHints[0].Title != "replacement" {
+		t.Fatalf("new hints: %+v %v", snapshot, err)
 	}
 	// Sequence values survive rollback. Reject the second write regardless
 	// of which parent happens to be first in the batch.
@@ -87,6 +121,20 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(2, 4)
+	readCapture := func() string {
+		t.Helper()
+		var state string
+		if err := db.NewRaw(`SELECT jsonb_build_array(o.updated_at,d.receipt_capture_count,d.ctid)::text
+			FROM provider_artist_discography d JOIN operation o ON o.provider_source_id=d.provider_source_id
+			WHERE o.id=? AND d.receipt_capture_count=1`, op).Scan(ctx, &state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	before := readCapture()
+	if err := cache.CaptureMatchingArtistDiscography(ctx, fence, *snapshot); err != nil || readCapture() != before {
+		t.Fatalf("pure replay changed operation or snapshot: %v", err)
+	}
 	exec(`DELETE FROM provider_artist_discography WHERE provider_source_id=?`, source)
 	register()
 	for range 2 {

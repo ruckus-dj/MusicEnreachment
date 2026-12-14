@@ -21,6 +21,13 @@ const (
 // fresh request may renew enrichment without changing the content revision;
 // preserve outstanding deliveries so live and missing jobs can still be reused.
 func recordMusicBrainzEnrichmentIntentTx(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, configID string, kind musicBrainzEnrichmentPredecessor, mbid uuid.UUID, revision int64, renew bool) error {
+	_, err := upsertMusicBrainzEnrichmentIntentTx(ctx, tx, sourceID, configID, kind, mbid, revision, renew)
+	return err
+}
+
+// upsertMusicBrainzEnrichmentIntentTx reports whether the intent accepted the
+// revision. With renew set, only a newer existing revision rejects the write.
+func upsertMusicBrainzEnrichmentIntentTx(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, configID string, kind musicBrainzEnrichmentPredecessor, mbid uuid.UUID, revision int64, renew bool) (bool, error) {
 	result, err := tx.ExecContext(ctx, `INSERT INTO provider_musicbrainz_enrichment
 		(provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid, content_revision)
 		VALUES (?, ?, ?, ?, ?)
@@ -32,16 +39,17 @@ func recordMusicBrainzEnrichmentIntentTx(ctx context.Context, tx bun.Tx, sourceI
 			OR (? AND provider_musicbrainz_enrichment.content_revision = EXCLUDED.content_revision)`,
 		sourceID, configID, kind, mbid, revision, renew)
 	if err != nil {
-		return fmt.Errorf("record MusicBrainz enrichment intent: %w", err)
+		return false, fmt.Errorf("record MusicBrainz enrichment intent: %w", err)
 	}
 	count, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("record MusicBrainz enrichment intent: read affected rows: %w", err)
+		return false, fmt.Errorf("record MusicBrainz enrichment intent: read affected rows: %w", err)
 	}
-	if count > 0 {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_notify(?, '')`, MusicBrainzEnrichmentWakeChannel); err != nil {
-			return fmt.Errorf("record MusicBrainz enrichment intent: notify: %w", err)
-		}
+	if count == 0 {
+		return false, nil
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `SELECT pg_notify(?, '')`, MusicBrainzEnrichmentWakeChannel); err != nil {
+		return false, fmt.Errorf("record MusicBrainz enrichment intent: notify: %w", err)
+	}
+	return true, nil
 }
