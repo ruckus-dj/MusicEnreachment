@@ -42,7 +42,7 @@ func TestCoverArtArchiveResumeGenerationMigrationPreservesCheckpoints(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration, publicationResultReceiptMigration, publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration}, "rolled back migrations")
+	assertMigrationGroup(t, group, []string{coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration, publicationResultReceiptMigration, publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration}, "rolled back migrations")
 	var got []byte
 	var written time.Time
 	if err := db.NewRaw(`SELECT data, updated_at FROM cover_art_archive_resume

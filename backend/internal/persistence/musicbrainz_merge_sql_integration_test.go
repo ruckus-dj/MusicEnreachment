@@ -38,7 +38,7 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 	repo := NewProviderCacheRepository(db.WithQueryHook(&log))
 	check := func(wantWrites int, stale bool) {
 		t.Helper()
-		var writes, edges, graph int
+		var writes, edges, graph, evidence int
 		for _, query := range log.queries {
 			// Match whole names so the remaining provider graph checks are
 			// distinguishable from the bindings and local topology.
@@ -63,9 +63,13 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 			if strings.Contains(query, "update musicbrainz_graph_revision ") {
 				graph++
 			}
+			if strings.Contains(query, "update musicbrainz_evidence_revision ") {
+				evidence++
+			}
 		}
-		if writes != wantWrites || edges > writes || graph > edges || (!stale && graph != wantWrites) {
-			t.Errorf("edition batches=%d edge batches=%d graph batches=%d, want %d per type (stale=%v)", writes, edges, graph, wantWrites, stale)
+		if writes != wantWrites || edges > writes || graph > edges || evidence > graph || (!stale && evidence != wantWrites) {
+			t.Errorf("edition=%d edges=%d graph=%d evidence=%d, want %d batches per type (stale=%v)",
+				writes, edges, graph, evidence, wantWrites, stale)
 		}
 		log.queries = nil
 	}

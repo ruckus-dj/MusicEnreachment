@@ -45,8 +45,9 @@ const trackEditionRevisionMigration = "20261214000300"
 const catalogEdgeRevisionMigration = "20261214000400"
 const providerLayoutRevisionMigration = "20261214000500"
 const musicBrainzGraphRevisionMigration = "20261214000600"
+const musicBrainzEvidenceRevisionMigration = "20261214000700"
 
-var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration, operationDeliveryDiagnosticMigration, sourceAnalysisArtifactVersionMigration, publicationWorkspaceMigration, publicationWorkspaceBootstrapMigration, publicationWorkspaceCleanupMigration, sourceCleanupRetryNoMutationMigration, publicationInstallEndpointsMigration, publicationNativeRecoveryRearmMigration, mandatoryArtistSearchBudgetMigration, mandatoryArtistSearchReceiptMigration, coverArtOriginalRequestBudgetMigration, coverArtOriginalRequestProgressMigration, coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration, publicationResultReceiptMigration, publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration}
+var currentMigrationNames = []string{initialSchemaMigration, automaticAlbumPositionMigration, firstLyricsPositionResultMigration, automaticAlbumCoordinationMigration, preparedPublicationInstallMigration, ordinaryPublicationInstallMigration, genreCatalogRefreshLifecycleMigration, operationDeliveryDiagnosticMigration, sourceAnalysisArtifactVersionMigration, publicationWorkspaceMigration, publicationWorkspaceBootstrapMigration, publicationWorkspaceCleanupMigration, sourceCleanupRetryNoMutationMigration, publicationInstallEndpointsMigration, publicationNativeRecoveryRearmMigration, mandatoryArtistSearchBudgetMigration, mandatoryArtistSearchReceiptMigration, coverArtOriginalRequestBudgetMigration, coverArtOriginalRequestProgressMigration, coverArtArchiveResumeGenerationMigration, releaseArtworkContinuationMigration, coverArtOriginalLastFailureMigration, publicationResultReceiptMigration, publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration}
 
 func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	t.Parallel()
@@ -83,7 +84,7 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
 	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request",
 		"automatic_publication_outcome", "publication_automatic_album_position", "matching_local_recheck_handoff", "library_artwork_delivery",
-		"operation_delivery_diagnostic", "publication_workspace", "publication_result_receipt", "track_edition_revision", "catalog_edge_revision"} {
+		"operation_delivery_diagnostic", "publication_workspace", "publication_result_receipt", "track_edition_revision", "catalog_edge_revision", "musicbrainz_evidence_revision"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after rollback", table)
 		}

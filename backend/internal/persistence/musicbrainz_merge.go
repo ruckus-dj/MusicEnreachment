@@ -117,16 +117,14 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		var existing, existingIdentity string
 		var existingSource uuid.UUID
 		var existingOrder int64
-		err = tx.NewRaw(`SELECT issue_target_mbid::text,provider_source_id,configuration_identity,issue_fetch_order FROM musicbrainz_accepted_alias
-			WHERE provider_id=? AND entity_kind=? AND old_mbid=?`, source.ProviderID, input.Kind, input.OldMBID).
-			Scan(ctx, &existing, &existingSource, &existingIdentity, &existingOrder)
+		var newer bool
+		err = tx.NewRaw(`SELECT issue_target_mbid::text,provider_source_id,configuration_identity,issue_fetch_order,
+			EXISTS (SELECT 1 FROM musicbrainz_lookup_issue
+				WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=?)
+			FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid=?`,
+			source.ID, source.ConfigurationIdentity, input.Kind, input.OldMBID, source.ProviderID, input.Kind, input.OldMBID).
+			Scan(ctx, &existing, &existingSource, &existingIdentity, &existingOrder, &newer)
 		if err == nil {
-			var newer bool
-			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM musicbrainz_lookup_issue
-				WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=?)`,
-				source.ID, source.ConfigurationIdentity, input.Kind, input.OldMBID).Scan(ctx, &newer); err != nil {
-				return err
-			}
 			if existing != input.TargetMBID || newer || existingSource != source.ID ||
 				existingIdentity != source.ConfigurationIdentity || existingOrder != input.IssueFetchOrder {
 				return fmt.Errorf("alias differs or has a newer observation: %w", errMusicBrainzMergeStale)
@@ -138,6 +136,10 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		graph := musicBrainzGraphCapture{providerID: source.ProviderID}
 		if err := graph.observe(ctx, tx, input.Kind, input.OldMBID, input.TargetMBID); err != nil {
+			return err
+		}
+		evidence := musicBrainzGraphCapture{sourceID: source.ID}
+		if err := evidence.observe(ctx, tx, input.Kind, input.OldMBID, input.TargetMBID); err != nil {
 			return err
 		}
 		var witness bool
@@ -175,7 +177,10 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			if err := compatibilityScope.advance(ctx, tx); err != nil {
 				return err
 			}
-			return graph.advance(ctx, tx)
+			if err := graph.advance(ctx, tx); err != nil {
+				return err
+			}
+			return evidence.advance(ctx, tx)
 		}
 		var recordingCapture *musicBrainzMergeContext
 		if valid {

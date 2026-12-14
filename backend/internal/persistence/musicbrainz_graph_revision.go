@@ -18,7 +18,18 @@ type graphIdentity struct {
 // move must not replace the version used for an earlier decision.
 type musicBrainzGraphCapture struct {
 	providerID uuid.UUID
+	sourceID   uuid.UUID
 	observed   map[graphIdentity]int64
+}
+
+// Logical identities are shared across a provider, accepted evidence is not.
+// Both tables use the same sparse revision protocol. Only these fixed SQL
+// identifiers vary; owner IDs and keys are always query parameters.
+func (g *musicBrainzGraphCapture) revisionSQL(template string) (string, uuid.UUID) {
+	if g.sourceID != uuid.Nil {
+		return strings.NewReplacer("$table", "musicbrainz_evidence_revision", "$owner", "provider_source_id").Replace(template), g.sourceID
+	}
+	return strings.NewReplacer("$table", "musicbrainz_graph_revision", "$owner", "provider_id").Replace(template), g.providerID
 }
 
 func (g *musicBrainzGraphCapture) remember(id graphIdentity, revision int64) {
@@ -46,9 +57,9 @@ func (g *musicBrainzGraphCapture) observe(ctx context.Context, tx bun.Tx, kind s
 		ProviderKey string
 		Revision    int64
 	}
-	if err := tx.NewRaw(`SELECT provider_key,revision FROM musicbrainz_graph_revision
-		WHERE provider_id=? AND entity_kind=? AND provider_key IN (?)`,
-		g.providerID, kind, bun.List(missing)).Scan(ctx, &rows); err != nil {
+	query, owner := g.revisionSQL(`SELECT provider_key,revision FROM $table
+		WHERE $owner=? AND entity_kind=? AND provider_key IN (?)`)
+	if err := tx.NewRaw(query, owner, kind, bun.List(missing)).Scan(ctx, &rows); err != nil {
 		return fmt.Errorf("observe MusicBrainz graph: %w", err)
 	}
 	for _, row := range rows {
@@ -72,27 +83,27 @@ func (g *musicBrainzGraphCapture) advance(ctx context.Context, tx bun.Tx) error 
 		versions = append(versions, revision)
 	}
 	var matched int
-	err := tx.NewRaw(`WITH expected AS (
-			SELECT ?::uuid AS provider_id, e.* FROM unnest(ARRAY[?]::text[],ARRAY[?]::text[],ARRAY[?]::bigint[])
+	query, owner := g.revisionSQL(`WITH expected AS (
+			SELECT ?::uuid AS $owner, e.* FROM unnest(ARRAY[?]::text[],ARRAY[?]::text[],ARRAY[?]::bigint[])
 				AS e(entity_kind,provider_key,revision)
 			ORDER BY entity_kind,provider_key
 		), created AS (
-			INSERT INTO musicbrainz_graph_revision
-				(provider_id,entity_kind,provider_key,revision,last_writer,base_revision)
-			SELECT provider_id,entity_kind,provider_key,nextval('public.catalog_edge_revision_seq'),pg_current_xact_id(),0
+			INSERT INTO $table
+				($owner,entity_kind,provider_key,revision,last_writer,base_revision)
+			SELECT $owner,entity_kind,provider_key,nextval('public.catalog_edge_revision_seq'),pg_current_xact_id(),0
 			FROM expected e WHERE e.revision=0 AND NOT EXISTS (
-				SELECT 1 FROM musicbrainz_graph_revision r WHERE (r.provider_id,r.entity_kind,r.provider_key)
-					=(e.provider_id,e.entity_kind,e.provider_key))
+				SELECT 1 FROM $table r WHERE (r.$owner,r.entity_kind,r.provider_key)
+					=(e.$owner,e.entity_kind,e.provider_key))
 			ON CONFLICT DO NOTHING RETURNING 1
 		), advanced AS (
-			UPDATE musicbrainz_graph_revision r SET revision=nextval('public.catalog_edge_revision_seq'),
+			UPDATE $table r SET revision=nextval('public.catalog_edge_revision_seq'),
 				last_writer=pg_current_xact_id(),base_revision=e.revision
-			FROM expected e WHERE (r.provider_id,r.entity_kind,r.provider_key)=(e.provider_id,e.entity_kind,e.provider_key)
+			FROM expected e WHERE (r.$owner,r.entity_kind,r.provider_key)=(e.$owner,e.entity_kind,e.provider_key)
 				AND CASE WHEN r.last_writer=pg_current_xact_id() THEN r.base_revision ELSE r.revision END=e.revision
 			RETURNING 1
 		)
-		SELECT (SELECT count(*) FROM created)+(SELECT count(*) FROM advanced)`,
-		g.providerID, bun.List(kinds), bun.List(keys), bun.List(versions)).Scan(ctx, &matched)
+		SELECT (SELECT count(*) FROM created)+(SELECT count(*) FROM advanced)`)
+	err := tx.NewRaw(query, owner, bun.List(kinds), bun.List(keys), bun.List(versions)).Scan(ctx, &matched)
 	if err != nil {
 		return fmt.Errorf("advance MusicBrainz graph: %w", err)
 	}
