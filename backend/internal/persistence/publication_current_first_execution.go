@@ -237,7 +237,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 			}
 		}
 		attempt.CurrentFirstStart = start
-		if _, err := tx.NewUpdate().Model(attempt).Column("current_first_start").WherePK().Exec(ctx); err != nil {
+		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "current_first_start"); err != nil {
 			return err
 		}
 		result = attempt

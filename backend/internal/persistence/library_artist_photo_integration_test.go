@@ -188,6 +188,51 @@ func TestLibraryArtistPhotoStoragePostgreSQL(t *testing.T) {
 	}
 }
 
+func TestLibraryArtistPhotoNotifiesOnlyOnVisibleChange(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	providerID, providerArtistID, artistID, mbid := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for _, row := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, []any{providerID}},
+		{`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Artist')`, []any{providerArtistID, providerID, mbid.String()}},
+		{`INSERT INTO local_artist(id,name) VALUES (?,'Artist')`, []any{artistID}},
+		{testpostgres.ManualBindingSQL("artist", 1), []any{providerID, providerArtistID, artistID}},
+	} {
+		if _, err := db.ExecContext(ctx, row.query, row.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listener := newDataChangeListener(t, db)
+	data := libraryArtistPhotoTestPNG(t, 8, 8)
+	digest := sha256.Sum256(data)
+	record := LibraryArtistPhotoRecord{
+		ConfigIdentity: "photo-config", ArtistMBID: mbid,
+		ImageURL:  "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Photo.png/330px-Photo.png",
+		SourceURL: "https://commons.wikimedia.org/wiki/File:Photo.png",
+		Author:    "Photographer", License: "CC BY-SA 4.0", Data: data, MIME: "image/png",
+		SHA256: digest[:], SizeBytes: int64(len(data)), Width: 8, Height: 8,
+		FetchedAt: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC),
+	}
+	repository := NewLibraryRepository(db)
+	if err := repository.SaveLibraryArtistPhoto(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID))
+	if err := repository.SaveLibraryArtistPhoto(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	listener.expectNone(t)
+	record.Author = "Updated author"
+	if err := repository.SaveLibraryArtistPhoto(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID))
+}
+
 func TestLibraryArtistPhotoLegacyRowRemainsReadablePostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigrated(t)
 	ctx := context.Background()

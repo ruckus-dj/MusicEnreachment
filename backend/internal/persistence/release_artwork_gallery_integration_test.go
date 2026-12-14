@@ -5,6 +5,7 @@ package persistence
 import (
 	"encoding/json"
 	"errors"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"slices"
 	"strings"
 	"testing"
@@ -79,12 +80,12 @@ func TestReleaseArtworkGalleryProjectionPostgreSQL(t *testing.T) {
 	newProvider := uuid.New()
 	f.exec(`INSERT INTO provider_release(id,provider_id,provider_key,title)
 		SELECT ?, provider_id, ?, 'New edition' FROM provider_release WHERE id=?`, newProvider, uuid.New(), provider)
-	f.exec(`UPDATE provider_local_release SET provider_release_id=? WHERE local_release_id=?`, newProvider, local)
+	f.exec(testpostgres.MoveBindingSQL("release", "", `local_release_id=?`), newProvider, local)
 	if _, err := f.repo.RetryReleaseArtworkGallery(ctx, f.client, local, f.mbid,
 		[]ReleaseArtworkRetryTarget{{ImageID: "22", Epoch: epoch}}); !errors.Is(err, ErrReleaseArtworkGalleryConflict) {
 		t.Fatalf("stale binding admitted a reset: %v", err)
 	}
-	f.exec(`UPDATE provider_local_release SET provider_release_id=? WHERE local_release_id=?`, provider, local)
+	f.exec(testpostgres.MoveBindingSQL("release", "", `local_release_id=?`), provider, local)
 	// The uppercase legacy binding's live association would pass an
 	// edition-wide lookup, but the canonical local release lost its source.
 	f.exec(`DELETE FROM track_source WHERE track_id IN (SELECT track_id FROM release_track WHERE release_id=?)`, local)
@@ -450,8 +451,7 @@ func TestReleaseArtworkGalleryRetryParksForExactOwnerPostgreSQL(t *testing.T) {
 				other, otherBinding := f.bindGalleryRelease(uuid.NewString(), true)
 				f.exec(`DELETE FROM provider_local_release WHERE local_release_id=?`, other)
 				f.exec(`UPDATE provider_local_release SET local_release_id=? WHERE local_release_id=?`, other, local)
-				f.exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-					SELECT provider_id,id,?,'manual' FROM provider_release WHERE id=?`, local, otherBinding)
+				f.exec(testpostgres.BindingSQL("release", `SELECT provider_id,id,?,'manual',NULL FROM provider_release WHERE id=?`), local, otherBinding)
 				eligible, err := f.repo.CoverArtArchiveGalleryEligible(ctx, f.mbid)
 				if err != nil || !eligible {
 					t.Fatalf("fixture requires edition-wide eligibility even after relink: %t, %v", eligible, err)
@@ -559,18 +559,24 @@ func (f releaseArtworkContinuationFixture) bindGalleryRelease(key string, withSo
 		INSERT INTO local_release(id,title) VALUES (?,'Gallery release') RETURNING id
 	) INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase)
 		SELECT release.id,0,artist.id,'Artist','' FROM release,artist`, uuid.New(), local)
-	f.exec(`WITH provider_row AS (
+	f.exec(testpostgres.ResolvedBindingSQL("release", `WITH provider_row AS (
 		INSERT INTO provider(id,code) VALUES (?,'musicbrainz') ON CONFLICT (code) DO UPDATE SET code=EXCLUDED.code RETURNING id
 	), provider_edition AS (
 		INSERT INTO provider_release(id,provider_id,provider_key,title)
-		SELECT ?, id, ?, 'Gallery edition' FROM provider_row RETURNING id,provider_id
-	) INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-		SELECT provider_id,id,?,'manual' FROM provider_edition`, uuid.New(), providerRelease, key, local)
+		SELECT ?, id, ?, 'Gallery edition' FROM provider_row RETURNING id,provider_id,binding_provider_key
+	), binding_destination AS (
+		SELECT provider_id,id AS entity_id,?::uuid AS local_id,'manual'::text AS method,
+			NULL::text AS policy_version,binding_provider_key FROM provider_edition
+	)`), uuid.New(), providerRelease, key, local)
 	if withSource {
 		f.exec(`WITH track AS (
 			INSERT INTO local_track(id,title) VALUES (?,'Track') RETURNING id
 		), position AS (
-			INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,?,id,0 FROM track
+			INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,?,id,0 FROM track RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM position
+			ON CONFLICT (release_id,medium) DO NOTHING
 		), variant AS (
 			INSERT INTO media_variant(id,size_bytes) VALUES (?,1) RETURNING id
 		) INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method)

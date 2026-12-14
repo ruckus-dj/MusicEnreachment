@@ -53,7 +53,13 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 	track := uuid.New()
 	if _, err := db.ExecContext(ctx, `WITH saved AS (
 		INSERT INTO local_track(id,title) VALUES (?,'Exact outcome track') RETURNING id
-	) INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,?,id,0 FROM saved`, track, position, releaseID); err != nil {
+	), fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,?,id,0 FROM saved RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`, track, position, releaseID); err != nil {
 		t.Fatal(err)
 	}
 	scope := []persistence.PublicationAutoAlbumPosition{{PositionID: position}, {PositionID: consumed}}

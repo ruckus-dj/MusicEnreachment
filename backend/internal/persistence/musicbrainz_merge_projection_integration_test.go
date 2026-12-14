@@ -45,6 +45,7 @@ func TestMusicBrainzRecordingMergeConcurrentProjectionInsertPostgreSQL(t *testin
 					exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,present)
 						VALUES (?,?,?,?,0,0,'1',true)`, providerTrack, source.ProviderID, release, unrelated)
 				}
+				testpostgres.SeedCatalogRevisions(t, db)
 				abort := errors.New("rollback projection insert")
 				called := false
 				conflict, err := repo.acceptMusicBrainzMerge(ctx, merge, func(ctx context.Context, tx bun.Tx, state musicBrainzMergeContext) (string, error) {
@@ -60,10 +61,10 @@ func TestMusicBrainzRecordingMergeConcurrentProjectionInsertPostgreSQL(t *testin
 						}
 						var err error
 						if projection == "registry" {
-							_, err = writer.ExecContext(ctx, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,present)
+							_, err = writeCatalogEdges(ctx, writer, providerTrackMutation, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,present)
 								VALUES (?,?,?,?,0,0,'1',true)`, providerTrack, source.ProviderID, release, old)
 						} else {
-							_, err = writer.ExecContext(ctx, `INSERT INTO provider_source_release_track(provider_source_id,provider_id,track_id,release_id,recording_id,medium,position,displayed_number,authority,fetch_order)
+							_, err = writeCatalogEdges(ctx, writer, providerSourceTrackMutation, `INSERT INTO provider_source_release_track(provider_source_id,provider_id,track_id,release_id,recording_id,medium,position,displayed_number,authority,fetch_order)
 								VALUES (?,?,?,?,?,0,0,'1',3,1)`, source.ID, source.ProviderID, providerTrack, release, old)
 						}
 						if err != nil {

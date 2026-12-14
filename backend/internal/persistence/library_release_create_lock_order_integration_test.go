@@ -60,8 +60,7 @@ func TestStandaloneReleaseLocksRecordingBeforeBindingPostgreSQL(t *testing.T) {
 	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Recording')`, providerID, provider.ID, key)
 	exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,authority,fetch_order)
 		VALUES (?,?,'recording',?,'Recording',3,1)`, source.ID, provider.ID, key)
-	exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method)
-		VALUES (?,?,?,'manual')`, provider.ID, providerID, localID)
+	exec(testpostgres.ManualBindingSQL("recording", 1), provider.ID, providerID, localID)
 
 	holder, err := db.BeginTx(ctx, nil)
 	if err != nil {

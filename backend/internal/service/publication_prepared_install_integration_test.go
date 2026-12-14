@@ -38,6 +38,7 @@ func TestPreparedInstallPermitOrdersLaterPublicationFormat(t *testing.T) {
 		}
 		attempt := fixture.readAttempt(t)
 		executor.repository = &interceptPreparedNativeRepository{fixture.manager, func(ctx context.Context, install func(context.Context) error) error {
+			assertPreparedInstallEndpointCount(t, fixture, 3)
 			// A later format edit must not invalidate an admitted rename.
 			if _, err := fixture.db.ExecContext(ctx, `UPDATE app_setting SET setting_value=CASE WHEN setting_value='source' THEN 'flac' ELSE 'source' END
 				WHERE setting_name='publication_format'`); err != nil {
@@ -50,6 +51,7 @@ func TestPreparedInstallPermitOrdersLaterPublicationFormat(t *testing.T) {
 			t.Fatal(err)
 		}
 		fixture.assertCurrent(t, attempt)
+		assertPreparedInstallEndpointCount(t, fixture, 0)
 	})
 }
 
@@ -102,6 +104,7 @@ func TestPreparedInstallRetryRequiresProofNativeMutationDidNotRun(t *testing.T) 
 					if err := fixture.db.NewRaw(`SELECT token FROM publication_prepared_install_permit WHERE operation_id=?`, fixture.operationID).Scan(fixture.ctx, &retained); err != nil || retained != permit {
 						t.Fatalf("ambiguous retry permit: %v, %v", retained, err)
 					}
+					assertPreparedInstallEndpointCount(t, fixture, 3)
 					return
 				}
 				if err != nil {
@@ -112,7 +115,18 @@ func TestPreparedInstallRetryRequiresProofNativeMutationDidNotRun(t *testing.T) 
 				if err := fixture.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_prepared_install_permit WHERE operation_id=?)`, fixture.operationID).Scan(fixture.ctx, &remaining); err != nil || remaining {
 					t.Fatalf("completed permit remains: %v, %v", remaining, err)
 				}
+				assertPreparedInstallEndpointCount(t, fixture, 0)
 			})
 		})
+	}
+}
+
+func assertPreparedInstallEndpointCount(t *testing.T, fixture *t11FirstPublication, want int) {
+	t.Helper()
+	var count int
+	err := fixture.db.NewRaw(`SELECT count(*) FROM publication_install_endpoint WHERE operation_id=? AND permit_kind='prepared'`,
+		fixture.operationID).Scan(fixture.ctx, &count)
+	if err != nil || count != want {
+		t.Fatalf("prepared publication endpoint count = %d, %v; want %d", count, err, want)
 	}
 }

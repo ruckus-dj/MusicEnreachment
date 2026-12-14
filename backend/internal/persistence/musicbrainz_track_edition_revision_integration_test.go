@@ -15,7 +15,7 @@ import (
 )
 
 // The merge's final compare-and-swap is already uncommitted when the layout
-// writer starts. Its trigger must retain the statement's original snapshot.
+// writer starts. The writer must retain the statement's original snapshot.
 func TestTrackEditionRevisionReverseOrdering(t *testing.T) {
 	for _, commitWinner := range []bool{true, false} {
 		name := "rollback"
@@ -41,6 +41,7 @@ func TestTrackEditionRevisionReverseOrdering(t *testing.T) {
 				{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{release}},
 				{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'artist','')`, []any{release, artist}},
 				{`INSERT INTO local_track(id,title) VALUES (?,'track'),(?,'other')`, []any{track, other}},
+				{`INSERT INTO release_medium(release_id,medium) VALUES (?,0),(?,1)`, []any{release, release}},
 				{`INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,1)`,
 					[]any{position, release, track, otherPosition, release, other}},
 			} {
@@ -51,6 +52,7 @@ func TestTrackEditionRevisionReverseOrdering(t *testing.T) {
 			if err := setup.Commit(); err != nil {
 				t.Fatal(err)
 			}
+			testpostgres.SeedCatalogRevisions(t, db)
 			var revision int64
 			if err := db.NewRaw(`SELECT revision FROM track_edition_revision WHERE track_id=?`, track).Scan(ctx, &revision); err != nil {
 				t.Fatal(err)
@@ -70,13 +72,12 @@ func TestTrackEditionRevisionReverseOrdering(t *testing.T) {
 
 			// A real layout write for a different track must complete while the
 			// winner still owns its uncommitted revision update.
-			if _, err := db.ExecContext(ctx, `UPDATE release_track SET medium=1 WHERE id=?`, otherPosition); err != nil {
+			if err := writeReleasePositionForTest(ctx, db, `UPDATE release_track SET medium=1 WHERE id=?`, otherPosition); err != nil {
 				t.Fatalf("unrelated layout update: %v", err)
 			}
 			done := make(chan error, 1)
 			go func() {
-				_, err := db.ExecContext(ctx, `UPDATE release_track SET medium=1 WHERE id=?`, position)
-				done <- err
+				done <- writeReleasePositionForTest(ctx, db, `UPDATE release_track SET medium=1 WHERE id=?`, position)
 			}()
 			waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
 			if commitWinner {
@@ -101,7 +102,7 @@ func TestTrackEditionRevisionReverseOrdering(t *testing.T) {
 				if err := db.NewRaw(`SELECT medium FROM release_track WHERE id=?`, position).Scan(ctx, &medium); err != nil || medium != 0 {
 					t.Fatalf("failed update left medium=%d, err=%v", medium, err)
 				}
-				if _, err := db.ExecContext(ctx, `UPDATE release_track SET medium=1 WHERE id=?`, position); err != nil {
+				if err := writeReleasePositionForTest(ctx, db, `UPDATE release_track SET medium=1 WHERE id=?`, position); err != nil {
 					t.Fatalf("fresh retry: %v", err)
 				}
 			} else if err != nil {
@@ -130,6 +131,7 @@ func TestTrackEditionRevisionBatchStaleRollsBackPartialAdvance(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'first'),(?,'stale')`, first, stale); err != nil {
 		t.Fatal(err)
 	}
+	testpostgres.SeedCatalogRevisions(t, db)
 	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return advanceMusicBrainzTrackEditionRevisions(ctx, tx, []musicBrainzTrackEditionRevision{
 			{TrackID: first, Revision: 1},

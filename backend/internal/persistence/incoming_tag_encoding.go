@@ -413,11 +413,11 @@ func applyIncomingTagEncodingConfirmations(ctx context.Context, tx bun.IDB, grou
 		}
 		var result sql.Result
 		if member.Stored {
-			result, err = tx.NewRaw(`UPDATE media_metadata_result SET tag_encoding=?::jsonb
+			result, err = artistSearchWrite(tx, artistSearchMetadataMutation, `UPDATE media_metadata_result SET tag_encoding=?::jsonb
 				WHERE id=? AND winning_result_id=? AND tag_encoding=?::jsonb`,
 				string(encoded), member.MetadataResultID, member.winner, member.storedText).Exec(ctx)
 		} else {
-			result, err = tx.NewRaw(`UPDATE media_metadata_result SET tag_encoding=?::jsonb
+			result, err = artistSearchWrite(tx, artistSearchMetadataMutation, `UPDATE media_metadata_result SET tag_encoding=?::jsonb
 				WHERE id=? AND winning_result_id=? AND tag_encoding IS NULL`,
 				string(encoded), member.MetadataResultID, member.winner).Exec(ctx)
 		}
@@ -432,6 +432,9 @@ func applyIncomingTagEncodingConfirmations(ctx context.Context, tx bun.IDB, grou
 			return nil, ErrIncomingTagEncodingConflict
 		}
 		updated = append(updated, member.MetadataResultID)
+	}
+	if err := notifyIncomingMetadataResults(ctx, tx, updated); err != nil {
+		return nil, err
 	}
 	return updated, nil
 }

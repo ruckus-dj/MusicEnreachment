@@ -416,19 +416,10 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 				wakeID := jobFor(wakeKind, "waiting_provider")
 				if tt.expiredWait {
 					// Move the persisted deadline into the past without sleeping.
-					if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-						if _, err := tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase DISABLE TRIGGER matching_acquisition_phase_append_only`); err != nil {
-							return err
-						}
-						if _, err := tx.ExecContext(ctx, `UPDATE matching_acquisition_phase phase
-							SET output=phase.output || jsonb_build_object('reconsider_until', now()-interval '1 minute')
-							FROM matching_acquisition acquisition WHERE phase.run_id=acquisition.run_id
-							AND phase.revision=acquisition.revision AND acquisition.run_id=?`, runID); err != nil {
-							return err
-						}
-						_, err := tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase ENABLE TRIGGER matching_acquisition_phase_append_only`)
-						return err
-					}); err != nil {
+					if _, err := db.NewRaw(`UPDATE matching_acquisition_phase phase
+						SET output=phase.output || jsonb_build_object('reconsider_until', now()-interval '1 minute')
+						FROM matching_acquisition acquisition WHERE phase.run_id=acquisition.run_id
+						AND phase.revision=acquisition.revision AND acquisition.run_id=?`, runID).Exec(ctx); err != nil {
 						t.Fatal(err)
 					}
 					stamp := deliverydiagnostic.ExecutionStamp{JobID: wakeID, Attempt: 1}

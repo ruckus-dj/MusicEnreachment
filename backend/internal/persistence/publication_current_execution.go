@@ -160,7 +160,7 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 			return err
 		}
 		attempt.ExecutionStart.Inputs = input
-		if _, err := tx.NewUpdate().Model(attempt).Column("execution_start").WherePK().Exec(ctx); err != nil {
+		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "execution_start"); err != nil {
 			return err
 		}
 		result = attempt
@@ -196,7 +196,7 @@ func finishUnpreparedProviderRefresh(ctx context.Context, tx bun.Tx, attempt *Tr
 	for _, query := range []string{
 		`DELETE FROM publication_execution_claim WHERE operation_id=?`,
 		`DELETE FROM operation_tool_read_hold WHERE operation_id=?`,
-		`DELETE FROM track_publication_attempt WHERE operation_id=?`,
+		releasePublicationAttemptSQL,
 	} {
 		if _, err := tx.ExecContext(ctx, query, attempt.OperationID); err != nil {
 			return err
@@ -211,8 +211,14 @@ func finishUnpreparedProviderRefresh(ctx context.Context, tx bun.Tx, attempt *Tr
 		state, stage = "failed", CurrentFirstPublicationReturnedStage
 		safeError = "The publication path changed before preparation. No publication was installed."
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE operation SET state=?, stage=?, safe_error=?, finished_at=now(),
-		updated_at=now(), tools_read_required=false WHERE id=?`, state, stage, safeError, attempt.OperationID); err != nil {
+	if _, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state=?, stage=?, safe_error=?, finished_at=now(),
+		updated_at=now(), tools_read_required=false WHERE id=?`), state, stage, safeError, attempt.OperationID); err != nil {
+		return err
+	}
+	if err := validatePublicationOperationOwnership(ctx, tx, attempt.OperationID); err != nil {
+		return err
+	}
+	if err := validateSourceAnalysisOwnership(ctx, tx, attempt.OperationID); err != nil {
 		return err
 	}
 	return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
@@ -242,7 +248,7 @@ func (repository *SetupManagerRepository) RecordCurrentPublicationNativeResult(c
 			return ErrPublicationAdmissionConflict
 		}
 		attempt.ExecutionStart.NativeResult = &result
-		_, err = tx.NewUpdate().Model(attempt).Column("execution_start").WherePK().Exec(ctx)
+		err = updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "execution_start")
 		return err
 	})
 }

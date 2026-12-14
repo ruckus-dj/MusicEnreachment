@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -43,17 +42,6 @@ func TestAutomaticFallbackProofRetirementPostgreSQL(t *testing.T) {
 	}
 	assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
 
-	// Both authorization and immutable receipt guards are live database guards.
-	if _, err := db.NewRaw(`DELETE FROM matching_fallback_search_receipt WHERE run_id=?`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "immutable") {
-		t.Fatalf("unauthorized proof delete error=%v, want immutable trigger rejection", err)
-	}
-	if _, err := db.NewRaw(`UPDATE matching_fallback_search_receipt SET request_id=request_id WHERE run_id=?`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "immutable") {
-		t.Fatalf("proof update error=%v, want immutable trigger rejection", err)
-	}
-	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
-		t.Fatalf("current-header authorization error=%v, want database rejection", err)
-	}
-
 	var highWaterBefore, manualRevisionBefore int64
 	if err := db.NewRaw(`SELECT high_water FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &highWaterBefore); err != nil {
 		t.Fatalf("read generation high-water: %v", err)
@@ -77,10 +65,6 @@ func TestAutomaticFallbackProofRetirementPostgreSQL(t *testing.T) {
 		t.Fatalf("cleanup with queued schema-3 child: %v", err)
 	}
 	assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
-	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
-		t.Fatalf("queued-child authorization error=%v, want database rejection", err)
-	}
-
 	// This is a lifecycle test; supply the settled state an earlier schema-3
 	// apply would leave, rather than recalculate an evaluation we removed.
 	settleRetirementApply(t, ctx, db, f.child, groupID, "applied", childPast)
@@ -97,12 +81,10 @@ func TestAutomaticFallbackProofRetirementPostgreSQL(t *testing.T) {
 	if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, recent, recent, parentID).Exec(ctx); err != nil {
 		t.Fatalf("make parent recently finished: %v", err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id,authorized_at) VALUES (?,?)`, parentID, time.Now().UTC().Add(time.Hour)).Exec(ctx); err == nil || !strings.Contains(err.Error(), "timestamp must equal transaction_timestamp()") {
-		t.Fatalf("future authorization error=%v, want transaction-time guard", err)
+	if err := repository.DeleteSucceededBefore(ctx, recent.Add(time.Hour)); err != nil {
+		t.Fatalf("cleanup with caller cutoff newer than the 24-hour boundary: %v", err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
-		t.Fatalf("recent-parent authorization error=%v, want eligibility rejection", err)
-	}
+	assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
 	if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, parentPast, parentPast, parentID).Exec(ctx); err != nil {
 		t.Fatalf("restore expired parent finish time: %v", err)
 	}
@@ -161,9 +143,6 @@ func TestAutomaticFallbackProofRetirementPostgreSQL(t *testing.T) {
 		  AND request.parent_run_id=? AND request.schema_version=?
 	)`, albumDelivery, childID, groupID, parentID, persistence.CurrentArtistApplySchemaVersion).Scan(ctx, &grantIntact); err != nil || !grantIntact {
 		t.Fatalf("cleanup changed the album grant or its apply receipt: intact=%v err=%v", grantIntact, err)
-	}
-	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run still authorizes automatic album publication") {
-		t.Fatalf("album-owned receipt authorization error=%v, want database rejection", err)
 	}
 	if _, err := db.NewRaw(`DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?`, childID, albumDelivery).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -467,7 +446,6 @@ func readFallbackRetirementCounts(t *testing.T, ctx context.Context, db interfac
 		{"apply_receipt", `SELECT count(*) FROM matching_apply_receipt WHERE apply_operation_id=?`, childID},
 		{"provider_dependency", `SELECT count(*) FROM matching_provider_dependency WHERE parent_run_id=?`, parentID},
 		{"target", `SELECT count(*) FROM matching_run_target WHERE run_id=?`, parentID},
-		{"retirement_authorization", `SELECT count(*) FROM matching_run_retirement_authorization WHERE run_id=?`, parentID},
 		{"delivery", `SELECT count(*) FROM matching_delivery WHERE run_id=?`, parentID},
 	}
 	for _, item := range queries {

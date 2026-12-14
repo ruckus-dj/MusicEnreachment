@@ -202,7 +202,7 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 			if err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now() WHERE id=?`,
+			if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now() WHERE id=?`),
 				delivery, operationID).Exec(ctx); err != nil {
 				return fmt.Errorf("restore missing queued scan delivery: %w", err)
 			}
@@ -237,8 +237,11 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 		operation.TargetSourceRootID = nil
 		operation.TargetSourceLocationID = nil
 		operation.RerunTarget = false
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK()); err != nil {
 			return fmt.Errorf("finish recovered source scan: settle operation: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
+			return fmt.Errorf("finish recovered source scan: %w", err)
 		}
 		if applied {
 			if err := insertSourceScanMatchingHandoff(ctx, tx, operation, repository.riverInserter); err != nil {

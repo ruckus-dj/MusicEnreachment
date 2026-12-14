@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
 
@@ -455,15 +456,17 @@ func applyMusicBrainzManualReleaseBindings(ctx context.Context, tx bun.Tx, provi
 			return errMusicBrainzManualReleaseConflict
 		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE provider_local_release
-		SET provider_release_id=?, method='manual', policy_version=NULL
-		WHERE provider_id=? AND provider_release_id=? AND local_release_id=?`,
+	if err := bindingidentity.ProvisionEntity(ctx, tx, "release", providerID, state.TargetProviderID); err != nil {
+		return err
+	}
+	n, err := writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", ", method='manual', policy_version=NULL",
+		`provider_id=? AND provider_release_id=? AND local_release_id=?`),
 		state.TargetProviderID, providerID, state.OldProviderID, state.LocalID)
 	if err != nil {
 		return fmt.Errorf("move explicit musicbrainz release binding: %w", err)
 	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return errors.Join(err, errMusicBrainzManualReleaseConflict)
+	if n != 1 {
+		return errMusicBrainzManualReleaseConflict
 	}
-	return nil
+	return notifyProviderLocalBindings(ctx, tx, "release", state.LocalID)
 }

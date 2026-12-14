@@ -83,17 +83,25 @@ func TestMusicBrainzRecordingMergeConcurrentEvidencePostgreSQL(t *testing.T) {
 							var args []any
 							switch evidence {
 							case "configuration ABA":
-								if _, err := writer.ExecContext(ctx, `UPDATE app_setting SET setting_value='switched' WHERE setting_name='musicbrainz_config_identity'`); err != nil {
+								if err := writeMusicBrainzAwareSetting(ctx, writer, "musicbrainz_config_identity", "switched"); err != nil {
 									return err
 								}
-								query = `UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`
-								args = []any{source.ConfigurationIdentity}
+								if err := writeMusicBrainzAwareSetting(ctx, writer, "musicbrainz_config_identity", source.ConfigurationIdentity); err != nil {
+									return err
+								}
 							case "source ABA":
 								if _, err := writer.ExecContext(ctx, `UPDATE provider_source SET endpoint=endpoint||'/alternate' WHERE id=?`, source.ID); err != nil {
 									return err
 								}
-								query = `UPDATE provider_source SET endpoint=? WHERE id=?`
-								args = []any{source.Endpoint, source.ID}
+								if err := invalidateMusicBrainzSourceEvidence(ctx, writer, source.ID); err != nil {
+									return err
+								}
+								if _, err := writer.ExecContext(ctx, `UPDATE provider_source SET endpoint=? WHERE id=?`, source.Endpoint, source.ID); err != nil {
+									return err
+								}
+								if err := invalidateMusicBrainzSourceEvidence(ctx, writer, source.ID); err != nil {
+									return err
+								}
 							case "generation":
 								query = `UPDATE provider_response_cache SET accepted_generation=accepted_generation+1 WHERE provider_source_id=? AND cache_key=?`
 								args = []any{source.ID, "recording-lookup:" + merge.TargetMBID}
@@ -104,12 +112,11 @@ func TestMusicBrainzRecordingMergeConcurrentEvidencePostgreSQL(t *testing.T) {
 								query = `INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,'recording',?,'not_found',now(),1,1)`
 								args = []any{source.ID, source.ConfigurationIdentity, merge.TargetMBID}
 							}
-							result, err := writer.ExecContext(ctx, query, args...)
-							if err != nil {
-								return err
-							}
-							if n, err := result.RowsAffected(); err != nil || n != 1 {
-								return fmt.Errorf("evidence write affected %d rows: %v", n, err)
+							if query != "" {
+								if err := writeMusicBrainzTestChange(ctx, writer, musicBrainzGraphCapture{sourceID: source.ID},
+									"recording", []string{merge.TargetMBID}, query, args...); err != nil {
+									return err
+								}
 							}
 							if !commit {
 								return abort

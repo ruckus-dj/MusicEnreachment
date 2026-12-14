@@ -42,10 +42,10 @@ func (repository *SetupManagerRepository) FailMandatoryArtistSearchDelivery(ctx 
 		}
 		child.UpdatedAt = scope.Now
 		child.ProviderDeliveryClaimedAt = nil
-		result, err := tx.NewUpdate().Model(child).
+		result, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(child).
 			Column("state", "stage", "safe_error", "finished_at", "updated_at", "provider_delivery_claimed_at").
 			Where(mandatoryArtistSearchCAS, mandatoryArtistSearchCASArgs(&observed)...).
-			Where("provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'").Exec(ctx)
+			Where("provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'"))
 		if err != nil {
 			return fmt.Errorf("fail mandatory artist search operation: %w", err)
 		}
@@ -90,7 +90,7 @@ func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, clien
 		query += ` AND accepted_artist_response IS NOT DISTINCT FROM ?::jsonb`
 		args = append(args, scope.Receipt)
 	}
-	result, err := tx.NewRaw(query, args...).Exec(ctx)
+	result, err := artistSearchWrite(tx, artistSearchDependencyMutation, query, args...).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("settle mandatory artist search dependency: %w", err)
 	}
@@ -120,7 +120,7 @@ func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, clien
 	if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
 		return errors.New("enqueue mandatory artist search wake: River returned an invalid delivery")
 	}
-	result, err = tx.NewRaw(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt)
+	result, err = artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt)
 		SELECT ?, ?, attempt FROM operation WHERE id=? AND attempt=? AND state=? AND stage=?`,
 		runID, inserted.Job.ID, scope.ParentID, scope.ParentAttempt, scope.ParentState, scope.ParentStage).Exec(ctx)
 	if err != nil {

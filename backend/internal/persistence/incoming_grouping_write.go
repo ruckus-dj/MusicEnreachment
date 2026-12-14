@@ -141,21 +141,26 @@ func encodeIncomingGroupingBatches[T any](rows []T) ([]string, error) {
 // locations because a location references its member.
 func (rows incomingGroupingRows) insert(ctx context.Context, tx bun.Tx) error {
 	for _, payload := range rows.groupBatches {
-		if _, err := tx.NewRaw(`INSERT INTO incoming_group (id, manual, revision, diagnostics)
+		var groupIDs []uuid.UUID
+		if err := artistSearchWriteReturning(tx, artistSearchGroupMutation, `INSERT INTO incoming_group (id, manual, revision, diagnostics)
 			SELECT batch.id, batch.manual, batch.revision, batch.diagnostics
-			FROM jsonb_to_recordset(?::jsonb) AS batch(id uuid, manual boolean, revision text, diagnostics jsonb)`, payload).Exec(ctx); err != nil {
+			FROM jsonb_to_recordset(?::jsonb) AS batch(id uuid, manual boolean, revision text, diagnostics jsonb)`,
+			`new.id AS group_id`, `group_id`, payload).Scan(ctx, &groupIDs); err != nil {
 			return fmt.Errorf("insert incoming group: %w", err)
+		}
+		if err := notifyIncomingGroups(ctx, tx, true, true, groupIDs...); err != nil {
+			return err
 		}
 	}
 	for _, payload := range rows.memberBatches {
-		if _, err := tx.NewRaw(`INSERT INTO incoming_group_member (group_id, variant_id, ready)
+		if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `INSERT INTO incoming_group_member (group_id, variant_id, ready)
 			SELECT batch.group_id, batch.variant_id, batch.ready
 			FROM jsonb_to_recordset(?::jsonb) AS batch(group_id uuid, variant_id uuid, ready boolean)`, payload).Exec(ctx); err != nil {
 			return fmt.Errorf("insert incoming group member: %w", err)
 		}
 	}
 	for _, payload := range rows.locationBatches {
-		if _, err := tx.NewRaw(`INSERT INTO incoming_group_member_location
+		if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `INSERT INTO incoming_group_member_location
 			(group_id, variant_id, source_root_id, work_id, location_id, configured_path, inventory_path, relative_path, size_bytes, mtime)
 			SELECT batch.group_id, batch.variant_id, batch.source_root_id, batch.work_id, batch.location_id,
 				batch.configured_path, batch.inventory_path, batch.relative_path, batch.size_bytes, batch.mtime

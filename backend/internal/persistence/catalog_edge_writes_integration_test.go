@@ -1,12 +1,16 @@
 //go:build integration
 
-package migrations_test
+package persistence
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestCatalogEdgeRevisionWriters(t *testing.T) {
@@ -18,6 +22,24 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 		t.Helper()
 		if _, err := db.ExecContext(ctx, query, args...); err != nil {
 			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	write := func(mutation catalogEdgeMutation, query string, args ...any) {
+		t.Helper()
+		if err := writeCatalogEdgesForTest(ctx, db, mutation, query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	move := func(kind, extraSet string, provider, entity, owner uuid.UUID) {
+		t.Helper()
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := bindingidentity.ProvisionEntity(ctx, tx, kind, provider, entity); err != nil {
+				return err
+			}
+			_, err := writeCatalogBinding(ctx, tx, kind, bindingidentity.MoveProvisionedSQL(kind, extraSet, "true"), entity, owner)
+			return err
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
 	provider := uuid.New()
@@ -46,12 +68,10 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 	}
 	insertProviderTrack(providerTrack, providerRelease, providerRecording)
 	insertProviderTrack(otherProviderTrack, otherProviderRelease, otherProviderRecording)
-	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-		VALUES (?,?,?,'manual')`, provider, providerRelease, release)
-	exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method)
-		VALUES (?,?,?,'manual')`, provider, providerRecording, recording)
-	exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-		VALUES (?,?,?,'manual')`, provider, providerTrack, track)
+	exec(testpostgres.ManualBindingSQL("release", 1), provider, providerRelease, release)
+	exec(testpostgres.ManualBindingSQL("recording", 1), provider, providerRecording, recording)
+	exec(testpostgres.ManualBindingSQL("track", 1), provider, providerTrack, track)
+	testpostgres.SeedCatalogRevisions(t, db)
 	type key struct {
 		scope string
 		id    uuid.UUID
@@ -121,27 +141,28 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant)
 	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`, uuid.New(), track, variant)
 	exec(`UPDATE track_source SET selected=true WHERE track_id=?`, track)
-	exec(`UPDATE release_track SET medium=1, position=2, metadata='{"test":true}' WHERE id=?`, position)
-	exec(`UPDATE provider_local_track SET local_track_id=local_track_id, method='automatic',policy_version='1'`)
-	exec(`UPDATE provider_local_recording SET method='automatic',policy_version='1'`)
-	exec(`UPDATE provider_local_release SET method='automatic',policy_version='1'`)
-	exec(`UPDATE provider_release_track SET release_id=release_id, position=1, metadata='{"test":true}' WHERE id=?`, providerTrack)
+	write(releasePositionMutation, `UPDATE release_track SET medium=1, position=2, metadata='{"test":true}' WHERE id=?`, position)
+	write(bindingEdgeMutation("track"), `UPDATE provider_local_track SET local_track_id=local_track_id, method='automatic',policy_version='1'`)
+	write(bindingEdgeMutation("recording"), `UPDATE provider_local_recording SET method='automatic',policy_version='1'`)
+	write(bindingEdgeMutation("release"), `UPDATE provider_local_release SET method='automatic',policy_version='1'`)
+	write(providerTrackMutation, `UPDATE provider_release_track SET release_id=release_id, position=1, metadata='{"test":true}' WHERE id=?`, providerTrack)
 	assertChanged()
 
-	exec(`UPDATE release_track SET release_id=?, medium=0 WHERE id=?`, otherRelease, position)
+	write(releasePositionMutation, `UPDATE release_track SET release_id=?, medium=0 WHERE id=?`, otherRelease, position)
 	assertChanged(edition, otherEdition)
-	exec(`UPDATE release_track SET recording_id=CASE WHEN id=? THEN ?::uuid ELSE ?::uuid END WHERE id IN (?,?)`,
+	write(releasePositionMutation, `UPDATE release_track SET recording_id=CASE WHEN id=? THEN ?::uuid ELSE ?::uuid END WHERE id IN (?,?)`,
 		position, otherRecording, recording, position, otherPosition)
 	assertChanged(pos, otherPos)
-	exec(`UPDATE provider_local_release SET provider_release_id=?,local_release_id=?`, otherProviderRelease, otherRelease)
+	move("release", ",local_release_id=?", provider, otherProviderRelease, otherRelease)
 	assertChanged(pr, otherPR)
-	exec(`UPDATE provider_local_recording SET provider_recording_id=?,local_recording_id=?`, otherProviderRecording, otherRecording)
+	move("recording", ",local_recording_id=?", provider, otherProviderRecording, otherRecording)
 	assertChanged(prec, otherPRec, rec, otherRec)
-	exec(`UPDATE provider_local_track SET provider_track_id=?,local_track_id=?`, otherProviderTrack, otherTrack)
+	move("track", ",local_track_id=?", provider, otherProviderTrack, otherTrack)
 	assertChanged(pt, otherPT, tr, otherTR)
-	// ON UPDATE CASCADE changes the binding witness, not the binding edge.
-	exec(`UPDATE provider_release_track SET release_id=?,recording_id=? WHERE id=?`,
-		providerRelease, providerRecording, otherProviderTrack)
+	// Retargeting the recording invalidates the track binding's proof even
+	// when the binding row itself is unchanged.
+	write(providerTrackMutation, `UPDATE provider_release_track SET recording_id=? WHERE id=?`,
+		providerRecording, otherProviderTrack)
 	assertChanged(otherPT)
 
 	tx, err := db.BeginTx(ctx, nil)
@@ -150,16 +171,17 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, stmt := range []struct {
-		sql  string
-		args []any
+		mutation catalogEdgeMutation
+		sql      string
+		args     []any
 	}{
-		{`DELETE FROM provider_local_track`, nil},
-		{`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`,
+		{bindingEdgeMutation("track"), `DELETE FROM provider_local_track`, nil},
+		{bindingEdgeMutation("track"), bindingidentity.InsertProvisionedSQL("track", `VALUES (?::uuid,?::uuid,?::uuid,'manual',NULL)`, ""),
 			[]any{provider, otherProviderTrack, otherTrack}},
-		{`INSERT INTO release_track(release_id,track_id,position,recording_id) VALUES (?,?,3,?),(?,?,4,?)`,
+		{releasePositionMutation, `INSERT INTO release_track(release_id,track_id,position,recording_id) VALUES (?,?,3,?),(?,?,4,?)`,
 			[]any{otherRelease, track, recording, otherRelease, track, recording}},
 	} {
-		if _, err := tx.ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
+		if _, err := writeCatalogEdges(ctx, tx, stmt.mutation, stmt.sql, stmt.args...); err != nil {
 			t.Fatalf("%s: %v", stmt.sql, err)
 		}
 	}
@@ -167,17 +189,24 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertChanged(otherPT, otherTR, otherEdition, pos)
-	exec(`DELETE FROM release_track WHERE release_id=? AND position=3`, otherRelease)
+	write(releasePositionMutation, `DELETE FROM release_track WHERE release_id=? AND position=3`, otherRelease)
 	assertChanged(otherEdition, pos)
 
 	newRecording := uuid.New()
-	exec(`WITH recording AS (INSERT INTO local_recording(id) VALUES (?) RETURNING id)
-		INSERT INTO release_track(release_id,track_id,position,recording_id)
-		SELECT ?,?,5,id FROM recording`, newRecording, otherRelease, otherTrack)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_recording", newRecording, `INSERT INTO local_recording(id) VALUES (?)`, newRecording); err != nil {
+			return err
+		}
+		_, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `INSERT INTO release_track(release_id,track_id,position,recording_id)
+			VALUES (?,?,5,?)`, otherRelease, otherTrack, newRecording)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	provisioned := read()
 	newPos, newRec := key{"recording_positions", newRecording}, key{"recording_binding", newRecording}
 	if g := provisioned[newPos]; g.BaseRevision <= 0 || g.Revision <= g.BaseRevision {
-		t.Fatalf("same-statement position insert did not advance new guard: %+v", g)
+		t.Fatalf("same-transaction position insert did not advance new guard: %+v", g)
 	}
 	if g := provisioned[newRec]; g.Revision <= 0 {
 		t.Fatalf("new recording has invalid binding guard: %+v", g)
@@ -186,9 +215,14 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 
 	// Retiring a local track must not interfere with its FK cascade to
 	// track_source or track_edition_revision.
-	exec(`UPDATE release_track SET track_id=? WHERE track_id=?`, otherTrack, track)
+	write(releasePositionMutation, `UPDATE release_track SET track_id=? WHERE track_id=?`, otherTrack, track)
 	assertChanged(otherEdition)
-	exec(`DELETE FROM local_track WHERE id=?`, track)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		_, err := deleteLocalCatalogOwners(ctx, tx, "local_track", `DELETE FROM local_track WHERE id=?`, track)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var sources int
 	if err := db.NewRaw(`SELECT count(*) FROM track_source WHERE track_id=?`, track).Scan(ctx, &sources); err != nil || sources != 0 {
 		t.Fatalf("cascaded sources = %d, %v; want 0", sources, err)
@@ -196,11 +230,26 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 	if _, exists := read()[tr]; exists {
 		t.Fatal("deleted track left a guard")
 	}
-	exec(`INSERT INTO local_track(id) VALUES (?)`, track)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return insertLocalCatalogOwner(ctx, tx, "local_track", track, `INSERT INTO local_track(id) VALUES (?)`, track)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if got := read()[tr]; got.Revision <= before[tr].Revision || got.BaseRevision != got.Revision {
 		t.Fatalf("recreated owner reused old guard: before %+v, after %+v", before[tr], got)
 	}
-	_, err = db.ExecContext(ctx, `SELECT public.advance_catalog_edge_revision('track_binding', ?, ?)`, track, before[tr].Revision)
-	assertTrackEditionSQLState(t, err, "40001")
+	err = db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return advanceCatalogEdgeRevisions(ctx, tx, []catalogEdgeObservation{{Scope: "track_binding", OwnerID: track, Revision: before[tr].Revision}})
+	})
+	if !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("recreated owner accepted old revision: %v", err)
+	}
 
+}
+
+func writeCatalogEdgesForTest(ctx context.Context, db *bun.DB, mutation catalogEdgeMutation, statement string, args ...any) error {
+	return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		_, err := writeCatalogEdges(ctx, tx, mutation, statement, args...)
+		return err
+	})
 }

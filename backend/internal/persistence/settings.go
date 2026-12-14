@@ -72,6 +72,10 @@ func (r *SettingsRepository) Delete(ctx context.Context, name string) error {
 		return fmt.Errorf("MusicBrainz configuration must be updated as a group")
 	}
 	remove := func(db bun.IDB) error {
+		if name == appsettings.OutputDirectoryKey {
+			_, err := db.NewRaw(`DELETE FROM app_setting WHERE setting_name=? RETURNING `+visibleSettingWake, name).Exec(ctx)
+			return err
+		}
 		_, err := db.NewDelete().Model((*AppSetting)(nil)).Where("setting_name = ?", name).Exec(ctx)
 		return err
 	}
@@ -331,12 +335,7 @@ func (r *SettingsRepository) SetMany(ctx context.Context, values map[string]stri
 		}
 		slices.Sort(names)
 		for _, name := range names {
-			value := values[name]
-			_, err := tx.NewInsert().Model(&AppSetting{Name: name, Value: value}).
-				On("CONFLICT (setting_name) DO UPDATE").
-				Set("setting_value = EXCLUDED.setting_value").
-				Set("updated_at = now()").Exec(ctx)
-			if err != nil {
+			if err := writeMusicBrainzAwareSetting(ctx, tx, name, values[name]); err != nil {
 				return fmt.Errorf("set setting %q: %w", name, err)
 			}
 		}
@@ -598,6 +597,44 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 	return snapshot, err
 }
 
+// A settings write can refresh the library list, but does not authorize
+// republishing any existing file.
+const visibleSettingWake = `CASE WHEN old.setting_value IS DISTINCT FROM new.setting_value
+	THEN pg_notify('` + DataChangeChannel + `',jsonb_build_object('scope','library-list')::text) END AS library_wake`
+
+func writeMusicBrainzAwareSetting(ctx context.Context, tx bun.Tx, name, value string) error {
+	const upsert = `INSERT INTO app_setting(setting_name,setting_value) VALUES (?,?)
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value,updated_at=now()`
+	if name == appsettings.OutputDirectoryKey {
+		_, err := tx.NewRaw(upsert+` RETURNING `+visibleSettingWake, name, value).Exec(ctx)
+		return err
+	}
+	if name != appsettings.MusicBrainzConfigIdentityKey && name != appsettings.MusicBrainzModeKey && name != appsettings.MusicBrainzBaseURLKey {
+		_, err := tx.NewInsert().Model(&AppSetting{Name: name, Value: value}).
+			On("CONFLICT (setting_name) DO UPDATE").
+			Set("setting_value = EXCLUDED.setting_value").
+			Set("updated_at = now()").Exec(ctx)
+		return err
+	}
+	_, err := tx.NewRaw(musicBrainzSettingWriteSQL(upsert), name, value).Exec(ctx)
+	return err
+}
+
+func musicBrainzSettingWriteSQL(upsert string) string {
+	// Invalidate both previous and incoming configurations. Rotate only
+	// existing revision rows; an untouched key still represents absence.
+	return artistSearchMutationCTEs(artistSearchSettingMutation, upsert,
+		"old.setting_value AS previous_value, new.setting_value AS current_value, "+visibleSettingWake) + `,
+		evidence AS (
+			UPDATE musicbrainz_evidence_revision SET ` + invalidateMusicBrainzEvidenceSet + `
+			WHERE provider_source_id IN (
+				SELECT s.id FROM provider_source s JOIN artist_search_change c
+				ON s.configuration_identity IN (c.previous_value,c.current_value)
+				WHERE c.new_key='musicbrainz_config_identity' AND c.value_changed
+			)
+		) SELECT count(*) FROM artist_search_change`
+}
+
 func syncMusicBrainzProviderSource(ctx context.Context, tx bun.Tx) error {
 	var mode, baseURL, identity string
 	for _, field := range []struct {
@@ -641,10 +678,27 @@ func syncMusicBrainzProviderSource(ctx context.Context, tx bun.Tx) error {
 	if err := lockProviderProjectionMembership(ctx, tx, providerID); err != nil {
 		return err
 	}
-	_, err := tx.NewRaw(`INSERT INTO provider_source(id, provider_id, namespace, endpoint, configuration_identity)
+	var savedID uuid.UUID
+	var changed bool
+	if err := artistSearchWriteReturning(tx, artistSearchProviderSourceMutation,
+		`INSERT INTO provider_source(id, provider_id, namespace, endpoint, configuration_identity)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (provider_id, namespace) DO UPDATE SET endpoint=EXCLUDED.endpoint,
-		configuration_identity=EXCLUDED.configuration_identity, updated_at=now()`, sourceID, providerID, namespace, endpoint, identity).Exec(ctx)
+		configuration_identity=EXCLUDED.configuration_identity, updated_at=now()`,
+		`new.id, old.id IS NOT NULL AND (old.endpoint,old.configuration_identity)
+			IS DISTINCT FROM (new.endpoint,new.configuration_identity) AS identity_changed`,
+		"id, identity_changed", sourceID, providerID, namespace, endpoint, identity).Scan(ctx, &savedID, &changed); err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	return invalidateMusicBrainzSourceEvidence(ctx, tx, savedID)
+}
+
+func invalidateMusicBrainzSourceEvidence(ctx context.Context, tx bun.Tx, sourceID uuid.UUID) error {
+	_, err := tx.ExecContext(ctx, `UPDATE musicbrainz_evidence_revision SET `+invalidateMusicBrainzEvidenceSet+`
+		WHERE provider_source_id=?`, sourceID)
 	return err
 }
 
@@ -1214,10 +1268,7 @@ func (r *SettingsRepository) setSetupMusicBrainzConfig(ctx context.Context, mode
 		}
 		slices.Sort(names)
 		for _, name := range names {
-			if _, err := tx.NewInsert().Model(&AppSetting{Name: name, Value: values[name]}).
-				On("CONFLICT (setting_name) DO UPDATE").
-				Set("setting_value = EXCLUDED.setting_value").
-				Set("updated_at = now()").Exec(ctx); err != nil {
+			if err := writeMusicBrainzAwareSetting(ctx, tx, name, values[name]); err != nil {
 				return fmt.Errorf("set setting %q: %w", name, err)
 			}
 		}
@@ -1248,6 +1299,11 @@ func (r *SettingsRepository) SetIfAbsent(ctx context.Context, name, value string
 			if err := lockToolsMoveGateExclusive(ctx, tx); err != nil {
 				return err
 			}
+		}
+		if name == appsettings.OutputDirectoryKey {
+			_, err := tx.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,?)
+				ON CONFLICT (setting_name) DO NOTHING RETURNING `+visibleSettingWake, name, value).Exec(ctx)
+			return err
 		}
 		_, err := tx.NewInsert().Model(&AppSetting{Name: name, Value: value}).On("CONFLICT (setting_name) DO NOTHING").Exec(ctx)
 		return err

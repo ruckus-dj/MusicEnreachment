@@ -526,7 +526,7 @@ func TestReadLibraryArtistCoverArtReleaseMBIDsWithPostgreSQL(t *testing.T) {
 		localArtistID, otherLocalArtistID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`,
+	if _, err := db.NewRaw(testpostgres.ManualBindingSQL("artist", 1),
 		providerID, providerArtistID, localArtistID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +569,7 @@ func TestReadLibraryArtistCoverArtReleaseMBIDsWithPostgreSQL(t *testing.T) {
 				providerReleaseID, providerID, releaseMBID).Exec(ctx); err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`,
+			if _, err := tx.NewRaw(testpostgres.ManualBindingSQL("release", 1),
 				providerID, providerReleaseID, localReleaseID).Exec(ctx); err != nil {
 				return err
 			}
@@ -580,7 +580,13 @@ func TestReadLibraryArtistCoverArtReleaseMBIDsWithPostgreSQL(t *testing.T) {
 			if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?, 'Track')`, trackID).Exec(ctx); err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO release_track(id,release_id,track_id,medium,position,displayed_number) VALUES (?,?,?,0,0,'A1')`,
+			if _, err := tx.NewRaw(`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,medium,position,displayed_number) VALUES (?,?,?,0,0,'A1') RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`,
 				uuid.New(), localReleaseID, trackID).Exec(ctx); err != nil {
 				return err
 			}

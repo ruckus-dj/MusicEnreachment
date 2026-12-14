@@ -39,11 +39,11 @@ func TestCollectionFoundationLinksCreditsAndTrackSourcesWithPostgreSQL(t *testin
 		if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,?)`, item.artist, item.provider, []string{"a", "b"}[index], "Artist"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, item.provider, item.artist, artist); err != nil {
+		if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL("artist", 1), item.provider, item.artist, artist); err != nil {
 			t.Fatalf("map provider artist within provider: %v", err)
 		}
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,? ,?,'manual')`, providerA, providerArtistB, artist); err == nil {
+	if _, err := db.ExecContext(ctx, testpostgres.BindingSQL("artist", `VALUES (?,? ,?,'manual',NULL)`), providerA, providerArtistB, artist); err == nil {
 		t.Fatal("provider identity link accepted another provider's artist ID")
 	}
 	automaticPolicy := "matching-go-v1"
@@ -195,7 +195,13 @@ func seedCollectionProviderFixtures(t *testing.T, db *bun.DB) collectionProvider
 			if _, err := tx.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,?)`, id, []string{"First track", "Second track"}[index]); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,recording_id,position,medium,displayed_number) VALUES (?,?,?,?,0,1,'1')`, uuid.New(), []uuid.UUID{fixtures.localReleaseFirst, fixtures.localReleaseSecond}[index], id, []uuid.UUID{fixtures.localRecordingFirst, fixtures.localRecordingSecond}[index]); err != nil {
+			if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,recording_id,position,medium,displayed_number) VALUES (?,?,?,?,0,1,'1') RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, uuid.New(), []uuid.UUID{fixtures.localReleaseFirst, fixtures.localReleaseSecond}[index], id, []uuid.UUID{fixtures.localRecordingFirst, fixtures.localRecordingSecond}[index]); err != nil {
 				return err
 			}
 		}
@@ -308,10 +314,10 @@ func TestCollectionFoundationDecisionConstraintsWithPostgreSQL(t *testing.T) {
 		query string
 		args  []any
 	}{
-		{"provider_local_artist", `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES (?,?,?,'automatic',NULL)`, []any{fixtures.manualProvider, fixtures.manualArtist, fixtures.localArtistFirst}},
-		{"provider_local_release", `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method,policy_version) VALUES (?,?,?,'automatic',NULL)`, []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
-		{"provider_local_recording", `INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,'automatic',NULL)`, []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
-		{"provider_local_track", `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,'automatic',NULL)`, []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
+		{"provider_local_artist", testpostgres.BindingSQL("artist", `VALUES (?,?,?,'automatic',NULL)`), []any{fixtures.manualProvider, fixtures.manualArtist, fixtures.localArtistFirst}},
+		{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic',NULL)`), []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
+		{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',NULL)`), []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
+		{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',NULL)`), []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
 		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version) VALUES (?,?,?,'automatic',NULL)`, []any{uuid.New(), fixtures.localTrackFirst, fixtures.mediaVariant}},
 	}
 	for _, testCase := range automaticWithoutPolicy {
@@ -325,10 +331,10 @@ func TestCollectionFoundationDecisionConstraintsWithPostgreSQL(t *testing.T) {
 		query string
 		args  []any
 	}{
-		{"provider_local_artist", `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES (?,?,?,'manual','matching-go-v1')`, []any{fixtures.manualProvider, fixtures.manualArtist, fixtures.localArtistFirst}},
-		{"provider_local_release", `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method,policy_version) VALUES (?,?,?,'manual','matching-go-v1')`, []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
-		{"provider_local_recording", `INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,'manual','matching-go-v1')`, []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
-		{"provider_local_track", `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,'manual','matching-go-v1')`, []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
+		{"provider_local_artist", testpostgres.BindingSQL("artist", `VALUES (?,?,?,'manual','matching-go-v1')`), []any{fixtures.manualProvider, fixtures.manualArtist, fixtures.localArtistFirst}},
+		{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'manual','matching-go-v1')`), []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
+		{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'manual','matching-go-v1')`), []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
+		{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'manual','matching-go-v1')`), []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
 		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version) VALUES (?,?,?,'manual','matching-go-v1')`, []any{uuid.New(), fixtures.localTrackFirst, fixtures.mediaVariant}},
 	}
 	for _, testCase := range manualWithPolicy {
@@ -354,10 +360,10 @@ func TestCollectionFoundationPolicyVersionIsOpaqueWithPostgreSQL(t *testing.T) {
 		query string
 		args  []any
 	}{
-		{"provider_local_artist", `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, []any{fixtures.manualProvider, fixtures.manualArtist, fixtures.localArtistFirst}},
-		{"provider_local_release", `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
-		{"provider_local_recording", `INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
-		{"provider_local_track", `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`, []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
+		{"provider_local_artist", testpostgres.ManualBindingSQL("artist", 1), []any{fixtures.manualProvider, fixtures.manualArtist, fixtures.localArtistFirst}},
+		{"provider_local_release", testpostgres.ManualBindingSQL("release", 1), []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
+		{"provider_local_recording", testpostgres.ManualBindingSQL("recording", 1), []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
+		{"provider_local_track", testpostgres.ManualBindingSQL("track", 1), []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
 		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`, []any{uuid.New(), fixtures.localTrackFirst, fixtures.mediaVariant}},
 	}
 	for _, testCase := range manual {
@@ -374,10 +380,10 @@ func TestCollectionFoundationPolicyVersionIsOpaqueWithPostgreSQL(t *testing.T) {
 		query string
 		args  []any
 	}{
-		{"provider_local_artist", `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{fixtures.automaticProvider, fixtures.automaticArtist, fixtures.localArtistFirst, policy}},
-		{"provider_local_release", `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{fixtures.automaticProvider, fixtures.automaticRelease, fixtures.localReleaseFirst, policy}},
-		{"provider_local_recording", `INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{fixtures.automaticProvider, fixtures.automaticRecording, fixtures.localRecordingFirst, policy}},
-		{"provider_local_track", `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{fixtures.automaticProvider, fixtures.automaticTrack, fixtures.localTrackFirst, policy}},
+		{"provider_local_artist", testpostgres.BindingSQL("artist", `VALUES (?,?,?,'automatic',?)`), []any{fixtures.automaticProvider, fixtures.automaticArtist, fixtures.localArtistFirst, policy}},
+		{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic',?)`), []any{fixtures.automaticProvider, fixtures.automaticRelease, fixtures.localReleaseFirst, policy}},
+		{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',?)`), []any{fixtures.automaticProvider, fixtures.automaticRecording, fixtures.localRecordingFirst, policy}},
+		{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',?)`), []any{fixtures.automaticProvider, fixtures.automaticTrack, fixtures.localTrackFirst, policy}},
 		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{uuid.New(), fixtures.localTrackSecond, fixtures.mediaVariant, policy}},
 	}
 	for _, testCase := range automatic {
@@ -432,10 +438,10 @@ func TestCollectionFoundationPolicyVersionIsOpaqueWithPostgreSQL(t *testing.T) {
 			query string
 			args  []any
 		}{
-			{"provider_local_artist", `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{blankProvider, blankArtist, fixtures.localArtistFirst, version}},
-			{"provider_local_release", `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{blankProvider, blankRelease, fixtures.localReleaseFirst, version}},
-			{"provider_local_recording", `INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{blankProvider, blankRecording, fixtures.localRecordingFirst, version}},
-			{"provider_local_track", `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{blankProvider, blankTrack, fixtures.localTrackFirst, version}},
+			{"provider_local_artist", testpostgres.BindingSQL("artist", `VALUES (?,?,?,'automatic',?)`), []any{blankProvider, blankArtist, fixtures.localArtistFirst, version}},
+			{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic',?)`), []any{blankProvider, blankRelease, fixtures.localReleaseFirst, version}},
+			{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',?)`), []any{blankProvider, blankRecording, fixtures.localRecordingFirst, version}},
+			{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',?)`), []any{blankProvider, blankTrack, fixtures.localTrackFirst, version}},
 			{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{uuid.New(), blankTrackSource, fixtures.mediaVariant, version}},
 		}
 		for _, testCase := range blankRows {

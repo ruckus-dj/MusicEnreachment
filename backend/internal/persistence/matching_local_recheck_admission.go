@@ -214,7 +214,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: canonicalize operation snapshot: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO operation (id,kind,state,stage,input_snapshot,finished_at) VALUES (?, 'matching_evaluation_v1','succeeded','local_fallback_applied',?::jsonb,now())`, operationID, string(snapshot)).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(operationWriteSQL(`INSERT INTO operation (id,kind,state,stage,input_snapshot,finished_at) VALUES (?, 'matching_evaluation_v1','succeeded','local_fallback_applied',?::jsonb,now())`), operationID, string(snapshot)).Exec(ctx); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: create apply operation: %w", err)
 		}
 		bindings := make(matchingBindingChanges)

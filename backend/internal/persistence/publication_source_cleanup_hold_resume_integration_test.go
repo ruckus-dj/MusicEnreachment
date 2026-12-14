@@ -99,7 +99,7 @@ func testPublicationCleanupHoldRelease(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`DELETE FROM publication_source_hold WHERE operation_id=?`, f.guard.OperationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(releasePublicationHoldSQL, f.guard.OperationID).Exec(ctx); err != nil {
 			return err
 		}
 		_, err := tx.NewRaw(insertHold, f.guard.OperationID, f.guard.RiverJobID, f.guard.Epoch, uuid.New(), variant, work).Exec(ctx)
@@ -152,7 +152,7 @@ func testPublicationCleanupHoldRelease(t *testing.T, mode string) {
 			}
 		}
 	}
-	if _, err := f.db.NewRaw(`DELETE FROM publication_source_hold WHERE operation_id=?`, f.guard.OperationID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(releasePublicationHoldSQL, f.guard.OperationID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if mode != "reconnect" {

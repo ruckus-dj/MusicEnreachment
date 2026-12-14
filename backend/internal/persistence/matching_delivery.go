@@ -208,7 +208,7 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		now := time.Now().UTC()
 		claim.ExecutionEpoch = run.ExecutionEpoch + 1
 		claim.RiverAttempt = riverAttempt
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state='running', execution_epoch=?, current_river_job_id=?,
+		if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state='running', execution_epoch=?, current_river_job_id=?,
 			active_river_job_id=?, active_river_attempt=?, active_execution_epoch=?, updated_at=? WHERE id=?`, claim.ExecutionEpoch, riverJobID, riverJobID, river.Attempt, claim.ExecutionEpoch, now, operationID).Exec(ctx); err != nil {
 			return fmt.Errorf("claim matching delivery: update run claim: %w", err)
 		}
@@ -216,7 +216,7 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if operation.StartedAt == nil {
 			operation.StartedAt = &now
 		}
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "river_job_id", "started_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "river_job_id", "started_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("claim matching delivery: update operation: %w", err)
 		}
 		outcome = MatchingDeliveryClaimed
@@ -315,7 +315,7 @@ func (repository *SetupManagerRepository) IsMatchingDeliveryCurrent(ctx context.
 // ReleaseMatchingDeliveryClaim releases only the exact active owner, leaving the
 // registered delivery in place for a snoozed River job to reclaim.
 func (repository *SetupManagerRepository) ReleaseMatchingDeliveryClaim(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, claim MatchingDeliveryClaim) (bool, error) {
-	result, err := repository.db.NewRaw(`UPDATE matching_run AS run
+	result, err := artistSearchWrite(repository.db, artistSearchRunMutation, `UPDATE matching_run AS run
 		SET active_river_job_id=NULL, active_river_attempt=NULL, active_execution_epoch=NULL
 		WHERE run.id=? AND run.state='running' AND run.execution_epoch=? AND run.active_execution_epoch=?
 			AND run.current_river_job_id=? AND run.active_river_job_id=? AND run.active_river_attempt=?
@@ -371,18 +371,18 @@ func (repository *SetupManagerRepository) ConsumePendingMatchingDelivery(ctx con
 			return nil
 		}
 		now := time.Now().UTC()
-		result, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND consumed_at IS NULL`, now, operationID, riverJobID).Exec(ctx)
+		result, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND consumed_at IS NULL`, now, operationID, riverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("consume pending matching delivery: consume registration: %w", err)
 		}
 		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
 			return fmt.Errorf("consume pending matching delivery: delivery is no longer registered")
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state='waiting_provider', active_river_job_id=NULL, active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=? WHERE id=? AND execution_epoch=?`, now, operationID, claim.ExecutionEpoch).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state='waiting_provider', active_river_job_id=NULL, active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=? WHERE id=? AND execution_epoch=?`, now, operationID, claim.ExecutionEpoch).Exec(ctx); err != nil {
 			return fmt.Errorf("consume pending matching delivery: park run: %w", err)
 		}
 		operation.Stage, operation.UpdatedAt = "waiting_provider", now
-		if _, err := tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("consume pending matching delivery: park operation: %w", err)
 		}
 		consumed = true
@@ -604,11 +604,11 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 		}
 		operation.State, operation.Stage, operation.SafeError = "failed", stage, &safeMessage
 		operation.FinishedAt, operation.UpdatedAt = &now, now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("fail matching delivery: update operation: %w", err)
 		}
 		if failedRequestID != uuid.Nil {
-			if _, err := tx.NewRaw(`UPDATE matching_provider_dependency AS dependency
+			if _, err := artistSearchWrite(tx, artistSearchDependencyMutation, `UPDATE matching_provider_dependency AS dependency
 				SET parent_failure_at=COALESCE(dependency.parent_failure_at,parent.finished_at)
 				FROM operation parent
 				WHERE parent.id=dependency.parent_run_id AND parent.id=? AND dependency.request_id=?
@@ -617,7 +617,7 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 				return fmt.Errorf("fail matching delivery: attribute provider dependency: %w", err)
 			}
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state='failed', active_river_job_id=NULL, active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=? WHERE id=? AND execution_epoch=?`, now, operationID, claim.ExecutionEpoch).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state='failed', active_river_job_id=NULL, active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=? WHERE id=? AND execution_epoch=?`, now, operationID, claim.ExecutionEpoch).Exec(ctx); err != nil {
 			return fmt.Errorf("fail matching delivery: update run: %w", err)
 		}
 		if !refreshArtist && !recordingFailure {
@@ -638,7 +638,7 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 				if err := recordScanPipelineMatchingFollowup(ctx, tx, operationID, target.GroupID); err != nil {
 					return err
 				}
-				if _, err := tx.NewRaw(`UPDATE operation SET stage=? WHERE id=?`, matchingLocalFallbackPendingStage, operationID).Exec(ctx); err != nil {
+				if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET stage=? WHERE id=?`), matchingLocalFallbackPendingStage, operationID).Exec(ctx); err != nil {
 					return fmt.Errorf("fail matching delivery: record local fallback obligation: %w", err)
 				}
 			}
@@ -653,7 +653,7 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 				}
 			}
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE id=?`, now, registrationID).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=? WHERE id=?`, now, registrationID).Exec(ctx); err != nil {
 			return fmt.Errorf("fail matching delivery: consume delivery: %w", err)
 		}
 		changed = true
@@ -683,10 +683,10 @@ func settleMatchingEvaluationDelivery(ctx context.Context, tx bun.Tx, operation 
 	operation.State, operation.Stage = "succeeded", stage
 	operation.SafeError, operation.ProviderDeliveryClaimedAt = nil, nil
 	operation.FinishedAt, operation.UpdatedAt = &now, now
-	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "provider_delivery_claimed_at", "updated_at").WherePK().Exec(ctx); err != nil {
+	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "provider_delivery_claimed_at", "updated_at").WherePK()); err != nil {
 		return fmt.Errorf("settle matching evaluation delivery: complete operation: %w", err)
 	}
-	result, err := tx.NewRaw(`UPDATE matching_run SET state='succeeded',active_river_job_id=NULL,active_river_attempt=NULL,active_execution_epoch=NULL,updated_at=? WHERE id=? AND execution_epoch=?`,
+	result, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state='succeeded',active_river_job_id=NULL,active_river_attempt=NULL,active_execution_epoch=NULL,updated_at=? WHERE id=? AND execution_epoch=?`,
 		now, operation.ID, executionEpoch).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("settle matching evaluation delivery: complete run: %w", err)
@@ -694,7 +694,7 @@ func settleMatchingEvaluationDelivery(ctx context.Context, tx bun.Tx, operation 
 	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
 		return fmt.Errorf("settle matching evaluation delivery: run completion was not applied")
 	}
-	result, err = tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`,
+	result, err = artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`,
 		now, operation.ID, riverJobID, operation.Attempt).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("settle matching evaluation delivery: consume delivery: %w", err)

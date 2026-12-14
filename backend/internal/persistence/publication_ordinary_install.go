@@ -244,7 +244,7 @@ func (repository *SetupManagerRepository) AbortUnstartedOrdinaryPublicationInsta
 		if err != nil || record == nil || record.Receipt.Token != token {
 			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 		}
-		if err := consumeOrdinaryPublicationInstall(ctx, tx, guard.OperationID, token); err != nil {
+		if err := record.consume(ctx, tx, guard); err != nil {
 			return err
 		}
 		var columns []string
@@ -261,12 +261,13 @@ func (repository *SetupManagerRepository) AbortUnstartedOrdinaryPublicationInsta
 			columns = append(columns, "source_republish_start")
 		}
 		if len(columns) != 0 {
-			if _, err := tx.NewUpdate().Model(attempt).Column(columns...).WherePK().Exec(ctx); err != nil {
+			if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, columns...); err != nil {
 				return fmt.Errorf("abort ordinary publication installation: clear attempt evidence: %w", err)
 			}
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE matching_local_recheck_publication SET candidate_payload_sha256=NULL
-			WHERE operation_id=? AND candidate_payload_sha256=?`, guard.OperationID, record.Receipt.Result.Observation.PayloadSHA256)
+			WHERE operation_id=? AND candidate_payload_sha256=? AND committed_at IS NULL AND `+publicationMemberWithoutInstall,
+			guard.OperationID, record.Receipt.Result.Observation.PayloadSHA256)
 		return err
 	})
 }
@@ -322,7 +323,10 @@ func (record *ordinaryPublicationInstallRecord) admit(
 		guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID,
 		guard.DeliveryToken, record.Scope.Target.RelativePath, previousPosition, previousPath,
 		string(mustPublicationJSON(record)), string(mustPublicationJSON(record.Scope)))
-	return publicationInstallEndpointAdmissionError(err)
+	if err != nil {
+		return publicationInstallEndpointAdmissionError(err)
+	}
+	return insertPublicationInstallEndpoints(ctx, tx, guard.Epoch, guard.OperationID, "ordinary", record.Scope)
 }
 
 func ordinaryInstallWorkspace(receipt OrdinaryPublicationInstallReceipt) PublicationWorkspace {
@@ -363,24 +367,67 @@ func recordOrdinaryInstallCandidates(ctx context.Context, tx bun.Tx, attempt *Tr
 		columns = append(columns, "source_republish_start")
 	}
 	if len(columns) != 0 {
-		if _, err := tx.NewUpdate().Model(attempt).Column(columns...).WherePK().Exec(ctx); err != nil {
+		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, columns...); err != nil {
 			return fmt.Errorf("record ordinary publication candidate markers: %w", err)
 		}
 	}
 	if attempt.ExecutionStart == nil && member != nil && !member.SamePath && member.PredecessorPositionID != nil &&
 		*member.PredecessorPositionID != attempt.PositionID && member.CandidatePayloadSHA256 == nil {
 		digest := result.Observation.PayloadSHA256
-		if _, err := tx.ExecContext(ctx, `UPDATE matching_local_recheck_publication SET candidate_payload_sha256=? WHERE operation_id=?`,
-			digest, attempt.OperationID); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE matching_local_recheck_publication SET candidate_payload_sha256=?
+			WHERE operation_id=? AND committed_at IS NULL AND candidate_payload_sha256 IS NULL AND `+publicationMemberWithoutInstall,
+			digest, attempt.OperationID)
+		if err != nil {
 			return fmt.Errorf("record ordinary matching move candidate: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return errors.Join(ErrPublicationAdmissionConflict, err)
 		}
 		member.CandidatePayloadSHA256 = &digest
 	}
 	return nil
 }
 
-func consumeOrdinaryPublicationInstall(ctx context.Context, tx bun.Tx, operationID, token uuid.UUID) error {
-	result, err := tx.ExecContext(ctx, `DELETE FROM publication_ordinary_install_permit WHERE operation_id=? AND token=?`, operationID, token)
+// Non-phase attempt changes are allowed only before admission or after the
+// permit has been consumed in the same transaction. Callers must also order
+// the update and admission with the existing position/attempt fence.
+func updatePublicationAttemptWithoutInstall(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, columns ...string) error {
+	result, err := tx.NewUpdate().Model(attempt).Column(columns...).WherePK().
+		Where(publicationAttemptWithoutInstall).Exec(ctx)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
+	}
+	return nil
+}
+
+const publicationAttemptWithoutInstall = `NOT EXISTS (
+	SELECT 1 FROM publication_ordinary_install_permit i WHERE i.operation_id=track_publication_attempt.operation_id
+) AND NOT EXISTS (
+	SELECT 1 FROM publication_prepared_install_permit i WHERE i.operation_id=track_publication_attempt.operation_id
+)`
+
+const publicationMemberWithoutInstall = `NOT EXISTS (
+	SELECT 1 FROM publication_ordinary_install_permit i WHERE i.operation_id=matching_local_recheck_publication.operation_id
+)`
+
+const publicationRecheckWithoutInstall = `NOT EXISTS (
+	SELECT 1 FROM matching_local_recheck_publication m
+	JOIN publication_ordinary_install_permit i ON i.operation_id=m.operation_id
+	WHERE m.recheck_id=matching_local_recheck.id
+)`
+
+func (record *ordinaryPublicationInstallRecord) consume(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard) error {
+	result, err := tx.ExecContext(ctx, `DELETE FROM publication_ordinary_install_permit
+		WHERE operation_id=? AND token=? AND position_id=? AND epoch=? AND candidate_generation=?
+		AND application_attempt=? AND COALESCE(recovery_river_job_id,river_job_id)=?
+		AND (CASE WHEN recovery_river_job_id IS NULL THEN river_attempt ELSE 1 END)<=?
+		AND receipt=?::jsonb AND install_scope=?::jsonb`,
+		guard.OperationID, record.Receipt.Token, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
+		guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt,
+		string(mustPublicationJSON(record)), string(mustPublicationJSON(record.Scope)))
 	if err != nil {
 		return fmt.Errorf("consume ordinary publication installation: %w", err)
 	}
@@ -388,7 +435,7 @@ func consumeOrdinaryPublicationInstall(ctx context.Context, tx bun.Tx, operation
 	if err != nil || count != 1 {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
-	return nil
+	return deletePublicationInstallEndpoints(ctx, tx, guard.Epoch, guard.OperationID, "ordinary")
 }
 
 func validOrdinaryPublicationInstallReceipt(receipt OrdinaryPublicationInstallReceipt) bool {
@@ -443,8 +490,7 @@ func (record *ordinaryPublicationInstallRecord) matchesPredecessor(scope publica
 
 func ordinaryPublicationInstallConflict(err error) error {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && (pgErr.ConstraintName == "publication_ordinary_install_pending" ||
-		pgErr.TableName == "publication_ordinary_install_permit" && pgErr.Code == "23505") {
+	if errors.As(err, &pgErr) && pgErr.TableName == "publication_ordinary_install_permit" && pgErr.Code == "23505" {
 		return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 	}
 	return err

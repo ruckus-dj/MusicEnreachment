@@ -557,6 +557,9 @@ func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation Incomin
 		if err := copyIncomingMatchMembers(ctx, tx, group); err != nil {
 			return err
 		}
+		if err := notifyIncomingGroups(ctx, tx, false, false, group.GroupID); err != nil {
+			return err
+		}
 	}
 	return nil
 }

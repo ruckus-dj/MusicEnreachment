@@ -304,7 +304,7 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 			return fmt.Errorf("start matching release hydration: previous provider children are still pending")
 		}
 		if delivery != nil {
-			result, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`, time.Now().UTC(), runID, delivery.riverJobID, delivery.attempt).Exec(ctx)
+			result, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`, time.Now().UTC(), runID, delivery.riverJobID, delivery.attempt).Exec(ctx)
 			if err != nil {
 				return err
 			}
@@ -316,11 +316,11 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 			if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, nil); err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO matching_provider_dependency(parent_run_id, request_id, cache_key) VALUES (?, ?, ?)`, runID, child.Operation.ID, *child.Operation.ProviderCacheKey).Exec(ctx); err != nil {
+			if _, err := artistSearchWrite(tx, artistSearchDependencyMutation, `INSERT INTO matching_provider_dependency(parent_run_id, request_id, cache_key) VALUES (?, ?, ?)`, runID, child.Operation.ID, *child.Operation.ProviderCacheKey).Exec(ctx); err != nil {
 				return err
 			}
 		}
-		result, err := tx.NewRaw(`UPDATE matching_acquisition SET current_phase=?, revision=? WHERE run_id=? AND revision=? AND current_phase=?`, phase.Phase, phase.Revision, runID, expectedRevision, expectedPhase).Exec(ctx)
+		result, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_acquisition SET current_phase=?, revision=? WHERE run_id=? AND revision=? AND current_phase=?`, phase.Phase, phase.Revision, runID, expectedRevision, expectedPhase).Exec(ctx)
 		if err != nil {
 			return err
 		}
@@ -328,7 +328,7 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 		if err != nil || affected != 1 {
 			return fmt.Errorf("start matching release hydration: acquisition revision changed during admission")
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance) VALUES (?, ?, ?, ?::jsonb, ?::jsonb, '[]'::jsonb)`, runID, phase.Revision, phase.Phase, string(phase.Input), string(phase.Output)).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance) VALUES (?, ?, ?, ?::jsonb, ?::jsonb, '[]'::jsonb)`, runID, phase.Revision, phase.Phase, string(phase.Input), string(phase.Output)).Exec(ctx); err != nil {
 			return err
 		}
 		now := time.Now().UTC()
@@ -340,9 +340,9 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 		}
 		var runResult sql.Result
 		if delivery == nil {
-			runResult, err = tx.NewRaw(runUpdate, now, runID).Exec(ctx)
+			runResult, err = artistSearchWrite(tx, artistSearchRunMutation, runUpdate, now, runID).Exec(ctx)
 		} else {
-			runResult, err = tx.NewRaw(runUpdate, now, runID, delivery.claim.ExecutionEpoch, delivery.riverJobID, delivery.claim.RiverAttempt).Exec(ctx)
+			runResult, err = artistSearchWrite(tx, artistSearchRunMutation, runUpdate, now, runID, delivery.claim.ExecutionEpoch, delivery.riverJobID, delivery.claim.RiverAttempt).Exec(ctx)
 		}
 		if err != nil {
 			return err
@@ -353,7 +353,7 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 			}
 		}
 		operation.Stage, operation.UpdatedAt = "waiting_provider", now
-		if _, err := tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK()); err != nil {
 			return err
 		}
 		changed = true
@@ -1152,7 +1152,7 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 			if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, nil); err != nil {
 				return fmt.Errorf("advance matching acquisition: admit provider child: %w", err)
 			}
-			if _, err := tx.NewRaw(`INSERT INTO matching_provider_dependency(parent_run_id, request_id, cache_key) VALUES (?, ?, ?)`, operationID, child.Operation.ID, *child.Operation.ProviderCacheKey).Exec(ctx); err != nil {
+			if _, err := artistSearchWrite(tx, artistSearchDependencyMutation, `INSERT INTO matching_provider_dependency(parent_run_id, request_id, cache_key) VALUES (?, ?, ?)`, operationID, child.Operation.ID, *child.Operation.ProviderCacheKey).Exec(ctx); err != nil {
 				return fmt.Errorf("advance matching acquisition: register provider child: %w", err)
 			}
 		}
@@ -1173,7 +1173,7 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 				return fmt.Errorf("advance matching acquisition: encode required recording wait: %w", err)
 			}
 		}
-		result, err := tx.NewRaw(`UPDATE matching_acquisition SET current_phase=?, revision=?
+		result, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_acquisition SET current_phase=?, revision=?
 			WHERE run_id=? AND revision=? AND current_phase=?`, phase.Phase, phase.Revision, operationID, expectedRevision, acquisition.Phase).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("advance matching acquisition: update phase cursor: %w", err)
@@ -1182,12 +1182,12 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 		if err != nil || affected != 1 {
 			return fmt.Errorf("advance matching acquisition: phase changed during admission")
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance)
+		if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance)
 			VALUES (?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)`, operationID, phase.Revision, phase.Phase, string(phase.Input), string(phase.Output), string(phase.ResponseProvenance)).Exec(ctx); err != nil {
 			return fmt.Errorf("advance matching acquisition: append phase: %w", err)
 		}
 		now := time.Now().UTC()
-		consume, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`, now, operationID, riverJobID, attempt).Exec(ctx)
+		consume, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`, now, operationID, riverJobID, attempt).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("advance matching acquisition: consume parent delivery: %w", err)
 		}
@@ -1204,7 +1204,7 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 			if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
 				return fmt.Errorf("advance matching acquisition: catalog evaluation wake has no River job")
 			}
-			if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt)
+			if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt)
 				VALUES (?, ?, ?)`, operationID, inserted.Job.ID, attempt).Exec(ctx); err != nil {
 				return fmt.Errorf("advance matching acquisition: register catalog evaluation wake: %w", err)
 			}
@@ -1218,19 +1218,19 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 				if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
 					return fmt.Errorf("advance matching acquisition: ready %s wake has no River job", phase.Phase)
 				}
-				if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt) VALUES (?, ?, ?)`, operationID, inserted.Job.ID, attempt).Exec(ctx); err != nil {
+				if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt) VALUES (?, ?, ?)`, operationID, inserted.Job.ID, attempt).Exec(ctx); err != nil {
 					return fmt.Errorf("advance matching acquisition: register ready %s wake: %w", phase.Phase, err)
 				}
 				runState, operationStage = "queued", "waiting_provider"
 			}
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state=?, active_river_job_id=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state=?, active_river_job_id=NULL,
 			active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=?
 			WHERE id=? AND execution_epoch=?`, runState, now, operationID, claim.ExecutionEpoch).Exec(ctx); err != nil {
 			return fmt.Errorf("advance matching acquisition: park matching run: %w", err)
 		}
 		operation.Stage, operation.UpdatedAt = operationStage, now
-		if _, err := tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("advance matching acquisition: park parent operation: %w", err)
 		}
 		changed = true

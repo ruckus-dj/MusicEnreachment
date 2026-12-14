@@ -64,8 +64,7 @@ func TestMusicBrainzDirectLookupIssueRetainsAcceptedCardPostgreSQL(t *testing.T)
 			VALUES (?,0,?,'Test artist','')`, localRelease, localArtist); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-			SELECT provider_id,id,?,'manual' FROM provider_release WHERE provider_key=? AND provider_id=?`, localRelease, release, source.ProviderID)
+		_, err := tx.ExecContext(ctx, testpostgres.BindingSQL("release", `SELECT provider_id,id,?,'manual',NULL FROM provider_release WHERE provider_key=? AND provider_id=?`), localRelease, release, source.ProviderID)
 		return err
 	}); err != nil {
 		t.Fatal(err)

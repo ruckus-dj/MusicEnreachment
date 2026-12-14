@@ -25,35 +25,45 @@ func seedDestructiveConsumerPermit(
 	token := uuid.New()
 	params := []any{token, guard.OperationID, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
 		guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken}
-	table := "publication_ordinary_install_permit"
+	kind := "ordinary"
 	want := ErrOrdinaryPublicationInstallPending
 	if prepared {
-		table, want = "publication_prepared_install_permit", ErrPreparedPublicationInstallPending
-		const insert = `INSERT INTO publication_prepared_install_permit
-			(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,
-			river_attempt,claim_uuid,boot_uuid,delivery_token,native_authorized,candidate_receipt,result_receipt,install_scope)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,true,'{}','{}',?::jsonb)`
-		if _, err := db.ExecContext(ctx, insert, append(params, string(mustPublicationJSON(scope)))...); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		const insert = `INSERT INTO publication_ordinary_install_permit
+		kind, want = "prepared", ErrPreparedPublicationInstallPending
+	}
+	table := "publication_" + kind + "_install_permit"
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		insert := `INSERT INTO publication_ordinary_install_permit
 			(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,river_attempt,
 			claim_uuid,boot_uuid,delivery_token,relative_path,predecessor_position_id,predecessor_relative_path,receipt,install_scope)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, '{}',?::jsonb)`
-		var predecessorPosition *uuid.UUID
-		var predecessorPath *string
-		if scope.Predecessor != nil {
-			predecessorPosition, predecessorPath = &scope.Predecessor.PositionID, &scope.Predecessor.RelativePath
+		if prepared {
+			insert = `INSERT INTO publication_prepared_install_permit
+				(token,operation_id,position_id,epoch,candidate_generation,application_attempt,river_job_id,
+				river_attempt,claim_uuid,boot_uuid,delivery_token,native_authorized,candidate_receipt,result_receipt,install_scope)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,true,'{}','{}',?::jsonb)`
+		} else {
+			var predecessorPosition *uuid.UUID
+			var predecessorPath *string
+			if scope.Predecessor != nil {
+				predecessorPosition, predecessorPath = &scope.Predecessor.PositionID, &scope.Predecessor.RelativePath
+			}
+			params = append(params, scope.Target.RelativePath, predecessorPosition, predecessorPath)
 		}
-		if _, err := db.ExecContext(ctx, insert, append(params, scope.Target.RelativePath,
-			predecessorPosition, predecessorPath, string(mustPublicationJSON(scope)))...); err != nil {
-			t.Fatal(err)
+		if _, err := tx.ExecContext(ctx, insert, append(params, string(mustPublicationJSON(scope)))...); err != nil {
+			return err
 		}
+		return insertPublicationInstallEndpoints(ctx, tx, guard.Epoch, guard.OperationID, kind, scope)
+	}); err != nil {
+		t.Fatal(err)
 	}
 	return func() {
 		t.Helper()
-		if _, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE token=?`, token); err != nil {
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE token=?`, token); err != nil {
+				return err
+			}
+			return deletePublicationInstallEndpoints(ctx, tx, guard.Epoch, guard.OperationID, kind)
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}, want

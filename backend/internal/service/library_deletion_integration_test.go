@@ -100,8 +100,20 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 			{`INSERT INTO local_artist(id,name) VALUES (?, 'Artist')`, []any{artistID}},
 			{`INSERT INTO local_recording(id,title) VALUES (?, 'first')`, []any{recordingOneID}},
 			{`INSERT INTO local_recording(id,title) VALUES (?, 'second')`, []any{recordingTwoID}},
-			{`INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0)`, []any{positionOneID, releaseID, trackOneID, recordingOneID}},
-			{`INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,1)`, []any{positionTwoID, releaseID, trackTwoID, recordingTwoID}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{positionOneID, releaseID, trackOneID, recordingOneID}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,1) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{positionTwoID, releaseID, trackTwoID, recordingTwoID}},
 			{`INSERT INTO release_artist(release_id,artist_id,position,name,name_join_phrase) VALUES (?,?,0,'Artist','')`, []any{releaseID, artistID}},
 			{`INSERT INTO recording_artist(recording_id,position,artist_id,name,name_join_phrase) VALUES (?,?,?,'Artist','')`, []any{recordingOneID, 0, artistID}},
 			{`INSERT INTO recording_artist(recording_id,position,artist_id,name,name_join_phrase) VALUES (?,?,?,'Artist','')`, []any{recordingTwoID, 0, artistID}},
@@ -145,6 +157,7 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 			t.Fatalf("seed namespace reservation %s: %v", item.path, err)
 		}
 	}
+	testpostgres.SeedCatalogRevisions(t, db)
 	opener := &countingLibraryDeletionOpener{delegate: sourcefs.NewOutputOpener()}
 	deletion := NewLibraryDeletionService(repository, publication.NewCoordinator(), uuid.New(), opener)
 	preview, err := deletion.Preview(ctx, "release", releaseID, uuid.Nil)

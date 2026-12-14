@@ -108,7 +108,13 @@ func TestMusicBrainzRecordingMergeDetectsConcurrentEditionAttachmentPostgreSQL(t
 				}{
 					{`INSERT INTO local_release(id,title) VALUES (?,'other edition')`, []any{otherRelease}},
 					{`INSERT INTO local_track(id,title) VALUES (?,'other track')`, []any{otherTrack}},
-					{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{otherPosition, otherRelease, otherTrack}},
+					{`WITH fixture_position AS (
+						INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+					), fixture_medium AS (
+						INSERT INTO release_medium(release_id,medium)
+						SELECT DISTINCT release_id, medium FROM fixture_position
+						ON CONFLICT (release_id,medium) DO NOTHING
+					) SELECT 1 FROM fixture_position`, []any{otherPosition, otherRelease, otherTrack}},
 				} {
 					if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
 						return err
@@ -124,6 +130,7 @@ func TestMusicBrainzRecordingMergeDetectsConcurrentEditionAttachmentPostgreSQL(t
 			if otherRecording == owner {
 				t.Fatal("other edition must have a different recording")
 			}
+			testpostgres.SeedCatalogRevisions(t, db)
 			if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 				t.Fatal(err)
 			}
@@ -139,7 +146,7 @@ func TestMusicBrainzRecordingMergeDetectsConcurrentEditionAttachmentPostgreSQL(t
 					if _, err := writer.ExecContext(ctx, `SET LOCAL lock_timeout='500ms'`); err != nil {
 						return err
 					}
-					if _, err := writer.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position)
+					if _, err := writeCatalogEdges(ctx, writer, releasePositionMutation, `INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position)
 						VALUES (?,?,?,?,0,1)`, attachment, otherRelease, track, otherRecording); err != nil {
 						return err
 					}
@@ -217,9 +224,21 @@ func TestMusicBrainzRecordingMergeDetectsConcurrentRecordingUpdatePostgreSQL(t *
 				}{
 					{`INSERT INTO local_release(id,title) VALUES (?,'other edition')`, []any{otherRelease}},
 					{`INSERT INTO local_track(id,title) VALUES (?,'other track'),(?,'keeper')`, []any{otherTrack, keeperTrack}},
-					{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{otherPosition, otherRelease, otherTrack}},
-					{`INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position)
-						SELECT ?,release_id,?,?,0,1 FROM release_track WHERE id=?`, []any{keeper, keeperTrack, owner, position}},
+					{`WITH fixture_position AS (
+						INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+					), fixture_medium AS (
+						INSERT INTO release_medium(release_id,medium)
+						SELECT DISTINCT release_id, medium FROM fixture_position
+						ON CONFLICT (release_id,medium) DO NOTHING
+					) SELECT 1 FROM fixture_position`, []any{otherPosition, otherRelease, otherTrack}},
+					{`WITH fixture_position AS (
+						INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position)
+						SELECT ?,release_id,?,?,0,1 FROM release_track WHERE id=? RETURNING release_id, medium
+					), fixture_medium AS (
+						INSERT INTO release_medium(release_id,medium)
+						SELECT DISTINCT release_id, medium FROM fixture_position
+						ON CONFLICT (release_id,medium) DO NOTHING
+					) SELECT 1 FROM fixture_position`, []any{keeper, keeperTrack, owner, position}},
 				} {
 					if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
 						return err
@@ -235,6 +254,7 @@ func TestMusicBrainzRecordingMergeDetectsConcurrentRecordingUpdatePostgreSQL(t *
 			if otherRecording == owner {
 				t.Fatal("updated recording must differ from the merge owner")
 			}
+			testpostgres.SeedCatalogRevisions(t, db)
 			if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 				t.Fatal(err)
 			}
@@ -250,13 +270,13 @@ func TestMusicBrainzRecordingMergeDetectsConcurrentRecordingUpdatePostgreSQL(t *
 					if _, err := writer.ExecContext(ctx, `SET LOCAL lock_timeout='500ms'`); err != nil {
 						return err
 					}
-					result, err := writer.ExecContext(ctx, `UPDATE release_track SET recording_id=? WHERE id=? AND track_id=? AND recording_id=?`,
+					changed, err := writeCatalogEdges(ctx, writer, releasePositionMutation, `UPDATE release_track SET recording_id=? WHERE id=? AND track_id=? AND recording_id=?`,
 						otherRecording, position, track, owner)
 					if err != nil {
 						return err
 					}
-					if n, err := result.RowsAffected(); err != nil || n != 1 {
-						return fmt.Errorf("updated %d positions: %v", n, err)
+					if len(changed) != 1 {
+						return fmt.Errorf("updated %d positions", len(changed))
 					}
 					if !commitUpdate {
 						return abortUpdate
@@ -318,7 +338,13 @@ func seedBoundTrackRecordingMerge(t *testing.T, ctx context.Context, db *bun.DB,
 		}{
 			{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{release}},
 			{`INSERT INTO local_track(id,title) VALUES (?,'track')`, []any{track}},
-			{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{position, release, track}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{position, release, track}},
 		} {
 			if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
 				return err
@@ -339,8 +365,9 @@ func seedBoundTrackRecordingMerge(t *testing.T, ctx context.Context, db *bun.DB,
 	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,present)
 		SELECT ?,?,?,id,0,0,'1',true FROM provider_recording WHERE provider_id=? AND provider_key=?`,
 		providerTrack, source.ProviderID, providerRelease, source.ProviderID, merge.OldMBID)
-	exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`,
+	exec(testpostgres.ManualBindingSQL("track", 1),
 		source.ProviderID, providerTrack, track)
+	testpostgres.SeedCatalogRevisions(t, db)
 	return track, position, owner, merge
 }
 
@@ -360,7 +387,13 @@ func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t 
 		}{
 			{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{release}},
 			{`INSERT INTO local_track(id,title) VALUES (?,'track')`, []any{track}},
-			{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{position, release, track}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{position, release, track}},
 		} {
 			if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
 				return err
@@ -555,7 +588,13 @@ func TestMusicBrainzRecordingMergeWithRetainedFirstAttemptPostgreSQL(t *testing.
 		}{
 			{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{release}},
 			{`INSERT INTO local_track(id,title) VALUES (?,'track')`, []any{track}},
-			{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{position, release, track}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{position, release, track}},
 		} {
 			if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
 				return err
@@ -695,8 +734,7 @@ func seedMusicBrainzRecordingMerge(t *testing.T, ctx context.Context, db *bun.DB
 	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'old'),(?,?,?,'target')`,
 		oldID, source.ProviderID, old, uuid.New(), source.ProviderID, target)
 	if owner != uuid.Nil {
-		exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method)
-			VALUES (?,?,?,'manual')`, source.ProviderID, oldID, owner)
+		exec(testpostgres.ManualBindingSQL("recording", 1), source.ProviderID, oldID, owner)
 	}
 	exec(`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,
 		replacement_mbid,generation,fetch_order,observed_at) VALUES (?,?,'recording',?,'replacement_pending',?,1,1,now())`,
@@ -707,6 +745,16 @@ func seedMusicBrainzRecordingMerge(t *testing.T, ctx context.Context, db *bun.DB
 	exec(`INSERT INTO provider_response_cache(provider_source_id,provider_id,cache_key,payload,fetched_at,generation,fetch_order,
 		accepted_generation,accepted_payload_sha256,accepted_configuration_identity)
 		VALUES (?,?,?,jsonb_build_object('id',?::text),now(),1,1,1,?,?)`, source.ID, source.ProviderID, "recording-lookup:"+target, target, hash, source.ConfigurationIdentity)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		evidence := musicBrainzGraphCapture{sourceID: source.ID}
+		if err := evidence.observe(ctx, tx, "recording", old, target); err != nil {
+			return err
+		}
+		return evidence.advance(ctx, tx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	testpostgres.SeedCatalogRevisions(t, db)
 	return musicBrainzMerge{Source: source, Kind: "recording", OldMBID: old, TargetMBID: target,
 		IssueFetchOrder: 1, TargetContentRevision: 1, TargetAcceptedGeneration: 1, TargetPayloadSHA256: hash}
 }

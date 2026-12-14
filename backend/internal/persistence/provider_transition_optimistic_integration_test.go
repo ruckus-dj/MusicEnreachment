@@ -25,9 +25,7 @@ type transitionOptimisticHook struct {
 
 func (h *transitionOptimisticHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
 	q := strings.ToUpper(strings.Join(strings.Fields(event.Query), " "))
-	if strings.Contains(q, "SELECT ") && strings.Contains(q, "OPERATION") &&
-		(strings.Contains(q, "FOR UPDATE") || strings.Contains(q, "FOR SHARE") ||
-			strings.Contains(q, "FOR NO KEY UPDATE") || strings.Contains(q, "FOR KEY SHARE")) {
+	if isLockingOperationSelect(q) {
 		h.locking = append(h.locking, event.Query)
 	}
 	if h.updates == 0 && (strings.Contains(q, `UPDATE "OPERATION"`) || strings.Contains(q, "UPDATE OPERATION ")) {

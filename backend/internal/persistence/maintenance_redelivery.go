@@ -83,6 +83,13 @@ func (repository *SetupManagerRepository) RestoreMissingMaintenanceDelivery(ctx 
 				return err
 			}
 		case "retry_publication_sources_v1":
+			var snapshot publicationSourceCleanupRetryOperationSnapshot
+			if err := decodeStrictJSON(operation.InputSnapshot, &snapshot); err != nil {
+				return fmt.Errorf("replace missing source cleanup retry delivery: decode operation snapshot: %w", err)
+			}
+			if exact, err := publicationSourceCleanupRetryOwnershipMatches(ctx, tx, operation.ID, snapshot.OriginalOperationID); err != nil || !exact {
+				return err
+			}
 			var unused bool
 			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM source_cleanup_explicit_retry WHERE recovery_operation_id=?
 				AND consumed_application_attempt IS NULL AND consumed_river_job_id IS NULL AND consumed_claim_uuid IS NULL)`,
@@ -106,7 +113,7 @@ func (repository *SetupManagerRepository) RestoreMissingMaintenanceDelivery(ctx 
 		if result == nil || result.Job == nil || result.Job.ID < 1 {
 			return errors.New("replacement maintenance delivery has no job identity")
 		}
-		updated, err := tx.NewRaw(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now() WHERE id=?`,
+		updated, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now() WHERE id=?`),
 			result.Job.ID, operation.ID).Exec(ctx)
 		if err != nil {
 			return err

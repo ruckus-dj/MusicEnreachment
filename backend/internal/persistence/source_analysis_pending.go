@@ -216,7 +216,7 @@ func (repository *SourceInventoryRepository) FailPendingSourceAnalysisStep(ctx c
 		if reserved {
 			return nil
 		}
-		result, err := tx.NewRaw(`UPDATE source_analysis_step SET state='failed',safe_error=?,skip_reason=NULL,updated_at=now()
+		result, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='failed',safe_error=?,skip_reason=NULL,updated_at=now()
 			WHERE work_id=? AND step=? AND state='pending'`, safeError, workID, step).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail pending source analysis step: update step: %w", err)

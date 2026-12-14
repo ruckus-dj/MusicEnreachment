@@ -91,7 +91,7 @@ func (repository *SetupManagerRepository) abortUnstartedPreparedPublicationInsta
 				guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken)
 		}
 		res, err := tx.ExecContext(ctx, query, args...)
-		err = exactlyOnePreparedPermit(res, err)
+		err = releasePreparedInstallEndpoints(ctx, tx, guard, res, err)
 		readyToCommit = err == nil
 		return err
 	})
@@ -239,7 +239,7 @@ func (permit *preparedPublicationInstall) read(ctx context.Context, tx bun.Tx, g
 			operation_id=? AND epoch=? AND candidate_generation=? AND candidate_receipt=?::jsonb AND result_receipt=?::jsonb,
 			application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=?,
 			native_authorized
-		FROM publication_prepared_install_permit WHERE position_id=? FOR UPDATE`,
+		FROM publication_prepared_install_permit WHERE position_id=?`,
 		guard.OperationID, guard.Epoch, guard.CandidateGeneration,
 		string(mustPublicationJSON(attempt.PreparedCandidate)), string(mustPublicationJSON(result)),
 		guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken,
@@ -300,12 +300,30 @@ func (permit *preparedPublicationInstall) admit(ctx context.Context, tx bun.Tx, 
 		guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken,
 		true, string(mustPublicationJSON(attempt.PreparedCandidate)), string(mustPublicationJSON(result)),
 		string(mustPublicationJSON(scope)))
-	return publicationInstallEndpointAdmissionError(err)
+	if err != nil {
+		return publicationInstallEndpointAdmissionError(err)
+	}
+	return insertPublicationInstallEndpoints(ctx, tx, guard.Epoch, guard.OperationID, "prepared", scope)
 }
 
-func (permit *preparedPublicationInstall) consume(ctx context.Context, tx bun.Tx, operationID uuid.UUID) error {
-	res, err := tx.ExecContext(ctx, `DELETE FROM publication_prepared_install_permit WHERE token=? AND operation_id=?`, permit.token, operationID)
-	return exactlyOnePreparedPermit(res, err)
+func (permit *preparedPublicationInstall) consume(
+	ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, attempt *TrackPublicationAttempt, result PublicationResult, scope publicationInstallScope,
+) error {
+	res, err := tx.ExecContext(ctx, `DELETE FROM publication_prepared_install_permit
+		WHERE token=? AND operation_id=? AND position_id=? AND epoch=? AND candidate_generation=?
+		AND native_authorized AND candidate_receipt=?::jsonb AND result_receipt=?::jsonb AND install_scope=?::jsonb
+		AND (? OR (application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=?))`,
+		permit.token, guard.OperationID, guard.ExpectedPositionID, guard.Epoch, guard.CandidateGeneration,
+		string(mustPublicationJSON(attempt.PreparedCandidate)), string(mustPublicationJSON(result)), string(mustPublicationJSON(scope)),
+		permit.recovering, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken)
+	return releasePreparedInstallEndpoints(ctx, tx, guard, res, err)
+}
+
+func releasePreparedInstallEndpoints(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, res sql.Result, err error) error {
+	if err := exactlyOnePreparedPermit(res, err); err != nil {
+		return err
+	}
+	return deletePublicationInstallEndpoints(ctx, tx, guard.Epoch, guard.OperationID, "prepared")
 }
 
 func exactlyOnePreparedPermit(res sql.Result, err error) error {

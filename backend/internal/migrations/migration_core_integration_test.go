@@ -38,12 +38,14 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	if err := migrator.Init(ctx); err != nil {
 		t.Fatalf("initialize baseline migrations: %v", err)
 	}
+	assertNoAddedRoutinesOrTriggers := testpostgres.CheckRoutineInventory(t, db)
 	group, err := migrator.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("apply baseline migrations: %v", err)
 	}
 	assertMigrationGroup(t, group, currentMigrationNames, "applied")
 	assertCurrentSchema(t, db)
+	assertNoAddedRoutinesOrTriggers("migration")
 	if group, err = migrator.Migrate(ctx); err != nil || group == nil || len(group.Migrations) != 0 {
 		t.Fatalf("reapplying baseline schema = %#v, %v; want an empty migration group", group, err)
 	}
@@ -53,6 +55,7 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 		t.Fatalf("rollback clean baseline migration group: %v", err)
 	}
 	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
+	assertNoAddedRoutinesOrTriggers("rollback")
 	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request",
 		"automatic_publication_outcome", "publication_automatic_album_position", "matching_local_recheck_handoff", "library_artwork_delivery",
 		"operation_delivery_diagnostic", "publication_workspace", "publication_result_receipt", "track_edition_revision", "catalog_edge_revision", "musicbrainz_evidence_revision"} {
@@ -76,6 +79,7 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	}
 	assertMigrationGroup(t, group, currentMigrationNames, "reapplied")
 	assertCurrentSchema(t, db)
+	assertNoAddedRoutinesOrTriggers("reapplication")
 }
 
 func TestUnsafeBaselineRollbackIsAtomic(t *testing.T) {
@@ -216,7 +220,13 @@ func TestSourceRepublishCoverPreparationRollbackRetainsOutcome(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'cover rollback')`, trackID); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, positionID, releaseID, trackID)
+		_, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, positionID, releaseID, trackID)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -262,7 +272,13 @@ func TestCoverProjectionOutcomeConstraintAndBaselineRollback(t *testing.T) {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'recovered cover')`, trackID); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, positionID, releaseID, trackID); err != nil {
+			if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, positionID, releaseID, trackID); err != nil {
 				return err
 			}
 			_, err := tx.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,cover_embedding,quality_policy_version,validated_at)
@@ -404,14 +420,14 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	}
 	var nativeColumns, nativeConstraints, identityColumns, identityConstraints, positionMetadataColumns, artistMetadataRevision, artistMetadataConstraint, coverObserved, coverConstraint, sourceMetadataReference, coverPreparationDiagnostic, publicationResumeMode, publicationResumeModeConstraint, publicationPreparedLyricsColumns int
 	var deletionShape, deletionTargetShape, manualReceiptOriginalRelease, manualReceiptRetirementShape, artistCatalogVisibility, artistDeletionScopeShape int
-	var deletionOperationKind, deletionMutationTarget, deletionTargetIdentity, deletionUUIDArrayValidator, manualReceiptRetirementGuard, manualReceiptDeleteGuard, manualReceiptWriteOnce int
+	var deletionOperationKind, deletionMutationTarget, deletionTargetIdentity, deletionResidualCheck, deletionFunctions, deletionUpdateTrigger, manualReceiptRetirementTriggers int
 	var tagEncodingColumns, tagEncodingConstraint int
 	var obsoleteCollectionTables int
 	var lyricsLookupTable, lyricsLookupKeyIndex, lyricsPreparationKind int
-	var operationChangeTrigger int
+	var operationChangeTrigger, operationChangeFunction int
 	var coverFrontImageReference, coverFrontTuple int
 	var coverOriginalMIME, coverFrontImageMIME, coverOriginalIdentityKey, coverImageTuple int
-	var coverDerivativeTable, coverDerivativeVersionColumn, coverDerivativeReference, coverDerivativeImmutable int
+	var coverDerivativeTable, coverDerivativeVersionColumn, coverDerivativeReference int
 	var publicationPreparedCandidateColumns, publicationPreparedCandidateConstraint int
 	ctx := context.Background()
 	checks := []struct {
@@ -442,17 +458,18 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_kind_check' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%delete_library_v1%' AND pg_get_constraintdef(oid) LIKE '%publish_track_v1%' AND pg_get_constraintdef(oid) LIKE '%cleanup_publication_sources_v1%' AND pg_get_constraintdef(oid) LIKE '%retry_publication_sources_v1%' AND pg_get_constraintdef(oid) LIKE '%obsolete_publication_output_cleanup_v1%' AND pg_get_constraintdef(oid) LIKE '%refresh_genre_catalog_v1%'`, &deletionOperationKind, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_mutation_has_target_installation' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%delete_library_v1%' AND pg_get_constraintdef(oid) LIKE '%refresh_genre_catalog_v1%'`, &deletionMutationTarget, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_target_identity' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%delete_library_v1%' AND pg_get_constraintdef(oid) LIKE '%refresh_genre_catalog_v1%'`, &deletionTargetIdentity, 1},
-		{`SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='valid_library_deletion_uuid_array' AND proargtypes='3802'::oidvector`, &deletionUUIDArrayValidator, 1},
-		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.manual_matching_receipt'::regclass AND tgname='manual_matching_receipt_retirement_guard' AND NOT tgisinternal`, &manualReceiptRetirementGuard, 1},
-		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.manual_matching_receipt'::regclass AND tgname='manual_matching_receipt_delete_write_once' AND NOT tgisinternal`, &manualReceiptDeleteGuard, 1},
-		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.manual_matching_receipt'::regclass AND tgname='manual_matching_receipt_write_once' AND NOT tgisinternal`, &manualReceiptWriteOnce, 0},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_library_deletion_residual_subset' AND pg_get_constraintdef(oid) LIKE '%@>%' AND pg_get_constraintdef(oid) LIKE '%succeeded%'`, &deletionResidualCheck, 1},
+		{`SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname IN ('valid_library_deletion_uuid_array','valid_library_deletion_residual','guard_library_deletion_operation_update')`, &deletionFunctions, 0},
+		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.operation'::regclass AND tgname='library_deletion_operation_update_guard'`, &deletionUpdateTrigger, 0},
+		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.manual_matching_receipt'::regclass AND NOT tgisinternal`, &manualReceiptRetirementTriggers, 0},
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='media_metadata_result' AND column_name='tag_encoding' AND data_type='jsonb' AND is_nullable='YES'`, &tagEncodingColumns, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.media_metadata_result'::regclass AND conname='media_metadata_result_tag_encoding_check' AND contype='c'`, &tagEncodingConstraint, 1},
 		{`SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname IN ('collection','collection_artist','collection_release')`, &obsoleteCollectionTables, 0},
 		{`SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='publication_lyrics_lookup' AND relkind='r'`, &lyricsLookupTable, 1},
 		{`SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND tablename='publication_lyrics_lookup' AND indexname='publication_lyrics_lookup_operation_id_key'`, &lyricsLookupKeyIndex, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_kind_check' AND pg_get_constraintdef(oid) LIKE '%prepare_publication_lyrics_v1%'`, &lyricsPreparationKind, 1},
-		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.operation'::regclass AND tgname='operation_change_notify' AND NOT tgisinternal`, &operationChangeTrigger, 1},
+		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.operation'::regclass AND tgname='operation_change_notify' AND NOT tgisinternal`, &operationChangeTrigger, 0},
+		{`SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='notify_operation_change'`, &operationChangeFunction, 0},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.cover_art_archive_release'::regclass AND conname='cover_art_archive_release_front_image_fkey' AND contype='f' AND confrelid='public.cover_art_archive_image'::regclass AND pg_get_constraintdef(oid) LIKE '%front_image_id%' AND pg_get_constraintdef(oid) LIKE '%front_image_mime%'`, &coverFrontImageReference, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.cover_art_archive_release'::regclass AND conname='cover_art_archive_release_front_tuple_check' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%front_image_mime IS NOT NULL%' AND pg_get_constraintdef(oid) LIKE '%front_data IS NULL%'`, &coverFrontTuple, 1},
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='cover_art_archive_image' AND column_name='original_mime' AND data_type='text' AND is_nullable='YES'`, &coverOriginalMIME, 1},
@@ -462,7 +479,6 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='publication_cover_derivative' AND relkind='r'`, &coverDerivativeTable, 1},
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='publication_attempt_cover_input' AND column_name='cover_transform_version' AND data_type='integer' AND is_nullable='YES'`, &coverDerivativeVersionColumn, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.publication_attempt_cover_input'::regclass AND conname='publication_attempt_cover_input_cover_derivative_fkey' AND contype='f' AND confrelid='public.publication_cover_derivative'::regclass`, &coverDerivativeReference, 1},
-		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.publication_cover_derivative'::regclass AND tgname='publication_cover_derivative_immutable' AND NOT tgisinternal`, &coverDerivativeImmutable, 1},
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='track_publication_attempt' AND column_name='prepared_candidate' AND data_type='jsonb' AND is_nullable='YES'`, &publicationPreparedCandidateColumns, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.track_publication_attempt'::regclass AND conname='track_publication_attempt_prepared_candidate_object' AND contype='c'`, &publicationPreparedCandidateConstraint, 1},
 	}

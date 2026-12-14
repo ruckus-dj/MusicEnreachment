@@ -574,7 +574,7 @@ func TestProviderOperationAndRiverInsertRollbackTogether(t *testing.T) {
 	if _, err := db.NewRaw(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Bound release')`, providerReleaseID, provider.ID, mbid.String()).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, provider.ID, providerReleaseID, localReleaseID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(testpostgres.ManualBindingSQL("release", 1), provider.ID, providerReleaseID, localReleaseID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.NewRaw(`CREATE TABLE provider_operation_enqueue_test_job(id bigint PRIMARY KEY)`).Exec(ctx); err != nil {

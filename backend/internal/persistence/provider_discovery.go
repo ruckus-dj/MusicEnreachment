@@ -215,7 +215,7 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		if err != nil {
 			return err
 		}
-		accepted, err := applyProviderSourceGraph(ctx, tx, ticket, response.Graph)
+		accepted, err := applyProviderSourceGraph(ctx, tx, ticket, response.Graph, &cards)
 		if err != nil {
 			return fmt.Errorf("apply successful discovery: save source projection: %w", err)
 		}
@@ -264,6 +264,9 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		}
 		if err := requestProviderRefreshPublicationReconciliation(ctx, tx, ticket, accepted); err != nil {
 			return fmt.Errorf("apply successful discovery: request publication reconciliation: %w", err)
+		}
+		if err := cards.advanceChanges(ctx, tx); err != nil {
+			return err
 		}
 		return cards.validateCardWrites(ctx, tx)
 	})

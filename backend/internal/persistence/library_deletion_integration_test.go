@@ -11,11 +11,11 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
@@ -68,6 +68,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		}{
 			{`INSERT INTO local_release(id,title) VALUES (?,?)`, []any{targetRelease, "deletion target"}},
 			{`INSERT INTO local_release(id,title) VALUES (?,?)`, []any{foreignRelease, "foreign release"}},
+			{`INSERT INTO release_medium(release_id,medium) VALUES (?,0),(?,0)`, []any{targetRelease, foreignRelease}},
 			{`INSERT INTO local_track(id,title) VALUES (?,?)`, []any{targetTrack, "target track"}},
 			{`INSERT INTO local_track(id,title) VALUES (?,?)`, []any{foreignTrack, "foreign track"}},
 			{`INSERT INTO local_recording(id,title) VALUES (?,?)`, []any{targetRecording, "target recording"}},
@@ -86,8 +87,8 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?, 'release-key','provider release')`, []any{providerReleaseID, providerID}},
 			{`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?, 'recording-key','provider recording')`, []any{providerRecordingID, providerID}},
 			{`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number) VALUES (?,?,?,?,0,0,'1')`, []any{providerTrackID, providerID, providerReleaseID, providerRecordingID}},
-			{`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`, []any{providerID, providerTrackID, targetTrack}},
-			{`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, []any{providerID, providerRecordingID, targetRecording}},
+			{testpostgres.ManualBindingSQL("track", 1), []any{providerID, providerTrackID, targetTrack}},
+			{testpostgres.ManualBindingSQL("recording", 1), []any{providerID, providerRecordingID, targetRecording}},
 			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, []any{targetVariant}},
 			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, []any{sharedVariant}},
 			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata) VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, []any{targetSourceID, targetTrack, targetVariant}},
@@ -134,6 +135,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 
 	admitAndClaim := func(kind string, releaseID, positionID uuid.UUID, rollbackInsert bool) LibraryDeletionDeliveryGuard {
 		t.Helper()
+		testpostgres.SeedCatalogRevisions(t, db)
 		preview, err := repository.PreviewLibraryDeletion(ctx, kind, releaseID, positionID)
 		if err != nil {
 			t.Fatalf("preview %s deletion: %v", kind, err)
@@ -195,10 +197,13 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		}
 		jobID := operation.RiverJobID
 		if kind == "release" {
-			if _, err := db.ExecContext(ctx, `UPDATE operation SET input_snapshot=jsonb_set(input_snapshot,'{dependencies}','{}'::jsonb) WHERE id=?`, operation.ID); err == nil || !strings.Contains(err.Error(), "library deletion confirmation and residual scope are immutable") {
-				t.Fatalf("frozen dependency mutation: expected immutable confirmation rejection, got %v", err)
-			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES (?,?,1,?,?)`, survivorPosition, foreignRelease, targetTrack, targetRecording); err != nil {
+			if _, err := db.ExecContext(ctx, `WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES (?,?,1,?,?) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, survivorPosition, foreignRelease, targetTrack, targetRecording); err != nil {
 				t.Fatalf("add a survivor reference after admission: %v", err)
 			}
 			changedPreview, err := repository.PreviewLibraryDeletion(ctx, kind, releaseID, positionID)
@@ -370,6 +375,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	if settled, err := repository.SettleLibraryDeletionPublication(ctx, releaseGuard, targetPosition, func(context.Context, json.RawMessage) error { return nil }); err != nil || !settled {
 		t.Fatalf("settle release publication: settled=%t err=%v", settled, err)
 	}
+	testpostgres.SeedCatalogRevisions(t, db)
 	if finalized, err := repository.FinalizeLibraryDeletion(ctx, releaseGuard); err != nil || !finalized {
 		t.Fatalf("finalize release deletion: finalized=%t err=%v", finalized, err)
 	}
@@ -461,14 +467,12 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name)
 		VALUES (?,?,?,'retained artist'),(?,?,?,'artist with only a provider credit')`,
 		guestEntity, artistSource.ProviderID, uuid.NewString(), providerOnlyEntity, artistSource.ProviderID, uuid.NewString())
-	exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-		VALUES (?,?,?,'manual'),(?,?,?,'manual')`,
+	exec(testpostgres.ManualBindingSQL("artist", 2),
 		artistSource.ProviderID, guestEntity, artistID, artistSource.ProviderID, providerOnlyEntity, providerOnlyArtist)
 	creditedRelease := uuid.New()
 	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'credited foreign release')`,
 		creditedRelease, artistSource.ProviderID, uuid.NewString())
-	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-		VALUES (?,?,?,'manual')`, artistSource.ProviderID, creditedRelease, foreignRelease)
+	exec(testpostgres.ManualBindingSQL("release", 1), artistSource.ProviderID, creditedRelease, foreignRelease)
 	exec(`INSERT INTO provider_source_release_artist_credit
 		(provider_source_id,provider_id,release_id,position,artist_id,authority,fetch_order)
 		VALUES (?,?,?,0,?,3,1),(?,?,?,1,?,3,1)`,
@@ -482,8 +486,20 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			args []any
 		}{
 			{`INSERT INTO local_release(id,title,primary_artist_id) VALUES (?,'artist deletion target',?)`, []any{artistTargetRelease, artistID}},
-			{`INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES (?,?,0,?,?)`, []any{artistTargetPosition, artistTargetRelease, foreignTrack, sharedRecording}},
-			{`INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES (?,?,1,?,?)`, []any{artistTargetPosition2, artistTargetRelease, foreignTrack, sharedRecording}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES (?,?,0,?,?) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{artistTargetPosition, artistTargetRelease, foreignTrack, sharedRecording}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES (?,?,1,?,?) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{artistTargetPosition2, artistTargetRelease, foreignTrack, sharedRecording}},
 			{`INSERT INTO release_artist(release_id,position,artist_id,name) VALUES (?,0,?,'retained artist')`, []any{artistTargetRelease, artistID}},
 			{`INSERT INTO release_artist(release_id,position,artist_id,name) VALUES (?,1,?,'coartist')`, []any{artistTargetRelease, foreignPrimaryArtistID}},
 		} {
@@ -495,6 +511,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	}); err != nil {
 		t.Fatalf("seed artist deletion target: %v", err)
 	}
+	testpostgres.SeedCatalogRevisions(t, db)
 	artistPreview, err := repository.PreviewLibraryDeletion(ctx, "artist", artistID, uuid.Nil)
 	if err != nil {
 		t.Fatalf("preview artist deletion: %v", err)
@@ -513,7 +530,13 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		if _, err := tx.NewRaw(`INSERT INTO local_release(id,title,primary_artist_id) VALUES (?,'scope expansion',?)`, staleRelease, artistID).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES (?,?,0,?,?)`, stalePosition, staleRelease, foreignTrack, sharedRecording).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES (?,?,0,?,?) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, stalePosition, staleRelease, foreignTrack, sharedRecording).Exec(ctx); err != nil {
 			return err
 		}
 		_, err := tx.NewRaw(`INSERT INTO release_artist(release_id,position,artist_id,name) VALUES (?,0,?,'retained artist')`, staleRelease, artistID).Exec(ctx)
@@ -634,12 +657,40 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		t.Fatal("only the current pending generation may unblock deletion")
 	}
 	artistGuard := admitAndClaim("artist", artistID, uuid.Nil, false)
+	beforeSettlement, err := repository.GetOperation(ctx, artistGuard.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []struct {
+		name  string
+		query string
+	}{
+		{"premature success", `UPDATE operation SET state='succeeded',finished_at=now() WHERE id=?`},
+		{"residual outside confirmed scope", `UPDATE operation SET input_snapshot=jsonb_set(
+			input_snapshot,'{residual_publication_ids}',jsonb_build_array('ffffffff-ffff-ffff-ffff-ffffffffffff'::text)) WHERE id=?`},
+	} {
+		_, err := db.ExecContext(ctx, invalid.query, artistGuard.OperationID)
+		var constraint *pgconn.PgError
+		if !errors.As(err, &constraint) || constraint.ConstraintName != "operation_library_deletion_residual_subset" {
+			t.Fatalf("%s: expected residual scope constraint, got %v", invalid.name, err)
+		}
+	}
 	if settled, err := repository.SettleLibraryDeletionPublication(ctx, artistGuard, artistTargetPosition, func(context.Context, json.RawMessage) error { return nil }); err != nil || !settled {
 		t.Fatalf("settle first artist CURRENT publication: settled=%t err=%v", settled, err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return settleLibraryDeletionResidual(ctx, tx, artistGuard, beforeSettlement.InputSnapshot, 0)
+	}); err == nil {
+		t.Fatal("stale snapshot advanced residual settlement")
 	}
 	interrupted, err := repository.GetOperation(ctx, artistGuard.OperationID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var sameFrozenAuthority bool
+	if err := db.NewRaw(`SELECT (?::jsonb - 'residual_publication_ids') = (?::jsonb - 'residual_publication_ids')`,
+		string(beforeSettlement.InputSnapshot), string(interrupted.InputSnapshot)).Scan(ctx, &sameFrozenAuthority); err != nil || !sameFrozenAuthority {
+		t.Fatalf("settlement changed frozen authority: same=%t err=%v", sameFrozenAuthority, err)
 	}
 	if err := repository.RecoverInterruptedLibraryDeletionAtStartup(ctx, interrupted); err != nil {
 		t.Fatalf("recover partially settled artist deletion: %v", err)
@@ -681,6 +732,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	if settled, err := repository.SettleLibraryDeletionPublication(ctx, retriedArtistGuard, artistTargetPosition2, func(context.Context, json.RawMessage) error { return nil }); err != nil || !settled {
 		t.Fatalf("settle remaining artist CURRENT publication: settled=%t err=%v", settled, err)
 	}
+	testpostgres.SeedCatalogRevisions(t, db)
 	if finalized, err := repository.FinalizeLibraryDeletion(ctx, retriedArtistGuard); err != nil || !finalized {
 		t.Fatalf("finalize artist deletion: finalized=%t err=%v", finalized, err)
 	}
@@ -742,13 +794,20 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			VALUES (?,0,?,'artist to delete')`, removedRelease, providerOnlyArtist); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,position,track_id,recording_id)
-			VALUES (?,?,0,?,?)`, removedPosition, removedRelease, foreignTrack, sharedRecording)
+		_, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,position,track_id,recording_id)
+			VALUES (?,?,0,?,?) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, removedPosition, removedRelease, foreignTrack, sharedRecording)
 		return err
 	}); err != nil {
 		t.Fatalf("seed release owned by deleted artist: %v", err)
 	}
 	providerOnlyGuard := admitAndClaim("artist", providerOnlyArtist, uuid.Nil, false)
+	testpostgres.SeedCatalogRevisions(t, db)
 	if finalized, err := repository.FinalizeLibraryDeletion(ctx, providerOnlyGuard); err != nil || !finalized {
 		t.Fatalf("finalize deletion of artist with provider-only surviving credits: finalized=%t err=%v", finalized, err)
 	}

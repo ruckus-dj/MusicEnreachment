@@ -225,9 +225,6 @@ func TestMusicBrainzTTLTerminalRecoveryFreesBudgetPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if err := InstallRiverTerminalTrigger(ctx, db.DB); err != nil {
-		t.Fatal(err)
-	}
 	config, err := pgx.ParseConfig(testpostgres.URL(t, db))
 	if err != nil {
 		t.Fatal(err)

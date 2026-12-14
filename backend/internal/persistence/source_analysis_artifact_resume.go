@@ -88,9 +88,9 @@ func ResumeSourceAnalysisArtifactCleanupTx(ctx context.Context, tx bun.Tx, workI
 		if err != nil {
 			return fmt.Errorf("insert cleanup River job: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO operation
+		if _, err := tx.NewRaw(operationWriteSQL(`INSERT INTO operation
 			(id,kind,state,stage,input_snapshot,attempt,river_job_id)
-			VALUES (?,?,'queued','queued',?::jsonb,1,?)`,
+			VALUES (?,?,'queued','queued',?::jsonb,1,?)`),
 			operationID, SourceAnalysisArtifactCleanupOperationKind, string(snapshot), result.Job.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("insert cleanup operation: %w", err)
 		}

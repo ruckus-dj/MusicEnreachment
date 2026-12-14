@@ -335,7 +335,7 @@ func confirmArtistDiscographyOwner(ctx context.Context, tx bun.Tx, sourceID uuid
 	if err != nil || args == nil {
 		return err
 	}
-	result, err := tx.NewRaw(`UPDATE operation SET updated_at=clock_timestamp() WHERE `+discographyOperationOwner, args...).Exec(ctx)
+	result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET updated_at=clock_timestamp() WHERE `+discographyOperationOwner), args...).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("artist discography: record operation progress: %w", err)
 	}
@@ -550,30 +550,12 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 			sortedKeys = append(sortedKeys, releaseKeys[i])
 			sortedHints = append(sortedHints, checkpoint.Progress.ReleaseHints[i])
 		}
-		rawKeys, err := json.Marshal(sortedKeys)
-		if err != nil {
-			return err
-		}
-		rawHints, err := json.Marshal(sortedHints)
-		if err != nil {
-			return err
-		}
 		if err := consumeDiscographyWalk(ctx, tx, *completion.Owner, completion.Claim.Token, checkpoint); err != nil {
 			return err
 		}
-		var revision int64
-		err = tx.NewRaw(`INSERT INTO provider_artist_discography
-			(provider_source_id, provider_id, configuration_identity, artist_mbid, release_count, completed_at, release_mbids, release_hints, content_revision, last_verified_at)
-			VALUES (?, ?, ?, ?, ?, now(), ?::jsonb, ?::jsonb, 1, now())
-			ON CONFLICT (provider_source_id, configuration_identity, artist_mbid) DO UPDATE
-			SET provider_id=EXCLUDED.provider_id, release_count=EXCLUDED.release_count,
-			completed_at=CASE WHEN provider_artist_discography.release_mbids IS DISTINCT FROM EXCLUDED.release_mbids THEN EXCLUDED.completed_at ELSE provider_artist_discography.completed_at END,
-			content_revision=CASE WHEN provider_artist_discography.release_mbids IS NULL THEN 1 WHEN provider_artist_discography.release_mbids IS DISTINCT FROM EXCLUDED.release_mbids THEN provider_artist_discography.content_revision+1 ELSE provider_artist_discography.content_revision END,
-			release_mbids=EXCLUDED.release_mbids, release_hints=EXCLUDED.release_hints, last_verified_at=EXCLUDED.last_verified_at
-			RETURNING content_revision`,
-			completion.ProviderSourceID, completion.ProviderID, completion.ConfigurationIdentity, artist, completion.ReleaseCount, string(rawKeys), string(rawHints)).Scan(ctx, &revision)
+		revision, err := saveDiscographyMembership(ctx, tx, completion, artist, sortedKeys, sortedHints)
 		if err != nil {
-			return fmt.Errorf("complete artist discography: save completion: %w", err)
+			return err
 		}
 		if providerCode == "musicbrainz" {
 			if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, completion.ProviderSourceID, completion.ConfigurationIdentity, musicBrainzEnrichmentDiscography, artist, revision, true); err != nil {
@@ -588,6 +570,54 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		return nil
 	})
 	return err
+}
+
+func saveDiscographyMembership(ctx context.Context, tx bun.Tx, completion ArtistDiscographyCompletion, artist uuid.UUID, sortedKeys []string, sortedHints []ArtistDiscographyReleaseHint) (int64, error) {
+	if len(sortedKeys) != completion.ReleaseCount || len(sortedHints) != len(sortedKeys) {
+		return 0, errors.New("discography membership count mismatch")
+	}
+	for i, key := range sortedKeys {
+		parsed, err := uuid.Parse(key)
+		if err != nil || parsed.String() != key || (i > 0 && sortedKeys[i-1] >= key) || sortedHints[i].ReleaseID != key {
+			return 0, errors.New("invalid ordered discography membership")
+		}
+	}
+	rawKeys, err := json.Marshal(sortedKeys)
+	if err != nil {
+		return 0, err
+	}
+	rawHints, err := json.Marshal(sortedHints)
+	if err != nil {
+		return 0, err
+	}
+	var revision int64
+	var changed bool
+	err = tx.NewRaw(`INSERT INTO provider_artist_discography
+			(provider_source_id, provider_id, configuration_identity, artist_mbid, release_count, completed_at, release_mbids, release_hints, content_revision, last_verified_at)
+			VALUES (?, ?, ?, ?, ?, now(), ?::jsonb, ?::jsonb, 1, now())
+			ON CONFLICT (provider_source_id, configuration_identity, artist_mbid) DO UPDATE
+			SET provider_id=EXCLUDED.provider_id, release_count=EXCLUDED.release_count,
+			completed_at=CASE WHEN provider_artist_discography.release_mbids IS DISTINCT FROM EXCLUDED.release_mbids THEN EXCLUDED.completed_at ELSE provider_artist_discography.completed_at END,
+			content_revision=CASE WHEN provider_artist_discography.release_mbids IS NULL THEN 1 WHEN provider_artist_discography.release_mbids IS DISTINCT FROM EXCLUDED.release_mbids THEN provider_artist_discography.content_revision+1 ELSE provider_artist_discography.content_revision END,
+			release_mbids=EXCLUDED.release_mbids, release_hints=EXCLUDED.release_hints, last_verified_at=EXCLUDED.last_verified_at
+			RETURNING new.content_revision, old.content_revision IS DISTINCT FROM new.content_revision OR old.provider_id IS DISTINCT FROM new.provider_id`,
+		completion.ProviderSourceID, completion.ProviderID, completion.ConfigurationIdentity, artist, completion.ReleaseCount, string(rawKeys), string(rawHints)).Scan(ctx, &revision, &changed)
+	if err != nil {
+		return 0, fmt.Errorf("complete artist discography: save completion: %w", err)
+	}
+	if changed {
+		_, err = tx.ExecContext(ctx, `SELECT pg_notify(?,payload::text) FROM (
+ SELECT jsonb_build_object('scope','library-list') AS payload
+ UNION
+ SELECT jsonb_build_object('scope','library-artist','id',b.local_artist_id)
+ FROM provider_artist a JOIN provider_local_artist b ON (b.provider_id,b.provider_artist_id)=(a.provider_id,a.id)
+ WHERE lower(a.provider_key)=?
+) changes`, DataChangeChannel, artist.String())
+		if err != nil {
+			return 0, fmt.Errorf("notify discography change: %w", err)
+		}
+	}
+	return revision, nil
 }
 
 // Consume the live lease and the original traversal order, not the sorted

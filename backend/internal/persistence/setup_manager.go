@@ -145,6 +145,27 @@ func (repository *SetupManagerRepository) CreateOperation(ctx context.Context, o
 }
 
 func (repository *SetupManagerRepository) CreateOperationWith(ctx context.Context, database bun.IDB, operation *Operation) error {
+	if requiresPublicationOperationOwner(operation.Kind) && (operation.State == "queued" || operation.State == "running") {
+		return fmt.Errorf("create operation: active publication operations require dedicated admission")
+	}
+	if operation.ToolsReadRequired || (operation.SourceAnalysisMode != "" && (operation.State == "queued" || operation.State == "running")) {
+		return fmt.Errorf("create operation: operations with source work or tool holds require dedicated admission")
+	}
+	return repository.insertOperationWith(ctx, database, operation)
+}
+
+// insertOperationWith also serves dedicated admissions that write their holds
+// after inserting the operation and validate the final state before commit.
+func (repository *SetupManagerRepository) insertOperationWith(ctx context.Context, database bun.IDB, operation *Operation) error {
+	if operation.Kind == LibraryDeletionOperationKind {
+		var snapshot LibraryDeletionOperationSnapshot
+		if err := decodeStrictJSON(operation.InputSnapshot, &snapshot); err != nil {
+			return fmt.Errorf("create library deletion operation: decode snapshot: %w", err)
+		}
+		if err := validateLibraryDeletionSnapshot(snapshot); err != nil {
+			return fmt.Errorf("create library deletion operation: validate snapshot: %w", err)
+		}
+	}
 	if operation.Attempt == 0 {
 		operation.Attempt = 1
 	}
@@ -162,7 +183,7 @@ func (repository *SetupManagerRepository) CreateOperationWith(ctx context.Contex
 			return fmt.Errorf("lock operation exclusivity: %w", err)
 		}
 	}
-	if _, err := database.NewInsert().Model(operation).Exec(ctx); err != nil {
+	if err := insertOperation(ctx, database, operation); err != nil {
 		return fmt.Errorf("create operation: %w", err)
 	}
 	return nil
@@ -202,6 +223,9 @@ type RiverInserter interface {
 func (repository *SetupManagerRepository) CreateOperationAndEnqueue(ctx context.Context, operation *Operation, client RiverInserter, args river.JobArgs, options *river.InsertOpts) error {
 	if client == nil {
 		return fmt.Errorf("enqueue operation: River client is required")
+	}
+	if operation != nil && requiresPublicationOperationOwner(operation.Kind) {
+		return fmt.Errorf("enqueue operation: publication operations require dedicated admission")
 	}
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return repository.createOperationAndEnqueueTx(ctx, tx, operation, client, args, options)
@@ -625,7 +649,7 @@ func (repository *SetupManagerRepository) FinalizeInstallation(ctx context.Conte
 		operation.Stage = "succeeded"
 		operation.FinishedAt = &now
 		operation.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("settle installation operation: %w", err)
 		}
 		if completionErr == nil {
@@ -713,7 +737,7 @@ func (repository *SetupManagerRepository) failInstallationDelivery(ctx context.C
 		operation.State, operation.Stage = "failed", stage
 		operation.SafeError = &safe
 		operation.FinishedAt, operation.UpdatedAt = &now, now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("settle failed installation operation: %w", err)
 		}
 		if err := enqueuePendingSourceAnalysisRootWakes(ctx, tx, repository.riverInserter); err != nil {
@@ -813,7 +837,7 @@ func (repository *SetupManagerRepository) CommitToolsRootMove(ctx context.Contex
 		now := time.Now().UTC()
 		operation.Stage = "switched"
 		operation.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("record tools root switch: %w", err)
 		}
 		return nil
@@ -855,7 +879,7 @@ func (repository *SetupManagerRepository) RollbackToolsRootMove(ctx context.Cont
 		}
 		operation.Stage = "rolled_back"
 		operation.UpdatedAt = time.Now().UTC()
-		if _, err := tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("record tools root rollback: %w", err)
 		}
 		return nil
@@ -875,7 +899,7 @@ func (repository *SetupManagerRepository) FinishToolsRootMove(ctx context.Contex
 		operation.State = "succeeded"
 		operation.FinishedAt = &now
 		operation.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "finished_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("finish tools root move: %w", err)
 		}
 		return enqueuePendingSourceAnalysisRootWakes(ctx, tx, repository.riverInserter)
@@ -903,11 +927,10 @@ func (repository *SetupManagerRepository) GetOperationForUpdate(ctx context.Cont
 // process crash without introducing a provider-cache freshness policy.
 func (repository *SetupManagerRepository) ClaimProviderOperationDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64) (int64, bool, error) {
 	var epoch int64
-	err := repository.db.NewRaw(`UPDATE operation SET provider_delivery_claimed_at = now(), provider_execution_epoch = provider_execution_epoch + 1, updated_at = now()
+	err := repository.db.NewRaw(operationWriteReturningSQL(`UPDATE operation SET provider_delivery_claimed_at = now(), provider_execution_epoch = provider_execution_epoch + 1, updated_at = now()
 		WHERE id = ? AND kind IN ('provider_release_lookup', 'provider_recording_lookup', 'provider_release_search', 'provider_recording_search', 'provider_artist_search', 'provider_artist_lookup', 'provider_artist_release_browse', 'provider_acoustid_lookup', 'matching_apply_v1')
 		AND state IN ('queued', 'running') AND attempt = ? AND river_job_id = ?
-		AND (provider_delivery_claimed_at IS NULL OR provider_delivery_claimed_at < now() - interval '5 minutes')
-		RETURNING provider_execution_epoch`, id, attempt, riverJobID).Scan(ctx, &epoch)
+		AND (provider_delivery_claimed_at IS NULL OR provider_delivery_claimed_at < now() - interval '5 minutes')`, "provider_execution_epoch, id", "provider_execution_epoch"), id, attempt, riverJobID).Scan(ctx, &epoch)
 	if err == sql.ErrNoRows {
 		return 0, false, nil
 	}
@@ -927,12 +950,11 @@ func (repository *ProviderCacheRepository) ReleaseBusyArtistDiscographyDelivery(
 		return false, errors.New("release busy artist discography delivery: invalid cache key")
 	}
 	var epoch int64
-	err = repository.db.NewRaw(`UPDATE operation SET provider_delivery_claimed_at=NULL,
+	err = repository.db.NewRaw(operationWriteReturningSQL(`UPDATE operation SET provider_delivery_claimed_at=NULL,
 		provider_execution_epoch=provider_execution_epoch+1, updated_at=now()
 		WHERE id=? AND kind='provider_artist_release_browse' AND provider_cache_key=?
 		AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
-		AND state IN ('queued','running') AND provider_delivery_claimed_at IS NOT NULL
-		RETURNING provider_execution_epoch`,
+		AND state IN ('queued','running') AND provider_delivery_claimed_at IS NOT NULL`, "provider_execution_epoch, id", "provider_execution_epoch"),
 		fence.OperationID, cacheKey, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch).Scan(ctx, &epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -977,10 +999,10 @@ func (repository *SetupManagerRepository) releaseUnsettledProviderOperationFailu
 	// As with a direct MusicBrainz lookup retry, invalidate the old epoch. If
 	// the failed commit report was ambiguous, an already terminal operation
 	// cannot match this guard. A newer claim cannot match the old epoch.
-	_, err := repository.db.ExecContext(ctx, `UPDATE operation
+	_, err := repository.db.ExecContext(ctx, operationWriteSQL(`UPDATE operation
 		SET provider_delivery_claimed_at=NULL, provider_execution_epoch=provider_execution_epoch+1
 		WHERE id=? AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
-		AND state IN ('queued','running') AND provider_delivery_claimed_at IS NOT NULL`,
+		AND state IN ('queued','running') AND provider_delivery_claimed_at IS NOT NULL`),
 		fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch)
 	if err != nil {
 		return fmt.Errorf("release unsettled provider operation: %w", err)
@@ -1033,8 +1055,8 @@ func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLo
 		operation = new(Operation)
 		// The primary-key predicate allows at most one returned row; zero
 		// must abort the transaction, including the issue and its receipt.
-		err = tx.NewRaw(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=?,updated_at=?
-			WHERE `+deliveryMatch+` AND input_snapshot=?::jsonb RETURNING operation.*`, args...).Scan(ctx, operation)
+		err = tx.NewRaw(operationWriteModelReturningSQL(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=?,updated_at=?
+			WHERE `+deliveryMatch+` AND input_snapshot=?::jsonb`), args...).Scan(ctx, operation)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("fail MusicBrainz lookup: operation delivery is stale")
 		}
@@ -1109,7 +1131,7 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 			Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "attempt", "started_at", "finished_at", "updated_at")
 		if ordinary {
 			returned := new(Operation)
-			err := update.Where("id = ? AND kind = ? AND NOT mandatory_artist_search", observed.ID, observed.Kind).
+			err := scanOperationUpdate(ctx, tx, update.Where("id = ? AND kind = ? AND NOT mandatory_artist_search", observed.ID, observed.Kind).
 				Where("attempt = ? AND river_job_id = ? AND provider_execution_epoch = ?", attempt, riverJobID, epoch).
 				Where("state = ? AND stage = ? AND started_at IS NOT DISTINCT FROM ?", observed.State, observed.Stage, observed.StartedAt).
 				Where("provider_source_id IS NOT DISTINCT FROM ?", observed.ProviderSourceID).
@@ -1117,8 +1139,7 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 				Where("provider_cache_key IS NOT DISTINCT FROM ?", observed.ProviderCacheKey).
 				Where("input_snapshot = ?::jsonb", string(observed.InputSnapshot)).
 				Where("bytes_completed = ? AND bytes_total IS NOT DISTINCT FROM ?", observed.BytesCompleted, observed.BytesTotal).
-				Where("safe_error IS NOT DISTINCT FROM ? AND finished_at IS NOT DISTINCT FROM ?", observed.SafeError, observed.FinishedAt).
-				Returning("operation.*").Scan(ctx, returned)
+				Where("safe_error IS NOT DISTINCT FROM ? AND finished_at IS NOT DISTINCT FROM ?", observed.SafeError, observed.FinishedAt), returned)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -1133,8 +1154,7 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 			}
 		} else {
 			returned := new(Operation)
-			err := update.Where(mandatoryArtistSearchCAS, mandatoryArtistSearchCASArgs(&observed)...).
-				Returning("operation.*").Scan(ctx, returned)
+			err := scanOperationUpdate(ctx, tx, update.Where(mandatoryArtistSearchCAS, mandatoryArtistSearchCASArgs(&observed)...), returned)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -1304,9 +1324,10 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 		ready[parent.RunID] = false
 		// Publish one request per eligible run, in stable order. Quiescence
 		// and completion suppress the wake, never the child outcome.
-		err := tx.NewRaw(`UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1
-			WHERE id=? AND operation_id=? AND quiesced_at IS NULL AND state<>'succeeded'
-			RETURNING provider_wake_generation`, parent.RunID, parent.OperationID).Scan(ctx, &parent.Generation)
+		err := artistSearchWriteReturning(tx, artistSearchRunMutation,
+			`UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1
+			WHERE id=? AND operation_id=? AND quiesced_at IS NULL AND state<>'succeeded'`,
+			"provider_wake_generation", "provider_wake_generation", parent.RunID, parent.OperationID).Scan(ctx, &parent.Generation)
 		if errors.Is(err, sql.ErrNoRows) {
 			var inactive bool
 			if err := tx.NewRaw(`SELECT quiesced_at IS NOT NULL OR state='succeeded'
@@ -1321,8 +1342,10 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 		}
 	}
 	var settled []uuid.UUID
-	if err := tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now()
-		WHERE request_id=? AND terminal_outcome IS NULL RETURNING parent_run_id`, operation.State, operation.ID).Scan(ctx, &settled); err != nil {
+	if err := artistSearchWriteReturning(tx, artistSearchDependencyMutation,
+		`UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now()
+		WHERE request_id=? AND terminal_outcome IS NULL`,
+		"parent_run_id", "parent_run_id", operation.State, operation.ID).Scan(ctx, &settled); err != nil {
 		return fmt.Errorf("settle matching provider dependencies: %w", err)
 	}
 	for _, id := range settled {
@@ -1388,9 +1411,9 @@ func (parent matchingDependencyWake) enqueue(ctx context.Context, tx bun.Tx, cli
 	if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
 		return errors.New("missing matching dependency wake job")
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt)
+	result, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt)
 		SELECT ?, ?, attempt FROM operation WHERE id=? ON CONFLICT (river_job_id) DO NOTHING`,
-		parent.RunID, inserted.Job.ID, parent.OperationID)
+		parent.RunID, inserted.Job.ID, parent.OperationID).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("record matching dependency wake: %w", err)
 	}
@@ -1468,11 +1491,15 @@ func (repository *SetupManagerRepository) ListActiveSourceScanOperations(ctx con
 
 func (repository *SetupManagerRepository) UpdateOperation(ctx context.Context, operation *Operation) error {
 	operation.UpdatedAt = time.Now().UTC()
-	_, err := repository.db.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at").WherePK().Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("update operation: %w", err)
-	}
-	return nil
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at").WherePK()); err != nil {
+			return fmt.Errorf("update operation: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operation.ID); err != nil {
+			return err
+		}
+		return validatePublicationOperationOwnership(ctx, tx, operation.ID)
+	})
 }
 
 // TransitionOperation serializes read-modify-write operation state changes.
@@ -1545,7 +1572,7 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 				if operation.SafeError == nil || *operation.SafeError == "" {
 					return fmt.Errorf("transition source operation: a safe error is required")
 				}
-				if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='failed',safe_error=?,skip_reason=NULL,
+				if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='failed',safe_error=?,skip_reason=NULL,
 					execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=?,updated_at=now()
 					WHERE execution_operation_id=? AND state IN ('queued','running')`, *operation.SafeError, operation.ID, operation.ID).Exec(ctx); err != nil {
 					return fmt.Errorf("transition source operation: fail unfinished steps: %w", err)
@@ -1556,7 +1583,7 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 					}
 				}
 			}
-			if _, err := tx.NewRaw(`UPDATE source_analysis_step SET execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,updated_at=now() WHERE execution_operation_id=?`, operation.ID).Exec(ctx); err != nil {
+			if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,updated_at=now() WHERE execution_operation_id=?`, operation.ID).Exec(ctx); err != nil {
 				return fmt.Errorf("transition source operation: clear step execution triples: %w", err)
 			}
 			if _, err := tx.NewRaw(`DELETE FROM operation_source_work_hold WHERE operation_id=?`, operation.ID).Exec(ctx); err != nil {
@@ -1573,7 +1600,13 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 			operation.RerunTarget = false
 		}
 		operation.UpdatedAt = time.Now().UTC()
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK()); err != nil {
+			return fmt.Errorf("transition operation: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operation.ID); err != nil {
+			return fmt.Errorf("transition operation: %w", err)
+		}
+		if err := validatePublicationOperationOwnership(ctx, tx, operation.ID); err != nil {
 			return fmt.Errorf("transition operation: %w", err)
 		}
 		if wasActiveMove && operation.State == "failed" {
@@ -1629,7 +1662,7 @@ func (repository *SetupManagerRepository) transitionOperationForDelivery(ctx con
 			}
 		}
 		operation.UpdatedAt = time.Now().UTC()
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "attempt", "started_at", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "attempt", "started_at", "finished_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("transition operation delivery: %w", err)
 		}
 		changed = true
@@ -1653,6 +1686,9 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 	captured, err := repository.GetOperation(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if requiresPublicationOperationOwner(captured.Kind) {
+		return nil, fmt.Errorf("retry operation: publication operations require dedicated retry")
 	}
 	var capturedInstallation *ToolInstallation
 	mutationTarget := captured.Kind == "install" || captured.Kind == "activate" || captured.Kind == "delete"
@@ -1924,7 +1960,10 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		locked.Attempt++
 		locked.UpdatedAt = time.Now().UTC()
 		locked.ProviderDeliveryClaimedAt = nil
-		if _, err := tx.NewUpdate().Model(locked).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "provider_delivery_claimed_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(locked).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "provider_delivery_claimed_at").WherePK()); err != nil {
+			return fmt.Errorf("retry operation: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, locked.ID); err != nil {
 			return fmt.Errorf("retry operation: %w", err)
 		}
 		operation = locked
@@ -2055,8 +2094,8 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 				}
 				// Leave an exact, durable retry signal and continue recovering
 				// the other operations before River starts the installation.
-				if _, err := tx.NewUpdate().Model(current).Set("stage = ?", matchingApplyDeferredByToolInstall).
-					Set("updated_at = now()").WherePK().Exec(ctx); err != nil {
+				if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(current).Set("stage = ?", matchingApplyDeferredByToolInstall).
+					Set("updated_at = now()").WherePK()); err != nil {
 					return fmt.Errorf("defer matching apply until tool installation finishes: %w", err)
 				}
 				return nil
@@ -2081,8 +2120,8 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 			current.Attempt++
 		}
 		current.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(current).Column("state", "stage", "river_job_id", "safe_error", "started_at",
-			"finished_at", "provider_delivery_claimed_at", "provider_execution_epoch", "attempt", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(current).Column("state", "stage", "river_job_id", "safe_error", "started_at",
+			"finished_at", "provider_delivery_claimed_at", "provider_execution_epoch", "attempt", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("requeue matching apply: update operation: %w", err)
 		}
 		operation = current
@@ -2138,7 +2177,7 @@ func verifyToolsOperationRootForRetry(ctx context.Context, tx bun.Tx, operation 
 }
 
 func (repository *SetupManagerRepository) DismissOperation(ctx context.Context, id uuid.UUID) error {
-	result, err := repository.db.NewDelete().Model((*Operation)(nil)).
+	result, err := execOperationDelete(ctx, repository.db, repository.db.NewDelete().Model((*Operation)(nil)).
 		Where("id = ?", id).
 		Where("kind <> 'delete_library_v1'").
 		Where("state = 'failed'").
@@ -2146,11 +2185,17 @@ func (repository *SetupManagerRepository) DismissOperation(ctx context.Context, 
 		Where("NOT EXISTS (SELECT 1 FROM source_analysis_work_execution WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM source_analysis_artifact_cleanup_item WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM publication_source_hold WHERE operation_id = operation.id)").
+		// Dismissal must not cascade through append-only matching evidence.
+		// Only the matching retirement paths may remove those graphs.
+		Where(`NOT EXISTS (SELECT 1 FROM matching_run run WHERE run.operation_id=operation.id AND (
+			EXISTS (SELECT 1 FROM matching_acquisition_phase phase WHERE phase.run_id=run.id)
+			OR EXISTS (SELECT 1 FROM matching_fallback_search_receipt receipt WHERE receipt.run_id=run.id)
+			OR EXISTS (SELECT 1 FROM matching_fallback_request_registration registration WHERE registration.run_id=run.id)
+		))`).
 		Where("NOT EXISTS (SELECT 1 FROM manual_matching_receipt WHERE retired_by_operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM publication_source_cleanup_request WHERE originating_operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id = operation.id)").
-		Where("kind <> 'delete_library_v1' OR (state = 'succeeded' AND jsonb_array_length(input_snapshot->'residual_publication_ids') = 0)").
-		Exec(ctx)
+		Where("kind <> 'delete_library_v1' OR (state = 'succeeded' AND jsonb_array_length(input_snapshot->'residual_publication_ids') = 0)"))
 	if err != nil {
 		return fmt.Errorf("dismiss operation: %w", err)
 	}
@@ -2175,7 +2220,7 @@ func (repository *SetupManagerRepository) DeleteSucceededBefore(ctx context.Cont
 	if _, err := repository.DeleteSucceededWithCompletionReceiptsBefore(ctx, before); err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup succeeded operations with completion receipts: %w", err))
 	}
-	_, err := repository.db.NewDelete().Model((*Operation)(nil)).
+	_, err := execOperationDelete(ctx, repository.db, repository.db.NewDelete().Model((*Operation)(nil)).
 		Where("state = 'succeeded'").
 		Where("finished_at < ?", before).
 		Where("kind NOT IN (?)", bun.List(completionReceiptOperationKinds)).
@@ -2188,8 +2233,7 @@ func (repository *SetupManagerRepository) DeleteSucceededBefore(ctx context.Cont
 		Where("NOT EXISTS (SELECT 1 FROM matching_apply_request WHERE apply_operation_id = operation.id OR parent_run_id IN (SELECT id FROM matching_run WHERE operation_id = operation.id))").
 		Where("NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id = operation.id)").
-		Exec(ctx)
+		Where("NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id = operation.id)"))
 	if err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup succeeded operations: %w", err))
 	}
@@ -2222,14 +2266,8 @@ func (repository *SetupManagerRepository) DeleteObsoleteQuiescedMatchingRuns(ctx
 
 func (repository *SetupManagerRepository) retireObsoleteQuiescedMatchingRun(ctx context.Context, runID uuid.UUID, before time.Time) error {
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("lock output admission gate: %w", err)
-		}
-		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
-			return fmt.Errorf("lock source mutation gate: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return fmt.Errorf("lock MusicBrainz configuration: %w", err)
+		if err := lockMatchingProofRetirement(ctx, tx, runID); err != nil {
+			return err
 		}
 		eligible, err := obsoleteQuiescedMatchingRunRetirementEligible(ctx, tx, runID, before)
 		if err != nil {
@@ -2245,30 +2283,7 @@ func (repository *SetupManagerRepository) retireObsoleteQuiescedMatchingRun(ctx 
 		if !canRetire {
 			return nil
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id, cleanup_cutoff, authorization_kind)
-			VALUES (?, LEAST(?, transaction_timestamp() - interval '24 hours'), 'obsolete_quiesced')`, runID, before).Exec(ctx); err != nil {
-			return fmt.Errorf("authorize obsolete quiesced matching run %s: %w", runID, err)
-		}
-		statements := []struct{ name, sql string }{
-			{"apply receipts", `DELETE FROM matching_apply_receipt receipt USING matching_apply_request request WHERE request.parent_run_id=? AND request.apply_operation_id=receipt.apply_operation_id`},
-			{"apply requests", `DELETE FROM matching_apply_request WHERE parent_run_id=?`},
-			{"fallback search receipts", `DELETE FROM matching_fallback_search_receipt WHERE run_id=?`},
-			{"acquisition phases", `DELETE FROM matching_acquisition_phase WHERE run_id=?`},
-			{"fallback request registrations", `DELETE FROM matching_fallback_request_registration WHERE run_id=?`},
-			{"provider dependencies", `DELETE FROM matching_provider_dependency WHERE parent_run_id=?`},
-			{"acquisition", `DELETE FROM matching_acquisition WHERE run_id=?`},
-			{"run targets", `DELETE FROM matching_run_target WHERE run_id=?`},
-			{"retirement authorization", `DELETE FROM matching_run_retirement_authorization WHERE run_id=?`},
-		}
-		for _, statement := range statements {
-			if _, err := tx.NewRaw(statement.sql, runID).Exec(ctx); err != nil {
-				return fmt.Errorf("delete %s for obsolete matching run %s: %w", statement.name, runID, err)
-			}
-		}
-		if _, err := tx.NewRaw(`DELETE FROM operation WHERE id=(SELECT operation_id FROM matching_run WHERE id=?)`, runID).Exec(ctx); err != nil {
-			return fmt.Errorf("delete obsolete matching operation for run %s: %w", runID, err)
-		}
-		return nil
+		return deleteRetiredMatchingProof(ctx, tx, runID, []string{"queued", "running", "failed"})
 	})
 }
 
@@ -2316,8 +2331,8 @@ func obsoleteQuiescedMatchingRunRetirementEligible(ctx context.Context, tx bun.T
 
 // retireEligibleAutomaticFallbackProofs removes only expired, successfully
 // completed automatic fallback proof graphs. Manual admissions and live/current
-// evidence remain untouched; the database authorization trigger independently
-// validates each selected run before any immutable receipt is removed.
+// evidence remain untouched: each selected run is checked again inside its
+// retirement transaction before any proof is removed.
 func (repository *SetupManagerRepository) retireEligibleAutomaticFallbackProofs(ctx context.Context, before time.Time) error {
 	var runIDs []uuid.UUID
 	if err := repository.db.NewRaw(`SELECT run.id FROM matching_run run
@@ -2342,14 +2357,8 @@ func (repository *SetupManagerRepository) retireEligibleAutomaticFallbackProofs(
 // graph cannot roll back retirement of another eligible graph.
 func (repository *SetupManagerRepository) retireAutomaticFallbackProof(ctx context.Context, runID uuid.UUID, before time.Time) error {
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("lock output admission gate: %w", err)
-		}
-		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
-			return fmt.Errorf("lock source mutation gate: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return fmt.Errorf("lock MusicBrainz configuration: %w", err)
+		if err := lockMatchingProofRetirement(ctx, tx, runID); err != nil {
+			return err
 		}
 		eligible, err := fallbackRunRetirementEligible(ctx, tx, runID, before)
 		if err != nil {
@@ -2365,34 +2374,59 @@ func (repository *SetupManagerRepository) retireAutomaticFallbackProof(ctx conte
 		if !canRetire {
 			return nil
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id, cleanup_cutoff)
-			VALUES (?, LEAST(?, transaction_timestamp() - interval '24 hours'))`, runID, before).Exec(ctx); err != nil {
-			return fmt.Errorf("authorize fallback run %s retirement: %w", runID, err)
-		}
-		statements := []struct {
-			name string
-			sql  string
-		}{
-			{"apply receipts", `DELETE FROM matching_apply_receipt receipt USING matching_apply_request request WHERE request.parent_run_id=? AND request.apply_operation_id=receipt.apply_operation_id`},
-			{"apply requests", `DELETE FROM matching_apply_request WHERE parent_run_id=?`},
-			{"fallback search receipts", `DELETE FROM matching_fallback_search_receipt WHERE run_id=?`},
-			{"fallback acquisition phases", `DELETE FROM matching_acquisition_phase WHERE run_id=?`},
-			{"fallback request registrations", `DELETE FROM matching_fallback_request_registration WHERE run_id=?`},
-			{"provider dependencies", `DELETE FROM matching_provider_dependency WHERE parent_run_id=?`},
-			{"fallback acquisition", `DELETE FROM matching_acquisition WHERE run_id=?`},
-			{"matching run targets", `DELETE FROM matching_run_target WHERE run_id=?`},
-			{"retirement authorization", `DELETE FROM matching_run_retirement_authorization WHERE run_id=?`},
-		}
-		for _, statement := range statements {
-			if _, err := tx.NewRaw(statement.sql, runID).Exec(ctx); err != nil {
-				return fmt.Errorf("delete %s for fallback run %s: %w", statement.name, runID, err)
-			}
-		}
-		if _, err := tx.NewRaw(`DELETE FROM operation WHERE id=(SELECT operation_id FROM matching_run WHERE id=?)`, runID).Exec(ctx); err != nil {
-			return fmt.Errorf("delete retired fallback parent operation %s: %w", runID, err)
-		}
-		return nil
+		return deleteRetiredMatchingProof(ctx, tx, runID, []string{"succeeded"})
 	})
+}
+
+func lockMatchingProofRetirement(ctx context.Context, tx bun.Tx, runID uuid.UUID) error {
+	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+		return fmt.Errorf("lock output admission gate: %w", err)
+	}
+	// Retirement already required the exclusive source mutation fence. Take
+	// it before source and target rows rather than upgrading a shared lock
+	// from inside the proof writes.
+	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		return fmt.Errorf("lock source mutation gate: %w", err)
+	}
+	if err := lockMatchingDeliverySourceEvidence(ctx, tx, runID, true); err != nil {
+		return err
+	}
+	if err := lockMatchingDeliveryTargetRows(ctx, tx, runID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+		return fmt.Errorf("lock MusicBrainz configuration: %w", err)
+	}
+	return nil
+}
+
+// Only call after proving retirement eligibility and settling scan references
+// in this transaction. Delete the apply receipts before their request links;
+// all other proof and operation writes also roll back together. The final
+// operation delete cascades through the run and its artist-search revision;
+// an authority confirmation against that run can no longer succeed.
+func deleteRetiredMatchingProof(ctx context.Context, tx bun.Tx, runID uuid.UUID, parentStates []string) error {
+	statements := []struct{ name, sql string }{
+		{"apply receipts", `DELETE FROM matching_apply_receipt receipt USING matching_apply_request request WHERE request.parent_run_id=? AND request.apply_operation_id=receipt.apply_operation_id`},
+		{"apply requests", `DELETE FROM matching_apply_request WHERE parent_run_id=?`},
+		{"fallback search receipts", `DELETE FROM matching_fallback_search_receipt WHERE run_id=?`},
+		{"acquisition phases", `DELETE FROM matching_acquisition_phase WHERE run_id=?`},
+		{"fallback request registrations", `DELETE FROM matching_fallback_request_registration WHERE run_id=?`},
+		{"provider dependencies", `DELETE FROM matching_provider_dependency WHERE parent_run_id=?`},
+		{"acquisition", `DELETE FROM matching_acquisition WHERE run_id=?`},
+		{"run targets", `DELETE FROM matching_run_target WHERE run_id=?`},
+	}
+	for _, statement := range statements {
+		if _, err := tx.NewRaw(statement.sql, runID).Exec(ctx); err != nil {
+			return fmt.Errorf("delete %s for retired matching run %s: %w", statement.name, runID, err)
+		}
+	}
+	result, err := tx.NewRaw(operationWriteSQL(`DELETE FROM operation WHERE id=(SELECT operation_id FROM matching_run WHERE id=?)
+		AND kind='matching_evaluation_v1' AND state IN (?)`), runID, bun.List(parentStates)).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("delete retired matching operation for run %s: %w", runID, err)
+	}
+	return requireRowsAffected(result, 1, "delete retired matching operation")
 }
 
 func fallbackRunRetirementEligible(ctx context.Context, tx bun.Tx, runID uuid.UUID, before time.Time) (bool, error) {
@@ -2405,8 +2439,7 @@ func fallbackRunRetirementEligible(ctx context.Context, tx bun.Tx, runID uuid.UU
 		  AND parent.finished_at < LEAST(?::timestamptz, transaction_timestamp() - interval '24 hours')
 		  AND run.state='succeeded'
 		  AND NOT EXISTS (SELECT 1 FROM incoming_matching_generation generation WHERE generation.current_run_id=run.id)
-		  AND NOT EXISTS (SELECT 1 FROM matching_run_target target JOIN incoming_match_evaluation evaluation
-		    ON evaluation.target_run_id=run.id WHERE target.run_id=run.id)
+		  AND NOT EXISTS (SELECT 1 FROM incoming_match_evaluation evaluation WHERE evaluation.target_run_id=run.id)
 		  AND NOT EXISTS (SELECT 1 FROM matching_delivery delivery WHERE delivery.run_id=run.id AND delivery.consumed_at IS NULL)
 		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request
 		    JOIN publication_automatic_album album ON album.receipt_operation_id=request.apply_operation_id

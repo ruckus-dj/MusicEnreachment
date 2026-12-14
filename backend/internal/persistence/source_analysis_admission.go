@@ -377,9 +377,9 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return err
 			}
 			operation.RerunTarget = *originalSnapshot.RerunTarget
-			if err := tx.NewRaw(`UPDATE operation SET state='queued',stage=?,attempt=?,river_job_id=?,safe_error=NULL,started_at=NULL,finished_at=NULL,
+			if err := tx.NewRaw(operationWriteReturningSQL(`UPDATE operation SET state='queued',stage=?,attempt=?,river_job_id=?,safe_error=NULL,started_at=NULL,finished_at=NULL,
 				bytes_completed=0,bytes_total=NULL,target_source_root_id=?,target_source_location_id=?,target_work_id=?,target_step=?,
-				tools_read_required=?,rerun_target=?,updated_at=now() WHERE id=? RETURNING updated_at`,
+				tools_read_required=?,rerun_target=?,updated_at=now() WHERE id=?`, "updated_at, id", "updated_at"),
 				operation.Stage, operation.Attempt, jobID, operation.TargetSourceRootID, operation.TargetSourceLocationID,
 				operation.TargetWorkID, operation.TargetStep, operation.ToolsReadRequired, operation.RerunTarget, operation.ID).Scan(ctx, &operation.UpdatedAt); err != nil {
 				return fmt.Errorf("retry source analysis: update operation: %w", err)
@@ -394,14 +394,16 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 			if operation.Attempt == 0 {
 				operation.Attempt = 1
 			}
-			if _, err := tx.NewInsert().Model(operation).Exec(ctx); err != nil {
+			if err := insertOperation(ctx, tx, operation); err != nil {
 				return fmt.Errorf("admit source analysis: insert operation: %w", err)
 			}
 		}
+		holds := make([]sourceAnalysisWorkHold, 0, len(workIDs))
 		for _, workID := range workIDs {
-			if _, err := tx.NewRaw(`INSERT INTO operation_source_work_hold(operation_id,work_id) VALUES (?,?)`, operation.ID, workID).Exec(ctx); err != nil {
-				return fmt.Errorf("admit source analysis: hold work %s: %w", workID, err)
-			}
+			holds = append(holds, sourceAnalysisWorkHold{operationID: operation.ID, workID: workID})
+		}
+		if err := insertSourceAnalysisWorkHolds(ctx, tx, holds); err != nil {
+			return fmt.Errorf("admit source analysis: %w", err)
 		}
 		seenInstallations := make(map[uuid.UUID]struct{}, len(snapshot.Tools))
 		for _, tool := range snapshot.Tools {
@@ -414,11 +416,14 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 			}
 		}
 		for _, row := range selected {
-			if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='queued',input_snapshot=?::jsonb,safe_error=NULL,skip_reason=NULL,
+			if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='queued',input_snapshot=?::jsonb,safe_error=NULL,skip_reason=NULL,
 				execution_operation_id=?,execution_operation_attempt=?,execution_job_id=?,updated_at=now()
 				WHERE work_id=? AND step=?`, row.ProposedInput, operation.ID, operation.Attempt, jobID, row.WorkID, row.Step).Exec(ctx); err != nil {
 				return fmt.Errorf("admit source analysis: queue %s step: %w", row.Step, err)
 			}
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operation.ID); err != nil {
+			return fmt.Errorf("admit source analysis: %w", err)
 		}
 		// Recovery can readmit a batch's individual step as a single-step
 		// delivery. Only open links are rebound; manual retries of terminal

@@ -226,7 +226,7 @@ func lockReleaseCoverBaseline(ctx context.Context, tx bun.IDB, releaseID uuid.UU
 	var locked uuid.UUID
 	err := tx.NewRaw(`SELECT release_id FROM release_publication_cover WHERE release_id=? FOR SHARE`, releaseID).Scan(ctx, &locked)
 	if errors.Is(err, sql.ErrNoRows) {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO release_publication_cover(release_id) VALUES (?) ON CONFLICT (release_id) DO NOTHING`, releaseID); err != nil {
+		if err := ensureReleaseCoverRow(ctx, tx, releaseID); err != nil {
 			return fmt.Errorf("materialize release cover baseline: %w", err)
 		}
 		err = tx.NewRaw(`SELECT release_id FROM release_publication_cover WHERE release_id=? FOR SHARE`, releaseID).Scan(ctx, &locked)

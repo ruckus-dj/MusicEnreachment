@@ -78,7 +78,7 @@ func (repository *SourceInventoryRepository) CreateSourceScanOperationAndEnqueue
 		if operation.Attempt == 0 {
 			operation.Attempt = 1
 		}
-		if _, err := tx.NewInsert().Model(operation).Exec(ctx); err != nil {
+		if err := insertOperation(ctx, tx, operation); err != nil {
 			return fmt.Errorf("enqueue source scan: create operation: %w", err)
 		}
 		return nil

@@ -84,11 +84,7 @@ func readPublicationSourceCleanupExplicitRetryStateTx(ctx context.Context, tx bu
 		state.RecoveryGrantFrontierRevision = grant.FrontierRevision
 		state.RecoveryGrantValid = grant.ID != uuid.Nil && grant.OriginalOperationID == operationID && grant.RecoveryOperationID != uuid.Nil && state.SnapshotValid && grant.PositionID == state.PositionID && grant.Epoch == state.OutputEpoch && grant.OriginalApplicationAttempt > 0 && grant.OriginalRiverJobID > 0 && grant.OriginalClaimUUID != uuid.Nil
 		var binding publicationSourceCleanupRetryBinding
-		if decodeStrictJSON(grant.Binding, &binding) == nil && binding.Version == 1 && binding.OriginalOperationID == operationID && binding.OriginalApplicationAttempt == grant.OriginalApplicationAttempt && binding.OriginalRiverJobID == grant.OriginalRiverJobID && binding.OriginalClaimUUID == grant.OriginalClaimUUID && binding.PositionID == grant.PositionID && binding.Epoch == grant.Epoch && binding.PublicationGeneration == grant.PublicationGeneration {
-			state.RecoveryGrantValid = state.RecoveryGrantValid && true
-		} else {
-			state.RecoveryGrantValid = false
-		}
+		state.RecoveryGrantValid = state.RecoveryGrantValid && decodeStrictJSON(grant.Binding, &binding) == nil && binding.valid() && binding.matchesGrant(grant)
 		var recovery Operation
 		if err := tx.NewSelect().Model(&recovery).Where("id=?", grant.RecoveryOperationID).Scan(ctx); err != nil {
 			if err == sql.ErrNoRows {

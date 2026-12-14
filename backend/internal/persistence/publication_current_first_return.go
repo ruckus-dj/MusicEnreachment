@@ -56,9 +56,9 @@ func returnCurrentFirstPublicationTx(ctx context.Context, tx bun.Tx, attempt *Tr
 	}
 	for _, query := range []string{
 		`DELETE FROM publication_execution_claim WHERE operation_id=?`,
-		`DELETE FROM publication_source_hold WHERE operation_id=?`,
+		releasePublicationHoldSQL,
 		`DELETE FROM operation_tool_read_hold WHERE operation_id=?`,
-		`DELETE FROM track_publication_attempt WHERE operation_id=?`,
+		releasePublicationAttemptSQL,
 	} {
 		if _, err := tx.ExecContext(ctx, query, attempt.OperationID); err != nil {
 			return err
@@ -67,14 +67,20 @@ func returnCurrentFirstPublicationTx(ctx context.Context, tx bun.Tx, attempt *Tr
 	if err := releaseUninstalledPublicationNamespaceTx(ctx, tx, attempt); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE operation SET state='failed',stage=?,tools_read_required=false,
+	_, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='failed',stage=?,tools_read_required=false,
 		safe_error='Current inputs changed before preparation. No publication was installed.',
-		finished_at=now(),updated_at=now() WHERE id=?`, CurrentFirstPublicationReturnedStage, attempt.OperationID)
+		finished_at=now(),updated_at=now() WHERE id=?`), CurrentFirstPublicationReturnedStage, attempt.OperationID)
 	if err != nil {
 		return err
 	}
-	// The attempt-delete trigger only sees requests already visible at
-	// deletion. Wake even if a concurrent producer commits one before us.
+	if err := validateSourceAnalysisOwnership(ctx, tx, attempt.OperationID); err != nil {
+		return err
+	}
+	if err := validatePublicationOperationOwnership(ctx, tx, attempt.OperationID); err != nil {
+		return err
+	}
+	// Wake unconditionally: a producer can commit a request after the
+	// deletion snapshot but before this transaction commits.
 	return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
 }
 

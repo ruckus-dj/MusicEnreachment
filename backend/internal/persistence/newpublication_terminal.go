@@ -214,15 +214,17 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		if pending {
 			stage, safeError = "native_install_recovery_required", pendingNativeInstallRecoveryError
 		}
-		err = tx.NewRaw(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=now(),updated_at=now()
-			WHERE id=? AND kind='publish_track_v1' AND state IN ('queued','running') AND attempt=? AND river_job_id=?
-			RETURNING finished_at`, stage, safeError, candidate.OperationID, candidate.ApplicationAttempt, candidate.RiverJobID).
+		err = tx.NewRaw(operationWriteReturningSQL(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=now(),updated_at=now()
+			WHERE id=? AND kind='publish_track_v1' AND state IN ('queued','running') AND attempt=? AND river_job_id=?`, "finished_at, id", "finished_at"), stage, safeError, candidate.OperationID, candidate.ApplicationAttempt, candidate.RiverJobID).
 			Scan(ctx, &operation.FinishedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("fail terminal publication: update operation: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, candidate.OperationID); err != nil {
+			return fmt.Errorf("fail terminal publication: %w", err)
 		}
 		changed = true
 		operation.State, operation.Stage, operation.SafeError = "failed", stage, &safeError
@@ -285,12 +287,16 @@ func (repository *SetupManagerRepository) recoverTerminalPublicationInstallTx(ct
 		return true, false, errors.New("publication installation recovery delivery was not rearmed")
 	}
 	query := `UPDATE publication_ordinary_install_permit SET automatic_recovery_rearmed=true
-		WHERE token=? AND operation_id=? AND NOT automatic_recovery_rearmed`
+		WHERE token=? AND operation_id=? AND application_attempt=? AND position_id=? AND epoch=? AND candidate_generation=?
+		AND COALESCE(recovery_river_job_id,river_job_id)=?
+		AND (CASE WHEN recovery_river_job_id IS NULL THEN river_attempt ELSE 1 END)=? AND NOT automatic_recovery_rearmed`
 	if permit.Prepared {
 		query = `UPDATE publication_prepared_install_permit SET automatic_recovery_rearmed=true
-			WHERE token=? AND operation_id=? AND NOT automatic_recovery_rearmed`
+			WHERE token=? AND operation_id=? AND application_attempt=? AND position_id=? AND epoch=? AND candidate_generation=?
+			AND river_job_id=? AND river_attempt=? AND NOT automatic_recovery_rearmed`
 	}
-	result, err := tx.ExecContext(ctx, query, permit.Token, candidate.OperationID)
+	result, err := tx.ExecContext(ctx, query, permit.Token, candidate.OperationID, candidate.ApplicationAttempt,
+		attempt.PositionID, attempt.Epoch, attempt.CandidateGeneration, candidate.RiverJobID, riverAttempt)
 	if err != nil {
 		return true, false, fmt.Errorf("record automatic publication installation recovery: %w", err)
 	}

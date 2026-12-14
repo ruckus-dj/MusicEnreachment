@@ -477,12 +477,6 @@ func Run(ctx context.Context, config Config) error {
 	if err := refreshGrouping(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("recover incoming groups: %w", err)
 	}
-	if err := jobs.InstallPipelineChangeTrigger(ctx, sqldb); err != nil {
-		return err
-	}
-	if err := jobs.InstallRiverTerminalTrigger(ctx, sqldb); err != nil {
-		return err
-	}
 	dataChanges := service.NewDataChanges()
 	operationListenerContext, stopOperationListener := context.WithCancel(ctx)
 	operationListenerDone := make(chan struct{})
@@ -596,6 +590,8 @@ func Run(ctx context.Context, config Config) error {
 			libraryRepository.RecoverLibraryArtworkDeliveries(ctx, 0, riverSlot),
 			recoverPublicationDeliveries(ctx, 0),
 			matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx),
+			setupManagerRepository.RecoverMatchingRuntime(ctx, riverSlot),
+			setupManagerRepository.RecoverUndeliveredMatchingApplies(ctx, riverSlot),
 			setupManagerRepository.RecoverMissingMatchingRecheckMovedFinalizeDeliveries(ctx),
 			catchUpLocalRechecks(ctx),
 			setupManagerRepository.RunInlineWork(ctx, sourceAnalysis.DispatchPending),
@@ -618,30 +614,6 @@ func Run(ctx context.Context, config Config) error {
 				return err
 			}, "artifact_cleanup_failed")
 		})
-	}()
-	toolsRecoveryDone := make(chan struct{})
-	defer func() {
-		stopHandoff()
-		<-toolsRecoveryDone
-	}()
-	go func() {
-		defer close(toolsRecoveryDone)
-		// A lost install can be blocked by ordinary work when the deletion
-		// notification arrives. That work need not emit a terminal notification.
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-handoffContext.Done():
-				return
-			case <-ticker.C:
-				started := time.Now()
-				if err := jobs.RecoverLostToolsDeliveries(handoffContext, setupManagerRepository, operationService, 0); err != nil && handoffContext.Err() == nil {
-					logger.WarnContext(handoffContext, "recover tools deliveries", "stage", "dispatching",
-						"reason", "recovery_failed", "duration_ms", time.Since(started).Milliseconds())
-				}
-			}
-		}
 	}()
 	enrichmentDispatcher := service.NewProviderEnrichmentDispatcher(registry, persistence.NewProviderCacheRepository(db), riverSlot)
 	enrichmentDone := make(chan struct{})

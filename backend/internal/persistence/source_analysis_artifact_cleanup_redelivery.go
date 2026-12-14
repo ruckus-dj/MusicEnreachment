@@ -64,8 +64,8 @@ func (repository *SetupManagerRepository) RestoreMissingSourceAnalysisArtifactCl
 		if result == nil || result.Job == nil || result.Job.ID < 1 {
 			return errors.New("replacement staged cleanup delivery has no job identity")
 		}
-		updated, err := tx.NewRaw(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now()
-			WHERE id=?`, result.Job.ID, operationID).Exec(ctx)
+		updated, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now()
+			WHERE id=?`), result.Job.ID, operationID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("replace staged cleanup delivery fence: %w", err)
 		}

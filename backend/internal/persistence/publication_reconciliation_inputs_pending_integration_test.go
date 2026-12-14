@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"testing"
 	"time"
 
@@ -133,10 +134,10 @@ func prepareBoundPublicationProvider(t *testing.T, f publicationExecutionFixture
 	if err := f.db.NewRaw(`SELECT track_id FROM release_track WHERE id=?`, position).Scan(ctx, &localTrack); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES(?,?,?,'manual')`, provider.ID, providerReleaseID, release).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(testpostgres.ManualBindingSQL("release", 1), provider.ID, providerReleaseID, release).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.NewRaw(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES(?,?,?,'manual')`, provider.ID, graph.Tracks[0].ID, localTrack).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(testpostgres.ManualBindingSQL("track", 1), provider.ID, graph.Tracks[0].ID, localTrack).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var baselineContext *PublicationProviderTagContext
@@ -266,17 +267,16 @@ func TestMusicBrainzRefreshIncludesConcurrentFirstPublicationBinding(t *testing.
 		fixture.source.ProviderID, fixture.position).Scan(ctx, &trackParent, &localTrack); err != nil {
 		t.Fatal(err)
 	}
+	testpostgres.SeedCatalogRevisions(t, f.db)
 	binder, err := f.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = binder.Rollback() }()
-	if _, err := binder.ExecContext(ctx, `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-		VALUES (?,?,?,'manual')`, fixture.source.ProviderID, releaseParent, fixture.release); err != nil {
+	if err := insertMatchingBinding(ctx, binder, "release", fixture.source.ProviderID, releaseParent, fixture.release, "manual", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := binder.ExecContext(ctx, `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-		VALUES (?,?,?,'manual')`, fixture.source.ProviderID, trackParent, localTrack); err != nil {
+	if err := insertMatchingBinding(ctx, binder, "track", fixture.source.ProviderID, trackParent, localTrack, "manual", nil); err != nil {
 		t.Fatal(err)
 	}
 	assertConcurrentFirstProviderRefresh(t, ctx, fixture, binder, "UPDATE catalog_edge_revision", "During a concurrent binding")

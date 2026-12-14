@@ -32,8 +32,7 @@ func TestNewLibraryReleaseAdmitsArtistPhotoAtomicallyPostgreSQL(t *testing.T) {
 		providerArtistID, providerID, artistMBID.String()).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-		VALUES (?,?,?,'manual')`, providerID, providerArtistID, artistID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(testpostgres.ManualBindingSQL("artist", 1), providerID, providerArtistID, artistID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 

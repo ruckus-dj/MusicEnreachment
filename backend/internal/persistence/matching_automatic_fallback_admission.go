@@ -331,7 +331,9 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return err
 		}
 		var generation int64
-		if err := tx.NewRaw(`UPDATE incoming_matching_generation SET high_water=high_water+1,current_run_id=?,updated_at=now() WHERE group_id=? RETURNING high_water`, admission.Parent.ID, admission.GroupID).Scan(ctx, &generation); err != nil {
+		if err := artistSearchWriteReturning(tx, artistSearchGenerationMutation,
+			`UPDATE incoming_matching_generation SET high_water=high_water+1,current_run_id=?,updated_at=now() WHERE group_id=?`,
+			"high_water", "high_water", admission.Parent.ID, admission.GroupID).Scan(ctx, &generation); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation,authority_revision,target_capture,target_capture_digest,reconciliation_generation) VALUES (?,?,?,?,?,?::jsonb,?,NULLIF(?,0))`, admission.Parent.ID, admission.GroupID, group.Revision, generation, authorityRevision, string(captureBytes), targetHash[:], admission.RequestGeneration).Exec(ctx); err != nil {

@@ -52,8 +52,12 @@ func persistMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, groupID uuid.U
 	}
 
 	// incoming_group_member_location cascades from the member row.
-	if _, err := tx.NewRaw(`DELETE FROM incoming_group_member WHERE group_id=? AND variant_id IN (?)`, groupID, bun.List(omittedIDs)).Exec(ctx); err != nil {
+	if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation,
+		`DELETE FROM incoming_group_member WHERE group_id=? AND variant_id IN (?)`, groupID, bun.List(omittedIDs)).Exec(ctx); err != nil {
 		return fmt.Errorf("persist matching leftover group: detach omitted members: %w", err)
+	}
+	if err := notifyIncomingGroups(ctx, tx, true, true, groupID); err != nil {
+		return err
 	}
 
 	leftoverGroupID, err := uuid.NewRandom()
@@ -74,7 +78,7 @@ func persistMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, groupID uuid.U
 	}); err != nil {
 		return fmt.Errorf("persist matching leftover group: insert review group: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision,updated_at)
+	if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `INSERT INTO incoming_group_matching_authority(group_id,mode,revision,updated_at)
 		VALUES (?,'manual',1,now())`, leftoverGroupID).Exec(ctx); err != nil {
 		return fmt.Errorf("persist matching leftover group: persist review authority: %w", err)
 	}

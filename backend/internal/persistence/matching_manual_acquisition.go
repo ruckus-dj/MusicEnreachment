@@ -263,7 +263,9 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 			return err
 		}
 		var generation int64
-		if err := tx.NewRaw(`UPDATE incoming_matching_generation SET high_water=high_water+1,current_run_id=?,updated_at=now() WHERE group_id=? RETURNING high_water`, parentID, groupID).Scan(ctx, &generation); err != nil {
+		if err := artistSearchWriteReturning(tx, artistSearchGenerationMutation,
+			`UPDATE incoming_matching_generation SET high_water=high_water+1,current_run_id=?,updated_at=now() WHERE group_id=?`,
+			"high_water", "high_water", parentID, groupID).Scan(ctx, &generation); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation,authority_revision) VALUES(?,?,?,?,?)`, parentID, groupID, activeFence.RawRevision, generation, authority.Revision).Exec(ctx); err != nil {

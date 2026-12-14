@@ -1,9 +1,12 @@
 package persistence
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -50,5 +53,51 @@ func TestLibraryDeletionWitnessUsesRegisteredFileVersion(t *testing.T) {
 	witness.ModifiedAt = nil
 	if _, err := DecodeLibraryDeletionPublicationWitness(mustPublicationJSON(witness)); err == nil {
 		t.Fatal("accepted witness without mtime")
+	}
+}
+
+func TestCreateLibraryDeletionOperationRejectsInvalidSnapshotBeforeDatabase(t *testing.T) {
+	positionID := uuid.New()
+	dependencies := libraryDeletionDependencies{PositionIDs: []uuid.UUID{positionID}}
+	dependencyDigest, err := libraryDeletionDependencyDigest(dependencies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := LibraryDeletionScope{
+		Kind: "publication", ReleaseID: uuid.New(), PublicationIDs: []uuid.UUID{positionID},
+		ManualReceiptRequestIDs: []uuid.UUID{}, DependencyDigest: dependencyDigest,
+	}
+	digest := sha256.Sum256(mustPublicationJSON(scope))
+	valid := LibraryDeletionOperationSnapshot{
+		SchemaVersion: 2, Scope: scope, ScopeDigest: hex.EncodeToString(digest[:]),
+		ConfirmationDigest: strings.Repeat("a", 64), Dependencies: dependencies,
+		OwnershipWitnesses: []json.RawMessage{}, ResidualPublicationIDs: []uuid.UUID{},
+	}
+	if err := validateLibraryDeletionSnapshot(valid); err != nil {
+		t.Fatalf("valid settled snapshot rejected: %v", err)
+	}
+	for _, tt := range []struct {
+		name     string
+		residual json.RawMessage
+	}{
+		{"null", json.RawMessage(`null`)},
+		{"non-array", json.RawMessage(`{}`)},
+		{"malformed UUID", json.RawMessage(`["not-a-uuid"]`)},
+		{"null UUID", json.RawMessage(`[null]`)},
+		{"out of scope", mustPublicationJSON([]uuid.UUID{uuid.New()})},
+		{"missing ownership witness", mustPublicationJSON([]uuid.UUID{positionID})},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := mustPublicationJSON(struct {
+				LibraryDeletionOperationSnapshot
+				Residual json.RawMessage `json:"residual_publication_ids"`
+			}{valid, tt.residual})
+			repository := &SetupManagerRepository{}
+			if err := repository.CreateOperationWith(t.Context(), nil, &Operation{
+				Kind: LibraryDeletionOperationKind, State: "queued", InputSnapshot: raw,
+			}); err == nil {
+				t.Fatal("invalid snapshot reached operation creation")
+			}
+		})
 	}
 }

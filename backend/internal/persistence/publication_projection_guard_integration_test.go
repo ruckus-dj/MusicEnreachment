@@ -102,7 +102,7 @@ func TestPublicationProviderTagArtistOwnersShareBoundRowsAndFenceAbsentBinding(t
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Bound'),(?,?,?,'Unbound')`,
 		boundArtist, provider, boundArtist.String(), unboundArtist, provider, unboundArtist.String())
 	exec(`INSERT INTO local_artist(id,name) VALUES (?,'Bound'),(?,'Unbound')`, local, otherLocal)
-	const bind = `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`
+	bind := testpostgres.ManualBindingSQL("artist", 1)
 	exec(bind, provider, boundArtist, local)
 	entities := []MatchingProjectionEntity{
 		{Kind: "artist", ProviderKey: boundArtist.String()},

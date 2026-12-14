@@ -22,6 +22,7 @@ import (
 func TestMatchingRiverDependencyBaselinePostgreSQL(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
+	assertNoAddedRoutinesOrTriggers := testpostgres.CheckRoutineInventory(t, db)
 	repository := persistence.NewSetupManagerRepository(db)
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://provider.invalid"); err != nil {
@@ -47,6 +48,7 @@ func TestMatchingRiverDependencyBaselinePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+	assertNoAddedRoutinesOrTriggers("River worker preparation")
 	factory := service.NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil)
 	fetch := service.NewProviderFetchService(registry, factory, persistence.NewProviderCacheRepository(db)).WithDurableOperations(repository, client)
 	op, err := fetch.PrepareOperation(ctx, "artist_search", "artist:Fixture Artist", 0, 1, false)

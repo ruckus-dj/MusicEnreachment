@@ -284,10 +284,10 @@ func applyTrackSourceSelection(ctx context.Context, tx bun.Tx, position uuid.UUI
 	if !changed {
 		return trackID, false, nil
 	}
-	if _, err := tx.NewRaw(`UPDATE track_source SET selected=false, updated_at=now() WHERE track_id=? AND id<>? AND selected=true`, trackID, selection.AssociationID).Exec(ctx); err != nil {
+	if _, err := trackSourceWrite(tx, `UPDATE track_source SET selected=false, updated_at=now() WHERE track_id=? AND id<>? AND selected=true`, trackID, selection.AssociationID).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("%s: deselect prior source associations: %w", errorContext, err)
 	}
-	if _, err := tx.NewRaw(`UPDATE track_source SET selected=true, updated_at=now() WHERE id=? AND selected=false`, selection.AssociationID).Exec(ctx); err != nil {
+	if _, err := trackSourceWrite(tx, `UPDATE track_source SET selected=true, updated_at=now() WHERE id=? AND selected=false`, selection.AssociationID).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("%s: select source association: %w", errorContext, err)
 	}
 	return trackID, true, nil

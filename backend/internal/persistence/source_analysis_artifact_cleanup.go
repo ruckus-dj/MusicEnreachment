@@ -253,9 +253,9 @@ func (repository *SetupManagerRepository) admitSourceAnalysisArtifactCleanup(
 			return fmt.Errorf("insert cleanup River job: %w", err)
 		}
 		operation.RiverJobID = &result.Job.ID
-		_, err = tx.Tx.ExecContext(ctx, `INSERT INTO operation
+		_, err = tx.Tx.ExecContext(ctx, operationWriteSQL(`INSERT INTO operation
 				(id,kind,state,stage,input_snapshot,attempt,river_job_id)
-				VALUES ($1,$2,'queued','queued',$3::jsonb,1,$4)`,
+				VALUES ($1,$2,'queued','queued',$3::jsonb,1,$4)`),
 			operation.ID, operation.Kind, string(snapshot), result.Job.ID)
 		if err != nil {
 			return fmt.Errorf("insert cleanup operation: %w", err)
@@ -399,8 +399,8 @@ func finishCleanupOperationFromOutcomes(ctx context.Context, tx *sql.Tx, fence S
 	if failures > 0 {
 		state, safe = "failed", "One or more staged analysis artifacts could not be cleaned up."
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE operation SET state=$5,stage='finished',safe_error=NULLIF($6,''),finished_at=now(),updated_at=now()
-		WHERE id=$1 AND kind=$2 AND state='running' AND attempt=$3 AND river_job_id=$4`,
+	result, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state=$5,stage='finished',safe_error=NULLIF($6,''),finished_at=now(),updated_at=now()
+		WHERE id=$1 AND kind=$2 AND state='running' AND attempt=$3 AND river_job_id=$4`),
 		fence.OperationID, SourceAnalysisArtifactCleanupOperationKind, fence.OperationAttempt, fence.JobID, state, safe)
 	if err != nil {
 		return false, false, fmt.Errorf("finish cleanup operation: %w", err)
@@ -658,8 +658,8 @@ func (repository *SetupManagerRepository) recoverInterruptedSourceAnalysisArtifa
 					return err
 				}
 			}
-			updated, err := tx.ExecContext(ctx, `UPDATE operation SET state='failed',stage='finished',safe_error=$5,finished_at=now(),updated_at=now()
-					WHERE id=$1 AND kind=$2 AND state IN ('queued','running') AND attempt=$3 AND river_job_id=$4`, operationID, SourceAnalysisArtifactCleanupOperationKind, attempt, jobID, safeError)
+			updated, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='failed',stage='finished',safe_error=$5,finished_at=now(),updated_at=now()
+					WHERE id=$1 AND kind=$2 AND state IN ('queued','running') AND attempt=$3 AND river_job_id=$4`), operationID, SourceAnalysisArtifactCleanupOperationKind, attempt, jobID, safeError)
 			if err != nil {
 				return fmt.Errorf("fail interrupted artifact cleanup operation: %w", err)
 			}

@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"reflect"
 	"testing"
 
@@ -44,9 +45,8 @@ func TestPublicationBindingChangeObservesArtistsAndCurrentWithoutSourceAuthority
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Provider artist')`,
 		providerArtist, provider, providerArtist.String())
 	hook := &reconciliationSnapshotChangeHook{change: func(ctx context.Context) error {
-		_, err := repo.db.ExecContext(ctx, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-			SELECT ?,?,artist.artist_id,'manual' FROM release_track position
-			JOIN recording_artist artist ON artist.recording_id=position.recording_id WHERE position.id=?`,
+		_, err := repo.db.ExecContext(ctx, testpostgres.BindingSQL("artist", `SELECT ?,?,artist.artist_id,'manual',NULL FROM release_track position
+			JOIN recording_artist artist ON artist.recording_id=position.recording_id WHERE position.id=?`),
 			provider, providerArtist, position)
 		return err
 	}}
@@ -143,8 +143,7 @@ func TestPublicationBindingChangeObservesProviderOnlyArtistCredit(t *testing.T) 
 		t.Fatal(err)
 	}
 	providerKey := pendingGraphAuthorityGraph(t).Artists[0].ProviderKey
-	if _, err := f.db.ExecContext(ctx, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-		SELECT provider_id,id,?,'manual' FROM provider_artist WHERE provider_id=? AND provider_key=?`,
+	if _, err := f.db.ExecContext(ctx, testpostgres.BindingSQL("artist", `SELECT provider_id,id,?,'manual',NULL FROM provider_artist WHERE provider_id=? AND provider_key=?`),
 		artist, fixture.source.ProviderID, providerKey); err != nil {
 		t.Fatal(err)
 	}

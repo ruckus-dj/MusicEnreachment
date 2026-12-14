@@ -97,9 +97,9 @@ func insertArtifactOwnershipFixture(t *testing.T, ctx context.Context, database 
 		t.Fatalf("insert artifact fixture location: %v", err)
 	}
 	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_work
-		(id, location_id, source_root_id, configured_path, inventory_path, relative_path, size_bytes, mtime, sha256_enabled, origin_scan_operation_id)
-		VALUES (?, ?, ?, ?, ?, 'album/track.flac', 12, now(), true, ?)`,
-		workID, locationID, rootID, rootPath, rootPath, uuid.New()); err != nil {
+		(id, location_id, source_root_id, configured_path, inventory_path, relative_path, size_bytes, mtime, sha256_enabled, origin_scan_operation_id, current_location_id)
+		VALUES (?, ?, ?, ?, ?, 'album/track.flac', 12, now(), true, ?, ?)`,
+		workID, locationID, rootID, rootPath, rootPath, uuid.New(), locationID); err != nil {
 		t.Fatalf("insert artifact fixture work: %v", err)
 	}
 	if _, err := database.ExecContext(ctx, `INSERT INTO operation

@@ -33,10 +33,15 @@ func TestReadPublicationBindingPositionsPostgreSQL(t *testing.T) {
 	main, sibling, shared, unrelated := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'main'),(?,'sibling'),(?,'shared'),(?,'unrelated')`,
 		mainTrack, siblingTrack, sharedTrack, unrelatedTrack)
-	exec(`WITH created AS (INSERT INTO local_recording(id,title) VALUES (?,'local') RETURNING id)
+	exec(`WITH created AS (INSERT INTO local_recording(id,title) VALUES (?,'local') RETURNING id), fixture_position AS (
 		INSERT INTO release_track(id,release_id,track_id,recording_id,position,primary_artist_id)
 		VALUES (?,?,?,(SELECT id FROM created),0,NULL),(?,?,?,NULL,1,NULL),
-		(?,?,?,(SELECT id FROM created),0,?),(?,?,?,NULL,1,NULL)`,
+		(?,?,?,(SELECT id FROM created),0,?),(?,?,?,NULL,1,NULL) RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`,
 		recording, main, release, mainTrack, sibling, release, siblingTrack,
 		shared, otherRelease, sharedTrack, localArtist, unrelated, otherRelease, unrelatedTrack)
 
@@ -51,10 +56,8 @@ func TestReadPublicationBindingPositionsPostgreSQL(t *testing.T) {
 	exec(`INSERT INTO provider_source_release_track(provider_source_id,provider_id,track_id,release_id,recording_id,
 		medium,position,displayed_number,authority,fetch_order) VALUES (?,?,?,?,?,0,0,'1',3,1)`,
 		source.ID, provider, providerTrack, providerRelease, providerRecording)
-	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-		VALUES (?,?,?,'manual')`, provider, providerRelease, release)
-	exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-		VALUES (?,?,?,'manual')`, provider, providerTrack, mainTrack)
+	exec(testpostgres.ManualBindingSQL("release", 1), provider, providerRelease, release)
+	exec(testpostgres.ManualBindingSQL("track", 1), provider, providerTrack, mainTrack)
 
 	providerArtist, releaseArtist, recordingArtist, embeddedArtist := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	artistKey, predecessorKey, recordingArtistKey, embeddedArtistKey := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -62,9 +65,9 @@ func TestReadPublicationBindingPositionsPostgreSQL(t *testing.T) {
 		VALUES (?,?,?,'canonical'),(?,?,?,'preceding release credit'),(?,?,?,'recording credit'),(?,?,?,'embedded credit')`,
 		providerArtist, provider, artistKey, releaseArtist, provider, predecessorKey,
 		recordingArtist, provider, recordingArtistKey, embeddedArtist, provider, embeddedArtistKey)
-	exec(`INSERT INTO musicbrainz_accepted_alias
+	exec(testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'artist',?,?,?,?,?,1),(?,'recording',?,?,?,?,?,1)`,
+		VALUES (?,'artist',?,?,?,?,?,1),(?,'recording',?,?,?,?,?,1)`),
 		provider, predecessorKey, artistKey, artistKey, source.ID, source.ConfigurationIdentity,
 		provider, recordingKey, canonicalRecordingKey, canonicalRecordingKey, source.ID, source.ConfigurationIdentity)
 	exec(`INSERT INTO provider_source_release_artist_credit
@@ -146,7 +149,13 @@ func TestLocalRecordingArtistBindingPositionsPostgreSQL(t *testing.T) {
 	exec(`WITH created AS (INSERT INTO local_release(id,title) VALUES (?,'exact'),(?,'other edition') RETURNING id)
 		INSERT INTO release_artist(release_id,position,artist_id) SELECT id,0,?::uuid FROM created`, release, otherRelease, releaseArtist)
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'exact'),(?,'sibling')`, track, siblingTrack)
-	exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,1),(?,?,?,0)`,
+	exec(`WITH fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,1),(?,?,?,0) RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`,
 		position, release, track, sibling, release, siblingTrack, otherPosition, otherRelease, track)
 	exec(`INSERT INTO provider(id,code) VALUES (?,'other')`, foreignProvider)
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'metadata-only artist')`,
@@ -164,10 +173,8 @@ func TestLocalRecordingArtistBindingPositionsPostgreSQL(t *testing.T) {
 		VALUES (?,?,?,?,0,0,'1'),(?,?,?,?,0,1,'2')`,
 		providerTrack, localProviderID, providerRelease, recording,
 		providerSiblingTrack, localProviderID, providerRelease, foreignRecording)
-	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-		VALUES (?,?,?,'manual')`, localProviderID, providerRelease, release)
-	exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-		VALUES (?,?,?,'manual'),(?,?,?,'manual')`, localProviderID, providerTrack, track, localProviderID, providerSiblingTrack, siblingTrack)
+	exec(testpostgres.ManualBindingSQL("release", 1), localProviderID, providerRelease, release)
+	exec(testpostgres.ManualBindingSQL("track", 2), localProviderID, providerTrack, track, localProviderID, providerSiblingTrack, siblingTrack)
 
 	assertPosition := func(t *testing.T, bound bool) {
 		t.Helper()
@@ -198,8 +205,7 @@ func TestLocalRecordingArtistBindingPositionsPostgreSQL(t *testing.T) {
 		}
 	}
 	assertPosition(t, false)
-	exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-		VALUES (?,?,?,'manual')`, localProviderID, providerArtist, localArtist)
+	exec(testpostgres.ManualBindingSQL("artist", 1), localProviderID, providerArtist, localArtist)
 	assertPosition(t, true)
 	exec(`DELETE FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`, localProviderID, providerArtist)
 	assertPosition(t, false)
@@ -216,7 +222,13 @@ func TestRequestPublicationBindingChangesPostgreSQL(t *testing.T) {
 	exec(`WITH created AS (INSERT INTO local_release(id,title) VALUES (?,'release') RETURNING id)
 		INSERT INTO release_artist(release_id,position,artist_id) SELECT id,0,?::uuid FROM created`, release, artist)
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'track'),(?,'already requested')`, track, otherTrack)
-	exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,1)`,
+	exec(`WITH fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,1) RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`,
 		position, release, track, already, release, otherTrack)
 
 	injected := errors.New("roll back binding change")

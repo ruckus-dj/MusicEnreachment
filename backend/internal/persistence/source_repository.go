@@ -271,8 +271,11 @@ func (repository *SourceInventoryRepository) UpdateSourceRoot(ctx context.Contex
 		if processingModeChanged {
 			update = update.Set("processing_mode = ?", *patch.ProcessingMode)
 		}
-		if _, err := update.Set("updated_at = now()").Exec(ctx); err != nil {
+		if _, err := artistSearchUpdate(ctx, tx, artistSearchRootMutation, update.Set("updated_at = now()")); err != nil {
 			return fmt.Errorf("update source root: %w", err)
+		}
+		if err := notifySourceRootLibraryChanges(ctx, tx, current.ID); err != nil {
+			return err
 		}
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("update source root: %w", err)
@@ -297,7 +300,7 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 	wide := false
 	errCrossRootRecovery := errors.New("source root removal touches retained cross-root recovery")
 	deleteTx := func(ctx context.Context, tx bun.Tx) error {
-		// The cleanup-abandonment trigger also takes this gate exclusively.
+		// Cleanup abandonment requires this gate exclusively.
 		// Acquire it before output on the fresh wide retry, never upgrade it
 		// while staged analysis can hold the shared gate and wait for output.
 		if err := advisoryXactLock(ctx, tx, !wide, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
@@ -499,7 +502,16 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 		if err := deleteRootAnalysisState(ctx, tx, works, failedOperationIDs); err != nil {
 			return fmt.Errorf("delete source root: remove root analysis state: %w", err)
 		}
-		removed, err := tx.NewDelete().Model((*SourceRoot)(nil)).Where("id = ?", id).Exec(ctx)
+		// Deleting the root cascades through its locations.
+		if err := notifySourceRootLibraryChanges(ctx, tx, id); err != nil {
+			return err
+		}
+		if err := notifyRelatedOperationChanges(ctx, tx, `target_source_root_id=? OR
+			target_source_location_id IN (SELECT id FROM source_location WHERE source_root_id=?)`, id, id); err != nil {
+			return err
+		}
+		removed, err := artistSearchBuilderExec(ctx, tx, artistSearchRootDeleteMutation,
+			tx.NewDelete().Model((*SourceRoot)(nil)).Where("id = ?", id).Returning(artistSearchRootDeleteMutation.keys))
 		if err != nil {
 			return fmt.Errorf("delete source root: %w", err)
 		}
@@ -524,6 +536,11 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 				return fmt.Errorf("supersede scan pipeline analysis for removed root: %w", err)
 			}
 		}
+		if recoveryGraph {
+			if err := validateSourceCleanupAbandonmentRetired(ctx, tx, id); err != nil {
+				return fmt.Errorf("delete source root: validate cleanup abandonment: %w", err)
+			}
+		}
 		return nil
 	}
 	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
@@ -545,7 +562,8 @@ func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operation
 		if _, err := tx.NewRaw("DELETE FROM source_analysis_artifact WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete staged artifact ownership: %w", err)
 		}
-		if _, err := tx.NewRaw("DELETE FROM source_analysis_step WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation,
+			"DELETE FROM source_analysis_step WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete source analysis steps: %w", err)
 		}
 		if _, err := tx.NewRaw("DELETE FROM source_analysis_work_execution WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
@@ -554,10 +572,14 @@ func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operation
 		if _, err := tx.NewRaw("DELETE FROM operation_source_work_hold WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete source analysis work holds: %w", err)
 		}
-		if _, err := tx.NewRaw("DELETE FROM source_work_variant_identity WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
+		if err := deleteSourceWorkVariantIdentities(ctx, tx, workIDs); err != nil {
 			return fmt.Errorf("delete source work variant identities: %w", err)
 		}
-		if _, err := tx.NewRaw("DELETE FROM source_analysis_work WHERE id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
+		if err := notifyRelatedOperationChanges(ctx, tx, `target_work_id IN (?)`, bun.List(workIDs)); err != nil {
+			return err
+		}
+		if _, err := artistSearchWrite(tx, artistSearchWorkMutation,
+			"DELETE FROM source_analysis_work WHERE id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete source analysis work: %w", err)
 		}
 	}
@@ -568,7 +590,7 @@ func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operation
 			AND job.state IN ('available','pending','retryable','scheduled')`, bun.List(operationIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("cancel failed root analysis deliveries: %w", err)
 		}
-		if _, err := tx.NewRaw("DELETE FROM operation WHERE id IN (?)", bun.List(operationIDs)).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(operationWriteSQL("DELETE FROM operation WHERE id IN (?)"), bun.List(operationIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete failed root analysis operations: %w", err)
 		}
 	}
@@ -749,7 +771,7 @@ func (repository *SourceInventoryRepository) ApplySourceScan(ctx context.Context
 		if err := tx.NewRaw("SELECT clock_timestamp()").Scan(ctx, &publishedAt); err != nil {
 			return fmt.Errorf("apply source scan: read database clock: %w", err)
 		}
-		if _, err := tx.NewUpdate().Model((*SourceRoot)(nil)).
+		if _, err := artistSearchUpdate(ctx, tx, artistSearchRootMutation, tx.NewUpdate().Model((*SourceRoot)(nil)).
 			Set("scan_generation = ?", generation).
 			Set("inventory_path = ?", root.ConfiguredPath).
 			Set("last_successful_scan_at = ?", publishedAt).
@@ -757,8 +779,13 @@ func (repository *SourceInventoryRepository) ApplySourceScan(ctx context.Context
 			Set("status = ?", SourceRootStatusAvailable).
 			Set("safe_error = NULL").
 			Set("updated_at = ?", publishedAt).
-			Where("id = ?", root.ID).Exec(ctx); err != nil {
+			Where("id = ?", root.ID)); err != nil {
 			return fmt.Errorf("apply source scan: record successful scan: %w", err)
+		}
+		if sourceRootAvailabilityChanged(&root) {
+			if err := notifySourceRootLibraryChanges(ctx, tx, root.ID); err != nil {
+				return err
+			}
 		}
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("apply source scan: %w", err)

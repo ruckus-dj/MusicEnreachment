@@ -85,13 +85,22 @@ func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAn
 			return fmt.Errorf("ensure source work variant identity: completed work cannot change identity")
 		}
 	case sql.ErrNoRows:
-		if _, err := tx.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES(?,?)`, work.ID, anchorID).Exec(ctx); err != nil {
+		result, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `INSERT INTO source_work_variant_identity(work_id,media_variant_id)
+			SELECT id,? FROM source_analysis_work
+			WHERE id=? AND current_location_id=location_id AND invalidated_at IS NULL`, anchorID, work.ID).Exec(ctx)
+		if err != nil {
 			return fmt.Errorf("ensure source work variant identity: persist identity: %w", err)
+		}
+		if err := requireRowsAffected(result, 1, "attach live source work identity"); err != nil {
+			return fmt.Errorf("ensure source work variant identity: %w", err)
+		}
+		if err := notifySourceWorkVariantIdentityChanges(ctx, tx, []uuid.UUID{work.ID}); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("ensure source work variant identity: lock existing identity: %w", err)
 	}
-	result, err := tx.NewRaw(`UPDATE source_location location SET media_variant_id=?,updated_at=now()
+	written, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location location SET media_variant_id=?,updated_at=now()
 		FROM source_analysis_work work JOIN source_root root ON root.id=work.source_root_id
 		WHERE location.id=? AND location.source_root_id=? AND location.relative_path=?
 		AND location.size_bytes=? AND location.mtime=?
@@ -105,12 +114,35 @@ func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAn
 		AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path`,
 		anchorID, location.ID, location.SourceRootID, location.RelativePath, location.SizeBytes,
 		fileversion.NormalizeMTime(location.Mtime), work.ID, work.SourceRootID, work.RelativePath,
-		work.SizeBytes, fileversion.NormalizeMTime(work.Mtime), work.ConfiguredPath, work.InventoryPath).Exec(ctx)
+		work.SizeBytes, fileversion.NormalizeMTime(work.Mtime), work.ConfiguredPath, work.InventoryPath)
 	if err != nil {
 		return fmt.Errorf("ensure source work variant identity: link current location: %w", err)
 	}
-	if err := requireRowsAffected(result, 1, "link current source location identity"); err != nil {
-		return fmt.Errorf("ensure source work variant identity: %w", err)
+	if written != 1 {
+		return fmt.Errorf("ensure source work variant identity: link current source location identity: expected 1 row, got %d", written)
 	}
 	return nil
+}
+
+func deleteSourceWorkVariantIdentities(ctx context.Context, tx bun.IDB, workIDs []uuid.UUID) error {
+	if len(workIDs) == 0 {
+		return nil
+	}
+	if err := notifySourceWorkVariantIdentityChanges(ctx, tx, workIDs); err != nil {
+		return err
+	}
+	_, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `DELETE FROM source_work_variant_identity WHERE work_id IN (?)`, bun.List(workIDs)).Exec(ctx)
+	return err
+}
+
+// An identity only changes the incoming view if its variant is already
+// published and the work has a saved incoming-group member. Notify inside the
+// writer's transaction so a rollback cannot leave a client with a false wake.
+func notifySourceWorkVariantIdentityChanges(ctx context.Context, tx bun.IDB, workIDs []uuid.UUID) error {
+	return notifyIncomingGroupQuery(ctx, tx, true, true, `
+		SELECT DISTINCT member.group_id
+		FROM source_work_variant_identity identity
+		JOIN incoming_group_member_location member ON member.work_id=identity.work_id
+		WHERE identity.work_id IN (?)
+		  AND EXISTS (SELECT 1 FROM track_source WHERE media_variant_id=identity.media_variant_id)`, bun.List(workIDs))
 }

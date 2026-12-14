@@ -213,8 +213,8 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	}
 	malformed := receiptSource
 	malformed.RequestID = uuid.New()
-	malformedRow, err := db.NewRaw(`INSERT INTO manual_matching_receipt(request_id,group_id,local_release_id,intent_hash,preview_digest,response)
-		SELECT ?,group_id,local_release_id,intent_hash,preview_digest,response #- '{confirmed_sources,0,file_member_id}'
+	malformedRow, err := db.NewRaw(`INSERT INTO manual_matching_receipt(request_id,group_id,local_release_id,original_local_release_id,intent_hash,preview_digest,response)
+		SELECT ?,group_id,local_release_id,original_local_release_id,intent_hash,preview_digest,response #- '{confirmed_sources,0,file_member_id}'
 		FROM manual_matching_receipt WHERE request_id=?`,
 		malformed.RequestID, requestID).Exec(ctx)
 	if err != nil {

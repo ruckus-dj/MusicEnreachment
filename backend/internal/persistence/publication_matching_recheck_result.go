@@ -40,7 +40,7 @@ func removeMatchingRecheckPredecessorCurrentTx(ctx context.Context, tx bun.Tx, c
 		current.PositionID, current.Epoch, current.Generation).Exec(ctx); err != nil {
 		return fmt.Errorf("retire matching predecessor source authority: %w", err)
 	}
-	result, err := tx.NewRaw(`DELETE FROM track_publication WHERE position_id=? AND epoch=? AND generation=?`,
+	result, err := tx.NewRaw(`DELETE FROM track_publication WHERE position_id=? AND epoch=? AND generation=? AND `+publicationCurrentWithoutInstall,
 		current.PositionID, current.Epoch, current.Generation).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("retire matching predecessor current: %w", err)
@@ -52,7 +52,7 @@ func removeMatchingRecheckPredecessorCurrentTx(ctx context.Context, tx bun.Tx, c
 	if count != 1 {
 		return ErrPublicationAdmissionConflict
 	}
-	return nil
+	return advancePublicationCurrent(ctx, tx, current.PositionID)
 }
 
 // transferMatchingRecheckFileClaimTx does not touch directory scope claims.
@@ -341,7 +341,7 @@ func (repository *SetupManagerRepository) settlePublicationMatchingRecheckResult
 	result, err := tx.NewRaw(`UPDATE matching_local_recheck_publication SET committed_at=now()
 		WHERE recheck_id=? AND operation_id=? AND output_epoch=? AND position_id=? AND candidate_generation=?
 			AND predecessor_position_id=? AND predecessor_generation=? AND predecessor_claim_id=?
-			AND same_path=? AND committed_at IS NULL`,
+			AND same_path=? AND committed_at IS NULL AND `+publicationMemberWithoutInstall,
 		member.RecheckID, member.OperationID, member.OutputEpoch, member.PositionID, member.CandidateGeneration,
 		*member.PredecessorPositionID, *member.PredecessorGeneration, *member.PredecessorClaimID, member.SamePath).Exec(ctx)
 	if err != nil {
@@ -409,8 +409,13 @@ func closeMatchingRecheckAfterPublicationReceiptsTx(ctx context.Context, tx bun.
 	if pending {
 		return nil
 	}
-	if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='publishing'`, recheckID); err != nil {
+	removed, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck
+		WHERE id=? AND state='publishing' AND `+publicationRecheckWithoutInstall, recheckID)
+	if err != nil {
 		return fmt.Errorf("commit publication result: close matching recheck: %w", err)
+	}
+	if removed != 1 {
+		return ErrPublicationAdmissionConflict
 	}
 	return nil
 }

@@ -87,10 +87,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		// only a root-level failure may update availability metadata.
 		if len(apply.Scopes) > 0 {
 			if rootUnavailable {
-				if _, err := tx.NewUpdate().Model((*SourceRoot)(nil)).
-					Set("status = ?", SourceRootStatusUnavailable).
-					Set("safe_error = ?", SourceEnumerationRootUnavailableReason).
-					Set("updated_at = now()").Where("id = ?", root.ID).Exec(ctx); err != nil {
+				if err := writeUnavailableSourceRoot(ctx, tx, root, SourceEnumerationRootUnavailableReason); err != nil {
 					return fmt.Errorf("apply source enumeration: record unavailable root: %w", err)
 				}
 			}
@@ -98,7 +95,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			operation.SafeError = &failure
 			operation.Stage = "traversing"
 			operation.UpdatedAt = time.Now().UTC()
-			if _, err := tx.NewUpdate().Model(operation).Column("safe_error", "stage", "updated_at").WherePK().Exec(ctx); err != nil {
+			if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("safe_error", "stage", "updated_at").WherePK()); err != nil {
 				return fmt.Errorf("apply source enumeration: record incomplete traversal: %w", err)
 			}
 			return nil
@@ -196,13 +193,19 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 				status, safeError, mediaVariant = current.ProbeStatus, current.SafeError, current.MediaVariantID
 			}
 			var locationID uuid.UUID
-			if err := tx.NewRaw(`INSERT INTO source_location (id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,safe_error,media_variant_id)
+			var change sourceLocationChange
+			if err := artistSearchWriteReturning(tx, artistSearchLocationMutation,
+				`INSERT INTO source_location (id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,safe_error,media_variant_id)
 				VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (source_root_id,relative_path) DO UPDATE SET
 				size_bytes=EXCLUDED.size_bytes,mtime=EXCLUDED.mtime,last_seen_scan_generation=EXCLUDED.last_seen_scan_generation,
-				probe_status=EXCLUDED.probe_status,safe_error=EXCLUDED.safe_error,media_variant_id=EXCLUDED.media_variant_id,updated_at=now()
-				RETURNING id`,
-				current.ID, root.ID, candidate.RelativePath, candidate.SizeBytes, fileversion.NormalizeMTime(candidate.Mtime), generation, status, safeError, mediaVariant).Scan(ctx, &locationID); err != nil {
+				probe_status=EXCLUDED.probe_status,safe_error=EXCLUDED.safe_error,media_variant_id=EXCLUDED.media_variant_id,updated_at=now()`,
+				`new.id, `+sourceLocationChangeColumns, `id, old_variant, new_variant, changed`,
+				current.ID, root.ID, candidate.RelativePath, candidate.SizeBytes, fileversion.NormalizeMTime(candidate.Mtime), generation, status, safeError, mediaVariant).
+				Scan(ctx, &locationID, &change.OldVariant, &change.NewVariant, &change.Changed); err != nil {
 				return fmt.Errorf("apply source enumeration: upsert location %q: %w", candidate.RelativePath, err)
+			}
+			if err := notifySourceLocationChanges(ctx, tx, []sourceLocationChange{change}); err != nil {
+				return err
 			}
 			if _, err := tx.NewRaw(`DELETE FROM source_cleanup_completion WHERE source_root_id=? AND (relative_path=? OR source_location_id=?)`, root.ID, candidate.RelativePath, locationID).Exec(ctx); err != nil {
 				return fmt.Errorf("apply source enumeration: invalidate cleanup completion for %q: %w", candidate.RelativePath, err)
@@ -222,7 +225,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 				ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath, RelativePath: candidate.RelativePath,
 				SizeBytes: candidate.SizeBytes, Mtime: fileversion.NormalizeMTime(candidate.Mtime), SHA256Enabled: apply.SHA256Enabled,
 				OriginScanOperationID: operation.ID}
-			if _, err := tx.NewInsert().Model(&work).Exec(ctx); err != nil {
+			if err := insertAttachedSourceAnalysisWork(ctx, tx, &work); err != nil {
 				return fmt.Errorf("apply source enumeration: create work for %q: %w", candidate.RelativePath, err)
 			}
 			steps := []SourceAnalysisStep{
@@ -236,6 +239,9 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			}
 			if _, err := tx.NewInsert().Model(&steps).Exec(ctx); err != nil {
 				return fmt.Errorf("apply source enumeration: create analysis steps for %q: %w", candidate.RelativePath, err)
+			}
+			if err := artistSearchWorkChanged(ctx, tx, work.ID); err != nil {
+				return err
 			}
 		}
 
@@ -251,12 +257,18 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		if _, err := tx.NewDelete().Model((*SourceScanCandidate)(nil)).Where("operation_id=?", operation.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source enumeration: remove applied candidates: %w", err)
 		}
-		if _, err := tx.NewUpdate().Model((*SourceRoot)(nil)).Set("scan_generation=?", generation).
-			Set("inventory_path=?", root.ConfiguredPath).Set("last_applied_operation_id=?", operation.ID).
-			Set("updated_at=now()").Set("last_successful_scan_at=now()").
-			Set("status=?", SourceRootStatusAvailable).Set("safe_error=NULL").
-			Where("id=?", root.ID).Exec(ctx); err != nil {
+		if _, err := artistSearchUpdate(ctx, tx, artistSearchRootMutation,
+			tx.NewUpdate().Model((*SourceRoot)(nil)).Set("scan_generation=?", generation).
+				Set("inventory_path=?", root.ConfiguredPath).Set("last_applied_operation_id=?", operation.ID).
+				Set("updated_at=now()").Set("last_successful_scan_at=now()").
+				Set("status=?", SourceRootStatusAvailable).Set("safe_error=NULL").
+				Where("id=?", root.ID)); err != nil {
 			return fmt.Errorf("apply source enumeration: update root inventory: %w", err)
+		}
+		if sourceRootAvailabilityChanged(root) {
+			if err := notifySourceRootLibraryChanges(ctx, tx, root.ID); err != nil {
+				return err
+			}
 		}
 		groupingPending := inventoryChanged
 		if inventoryChanged {
@@ -309,7 +321,17 @@ func pruneEnumeratedLocations(ctx context.Context, tx bun.Tx, rootID uuid.UUID, 
 				return err
 			}
 		}
-		if _, err := tx.NewDelete().Model((*SourceLocation)(nil)).Where("id=?", location.ID).Exec(ctx); err != nil {
+		if err := notifyRelatedOperationChanges(ctx, tx, `target_source_location_id=?`, location.ID); err != nil {
+			return err
+		}
+		var changes []sourceLocationChange
+		deleteLocation := tx.NewDelete().Model((*SourceLocation)(nil)).Where("id=?", location.ID).
+			Returning(sourceLocationChangeColumns + `, ` + artistSearchLocationDeleteMutation.keys)
+		if err := artistSearchBuilder(tx, artistSearchLocationDeleteMutation, deleteLocation).
+			Column("old_variant", "new_variant", "changed").Scan(ctx, &changes); err != nil {
+			return err
+		}
+		if err := notifySourceLocationChanges(ctx, tx, changes); err != nil {
 			return err
 		}
 	}

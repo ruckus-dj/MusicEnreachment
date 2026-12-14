@@ -129,7 +129,7 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 			safeError = sourceAnalysisChangedSafeError
 		}
 		if state == "failed" {
-			if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='failed',safe_error=?,skip_reason=NULL,
+			if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='failed',safe_error=?,skip_reason=NULL,
 				execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,
 				last_operation_id=?,updated_at=now()
 				WHERE execution_operation_id=? AND state IN ('queued','running')`, safeError, operationID, operationID).Exec(ctx); err != nil {
@@ -162,7 +162,7 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 				state = "failed"
 				stage = "incomplete"
 				safeError = "One or more requested analysis steps remain incomplete. Retry the failed steps."
-				if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='failed', safe_error=COALESCE(safe_error, ?), skip_reason=NULL,
+				if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='failed', safe_error=COALESCE(safe_error, ?), skip_reason=NULL,
 					execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,
 					last_operation_id=?,updated_at=now()
 					WHERE execution_operation_id=? AND state IN ('queued','running')`, safeError, operationID, operationID).Exec(ctx); err != nil {
@@ -190,7 +190,7 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 		if err := releaseSourceAnalysisArtifactBindings(ctx, tx, operationID, deliveryToRelease); err != nil {
 			return fmt.Errorf("settle source analysis: release artifact bindings: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,updated_at=now()
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,updated_at=now()
 			WHERE execution_operation_id=?`, operationID).Exec(ctx); err != nil {
 			return fmt.Errorf("settle source analysis: clear step execution triples: %w", err)
 		}
@@ -227,10 +227,13 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 		} else {
 			operation.SafeError = nil
 		}
-		if _, err := tx.NewUpdate().Model(operation).Column(
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column(
 			"state", "stage", "safe_error", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target", "finished_at", "updated_at",
-		).WherePK().Exec(ctx); err != nil {
+		).WherePK()); err != nil {
 			return fmt.Errorf("settle source analysis: update terminal operation: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
+			return fmt.Errorf("settle source analysis: %w", err)
 		}
 		if sourceRootID != nil {
 			if err := enqueueSourceAnalysisRootWake(ctx, tx, *sourceRootID, repository.riverInserter); err != nil {

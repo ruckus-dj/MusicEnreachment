@@ -642,8 +642,14 @@ func (replacement incomingGroupingReplacement) publish(ctx context.Context, tx b
 		return err
 	}
 	if len(replacement.deleteGroupIDs) != 0 {
-		if _, err := tx.NewRaw(`DELETE FROM incoming_group WHERE id IN (?)`, bun.List(replacement.deleteGroupIDs)).Exec(ctx); err != nil {
+		var removed []uuid.UUID
+		if err := artistSearchWriteReturning(tx, artistSearchGroupMutation,
+			`DELETE FROM incoming_group WHERE id IN (?)`, `old.id AS group_id`, `group_id`,
+			bun.List(replacement.deleteGroupIDs)).Scan(ctx, &removed); err != nil {
 			return fmt.Errorf("replace incoming groups: %w", err)
+		}
+		if err := notifyIncomingGroups(ctx, tx, true, true, removed...); err != nil {
+			return err
 		}
 	}
 	if err := replacement.rows.insert(ctx, tx); err != nil {
@@ -661,6 +667,9 @@ func (replacement incomingGroupingReplacement) publish(ctx context.Context, tx b
 	}
 	if err := requireRowsAffected(result, 1, "advance incoming grouping state"); err != nil {
 		return err
+	}
+	if _, err := tx.NewRaw(`SELECT pg_notify(?, jsonb_build_object('scope','incoming-list')::text)`, DataChangeChannel).Exec(ctx); err != nil {
+		return fmt.Errorf("notify published incoming grouping epoch: %w", err)
 	}
 	return completeScanPipelineGrouping(ctx, tx)
 }

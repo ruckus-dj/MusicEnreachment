@@ -127,7 +127,7 @@ func recordCurrentMatchingRecordingUse(ctx context.Context, tx bun.Tx, runID uui
 	if len(use.ids) == 0 {
 		return nil
 	}
-	if _, err := tx.NewRaw(`UPDATE matching_provider_dependency dependency
+	if _, err := artistSearchWrite(tx, artistSearchDependencyMutation, `UPDATE matching_provider_dependency dependency
 		SET current_calculation_recording_used=true
 		FROM operation child
 		WHERE dependency.parent_run_id=? AND dependency.request_id=child.id
@@ -325,7 +325,7 @@ func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx contex
 		return err
 	}
 	groupID := publication.live.GroupID
-	if _, err := tx.NewRaw(`UPDATE incoming_matching_generation SET committed_current_artist_order=? WHERE group_id=?`,
+	if _, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation SET committed_current_artist_order=? WHERE group_id=?`,
 		publication.order, groupID).Exec(ctx); err != nil {
 		return fmt.Errorf("publish current matching calculation: update committed order: %w", err)
 	}
@@ -390,5 +390,5 @@ func persistCurrentMatchingResult(ctx context.Context, tx bun.Tx, runID uuid.UUI
 			return fmt.Errorf("publish current artist calculation: insert evaluated location: %w", err)
 		}
 	}
-	return nil
+	return notifyIncomingGroups(ctx, tx, false, false, groupID)
 }

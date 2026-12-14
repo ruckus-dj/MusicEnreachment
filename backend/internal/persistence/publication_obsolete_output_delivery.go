@@ -145,7 +145,7 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		now := time.Now().UTC()
 		operation.State, operation.Stage, operation.StartedAt, operation.FinishedAt = "running", "cleanup", &now, nil
 		operation.SafeError, operation.UpdatedAt = nil, now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "started_at", "finished_at", "safe_error", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "started_at", "finished_at", "safe_error", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: mark running: %w", err)
 		}
 		row.State, row.SafeError = "running", nil
@@ -185,7 +185,7 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 			}
 		}
 		operation.State, operation.Stage, operation.FinishedAt, operation.SafeError, operation.UpdatedAt = "succeeded", "finished", &finished, nil, finished
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: finish operation: %w", err)
 		}
 		return nil
@@ -209,7 +209,7 @@ func failObsoleteOutputCleanupTx(
 	}
 	operation.State, operation.Stage = "failed", obsoleteOutputCleanupFailureStage
 	operation.FinishedAt, operation.SafeError, operation.UpdatedAt = &finished, &safeError, finished
-	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK().Exec(ctx); err != nil {
+	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK()); err != nil {
 		return fmt.Errorf("execute obsolete publication output cleanup: record failure: %w", err)
 	}
 	return nil

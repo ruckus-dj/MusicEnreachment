@@ -153,6 +153,49 @@ func lockPublicationInstallPredecessorClaim(ctx context.Context, tx bun.Tx, prev
 		Scan(ctx, &old.ClaimID, &old.CanonicalKey)
 }
 
+func insertPublicationInstallEndpoints(
+	ctx context.Context, tx bun.Tx, epoch, operationID uuid.UUID, kind string, scope publicationInstallScope,
+) error {
+	var predecessorPosition, predecessorKey, predecessorPath any
+	if old := scope.Predecessor; old != nil {
+		predecessorPosition, predecessorKey, predecessorPath = old.PositionID.String(), old.CanonicalKey, old.RelativePath
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO publication_install_endpoint
+		(epoch, operation_id, permit_kind, endpoint_kind, endpoint_value, endpoint_digest)
+		SELECT ?, ?, ?, endpoint_kind, endpoint_value, sha256(convert_to(endpoint_value, 'UTF8'))
+		FROM (VALUES ('position', ?::text), ('position', ?::text), ('canonical', ?::text),
+			('canonical', ?::text), ('path', ?::text), ('path', ?::text)) AS endpoints(endpoint_kind, endpoint_value)
+		WHERE endpoint_value IS NOT NULL
+		GROUP BY endpoint_kind, endpoint_value
+		ORDER BY endpoint_kind, sha256(convert_to(endpoint_value, 'UTF8')), endpoint_value`,
+		epoch, operationID, kind, scope.Target.PositionID.String(), predecessorPosition,
+		scope.Target.CanonicalKey, predecessorKey, scope.Target.RelativePath, predecessorPath)
+	if err != nil {
+		return fmt.Errorf("reserve publication installation endpoints: %w", publicationInstallEndpointAdmissionError(err))
+	}
+	return nil
+}
+
+func deletePublicationInstallEndpoints(ctx context.Context, tx bun.Tx, epoch, operationID uuid.UUID, kind string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_install_endpoint
+		WHERE epoch=? AND operation_id=? AND permit_kind=?`, epoch, operationID, kind); err != nil {
+		return fmt.Errorf("release publication installation endpoints: %w", err)
+	}
+	return nil
+}
+
+// Check the OLD current row, as custody covers either its position or its
+// physical output path. Writers also acquire the endpoint advisory fences
+// before changing CURRENT, to order this check with concurrent admission.
+const publicationCurrentWithoutInstall = `NOT EXISTS (
+	SELECT 1 FROM publication_install_endpoint e
+	WHERE e.epoch=track_publication.epoch AND (
+		(e.endpoint_kind='position' AND e.endpoint_digest=sha256(convert_to(track_publication.position_id::text,'UTF8'))
+			AND e.endpoint_value=track_publication.position_id::text)
+		OR (e.endpoint_kind='path' AND e.endpoint_digest=sha256(convert_to(track_publication.relative_path,'UTF8'))
+			AND e.endpoint_value=track_publication.relative_path))
+)`
+
 // The shared unique endpoint index also checks committed rows invisible to a
 // repeatable-read snapshot. The precheck gives a kind-specific error for any
 // visible permit; a collision at insertion still fails before native I/O.

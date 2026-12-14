@@ -328,12 +328,12 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		if affected, err := deleted.RowsAffected(); err != nil || affected != 1 {
 			return fmt.Errorf("commit publication prepared candidate: remove preparation claim: rows=%d err=%v", affected, err)
 		}
-		if _, err := tx.NewRaw(`DELETE FROM publication_source_hold WHERE operation_id=?`, guard.OperationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(releasePublicationHoldSQL, guard.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication prepared candidate: release preparation source hold: %w", err)
 		}
-		updated, err := tx.NewRaw(`UPDATE operation
+		updated, err := tx.NewRaw(operationWriteSQL(`UPDATE operation
 			SET river_job_id=?, state='queued', stage='queued', updated_at=now()
-			WHERE id=? AND kind='publish_track_v1' AND state='running' AND attempt=? AND river_job_id=?`,
+			WHERE id=? AND kind='publish_track_v1' AND state='running' AND attempt=? AND river_job_id=?`),
 			inserted.Job.ID, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("commit publication prepared candidate: update operation: %w", err)
@@ -343,7 +343,7 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		}
 		frozen, err := tx.NewRaw(`UPDATE track_publication_attempt
 			SET prepared_candidate=?::jsonb, phase='queued'
-			WHERE operation_id=? AND phase='preparing' AND prepared_candidate IS NULL`,
+			WHERE operation_id=? AND phase='preparing' AND prepared_candidate IS NULL AND `+publicationAttemptWithoutInstall,
 			string(encoded), guard.OperationID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("commit publication prepared candidate: store prepared candidate: %w", err)

@@ -125,7 +125,7 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 	}
 	settleMatchingApplyOperation(operation, outcome)
 	operation.ProviderDeliveryClaimedAt = nil
-	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at", "provider_delivery_claimed_at").WherePK().Exec(ctx); err != nil {
+	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at", "provider_delivery_claimed_at").WherePK()); err != nil {
 		return false, fmt.Errorf("settle current artist apply operation: %w", err)
 	}
 	return true, nil

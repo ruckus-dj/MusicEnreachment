@@ -46,8 +46,8 @@ func insertGuardClosureWork(t *testing.T, ctx context.Context, database *bun.DB,
 	t.Helper()
 	workID := uuid.New()
 	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_work
-		(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id)
-		SELECT ?,l.id,l.source_root_id,r.configured_path,COALESCE(r.inventory_path,r.configured_path),l.relative_path,l.size_bytes,l.mtime,true,?
+		(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
+		SELECT ?,l.id,l.source_root_id,r.configured_path,COALESCE(r.inventory_path,r.configured_path),l.relative_path,l.size_bytes,l.mtime,true,?,l.id
 		FROM source_location l JOIN source_root r ON r.id=l.source_root_id WHERE l.id=? AND l.source_root_id=?`,
 		workID, uuid.New(), locationID, rootID); err != nil {
 		t.Fatalf("insert current-schema source-analysis work: %v", err)

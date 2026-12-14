@@ -29,9 +29,12 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 		WHERE n.nspname='public' AND c.relkind='r' AND c.relname NOT LIKE 'bun\_%' ESCAPE '\'`).Scan(ctx, &tableCount); err != nil {
 		t.Fatal(err)
 	}
-	const currentApplicationTables = 166
+	const currentApplicationTables = 165
 	if tableCount != currentApplicationTables {
 		t.Fatalf("current schema contains %d application tables, want %d", tableCount, currentApplicationTables)
+	}
+	if relationName(t, database, "matching_run_retirement_authorization") != nil {
+		t.Fatal("baseline contains obsolete matching retirement authorization table")
 	}
 	river, err := rivermigrate.New(riverdatabasesql.New(database.DB), nil)
 	if err != nil {

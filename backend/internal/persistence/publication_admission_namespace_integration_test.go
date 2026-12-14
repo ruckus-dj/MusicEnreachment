@@ -187,6 +187,9 @@ func TestUnpublishedReconciliationRejectsConcurrentCurrentPostgreSQL(t *testing.
 		VALUES (?,?,?,'first.flac','{}','{}','{}','{}',1,now())`, positions[0], epoch, uuid.New()); err != nil {
 		t.Fatal(err)
 	}
+	if err := advancePublicationCurrent(ctx, tx, positions[0]); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
 		acked, err := repo.AcknowledgePublicationReconciliationUnpublished(ctx, release, *first)
@@ -222,7 +225,13 @@ func seedPublicationNamespaceConcurrency(t *testing.T, ctx context.Context, db *
 			if _, err := tx.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'Track')`, track); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,?)`, position, release, track, i); err != nil {
+			if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,?) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, position, release, track, i); err != nil {
 				return err
 			}
 			if i == 0 {

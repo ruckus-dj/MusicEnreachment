@@ -43,6 +43,15 @@ func (h *mandatoryBudgetWriteHook) BeforeQuery(ctx context.Context, event *bun.Q
 	if h.authority != "" {
 		var id string
 		err = tx.NewRaw(h.authority, h.fence.OperationID).Scan(writer, &id)
+		if err == nil {
+			// This fixture intentionally writes raw authority rows at the
+			// race barrier. Publish the scoped revision just as a production
+			// authority writer would, in that same transaction.
+			_, err = tx.ExecContext(writer, `UPDATE artist_search_revision
+				SET base_revision=CASE WHEN last_writer=pg_current_xact_id() THEN base_revision ELSE revision END,
+					last_writer=pg_current_xact_id(), revision=revision+1
+				WHERE run_id=(SELECT parent_run_id FROM matching_provider_dependency WHERE request_id=?)`, h.fence.OperationID)
+		}
 	} else if h.expire {
 		_, err = tx.ExecContext(writer, `UPDATE operation SET provider_delivery_claimed_at=clock_timestamp()-interval '6 minutes'
 			WHERE id=?`, h.fence.OperationID)
@@ -243,7 +252,7 @@ func TestMandatoryArtistSearchExpiresDuringWritePostgreSQL(t *testing.T) {
 			for {
 				var waiting, expired bool
 				if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))
-					AND query LIKE 'UPDATE operation SET mandatory_artist_search_%'),
+					AND query LIKE '%UPDATE operation SET mandatory_artist_search_%'),
 					provider_delivery_claimed_at < clock_timestamp()-interval '5 minutes'
 					FROM operation WHERE id=?`, pid, fence.OperationID).Scan(ctx, &waiting, &expired); err != nil {
 					t.Fatal(err)

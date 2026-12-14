@@ -47,17 +47,23 @@ func TestLibraryMusicBrainzIssuesRequireCanonicalBindingsPostgreSQL(t *testing.T
 	exec(`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'Artist','')`, releaseID, artistID)
 	exec(`INSERT INTO local_recording(id,title) VALUES (?,'Recording'),(?,'Invalid'),(?,'Unbound')`, recordingID, badRecordingID, unboundRecordingID)
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'A'),(?,'B'),(?,'C'),(?,'D')`, trackA, trackB, trackC, trackD)
-	exec(`INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position,displayed_number) VALUES
-		(?,?,?,?,0,0,'1'),(?,?,?,?,0,1,'2'),(?,?,?,?,0,2,'3'),(?,?,?,?,0,3,'4')`,
+	exec(`WITH fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position,displayed_number) VALUES
+		(?,?,?,?,0,0,'1'),(?,?,?,?,0,1,'2'),(?,?,?,?,0,2,'3'),(?,?,?,?,0,3,'4') RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`,
 		positionA, releaseID, trackA, recordingID, positionB, releaseID, trackB, recordingID,
 		positionC, releaseID, trackC, badRecordingID, positionD, releaseID, trackD, unboundRecordingID)
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Artist'),(?,?,?,'Invalid')`,
 		providerArtist, provider.ID, strings.ToUpper(artistMBID.String()), badProviderArtist, provider.ID, strings.ReplaceAll(artistMBID.String(), "-", ""))
-	exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual'),(?,?,?,'manual')`,
+	exec(testpostgres.ManualBindingSQL("artist", 2),
 		provider.ID, providerArtist, artistID, provider.ID, badProviderArtist, badArtistID)
 	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Recording'),(?,?,?,'Invalid')`,
 		providerRecording, provider.ID, strings.ToUpper(recordingMBID.String()), badProviderRecording, provider.ID, strings.ReplaceAll(recordingMBID.String(), "-", ""))
-	exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual'),(?,?,?,'manual')`,
+	exec(testpostgres.ManualBindingSQL("recording", 2),
 		provider.ID, providerRecording, recordingID, provider.ID, badProviderRecording, badRecordingID)
 	observed := time.Now().UTC().Truncate(time.Microsecond)
 	exec(`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order)

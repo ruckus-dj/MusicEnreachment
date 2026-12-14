@@ -77,8 +77,7 @@ func retryNeverStartedRepeatedAbsence(t *testing.T, db *bun.DB, scope string) {
 			t.Fatalf("terminal no-op recorded a cleanup completion marker: %t,%v", completionExists, err)
 		}
 		if i == 0 {
-			if _, err := db.NewRaw(`UPDATE source_cleanup_explicit_retry_resolution SET no_mutation_at=NULL,
-				completed_at=clock_timestamp(),resolution_kind='native_removed' WHERE retry_id=? AND item_id=?`, row.RetryID, row.ItemID).Exec(f.ctx); err == nil {
+			if err := completePublicationSourceCleanupRetryResolution(f.ctx, db, guard, row.RetryID, row.ItemID, row.StartedAt, "native_removed"); err == nil {
 				t.Fatal("terminal no-op could be rewritten to completion")
 			}
 			assertRetryNoMutationRollbackBlocked(t, f)

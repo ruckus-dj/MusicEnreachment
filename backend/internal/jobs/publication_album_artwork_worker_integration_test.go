@@ -4,6 +4,7 @@ package jobs
 
 import (
 	"context"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"testing"
 
 	"github.com/google/uuid"
@@ -38,8 +39,7 @@ func seedAutomaticAlbumArtworkRequest(t *testing.T, ctx context.Context, db *bun
 			VALUES (?,?,?,'Artwork Album')`, providerReleaseID, providerID, mbid).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-			VALUES (?,?,?,'manual')`, providerID, providerReleaseID, releaseID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(testpostgres.ManualBindingSQL("release", 1), providerID, providerReleaseID, releaseID).Exec(ctx); err != nil {
 			return err
 		}
 		_, err := tx.NewRaw(`UPDATE publication_automatic_album SET release_id=? WHERE apply_operation_id=?`,

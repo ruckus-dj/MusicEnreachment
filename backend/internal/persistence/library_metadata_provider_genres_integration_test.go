@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"testing"
 
 	"github.com/google/uuid"
@@ -154,9 +155,9 @@ func TestReadMetadataDisplayProviderGenreScopesPostgreSQL(t *testing.T) {
 	if err != nil || len(unrelated.ProviderPositionLinks) != 0 {
 		t.Fatalf("unrelated recording position links = %+v, err=%v", unrelated.ProviderPositionLinks, err)
 	}
-	if _, err := fixture.f.db.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
+	if _, err := fixture.f.db.ExecContext(ctx, testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'recording',?,?,?,?,?,1)`, fixture.source.ProviderID, replacementKey, recordingKey, recordingKey, fixture.source.ID, pendingGraphTestIdentity); err != nil {
+		VALUES (?,'recording',?,?,?,?,?,1)`), fixture.source.ProviderID, replacementKey, recordingKey, recordingKey, fixture.source.ID, pendingGraphTestIdentity); err != nil {
 		t.Fatal(err)
 	}
 	aliased, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopePosition, fixture.release, fixture.position)

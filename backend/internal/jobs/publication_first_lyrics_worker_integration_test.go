@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -121,9 +122,27 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}{
 		{`INSERT INTO local_track(id,title,metadata)
 			VALUES (?,'Exact lookup track','{"artist_credit_origin":{"version":1,"kind":"provider_position"}}')`, []any{trackID}},
-		{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{posID, releaseID, trackID}},
-		{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,1)`, []any{siblingID, releaseID, trackID}},
-		{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,2)`, []any{publishedID, releaseID, trackID}},
+		{`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, []any{posID, releaseID, trackID}},
+		{`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,1) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, []any{siblingID, releaseID, trackID}},
+		{`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,2) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, []any{publishedID, releaseID, trackID}},
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
 			VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp()),
 				(?,'matching_evaluation_v1','succeeded','finished','{}',clock_timestamp())`, []any{scanID, applyID}},
@@ -191,9 +210,6 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	if err := repository.RecoverTerminalAutomaticAlbumPlanners(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := InstallRiverTerminalTrigger(ctx, db.DB); err != nil {
-		t.Fatal(err)
-	}
 	config, err := pgx.ParseConfig(testpostgres.URL(t, db))
 	if err != nil {
 		t.Fatal(err)
@@ -225,10 +241,8 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	case <-listenCtx.Done():
 		t.Fatal("terminal listener did not subscribe")
 	}
-	// No Work callback: the actual trigger must wake recovery.
-	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, execution.ID); err != nil {
-		t.Fatal(err)
-	}
+	// No Work callback: the committed River settlement must wake recovery.
+	settleTestRiverJob(t, ctx, db.DB, execution.ID, rivertype.JobStateCancelled)
 	select {
 	case err := <-recovered:
 		if err != nil {

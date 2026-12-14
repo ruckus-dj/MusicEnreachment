@@ -29,7 +29,7 @@ func pinCurrentPublicationTools(ctx context.Context, tx bun.Tx, operationID uuid
 	if affected != 1 {
 		return ErrPublicationAdmissionConflict
 	}
-	return nil
+	return validateSourceAnalysisOwnership(ctx, tx, operationID)
 }
 
 // PublicationToolsForDelivery returns only the tool pair frozen in this exact

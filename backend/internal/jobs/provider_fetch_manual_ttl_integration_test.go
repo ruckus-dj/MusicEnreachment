@@ -101,7 +101,7 @@ func TestManualReleaseAcquisitionAndTTLDoNotReuseOrdinaryWork(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) SELECT provider_id,id,?,'manual' FROM provider_release WHERE provider_key=? AND provider_id=?`, []any{localID, mbid, *initial.ProviderID}},
+		{testpostgres.BindingSQL("release", `SELECT provider_id,id,?,'manual',NULL FROM provider_release WHERE provider_key=? AND provider_id=?`), []any{localID, mbid, *initial.ProviderID}},
 		{`UPDATE provider_source_entity SET content_revision=NULL,last_successful_check_at=NULL WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, []any{*initial.ProviderSourceID, mbid}},
 		{`DELETE FROM provider_source_entity_change WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, []any{*initial.ProviderSourceID, mbid}},
 	} {
@@ -150,13 +150,13 @@ func TestManualReleaseAcquisitionAndTTLDoNotReuseOrdinaryWork(t *testing.T) {
 		t.Fatalf("TTL reuse=%+v err=%v", reused, err)
 	}
 	otherMBID := uuid.NewString()
-	if _, err := db.ExecContext(ctx, `UPDATE provider_release SET provider_key=? WHERE provider_id=? AND provider_key=?`, otherMBID, *initial.ProviderID, mbid); err != nil {
+	if _, err := db.ExecContext(ctx, testpostgres.RekeyProviderSQL("release", `provider_id=? AND provider_key=?`), otherMBID, *initial.ProviderID, mbid); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fetch.StartMusicBrainzReleaseRefresh(ctx, localID, mbid); !errors.Is(err, persistence.ErrMusicBrainzReleaseBindingChanged) {
 		t.Fatalf("stale binding reused active TTL: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE provider_release SET provider_key=? WHERE provider_id=? AND provider_key=?`, mbid, *initial.ProviderID, otherMBID); err != nil {
+	if _, err := db.ExecContext(ctx, testpostgres.RekeyProviderSQL("release", `provider_id=? AND provider_key=?`), mbid, *initial.ProviderID, otherMBID); err != nil {
 		t.Fatal(err)
 	}
 	deliver(pending)
@@ -215,7 +215,7 @@ func TestRematchCandidateWorkerAcquiresExactRelease(t *testing.T) {
 			{`INSERT INTO local_release(id,title) VALUES (?,'Old')`, []any{localID}},
 			{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'Artist','')`, []any{localID, artistID}},
 			{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Old')`, []any{oldReleaseID, scope.ProviderID, oldMBID.String()}},
-			{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{scope.ProviderID, oldReleaseID, localID}},
+			{testpostgres.ManualBindingSQL("release", 1), []any{scope.ProviderID, oldReleaseID, localID}},
 			{`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,'release',?,'not_found',now(),1,1)`, []any{scope.ID, scope.ConfigurationIdentity, oldMBID}},
 		} {
 			if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {

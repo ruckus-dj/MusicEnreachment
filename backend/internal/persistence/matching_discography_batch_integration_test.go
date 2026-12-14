@@ -4,10 +4,10 @@ package persistence
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -176,39 +176,77 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 		request := uuid.New()
 		lookup := "artist-lookup:" + key.ArtistMBID
 		payload := json.RawMessage(`{"id":"` + key.ArtistMBID + `","name":"Artist","sort-name":"Artist"}`)
-		digest := sha256.Sum256(payload)
+		card := ProviderSourceEntity{
+			Kind: "artist", ProviderKey: key.ArtistMBID, Name: "Artist",
+			Authority: 3, Fields: payload, RawSource: payload,
+		}
+		accept := func(ctx context.Context) error {
+			ticket, err := cache.BeginRefresh(ctx, source, lookup, "current")
+			if err != nil {
+				return err
+			}
+			return cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{
+				Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload,
+				Graph: ProviderGraph{Entities: []ProviderSourceEntity{card}},
+			})
+		}
+		if err := accept(ctx); err != nil {
+			t.Fatalf("accept the initial artist card: %v", err)
+		}
 		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,
 			provider_source_id,provider_configuration_identity,provider_cache_key)
 			VALUES (?,'provider_artist_lookup','running','fetching','{}',1,82,1,?,'current',?)`, request, source, lookup)
 		exec(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`, parent, request, lookup)
-		exec(`INSERT INTO provider_response_cache(provider_source_id,provider_id,cache_key,payload,fetched_at,generation,fetch_order,
-			accepted_generation,accepted_payload_sha256,accepted_configuration_identity)
-			VALUES (?,?,?,?::jsonb,now(),1,1,1,?,'current')`, source, provider, lookup, string(payload), digest[:])
-		exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,authority,
-			fetch_order,content_revision,last_successful_check_at,raw_source)
-			VALUES (?,?,'artist',?,1,1,1,now(),?::jsonb)`, source, provider, key.ArtistMBID, string(payload))
 		cached := &ProviderCachedResponse{ProviderSourceID: source, ProviderID: provider, CacheKey: lookup, Payload: payload}
 		delivery := ProviderDeliveryFence{OperationID: request, Attempt: 1, RiverJobID: 82, ExecutionEpoch: 1}
+		readCard := func() (int64, string) {
+			t.Helper()
+			var acceptedGeneration int64
+			var name string
+			if err := db.NewRaw(`SELECT cache.accepted_generation,card.name
+				FROM provider_response_cache cache JOIN provider_source_entity card USING(provider_source_id)
+				WHERE cache.provider_source_id=? AND cache.cache_key=? AND card.entity_kind='artist' AND card.provider_key=?`,
+				source, lookup, key.ArtistMBID).Scan(ctx, &acceptedGeneration, &name); err != nil {
+				t.Fatal(err)
+			}
+			return acceptedGeneration, name
+		}
+		generation, _ := readCard()
 		for _, change := range []string{"accepted generation", "projection"} {
 			hook := &discographyCASRaceHook{target: "UPDATE OPERATION SET UPDATED_AT"}
 			hook.change = func(ctx context.Context) error {
 				if change == "projection" {
-					_, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET content_revision=content_revision+1
-						WHERE provider_source_id=? AND provider_key=?`, source, key.ArtistMBID)
-					return err
+					// Exercise the source-card writer independently of cache acceptance.
+					return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						ticket := ProviderRefreshTicket{ProviderSourceID: source, ProviderID: provider, CacheKey: lookup, ConfigurationIdentity: "current"}
+						if err := tx.NewRaw(`SELECT nextval('provider_fetch_order_seq')`).Scan(ctx, &ticket.FetchOrder); err != nil {
+							return err
+						}
+						replacement := card
+						replacement.Name = "Projected Artist"
+						graph := ProviderGraph{Entities: []ProviderSourceEntity{replacement}}
+						evidence, err := observeProviderCards(ctx, tx, source, graph)
+						if err != nil {
+							return err
+						}
+						if _, err := applyProviderSourceGraph(ctx, tx, ticket, graph, &evidence); err != nil {
+							return err
+						}
+						return evidence.advanceChanges(ctx, tx)
+					})
 				}
-				ticket, err := cache.BeginRefresh(ctx, source, lookup, "current")
-				if err != nil {
-					return err
-				}
-				_, err = db.ExecContext(ctx, `UPDATE provider_response_cache SET accepted_generation=?
-					WHERE provider_source_id=? AND cache_key=?`, ticket.Generation, source, lookup)
-				return err
+				return accept(ctx)
 			}
 			captured, err := NewProviderCacheRepository(db.WithQueryHook(hook)).CaptureMatchingArtistResponseReuse(ctx, delivery, cached)
-			if !hook.fired || hook.err != nil || captured || !errors.Is(err, errMusicBrainzMergeStale) {
-				t.Fatalf("%s: fired=%t writer=%v captured=%t err=%v", change, hook.fired, hook.err, captured, err)
+			if !hook.fired || hook.err != nil || hook.lockingRead != "" || captured || !errors.Is(err, errMusicBrainzMergeStale) {
+				t.Fatalf("%s: fired=%t writer=%v locking read=%s captured=%t err=%v", change, hook.fired, hook.err, hook.lockingRead, captured, err)
 			}
+			next, name := readCard()
+			if change == "accepted generation" && (next <= generation || name != "Artist") ||
+				change == "projection" && (next != generation || name != "Projected Artist") {
+				t.Fatalf("%s changed the wrong evidence: previous generation=%d generation=%d artist=%q", change, generation, next, name)
+			}
+			generation = next
 		}
 		for _, commit := range []bool{true, false} {
 			hook := &discographyCASRaceHook{target: "UPDATE OPERATION SET UPDATED_AT"}

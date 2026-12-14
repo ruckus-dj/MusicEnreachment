@@ -63,8 +63,7 @@ func TestMatchingSharedBindingReconciliationPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			exec(`INSERT INTO local_track(id,title) VALUES (?,'Other track'),(?,'Unrelated track')`, otherTrack, unrelatedTrack)
-			exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-				VALUES (?,?,?,'manual')`, fixture.provider, otherEdition, otherRelease)
+			exec(testpostgres.ManualBindingSQL("release", 1), fixture.provider, otherEdition, otherRelease)
 			exec(`INSERT INTO provider_source_release_artist_credit
 				(provider_source_id,provider_id,release_id,position,artist_id,authority,fetch_order)
 				SELECT provider_source_id,provider_id,?,position,artist_id,authority,fetch_order
@@ -76,9 +75,14 @@ func TestMatchingSharedBindingReconciliationPostgreSQL(t *testing.T) {
 				providerTrack := uuid.New()
 				exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
 					VALUES (?,?,?,?,0,0,'1')`, providerTrack, fixture.provider, otherEdition, providerRecording)
-				exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-					VALUES (?,?,?,'manual')`, fixture.provider, providerTrack, otherTrack)
-				exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,0)`,
+				exec(testpostgres.ManualBindingSQL("track", 1), fixture.provider, providerTrack, otherTrack)
+				exec(`WITH fixture_position AS (
+					INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,0) RETURNING release_id, medium
+				), fixture_medium AS (
+					INSERT INTO release_medium(release_id,medium)
+					SELECT DISTINCT release_id, medium FROM fixture_position
+					ON CONFLICT (release_id,medium) DO NOTHING
+				) SELECT 1 FROM fixture_position`,
 					otherPosition, otherRelease, otherTrack, recordingPosition, recordingRelease, otherTrack)
 			} else {
 				// Confirmation promotes the retained automatic binding.
@@ -87,30 +91,47 @@ func TestMatchingSharedBindingReconciliationPostgreSQL(t *testing.T) {
 					if _, err := tx.ExecContext(ctx, `INSERT INTO local_recording(id,title) VALUES (?,'Shared recording')`, sharedRecording); err != nil {
 						return err
 					}
-					_, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0),(?,?,?,?,0)`,
+					_, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+						INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0),(?,?,?,?,0) RETURNING release_id, medium
+					), fixture_medium AS (
+						INSERT INTO release_medium(release_id,medium)
+						SELECT DISTINCT release_id, medium FROM fixture_position
+						ON CONFLICT (release_id,medium) DO NOTHING
+					) SELECT 1 FROM fixture_position`,
 						otherPosition, otherRelease, otherTrack, sharedRecording, recordingPosition, recordingRelease, otherTrack, sharedRecording)
 					return err
 				}); err != nil {
 					t.Fatal(err)
 				}
-				exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version)
-					VALUES (?,?,?,'automatic','test')`, fixture.provider, providerRecording, sharedRecording)
+				exec(testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic','test')`), fixture.provider, providerRecording, sharedRecording)
 			}
-			exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,1)`,
+			exec(`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,1) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`,
 				unrelatedPosition, unrelatedRelease, unrelatedTrack, artistPosition, otherRelease, unrelatedTrack)
 			// A mapped provider track from the selected edition can live on
 			// another local release without being one of the assigned tracks.
 			releasePosition, releaseTrack := uuid.New(), uuid.New()
 			unassignedProviderTrack, unassignedRecording := uuid.New(), uuid.New()
 			exec(`INSERT INTO local_track(id,title) VALUES (?,'Unassigned track')`, releaseTrack)
-			exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,1)`,
+			exec(`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,1) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`,
 				releasePosition, unrelatedRelease, releaseTrack)
 			exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Unassigned recording')`,
 				unassignedRecording, fixture.provider, uuid.New())
 			exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
 				VALUES (?,?,?,?,0,9,'10')`, unassignedProviderTrack, fixture.provider, fixture.releaseID, unassignedRecording)
-			exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-				VALUES (?,?,?,'manual')`, fixture.provider, unassignedProviderTrack, releaseTrack)
+			exec(testpostgres.ManualBindingSQL("track", 1), fixture.provider, unassignedProviderTrack, releaseTrack)
+			testpostgres.SeedCatalogRevisions(t, db)
 
 			evaluation := fixture.evaluation([]persistence.IncomingMatchCandidate{
 				fixture.candidate(fixture.memberA, .95), fixture.candidate(fixture.memberB, .95),

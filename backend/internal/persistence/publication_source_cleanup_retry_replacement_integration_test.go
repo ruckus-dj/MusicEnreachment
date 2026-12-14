@@ -68,6 +68,12 @@ func retryReplacementOwnerReturnedScenario(t *testing.T, db *bun.DB, scope strin
 		t.Fatalf("wrong-owner replacement mutated retained evidence: %s", got)
 	}
 
+	var resolutionEvidence string
+	if err := db.NewRaw(`SELECT (to_jsonb(r)-'no_mutation_at')::text
+		FROM source_cleanup_explicit_retry_resolution r WHERE recovery_operation_id=? AND item_id=?`, oldRecoveryID, f.itemIDs[2]).
+		Scan(f.ctx, &resolutionEvidence); err != nil {
+		t.Fatal(err)
+	}
 	inserter := new(publicationSourceCleanupTestInserter)
 	replaced, err := f.repository.ReplacePublicationSourceCleanupExplicitRetry(f.ctx, f.originalID, oldRecoveryID, inserter)
 	if err != nil || replaced.OperationID == uuid.Nil || len(replaced.Blockers) != 0 {
@@ -94,6 +100,16 @@ func retryReplacementOwnerReturnedScenario(t *testing.T, db *bun.DB, scope strin
 	}
 	if grant.FrontierRevision == nil || *grant.FrontierRevision != frontier.Revision || frontier.ReturnedRecoveryOperationID != oldRecoveryID {
 		t.Fatalf("successor grant/frontier not pinned to returned owner: grant=%+v frontier=%+v", grant, frontier)
+	}
+	var proof publicationSourceCleanupFrontierProof
+	if err := decodeStrictJSON(frontier.Proof, &proof); err != nil || proof.Version != 1 ||
+		proof.ReturnedRecoveryOperationID != oldRecoveryID || proof.ReturnedApplicationAttempt != oldGuard.ApplicationAttempt ||
+		proof.ReturnedRiverJobID != oldGuard.RiverJobID || proof.ReturnedRiverAttempt != oldGuard.RiverAttempt ||
+		proof.ReturnedClaimUUID != oldGuard.ClaimUUID || proof.ReturnedBootUUID != oldGuard.BootUUID ||
+		proof.ReturnedDeliveryToken != oldGuard.DeliveryToken || !sameJSONValue(proof.Original, grant.Binding) ||
+		proof.IncomingItems == nil || len(proof.IncomingItems) != 0 || len(proof.FoldedItems) != len(f.itemIDs) ||
+		len(proof.LatestResolutions) != 1 || !sameJSONValue(proof.LatestResolutions[0], json.RawMessage(resolutionEvidence)) {
+		t.Fatalf("replacement proof does not retain the exact returned evidence: %s, %v", frontier.Proof, err)
 	}
 	var oldGrant, oldClaim, oldOperation, oldResolution int
 	for _, q := range []struct {
@@ -214,7 +230,6 @@ func retryReplacementTwoFrontiersScenario(t *testing.T, db *bun.DB, scope string
 	if err != nil || firstResult.OperationID == uuid.Nil || len(firstResult.Blockers) != 0 {
 		t.Fatalf("first replacement=%+v,%v", firstResult, err)
 	}
-	assertRetryReplacementStagingEmpty(t, f)
 	firstSuccessor, firstSuccessorGrant := claimReplacementRetryForTest(t, f, firstResult)
 	if outcome, err := f.repository.ResolvePublicationSourceCleanupRetryItem(f.ctx, firstSuccessor, f.itemIDs[2], func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 		return PublicationSourceCleanupNativeMissingLeaf, fs.ErrNotExist
@@ -284,7 +299,6 @@ func retryReplacementTwoFrontiersScenario(t *testing.T, db *bun.DB, scope string
 	if firstSuccessorGrant.FrontierRevision == nil || secondGrant.FrontierRevision == nil || *firstSuccessorGrant.FrontierRevision == *secondGrant.FrontierRevision || *secondGrant.FrontierRevision != frontier.Revision {
 		t.Fatalf("replacement revisions did not advance and pin current frontier: first=%+v second=%+v frontier=%+v", firstSuccessorGrant, secondGrant, frontier)
 	}
-	assertRetryReplacementStagingEmpty(t, f)
 
 	// All three incoming resolution kinds are acknowledgements now: nil callback
 	// proves that no filesystem work is re-run, including the interrupted item.
@@ -302,14 +316,12 @@ func retryReplacementTwoFrontiersScenario(t *testing.T, db *bun.DB, scope string
 		{"cleanup items", `SELECT count(*) FROM source_cleanup_item WHERE operation_id=?`},
 		{"cleanup owners", `SELECT count(*) FROM source_cleanup_owner WHERE operation_id=?`},
 		{"frontier items", `SELECT count(*) FROM source_cleanup_recovery_item WHERE original_operation_id=?`},
-		{"transfer proofs", `SELECT count(*) FROM source_cleanup_frontier_transfer_proof WHERE original_operation_id=?`},
 	} {
 		var count int
 		if err := f.fixture.db.NewRaw(check.query, f.originalID).Scan(f.ctx, &count); err != nil || count != 0 {
 			t.Fatalf("post-settlement %s=%d,%v", check.name, count, err)
 		}
 	}
-	assertRetryReplacementStagingEmpty(t, f)
 }
 
 func retryReplacementSameRevisionScenario(t *testing.T, db *bun.DB, scope string) {
@@ -318,7 +330,6 @@ func retryReplacementSameRevisionScenario(t *testing.T, db *bun.DB, scope string
 	if err != nil || firstResult.OperationID == uuid.Nil || len(firstResult.Blockers) != 0 {
 		t.Fatalf("first replacement=%+v,%v", firstResult, err)
 	}
-	assertRetryReplacementStagingEmpty(t, f)
 	currentGuard, currentGrant := claimReplacementRetryForTest(t, f, firstResult)
 	if failed, err := f.repository.FailPublicationSourceCleanupExplicitRetryDelivery(f.ctx, currentGuard, "replacement owner returned for review"); err != nil || !failed {
 		t.Fatalf("return current failed owner=%t,%v", failed, err)
@@ -327,26 +338,40 @@ func retryReplacementSameRevisionScenario(t *testing.T, db *bun.DB, scope string
 		t.Fatalf("replacement grant has no pinned frontier revision: %+v", currentGrant)
 	}
 	before := snapshotRejectedFrontierRewrite(t, f, currentGuard.OperationID)
-	var stagedProof string
+	var recomputedProof json.RawMessage
 	err = f.fixture.db.RunInTx(f.ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		// The database function creates the canonical proof for this exact valid
-		// failed owner and stages it in this transaction. This is not a malformed
-		// proof being rejected through an unrelated validation path.
-		if err := tx.NewRaw(`SELECT public.source_cleanup_frontier_transfer_proof(?,?)::text`, f.originalID, currentGuard.OperationID).Scan(ctx, &stagedProof); err != nil {
+		var claim PublicationExecutionClaim
+		if err := tx.NewSelect().Model(&claim).Where("operation_id=?", currentGuard.OperationID).Scan(ctx); err != nil {
 			return err
 		}
-		_, err := tx.NewRaw(`UPDATE source_cleanup_recovery_state SET proof=?::jsonb,
-			returned_recovery_operation_id=?, returned_application_attempt=?, returned_river_job_id=?, returned_river_attempt=?,
-			returned_claim_uuid=?, returned_boot_uuid=?, returned_delivery_token=? WHERE original_operation_id=?`,
-			stagedProof, currentGuard.OperationID, currentGuard.ApplicationAttempt, currentGuard.RiverJobID, currentGuard.RiverAttempt,
-			currentGuard.ClaimUUID, currentGuard.BootUUID, currentGuard.DeliveryToken, f.originalID).Exec(ctx)
-		return err
+		var items []SourceCleanupItem
+		if err := tx.NewSelect().Model(&items).Where("operation_id=?", f.originalID).Order("id ASC").Scan(ctx); err != nil {
+			return err
+		}
+		grant := currentGrant
+		if err := tx.NewSelect().Model(&grant).WherePK().Scan(ctx); err != nil {
+			return err
+		}
+		transfer, err := readPublicationSourceCleanupFrontierTransfer(ctx, tx, grant, claim, items)
+		if err != nil {
+			return err
+		}
+		if transfer.blocker != "" {
+			t.Fatalf("recompute transfer proof: %s", transfer.blocker)
+		}
+		recomputedProof = transfer.proof
+		return writePublicationSourceCleanupFrontier(ctx, tx, &SourceCleanupRecoveryState{
+			OriginalOperationID: f.originalID, Revision: *grant.FrontierRevision, Proof: recomputedProof,
+			ReturnedRecoveryOperationID: currentGuard.OperationID, ReturnedApplicationAttempt: currentGuard.ApplicationAttempt,
+			ReturnedRiverJobID: currentGuard.RiverJobID, ReturnedRiverAttempt: currentGuard.RiverAttempt,
+			ReturnedClaimUUID: currentGuard.ClaimUUID, ReturnedBootUUID: currentGuard.BootUUID, ReturnedDeliveryToken: currentGuard.DeliveryToken,
+		}, grant.FrontierRevision, transfer.previousProof)
 	})
 	if err == nil || !strings.Contains(err.Error(), "fresh revision and retired outgoing grant") {
 		t.Fatalf("same-revision canonical frontier rewrite error=%v; want fresh-revision/retired-grant rejection", err)
 	}
-	if stagedProof == "" || !json.Valid([]byte(stagedProof)) {
-		t.Fatalf("canonical transfer proof was not produced: %q", stagedProof)
+	if !json.Valid(recomputedProof) {
+		t.Fatalf("canonical transfer proof was not produced: %q", recomputedProof)
 	}
 	after := snapshotRejectedFrontierRewrite(t, f, currentGuard.OperationID)
 	for key, value := range before {
@@ -354,7 +379,57 @@ func retryReplacementSameRevisionScenario(t *testing.T, db *bun.DB, scope string
 			t.Errorf("rejected same-revision rewrite changed %s:\nbefore %s\nafter  %s", key, value, after[key])
 		}
 	}
-	assertRetryReplacementStagingEmpty(t, f)
+}
+
+func retryReplacementWrongResolutionClaimScenario(t *testing.T, db *bun.DB, scope string) {
+	f := returnFailedRetryForReplacementWithDatabase(t, db, scope)
+	// The row is well-shaped, but the outgoing grant never authorized this
+	// resolution claim. Replacement cannot fold or retire any of its evidence.
+	if _, err := db.NewRaw(`INSERT INTO source_cleanup_explicit_retry_resolution
+		(retry_id,item_id,recovery_operation_id,application_attempt,river_job_id,claim_uuid,started_at)
+		SELECT id,?,recovery_operation_id,consumed_application_attempt,consumed_river_job_id,?,clock_timestamp()
+		FROM source_cleanup_explicit_retry WHERE recovery_operation_id=?`,
+		f.itemIDs[1], uuid.New(), f.newGuard.OperationID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotRejectedFrontierRewrite(t, f, f.newGuard.OperationID)
+	result, err := f.repository.ReplacePublicationSourceCleanupExplicitRetry(f.ctx, f.originalID, f.newGuard.OperationID, new(publicationSourceCleanupTestInserter))
+	if err != nil || result.OperationID != uuid.Nil || len(result.Blockers) != 1 || result.Blockers[0] != "resolution does not match returned recovery tuple" {
+		t.Fatalf("replace retry with foreign resolution = %+v, %v", result, err)
+	}
+	for key, after := range snapshotRejectedFrontierRewrite(t, f, f.newGuard.OperationID) {
+		if after != before[key] {
+			t.Errorf("rejected replacement changed %s", key)
+		}
+	}
+}
+
+func retryReplacementIncompleteFrontierScenario(t *testing.T, db *bun.DB, scope string) {
+	f := returnFailedRetryForReplacementWithDatabase(t, db, scope)
+	replaced, err := f.repository.ReplacePublicationSourceCleanupExplicitRetry(f.ctx, f.originalID, f.newGuard.OperationID, new(publicationSourceCleanupTestInserter))
+	if err != nil || replaced.OperationID == uuid.Nil {
+		t.Fatalf("replace returned retry: %+v, %v", replaced, err)
+	}
+	guard, _ := claimReplacementRetryForTest(t, f, replaced)
+	// Bypass the application to simulate incomplete stored proof. The worker
+	// must refuse it before reaching the filesystem or recording a journal.
+	if _, err := db.NewRaw(`DELETE FROM source_cleanup_recovery_item WHERE original_operation_id=? AND item_id=?`, f.originalID, f.itemIDs[0]).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotRejectedFrontierRewrite(t, f, guard.OperationID)
+	got, err := f.repository.ResolvePublicationSourceCleanupRetryItem(f.ctx, guard, f.itemIDs[2],
+		func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+			t.Error("incomplete frontier reached native removal")
+			return PublicationSourceCleanupNativeUnresolved, nil
+		})
+	if err != nil || got != PublicationSourceCleanupRetryResolutionBlocked {
+		t.Fatalf("resolve under incomplete frontier: %q, %v", got, err)
+	}
+	for key, after := range snapshotRejectedFrontierRewrite(t, f, guard.OperationID) {
+		if after != before[key] {
+			t.Errorf("rejected resolution changed %s", key)
+		}
+	}
 }
 
 func snapshotRejectedFrontierRewrite(t *testing.T, f retryResolutionFixture, recoveryID uuid.UUID) map[string]string {
@@ -368,13 +443,12 @@ func snapshotRejectedFrontierRewrite(t *testing.T, f retryResolutionFixture, rec
 		"original_claim": {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY application_attempt)::text,'[]') FROM publication_execution_claim x WHERE operation_id=?`, []any{f.originalID}},
 		"recovery_claim": {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY application_attempt)::text,'[]') FROM publication_execution_claim x WHERE operation_id=?`, []any{recoveryID}},
 		"grants":         {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY recovery_operation_id)::text,'[]') FROM source_cleanup_explicit_retry x WHERE original_operation_id=?`, []any{f.originalID}},
-		"frontier":       {`SELECT COALESCE(to_jsonb(x)::text,'null') FROM source_cleanup_recovery_state x WHERE original_operation_id=?`, []any{f.originalID}},
+		"frontier":       {`SELECT COALESCE((SELECT to_jsonb(x)::text FROM source_cleanup_recovery_state x WHERE original_operation_id=?),'null')`, []any{f.originalID}},
 		"frontier_items": {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY item_id)::text,'[]') FROM source_cleanup_recovery_item x WHERE original_operation_id=?`, []any{f.originalID}},
 		"retry_items":    {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY retry_id,item_id)::text,'[]') FROM source_cleanup_explicit_retry_item x WHERE original_operation_id=?`, []any{f.originalID}},
 		"resolutions":    {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY recovery_operation_id,item_id)::text,'[]') FROM source_cleanup_explicit_retry_resolution x WHERE retry_id IN (SELECT id FROM source_cleanup_explicit_retry WHERE original_operation_id=?)`, []any{f.originalID}},
 		"cleanup_items":  {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY id)::text,'[]') FROM source_cleanup_item x WHERE operation_id=?`, []any{f.originalID}},
 		"cleanup_owners": {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY item_id)::text,'[]') FROM source_cleanup_owner x WHERE operation_id=?`, []any{f.originalID}},
-		"staging":        {`SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY transaction_id)::text,'[]') FROM source_cleanup_frontier_transfer_proof x WHERE original_operation_id=?`, []any{f.originalID}},
 	}
 	snapshot := make(map[string]string, len(queries))
 	for name, spec := range queries {
@@ -419,14 +493,6 @@ func assertIncomingRetryFrontierKinds(t *testing.T, f retryResolutionFixture, re
 		if err := f.fixture.db.NewRaw(`SELECT i.kind FROM source_cleanup_recovery_item i JOIN source_cleanup_recovery_state s ON s.original_operation_id=i.original_operation_id JOIN source_cleanup_explicit_retry g ON g.original_operation_id=s.original_operation_id AND g.frontier_revision=s.revision WHERE g.recovery_operation_id=? AND i.item_id=?`, recoveryID, itemID).Scan(f.ctx, &got); err != nil || got != expected {
 			t.Fatalf("incoming frontier recovery=%s item=%s kind=%q err=%v; want %q", recoveryID, itemID, got, err, expected)
 		}
-	}
-}
-
-func assertRetryReplacementStagingEmpty(t *testing.T, f retryResolutionFixture) {
-	t.Helper()
-	var proofs int
-	if err := f.fixture.db.NewRaw(`SELECT count(*) FROM source_cleanup_frontier_transfer_proof WHERE original_operation_id=?`, f.originalID).Scan(f.ctx, &proofs); err != nil || proofs != 0 {
-		t.Fatalf("frontier transfer staging rows=%d,%v; want empty", proofs, err)
 	}
 }
 

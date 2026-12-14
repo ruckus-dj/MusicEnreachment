@@ -153,7 +153,7 @@ func (repository *SourceInventoryRepository) StoreSourceAnalysisWork(ctx context
 			return fmt.Errorf("store source analysis work: %w", ErrSourceAnalysisStale)
 		}
 		work.Mtime = fileversion.NormalizeMTime(work.Mtime)
-		if _, err := tx.NewInsert().Model(work).Exec(ctx); err != nil {
+		if err := insertAttachedSourceAnalysisWork(ctx, tx, work); err != nil {
 			return fmt.Errorf("store source analysis work: insert work: %w", err)
 		}
 		for _, input := range steps {
@@ -161,6 +161,9 @@ func (repository *SourceInventoryRepository) StoreSourceAnalysisWork(ctx context
 			if _, err := tx.NewInsert().Model(step).Exec(ctx); err != nil {
 				return fmt.Errorf("store source analysis work: insert %s step: %w", input.Step, err)
 			}
+		}
+		if len(steps) != 0 {
+			return artistSearchWorkChanged(ctx, tx, work.ID)
 		}
 		return nil
 	})
@@ -222,7 +225,7 @@ func (repository *SourceInventoryRepository) ClaimSourceAnalysisStep(ctx context
 			return fmt.Errorf("claim source analysis step: operation does not hold the work item")
 		}
 		attempt = locked.Step.StepAttempt + 1
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='running', step_attempt=?, safe_error=NULL, skip_reason=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='running', step_attempt=?, safe_error=NULL, skip_reason=NULL,
 			execution_operation_id=?, execution_operation_attempt=?, execution_job_id=?, updated_at=now()
 			WHERE work_id=? AND step=?`, attempt, claim.OperationID, claim.OperationAttempt, claim.JobID, claim.WorkID, claim.Step).Exec(ctx); err != nil {
 			return fmt.Errorf("claim source analysis step: persist claim: %w", err)
@@ -299,10 +302,10 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, canonical.ID).Scan(ctx, canonical); err != nil {
 			return fmt.Errorf("apply source sha256: read promoted canonical digest: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, canonical.ID, locked.Location.ID).Exec(ctx); err != nil {
+		if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, canonical.ID, locked.Location.ID); err != nil {
 			return fmt.Errorf("apply source sha256: link canonical identity: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='succeeded', success_sha_variant_id=?, success_reuse_origin='executed', safe_error=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded', success_sha_variant_id=?, success_reuse_origin='executed', safe_error=NULL,
 			execution_operation_id=NULL, execution_operation_attempt=NULL, execution_job_id=NULL, last_operation_id=?, updated_at=now()
 			WHERE work_id=? AND step='sha256' AND step_attempt=?`, canonical.ID, apply.OperationID, locked.Work.ID, apply.StepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source sha256: persist step: %w", err)
@@ -374,7 +377,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 				return fmt.Errorf("apply source probe: lock canonical identity: %w", err)
 			}
 			if canonical.FFProbeVersion == nil {
-				if _, err := tx.NewRaw(`UPDATE media_variant SET ffprobe_version=?, ffprobe_json=?::jsonb, analysis_policy_version=?, observed_tags=?::jsonb,
+				if _, err := artistSearchWrite(tx, artistSearchVariantMutation, `UPDATE media_variant SET ffprobe_version=?, ffprobe_json=?::jsonb, analysis_policy_version=?, observed_tags=?::jsonb,
 					inspected_at=?, applied_operation_id=?, audio_stream_count=? WHERE id=? AND ffprobe_version IS NULL`, apply.FFProbeVersion, apply.FFProbeJSON, apply.AnalysisPolicy, apply.ObservedTags, apply.InspectedAt, apply.OperationID, apply.AudioStreamCount, canonical.ID).Exec(ctx); err != nil {
 					return fmt.Errorf("apply source probe: fill canonical probe: %w", err)
 				}
@@ -395,14 +398,14 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 			}
 		}
 		if canonicalID == nil {
-			if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, result.ID, locked.Location.ID).Exec(ctx); err != nil {
+			if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, result.ID, locked.Location.ID); err != nil {
 				return fmt.Errorf("apply source probe: link probe result: %w", err)
 			}
 		}
 		if err := updateSourceLocationProbeStatus(ctx, tx, locked.Location.ID, apply.AudioStreamCount); err != nil {
 			return fmt.Errorf("apply source probe: persist location probe status: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='succeeded', success_probe_variant_id=?, success_reuse_origin='executed', safe_error=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded', success_probe_variant_id=?, success_reuse_origin='executed', safe_error=NULL,
 			execution_operation_id=NULL, execution_operation_attempt=NULL, execution_job_id=NULL, last_operation_id=?, updated_at=now()
 			WHERE work_id=? AND step='probe' AND step_attempt=?`, result.ID, apply.OperationID, locked.Work.ID, apply.StepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source probe: persist step: %w", err)
@@ -492,7 +495,7 @@ func (repository *SourceInventoryRepository) ApplySourceFingerprint(ctx context.
 			selected = &apply.Result
 		}
 		origin := "executed"
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='succeeded', success_fingerprint_result_id=?, success_reuse_origin=?, safe_error=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded', success_fingerprint_result_id=?, success_reuse_origin=?, safe_error=NULL,
 			execution_operation_id=NULL, execution_operation_attempt=NULL, execution_job_id=NULL, last_operation_id=?, updated_at=now()
 			WHERE work_id=? AND step='fingerprint' AND step_attempt=?`, selected.ID, origin, apply.OperationID, locked.Work.ID, apply.StepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source fingerprint: persist step: %w", err)
@@ -600,7 +603,7 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 			}
 			selected = result
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='succeeded',success_metadata_result_id=?,success_reuse_origin='executed',safe_error=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded',success_metadata_result_id=?,success_reuse_origin='executed',safe_error=NULL,
 			execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=?,updated_at=now()
 			WHERE work_id=? AND step='metadata' AND step_attempt=?`, selected.ID, apply.OperationID, locked.Work.ID, apply.StepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source metadata: persist step: %w", err)
@@ -709,7 +712,7 @@ func (repository *SourceInventoryRepository) ReuseSourceFingerprint(ctx context.
 		if locked.Operation.State != "running" {
 			return fmt.Errorf("reuse source fingerprint: %w", ErrSourceAnalysisStale)
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='succeeded', success_fingerprint_result_id=?, success_reuse_origin='sha256', safe_error=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded', success_fingerprint_result_id=?, success_reuse_origin='sha256', safe_error=NULL,
 				execution_operation_id=NULL, execution_operation_attempt=NULL, execution_job_id=NULL, last_operation_id=?, updated_at=now()
 				WHERE work_id=? AND step='fingerprint' AND step_attempt=?`, selected.ID, claim.OperationID, claim.WorkID, capturedStepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("reuse source fingerprint: select cached result: %w", err)
@@ -771,7 +774,7 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 		if locked.Operation.State != "running" {
 			return fmt.Errorf("reuse source probe: %w", ErrSourceAnalysisStale)
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='succeeded',success_probe_variant_id=?,success_reuse_origin='sha256',safe_error=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded',success_probe_variant_id=?,success_reuse_origin='sha256',safe_error=NULL,
 			execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=?,updated_at=now()
 			WHERE work_id=? AND step='probe' AND step_attempt=?`, resultID, claim.OperationID, claim.WorkID, capturedStepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("reuse source probe: select cached result: %w", err)
@@ -794,7 +797,7 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 }
 
 func deleteUnreferencedSourceFingerprintResult(ctx context.Context, tx bun.IDB, resultID uuid.UUID) error {
-	if _, err := tx.NewRaw(`DELETE FROM media_fingerprint_result AS result WHERE result.id=?
+	if _, err := artistSearchWrite(tx, artistSearchFingerprintMutation, `DELETE FROM media_fingerprint_result AS result WHERE result.id=?
 		AND result.source_sha256 IS NULL
 		AND NOT EXISTS (SELECT 1 FROM source_analysis_step AS step WHERE step.success_fingerprint_result_id=result.id)
 		AND NOT EXISTS (SELECT 1 FROM operation_source_work_hold AS hold
@@ -823,14 +826,14 @@ func (repository *SourceInventoryRepository) FailSourceAnalysisStep(ctx context.
 		if err := checkSourceStepApplyFence(locked, failure.StepAttempt); err != nil || locked.Operation.State != "running" {
 			return fmt.Errorf("fail source analysis step: %w", ErrSourceAnalysisStale)
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='failed', safe_error=?, skip_reason=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='failed', safe_error=?, skip_reason=NULL,
 			execution_operation_id=NULL, execution_operation_attempt=NULL, execution_job_id=NULL,
 			last_operation_id=?, updated_at=now() WHERE work_id=? AND step=?`, failure.SafeError, failure.OperationID, failure.WorkID, failure.Step).Exec(ctx); err != nil {
 			return fmt.Errorf("fail source analysis step: persist failure: %w", err)
 		}
 		if failure.Step == SourceStepProbe {
-			if _, err := tx.NewRaw(`UPDATE source_location SET probe_status='probe_error',safe_error=?,updated_at=now()
-				WHERE id=? AND probe_status='not_analyzed'`, failure.SafeError, locked.Location.ID).Exec(ctx); err != nil {
+			if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET probe_status='probe_error',safe_error=?,updated_at=now()
+				WHERE id=? AND probe_status='not_analyzed'`, failure.SafeError, locked.Location.ID); err != nil {
 				return fmt.Errorf("fail source analysis step: persist location probe status: %w", err)
 			}
 		}
@@ -917,11 +920,15 @@ func registerSourceProbeCache(ctx context.Context, tx bun.IDB, digest []byte, re
 	}
 	var version string
 	var policy int
-	if err := tx.NewRaw(`SELECT ffprobe_version, analysis_policy_version FROM media_variant WHERE id=? AND ffprobe_version IS NOT NULL`, resultID).Scan(ctx, &version, &policy); err != nil {
-		return err
+	if err := tx.NewRaw(`SELECT result.ffprobe_version, result.analysis_policy_version
+		FROM media_variant result
+		JOIN media_variant canonical ON canonical.source_sha256=? AND canonical.size_bytes=result.size_bytes
+		WHERE result.id=? AND result.ffprobe_version IS NOT NULL`, digest, resultID).Scan(ctx, &version, &policy); err != nil {
+		return fmt.Errorf("probe cache association does not match digest size, version and policy: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO media_probe_cache(source_sha256,ffprobe_version,analysis_policy_version,result_id)
-		VALUES(?,?,?,?) ON CONFLICT(source_sha256,ffprobe_version_sha256,analysis_policy_version) DO NOTHING`, digest, version, policy, resultID).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`INSERT INTO media_probe_cache(source_sha256,ffprobe_version,ffprobe_version_sha256,analysis_policy_version,result_id)
+		VALUES(?,?,sha256(convert_to(?, 'UTF8')),?,?) ON CONFLICT(source_sha256,ffprobe_version_sha256,analysis_policy_version) DO NOTHING`,
+		digest, version, version, policy, resultID).Exec(ctx); err != nil {
 		return err
 	}
 	var registeredVersion string
@@ -941,7 +948,7 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 		return err
 	}
 	if probeStep.SuccessProbeVariantID != nil && canonical.FFProbeVersion == nil {
-		if _, err := tx.NewRaw(`UPDATE media_variant dst SET ffprobe_version=src.ffprobe_version, ffprobe_json=src.ffprobe_json,
+		if _, err := artistSearchWrite(tx, artistSearchVariantMutation, `UPDATE media_variant dst SET ffprobe_version=src.ffprobe_version, ffprobe_json=src.ffprobe_json,
 			analysis_policy_version=src.analysis_policy_version, observed_tags=src.observed_tags, inspected_at=src.inspected_at,
 			applied_operation_id=src.applied_operation_id, audio_stream_count=src.audio_stream_count
 			FROM media_variant src WHERE dst.id=? AND dst.ffprobe_version IS NULL AND src.id=?`, canonical.ID, *probeStep.SuccessProbeVariantID).Exec(ctx); err != nil {
@@ -976,7 +983,7 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 		if current.ID != result.ID {
 			// A digestless result can be shared by other work selections. Move
 			// every reference before attempting to remove the old unknown row.
-			if _, err := tx.NewRaw(`UPDATE source_analysis_step SET success_fingerprint_result_id=? WHERE success_fingerprint_result_id=?`, current.ID, result.ID).Exec(ctx); err != nil {
+			if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET success_fingerprint_result_id=? WHERE success_fingerprint_result_id=?`, current.ID, result.ID).Exec(ctx); err != nil {
 				return err
 			}
 			if err := deleteUnreferencedSourceFingerprintResult(ctx, tx, result.ID); err != nil {
@@ -1017,7 +1024,7 @@ func probeStatus(audioStreamCount int) string {
 }
 
 func updateSourceLocationProbeStatus(ctx context.Context, tx bun.IDB, locationID uuid.UUID, audioStreamCount int) error {
-	_, err := tx.NewRaw(`UPDATE source_location SET probe_status=?,safe_error=NULL,updated_at=now() WHERE id=?`, probeStatus(audioStreamCount), locationID).Exec(ctx)
+	_, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET probe_status=?,safe_error=NULL,updated_at=now() WHERE id=?`, probeStatus(audioStreamCount), locationID)
 	return err
 }
 

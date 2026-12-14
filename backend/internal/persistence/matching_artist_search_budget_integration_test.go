@@ -187,6 +187,10 @@ func TestMandatoryArtistSearchBudgetRetainsCountAndDeadlinePostgreSQL(t *testing
 func prepareMandatoryArtistSearchBudget(t *testing.T) pendingAutomaticArtistDelivery {
 	t.Helper()
 	run := preparePendingAutomaticArtistDelivery(t, func(ctx context.Context, db *bun.DB, fixture *incomingMatchFixture) {
+		// Exercise real admission and delivery without any legacy revision trigger.
+		if _, err := db.ExecContext(ctx, `DROP FUNCTION IF EXISTS invalidate_artist_search() CASCADE`); err != nil {
+			t.Fatal(err)
+		}
 		identity := uuid.NewString()
 		if _, err := db.NewRaw(`UPDATE provider_source SET configuration_identity=? WHERE id=?;
 			UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`,

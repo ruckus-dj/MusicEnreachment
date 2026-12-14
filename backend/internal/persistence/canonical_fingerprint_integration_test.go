@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,6 +55,15 @@ func TestCanonicalFingerprintWinnerKeepsStableIDAndUnknownRerunCleansUp(t *testi
 	selected = apply(loserID, "B")
 	if selected.ID != canonicalID || selected.WinningResultID != winnerID || selected.Fingerprint != "C" {
 		t.Fatalf("later lower-UUID candidate replaced winner: %+v", selected)
+	}
+	otherDigest := make([]byte, 32)
+	otherDigest[0] = 2
+	insertFingerprintDigestVariant(t, ctx, db, otherDigest)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		_, err := upsertCanonicalFingerprintResult(ctx, tx, otherDigest, *selected)
+		return err
+	}); err == nil || !strings.Contains(err.Error(), "candidate belongs to a different SHA identity") {
+		t.Fatalf("reassign fingerprint to another digest: %v, want immutable identity rejection", err)
 	}
 
 	oldID, newID := uuid.New(), uuid.New()
@@ -110,9 +120,6 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 			otherGroupID := uuid.New()
 			scanID := uuid.New()
 			if existingCanonical {
-				if _, err := db.ExecContext(ctx, `UPDATE source_analysis_work SET current_location_id=location_id WHERE id=?`, workID); err != nil {
-					t.Fatalf("attach current source work: %v", err)
-				}
 				if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot)
 					VALUES(?,'scan_source','running','scanning','{}')`, scanID); err != nil {
 					t.Fatalf("save scan operation: %v", err)
@@ -235,7 +242,7 @@ func insertFingerprintPromotionWork(t *testing.T, ctx context.Context, db *bun.D
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status) VALUES(?,?,?,1,?,1,'audio')`, locationID, rootID, suffix+".flac", time.Now().UTC()); err != nil {
 		t.Fatalf("insert fingerprint promotion location: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id) VALUES(?,?,?,?,?,?,1,?,true,?)`, workID, locationID, rootID, rootPath, "/inventory", suffix+".flac", time.Now().UTC(), uuid.New()); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id) VALUES(?,?,?,?,?,?,1,?,true,?,?)`, workID, locationID, rootID, rootPath, "/inventory", suffix+".flac", time.Now().UTC(), uuid.New(), locationID); err != nil {
 		t.Fatalf("insert fingerprint promotion work: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,success_fingerprint_result_id,success_reuse_origin) VALUES(?,'fingerprint','succeeded',?,'executed')`, workID, resultID); err != nil {

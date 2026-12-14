@@ -91,8 +91,13 @@ func (repository *SetupManagerRepository) AbandonMatchingRecheckPublications(
 		if err := verify(ctx, scope.outputRoot, scope.predecessors); err != nil {
 			return fmt.Errorf("verify unchanged matching recheck output: %w", err)
 		}
-		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='publishing'`, scope.recheckID); err != nil {
+		removed, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck
+			WHERE id=? AND state='publishing' AND `+publicationRecheckWithoutInstall, scope.recheckID)
+		if err != nil {
 			return fmt.Errorf("close abandoned matching recheck: %w", err)
+		}
+		if removed != 1 {
+			return ErrPublicationAdmissionConflict
 		}
 		for _, member := range scope.pending {
 			if err := retireMatchingRecheckAbandonedAttempt(ctx, tx, member); err != nil {
@@ -406,11 +411,11 @@ func retireMatchingRecheckAbandonedAttempt(ctx context.Context, tx bun.Tx, membe
 		}
 	}
 	for _, query := range []string{
-		`DELETE FROM publication_source_hold WHERE operation_id=?`,
+		releasePublicationHoldSQL,
 		`DELETE FROM operation_tool_read_hold WHERE operation_id=?`,
 		`DELETE FROM publication_execution_claim WHERE operation_id=?`,
-		`DELETE FROM track_publication_attempt WHERE operation_id=?`,
-		`DELETE FROM operation WHERE id=? AND state='failed'`,
+		releasePublicationAttemptSQL,
+		operationWriteSQL(`DELETE FROM operation WHERE id=? AND state='failed'`),
 	} {
 		if _, err := tx.NewRaw(query, member.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("retire abandoned matching recheck attempt: %w", err)

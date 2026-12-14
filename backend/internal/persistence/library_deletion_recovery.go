@@ -62,8 +62,8 @@ func (repository *SetupManagerRepository) RecoverInterruptedLibraryDeletionAtSta
 			}
 		}
 		const safeError = "Library deletion was interrupted. Retry explicitly to verify and continue the confirmed scope."
-		result, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='deletion_recovery_required',
-			safe_error=?,finished_at=now(),updated_at=now() WHERE id=?`, safeError, operation.ID).Exec(ctx)
+		result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed',stage='deletion_recovery_required',
+			safe_error=?,finished_at=now(),updated_at=now() WHERE id=?`), safeError, operation.ID).Exec(ctx)
 		if err != nil {
 			return err
 		}

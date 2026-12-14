@@ -55,15 +55,15 @@ func requestRotatedScanMatching(ctx context.Context, tx bun.Tx, scan *Operation,
 	produced := false
 	for _, candidate := range eligible {
 		var requested int64
-		err := tx.NewRaw(`UPDATE incoming_matching_generation generation
+		err := artistSearchWriteReturning(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation generation
 			SET requested_generation=generation.requested_generation+1,updated_at=now()
 			FROM matching_run_target target
 			WHERE generation.group_id=? AND generation.current_run_id=?
 				AND target.run_id=generation.current_run_id AND target.group_id=generation.group_id
 				AND target.target_generation=generation.high_water
 				AND (generation.requested_generation=generation.reconciled_generation
-					OR generation.requested_generation=target.reconciliation_generation)
-			RETURNING generation.requested_generation`, candidate.GroupID, candidate.RunID).Scan(ctx, &requested)
+					OR generation.requested_generation=target.reconciliation_generation)`,
+			"generation.requested_generation", "requested_generation", candidate.GroupID, candidate.RunID).Scan(ctx, &requested)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}

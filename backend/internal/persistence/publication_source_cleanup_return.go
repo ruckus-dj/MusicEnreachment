@@ -75,11 +75,14 @@ func requeuePublicationSourceCleanupDeliveryTx(ctx context.Context, tx bun.Tx, g
 	if err := requireRowsAffected(result, int64(itemCount-completedCount), "requeue untouched source cleanup items"); err != nil {
 		return err
 	}
-	result, err = tx.NewRaw(`UPDATE operation SET state='queued',stage='queued',started_at=NULL,updated_at=now()
-		WHERE id=? AND kind='cleanup_publication_sources_v1' AND state=? AND attempt=? AND river_job_id=?`,
+	result, err = tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='queued',stage='queued',started_at=NULL,updated_at=now()
+		WHERE id=? AND kind='cleanup_publication_sources_v1' AND state=? AND attempt=? AND river_job_id=?`),
 		guard.OperationID, previousState, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("return publication source cleanup delivery: update operation: %w", err)
 	}
-	return requireRowsAffected(result, 1, "return publication source cleanup operation")
+	if err := requireRowsAffected(result, 1, "return publication source cleanup operation"); err != nil {
+		return err
+	}
+	return validatePublicationOperationOwnership(ctx, tx, guard.OperationID)
 }

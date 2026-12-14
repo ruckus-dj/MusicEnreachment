@@ -26,6 +26,17 @@ func TestPublicationSourceCleanupExplicitRetrySchemaGuardsPostgreSQL(t *testing.
 	if err := fixture.db.NewSelect().Model(&grant).Where("recovery_operation_id = ?", result.OperationID).Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
+	var op Operation
+	if err := fixture.db.NewSelect().Model(&op).Where("id=?", result.OperationID).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	op.ID = uuid.New()
+	if err := repository.CreateOperation(ctx, &op); err == nil || !strings.Contains(err.Error(), "require dedicated admission") {
+		t.Fatalf("generic creation of retry without a grant: %v", err)
+	}
+	if err := repository.CreateOperationAndEnqueue(ctx, &op, new(publicationSourceCleanupTestInserter), publicationSourceCleanupRetryJobArgs{OperationID: op.ID}, nil); err == nil || !strings.Contains(err.Error(), "require dedicated admission") {
+		t.Fatalf("generic enqueue of retry without a grant: %v", err)
+	}
 
 	// PostgreSQL CHECK treats NULL as success unless the expression is TRUE.
 	// Prove the all-NULL baseline first, then reject all six partial-null masks.
@@ -47,9 +58,12 @@ func TestPublicationSourceCleanupExplicitRetrySchemaGuardsPostgreSQL(t *testing.
 		})
 	}
 
-	var binding map[string]any
-	if err := json.Unmarshal(grant.Binding, &binding); err != nil {
-		t.Fatal(err)
+	var fresh publicationSourceCleanupRetryBinding
+	if err := decodeStrictJSON(grant.Binding, &fresh); err != nil || !fresh.valid() {
+		t.Fatalf("admitted binding is invalid: %+v, %v", fresh, err)
+	}
+	if same, err := publicationSourceCleanupRetryBindingMatches(ctx, fixture.db, fresh, grant); err != nil || !same {
+		t.Fatalf("admitted binding does not match: %t, %v", same, err)
 	}
 	cases := []struct {
 		name   string
@@ -58,85 +72,71 @@ func TestPublicationSourceCleanupExplicitRetrySchemaGuardsPostgreSQL(t *testing.
 		{"non-object", nil},
 		{"empty-object", func(b map[string]any) { clear(b) }},
 		{"missing-version", func(b map[string]any) { delete(b, "version") }},
+		{"non-integer-version", func(b map[string]any) { b["version"] = json.Number("1.0") }},
 		{"missing-original-identity", func(b map[string]any) { delete(b, "original_operation_id") }},
 		{"wrong-original-identity", func(b map[string]any) { b["original_operation_id"] = uuid.NewString() }},
 		{"item-object-missing-key", func(b map[string]any) { b["items"].([]any)[0].(map[string]any)["work_id"] = nil }},
 		{"null-item", func(b map[string]any) { b["items"] = []any{nil} }},
 		{"wrong-type", func(b map[string]any) { b["original_application_attempt"] = "1" }},
+		{"missing-nullable-item-key", func(b map[string]any) { delete(b["items"].([]any)[0].(map[string]any), "safe_error") }},
+		{"extra-item-key", func(b map[string]any) { b["items"].([]any)[0].(map[string]any)["unknown"] = true }},
 	}
 	for _, tc := range cases {
-		candidate := make(map[string]any, len(binding))
-		encodedBinding, err := json.Marshal(binding)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(encodedBinding, &candidate); err != nil {
-			t.Fatal(err)
-		}
-		if tc.mutate != nil {
-			tc.mutate(candidate)
-		}
-		encoded, err := json.Marshal(candidate)
-		if tc.name == "non-object" {
-			encoded = []byte("null")
-			err = nil
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		assertRetrySchemaRejects(t, ctx, fixture.db, "source_cleanup_explicit_retry_binding_contract", func(tx bun.Tx) error {
-			if _, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='schema_fixture',safe_error='schema rejection fixture',finished_at=now() WHERE id=?`, grant.RecoveryOperationID).Exec(ctx); err != nil {
-				return err
+		t.Run(tc.name, func(t *testing.T) {
+			// Compare malformed retained evidence at the application boundary.
+			// An otherwise equivalent decode could silently drop missing keys.
+			var encoded []byte
+			if tc.mutate == nil {
+				encoded = []byte("null")
+			} else {
+				var candidate map[string]any
+				if err := json.Unmarshal(grant.Binding, &candidate); err != nil {
+					t.Fatal(err)
+				}
+				tc.mutate(candidate)
+				var err error
+				encoded, err = json.Marshal(candidate)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
-			if _, err := tx.NewRaw("DELETE FROM source_cleanup_explicit_retry_item WHERE retry_id = ?", grant.ID).Exec(ctx); err != nil {
-				return err
+			malformed := grant
+			malformed.Binding = encoded
+			if same, err := publicationSourceCleanupRetryBindingMatches(ctx, fixture.db, fresh, malformed); err != nil || same {
+				t.Fatalf("malformed retained binding matched: %t, %v", same, err)
 			}
-			if _, err := tx.NewRaw("DELETE FROM source_cleanup_explicit_retry WHERE id = ?", grant.ID).Exec(ctx); err != nil {
-				return err
-			}
-			_, err := tx.NewRaw(`INSERT INTO source_cleanup_explicit_retry
-				(id,recovery_operation_id,original_operation_id,original_application_attempt,original_river_job_id,original_claim_uuid,position_id,epoch,publication_generation,binding)
-				VALUES (?,?,?,?,?,?,?,?,?,?::jsonb)`, grant.ID, grant.RecoveryOperationID, grant.OriginalOperationID,
-				grant.OriginalApplicationAttempt, grant.OriginalRiverJobID, grant.OriginalClaimUUID,
-				grant.PositionID, grant.Epoch, grant.PublicationGeneration, string(encoded)).Exec(ctx)
-			return err
 		})
+	}
+	wrongColumns := grant
+	wrongColumns.PublicationGeneration = uuid.New()
+	if same, err := publicationSourceCleanupRetryBindingMatches(ctx, fixture.db, fresh, wrongColumns); err != nil || same {
+		t.Fatalf("binding with inconsistent grant columns matched: %t, %v", same, err)
 	}
 
 	var recoveryJobID int64
 	if err := fixture.db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, grant.RecoveryOperationID).Scan(ctx, &recoveryJobID); err != nil {
 		t.Fatal(err)
 	}
-	var epoch uuid.UUID
-	if err := fixture.db.NewRaw(`SELECT epoch FROM source_cleanup_explicit_retry WHERE id=?`, grant.ID).Scan(ctx, &epoch); err != nil {
+	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, recoveryJobID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	claimID := uuid.New()
-	claim := PublicationExecutionClaim{OperationID: grant.RecoveryOperationID, ApplicationAttempt: 1, RiverJobID: recoveryJobID,
-		RiverAttempt: 1, ClaimUUID: claimID, BootUUID: uuid.New(), DeliveryToken: "test-owned-recovery", Epoch: epoch, State: "executing"}
-	if _, err := fixture.db.NewInsert().Model(&claim).Exec(ctx); err != nil {
-		t.Fatalf("insert valid recovery claim: %v", err)
+	guard := PublicationSourceCleanupDeliveryGuard{OperationID: grant.RecoveryOperationID, ApplicationAttempt: 1,
+		RiverJobID: recoveryJobID, RiverAttempt: 1, ClaimUUID: uuid.New(), BootUUID: uuid.New(),
+		DeliveryToken: "test-owned-recovery", Epoch: grant.Epoch, PositionID: grant.PositionID}
+	for _, want := range []PublicationDeliveryClaimOutcome{PublicationDeliveryAcquired, PublicationDeliveryAlreadyOwned} {
+		if got, err := repository.ClaimPublicationSourceCleanupExplicitRetryDelivery(ctx, guard); err != nil || got != want {
+			t.Fatalf("claim existing grant=%q,%v; want %q", got, err, want)
+		}
 	}
-	if _, err := fixture.db.NewRaw(`UPDATE source_cleanup_explicit_retry SET consumed_application_attempt=1,consumed_river_job_id=?,consumed_claim_uuid=? WHERE id=?`, recoveryJobID, claimID, grant.ID).Exec(ctx); err != nil {
-		t.Fatalf("consume grant with matching full claim: %v", err)
+	foreign := guard
+	foreign.ClaimUUID = uuid.New()
+	if got, err := repository.ClaimPublicationSourceCleanupExplicitRetryDelivery(ctx, foreign); err != nil || got != PublicationDeliveryBlocked {
+		t.Fatalf("rebind consumed grant=%q,%v; want blocked", got, err)
 	}
-	// Exact replay is idempotent; resetting or rebinding consumed authority is not.
-	if _, err := fixture.db.NewRaw(`UPDATE source_cleanup_explicit_retry SET consumed_application_attempt=1,consumed_river_job_id=?,consumed_claim_uuid=? WHERE id=?`, recoveryJobID, claimID, grant.ID).Exec(ctx); err != nil {
-		t.Fatalf("idempotent exact consumption update: %v", err)
+	if err := fixture.db.NewSelect().Model(&grant).WherePK().Scan(ctx); err != nil || grant.ConsumedClaimUUID == nil || *grant.ConsumedClaimUUID != guard.ClaimUUID {
+		t.Fatalf("original grant consumption changed: %+v, %v", grant, err)
 	}
-	for _, mutation := range []struct {
-		name string
-		sql  string
-		args []any
-	}{
-		{"reset", `UPDATE source_cleanup_explicit_retry SET consumed_application_attempt=NULL,consumed_river_job_id=NULL,consumed_claim_uuid=NULL WHERE id=?`, []any{grant.ID}},
-		{"rebind-claim", `UPDATE source_cleanup_explicit_retry SET consumed_application_attempt=1,consumed_river_job_id=?,consumed_claim_uuid=? WHERE id=?`, []any{recoveryJobID, uuid.New(), grant.ID}},
-	} {
-		assertRetrySchemaRejects(t, ctx, fixture.db, "source cleanup retry consumption is immutable", func(tx bun.Tx) error {
-			_, err := tx.NewRaw(mutation.sql, mutation.args...).Exec(ctx)
-			return err
-		})
-	}
+
 }
 
 func assertRetrySchemaRejects(t *testing.T, ctx context.Context, db *bun.DB, message string, mutate func(bun.Tx) error) {

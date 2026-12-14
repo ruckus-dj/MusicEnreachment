@@ -63,8 +63,13 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 	if len(rechecks) != 0 {
 		// Keep all CURRENT rows (including committed different-path members and
 		// their predecessors); the confirmed removal must not schedule cleanup.
-		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id IN (?)`, bun.List(rechecks)); err != nil {
+		removed, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck
+			WHERE id IN (?) AND `+publicationRecheckWithoutInstall, bun.List(rechecks))
+		if err != nil {
 			return err
+		}
+		if removed != int64(len(rechecks)) {
+			return ErrSourceRootActiveScan
 		}
 	}
 	if len(operations) == 0 {
@@ -367,6 +372,7 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 		if err != nil {
 			return fmt.Errorf("encode publication abandonment evidence: %w", err)
 		}
+		// The receipt outlives the attempt and is never revised by root cleanup.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO publication_root_abandonment
 			(operation_id,root_id,epoch,position_id,candidate_generation,namespace_claim_ids,evidence)
 			VALUES (?,?,?,?,?,?::uuid[],?::jsonb)`, attempt.OperationID, rootID, attempt.Epoch, attempt.PositionID,
@@ -374,10 +380,11 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 			return err
 		}
 	}
-	if _, err := tx.NewRaw(`DELETE FROM publication_source_hold WHERE operation_id IN (?)`, bun.List(operations)).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`DELETE FROM publication_source_hold WHERE operation_id IN (?)`+holdReleaseWakeSQL, bun.List(operations)).Exec(ctx); err != nil {
 		return err
 	}
-	if _, err := tx.NewRaw(`DELETE FROM track_publication_attempt WHERE operation_id IN (?)`, bun.List(operations)).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`WITH released AS (DELETE FROM track_publication_attempt WHERE operation_id IN (?) RETURNING position_id) `+
+		advanceReleasedOwnersSQL, bun.List(operations)).Exec(ctx); err != nil {
 		return err
 	}
 	for _, attempt := range attempts {
@@ -394,7 +401,7 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 		AND job.state IN ('available','pending','retryable','scheduled')`, (publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind(), bun.List(operations)).Exec(ctx); err != nil {
 		return err
 	}
-	if _, err := tx.NewRaw(`DELETE FROM operation WHERE id IN (?)`, bun.List(operations)).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(operationWriteSQL(`DELETE FROM operation WHERE id IN (?)`), bun.List(operations)).Exec(ctx); err != nil {
 		return err
 	}
 	return nil

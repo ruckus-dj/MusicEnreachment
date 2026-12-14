@@ -199,7 +199,7 @@ func recoverInterruptedNormalizedSourceAnalysis(
 			stepSafeError = &operationSafeError
 			operationStage = "source_changed"
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state=?,safe_error=?,skip_reason=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state=?,safe_error=?,skip_reason=NULL,
 			execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=?,updated_at=now()
 			WHERE execution_operation_id=? AND execution_operation_attempt=? AND execution_job_id=? AND state IN ('queued','running')`,
 			stepState, stepSafeError, operationID, operationID, operation.Attempt, *operation.RiverJobID).Exec(ctx); err != nil {
@@ -237,10 +237,13 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		operation.RerunTarget = false
 		operation.FinishedAt = &now
 		operation.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(operation).Column(
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column(
 			"state", "stage", "safe_error", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target", "finished_at", "updated_at",
-		).WherePK().Exec(ctx); err != nil {
+		).WherePK()); err != nil {
 			return fmt.Errorf("recover source analysis: mark operation recovered: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
+			return fmt.Errorf("recover source analysis: %w", err)
 		}
 		if strictFence {
 			diagnostic.facts = delivery.Failure
@@ -283,11 +286,11 @@ func restoreMissingQueuedAnalysisDelivery(ctx context.Context, tx bun.Tx, operat
 	if err != nil {
 		return false, err
 	}
-	if _, err := tx.NewRaw(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now() WHERE id=?`,
+	if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET attempt=attempt+1,river_job_id=?,updated_at=now() WHERE id=?`),
 		jobID, operation.ID).Exec(ctx); err != nil {
 		return false, fmt.Errorf("rebind analysis operation: %w", err)
 	}
-	updated, err := tx.NewRaw(`UPDATE source_analysis_step SET execution_operation_attempt=?, execution_job_id=?,updated_at=now()
+	updated, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET execution_operation_attempt=?, execution_job_id=?,updated_at=now()
 		WHERE execution_operation_id=? AND execution_operation_attempt=? AND execution_job_id=? AND state='queued'`,
 		operation.Attempt+1, jobID, operation.ID, operation.Attempt, operation.RiverJobID).Exec(ctx)
 	if err != nil {
@@ -299,6 +302,12 @@ func restoreMissingQueuedAnalysisDelivery(ctx context.Context, tx bun.Tx, operat
 	}
 	if count == 0 {
 		return false, fmt.Errorf("missing queued analysis delivery did not own any steps")
+	}
+	if _, err := ValidateSourceAnalysisOperationContract(operation); err != nil {
+		return false, fmt.Errorf("rebind analysis operation: %w", err)
+	}
+	if err := validateSourceAnalysisOwnership(ctx, tx, operation.ID); err != nil {
+		return false, fmt.Errorf("rebind analysis operation: %w", err)
 	}
 	return true, nil
 }

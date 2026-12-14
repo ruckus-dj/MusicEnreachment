@@ -142,10 +142,17 @@ func applySourceScanCandidates(ctx context.Context, tx bun.Tx, root SourceRoot, 
 	// generation is written, even when a file keeps its relative path, size and
 	// mtime, because it is a different file at a different location.
 	if root.Stale() {
-		if _, err := tx.NewUpdate().Model((*SourceLocation)(nil)).
+		var changes []sourceLocationChange
+		unlink := tx.NewUpdate().Model((*SourceLocation)(nil)).
 			Set("media_variant_id = NULL").Set("updated_at = now()").
-			Where("source_root_id = ?", root.ID).Where("media_variant_id IS NOT NULL").Exec(ctx); err != nil {
+			Where("source_root_id = ?", root.ID).Where("media_variant_id IS NOT NULL").
+			Returning(sourceLocationChangeColumns + `, ` + artistSearchLocationMutation.keys)
+		if err := artistSearchBuilder(tx, artistSearchLocationMutation, unlink).
+			Column("old_variant", "new_variant", "changed").Where("changed").Scan(ctx, &changes); err != nil {
 			return fmt.Errorf("unlink the variants of the previous inventory path: %w", err)
+		}
+		if err := notifySourceLocationChanges(ctx, tx, changes); err != nil {
+			return err
 		}
 	}
 	if len(candidates) > 0 {
@@ -153,11 +160,37 @@ func applySourceScanCandidates(ctx context.Context, tx bun.Tx, root SourceRoot, 
 			return err
 		}
 	}
-	if _, err := tx.NewDelete().Model((*SourceLocation)(nil)).
+	// Deleting these locations detaches their work through the current-location
+	// foreign key. The locked root excludes new analysis admission.
+	var hasActiveWork bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM source_location location
+		JOIN source_analysis_work work ON work.current_location_id=location.id
+		JOIN operation_source_work_hold hold ON hold.work_id=work.id
+		JOIN operation ON operation.id=hold.operation_id
+		WHERE location.source_root_id=? AND location.last_seen_scan_generation<?
+		  AND operation.state IN ('queued','running'))`, root.ID, generation).Scan(ctx, &hasActiveWork); err != nil {
+		return fmt.Errorf("check analysis holds for unseen source locations: %w", err)
+	}
+	if hasActiveWork {
+		return ErrSourceRootActiveAnalysis
+	}
+	if err := notifyRelatedOperationChanges(ctx, tx, `target_source_location_id IN (
+		SELECT id FROM source_location WHERE source_root_id=? AND last_seen_scan_generation<?
+	)`, root.ID, generation); err != nil {
+		return err
+	}
+	var removed []sourceLocationChange
+	deleteLocations := tx.NewDelete().Model((*SourceLocation)(nil)).
 		Where("source_root_id = ?", root.ID).
 		Where("last_seen_scan_generation < ?", generation).
-		Exec(ctx); err != nil {
+		Returning(sourceLocationChangeColumns + `, ` + artistSearchLocationDeleteMutation.keys)
+	if err := artistSearchBuilder(tx, artistSearchLocationDeleteMutation, deleteLocations).
+		Column("old_variant", "new_variant", "changed").Where("old_variant IS NOT NULL").Scan(ctx, &removed); err != nil {
 		return fmt.Errorf("prune unseen source locations: %w", err)
+	}
+	if err := notifySourceLocationChanges(ctx, tx, removed); err != nil {
+		return err
 	}
 	var written int
 	if err := tx.NewRaw("SELECT count(*) FROM source_location WHERE source_root_id = ? AND last_seen_scan_generation = ?", root.ID, generation).Scan(ctx, &written); err != nil {
@@ -214,7 +247,8 @@ func validateHeldSourceLocations(ctx context.Context, tx bun.IDB, root SourceRoo
 // facts confirmed.
 func insertSourceLocations(ctx context.Context, tx bun.Tx, root SourceRoot, generation int64, candidates []SourceScanCandidateInput) error {
 	rows := sourceLocationRows(root.ID, generation, candidates)
-	if _, err := tx.NewInsert().Model(&rows).
+	var changes []sourceLocationChange
+	upsert := tx.NewInsert().Model(&rows).
 		On("CONFLICT (source_root_id, relative_path) DO UPDATE").
 		Set("size_bytes = EXCLUDED.size_bytes").
 		Set("mtime = EXCLUDED.mtime").
@@ -228,8 +262,11 @@ func insertSourceLocations(ctx context.Context, tx bun.Tx, root SourceRoot, gene
 		// cleanup.
 		Set("media_variant_id = CASE WHEN source_location.size_bytes = EXCLUDED.size_bytes AND source_location.mtime = EXCLUDED.mtime AND (source_location.probe_status = EXCLUDED.probe_status OR (source_location.probe_status = 'probe_error' AND EXCLUDED.probe_status = 'audio')) THEN source_location.media_variant_id ELSE NULL END").
 		Set("updated_at = now()").
-		Exec(ctx); err != nil {
+		Returning(sourceLocationChangeColumns + `, ` + artistSearchLocationMutation.keys)
+	if err := artistSearchBuilder(tx, artistSearchLocationMutation, upsert).
+		Column("old_variant", "new_variant", "changed").
+		Where("changed AND (old_variant IS NOT NULL OR new_variant IS NOT NULL)").Scan(ctx, &changes); err != nil {
 		return fmt.Errorf("write source locations: %w", err)
 	}
-	return nil
+	return notifySourceLocationChanges(ctx, tx, changes)
 }

@@ -59,7 +59,7 @@ func (repository *SetupManagerRepository) GuardedPublicationDeliveryDiagnostic(c
 		if operation.State != "running" {
 			return nil
 		}
-		if _, err := tx.NewRaw(`UPDATE operation SET safe_error=?, updated_at=now() WHERE id=? AND state='running'`, safeError, guard.OperationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET safe_error=?, updated_at=now() WHERE id=? AND state='running'`), safeError, guard.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("add publication delivery diagnostic: update operation: %w", err)
 		}
 		changed = true

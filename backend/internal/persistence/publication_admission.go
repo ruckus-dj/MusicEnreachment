@@ -606,7 +606,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		return uuid.Nil, fmt.Errorf("admit publication: insert River job returned no job")
 	}
 	op := &Operation{ID: operationID, Kind: "publish_track_v1", State: "queued", Stage: "queued", InputSnapshot: snapshot, ToolsReadRequired: request.ToolsReadRequired, Attempt: 1, RiverJobID: &result.Job.ID}
-	if err := repository.CreateOperationWith(ctx, tx, op); err != nil {
+	if err := repository.insertOperationWith(ctx, tx, op); err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: create operation: %w", err)
 	}
 	if request.firstAdmission != nil && request.firstAdmission.automaticAlbum != nil {
@@ -640,6 +640,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	if _, err := tx.NewInsert().Model(attempt).Exec(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: create attempt: %w", err)
 	}
+	if err := advancePublicationOwner(ctx, tx, request.PositionID); err != nil {
+		return uuid.Nil, err
+	}
 	var admissionCoverInput *PublicationAttemptCoverInput
 	if request.firstAdmission != nil {
 		if request.firstAdmission.coverInput == nil {
@@ -665,6 +668,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		if _, err := tx.NewRaw(`INSERT INTO operation_tool_read_hold(operation_id, installation_id) VALUES (?, ?)`, operationID, pinnedInstallation.ID).Exec(ctx); err != nil {
 			return uuid.Nil, fmt.Errorf("admit publication: hold pinned ffmpeg installation: %w", err)
 		}
+	}
+	if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
+		return uuid.Nil, fmt.Errorf("admit publication: %w", err)
 	}
 	if request.Source != nil {
 		source := request.Source
@@ -705,6 +711,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		}, hook.automaticAlbumPosition.Execution, "", &operationID); err != nil {
 			return uuid.Nil, err
 		}
+	}
+	if err := validatePublicationOperationOwnership(ctx, tx, operationID); err != nil {
+		return uuid.Nil, fmt.Errorf("admit publication: %w", err)
 	}
 	return operationID, nil
 }

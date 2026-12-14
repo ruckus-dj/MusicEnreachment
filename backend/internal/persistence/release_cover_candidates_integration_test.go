@@ -42,10 +42,16 @@ func TestReadReleaseCoverCandidatesWithPostgreSQL(t *testing.T) {
 		{`INSERT INTO provider(id,code) VALUES (?, 'musicbrainz'), (?, 'other')`, []any{providerID, otherProviderID}},
 		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Release'),(?,?,?,'Release')`, []any{providerReleaseID, providerID, "musicbrainz-mbid", otherProviderReleaseID, otherProviderID, "not-a-mbid"}},
 		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Other release')`, []any{otherSecondReleaseID, otherProviderID, "other-not-a-mbid"}},
-		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual'),(?,?,?,'manual')`, []any{providerID, providerReleaseID, releaseID, otherProviderID, otherProviderReleaseID, releaseID}},
-		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{otherProviderID, otherSecondReleaseID, nonMusicBrainzReleaseID}},
+		{testpostgres.ManualBindingSQL("release", 2), []any{providerID, providerReleaseID, releaseID, otherProviderID, otherProviderReleaseID, releaseID}},
+		{testpostgres.ManualBindingSQL("release", 1), []any{otherProviderID, otherSecondReleaseID, nonMusicBrainzReleaseID}},
 		{`INSERT INTO local_track(id,title) VALUES (?, 'Track A'), (?, 'Track B')`, []any{trackA, trackB}},
-		{`INSERT INTO release_track(id,release_id,track_id,medium,position,displayed_number) VALUES (?,?,?,0,0,'A1'),(?,?,?,0,1,'A2')`, []any{uuid.New(), releaseID, trackA, uuid.New(), releaseID, trackB}},
+		{`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,medium,position,displayed_number) VALUES (?,?,?,0,0,'A1'),(?,?,?,0,1,'A2') RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, []any{uuid.New(), releaseID, trackA, uuid.New(), releaseID, trackB}},
 		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1),(?,1),(?,1)`, []any{variantA, variantB, variantC}},
 		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id,cover_observed,cover_data,cover_mime,cover_sha256,cover_size_bytes)
 			VALUES (?, '{}','{}',now(),?,?,true,?,'image/png',?,?),(?, '{}','{}',now(),?,?,true,?,'image/jpeg',?,?)`,

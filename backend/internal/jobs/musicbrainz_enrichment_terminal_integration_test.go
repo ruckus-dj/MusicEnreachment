@@ -86,9 +86,6 @@ func TestMusicBrainzEnrichmentTerminalUncapsRiverPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer pool.Close()
-			if err := InstallRiverTerminalTrigger(ctx, db.DB); err != nil {
-				t.Fatal(err)
-			}
 			// A one-job budget exercises exactly the same active-cap path as
 			// production without waiting for 64 serialized River deliveries.
 			args := persistence.MusicBrainzCatalogEntityArgs{

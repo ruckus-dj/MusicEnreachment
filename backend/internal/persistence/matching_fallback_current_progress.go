@@ -39,12 +39,12 @@ func appendCurrentFallbackPhase(ctx context.Context, tx bun.Tx, runID uuid.UUID,
 	if err != nil {
 		return err
 	}
-	if err := writeCurrentMatchingRow(ctx, tx, "advance current fallback cursor",
+	if err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "advance current fallback cursor",
 		`UPDATE matching_acquisition SET current_phase=?,revision=revision+1
 		WHERE run_id=? AND current_phase=? AND revision=?`, next, runID, route.Phase, route.Revision); err != nil {
 		return err
 	}
-	if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+	if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
 		VALUES (?,?,?,?::jsonb,?::jsonb,'[]'::jsonb)`, runID, route.Revision+1, next, string(in), string(out)).Exec(ctx); err != nil {
 		return fmt.Errorf("append current fallback cursor: %w", err)
 	}
@@ -154,7 +154,7 @@ func (repository *SetupManagerRepository) createCurrentFallbackDependency(ctx co
 	if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, nil); err != nil {
 		return err
 	}
-	_, err := tx.NewRaw(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,
+	_, err := artistSearchWrite(tx, artistSearchDependencyMutation, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,
 		runID, child.Operation.ID, *child.Operation.ProviderCacheKey).Exec(ctx)
 	return err
 }

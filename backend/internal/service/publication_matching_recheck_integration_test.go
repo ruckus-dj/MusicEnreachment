@@ -138,7 +138,13 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				artist AS (INSERT INTO local_artist(id,name) VALUES (?,'Artist') RETURNING id)
 				INSERT INTO release_artist(release_id,artist_id,position,name) SELECT release.id,artist.id,0,'Artist' FROM release,artist`, release, artist)
 			exec(`INSERT INTO local_track(id,title) VALUES (?,'Old track')`, track)
-			exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, position, release, track)
+			exec(`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, position, release, track)
 			association := uuid.New()
 			exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version,compatible,selected,metadata)
 				VALUES (?,?,?,'automatic',?,true,true,'{}')`, association, track, input.Audio.MediaVariantID, persistence.MatchingLayoutPolicyVersion)
@@ -330,9 +336,13 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 								t.Errorf("native move holds endpoint %s locked: %v", endpoint, err)
 							}
 						}
-						if _, err := db.NewRaw(`DELETE FROM track_publication WHERE position_id=?`, position).Exec(ctx); err == nil ||
-							!strings.Contains(err.Error(), "ordinary publication installation is unresolved") {
-							t.Errorf("live permit did not fence predecessor retirement: %v", err)
+						var predecessorReserved bool
+						err := db.NewRaw(`SELECT EXISTS (
+							SELECT 1 FROM publication_install_endpoint WHERE operation_id=? AND epoch=? AND permit_kind='ordinary'
+								AND endpoint_kind='position' AND endpoint_value=?::text
+						)`, operationID, attempt.Epoch, position).Scan(ctx, &predecessorReserved)
+						if err != nil || !predecessorReserved {
+							t.Errorf("native move did not retain predecessor position custody: %t, %v", predecessorReserved, err)
 						}
 						contender := *executor
 						contender.repository, contender.coordinator, contender.bootUUID = manager, publication.NewCoordinator(), uuid.New()
@@ -540,20 +550,11 @@ func assertMatchingAmbiguousPermitRemainsPending(t *testing.T, ctx context.Conte
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Emulate a receipt with ambiguous retained evidence. The fixture changes only
-	// that row and restores the immutability trigger before running recovery.
-	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE publication_ordinary_install_permit DISABLE TRIGGER protect_ordinary_publication_install_receipt`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE publication_ordinary_install_permit
+	// Emulate corrupted legacy evidence directly; production writers cannot edit
+	// the receipt. Recovery must not infer ownership from this version alone.
+	if _, err := db.ExecContext(ctx, `UPDATE publication_ordinary_install_permit
 			SET receipt=jsonb_set(receipt,'{Receipt,PreviousTarget,Identity}',?::jsonb)
 			WHERE operation_id=? AND token=?`, string(identity), operationID, permit.Token); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `ALTER TABLE publication_ordinary_install_permit ENABLE TRIGGER protect_ordinary_publication_install_receipt`)
-		return err
-	}); err != nil {
 		t.Fatal(err)
 	}
 	readPermit := func() (uuid.UUID, string) {

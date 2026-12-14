@@ -51,7 +51,13 @@ func TestPublicationReconciliationReleaseWakeAndRestartPostgreSQL(t *testing.T) 
 					{`INSERT INTO local_artist(id,name) VALUES (?,'artist')`, []any{artist}},
 					{`INSERT INTO release_artist(release_id,position,artist_id,name) VALUES (?,0,?,'artist')`, []any{release, artist}},
 					{`INSERT INTO local_track(id,title) VALUES (?,'track')`, []any{track}},
-					{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{position, release, track}},
+					{`WITH fixture_position AS (
+						INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+					), fixture_medium AS (
+						INSERT INTO release_medium(release_id,medium)
+						SELECT DISTINCT release_id, medium FROM fixture_position
+						ON CONFLICT (release_id,medium) DO NOTHING
+					) SELECT 1 FROM fixture_position`, []any{position, release, track}},
 				} {
 					if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
 						return err
@@ -146,7 +152,10 @@ func TestPublicationReconciliationReleaseWakeAndRestartPostgreSQL(t *testing.T) 
 					return err
 				}
 				_, err := tx.ExecContext(ctx, `UPDATE operation SET state='failed',stage='finished',safe_error='not installed',finished_at=now() WHERE id=?`, operation)
-				return err
+				if err != nil {
+					return err
+				}
+				return persistence.NotifyPublicationReconciliationPosition(ctx, tx, epoch, position)
 			}); err != nil {
 				t.Fatal(err)
 			}

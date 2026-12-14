@@ -26,9 +26,6 @@ func TestPublicationWorkerFinalRefusalSettlesThroughTerminalListener(t *testing.
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	if err := InstallRiverTerminalTrigger(ctx, db.DB); err != nil {
-		t.Fatal(err)
-	}
 	dsn := testpostgres.URL(t, db)
 	config, err := pgx.ParseConfig(dsn)
 	if err != nil {

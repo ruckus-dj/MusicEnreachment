@@ -52,7 +52,7 @@ func TestMusicBrainzTTLAdmissionRollbackAndBindingPostgreSQL(t *testing.T) {
 	}{
 		{`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order,content_revision,last_successful_check_at) VALUES (?,?,'release',?,0,0,1,?)`, []any{source.ID, provider.ID, mbid.String(), now.Add(-ttl)}},
 		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Bound release')`, []any{providerReleaseID, provider.ID, mbid.String()}},
-		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, providerReleaseID, releaseID}},
+		{testpostgres.ManualBindingSQL("release", 1), []any{provider.ID, providerReleaseID, releaseID}},
 	} {
 		if _, err := db.ExecContext(ctx, q.sql, q.args...); err != nil {
 			t.Fatal(err)
@@ -118,7 +118,7 @@ func TestMusicBrainzTTLAdmissionRollbackAndBindingPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE river_job SET priority=4 WHERE id=?`, client.jobID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE provider_release SET provider_key=? WHERE id=?`, uuid.NewString(), providerReleaseID); err != nil {
+	if _, err := db.ExecContext(ctx, testpostgres.RekeyProviderSQL("release", `id=?`), uuid.NewString(), providerReleaseID); err != nil {
 		t.Fatal(err)
 	}
 	stale := newOperation()
@@ -142,7 +142,7 @@ func TestMusicBrainzTTLAdmissionRollbackAndBindingPostgreSQL(t *testing.T) {
 	if n := count(`SELECT count(*) FROM operation WHERE provider_cache_key=?`, *retry.ProviderCacheKey); n != 1 {
 		t.Fatalf("expected only original operation, got %d", n)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE provider_release SET provider_key=? WHERE id=?`, mbid.String(), providerReleaseID); err != nil {
+	if _, err := db.ExecContext(ctx, testpostgres.RekeyProviderSQL("release", `id=?`), mbid.String(), providerReleaseID); err != nil {
 		t.Fatal(err)
 	}
 	stale.InputSnapshot = nil

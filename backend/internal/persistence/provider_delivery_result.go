@@ -51,7 +51,7 @@ func (o providerDeliveryObservation) save(ctx context.Context, tx bun.Tx, ticket
 		owner = mandatoryArtistSearchCASArgs(o.mandatory)
 	}
 	args := append([]any{ticket.FetchOrder, ticket.Generation, outcome, string(payload)}, owner...)
-	result, err := tx.ExecContext(ctx, `WITH receipt AS (
+	result, err := tx.ExecContext(ctx, operationWriteSQL(`WITH receipt AS (
 			SELECT ?::bigint AS ord, ?::bigint AS gen, ?::text AS outcome,
 				sha256(convert_to(?::jsonb::text,'UTF8')) AS digest
 		)
@@ -66,7 +66,7 @@ func (o providerDeliveryObservation) save(ctx context.Context, tx bun.Tx, ticket
 				OR (provider_result_epoch=provider_execution_epoch AND provider_result_order=r.ord
 				AND provider_result_generation=r.gen AND provider_result_kind=r.outcome AND provider_result_digest=r.digest))
 			AND (NOT mandatory_artist_search OR (mandatory_artist_search_last_charged_epoch=provider_execution_epoch
-				AND provider_delivery_claimed_at>=clock_timestamp()-interval '5 minutes'))`,
+				AND provider_delivery_claimed_at>=clock_timestamp()-interval '5 minutes'))`),
 		append(args, o.revision)...)
 	if err != nil {
 		return fmt.Errorf("save provider delivery result: %w", err)

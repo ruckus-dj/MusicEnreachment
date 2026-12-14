@@ -145,18 +145,6 @@ func TestDeleteSourceRootArchivesFailedPublicationWithRetainedHold(t *testing.T)
 	if !reflect.DeepEqual(archivedNamespaceIDs, originalNamespaceIDs) {
 		t.Fatalf("archived namespace reservations = %v; original = %v", archivedNamespaceIDs, originalNamespaceIDs)
 	}
-	for _, statement := range []string{
-		`UPDATE publication_root_abandonment SET operation_id=? WHERE operation_id=?`,
-		`DELETE FROM publication_root_abandonment WHERE operation_id=?`,
-	} {
-		args := []any{operationID}
-		if statement[:6] == "UPDATE" {
-			args = []any{uuid.New(), operationID}
-		}
-		if _, err := f.db.ExecContext(ctx, statement, args...); err == nil {
-			t.Errorf("archive mutation unexpectedly succeeded: %s", statement)
-		}
-	}
 }
 
 func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacyAbandonment(t *testing.T) {

@@ -68,14 +68,8 @@ func TestPublicationCoverDerivativeRoundTripAndVersionBindingPostgreSQL(t *testi
 		t.Fatalf("current derivative after version two insert = %+v, %v; want version one", versionOne, err)
 	}
 
-	// Results are write-once at the database boundary as well as in Go.
-	if _, err := db.ExecContext(ctx, `UPDATE publication_cover_derivative SET state='unusable' WHERE original_sha256=? AND transform_version=?`,
-		original[:], PublicationCoverTransformVersion); err == nil {
-		t.Fatal("derivative update succeeded, want immutable trigger rejection")
-	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM publication_cover_derivative WHERE original_sha256=? AND transform_version=?`,
-		original[:], PublicationCoverTransformVersion); err == nil {
-		t.Fatal("derivative delete succeeded, want immutable trigger rejection")
+	if err := SavePublicationCoverDerivativeUnusable(ctx, db, original[:]); !errors.Is(err, ErrPublicationCoverDerivativeConflict) {
+		t.Fatalf("replace ready derivative with unusable result: %v; want conflict", err)
 	}
 }
 

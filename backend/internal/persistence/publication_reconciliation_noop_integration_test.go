@@ -33,6 +33,9 @@ func TestNoopReconciliationConcurrentCurrentPostgreSQL(t *testing.T) {
 			if _, err := writer.ExecContext(ctx, `UPDATE track_publication SET generation=? WHERE position_id=?`, uuid.New(), position); err != nil {
 				t.Fatal(err)
 			}
+			if err := advancePublicationCurrent(ctx, writer, position); err != nil {
+				t.Fatal(err)
+			}
 			done := make(chan error, 1)
 			go func() {
 				ack, err := repo.AcknowledgePublicationReconciliationNoop(ctx, guard, snapshot.CurrentDecision.Noop)
@@ -68,6 +71,9 @@ func TestMatchingSharedTrackDemandPostgreSQL(t *testing.T) {
 	release := seedReleaseCoverRelease(t, repo.db, ctx)
 	sibling := uuid.New()
 	var track uuid.UUID
+	if _, err := repo.db.ExecContext(ctx, `INSERT INTO release_medium(release_id,medium) VALUES (?,0)`, release); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.db.NewRaw(`INSERT INTO release_track(id,release_id,track_id,position)
 		SELECT ?,?,track_id,1 FROM release_track WHERE id=? RETURNING track_id`, sibling, release, position).Scan(ctx, &track); err != nil {
 		t.Fatal(err)

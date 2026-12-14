@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -129,32 +130,25 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 
 	artistID, releaseID, trackID, positionID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name) VALUES (?,?)`, artistID, "Artist").Exec(ctx); err != nil {
+		if err := writeLocalLibraryOwner(ctx, tx, "artist", `INSERT INTO local_artist(id,name) VALUES (?,?)`, artistID, "Artist"); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO local_release(id,title) VALUES (?,?)`, releaseID, "Release").Exec(ctx); err != nil {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_release", releaseID, `INSERT INTO local_release(id,title) VALUES (?,?)`, releaseID, "Release"); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO release_artist(release_id,position,artist_id,name) VALUES (?,0,?,?)`, releaseID, artistID, "Artist").Exec(ctx); err != nil {
+		if err := writeLocalLibraryCredit(ctx, tx, "release_id", `INSERT INTO release_artist(release_id,position,artist_id,name) VALUES (?,0,?,?)`, releaseID, artistID, "Artist"); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO release_medium(id,release_id,medium) VALUES (?,?,0)`, uuid.New(), releaseID).Exec(ctx); err != nil {
+		if err := writeLocalLibraryMedium(ctx, tx, `INSERT INTO release_medium(id,release_id,medium) VALUES (?,?,0)`, uuid.New(), releaseID); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track").Exec(ctx); err != nil {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track"); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO release_track(id,release_id,position,track_id,medium) VALUES (?,?,0,?,0)`, positionID, releaseID, trackID).Exec(ctx); err != nil {
+		if _, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `INSERT INTO release_track(id,release_id,position,track_id,medium) VALUES (?,?,0,?,0)`, positionID, releaseID, trackID); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO track_artist(track_id,position,artist_id,name) VALUES (?,0,?,?)`, trackID, artistID, "Artist").Exec(ctx); err != nil {
-			return err
-		}
-		if _, err := tx.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-			VALUES (?,?,?,'track.flac','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,now())`, positionID, uuid.New(), uuid.New()).Exec(ctx); err != nil {
-			return err
-		}
-		if _, err := tx.NewRaw(`INSERT INTO release_publication_cover(release_id) VALUES (?)`, releaseID).Exec(ctx); err != nil {
+		if err := writeLocalLibraryCredit(ctx, tx, "track_id", `INSERT INTO track_artist(track_id,position,artist_id,name) VALUES (?,0,?,?)`, trackID, artistID, "Artist"); err != nil {
 			return err
 		}
 		return nil
@@ -163,39 +157,170 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 	}
 	listener.expect(t, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
 
+	// Verify CURRENT and cover changes independently of catalog creation.
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+			VALUES (?,?,?,'track.flac','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,now())`, positionID, uuid.New(), uuid.New()).Exec(ctx); err != nil {
+			return err
+		}
+		return advancePublicationCurrent(ctx, tx, positionID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
+	if err := ensureReleaseCoverRow(ctx, db, releaseID); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
+
 	// A rolled-back mutation must not notify.
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.NewRaw(`UPDATE local_artist SET name='Rolled back' WHERE id=?`, artistID).Exec(ctx); err != nil {
+	if err := writeLocalLibraryOwner(ctx, tx, "artist", `UPDATE local_artist SET name='Rolled back' WHERE id=?`, artistID); err != nil {
 		t.Fatal(err)
 	}
+	listener.expectNone(t)
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	listener.expectNone(t)
 
 	// A timestamp-only update is not a visible data change.
-	if _, err := db.NewRaw(`UPDATE local_artist SET updated_at=now() WHERE id=?`, artistID).Exec(ctx); err != nil {
+	if err := writeLocalLibraryOwner(ctx, db, "artist", `UPDATE local_artist SET updated_at=clock_timestamp() WHERE id=?`, artistID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`UPDATE release_publication_cover SET updated_at=now() WHERE release_id=?`, releaseID).Exec(ctx); err != nil {
+	if err := ensureReleaseCoverRow(ctx, db, releaseID); err != nil {
 		t.Fatal(err)
 	}
 	listener.expectNone(t)
 
 	// Two identical row changes in one transaction collapse to one wake-up.
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`UPDATE local_artist SET name='First' WHERE id=?`, artistID).Exec(ctx); err != nil {
+		if err := writeLocalLibraryOwner(ctx, tx, "artist", `UPDATE local_artist SET name='First' WHERE id=?`, artistID); err != nil {
 			return err
 		}
-		_, err := tx.NewRaw(`UPDATE local_artist SET name='Second' WHERE id=?`, artistID).Exec(ctx)
-		return err
+		return writeLocalLibraryOwner(ctx, tx, "artist", `UPDATE local_artist SET name='Second' WHERE id=?`, artistID)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), artistChange(artistID))
+
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return upsertMatchingReleaseMedium(ctx, tx, releaseID, 0, "Disc", "CD")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, artistChange(artistID), releaseChange(releaseID))
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return upsertMatchingReleaseMedium(ctx, tx, releaseID, 0, "Ignored", "Ignored")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listener.expectNone(t)
+
+	// Removing a release credit still wakes the removed artist.
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return writeLocalLibraryCredit(ctx, tx, "release_id", `DELETE FROM release_artist WHERE release_id=?`, releaseID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
+}
+
+func TestDataChangeLibraryPositionWakesSharedRecordingReleases(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	recordingID, releaseID, otherReleaseID, positionID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_recording", recordingID, `INSERT INTO local_recording(id,title) VALUES (?,'Recording')`, recordingID); err != nil {
+			return err
+		}
+		for i, id := range []uuid.UUID{releaseID, otherReleaseID} {
+			trackID, posID := uuid.New(), positionID
+			if i != 0 {
+				posID = uuid.New()
+			}
+			if err := insertLocalCatalogOwner(ctx, tx, "local_release", id, `INSERT INTO local_release(id,title) VALUES (?,'Release')`, id); err != nil {
+				return err
+			}
+			if err := upsertMatchingReleaseMedium(ctx, tx, id, 0, "", ""); err != nil {
+				return err
+			}
+			if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title) VALUES (?,'Track')`, trackID); err != nil {
+				return err
+			}
+			if _, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0)`, posID, id, trackID, recordingID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listener := newDataChangeListener(t, db)
+	envelope := librarymetadata.Envelope{
+		Version: librarymetadata.EnvelopeVersion, Scope: librarymetadata.ScopePosition,
+		Desired: map[string]librarymetadata.FieldValue{},
+	}
+	if _, err := NewLibraryRepository(db).UpdateMetadata(ctx, librarymetadata.ScopePosition, releaseID, positionID, 1, envelope, nil); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), releaseChange(releaseID), releaseChange(otherReleaseID))
+
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		_, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `UPDATE release_track SET recording_id=NULL WHERE id=?`, positionID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), releaseChange(releaseID), releaseChange(otherReleaseID))
+
+	// Repeating the same position write produces no notification.
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		_, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `UPDATE release_track SET recording_id=NULL WHERE id=?`, positionID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listener.expectNone(t)
+}
+
+func TestDataChangeVisibleSettings(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	listener := newDataChangeListener(t, db)
+	ctx := t.Context()
+	for _, name := range []string{"output_directory", "musicbrainz_mode", "musicbrainz_base_url", "musicbrainz_config_identity"} {
+		write := func(ctx context.Context, tx bun.Tx) error {
+			return writeMusicBrainzAwareSetting(ctx, tx, name, "first")
+		}
+		if err := db.RunInTx(ctx, nil, write); err != nil {
+			t.Fatal(err)
+		}
+		listener.expect(t, libraryListChange())
+		if err := db.RunInTx(ctx, nil, write); err != nil {
+			t.Fatal(err)
+		}
+		listener.expectNone(t)
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return setRuntimeValuesSQL(ctx, tx.Tx, map[string]string{name: "second"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		listener.expect(t, libraryListChange())
+	}
+	settings := NewSettingsRepository(db)
+	if err := settings.Delete(ctx, "output_directory"); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange())
+	if err := settings.Delete(ctx, "output_directory"); err != nil {
+		t.Fatal(err)
+	}
+	listener.expectNone(t)
 }
 
 func TestDataChangeIncomingGroupingRebuildAvoidsNoOp(t *testing.T) {
@@ -289,7 +414,7 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 	trackOne, trackTwo := uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		for _, trackID := range []uuid.UUID{trackOne, trackTwo} {
-			if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track").Exec(ctx); err != nil {
+			if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track"); err != nil {
 				return err
 			}
 		}
@@ -301,7 +426,7 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 
 	insertLink := func(trackID uuid.UUID) {
 		t.Helper()
-		if _, err := db.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
+		if _, err := trackSourceWrite(db, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
 			VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, uuid.New(), trackID, variantID).Exec(ctx); err != nil {
 			t.Fatalf("insert track source: %v", err)
 		}
@@ -311,16 +436,26 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 	// A second link to the same media variant does not change dormancy.
 	insertLink(trackTwo)
 	listener.expect(t, libraryListChange())
-	// Removing one of two links keeps the member dormant.
-	if _, err := db.NewRaw(`DELETE FROM track_source WHERE track_id=? AND media_variant_id=?`, trackOne, variantID).Exec(ctx); err != nil {
+	// Both statements see two committed links. The second commit must
+	// nevertheless report the transition back to a visible member.
+	first, pid := beginPublicationNamespaceBlocker(t, ctx, db)
+	const unlink = `DELETE FROM track_source WHERE track_id=? AND media_variant_id=?`
+	if _, err := trackSourceWrite(first, unlink, trackOne, variantID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange())
-	// Removing the last link makes the member visible again.
-	if _, err := db.NewRaw(`DELETE FROM track_source WHERE track_id=? AND media_variant_id=?`, trackTwo, variantID).Exec(ctx); err != nil {
+	done := make(chan error, 1)
+	go func() {
+		_, err := trackSourceWrite(db, unlink, trackTwo, variantID).Exec(ctx)
+		done <- err
+	}()
+	waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+	if err := first.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 }
 
 func TestDataChangeIncomingEvaluationAndAuthorityAreDetailOnly(t *testing.T) {
@@ -346,36 +481,48 @@ func TestDataChangeIncomingEvaluationAndAuthorityAreDetailOnly(t *testing.T) {
 		VALUES (?,?,'musicbrainz','https://example.test','identity')`, sourceID, providerID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO incoming_match_evaluation
-		(group_id,group_revision,groups_revision,grouping_epoch,policy_version,provider_source_id,provider_id,
-		 provider_configuration_identity,provider_snapshot_revision,provider_fences,evaluation_evidence,
-		 evaluation_revision,matching_authority_mode,matching_authority_revision,fence_version)
-		VALUES (?,?,?,0,'policy',?,?,?, 'snapshot','{}'::jsonb,'{}'::jsonb,'eval-1','automatic',0,1)`,
-		groupID, "group-1", "groups-1", sourceID, providerID, "identity").Exec(ctx); err != nil {
-		t.Fatalf("insert evaluation: %v", err)
+	publication := currentMatchingPublication{
+		kind: "artist_current_v1", order: 1, policy: "policy", evidence: json.RawMessage(`{}`),
+		artistWitness: json.RawMessage(`{"release_ids":[],"active_group_revision":"group-1",
+			"target_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+			"effective_graph_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`),
+		live: CurrentArtistCalculationInput{
+			GroupID: groupID, GroupRevision: "group-1",
+			Witness: CurrentArtistInputV1{ActiveGroupRevision: "group-1"},
+			Projection: ProviderMatchingSnapshot{Source: ProviderSource{
+				ID: sourceID, ProviderID: providerID, ConfigurationIdentity: "identity",
+				Namespace: "musicbrainz", Endpoint: "https://example.test",
+			}},
+		},
 	}
-	listener.expect(t, incomingGroupChange(groupID))
+	runID := uuid.New()
+	for _, revision := range []string{"eval-1", "eval-2"} {
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return persistCurrentMatchingResult(ctx, tx, runID, revision, publication)
+		}); err != nil {
+			t.Fatalf("publish evaluation: %v", err)
+		}
+		listener.expect(t, incomingGroupChange(groupID))
+	}
 
-	if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET evaluation_revision='eval-2' WHERE group_id=?`, groupID).Exec(ctx); err != nil {
-		t.Fatal(err)
+	for i := range 2 {
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			_, err := promoteIncomingGroupMatchingManual(ctx, tx, groupID)
+			return err
+		}); err != nil {
+			t.Fatalf("promote matching authority: %v", err)
+		}
+		if i == 0 {
+			listener.expect(t, incomingGroupChange(groupID))
+		} else {
+			listener.expectNone(t)
+		}
 	}
-	listener.expect(t, incomingGroupChange(groupID))
-
-	if _, err := db.NewRaw(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, groupID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	listener.expect(t, incomingGroupChange(groupID))
-
-	if _, err := db.NewRaw(`UPDATE incoming_group_matching_authority SET revision=2 WHERE group_id=?`, groupID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	listener.expect(t, incomingGroupChange(groupID))
 }
 
 func TestDataChangeProviderDiscographyAndNoOpRescan(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
-	listener := newDataChangeListener(t, db)
 	ctx := t.Context()
 	providerID, artistID, providerArtistID, sourceID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	artistMBID := uuid.New()
@@ -390,55 +537,98 @@ func TestDataChangeProviderDiscographyAndNoOpRescan(t *testing.T) {
 			providerArtistID, providerID, artistMBID.String(), "Artist").Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-			VALUES (?,?,?,'manual')`, providerID, providerArtistID, artistID).Exec(ctx); err != nil {
-			return err
-		}
 		_, err := tx.NewRaw(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
 			VALUES (?,?,'musicbrainz','https://example.test','identity')`, sourceID, providerID).Exec(ctx)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
-
-	if _, err := db.NewRaw(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
-		VALUES (?,?,'identity',?,0,now(),'[]','[]',1,now())`, sourceID, providerID, artistMBID).Exec(ctx); err != nil {
+	listener := newDataChangeListener(t, db)
+	bind := func(ctx context.Context, tx bun.Tx) error {
+		return insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, artistID, "manual", nil)
+	}
+	rollback := errors.New("roll back artist binding")
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := bind(ctx, tx); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatalf("roll back binding: %v", err)
+	}
+	listener.expectNone(t)
+	if err := db.RunInTx(ctx, nil, bind); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), artistChange(artistID))
 
-	// A completion timestamp refresh does not change visible discography data.
-	if _, err := db.NewRaw(`UPDATE provider_artist_discography SET completed_at=now() WHERE provider_source_id=?`, sourceID).Exec(ctx); err != nil {
+	save := func(keys ...string) error {
+		hints := make([]ArtistDiscographyReleaseHint, len(keys))
+		for i, key := range keys {
+			hints[i].ReleaseID = key
+		}
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			_, err := saveDiscographyMembership(ctx, tx, ArtistDiscographyCompletion{ProviderSourceID: sourceID, ProviderID: providerID, ConfigurationIdentity: "identity", ReleaseCount: len(keys)}, artistMBID, append([]string{}, keys...), hints)
+			return err
+		})
+	}
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID))
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	listener.expectNone(t)
+	const first = "00000000-0000-0000-0000-000000000001"
+	const second = "00000000-0000-0000-0000-000000000002"
+	for _, keys := range [][]string{{second, first}, {first, first}, {"invalid"}} {
+		if err := save(keys...); err == nil {
+			t.Fatalf("accepted invalid membership %v", keys)
+		}
+	}
+	listener.expectNone(t)
+	if err := save(first); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID))
+
+	ticket := ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: providerID, FetchOrder: 1}
+	entity := ProviderSourceEntity{Kind: "artist", ProviderKey: artistMBID.String(), Name: "Artist", Authority: 1, Complete: true}
+	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID))
+
+	// Recording successful-check metadata does not change library views.
+	ticket.CacheKey = "artist-lookup:" + artistMBID.String()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return recordProviderContent(ctx, tx, ticket, entity, providerContentDecision{Changed: true}, time.Now())
+	}); err != nil {
 		t.Fatal(err)
 	}
 	listener.expectNone(t)
 
-	if _, err := db.NewRaw(`UPDATE provider_artist_discography SET release_count=1,
-		release_mbids='["00000000-0000-0000-0000-000000000001"]',
-		release_hints='[{"release_id":"00000000-0000-0000-0000-000000000001"}]' WHERE provider_source_id=?`, sourceID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
-
-	if _, err := db.NewRaw(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,authority,complete,fetch_order)
-		VALUES (?,?,'artist',?,?, '{}'::jsonb,'{}'::jsonb,1,true,1)`, sourceID, providerID, artistMBID.String(), "Artist").Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
-
-	// A provider rescan that only advances fetch_order is not a visible change.
-	if _, err := db.NewRaw(`UPDATE provider_source_entity SET fetch_order=2 WHERE provider_source_id=? AND provider_id=? AND entity_kind='artist' AND provider_key=?`,
-		sourceID, providerID, artistMBID.String()).Exec(ctx); err != nil {
+	// Replaying the same projection is not a visible change.
+	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
 		t.Fatal(err)
 	}
 	listener.expectNone(t)
 
-	if _, err := db.NewRaw(`UPDATE provider_source_entity SET fields='{"name":"Renamed"}'::jsonb WHERE provider_source_id=? AND provider_id=? AND entity_kind='artist' AND provider_key=?`,
-		sourceID, providerID, artistMBID.String()).Exec(ctx); err != nil {
+	ticket.FetchOrder++
+	entity.Name = "Renamed"
+	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), artistChange(artistID))
+}
+
+func applyDataChangeProviderEntity(t *testing.T, db *bun.DB, ticket ProviderRefreshTicket, entity ProviderSourceEntity) error {
+	t.Helper()
+	return db.RunInTx(t.Context(), nil, func(ctx context.Context, tx bun.Tx) error {
+		_, err := applyProviderSourceGraph(ctx, tx, ticket, ProviderGraph{Entities: []ProviderSourceEntity{entity}}, &musicBrainzGraphCapture{})
+		return err
+	})
 }
 
 func TestDataChangeIncomingMetadataEncodingIsGroupDetail(t *testing.T) {
@@ -482,15 +672,23 @@ func TestDataChangeIncomingMetadataEncodingIsGroupDetail(t *testing.T) {
 	}
 	listener.expect(t, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
-	if _, err := db.NewRaw(`UPDATE media_metadata_result SET tag_encoding='{"encoding":"cp1251"}'::jsonb WHERE id=?`, resultID).Exec(ctx); err != nil {
-		t.Fatal(err)
+	for _, statement := range []string{
+		`UPDATE media_metadata_result SET tag_encoding='{"encoding":"cp1251"}'::jsonb WHERE id=?`,
+		`UPDATE media_metadata_result SET observed_tags='{"title":["Renamed"]}'::jsonb WHERE id=?`,
+	} {
+		for i := range 2 {
+			if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				return updateIncomingMetadataResult(ctx, tx, statement, resultID)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				listener.expect(t, incomingGroupChange(groupID), incomingListChange())
+			} else {
+				listener.expectNone(t)
+			}
+		}
 	}
-	listener.expect(t, incomingGroupChange(groupID), incomingListChange())
-
-	if _, err := db.NewRaw(`UPDATE media_metadata_result SET observed_tags='{"title":["Renamed"]}'::jsonb WHERE id=?`, resultID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	listener.expect(t, incomingGroupChange(groupID), incomingListChange())
 }
 
 func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
@@ -518,10 +716,10 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 		if _, err := tx.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, workID, variantID).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track").Exec(ctx); err != nil {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track"); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
+		if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
 			VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, uuid.New(), trackID, variantID).Exec(ctx); err != nil {
 			return err
 		}
@@ -538,9 +736,22 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 	}
 	listener.expect(t, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
-	// The old identity is gone, so the trigger must resolve groups by the old
-	// work_id rather than through the updated identity table.
-	if _, err := db.NewRaw(`DELETE FROM source_work_variant_identity WHERE work_id=?`, workID).Exec(ctx); err != nil {
+	rollback := errors.New("roll back identity removal")
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := deleteSourceWorkVariantIdentities(ctx, tx, []uuid.UUID{workID}); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatalf("roll back source identity removal: %v", err)
+	}
+	listener.expectNone(t)
+
+	// After deletion the identity is gone, but the old work's saved group
+	// still needs the transactional wake.
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return deleteSourceWorkVariantIdentities(ctx, tx, []uuid.UUID{workID})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
@@ -571,10 +782,10 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 		if _, err := tx.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, workID, variantID).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track").Exec(ctx); err != nil {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track"); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata)
+		if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata)
 			VALUES (?,?,?,false,true,'automatic','policy-1','{}'::jsonb)`, linkID, trackID, variantID).Exec(ctx); err != nil {
 			return err
 		}
@@ -591,7 +802,7 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 	}
 	listener.expect(t, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
-	if _, err := db.NewRaw(`UPDATE track_source SET decision_method='manual', policy_version=NULL WHERE id=?`, linkID).Exec(ctx); err != nil {
+	if _, err := trackSourceWrite(db, `UPDATE track_source SET decision_method='manual', policy_version=NULL WHERE id=?`, linkID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), incomingGroupChange(groupID))
@@ -600,7 +811,6 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 func TestDataChangeProviderMissingReleaseCreditsWakeArtist(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
-	listener := newDataChangeListener(t, db)
 	ctx := t.Context()
 	providerID, artistID, providerArtistID, sourceID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	artistMBID, releaseMBID := uuid.New(), uuid.New()
@@ -615,8 +825,7 @@ func TestDataChangeProviderMissingReleaseCreditsWakeArtist(t *testing.T) {
 			providerArtistID, providerID, artistMBID.String(), "Artist").Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-			VALUES (?,?,?,'manual')`, providerID, providerArtistID, artistID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(testpostgres.ManualBindingSQL("artist", 1), providerID, providerArtistID, artistID).Exec(ctx); err != nil {
 			return err
 		}
 		_, err := tx.NewRaw(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
@@ -625,13 +834,24 @@ func TestDataChangeProviderMissingReleaseCreditsWakeArtist(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener := newDataChangeListener(t, db)
 
 	// No provider_local_release exists: the missing release group is attributed
 	// to the artist only through the accepted artist-credit projection.
-	fields := `{"artist-credit":[{"artist":{"id":"` + artistMBID.String() + `"}}]}`
-	if _, err := db.NewRaw(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,authority,complete,fetch_order)
-		VALUES (?,?,'release',?,?, ?::jsonb,'{}'::jsonb,1,true,1)`, sourceID, providerID, releaseMBID.String(), "Missing release", fields).Exec(ctx); err != nil {
+	fields := `{"normalized_artist_credits":[],"artist-credit":[{"artist":{"id":"` + artistMBID.String() + `"}}]}`
+	ticket := ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: providerID, FetchOrder: 1}
+	entity := ProviderSourceEntity{
+		Kind: "release", ProviderKey: releaseMBID.String(), Name: "Missing release", Authority: 1,
+		Complete: true, Fields: json.RawMessage(fields),
+	}
+	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
+		t.Fatal(err)
+	}
+	listener.expect(t, libraryListChange(), artistChange(artistID))
+
+	ticket.FetchOrder++
+	entity.Fields = json.RawMessage(`{"normalized_artist_credits":[],"artist-credit":[]}`)
+	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), artistChange(artistID))
@@ -658,16 +878,25 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 	// the library.
 	listener.expectNone(t)
 
-	if _, err := db.NewRaw(`UPDATE source_location SET last_seen_scan_generation=2, updated_at=now() WHERE id=?`, locationID).Exec(ctx); err != nil {
+	writeLocation := func(statement string) error {
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			_, err := writeSourceLocationWithDataChange(ctx, tx, statement, locationID)
+			return err
+		})
+	}
+	repository := NewSourceInventoryRepository(db)
+	markUnavailable := func(reason string) error {
+		return repository.MarkSourceRootUnavailableForRoot(ctx, SourceRootUnavailable{
+			RootID: rootID, SafeError: reason, ExpectedConfiguredPath: "/music",
+		})
+	}
+	if err := writeLocation(`UPDATE source_location SET last_seen_scan_generation=2, updated_at=now() WHERE id=?`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`UPDATE source_root SET scan_generation=2, updated_at=now() WHERE id=?`, rootID).Exec(ctx); err != nil {
+	if err := writeLocation(`UPDATE source_location SET probe_status='audio' WHERE id=?`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`UPDATE source_location SET probe_status='audio' WHERE id=?`, locationID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.NewRaw(`UPDATE source_root SET status='unavailable', safe_error='offline' WHERE id=?`, rootID).Exec(ctx); err != nil {
+	if err := markUnavailable("offline"); err != nil {
 		t.Fatal(err)
 	}
 	listener.expectNone(t)
@@ -682,10 +911,10 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 		if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=? WHERE id=?`, mediaVariantID, locationID).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track").Exec(ctx); err != nil {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track"); err != nil {
 			return err
 		}
-		_, err := tx.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
+		_, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
 			VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, uuid.New(), trackID, mediaVariantID).Exec(ctx)
 		return err
 	}); err != nil {
@@ -693,12 +922,20 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 	}
 	listener.expect(t, libraryListChange())
 
-	if _, err := db.NewRaw(`UPDATE source_location SET probe_status='no_audio' WHERE id=?`, locationID).Exec(ctx); err != nil {
+	if err := writeLocation(`UPDATE source_location SET last_seen_scan_generation=3, updated_at=now() WHERE id=?`); err != nil {
+		t.Fatal(err)
+	}
+	if err := markUnavailable("offline"); err != nil {
+		t.Fatal(err)
+	}
+	listener.expectNone(t)
+
+	if err := writeLocation(`UPDATE source_location SET probe_status='no_audio' WHERE id=?`); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange())
 
-	if _, err := db.NewRaw(`UPDATE source_root SET status='available', safe_error=NULL WHERE id=?`, rootID).Exec(ctx); err != nil {
+	if err := markUnavailable("still offline"); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange())

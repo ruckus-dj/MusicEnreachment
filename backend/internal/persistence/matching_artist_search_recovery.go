@@ -102,9 +102,9 @@ func (repository *SetupManagerRepository) recoverMandatoryArtistSearchDelivery(
 		operation.FinishedAt, operation.UpdatedAt = &now, now
 		operation.ProviderDeliveryClaimedAt = nil
 		operation.ProviderExecutionEpoch++
-		result, err := tx.NewUpdate().Model(operation).
+		result, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).
 			Column("state", "stage", "safe_error", "finished_at", "updated_at", "provider_delivery_claimed_at", "provider_execution_epoch").
-			Where(mandatoryArtistSearchCAS, mandatoryArtistSearchCASArgs(&observed)...).Exec(ctx)
+			Where(mandatoryArtistSearchCAS, mandatoryArtistSearchCASArgs(&observed)...))
 		if err != nil {
 			return fmt.Errorf("settle mandatory artist search delivery: %w", err)
 		}
@@ -141,8 +141,8 @@ func replaceMissingMandatoryArtistSearchDelivery(ctx context.Context, tx bun.Tx,
 	if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 || inserted.Job.ID == *operation.RiverJobID {
 		return errors.New("replace missing mandatory artist search delivery: invalid replacement River identity")
 	}
-	result, err := tx.NewRaw(`UPDATE operation SET river_job_id=?,provider_delivery_claimed_at=NULL,
-		provider_execution_epoch=provider_execution_epoch+1,updated_at=clock_timestamp()`+mandatoryArtistSearchCASWhere,
+	result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET river_job_id=?,provider_delivery_claimed_at=NULL,
+		provider_execution_epoch=provider_execution_epoch+1,updated_at=clock_timestamp()`+mandatoryArtistSearchCASWhere),
 		append([]any{inserted.Job.ID}, mandatoryArtistSearchCASArgs(operation)...)...).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("record replacement mandatory artist search delivery: %w", err)

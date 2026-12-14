@@ -72,9 +72,9 @@ func (repository *SetupManagerRepository) DeleteSucceededWithCompletionReceiptsB
 		).Exec(ctx); err != nil {
 			return fmt.Errorf("record operation completion receipts: %w", err)
 		}
-		result, err := tx.NewRaw(`
+		result, err := tx.NewRaw(operationWriteSQL(`
 			DELETE FROM operation
-			WHERE state = 'succeeded' AND finished_at < ? AND kind IN (?)`,
+			WHERE state = 'succeeded' AND finished_at < ? AND kind IN (?)`),
 			before, bun.List(kinds),
 		).Exec(ctx)
 		if err != nil {

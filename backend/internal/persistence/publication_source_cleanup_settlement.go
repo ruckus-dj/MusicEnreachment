@@ -131,8 +131,8 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanup(ctx con
 		if err := requireRowsAffected(claimDelete, 1, "settle publication source cleanup execution claim"); err != nil {
 			return err
 		}
-		operationUpdate, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL
-			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='running' AND attempt=? AND river_job_id=?`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		operationUpdate, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL
+			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='running' AND attempt=? AND river_job_id=?`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("settle publication source cleanup: succeed operation: %w", err)
 		}

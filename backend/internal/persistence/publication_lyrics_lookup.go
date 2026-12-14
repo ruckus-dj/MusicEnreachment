@@ -249,9 +249,9 @@ func (repository *SetupManagerRepository) ClaimPublicationLyricsLookupDelivery(c
 		if lookup.State != PublicationLyricsLookupQueued && lookup.State != PublicationLyricsLookupRunning {
 			return nil
 		}
-		if _, err := tx.NewRaw(`UPDATE operation SET state='running', stage='fetching_lyrics',
+		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running', stage='fetching_lyrics',
 			started_at=COALESCE(started_at, now()), updated_at=now()
-			WHERE id=? AND state IN ('queued','running') AND river_job_id=?`, operationID, jobID).Exec(ctx); err != nil {
+			WHERE id=? AND state IN ('queued','running') AND river_job_id=?`), operationID, jobID).Exec(ctx); err != nil {
 			return fmt.Errorf("claim publication lyrics lookup: mark operation running: %w", err)
 		}
 		if _, err := tx.NewRaw(`UPDATE publication_lyrics_lookup SET state='running', updated_at=now()
@@ -304,8 +304,8 @@ func (repository *SetupManagerRepository) CompletePublicationLyricsLookup(ctx co
 		if affected, err := updated.RowsAffected(); err != nil || affected != 1 {
 			return fmt.Errorf("complete publication lyrics lookup: save result: rows=%d err=%v", affected, err)
 		}
-		settled, err := tx.NewRaw(`UPDATE operation SET state='succeeded', stage='lyrics_ready',
-			finished_at=now(), updated_at=now() WHERE id=? AND state='running' AND river_job_id=?`, operationID, jobID).Exec(ctx)
+		settled, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded', stage='lyrics_ready',
+			finished_at=now(), updated_at=now() WHERE id=? AND state='running' AND river_job_id=?`), operationID, jobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("complete publication lyrics lookup: settle operation: %w", err)
 		}
@@ -347,9 +347,9 @@ func (repository *SetupManagerRepository) FailPublicationLyricsLookup(ctx contex
 			WHERE operation_id=? AND state IN ('queued','running')`, safe, safe, operationID).Exec(ctx); err != nil {
 			return fmt.Errorf("fail publication lyrics lookup: save failure: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE operation SET state='failed', stage='lyrics_preparation_failed',
+		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed', stage='lyrics_preparation_failed',
 			safe_error=?, finished_at=now(), updated_at=now()
-			WHERE id=? AND state IN ('queued','running') AND river_job_id=?`, safe, operationID, jobID).Exec(ctx); err != nil {
+			WHERE id=? AND state IN ('queued','running') AND river_job_id=?`), safe, operationID, jobID).Exec(ctx); err != nil {
 			return fmt.Errorf("fail publication lyrics lookup: settle operation: %w", err)
 		}
 		if facts != (deliverydiagnostic.Facts{}) {

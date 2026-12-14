@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"os"
 	"path/filepath"
 	"slices"
@@ -116,9 +117,9 @@ func bindRecheckPositionToMusicBrainz(t *testing.T, ctx context.Context, db *bun
 			id    uuid.UUID
 			local uuid.UUID
 		}{
-			{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, release, localRelease},
-			{`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, track, localTrack},
-			{`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES (?,?,?,'automatic',?)`, recording, localRecording},
+			{testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic',?)`), release, localRelease},
+			{testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',?)`), track, localTrack},
+			{testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',?)`), recording, localRecording},
 		} {
 			if _, err := tx.NewRaw(binding.query, provider, binding.id, binding.local, persistence.MatchingLayoutPolicyVersion).Exec(ctx); err != nil {
 				return err

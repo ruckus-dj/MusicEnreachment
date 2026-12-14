@@ -11,34 +11,19 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river/riverdriver"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
+func TestOperationChangeListenerWakesForCommittedEvents(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	// Existing installations already have three triggers. Installing the new
-	// function must replace them rather than stopping at the trigger count.
-	if _, err := db.ExecContext(ctx, `CREATE FUNCTION public.notify_pipeline_change() RETURNS trigger
-		LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
-		CREATE TRIGGER river_pipeline_insert AFTER INSERT ON public.river_job FOR EACH STATEMENT
-		EXECUTE FUNCTION public.notify_pipeline_change();
-		CREATE TRIGGER river_pipeline_update AFTER UPDATE ON public.river_job FOR EACH STATEMENT
-		EXECUTE FUNCTION public.notify_pipeline_change();
-		CREATE TRIGGER river_pipeline_delete AFTER DELETE ON public.river_job FOR EACH STATEMENT
-		EXECUTE FUNCTION public.notify_pipeline_change();`); err != nil {
-		t.Fatalf("seed legacy pipeline triggers: %v", err)
-	}
-	if err := InstallPipelineChangeTrigger(ctx, db.DB); err != nil {
-		t.Fatalf("install pipeline change trigger: %v", err)
-	}
-	if err := InstallPipelineChangeTrigger(ctx, db.DB); err != nil {
-		t.Fatalf("reinstall pipeline change trigger: %v", err)
-	}
+	driver := testRiverChangeDriver(db.DB)
 	config, err := pgx.ParseConfig(testpostgres.URL(t, db))
 	if err != nil {
 		t.Fatalf("parse database URL: %v", err)
@@ -87,14 +72,18 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 	wait("initial pipeline", pipelineWake)
 	expectData(service.DataChange{Scope: "all"})
 
-	id := uuid.New()
+	repo := persistence.NewSetupManagerRepository(db)
+	finishedAt := time.Now().UTC()
+	finished := &persistence.Operation{
+		ID: uuid.New(), Kind: "refresh_genre_catalog_v1", State: "succeeded", Stage: "finished",
+		InputSnapshot: []byte(`{}`), FinishedAt: &finishedAt,
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
-		VALUES(?,'refresh_genre_catalog_v1','succeeded','finished','{}'::jsonb,now())`, id).Exec(ctx); err != nil {
+	if err := repo.CreateOperationWith(ctx, tx, finished); err != nil {
 		t.Fatalf("insert uncommitted operation: %v", err)
 	}
 	if err := tx.Rollback(); err != nil {
@@ -108,17 +97,11 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 
-	if _, err := db.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
-		VALUES(?,'refresh_genre_catalog_v1','succeeded','finished','{}'::jsonb,now())`, id).Exec(ctx); err != nil {
-		t.Fatalf("insert operation: %v", err)
+	if err := repo.CreateOperation(ctx, finished); err != nil {
+		t.Fatal(err)
 	}
-	wait("committed operation", operationWake)
-	wait("committed pipeline", pipelineWake)
-	if _, err := db.NewRaw("DELETE FROM operation WHERE id=?", id).Exec(ctx); err != nil {
-		t.Fatalf("delete operation: %v", err)
-	}
-	wait("operation removal", operationWake)
-	wait("pipeline wake for operation removal", pipelineWake)
+	wait("committed operation event", operationWake)
+	wait("committed pipeline event", pipelineWake)
 	select {
 	case <-dataSub.Wake():
 		t.Fatalf("operation writes triggered data changes: %#v", dataSub.Drain())
@@ -134,19 +117,31 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 	}
 	expectData(change)
 
-	var jobID int64
-	if err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt)
-		VALUES('pipeline_probe_v1','{}'::jsonb,'available','source_analysis',0)
-		RETURNING id`).Scan(ctx, &jobID); err != nil {
+	results, err := driver.GetExecutor().JobInsertFastMany(ctx, &riverdriver.JobInsertFastManyParams{
+		Jobs: []*riverdriver.JobInsertFastParams{{Kind: "pipeline_probe_v1", EncodedArgs: []byte("{}"),
+			Queue: "source_analysis", State: rivertype.JobStateAvailable, MaxAttempts: 5, Priority: 1}},
+	})
+	if err != nil {
 		t.Fatalf("insert River job: %v", err)
 	}
+	jobID := results[0].Job.ID
 	wait("queued pipeline job", pipelineWake)
-	if _, err := db.NewRaw(`UPDATE river_job SET state='running', attempt=1 WHERE id=?`, jobID).Exec(ctx); err != nil {
-		t.Fatalf("start River job: %v", err)
+	claim := func() {
+		t.Helper()
+		executor := &riverChangeExecutor{Executor: driver.Driver.GetExecutor()}
+		result, err := executor.JobGetAvailable(ctx, &riverdriver.JobGetAvailableParams{
+			Queue: "source_analysis", MaxToLock: 1, MaxAttemptedBy: 1, ClientID: "pipeline-probe",
+		})
+		if err != nil || len(result.Jobs) != 1 || result.Jobs[0].ID != jobID {
+			t.Fatalf("claim River job %d: %+v, %v", jobID, result, err)
+		}
 	}
+	claim()
 	wait("started pipeline job", pipelineWake)
-	if _, err := db.NewRaw(`UPDATE river_job SET state=state WHERE id=?`, jobID).Exec(ctx); err != nil {
-		t.Fatalf("leave River job state unchanged: %v", err)
+	if _, err := driver.GetExecutor().JobUpdate(ctx, &riverdriver.JobUpdateParams{
+		ID: jobID, MetadataDoMerge: true, Metadata: []byte(`{"checkpoint":1}`),
+	}); err != nil {
+		t.Fatalf("update River checkpoint: %v", err)
 	}
 	select {
 	case <-pipelineWake:
@@ -168,45 +163,52 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	exec(`UPDATE river_job SET state='retryable' WHERE id=?`, jobID)
+	settleTestRiverJob(t, ctx, db.DB, jobID, rivertype.JobStateRetryable)
 	wait("retrying unregistered pipeline job", pipelineWake)
 	expectNoOperationWake()
 
-	// Even a registered delivery is pipeline-only if no retry schedule is
-	// displayed or the job arguments do not identify the registered owner.
-	exec(`INSERT INTO operation(id,kind,state,stage,river_job_id,input_snapshot)
-		VALUES(?,'refresh_genre_catalog_v1','running','refreshing',?,'{}'::jsonb)`, id, jobID)
-	wait("registered operation", operationWake)
-	wait("registered operation pipeline", pipelineWake)
-	exec(`UPDATE river_job SET state='running',kind='genre_catalog_refresh_v1' WHERE id=?`, jobID)
-	wait("unowned delivery started", pipelineWake)
+	// A mismatched delivery does not notify the shared operation stream.
+	id := uuid.New()
+	if err := repo.CreateOperation(ctx, &persistence.Operation{
+		ID: id, Kind: "refresh_genre_catalog_v1", State: "running", Stage: "refreshing",
+		InputSnapshot: []byte(`{}`), RiverJobID: &jobID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wait("operation registration", operationWake)
+	wait("pipeline wake for operation registration", pipelineWake)
+	if _, err := driver.GetExecutor().JobRetry(ctx, &riverdriver.JobRetryParams{ID: jobID}); err != nil {
+		t.Fatal(err)
+	}
+	wait("mismatched delivery retried", pipelineWake)
 	expectNoOperationWake()
-	rollback, err := db.BeginTx(ctx, nil)
+	exec(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text),kind='genre_catalog_refresh_v1' WHERE id=?`, id, jobID)
+	rollback, err := db.DB.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = rollback.Rollback() }()
-	if _, err := rollback.NewRaw(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text),state='retryable' WHERE id=?`,
-		id, jobID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
+	settleTestRiverJobTx(t, ctx, driver, rollback, jobID, rivertype.JobStateRetryable)
 	if err := rollback.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	expectNoOperationWake()
+	select {
+	case <-operationWake:
+		t.Fatal("rolled back River settlement woke operations")
+	case <-pipelineWake:
+		t.Fatal("rolled back River settlement woke the pipeline")
+	case <-time.After(150 * time.Millisecond):
+	}
 
-	exec(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text),state='retryable' WHERE id=?`, id, jobID)
+	settleTestRiverJob(t, ctx, db.DB, jobID, rivertype.JobStateRetryable)
 	wait("registered job entered retryable", operationWake)
 	wait("registered retry pipeline", pipelineWake)
-	exec(`UPDATE river_job SET scheduled_at=scheduled_at WHERE id=?`, jobID)
-	expectNoOperationWake()
-	exec(`UPDATE river_job SET scheduled_at=scheduled_at+interval '1 minute' WHERE id=?`, jobID)
-	wait("registered job retry rescheduled", operationWake)
-	wait("rescheduled retry pipeline", pipelineWake)
-	exec(`UPDATE river_job SET state='available' WHERE id=?`, jobID)
+	if _, err := driver.GetExecutor().JobRetry(ctx, &riverdriver.JobRetryParams{ID: jobID}); err != nil {
+		t.Fatal(err)
+	}
 	wait("registered job left retryable", operationWake)
 	wait("available job pipeline", pipelineWake)
-	exec(`UPDATE river_job SET state='running' WHERE id=?`, jobID)
+	claim()
 	wait("registered job start changes display from queued to running", operationWake)
 	wait("registered job started without a retry schedule", pipelineWake)
 
@@ -224,9 +226,6 @@ func TestSettledDiagnosticWakesAlreadyFailedOperationPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	if err := InstallPipelineChangeTrigger(ctx, db.DB); err != nil {
-		t.Fatal(err)
-	}
 	id := uuid.New()
 	var jobID int64
 	if err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt,attempted_at)
@@ -247,10 +246,12 @@ func TestSettledDiagnosticWakesAlreadyFailedOperationPostgreSQL(t *testing.T) {
 	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.OperationChangeChannel}.Sanitize()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed', finalized_at=now(),
-		metadata=jsonb_build_object('output',jsonb_build_object('delivery_attempted_at',attempted_at,
-			'delivery_attempt',attempt,'delivery_failed',true,'delivery_reason','http_status','delivery_http_status',503))
-		WHERE id=?`, jobID); err != nil {
+	now := time.Now()
+	if _, err := testRiverChangeDriver(db.DB).GetExecutor().JobSetStateIfRunningMany(ctx, &riverdriver.JobSetStateIfRunningManyParams{
+		ID: []int64{jobID}, State: []rivertype.JobState{rivertype.JobStateCompleted}, FinalizedAt: []*time.Time{&now}, Now: &now,
+		Attempt: []*int{nil}, ErrData: [][]byte{nil}, ScheduledAt: []*time.Time{nil}, MetadataDoMerge: []bool{true},
+		MetadataUpdates: [][]byte{[]byte(`{"output":{"delivery_failed":true,"delivery_reason":"http_status","delivery_http_status":503}}`)},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.WaitForNotification(ctx); err != nil {

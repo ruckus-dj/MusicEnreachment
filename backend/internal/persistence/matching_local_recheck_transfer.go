@@ -808,7 +808,7 @@ func matchingLocalRecheckEnsureDestinationAssociationTx(
 	if source.TrackSourceMetadata != nil {
 		metadataResultID = source.TrackSourceMetadata
 	}
-	if _, err := tx.NewRaw(`INSERT INTO track_source
+	if _, err := trackSourceWrite(tx, `INSERT INTO track_source
 		(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,source_metadata_result_id)
 		VALUES (?,?,?,false,true,'automatic',?,?)`,
 		destinationID, destinationLocalTrackID, source.MediaVariantID, MatchingLayoutPolicyVersion, metadataResultID).Exec(ctx); err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -22,9 +23,6 @@ func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	if err := InstallRiverTerminalTrigger(ctx, db.DB); err != nil {
-		t.Fatal(err)
-	}
 	config, err := pgx.ParseConfig(testpostgres.URL(t, db))
 	if err != nil {
 		t.Fatal(err)
@@ -156,9 +154,7 @@ func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded', finalized_at=now() WHERE id=?`, stale.Job.ID); err != nil {
-		t.Fatal(err)
-	}
+	settleTestRiverJob(t, ctx, db.DB, stale.Job.ID, rivertype.JobStateDiscarded)
 	awaitTerminalRecovery(t, ctx, recovered, stale.Job.ID)
 	assertOperationState(t, ctx, setup, applied.ID, "running")
 
@@ -169,9 +165,7 @@ func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `UPDATE river_job SET state='discarded', finalized_at=now() WHERE id=$1`, *applied.RiverJobID); err != nil {
-		t.Fatal(err)
-	}
+	settleTestRiverJobTx(t, ctx, testRiverChangeDriver(db.DB), tx, *applied.RiverJobID, rivertype.JobStateDiscarded)
 	assertOperationState(t, ctx, setup, applied.ID, "running")
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)

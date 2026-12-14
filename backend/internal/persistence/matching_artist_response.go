@@ -394,11 +394,20 @@ func captureMandatoryArtistSearch(ctx context.Context, tx bun.Tx, scope *mandato
 		if err != nil {
 			return err
 		}
-		// An older attempt's receipt is replaceable only if it is still
-		// exactly the one we observed before projecting this response.
-		result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb`+activeEdge+`
-			AND accepted_artist_response IS NOT DISTINCT FROM ?::jsonb`,
-			string(raw), scope.RunID, child.ID, *child.ProviderCacheKey, scope.Receipt).Exec(ctx)
+		// Only the running mandatory search registered in the frozen intent may
+		// replace a receipt, and only if the observed receipt is not its own.
+		result, err := artistSearchWrite(tx, artistSearchDependencyMutation, `UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb`+activeEdge+`
+			AND accepted_artist_response IS NOT DISTINCT FROM ?::jsonb
+			AND (accepted_artist_response IS NULL OR EXISTS (
+				SELECT 1 FROM operation child
+				JOIN matching_acquisition acquisition ON acquisition.run_id=matching_provider_dependency.parent_run_id
+				WHERE child.id=matching_provider_dependency.request_id
+					AND child.mandatory_artist_search AND child.state='running' AND child.attempt=?
+					AND acquisition.intent->'initial_provider_inputs'->0->>'operation_id'=child.id::text
+					AND accepted_artist_response->'search_delivery' IS DISTINCT FROM
+						jsonb_build_object('operation_id',child.id,'attempt',child.attempt)
+			))`,
+			string(raw), scope.RunID, child.ID, *child.ProviderCacheKey, scope.Receipt, child.Attempt).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("capture mandatory artist search receipt: %w", err)
 		}
@@ -450,8 +459,8 @@ func settleAcceptedMandatoryArtistSearch(ctx context.Context, tx bun.Tx, scope *
 		return false, errors.New("mandatory artist search settlement requires a River client")
 	}
 	args := append([]any{stage}, mandatoryArtistSearchCASArgs(child)...)
-	result, err := tx.NewRaw(`UPDATE operation SET state='succeeded', stage=?, safe_error=NULL,
-		finished_at=now(), updated_at=now(), provider_delivery_claimed_at=NULL`+mandatoryArtistSearchCASWhere, args...).Exec(ctx)
+	result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded', stage=?, safe_error=NULL,
+		finished_at=now(), updated_at=now(), provider_delivery_claimed_at=NULL`+mandatoryArtistSearchCASWhere), args...).Exec(ctx)
 	if err != nil {
 		return false, fmt.Errorf("settle mandatory artist search operation: %w", err)
 	}
@@ -666,7 +675,7 @@ func (batch *artistReceiptBatch) capture(ctx context.Context, tx bun.Tx, fence P
 			}
 			batch.confirm = nil
 		}
-		result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
+		result, err := artistSearchWrite(tx, artistSearchDependencyMutation, `UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
 			WHERE parent_run_id=? AND request_id=? AND cache_key=?
 				AND terminal_outcome IS NULL AND accepted_artist_response IS NULL`,
 			string(raw), row.RunID, fence.OperationID, key).Exec(ctx)
@@ -821,8 +830,8 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ct
 			}
 		}
 		batch := artistReceiptBatch{confirm: func() error {
-			result, err := tx.NewRaw(`UPDATE operation SET updated_at=clock_timestamp() WHERE `+owner+`
-				AND kind=? AND provider_configuration_identity=? AND input_snapshot=?::jsonb`,
+			result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET updated_at=clock_timestamp() WHERE `+owner+`
+				AND kind=? AND provider_configuration_identity=? AND input_snapshot=?::jsonb`),
 				append(args, kind, identity, input)...).Exec(ctx)
 			if err != nil {
 				return fmt.Errorf("confirm artist matching response delivery: %w", err)

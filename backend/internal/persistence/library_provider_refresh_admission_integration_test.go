@@ -79,7 +79,7 @@ func TestLibraryProviderRefreshAdmissionBindsAndEnqueuesAtomicallyPostgreSQL(t *
 	if _, err := db.NewRaw(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Refresh admission')`, providerReleaseID, provider.ID, boundMBID.String()).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, provider.ID, providerReleaseID, releaseID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(testpostgres.ManualBindingSQL("release", 1), provider.ID, providerReleaseID, releaseID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	repo := NewSetupManagerRepository(db)
@@ -121,7 +121,7 @@ func TestLibraryProviderRefreshAdmissionBindsAndEnqueuesAtomicallyPostgreSQL(t *
 	}
 
 	// Rebinding the local release invalidates the previously captured MBID.
-	if _, err := db.NewRaw(`UPDATE provider_release SET provider_key=? WHERE id=?`, reboundMBID.String(), providerReleaseID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(testpostgres.RekeyProviderSQL("release", `id=?`), reboundMBID.String(), providerReleaseID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	stale := newOperation(boundMBID)

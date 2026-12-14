@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
 
@@ -151,10 +152,10 @@ func (repository *collectionTestRepository) upsertProviderIdentityLink(ctx conte
 		if err == nil && existingMethod == "manual" && link.Method != "manual" {
 			return fmt.Errorf("upsert provider identity link: automatic decision cannot replace manual decision")
 		}
-		write := fmt.Sprintf(`INSERT INTO %s (provider_id,%s,%s,method,policy_version) VALUES (?,?,?,?,?)
-			ON CONFLICT (provider_id,%s) DO UPDATE SET %s=EXCLUDED.%s,method=EXCLUDED.method,policy_version=EXCLUDED.policy_version
+		write := bindingidentity.InsertSQL(entityKind, `VALUES (?,?,?,?,?)`, fmt.Sprintf(`ON CONFLICT (provider_id,%s)
+			DO UPDATE SET %s=EXCLUDED.%s,method=EXCLUDED.method,policy_version=EXCLUDED.policy_version
 			WHERE %s.method <> 'manual' OR EXCLUDED.method = 'manual'`,
-			table, providerColumn, localColumn, providerColumn, localColumn, localColumn, table)
+			providerColumn, localColumn, localColumn, table))
 		result, err := tx.ExecContext(ctx, write, link.ProviderID, link.ProviderEntityID, link.LocalEntityID, link.Method, link.PolicyVersion)
 		if err != nil {
 			return fmt.Errorf("upsert provider identity link: write decision: %w", err)

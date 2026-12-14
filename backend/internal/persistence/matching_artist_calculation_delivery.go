@@ -405,12 +405,12 @@ func appendCurrentArtistDeliveryPhase(
 	if err != nil {
 		return err
 	}
-	if err := writeCurrentMatchingRow(ctx, tx, "advance current artist cursor",
+	if err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "advance current artist cursor",
 		`UPDATE matching_acquisition SET current_phase=?,revision=revision+1 WHERE run_id=? AND current_phase=? AND revision=?`,
 		MatchingAcquisitionCurrentArtistCalculation, runID, expectedPhase, revision); err != nil {
 		return err
 	}
-	return writeCurrentMatchingRow(ctx, tx, "append current artist shortlist phase",
+	return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "append current artist shortlist phase",
 		`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
 		VALUES (?,?,?,?::jsonb,?::jsonb,'[]'::jsonb)`, runID, revision+1, MatchingAcquisitionCurrentArtistCalculation, string(input), string(output))
 }
@@ -437,18 +437,18 @@ func enqueueCurrentArtistDelivery(
 		return errors.New("enqueue current artist delivery: River job is missing")
 	}
 	newJobID := job.Job.ID
-	if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,?)`,
+	if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,?)`,
 		operation.ID, newJobID, operation.Attempt).Exec(ctx); err != nil {
 		return fmt.Errorf("register current artist delivery: %w", err)
 	}
-	if _, err := tx.NewRaw(`UPDATE matching_run SET state=?,current_river_job_id=?,active_river_job_id=NULL,
+	if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state=?,current_river_job_id=?,active_river_job_id=NULL,
 		active_river_attempt=NULL,active_execution_epoch=NULL,updated_at=? WHERE id=?`,
 		state, newJobID, now, operation.ID).Exec(ctx); err != nil {
 		return fmt.Errorf("replace current artist run delivery: %w", err)
 	}
 	operation.State, operation.Stage, operation.RiverJobID, operation.UpdatedAt = "queued", stage, &newJobID, now
-	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "river_job_id", "updated_at", "attempt",
-		"safe_error", "started_at", "finished_at", "bytes_completed", "bytes_total").WherePK().Exec(ctx); err != nil {
+	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "river_job_id", "updated_at", "attempt",
+		"safe_error", "started_at", "finished_at", "bytes_completed", "bytes_total").WherePK()); err != nil {
 		return fmt.Errorf("replace current artist operation delivery: %w", err)
 	}
 	return nil
@@ -499,19 +499,19 @@ func failCurrentArtistDelivery(ctx context.Context, tx bun.Tx, operation *Operat
 	if err := consumeCurrentArtistDelivery(ctx, tx, operation, jobID, now); err != nil {
 		return err
 	}
-	if _, err := tx.NewRaw(`UPDATE matching_run SET state='failed',active_river_job_id=NULL,
+	if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state='failed',active_river_job_id=NULL,
 		active_river_attempt=NULL,active_execution_epoch=NULL,updated_at=? WHERE id=?`, now, operation.ID).Exec(ctx); err != nil {
 		return fmt.Errorf("fail current artist run: %w", err)
 	}
 	operation.State, operation.Stage, operation.SafeError, operation.FinishedAt, operation.UpdatedAt = "failed", "failed", &safeMessage, &now, now
-	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK()); err != nil {
 		return fmt.Errorf("fail current artist operation: %w", err)
 	}
 	return nil
 }
 
 func consumeCurrentArtistDelivery(ctx context.Context, tx bun.Tx, operation *Operation, jobID int64, now time.Time) error {
-	result, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=?
+	result, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=?
 		WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`,
 		now, operation.ID, jobID, operation.Attempt).Exec(ctx)
 	if err != nil {

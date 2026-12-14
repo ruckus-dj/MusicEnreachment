@@ -92,7 +92,8 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 		WherePK().Exec(ctx); err != nil {
 		t.Fatalf("promote canonical SHA identity with cached probe metadata: %v", err)
 	}
-	if _, err := database.NewRaw(`INSERT INTO media_probe_cache(source_sha256,ffprobe_version,analysis_policy_version,result_id) VALUES(?,?,?,?)`, digest, probeVersion, analysisPolicy, probeVariantID).Exec(ctx); err != nil {
+	if _, err := database.NewRaw(`INSERT INTO media_probe_cache(source_sha256,ffprobe_version,ffprobe_version_sha256,analysis_policy_version,result_id)
+		VALUES(?,?,sha256(convert_to(?, 'UTF8')),?,?)`, digest, probeVersion, probeVersion, analysisPolicy, probeVariantID).Exec(ctx); err != nil {
 		t.Fatalf("register promoted canonical probe cache result: %v", err)
 	}
 	lookedUp, hit, err := repository.LookupSourceProbe(ctx, [sha256.Size]byte(digest), probeVersion, analysisPolicy)

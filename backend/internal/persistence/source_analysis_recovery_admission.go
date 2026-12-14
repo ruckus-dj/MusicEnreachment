@@ -255,8 +255,7 @@ func writeSourceAnalysisRecoveryBatch(ctx context.Context, tx bun.Tx, batch []so
 	}
 	operations := make([]*Operation, 0, len(batch))
 	operationIDs := make([]uuid.UUID, 0, len(batch))
-	holdValues := make([]string, 0, len(batch))
-	holdArgs := make([]any, 0, len(batch)*2)
+	holds := make([]sourceAnalysisWorkHold, 0, len(batch))
 	var toolValues []string
 	var toolArgs []any
 	var queued []enumeratedQueuedSourceAnalysisStep
@@ -270,8 +269,7 @@ func writeSourceAnalysisRecoveryBatch(ctx context.Context, tx bun.Tx, batch []so
 		operation.Attempt = max(operation.Attempt, 1)
 		operations = append(operations, &operation)
 		operationIDs = append(operationIDs, operation.ID)
-		holdValues = append(holdValues, "(?::uuid,?::uuid)")
-		holdArgs = append(holdArgs, operation.ID, entry.workID)
+		holds = append(holds, sourceAnalysisWorkHold{operationID: operation.ID, workID: entry.workID})
 		seen := make(map[uuid.UUID]bool, len(operation.SourceAnalysisTools))
 		for _, tool := range operation.SourceAnalysisTools {
 			if !seen[tool.InstallationID] {
@@ -288,8 +286,11 @@ func writeSourceAnalysisRecoveryBatch(ctx context.Context, tx bun.Tx, batch []so
 	if _, err := tx.NewInsert().Model(&operations).Exec(ctx); err != nil {
 		return nil, fmt.Errorf("admit source analysis batch: insert operations: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO operation_source_work_hold(operation_id,work_id) VALUES `+strings.Join(holdValues, ","), holdArgs...).Exec(ctx); err != nil {
-		return nil, fmt.Errorf("admit source analysis batch: hold work: %w", err)
+	if err := notifyInsertedOperations(ctx, tx, operationIDs); err != nil {
+		return nil, err
+	}
+	if err := insertSourceAnalysisWorkHolds(ctx, tx, holds); err != nil {
+		return nil, fmt.Errorf("admit source analysis batch: %w", err)
 	}
 	if len(toolValues) != 0 {
 		if _, err := tx.NewRaw(`INSERT INTO operation_tool_read_hold(operation_id,installation_id) VALUES `+strings.Join(toolValues, ","), toolArgs...).Exec(ctx); err != nil {
@@ -298,6 +299,9 @@ func writeSourceAnalysisRecoveryBatch(ctx context.Context, tx bun.Tx, batch []so
 	}
 	if err := queueEnumeratedSourceAnalysisSteps(ctx, tx, queued); err != nil {
 		return nil, err
+	}
+	if err := validateSourceAnalysisOwnership(ctx, tx, operationIDs...); err != nil {
+		return nil, fmt.Errorf("admit source analysis batch: %w", err)
 	}
 	if _, err := tx.NewRaw(`UPDATE scan_pipeline_analysis link SET operation_id=step.execution_operation_id
 		FROM source_analysis_step step WHERE step.execution_operation_id IN (?) AND link.outcome IS NULL

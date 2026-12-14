@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
 
@@ -19,20 +20,19 @@ func moveMusicBrainzRecordingBinding(ctx context.Context, tx bun.Tx, merge music
 	if merge.OldOwnerID == uuid.Nil {
 		return "", nil
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE provider_local_recording SET provider_recording_id=?
-		WHERE provider_id=? AND provider_recording_id=? AND local_recording_id=?`,
+	if err := bindingidentity.ProvisionEntity(ctx, tx, "recording", merge.ProviderID, merge.TargetProviderEntityID); err != nil {
+		return "", err
+	}
+	n, err := writeCatalogBinding(ctx, tx, "recording", bindingidentity.MoveProvisionedSQL("recording", "",
+		`provider_id=? AND provider_recording_id=? AND local_recording_id=?`),
 		merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
 	if err != nil {
 		return "", fmt.Errorf("move MusicBrainz recording binding: %w", err)
 	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return "", fmt.Errorf("check moved MusicBrainz recording binding: %w", err)
-	}
 	if n != 1 {
 		return "", fmt.Errorf("musicbrainz recording binding changed during merge: %w", errMusicBrainzMergeStale)
 	}
-	return "", nil
+	return "", notifyProviderLocalBindings(ctx, tx, "recording", merge.OldOwnerID)
 }
 
 func musicBrainzRecordingBindingIncompatible(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (bool, error) {

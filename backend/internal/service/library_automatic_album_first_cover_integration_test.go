@@ -143,8 +143,7 @@ func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, linked, fallback
 		return
 	}
 	if !linked {
-		if _, err := db.ExecContext(ctx, `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-			SELECT provider_id,id,?,'manual' FROM provider_release`, release); err != nil {
+		if _, err := db.ExecContext(ctx, testpostgres.BindingSQL("release", `SELECT provider_id,id,?,'manual',NULL FROM provider_release`), release); err != nil {
 			t.Fatal(err)
 		}
 		expectReady(false)

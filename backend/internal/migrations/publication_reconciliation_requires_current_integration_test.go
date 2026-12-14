@@ -37,7 +37,13 @@ func TestPublicationReconciliationRequiresCurrentMigration(t *testing.T) {
 			{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{release}},
 			{`INSERT INTO release_artist(release_id,position,artist_id) VALUES (?,0,?)`, []any{release, artist}},
 			{`INSERT INTO local_track(id,title) VALUES (?,'track')`, []any{track}},
-			{`INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,1)`,
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,1) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`,
 				[]any{legacyPosition, release, track, latentPosition, release, track}},
 			{insertRequest, []any{epoch, legacyPosition, 3}},
 			{insertDirtyScope, []any{epoch, legacyPosition, 3}},

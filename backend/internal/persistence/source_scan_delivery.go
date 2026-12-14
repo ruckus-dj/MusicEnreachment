@@ -73,7 +73,7 @@ func (repository *SourceInventoryRepository) StartSourceScanDelivery(ctx context
 			operation.State = "running"
 			operation.StartedAt = ptrTime(startedAt)
 			operation.UpdatedAt = startedAt
-			if _, err := tx.NewUpdate().Model(operation).Column("state", "started_at", "updated_at").WherePK().Exec(ctx); err != nil {
+			if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "started_at", "updated_at").WherePK()); err != nil {
 				return fmt.Errorf("start source scan delivery: %w", err)
 			}
 			if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_run (scan_operation_id, scan_attempt, started_at)
@@ -98,7 +98,7 @@ func (repository *SourceInventoryRepository) SetSourceScanDeliveryStage(ctx cont
 		}
 		operation.Stage = stage
 		operation.UpdatedAt = time.Now().UTC()
-		if _, err := tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("update source scan delivery: %w", err)
 		}
 		return nil
@@ -218,7 +218,10 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 		operation.TargetSourceRootID = nil
 		operation.TargetSourceLocationID = nil
 		operation.RerunTarget = false
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK()); err != nil {
+			return fmt.Errorf("finish source scan delivery: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
 			return fmt.Errorf("finish source scan delivery: %w", err)
 		}
 		if state == "succeeded" {

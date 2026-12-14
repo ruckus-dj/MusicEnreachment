@@ -3,6 +3,7 @@
 package persistence
 
 import (
+	"context"
 	"errors"
 	"path"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/uptrace/bun"
 )
 
 func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *testing.T) {
@@ -118,12 +120,14 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	if _, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt); !errors.Is(err, ErrOrdinaryPublicationInstallPending) {
 		t.Fatalf("second begin = %v; want pending", err)
 	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt SET candidate_generation=? WHERE operation_id=?`, uuid.New(), guard.OperationID); err == nil {
-		t.Fatal("changed the admitted attempt")
+	err = f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		attempt := TrackPublicationAttempt{OperationID: guard.OperationID, CandidateGeneration: uuid.New()}
+		return updatePublicationAttemptWithoutInstall(ctx, tx, &attempt, "candidate_generation")
+	})
+	if !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("candidate change against admitted attempt = %v", err)
 	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE publication_ordinary_install_permit SET receipt='{}' WHERE operation_id=?`, guard.OperationID); err == nil {
-		t.Fatal("changed the admitted receipt")
-	}
+	assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 3) // Same-path endpoints are deduplicated.
 	if ok, err := repository.CommitPublicationResult(ctx, guard, receipt.Result); ok || !errors.Is(err, ErrOrdinaryPublicationInstallPending) {
 		t.Fatalf("unpermitted commit = %v, %v", ok, err)
 	}
@@ -163,6 +167,7 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, successor); pending != nil || err != nil {
 		t.Fatalf("permit remained after finish: %#v, %v", pending, err)
 	}
+	assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 0)
 	if state, err := repository.ReadOrdinaryPublicationInstallState(ctx, successor, *admitted); err != nil || state != OrdinaryPublicationInstallFinished {
 		t.Fatalf("finished acknowledgement readback = %q, %v", state, err)
 	}
@@ -194,6 +199,21 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 		t.Fatalf("begin = %#v, %v", admitted, err)
 	}
 	guard.OrdinaryInstallLeaseToken = admitted.Token
+	err = f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		record, err := readOrdinaryPublicationInstall(ctx, tx, guard)
+		if err != nil {
+			return err
+		}
+		if record == nil {
+			t.Fatal("admitted receipt is missing")
+		}
+		record.Receipt.OutputRoot += "-stale"
+		return record.consume(ctx, tx, guard)
+	})
+	if !errors.Is(err, ErrOrdinaryPublicationInstallPending) {
+		t.Fatalf("consume with stale receipt = %v", err)
+	}
+	assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 3)
 	if _, err := f.db.ExecContext(ctx, `CREATE FUNCTION fail_ordinary_finish() RETURNS trigger LANGUAGE plpgsql
 		AS $$ BEGIN RAISE EXCEPTION 'injected ordinary finish failure'; END $$`); err != nil {
 		t.Fatal(err)
@@ -209,6 +229,7 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 	if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, guard); err != nil || pending == nil || pending.Token != admitted.Token {
 		t.Fatalf("failed finish consumed receipt: %#v, %v", pending, err)
 	}
+	assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 3)
 	if state, err := repository.ReadOrdinaryPublicationInstallState(ctx, guard, *admitted); err != nil || state != OrdinaryPublicationInstallPending {
 		t.Fatalf("rolled-back finish readback = %q, %v", state, err)
 	}
@@ -221,6 +242,7 @@ func TestOrdinaryPublicationInstallRetainsReceiptOnFinishFailureAndAllowsExactAb
 	if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, guard); pending != nil || err != nil {
 		t.Fatalf("permit remained after abort: %#v, %v", pending, err)
 	}
+	assertPublicationInstallEndpointCount(t, f.db, guard.OperationID, 0)
 	if state, err := repository.ReadOrdinaryPublicationInstallState(ctx, guard, *admitted); err != nil || state != OrdinaryPublicationInstallAborted {
 		t.Fatalf("aborted acknowledgement readback = %q, %v", state, err)
 	}

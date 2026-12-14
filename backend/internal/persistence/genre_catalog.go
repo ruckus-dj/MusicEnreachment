@@ -407,7 +407,7 @@ func (repository *GenreCatalogRepository) retireRefreshOperation(ctx context.Con
 	if request.OperationID == uuid.Nil || (request.Status != "queued" && request.Status != "running") {
 		return uuid.Nil, nil
 	}
-	result, err := tx.NewRaw(`UPDATE operation SET state='failed', stage='failed', safe_error=?, finished_at=now(), updated_at=now() WHERE id=? AND kind='refresh_genre_catalog_v1' AND state IN ('queued','running') AND attempt=1 AND river_job_id=?`, message, request.OperationID, request.JobID).Exec(ctx)
+	result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed', stage='failed', safe_error=?, finished_at=now(), updated_at=now() WHERE id=? AND kind='refresh_genre_catalog_v1' AND state IN ('queued','running') AND attempt=1 AND river_job_id=?`), message, request.OperationID, request.JobID).Exec(ctx)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("retire missing genre catalog operation: %w", err)
 	}
@@ -448,7 +448,7 @@ func (repository *GenreCatalogRepository) createRefreshOperation(
 		return 0, uuid.Nil, fmt.Errorf("enqueue genre catalog refresh: %w", err)
 	}
 	jobID := result.Job.ID
-	if _, err := tx.NewRaw(`UPDATE operation SET river_job_id=? WHERE id=?`, jobID, operation.ID).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET river_job_id=? WHERE id=?`), jobID, operation.ID).Exec(ctx); err != nil {
 		return 0, uuid.Nil, fmt.Errorf("bind genre catalog operation delivery: %w", err)
 	}
 	updated, err := tx.NewRaw(`UPDATE genre_catalog SET refresh_status='queued', refresh_job_id=?, refresh_operation_id=?,
@@ -516,7 +516,7 @@ func (repository *GenreCatalogRepository) ClaimRefresh(ctx context.Context, jobI
 			}
 			return fmt.Errorf("read genre catalog operation: %w", err)
 		}
-		result, err := tx.NewRaw(`UPDATE operation SET state='running', stage='refreshing', started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND kind='refresh_genre_catalog_v1' AND state IN ('queued','running') AND attempt=1 AND river_job_id=?`, operationID, jobID).Exec(ctx)
+		result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running', stage='refreshing', started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND kind='refresh_genre_catalog_v1' AND state IN ('queued','running') AND attempt=1 AND river_job_id=?`), operationID, jobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("claim genre catalog operation: %w", err)
 		}
@@ -592,7 +592,7 @@ func (repository *GenreCatalogRepository) ReplaceFenced(ctx context.Context, job
 				return nil
 			}
 		}
-		result, err := tx.NewRaw(`UPDATE operation SET state='succeeded', stage='finished', finished_at=?, updated_at=?, safe_error=NULL WHERE id=? AND kind='refresh_genre_catalog_v1' AND state='running' AND attempt=1 AND river_job_id=?`, at, at, operationID, jobID).Exec(ctx)
+		result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded', stage='finished', finished_at=?, updated_at=?, safe_error=NULL WHERE id=? AND kind='refresh_genre_catalog_v1' AND state='running' AND attempt=1 AND river_job_id=?`), at, at, operationID, jobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("complete genre catalog operation: %w", err)
 		}
@@ -640,7 +640,7 @@ func (repository *GenreCatalogRepository) RecordFailureFenced(ctx context.Contex
 			}
 			return fmt.Errorf("read genre catalog operation: %w", err)
 		}
-		result, err := tx.NewRaw(`UPDATE operation SET state='failed', stage='failed', safe_error=?, finished_at=?, updated_at=? WHERE id=? AND kind='refresh_genre_catalog_v1' AND state='running' AND attempt=1 AND river_job_id=?`, message, at, at, operationID, jobID).Exec(ctx)
+		result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed', stage='failed', safe_error=?, finished_at=?, updated_at=? WHERE id=? AND kind='refresh_genre_catalog_v1' AND state='running' AND attempt=1 AND river_job_id=?`), message, at, at, operationID, jobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail genre catalog operation: %w", err)
 		}

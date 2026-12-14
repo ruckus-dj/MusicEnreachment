@@ -113,6 +113,9 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 			attempt.CandidateGeneration != guard.CandidateGeneration {
 			return nil
 		}
+		if err := validatePublicationOperationOwnership(ctx, tx, guard.OperationID); err != nil {
+			return err
+		}
 		if !publicationAttemptReadyForTrackDelivery(attempt) {
 			return nil
 		}
@@ -211,7 +214,7 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 			if claim.State == "executing" && claim.BootUUID != guard.BootUUID {
 				if version == PublicationSourceRepublishInputsVersion && attempt.SourceRepublishStart == nil {
 					result, err := tx.NewRaw(`UPDATE track_publication_attempt SET resume_mode=?
-						WHERE operation_id=? AND resume_mode=?`, PublicationResumeModeInspectSourceRepublishTarget,
+						WHERE operation_id=? AND resume_mode=? AND `+publicationAttemptWithoutInstall, PublicationResumeModeInspectSourceRepublishTarget,
 						guard.OperationID, PublicationResumeModePrepare).Exec(ctx)
 					if err != nil {
 						return fmt.Errorf("claim publication delivery: persist source-republish recovery mode: %w", err)
@@ -232,7 +235,7 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 				guard.DeliveryToken, guard.OperationID, guard.ApplicationAttempt).Exec(ctx); err != nil {
 				return fmt.Errorf("claim publication delivery: replace prior delivery: %w", err)
 			}
-			if _, err := tx.NewRaw(`UPDATE operation SET stage='preparing', updated_at=now() WHERE id=? AND state='running'`, guard.OperationID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET stage='preparing', updated_at=now() WHERE id=? AND state='running'`), guard.OperationID).Exec(ctx); err != nil {
 				return fmt.Errorf("claim publication delivery: restart operation preparation: %w", err)
 			}
 			if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='preparing' WHERE operation_id=?`, guard.OperationID).Exec(ctx); err != nil {
@@ -278,7 +281,7 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 			return fmt.Errorf("claim publication delivery: insert claim: %w", err)
 		}
 		if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
-			if _, err := tx.NewRaw(`UPDATE operation SET state='running', started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND state='queued'`, guard.OperationID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running', started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND state='queued'`), guard.OperationID).Exec(ctx); err != nil {
 				return fmt.Errorf("claim publication delivery: start recovery operation: %w", err)
 			}
 			if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='preparing' WHERE operation_id=? AND phase='queued'`, guard.OperationID).Exec(ctx); err != nil {
@@ -287,7 +290,7 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 			outcome = PublicationDeliverySourceRepublishRecovery
 			return nil
 		}
-		if _, err := tx.NewRaw(`UPDATE operation SET state='running', stage='preparing', started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND state='queued'`, guard.OperationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running', stage='preparing', started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND state='queued'`), guard.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("claim publication delivery: start operation: %w", err)
 		}
 		if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='preparing' WHERE operation_id=? AND phase='queued'`, guard.OperationID).Exec(ctx); err != nil {

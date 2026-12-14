@@ -415,7 +415,13 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 					VALUES (?,'Manual sibling','{"artist_credit_origin":{"version":1,"kind":"provider_position"}}')`, manualTrackID); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,1)`,
+				if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+					INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,1) RETURNING release_id, medium
+				), fixture_medium AS (
+					INSERT INTO release_medium(release_id,medium)
+					SELECT DISTINCT release_id, medium FROM fixture_position
+					ON CONFLICT (release_id,medium) DO NOTHING
+				) SELECT 1 FROM fixture_position`,
 					manualID, fixture.releaseID, manualTrackID); err != nil {
 					return err
 				}

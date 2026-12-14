@@ -91,10 +91,8 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 					{`INSERT INTO local_release(id,title) VALUES (?,'Local album')`, []any{releaseID}},
 					{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'Artist','')`, []any{releaseID, artistID}},
 					{`INSERT INTO local_recording(id,title) VALUES (?,'Local recording')`, []any{recordingID}},
-					{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-					 SELECT provider_id,id,?,'manual' FROM provider_release WHERE provider_id=? AND provider_key=?`, []any{releaseID, source.ProviderID, old}},
-					{`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method)
-					 SELECT provider_id,id,?,'manual' FROM provider_recording WHERE provider_id=? AND provider_key=?`, []any{recordingID, source.ProviderID, recording}},
+					{testpostgres.BindingSQL("release", `SELECT provider_id,id,?,'manual',NULL FROM provider_release WHERE provider_id=? AND provider_key=?`), []any{releaseID, source.ProviderID, old}},
+					{testpostgres.BindingSQL("recording", `SELECT provider_id,id,?,'manual',NULL FROM provider_recording WHERE provider_id=? AND provider_key=?`), []any{recordingID, source.ProviderID, recording}},
 				} {
 					if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {
 						return err
@@ -109,12 +107,17 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 						VALUES (?,'Manual title','{"manual_fixture":true}')`, trackID); err != nil {
 						return err
 					}
-					if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position)
-						VALUES (?,?,?,?,0,?)`, posID, releaseID, trackID, recordingID, i); err != nil {
+					if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+						INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position)
+						VALUES (?,?,?,?,0,?) RETURNING release_id, medium
+					), fixture_medium AS (
+						INSERT INTO release_medium(release_id,medium)
+						SELECT DISTINCT release_id, medium FROM fixture_position
+						ON CONFLICT (release_id,medium) DO NOTHING
+					) SELECT 1 FROM fixture_position`, posID, releaseID, trackID, recordingID, i); err != nil {
 						return err
 					}
-					if _, err := tx.ExecContext(ctx, `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-						VALUES (?,?,?,'manual')`, source.ProviderID, musicbrainz.ReleaseTrackID(old, mbid), trackID); err != nil {
+					if _, err := tx.ExecContext(ctx, testpostgres.ManualBindingSQL("track", 1), source.ProviderID, musicbrainz.ReleaseTrackID(old, mbid), trackID); err != nil {
 						return err
 					}
 				}
@@ -125,6 +128,7 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 			}); err != nil {
 				t.Fatal(err)
 			}
+			testpostgres.SeedCatalogRevisions(t, db)
 			readCurrent := func() string {
 				t.Helper()
 				var value string

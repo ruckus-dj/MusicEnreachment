@@ -205,8 +205,8 @@ func (repository *SetupManagerRepository) restoreLostToolsDelivery(ctx context.C
 			} else if operation.SafeError != nil && *operation.SafeError != "" {
 				safe = *operation.SafeError
 			}
-			updated, err := tx.NewRaw(`UPDATE operation SET state='failed',safe_error=?,finished_at=now(),updated_at=now()
-				WHERE id=?`, safe, operation.ID).Exec(ctx)
+			updated, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed',safe_error=?,finished_at=now(),updated_at=now()
+				WHERE id=?`), safe, operation.ID).Exec(ctx)
 			if err != nil {
 				return err
 			}
@@ -250,7 +250,7 @@ func (repository *SetupManagerRepository) restoreLostToolsDelivery(ctx context.C
 				return err
 			}
 		}
-		updated, err := tx.NewRaw(`UPDATE operation SET attempt=attempt+1,river_job_id=?,safe_error=NULL,updated_at=now() WHERE id=?`,
+		updated, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET attempt=attempt+1,river_job_id=?,safe_error=NULL,updated_at=now() WHERE id=?`),
 			result.Job.ID, operation.ID).Exec(ctx)
 		if err != nil {
 			return err

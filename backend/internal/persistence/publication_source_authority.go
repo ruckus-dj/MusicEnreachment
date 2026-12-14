@@ -35,7 +35,13 @@ func compareAndSetPositionSourceAuthorityTx(ctx context.Context, tx bun.Tx, expe
 		return false, fmt.Errorf("compare position source authority: %w", err)
 	}
 	rows, err := result.RowsAffected()
-	return rows == 1, err
+	if err != nil || rows != 1 {
+		return false, err
+	}
+	if err := advanceManualPosition(ctx, tx, authority.PositionID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // carryPositionSourceAuthorityTx advances only an existing, generation-matched

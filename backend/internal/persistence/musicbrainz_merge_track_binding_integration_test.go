@@ -4,13 +4,13 @@ package persistence
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -45,7 +45,13 @@ func TestMusicBrainzRecordingMergeConcurrentTrackBindingPostgreSQL(t *testing.T)
 					}{
 						{`INSERT INTO local_release(id,title) VALUES (?,'other')`, []any{otherRelease}},
 						{`INSERT INTO local_track(id,title) VALUES (?,'other')`, []any{otherTrack}},
-						{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{otherPosition, otherRelease, otherTrack}},
+						{`WITH fixture_position AS (
+							INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+						), fixture_medium AS (
+							INSERT INTO release_medium(release_id,medium)
+							SELECT DISTINCT release_id, medium FROM fixture_position
+							ON CONFLICT (release_id,medium) DO NOTHING
+						) SELECT 1 FROM fixture_position`, []any{otherPosition, otherRelease, otherTrack}},
 					} {
 						if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
 							return err
@@ -62,6 +68,7 @@ func TestMusicBrainzRecordingMergeConcurrentTrackBindingPostgreSQL(t *testing.T)
 				if action == "bind" {
 					exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, source.ProviderID, providerTrack)
 				}
+				testpostgres.SeedCatalogRevisions(t, db)
 				abort := errors.New("rollback concurrent binding change")
 				changed := false
 				conflict, err := repo.acceptMusicBrainzMerge(ctx, merge, func(ctx context.Context, tx bun.Tx, state musicBrainzMergeContext) (string, error) {
@@ -74,21 +81,22 @@ func TestMusicBrainzRecordingMergeConcurrentTrackBindingPostgreSQL(t *testing.T)
 						if _, err := writer.ExecContext(ctx, `SET LOCAL lock_timeout='500ms'`); err != nil {
 							return err
 						}
-						var result sql.Result
+						var n int64
 						var resultErr error
 						switch action {
 						case "delete":
-							result, resultErr = writer.ExecContext(ctx, `DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=? AND local_track_id=?`, source.ProviderID, providerTrack, track)
+							n, resultErr = writeCatalogBinding(ctx, writer, "track", `DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=? AND local_track_id=?`, source.ProviderID, providerTrack, track)
 						case "move":
-							result, resultErr = writer.ExecContext(ctx, `UPDATE provider_local_track SET local_track_id=? WHERE provider_id=? AND provider_track_id=? AND local_track_id=?`, otherTrack, source.ProviderID, providerTrack, track)
+							n, resultErr = writeCatalogBinding(ctx, writer, "track", `UPDATE provider_local_track SET local_track_id=? WHERE provider_id=? AND provider_track_id=? AND local_track_id=?`, otherTrack, source.ProviderID, providerTrack, track)
 						case "bind":
-							result, resultErr = writer.ExecContext(ctx, `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`, source.ProviderID, providerTrack, otherTrack)
+							n, resultErr = writeCatalogBinding(ctx, writer, "track", bindingidentity.InsertProvisionedSQL("track",
+								`VALUES (?::uuid,?::uuid,?::uuid,'manual',NULL)`, ""), source.ProviderID, providerTrack, otherTrack)
 						}
 						if resultErr != nil {
 							return resultErr
 						}
-						if n, err := result.RowsAffected(); err != nil || n != 1 {
-							return fmt.Errorf("binding change affected %d rows: %v", n, err)
+						if n != 1 {
+							return fmt.Errorf("binding change affected %d rows", n)
 						}
 						if !commit {
 							return abort

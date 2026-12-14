@@ -101,14 +101,14 @@ func (repository *SetupManagerRepository) DiscardOrdinaryPublicationCollision(
 		if start := attempt.ExecutionStart; start != nil && start.NativeResult != nil &&
 			samePublicationPreparedResult(*start.NativeResult, result) {
 			start.NativeResult = nil
-			if _, err := tx.NewUpdate().Model(attempt).Column("execution_start").WherePK().Exec(ctx); err != nil {
+			if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "execution_start"); err != nil {
 				return fmt.Errorf("discard ordinary publication result after collision: %w", err)
 			}
 		}
 		if start := attempt.SourceRepublishStart; start != nil && start.Candidate != nil &&
 			sameJSONValue(mustPublicationJSON(*start.Candidate), mustPublicationJSON(result.InstalledOwnership.Identity)) {
 			start.Candidate = nil
-			if _, err := tx.NewUpdate().Model(attempt).Column("source_republish_start").WherePK().Exec(ctx); err != nil {
+			if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "source_republish_start"); err != nil {
 				return fmt.Errorf("discard source-republish candidate after collision: %w", err)
 			}
 		}
@@ -846,12 +846,12 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		if orderedOrdinaryInstall {
 			// Remove the exact fence inside the same transaction as settlement.
 			// Any failed write restores it, including on an ambiguous commit.
-			if err := consumeOrdinaryPublicationInstall(ctx, tx, guard.OperationID, ordinary.finishToken); err != nil {
+			if err := ordinary.record.consume(ctx, tx, guard); err != nil {
 				return err
 			}
 		} else if prepared != nil {
 			// Its CURRENT fence must also come down before the projection write.
-			if err := prepared.consume(ctx, tx, attempt.OperationID); err != nil {
+			if err := prepared.consume(ctx, tx, guard, attempt, result, scope); err != nil {
 				return err
 			}
 		}
@@ -872,7 +872,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				return fmt.Errorf("commit publication result: insert current publication: %w", err)
 			}
 		} else {
-			res, err := tx.NewUpdate().Model(&publication).Column("epoch", "generation", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets", "initial_lyrics", "cover_embedding", "matching_confidence", "quality_policy_version", "validated_at").Where("position_id=? AND generation=?", attempt.PositionID, *attempt.ExpectedGeneration).Exec(ctx)
+			res, err := tx.NewUpdate().Model(&publication).
+				Column("epoch", "generation", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets",
+					"initial_lyrics", "cover_embedding", "matching_confidence", "quality_policy_version", "validated_at").
+				Where("position_id=? AND epoch=? AND generation=?", attempt.PositionID, attempt.Epoch, *attempt.ExpectedGeneration).
+				Where(publicationCurrentWithoutInstall).Exec(ctx)
 			if err != nil {
 				return fmt.Errorf("commit publication result: replace current publication: %w", err)
 			}
@@ -886,6 +890,9 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				}
 				return nil
 			}
+		}
+		if err := advancePublicationCurrent(ctx, tx, attempt.PositionID); err != nil {
+			return err
 		}
 		if previous != nil {
 			next := publication
@@ -981,14 +988,17 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				}
 			}
 		}
-		if _, err := tx.NewRaw(`DELETE FROM publication_source_hold WHERE operation_id=?`, attempt.OperationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(releasePublicationHoldSQL, attempt.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: release source holds: %w", err)
 		}
 		if _, err := tx.NewRaw(`DELETE FROM operation_tool_read_hold WHERE operation_id=?`, attempt.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: release tool holds: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage='succeeded',finished_at=now(),updated_at=now(),tools_read_required=false WHERE id=?`, attempt.OperationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded',stage='succeeded',finished_at=now(),updated_at=now(),tools_read_required=false WHERE id=?`), attempt.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: finish operation: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, attempt.OperationID); err != nil {
+			return fmt.Errorf("commit publication result: %w", err)
 		}
 		if previous == nil || previous.Epoch != publication.Epoch || previous.Generation != publication.Generation {
 			if err := recordPublicationResultReceiptTx(ctx, tx, attempt, guard.ApplicationAttempt); err != nil {
@@ -998,8 +1008,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		if _, err := tx.NewRaw(`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=?`, guard.OperationID, guard.ApplicationAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: delete delivery claim: %w", err)
 		}
-		if _, err := tx.NewRaw(`DELETE FROM track_publication_attempt WHERE operation_id=?`, attempt.OperationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(releasePublicationAttemptSQL, attempt.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: consume attempt: %w", err)
+		}
+		if err := validatePublicationOperationOwnership(ctx, tx, attempt.OperationID); err != nil {
+			return err
 		}
 		if err := NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID); err != nil {
 			return err

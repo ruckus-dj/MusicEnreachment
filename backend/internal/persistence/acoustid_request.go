@@ -97,9 +97,9 @@ func (repository *ProviderCacheRepository) ReadCurrentAcoustIDLookup(ctx context
 			sourceID, acoustIDSourceIdentity).Scan(ctx, &execution.Revision); err != nil {
 			return fmt.Errorf("read current AcoustID configuration: %w", err)
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE operation SET provider_cache_key=?, provider_configuration_identity=?
+		result, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET provider_cache_key=?, provider_configuration_identity=?
 			WHERE id=? AND kind='provider_acoustid_lookup' AND state='running' AND attempt=? AND river_job_id=?
-			AND provider_execution_epoch=? AND provider_source_id=? AND input_snapshot->>'work_id'=?`,
+			AND provider_execution_epoch=? AND provider_source_id=? AND input_snapshot->>'work_id'=?`),
 			execution.CacheKey, execution.Revision, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, sourceID, workID.String())
 		if err != nil {
 			return err

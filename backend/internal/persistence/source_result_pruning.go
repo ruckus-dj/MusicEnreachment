@@ -145,7 +145,7 @@ func (pruning *sourceResultPruning) deleteTrackSources(ctx context.Context, tx b
 	var removed []struct {
 		Metadata *uuid.UUID `bun:"source_metadata_result_id"`
 	}
-	if err := tx.NewRaw(statement+` RETURNING source_metadata_result_id`, args...).Scan(ctx, &removed); err != nil {
+	if err := trackSourceWrite(tx, statement, args...).Scan(ctx, &removed); err != nil {
 		return 0, err
 	}
 	for _, row := range removed {
@@ -160,6 +160,7 @@ func (pruning *sourceResultPruning) deleteOrphans(ctx context.Context, tx bun.Tx
 	for _, result := range []struct {
 		table, references string
 		ids               []uuid.UUID
+		mutation          artistSearchMutation
 	}{
 		{"media_variant", `
 			AND NOT EXISTS (SELECT 1 FROM source_location l WHERE l.media_variant_id = result.id)
@@ -168,12 +169,12 @@ func (pruning *sourceResultPruning) deleteOrphans(ctx context.Context, tx bun.Tx
 			AND NOT EXISTS (SELECT 1 FROM media_probe_cache c WHERE c.result_id = result.id)
 			AND NOT EXISTS (SELECT 1 FROM track_source t WHERE t.media_variant_id = result.id)
 			AND NOT EXISTS (SELECT 1 FROM publication_source_hold h WHERE h.media_variant_id = result.id)
-			AND NOT EXISTS (SELECT 1 FROM source_cleanup_completion c WHERE c.media_variant_id = result.id)`, pruning.variants},
+			AND NOT EXISTS (SELECT 1 FROM source_cleanup_completion c WHERE c.media_variant_id = result.id)`, pruning.variants, artistSearchVariantMutation},
 		{"media_fingerprint_result", `
-			AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_fingerprint_result_id = result.id)`, pruning.fingerprints},
+			AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_fingerprint_result_id = result.id)`, pruning.fingerprints, artistSearchFingerprintMutation},
 		{"media_metadata_result", `
 			AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_metadata_result_id = result.id)
-			AND NOT EXISTS (SELECT 1 FROM track_source t WHERE t.source_metadata_result_id = result.id)`, pruning.metadata},
+			AND NOT EXISTS (SELECT 1 FROM track_source t WHERE t.source_metadata_result_id = result.id)`, pruning.metadata, artistSearchMetadataMutation},
 	} {
 		for batch := range sourcePruningBatches(result.ids) {
 			// A separate statement takes the FK anchor before DELETE takes its
@@ -184,7 +185,7 @@ func (pruning *sourceResultPruning) deleteOrphans(ctx context.Context, tx bun.Tx
 				WHERE id IN (?) AND source_sha256 IS NULL ORDER BY id FOR UPDATE`, bun.List(batch)).Exec(ctx); err != nil {
 				return fmt.Errorf("lock %s rows for pruning: %w", result.table, err)
 			}
-			if _, err := tx.NewRaw(`DELETE FROM `+result.table+` AS result
+			if _, err := artistSearchWrite(tx, result.mutation, `DELETE FROM `+result.table+` AS result
 				WHERE result.id IN (?) AND result.source_sha256 IS NULL`+result.references, bun.List(batch)).Exec(ctx); err != nil {
 				return fmt.Errorf("delete orphaned %s rows: %w", result.table, err)
 			}

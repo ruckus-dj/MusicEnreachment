@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -50,7 +51,13 @@ func seedEligibilityCatalog(t *testing.T, db *bun.DB, ctx context.Context) (uuid
 			{`INSERT INTO recording_artist(recording_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'artist','')`, []any{recording, artist}},
 			{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'artist','')`, []any{release, artist}},
 			{`INSERT INTO track_artist(track_id,artist_id,position,name,name_join_phrase) VALUES (?,?,0,'artist','')`, []any{track, artist}},
-			{`INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0)`, []any{position, release, track, recording}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{position, release, track, recording}},
 			{`UPDATE local_track SET metadata=jsonb_set(metadata,'{artist_credit_origin}','{"version":1,"kind":"recording_fallback"}'::jsonb,true) WHERE id=?`, []any{track}},
 		} {
 			if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
@@ -100,12 +107,12 @@ func (f eligibilityFixture) registry(t *testing.T, key, id uuid.UUID) {
 }
 
 func (f eligibilityFixture) alias(q bun.IDB) error {
-	_, err := q.ExecContext(f.ctx, `INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order) VALUES (?,?,?,?,?,?,'config',1)`, f.provider, f.kind, f.old, f.target, f.target, f.source)
+	_, err := q.ExecContext(f.ctx, testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order) VALUES (?,?,?,?,?,?,'config',1)`), f.provider, f.kind, f.old, f.target, f.target, f.source)
 	return err
 }
 
 func (f eligibilityFixture) bind(q bun.IDB) error {
-	_, err := q.ExecContext(f.ctx, fmt.Sprintf(`INSERT INTO provider_local_%s(provider_id,provider_%s_id,local_%s_id,method) VALUES (?,?,?,'manual')`, f.kind, f.kind, f.kind), f.provider, f.entity, f.local)
+	_, err := q.ExecContext(f.ctx, testpostgres.ManualBindingSQL(f.kind, 1), f.provider, f.entity, f.local)
 	return err
 }
 
@@ -116,7 +123,7 @@ func (f *eligibilityFixture) trackBinding(t *testing.T) (uuid.UUID, func(bun.IDB
 	f.exec(t, `INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'recording')`, recording, f.provider, uuid.NewString())
 	f.exec(t, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number) VALUES (?,?,?,?,0,0,'1')`, track, f.provider, f.entity, recording)
 	return track, func(q bun.IDB) error {
-		_, err := q.ExecContext(f.ctx, `INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`, f.provider, track, localTrack)
+		_, err := q.ExecContext(f.ctx, testpostgres.ManualBindingSQL("track", 1), f.provider, track, localTrack)
 		return err
 	}
 }
@@ -167,11 +174,11 @@ func TestMusicBrainzBindingEligibilityOtherKindAndProviderPostgreSQL(t *testing.
 	artist, local := uuid.New(), uuid.New()
 	f.exec(t, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'artist')`, artist, f.provider, f.old.String())
 	f.exec(t, `INSERT INTO local_artist(id) VALUES (?)`, local)
-	f.exec(t, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, f.provider, artist, local)
+	f.exec(t, testpostgres.ManualBindingSQL("artist", 1), f.provider, artist, local)
 	other, rec := uuid.New(), uuid.New()
 	f.exec(t, `INSERT INTO provider(id,code) VALUES (?,'other')`, other)
 	f.exec(t, `INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'other')`, rec, other, f.old.String())
-	f.exec(t, `INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, other, rec, f.local)
+	f.exec(t, testpostgres.ManualBindingSQL("recording", 1), other, rec, f.local)
 }
 
 func TestMusicBrainzBindingEligibilityInboundFlattenPostgreSQL(t *testing.T) {
@@ -181,10 +188,10 @@ func TestMusicBrainzBindingEligibilityInboundFlattenPostgreSQL(t *testing.T) {
 	}
 	terminal := uuid.New()
 	if err := f.db.RunInTx(f.ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE musicbrainz_accepted_alias SET target_mbid=? WHERE provider_id=? AND entity_kind='recording' AND old_mbid=?`, terminal, f.provider, f.old); err != nil {
+		if _, err := bindingidentity.RetargetAliases(ctx, tx, f.provider, "recording", f.target.String(), terminal.String(), []string{f.old.String()}); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order) VALUES (?,'recording',?,?,?,?, 'config',2)`, f.provider, f.target, terminal, terminal, f.source)
+		_, err := tx.ExecContext(ctx, testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order) VALUES (?,'recording',?,?,?,?, 'config',2)`), f.provider, f.target, terminal, terminal, f.source)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -204,6 +211,34 @@ func TestMusicBrainzBindingEligibilityInboundFlattenPostgreSQL(t *testing.T) {
 	f.registry(t, terminal, f.entity)
 	if err := f.bind(f.db); err != nil {
 		t.Fatalf("terminal binding: %v", err)
+	}
+}
+
+func TestMusicBrainzBindingEligibilitySkippedAliasDoesNotProvisionNewTarget(t *testing.T) {
+	f := newEligibilityFixture(t, "recording")
+	if err := f.alias(f.db); err != nil {
+		t.Fatal(err)
+	}
+	otherTarget := uuid.New()
+	result, err := f.db.ExecContext(f.ctx, bindingidentity.InsertAliasSQL(`INSERT INTO musicbrainz_accepted_alias
+		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
+		VALUES (?,'recording',?,?,?,?,'config',2) ON CONFLICT (provider_id,entity_kind,old_mbid) DO NOTHING`),
+		f.provider, f.old, otherTarget, otherTarget, f.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 0 {
+		t.Fatalf("skipped alias affected %d rows: %v", n, err)
+	}
+	var retained, provisioned bool
+	if err := f.db.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind='recording'
+				AND old_mbid=? AND target_mbid=? AND issue_target_mbid=? AND issue_fetch_order=1
+		), EXISTS (
+			SELECT 1 FROM musicbrainz_binding_eligibility WHERE provider_id=? AND entity_kind='recording' AND provider_key=?
+		)`, f.provider, f.old, f.target, f.target, f.provider, otherTarget.String()).
+		Scan(f.ctx, &retained, &provisioned); err != nil || !retained || provisioned {
+		t.Fatalf("original alias retained=%v, other target provisioned=%v: %v", retained, provisioned, err)
 	}
 }
 
@@ -234,6 +269,13 @@ func TestMusicBrainzBindingEligibilityConcurrentPostgreSQL(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 					defer cancel()
 					f.ctx = ctx
+					// Exercise the live FK race itself, not just contention on
+					// the initial insert of a lazily provisioned identity.
+					if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						return bindingidentity.ProvisionEntity(ctx, tx, registryKind, f.provider, f.entity)
+					}); err != nil {
+						t.Fatal(err)
+					}
 					tx1, err := f.db.BeginTx(ctx, nil)
 					if err != nil {
 						t.Fatal(err)

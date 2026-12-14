@@ -322,12 +322,12 @@ func publishPreparedResults(ctx context.Context, tx bun.Tx, work *SourceAnalysis
 			linkID = selectedSHA.ID
 		}
 		if location.MediaVariantID == nil || *location.MediaVariantID != linkID {
-			if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, linkID, location.ID).Exec(ctx); err != nil {
+			if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, linkID, location.ID); err != nil {
 				return fmt.Errorf("link prepared probe: %w", err)
 			}
 		}
 	} else if selectedSHA != nil && workVariantID == nil && (location.MediaVariantID == nil || *location.MediaVariantID != selectedSHA.ID) {
-		if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, selectedSHA.ID, location.ID).Exec(ctx); err != nil {
+		if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, selectedSHA.ID, location.ID); err != nil {
 			return fmt.Errorf("link prepared SHA-256: %w", err)
 		}
 	}
@@ -387,7 +387,7 @@ func publishPreparedResults(ctx context.Context, tx bun.Tx, work *SourceAnalysis
 		{SourceStepMetadata, SourcePreparedStepState("pending"), "", "", nil, nil, nil, "executed"},
 	}
 	if !existingWork {
-		if _, err := tx.NewInsert().Model(work).Exec(ctx); err != nil {
+		if err := insertAttachedSourceAnalysisWork(ctx, tx, work); err != nil {
 			return fmt.Errorf("insert work: %w", err)
 		}
 	}
@@ -428,12 +428,18 @@ func publishPreparedResults(ctx context.Context, tx bun.Tx, work *SourceAnalysis
 				if _, err := tx.NewInsert().Model(&step).Exec(ctx); err != nil {
 					return fmt.Errorf("insert %s step: %w", step.Step, err)
 				}
+				if err := artistSearchWorkChanged(ctx, tx, work.ID); err != nil {
+					return err
+				}
 			} else if err := replaceScanAnalysisStep(ctx, tx, step); err != nil {
 				return err
 			}
 		} else {
 			if _, err := tx.NewInsert().Model(&step).Exec(ctx); err != nil {
 				return fmt.Errorf("insert %s step: %w", step.Step, err)
+			}
+			if err := artistSearchWorkChanged(ctx, tx, work.ID); err != nil {
+				return err
 			}
 		}
 	}
@@ -501,7 +507,7 @@ func promoteOrInsertScanProbe(ctx context.Context, tx bun.Tx, sha, probe *Source
 		return nil, fmt.Errorf("lock canonical SHA-256 identity: %w", err)
 	}
 	if selected.FFProbeVersion == nil {
-		if _, err := tx.NewRaw(`UPDATE media_variant SET ffprobe_version=?,ffprobe_json=?::jsonb,analysis_policy_version=?,observed_tags=?::jsonb,inspected_at=?,applied_operation_id=?,audio_stream_count=? WHERE id=? AND ffprobe_version IS NULL`, probe.FFProbeVersion, probe.FFProbeJSON, probe.AnalysisPolicyVersion, probe.ObservedTags, probe.InspectedAt, probe.AppliedOperationID, probe.AudioStreamCount, sha.ID).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchVariantMutation, `UPDATE media_variant SET ffprobe_version=?,ffprobe_json=?::jsonb,analysis_policy_version=?,observed_tags=?::jsonb,inspected_at=?,applied_operation_id=?,audio_stream_count=? WHERE id=? AND ffprobe_version IS NULL`, probe.FFProbeVersion, probe.FFProbeJSON, probe.AnalysisPolicyVersion, probe.ObservedTags, probe.InspectedAt, probe.AppliedOperationID, probe.AudioStreamCount, sha.ID).Exec(ctx); err != nil {
 			return nil, fmt.Errorf("promote canonical SHA-256 identity: %w", err)
 		}
 		return selectScanVariant(ctx, tx, sha.ID)
@@ -560,7 +566,7 @@ func replaceScanAnalysisStep(ctx context.Context, tx bun.IDB, step SourceAnalysi
 		}
 		previousFingerprint = previous.SuccessFingerprintResultID
 	}
-	if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state=?,step_attempt=0,safe_error=?,skip_reason=?,updated_at=now(),input_snapshot=NULL,execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=NULL,success_sha_variant_id=?,success_probe_variant_id=?,success_fingerprint_result_id=?,success_reuse_origin=? WHERE work_id=? AND step=?`, step.State, step.SafeError, step.SkipReason, step.SuccessSHAVariantID, step.SuccessProbeVariantID, step.SuccessFingerprintResultID, step.SuccessReuseOrigin, step.WorkID, step.Step).Exec(ctx); err != nil {
+	if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state=?,step_attempt=0,safe_error=?,skip_reason=?,updated_at=now(),input_snapshot=NULL,execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=NULL,success_sha_variant_id=?,success_probe_variant_id=?,success_fingerprint_result_id=?,success_reuse_origin=? WHERE work_id=? AND step=?`, step.State, step.SafeError, step.SkipReason, step.SuccessSHAVariantID, step.SuccessProbeVariantID, step.SuccessFingerprintResultID, step.SuccessReuseOrigin, step.WorkID, step.Step).Exec(ctx); err != nil {
 		return fmt.Errorf("replace prepared %s step: %w", step.Step, err)
 	}
 	if previousFingerprint != nil && (step.SuccessFingerprintResultID == nil || *previousFingerprint != *step.SuccessFingerprintResultID) {

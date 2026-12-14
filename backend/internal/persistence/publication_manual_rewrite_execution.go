@@ -98,7 +98,7 @@ func (repository *SetupManagerRepository) StartCurrentManualRewrite(ctx context.
 		}
 		start = &CurrentManualRewriteStart{Version: 1, OutputRoot: filepath.Clean(output), ToolsRoot: filepath.Clean(tools), Inputs: input}
 		attempt.ManualRewriteStart = start
-		_, err = tx.NewUpdate().Model(attempt).Column("manual_rewrite_start").WherePK().Exec(ctx)
+		err = updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "manual_rewrite_start")
 		return err
 	})
 	return start, err
@@ -175,7 +175,7 @@ func (repository *SetupManagerRepository) RecordCurrentManualRewriteCandidate(ct
 			return errors.Join(err, ErrPublicationAdmissionConflict)
 		}
 		start.Candidate = &identity
-		_, err = tx.NewUpdate().Model(attempt).Column("manual_rewrite_start").WherePK().Exec(ctx)
+		err = updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "manual_rewrite_start")
 		return err
 	})
 }

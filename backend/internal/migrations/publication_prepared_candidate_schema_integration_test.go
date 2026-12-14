@@ -90,7 +90,13 @@ func TestPublicationPreparedCandidateRollbackRefusesRetainedAuthorityPostgreSQL(
 	if _, err := database.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'prepared candidate rollback')`, trackID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, positionID, releaseID, trackID); err != nil {
+	if _, err := database.ExecContext(ctx, `WITH fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`, positionID, releaseID, trackID); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {

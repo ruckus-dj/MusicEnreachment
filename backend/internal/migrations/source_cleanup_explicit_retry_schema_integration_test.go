@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
-	"github.com/uptrace/bun"
 )
 
 func TestExplicitSourceCleanupRetrySchemaRequiresExactSnapshotAndGrantPostgreSQL(t *testing.T) {
@@ -50,13 +49,6 @@ func TestExplicitSourceCleanupRetrySchemaRequiresExactSnapshotAndGrantPostgreSQL
 			t.Errorf("terminal retry snapshot missing %s accepted: %v", missing, err)
 		}
 	}
-	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		_, err := tx.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot)
-			VALUES (?,'retry_publication_sources_v1','queued','queued',?::jsonb)`, uuid.New(), snapshot(false)).Exec(ctx)
-		return err
-	}); err == nil || !strings.Contains(err.Error(), "active source cleanup retry requires an exact grant") {
-		t.Fatalf("active retry without grant = %v", err)
-	}
 	var count int
 	if err := db.NewRaw(`SELECT count(*) FROM pg_constraint WHERE conname IN (
 		'source_cleanup_explicit_retry_original_operation_fkey',
@@ -71,5 +63,24 @@ func TestExplicitSourceCleanupRetrySchemaRequiresExactSnapshotAndGrantPostgreSQL
 	}
 	if err := db.NewRaw(`SELECT count(*) FROM pg_constraint WHERE conrelid='public.source_cleanup_explicit_retry_item'::regclass AND contype='f'`).Scan(ctx, &count); err != nil || count != 3 {
 		t.Fatalf("explicit retry item foreign keys=%d err=%v", count, err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+		WHERE n.nspname='public' AND p.proname IN (
+			'source_cleanup_frontier_transfer_proof',
+			'compute_source_cleanup_frontier_transfer_proof',
+			'finish_source_cleanup_frontier_transfer_proof',
+			'validate_source_cleanup_frontier_transfer_proof',
+			'valid_source_cleanup_explicit_retry_binding',
+			'assert_source_cleanup_root_abandonment_retired','capture_source_cleanup_root_abandonment',
+			'check_source_cleanup_explicit_retry_owner_trigger','check_source_cleanup_recovery_coverage',
+			'check_source_cleanup_root_abandonment_retired','protect_source_cleanup_explicit_retry_binding',
+			'protect_source_cleanup_explicit_retry_item','protect_source_cleanup_recovery_item','protect_source_cleanup_recovery_state',
+			'protect_source_cleanup_retry_frontier','protect_source_cleanup_retry_resolution',
+			'reject_source_cleanup_root_abandonment_mutation')`).Scan(ctx, &count); err != nil || count != 0 {
+		t.Fatalf("retired source cleanup proof routines=%d err=%v", count, err)
+	}
+	var stagingRemoved bool
+	if err := db.NewRaw(`SELECT to_regclass('public.source_cleanup_frontier_transfer_proof') IS NULL`).Scan(ctx, &stagingRemoved); err != nil || !stagingRemoved {
+		t.Fatalf("source cleanup transfer staging table removed=%t err=%v", stagingRemoved, err)
 	}
 }

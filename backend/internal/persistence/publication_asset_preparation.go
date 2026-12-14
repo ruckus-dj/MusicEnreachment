@@ -405,12 +405,12 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 			return errors.New("commit publication asset preparation: insert River job returned no job")
 		}
 		if holdErr == nil {
-			if _, err := tx.NewRaw(`DELETE FROM publication_source_hold WHERE operation_id=?`, guard.OperationID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(releasePublicationHoldSQL, guard.OperationID).Exec(ctx); err != nil {
 				return fmt.Errorf("commit publication asset preparation: release source hold identity: %w", err)
 			}
 		}
-		updated, err := tx.NewRaw(`UPDATE operation SET river_job_id=?, updated_at=now()
-			WHERE id=? AND kind='publish_track_v1' AND state='queued' AND attempt=? AND river_job_id=?`,
+		updated, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET river_job_id=?, updated_at=now()
+			WHERE id=? AND kind='publish_track_v1' AND state='queued' AND attempt=? AND river_job_id=?`),
 			result.Job.ID, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: update operation: %w", err)
@@ -426,7 +426,8 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		// confirmed source, namespace and other command inputs stay unchanged.
 		frozen, err := tx.NewRaw(`UPDATE track_publication_attempt SET prepared_lyrics=?::jsonb,
 			frozen_inputs=CASE WHEN ? THEN jsonb_set(frozen_inputs,'{initial_lyrics}',?::jsonb) ELSE frozen_inputs END
-			WHERE operation_id=? AND prepared_lyrics IS NULL`, string(encoded), current.InitialLyrics != nil, string(initialAuthority), guard.OperationID).Exec(ctx)
+			WHERE operation_id=? AND prepared_lyrics IS NULL AND `+publicationAttemptWithoutInstall,
+			string(encoded), current.InitialLyrics != nil, string(initialAuthority), guard.OperationID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: freeze lyrics receipt: %w", err)
 		}

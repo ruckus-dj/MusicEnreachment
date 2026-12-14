@@ -29,7 +29,7 @@ type sourceCleanupRootAbandonmentEvidence struct {
 }
 
 // abandonFailedSourceCleanupForRoot retires cleanup-recovery graphs that own
-// any source in rootID. SQL captures and validates the complete graph before
+// any source in rootID. Capture and validate the complete graph before
 // any evidence is removed; a graph may own sources in other roots as well.
 func abandonFailedSourceCleanupForRoot(ctx context.Context, tx bun.Tx, rootID uuid.UUID, confirmedPath string, confirmedLocations int64) error {
 	var operations []uuid.UUID
@@ -42,9 +42,7 @@ func abandonFailedSourceCleanupForRoot(ctx context.Context, tx bun.Tx, rootID uu
 	}
 
 	for _, operationID := range operations {
-		if _, err := tx.NewRaw(`INSERT INTO source_cleanup_root_abandonment
-			(original_operation_id,root_id,confirmed_path,confirmed_location_count)
-			VALUES (?,?,?,?)`, operationID, rootID, confirmedPath, confirmedLocations).Exec(ctx); err != nil {
+		if err := captureSourceCleanupAbandonment(ctx, tx, rootID, operationID, confirmedPath, confirmedLocations); err != nil {
 			return fmt.Errorf("capture cleanup abandonment for operation %s: %w", operationID, err)
 		}
 	}
@@ -75,25 +73,21 @@ func abandonFailedSourceCleanupForRoot(ctx context.Context, tx bun.Tx, rootID uu
 			}
 		}
 
-		var expectedRunnableJobs int64
 		for _, job := range evidence.RiverJobs {
-			if job.State == "available" || job.State == "pending" || job.State == "retryable" || job.State == "scheduled" {
-				expectedRunnableJobs++
-			}
-		}
-		if expectedRunnableJobs > 0 {
-			result, err := tx.NewRaw(`UPDATE river_job SET state='cancelled',finalized_at=now()
-				WHERE id IN (SELECT (entry->>'id')::bigint
-					FROM source_cleanup_root_abandonment receipt,
-						LATERAL jsonb_array_elements(receipt.evidence->'river_jobs') entry
-					WHERE receipt.original_operation_id=? AND receipt.root_id=?
-						AND receipt.transaction_id=pg_current_xact_id()
-						AND entry->>'state' IN ('available','pending','retryable','scheduled'))
-				AND state IN ('available','pending','retryable','scheduled')`, operationID, rootID).Exec(ctx)
+			// River does not take the root gates. Guard each captured state
+			// and identity with a write, including jobs already terminal.
+			result, err := tx.NewRaw(`UPDATE river_job j SET
+                state=CASE WHEN j.state IN ('available','pending','retryable','scheduled') THEN 'cancelled'::river_job_state ELSE j.state END,
+                finalized_at=CASE WHEN j.state IN ('available','pending','retryable','scheduled') THEN now() ELSE j.finalized_at END
+                FROM source_cleanup_root_abandonment receipt,
+                     LATERAL jsonb_array_elements(receipt.evidence->'river_jobs') captured(value)
+                WHERE receipt.original_operation_id=? AND receipt.root_id=? AND receipt.transaction_id=pg_current_xact_id()
+                  AND j.id=? AND j.id=(value->>'id')::bigint AND j.kind=value->>'kind' AND j.args=value->'args'
+                  AND j.state::text=value->>'state' AND j.state<>'running'`, operationID, rootID, job.ID).Exec(ctx)
 			if err != nil {
-				return fmt.Errorf("cancel captured cleanup deliveries for operation %s: %w", operationID, err)
+				return fmt.Errorf("fence captured cleanup delivery: %w", err)
 			}
-			if err := requireRowsAffected(result, expectedRunnableJobs, "cancel captured cleanup deliveries"); err != nil {
+			if err := requireRowsAffected(result, 1, "fence captured cleanup delivery"); err != nil {
 				return err
 			}
 		}
@@ -104,15 +98,28 @@ func abandonFailedSourceCleanupForRoot(ctx context.Context, tx bun.Tx, rootID uu
 			args     []any
 			expected int64
 		}{
-			{`DELETE FROM source_cleanup_explicit_retry_resolution WHERE retry_id IN
-				(SELECT id FROM source_cleanup_explicit_retry WHERE original_operation_id=?)`, "delete retry resolutions", []any{operationID}, int64(len(evidence.RetryResolutions))},
-			{`DELETE FROM source_cleanup_explicit_retry_item WHERE original_operation_id=?`, "delete retry item bindings", []any{operationID}, int64(len(evidence.RetryItems))},
-			{`DELETE FROM source_cleanup_explicit_retry WHERE original_operation_id=?`, "delete retry grant", []any{operationID}, boolCount(evidence.RetryOperation != nil)},
-			{`DELETE FROM source_cleanup_owner WHERE operation_id=?`, "delete cleanup owners", []any{operationID}, int64(len(evidence.Owners))},
-			{`DELETE FROM source_cleanup_recovery_item WHERE original_operation_id=?`, "delete recovery frontier items", []any{operationID}, int64(len(evidence.RecoveryItems))},
-			{`DELETE FROM source_cleanup_recovery_state WHERE original_operation_id=?`, "delete recovery frontier state", []any{operationID}, boolCount(len(evidence.RecoveryState) != 0 && string(evidence.RecoveryState) != "null")},
-			{`DELETE FROM source_cleanup_item WHERE operation_id=?`, "delete cleanup items", []any{operationID}, int64(len(evidence.Items))},
-			{`DELETE FROM publication_execution_claim WHERE operation_id=?`, "delete original recovery claim", []any{operationID}, 1},
+			{`DELETE FROM source_cleanup_explicit_retry_resolution resolution
+				USING source_cleanup_root_abandonment receipt, source_cleanup_explicit_retry grant_row
+				WHERE receipt.original_operation_id=? AND receipt.root_id=?
+				  AND receipt.transaction_id=pg_current_xact_id()
+				  AND grant_row.original_operation_id=receipt.original_operation_id AND grant_row.id=resolution.retry_id
+				  AND to_jsonb(grant_row)=receipt.evidence->'retry_grant'
+				  AND to_jsonb(resolution) IN (SELECT value FROM jsonb_array_elements(receipt.evidence->'retry_resolutions'))`,
+				"delete captured retry resolutions", []any{operationID, rootID}, int64(len(evidence.RetryResolutions))},
+			{`DELETE FROM source_cleanup_explicit_retry_item i WHERE original_operation_id=? AND to_jsonb(i) IN
+				(SELECT value FROM jsonb_array_elements(?::jsonb->'retry_items'))`, "delete retry item bindings", []any{operationID, string(rawEvidence)}, int64(len(evidence.RetryItems))},
+			{`DELETE FROM source_cleanup_explicit_retry g WHERE original_operation_id=? AND to_jsonb(g)=?::jsonb->'retry_grant'`,
+				"delete retry grant", []any{operationID, string(rawEvidence)}, boolCount(evidence.RetryOperation != nil)},
+			{`DELETE FROM source_cleanup_owner o WHERE operation_id=? AND to_jsonb(o) IN
+				(SELECT value FROM jsonb_array_elements(?::jsonb->'owners'))`, "delete cleanup owners", []any{operationID, string(rawEvidence)}, int64(len(evidence.Owners))},
+			{`DELETE FROM source_cleanup_recovery_item i WHERE original_operation_id=? AND to_jsonb(i) IN
+				(SELECT value FROM jsonb_array_elements(?::jsonb->'recovery_items'))`, "delete recovery frontier items", []any{operationID, string(rawEvidence)}, int64(len(evidence.RecoveryItems))},
+			{`DELETE FROM source_cleanup_recovery_state s WHERE original_operation_id=? AND to_jsonb(s)=?::jsonb->'recovery_state'`,
+				"delete recovery frontier state", []any{operationID, string(rawEvidence)}, boolCount(len(evidence.RecoveryState) != 0 && string(evidence.RecoveryState) != "null")},
+			{`DELETE FROM source_cleanup_item i WHERE operation_id=? AND to_jsonb(i) IN
+				(SELECT value FROM jsonb_array_elements(?::jsonb->'items'))`, "delete cleanup items", []any{operationID, string(rawEvidence)}, int64(len(evidence.Items))},
+			{`DELETE FROM publication_execution_claim c WHERE operation_id=? AND to_jsonb(c)=?::jsonb->'original_claim'`,
+				"delete original recovery claim", []any{operationID, string(rawEvidence)}, 1},
 		}
 		if evidence.RetryOperation != nil {
 			deletions = append(deletions, struct {
@@ -120,7 +127,8 @@ func abandonFailedSourceCleanupForRoot(ctx context.Context, tx bun.Tx, rootID uu
 				label    string
 				args     []any
 				expected int64
-			}{`DELETE FROM publication_execution_claim WHERE operation_id=?`, "delete retry recovery claim", []any{evidence.RetryOperation.ID}, recoveryClaims})
+			}{`DELETE FROM publication_execution_claim c WHERE operation_id=? AND to_jsonb(c)=?::jsonb->'retry_claim'`,
+				"delete retry recovery claim", []any{evidence.RetryOperation.ID, string(rawEvidence)}, recoveryClaims})
 		}
 		for _, deletion := range deletions {
 			result, err := tx.NewRaw(deletion.query, deletion.args...).Exec(ctx)
@@ -132,7 +140,7 @@ func abandonFailedSourceCleanupForRoot(ctx context.Context, tx bun.Tx, rootID uu
 			}
 		}
 
-		result, err := tx.NewRaw(`DELETE FROM operation WHERE id=?`, operationID).Exec(ctx)
+		result, err := tx.NewRaw(operationWriteSQL(`DELETE FROM operation o WHERE id=? AND to_jsonb(o)=?::jsonb->'original_operation'`), operationID, string(rawEvidence)).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("delete failed cleanup operation %s: %w", operationID, err)
 		}
@@ -140,7 +148,7 @@ func abandonFailedSourceCleanupForRoot(ctx context.Context, tx bun.Tx, rootID uu
 			return err
 		}
 		for _, retryID := range retryOperationIDs {
-			result, err := tx.NewRaw(`DELETE FROM operation WHERE id=? AND kind='retry_publication_sources_v1' AND state='failed'`, retryID).Exec(ctx)
+			result, err := tx.NewRaw(operationWriteSQL(`DELETE FROM operation o WHERE id=? AND to_jsonb(o)=?::jsonb->'retry_operation'`), retryID, string(rawEvidence)).Exec(ctx)
 			if err != nil {
 				return fmt.Errorf("delete failed cleanup retry operation %s: %w", retryID, err)
 			}

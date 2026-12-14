@@ -28,13 +28,11 @@ type failureOptimisticHook struct {
 }
 
 func (h *failureOptimisticHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
-	q := strings.ToUpper(event.Query)
-	if strings.Contains(q, "SELECT ") && strings.Contains(q, "OPERATION") &&
-		(strings.Contains(q, "FOR UPDATE") || strings.Contains(q, "FOR SHARE") ||
-			strings.Contains(q, "FOR NO KEY UPDATE") || strings.Contains(q, "FOR KEY SHARE")) {
+	q := strings.ToUpper(strings.Join(strings.Fields(event.Query), " "))
+	if isLockingOperationSelect(q) {
 		h.locking = append(h.locking, event.Query)
 	}
-	if h.release && h.updates == 0 && strings.Contains(strings.Join(strings.Fields(q), " "), "UPDATE OPERATION SET PROVIDER_RESULT_REVISION=") {
+	if h.release && h.updates == 0 && strings.Contains(q, "UPDATE OPERATION SET PROVIDER_RESULT_REVISION=") {
 		h.updates++
 		writer, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -44,6 +42,43 @@ func (h *failureOptimisticHook) BeforeQuery(ctx context.Context, event *bun.Quer
 }
 
 func (*failureOptimisticHook) AfterQuery(context.Context, *bun.QueryEvent) {}
+
+// Include nested observations and revision reads inside operation writes.
+// query is upper-case SQL with whitespace collapsed.
+func isLockingOperationSelect(query string) bool {
+	selectsOperation := strings.Contains(query, " FROM OPERATION ") || strings.Contains(query, ` FROM "OPERATION" `) ||
+		strings.Contains(query, " JOIN OPERATION ") || strings.Contains(query, ` JOIN "OPERATION" `)
+	locksRows := strings.Contains(query, " FOR UPDATE") || strings.Contains(query, " FOR SHARE") ||
+		strings.Contains(query, " FOR NO KEY UPDATE") || strings.Contains(query, " FOR KEY SHARE")
+	return locksRows && (selectsOperation || strings.Contains(query, "UPDATE OPERATION ") ||
+		strings.Contains(query, `UPDATE "OPERATION" `))
+}
+
+func TestLockingOperationSelect(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  bool
+	}{
+		{"raw locking read", `SELECT OPERATION.* FROM OPERATION WHERE ID=1 FOR NO KEY UPDATE`, true},
+		{"quoted locking read", `SELECT "OPERATION"."ID" FROM "OPERATION" WHERE ID=1 FOR KEY SHARE`, true},
+		{"unlocked observation", `SELECT OPERATION.* FROM OPERATION WHERE ID=1`, false},
+		{"different relation", `SELECT * FROM OPERATION_TOOL_READ_HOLD WHERE OPERATION_ID=1 FOR UPDATE`, false},
+		{"locking revision inside write", `WITH OPERATION_WRITE AS (UPDATE OPERATION SET STAGE='FAILED' RETURNING ID), ` +
+			`REVISION_BUMP AS (UPDATE ARTIST_SEARCH_REVISION SET REVISION=REVISION+1 ` +
+			`WHERE RUN_ID IN (SELECT RUN_ID FROM ARTIST_SEARCH_REVISION FOR UPDATE)) ` +
+			`SELECT PG_NOTIFY('OPERATION_CHANGED', ID::TEXT) FROM OPERATION_WRITE`, true},
+		{"write with wake", `WITH OPERATION_WRITE AS (UPDATE OPERATION SET STAGE='FAILED' RETURNING ID) ` +
+			`SELECT PG_NOTIFY('OPERATION_CHANGED', ID::TEXT) FROM OPERATION_WRITE`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isLockingOperationSelect(tc.query); got != tc.want {
+				t.Fatalf("isLockingOperationSelect(%q) = %t, want %t", tc.query, got, tc.want)
+			}
+		})
+	}
+}
 
 func failureDeliveryFixture(t *testing.T) (m014Fixture, persistence.ProviderRefreshTicket, persistence.ProviderDeliveryFence) {
 	t.Helper()

@@ -181,10 +181,10 @@ func (repository *SourceInventoryRepository) AcquireSourceScanToolHold(
 				return fmt.Errorf("persist scan tool hold: %w", err)
 			}
 		}
-		if _, err := tx.NewRaw(`UPDATE operation SET tools_read_required=true WHERE id=? AND attempt=? AND river_job_id=?`, operationID, operationAttempt, jobID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET tools_read_required=true WHERE id=? AND attempt=? AND river_job_id=?`), operationID, operationAttempt, jobID).Exec(ctx); err != nil {
 			return fmt.Errorf("mark scan operation as reading tools: %w", err)
 		}
-		return nil
+		return validateSourceAnalysisOwnership(ctx, tx, operationID)
 	})
 	if err != nil {
 		return SourceScanToolHold{}, nil, fmt.Errorf("acquire source scan tool hold: %w", err)
@@ -217,9 +217,9 @@ func (repository *SourceInventoryRepository) releaseSourceScanToolHold(ctx conte
 		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM operation_tool_read_hold WHERE operation_id=?)`, operationID).Scan(ctx, &anyHeld); err != nil {
 			return fmt.Errorf("recheck scan tool holds: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE operation SET tools_read_required=? WHERE id=? AND attempt=? AND river_job_id=?`, anyHeld, operationID, attempt, jobID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET tools_read_required=? WHERE id=? AND attempt=? AND river_job_id=?`), anyHeld, operationID, attempt, jobID).Exec(ctx); err != nil {
 			return fmt.Errorf("update scan tool-read requirement: %w", err)
 		}
-		return nil
+		return validateSourceAnalysisOwnership(ctx, tx, operationID)
 	})
 }

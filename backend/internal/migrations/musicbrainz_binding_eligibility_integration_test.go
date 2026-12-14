@@ -39,12 +39,16 @@ func TestMusicBrainzBindingEligibilityConstraints(t *testing.T) {
 			exec(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
 				VALUES (?,?,'test','https://example.test','config')`, source, provider)
 			exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'owner')`, entity, provider, key.String())
+			var provisioned bool
+			if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM musicbrainz_binding_eligibility WHERE provider_id=?)`, provider).
+				Scan(ctx, &provisioned); err != nil || provisioned {
+				t.Fatalf("registry-only identity provisioned=%v: %v", provisioned, err)
+			}
 			exec(`INSERT INTO local_artist(id) VALUES (?)`, local)
-			exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-				VALUES (?,?,?,'manual')`, provider, entity, local)
-			_, err := db.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
+			exec(testpostgres.ManualBindingSQL("artist", 1), provider, entity, local)
+			_, err := db.ExecContext(ctx, testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 				(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-				VALUES (?,'artist',?,?,?,?,'config',1)`, provider, old, target, target, source)
+				VALUES (?,'artist',?,?,?,?,'config',1)`), provider, old, target, target, source)
 
 			assertRetained := func() {
 				t.Helper()

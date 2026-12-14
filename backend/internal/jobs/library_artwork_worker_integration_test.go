@@ -161,7 +161,11 @@ func seedGalleryEligibleEdition(t *testing.T, ctx context.Context, db *bun.DB, e
 	if _, err := db.ExecContext(ctx, `WITH track AS (
 		INSERT INTO local_track(id,title) VALUES (?,'Gallery track') RETURNING id
 	), position AS (
-		INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,?,id,0 FROM track
+		INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,?,id,0 FROM track RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM position
+		ON CONFLICT (release_id,medium) DO NOTHING
 	), variant AS (
 		INSERT INTO media_variant(id,size_bytes) VALUES (?,1) RETURNING id
 	)
@@ -369,6 +373,11 @@ func TestLibraryEditionArtworkExplicitGalleryRetryParksUntilOwnerEligible(t *tes
 			}
 			moveSource := func(ctx context.Context, from, to uuid.UUID) error {
 				return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+					if _, err := tx.ExecContext(ctx, `INSERT INTO release_medium(release_id,medium)
+						SELECT DISTINCT ?::uuid,medium FROM release_track WHERE release_id=?
+						ON CONFLICT (release_id,medium) DO NOTHING`, to, from); err != nil {
+						return err
+					}
 					if _, err := tx.ExecContext(ctx, `UPDATE release_track SET release_id=? WHERE release_id=?`, to, from); err != nil {
 						return err
 					}

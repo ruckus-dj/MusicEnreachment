@@ -89,6 +89,9 @@ func (repository *SetupManagerRepository) admitReleaseCoverBatch(ctx context.Con
 			if err := applyPendingReleaseCoverTx(ctx, tx, cover, generation); err != nil {
 				return err
 			}
+			if err := notifyLibraryTargetQuery(ctx, tx, true, false, `SELECT 'release'::text,?::uuid`, releaseID); err != nil {
+				return err
+			}
 			coverWaker := LibraryRepository{firstCoverWakes: client}
 			if err := coverWaker.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID}); err != nil {
 				return err

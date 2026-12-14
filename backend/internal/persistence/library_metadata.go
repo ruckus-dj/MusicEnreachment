@@ -318,6 +318,12 @@ func (repository *LibraryRepository) UpdateMetadata(ctx context.Context, scope l
 			return err
 		}
 		result.Envelope = envelope
+		if err := notifyLocalLibraryTargets(ctx, tx, string(scope), ownerID); err != nil {
+			return err
+		}
+		if scope == librarymetadata.ScopePosition {
+			return advanceManualPosition(ctx, tx, ownerID)
+		}
 		return nil
 	})
 	if err != nil {

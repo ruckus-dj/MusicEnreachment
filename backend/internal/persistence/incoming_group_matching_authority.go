@@ -78,13 +78,18 @@ func promoteIncomingGroupMatchingManual(ctx context.Context, tx bun.Tx, groupID 
 	if err != nil {
 		return 0, err
 	}
-	if authority.Mode != "manual" {
-		authority.Mode = "manual"
+	changed := authority.Mode != "manual"
+	if changed {
 		authority.Revision++
 	}
-	if _, err := tx.NewRaw(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision,updated_at) VALUES (?,'manual',?,now())
+	if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `INSERT INTO incoming_group_matching_authority(group_id,mode,revision,updated_at) VALUES (?,'manual',?,now())
 		ON CONFLICT (group_id) DO UPDATE SET mode='manual',revision=EXCLUDED.revision,updated_at=now()`, groupID, authority.Revision).Exec(ctx); err != nil {
 		return 0, fmt.Errorf("promote incoming group matching authority: %w", err)
+	}
+	if changed {
+		if err := notifyIncomingGroups(ctx, tx, false, false, groupID); err != nil {
+			return 0, err
+		}
 	}
 	return authority.Revision, nil
 }
@@ -207,8 +212,11 @@ func (repository *IncomingMatchCandidateRepository) UnlinkIncomingGroupMatching(
 			return fmt.Errorf("unlink matching: %w", err)
 		}
 		result = IncomingGroupUnlinkResult{GroupID: groupID, Mode: "manual", AuthorityRevision: authority.Revision + 1, GroupRevision: fence.ActiveRevision, RemovedSourceIDs: removed}
-		if _, err := tx.NewRaw(`UPDATE incoming_group_matching_authority SET revision=?,updated_at=now() WHERE group_id=? AND revision=? AND mode='manual'`, result.AuthorityRevision, groupID, authority.Revision).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `UPDATE incoming_group_matching_authority SET revision=?,updated_at=now() WHERE group_id=? AND revision=? AND mode='manual'`, result.AuthorityRevision, groupID, authority.Revision).Exec(ctx); err != nil {
 			return fmt.Errorf("unlink matching: advance authority revision: %w", err)
+		}
+		if err := notifyIncomingGroups(ctx, tx, false, false, groupID); err != nil {
+			return err
 		}
 		encoded, err := json.Marshal(result)
 		if err != nil {
@@ -279,8 +287,11 @@ func (repository *IncomingMatchCandidateRepository) ReturnIncomingGroupMatchingT
 			return ErrIncomingMatchConflict
 		}
 		result = IncomingGroupReturnAutomaticResult{GroupID: groupID, Mode: "automatic", AuthorityRevision: authority.Revision + 1, GroupRevision: fence.ActiveRevision}
-		if _, err := tx.NewRaw(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=?,updated_at=now() WHERE group_id=? AND mode='manual' AND revision=?`, result.AuthorityRevision, groupID, authority.Revision).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `UPDATE incoming_group_matching_authority SET mode='automatic',revision=?,updated_at=now() WHERE group_id=? AND mode='manual' AND revision=?`, result.AuthorityRevision, groupID, authority.Revision).Exec(ctx); err != nil {
 			return fmt.Errorf("return automatic matching: advance authority revision: %w", err)
+		}
+		if err := notifyIncomingGroups(ctx, tx, false, false, groupID); err != nil {
+			return err
 		}
 		if err := RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{groupID}); err != nil {
 			return fmt.Errorf("return automatic matching: request current reconciliation: %w", err)

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -57,17 +56,18 @@ func TestMusicBrainzGraphScopeRejectsOnlyOverlappingGraphChanges(t *testing.T) {
 	if _, err := writer.ExecContext(ctx, `SET LOCAL lock_timeout='100ms'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writer.ExecContext(ctx, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'New')`, uuid.New(), provider, oldMBID); err != nil {
+	if err := writeMusicBrainzTestChange(ctx, writer, musicBrainzGraphCapture{providerID: provider}, "artist",
+		[]string{oldMBID}, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'New')`, uuid.New(), provider, oldMBID); err != nil {
 		t.Fatal(err)
 	}
-	const bind = `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`
-	if _, err := writer.ExecContext(ctx, bind, provider, unrelated, local); err != nil {
+	if err := insertMatchingBinding(ctx, writer, "artist", provider, unrelated, local, "manual", nil); err != nil {
 		t.Fatalf("unrelated binding was blocked: %v", err)
 	}
-	if _, err := writer.ExecContext(ctx, `DELETE FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`, provider, unrelated); err != nil {
+	if err := writeMusicBrainzTestChange(ctx, writer, musicBrainzGraphCapture{providerID: provider}, "artist", []string{unrelatedMBID},
+		`DELETE FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`, provider, unrelated); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writer.ExecContext(ctx, bind, provider, target, local); err != nil {
+	if err := insertMatchingBinding(ctx, writer, "artist", provider, target, local, "manual", nil); err != nil {
 		t.Fatalf("eligible binding was blocked by the application graph scope: %v", err)
 	}
 	if err := writer.Commit(); err != nil {
@@ -94,7 +94,7 @@ func TestMatchingBindingCannotReviveConcurrentManualRetirement(t *testing.T) {
 		{`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Old'),(?,?,?,'Target')`,
 			[]any{old, provider, uuid.NewString(), target, provider, uuid.NewString()}},
 		{`INSERT INTO local_artist(id,name) VALUES (?,'Incumbent')`, []any{incumbent}},
-		{`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`,
+		{testpostgres.ManualBindingSQL("artist", 1),
 			[]any{provider, old, incumbent}},
 	} {
 		if _, err := db.ExecContext(ctx, step.query, step.args...); err != nil {
@@ -111,8 +111,7 @@ func TestMatchingBindingCannotReviveConcurrentManualRetirement(t *testing.T) {
 	if err := rematch.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &pid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rematch.ExecContext(ctx, `UPDATE provider_local_artist SET provider_artist_id=?
-		WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`, target, provider, old, incumbent); err != nil {
+	if _, err := rematch.ExecContext(ctx, testpostgres.MoveBindingSQL("artist", "", `provider_id=? AND provider_artist_id=? AND local_artist_id=?`), target, provider, old, incumbent); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rematch.ExecContext(ctx, `INSERT INTO musicbrainz_manual_entity_receipt
@@ -161,11 +160,10 @@ func TestMatchingBindingCannotReviveConcurrentManualRetirement(t *testing.T) {
 	}
 	select {
 	case err := <-done:
-		// The graph trigger now detects the stale statement before the
-		// post-insert retirement check. Deliveries retry the whole transaction.
-		var pg *pgconn.PgError
-		if !errors.As(err, &pg) || pg.Code != "40001" || !errors.Is(matchingWriteConflict(err), ErrIncomingMatchConflict) {
-			t.Fatalf("stale matching insert = %v, want serialization failure and synchronous conflict", err)
+		// The explicit post-insert check sees the committed retirement.
+		// It is a domain conflict, not a PostgreSQL serialization failure.
+		if !errors.Is(err, ErrIncomingMatchConflict) || isMatchingWriteContention(err) {
+			t.Fatalf("stale matching insert = %v, want a retirement conflict", err)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

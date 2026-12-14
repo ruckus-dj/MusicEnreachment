@@ -13,7 +13,7 @@ import (
 )
 
 // RunOperationChangeListener relays committed operation, River and read-model
-// changes. The triggers carry no snapshot data; clients re-read over HTTP.
+// changes. Notifications carry no snapshot data; clients re-read over HTTP.
 func RunOperationChangeListener(
 	ctx context.Context,
 	config *pgx.ConnConfig,
@@ -83,8 +83,20 @@ func listenOperationChanges(
 	// Cover changes committed before LISTEN completed. An unknown ID wakes only
 	// the shared streams.
 	wake(uuid.Nil, false)
+	nextRecovery := time.Now().Add(missedRiverWakeInterval)
 	for {
-		notification, err := conn.WaitForNotification(ctx)
+		if !time.Now().Before(nextRecovery) {
+			// Cover River writes that committed without a notification.
+			wake(uuid.Nil, false)
+			nextRecovery = time.Now().Add(missedRiverWakeInterval)
+		}
+		waitCtx, cancel := context.WithDeadline(ctx, nextRecovery)
+		notification, err := conn.WaitForNotification(waitCtx)
+		recoverDue := waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+		cancel()
+		if err != nil && recoverDue {
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("wait for notification: %w", err)
 		}

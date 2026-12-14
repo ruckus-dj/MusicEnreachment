@@ -37,9 +37,9 @@ func TestMusicBrainzAcceptedAliasRedirectObservationPostgreSQL(t *testing.T) {
 	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity',?)
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, source.ConfigurationIdentity)
 	old, original, terminal, different := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
-	exec(`INSERT INTO musicbrainz_accepted_alias
+	exec(testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'artist',?,?,?,?,?,1)`, source.ProviderID, old, terminal, original, aliasSource.ID, aliasSource.ConfigurationIdentity)
+		VALUES (?,'artist',?,?,?,?,?,1)`), source.ProviderID, old, terminal, original, aliasSource.ID, aliasSource.ConfigurationIdentity)
 	reserve := func() persistence.ProviderRefreshTicket {
 		t.Helper()
 		ticket, err := repo.BeginRefresh(ctx, source.ID, "artist-lookup:"+old, source.ConfigurationIdentity)

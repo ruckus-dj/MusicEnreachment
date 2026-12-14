@@ -86,6 +86,7 @@ func TestProviderDiscoveryM021OwnedSearchPostgreSQL(t *testing.T) {
 				ops[i] = op
 			}
 			order := [2]int{0, 1}
+			var originalReceipt *persistence.ManualPickerSearchResult
 			if reverse {
 				order = [2]int{1, 0}
 			}
@@ -109,6 +110,9 @@ func TestProviderDiscoveryM021OwnedSearchPostgreSQL(t *testing.T) {
 				if err := json.Unmarshal(result.Payload, &payload); err != nil || len(payload.Artists) != 1 || payload.Artists[0].Name != fmt.Sprintf("Artist %d", step+1) {
 					t.Fatalf("delivery %d: payload=%s err=%v", i, result.Payload, err)
 				}
+				if i == 0 {
+					originalReceipt = result
+				}
 			}
 			var count int
 			if err := db.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`, *ops[0].ProviderSourceID, *ops[0].ProviderCacheKey).Scan(ctx, &count); err != nil || count != 0 {
@@ -123,6 +127,11 @@ func TestProviderDiscoveryM021OwnedSearchPostgreSQL(t *testing.T) {
 			}
 			if requests.Load() != 2 {
 				t.Fatalf("HTTP requests=%d; want two, including no replay request", requests.Load())
+			}
+			replayed, err := repo.GetManualPickerSearchResult(ctx, groups[0], ops[0].ID)
+			if err != nil || replayed == nil || replayed.PayloadSHA256 != originalReceipt.PayloadSHA256 ||
+				string(replayed.Payload) != string(originalReceipt.Payload) {
+				t.Fatalf("replay changed the saved manual picker receipt: result=%+v err=%v", replayed, err)
 			}
 			// Change configuration after the request starts but before its
 			// response is accepted, exercising the transactional config fence.

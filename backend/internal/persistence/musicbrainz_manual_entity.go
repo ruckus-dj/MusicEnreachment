@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
 
@@ -237,15 +238,21 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 		if err != nil {
 			return err
 		}
-		_, binding, localColumn, providerColumn, _, _ := manualEntityTables(intent.Kind)
-		query := fmt.Sprintf(`UPDATE %s SET %s=?, method='manual', policy_version=NULL
-			WHERE provider_id=? AND %s=? AND %s=?`, binding, providerColumn, providerColumn, localColumn)
-		result, err := tx.ExecContext(ctx, query, state.TargetProviderID, intent.Source.ProviderID, state.OldProviderID, intent.LocalID)
+		_, _, localColumn, providerColumn, _, _ := manualEntityTables(intent.Kind)
+		if err := bindingidentity.ProvisionEntity(ctx, tx, intent.Kind, intent.Source.ProviderID, state.TargetProviderID); err != nil {
+			return err
+		}
+		query := bindingidentity.MoveProvisionedSQL(intent.Kind, ", method='manual', policy_version=NULL",
+			fmt.Sprintf(`provider_id=? AND %s=? AND %s=?`, providerColumn, localColumn))
+		n, err := writeCatalogBinding(ctx, tx, intent.Kind, query, state.TargetProviderID, intent.Source.ProviderID, state.OldProviderID, intent.LocalID)
 		if err != nil {
 			return fmt.Errorf("move explicit musicbrainz entity binding: %w", err)
 		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, ErrLibraryReleaseRematchConflict)
+		if n != 1 {
+			return ErrLibraryReleaseRematchConflict
+		}
+		if err := notifyProviderLocalBindings(ctx, tx, intent.Kind, intent.LocalID); err != nil {
+			return err
 		}
 		after, err := readMusicBrainzMergeBindingPositions(ctx, tx, state.bindingScope())
 		if err != nil {

@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"errors"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"reflect"
 	"testing"
 
@@ -253,7 +254,7 @@ func seedProviderTagGenreAuthority(t *testing.T, ctx context.Context, fixture pe
 		if _, err := tx.NewRaw(`INSERT INTO local_recording(id,title) VALUES (?,'recording')`, recordingID).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES(?,?,?,'manual')`, fixture.source.ProviderID, providerRecordingID, recordingID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(testpostgres.ManualBindingSQL("recording", 1), fixture.source.ProviderID, providerRecordingID, recordingID).Exec(ctx); err != nil {
 			return err
 		}
 		_, err := tx.NewRaw(`UPDATE release_track SET recording_id=? WHERE id=?`, recordingID, fixture.position).Exec(ctx)
@@ -273,7 +274,7 @@ func seedProviderTagGenreAuthority(t *testing.T, ctx context.Context, fixture pe
 	if err := fixture.f.db.NewRaw(`SELECT id FROM provider_artist WHERE provider_id=? AND provider_key=?`, fixture.source.ProviderID, artistKey).Scan(ctx, &providerArtistID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.f.db.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES(?,?,?,'manual')`, fixture.source.ProviderID, providerArtistID, artists[0]).Exec(ctx); err != nil {
+	if _, err := fixture.f.db.NewRaw(testpostgres.ManualBindingSQL("artist", 1), fixture.source.ProviderID, providerArtistID, artists[0]).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	artistFields := `[{"id":"00000000-0000-4000-8000-000000000001","name":"Provider Artist"}]`

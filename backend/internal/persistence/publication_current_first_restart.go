@@ -103,17 +103,22 @@ func requeueCurrentFirstDelivery(ctx context.Context, tx bun.Tx, attempt *TrackP
 		return err
 	}
 	if holdErr == nil {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, attempt.OperationID); err != nil {
+		if _, err := tx.ExecContext(ctx, releasePublicationHoldSQL, attempt.OperationID); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE operation SET river_job_id=?,state='queued',stage='queued',updated_at=now() WHERE id=?`,
+	if _, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET river_job_id=?,state='queued',stage='queued',updated_at=now() WHERE id=?`),
 		inserted.Job.ID, attempt.OperationID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE track_publication_attempt SET phase='queued',current_first_start=NULL,execution_start=NULL,prepared_candidate=NULL,
-		prepared_lyrics=CASE WHEN ? THEN NULL ELSE prepared_lyrics END WHERE operation_id=?`, clearLyrics, attempt.OperationID); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE track_publication_attempt SET phase='queued',current_first_start=NULL,execution_start=NULL,prepared_candidate=NULL,
+		prepared_lyrics=CASE WHEN ? THEN NULL ELSE prepared_lyrics END WHERE operation_id=? AND `+publicationAttemptWithoutInstall,
+		clearLyrics, attempt.OperationID)
+	if err != nil {
 		return err
+	}
+	if err := requireRowsAffected(result, 1, "restart publication preparation"); err != nil {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
 	}
 	if holdErr == nil {
 		hold.RiverJobID = inserted.Job.ID
@@ -121,5 +126,5 @@ func requeueCurrentFirstDelivery(ctx context.Context, tx bun.Tx, attempt *TrackP
 			return fmt.Errorf("restart publication preparation: transfer source hold: %w", err)
 		}
 	}
-	return nil
+	return validatePublicationOperationOwnership(ctx, tx, attempt.OperationID)
 }

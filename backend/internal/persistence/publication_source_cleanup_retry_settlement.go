@@ -57,7 +57,7 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanupExplicit
 		if err != nil {
 			return fmt.Errorf("settle explicit publication source cleanup retry: reread binding: %w", err)
 		}
-		same, err := publicationSourceCleanupRetryBindingMatches(ctx, tx, binding, grant.Binding)
+		same, err := publicationSourceCleanupRetryBindingMatches(ctx, tx, binding, grant)
 		if err != nil {
 			return fmt.Errorf("settle explicit publication source cleanup retry: compare binding: %w", err)
 		}
@@ -184,7 +184,7 @@ func terminalizeRetryAndDeleteEvidence(ctx context.Context, tx bun.Tx, guard, ol
 			return fmt.Errorf("settle explicit publication source cleanup retry: count current frontier: %w", err)
 		}
 	}
-	update, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL WHERE id=? AND state='running' AND stage='cleanup_retry_running' AND attempt=? AND river_job_id=?`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+	update, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL WHERE id=? AND state='running' AND stage='cleanup_retry_running' AND attempt=? AND river_job_id=?`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("settle explicit publication source cleanup retry: terminalize retry: %w", err)
 	}
@@ -204,8 +204,8 @@ func terminalizeRetryAndDeleteEvidence(ctx context.Context, tx bun.Tx, guard, ol
 		{`DELETE FROM source_cleanup_item WHERE operation_id=?`, "delete original cleanup items", []any{oldGuard.OperationID}},
 		{`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=?`, "delete original execution claim", []any{oldGuard.OperationID, oldGuard.ApplicationAttempt, oldGuard.RiverJobID, oldGuard.RiverAttempt, oldGuard.ClaimUUID, oldGuard.BootUUID, oldGuard.DeliveryToken, oldGuard.Epoch}},
 		{`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=?`, "delete retry execution claim", []any{guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch}},
-		{`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='failed' AND stage='cleanup_recovery_required' AND attempt=? AND river_job_id=? AND input_snapshot=?`, "settle original cleanup operation", []any{original.ID, oldGuard.ApplicationAttempt, oldGuard.RiverJobID, original.InputSnapshot}},
-		{`DELETE FROM operation WHERE id=? AND kind='retry_publication_sources_v1' AND state='succeeded' AND stage='finished' AND attempt=? AND river_job_id=?`, "delete settled retry operation", []any{guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID}},
+		{operationWriteSQL(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='failed' AND stage='cleanup_recovery_required' AND attempt=? AND river_job_id=? AND input_snapshot=?`), "settle original cleanup operation", []any{original.ID, oldGuard.ApplicationAttempt, oldGuard.RiverJobID, original.InputSnapshot}},
+		{operationWriteSQL(`DELETE FROM operation WHERE id=? AND kind='retry_publication_sources_v1' AND state='succeeded' AND stage='finished' AND attempt=? AND river_job_id=?`), "delete settled retry operation", []any{guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID}},
 	}
 	frontierStates := int64(0)
 	if grant.FrontierRevision != nil {

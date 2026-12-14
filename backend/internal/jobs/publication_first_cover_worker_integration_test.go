@@ -19,6 +19,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -230,7 +232,13 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 			}{
 				{`INSERT INTO local_track(id,title,metadata)
 					VALUES (?,'Exact cover track','{"artist_credit_origin":{"version":1,"kind":"provider_position"}}')`, []any{trackID}},
-				{`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, []any{positionID, releaseID, trackID}},
+				{`WITH fixture_position AS (
+					INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+				), fixture_medium AS (
+					INSERT INTO release_medium(release_id,medium)
+					SELECT DISTINCT release_id, medium FROM fixture_position
+					ON CONFLICT (release_id,medium) DO NOTHING
+				) SELECT 1 FROM fixture_position`, []any{positionID, releaseID, trackID}},
 			} {
 				if _, err := db.ExecContext(ctx, step.sql, step.args...); err != nil {
 					t.Fatal(err)
@@ -338,9 +346,6 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "cancelled", "pruned":
-				if err := InstallRiverTerminalTrigger(ctx, db.DB); err != nil {
-					t.Fatal(err)
-				}
 				config, err := pgx.ParseConfig(testpostgres.URL(t, db))
 				if err != nil {
 					t.Fatal(err)
@@ -371,12 +376,17 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 				case <-listenCtx.Done():
 					t.Fatal("terminal listener did not subscribe")
 				}
-				mutation := `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`
 				if scenario.orphan == "pruned" {
-					mutation = `DELETE FROM river_job WHERE id=?`
-				}
-				if _, err := db.ExecContext(ctx, mutation, execution.ID); err != nil {
-					t.Fatal(err)
+					// River does not allow deleting a running job. Model
+					// interruption before requesting deletion.
+					if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='retryable' WHERE id=?`, execution.ID); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := testRiverChangeDriver(db.DB).GetExecutor().JobDelete(ctx, &riverdriver.JobDeleteParams{ID: execution.ID}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					settleTestRiverJob(t, ctx, db.DB, execution.ID, rivertype.JobStateCancelled)
 				}
 				select {
 				case err := <-recovered:

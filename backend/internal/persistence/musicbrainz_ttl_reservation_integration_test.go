@@ -123,7 +123,6 @@ func TestMusicBrainzReservationFreshRevalidatesInboundReplacementPostgreSQL(t *t
 	defer cancel()
 	repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 	old, target := uuid.New(), uuid.NewString()
-	exec := musicBrainzMergeTestExec(t, ctx, db)
 	reserve := func(repo *ProviderCacheRepository) (ProviderRefreshTicket, bool, error) {
 		return repo.ReserveMusicBrainzCardIfNeeded(ctx, source.ID, source.ConfigurationIdentity, "release", target, MusicBrainzReserveTTL)
 	}
@@ -143,9 +142,7 @@ func TestMusicBrainzReservationFreshRevalidatesInboundReplacementPostgreSQL(t *t
 		t.Fatalf("empty fresh reservation changed rows: %v, %v", churn, err)
 	}
 	hook := reservationBeforeQuery{needle: "SELECT NOT EXISTS (\n\t\tSELECT 1 FROM unnest", run: func() {
-		exec(`INSERT INTO musicbrainz_lookup_issue
-			(provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order)
-			VALUES (?,?,'release',?,'replacement_pending',?::uuid,now(),1,1)`, source.ID, source.ConfigurationIdentity, old, target)
+		recordReservationTestReplacement(t, ctx, repo, source, old, target)
 	}}
 	ticket, fresh, err := reserve(NewProviderCacheRepository(db.WithQueryHook(&hook)))
 	if hook.run != nil || err != nil || fresh || ticket.Generation != 1 {
@@ -167,7 +164,18 @@ func TestMusicBrainzReservationRevalidatesPreviouslyAbsentAliasPostgreSQL(t *tes
 		VALUES (?,?,'artist',?,'old',3,1,true,1,now()-interval '100 years')`, f.source, f.provider, f.old.String())
 
 	hook := reservationBeforeQuery{needle: "INSERT INTO provider_response_cache", run: func() {
-		if err := f.alias(f.db); err != nil {
+		if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			// A synthetic alias lets the old registry identity stay absent.
+			// Observe and advance both endpoints as the merge writer does.
+			graph := musicBrainzGraphCapture{providerID: f.provider}
+			if err := graph.observe(ctx, tx, "artist", f.old.String(), f.target.String()); err != nil {
+				return err
+			}
+			if err := f.alias(tx); err != nil {
+				return err
+			}
+			return graph.advance(ctx, tx)
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}}
@@ -188,22 +196,42 @@ func TestMusicBrainzReservationRevalidatesInboundReleaseRetirementPostgreSQL(t *
 	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	_, source := seedMusicBrainzMergeSource(t, ctx, db)
+	writer, source := seedMusicBrainzMergeSource(t, ctx, db)
 	old, target, oldRow := uuid.New(), uuid.NewString(), uuid.New()
 	_, local, _ := seedEligibilityCatalog(t, db, ctx)
-	exec := musicBrainzMergeTestExec(t, ctx, db)
-	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'old')`, oldRow, source.ProviderID, old.String())
-	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, source.ProviderID, oldRow, local)
-	exec(`INSERT INTO musicbrainz_manual_release_receipt
-		(request_id,provider_id,source_id,configuration_identity,local_release_id,retired_mbid,target_mbid,preview_digest,intent)
-		VALUES (?,?,?,?,?,?,?::uuid,?,'{}'::jsonb)`, uuid.New(), source.ProviderID, source.ID, source.ConfigurationIdentity, local, old, target, strings.Repeat("a", 64))
-	exec(`INSERT INTO musicbrainz_lookup_issue
-		(provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order)
-		VALUES (?,?,'release',?,'replacement_pending',?::uuid,now(),1,1)`, source.ID, source.ConfigurationIdentity, old, target)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		graph := musicBrainzGraphCapture{providerID: source.ProviderID}
+		if err := graph.observe(ctx, tx, "release", old.String()); err != nil {
+			return err
+		}
+		if err := graph.writeRegistry(ctx, tx, "release", old.String(), oldRow,
+			`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'old') RETURNING true`,
+			oldRow, source.ProviderID, old.String()); err != nil {
+			return err
+		}
+		if err := insertMatchingBinding(ctx, tx, "release", source.ProviderID, oldRow, local, "manual", nil); err != nil {
+			return err
+		}
+		return writeMusicBrainzTestChange(ctx, tx, graph, "release", []string{old.String()}, `INSERT INTO musicbrainz_manual_release_receipt
+			(request_id,provider_id,source_id,configuration_identity,local_release_id,retired_mbid,target_mbid,preview_digest,intent)
+			VALUES (?,?,?,?,?,?,?::uuid,?,'{}'::jsonb)`, uuid.New(), source.ProviderID, source.ID, source.ConfigurationIdentity, local, old, target, strings.Repeat("a", 64))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recordReservationTestReplacement(t, ctx, writer, source, old, target)
 
 	hook := reservationBeforeQuery{needle: "INSERT INTO provider_response_cache", run: func() {
 		// Retirement becomes effective without changing the receipt or issue.
-		exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, source.ProviderID, oldRow)
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			n, err := writeCatalogBinding(ctx, tx, "release", `DELETE FROM provider_local_release
+				WHERE provider_id=? AND provider_release_id=?`, source.ProviderID, oldRow)
+			if err == nil && n != 1 {
+				t.Errorf("delete live binding matched %d rows, want 1", n)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}}
 	repo := NewProviderCacheRepository(db.WithQueryHook(&hook))
 	ticket, fresh, err := repo.ReserveMusicBrainzCardIfNeeded(ctx, source.ID, source.ConfigurationIdentity, "release", target, MusicBrainzReserveTTL)
@@ -211,10 +239,23 @@ func TestMusicBrainzReservationRevalidatesInboundReleaseRetirementPostgreSQL(t *
 		t.Fatalf("withdrawn inbound retirement ignored: ticket=%+v fresh=%v err=%v", ticket, fresh, err)
 	}
 	var churn bool
-	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_response_cache WHERE provider_source_id=?)
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?)
 		OR EXISTS (SELECT 1 FROM musicbrainz_graph_revision WHERE provider_id=? AND provider_key=?)`,
-		source.ID, source.ProviderID, target).Scan(ctx, &churn); err != nil || churn {
+		source.ID, "release-lookup:"+target, source.ProviderID, target).Scan(ctx, &churn); err != nil || churn {
 		t.Fatalf("stale reservation leaked rows: %v, %v", churn, err)
+	}
+}
+
+func recordReservationTestReplacement(t *testing.T, ctx context.Context, repo *ProviderCacheRepository, source ProviderSource, old uuid.UUID, target string) {
+	t.Helper()
+	ticket, err := repo.BeginRefresh(ctx, source.ID, "release-lookup:"+old.String(), source.ConfigurationIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecordMusicBrainzLookupIssue(ctx, ticket, nil, MusicBrainzLookupIssue{
+		Status: MusicBrainzLookupReplacementPending, ReplacementMBID: target, ObservedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

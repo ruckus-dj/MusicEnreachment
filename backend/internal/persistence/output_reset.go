@@ -688,10 +688,23 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_reconciliation_request`); err != nil {
 		return fmt.Errorf("clear old-epoch publication reconciliation requests: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM position_source_authority`); err != nil {
-		return fmt.Errorf("reset output: remove current position source authority: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication`); err != nil {
+	if _, err := tx.ExecContext(ctx, `WITH
+		authorities AS (DELETE FROM position_source_authority RETURNING position_id),
+		released AS (DELETE FROM track_publication RETURNING position_id),
+		manual AS (INSERT INTO manual_track_revision AS r(track_id)
+			SELECT DISTINCT p.track_id FROM release_track p
+			WHERE p.id IN (SELECT position_id FROM authorities UNION SELECT position_id FROM released)
+			ORDER BY p.track_id
+			ON CONFLICT (track_id) DO UPDATE SET revision=r.revision+1),
+		advanced AS (`+advanceReleasedOwnersSQL+`),
+		releases AS (
+			SELECT DISTINCT p.release_id FROM release_track p JOIN released ON released.position_id=p.id
+		), events(scope,id) AS (
+			SELECT 'library-list',NULL::uuid WHERE EXISTS (SELECT FROM released)
+			UNION SELECT 'library-release',release_id FROM releases
+			UNION SELECT 'library-artist',artist_id FROM release_artist JOIN releases USING (release_id)
+		)
+		SELECT pg_notify($1,jsonb_strip_nulls(jsonb_build_object('scope',scope,'id',id))::text) FROM events`, DataChangeChannel); err != nil {
 		return fmt.Errorf("clear current track publications: %w", err)
 	}
 	// These records authorize deletion of old physical outputs. Reset must
@@ -705,9 +718,9 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 		AND job.state IN ('available','pending','retryable','scheduled','running')`); err != nil {
 		return fmt.Errorf("cancel obsolete publication output cleanup deliveries: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE operation SET state='failed',stage='finished',safe_error=$1,finished_at=now(),updated_at=now()
+	if _, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='failed',stage='finished',safe_error=$1,finished_at=now(),updated_at=now()
 		WHERE kind='obsolete_publication_output_cleanup_v1' AND state IN ('queued','running','failed')
-		AND id IN (SELECT operation_id FROM obsolete_publication_output_cleanup)`, outputResetSafeError); err != nil {
+		AND id IN (SELECT operation_id FROM obsolete_publication_output_cleanup)`), outputResetSafeError); err != nil {
 		return fmt.Errorf("fail obsolete publication output cleanup operations: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM obsolete_publication_output_cleanup`); err != nil {
@@ -766,7 +779,7 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 			AND job.id=operation.river_job_id AND operation.state='queued'
 			AND attempt.phase='queued'
 			AND job.state IN ('available','pending','retryable','scheduled') AND job.attempted_at IS NULL
-			AND NOT EXISTS (SELECT 1 FROM publication_execution_claim claim WHERE claim.operation_id=operation.id)`); err != nil {
+			AND NOT EXISTS (SELECT 1 FROM publication_execution_claim claim WHERE claim.operation_id=operation.id)`+holdReleaseWakeSQL); err != nil {
 		return fmt.Errorf("release untouched queued publication source holds: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE river_job job SET state='cancelled',finalized_at=now()
@@ -801,7 +814,7 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 	if string(outcomes.PublicationStaging) == "[]" {
 		outcomes.PublicationStaging = nil
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE phase='queued'`); err != nil {
+	if _, err := tx.ExecContext(ctx, `WITH released AS (DELETE FROM track_publication_attempt WHERE phase='queued' RETURNING position_id) `+advanceReleasedOwnersSQL); err != nil {
 		return fmt.Errorf("remove untouched publication attempts: %w", err)
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT candidate.operation_id FROM source_scan_candidate candidate
@@ -827,16 +840,16 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 			AND job.state IN ('available','pending','retryable','scheduled') AND job.attempted_at IS NULL`); err != nil {
 		return fmt.Errorf("cancel queued application jobs: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `WITH cleared AS (
-		UPDATE source_analysis_step SET
+	if _, err := tx.ExecContext(ctx, artistSearchMutationCTEs(artistSearchWorkChildMutation,
+		`UPDATE source_analysis_step SET
 			state=CASE WHEN state IN ('pending','queued') THEN 'failed' ELSE state END,
 			safe_error=CASE WHEN state IN ('pending','queued') THEN $1 ELSE safe_error END,
 			skip_reason=CASE WHEN state IN ('pending','queued') THEN NULL ELSE skip_reason END,
 			execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,updated_at=now()
-			WHERE state IN ('pending','queued') OR execution_operation_id IN (SELECT id FROM operation WHERE state='queued')
-			RETURNING work_id,step,state,safe_error
-		)
-		UPDATE scan_pipeline_analysis link SET outcome='failed',safe_error=cleared.safe_error,settled_at=clock_timestamp() FROM cleared
+			WHERE state IN ('pending','queued') OR execution_operation_id IN (SELECT id FROM operation WHERE state='queued')`,
+		"work_id,step,state,safe_error")+`
+		UPDATE scan_pipeline_analysis link SET outcome='failed',safe_error=cleared.safe_error,settled_at=clock_timestamp()
+		FROM artist_search_change cleared
 		WHERE link.work_id=cleared.work_id AND link.step=cleared.step AND link.outcome IS NULL AND cleared.state='failed'`, outputResetSafeError); err != nil {
 		return fmt.Errorf("clear cancelled source analysis step executions: %w", err)
 	}
@@ -849,14 +862,24 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 	if _, err := tx.ExecContext(ctx, `DELETE FROM source_scan_candidate WHERE operation_id IN (SELECT id FROM operation WHERE state='queued')`); err != nil {
 		return fmt.Errorf("remove queued scan candidates: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE operation SET state='failed',stage='finished',safe_error=$1,
+	var retainedOwnership bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM operation op WHERE op.state='queued' AND (
+		EXISTS (SELECT 1 FROM operation_source_work_hold hold WHERE hold.operation_id=op.id)
+		OR EXISTS (SELECT 1 FROM operation_tool_read_hold hold WHERE hold.operation_id=op.id)
+		OR EXISTS (SELECT 1 FROM source_analysis_step step WHERE step.execution_operation_id=op.id)))`).Scan(&retainedOwnership); err != nil {
+		return fmt.Errorf("check queued operation holds before output reset: %w", err)
+	}
+	if retainedOwnership {
+		return fmt.Errorf("queued operations retained source or tool ownership during output reset")
+	}
+	if _, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='failed',stage='finished',safe_error=$1,
 			target_source_root_id=CASE WHEN source_analysis_mode IS NOT NULL THEN NULL ELSE target_source_root_id END,
 			target_source_location_id=CASE WHEN source_analysis_mode IS NOT NULL THEN NULL ELSE target_source_location_id END,
 			target_work_id=CASE WHEN source_analysis_mode IS NOT NULL THEN NULL ELSE target_work_id END,
 			target_step=CASE WHEN source_analysis_mode IS NOT NULL THEN NULL ELSE target_step END,
 			tools_read_required=false,rerun_target=CASE WHEN source_analysis_mode IS NOT NULL THEN false ELSE rerun_target END,
 			finished_at=now(),updated_at=now()
-			WHERE state='queued'`, outputResetSafeError); err != nil {
+			WHERE state='queued'`), outputResetSafeError); err != nil {
 		return fmt.Errorf("fail queued operations: %w", err)
 	}
 	// Staged inputs live under work_directory, independently of output reset.
@@ -868,7 +891,9 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_cleanup_request`); err != nil {
 		return fmt.Errorf("discard stale publication source cleanup requests: %w", err)
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE publication_namespace_state SET output_epoch=$1 WHERE singleton=true`, token)
+	result, err := tx.ExecContext(ctx, `UPDATE publication_namespace_state SET output_epoch=$1 WHERE singleton=true
+		RETURNING CASE WHEN old.output_epoch IS DISTINCT FROM new.output_epoch
+			THEN pg_notify($2,jsonb_build_object('scope','library-list')::text) END`, token, DataChangeChannel)
 	if err != nil {
 		return fmt.Errorf("rotate publication output epoch: %w", err)
 	}

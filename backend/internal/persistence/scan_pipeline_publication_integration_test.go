@@ -44,7 +44,7 @@ func TestPendingPublicationWakeAfterAttemptDeletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			deleteAttempt := func(ctx context.Context, tx bun.Tx) error {
-				if _, err := tx.NewRaw(`DELETE FROM track_publication_attempt WHERE operation_id=?`, guard.OperationID).Exec(ctx); err != nil {
+				if _, err := tx.NewRaw(deleteAttemptAndWakePendingSQL, guard.OperationID).Exec(ctx); err != nil {
 					return err
 				}
 				_, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now()
@@ -192,12 +192,18 @@ func TestScanPipelineAttributesReconciliationForCurrentAndFirstAttempt(t *testin
 			query string
 			args  []any
 		}{
-			{`INSERT INTO release_track(id,release_id,track_id,medium,position)
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,medium,position)
 				SELECT ?::uuid,release_id,track_id,medium,position+1 FROM release_track WHERE id=?
 				UNION ALL
 				SELECT ?::uuid,release_id,track_id,medium,position+2 FROM release_track WHERE id=?
 				UNION ALL
-				SELECT ?::uuid,release_id,track_id,medium,position+3 FROM release_track WHERE id=?`,
+				SELECT ?::uuid,release_id,track_id,medium,position+3 FROM release_track WHERE id=? RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`,
 				[]any{published, first, stale, first, unpublished, first}},
 			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,
 				actual_metadata,actual_assets,quality_policy_version,validated_at)
@@ -302,8 +308,14 @@ func TestScanPipelineCountsDistinctPendingPublicationPositions(t *testing.T) {
 			{`INSERT INTO scan_pipeline_match_request VALUES(?,1,?,1,false)`, []any{scan, group}},
 			{`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
 				VALUES(?,1,?,clock_timestamp())`, []any{group, matching}},
-			{`INSERT INTO release_track(id,release_id,track_id,medium,position)
-				SELECT ?,release_id,track_id,medium,position+1 FROM release_track WHERE id=?`, []any{second, guard.ExpectedPositionID}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,medium,position)
+				SELECT ?,release_id,track_id,medium,position+1 FROM release_track WHERE id=? RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{second, guard.ExpectedPositionID}},
 			// A migrated request can predate first publication. New writers
 			// only request reconciliation for current publications.
 			{`WITH requested AS (

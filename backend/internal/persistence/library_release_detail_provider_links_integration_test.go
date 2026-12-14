@@ -104,7 +104,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 				return err
 			}
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method,policy_version) VALUES (?,?,?,'manual',NULL),(?,?,?,'automatic','policy-v1')`,
+		if _, err := tx.NewRaw(testpostgres.BindingSQL("release", `VALUES (?,?,?,'manual',NULL),(?,?,?,'automatic','policy-v1')`),
 			musicbrainz, musicbrainzRelease, releaseID, alpha, alphaRelease, releaseID).Exec(ctx); err != nil {
 			return err
 		}
@@ -122,10 +122,10 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 				return err
 			}
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version) VALUES
+		if _, err := tx.NewRaw(testpostgres.BindingSQL("recording", `VALUES
 			(?,?,?,'manual',NULL),
 			(?,?,?,'automatic','policy-v1'),
-			(?,?,?,'manual',NULL)`,
+			(?,?,?,'manual',NULL)`),
 			musicbrainz, musicbrainzRecordingA, recordingA,
 			alpha, alphaRecording, recordingA,
 			musicbrainz, musicbrainzRecordingB, recordingB).Exec(ctx); err != nil {
@@ -136,7 +136,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 			providerTrackC, alpha, alphaRelease, trackOnlyRecording).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`,
+		if _, err := tx.NewRaw(testpostgres.ManualBindingSQL("track", 1),
 			alpha, providerTrackC, trackC).Exec(ctx); err != nil {
 			return err
 		}

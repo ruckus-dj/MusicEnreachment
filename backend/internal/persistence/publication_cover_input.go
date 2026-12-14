@@ -112,6 +112,8 @@ func readEffectiveReleaseCoverInput(ctx context.Context, database bun.IDB, relea
 	return result, nil
 }
 
+// A frozen cover input is inserted once. Only retirement of its owning attempt
+// removes it, through the attempt foreign key.
 func insertPublicationAttemptCoverInput(ctx context.Context, tx bun.Tx, input PublicationAttemptCoverInput) error {
 	switch input.State {
 	case "absent", "value":

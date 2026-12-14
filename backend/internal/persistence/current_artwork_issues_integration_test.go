@@ -76,7 +76,13 @@ func TestCurrentArtworkIssuesTrackOnlyNewerOwnedRetry(t *testing.T) {
 	original := f.requireIssue(release, true)
 	track, position := uuid.New(), uuid.New()
 	f.exec(`INSERT INTO local_track(id) VALUES (?)`, track)
-	f.exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, position, release, track)
+	f.exec(`WITH fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`, position, release, track)
 	apply, delivery := uuid.New(), uuid.New()
 	group := f.matchingDecision(apply, edition)
 	f.exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_auto_complete_albums','true')
@@ -184,7 +190,13 @@ func TestCurrentArtworkIssuesVerifyNoCoverAndSavedSourceEvidence(t *testing.T) {
 	data := []byte("saved source cover")
 	digest := sha256.Sum256(data)
 	f.exec(`INSERT INTO local_track(id) VALUES (?)`, track)
-	f.exec(`INSERT INTO release_track(release_id,track_id,position) VALUES (?,?,0)`, release, track)
+	f.exec(`WITH fixture_position AS (
+		INSERT INTO release_track(release_id,track_id,position) VALUES (?,?,0) RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`, release, track)
 	f.exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant)
 	f.exec(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version)
 		VALUES (?,?,?,true,true,'automatic','1')`, uuid.New(), track, variant)
@@ -271,7 +283,7 @@ func (f currentArtworkIssueFixture) release() (uuid.UUID, uuid.UUID) {
 		INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase)
 		SELECT id,0,?,'Artist','' FROM inserted`, release, f.artist)
 	f.exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Edition')`, providerRelease, f.provider, edition)
-	f.exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, f.provider, providerRelease, release)
+	f.exec(testpostgres.ManualBindingSQL("release", 1), f.provider, providerRelease, release)
 	return release, edition
 }
 

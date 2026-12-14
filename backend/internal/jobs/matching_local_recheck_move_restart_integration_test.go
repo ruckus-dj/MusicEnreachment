@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"io"
 	"os"
 	"os/exec"
@@ -173,7 +174,7 @@ func rebindMatchingRecheckRelease(t *testing.T, ctx context.Context, fixture ana
 			replacement, provider, uuid.NewString()).Exec(ctx); err != nil {
 			return err
 		}
-		result, err := tx.NewRaw(`UPDATE provider_local_release SET provider_release_id=? WHERE provider_id=? AND local_release_id=? AND provider_release_id=?`,
+		result, err := tx.NewRaw(testpostgres.MoveBindingSQL("release", "", `provider_id=? AND local_release_id=? AND provider_release_id=?`),
 			replacement, provider, local, old).Exec(ctx)
 		if err != nil {
 			return err

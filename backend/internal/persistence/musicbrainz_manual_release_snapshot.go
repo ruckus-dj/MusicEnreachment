@@ -46,8 +46,30 @@ func (proof *manualRematchProof) confirm(ctx context.Context, tx bun.Tx, tracks 
 		if err != nil {
 			return err
 		}
-		if n, err := result.RowsAffected(); err != nil || n != int64(len(tracks)) {
-			return errors.Join(err, ErrLibraryReleaseRematchConflict)
+		advanced, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		// Revision zero is an observed absence, never permission to overwrite
+		// a revision created by a concurrent source or metadata writer.
+		var missing []uuid.UUID
+		for i, revision := range versions {
+			if revision == 0 {
+				missing = append(missing, ids[i])
+			}
+		}
+		if advanced != int64(len(tracks)-len(missing)) {
+			return ErrLibraryReleaseRematchConflict
+		}
+		if len(missing) > 0 {
+			result, err = tx.ExecContext(ctx, `INSERT INTO manual_track_revision(track_id)
+				SELECT id FROM local_track WHERE id IN (?) ORDER BY id ON CONFLICT DO NOTHING`, bun.List(missing))
+			if err != nil {
+				return err
+			}
+			if n, err := result.RowsAffected(); err != nil || n != int64(len(missing)) {
+				return errors.Join(err, ErrLibraryReleaseRematchConflict)
+			}
 		}
 	}
 	if err := proof.layout.advance(ctx, tx); err != nil {

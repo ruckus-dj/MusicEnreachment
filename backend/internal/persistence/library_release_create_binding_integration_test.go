@@ -49,6 +49,7 @@ func TestStandaloneReleaseRechecksOnlyChangedSharedBindingsPostgreSQL(t *testing
 				jsonb_build_object('artist-credit',jsonb_build_array(jsonb_build_object('name','Artist',
 					'artist',jsonb_build_object('id',?::text,'name','Artist')))),
 				'{"artist-credit":{"authority":3,"fetch_order":1}}')`, source.ID, provider.ID, key, artistKey)
+		testpostgres.SeedCatalogRevisions(t, db)
 		return &persistence.LibraryReleaseCreateRecordingRef{
 			Kind: "provider", ProviderID: provider.ID, ProviderSourceID: source.ID,
 			ProviderRecordingID: id, ConfigurationIdentity: source.ConfigurationIdentity,
@@ -102,8 +103,7 @@ func TestStandaloneReleaseRechecksOnlyChangedSharedBindingsPostgreSQL(t *testing
 	}
 	seed := create(request).Positions[0]
 	sharedRecording := addProviderRecording()
-	exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method,policy_version)
-		VALUES (?,?,?,'automatic','test')`, provider.ID, sharedRecording.ProviderRecordingID, *seed.RecordingID)
+	exec(testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic','test')`), provider.ID, sharedRecording.ProviderRecordingID, *seed.RecordingID)
 	request.NewRecordings = nil
 	request.Media[0].Positions[0].RecordingRef = sharedRecording
 	request.Media[0].Positions = append(request.Media[0].Positions, persistence.LibraryReleaseCreatePosition{

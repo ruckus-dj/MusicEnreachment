@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
 
@@ -261,9 +262,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			}
 		}
 		if len(predecessors) != 0 {
-			result, err := tx.ExecContext(ctx, `UPDATE musicbrainz_accepted_alias SET target_mbid=?
-				WHERE provider_id=? AND entity_kind=? AND target_mbid=? AND old_mbid IN (?)`,
-				input.TargetMBID, source.ProviderID, input.Kind, input.OldMBID, bun.List(predecessors))
+			result, err := bindingidentity.RetargetAliases(ctx, tx, source.ProviderID, input.Kind, input.OldMBID, input.TargetMBID, predecessors)
 			if err != nil {
 				return fmt.Errorf("flatten accepted MusicBrainz aliases: %w", err)
 			}
@@ -273,11 +272,11 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		args := []any{source.ProviderID, input.Kind, input.OldMBID, input.TargetMBID,
 			input.TargetMBID, source.ID, source.ConfigurationIdentity, input.IssueFetchOrder}
-		inserted, err := tx.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
+		inserted, err := tx.ExecContext(ctx, bindingidentity.InsertAliasSQL(`INSERT INTO musicbrainz_accepted_alias
 			(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
 			SELECT ?::uuid,?,?::uuid,?::uuid,?::uuid,?::uuid,?,?::bigint
 			WHERE `+musicBrainzMergeWitness+`
-			ON CONFLICT (provider_id,entity_kind,old_mbid) DO NOTHING`, append(args, witnessArgs...)...)
+			ON CONFLICT (provider_id,entity_kind,old_mbid) DO NOTHING`), append(args, witnessArgs...)...)
 		if err != nil {
 			return fmt.Errorf("insert accepted MusicBrainz alias: %w", err)
 		}
@@ -353,8 +352,8 @@ func moveMusicBrainzArtistBinding(ctx context.Context, tx bun.Tx, merge musicBra
 			WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`,
 			merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
 	} else {
-		result, err = tx.ExecContext(ctx, `UPDATE provider_local_artist SET provider_artist_id=?
-			WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`,
+		result, err = tx.ExecContext(ctx, bindingidentity.MoveSQL("artist", "",
+			`provider_id=? AND provider_artist_id=? AND local_artist_id=?`),
 			merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
 	}
 	if err != nil {
@@ -363,7 +362,7 @@ func moveMusicBrainzArtistBinding(ctx context.Context, tx bun.Tx, merge musicBra
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return "", errors.Join(err, errMusicBrainzMergeStale)
 	}
-	return "", nil
+	return "", notifyProviderLocalBindings(ctx, tx, "artist", merge.OldOwnerID)
 }
 
 func readMusicBrainzMergeBindings(ctx context.Context, tx bun.Tx, input musicBrainzMerge) (musicBrainzMergeContext, error) {

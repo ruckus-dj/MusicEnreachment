@@ -349,21 +349,28 @@ func (r *LocalProviderRepository) Save(ctx context.Context, item LocalProviderIt
 	}
 	err = r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		now := time.Now().UTC()
+		graph := musicBrainzGraphCapture{providerID: localProviderID}
+		if err := graph.observe(ctx, tx, item.Kind, key); err != nil {
+			return err
+		}
 		switch item.Kind {
 		case "artist":
-			_, err = tx.NewRaw(`INSERT INTO provider_artist(id,provider_id,provider_key,name,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_artist.provider_id=?`, id, localProviderID, key, item.Name, string(metadata), now, localProviderID).Exec(ctx)
+			err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_artist(id,provider_id,provider_key,name,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_artist.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Name, string(metadata), now, localProviderID)
 		case "recording":
 			if err = validateLocalRecordingCredits(ctx, tx, item.Credits); err != nil {
 				return err
 			}
-			_, err = tx.NewRaw(`INSERT INTO provider_recording(id,provider_id,provider_key,title,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_recording.provider_id=?`, id, localProviderID, key, item.Title, string(metadata), now, localProviderID).Exec(ctx)
+			err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_recording(id,provider_id,provider_key,title,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_recording.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Title, string(metadata), now, localProviderID)
 		case "release":
-			_, err = tx.NewRaw(`INSERT INTO provider_release(id,provider_id,provider_key,title,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_release.provider_id=?`, id, localProviderID, key, item.Title, string(metadata), now, localProviderID).Exec(ctx)
+			err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_release(id,provider_id,provider_key,title,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_release.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Title, string(metadata), now, localProviderID)
 			if err == nil {
 				err = saveLocalReleaseGraph(ctx, tx, id, item)
 			}
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return graph.advanceChanges(ctx, tx)
 	})
 	if err != nil {
 		return LocalProviderItem{}, fmt.Errorf("save local provider catalog item: %w", err)
@@ -502,7 +509,7 @@ func saveLocalReleaseGraph(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, 
 			return fmt.Errorf("save local release credit: %w", err)
 		}
 	}
-	if _, err := tx.NewRaw(`UPDATE provider_release_track SET present=false,medium=NULL,position=NULL WHERE provider_id=? AND release_id=? AND present`, localProviderID, releaseID).Exec(ctx); err != nil {
+	if _, err := writeCatalogEdges(ctx, tx, providerTrackMutation, `UPDATE provider_release_track SET present=false,medium=NULL,position=NULL WHERE provider_id=? AND release_id=? AND present`, localProviderID, releaseID); err != nil {
 		return fmt.Errorf("retire local release tracks: %w", err)
 	}
 	for i, track := range item.Tracks {
@@ -514,11 +521,11 @@ func saveLocalReleaseGraph(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, 
 		if err != nil {
 			return err
 		}
-		result, err := tx.NewRaw(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,present,authority,fetch_order,metadata) VALUES(?,?,?,?,0,?,?,true,0,0,?::jsonb) ON CONFLICT (id) DO UPDATE SET recording_id=EXCLUDED.recording_id,medium=0,position=EXCLUDED.position,displayed_number=EXCLUDED.displayed_number,present=true,metadata=EXCLUDED.metadata WHERE provider_release_track.provider_id=? AND provider_release_track.release_id=?`, trackID, localProviderID, releaseID, track.RecordingID, i, fmt.Sprint(i+1), string(data), localProviderID, releaseID).Exec(ctx)
+		changed, err := writeCatalogEdges(ctx, tx, providerTrackMutation, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,present,authority,fetch_order,metadata) VALUES(?,?,?,?,0,?,?,true,0,0,?::jsonb) ON CONFLICT (id) DO UPDATE SET recording_id=EXCLUDED.recording_id,medium=0,position=EXCLUDED.position,displayed_number=EXCLUDED.displayed_number,present=true,metadata=EXCLUDED.metadata WHERE provider_release_track.provider_id=? AND provider_release_track.release_id=?`, trackID, localProviderID, releaseID, track.RecordingID, i, fmt.Sprint(i+1), string(data), localProviderID, releaseID)
 		if err != nil {
 			return fmt.Errorf("save local release track: %w", err)
 		}
-		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+		if len(changed) != 1 {
 			return fmt.Errorf("local release track does not belong to this release")
 		}
 	}

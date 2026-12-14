@@ -200,15 +200,7 @@ func (repository *SetupManagerRepository) ResolvePublicationSourceCleanupRetryIt
 				return nil
 			}
 		}
-		result, err := tx.NewRaw(`UPDATE source_cleanup_explicit_retry_resolution
-			SET completed_at=clock_timestamp(),resolution_kind=?
-			WHERE retry_id=? AND item_id=? AND recovery_operation_id=? AND application_attempt=? AND river_job_id=? AND claim_uuid=?
-			AND started_at=? AND completed_at IS NULL AND resolution_kind IS NULL AND no_mutation_at IS NULL`, kind, proof.grant.ID, itemID,
-			guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID, start).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("resolve explicit publication source cleanup retry item: record completion: %w", err)
-		}
-		if err := requireRowsAffected(result, 1, "complete explicit publication source cleanup retry item resolution"); err != nil {
+		if err := completePublicationSourceCleanupRetryResolution(ctx, tx, guard, proof.grant.ID, itemID, start, kind); err != nil {
 			return err
 		}
 		markerKind := kind
@@ -228,6 +220,18 @@ func (repository *SetupManagerRepository) ResolvePublicationSourceCleanupRetryIt
 		return finishWithoutMutation(err)
 	}
 	return blocked, err
+}
+
+func completePublicationSourceCleanupRetryResolution(ctx context.Context, tx bun.IDB, guard PublicationSourceCleanupDeliveryGuard, grantID, itemID uuid.UUID, start time.Time, kind string) error {
+	result, err := tx.NewRaw(`UPDATE source_cleanup_explicit_retry_resolution
+		SET completed_at=clock_timestamp(),resolution_kind=?
+		WHERE retry_id=? AND item_id=? AND recovery_operation_id=? AND application_attempt=? AND river_job_id=? AND claim_uuid=?
+		AND started_at=? AND completed_at IS NULL AND resolution_kind IS NULL AND no_mutation_at IS NULL`, kind, grantID, itemID,
+		guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID, start).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("resolve explicit publication source cleanup retry item: record completion: %w", err)
+	}
+	return requireRowsAffected(result, 1, "complete explicit publication source cleanup retry item resolution")
 }
 
 // This proof is kept by the invocation that committed the start. It permits
@@ -412,30 +416,14 @@ func (repository *SetupManagerRepository) lockPublicationSourceCleanupRetryResol
 	if grant.OriginalOperationID != proof.oldGuard.OperationID || grant.OriginalApplicationAttempt != proof.oldGuard.ApplicationAttempt || grant.OriginalRiverJobID != proof.oldGuard.RiverJobID || grant.OriginalClaimUUID != proof.oldGuard.ClaimUUID || grant.PositionID != guard.PositionID || grant.Epoch != guard.Epoch || grant.ConsumedApplicationAttempt == nil || *grant.ConsumedApplicationAttempt != guard.ApplicationAttempt || grant.ConsumedRiverJobID == nil || *grant.ConsumedRiverJobID != guard.RiverJobID || grant.ConsumedClaimUUID == nil || *grant.ConsumedClaimUUID != guard.ClaimUUID {
 		return proof, nil, false, nil
 	}
-	var frontierExists bool
-	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM source_cleanup_recovery_state WHERE original_operation_id=?)`, proof.oldGuard.OperationID).Scan(ctx, &frontierExists); err != nil {
+	if exact, err := publicationSourceCleanupRetryOwnershipMatches(ctx, tx, guard.OperationID, proof.oldGuard.OperationID); err != nil || !exact {
 		return proof, nil, false, err
-	}
-	if grant.FrontierRevision == nil && frontierExists || grant.FrontierRevision != nil && !frontierExists {
-		return proof, nil, false, nil
-	}
-	if grant.FrontierRevision != nil {
-		var revision uuid.UUID
-		if err := tx.NewRaw(`SELECT revision FROM source_cleanup_recovery_state WHERE original_operation_id=?`, proof.oldGuard.OperationID).Scan(ctx, &revision); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return proof, nil, false, nil
-			}
-			return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: read frontier revision: %w", err)
-		}
-		if revision != *grant.FrontierRevision {
-			return proof, nil, false, nil
-		}
 	}
 	freshBinding, err := readPublicationSourceCleanupRetryBinding(ctx, tx, proof.oldGuard, oldClaim, originalSummary)
 	if err != nil {
 		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: reread retained binding: %w", err)
 	}
-	same, err := publicationSourceCleanupRetryBindingMatches(ctx, tx, freshBinding, grant.Binding)
+	same, err := publicationSourceCleanupRetryBindingMatches(ctx, tx, freshBinding, grant)
 	if err != nil {
 		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: compare retained binding: %w", err)
 	}

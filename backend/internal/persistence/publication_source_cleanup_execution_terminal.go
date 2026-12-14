@@ -125,8 +125,8 @@ func (repository *SetupManagerRepository) settleTerminalPublicationSourceCleanup
 			stage = "cleanup_recovery_required"
 			safeError = "Source cleanup delivery ended without confirmed completion. Automatic source removal is blocked."
 		}
-		result, err := tx.NewRaw(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=now(),updated_at=now()
-			WHERE id=? AND kind=? AND state=? AND attempt=? AND river_job_id=?`, stage, safeError,
+		result, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=now(),updated_at=now()
+			WHERE id=? AND kind=? AND state=? AND attempt=? AND river_job_id=?`), stage, safeError,
 			operation.ID, operation.Kind, operation.State, operation.Attempt, operation.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail stranded source cleanup operation: %w", err)

@@ -14,6 +14,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 // Keep this test serial. The fixture isolates database state, but it does not
@@ -88,15 +89,16 @@ func TestPublicationR31PostgreSQLBaselinePlannerWakes(t *testing.T) {
 	library := NewLibraryRepository(f.db).WithAutomaticFirstCoverWakes(client)
 	album := f.album(f.positions...)
 	edition, providerRelease := uuid.New(), uuid.New()
-	f.exec(`WITH provider_row AS (
+	f.exec(testpostgres.ResolvedBindingSQL("release", `WITH provider_row AS (
 		INSERT INTO provider(id,code) VALUES (?,'musicbrainz')
 		ON CONFLICT (code) DO UPDATE SET code=EXCLUDED.code RETURNING id
 	), edition_row AS (
 		INSERT INTO provider_release(id,provider_id,provider_key,title)
-		SELECT ?,id,?,'Baseline edition' FROM provider_row RETURNING id,provider_id
-	)
-	INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-	SELECT provider_id,id,?,'manual' FROM edition_row`, uuid.New(), providerRelease, edition, f.release)
+		SELECT ?,id,?,'Baseline edition' FROM provider_row RETURNING id,provider_id,binding_provider_key
+	), binding_destination AS (
+		SELECT provider_id,id AS entity_id,?::uuid AS local_id,'manual'::text AS method,
+			NULL::text AS policy_version,binding_provider_key FROM edition_row
+	)`), uuid.New(), providerRelease, edition, f.release)
 	f.exec(`INSERT INTO publication_automatic_album_cover_demand(apply_operation_id,album_delivery,position_id,edition_id)
 		VALUES (?,?,?,?)`, album.parent, album.delivery, f.positions[0], edition)
 

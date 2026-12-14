@@ -62,14 +62,26 @@ func markSourceRootUnavailable(ctx context.Context, tx bun.Tx, rootID uuid.UUID,
 	if refuse(root) {
 		return nil
 	}
-	if _, err := tx.NewUpdate().Model((*SourceRoot)(nil)).
+	return writeUnavailableSourceRoot(ctx, tx, root, safe)
+}
+
+func writeUnavailableSourceRoot(ctx context.Context, tx bun.Tx, root *SourceRoot, safe string) error {
+	if _, err := artistSearchUpdate(ctx, tx, artistSearchRootMutation, tx.NewUpdate().Model((*SourceRoot)(nil)).
 		Set("status = ?", SourceRootStatusUnavailable).
 		Set("safe_error = ?", safe).
 		Set("updated_at = now()").
-		Where("id = ?", root.ID).Exec(ctx); err != nil {
+		Where("id = ?", root.ID)); err != nil {
 		return fmt.Errorf("mark source root unavailable: %w", err)
 	}
+	if root.Status != SourceRootStatusUnavailable || root.SafeError == nil || *root.SafeError != safe {
+		return notifySourceRootLibraryChanges(ctx, tx, root.ID)
+	}
 	return nil
+}
+
+func sourceRootAvailabilityChanged(root *SourceRoot) bool {
+	return root.InventoryPath == nil || *root.InventoryPath != root.ConfiguredPath ||
+		root.Status != SourceRootStatusAvailable || root.SafeError != nil
 }
 
 // sameSourceScanSuccess reports whether two last_successful_scan_at readings

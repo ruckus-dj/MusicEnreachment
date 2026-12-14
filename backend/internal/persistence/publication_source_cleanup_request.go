@@ -137,13 +137,16 @@ func (repository *SetupManagerRepository) admitPublicationSourceCleanupTx(ctx co
 		return result, fmt.Errorf("admit publication source cleanup: encode operation snapshot: %w", err)
 	}
 	op := &Operation{ID: opID, Kind: "cleanup_publication_sources_v1", State: "queued", Stage: "queued", Attempt: 1, InputSnapshot: snapshot}
-	if err := repository.createOperationAndEnqueueTx(ctx, tx, op, client, publicationSourceCleanupJobArgs{OperationID: opID}, nil); err != nil {
+	if err := repository.enqueueOwnedCleanupOperationTx(ctx, tx, op, client, publicationSourceCleanupJobArgs{OperationID: opID}); err != nil {
 		return result, fmt.Errorf("admit publication source cleanup: enqueue operation: %w", err)
 	}
 	for _, candidate := range assessment.Candidates {
 		if err := insertCleanupOwner(ctx, tx, op, request, epoch, candidate); err != nil {
 			return result, fmt.Errorf("admit publication source cleanup: create owner: %w", err)
 		}
+	}
+	if err := validatePublicationOperationOwnership(ctx, tx, opID); err != nil {
+		return result, fmt.Errorf("admit publication source cleanup: %w", err)
 	}
 	result.OperationID = opID
 	return result, nil
@@ -389,6 +392,9 @@ func (repository *SetupManagerRepository) consumePublicationSourceCleanupRequest
 			if inserted == 0 {
 				// Roll back the wait deletion and retry this same delivery.
 				return errPublicationCleanupHoldRace
+			}
+			if _, err := tx.NewRaw(`SELECT pg_notify(?, ?)`, PublicationCleanupHoldWakeChannel, "origin:"+originID.String()).Exec(ctx); err != nil {
+				return fmt.Errorf("notify publication hold registration: %w", err)
 			}
 			return nil
 		}

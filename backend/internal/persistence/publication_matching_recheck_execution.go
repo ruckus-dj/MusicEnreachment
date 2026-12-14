@@ -204,9 +204,15 @@ func (repository *SetupManagerRepository) RecordMatchingRecheckMoveCandidate(
 		if _, err := lockMatchingRecheckMoveClaims(ctx, tx, attempt, member, relativePath); err != nil {
 			return err
 		}
-		_, err = tx.NewRaw(`UPDATE matching_local_recheck_publication SET candidate_payload_sha256=NULLIF(?,'') WHERE operation_id=?`,
-			digest, member.OperationID).Exec(ctx)
-		return err
+		result, err := tx.NewRaw(`UPDATE matching_local_recheck_publication SET candidate_payload_sha256=NULLIF(?,'')
+			WHERE operation_id=? AND committed_at IS NULL AND `+publicationMemberWithoutInstall, digest, member.OperationID).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("record matching move candidate: %w", err)
+		}
+		if err := requireRowsAffected(result, 1, "record matching move candidate"); err != nil {
+			return errors.Join(ErrPublicationAdmissionConflict, err)
+		}
+		return nil
 	})
 }
 

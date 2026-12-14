@@ -417,8 +417,13 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 	// All moved receipts are consumed by this decision; the existing close path
 	// then releases the recheck and its source veto exactly once, for both
 	// retired and protected predecessors.
-	if _, err := tx.NewRaw(`DELETE FROM matching_local_recheck_publication WHERE recheck_id=? AND NOT same_path`, recheckID).Exec(ctx); err != nil {
+	removed, err := tx.NewRaw(`DELETE FROM matching_local_recheck_publication
+		WHERE recheck_id=? AND NOT same_path AND `+publicationMemberWithoutInstall, recheckID).Exec(ctx)
+	if err != nil {
 		return fmt.Errorf("finalize matching recheck moved outputs: consume moved receipts: %w", err)
+	}
+	if err := requireRowsAffected(removed, int64(len(plan)), "consume moved matching receipts"); err != nil {
+		return errors.Join(ErrPublicationAdmissionConflict, err)
 	}
 	if err := closeMatchingRecheckAfterPublicationReceiptsTx(ctx, tx, recheckID); err != nil {
 		return err

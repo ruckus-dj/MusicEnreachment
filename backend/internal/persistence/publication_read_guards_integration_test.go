@@ -31,7 +31,7 @@ func TestPublicationReleaseBindingGuardFencesAbsentAndExistingBinding(t *testing
 	exec(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider)
 	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Edition'),(?,?,?,'Other')`,
 		edition, provider, edition.String(), otherEdition, provider, otherEdition.String())
-	const insert = `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`
+	insert := testpostgres.ManualBindingSQL("release", 1)
 	const remove = `DELETE FROM provider_local_release WHERE local_release_id=?`
 
 	t.Run("empty binding cannot be inserted", func(t *testing.T) {
@@ -123,8 +123,7 @@ func TestPublicationNoopRejectsChangedBindingWithoutLosingPendingWork(t *testing
 			VALUES (?,?,?,'Replacement binding')`, replacement, fixture.source.ProviderID, replacement.String()); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE provider_local_release SET provider_release_id=?
-			WHERE provider_id=? AND local_release_id=?`, replacement, fixture.source.ProviderID, fixture.release)
+		_, err := tx.ExecContext(ctx, testpostgres.MoveBindingSQL("release", "", `provider_id=? AND local_release_id=?`), replacement, fixture.source.ProviderID, fixture.release)
 		return err
 	}); err != nil {
 		t.Fatal(err)

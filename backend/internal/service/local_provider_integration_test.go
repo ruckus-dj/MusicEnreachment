@@ -35,6 +35,7 @@ func TestLocalProviderCRUDPreservesIdentityAndCrossProviderReferencesPostgreSQL(
 	if _, err := db.NewRaw(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'External recording')`, externalRecordingID, externalProviderID, "external-recording-key").Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
+	testpostgres.SeedCatalogRevisions(t, db)
 
 	catalog := NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), nil)
 	recording, err := catalog.Create(ctx, "recording", LocalProviderItem{

@@ -251,7 +251,7 @@ func (repository *SetupManagerRepository) AdmitObsoletePublicationOutputCleanupT
 		return nil, errors.New("admit obsolete publication output cleanup: River job identity is missing")
 	}
 	operation.RiverJobID = &result.Job.ID
-	if _, err := tx.NewUpdate().Model(operation).Column("river_job_id").WherePK().Exec(ctx); err != nil {
+	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("river_job_id").WherePK()); err != nil {
 		return nil, fmt.Errorf("admit obsolete publication output cleanup: bind River job: %w", err)
 	}
 	return operation, nil

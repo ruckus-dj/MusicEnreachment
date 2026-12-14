@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
 
@@ -64,6 +65,7 @@ func isMusicBrainzBindingKeyConflict(err error) bool {
 func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, providerID, entityID, localID uuid.UUID, method string, policy any) error {
 	var providerColumn, retired string
 	var retiredArgs []any
+	graph := musicBrainzGraphCapture{providerID: providerID}
 	switch kind {
 	case "artist", "recording":
 		providerColumn = "provider_" + kind + "_id"
@@ -90,19 +92,32 @@ func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, provider
 	default:
 		return ErrIncomingMatchConflict
 	}
+	if kind == "artist" {
+		var key string
+		if err := tx.NewRaw(`SELECT binding_provider_key FROM provider_artist WHERE provider_id=? AND id=?`,
+			providerID, entityID).Scan(ctx, &key); err != nil {
+			return fmt.Errorf("read artist binding graph key: %w", err)
+		}
+		if err := graph.observe(ctx, tx, kind, key); err != nil {
+			return err
+		}
+	}
 
+	if err := bindingidentity.ProvisionEntity(ctx, tx, kind, providerID, entityID); err != nil {
+		return err
+	}
 	args := append([]any{providerID, entityID, localID, method, policy}, retiredArgs...)
-	result, err := tx.ExecContext(ctx, `INSERT INTO provider_local_`+kind+`(provider_id,`+providerColumn+`,local_`+kind+`_id,method,policy_version)
+	n, err := writeCatalogBinding(ctx, tx, kind, bindingidentity.InsertProvisionedSQL(kind, `
 		SELECT ?::uuid,?::uuid,?::uuid,?,?::text WHERE NOT EXISTS (`+retired+`)
-		ON CONFLICT (provider_id,`+providerColumn+`) DO NOTHING`, args...)
+		`, `ON CONFLICT (provider_id,`+providerColumn+`) DO NOTHING`), args...)
 	if isMusicBrainzEligibilityViolation(err) {
 		return errors.Join(ErrIncomingMatchConflict, err)
 	}
 	if err != nil {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return errors.Join(err, ErrIncomingMatchConflict)
+	if n != 1 {
+		return ErrIncomingMatchConflict
 	}
 
 	// A concurrent explicit rematch can vacate the conflicting key while
@@ -116,5 +131,11 @@ func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, provider
 	if isRetired {
 		return ErrIncomingMatchConflict
 	}
-	return nil
+	if err := graph.advance(ctx, tx); err != nil {
+		if errors.Is(err, errMusicBrainzMergeStale) {
+			return errors.Join(ErrIncomingMatchConflict, err)
+		}
+		return matchingWriteConflict(err)
+	}
+	return notifyProviderLocalBindings(ctx, tx, kind, localID)
 }

@@ -74,7 +74,7 @@ func invalidateCurrentSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID
 // Detach only the source rows. Scan publication invalidates grouping after
 // pruning so it cannot hold the grouping revision while waiting for results.
 func detachChangedSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID, locationID uuid.UUID) (bool, error) {
-	result, err := tx.NewRaw(`UPDATE source_analysis_work
+	result, err := artistSearchWrite(tx, artistSearchWorkMutation, `UPDATE source_analysis_work
 		SET invalidated_at=COALESCE(invalidated_at,now()),current_location_id=NULL
 		WHERE id=? AND location_id=? AND current_location_id=? AND invalidated_at IS NULL`, workID, locationID, locationID).Exec(ctx)
 	if err != nil {
@@ -101,7 +101,7 @@ func detachChangedSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID, lo
 }
 
 func clearChangedSourceLocation(ctx context.Context, tx bun.IDB, locationID uuid.UUID) error {
-	if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=NULL,probe_status='not_analyzed',safe_error=NULL,updated_at=now() WHERE id=?`, locationID).Exec(ctx); err != nil {
+	if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET media_variant_id=NULL,probe_status='not_analyzed',safe_error=NULL,updated_at=now() WHERE id=?`, locationID); err != nil {
 		return fmt.Errorf("reset changed source location identity: %w", err)
 	}
 	return nil

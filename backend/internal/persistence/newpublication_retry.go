@@ -83,6 +83,9 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			if err := retryOrdinaryPublicationInstallation(ctx, tx, client, operation, attempt); err != nil {
 				return err
 			}
+			if err := validatePublicationOperationOwnership(ctx, tx, id); err != nil {
+				return fmt.Errorf("retry publication: %w", err)
+			}
 			retried = operation
 			return nil
 		}
@@ -209,7 +212,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			return fmt.Errorf("retry publication: clear obsolete execution claim: %w", err)
 		}
 		if held != nil {
-			if _, err := tx.NewRaw(`DELETE FROM publication_source_hold WHERE operation_id=?`, id).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(releasePublicationHoldSQL, id).Exec(ctx); err != nil {
 				return fmt.Errorf("retry publication: release previous source-hold identity: %w", err)
 			}
 		}
@@ -307,9 +310,9 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		if err := tx.NewRaw(`SELECT clock_timestamp()`).Scan(ctx, &operation.UpdatedAt); err != nil {
 			return fmt.Errorf("retry publication: read database clock: %w", err)
 		}
-		if _, err := tx.NewUpdate().Model(operation).
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).
 			Column("state", "stage", "safe_error", "started_at", "finished_at", "bytes_completed", "bytes_total", "river_job_id", "attempt", "updated_at").
-			WherePK().Exec(ctx); err != nil {
+			WherePK()); err != nil {
 			return fmt.Errorf("retry publication: update operation: %w", err)
 		}
 		if preparedCandidate {
@@ -325,6 +328,12 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			if _, err := tx.NewInsert().Model(held).Exec(ctx); err != nil {
 				return fmt.Errorf("retry publication: transfer source hold: %w", err)
 			}
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operation.ID); err != nil {
+			return fmt.Errorf("retry publication: %w", err)
+		}
+		if err := validatePublicationOperationOwnership(ctx, tx, id); err != nil {
+			return fmt.Errorf("retry publication: %w", err)
 		}
 		retried = operation
 		return nil
@@ -343,7 +352,7 @@ func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client
 	var minRiverAttempt int
 	err := tx.NewRaw(`SELECT CASE WHEN recovery_river_job_id IS NULL THEN river_attempt ELSE 1 END
 		FROM publication_ordinary_install_permit WHERE operation_id=? AND application_attempt=? AND position_id=?
-		AND epoch=? AND candidate_generation=? AND COALESCE(recovery_river_job_id,river_job_id)=? FOR UPDATE`,
+		AND epoch=? AND candidate_generation=? AND COALESCE(recovery_river_job_id,river_job_id)=?`,
 		operation.ID, operation.Attempt, attempt.PositionID, attempt.Epoch, attempt.CandidateGeneration,
 		oldJobID).Scan(ctx, &minRiverAttempt)
 	if err != nil {
@@ -410,13 +419,21 @@ func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client
 			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 		}
 		jobID := inserted.Job.ID
-		if _, err := tx.ExecContext(ctx, `UPDATE publication_ordinary_install_permit SET recovery_river_job_id=? WHERE operation_id=?`, jobID, operation.ID); err != nil {
-			return err
+		result, err := tx.ExecContext(ctx, `UPDATE publication_ordinary_install_permit SET recovery_river_job_id=?
+			WHERE operation_id=? AND token=? AND application_attempt=? AND position_id=? AND epoch=?
+				AND candidate_generation=? AND COALESCE(recovery_river_job_id,river_job_id)=? AND receipt=?::jsonb`,
+			jobID, operation.ID, record.Receipt.Token, operation.Attempt, attempt.PositionID, attempt.Epoch,
+			attempt.CandidateGeneration, oldJobID, string(mustPublicationJSON(record)))
+		if err != nil {
+			return fmt.Errorf("rebind ordinary publication installation: %w", err)
+		}
+		if err := requireRowsAffected(result, 1, "rebind ordinary publication installation"); err != nil {
+			return errors.Join(ErrOrdinaryPublicationInstallPending, err)
 		}
 		// The claim and source hold have immediate composite FKs to the
 		// operation's delivery. Move both through saved copies atomically.
 		if hold != nil {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, operation.ID); err != nil {
+			if _, err := tx.ExecContext(ctx, releasePublicationHoldSQL, operation.ID); err != nil {
 				return err
 			}
 		}
@@ -440,7 +457,7 @@ func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client
 	if err := tx.NewRaw(`SELECT clock_timestamp()`).Scan(ctx, &operation.UpdatedAt); err != nil {
 		return err
 	}
-	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "river_job_id", "updated_at").WherePK().Exec(ctx); err != nil {
+	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "river_job_id", "updated_at").WherePK()); err != nil {
 		return err
 	}
 	if missing {
@@ -455,7 +472,7 @@ func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client
 			}
 		}
 	}
-	return nil
+	return validateSourceAnalysisOwnership(ctx, tx, operation.ID)
 }
 
 // A retry can only make the original receipt inspectable again. Check its

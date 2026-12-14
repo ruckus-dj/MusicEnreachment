@@ -95,3 +95,38 @@ func TestMissingSourceCleanupDeliveryRetainsExactAuthorityPostgreSQL(t *testing.
 		t.Fatalf("missing River row was mistaken for a released claim: %t, %v", changed, err)
 	}
 }
+
+func TestMissingSourceCleanupRetryDeliveryRequiresCompleteOwnershipPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx, fixture, repo, _, originalID := failedPublicationSourceCleanupForRetry(t)
+	inserter := new(publicationSourceCleanupTestInserter)
+	repo.SetRiverInserter(inserter)
+	admitted, err := repo.AdmitPublicationSourceCleanupExplicitRetry(ctx, originalID, inserter)
+	if err != nil || admitted.OperationID == uuid.Nil {
+		t.Fatalf("admit cleanup retry: %+v, %v", admitted, err)
+	}
+	old, err := repo.GetOperation(ctx, admitted.OperationID)
+	if err != nil || old.RiverJobID == nil {
+		t.Fatalf("read retry operation: %+v, %v", old, err)
+	}
+	var ref SourceCleanupExplicitRetryItem
+	if err := fixture.db.NewRaw(`SELECT i.* FROM source_cleanup_explicit_retry_item i
+		JOIN source_cleanup_explicit_retry g ON g.id=i.retry_id WHERE g.recovery_operation_id=? ORDER BY i.item_id LIMIT 1`, old.ID).Scan(ctx, &ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.db.NewRaw(`DELETE FROM river_job WHERE id=?`, *old.RiverJobID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.db.NewRaw(`DELETE FROM source_cleanup_explicit_retry_item WHERE retry_id=? AND item_id=?`, ref.RetryID, ref.ItemID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := repo.RestoreMissingMaintenanceDelivery(ctx, old); err != nil || restored {
+		t.Fatalf("restore retry with incomplete item ownership = %t, %v", restored, err)
+	}
+	if _, err := fixture.db.NewInsert().Model(&ref).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := repo.RestoreMissingMaintenanceDelivery(ctx, old); err != nil || !restored {
+		t.Fatalf("restore retry with complete item ownership = %t, %v", restored, err)
+	}
+}

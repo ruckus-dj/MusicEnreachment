@@ -31,7 +31,7 @@ func (h *discographyCASRaceHook) BeforeQuery(ctx context.Context, event *bun.Que
 			strings.Contains(q, "FOR NO KEY UPDATE") || strings.Contains(q, "FOR KEY SHARE")) {
 		h.lockingRead = event.Query
 	}
-	if !h.fired && strings.HasPrefix(q, h.target) {
+	if !h.fired && strings.HasPrefix(strings.TrimPrefix(q, "WITH OPERATION_WRITE AS ("), h.target) {
 		h.fired = true
 		changeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()

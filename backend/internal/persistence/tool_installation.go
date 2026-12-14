@@ -191,6 +191,9 @@ func (repository *ToolInstallationRepository) DeleteInstallation(ctx context.Con
 		if err := removeFiles(installation, toolsRoot); err != nil {
 			return fmt.Errorf("remove managed installation files: %w", err)
 		}
+		if err := notifyRelatedOperationChanges(ctx, tx, `target_installation_id=?`, installation.ID); err != nil {
+			return err
+		}
 		if _, err := tx.NewDelete().Model(installation).WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("delete tool installation: %w", err)
 		}

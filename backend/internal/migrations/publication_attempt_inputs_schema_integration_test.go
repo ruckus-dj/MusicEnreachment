@@ -27,7 +27,13 @@ func TestPublicationAttemptInputsFollowUnfinishedLifecyclePostgreSQL(t *testing.
 			{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{releaseID}},
 			{`INSERT INTO release_artist(release_id,"position",artist_id) VALUES (?,0,?)`, []any{releaseID, artistID}},
 			{`INSERT INTO local_track(id,title) VALUES (?,'track')`, []any{trackID}},
-			{`INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0)`, []any{positionID, releaseID, trackID}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{positionID, releaseID, trackID}},
 		} {
 			if _, err := tx.NewRaw(seed.query, seed.args...).Exec(ctx); err != nil {
 				return err

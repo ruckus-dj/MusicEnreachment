@@ -175,9 +175,9 @@ func TestMusicBrainzTTLReplacementTargetsPostgreSQL(t *testing.T) {
 	if result, err := repo.AdmitMusicBrainzTTL(ctx, operation(target), client, providerOperationTestArgs{}, ttl, now, 4); err != nil || result.Status != persistence.MusicBrainzTTLCooling {
 		t.Fatalf("cooling target admission = %+v, %v", result, err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
+	if _, err := db.ExecContext(ctx, testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'release',?,?,?,?,?,1)`, provider.ID, target, other, other, source.ID, source.ConfigurationIdentity); err != nil {
+		VALUES (?,'release',?,?,?,?,?,1)`), provider.ID, target, other, other, source.ID, source.ConfigurationIdentity); err != nil {
 		t.Fatal(err)
 	}
 	if _, fresh, err := cache.ReserveMusicBrainzCardIfNeeded(ctx, source.ID, source.ConfigurationIdentity, "release", target, persistence.MusicBrainzReserveTTL); err != nil || !fresh {

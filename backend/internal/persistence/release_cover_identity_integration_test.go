@@ -36,9 +36,9 @@ func TestReadReleaseMusicBrainzReleaseIDWithPostgreSQL(t *testing.T) {
 		{`INSERT INTO provider(id,code) VALUES (?, 'musicbrainz'), (?, 'other')`, []any{providerID, otherProviderID}},
 		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Release'), (?,?,?,'Other'), (?,?,?,'Other second')`,
 			[]any{providerReleaseID, providerID, "musicbrainz-mbid", otherProviderReleaseIDRecord, otherProviderID, "other-key", otherSecondReleaseID, otherProviderID, "other-key-2"}},
-		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual'), (?,?,?,'manual')`,
+		{testpostgres.ManualBindingSQL("release", 2),
 			[]any{otherProviderID, otherProviderReleaseIDRecord, linkedReleaseID, providerID, providerReleaseID, linkedReleaseID}},
-		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`,
+		{testpostgres.ManualBindingSQL("release", 1),
 			[]any{otherProviderID, otherSecondReleaseID, otherProviderReleaseID}},
 	}
 	for _, statement := range statements {

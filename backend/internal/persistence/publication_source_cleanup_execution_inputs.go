@@ -31,8 +31,8 @@ func (repository *SetupManagerRepository) StartPublicationSourceCleanupExecution
 		if itemCount == 0 {
 			return fmt.Errorf("start publication source cleanup: validated items are missing")
 		}
-		operation, err := tx.NewRaw(`UPDATE operation SET state='running',stage='running',started_at=now(),updated_at=now()
-			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='queued' AND attempt=? AND river_job_id=?`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		operation, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running',stage='running',started_at=now(),updated_at=now()
+			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='queued' AND attempt=? AND river_job_id=?`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("start publication source cleanup: update operation: %w", err)
 		}
@@ -44,6 +44,9 @@ func (repository *SetupManagerRepository) StartPublicationSourceCleanupExecution
 			return fmt.Errorf("start publication source cleanup: claim items: %w", err)
 		}
 		if err := requireRowsAffected(items, itemCount, "start publication source cleanup items"); err != nil {
+			return err
+		}
+		if err := validatePublicationOperationOwnership(ctx, tx, guard.OperationID); err != nil {
 			return err
 		}
 		started = true

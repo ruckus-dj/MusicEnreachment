@@ -6,17 +6,13 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-// TestObsoleteMatchingQuiescenceCandidateQueryScopesGroupsPostgreSQL verifies
-// that the normal reconciliation hook can reuse the obsolete-run proof without
-// turning every event into a full historical sweep. The test intentionally
-// exercises only the candidate predicate; the per-candidate transaction keeps
-// its own active-owner and grouping freshness guards.
-func TestObsoleteMatchingQuiescenceCandidateQueryScopesGroupsPostgreSQL(t *testing.T) {
+func TestObsoleteMatchingQuiescenceGroupScopeAndRetirementPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -30,8 +26,9 @@ func TestObsoleteMatchingQuiescenceCandidateQueryScopesGroupsPostgreSQL(t *testi
 	}
 
 	type obsoleteRun struct {
-		runID   uuid.UUID
-		groupID uuid.UUID
+		runID       uuid.UUID
+		groupID     uuid.UUID
+		operationID uuid.UUID
 	}
 	insertObsoleteRun := func() obsoleteRun {
 		t.Helper()
@@ -61,7 +58,7 @@ func TestObsoleteMatchingQuiescenceCandidateQueryScopesGroupsPostgreSQL(t *testi
 			VALUES(?,2,2,0)`, groupID).Exec(ctx); err != nil {
 			t.Fatalf("insert matching generation: %v", err)
 		}
-		return obsoleteRun{runID: runID, groupID: groupID}
+		return obsoleteRun{runID: runID, groupID: groupID, operationID: operationID}
 	}
 	first, second := insertObsoleteRun(), insertObsoleteRun()
 
@@ -78,5 +75,43 @@ func TestObsoleteMatchingQuiescenceCandidateQueryScopesGroupsPostgreSQL(t *testi
 	}
 	if len(all) != 2 || !slices.Contains(all, first.runID) || !slices.Contains(all, second.runID) {
 		t.Fatalf("full candidates = %v, want both obsolete runs", all)
+	}
+
+	if _, err := db.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+		VALUES (?,0,'admitted','{}','{}','[]')`, first.runID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE operation SET state='failed',finished_at=now(),safe_error='fixture failure' WHERE id=?`,
+		first.operationID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE matching_run SET quiesced_at=transaction_timestamp() WHERE id=?`, first.runID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repository := NewSetupManagerRepository(db)
+	if err := repository.DismissOperation(ctx, first.operationID); err == nil {
+		t.Fatal("ordinary dismissal deleted append-only acquisition evidence")
+	}
+	cutoff := time.Now().Add(time.Hour)
+	if err := repository.DeleteObsoleteQuiescedMatchingRuns(ctx, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	var proofRetained bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_acquisition_phase WHERE run_id=?)`, first.runID).Scan(ctx, &proofRetained); err != nil || !proofRetained {
+		t.Fatalf("recent quiescence proof retained=%t err=%v", proofRetained, err)
+	}
+	if _, err := db.NewRaw(`UPDATE matching_run SET quiesced_at=transaction_timestamp()-interval '25 hours' WHERE id=?`,
+		first.runID).Exec(ctx); err != nil {
+		t.Fatalf("age the marked fixture: %v", err)
+	}
+	if err := repository.DeleteObsoleteQuiescedMatchingRuns(ctx, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	var firstRetired, secondRetained bool
+	if err := db.NewRaw(`SELECT NOT EXISTS (SELECT 1 FROM operation WHERE id=?)
+		AND NOT EXISTS (SELECT 1 FROM matching_acquisition_phase WHERE run_id=?),
+		EXISTS (SELECT 1 FROM matching_run WHERE id=?)`, first.operationID, first.runID, second.runID).
+		Scan(ctx, &firstRetired, &secondRetained); err != nil || !firstRetired || !secondRetained {
+		t.Fatalf("retirement removed expired proof=%t retained unmarked run=%t err=%v", firstRetired, secondRetained, err)
 	}
 }

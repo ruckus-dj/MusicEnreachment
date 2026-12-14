@@ -59,7 +59,7 @@ func scheduleMatchingRecordingHydrationDeadline(ctx context.Context, tx bun.Tx, 
 	if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
 		return time.Time{}, errors.New("required recording deadline wake has no River job")
 	}
-	if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt) VALUES (?, ?, ?)`,
+	if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt) VALUES (?, ?, ?)`,
 		runID, inserted.Job.ID, attempt).Exec(ctx); err != nil {
 		return time.Time{}, fmt.Errorf("register required recording deadline wake: %w", err)
 	}

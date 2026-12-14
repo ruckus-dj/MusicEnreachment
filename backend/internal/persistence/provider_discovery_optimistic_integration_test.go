@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestProviderDiscoveryDetectsFirstConcurrentCard(t *testing.T) {
@@ -33,9 +34,11 @@ func TestProviderDiscoveryDetectsFirstConcurrentCard(t *testing.T) {
 	hook := &afterProviderRead{query: "FROM musicbrainz_evidence_revision", run: func() {
 		writer, stop := context.WithTimeout(ctx, 3*time.Second)
 		defer stop()
-		if _, err := db.ExecContext(writer, `INSERT INTO provider_source_entity
+		if err := db.RunInTx(writer, nil, func(ctx context.Context, tx bun.Tx) error {
+			return writeMusicBrainzTestChange(ctx, tx, musicBrainzGraphCapture{sourceID: source.ID}, "artist", []string{key}, `INSERT INTO provider_source_entity
 			(provider_source_id,provider_id,entity_kind,provider_key,name,authority,complete,fetch_order,content_revision,last_successful_check_at)
-			VALUES (?,?,'artist',?,'Direct',3,true,1,1,now())`, source.ID, source.ProviderID, key); err != nil {
+			VALUES (?,?,'artist',?,'Direct',3,true,1,1,now())`, source.ID, source.ProviderID, key)
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}}
@@ -87,11 +90,13 @@ func TestProviderDiscoveryRetryPreservesFetchOrder(t *testing.T) {
 	hook := &afterProviderRead{query: "FROM musicbrainz_evidence_revision", run: func() {
 		writer, stop := context.WithTimeout(ctx, 3*time.Second)
 		defer stop()
-		if _, err := db.ExecContext(writer, `INSERT INTO provider_source_entity
+		if err := db.RunInTx(writer, nil, func(ctx context.Context, tx bun.Tx) error {
+			return writeMusicBrainzTestChange(ctx, tx, musicBrainzGraphCapture{sourceID: source.ID}, "artist", []string{key}, `INSERT INTO provider_source_entity
 			(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,authority,complete,fetch_order)
 			SELECT ?,?,'artist',?,'Later','{"name":"Later"}',
 				jsonb_build_object('name',jsonb_build_object('authority',1,'fetch_order',n)),1,false,n
-			FROM (SELECT nextval('provider_fetch_order_seq') AS n) AS later`, source.ID, source.ProviderID, key); err != nil {
+			FROM (SELECT nextval('provider_fetch_order_seq') AS n) AS later`, source.ID, source.ProviderID, key)
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}}

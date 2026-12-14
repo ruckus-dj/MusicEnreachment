@@ -96,8 +96,7 @@ func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
 		}
 		insertCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		if _, err := db.ExecContext(insertCtx, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-			VALUES (?, ?, ?, 'manual')`, source.ProviderID, oldID, movedOwner); err != nil {
+		if _, err := db.ExecContext(insertCtx, testpostgres.ManualBindingSQL("artist", 1), source.ProviderID, oldID, movedOwner); err != nil {
 			return "", fmt.Errorf("insert concurrent old binding: %w", err)
 		}
 		inserted = true
@@ -160,8 +159,7 @@ func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
 	otherID, oldOwner := uuid.New(), uuid.New()
 	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'other')`, otherID, source.ProviderID, other)
 	exec(`INSERT INTO local_artist(id,name) VALUES (?, 'other')`, oldOwner)
-	exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-		VALUES (?, ?, ?, 'manual')`, source.ProviderID, otherID, oldOwner)
+	exec(testpostgres.ManualBindingSQL("artist", 1), source.ProviderID, otherID, oldOwner)
 	input.OldMBID, input.IssueFetchOrder = other, pending(other)
 	refreshTargetEvidence()
 	conflict, err = repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding)

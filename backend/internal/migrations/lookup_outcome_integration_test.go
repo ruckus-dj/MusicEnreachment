@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -91,16 +92,11 @@ func TestLookupOutcomeConstraints(t *testing.T) {
 		(provider_source_id,provider_id,cache_key,generation,fetch_order,lookup_issue_generation,lookup_issue_status)
 		VALUES (?,?,?,1,1,1,'not_found')`, source, provider, "release-lookup:"+uuid.NewString())
 
-	exec(`INSERT INTO musicbrainz_accepted_alias
+	exec(testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'release',?,?,?,?,'config',2)`, provider, old, firstTarget, firstTarget, source)
-	exec(`UPDATE musicbrainz_accepted_alias SET target_mbid=? WHERE provider_id=? AND old_mbid=?`, terminal, provider, old)
-	exec(`UPDATE musicbrainz_accepted_alias SET issue_target_mbid=issue_target_mbid WHERE provider_id=? AND old_mbid=?`, provider, old)
-	rewriteIssueTarget := `UPDATE musicbrainz_accepted_alias SET issue_target_mbid=? WHERE provider_id=? AND old_mbid=?`
-	_, err := db.ExecContext(ctx, rewriteIssueTarget, terminal, provider, old)
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.Message != "a MusicBrainz alias issue target is immutable" {
-		t.Fatalf("expected immutable alias issue target violation, got %v", err)
+		VALUES (?,'release',?,?,?,?,'config',2)`), provider, old, firstTarget, firstTarget, source)
+	if _, err := bindingidentity.RetargetAliases(ctx, db, provider, "release", firstTarget.String(), terminal.String(), []string{old.String()}); err != nil {
+		t.Fatal(err)
 	}
 	var preserved bool
 	if err := db.NewRaw(`SELECT target_mbid=? AND issue_target_mbid=? FROM musicbrainz_accepted_alias WHERE provider_id=? AND old_mbid=?`,

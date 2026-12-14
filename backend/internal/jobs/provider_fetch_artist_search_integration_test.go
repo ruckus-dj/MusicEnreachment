@@ -342,6 +342,9 @@ func insertMandatoryArtistSearchParent(t *testing.T, ctx context.Context, db *bu
 		VALUES (?,2,?::jsonb,?,'admitted')`, parent, string(intent), make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO artist_search_revision(run_id) VALUES (?) ON CONFLICT (run_id) DO NOTHING`, parent); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
 		VALUES (?,0,'admitted','{}','{"state":"admitted","canonical_mode":"canonical_artist_v1"}','[]')`, parent); err != nil {
 		t.Fatal(err)

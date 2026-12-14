@@ -67,7 +67,7 @@ func (repository *LibraryRepository) SetPrimaryArtist(ctx context.Context, relea
 			if err := tx.NewRaw(`UPDATE local_release SET primary_artist_id=?,metadata_revision=metadata_revision+1,updated_at=now() WHERE id=? RETURNING metadata_revision`, artistID, releaseID).Scan(ctx, &revision); err != nil {
 				return err
 			}
-			return nil
+			return notifyLocalLibraryTargets(ctx, tx, "release", releaseID)
 		}
 
 		var releaseRevision int64
@@ -147,8 +147,11 @@ func (repository *LibraryRepository) SetPrimaryArtist(ctx context.Context, relea
 		if err := tx.NewRaw(`UPDATE release_track SET primary_artist_id=?,metadata_revision=metadata_revision+1 WHERE id=? RETURNING metadata_revision`, artistID, positionID).Scan(ctx, &revision); err != nil {
 			return err
 		}
+		if err := notifyLocalLibraryTargets(ctx, tx, "position", positionID); err != nil {
+			return err
+		}
 		_ = releaseRevision // release row is locked to preserve global lock order.
-		return nil
+		return advanceManualPosition(ctx, tx, positionID)
 	})
 	if err != nil {
 		return 0, fmt.Errorf("set library primary artist: %w", err)

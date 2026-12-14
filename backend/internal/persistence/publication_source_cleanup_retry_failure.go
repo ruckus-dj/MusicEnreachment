@@ -57,24 +57,8 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 		if grant.ConsumedApplicationAttempt == nil || *grant.ConsumedApplicationAttempt != guard.ApplicationAttempt || grant.ConsumedRiverJobID == nil || *grant.ConsumedRiverJobID != guard.RiverJobID || grant.ConsumedClaimUUID == nil || *grant.ConsumedClaimUUID != guard.ClaimUUID || grant.RecoveryOperationID != guard.OperationID || grant.PositionID != guard.PositionID || grant.Epoch != guard.Epoch || grant.OriginalOperationID != summary.OriginalOperationID || grant.OriginalClaimUUID != summary.OriginalClaimUUID {
 			return nil
 		}
-		var frontierExists bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM source_cleanup_recovery_state WHERE original_operation_id=?)`, grant.OriginalOperationID).Scan(ctx, &frontierExists); err != nil {
-			return fmt.Errorf("fail explicit publication source cleanup retry delivery: check current frontier: %w", err)
-		}
-		if grant.FrontierRevision == nil && frontierExists || grant.FrontierRevision != nil && !frontierExists {
-			return nil
-		}
-		if grant.FrontierRevision != nil {
-			var revision uuid.UUID
-			if err := tx.NewRaw(`SELECT revision FROM source_cleanup_recovery_state WHERE original_operation_id=? FOR UPDATE`, grant.OriginalOperationID).Scan(ctx, &revision); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return nil
-				}
-				return fmt.Errorf("fail explicit publication source cleanup retry delivery: read pinned frontier revision: %w", err)
-			}
-			if revision != *grant.FrontierRevision {
-				return nil
-			}
+		if exact, err := publicationSourceCleanupRetryOwnershipMatches(ctx, tx, guard.OperationID, grant.OriginalOperationID); err != nil || !exact {
+			return err
 		}
 
 		var original Operation
@@ -103,7 +87,7 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 		if err != nil {
 			return fmt.Errorf("fail explicit publication source cleanup retry delivery: read retained binding: %w", err)
 		}
-		matches, err := publicationSourceCleanupRetryBindingMatches(ctx, tx, binding, grant.Binding)
+		matches, err := publicationSourceCleanupRetryBindingMatches(ctx, tx, binding, grant)
 		if err != nil {
 			return fmt.Errorf("fail explicit publication source cleanup retry delivery: compare retained binding: %w", err)
 		}
@@ -147,7 +131,7 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 		if err := requireRowsAffected(claimResult, 1, "fail explicit publication source cleanup retry claim"); err != nil {
 			return err
 		}
-		operationResult, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='cleanup_retry_recovery_required',finished_at=now(),updated_at=now(),safe_error=? WHERE id=? AND kind='retry_publication_sources_v1' AND state='running' AND stage='cleanup_retry_running' AND attempt=? AND river_job_id=?`, safeError, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		operationResult, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed',stage='cleanup_retry_recovery_required',finished_at=now(),updated_at=now(),safe_error=? WHERE id=? AND kind='retry_publication_sources_v1' AND state='running' AND stage='cleanup_retry_running' AND attempt=? AND river_job_id=?`), safeError, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail explicit publication source cleanup retry delivery: fail operation: %w", err)
 		}

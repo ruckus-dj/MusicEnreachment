@@ -105,7 +105,7 @@ func (repository *SetupManagerRepository) retryMatchingArtistHeaders(ctx context
 		if err := repository.createOperationAndEnqueueTx(ctx, tx, operation, client, matchingHeaderRetryArgs{OperationID: id}, nil); err != nil {
 			return fmt.Errorf("retry matching release headers: enqueue exact lookup: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,
+		if _, err := artistSearchWrite(tx, artistSearchDependencyMutation, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,
 			runID, id, prior.CacheKey).Exec(ctx); err != nil {
 			return fmt.Errorf("retry matching release headers: register exact lookup: %w", err)
 		}
@@ -124,12 +124,12 @@ func (repository *SetupManagerRepository) retryMatchingArtistHeaders(ctx context
 	if err != nil {
 		return err
 	}
-	if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance)
+	if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance)
 		VALUES (?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)`, runID, phase.Revision+1, phase.Phase,
 		string(phase.Input), string(nextOutput), string(phase.ResponseProvenance)).Exec(ctx); err != nil {
 		return fmt.Errorf("retry matching release headers: append recovery wave: %w", err)
 	}
-	if _, err := tx.NewRaw(`UPDATE matching_acquisition SET revision=? WHERE run_id=?`,
+	if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_acquisition SET revision=? WHERE run_id=?`,
 		phase.Revision+1, runID).Exec(ctx); err != nil {
 		return fmt.Errorf("retry matching release headers: advance wave: %w", err)
 	}

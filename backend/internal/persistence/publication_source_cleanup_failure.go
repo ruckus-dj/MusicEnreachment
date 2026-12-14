@@ -229,8 +229,8 @@ func (repository *SetupManagerRepository) finishPublicationSourceCleanupDelivery
 			}
 			outcome = PublicationSourceCleanupFailureRecoveryRequired
 		}
-		operationResult, err := tx.NewRaw(`UPDATE operation SET state='failed',stage=?,finished_at=now(),updated_at=now(),safe_error=?
-			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='running' AND attempt=? AND river_job_id=?`, stage, safeError, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		operationResult, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed',stage=?,finished_at=now(),updated_at=now(),safe_error=?
+			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='running' AND attempt=? AND river_job_id=?`), stage, safeError, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail publication source cleanup delivery: fail operation: %w", err)
 		}

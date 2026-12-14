@@ -10,6 +10,12 @@ import (
 
 const PublicationCleanupHoldWakeChannel = "publication_cleanup_hold_wake"
 
+// RETURNING emits one transactional wake for each hold actually removed.
+const holdReleaseWakeSQL = ` RETURNING pg_notify('` + PublicationCleanupHoldWakeChannel + `',
+	source_location_id::text || ':' || work_id::text)`
+
+const releasePublicationHoldSQL = `DELETE FROM publication_source_hold WHERE operation_id=?` + holdReleaseWakeSQL
+
 // WakePublicationCleanupHold rechecks only waits associated with a committed
 // hold mutation, or the exact origin of a newly registered wait.
 func (repository *SetupManagerRepository) WakePublicationCleanupHold(ctx context.Context, origin, location, work uuid.UUID, client RiverInserter) error {

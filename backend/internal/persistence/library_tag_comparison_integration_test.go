@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"errors"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"slices"
 	"testing"
 
@@ -56,10 +57,8 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-		VALUES(?,?,?,'manual')`, localProviderID, release.ID, fixture.release)
-	exec(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-		SELECT ?,?,track_id,'manual' FROM release_track WHERE id=?`, localProviderID, localPosition, fixture.position)
+	exec(testpostgres.ManualBindingSQL("release", 1), localProviderID, release.ID, fixture.release)
+	exec(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`), localProviderID, localPosition, fixture.position)
 	exec(`UPDATE release_track SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb,true) WHERE id=?`,
 		`{"version":1,"scope":"position","desired":{
 			"comment":{"state":"explicit_empty","authority":"manual","provenance":{"kind":"manual"}},

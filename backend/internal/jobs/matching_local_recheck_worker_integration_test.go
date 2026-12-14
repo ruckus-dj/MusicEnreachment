@@ -28,6 +28,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -785,7 +786,13 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 				{`INSERT INTO local_track(id,title,metadata)
 					SELECT ?,'Fixture Track',metadata FROM local_track WHERE id=(SELECT track_id FROM release_track WHERE id=?)`, []any{track, repo.position}},
 				{`INSERT INTO local_recording(id,title) VALUES (?,'Fixture Track')`, []any{recording}},
-				{`INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,0)`, []any{position, release, track, recording}},
+				{`WITH fixture_position AS (
+					INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,0) RETURNING release_id, medium
+				), fixture_medium AS (
+					INSERT INTO release_medium(release_id,medium)
+					SELECT DISTINCT release_id, medium FROM fixture_position
+					ON CONFLICT (release_id,medium) DO NOTHING
+				) SELECT 1 FROM fixture_position`, []any{position, release, track, recording}},
 				{`INSERT INTO release_artist(release_id,artist_id,position,name,name_join_phrase)
 					SELECT ?,artist_id,position,name,name_join_phrase FROM release_artist
 					WHERE release_id=(SELECT release_id FROM release_track WHERE id=?)`, []any{release, repo.position}},
@@ -1322,12 +1329,14 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	}
 
 	providerArtistID := uuid.New()
-	result, err := fixture.database.NewRaw(`WITH artist AS (
+	result, err := fixture.database.NewRaw(testpostgres.ResolvedBindingSQL("artist", `WITH artist AS (
 		INSERT INTO provider_artist(id,provider_id,provider_key,name)
-		SELECT ?,id,?,'Fixture Artist' FROM provider WHERE code='musicbrainz' RETURNING id,provider_id
-	) INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-	SELECT artist.provider_id,artist.id,credit.artist_id,'manual' FROM artist
-	JOIN release_artist credit ON credit.release_id=? AND credit.position=0`,
+		SELECT ?,id,?,'Fixture Artist' FROM provider WHERE code='musicbrainz' RETURNING id,provider_id,binding_provider_key
+	), binding_destination AS (
+		SELECT artist.provider_id,artist.id AS entity_id,credit.artist_id AS local_id,'manual'::text AS method,
+			NULL::text AS policy_version,artist.binding_provider_key FROM artist
+		JOIN release_artist credit ON credit.release_id=? AND credit.position=0
+	)`),
 		providerArtistID, artistMBID, album.ReleaseID).Exec(ctx)
 	if err != nil {
 		t.Fatalf("link the existing primary artist to MusicBrainz: %v", err)

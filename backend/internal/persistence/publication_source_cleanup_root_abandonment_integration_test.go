@@ -5,7 +5,6 @@ package persistence
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -30,11 +29,16 @@ func TestPublicationSourceCleanupRootAbandonmentPostgreSQL(t *testing.T) {
 		t.Fatalf("persisted incomplete retry resolution=%d,%v; want one", incomplete, err)
 	}
 
-	// Resolution rows are immutable without their completion/abandonment authority.
-	_, err := f.fixture.db.ExecContext(ctx, `DELETE FROM source_cleanup_explicit_retry_resolution WHERE retry_id IN
-		(SELECT id FROM source_cleanup_explicit_retry WHERE original_operation_id=?)`, f.originalID)
-	if err == nil || !strings.Contains(err.Error(), "source cleanup") {
-		t.Fatalf("raw retry-resolution deletion error=%v; want authority rejection", err)
+	// A returned delivery with incomplete evidence cannot retire its journal
+	// through settlement. Root abandonment must explicitly account for it.
+	beforeSettlement := snapshotRejectedFrontierRewrite(t, f, f.newGuard.OperationID)
+	if settled, err := f.repository.SettlePublicationSourceCleanupExplicitRetry(ctx, f.newGuard); err != nil || settled {
+		t.Fatalf("settle returned incomplete retry = %t, %v; want blocked", settled, err)
+	}
+	for key, after := range snapshotRejectedFrontierRewrite(t, f, f.newGuard.OperationID) {
+		if after != beforeSettlement[key] {
+			t.Errorf("rejected settlement changed %s", key)
+		}
 	}
 
 	var rootID uuid.UUID
@@ -49,6 +53,12 @@ func TestPublicationSourceCleanupRootAbandonmentPostgreSQL(t *testing.T) {
 	rootLocations, err := repository.CountSourceLocations(ctx, rootID)
 	if err != nil {
 		t.Fatalf("count source locations before root deletion: %v", err)
+	}
+	if err := repository.DeleteSourceRootWithCleanup(ctx, rootID, configuredPath, rootLocations, func(context.Context, string, []SourceAnalysisArtifact) error {
+		t.Error("root cleanup callback ran with a live River delivery")
+		return nil
+	}); err == nil {
+		t.Fatal("abandoned cleanup while its River delivery was still running")
 	}
 	// The fixture owns active River workers. The production failure transitions
 	// deliberately retain their durable jobs, so finalize those exact deliveries

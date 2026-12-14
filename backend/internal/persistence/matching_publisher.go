@@ -120,10 +120,10 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 		operation.FinishedAt = &now
 		operation.ProviderDeliveryClaimedAt = nil
 		operation.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "provider_delivery_claimed_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "provider_delivery_claimed_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("publish matching evaluation: complete operation: %w", err)
 		}
-		result, err := tx.NewRaw(`UPDATE matching_run SET state='succeeded', active_river_job_id=NULL,
+		result, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state='succeeded', active_river_job_id=NULL,
 			active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=? WHERE id=? AND execution_epoch=?`, now, operationID, executionEpoch).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("publish matching evaluation: complete matching run: %w", err)
@@ -131,7 +131,7 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
 			return fmt.Errorf("publish matching evaluation: matching run completion was not applied")
 		}
-		result, err = tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND consumed_at IS NULL`, now, operationID, riverJobID).Exec(ctx)
+		result, err = artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND consumed_at IS NULL`, now, operationID, riverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("publish matching evaluation: consume delivery: %w", err)
 		}

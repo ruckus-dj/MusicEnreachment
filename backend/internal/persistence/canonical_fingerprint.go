@@ -62,8 +62,12 @@ func upsertCanonicalFingerprintResult(ctx context.Context, tx bun.IDB, digest []
 	}
 
 	if !canonicalExists && candidateExists && candidateSourceSHA == nil {
-		if _, err := tx.NewRaw(`UPDATE media_fingerprint_result SET source_sha256=? WHERE id=? AND source_sha256 IS NULL`, digest, candidate.ID).Exec(ctx); err != nil {
+		promoted, err := artistSearchWrite(tx, artistSearchFingerprintMutation, `UPDATE media_fingerprint_result SET source_sha256=? WHERE id=? AND source_sha256 IS NULL`, digest, candidate.ID).Exec(ctx)
+		if err != nil {
 			return nil, fmt.Errorf("upsert canonical source fingerprint: attach digest to candidate: %w", err)
+		}
+		if err := requireRowsAffected(promoted, 1, "attach digest to fingerprint candidate"); err != nil {
+			return nil, fmt.Errorf("upsert canonical source fingerprint: %w", err)
 		}
 		canonicalID = candidate.ID
 		winningID = candidate.WinningResultID
@@ -87,7 +91,7 @@ func upsertCanonicalFingerprintResult(ctx context.Context, tx bun.IDB, digest []
 	}
 	if calculatedAt.Before(candidate.CalculatedAt) ||
 		calculatedAt.Equal(candidate.CalculatedAt) && winningID.String() < candidate.WinningResultID.String() {
-		if _, err := tx.NewRaw(`UPDATE media_fingerprint_result SET winning_result_id=?,fpcalc_version=?,version_banner=?,algorithm_namespace=?,algorithm_id=?,fingerprint=?,reported_duration=?,calculated_at=?,applied_operation_id=?,parser_contract_version=? WHERE id=?`,
+		if _, err := artistSearchWrite(tx, artistSearchFingerprintMutation, `UPDATE media_fingerprint_result SET winning_result_id=?,fpcalc_version=?,version_banner=?,algorithm_namespace=?,algorithm_id=?,fingerprint=?,reported_duration=?,calculated_at=?,applied_operation_id=?,parser_contract_version=? WHERE id=?`,
 			candidate.WinningResultID, candidate.FPCalcVersion, candidate.VersionBanner, candidate.AlgorithmNamespace,
 			candidate.AlgorithmID, candidate.Fingerprint, candidate.ReportedDuration,
 			candidate.CalculatedAt, candidate.AppliedOperationID, candidate.ParserContractVersion,

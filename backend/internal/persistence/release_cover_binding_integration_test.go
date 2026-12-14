@@ -25,7 +25,7 @@ func TestSetPendingReleaseCoverFromMusicBrainzFencesBindingPostgreSQL(t *testing
 			providerReleaseID, providerID, "musicbrainz-mbid", otherProviderReleaseID, providerID, "other-mbid"); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`,
+		_, err := tx.ExecContext(ctx, testpostgres.ManualBindingSQL("release", 1),
 			providerID, providerReleaseID, releaseID)
 		return err
 	}); err != nil {
@@ -44,7 +44,7 @@ func TestSetPendingReleaseCoverFromMusicBrainzFencesBindingPostgreSQL(t *testing
 	if _, err := repository.SetPendingReleaseCoverFromMusicBrainz(ctx, releaseID, 2, "other-mbid", uuid.New(), data, "image/png"); !errors.Is(err, ErrReleaseCoverConflict) {
 		t.Fatalf("mismatched MBID error = %v, want conflict", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE provider_local_release SET provider_release_id=? WHERE local_release_id=?`, otherProviderReleaseID, releaseID); err != nil {
+	if _, err := db.ExecContext(ctx, testpostgres.MoveBindingSQL("release", "", `local_release_id=?`), otherProviderReleaseID, releaseID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := repository.SetPendingReleaseCoverFromMusicBrainz(ctx, releaseID, 2, "musicbrainz-mbid", uuid.New(), data, "image/png"); !errors.Is(err, ErrReleaseCoverConflict) {

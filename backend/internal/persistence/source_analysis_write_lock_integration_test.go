@@ -23,7 +23,7 @@ func runSourceAnalysisStageTransitionSerializesOnItsOperationRow(t *testing.T, d
 	fixture, operation, previousVariantID := newWriteLockAnalysisFixtureWithDB(t, ctx, database, mustFixturePath(t, t.TempDir()))
 	operations := service.NewOperations(persistence.NewSetupManagerRepository(fixture.database))
 
-	err := runQueryRace(t, ctx, fixture.database, operationRowLockQuery(operation.ID), "FROM operation",
+	err := runQueryRace(t, ctx, fixture.database, operationRowLockQuery(operation.ID), "FROM operation WHERE id=",
 		func(context.Context, bun.Tx) error { return nil },
 		func(ctx context.Context) error {
 			return operations.Running(ctx, operation.ID, service.SourceAnalysisStageProbing)
@@ -55,7 +55,7 @@ func runSourceAnalysisFailureSerializesOnItsOperationRow(t *testing.T, database 
 		t.Fatalf("start normalized source analysis: %v", err)
 	}
 
-	err := runQueryRace(t, ctx, fixture.database, operationRowLockQuery(operation.ID), "FROM operation",
+	err := runQueryRace(t, ctx, fixture.database, operationRowLockQuery(operation.ID), "FROM operation WHERE id=",
 		func(context.Context, bun.Tx) error { return nil },
 		func(ctx context.Context) error {
 			return fixture.repository.SettleNormalizedSourceAnalysisOperation(ctx, operation.ID, "failed", service.SourceAnalysisStageProbing, "The source file could not be analyzed. The previous result is unchanged.")

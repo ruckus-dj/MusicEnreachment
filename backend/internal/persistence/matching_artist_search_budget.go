@@ -54,12 +54,11 @@ func (repository *ProviderCacheRepository) ClaimMandatoryArtistSearchDelivery(ct
 		}
 		var epoch int64
 		var live bool
-		err = tx.NewRaw(`UPDATE operation SET state='running', stage='fetching_provider',
+		err = tx.NewRaw(operationWriteReturningSQL(`UPDATE operation SET state='running', stage='fetching_provider',
 			started_at=COALESCE(started_at,clock_timestamp()), updated_at=clock_timestamp(),
 			provider_delivery_claimed_at=clock_timestamp(), provider_execution_epoch=provider_execution_epoch+1`+
 			mandatoryArtistSearchCASWhere+`
-			AND (provider_delivery_claimed_at IS NULL OR provider_delivery_claimed_at < clock_timestamp() - interval '5 minutes')
-			RETURNING provider_execution_epoch, provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'`,
+			AND (provider_delivery_claimed_at IS NULL OR provider_delivery_claimed_at < clock_timestamp() - interval '5 minutes')`, "provider_execution_epoch, provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes' AS live, id", "provider_execution_epoch, live"),
 			mandatoryArtistSearchCASArgs(child)...).Scan(ctx, &epoch, &live)
 		if errors.Is(err, sql.ErrNoRows) {
 			if err := scope.refreshChild(ctx, tx); err != nil {
@@ -116,12 +115,11 @@ func (repository *ProviderCacheRepository) ReserveMandatoryArtistSearchAttempt(c
 		}
 		child := scope.Operation
 		var live bool
-		err = tx.NewRaw(`UPDATE operation SET mandatory_artist_search_attempts=mandatory_artist_search_attempts+1,
+		err = tx.NewRaw(operationWriteReturningSQL(`UPDATE operation SET mandatory_artist_search_attempts=mandatory_artist_search_attempts+1,
 			mandatory_artist_search_last_charged_epoch=provider_execution_epoch, updated_at=clock_timestamp()`+
 			mandatoryArtistSearchCASWhere+`
 			AND provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'
-			AND (mandatory_artist_search_retry_at IS NULL OR mandatory_artist_search_retry_at <= clock_timestamp())
-			RETURNING mandatory_artist_search_attempts, provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'`,
+			AND (mandatory_artist_search_retry_at IS NULL OR mandatory_artist_search_retry_at <= clock_timestamp())`, "mandatory_artist_search_attempts, provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes' AS live, id", "mandatory_artist_search_attempts, live"),
 			mandatoryArtistSearchCASArgs(child)...).Scan(ctx, &attempts, &live)
 		if errors.Is(err, sql.ErrNoRows) {
 			if err := scope.refreshChild(ctx, tx); err != nil {
@@ -178,11 +176,10 @@ func (repository *ProviderCacheRepository) DeferMandatoryArtistSearch(ctx contex
 		var live bool
 		args := append([]any{retryAt}, mandatoryArtistSearchCASArgs(child)...)
 		args = append(args, child.ProviderDeliveryClaimedAt)
-		err = tx.NewRaw(`UPDATE operation SET mandatory_artist_search_retry_at=GREATEST(mandatory_artist_search_retry_at, ?::timestamptz),
+		err = tx.NewRaw(operationWriteReturningSQL(`UPDATE operation SET mandatory_artist_search_retry_at=GREATEST(mandatory_artist_search_retry_at, ?::timestamptz),
 			provider_delivery_claimed_at=NULL, provider_execution_epoch=provider_execution_epoch+1, updated_at=clock_timestamp()`+
 			mandatoryArtistSearchCASWhere+`
-			AND provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'
-			RETURNING provider_execution_epoch, ?::timestamptz >= clock_timestamp() - interval '5 minutes'`,
+			AND provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'`, "provider_execution_epoch, ?::timestamptz >= clock_timestamp() - interval '5 minutes' AS live, id", "provider_execution_epoch, live"),
 			args...).Scan(ctx, &epoch, &live)
 		if errors.Is(err, sql.ErrNoRows) {
 			if err := scope.refreshChild(ctx, tx); err != nil {

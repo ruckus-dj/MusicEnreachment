@@ -91,8 +91,14 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 	// Adding a position for an existing borrower track needs no new source
 	// link, but must still wait for the in-flight unlink authorization.
 	borrowerCtx, stopBorrower := context.WithTimeout(runCtx, 250*time.Millisecond)
-	_, err = db.NewRaw(`INSERT INTO release_track(release_id,position,track_id,medium)
-		SELECT release_id,position+1000,track_id,medium FROM release_track WHERE id=?`,
+	_, err = db.NewRaw(`WITH fixture_position AS (
+		INSERT INTO release_track(release_id,position,track_id,medium)
+		SELECT release_id,position+1000,track_id,medium FROM release_track WHERE id=? RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`,
 		guard.PositionID).Exec(borrowerCtx)
 	stopBorrower()
 	if !errors.Is(err, context.DeadlineExceeded) {

@@ -112,6 +112,8 @@ func TestPublicationSourceCleanupRetryResolutionLifecyclePostgreSQL(t *testing.T
 		{"owner-returned frontier", retryReplacementOwnerReturnedScenario},
 		{"two replacement frontier", retryReplacementTwoFrontiersScenario},
 		{"same revision rewrite", retryReplacementSameRevisionScenario},
+		{"wrong resolution claim", retryReplacementWrongResolutionClaimScenario},
+		{"incomplete frontier", retryReplacementIncompleteFrontierScenario},
 		{"enqueue rollback", retryReplacementEnqueueFailureScenario},
 		{"concurrent replacement", retryReplacementConcurrentScenario},
 	})

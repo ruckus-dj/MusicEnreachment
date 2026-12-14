@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestLocalRecheckRecordingMergePreservesHeldSourcePostgreSQL(t *testing.T) {
@@ -62,14 +63,19 @@ func testLocalRecheckRecordingMerge(t *testing.T, ctx context.Context, fixture a
 	// It has the same recording owner, so the merge affects both positions.
 	secondTrack, secondPosition := uuid.New(), uuid.New()
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'second position')`, secondTrack)
-	exec(`INSERT INTO release_track(id,release_id,track_id,recording_id,position)
-		SELECT ?,release_id,?,?,position+1 FROM release_track WHERE id=?`, secondPosition, secondTrack, owner, position)
+	exec(`WITH fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,recording_id,position)
+		SELECT ?,release_id,?,?,position+1 FROM release_track WHERE id=? RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`, secondPosition, secondTrack, owner, position)
 	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`, uuid.New(), secondTrack, variant)
 
 	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'old'),(?,?,?,'target')`,
 		oldID, source.ProviderID, old, targetID, source.ProviderID, target)
-	exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method)
-		VALUES (?,?,?,'manual')`, source.ProviderID, oldID, owner)
+	exec(testpostgres.ManualBindingSQL("recording", 1), source.ProviderID, oldID, owner)
 	exec(`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,
 		replacement_mbid,generation,fetch_order,observed_at) VALUES (?,?,'recording',?,'replacement_pending',?,1,1,now())`,
 		source.ID, source.ConfigurationIdentity, old, target)
@@ -101,6 +107,7 @@ func testLocalRecheckRecordingMerge(t *testing.T, ctx context.Context, fixture a
 		}
 		previous[id] = generation
 	}
+	testpostgres.SeedCatalogRevisions(t, db)
 	if err := cache.ReconcileMusicBrainzReplacements(ctx, source, time.Now().Add(-time.Hour)); err != nil {
 		t.Fatalf("reconcile real recording merge with Local hold: %v", err)
 	}

@@ -827,6 +827,11 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			if err != nil {
 				return err
 			}
+			if direct {
+				if err := cards.observe(ctx, tx, kind, mbid); err != nil {
+					return err
+				}
+			}
 		}
 		if !replayed && directEntity != nil {
 			var err error
@@ -862,7 +867,12 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			// A separate statement sees any issue committed before our cache
 			// claim. Replaying a receipt must not clear a later observation.
 			if !replayed && providerCode == "musicbrainz" {
-				if err := reconcileMusicBrainzLookupIssueOnSuccess(ctx, tx, ticket, directEntity != nil); err != nil {
+				if direct {
+					// The receipt, provisional-card reset and content freshness
+					// all share this lookup key and its pre-response observation.
+					cards.markChanged(kind, mbid)
+				}
+				if err := reconcileMusicBrainzLookupIssueOnSuccess(ctx, tx, ticket, directEntity != nil, &cards); err != nil {
 					return err
 				}
 			}
@@ -901,27 +911,50 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 		if !replayed && !equal {
 			if directEntity != nil && decision.PreviousRevision == 0 {
 				// Discovery-only fields are not a direct-lookup baseline.
+				var wakes providerLibraryChanges
 				if directEntity.Kind == "release" {
-					for _, table := range []string{"provider_source_release_artist_credit", "provider_source_release_track"} {
-						if _, err := tx.NewRaw(`DELETE FROM `+table+` AS edge USING provider_release AS release, provider_source_entity AS entity
+					const provisionalReleaseEdges = ` AS edge USING provider_release AS release, provider_source_entity AS entity
 							WHERE edge.provider_source_id=? AND edge.provider_id=? AND edge.release_id=release.id
 							AND release.provider_id=? AND release.provider_key=?
 							AND entity.provider_source_id=edge.provider_source_id AND entity.provider_id=edge.provider_id
-							AND entity.entity_kind='release' AND entity.provider_key=release.provider_key AND entity.content_revision IS NULL`,
-							ticket.ProviderSourceID, ticket.ProviderID, ticket.ProviderID, directEntity.ProviderKey).Exec(ctx); err != nil {
-							return fmt.Errorf("apply successful provider response: clear provisional release edges: %w", err)
-						}
+							AND entity.entity_kind='release' AND entity.provider_key=release.provider_key AND entity.content_revision IS NULL`
+					args := []any{ticket.ProviderSourceID, ticket.ProviderID, ticket.ProviderID, directEntity.ProviderKey}
+					credits, err := tx.ExecContext(ctx, `DELETE FROM provider_source_release_artist_credit`+provisionalReleaseEdges, args...)
+					if err != nil {
+						return fmt.Errorf("apply successful provider response: clear provisional release credits: %w", err)
+					}
+					tracks, err := writeCatalogEdges(ctx, tx, providerSourceTrackMutation, `DELETE FROM provider_source_release_track`+provisionalReleaseEdges, args...)
+					if err != nil {
+						return fmt.Errorf("apply successful provider response: clear provisional release tracks: %w", err)
+					}
+					n, err := credits.RowsAffected()
+					if err != nil {
+						return fmt.Errorf("count cleared provisional release credits: %w", err)
+					}
+					if n > 0 || len(tracks) > 0 {
+						wakes.releases = append(wakes.releases, directEntity.ProviderKey)
 					}
 				}
-				if _, err := tx.NewRaw(`UPDATE provider_source_entity SET name='', fields='{}'::jsonb,
+				var priorFields string
+				var visibleChanged bool
+				err := tx.NewRaw(`UPDATE provider_source_entity SET name='', fields='{}'::jsonb,
 					field_evidence='{}'::jsonb, raw_source='{}'::jsonb, authority=0, complete=false
-					WHERE provider_source_id=? AND entity_kind=? AND provider_key=? AND content_revision IS NULL`,
-					ticket.ProviderSourceID, directEntity.Kind, directEntity.ProviderKey).Exec(ctx); err != nil {
+					WHERE provider_source_id=? AND entity_kind=? AND provider_key=? AND content_revision IS NULL
+					RETURNING old.fields::text, (old.name,old.fields,old.field_evidence,old.authority,old.complete)
+						IS DISTINCT FROM (new.name,new.fields,new.field_evidence,new.authority,new.complete)`,
+					ticket.ProviderSourceID, directEntity.Kind, directEntity.ProviderKey).Scan(ctx, &priorFields, &visibleChanged)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return fmt.Errorf("apply successful provider response: initialize direct source: %w", err)
+				}
+				if visibleChanged {
+					wakes.entity(directEntity.Kind, directEntity.ProviderKey, priorFields)
+				}
+				if err := wakes.notify(ctx, tx, ticket.ProviderID); err != nil {
+					return err
 				}
 			}
 			var err error
-			accepted, err = applyProviderSourceGraph(ctx, tx, ticket, response.Graph)
+			accepted, err = applyProviderSourceGraph(ctx, tx, ticket, response.Graph, &cards)
 			if err != nil {
 				return fmt.Errorf("apply successful provider response: save source projection: %w", err)
 			}
@@ -1074,6 +1107,9 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 		}
 		if !replayed {
+			if err := cards.advanceChanges(ctx, tx); err != nil {
+				return err
+			}
 			return cards.validateCardWrites(ctx, tx)
 		}
 		return nil
@@ -1256,7 +1292,8 @@ type acceptedProviderSourceChanges struct {
 	CreditsReleaseKeys map[string]struct{}
 }
 
-func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, graph ProviderGraph) (acceptedProviderSourceChanges, error) {
+func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, graph ProviderGraph, cards *musicBrainzGraphCapture) (acceptedProviderSourceChanges, error) {
+	var wakes providerLibraryChanges
 	accepted := acceptedProviderSourceChanges{
 		ReleaseKeys: make(map[string]struct{}), RecordingKeys: make(map[string]struct{}),
 		ArtistKeys: make(map[string]struct{}), TracksReleaseKeys: make(map[string]struct{}), CreditsReleaseKeys: make(map[string]struct{}),
@@ -1299,6 +1336,10 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			}
 			if err != nil {
 				return acceptedProviderSourceChanges{}, fmt.Errorf("initialize source entity projection: %w", err)
+			}
+			wakes.entity(entity.Kind, entity.ProviderKey)
+			if cards.sourceID != uuid.Nil {
+				cards.markChanged(entity.Kind, entity.ProviderKey)
 			}
 		} else if err != nil {
 			return acceptedProviderSourceChanges{}, fmt.Errorf("read source entity projection: %w", err)
@@ -1442,19 +1483,28 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			}
 			args = append(args, ticket.ProviderSourceID, ticket.ProviderID, entity.Kind, entity.ProviderKey,
 				currentFields, currentEvidence, currentRaw, contentRevision, currentName, currentAuthority, currentComplete, currentFetchOrder)
-			result, err := tx.NewRaw(`UPDATE provider_source_entity SET `+set+`
+			// The graph fence also observes raw source and fetch order, but
+			// changes limited to those columns do not wake library readers.
+			var effectiveChange, visibleChanged bool
+			err := tx.NewRaw(`UPDATE provider_source_entity SET `+set+`
 				WHERE provider_source_id=? AND provider_id=? AND entity_kind=? AND provider_key=?
 				AND fields::text=? AND field_evidence::text=? AND raw_source::text=? AND content_revision IS NOT DISTINCT FROM ?::bigint
-				AND name=? AND authority=? AND complete=? AND fetch_order=?`, args...).Exec(ctx)
+				AND name=? AND authority=? AND complete=? AND fetch_order=?
+				RETURNING (old.name,old.fields,old.field_evidence,old.raw_source,old.authority,old.complete,old.fetch_order)
+				IS DISTINCT FROM (new.name,new.fields,new.field_evidence,new.raw_source,new.authority,new.complete,new.fetch_order),
+				(old.name,old.fields,old.field_evidence,old.authority,old.complete)
+				IS DISTINCT FROM (new.name,new.fields,new.field_evidence,new.authority,new.complete)`, args...).Scan(ctx, &effectiveChange, &visibleChanged)
+			if errors.Is(err, sql.ErrNoRows) {
+				return acceptedProviderSourceChanges{}, fmt.Errorf("source entity projection changed: %w", errMusicBrainzMergeStale)
+			}
 			if err != nil {
 				return acceptedProviderSourceChanges{}, fmt.Errorf("update source entity projection: %w", err)
 			}
-			count, err := result.RowsAffected()
-			if err != nil {
-				return acceptedProviderSourceChanges{}, fmt.Errorf("read source entity projection update count: %w", err)
+			if effectiveChange && cards.sourceID != uuid.Nil {
+				cards.markChanged(entity.Kind, entity.ProviderKey)
 			}
-			if count != 1 {
-				return acceptedProviderSourceChanges{}, fmt.Errorf("source entity projection update matched %d rows: %w", count, errMusicBrainzMergeStale)
+			if visibleChanged {
+				wakes.entity(entity.Kind, entity.ProviderKey, currentFields, string(encodedFields))
 			}
 		}
 		if acceptedFieldChanged {
@@ -1474,7 +1524,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			accepted.CreditsReleaseKeys[entity.ProviderKey] = struct{}{}
 		}
 	}
-	return accepted, nil
+	return accepted, wakes.notify(ctx, tx, ticket.ProviderID)
 }
 
 func providerJSONArray(value json.RawMessage) bool {
@@ -1532,6 +1582,27 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		}
 	}
 	providerID := ticket.ProviderID
+	registry := musicBrainzGraphCapture{providerID: providerID}
+	artistKeys := make([]string, 0, len(graph.Artists))
+	for _, artist := range graph.Artists {
+		artistKeys = append(artistKeys, artist.ProviderKey)
+	}
+	releaseKeys := make([]string, 0, len(graph.Releases))
+	for _, release := range graph.Releases {
+		releaseKeys = append(releaseKeys, release.ProviderKey)
+	}
+	recordingKeys := make([]string, 0, len(graph.Recordings))
+	for _, recording := range graph.Recordings {
+		recordingKeys = append(recordingKeys, recording.ProviderKey)
+	}
+	for _, group := range []struct {
+		kind string
+		keys []string
+	}{{"artist", artistKeys}, {"release", releaseKeys}, {"recording", recordingKeys}} {
+		if err := registry.observe(ctx, tx, group.kind, group.keys...); err != nil {
+			return err
+		}
+	}
 	searchOrBrowse := strings.Contains(ticket.CacheKey, "-search:") ||
 		strings.HasPrefix(ticket.CacheKey, "artist-release-browse:")
 	artistIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Artists))
@@ -1560,20 +1631,21 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if searchOrBrowse {
 			insertName, insertMetadata, insertRaw = "", "{}", "{}"
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_artist(id, provider_id, provider_key, name, metadata, raw_source)
+		if err := registry.writeRegistry(ctx, tx, "artist", artist.ProviderKey, artist.ID, `INSERT INTO provider_artist(id, provider_id, provider_key, name, metadata, raw_source)
 			VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb)
 			ON CONFLICT (provider_id, provider_key) DO UPDATE SET
 			name=CASE WHEN ? THEN EXCLUDED.name ELSE provider_artist.name END,
 			metadata=CASE WHEN ? THEN EXCLUDED.metadata ELSE provider_artist.metadata END,
 			raw_source=CASE WHEN ? THEN EXCLUDED.raw_source ELSE provider_artist.raw_source END, updated_at=now()
 			WHERE (? OR ? OR ?) AND NOT (? AND EXISTS (SELECT 1 FROM provider_source_entity
-				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=EXCLUDED.provider_key AND content_revision IS NOT NULL))`,
+				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=EXCLUDED.provider_key AND content_revision IS NOT NULL))
+			RETURNING old.id IS NULL`,
 			artist.ID, providerID, artist.ProviderKey, insertName, insertMetadata, insertRaw,
 			strings.HasPrefix(ticket.CacheKey, "artist-lookup:"),
 			!searchOrBrowse && len(artist.Metadata) > 0, !searchOrBrowse && len(artist.RawSource) > 0,
 			strings.HasPrefix(ticket.CacheKey, "artist-lookup:") && artist.Name != "",
 			!searchOrBrowse && len(artist.Metadata) > 0, !searchOrBrowse && len(artist.RawSource) > 0,
-			searchOrBrowse, ticket.ProviderSourceID).Exec(ctx); err != nil {
+			searchOrBrowse, ticket.ProviderSourceID); err != nil {
 			return err
 		}
 		inputID := artist.ID
@@ -1599,20 +1671,21 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if searchOrBrowse {
 			insertTitle, insertMetadata, insertRaw = "", "{}", "{}"
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_release(id, provider_id, provider_key, title, metadata, raw_source)
+		if err := registry.writeRegistry(ctx, tx, "release", release.ProviderKey, release.ID, `INSERT INTO provider_release(id, provider_id, provider_key, title, metadata, raw_source)
 			VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb)
 			ON CONFLICT (provider_id, provider_key) DO UPDATE SET
 			title=CASE WHEN ? THEN EXCLUDED.title ELSE provider_release.title END,
 			metadata=CASE WHEN ? THEN EXCLUDED.metadata ELSE provider_release.metadata END,
 			raw_source=CASE WHEN ? THEN EXCLUDED.raw_source ELSE provider_release.raw_source END, updated_at=now()
 			WHERE (? OR ? OR ?) AND NOT (? AND EXISTS (SELECT 1 FROM provider_source_entity
-				WHERE provider_source_id=? AND entity_kind='release' AND provider_key=EXCLUDED.provider_key AND content_revision IS NOT NULL))`,
+				WHERE provider_source_id=? AND entity_kind='release' AND provider_key=EXCLUDED.provider_key AND content_revision IS NOT NULL))
+			RETURNING old.id IS NULL`,
 			release.ID, providerID, release.ProviderKey, insertTitle, insertMetadata, insertRaw,
 			strings.HasPrefix(ticket.CacheKey, "release-lookup:"),
 			!searchOrBrowse && len(release.Metadata) > 0, !searchOrBrowse && len(release.RawSource) > 0,
 			strings.HasPrefix(ticket.CacheKey, "release-lookup:") && release.Title != "",
 			!searchOrBrowse && len(release.Metadata) > 0, !searchOrBrowse && len(release.RawSource) > 0,
-			searchOrBrowse, ticket.ProviderSourceID).Exec(ctx); err != nil {
+			searchOrBrowse, ticket.ProviderSourceID); err != nil {
 			return err
 		}
 		inputID := release.ID
@@ -1630,9 +1703,9 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		// tracks and local bindings can reference it. Search hits and embedded
 		// release tracks stop at identity; only a direct observation supplies
 		// the provider-wide title, metadata, and raw source.
-		if _, err := tx.NewRaw(`INSERT INTO provider_recording(id, provider_id, provider_key, title)
-			VALUES (?, ?, ?, '') ON CONFLICT (provider_id, provider_key) DO NOTHING`,
-			recording.ID, providerID, recording.ProviderKey).Exec(ctx); err != nil {
+		if err := registry.writeRegistry(ctx, tx, "recording", recording.ProviderKey, recording.ID, `INSERT INTO provider_recording(id, provider_id, provider_key, title)
+			VALUES (?, ?, ?, '') ON CONFLICT (provider_id, provider_key) DO NOTHING RETURNING true`,
+			recording.ID, providerID, recording.ProviderKey); err != nil {
 			return err
 		}
 		if recording.Title != "" || len(recording.Metadata) > 0 || len(recording.RawSource) > 0 {
@@ -1745,9 +1818,9 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if id, ok := recordingIDs[track.RecordingID]; ok {
 			track.RecordingID = id
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_release_track(id, provider_id, release_id, recording_id, medium, position, displayed_number, present, authority, fetch_order)
+		if _, err := writeCatalogEdges(ctx, tx, providerTrackMutation, `INSERT INTO provider_release_track(id, provider_id, release_id, recording_id, medium, position, displayed_number, present, authority, fetch_order)
 			VALUES (?, ?, ?, ?, NULL, NULL, ?, false, 0, 0) ON CONFLICT (provider_id, id) DO NOTHING`,
-			track.ID, providerID, track.ReleaseID, track.RecordingID, track.DisplayedNumber).Exec(ctx); err != nil {
+			track.ID, providerID, track.ReleaseID, track.RecordingID, track.DisplayedNumber); err != nil {
 			return err
 		}
 		var identity struct {
@@ -1778,15 +1851,28 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			return fmt.Errorf("valid ordered release credit is required")
 		}
 	}
+	var wakes providerLibraryChanges
 	for _, accepted := range acceptedCollections {
 		if accepted.credits {
-			if _, err := tx.NewRaw(`DELETE FROM provider_source_release_artist_credit WHERE provider_source_id=? AND release_id=?`, ticket.ProviderSourceID, accepted.releaseID).Exec(ctx); err != nil {
+			result, err := tx.NewRaw(`DELETE FROM provider_source_release_artist_credit WHERE provider_source_id=? AND release_id=?`, ticket.ProviderSourceID, accepted.releaseID).Exec(ctx)
+			if err != nil {
 				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				wakes.releaseEdges = append(wakes.releaseEdges, accepted.releaseID)
 			}
 		}
 		if accepted.tracks {
-			if _, err := tx.NewRaw(`DELETE FROM provider_source_release_track WHERE provider_source_id=? AND release_id=?`, ticket.ProviderSourceID, accepted.releaseID).Exec(ctx); err != nil {
+			removed, err := writeCatalogEdges(ctx, tx, providerSourceTrackMutation, `DELETE FROM provider_source_release_track WHERE provider_source_id=? AND release_id=?`, ticket.ProviderSourceID, accepted.releaseID)
+			if err != nil {
 				return err
+			}
+			if len(removed) > 0 {
+				wakes.releaseEdges = append(wakes.releaseEdges, accepted.releaseID)
 			}
 		}
 	}
@@ -1805,6 +1891,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket.ProviderSourceID, providerID, credit.ReleaseID, credit.Position, credit.ArtistID, credit.Name, credit.NameJoinPhrase, accepted.creditAuthority, ticket.FetchOrder).Exec(ctx); err != nil {
 			return err
 		}
+		wakes.releaseEdges = append(wakes.releaseEdges, credit.ReleaseID)
 	}
 	for _, track := range graph.Tracks {
 		if id, ok := releaseIDs[track.ReleaseID]; ok {
@@ -1817,10 +1904,17 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if !ok || !accepted.tracks {
 			continue
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_source_release_track(provider_source_id, provider_id, track_id, release_id, recording_id, medium, position, displayed_number, authority, fetch_order)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket.ProviderSourceID, providerID, track.ID, track.ReleaseID, track.RecordingID, track.Medium, track.Position, track.DisplayedNumber, accepted.trackAuthority, ticket.FetchOrder).Exec(ctx); err != nil {
+		if _, err := writeCatalogEdges(ctx, tx, providerSourceTrackMutation, `INSERT INTO provider_source_release_track(provider_source_id, provider_id, track_id, release_id, recording_id, medium, position, displayed_number, authority, fetch_order)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket.ProviderSourceID, providerID, track.ID, track.ReleaseID, track.RecordingID, track.Medium, track.Position, track.DisplayedNumber, accepted.trackAuthority, ticket.FetchOrder); err != nil {
 			return err
 		}
+		wakes.releaseEdges = append(wakes.releaseEdges, track.ReleaseID)
+	}
+	if err := wakes.notify(ctx, tx, providerID); err != nil {
+		return err
+	}
+	if err := registry.advanceChanges(ctx, tx); err != nil {
+		return err
 	}
 	return aliasProof.advance(ctx, tx)
 }

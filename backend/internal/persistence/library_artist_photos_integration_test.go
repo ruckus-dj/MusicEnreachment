@@ -52,7 +52,7 @@ func TestReadLibraryArtistPhotoBindingPostgreSQL(t *testing.T) {
 		providerArtistID, providerID, mbid, otherArtistID, otherProviderID, uuid.NewString()).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?, 'manual'), (?,?,?, 'manual')`,
+	if _, err := db.NewRaw(testpostgres.ManualBindingSQL("artist", 2),
 		providerID, providerArtistID, artistID, otherProviderID, otherArtistID, artistID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

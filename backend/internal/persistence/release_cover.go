@@ -247,7 +247,7 @@ func (repository *LibraryRepository) mutateReleaseCover(ctx context.Context, rel
 	}
 	var result ReleaseCover
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO release_publication_cover(release_id) VALUES (?) ON CONFLICT (release_id) DO NOTHING`, releaseID); err != nil {
+		if err := ensureReleaseCoverRow(ctx, tx, releaseID); err != nil {
 			return err
 		}
 		var locked uuid.UUID
@@ -268,6 +268,11 @@ func (repository *LibraryRepository) mutateReleaseCover(ctx context.Context, rel
 		if err != nil {
 			return err
 		}
+		if result.Revision != current.Revision {
+			if err := notifyLibraryTargetQuery(ctx, tx, true, false, `SELECT 'release'::text,?::uuid`, releaseID); err != nil {
+				return err
+			}
+		}
 		if result.Mode != current.Mode || !sameOptionalUUID(result.SelectedGeneration, current.SelectedGeneration) {
 			return repository.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID})
 		}
@@ -280,6 +285,12 @@ func (repository *LibraryRepository) mutateReleaseCover(ctx context.Context, rel
 		return ReleaseCover{}, fmt.Errorf("update release cover authority: %w", err)
 	}
 	return result, nil
+}
+
+func ensureReleaseCoverRow(ctx context.Context, tx bun.IDB, releaseID uuid.UUID) error {
+	return writeLocalLibraryTargets(ctx, tx, true,
+		`INSERT INTO release_publication_cover(release_id) VALUES (?) ON CONFLICT (release_id) DO NOTHING`,
+		`release_id`, `SELECT 'release'::text,release_id FROM changed`, releaseID)
 }
 
 func requireOneReleaseCoverRow(result sql.Result, err error) error {

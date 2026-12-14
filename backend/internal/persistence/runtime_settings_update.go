@@ -395,8 +395,15 @@ func setRuntimeValuesSQL(ctx context.Context, tx *sql.Tx, values map[string]stri
 	}
 	slices.Sort(keys)
 	for _, key := range keys {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value,updated_at)
-			VALUES ($1,$2,now()) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value,updated_at=now()`, key, values[key]); err != nil {
+		statement := `INSERT INTO app_setting(setting_name,setting_value,updated_at)
+			VALUES ($1,$2,now()) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value,updated_at=now()`
+		switch key {
+		case appsettings.OutputDirectoryKey:
+			statement += " RETURNING " + visibleSettingWake
+		case appsettings.MusicBrainzModeKey, appsettings.MusicBrainzBaseURLKey, appsettings.MusicBrainzConfigIdentityKey:
+			statement = musicBrainzSettingWriteSQL(statement)
+		}
+		if _, err := tx.ExecContext(ctx, statement, key, values[key]); err != nil {
 			return fmt.Errorf("update runtime setting %q: %w", key, err)
 		}
 	}

@@ -25,7 +25,7 @@ func TestArtistDiscographyReadinessRequiresMembershipPostgreSQL(t *testing.T) {
 		{`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity) VALUES (?,?,'musicbrainz','https://musicbrainz.test','current')`, []any{source, provider}},
 		{`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Artist')`, []any{providerArtist, provider, artist.String()}},
 		{`INSERT INTO local_artist(id,name) VALUES (?,'Artist')`, []any{localArtist}},
-		{`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, []any{provider, providerArtist, localArtist}},
+		{testpostgres.ManualBindingSQL("artist", 1), []any{provider, providerArtist, localArtist}},
 	} {
 		if _, err := db.ExecContext(ctx, row.query, row.args...); err != nil {
 			t.Fatal(err)

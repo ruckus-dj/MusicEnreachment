@@ -83,7 +83,7 @@ func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, provid
 				return fmt.Errorf("manual matching: encode frozen artist provenance: %w", err)
 			}
 			localArtistID = uuid.New()
-			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES (?,?,?::jsonb)`, localArtistID, canonicalName, string(metadata)).Exec(ctx); err != nil {
+			if err := writeLocalLibraryOwner(ctx, tx, "artist", `INSERT INTO local_artist(id,name,metadata) VALUES (?,?,?::jsonb)`, localArtistID, canonicalName, string(metadata)); err != nil {
 				return fmt.Errorf("manual matching: create frozen artist: %w", err)
 			}
 			if err := insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, localArtistID, "manual", nil); err != nil {
@@ -93,10 +93,10 @@ func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, provid
 		} else if err != nil {
 			return fmt.Errorf("manual matching: read frozen artist mapping: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE local_artist SET catalog_visible=true WHERE id=? AND catalog_visible IS NOT TRUE`, localArtistID).Exec(ctx); err != nil {
+		if err := writeLocalLibraryOwner(ctx, tx, "artist", `UPDATE local_artist SET catalog_visible=true WHERE id=? AND catalog_visible IS NOT TRUE`, localArtistID); err != nil {
 			return fmt.Errorf("manual matching: reactivate frozen artist: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO `+relation+`(`+parentColumn+`,position,artist_id,name,name_join_phrase) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING`, parentID, credit.Position, localArtistID, credit.Name, credit.JoinPhrase).Exec(ctx); err != nil {
+		if err := writeLocalLibraryCredit(ctx, tx, parentColumn, `INSERT INTO `+relation+`(`+parentColumn+`,position,artist_id,name,name_join_phrase) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING`, parentID, credit.Position, localArtistID, credit.Name, credit.JoinPhrase); err != nil {
 			return fmt.Errorf("manual matching: add frozen %s credit: %w", relation, err)
 		}
 	}

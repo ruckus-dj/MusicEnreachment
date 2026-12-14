@@ -317,10 +317,10 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 			if present {
 				return fmt.Errorf("retry matching evaluation: current River delivery has a different owner")
 			}
-			result, err = tx.NewRaw(`UPDATE matching_delivery SET consumed_at=COALESCE(consumed_at,now())
+			result, err = artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=COALESCE(consumed_at,now())
 				WHERE run_id=? AND river_job_id=? AND operation_attempt=?`, id, jobID, locked.Attempt).Exec(ctx)
 		} else {
-			result, err = tx.NewRaw(`UPDATE matching_delivery SET operation_attempt=?, consumed_at=NULL
+			result, err = artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET operation_attempt=?, consumed_at=NULL
 				WHERE run_id=? AND river_job_id=? AND operation_attempt=?`, locked.Attempt+1, id, jobID, locked.Attempt).Exec(ctx)
 		}
 		if err != nil {
@@ -344,7 +344,7 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 				return fmt.Errorf("retry matching evaluation: River returned an invalid replacement")
 			}
 			jobID = inserted.Job.ID
-			if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,?)`,
+			if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,?)`,
 				id, jobID, locked.Attempt+1).Exec(ctx); err != nil {
 				return fmt.Errorf("retry matching evaluation: register replacement: %w", err)
 			}
@@ -372,10 +372,10 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		locked.BytesTotal = nil
 		locked.Attempt++
 		locked.UpdatedAt = time.Now().UTC()
-		if _, err := tx.NewUpdate().Model(locked).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(locked).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("retry matching evaluation: update operation: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state='queued', execution_epoch=execution_epoch+1,
+		if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state='queued', execution_epoch=execution_epoch+1,
 				current_river_job_id=?, active_river_job_id=NULL, active_river_attempt=NULL,
 				active_execution_epoch=NULL, updated_at=now() WHERE id=?`, jobID, id).Exec(ctx); err != nil {
 			return fmt.Errorf("retry matching evaluation: advance execution epoch: %w", err)

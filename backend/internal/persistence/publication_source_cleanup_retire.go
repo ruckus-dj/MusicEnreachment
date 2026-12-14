@@ -169,8 +169,8 @@ func (repository *SetupManagerRepository) retirePublicationSourceCleanupDelivery
 		if err := releasePublicationSourceCleanupDeliveryTx(ctx, tx, guard, len(owners), len(items), len(claims) == 1); err != nil {
 			return err
 		}
-		operationUpdate, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='finished',finished_at=now(),updated_at=now(),safe_error=?
-			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state=? AND attempt=? AND river_job_id=?`, strings.TrimSpace(reason), guard.OperationID, operation.State, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		operationUpdate, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed',stage='finished',finished_at=now(),updated_at=now(),safe_error=?
+			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state=? AND attempt=? AND river_job_id=?`), strings.TrimSpace(reason), guard.OperationID, operation.State, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("retire publication source cleanup: fail operation: %w", err)
 		}

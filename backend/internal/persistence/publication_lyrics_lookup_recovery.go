@@ -77,7 +77,7 @@ func (repository *SetupManagerRepository) recoverPublicationLyricsLookup(ctx con
 			if _, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup SET state='failed',warning_code=?,safe_error=?,updated_at=now() WHERE id=?`, safe, safe, lookup.ID); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `UPDATE operation SET state='failed',stage='lyrics_preparation_failed',safe_error=?,finished_at=now(),updated_at=now() WHERE id=?`, safe, id)
+			_, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='failed',stage='lyrics_preparation_failed',safe_error=?,finished_at=now(),updated_at=now() WHERE id=?`), safe, id)
 			return err
 		case "":
 			job, err := client.InsertTx(ctx, tx.Tx, publication.LyricsPreparationArgs{OperationID: id}, nil)
@@ -90,8 +90,8 @@ func (repository *SetupManagerRepository) recoverPublicationLyricsLookup(ctx con
 			if _, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup SET state='queued',updated_at=now() WHERE id=?`, lookup.ID); err != nil {
 				return err
 			}
-			_, err = tx.ExecContext(ctx, `UPDATE operation SET state='queued',stage='queued',river_job_id=?,attempt=attempt+1,
-					started_at=NULL,updated_at=now() WHERE id=?`, job.Job.ID, id)
+			_, err = tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='queued',stage='queued',river_job_id=?,attempt=attempt+1,
+					started_at=NULL,updated_at=now() WHERE id=?`), job.Job.ID, id)
 			return err
 		default:
 			return nil

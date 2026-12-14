@@ -41,7 +41,7 @@ func RequestIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB, 
 	if len(ids) == 0 {
 		return nil
 	}
-	if _, err := tx.NewRaw(`INSERT INTO incoming_matching_generation (group_id, requested_generation)
+	if _, err := artistSearchWrite(tx, artistSearchGenerationMutation, `INSERT INTO incoming_matching_generation (group_id, requested_generation)
 		SELECT id, 1 FROM unnest(?::uuid[]) AS groups(id) ORDER BY id
 		ON CONFLICT (group_id) DO UPDATE
 		SET requested_generation=incoming_matching_generation.requested_generation+1, updated_at=now()`, uuidArray(ids)).Exec(ctx); err != nil {
@@ -51,7 +51,7 @@ func RequestIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB, 
 }
 
 func requestAllAutomaticIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB, groupingInvalidated bool) error {
-	result, err := tx.NewRaw(`INSERT INTO incoming_matching_generation (group_id, requested_generation)
+	result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `INSERT INTO incoming_matching_generation (group_id, requested_generation)
 		SELECT groups.id, 1 FROM incoming_group groups
 		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
 		WHERE groups.manual=false AND COALESCE(authority.mode, 'automatic')='automatic'
@@ -113,7 +113,7 @@ func (repository *SourceInventoryRepository) AcknowledgeCurrentRequestWith(ctx c
 	if tx == nil || groupID == uuid.Nil || observedGeneration < 1 {
 		return fmt.Errorf("acknowledge current incoming matching request: valid transaction, group, and generation are required")
 	}
-	result, err := tx.NewRaw(`UPDATE incoming_matching_generation
+	result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation
 		SET reconciled_generation=GREATEST(reconciled_generation, ?), updated_at=now()
 		WHERE group_id=? AND requested_generation >= ? AND reconciled_generation < ?`,
 		observedGeneration, groupID, observedGeneration, observedGeneration).Exec(ctx)
@@ -161,7 +161,7 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedCurrentGroup(ctx 
 		if exists {
 			return nil
 		}
-		result, err := tx.NewRaw(`UPDATE incoming_matching_generation generation
+		result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation generation
 				SET reconciled_generation=GREATEST(generation.reconciled_generation, ?),
 					current_run_id=CASE WHEN EXISTS (
 						SELECT 1 FROM matching_run run
@@ -237,7 +237,7 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedActiveCurrentGrou
 		if len(activity.ActiveMembers) > 0 {
 			return nil
 		}
-		result, err := tx.NewRaw(`UPDATE incoming_matching_generation
+		result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation
 				SET reconciled_generation=GREATEST(reconciled_generation, ?), updated_at=now()
 				WHERE group_id=? AND requested_generation >= ? AND reconciled_generation < ?`,
 			observedGeneration, groupID, observedGeneration, observedGeneration).Exec(ctx)

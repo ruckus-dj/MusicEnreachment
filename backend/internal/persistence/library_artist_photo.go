@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
+	"github.com/uptrace/bun"
 )
 
 const (
@@ -83,7 +84,9 @@ func (repository *LibraryRepository) SaveLibraryArtistPhoto(ctx context.Context,
 		originalSHA256 = digest[:]
 		originalSizeBytes = int64(len(normalized.OriginalData))
 	}
-	if _, err := repository.db.NewRaw(`INSERT INTO library_artist_photo
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var changed bool
+		err := tx.NewRaw(`INSERT INTO library_artist_photo
 		(config_identity, artist_mbid, provider, image_url, source_url, author, license, license_url,
 		 image_data, image_mime, image_sha256, image_size_bytes, image_width, image_height,
 		 original_data, original_mime, original_sha256, original_size_bytes, fetched_at, updated_at)
@@ -97,15 +100,28 @@ func (repository *LibraryRepository) SaveLibraryArtistPhoto(ctx context.Context,
 			image_width=EXCLUDED.image_width, image_height=EXCLUDED.image_height,
 			original_data=EXCLUDED.original_data, original_mime=EXCLUDED.original_mime,
 			original_sha256=EXCLUDED.original_sha256, original_size_bytes=EXCLUDED.original_size_bytes,
-			fetched_at=EXCLUDED.fetched_at, updated_at=now()`,
-		normalized.ConfigIdentity, normalized.ArtistMBID, normalized.Provider, normalized.ImageURL, normalized.SourceURL,
-		normalized.Author, normalized.License, normalized.LicenseURL,
-		normalized.Data, normalized.MIME, normalized.SHA256, normalized.SizeBytes,
-		normalized.Width, normalized.Height, originalData, originalMIME, originalSHA256,
-		originalSizeBytes, normalized.FetchedAt).Exec(ctx); err != nil {
-		return fmt.Errorf("save library artist photo: %w", err)
-	}
-	return nil
+			fetched_at=EXCLUDED.fetched_at, updated_at=now()
+		RETURNING old.artist_mbid IS NULL OR
+			(old.image_url,old.source_url,old.author,old.license,old.license_url,old.image_sha256,
+			 old.image_size_bytes,old.image_width,old.image_height,old.original_sha256,old.original_size_bytes,old.fetched_at)
+			IS DISTINCT FROM
+			(new.image_url,new.source_url,new.author,new.license,new.license_url,new.image_sha256,
+			 new.image_size_bytes,new.image_width,new.image_height,new.original_sha256,new.original_size_bytes,new.fetched_at)`,
+			normalized.ConfigIdentity, normalized.ArtistMBID, normalized.Provider, normalized.ImageURL, normalized.SourceURL,
+			normalized.Author, normalized.License, normalized.LicenseURL,
+			normalized.Data, normalized.MIME, normalized.SHA256, normalized.SizeBytes,
+			normalized.Width, normalized.Height, originalData, originalMIME, originalSHA256,
+			originalSizeBytes, normalized.FetchedAt).Scan(ctx, &changed)
+		if err != nil {
+			return fmt.Errorf("save library artist photo: %w", err)
+		}
+		if !changed {
+			return nil
+		}
+		return notifyProviderLibraryTargets(ctx, tx, `SELECT 'artist', b.local_artist_id FROM provider_local_artist b
+			JOIN provider_artist a ON (a.provider_id,a.id)=(b.provider_id,b.provider_artist_id)
+			WHERE lower(a.provider_key)=?`, normalized.ArtistMBID.String())
+	})
 }
 
 // ReadLibraryArtistPhoto returns one stored photo by exact provider identity.

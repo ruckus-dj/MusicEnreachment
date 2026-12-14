@@ -248,7 +248,10 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 		if err != nil {
 			return fmt.Errorf("confirm manual matching: encode receipt response: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO manual_matching_receipt(request_id,group_id,local_release_id,intent_hash,preview_digest,response) VALUES (?,?,?,?,?,?::jsonb)`, requestID, groupID, result.LocalReleaseID, intentHash, previewDigest, string(encoded)).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO manual_matching_receipt
+			(request_id,group_id,local_release_id,original_local_release_id,intent_hash,preview_digest,response)
+			VALUES (?,?,?,?,?,?,?::jsonb)`, requestID, groupID, result.LocalReleaseID, result.LocalReleaseID,
+			intentHash, previewDigest, string(encoded)).Exec(ctx); err != nil {
 			return fmt.Errorf("confirm manual matching: write receipt: %w", err)
 		}
 		return repository.requestManualAutoAlbumPublication(ctx, tx, publicationManualConfirmation{

@@ -368,8 +368,14 @@ func newPublicationWorkloadFixture(t *testing.T) publicationWorkloadFixture {
 	for i := 1; i < 5; i++ {
 		id := uuid.New()
 		f.positions = append(f.positions, id)
-		f.exec(`INSERT INTO release_track(id,release_id,track_id,medium,position)
-			SELECT ?,release_id,track_id,medium,? FROM release_track WHERE id=?`, id, i, f.positions[0])
+		f.exec(`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,medium,position)
+			SELECT ?,release_id,track_id,medium,? FROM release_track WHERE id=? RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, id, i, f.positions[0])
 	}
 	return f
 }

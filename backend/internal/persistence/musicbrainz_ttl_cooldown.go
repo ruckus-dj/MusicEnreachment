@@ -119,14 +119,13 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(
 			return fmt.Errorf("recover provider operation: lock configuration: %w", err)
 		}
 		operation := new(Operation)
-		err := tx.NewRaw(`UPDATE operation
+		err := tx.NewRaw(operationWriteModelReturningSQL(`UPDATE operation
 			SET state='failed', stage='provider_fetch_failed', safe_error=?, finished_at=now(), updated_at=now()
 			WHERE id=? AND kind=? AND attempt=? AND provider_execution_epoch=?
 			  AND river_job_id IS NOT DISTINCT FROM ?
 			  AND state IN ('queued','running') AND state=? AND stage=?
 			  AND provider_source_id=? AND provider_configuration_identity=? AND provider_cache_key=?
-			  AND input_snapshot=?::jsonb AND NOT mandatory_artist_search
-			RETURNING *`,
+			  AND input_snapshot=?::jsonb AND NOT mandatory_artist_search`),
 			safe, expected.ID, expected.Kind, expected.Attempt, expected.ProviderExecutionEpoch,
 			expected.RiverJobID, expected.State, expected.Stage,
 			expected.ProviderSourceID, expected.ProviderConfigurationIdentity, expected.ProviderCacheKey,

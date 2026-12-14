@@ -18,7 +18,7 @@ func writeArtistCreditOrigin(ctx context.Context, tx bun.IDB, trackID uuid.UUID,
 	if kind != artistCreditOriginProviderPosition && kind != artistCreditOriginRecordingFallback && kind != artistCreditOriginManualMatching {
 		return fmt.Errorf("invalid artist credit origin %q", kind)
 	}
-	if _, err := tx.NewRaw(`UPDATE local_track SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{artist_credit_origin}',jsonb_build_object('version',1,'kind',?),true) WHERE id=?`, kind, trackID).Exec(ctx); err != nil {
+	if err := writeLocalLibraryOwner(ctx, tx, "track", `UPDATE local_track SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{artist_credit_origin}',jsonb_build_object('version',1,'kind',?),true) WHERE id=?`, kind, trackID); err != nil {
 		return fmt.Errorf("write materialized artist credit origin: %w", err)
 	}
 	return nil

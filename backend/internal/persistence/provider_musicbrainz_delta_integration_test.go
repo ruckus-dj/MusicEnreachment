@@ -25,7 +25,7 @@ func TestMusicBrainzLatentDeltaSurvivesFirstAttemptABAPostgreSQL(t *testing.T) {
 	finish := func() {
 		t.Helper()
 		if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID); err != nil {
+			if _, err := tx.ExecContext(ctx, releasePublicationAttemptSQL, f.guard.OperationID); err != nil {
 				return err
 			}
 			_, err := tx.ExecContext(ctx, `UPDATE operation SET state='succeeded', stage='succeeded', finished_at=now() WHERE id=?`, f.guard.OperationID)
@@ -59,8 +59,10 @@ func TestMusicBrainzLatentDeltaSurvivesFirstAttemptABAPostgreSQL(t *testing.T) {
 			if _, err := tx.ExecContext(ctx, `UPDATE operation SET state='queued', stage='queued', finished_at=NULL WHERE id=?`, f.guard.OperationID); err != nil {
 				return err
 			}
-			_, err := tx.NewInsert().Model(&attempt).Exec(ctx)
-			return err
+			if _, err := tx.NewInsert().Model(&attempt).Exec(ctx); err != nil {
+				return err
+			}
+			return advancePublicationOwner(ctx, tx, attempt.PositionID)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -118,7 +120,7 @@ func TestMusicBrainzPublicationDeltaPersistencePostgreSQL(t *testing.T) {
 	finishAttempt := func() {
 		t.Helper()
 		if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID); err != nil {
+			if _, err := tx.ExecContext(ctx, releasePublicationAttemptSQL, f.guard.OperationID); err != nil {
 				return err
 			}
 			_, err := tx.ExecContext(ctx, `UPDATE operation SET state='succeeded', stage='succeeded', finished_at=now() WHERE id=?`, f.guard.OperationID)
@@ -206,8 +208,10 @@ func TestMusicBrainzPublicationDeltaPersistencePostgreSQL(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `UPDATE operation SET state='queued', stage='queued', finished_at=NULL WHERE id=?`, f.guard.OperationID); err != nil {
 			return err
 		}
-		_, err := tx.NewInsert().Model(&attempt).Exec(ctx)
-		return err
+		if _, err := tx.NewInsert().Model(&attempt).Exec(ctx); err != nil {
+			return err
+		}
+		return advancePublicationOwner(ctx, tx, attempt.PositionID)
 	}); err != nil {
 		t.Fatal(err)
 	}

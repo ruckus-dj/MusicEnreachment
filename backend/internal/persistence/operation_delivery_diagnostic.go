@@ -211,10 +211,9 @@ const (
 func advanceDiagnosticRevision(ctx context.Context, tx *sql.Tx, owner OperationDiagnosticOwner, stamp deliverydiagnostic.ExecutionStamp, action diagnosticAction) (string, error) {
 	var state string
 	var revision int64
-	err := tx.QueryRowContext(ctx, `UPDATE operation SET delivery_diagnostic_revision=delivery_diagnostic_revision+1
+	err := tx.QueryRowContext(ctx, operationWriteReturningSQL(`UPDATE operation SET delivery_diagnostic_revision=delivery_diagnostic_revision+1
 		WHERE id=$1 AND attempt=$2 AND river_job_id=$3 AND ($5 OR (state='succeeded')=$4)
-		AND (NOT $4 OR EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=$1))
-		RETURNING state,delivery_diagnostic_revision`,
+		AND (NOT $4 OR EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=$1))`, "state,delivery_diagnostic_revision, id", "state,delivery_diagnostic_revision"),
 		owner.OperationID, owner.OperationAttempt, stamp.JobID, action == diagnosticClear, action == diagnosticTerminal).Scan(&state, &revision)
 	if err != nil {
 		return "", fmt.Errorf("advance operation diagnostic revision: %w", err)

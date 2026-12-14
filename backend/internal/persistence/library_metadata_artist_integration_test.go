@@ -91,7 +91,13 @@ func TestLibraryMetadataArtistCreditPatchValidatesAndHydratesIdentity(t *testing
 		if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES(?,?)`, trackID, "Credit Test Track").Exec(ctx); err != nil {
 			return err
 		}
-		_, err := tx.NewRaw(`INSERT INTO release_track(id,release_id,track_id,recording_id,position,medium,displayed_number) VALUES (?,?,?,?,0,0,'1')`, positionID, releaseID, trackID, recordingID).Exec(ctx)
+		_, err := tx.NewRaw(`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,recording_id,position,medium,displayed_number) VALUES (?,?,?,?,0,0,'1') RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, positionID, releaseID, trackID, recordingID).Exec(ctx)
 		return err
 	}); err != nil {
 		t.Fatalf("insert local recording fixture: %v", err)
@@ -177,7 +183,13 @@ func TestLibraryMetadataDisplayKeepsEnvelopeWhenTrackCreditsAreFallbackOrUnclass
 			return err
 		}
 		for _, row := range positions {
-			if _, err := tx.NewRaw(`INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES(?,?,?,?,?)`, row.positionID, releaseID, row.position, row.trackID, recordingID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,position,track_id,recording_id) VALUES(?,?,?,?,?) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, row.positionID, releaseID, row.position, row.trackID, recordingID).Exec(ctx); err != nil {
 				return err
 			}
 		}

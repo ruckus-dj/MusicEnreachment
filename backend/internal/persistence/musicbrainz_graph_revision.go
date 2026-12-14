@@ -2,6 +2,8 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,12 +16,64 @@ type graphIdentity struct {
 	key  string
 }
 
+const invalidateMusicBrainzEvidenceSet = `base_revision=CASE WHEN last_writer=pg_current_xact_id() THEN base_revision ELSE revision END,
+	last_writer=pg_current_xact_id(), revision=nextval('public.catalog_edge_revision_seq')`
+
 // Keep the first observation, including absence. Re-reading a key during a
 // move must not replace the version used for an earlier decision.
 type musicBrainzGraphCapture struct {
 	providerID uuid.UUID
 	sourceID   uuid.UUID
 	observed   map[graphIdentity]int64
+	changed    map[graphIdentity]struct{}
+}
+
+// Record an effective write against its original observation. The caller
+// must observe the key before writing; untouched observations are not bumped.
+func (g *musicBrainzGraphCapture) markChanged(kind, key string) {
+	if g.sourceID == uuid.Nil {
+		key = strings.ToLower(key)
+	}
+	id := graphIdentity{kind, key}
+	if g.changed == nil {
+		g.changed = make(map[graphIdentity]struct{})
+	}
+	g.changed[id] = struct{}{}
+}
+
+func (g *musicBrainzGraphCapture) advanceChanges(ctx context.Context, tx bun.Tx) error {
+	if len(g.changed) == 0 {
+		return nil
+	}
+	writes := musicBrainzGraphCapture{providerID: g.providerID, sourceID: g.sourceID, observed: make(map[graphIdentity]int64, len(g.changed))}
+	for key := range g.changed {
+		revision, ok := g.observed[key]
+		if !ok {
+			return fmt.Errorf("missing MusicBrainz write observation for %s/%s", key.kind, key.key)
+		}
+		writes.observed[key] = revision
+	}
+	return writes.advance(ctx, tx)
+}
+
+// Registry upserts return true only for a newly inserted identity. An
+// existing row's mutable display metadata is not graph topology.
+func (g *musicBrainzGraphCapture) writeRegistry(ctx context.Context, tx bun.Tx, kind, key string, id uuid.UUID, query string, args ...any) error {
+	var inserted bool
+	err := tx.NewRaw(query, args...).Scan(ctx, &inserted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if inserted {
+		g.markChanged(kind, key)
+		if kind == "release" || kind == "recording" {
+			return provisionCatalogOwner(ctx, tx, "provider_"+kind, id)
+		}
+	}
+	return nil
 }
 
 // A response can contain many cards. Batch the initial reads by kind before

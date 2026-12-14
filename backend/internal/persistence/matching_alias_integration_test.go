@@ -30,7 +30,7 @@ func TestMatchingAcceptedAliases(t *testing.T) {
 	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'release')`, release, provider, oldKey.String())
 	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number) VALUES (?,?,?,?,0,0,'1')`, track, provider, release, old)
 	for _, kind := range []string{"recording", "release"} {
-		exec(`INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order) VALUES (?,?,?,?,?,?,'config',1)`, provider, kind, oldKey, targetKey, targetKey, source)
+		exec(testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order) VALUES (?,?,?,?,?,?,'config',1)`), provider, kind, oldKey, targetKey, targetKey, source)
 	}
 	run := func(fn func(context.Context, bun.Tx) error) error {
 		return db.RunInTx(ctx, nil, fn)
@@ -53,7 +53,7 @@ func TestMatchingAcceptedAliases(t *testing.T) {
 	}
 	owner, _, _ := seedEligibilityCatalog(t, db, ctx)
 	rollback := errors.New("rollback fixture")
-	_, err = db.ExecContext(ctx, `INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider, old, owner)
+	_, err = db.ExecContext(ctx, testpostgres.ManualBindingSQL("recording", 1), provider, old, owner)
 	requireAliasEligibilityError(t, err, "musicbrainz_recording_binding_eligible_fk")
 	err = run(func(ctx context.Context, tx bun.Tx) error {
 		execTx := func(query string, args ...any) {
@@ -62,7 +62,7 @@ func TestMatchingAcceptedAliases(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		execTx(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider, target, owner)
+		execTx(testpostgres.ManualBindingSQL("recording", 1), provider, target, owner)
 		got, created, err := ensureMatchingLocalRecording(ctx, tx, provider, old, "old", nil, materializationAuthority{method: "manual"})
 		if err != nil || created || got != owner {
 			t.Fatalf("reuse terminal binding: %s %v %v", got, created, err)

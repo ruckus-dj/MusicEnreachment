@@ -237,5 +237,5 @@ func persistAutomaticArtistSearchReview(
 			}
 		}
 	}
-	return nil
+	return notifyIncomingGroups(ctx, tx, false, false, target.GroupID)
 }

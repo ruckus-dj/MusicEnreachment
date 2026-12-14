@@ -164,10 +164,7 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsWithIdentity(
 		}
 		slices.Sort(names)
 		for _, name := range names {
-			if _, err := tx.NewInsert().Model(&AppSetting{Name: name, Value: values[name]}).
-				On("CONFLICT (setting_name) DO UPDATE").
-				Set("setting_value = EXCLUDED.setting_value").
-				Set("updated_at = now()").Exec(ctx); err != nil {
+			if err := writeMusicBrainzAwareSetting(ctx, tx, name, values[name]); err != nil {
 				return fmt.Errorf("set setting %q: %w", name, err)
 			}
 		}

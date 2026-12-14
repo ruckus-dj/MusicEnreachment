@@ -152,11 +152,11 @@ func restoreMissingPublicationDeliveryTx(ctx context.Context, tx bun.Tx, client 
 		newJobID = job.Job.ID
 	}
 	if holdErr == nil {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, releasePublicationHoldSQL, id); err != nil {
 			return false, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE operation SET river_job_id=?,updated_at=now() WHERE id=?`, newJobID, id); err != nil {
+	if _, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET river_job_id=?,updated_at=now() WHERE id=?`), newJobID, id); err != nil {
 		return false, err
 	}
 	if holdErr == nil {
@@ -164,6 +164,9 @@ func restoreMissingPublicationDeliveryTx(ctx context.Context, tx bun.Tx, client 
 		if _, err := tx.NewInsert().Model(hold).Exec(ctx); err != nil {
 			return false, err
 		}
+	}
+	if err := validatePublicationOperationOwnership(ctx, tx, id); err != nil {
+		return false, err
 	}
 	return true, nil
 }

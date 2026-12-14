@@ -40,7 +40,7 @@ func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byt
 			return nil, fmt.Errorf("upsert canonical source metadata: lock canonical row: %w", err)
 		}
 		if candidateExists && len(candidateDigest) == 0 {
-			if _, err := tx.NewRaw(`UPDATE media_metadata_result SET source_sha256=?,winning_result_id=? WHERE id=? AND source_sha256 IS NULL`, digest, candidate.WinningResultID, candidate.ID).Exec(ctx); err != nil {
+			if _, err := artistSearchWrite(tx, artistSearchMetadataMutation, `UPDATE media_metadata_result SET source_sha256=?,winning_result_id=? WHERE id=? AND source_sha256 IS NULL`, digest, candidate.WinningResultID, candidate.ID).Exec(ctx); err != nil {
 				return nil, fmt.Errorf("upsert canonical source metadata: promote candidate: %w", err)
 			}
 			candidate.SourceSHA256 = append([]byte(nil), digest...)
@@ -58,7 +58,7 @@ func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byt
 		// A new observation of the same original text must not recreate a
 		// correction the user explicitly declined. Do not transfer any decision
 		// when the underlying evidence differs.
-		if _, err := tx.NewRaw(`UPDATE media_metadata_result SET observed_tags=?,provenance=?,
+		if err := updateIncomingMetadataResult(ctx, tx, `UPDATE media_metadata_result SET observed_tags=?,provenance=?,
 			tag_encoding=CASE WHEN observed_tags=?::jsonb AND jsonb_exists(tag_encoding, 'user_revision')
 				AND NOT COALESCE(jsonb_exists(?::jsonb, 'user_revision'),false) THEN tag_encoding ELSE ?::jsonb END,
 			cover_observed=?,cover_error=?,cover_data=?,cover_mime=?,cover_sha256=?,cover_size_bytes=?,
@@ -67,7 +67,7 @@ func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byt
 			nullableJSON(candidate.TagEncoding), nullableJSON(candidate.TagEncoding),
 			candidate.CoverObserved, candidate.CoverError, nullableBytes(candidate.CoverData), candidate.CoverMIME,
 			nullableBytes(candidate.CoverSHA256), candidate.CoverSizeBytes, nullableJSON(candidate.Properties),
-			candidate.ObservedAt, candidate.WinningResultID, candidate.AppliedOperationID, canonical.ID).Exec(ctx); err != nil {
+			candidate.ObservedAt, candidate.WinningResultID, candidate.AppliedOperationID, canonical.ID); err != nil {
 			return nil, fmt.Errorf("upsert canonical source metadata: update winning capture: %w", err)
 		}
 	}
@@ -78,19 +78,19 @@ func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byt
 		// report already on the canonical observation wins; reports are never
 		// merged, and observed metadata is not mixed.
 		if !candidateWins && len(candidateDigest) == 0 {
-			if _, err := tx.NewRaw(`UPDATE media_metadata_result dst SET tag_encoding=src.tag_encoding
+			if err := updateIncomingMetadataResult(ctx, tx, `UPDATE media_metadata_result dst SET tag_encoding=src.tag_encoding
 				FROM media_metadata_result src WHERE dst.id=? AND src.id=?
 					AND dst.observed_tags=src.observed_tags
 					AND NOT COALESCE(jsonb_exists(dst.tag_encoding, 'user_revision'), false)
 					AND jsonb_exists(src.tag_encoding, 'user_revision')`,
-				canonical.ID, candidate.ID).Exec(ctx); err != nil {
+				canonical.ID, candidate.ID); err != nil {
 				return nil, fmt.Errorf("upsert canonical source metadata: carry losing tag correction: %w", err)
 			}
 		}
-		if _, err := tx.NewRaw(`UPDATE source_analysis_step SET success_metadata_result_id=? WHERE success_metadata_result_id=?`, canonical.ID, candidate.ID).Exec(ctx); err != nil {
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET success_metadata_result_id=? WHERE success_metadata_result_id=?`, canonical.ID, candidate.ID).Exec(ctx); err != nil {
 			return nil, fmt.Errorf("upsert canonical source metadata: move selected references: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE track_source SET source_metadata_result_id=? WHERE source_metadata_result_id=?`, canonical.ID, candidate.ID).Exec(ctx); err != nil {
+		if _, err := trackSourceWrite(tx, `UPDATE track_source SET source_metadata_result_id=? WHERE source_metadata_result_id=?`, canonical.ID, candidate.ID).Exec(ctx); err != nil {
 			return nil, fmt.Errorf("upsert canonical source metadata: move track source references: %w", err)
 		}
 		if err := deleteUnreferencedSourceMetadataResult(ctx, tx, candidate.ID); err != nil {
@@ -121,7 +121,7 @@ func deleteUnreferencedSourceMetadataResult(ctx context.Context, tx bun.IDB, res
 	if resultID == uuid.Nil {
 		return nil
 	}
-	if _, err := tx.NewRaw(`DELETE FROM media_metadata_result result WHERE result.id=? AND result.source_sha256 IS NULL
+	if _, err := artistSearchWrite(tx, artistSearchMetadataMutation, `DELETE FROM media_metadata_result result WHERE result.id=? AND result.source_sha256 IS NULL
 		AND NOT EXISTS (SELECT 1 FROM source_analysis_step step WHERE step.success_metadata_result_id=result.id)
 		AND NOT EXISTS (SELECT 1 FROM track_source source WHERE source.source_metadata_result_id=result.id)`, resultID).Exec(ctx); err != nil {
 		return fmt.Errorf("delete unreferenced source metadata result: %w", err)

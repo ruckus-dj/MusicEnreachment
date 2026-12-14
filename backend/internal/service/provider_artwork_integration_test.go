@@ -346,14 +346,20 @@ func seedProviderArtworkIntegrationRelease(t *testing.T, ctx context.Context, db
 			localReleaseID, artistID).Exec(ctx); err != nil {
 			return fmt.Errorf("link release artist: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`,
+		if _, err := tx.NewRaw(testpostgres.ManualBindingSQL("release", 1),
 			providerID, providerReleaseID, localReleaseID).Exec(ctx); err != nil {
 			return fmt.Errorf("link provider release: %w", err)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,'Track')`, trackID).Exec(ctx); err != nil {
 			return fmt.Errorf("insert local track: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO release_track(id,release_id,track_id,medium,position,displayed_number) VALUES (?,?,?,0,0,'A1')`,
+		if _, err := tx.NewRaw(`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,medium,position,displayed_number) VALUES (?,?,?,0,0,'A1') RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`,
 			positionID, localReleaseID, trackID).Exec(ctx); err != nil {
 			return fmt.Errorf("insert release track: %w", err)
 		}

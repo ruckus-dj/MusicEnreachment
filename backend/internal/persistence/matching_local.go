@@ -468,10 +468,16 @@ func materializeMatchingLocalRelease(ctx context.Context, tx bun.Tx, preview Mat
 			return uuid.Nil, err
 		}
 	}
+	if releaseCreated {
+		if err := requireMatchingReleaseArtist(ctx, tx, release); err != nil {
+			return uuid.Nil, err
+		}
+	}
 	tracks := make(map[uuid.UUID]MatchingLocalTrack, len(preview.Tracks))
 	for _, track := range preview.Tracks {
 		tracks[track.ProviderTrackID] = track
 	}
+	var unplacedRecordings []uuid.UUID
 	for _, assignment := range intent.Assignments {
 		track, ok := tracks[assignment.ProviderTrackID]
 		if !ok {
@@ -503,9 +509,12 @@ func materializeMatchingLocalRelease(ctx context.Context, tx bun.Tx, preview Mat
 		if err != nil {
 			return uuid.Nil, err
 		}
+		if recordingCreated && !trackCreated {
+			unplacedRecordings = append(unplacedRecordings, localRecordingID)
+		}
 		if trackCreated {
 			if track.TitleOverride != nil {
-				if _, err := tx.NewRaw(`UPDATE local_track SET metadata=metadata || jsonb_build_object('title_origin',?::text) WHERE id=?`, positionTitleOriginOverride, localTrackID).Exec(ctx); err != nil {
+				if err := writeLocalLibraryOwner(ctx, tx, "track", `UPDATE local_track SET metadata=metadata || jsonb_build_object('title_origin',?::text) WHERE id=?`, positionTitleOriginOverride, localTrackID); err != nil {
 					return uuid.Nil, fmt.Errorf("record local matching position title origin: %w", err)
 				}
 			}
@@ -531,6 +540,19 @@ func materializeMatchingLocalRelease(ctx context.Context, tx bun.Tx, preview Mat
 			} else if err := attachTrackSource(ctx, tx, localTrackID, variantID, authority, metadataID); err != nil {
 				return uuid.Nil, err
 			}
+		}
+	}
+	if len(unplacedRecordings) > 0 {
+		// A later assignment may place a recording that reused an existing
+		// track on its first assignment. Check after all positions are written.
+		var orphan bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM local_recording r WHERE r.id IN (?)
+			AND NOT EXISTS (SELECT 1 FROM release_track p WHERE p.recording_id=r.id))`,
+			bun.List(unplacedRecordings)).Scan(ctx, &orphan); err != nil {
+			return uuid.Nil, fmt.Errorf("check local recording reachability: %w", err)
+		}
+		if orphan {
+			return uuid.Nil, fmt.Errorf("local recording must have at least one release track: %w", ErrIncomingMatchConflict)
 		}
 	}
 	return release, nil
@@ -582,6 +604,9 @@ func ensureMatchingLocalRecording(ctx context.Context, tx bun.Tx, providerID, pr
 			if _, err := tx.NewRaw(`UPDATE provider_local_recording SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_recording_id=?`, providerID, providerRecordingID).Exec(ctx); err != nil {
 				return uuid.Nil, false, err
 			}
+			if err := notifyProviderLocalBindings(ctx, tx, "recording", localID); err != nil {
+				return uuid.Nil, false, err
+			}
 			authority.bindings.add("recording", providerID, localID, providerRecordingID)
 		}
 		return localID, false, nil
@@ -591,10 +616,10 @@ func ensureMatchingLocalRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	}
 	localID = uuid.New()
 	if durationMS == nil {
-		if _, err := tx.NewRaw(`INSERT INTO local_recording(id,title) VALUES(?,?)`, localID, title).Exec(ctx); err != nil {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_recording", localID, `INSERT INTO local_recording(id,title) VALUES(?,?)`, localID, title); err != nil {
 			return uuid.Nil, false, err
 		}
-	} else if _, err := tx.NewRaw(`INSERT INTO local_recording(id,title,metadata) VALUES(?,?,jsonb_build_object('duration_ms',?))`, localID, title, *durationMS).Exec(ctx); err != nil {
+	} else if err := insertLocalCatalogOwner(ctx, tx, "local_recording", localID, `INSERT INTO local_recording(id,title,metadata) VALUES(?,?,jsonb_build_object('duration_ms',?))`, localID, title, *durationMS); err != nil {
 		return uuid.Nil, false, err
 	}
 	if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, localID, authority.method, authority.policyVersion); err != nil {
@@ -632,7 +657,7 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 			if err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES(?,?,?::jsonb)`, artistID, name, string(metadata)).Exec(ctx); err != nil {
+			if err := writeLocalLibraryOwner(ctx, tx, "artist", `INSERT INTO local_artist(id,name,metadata) VALUES(?,?,?::jsonb)`, artistID, name, string(metadata)); err != nil {
 				return err
 			}
 			if err := insertMatchingBinding(ctx, tx, "artist", credit.ProviderID, credit.ProviderArtistID, artistID, authority.method, authority.policyVersion); err != nil {
@@ -645,12 +670,15 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 			if _, err := tx.NewRaw(`UPDATE provider_local_artist SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_artist_id=?`, credit.ProviderID, credit.ProviderArtistID).Exec(ctx); err != nil {
 				return err
 			}
+			if err := notifyProviderLocalBindings(ctx, tx, "artist", artistID); err != nil {
+				return err
+			}
 			authority.bindings.add("artist", credit.ProviderID, artistID, credit.ProviderArtistID)
 		}
-		if _, err := tx.NewRaw(`UPDATE local_artist SET catalog_visible=true WHERE id=? AND catalog_visible IS FALSE`, artistID).Exec(ctx); err != nil {
+		if err := writeLocalLibraryOwner(ctx, tx, "artist", `UPDATE local_artist SET catalog_visible=true WHERE id=? AND catalog_visible IS FALSE`, artistID); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO `+relation+`(`+parentColumn+`,position,artist_id,name,name_join_phrase) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`, parentID, position, artistID, credit.Name, credit.JoinPhrase).Exec(ctx); err != nil {
+		if err := writeLocalLibraryCredit(ctx, tx, parentColumn, `INSERT INTO `+relation+`(`+parentColumn+`,position,artist_id,name,name_join_phrase) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`, parentID, position, artistID, credit.Name, credit.JoinPhrase); err != nil {
 			return err
 		}
 	}
@@ -659,10 +687,10 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 
 func reactivateMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, credits []MatchingLocalArtist) error {
 	for _, credit := range credits {
-		if _, err := tx.NewRaw(`UPDATE local_artist artist SET catalog_visible=true
+		if err := writeLocalLibraryOwner(ctx, tx, "artist", `UPDATE local_artist artist SET catalog_visible=true
 			FROM provider_local_artist binding
 			WHERE binding.provider_id=? AND binding.provider_artist_id=?
-			AND artist.id=binding.local_artist_id AND artist.catalog_visible IS NOT TRUE`, credit.ProviderID, credit.ProviderArtistID).Exec(ctx); err != nil {
+			AND artist.id=binding.local_artist_id AND artist.catalog_visible IS NOT TRUE`, credit.ProviderID, credit.ProviderArtistID); err != nil {
 			return fmt.Errorf("reactivate matching local artist: %w", err)
 		}
 	}
@@ -767,12 +795,12 @@ func insertLocalCredits(ctx context.Context, tx bun.Tx, ownerID uuid.UUID, table
 	}
 	for position, artist := range artists {
 		artistID := uuid.New()
-		if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name) VALUES (?,?)`, artistID, artist.Name).Exec(ctx); err != nil {
+		if err := writeLocalLibraryOwner(ctx, tx, "artist", `INSERT INTO local_artist(id,name) VALUES (?,?)`, artistID, artist.Name); err != nil {
 			return err
 		}
 		ownerColumn := map[string]string{"release_artist": "release_id", "recording_artist": "recording_id", "track_artist": "track_id"}[table]
 		query := `INSERT INTO ` + table + `(` + ownerColumn + `,position,artist_id,name,name_join_phrase) VALUES (?,?,?,?,'')`
-		if _, err := tx.NewRaw(query, ownerID, position, artistID, artist.Name).Exec(ctx); err != nil {
+		if err := writeLocalLibraryCredit(ctx, tx, ownerColumn, query, ownerID, position, artistID, artist.Name); err != nil {
 			return err
 		}
 	}

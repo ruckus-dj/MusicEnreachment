@@ -96,30 +96,14 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupExplicitR
 		if grant.RecoveryOperationID != guard.OperationID || grant.OriginalOperationID != oldGuard.OperationID || grant.OriginalApplicationAttempt != oldGuard.ApplicationAttempt || grant.OriginalRiverJobID != oldGuard.RiverJobID || grant.OriginalClaimUUID != oldGuard.ClaimUUID || grant.PositionID != guard.PositionID || grant.Epoch != guard.Epoch {
 			return nil
 		}
-		var frontierExists bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM source_cleanup_recovery_state WHERE original_operation_id=?)`, oldGuard.OperationID).Scan(ctx, &frontierExists); err != nil {
-			return fmt.Errorf("claim explicit publication source cleanup retry: check current frontier: %w", err)
-		}
-		if grant.FrontierRevision == nil && frontierExists || grant.FrontierRevision != nil && !frontierExists {
-			return nil
-		}
-		if grant.FrontierRevision != nil {
-			var revision uuid.UUID
-			if err := tx.NewRaw(`SELECT revision FROM source_cleanup_recovery_state WHERE original_operation_id=? FOR UPDATE`, oldGuard.OperationID).Scan(ctx, &revision); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return nil
-				}
-				return fmt.Errorf("claim explicit publication source cleanup retry: read pinned frontier revision: %w", err)
-			}
-			if revision != *grant.FrontierRevision {
-				return nil
-			}
+		if exact, err := publicationSourceCleanupRetryOwnershipMatches(ctx, tx, guard.OperationID, oldGuard.OperationID); err != nil || !exact {
+			return err
 		}
 		freshBinding, err := readPublicationSourceCleanupRetryBinding(ctx, tx, oldGuard, oldClaim, originalSummary)
 		if err != nil {
 			return fmt.Errorf("claim explicit publication source cleanup retry: reread original binding: %w", err)
 		}
-		sameBinding, err := publicationSourceCleanupRetryBindingMatches(ctx, tx, freshBinding, grant.Binding)
+		sameBinding, err := publicationSourceCleanupRetryBindingMatches(ctx, tx, freshBinding, grant)
 		if err != nil {
 			return fmt.Errorf("claim explicit publication source cleanup retry: compare binding: %w", err)
 		}
@@ -175,7 +159,7 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupExplicitR
 		if err := requireRowsAffected(consumedResult, 1, "consume explicit publication source cleanup retry grant"); err != nil {
 			return err
 		}
-		started, err := tx.NewRaw(`UPDATE operation SET state='running',stage='cleanup_retry_running',started_at=now(),updated_at=now() WHERE id=? AND kind='retry_publication_sources_v1' AND state='queued' AND stage='queued' AND attempt=? AND river_job_id=?`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		started, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running',stage='cleanup_retry_running',started_at=now(),updated_at=now() WHERE id=? AND kind='retry_publication_sources_v1' AND state='queued' AND stage='queued' AND attempt=? AND river_job_id=?`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("claim explicit publication source cleanup retry: start retry operation: %w", err)
 		}
@@ -191,15 +175,22 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupExplicitR
 	return outcome, nil
 }
 
-// publicationSourceCleanupRetryBindingMatches performs the canonical PostgreSQL
-// jsonb comparison used whenever retained retry evidence is revalidated.
-func publicationSourceCleanupRetryBindingMatches(ctx context.Context, tx bun.IDB, fresh publicationSourceCleanupRetryBinding, retained json.RawMessage) (bool, error) {
+// publicationSourceCleanupRetryBindingMatches checks both the exact persisted
+// JSON (including nullable keys) and its relational grant identity.
+func publicationSourceCleanupRetryBindingMatches(ctx context.Context, tx bun.IDB, fresh publicationSourceCleanupRetryBinding, grant SourceCleanupExplicitRetry) (bool, error) {
+	if !fresh.matchesGrant(grant) {
+		return false, nil
+	}
+	var retained publicationSourceCleanupRetryBinding
+	if decodeStrictJSON(grant.Binding, &retained) != nil {
+		return false, nil
+	}
 	freshJSON, err := json.Marshal(fresh)
 	if err != nil {
 		return false, fmt.Errorf("encode fresh binding: %w", err)
 	}
 	var matches bool
-	if err := tx.NewRaw(`SELECT ?::jsonb = ?::jsonb`, string(freshJSON), string(retained)).Scan(ctx, &matches); err != nil {
+	if err := tx.NewRaw(`SELECT ?::jsonb = ?::jsonb`, string(freshJSON), string(grant.Binding)).Scan(ctx, &matches); err != nil {
 		return false, err
 	}
 	return matches, nil
@@ -207,7 +198,7 @@ func publicationSourceCleanupRetryBindingMatches(ctx context.Context, tx bun.IDB
 
 func retryItemReferencesMatch(ctx context.Context, tx bun.IDB, binding publicationSourceCleanupRetryBinding, grantID, originalOperationID uuid.UUID) (bool, error) {
 	var references []SourceCleanupExplicitRetryItem
-	if err := tx.NewSelect().Model(&references).Where("retry_id=? AND original_operation_id=?", grantID, originalOperationID).Order("item_id ASC").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&references).Where("retry_id=?", grantID).Order("item_id ASC").Scan(ctx); err != nil {
 		return false, err
 	}
 	if len(references) != len(binding.Items) {

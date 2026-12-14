@@ -141,7 +141,7 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 		if exists {
 			return ErrLibraryReleaseCreateConflict
 		}
-		if _, err := tx.NewRaw(`INSERT INTO local_release(id,title,metadata) VALUES (?,?, '{}'::jsonb)`, id, request.Title).Exec(ctx); err != nil {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_release", id, `INSERT INTO local_release(id,title,metadata) VALUES (?,?, '{}'::jsonb)`, id, request.Title); err != nil {
 			return fmt.Errorf("create local release: %w", err)
 		}
 		if err := writeStandaloneReleaseMetadata(ctx, tx, id, request); err != nil {
@@ -150,7 +150,7 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 		artists := make(map[string]releaseCreateArtist, len(request.NewArtists))
 		for _, artist := range request.NewArtists {
 			aid := uuid.New()
-			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES (?,?,'{}'::jsonb)`, aid, artist.Name).Exec(ctx); err != nil {
+			if err := writeLocalLibraryOwner(ctx, tx, "artist", `INSERT INTO local_artist(id,name,metadata) VALUES (?,?,'{}'::jsonb)`, aid, artist.Name); err != nil {
 				return fmt.Errorf("create local artist: %w", err)
 			}
 			artists[artist.Key] = releaseCreateArtist{id: aid, name: artist.Name}
@@ -163,7 +163,7 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 		recordings := make(map[string]uuid.UUID, len(request.NewRecordings))
 		for _, recording := range request.NewRecordings {
 			rid := uuid.New()
-			if _, err := tx.NewRaw(`INSERT INTO local_recording(id,title,metadata) VALUES (?,?,'{}'::jsonb)`, rid, recording.Title).Exec(ctx); err != nil {
+			if err := insertLocalCatalogOwner(ctx, tx, "local_recording", rid, `INSERT INTO local_recording(id,title,metadata) VALUES (?,?,'{}'::jsonb)`, rid, recording.Title); err != nil {
 				return fmt.Errorf("create local recording: %w", err)
 			}
 			recordings[recording.Key] = rid
@@ -173,13 +173,13 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 			if err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase,role) VALUES (?,?,?,?,?,?)`, id, position, artist.id, credit.CreditName, credit.JoinPhrase, credit.Role).Exec(ctx); err != nil {
+			if err := writeLocalLibraryCredit(ctx, tx, "release_id", `INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase,role) VALUES (?,?,?,?,?,?)`, id, position, artist.id, credit.CreditName, credit.JoinPhrase, credit.Role); err != nil {
 				return fmt.Errorf("create release artist credit: %w", err)
 			}
 		}
 		for mediumIndex, medium := range request.Media {
 			mid := uuid.New()
-			if _, err := tx.NewRaw(`INSERT INTO release_medium(id,release_id,medium,title,format) VALUES (?,?,?,?,?)`, mid, id, mediumIndex, medium.Title, medium.Format).Exec(ctx); err != nil {
+			if err := writeLocalLibraryMedium(ctx, tx, `INSERT INTO release_medium(id,release_id,medium,title,format) VALUES (?,?,?,?,?)`, mid, id, mediumIndex, medium.Title, medium.Format); err != nil {
 				return fmt.Errorf("create release medium: %w", err)
 			}
 			result.Media = append(result.Media, LibraryReleaseCreateMediaResult{MediaKey: medium.Key, MediaID: mid})
@@ -194,15 +194,18 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 					}
 					recordingPtr = &recordingID
 				}
-				if _, err := tx.NewRaw(`INSERT INTO local_track(id,title,metadata)
-					VALUES (?,?,jsonb_build_object('title_origin',?::text))`, trackID, pos.Title, positionTitleOriginOverride).Exec(ctx); err != nil {
+				if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title,metadata)
+					VALUES (?,?,jsonb_build_object('title_origin',?::text))`, trackID, pos.Title, positionTitleOriginOverride); err != nil {
 					return fmt.Errorf("create local track: %w", err)
 				}
-				var positionID uuid.UUID
-				err := tx.NewRaw(`INSERT INTO release_track(release_id,position,track_id,recording_id,medium,displayed_number,duration_ms) VALUES (?,?,?,?,?,?,?) RETURNING id`, id, positionIndex, trackID, recordingPtr, mediumIndex, pos.DisplayedNumber, pos.DurationMS).Scan(ctx, &positionID)
+				positions, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `INSERT INTO release_track(release_id,position,track_id,recording_id,medium,displayed_number,duration_ms) VALUES (?,?,?,?,?,?,?)`, id, positionIndex, trackID, recordingPtr, mediumIndex, pos.DisplayedNumber, pos.DurationMS)
 				if err != nil {
 					return fmt.Errorf("create release position: %w", err)
 				}
+				if len(positions) != 1 {
+					return ErrLibraryReleaseCreateConflict
+				}
+				positionID := positions[0]
 				for _, source := range pos.Sources {
 					if err := validateCreateSource(ctx, tx, source); err != nil {
 						return err
@@ -210,12 +213,12 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 					if err := rejectCleanupOwnedSourceVariant(ctx, tx, source.MediaVariantID); err != nil {
 						return fmt.Errorf("attach standalone release source: %w", err)
 					}
-					if _, err := tx.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata,source_metadata_result_id) VALUES (?,?,?,false,true,'manual',NULL,'{}'::jsonb,?)`, uuid.New(), trackID, source.MediaVariantID, source.MetadataResultID).Exec(ctx); err != nil {
+					if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata,source_metadata_result_id) VALUES (?,?,?,false,true,'manual',NULL,'{}'::jsonb,?)`, uuid.New(), trackID, source.MediaVariantID, source.MetadataResultID).Exec(ctx); err != nil {
 						return fmt.Errorf("attach standalone release source: %w", err)
 					}
 				}
 				if pos.SelectedMediaVariantID != nil {
-					if _, err := tx.NewRaw(`UPDATE track_source SET selected=true WHERE track_id=? AND media_variant_id=?`, trackID, *pos.SelectedMediaVariantID).Exec(ctx); err != nil {
+					if _, err := trackSourceWrite(tx, `UPDATE track_source SET selected=true WHERE track_id=? AND media_variant_id=?`, trackID, *pos.SelectedMediaVariantID).Exec(ctx); err != nil {
 						return fmt.Errorf("select standalone release source: %w", err)
 					}
 				}
@@ -649,8 +652,7 @@ func writeStandaloneReleaseMetadata(ctx context.Context, tx bun.Tx, id uuid.UUID
 	if err != nil {
 		return fmt.Errorf("encode release metadata: %w", err)
 	}
-	_, err = tx.NewRaw(`UPDATE local_release SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{local_metadata}',?::jsonb,true),metadata_revision=metadata_revision+1 WHERE id=?`, string(encoded), id).Exec(ctx)
-	if err != nil {
+	if err := writeLocalLibraryOwner(ctx, tx, "release", `UPDATE local_release SET metadata=jsonb_set(COALESCE(metadata,'{}'::jsonb),'{local_metadata}',?::jsonb,true),metadata_revision=metadata_revision+1 WHERE id=?`, string(encoded), id); err != nil {
 		return fmt.Errorf("save release metadata: %w", err)
 	}
 	return nil

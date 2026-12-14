@@ -12,6 +12,15 @@ import (
 	"github.com/uptrace/bun"
 )
 
+func assertPublicationInstallEndpointCount(t *testing.T, db *bun.DB, operationID uuid.UUID, want int) {
+	t.Helper()
+	var count int
+	err := db.NewRaw(`SELECT count(*) FROM publication_install_endpoint WHERE operation_id=?`, operationID).Scan(t.Context(), &count)
+	if err != nil || count != want {
+		t.Fatalf("publication installation endpoint count = %d, %v; want %d", count, err, want)
+	}
+}
+
 func TestPublicationInstallEndpointsRejectOverlapOutsidePreparedSnapshot(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -62,4 +71,6 @@ func TestPublicationInstallEndpointsRejectOverlapOutsidePreparedSnapshot(t *test
 		preparedWriter.guard.OperationID).Scan(ctx, &retained); err != nil || retained != 0 {
 		t.Fatalf("conflicting permit survived: %d, %v", retained, err)
 	}
+	assertPublicationInstallEndpointCount(t, writer.db, preparedWriter.guard.OperationID, 0)
+	assertPublicationInstallEndpointCount(t, writer.db, writer.guard.OperationID, 3)
 }

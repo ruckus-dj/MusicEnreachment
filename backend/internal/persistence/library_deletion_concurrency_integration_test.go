@@ -60,6 +60,7 @@ func TestLibraryDeletionSettlementLocksExactDependenciesPostgreSQL(t *testing.T)
 			}{
 				{`INSERT INTO local_recording(id,title) VALUES (?,'recording') ON CONFLICT (id) DO NOTHING`, []any{recording}},
 				{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{release}},
+				{`INSERT INTO release_medium(release_id,medium) VALUES (?,0)`, []any{release}},
 				{`INSERT INTO local_artist(id,name) VALUES (?,'artist')`, []any{artist}},
 				{`INSERT INTO release_artist(release_id,position,artist_id,name) VALUES (?,0,?,'artist')`, []any{release, artist}},
 				{`INSERT INTO local_track(id,title) VALUES (?,'track')`, []any{track}},
@@ -81,6 +82,8 @@ func TestLibraryDeletionSettlementLocksExactDependenciesPostgreSQL(t *testing.T)
 		return target{release: release, position: position}
 	}
 	first, second, unrelated := seed(sharedRecording), seed(sharedRecording), seed(unrelatedRecording)
+	testpostgres.SeedCatalogRevisions(t, db)
+	testpostgres.SeedCatalogRevisions(t, db)
 	start := func(target *target) {
 		t.Helper()
 		preview, err := repository.PreviewLibraryDeletion(ctx, "release", target.release, uuid.Nil)
@@ -217,8 +220,13 @@ func TestLibraryDeletionSettlementLocksExactDependenciesPostgreSQL(t *testing.T)
 	if finalized, err := repository.FinalizeLibraryDeletion(ctx, second.guard); !errors.Is(err, ErrLibraryDeletionConflict) || finalized {
 		t.Fatalf("finalize second release with a changed survivor set = %t, %v", finalized, err)
 	}
-	var exists bool
-	if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM local_recording WHERE id=?)`, sharedRecording).Scan(ctx, &exists); err != nil || !exists {
-		t.Fatalf("shared recording not preserved: exists=%t, err=%v", exists, err)
+	var positions []uuid.UUID
+	if err := db.NewRaw(`SELECT p.id FROM release_track p JOIN local_recording r ON r.id=p.recording_id
+		WHERE r.id=?`, sharedRecording).Scan(ctx, &positions); err != nil || len(positions) != 1 || positions[0] != second.position {
+		t.Fatalf("shared recording did not retain its last position: positions=%v, err=%v", positions, err)
+	}
+	preview, err := repository.PreviewLibraryDeletion(ctx, "release", second.release, uuid.Nil)
+	if err != nil || len(preview.RecordingIDs) != 1 || preview.RecordingIDs[0] != sharedRecording {
+		t.Fatalf("fresh preview did not include the newly orphanable recording: recordings=%v, err=%v", preview.RecordingIDs, err)
 	}
 }

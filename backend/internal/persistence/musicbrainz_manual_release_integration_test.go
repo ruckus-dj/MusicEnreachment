@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestManualReleaseRematchAuthorizationAndRetirementPostgreSQL(t *testing.T) {
@@ -46,7 +47,7 @@ func TestManualReleaseRematchAuthorizationAndRetirementPostgreSQL(t *testing.T) 
 		{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{local}},
 		{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'artist','')`, []any{local, artist}},
 		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'release')`, []any{oldProvider, provider.ID, old.String()}},
-		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, oldProvider, local}},
+		{testpostgres.ManualBindingSQL("release", 1), []any{provider.ID, oldProvider, local}},
 		{`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,'release',?,'not_found',now(),1,1)`, []any{source.ID, source.ConfigurationIdentity, old}},
 	} {
 		if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {
@@ -179,12 +180,18 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'artist','')`, []any{local, artist}},
 		{`INSERT INTO local_recording(id,title) VALUES (?,'local recording')`, []any{recording}},
 		{`INSERT INTO local_track(id,title) VALUES (?,'local track')`, []any{localTrack}},
-		{`INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,0)`, []any{position, local, localTrack, recording}},
+		{`WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,0) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, []any{position, local, localTrack, recording}},
 		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'old')`, []any{oldRelease, provider.ID, old.String()}},
 		{`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,displayed_number,present) VALUES (?,?,?,?,'1',false)`, []any{oldTrack, provider.ID, oldRelease, graph.Recordings[0].ID}},
-		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, oldRelease, local}},
-		{`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, oldTrack, localTrack}},
-		{`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, graph.Recordings[0].ID, recording}},
+		{testpostgres.ManualBindingSQL("release", 1), []any{provider.ID, oldRelease, local}},
+		{testpostgres.ManualBindingSQL("track", 1), []any{provider.ID, oldTrack, localTrack}},
+		{testpostgres.ManualBindingSQL("recording", 1), []any{provider.ID, graph.Recordings[0].ID, recording}},
 		{`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,'release',?,'not_found',now(),1,1)`, []any{source.ID, source.ConfigurationIdentity, old}},
 	} {
 		if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {
@@ -228,6 +235,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		}
 	}
 	assertProtection("before rematch")
+	testpostgres.SeedCatalogRevisions(t, db)
 	repo := NewLibraryRepository(CheckMusicBrainzBindingSQL(t, db))
 	intent := LibraryReleaseRematchIntent{Source: AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity}, LocalID: local, OldMBID: old, TargetMBID: target, FreshAfter: time.Now().Add(-time.Hour), Assignments: []LibraryReleaseRematchAssignment{{PositionID: position, TargetTrackID: graph.Tracks[0].ID}}}
 	candidate, err := repo.ReadLibraryReleaseRematchCandidate(ctx, intent)
@@ -239,7 +247,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	}
 	otherRecording, otherKey := uuid.New(), uuid.New()
 	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'other')`, otherRecording, provider.ID, otherKey.String())
-	exec(`UPDATE provider_local_recording SET provider_recording_id=? WHERE provider_id=? AND local_recording_id=?`, otherRecording, provider.ID, recording)
+	exec(testpostgres.MoveBindingSQL("recording", "", `provider_id=? AND local_recording_id=?`), otherRecording, provider.ID, recording)
 	candidate, err = repo.ReadLibraryReleaseRematchCandidate(ctx, intent)
 	if err != nil {
 		t.Fatal(err)
@@ -254,10 +262,10 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	// accepted recording alias rather than matching raw keys.
 	targetRecordingKey := graph.Recordings[0].ProviderKey
 	// A real merge moves the binding before retiring the old key.
-	exec(`UPDATE provider_local_recording SET provider_recording_id=? WHERE provider_id=? AND local_recording_id=?`, graph.Recordings[0].ID, provider.ID, recording)
-	exec(`INSERT INTO musicbrainz_accepted_alias
+	exec(testpostgres.MoveBindingSQL("recording", "", `provider_id=? AND local_recording_id=?`), graph.Recordings[0].ID, provider.ID, recording)
+	exec(testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'recording',?,?::uuid,?::uuid,?,?,1)`, provider.ID, otherKey, targetRecordingKey, targetRecordingKey, source.ID, source.ConfigurationIdentity)
+		VALUES (?,'recording',?,?::uuid,?::uuid,?,?,1)`), provider.ID, otherKey, targetRecordingKey, targetRecordingKey, source.ID, source.ConfigurationIdentity)
 	exec(`UPDATE provider_release_track SET recording_id=? WHERE provider_id=? AND id=?`, otherRecording, provider.ID, graph.Tracks[0].ID)
 	var digest string
 	if !t.Run("read previews while an unrelated writer holds the global gate", func(t *testing.T) {
@@ -337,8 +345,12 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	repo.WithArtistPhotoJobs(client)
 	hook := &discographyCASRaceHook{target: "UPDATE MANUAL_TRACK_REVISION"}
 	hook.change = func(ctx context.Context) error {
-		_, err := db.ExecContext(ctx, `UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, position)
-		return err
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, position); err != nil {
+				return err
+			}
+			return advanceManualPosition(ctx, tx, position)
+		})
 	}
 	racing := NewLibraryRepository(db.WithQueryHook(hook))
 	racing.WithArtistPhotoJobs(client)

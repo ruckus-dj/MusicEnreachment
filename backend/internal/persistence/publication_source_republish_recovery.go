@@ -153,7 +153,7 @@ func (repository *SetupManagerRepository) resumeSourceRepublishPreparation(
 		}
 
 		result, err := tx.NewRaw(`UPDATE track_publication_attempt SET resume_mode=?,phase='preparing'
-			WHERE operation_id=? AND resume_mode=?`,
+			WHERE operation_id=? AND resume_mode=? AND `+publicationAttemptWithoutInstall,
 			PublicationResumeModePrepare, guard.OperationID, PublicationResumeModeInspectSourceRepublishTarget).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("resume source-republish preparation: clear inspection mode: %w", err)
@@ -163,8 +163,8 @@ func (repository *SetupManagerRepository) resumeSourceRepublishPreparation(
 		} else if affected != 1 {
 			return nil
 		}
-		operationResult, err := tx.NewRaw(`UPDATE operation SET stage='preparing',updated_at=now()
-			WHERE id=? AND state='running'`, guard.OperationID).Exec(ctx)
+		operationResult, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET stage='preparing',updated_at=now()
+			WHERE id=? AND state='running'`), guard.OperationID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("resume source-republish preparation: restore preparation stage: %w", err)
 		}

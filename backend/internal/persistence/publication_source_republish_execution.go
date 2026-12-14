@@ -58,7 +58,7 @@ func (repository *SetupManagerRepository) StartCurrentSourceRepublish(ctx contex
 			return err
 		}
 		attempt.SourceRepublishStart = start
-		if _, err := tx.NewUpdate().Model(attempt).Column("source_republish_start").WherePK().Exec(ctx); err != nil {
+		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "source_republish_start"); err != nil {
 			return err
 		}
 		result = start
@@ -101,7 +101,7 @@ func (repository *SetupManagerRepository) RecordCurrentSourceRepublishCandidate(
 			return ErrPublicationAdmissionConflict
 		}
 		attempt.SourceRepublishStart.Candidate = &identity
-		if _, err := tx.NewUpdate().Model(attempt).Column("source_republish_start").WherePK().Exec(ctx); err != nil {
+		if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "source_republish_start"); err != nil {
 			return fmt.Errorf("record source republish candidate: %w", err)
 		}
 		return nil
@@ -230,15 +230,21 @@ func (repository *SetupManagerRepository) CompleteUnchangedCurrentSourceRepublis
 		}
 		for _, query := range []string{
 			`DELETE FROM publication_execution_claim WHERE operation_id=?`,
-			`DELETE FROM publication_source_hold WHERE operation_id=?`,
+			releasePublicationHoldSQL,
 			`DELETE FROM operation_tool_read_hold WHERE operation_id=?`,
-			`DELETE FROM track_publication_attempt WHERE operation_id=?`,
-			`UPDATE operation SET state='succeeded', stage='succeeded', finished_at=now(),
-				updated_at=now(), tools_read_required=false WHERE id=?`,
+			releasePublicationAttemptSQL,
+			operationWriteSQL(`UPDATE operation SET state='succeeded', stage='succeeded', finished_at=now(),
+				updated_at=now(), tools_read_required=false WHERE id=?`),
 		} {
 			if _, err := tx.ExecContext(ctx, query, attempt.OperationID); err != nil {
 				return err
 			}
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, attempt.OperationID); err != nil {
+			return err
+		}
+		if err := validatePublicationOperationOwnership(ctx, tx, attempt.OperationID); err != nil {
+			return err
 		}
 		// Unchanged is possible only for the existing CURRENT path. Its
 		// reservation still owns all namespace claims after this deletion.
@@ -268,11 +274,10 @@ func markSourceRepublishInspectionMode(ctx context.Context, tx bun.Tx, attempt *
 	if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
 		return nil
 	}
-	if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET resume_mode=? WHERE operation_id=?`,
-		PublicationResumeModeInspectSourceRepublishTarget, attempt.OperationID).Exec(ctx); err != nil {
+	attempt.ResumeMode = PublicationResumeModeInspectSourceRepublishTarget
+	if err := updatePublicationAttemptWithoutInstall(ctx, tx, attempt, "resume_mode"); err != nil {
 		return fmt.Errorf("claim publication delivery: preserve source republish recovery evidence: %w", err)
 	}
-	attempt.ResumeMode = PublicationResumeModeInspectSourceRepublishTarget
 	return nil
 }
 

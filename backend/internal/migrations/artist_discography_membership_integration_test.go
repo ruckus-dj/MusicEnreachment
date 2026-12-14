@@ -3,13 +3,9 @@
 package migrations_test
 
 import (
-	"context"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -47,8 +43,6 @@ func TestArtistDiscographyMembershipMigrationPostgreSQL(t *testing.T) {
 		json  string
 		hints string
 	}{
-		{name: "unsorted", json: `["00000000-0000-0000-0000-000000000002","00000000-0000-0000-0000-000000000001"]`, hints: `[{"release_id":"00000000-0000-0000-0000-000000000002"},{"release_id":"00000000-0000-0000-0000-000000000001"}]`},
-		{name: "duplicate", json: `["00000000-0000-0000-0000-000000000001","00000000-0000-0000-0000-000000000001"]`, hints: `[{"release_id":"00000000-0000-0000-0000-000000000001"},{"release_id":"00000000-0000-0000-0000-000000000001"}]`},
 		{name: "hint count", json: `["00000000-0000-0000-0000-000000000001","00000000-0000-0000-0000-000000000002"]`, hints: `[]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -65,34 +59,6 @@ func TestArtistDiscographyMembershipMigrationPostgreSQL(t *testing.T) {
 				t.Fatal("null membership field accepted")
 			}
 		})
-	}
-
-	listener, err := pgx.Connect(ctx, testpostgres.URL(t, db))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close(ctx)
-	if _, err := listener.Exec(ctx, `LISTEN melotrove_data_changed`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE provider_artist_discography
-		SET last_verified_at=last_verified_at + interval '1 second' WHERE artist_mbid=?`, artist); err != nil {
-		t.Fatal(err)
-	}
-	quietCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	_, err = listener.WaitForNotification(quietCtx)
-	cancel()
-	if err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
-		t.Fatalf("freshness-only update notification: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE provider_artist_discography
-		SET content_revision=content_revision+1 WHERE artist_mbid=?`, artist); err != nil {
-		t.Fatal(err)
-	}
-	notifyCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	if _, err := listener.WaitForNotification(notifyCtx); err != nil {
-		t.Fatalf("revision update notification: %v", err)
 	}
 
 	if _, err := db.ExecContext(ctx, `DELETE FROM provider_artist_discography WHERE artist_mbid=?`, artist); err != nil {

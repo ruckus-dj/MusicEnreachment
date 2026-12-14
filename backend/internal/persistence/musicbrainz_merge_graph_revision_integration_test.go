@@ -56,24 +56,31 @@ func TestMusicBrainzArtistMergeConcurrentGraphInsert(t *testing.T) {
 				writer, stop := context.WithTimeout(ctx, 3*time.Second)
 				defer stop()
 				var err error
+				graph := musicBrainzGraphCapture{providerID: source.ProviderID}
 				switch scenario {
 				case "target_binding", "stale_refusal":
-					_, err = db.ExecContext(writer, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, source.ProviderID, targetID, owner)
+					err = db.RunInTx(writer, nil, func(ctx context.Context, tx bun.Tx) error {
+						return insertMatchingBinding(ctx, tx, "artist", source.ProviderID, targetID, owner, "manual", nil)
+					})
 				case "rolled_back_writer":
 					var competing bun.Tx
 					competing, err = db.BeginTx(writer, nil)
 					if err == nil {
 						defer func() { _ = competing.Rollback() }()
-						_, err = competing.ExecContext(writer, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, source.ProviderID, targetID, owner)
+						err = insertMatchingBinding(writer, competing, "artist", source.ProviderID, targetID, owner, "manual", nil)
 						if err == nil {
 							err = competing.Rollback()
 						}
 					}
 				case "old_registry":
-					_, err = db.ExecContext(writer, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'old')`, oldID, source.ProviderID, old)
+					err = db.RunInTx(writer, nil, func(ctx context.Context, tx bun.Tx) error {
+						return writeMusicBrainzTestChange(ctx, tx, graph, "artist", []string{old}, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'old')`, oldID, source.ProviderID, old)
+					})
 				case "predecessor":
-					_, err = db.ExecContext(writer, `INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-						VALUES (?,'artist',?::uuid,?::uuid,?::uuid,?,?,?)`, source.ProviderID, predecessor, old, old, source.ID, source.ConfigurationIdentity, ticket.FetchOrder)
+					err = db.RunInTx(writer, nil, func(ctx context.Context, tx bun.Tx) error {
+						return writeMusicBrainzTestChange(ctx, tx, graph, "artist", []string{predecessor, old}, testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
+							VALUES (?,'artist',?::uuid,?::uuid,?::uuid,?,?,?)`), source.ProviderID, predecessor, old, old, source.ID, source.ConfigurationIdentity, ticket.FetchOrder)
+					})
 				}
 				inserted = err == nil
 				if err == nil && scenario == "stale_refusal" {

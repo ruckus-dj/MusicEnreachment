@@ -38,12 +38,12 @@ func applyManualTrackOverrides(ctx context.Context, tx bun.Tx, trackID uuid.UUID
 		return nil
 	}
 	if title != nil {
-		if _, err := tx.NewRaw(`UPDATE local_track SET title=? WHERE id=?`, *title, trackID).Exec(ctx); err != nil {
+		if err := writeLocalLibraryOwner(ctx, tx, "track", `UPDATE local_track SET title=? WHERE id=?`, *title, trackID); err != nil {
 			return fmt.Errorf("manual matching: apply track title override: %w", err)
 		}
 	}
 	if artists != nil {
-		if _, err := tx.NewRaw(`DELETE FROM track_artist WHERE track_id=?`, trackID).Exec(ctx); err != nil {
+		if err := writeLocalLibraryCredit(ctx, tx, "track_id", `DELETE FROM track_artist WHERE track_id=?`, trackID); err != nil {
 			return fmt.Errorf("manual matching: replace track artist overrides: %w", err)
 		}
 		values := make([]MatchingLocalArtist, 0, len(*artists))
@@ -68,7 +68,7 @@ func applyManualTrackOverrides(ctx context.Context, tx bun.Tx, trackID uuid.UUID
 	if err != nil {
 		return err
 	}
-	if _, err := tx.NewRaw(`UPDATE local_track SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('manual_matching_override', COALESCE(metadata->'manual_matching_override','{}'::jsonb) || ?::jsonb), metadata_revision=metadata_revision+1, updated_at=now() WHERE id=?`, string(encoded), trackID).Exec(ctx); err != nil {
+	if err := writeLocalLibraryOwner(ctx, tx, "track", `UPDATE local_track SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('manual_matching_override', COALESCE(metadata->'manual_matching_override','{}'::jsonb) || ?::jsonb), metadata_revision=metadata_revision+1, updated_at=now() WHERE id=?`, string(encoded), trackID); err != nil {
 		return fmt.Errorf("manual matching: record track override provenance: %w", err)
 	}
 	return nil

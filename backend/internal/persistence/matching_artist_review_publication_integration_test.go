@@ -5,7 +5,9 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -39,9 +41,34 @@ func TestArtistMatchingReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
 	if err != nil || foreign != nil {
 		t.Fatalf("foreign owner read accepted response: receipt=%+v err=%v", foreign, err)
 	}
-	if _, err := run.db.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=NULL
-		WHERE parent_run_id=? AND request_id=?`, run.admission.OriginalRunID, request.OperationID).Exec(run.ctx); err == nil {
-		t.Fatal("accepted artist response was mutable")
+	operation, err := run.repository.GetOperation(run.ctx, request.OperationID)
+	if err != nil || operation == nil || operation.RiverJobID == nil ||
+		operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil {
+		t.Fatalf("read settled artist search operation: operation=%+v err=%v", operation, err)
+	}
+	var providerID uuid.UUID
+	if err := run.db.NewRaw(`SELECT provider_id FROM provider_source WHERE id=?`, *operation.ProviderSourceID).
+		Scan(run.ctx, &providerID); err != nil {
+		t.Fatal(err)
+	}
+	err = run.cache.ApplySuccessfulDiscovery(run.ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: persistence.ProviderRefreshTicket{
+			ProviderSourceID: *operation.ProviderSourceID, ProviderID: providerID,
+			CacheKey: request.CacheKey, ConfigurationIdentity: *operation.ProviderConfigurationIdentity,
+		},
+		FetchedAt: time.Now().UTC(), Revision: "artist-search-replacement",
+		Payload: json.RawMessage(`{"count":1,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Replacement Artist"}]}`),
+		Delivery: &persistence.ProviderDeliveryFence{
+			OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID,
+			ExecutionEpoch: operation.ProviderExecutionEpoch,
+		},
+	})
+	if !errors.Is(err, persistence.ErrMandatoryArtistSearchStale) {
+		t.Fatalf("settled artist search accepted a conflicting response: %v", err)
+	}
+	saved, err := run.repository.GetMatchingArtistResponse(run.ctx, run.admission.OriginalRunID, request.OperationID)
+	if err != nil || !reflect.DeepEqual(saved, receipt) {
+		t.Fatalf("conflicting delivery changed the owned receipt: before=%+v after=%+v err=%v", receipt, saved, err)
 	}
 	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
 	if err != nil || !changed || !acquired {
@@ -100,22 +127,13 @@ func TestArtistMatchingRejectsHistoricalUnmarkedAdmission(t *testing.T) {
 	run := prepareAutomaticArtistReviewDelivery(t, accepted)
 	// Reproduce a retained admission from before the canonical artist marker:
 	// new admissions must instead fetch the selected artist card before fit.
-	if err := run.db.RunInTx(run.ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase DISABLE TRIGGER matching_acquisition_phase_append_only`); err != nil {
-			return err
-		}
-		result, err := tx.NewRaw(`UPDATE matching_acquisition_phase SET output=output - 'canonical_mode'
-			WHERE run_id=? AND revision=0 AND output->>'canonical_mode'='canonical_artist_v1'`, run.admission.OriginalRunID).Exec(ctx)
-		if err != nil {
-			return err
-		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			return fmt.Errorf("mark historical artist phase: rows=%d err=%v", n, err)
-		}
-		_, err = tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase ENABLE TRIGGER matching_acquisition_phase_append_only`)
-		return err
-	}); err != nil {
+	result, err := run.db.NewRaw(`UPDATE matching_acquisition_phase SET output=output - 'canonical_mode'
+		WHERE run_id=? AND revision=0 AND output->>'canonical_mode'='canonical_artist_v1'`, run.admission.OriginalRunID).Exec(run.ctx)
+	if err != nil {
 		t.Fatalf("prepare historical artist admission: %v", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("mark historical artist phase: rows=%d err=%v", n, err)
 	}
 	snapshot, found, err := run.repository.GetMatchingAcquisition(run.ctx, run.admission.OriginalRunID)
 	if err != nil || !found || len(snapshot.Intent.InitialProviderInputs) != 1 {

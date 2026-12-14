@@ -64,8 +64,12 @@ func TestCurrentMatchingApplyRequestConstraintsPostgreSQL(t *testing.T) {
 		VALUES (?,?,'applied')`, request, groupID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE matching_apply_receipt SET outcome='stale' WHERE apply_operation_id=?`,
-		request); err == nil {
-		t.Fatal("committed receipt could be changed")
+	// The application only inserts receipts. A second delivery cannot
+	// insert another outcome for the same operation.
+	_, err := db.ExecContext(ctx, `INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome)
+		VALUES (?,?,'stale')`, request, groupID)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.ConstraintName != "matching_apply_receipt_pkey" {
+		t.Fatalf("second receipt: got %v, want matching_apply_receipt_pkey", err)
 	}
 }

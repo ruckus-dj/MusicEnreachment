@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
 
@@ -39,10 +40,13 @@ type musicBrainzReleaseTrackBindingMove struct {
 func moveMusicBrainzReleaseTrackBinding(ctx context.Context, tx bun.Tx, providerID uuid.UUID,
 	move musicBrainzReleaseTrackBindingMove, manual bool,
 ) (bool, error) {
-	result, err := tx.ExecContext(ctx, `UPDATE provider_local_track SET provider_track_id=?,
+	if err := bindingidentity.ProvisionEntity(ctx, tx, "track", providerID, move.TargetTrackID); err != nil {
+		return false, err
+	}
+	n, err := writeCatalogBinding(ctx, tx, "track", bindingidentity.MoveProvisionedSQL("track", `,
 		method=CASE WHEN ? THEN 'manual' ELSE method END,
-		policy_version=CASE WHEN ? THEN NULL ELSE policy_version END
-		WHERE provider_id=? AND provider_track_id=? AND local_track_id=?
+		policy_version=CASE WHEN ? THEN NULL ELSE policy_version END`,
+		`provider_id=? AND provider_track_id=? AND local_track_id=?
 		AND EXISTS (
 			SELECT 1 FROM release_track p
 			JOIN provider_local_recording b ON b.provider_id=? AND b.local_recording_id=p.recording_id
@@ -52,16 +56,12 @@ func moveMusicBrainzReleaseTrackBinding(ctx context.Context, tx bun.Tx, provider
 		)
 		AND NOT EXISTS (
 			SELECT 1 FROM release_track p WHERE p.track_id=? AND (p.release_id<>? OR (? AND p.id<>?))
-		)`,
+		)`),
 		move.TargetTrackID, manual, manual, providerID, move.OldTrackID, move.LocalTrackID,
 		providerID, move.PositionID, move.ReleaseID, move.LocalTrackID, move.Medium, move.Position,
 		move.LocalRecordingID, move.LocalRecordingKey, move.LocalTrackID, move.ReleaseID, manual, move.PositionID)
 	if err != nil {
 		return false, fmt.Errorf("move MusicBrainz track binding: %w", err)
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("check moved MusicBrainz track binding: %w", err)
 	}
 	return n == 1, nil
 }
@@ -75,20 +75,19 @@ func moveMusicBrainzReleaseBinding(ctx context.Context, tx bun.Tx, merge musicBr
 	if reason != "" || err != nil || merge.OldOwnerID == uuid.Nil {
 		return reason, err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE provider_local_release SET provider_release_id=?
-		WHERE provider_id=? AND provider_release_id=? AND local_release_id=?`,
+	if err := bindingidentity.ProvisionEntity(ctx, tx, "release", merge.ProviderID, merge.TargetProviderEntityID); err != nil {
+		return "", err
+	}
+	n, err := writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", "",
+		`provider_id=? AND provider_release_id=? AND local_release_id=?`),
 		merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
 	if err != nil {
 		return "", fmt.Errorf("move MusicBrainz release binding: %w", err)
 	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return "", fmt.Errorf("check moved MusicBrainz release binding: %w", err)
-	}
 	if n != 1 {
 		return "", fmt.Errorf("musicbrainz release binding changed during merge: %w", errMusicBrainzMergeStale)
 	}
-	return "", nil
+	return "", notifyProviderLocalBindings(ctx, tx, "release", merge.OldOwnerID)
 }
 
 // moveMusicBrainzMergedReleaseTracks is called under the merge's provider

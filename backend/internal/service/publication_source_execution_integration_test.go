@@ -217,7 +217,13 @@ func testPublicationSourceExecution(t *testing.T, target string, confirmation ..
 			{`INSERT INTO local_track(id,title) VALUES (?,'preparation fixture')`, []any{trackID}},
 			{`INSERT INTO local_artist(id,name) VALUES (?,'Artist')`, []any{artistID}},
 			{`INSERT INTO local_recording(id,title) VALUES (?,'Published track')`, []any{recordingID}},
-			{`INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0)`, []any{positionID, releaseID, trackID, recordingID}},
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, []any{positionID, releaseID, trackID, recordingID}},
 			{`INSERT INTO release_artist(release_id,artist_id,position,name,name_join_phrase) VALUES (?,?,0,'Artist','')`, []any{releaseID, artistID}},
 			{`INSERT INTO recording_artist(recording_id,position,artist_id,name,name_join_phrase) VALUES (?,?,?,'Artist','')`, []any{recordingID, 0, artistID}},
 		}

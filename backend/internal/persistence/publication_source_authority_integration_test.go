@@ -26,7 +26,13 @@ func TestPositionSourceAuthorityIsIndependentAndGenerationBoundPostgreSQL(t *tes
 			return err
 		}
 		for i, position := range positions {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,?)`, position, releaseID, trackID, i); err != nil {
+			if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,?) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`, position, releaseID, trackID, i); err != nil {
 				return err
 			}
 		}

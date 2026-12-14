@@ -44,12 +44,12 @@ func planMusicBrainzManualReleaseTracks(ctx context.Context, tx bun.Tx,
 		b.provider_track_id AS old_track_id, old_track.release_id AS old_release_id,
 		COALESCE(old_recording.provider_key,'') AS old_recording_key,
 		p.recording_id AS local_recording_id,COALESCE(local_recording.provider_key,'') AS local_recording_key,
-		p.medium,p.position,p.metadata_revision,pub.generation AS current_generation, inputs.revision AS input_revision,
+		p.medium,p.position,p.metadata_revision,pub.generation AS current_generation, COALESCE(inputs.revision,0) AS input_revision,
 		authority.revision AS source_authority_revision,
 		COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM track_source s WHERE s.track_id=p.track_id),'[]'::jsonb) AS source_associations,
 		EXISTS (SELECT 1 FROM release_track other WHERE other.track_id=p.track_id AND other.id<>p.id) AS shared
 		FROM release_track p
-		JOIN manual_track_revision inputs ON inputs.track_id=p.track_id
+		LEFT JOIN manual_track_revision inputs ON inputs.track_id=p.track_id
 		LEFT JOIN provider_local_track b ON b.provider_id=? AND b.local_track_id=p.track_id
 		LEFT JOIN provider_release_track old_track ON (old_track.provider_id,old_track.id)=(b.provider_id,b.provider_track_id)
 		LEFT JOIN provider_recording old_recording ON (old_recording.provider_id,old_recording.id)=(old_track.provider_id,old_track.recording_id)

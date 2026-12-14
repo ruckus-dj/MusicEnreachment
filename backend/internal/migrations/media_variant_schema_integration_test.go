@@ -127,17 +127,10 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 		requireViolation(t, noSingleTarget, "operation_normalized_analysis_shape")
 	})
 
-	t.Run("active_analysis_blocks_location_deletion", func(t *testing.T) {
+	t.Run("terminal_analysis_location_deletion_detaches_work", func(t *testing.T) {
 		rootID := newVariantRoot(t, ctx, database, "/srv/variant-location-delete")
 		locationID := newVariantLocation(t, ctx, database, rootID, "album/track.flac")
 		operationID, workID := insertHeldBatchAnalysis(t, ctx, database, rootID, locationID)
-
-		deleteErr := execError(ctx, database, "DELETE FROM source_location WHERE id = ?", locationID)
-		var postgresErr *pgconn.PgError
-		if !errors.As(deleteErr, &postgresErr) || postgresErr.SQLState() != "P0001" ||
-			!strings.Contains(deleteErr.Error(), "active source analysis work cannot be retired") {
-			t.Fatalf("delete active analysis location error = %v, want active-work retirement guard", deleteErr)
-		}
 
 		if err := database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM operation_source_work_hold WHERE operation_id = ? AND work_id = ?", operationID, workID); err != nil {
@@ -152,11 +145,11 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 			t.Fatalf("delete the location of a terminal operation: %v", err)
 		}
 		var stored *uuid.UUID
-		if err := database.NewRaw("SELECT target_source_location_id FROM operation WHERE id = ?", operationID).Scan(ctx, &stored); err != nil {
-			t.Fatalf("read the cleared target: %v", err)
+		if err := database.NewRaw("SELECT current_location_id FROM source_analysis_work WHERE id = ?", workID).Scan(ctx, &stored); err != nil {
+			t.Fatalf("read the detached work: %v", err)
 		}
 		if stored != nil {
-			t.Fatalf("terminal operation target = %s after the location deletion, want NULL", *stored)
+			t.Fatalf("work attachment = %s after the location deletion, want NULL", *stored)
 		}
 	})
 
@@ -218,9 +211,9 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 		locationID := newVariantLocation(t, ctx, database, rootID, "album/track.flac")
 		workID := uuid.New()
 		if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_work
-			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id)
-			VALUES (?,?,?,'/srv/variant-selected-result','/srv/variant-selected-result','album/track.flac',1024,now(),true,?)`,
-			workID, locationID, rootID, uuid.New()); err != nil {
+			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,'/srv/variant-selected-result','/srv/variant-selected-result','album/track.flac',1024,now(),true,?,?)`,
+			workID, locationID, rootID, uuid.New(), locationID); err != nil {
 			t.Fatalf("insert normalized analysis work: %v", err)
 		}
 		variantID := newVariant(t, ctx, database, 1024, uuid.New())
@@ -530,9 +523,9 @@ func storeHeldBatchAnalysis(ctx context.Context, database *bun.DB, rootID, locat
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO source_analysis_work
-			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id)
-			VALUES (?,?,?,?,?,?,1,now(),true,?)`,
-			workID, locationID, rootID, configuredPath, configuredPath, relativePath, uuid.New()); err != nil {
+			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,1,now(),true,?,?)`,
+			workID, locationID, rootID, configuredPath, configuredPath, relativePath, uuid.New(), locationID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO operation_source_work_hold(operation_id,work_id) VALUES (?,?)`, operationID, workID)

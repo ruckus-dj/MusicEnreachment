@@ -29,12 +29,15 @@ func TestLocalMatchingReceiptCurrentSchemaWithPostgreSQL(t *testing.T) {
 	if !tableExists(t, database, "local_matching_receipt") {
 		t.Fatal("current schema is missing local_matching_receipt")
 	}
-	if _, err := database.NewRaw(`UPDATE local_matching_receipt
-		SET response='{"tampered":true}'::jsonb WHERE request_id=?`, requestID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "immutable") {
-		t.Fatalf("update current local matching receipt: %v; want an immutability rejection", err)
+	if _, err := database.NewRaw(`INSERT INTO local_matching_receipt
+		(request_id,group_id,intent_hash,preview_digest,response) VALUES (?,?,?,?,'{"different":true}'::jsonb)`,
+		requestID, groupID, intentHash, previewDigest).Exec(ctx); err == nil || !strings.Contains(err.Error(), "local_matching_receipt_pkey") {
+		t.Fatalf("duplicate current local matching receipt: %v; want a request identity conflict", err)
 	}
-	if _, err := database.NewRaw(`DELETE FROM local_matching_receipt WHERE request_id=?`, requestID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "immutable") {
-		t.Fatalf("delete current local matching receipt: %v; want an immutability rejection", err)
+	if _, err := database.NewRaw(`INSERT INTO local_matching_receipt
+		(request_id,group_id,intent_hash,preview_digest,response) VALUES (?,?,?,?,'[]'::jsonb)`,
+		uuid.New(), groupID, intentHash, previewDigest).Exec(ctx); err == nil || !strings.Contains(err.Error(), "local_matching_receipt_response_check") {
+		t.Fatalf("insert malformed local matching receipt: %v; want a response shape error", err)
 	}
 	var gotGroup uuid.UUID
 	var gotIntentHash, gotPreviewDigest, gotResponse string

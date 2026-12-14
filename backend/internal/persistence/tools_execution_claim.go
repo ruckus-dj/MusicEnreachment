@@ -60,8 +60,8 @@ func (repository *SetupManagerRepository) ClaimToolsExecutionDelivery(ctx contex
 			return ErrToolsExecutionClaimHeld
 		}
 		if operation.State == "queued" {
-			if _, err := tx.NewRaw(`UPDATE operation SET state='running',
-				started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND attempt=? AND river_job_id=? AND state='queued'`,
+			if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running',
+				started_at=COALESCE(started_at, now()), updated_at=now() WHERE id=? AND attempt=? AND river_job_id=? AND state='queued'`),
 				operationID, attempt, riverJobID).Exec(ctx); err != nil {
 				return fmt.Errorf("start claimed tools operation: %w", err)
 			}
@@ -98,10 +98,10 @@ func (repository *SetupManagerRepository) AbandonToolsExecutionDelivery(ctx cont
 // RecordToolsExecutionIssue retains the operator action without settling the
 // operation or releasing its filesystem recovery claim.
 func (repository *SetupManagerRepository) RecordToolsExecutionIssue(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, borrower, safe string) error {
-	_, err := repository.db.NewRaw(`UPDATE operation AS o SET safe_error=?, updated_at=now()
+	_, err := repository.db.NewRaw(operationWriteSQL(`UPDATE operation AS o SET safe_error=?, updated_at=now()
 		WHERE o.id=? AND o.attempt=? AND o.river_job_id=? AND o.kind=? AND o.state='running'
 		AND EXISTS (SELECT 1 FROM tools_execution_claim c WHERE c.operation_id=o.id
-			AND c.attempt=o.attempt AND c.river_job_id=o.river_job_id AND c.borrower=o.kind AND c.borrowed)`,
+			AND c.attempt=o.attempt AND c.river_job_id=o.river_job_id AND c.borrower=o.kind AND c.borrowed)`),
 		safe, operationID, attempt, riverJobID, borrower).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("record blocked tools operation: %w", err)

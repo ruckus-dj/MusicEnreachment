@@ -91,7 +91,7 @@ func releaseSupersededPublicationRefresh(ctx context.Context, tx bun.Tx, guard P
 	for _, query := range []string{
 		`DELETE FROM publication_execution_claim WHERE operation_id=?`,
 		`DELETE FROM operation_tool_read_hold WHERE operation_id=?`,
-		`DELETE FROM track_publication_attempt WHERE operation_id=?`,
+		deleteAttemptAndWakePendingSQL,
 	} {
 		if _, err := tx.ExecContext(ctx, query, attempt.OperationID); err != nil {
 			return false, fmt.Errorf("release superseded publication refresh: %w", err)
@@ -100,10 +100,27 @@ func releaseSupersededPublicationRefresh(ctx context.Context, tx bun.Tx, guard P
 	if err := releaseUninstalledPublicationNamespaceTx(ctx, tx, attempt); err != nil {
 		return false, fmt.Errorf("release superseded publication refresh reservation: %w", err)
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE operation SET stage=?,tools_read_required=false,updated_at=now() WHERE id=?`,
+	_, err = tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET stage=?,tools_read_required=false,updated_at=now() WHERE id=?`),
 		CurrentFirstPublicationReturnedStage, attempt.OperationID)
+	if err != nil {
+		return false, err
+	}
+	err = validateSourceAnalysisOwnership(ctx, tx, attempt.OperationID)
 	return err == nil, err
 }
+
+// Other settlement paths also wake work not visible in the deletion snapshot.
+// Supersession only releases the pending refresh that authorized it.
+const deleteAttemptAndWakePendingSQL = `WITH released AS (
+	DELETE FROM track_publication_attempt WHERE operation_id=? RETURNING epoch,position_id
+), advanced AS (` + advanceReleasedOwnersSQL + `)
+SELECT pg_notify('` + PublicationReconciliationWakeChannel + `', r.epoch::text || ':' || r.position_id::text)
+FROM released r
+JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=r.epoch
+JOIN publication_reconciliation_request q ON q.output_epoch=r.epoch AND q.position_id=r.position_id
+WHERE q.requested_generation>q.reconciled_generation
+AND EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope s
+	WHERE s.output_epoch=r.epoch AND s.position_id=r.position_id)`
 
 func missingPublicationRefreshRow(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {

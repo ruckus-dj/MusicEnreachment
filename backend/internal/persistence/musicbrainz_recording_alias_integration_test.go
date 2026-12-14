@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
 
@@ -40,8 +41,12 @@ func TestRecordingAliasReuseChecksGraphBeforeCommit(t *testing.T) {
 		if ok, err := compareRecordingAliases(ctx, tx, f.provider, f.entity, target, &proof); err != nil || !ok {
 			t.Fatalf("expected equivalent recordings: %v, %v", ok, err)
 		}
-		if err := publicationGuardWriteWithTimeout(ctx, f.db, `UPDATE musicbrainz_accepted_alias SET target_mbid=?
-			WHERE provider_id=? AND entity_kind='recording' AND old_mbid=?`, uuid.New(), f.provider, f.old); err != nil {
+		replacement := uuid.New()
+		if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, writer bun.Tx) error {
+			return writeMusicBrainzTestChange(ctx, writer, musicBrainzGraphCapture{providerID: f.provider}, "recording",
+				[]string{f.old.String(), f.target.String(), replacement.String()}, bindingidentity.RetargetAliasesSQL(),
+				f.provider, "recording", replacement, f.target, bun.List([]string{f.old.String()}))
+		}); err != nil {
 			return err
 		}
 		return proof.advance(ctx, tx)
@@ -70,7 +75,13 @@ func TestMusicBrainzGraphRevisionKeepsFirstObservation(t *testing.T) {
 				return err
 			}
 			if compete {
-				f.registry(t, f.target, uuid.New())
+				if err := f.db.RunInTx(f.ctx, nil, func(ctx context.Context, writer bun.Tx) error {
+					return writeMusicBrainzTestChange(ctx, writer, musicBrainzGraphCapture{providerID: f.provider}, "recording",
+						[]string{f.target.String()}, `INSERT INTO provider_recording(id,provider_id,provider_key,title)
+						VALUES (?,?,?,'target')`, uuid.New(), f.provider, f.target)
+				}); err != nil {
+					return err
+				}
 			}
 			if err := proof.observe(ctx, tx, "recording", f.target.String(), f.old.String()); err != nil {
 				return err

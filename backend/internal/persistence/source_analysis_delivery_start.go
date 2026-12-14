@@ -126,7 +126,7 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 			if err := tx.NewRaw(`SELECT * FROM source_analysis_work WHERE id=? AND source_root_id=? FOR UPDATE`, work.WorkID, root.ID).Scan(ctx, lockedWork); err != nil {
 				return fmt.Errorf("start source analysis delivery: lock source work: %w", err)
 			}
-			if lockedWork.CurrentLocationID == nil || *lockedWork.CurrentLocationID != lockedWork.LocationID ||
+			if lockedWork.InvalidatedAt != nil || lockedWork.CurrentLocationID == nil || *lockedWork.CurrentLocationID != lockedWork.LocationID ||
 				*lockedWork.CurrentLocationID != location.ID || lockedWork.ConfiguredPath != root.ConfiguredPath ||
 				lockedWork.InventoryPath != *root.InventoryPath || lockedWork.RelativePath != location.RelativePath ||
 				!fileversion.Same(lockedWork.SizeBytes, lockedWork.Mtime, location.SizeBytes, location.Mtime) {
@@ -139,6 +139,9 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 		}
 		if locked.State != "queued" || locked.Attempt != delivery.Attempt || locked.RiverJobID == nil || *locked.RiverJobID != delivery.JobID {
 			return fmt.Errorf("start source analysis delivery: %w", ErrSourceAnalysisStale)
+		}
+		if _, err := ValidateSourceAnalysisOperationContract(locked); err != nil {
+			return fmt.Errorf("start source analysis delivery: %w", err)
 		}
 		for _, work := range works {
 			if _, err := tx.NewRaw(`INSERT INTO source_analysis_work_execution
@@ -166,8 +169,11 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 			}
 		}
 		toolsReadRequired := len(selections) > 0
-		if err := tx.NewRaw(`UPDATE operation SET state='running',stage='probing',tools_read_required=?,started_at=now(),updated_at=now() WHERE id=? AND state='queued' AND attempt=? AND river_job_id=? RETURNING *`, toolsReadRequired, operationID, delivery.Attempt, delivery.JobID).Scan(ctx, locked); err != nil {
+		if err := tx.NewRaw(operationWriteModelReturningSQL(`UPDATE operation SET state='running',stage='probing',tools_read_required=?,started_at=now(),updated_at=now() WHERE id=? AND state='queued' AND attempt=? AND river_job_id=?`), toolsReadRequired, operationID, delivery.Attempt, delivery.JobID).Scan(ctx, locked); err != nil {
 			return fmt.Errorf("start source analysis delivery: transition operation: %w", err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
+			return fmt.Errorf("start source analysis delivery: %w", err)
 		}
 		started, processingMode = locked, root.ProcessingMode
 		return nil

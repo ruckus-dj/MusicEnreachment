@@ -74,8 +74,8 @@ func (repository *SetupManagerRepository) FailLibraryDeletionDelivery(
 		if err := requireRowsAffected(claimResult, 1, "mark library deletion claim recovery required"); err != nil {
 			return err
 		}
-		operationResult, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='deletion_recovery_required',safe_error=?,finished_at=now(),updated_at=now()
-			WHERE id=? AND kind=? AND state='running' AND attempt=? AND river_job_id=?`, safeError,
+		operationResult, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed',stage='deletion_recovery_required',safe_error=?,finished_at=now(),updated_at=now()
+			WHERE id=? AND kind=? AND state='running' AND attempt=? AND river_job_id=?`), safeError,
 			guard.OperationID, LibraryDeletionOperationKind, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail library deletion delivery: fail operation: %w", err)
@@ -180,9 +180,9 @@ func (repository *SetupManagerRepository) RetryLibraryDeletionOperationAndEnqueu
 		operation.Attempt++
 		operation.RiverJobID = &inserted.Job.ID
 		operation.UpdatedAt = time.Now().UTC()
-		if _, err := tx.NewUpdate().Model(operation).
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).
 			Column("state", "stage", "safe_error", "started_at", "finished_at", "attempt", "river_job_id", "updated_at").
-			WherePK().Exec(ctx); err != nil {
+			WherePK()); err != nil {
 			return fmt.Errorf("retry library deletion: update operation: %w", err)
 		}
 		retried = operation

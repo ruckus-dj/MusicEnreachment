@@ -134,7 +134,13 @@ func seedObsoleteOutputCleanupAuthority(t *testing.T, ctx context.Context, datab
 		if _, err := tx.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'track')`, trackID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,position,track_id) VALUES (?,?,0,?)`, positionID, releaseID, trackID); err != nil {
+		if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,position,track_id) VALUES (?,?,0,?) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, positionID, releaseID, trackID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id)

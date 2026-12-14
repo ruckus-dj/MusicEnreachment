@@ -385,8 +385,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		if _, err := db.ExecContext(ctx, `INSERT INTO local_artist(id,name) VALUES (?,'Fixture Artist')`, localArtistID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
-			VALUES (?,?,?,'manual')`, fixture.provider, artistID, localArtistID); err != nil {
+		if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL("artist", 1), fixture.provider, artistID, localArtistID); err != nil {
 			t.Fatal(err)
 		}
 	}

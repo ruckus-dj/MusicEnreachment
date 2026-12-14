@@ -31,7 +31,7 @@ func TestNormalizedSourceAnalysisLifecycleScenariosWithPostgreSQL(t *testing.T) 
 		{"durable matching event", runSuccessfulNormalizedAnalysisEmitsOneDurableMatchingEvent},
 		{"metadata without tools", runEnumeratedWorkAdmitsPendingMetadataWithoutTools},
 		{"admission rejection and rollback", runNormalizedSourceAnalysisAdmissionRejectsWrongStepAndRollsBackFailedOperationInsert},
-		{"operation selectors", runNormalizedSourceAnalysisGuardsOperationSourceSelectorsAfterAdmission},
+		{"operation selectors", runNormalizedSourceAnalysisAdmissionChecksSourceSelectors},
 		{"terminal hold release", runNormalizedSourceAnalysisTerminalReleasesToolAndWorkHolds},
 		{"concurrent admission", runNormalizedSourceAnalysisConcurrentAdmissionQueuesWorkOnce},
 		{"successor while old delivery runs", runNormalizedSourceAnalysisAdmitsChangedFile},
@@ -279,10 +279,6 @@ func runNormalizedSourceAnalysisAdmissionRejectsWrongStepAndRollsBackFailedOpera
 	if _, err := repository.ClaimSourceAnalysisStep(ctx, wrong); err == nil {
 		t.Fatal("claim for a different step than the single-step target succeeded")
 	}
-	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='queued',execution_operation_id=?,execution_operation_attempt=?,execution_job_id=? WHERE work_id=? AND step='probe'`, operation.ID, operation.Attempt, *operation.RiverJobID, work.ID); err == nil {
-		t.Fatal("deferred database guard accepted an execution triple for a non-target step")
-	}
-
 	// Force the operation INSERT to fail after River's transactional insert; the
 	// River row must roll back with the operation.
 	otherRoot := createInventoryRoot(t, ctx, repository, mustFixturePath(t, t.TempDir()))
@@ -305,7 +301,7 @@ func runNormalizedSourceAnalysisAdmissionRejectsWrongStepAndRollsBackFailedOpera
 	}
 }
 
-func runNormalizedSourceAnalysisGuardsOperationSourceSelectorsAfterAdmission(t *testing.T, database *bun.DB) {
+func runNormalizedSourceAnalysisAdmissionChecksSourceSelectors(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
 	repository := persistence.NewSourceInventoryRepository(database)
 	client := openScanEnqueueRiver(t, database)
@@ -332,50 +328,23 @@ func runNormalizedSourceAnalysisGuardsOperationSourceSelectorsAfterAdmission(t *
 				targetWorkID, targetStep = &work.ID, &step
 			}
 			operation := normalizedOperation(t, root, location, work, mode, targetWorkID, targetStep, true, false, nil)
-			if err := repository.CreateNormalizedSourceAnalysisOperationAndEnqueue(ctx, operation, client, service.SourceAnalysisJobArgs{OperationID: operation.ID}, nil); err != nil {
-				t.Fatalf("admit %s analysis: %v", mode, err)
+			checkRejection := func(rootID uuid.UUID, locationID *uuid.UUID) {
+				t.Helper()
+				bad := *operation
+				bad.TargetSourceRootID, bad.TargetSourceLocationID = &rootID, locationID
+				if err := repository.CreateNormalizedSourceAnalysisOperationAndEnqueue(ctx, &bad, client, service.SourceAnalysisJobArgs{OperationID: bad.ID}, nil); err == nil {
+					t.Fatalf("%s admission accepted unrelated source selectors", mode)
+				}
 			}
-
-			if _, err := database.ExecContext(ctx, `UPDATE operation SET target_source_root_id=? WHERE id=?`, otherRoot.ID, operation.ID); err == nil {
-				t.Fatalf("%s operation accepted a root selector unrelated to its held work", mode)
-			}
+			checkRejection(otherRoot.ID, operation.TargetSourceLocationID)
 			if mode == persistence.SourceAnalysisModeBatch {
-				if _, err := database.ExecContext(ctx, `UPDATE operation SET target_source_location_id=? WHERE id=?`, location.ID, operation.ID); err == nil {
-					t.Fatal("batch operation accepted a single-location selector")
-				}
+				checkRejection(root.ID, &location.ID)
 			} else {
-				for _, mismatch := range []struct {
-					name       string
-					rootID     uuid.UUID
-					locationID uuid.UUID
-				}{
-					{name: "same-root different location", rootID: root.ID, locationID: otherLocation.ID},
-					{name: "foreign-root location", rootID: otherRoot.ID, locationID: foreignLocation.ID},
-				} {
-					t.Run(mismatch.name, func(t *testing.T) {
-						if _, err := database.ExecContext(ctx, `UPDATE operation SET target_source_root_id=?,target_source_location_id=? WHERE id=?`, mismatch.rootID, mismatch.locationID, operation.ID); err == nil {
-							t.Fatal("single-step operation accepted a location selector unrelated to its held work")
-						}
-					})
-				}
+				checkRejection(root.ID, &otherLocation.ID)
+				checkRejection(otherRoot.ID, &foreignLocation.ID)
 			}
-
-			foreignWork := normalizedWork(t, ctx, repository, otherRoot, foreignLocation, true,
-				persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
-			if err := database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				if _, err := tx.NewRaw(`INSERT INTO operation_source_work_hold(operation_id,work_id) VALUES (?,?)`, operation.ID, foreignWork.ID).Exec(ctx); err != nil {
-					return err
-				}
-				if _, err := tx.NewRaw(`UPDATE operation SET input_snapshot=jsonb_set(input_snapshot,'{work_ids}',input_snapshot->'work_ids'||jsonb_build_array(?::text)) WHERE id=?`, foreignWork.ID, operation.ID).Exec(ctx); err != nil {
-					return err
-				}
-				if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='queued',execution_operation_id=?,execution_operation_attempt=?,execution_job_id=? WHERE work_id=? AND step='sha256'`, operation.ID, operation.Attempt, *operation.RiverJobID, foreignWork.ID).Exec(ctx); err != nil {
-					return err
-				}
-				_, err := tx.NewRaw(`SET CONSTRAINTS source_analysis_step_membership_guard IMMEDIATE`).Exec(ctx)
-				return err
-			}); err == nil {
-				t.Fatalf("%s execution accepted held work from another root", mode)
+			if err := repository.CreateNormalizedSourceAnalysisOperationAndEnqueue(ctx, operation, client, service.SourceAnalysisJobArgs{OperationID: operation.ID}, nil); err != nil {
+				t.Fatalf("admit valid %s analysis after rejected selectors: %v", mode, err)
 			}
 		})
 	}

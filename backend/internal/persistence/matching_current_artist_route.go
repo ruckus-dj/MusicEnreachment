@@ -208,7 +208,7 @@ func (o *currentArtistRoute) transition(
 	if next.job == nil {
 		return nil
 	}
-	return writeCurrentMatchingRow(ctx, tx, "register current artist delivery",
+	return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "register current artist delivery",
 		`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,?)`,
 		o.operation.ID, newJobID, o.operation.Attempt)
 }
@@ -247,7 +247,7 @@ func (o *currentArtistRoute) updateOperation(
 		args = []any{now, now}
 	}
 	return writeCurrentMatchingRow(ctx, tx, "transition current artist operation",
-		`UPDATE operation SET `+set+` WHERE `+currentArtistOperationOwner, append(args, o.operationOwnerArgs()...)...)
+		operationWriteSQL(`UPDATE operation SET `+set+` WHERE `+currentArtistOperationOwner), append(args, o.operationOwnerArgs()...)...)
 }
 
 const currentArtistRunOwner = `id=? AND operation_id=id AND execution_epoch=? AND current_river_job_id=? AND state=? AND quiesced_at IS NULL
@@ -271,7 +271,7 @@ func (o *currentArtistRoute) updateRun(ctx context.Context, tx bun.Tx, state str
 		query += ` AND provider_wake_generation=?`
 		args = append(args, o.run.ProviderWakeGeneration)
 	}
-	err := writeCurrentMatchingRow(ctx, tx, "transition current artist run", query, args...)
+	err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunMutation, "transition current artist run", query, args...)
 	if errors.Is(err, errMatchingClaimLost) {
 		return o.classifyRunMiss(ctx, tx)
 	}
@@ -313,7 +313,7 @@ func (o *currentArtistRoute) consume(ctx context.Context, tx bun.Tx, d currentAr
 		query += ` AND NOT EXISTS (SELECT 1 FROM river_job WHERE id=?)`
 		args = append(args, o.incoming.jobID)
 	}
-	return writeCurrentMatchingRow(ctx, tx, "consume current artist registration", query, args...)
+	return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "consume current artist registration", query, args...)
 }
 
 func (o *currentArtistRoute) consumeIncompleteExtraWake(ctx context.Context, tx bun.Tx, now time.Time) error {
@@ -324,7 +324,7 @@ func (o *currentArtistRoute) consumeIncompleteExtraWake(ctx context.Context, tx 
 	// provider advancing the wake generation. Keep the parked owner and its
 	// schedule intact.
 	args := append([]any{now}, o.runOwnerArgs()...)
-	err := writeCurrentMatchingRow(ctx, tx, "acknowledge expedited artist wake on run",
+	err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunMutation, "acknowledge expedited artist wake on run",
 		`UPDATE matching_run SET updated_at=? WHERE `+currentArtistRunOwner+` AND provider_wake_generation=?`,
 		append(args, o.run.ProviderWakeGeneration)...)
 	if errors.Is(err, errMatchingClaimLost) {
@@ -339,7 +339,7 @@ func (o *currentArtistRoute) consumeIncompleteExtraWake(ctx context.Context, tx 
 	guardArgs := append(o.operationOwnerArgs(), o.registrationOwnerArgs(o.owned)...)
 	guardArgs = append(guardArgs, o.operation.ID, o.cursor.phase, o.cursor.revision)
 	args = append([]any{now}, o.registrationOwnerArgs(o.incoming)...)
-	return writeCurrentMatchingRow(ctx, tx, "consume expedited artist wake",
+	return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "consume expedited artist wake",
 		`UPDATE matching_delivery SET consumed_at=? WHERE `+currentArtistRegistrationOwner+` AND `+guards,
 		append(args, guardArgs...)...)
 }

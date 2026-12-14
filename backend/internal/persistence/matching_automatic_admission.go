@@ -319,7 +319,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			return err
 		}
 		// Scope survives job replacement and retirement of the parent/dependency.
-		if _, err := tx.NewRaw(`UPDATE operation SET mandatory_artist_search=true WHERE id=?`, provider.ID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET mandatory_artist_search=true WHERE id=?`), provider.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("mark mandatory initial artist search: %w", err)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state,fence_version) VALUES (?,?,?,?,?::jsonb,?,?,?,? ,?,'queued',2)`, admission.Parent.ID, admission.Parent.ID, "automatic-artist:"+hex.EncodeToString(fingerprint[:]), planDigest[:], string(planBytes), grouping.Revision, grouping.Revision, *provider.ProviderSourceID, *provider.ProviderConfigurationIdentity, admission.PolicyVersion).Exec(ctx); err != nil {
@@ -335,7 +335,9 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			return err
 		}
 		var generation int64
-		if err := tx.NewRaw(`UPDATE incoming_matching_generation SET high_water=high_water+1,current_run_id=?,updated_at=now() WHERE group_id=? RETURNING high_water`, admission.Parent.ID, admission.GroupID).Scan(ctx, &generation); err != nil {
+		if err := artistSearchWriteReturning(tx, artistSearchGenerationMutation,
+			`UPDATE incoming_matching_generation SET high_water=high_water+1,current_run_id=?,updated_at=now() WHERE group_id=?`,
+			"high_water", "high_water", admission.Parent.ID, admission.GroupID).Scan(ctx, &generation); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation,authority_revision,target_capture,target_capture_digest,reconciliation_generation) VALUES (?,?,?,?,?,?::jsonb,?,NULLIF(?,0))`, admission.Parent.ID, admission.GroupID, group.Revision, generation, authorityRevision, string(captureBytes), captureDigest[:], admission.RequestGeneration).Exec(ctx); err != nil {
@@ -366,7 +368,10 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase) VALUES (?,2,?::jsonb,?,'admitted')`, admission.Parent.ID, string(intentBytes), intentDigest[:]).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance) VALUES (?,0,'admitted','{}'::jsonb,'{"state":"admitted","canonical_mode":"canonical_artist_v1"}'::jsonb,'[]'::jsonb)`, admission.Parent.ID).Exec(ctx); err != nil {
+		if err := createArtistSearchRevision(ctx, tx, admission.Parent.ID); err != nil {
+			return err
+		}
+		if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance) VALUES (?,0,'admitted','{}'::jsonb,'{"state":"admitted","canonical_mode":"canonical_artist_v1"}'::jsonb,'[]'::jsonb)`, admission.Parent.ID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO incoming_matching_automatic_admission(fingerprint,original_run_id,original_operation_id) VALUES (?,?,?)`, fingerprint[:], admission.Parent.ID, admission.Parent.ID).Exec(ctx); err != nil {

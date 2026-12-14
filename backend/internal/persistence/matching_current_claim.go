@@ -29,6 +29,23 @@ func writeCurrentMatchingRow(ctx context.Context, tx bun.Tx, target, query strin
 	return nil
 }
 
+func writeCurrentMatchingAuthorityRow(
+	ctx context.Context, tx bun.Tx, mutation artistSearchMutation, target, query string, args ...any,
+) error {
+	result, err := artistSearchWrite(tx, mutation, query, args...).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: %w", target, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count %s: %w", target, err)
+	}
+	if n != 1 {
+		return errMatchingClaimLost
+	}
+	return nil
+}
+
 // Keep the incoming registration distinct from a parked delivery it replaces.
 type currentClaimObservation struct {
 	runID                                         uuid.UUID
@@ -99,12 +116,13 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 		AND args=jsonb_build_object('operation_id',?::text)`, claim.ExecutionEpoch, o.jobID, o.kind, MatchingLocalQueue, o.riverAttempt, o.attemptedAt, o.runID); err != nil {
 		return MatchingDeliveryClaim{}, err
 	}
-	if err := write("operation", `UPDATE operation SET state='running',started_at=COALESCE(started_at,?),updated_at=?,river_job_id=?
-		WHERE id=? AND kind='matching_evaluation_v1' AND attempt=? AND river_job_id=? AND state=? AND stage=?`,
+	if err := write("operation", operationWriteSQL(`UPDATE operation SET state='running',started_at=COALESCE(started_at,?),updated_at=?,river_job_id=?
+		WHERE id=? AND kind='matching_evaluation_v1' AND attempt=? AND river_job_id=? AND state=? AND stage=?`),
 		now, now, o.jobID, o.runID, o.attempt, o.current, o.state, o.stage); err != nil {
 		return MatchingDeliveryClaim{}, err
 	}
-	if err := write("run", `UPDATE matching_run SET state='running',execution_epoch=?,current_river_job_id=?,
+	if err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunMutation, "claim matching run",
+		`UPDATE matching_run SET state='running',execution_epoch=?,current_river_job_id=?,
 		active_river_job_id=?,active_river_attempt=?,active_execution_epoch=?,updated_at=?
 		WHERE id=? AND operation_id=id AND execution_epoch=? AND current_river_job_id=? AND state=? AND quiesced_at IS NULL
 		AND active_river_job_id IS NOT DISTINCT FROM ? AND active_river_attempt IS NOT DISTINCT FROM ?
@@ -114,7 +132,8 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 	}
 	// Cursor writers also own the run. Check in a new statement after the
 	// run CAS so an advance committed while that write waited is visible.
-	if err := write("registration", `UPDATE matching_delivery SET claimed_execution_epoch=?,claimed_attempted_at=?
+	if err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "claim matching registration",
+		`UPDATE matching_delivery SET claimed_execution_epoch=?,claimed_attempted_at=?
 		WHERE id=? AND run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL
 		AND claimed_execution_epoch IS NOT DISTINCT FROM ? AND claimed_attempted_at IS NOT DISTINCT FROM ?
 		AND EXISTS (SELECT 1 FROM matching_acquisition WHERE run_id=? AND current_phase=? AND revision=?)`,
@@ -122,7 +141,8 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 		return MatchingDeliveryClaim{}, err
 	}
 	if o.parked != nil {
-		if err := write("parked delivery", `UPDATE matching_delivery SET consumed_at=?
+		if err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "claim matching parked delivery",
+			`UPDATE matching_delivery SET consumed_at=?
 			WHERE id=? AND run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL
 			AND claimed_execution_epoch IS NOT DISTINCT FROM ? AND claimed_attempted_at IS NOT DISTINCT FROM ?`,
 			now, *o.parked, o.runID, o.current, o.attempt, o.parkedClaim, o.parkedStart); err != nil {

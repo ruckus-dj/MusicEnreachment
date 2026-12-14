@@ -109,8 +109,7 @@ func TestProviderFetchWorkerDirectTTLPostgreSQL(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.ExecContext(ctx, `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-					SELECT provider_id,id,?,'manual' FROM provider_release WHERE provider_key=? AND provider_id=?`, localID, id, *initial.ProviderID); err != nil {
+				if _, err := db.ExecContext(ctx, testpostgres.BindingSQL("release", `SELECT provider_id,id,?,'manual',NULL FROM provider_release WHERE provider_key=? AND provider_id=?`), localID, id, *initial.ProviderID); err != nil {
 					t.Fatal(err)
 				}
 				var beforeOps, beforeJobs, afterOps, afterJobs int

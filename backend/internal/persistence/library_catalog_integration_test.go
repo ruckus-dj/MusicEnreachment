@@ -68,7 +68,13 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 				if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?,?)`, fixture.track, fixture.title+" track").Exec(ctx); err != nil {
 					return err
 				}
-				if _, err := tx.NewRaw(`INSERT INTO release_track(id,release_id,track_id,position,medium,displayed_number) VALUES (?,?,?,0,0,'1')`, fixture.position, fixture.id, fixture.track).Exec(ctx); err != nil {
+				if _, err := tx.NewRaw(`WITH fixture_position AS (
+					INSERT INTO release_track(id,release_id,track_id,position,medium,displayed_number) VALUES (?,?,?,0,0,'1') RETURNING release_id, medium
+				), fixture_medium AS (
+					INSERT INTO release_medium(release_id,medium)
+					SELECT DISTINCT release_id, medium FROM fixture_position
+					ON CONFLICT (release_id,medium) DO NOTHING
+				) SELECT 1 FROM fixture_position`, fixture.position, fixture.id, fixture.track).Exec(ctx); err != nil {
 					return err
 				}
 			}
@@ -245,13 +251,13 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 		t.Fatalf("accept other-source projection: %v", err)
 	}
 	for i, release := range providerReleases[:2] {
-		if _, err := db.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, provider.ID, release.ID, fixtures[i].id).Exec(ctx); err != nil {
+		if _, err := db.NewRaw(testpostgres.ManualBindingSQL("release", 1), provider.ID, release.ID, fixtures[i].id).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Only the non-representative edition of the third group is bound; the group
 	// must still be treated as known for album rows and artist missing counts.
-	if _, err := db.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, provider.ID, providerReleases[5].ID, fixtures[2].id).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(testpostgres.ManualBindingSQL("release", 1), provider.ID, providerReleases[5].ID, fixtures[2].id).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var persistedArtistID uuid.UUID
@@ -261,7 +267,7 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	if persistedArtistID != providerArtistID {
 		t.Fatalf("provider artist ID = %s, want %s", persistedArtistID, providerArtistID)
 	}
-	if _, err := db.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, provider.ID, providerArtistID, artistID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(testpostgres.ManualBindingSQL("artist", 1), provider.ID, providerArtistID, artistID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	referencePage, err := repository.ReadLibraryArtistReferences(ctx, LibraryArtistReferenceRequest{Limit: 1, Offset: 0})

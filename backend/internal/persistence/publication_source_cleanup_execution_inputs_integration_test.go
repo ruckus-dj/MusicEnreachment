@@ -182,7 +182,13 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'foreign publication')`, trackID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, positionID, releaseID, trackID); err != nil {
+		if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, positionID, releaseID, trackID); err != nil {
 			return err
 		}
 		jobArgs, err := json.Marshal(struct {
@@ -301,9 +307,15 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		t.Fatal("claimed cleanup delivery validated under a Local recheck source veto")
 	}
 	borrowerPositionID, borrowerGeneration := uuid.New(), uuid.New()
-	if _, err := f.db.NewRaw(`INSERT INTO release_track(id,release_id,track_id,position)
+	if _, err := f.db.NewRaw(`WITH fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,position)
 		SELECT ?,release_id,track_id,(SELECT COALESCE(max(position),-1)+1 FROM release_track WHERE release_id=rt.release_id)
-		FROM release_track rt WHERE rt.id=?`, borrowerPositionID, request.PositionID).Exec(ctx); err != nil {
+		FROM release_track rt WHERE rt.id=? RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`, borrowerPositionID, request.PositionID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)

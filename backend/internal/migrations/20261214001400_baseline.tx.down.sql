@@ -35,7 +35,7 @@ DECLARE
         'matching_fallback_request_registration', 'matching_fallback_search_receipt', 'matching_fallback_stage_fact',
         'matching_local_recheck', 'matching_local_recheck_handoff', 'matching_local_recheck_publication',
         'matching_local_recheck_source', 'matching_provider_dependency', 'matching_run',
-        'matching_run_retirement_authorization', 'matching_run_target', 'media_fingerprint_result',
+        'matching_run_target', 'media_fingerprint_result',
         'media_metadata_result', 'media_probe_cache', 'media_variant',
         'musicbrainz_accepted_alias', 'musicbrainz_binding_eligibility', 'musicbrainz_evidence_revision',
         'musicbrainz_graph_revision', 'musicbrainz_lookup_issue', 'musicbrainz_manual_entity_receipt',
@@ -66,13 +66,13 @@ DECLARE
         'scan_pipeline_run', 'source_analysis_artifact', 'source_analysis_artifact_cleanup_item',
         'source_analysis_step', 'source_analysis_work', 'source_analysis_work_artifact_binding',
         'source_analysis_work_execution', 'source_cleanup_completion', 'source_cleanup_explicit_retry',
-        'source_cleanup_explicit_retry_item', 'source_cleanup_explicit_retry_resolution', 'source_cleanup_frontier_transfer_proof',
+        'source_cleanup_explicit_retry_item', 'source_cleanup_explicit_retry_resolution',
         'source_cleanup_item', 'source_cleanup_owner', 'source_cleanup_recovery_item',
         'source_cleanup_recovery_state', 'source_cleanup_root_abandonment', 'source_location',
         'source_root', 'source_scan_candidate', 'source_work_variant_identity',
         'tool_installation', 'tools_execution_claim', 'track_artist',
         'track_edition_revision', 'track_publication', 'track_publication_attempt',
-        'track_source'
+        'track_source', 'track_source_visibility'
     ];
     relation_name text;
     populated boolean;
@@ -196,151 +196,3 @@ $baseline_rollback$;
 DROP SEQUENCE public.catalog_edge_revision_seq RESTRICT;
 DROP SEQUENCE public.incoming_match_calculation_start_seq RESTRICT;
 DROP SEQUENCE public.provider_fetch_order_seq RESTRICT;
-
-DROP FUNCTION public.advance_catalog_edge_revision(text, uuid, bigint);
-DROP FUNCTION public.advance_catalog_edge_revisions();
-DROP FUNCTION public.advance_manual_track_revision();
-DROP FUNCTION public.advance_musicbrainz_evidence_revision(uuid, text, text, bigint);
-DROP FUNCTION public.advance_musicbrainz_evidence_revisions();
-DROP FUNCTION public.advance_musicbrainz_graph_revision(uuid, text, text, bigint);
-DROP FUNCTION public.advance_musicbrainz_graph_revisions();
-DROP FUNCTION public.advance_provider_layout_revisions();
-DROP FUNCTION public.advance_publication_owner_revision();
-DROP FUNCTION public.advance_release_track_edition_revisions();
-DROP FUNCTION public.advance_track_edition_revision(uuid, bigint);
-DROP FUNCTION public.assert_local_recording_has_release_track(uuid);
-DROP FUNCTION public.assert_local_release_has_artist(uuid);
-DROP FUNCTION public.assert_source_cleanup_root_abandonment_retired(uuid);
-DROP FUNCTION public.capture_source_cleanup_root_abandonment();
-DROP FUNCTION public.check_local_recording_release_track_parent();
-DROP FUNCTION public.check_local_release_artist_parent();
-DROP FUNCTION public.check_manual_matching_receipt_retirement();
-DROP FUNCTION public.check_publication_operation_owner(uuid);
-DROP FUNCTION public.check_publication_operation_owner_trigger();
-DROP FUNCTION public.check_release_artist_old_parent();
-DROP FUNCTION public.check_release_track_old_parent();
-DROP FUNCTION public.check_source_analysis_operation_holds();
-DROP FUNCTION public.check_source_analysis_step_membership();
-DROP FUNCTION public.check_source_cleanup_explicit_retry_owner_trigger();
-DROP FUNCTION public.check_source_cleanup_recovery_coverage();
-DROP FUNCTION public.check_source_cleanup_root_abandonment_retired();
-DROP FUNCTION public.compute_source_cleanup_frontier_transfer_proof(uuid, uuid);
-DROP FUNCTION public.derive_musicbrainz_binding_identity();
-DROP FUNCTION public.ensure_release_medium_for_track();
-DROP FUNCTION public.finish_source_cleanup_frontier_transfer_proof();
-DROP FUNCTION public.guard_library_deletion_operation_update();
-DROP FUNCTION public.guard_manual_matching_receipt_retirement();
-DROP FUNCTION public.guard_matching_artist_response();
-DROP FUNCTION public.guard_matching_local_recheck_incumbent();
-DROP FUNCTION public.guard_matching_local_recheck_publication();
-DROP FUNCTION public.invalidate_artist_search();
-DROP FUNCTION public.invalidate_musicbrainz_source_evidence();
-DROP FUNCTION public.is_musicbrainz_evidence_provider(uuid);
-DROP FUNCTION public.maintain_catalog_edge_revision_owner();
-DROP FUNCTION public.maintain_musicbrainz_alias_eligibility();
-DROP FUNCTION public.matching_run_retirement_is_authorized(uuid);
-DROP FUNCTION public.musicbrainz_graph_registry_key(uuid, text, uuid);
-DROP FUNCTION public.notify_app_setting_data_change();
-DROP FUNCTION public.notify_data_change(text, uuid);
-DROP FUNCTION public.notify_incoming_group(uuid);
-DROP FUNCTION public.notify_incoming_group_data_change();
-DROP FUNCTION public.notify_incoming_group_detail(uuid);
-DROP FUNCTION public.notify_incoming_group_matching_authority_data_change();
-DROP FUNCTION public.notify_incoming_group_member_data_change();
-DROP FUNCTION public.notify_incoming_grouping_state_data_change();
-DROP FUNCTION public.notify_incoming_match_evaluation_data_change();
-DROP FUNCTION public.notify_incoming_match_evaluation_location_data_change();
-DROP FUNCTION public.notify_incoming_match_evaluation_member_data_change();
-DROP FUNCTION public.notify_incoming_media_variant(uuid);
-DROP FUNCTION public.notify_incoming_media_variant_detail(uuid);
-DROP FUNCTION public.notify_incoming_metadata_result(uuid);
-DROP FUNCTION public.notify_incoming_work(uuid);
-DROP FUNCTION public.notify_library_artist_mbid(uuid);
-DROP FUNCTION public.notify_library_artist_photo_data_change();
-DROP FUNCTION public.notify_library_media_variant(uuid);
-DROP FUNCTION public.notify_library_provider_artist(uuid, uuid);
-DROP FUNCTION public.notify_library_provider_recording(uuid, uuid);
-DROP FUNCTION public.notify_library_provider_release(uuid, uuid);
-DROP FUNCTION public.notify_library_provider_release_credits(jsonb);
-DROP FUNCTION public.notify_library_provider_source_entity(uuid, text, text);
-DROP FUNCTION public.notify_library_recording(uuid);
-DROP FUNCTION public.notify_library_release(uuid);
-DROP FUNCTION public.notify_library_source_root(uuid);
-DROP FUNCTION public.notify_library_track(uuid);
-DROP FUNCTION public.notify_local_artist_data_change();
-DROP FUNCTION public.notify_local_recording_data_change();
-DROP FUNCTION public.notify_local_release_data_change();
-DROP FUNCTION public.notify_local_track_data_change();
-DROP FUNCTION public.notify_media_metadata_result_data_change();
-DROP FUNCTION public.notify_operation_change();
-DROP FUNCTION public.notify_pending_publication_update_after_attempt_delete();
-DROP FUNCTION public.notify_provider_artist_discography_data_change();
-DROP FUNCTION public.notify_provider_local_artist_data_change();
-DROP FUNCTION public.notify_provider_local_recording_data_change();
-DROP FUNCTION public.notify_provider_local_release_data_change();
-DROP FUNCTION public.notify_provider_source_entity_data_change();
-DROP FUNCTION public.notify_provider_source_release_artist_credit_data_change();
-DROP FUNCTION public.notify_provider_source_release_track_data_change();
-DROP FUNCTION public.notify_publication_cleanup_hold_change();
-DROP FUNCTION public.notify_publication_cleanup_hold_registration();
-DROP FUNCTION public.notify_publication_namespace_state_data_change();
-DROP FUNCTION public.notify_recording_artist_data_change();
-DROP FUNCTION public.notify_release_artist_data_change();
-DROP FUNCTION public.notify_release_medium_data_change();
-DROP FUNCTION public.notify_release_publication_cover_data_change();
-DROP FUNCTION public.notify_release_track_data_change();
-DROP FUNCTION public.notify_source_location_data_change();
-DROP FUNCTION public.notify_source_root_data_change();
-DROP FUNCTION public.notify_source_work_variant_identity_data_change();
-DROP FUNCTION public.notify_track_artist_data_change();
-DROP FUNCTION public.notify_track_publication_data_change();
-DROP FUNCTION public.notify_track_source_data_change();
-DROP FUNCTION public.prevent_release_artist_truncate_orphans();
-DROP FUNCTION public.prevent_release_track_truncate_orphans();
-DROP FUNCTION public.prevent_source_analysis_work_execution_mutation();
-DROP FUNCTION public.prevent_source_work_variant_identity_rekey();
-DROP FUNCTION public.protect_matching_run_quiescence_timestamp();
-DROP FUNCTION public.protect_ordinary_publication_install_attempt();
-DROP FUNCTION public.protect_ordinary_publication_install_current();
-DROP FUNCTION public.protect_ordinary_publication_install_member();
-DROP FUNCTION public.protect_ordinary_publication_install_receipt();
-DROP FUNCTION public.protect_prepared_publication_install_attempt();
-DROP FUNCTION public.protect_prepared_publication_install_current();
-DROP FUNCTION public.protect_prepared_publication_install_receipt();
-DROP FUNCTION public.protect_source_cleanup_explicit_retry_binding();
-DROP FUNCTION public.protect_source_cleanup_explicit_retry_item();
-DROP FUNCTION public.protect_source_cleanup_recovery_item();
-DROP FUNCTION public.protect_source_cleanup_recovery_state();
-DROP FUNCTION public.protect_source_cleanup_retry_frontier();
-DROP FUNCTION public.protect_source_cleanup_retry_resolution();
-DROP FUNCTION public.provision_musicbrainz_binding_identity(uuid, text, text);
-DROP FUNCTION public.provision_musicbrainz_registry_identity();
-DROP FUNCTION public.provision_track_edition_revision();
-DROP FUNCTION public.reject_local_matching_receipt_mutation();
-DROP FUNCTION public.reject_manual_matching_receipt_mutation();
-DROP FUNCTION public.reject_manual_picker_search_result_mutation();
-DROP FUNCTION public.reject_matching_acquisition_phase_mutation();
-DROP FUNCTION public.reject_matching_apply_receipt_mutation();
-DROP FUNCTION public.reject_matching_fallback_request_registration_mutation();
-DROP FUNCTION public.reject_matching_fallback_search_receipt_mutation();
-DROP FUNCTION public.reject_matching_run_retirement_authorization_mutation();
-DROP FUNCTION public.reject_musicbrainz_alias_issue_target_change();
-DROP FUNCTION public.reject_publication_attempt_cover_input_mutation();
-DROP FUNCTION public.reject_publication_cover_derivative_mutation();
-DROP FUNCTION public.reject_publication_root_abandonment_mutation();
-DROP FUNCTION public.reject_source_cleanup_root_abandonment_mutation();
-DROP FUNCTION public.source_analysis_immutable_result();
-DROP FUNCTION public.source_analysis_work_attachment_guard();
-DROP FUNCTION public.source_analysis_work_execution_requires_live_identity();
-DROP FUNCTION public.source_analysis_work_hold_requires_current_attachment();
-DROP FUNCTION public.source_cleanup_frontier_transfer_proof(uuid, uuid);
-DROP FUNCTION public.source_fingerprint_result_identity_immutable();
-DROP FUNCTION public.source_work_variant_identity_requires_live_identity();
-DROP FUNCTION public.sync_publication_install_endpoints();
-DROP FUNCTION public.valid_artist_discography_release_mbids(jsonb);
-DROP FUNCTION public.valid_library_deletion_residual(jsonb, text);
-DROP FUNCTION public.valid_library_deletion_uuid_array(jsonb);
-DROP FUNCTION public.valid_source_cleanup_explicit_retry_binding(jsonb, uuid, integer, bigint, uuid, uuid, uuid, uuid);
-DROP FUNCTION public.validate_matching_run_retirement_authorization();
-DROP FUNCTION public.validate_media_probe_cache_association();
-DROP FUNCTION public.validate_source_cleanup_frontier_transfer_proof();

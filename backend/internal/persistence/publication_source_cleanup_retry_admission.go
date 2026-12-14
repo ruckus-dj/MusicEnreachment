@@ -72,6 +72,34 @@ type publicationSourceCleanupRetryItemBinding struct {
 	WorkID              uuid.UUID       `json:"work_id"`
 }
 
+func (binding publicationSourceCleanupRetryBinding) valid() bool {
+	if binding.Version != 1 || binding.OriginalOperationID == uuid.Nil || binding.OriginalApplicationAttempt <= 0 ||
+		binding.OriginalRiverJobID <= 0 || binding.OriginalRiverAttempt <= 0 ||
+		binding.OriginalRiverKind != (publicationSourceCleanupJobArgs{}).Kind() ||
+		binding.OriginalClaimUUID == uuid.Nil || binding.OriginalBootUUID == uuid.Nil ||
+		binding.OriginalDeliveryToken == "" || binding.OriginalClaimState != "recovery_required" ||
+		binding.Epoch == uuid.Nil || binding.PositionID == uuid.Nil || binding.PublicationGeneration == uuid.Nil || len(binding.Items) == 0 {
+		return false
+	}
+	for _, item := range binding.Items {
+		var snapshot map[string]json.RawMessage
+		if item.ItemID == uuid.Nil || item.BorrowerRevision == uuid.Nil || item.OwnerUUID == uuid.Nil ||
+			item.SourceRootID == uuid.Nil || item.SourceLocationID == uuid.Nil || item.WorkID == uuid.Nil ||
+			(item.State != "claimed" && item.State != "recovery_required") ||
+			json.Unmarshal(item.SourceSnapshot, &snapshot) != nil || len(snapshot) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (binding publicationSourceCleanupRetryBinding) matchesGrant(grant SourceCleanupExplicitRetry) bool {
+	return binding.OriginalOperationID == grant.OriginalOperationID &&
+		binding.OriginalApplicationAttempt == grant.OriginalApplicationAttempt &&
+		binding.OriginalRiverJobID == grant.OriginalRiverJobID && binding.OriginalClaimUUID == grant.OriginalClaimUUID &&
+		binding.PositionID == grant.PositionID && binding.Epoch == grant.Epoch && binding.PublicationGeneration == grant.PublicationGeneration
+}
+
 // AdmitPublicationSourceCleanupExplicitRetry grants a new, separately fenced
 // operation only after the original delivery's owner has persisted its exact
 // recovery_required transition. River state/attempt is not used as an owner-
@@ -157,7 +185,7 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanupExplicitR
 			return fmt.Errorf("admit explicit publication source cleanup retry: encode operation snapshot: %w", err)
 		}
 		recoveryOperation := &Operation{ID: recoveryOperationID, Kind: "retry_publication_sources_v1", State: "queued", Stage: "queued", Attempt: 1, InputSnapshot: snapshot}
-		if err := repository.createOperationAndEnqueueTx(ctx, tx, recoveryOperation, client, publicationSourceCleanupRetryJobArgs{OperationID: recoveryOperationID}, nil); err != nil {
+		if err := repository.enqueueOwnedCleanupOperationTx(ctx, tx, recoveryOperation, client, publicationSourceCleanupRetryJobArgs{OperationID: recoveryOperationID}); err != nil {
 			return fmt.Errorf("admit explicit publication source cleanup retry: enqueue recovery operation: %w", err)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO source_cleanup_explicit_retry
@@ -171,6 +199,9 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanupExplicitR
 				return fmt.Errorf("admit explicit publication source cleanup retry: bind retained item: %w", err)
 			}
 		}
+		if err := requirePublicationSourceCleanupRetryOwnership(ctx, tx, recoveryOperationID, originalOperationID); err != nil {
+			return err
+		}
 		result.OperationID = recoveryOperationID
 		return nil
 	})
@@ -178,6 +209,56 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanupExplicitR
 		return PublicationSourceCleanupExplicitRetryResult{}, err
 	}
 	return result, nil
+}
+
+// Check the complete graph in the same transaction that publishes a retry.
+// The original cleanup's admission gates serialize this check with legitimate
+// writers; foreign keys and conditional mutations still fence row identity.
+func requirePublicationSourceCleanupRetryOwnership(ctx context.Context, tx bun.IDB, retryID, originalID uuid.UUID) error {
+	exact, err := publicationSourceCleanupRetryOwnershipMatches(ctx, tx, retryID, originalID)
+	if err != nil {
+		return err
+	}
+	if !exact {
+		return fmt.Errorf("active source cleanup retry requires an exact grant and frontier")
+	}
+	return nil
+}
+
+func publicationSourceCleanupRetryOwnershipMatches(ctx context.Context, tx bun.IDB, retryID, originalID uuid.UUID) (bool, error) {
+	var exact bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM source_cleanup_explicit_retry g
+		JOIN operation o ON o.id=g.recovery_operation_id
+		LEFT JOIN source_cleanup_recovery_state s ON s.original_operation_id=g.original_operation_id
+		WHERE g.recovery_operation_id=? AND g.original_operation_id=?
+		  AND o.kind='retry_publication_sources_v1' AND o.state IN ('queued','running')
+		  AND o.input_snapshot->>'position_id'=g.position_id::text AND o.input_snapshot->>'output_epoch'=g.epoch::text
+		  AND o.input_snapshot->>'original_operation_id'=g.original_operation_id::text
+		  AND o.input_snapshot->>'original_claim_uuid'=g.original_claim_uuid::text
+		  AND EXISTS (SELECT 1 FROM source_cleanup_item item WHERE item.operation_id=g.original_operation_id)
+		  AND (SELECT count(*) FROM source_cleanup_explicit_retry_item ref WHERE ref.retry_id=g.id)
+			=(SELECT count(*) FROM source_cleanup_item item WHERE item.operation_id=g.original_operation_id)
+		  AND NOT EXISTS (SELECT 1 FROM source_cleanup_item item WHERE item.operation_id=g.original_operation_id AND NOT EXISTS (
+			SELECT 1 FROM source_cleanup_owner own JOIN source_cleanup_explicit_retry_item ref
+			  ON ref.retry_id=g.id AND ref.original_operation_id=own.operation_id AND ref.item_id=own.item_id AND ref.owner_uuid=own.owner_uuid
+			WHERE own.item_id=item.id AND own.operation_id=item.operation_id))
+		  AND (g.frontier_revision IS NULL AND s.original_operation_id IS NULL
+			OR g.frontier_revision=s.revision AND s.returned_recovery_operation_id<>o.id
+			  AND s.proof->'original_binding'=g.binding
+			  AND s.proof @> jsonb_build_object('version',1,
+				'returned_recovery_operation_id',s.returned_recovery_operation_id,
+				'returned_application_attempt',s.returned_application_attempt,'returned_river_job_id',s.returned_river_job_id,
+				'returned_river_attempt',s.returned_river_attempt,'returned_claim_uuid',s.returned_claim_uuid,
+				'returned_boot_uuid',s.returned_boot_uuid,'returned_delivery_token',s.returned_delivery_token)
+			  AND s.proof->'folded_items'=(SELECT jsonb_agg(to_jsonb(i) ORDER BY i.item_id) FROM source_cleanup_recovery_item i
+				WHERE i.original_operation_id=g.original_operation_id)
+			  AND (SELECT count(*) FROM source_cleanup_recovery_item i WHERE i.original_operation_id=g.original_operation_id)
+				=(SELECT count(*) FROM source_cleanup_item i WHERE i.operation_id=g.original_operation_id)))`,
+		retryID, originalID).Scan(ctx, &exact); err != nil {
+		return false, fmt.Errorf("check source cleanup retry ownership: %w", err)
+	}
+	return exact, nil
 }
 
 func readPublicationSourceCleanupRetryBinding(ctx context.Context, tx bun.IDB, guard PublicationSourceCleanupDeliveryGuard, claim PublicationExecutionClaim, summary publicationSourceCleanupOperationSnapshot) (publicationSourceCleanupRetryBinding, error) {
@@ -225,6 +306,9 @@ func readPublicationSourceCleanupRetryBinding(ctx context.Context, tx bun.IDB, g
 			MutationStartedAt: started, MutationCompletedAt: completed, OwnerUUID: owner.OwnerUUID,
 			SourceRootID: owner.SourceRootID, SourceLocationID: owner.SourceLocationID, WorkID: owner.WorkID,
 		}
+	}
+	if !binding.valid() {
+		return binding, fmt.Errorf("retained source cleanup retry binding is invalid")
 	}
 	return binding, nil
 }

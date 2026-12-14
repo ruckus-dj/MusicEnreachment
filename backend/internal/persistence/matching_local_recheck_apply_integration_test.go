@@ -40,7 +40,13 @@ func TestMatchingLocalRecheckPreflightObservesPositionsWithoutCurrentPostgreSQL(
 		INSERT INTO release_artist(release_id,position,artist_id,name)
 		SELECT releases.id,0,artist.id,artist.name FROM releases CROSS JOIN artist`, incumbentRelease, destinationRelease, uuid.New())
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'Track')`, track)
-	exec(`INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,0),(?,?,?,1,0)`,
+	exec(`WITH fixture_position AS (
+		INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,0),(?,?,?,1,0) RETURNING release_id, medium
+	), fixture_medium AS (
+		INSERT INTO release_medium(release_id,medium)
+		SELECT DISTINCT release_id, medium FROM fixture_position
+		ON CONFLICT (release_id,medium) DO NOTHING
+	) SELECT 1 FROM fixture_position`,
 		incumbent, incumbentRelease, track, destinationZero, destinationRelease, track, destinationAbsent, destinationRelease, track)
 	exec(`INSERT INTO publication_reconciliation_request(output_epoch,position_id,requested_generation,reconciled_generation)
 		VALUES (?,?,7,7),(?,?,0,0)`, epoch, incumbent, epoch, destinationZero)
@@ -73,7 +79,7 @@ func TestMatchingLocalRecheckPreflightObservesPositionsWithoutCurrentPostgreSQL(
 		}
 	}
 	assertPreflight(uuid.Nil, nil, map[uuid.UUID]int64{incumbent: 7})
-	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`,
+	exec(testpostgres.ManualBindingSQL("release", 1),
 		provider, providerRelease, destinationRelease)
 	assertPreflight(destinationRelease, map[MatchingRecheckSlot]uuid.UUID{
 		{Medium: 0, Position: 0}: destinationZero,

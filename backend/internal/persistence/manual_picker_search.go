@@ -133,6 +133,7 @@ func (repository *ProviderCacheRepository) captureManualPickerSearchResult(ctx c
 		return err
 	}
 	digest := sha256.Sum256(apiPayload)
+	// A delivery may replay, but it never replaces the operation's saved result.
 	_, err = tx.NewRaw(`INSERT INTO manual_picker_search_result
 		(operation_id,group_id,search_kind,provider_source_id,configuration_identity,cache_key,payload,payload_sha256,cache_revision)
 		VALUES (?,?,?,?,?,?,?::jsonb,?,NULLIF(?,'')) ON CONFLICT (operation_id) DO NOTHING`,

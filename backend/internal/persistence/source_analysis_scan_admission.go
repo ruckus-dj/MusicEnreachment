@@ -207,7 +207,16 @@ func enqueueEnumeratedSourceAnalysisBatch(ctx context.Context, tx bun.Tx, rootID
 	if _, err := tx.NewInsert().Model(&operations).Exec(ctx); err != nil {
 		return fmt.Errorf("enqueue enumerated source analysis: insert operations: %w", err)
 	}
-	if err := insertEnumeratedSourceAnalysisHolds(ctx, tx, operations, works); err != nil {
+	holds := make([]sourceAnalysisWorkHold, 0, len(operations))
+	operationIDs := make([]uuid.UUID, 0, len(operations))
+	for i, operation := range operations {
+		holds = append(holds, sourceAnalysisWorkHold{operationID: operation.ID, workID: works[i].ID})
+		operationIDs = append(operationIDs, operation.ID)
+	}
+	if err := notifyInsertedOperations(ctx, tx, operationIDs); err != nil {
+		return err
+	}
+	if err := insertSourceAnalysisWorkHolds(ctx, tx, holds); err != nil {
 		return err
 	}
 	queued := make([]enumeratedQueuedSourceAnalysisStep, 0, len(operations)*2)
@@ -224,7 +233,10 @@ func enqueueEnumeratedSourceAnalysisBatch(ctx context.Context, tx bun.Tx, rootID
 			})
 		}
 	}
-	return queueEnumeratedSourceAnalysisSteps(ctx, tx, queued)
+	if err := queueEnumeratedSourceAnalysisSteps(ctx, tx, queued); err != nil {
+		return err
+	}
+	return validateSourceAnalysisOwnership(ctx, tx, operationIDs...)
 }
 
 // enumeratedSourceAnalysisJobIDs maps each inserted job back to its operation
@@ -248,25 +260,6 @@ func enumeratedSourceAnalysisJobIDs(results []*rivertype.JobInsertResult) (map[u
 	return jobByOperation, nil
 }
 
-func insertEnumeratedSourceAnalysisHolds(ctx context.Context, tx bun.Tx, operations []Operation, works []enumeratedSourceAnalysisWork) error {
-	if len(operations) != len(works) {
-		return fmt.Errorf("enqueue enumerated source analysis: operation and work selections differ")
-	}
-	if len(operations) == 0 {
-		return nil
-	}
-	values := make([]string, 0, len(operations))
-	args := make([]any, 0, len(operations)*2)
-	for i := range operations {
-		values = append(values, "(?::uuid,?::uuid)")
-		args = append(args, operations[i].ID, works[i].ID)
-	}
-	if _, err := tx.NewRaw(`INSERT INTO operation_source_work_hold(operation_id,work_id) VALUES `+strings.Join(values, ","), args...).Exec(ctx); err != nil {
-		return fmt.Errorf("enqueue enumerated source analysis: hold work: %w", err)
-	}
-	return nil
-}
-
 func queueEnumeratedSourceAnalysisSteps(ctx context.Context, tx bun.Tx, steps []enumeratedQueuedSourceAnalysisStep) error {
 	if len(steps) == 0 {
 		return nil
@@ -277,7 +270,7 @@ func queueEnumeratedSourceAnalysisSteps(ctx context.Context, tx bun.Tx, steps []
 		values = append(values, "(?::uuid,?::text,?::uuid,?::integer,?::bigint,?::jsonb)")
 		args = append(args, step.WorkID, string(step.Step), step.OperationID, step.Attempt, step.JobID, step.Input)
 	}
-	result, err := tx.NewRaw(`UPDATE source_analysis_step AS cutoff
+	result, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step AS cutoff
 		SET state='queued',input_snapshot=queued.input_snapshot,safe_error=NULL,skip_reason=NULL,
 			execution_operation_id=queued.operation_id,execution_operation_attempt=queued.attempt,
 			execution_job_id=queued.job_id,updated_at=now()

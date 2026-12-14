@@ -5,6 +5,7 @@ package persistence_test
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +38,7 @@ func TestM014SparseIdentitiesAndProvisionalTracks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	testpostgres.SeedCatalogRevisions(t, f.db)
 	apply := func(key string, payload json.RawMessage, graph persistence.ProviderGraph) error {
 		t.Helper()
 		if strings.HasPrefix(key, "release-search:") {
@@ -125,9 +127,9 @@ func TestM014SparseIdentitiesAndProvisionalTracks(t *testing.T) {
 	if err := apply("release-lookup:"+m014Release, conflictPayload, conflictGraph); err == nil {
 		t.Fatal("conflicting direct track identity accepted")
 	}
-	if _, err := f.db.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
+	if _, err := f.db.ExecContext(ctx, testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'recording',?,?,?,?,?,1)`, f.source.ProviderID, recordingB, recordingA, recordingA, f.source.ID, "m014"); err != nil {
+		VALUES (?,'recording',?,?,?,?,?,1)`), f.source.ProviderID, recordingB, recordingA, recordingA, f.source.ID, "m014"); err != nil {
 		t.Fatal(err)
 	}
 	if err := apply("release-lookup:"+m014Release, conflictPayload, conflictGraph); err != nil {
@@ -210,6 +212,7 @@ func TestM014FirstDirectReleaseClearsOnlyItsProvisionalEdges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	testpostgres.SeedCatalogRevisions(t, f.db)
 	apply := func(optional string) {
 		t.Helper()
 		payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Direct","media":[]%s}`, m014Release, optional))

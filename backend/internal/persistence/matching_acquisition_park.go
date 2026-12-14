@@ -372,25 +372,25 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 		}
 
 		now := time.Now().UTC()
-		result, err := tx.NewRaw(`UPDATE matching_acquisition SET current_phase=?, revision=? WHERE run_id=? AND revision=?`, phase.Phase, phase.Revision, operationID, expectedRevision).Exec(ctx)
+		result, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_acquisition SET current_phase=?, revision=? WHERE run_id=? AND revision=?`, phase.Phase, phase.Revision, operationID, expectedRevision).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("park matching acquisition: update phase cursor: %w", err)
 		}
 		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
 			return nil
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance)
+		if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance)
 			VALUES (?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)`, operationID, phase.Revision, phase.Phase, string(phase.Input), string(phase.Output), string(phase.ResponseProvenance)).Exec(ctx); err != nil {
 			return fmt.Errorf("park matching acquisition: append phase: %w", err)
 		}
-		consume, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`, now, operationID, riverJobID, attempt).Exec(ctx)
+		consume, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`, now, operationID, riverJobID, attempt).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("park matching acquisition: consume parent delivery: %w", err)
 		}
 		if affected, err := consume.RowsAffected(); err != nil || affected != 1 {
 			return fmt.Errorf("park matching acquisition: parent delivery is no longer registered")
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state='waiting_policy', active_river_job_id=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state='waiting_policy', active_river_job_id=NULL,
 			active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=? WHERE id=? AND execution_epoch=?`, now, operationID, claim.ExecutionEpoch).Exec(ctx); err != nil {
 			return fmt.Errorf("park matching acquisition: park matching run: %w", err)
 		}
@@ -399,7 +399,7 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 		// waiting_policy so the handoff and its review evidence remain current.
 		operation.State, operation.Stage, operation.SafeError = "succeeded", "manual_review", nil
 		operation.FinishedAt, operation.UpdatedAt = &now, now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("park matching acquisition: complete parent for manual review: %w", err)
 		}
 		changed = true

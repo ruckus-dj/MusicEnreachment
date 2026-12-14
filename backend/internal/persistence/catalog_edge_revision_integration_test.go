@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -33,17 +34,23 @@ func TestCatalogEdgeRevisionDoesNotHideInterveningBindingWrites(t *testing.T) {
 		return rows
 	}
 	rebind := func(tx bun.Tx, from, to string) error {
-		result, err := tx.ExecContext(ctx, `UPDATE provider_local_recording b SET provider_recording_id=target.id
-			FROM provider_recording old, provider_recording target
-			WHERE b.provider_id=? AND b.local_recording_id=?
-			  AND (old.provider_id,old.id)=(b.provider_id,b.provider_recording_id)
-			  AND target.provider_id=b.provider_id AND old.provider_key=? AND target.provider_key=?`,
-			source.ProviderID, owner, from, to)
+		var target uuid.UUID
+		if err := tx.NewRaw(`SELECT id FROM provider_recording WHERE provider_id=? AND provider_key=?`,
+			source.ProviderID, to).Scan(ctx, &target); err != nil {
+			return err
+		}
+		if err := bindingidentity.ProvisionEntity(ctx, tx, "recording", source.ProviderID, target); err != nil {
+			return err
+		}
+		n, err := writeCatalogBinding(ctx, tx, "recording", bindingidentity.MoveProvisionedSQL("recording", "",
+			`provider_id=? AND local_recording_id=? AND provider_recording_id IN (
+				SELECT id FROM provider_recording WHERE provider_id=? AND provider_key=?)`),
+			target, source.ProviderID, owner, source.ProviderID, from)
 		if err != nil {
 			return err
 		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			return fmt.Errorf("changed %d recording bindings: %v", n, err)
+		if n != 1 {
+			return fmt.Errorf("changed %d recording bindings", n)
 		}
 		return nil
 	}
@@ -93,7 +100,9 @@ func TestCatalogEdgeRevisionRechecksWaitingWrites(t *testing.T) {
 				track, position, owner, _ := seedBoundTrackRecordingMerge(t, ctx, db, source)
 				var query string
 				var args []any
+				var mutation catalogEdgeMutation
 				if scope == "provider_track" {
+					mutation = bindingEdgeMutation("track")
 					if err := db.NewRaw(`SELECT provider_track_id FROM provider_local_track
 					WHERE provider_id=? AND local_track_id=?`, source.ProviderID, track).Scan(ctx, &owner); err != nil {
 						t.Fatal(err)
@@ -101,10 +110,12 @@ func TestCatalogEdgeRevisionRechecksWaitingWrites(t *testing.T) {
 					query = `DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=? AND local_track_id=?`
 					args = []any{source.ProviderID, owner, track}
 				} else {
+					mutation = releasePositionMutation
 					other := uuid.New()
 					musicBrainzMergeTestExec(t, ctx, db)(`INSERT INTO local_track(id,title) VALUES (?,'other')`, other)
-					query = `INSERT INTO release_track(release_id,track_id,recording_id,position)
-					SELECT release_id,?,recording_id,position+1 FROM release_track WHERE id=?`
+					testpostgres.SeedCatalogRevisions(t, db)
+					query = `INSERT INTO release_track(release_id,track_id,recording_id,medium,position)
+						SELECT release_id,?,recording_id,medium,position+1 FROM release_track WHERE id=?`
 					args = []any{other, position}
 				}
 				var revision int64
@@ -127,14 +138,16 @@ func TestCatalogEdgeRevisionRechecksWaitingWrites(t *testing.T) {
 					t.Fatal(err)
 				}
 				write := func() error {
-					result, err := db.ExecContext(ctx, query, args...)
-					if err != nil {
-						return err
-					}
-					if n, err := result.RowsAffected(); err != nil || n != 1 {
-						return fmt.Errorf("changed %d rows: %v", n, err)
-					}
-					return nil
+					return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						changed, err := writeCatalogEdges(ctx, tx, mutation, query, args...)
+						if err != nil {
+							return err
+						}
+						if len(changed) != 1 {
+							return fmt.Errorf("changed %d rows", len(changed))
+						}
+						return nil
+					})
 				}
 				done := make(chan error, 1)
 				go func() { done <- write() }()
@@ -174,14 +187,15 @@ func TestMusicBrainzRecordingMergeNewPositionOnUnrelatedTrack(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'unmapped')`, track); err != nil {
 		t.Fatal(err)
 	}
+	testpostgres.SeedCatalogRevisions(t, db)
 	reason, err := repo.acceptMusicBrainzMerge(ctx, merge, func(ctx context.Context, tx bun.Tx, state musicBrainzMergeContext) (string, error) {
 		if reason, err := moveMusicBrainzRecordingBinding(ctx, tx, state); err != nil || reason != "" {
 			return reason, err
 		}
 		writer, stop := context.WithTimeout(ctx, 3*time.Second)
 		defer stop()
-		_, err := db.ExecContext(writer, `INSERT INTO release_track(id,release_id,track_id,recording_id,position)
-			SELECT ?,release_id,?,?,position+1 FROM release_track WHERE id=?`, added, track, owner, position)
+		err := writeReleasePositionForTest(writer, db, `INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position)
+			SELECT ?,release_id,?,?,medium,position+1 FROM release_track WHERE id=?`, added, track, owner, position)
 		return "", err
 	})
 	if reason != "" || !errors.Is(err, errMusicBrainzMergeStale) {
@@ -224,8 +238,9 @@ func TestMusicBrainzMergeFirstPositionInEmptyEdition(t *testing.T) {
 		SELECT id,0,?,'artist','' FROM created`, local, artist)
 	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'old'),(?,?,?,'target')`,
 		state.OldProviderEntityID, source.ProviderID, state.OldMBID, state.TargetProviderEntityID, source.ProviderID, state.TargetMBID)
-	exec(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
-		VALUES (?,?,?,'manual')`, source.ProviderID, state.OldProviderEntityID, local)
+	exec(testpostgres.ManualBindingSQL("release", 1), source.ProviderID, state.OldProviderEntityID, local)
+	exec(`INSERT INTO release_medium(release_id,medium) VALUES (?,0)`, local)
+	testpostgres.SeedCatalogRevisions(t, db)
 	attempt := func(first bool) error {
 		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			scope, err := observeMusicBrainzMergeCompatibilityScope(ctx, tx, state)
@@ -235,7 +250,7 @@ func TestMusicBrainzMergeFirstPositionInEmptyEdition(t *testing.T) {
 			if first {
 				writer, stop := context.WithTimeout(ctx, 3*time.Second)
 				defer stop()
-				if _, err := db.ExecContext(writer, `INSERT INTO release_track(release_id,track_id,position)
+				if err := writeReleasePositionForTest(writer, db, `INSERT INTO release_track(release_id,track_id,position)
 					VALUES (?,?,0)`, local, track); err != nil {
 					return err
 				}

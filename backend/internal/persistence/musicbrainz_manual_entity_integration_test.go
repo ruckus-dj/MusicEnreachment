@@ -67,7 +67,7 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 				targetProvider = graph.Artists[0].ID
 				exec(`INSERT INTO local_artist(id,name) VALUES (?,'local data'),(?,'other')`, local, other)
 				exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'old')`, oldProvider, provider.ID, old.String())
-				exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, provider.ID, oldProvider, local)
+				exec(testpostgres.ManualBindingSQL("artist", 1), provider.ID, oldProvider, local)
 			} else {
 				targetProvider = graph.Recordings[0].ID
 				tx, err := db.BeginTx(ctx, nil)
@@ -95,7 +95,13 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 				for i, recording := range []uuid.UUID{local, local, other} {
-					if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,?)`, uuid.New(), release, tracks[i], recording, i); err != nil {
+					if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+						INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,?) RETURNING release_id, medium
+					), fixture_medium AS (
+						INSERT INTO release_medium(release_id,medium)
+						SELECT DISTINCT release_id, medium FROM fixture_position
+						ON CONFLICT (release_id,medium) DO NOTHING
+					) SELECT 1 FROM fixture_position`, uuid.New(), release, tracks[i], recording, i); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -103,9 +109,10 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 				exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'old')`, oldProvider, provider.ID, old.String())
-				exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider.ID, oldProvider, local)
+				exec(testpostgres.ManualBindingSQL("recording", 1), provider.ID, oldProvider, local)
 			}
 			exec(`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,?,?,'not_found',now(),1,1)`, source.ID, source.ConfigurationIdentity, kind, old)
+			testpostgres.SeedCatalogRevisions(t, db)
 			repo := persistence.NewLibraryRepository(persistence.CheckMusicBrainzBindingSQL(t, db))
 			intent := persistence.LibraryMusicBrainzRematchIntent{Kind: kind, LocalID: local, OldMBID: old, TargetMBID: target, Source: persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity}, FreshAfter: time.Now().Add(-time.Hour)}
 			candidate, err := repo.ReadLibraryMusicBrainzRematchCandidate(ctx, intent)
@@ -128,9 +135,9 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 				t.Fatalf("incorrect digest accepted: %v", err)
 			}
 			if kind == "artist" {
-				exec(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, provider.ID, targetProvider, other)
+				exec(testpostgres.ManualBindingSQL("artist", 1), provider.ID, targetProvider, other)
 			} else {
-				exec(`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, provider.ID, targetProvider, other)
+				exec(testpostgres.ManualBindingSQL("recording", 1), provider.ID, targetProvider, other)
 			}
 			if _, err := repo.ReadLibraryMusicBrainzRematchCandidate(ctx, intent); !errors.Is(err, persistence.ErrLibraryReleaseRematchConflict) {
 				t.Fatalf("occupied target preview: %v", err)

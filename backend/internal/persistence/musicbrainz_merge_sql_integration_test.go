@@ -67,7 +67,8 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 			if strings.Contains(query, "update track_edition_revision ") {
 				writes++
 			}
-			if strings.Contains(query, "update catalog_edge_revision ") {
+			// Count the merge's final scope CAS, not the binding writer's own CAS.
+			if strings.Contains(query, "update catalog_edge_revision as r") {
 				edges++
 			}
 			if strings.Contains(query, "update musicbrainz_graph_revision ") {
@@ -90,7 +91,7 @@ func TestMusicBrainzMergeEditionSQLPostgreSQL(t *testing.T) {
 		}
 		writer, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		_, err = db.ExecContext(writer, `UPDATE release_track SET position=position+1 WHERE id=?`, position)
+		err = writeReleasePositionForTest(writer, db, `UPDATE release_track SET position=position+1 WHERE id=?`, position)
 		return "", err
 	})
 	if !errors.Is(err, errMusicBrainzMergeStale) || reason != "" {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -42,10 +43,15 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 				VALUES (?,0,?,'artist','')`, []any{releaseID, artist}},
 			{`INSERT INTO local_recording(id,title) VALUES (?,'old owner'),(?,'manual owner')`, []any{owner, other}},
 			{`INSERT INTO local_track(id,title) VALUES (?,'track'),(?,'unbound track')`, []any{trackID, ownerTrackID}},
-			{`INSERT INTO release_track(release_id,track_id,recording_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,1)`,
+			{`WITH fixture_position AS (
+				INSERT INTO release_track(release_id,track_id,recording_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,1) RETURNING release_id, medium
+			), fixture_medium AS (
+				INSERT INTO release_medium(release_id,medium)
+				SELECT DISTINCT release_id, medium FROM fixture_position
+				ON CONFLICT (release_id,medium) DO NOTHING
+			) SELECT 1 FROM fixture_position`,
 				[]any{releaseID, trackID, other, releaseID, ownerTrackID, owner}},
-			{`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
-				VALUES (?,?,?,'manual')`, []any{providerID, track, trackID}},
+			{testpostgres.ManualBindingSQL("track", 1), []any{providerID, track, trackID}},
 		} {
 			if _, err := tx.ExecContext(ctx, fixture.query, fixture.args...); err != nil {
 				return err
@@ -56,9 +62,9 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		t.Fatal(err)
 	}
 	input := seedMusicBrainzRecordingMerge(t, ctx, db, source, owner)
-	exec(`INSERT INTO musicbrainz_accepted_alias
+	exec(testpostgres.AliasSQL(`INSERT INTO musicbrainz_accepted_alias
 		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
-		VALUES (?,'recording',?,?,?,?,?,1)`, providerID, firstKey, input.OldMBID, input.OldMBID, source.ID, source.ConfigurationIdentity)
+		VALUES (?,'recording',?,?,?,?,?,1)`), providerID, firstKey, input.OldMBID, input.OldMBID, source.ID, source.ConfigurationIdentity)
 	var old, target uuid.UUID
 	if err := db.NewRaw(`SELECT old.id,target.id FROM provider_recording old JOIN provider_recording target USING (provider_id)
 		WHERE old.provider_id=? AND old.provider_key=? AND target.provider_key=?`,
@@ -89,6 +95,7 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 	// provider-wide registry track deliberately points at another recording.
 	unrelatedRecording := uuid.New()
 	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'unrelated')`, unrelatedRecording, providerID, uuid.New())
+	testpostgres.SeedCatalogRevisions(t, db)
 	exec(`UPDATE provider_release_track SET recording_id=? WHERE provider_id=? AND id=?`, unrelatedRecording, providerID, track)
 	exec(`INSERT INTO provider_source_release_track(provider_source_id,provider_id,track_id,release_id,recording_id,
 		medium,position,displayed_number,authority,fetch_order) VALUES (?,?,?,?,?,0,0,'1',3,1)`,
@@ -106,8 +113,15 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 	if err := observeGraph(ctx, holder); err != nil {
 		t.Fatal(err)
 	}
-	exec(`UPDATE musicbrainz_graph_revision SET revision=nextval('catalog_edge_revision_seq')
-		WHERE provider_id=? AND entity_kind='recording' AND provider_key=?`, providerID, firstKey.String())
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		proof := musicBrainzGraphCapture{providerID: providerID}
+		if err := proof.observe(ctx, tx, "recording", firstKey.String()); err != nil {
+			return err
+		}
+		return proof.advance(ctx, tx)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := merge.Graph.advance(ctx, holder); !errors.Is(err, errMusicBrainzMergeStale) {
 		t.Fatalf("flatten after predecessor change: %v, want stale", err)
 	}
@@ -126,7 +140,9 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		if err != nil || reason != "local_recording_conflict" {
 			t.Fatalf("merge with an incompatible source-only position: %q, %v", reason, err)
 		}
-		if err := publicationGuardWriteWithTimeout(ctx, db, `UPDATE provider_source_release_track
+		writer, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := writeCatalogEdgesForTest(writer, db, providerSourceTrackMutation, `UPDATE provider_source_release_track
 			SET present=false WHERE provider_source_id=? AND track_id=?`, secondary.ID, track); err != nil {
 			t.Fatalf("remove secondary projection during merge: %v", err)
 		}

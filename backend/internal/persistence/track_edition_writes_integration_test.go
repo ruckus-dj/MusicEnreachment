@@ -1,6 +1,6 @@
 //go:build integration
 
-package migrations_test
+package persistence
 
 import (
 	"context"
@@ -32,19 +32,26 @@ func TestTrackEditionRevisionConstraints(t *testing.T) {
 			t.Fatalf("%s: %v", query, err)
 		}
 	}
+	write := func(query string, args ...any) {
+		t.Helper()
+		if err := writeReleasePositionForTest(ctx, db, query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'first'),(?,'second')`, first, second)
 	insertTrackEditionReleases(t, db, release, edition)
 	exec(`INSERT INTO release_medium(release_id,medium) VALUES (?,0),(?,1),(?,1)`, release, release, edition)
-	exec(`WITH recording AS (INSERT INTO local_recording(id) VALUES (?) RETURNING id)
-		INSERT INTO release_track(id,release_id,track_id,position,recording_id)
-		SELECT ?,?,?,1,id FROM recording`, recording, position, release, first)
+	exec(`INSERT INTO local_recording(id) VALUES (?)`, recording)
+	exec(`INSERT INTO local_track(id,title) VALUES (?,'unrelated')`, unrelated)
+	testpostgres.SeedCatalogRevisions(t, db)
+	write(`INSERT INTO release_track(id,release_id,track_id,position,recording_id)
+		VALUES (?,?,?,1,?)`, position, release, first, recording)
 	assertTrackEditionRevision(t, db, first, 2)
 	assertTrackEditionRevision(t, db, second, 1)
-	exec(`WITH track AS (INSERT INTO local_track(id,title) VALUES (?,'unrelated') RETURNING id)
-		INSERT INTO release_track(release_id,track_id,position) SELECT ?,id,99 FROM track`, unrelated, release)
+	write(`INSERT INTO release_track(release_id,track_id,position) VALUES (?,?,99)`, release, unrelated)
 	assertTrackEditionRevision(t, db, unrelated, 2)
 
-	exec(`UPDATE release_track SET position=position, recording_id=recording_id, metadata='{"test":true}',
+	write(`UPDATE release_track SET position=position, recording_id=recording_id, metadata='{"test":true}',
 		metadata_revision=2, displayed_number='1a', duration_ms=10 WHERE id=?`, position)
 	exec(`UPDATE local_track SET metadata_revision=metadata_revision+1 WHERE id=?`, first)
 	variant := uuid.New()
@@ -54,19 +61,19 @@ func TestTrackEditionRevisionConstraints(t *testing.T) {
 	exec(`DELETE FROM track_source WHERE track_id=?`, first)
 	assertTrackEditionRevision(t, db, first, 2)
 
-	exec(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,2),(?,?,?,3)`,
+	write(`INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,2),(?,?,?,3)`,
 		otherPosition, release, first, uuid.New(), release, first)
 	assertTrackEditionRevision(t, db, first, 4)
-	exec(`UPDATE release_track SET recording_id=?, position=position+10 WHERE track_id=?`, recording, first)
+	write(`UPDATE release_track SET recording_id=?, position=position+10 WHERE track_id=?`, recording, first)
 	assertTrackEditionRevision(t, db, first, 7)
-	exec(`UPDATE release_track SET track_id=? WHERE id=?`, second, position)
+	write(`UPDATE release_track SET track_id=? WHERE id=?`, second, position)
 	assertTrackEditionRevision(t, db, first, 8)
 	assertTrackEditionRevision(t, db, second, 2)
-	exec(`UPDATE release_track SET medium=1 WHERE id=?`, position)
+	write(`UPDATE release_track SET medium=1 WHERE id=?`, position)
 	assertTrackEditionRevision(t, db, second, 3)
-	exec(`UPDATE release_track SET release_id=? WHERE id=?`, edition, position)
+	write(`UPDATE release_track SET release_id=? WHERE id=?`, edition, position)
 	assertTrackEditionRevision(t, db, second, 4)
-	exec(`UPDATE release_track SET id=? WHERE id=?`, uuid.New(), position)
+	write(`UPDATE release_track SET id=? WHERE id=?`, uuid.New(), position)
 	assertTrackEditionRevision(t, db, second, 5)
 	assertTrackEditionRevision(t, db, unrelated, 2)
 
@@ -78,10 +85,10 @@ func TestTrackEditionRevisionConstraints(t *testing.T) {
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT repeated_track`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM release_track WHERE track_id=?`, first); err != nil {
+	if _, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `DELETE FROM release_track WHERE track_id=?`, first); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,2)`, otherPosition, release, first); err != nil {
+	if _, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,2)`, otherPosition, release, first); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -93,15 +100,20 @@ func TestTrackEditionRevisionConstraints(t *testing.T) {
 	assertTrackEditionSQLState(t, err, "23514")
 	_, err = db.ExecContext(ctx, `DELETE FROM local_track WHERE id=?`, first)
 	assertTrackEditionSQLState(t, err, "23001")
-	exec(`WITH position AS (DELETE FROM release_track WHERE track_id=? RETURNING track_id)
-		DELETE FROM local_track WHERE id IN (SELECT track_id FROM position)`, unrelated)
+	write(`DELETE FROM release_track WHERE track_id=?`, unrelated)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		_, err := deleteLocalCatalogOwners(ctx, tx, "local_track", `DELETE FROM local_track WHERE id=?`, unrelated)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var exists bool
 	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM track_edition_revision WHERE track_id=?)`, unrelated).Scan(ctx, &exists); err != nil || exists {
 		t.Fatalf("deleted track kept its revision: %t, %v", exists, err)
 	}
 
 	exec(`DELETE FROM track_edition_revision WHERE track_id=?`, second)
-	_, err = db.ExecContext(ctx, `UPDATE release_track SET track_id=? WHERE id=?`, second, otherPosition)
+	err = writeReleasePositionForTest(ctx, db, `UPDATE release_track SET track_id=? WHERE id=?`, second, otherPosition)
 	assertTrackEditionSQLState(t, err, "40001")
 	assertTrackEditionRevision(t, db, first, 11)
 	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM release_track WHERE id=? AND track_id=?)`, otherPosition, first).Scan(ctx, &exists); err != nil || !exists {
@@ -136,11 +148,14 @@ func testTrackEditionWait(t *testing.T, contenderSQL string) {
 	}{
 		{`INSERT INTO local_track(id) VALUES (?)`, []any{track}},
 		{`INSERT INTO release_medium(release_id,medium) VALUES (?,0)`, []any{release}},
-		{`INSERT INTO release_track(release_id,track_id,position) VALUES (?,?,1)`, []any{release, track}},
 	} {
 		if _, err := db.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
 			t.Fatal(err)
 		}
+	}
+	testpostgres.SeedCatalogRevisions(t, db)
+	if err := writeReleasePositionForTest(ctx, db, `INSERT INTO release_track(release_id,track_id,position) VALUES (?,?,1)`, release, track); err != nil {
+		t.Fatal(err)
 	}
 	writer, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -152,15 +167,14 @@ func testTrackEditionWait(t *testing.T, contenderSQL string) {
 		t.Fatal(err)
 	}
 	// This takes both the release_track and revision row locks. Updating the
-	// same release_track waits before its trigger; inserting another position
-	// for that track waits inside the conditional revision update.
-	if _, err := writer.ExecContext(ctx, `UPDATE release_track SET position=2 WHERE track_id=?`, track); err != nil {
+	// same release_track waits before its revision write; inserting another
+	// position for that track waits inside the conditional revision update.
+	if _, err := writeCatalogEdges(ctx, writer, releasePositionMutation, `UPDATE release_track SET position=2 WHERE track_id=?`, track); err != nil {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, err := db.ExecContext(ctx, contenderSQL, track)
-		result <- err
+		result <- writeReleasePositionForTest(ctx, db, contenderSQL, track)
 	}()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -192,10 +206,14 @@ func testTrackEditionWait(t *testing.T, contenderSQL string) {
 		t.Fatal(ctx.Err())
 	}
 	assertTrackEditionRevision(t, db, track, 3)
-	if _, err := db.ExecContext(ctx, contenderSQL, track); err != nil {
+	if err := writeReleasePositionForTest(ctx, db, contenderSQL, track); err != nil {
 		t.Fatalf("fresh retry failed: %v", err)
 	}
 	assertTrackEditionRevision(t, db, track, 4)
+}
+
+func writeReleasePositionForTest(ctx context.Context, db *bun.DB, statement string, args ...any) error {
+	return writeCatalogEdgesForTest(ctx, db, releasePositionMutation, statement, args...)
 }
 
 func insertTrackEditionReleases(t *testing.T, db *bun.DB, releases ...uuid.UUID) {

@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"maps"
 	"slices"
@@ -141,7 +142,14 @@ type queueCapacityDriver struct {
 }
 
 func (d *queueCapacityDriver) GetExecutor() riverdriver.Executor {
-	return &queueCapacityExecutor{Executor: d.Driver.GetExecutor(), limits: d.limits}
+	return &queueCapacityExecutor{
+		Executor: &riverChangeExecutor{Executor: d.Driver.GetExecutor()},
+		limits:   d.limits,
+	}
+}
+
+func (d *queueCapacityDriver) UnwrapExecutor(tx *sql.Tx) riverdriver.ExecutorTx {
+	return wrapRiverChangeTx(d.Driver.UnwrapExecutor(tx))
 }
 
 type queueCapacityExecutor struct {

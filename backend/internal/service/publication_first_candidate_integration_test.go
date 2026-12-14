@@ -212,7 +212,13 @@ func (fixture *t11FirstPublication) addSecond(t *testing.T, title, template stri
 		if _, err := tx.ExecContext(ctx, `INSERT INTO local_recording(id,title) VALUES (?,?)`, recordingID, title); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,1)`, positionID, fixture.releaseID, trackID, recordingID); err != nil {
+		if _, err := tx.ExecContext(ctx, `WITH fixture_position AS (
+			INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,1) RETURNING release_id, medium
+		), fixture_medium AS (
+			INSERT INTO release_medium(release_id,medium)
+			SELECT DISTINCT release_id, medium FROM fixture_position
+			ON CONFLICT (release_id,medium) DO NOTHING
+		) SELECT 1 FROM fixture_position`, positionID, fixture.releaseID, trackID, recordingID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO track_artist(track_id,artist_id,position,name,name_join_phrase) VALUES (?,?,0,'Artist','')`, trackID, fixture.artistID); err != nil {

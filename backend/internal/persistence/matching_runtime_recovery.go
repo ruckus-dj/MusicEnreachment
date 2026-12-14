@@ -207,7 +207,7 @@ func (repository *SetupManagerRepository) recoverEarlyMatchingDelivery(
 		}
 		if !missing {
 			if run.CurrentRiverJobID == nil {
-				if _, err := tx.NewRaw(`UPDATE matching_run SET current_river_job_id=? WHERE id=?`, jobID, candidate.RunID).Exec(ctx); err != nil {
+				if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET current_river_job_id=? WHERE id=?`, jobID, candidate.RunID).Exec(ctx); err != nil {
 					return err
 				}
 			}
@@ -306,10 +306,10 @@ func (repository *SetupManagerRepository) failTerminalMatchingApply(ctx context.
 		if receipt {
 			return nil
 		}
-		_, err = tx.NewRaw(`UPDATE operation SET state='failed', stage='failed',
+		_, err = tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed', stage='failed',
 			safe_error='Matching apply delivery ended before completion; retry the operation.',
 			finished_at=now(), updated_at=now(), provider_delivery_claimed_at=NULL,
-			provider_execution_epoch=provider_execution_epoch+1 WHERE id=?`, id).Exec(ctx)
+			provider_execution_epoch=provider_execution_epoch+1 WHERE id=?`), id).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail operation: %w", err)
 		}
@@ -530,9 +530,14 @@ func quiesceObsoleteAutomaticMatchingRun(ctx context.Context, db bun.IDB, runID 
 		if liveJobs || liveOwner {
 			return nil
 		}
-		if _, err := tx.NewRaw(`UPDATE matching_run SET quiesced_at=transaction_timestamp()
-			WHERE id=? AND quiesced_at IS NULL AND active_river_job_id IS NULL`, runID).Exec(ctx); err != nil {
+		result, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET quiesced_at=transaction_timestamp()
+			WHERE id=? AND quiesced_at IS NULL AND active_river_job_id IS NULL
+			AND active_river_attempt IS NULL AND active_execution_epoch IS NULL`, runID).Exec(ctx)
+		if err != nil {
 			return fmt.Errorf("mark obsolete matching run quiescent: %w", err)
+		}
+		if err := requireRowsAffected(result, 1, "mark obsolete matching run quiescent"); err != nil {
+			return err
 		}
 		if proof.CurrentRun != nil {
 			return recordScanPipelineMatchingReplacement(ctx, tx, runID, *proof.CurrentRun, target.GroupID, proof.Request)
@@ -598,7 +603,7 @@ func cancelObsoleteMatchingDeliveries(ctx context.Context, tx bun.Tx, runID uuid
 			return false, fmt.Errorf("cancel obsolete matching delivery %d: %w", job.ID, err)
 		}
 	}
-	if _, err := tx.NewRaw(`UPDATE matching_delivery delivery SET consumed_at=transaction_timestamp()
+	if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery delivery SET consumed_at=transaction_timestamp()
 		FROM river_job job WHERE delivery.run_id=? AND delivery.river_job_id=job.id
 		AND delivery.consumed_at IS NULL AND job.state IN ('completed','cancelled','discarded')`, runID).Exec(ctx); err != nil {
 		return false, fmt.Errorf("administratively dispose terminal obsolete matching registrations: %w", err)
