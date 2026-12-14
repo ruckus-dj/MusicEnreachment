@@ -207,19 +207,19 @@ func (repository *ProviderCacheRepository) ResetArtistDiscographyProgress(ctx co
 	})
 }
 
-func lockArtistDiscographyClaim(ctx context.Context, tx bun.Tx, claim *ArtistDiscographyClaim, owner ArtistDiscographyOwner, key ArtistDiscographyKey) error {
+func observeArtistDiscographyClaim(ctx context.Context, tx bun.Tx, claim *ArtistDiscographyClaim, owner ArtistDiscographyOwner, key ArtistDiscographyKey) error {
 	if claim == nil || claim.Token == uuid.Nil || claim.Key != key {
 		return ErrArtistDiscographyClaimStale
 	}
 	kind, id := artistDiscographyOwnerKey(owner)
 	var found uuid.UUID
-	err := tx.NewRaw(`SELECT token FROM provider_artist_discography_lease WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? AND token=? AND owner_kind=? AND owner_id=? AND expires_at>clock_timestamp() FOR UPDATE`,
+	err := tx.NewRaw(`SELECT token FROM provider_artist_discography_lease WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? AND token=? AND owner_kind=? AND owner_id=? AND expires_at>clock_timestamp()`,
 		key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, claim.Token, kind, id).Scan(ctx, &found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrArtistDiscographyClaimStale
 	}
 	if err != nil {
-		return fmt.Errorf("lock artist discography claim: %w", err)
+		return fmt.Errorf("observe artist discography claim: %w", err)
 	}
 	return nil
 }

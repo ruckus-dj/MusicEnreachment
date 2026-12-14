@@ -1391,9 +1391,7 @@ traversal:
 		}
 		if owner != nil {
 			provideractivity.MarkStage(ctx, provideractivity.StageSavingResult)
-			if err := service.cache.RenewArtistDiscographyClaim(ctx, claim, *owner); err != nil {
-				return err
-			}
+			// Page acceptance renews the lease atomically with the checkpoint.
 			err = service.cache.ApplySuccessfulDiscographyPage(ctx, persistence.ProviderSuccessfulResponse{
 				Ticket: persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID,
 					ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(artistID, offset, artistDiscographyPageSize)},

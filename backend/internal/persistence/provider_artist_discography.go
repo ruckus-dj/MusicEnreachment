@@ -47,6 +47,8 @@ type ArtistDiscographyProgress struct {
 
 var ErrArtistDiscographyProgressUnusable = errors.New("artist discography: checkpoint hints are missing")
 
+var errArtistDiscographyCheckpointChanged = errors.New("artist discography: checkpoint changed")
+
 func artistDiscographyOwnerKey(owner ArtistDiscographyOwner) (string, uuid.UUID) {
 	if owner.Operation != nil {
 		return "operation", owner.Operation.OperationID
@@ -58,36 +60,57 @@ func artistDiscographyOwnerKey(owner ArtistDiscographyOwner) (string, uuid.UUID)
 }
 
 func readArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, source uuid.UUID, identity, artist string) (*ArtistDiscographyProgress, error) {
+	checkpoint, err := observeArtistDiscographyProgress(ctx, tx, owner, ArtistDiscographyKey{
+		ProviderSourceID: source, ConfigurationIdentity: identity, ArtistMBID: artist,
+	})
+	if err != nil || checkpoint == nil {
+		return nil, err
+	}
+	return &checkpoint.Progress, nil
+}
+
+type artistDiscographyCheckpoint struct {
+	Key      ArtistDiscographyKey
+	Progress ArtistDiscographyProgress
+	Offset   int
+	// Match the stored JSONB, including fields that decoding may discard.
+	ReleaseKeysJSON  string
+	ReleaseHintsJSON string
+}
+
+func observeArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, key ArtistDiscographyKey) (*artistDiscographyCheckpoint, error) {
 	kind, id := artistDiscographyOwnerKey(owner)
-	var savedSource uuid.UUID
-	var savedIdentity string
+	var checkpoint artistDiscographyCheckpoint
 	var savedArtist uuid.UUID
-	var total, offset int
 	var raw, rawHints []byte
 	err := tx.NewRaw(`SELECT provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys,release_hints
 		FROM artist_discography_checkpoint WHERE owner_kind=? AND owner_id=?`, kind, id).
-		Scan(ctx, &savedSource, &savedIdentity, &savedArtist, &total, &offset, &raw, &rawHints)
+		Scan(ctx, &checkpoint.Key.ProviderSourceID, &checkpoint.Key.ConfigurationIdentity, &savedArtist,
+			&checkpoint.Progress.Total, &checkpoint.Offset, &raw, &rawHints)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read artist discography checkpoint: %w", err)
 	}
-	var keys []string
-	if err := json.Unmarshal(raw, &keys); err != nil || savedSource != source || savedIdentity != identity ||
-		savedArtist.String() != artist || total < 0 || offset != len(keys) || offset > total {
+	checkpoint.Key.ArtistMBID = savedArtist.String()
+	progress := &checkpoint.Progress
+	if err := json.Unmarshal(raw, &progress.ReleaseKeys); err != nil || checkpoint.Key != key ||
+		progress.Total < 0 || checkpoint.Offset != len(progress.ReleaseKeys) || checkpoint.Offset > progress.Total {
 		return nil, errors.New("artist discography checkpoint is invalid")
 	}
-	var hints []ArtistDiscographyReleaseHint
-	if len(rawHints) == 0 || json.Unmarshal(rawHints, &hints) != nil || hints == nil || len(hints) != len(keys) {
+	if len(rawHints) == 0 || json.Unmarshal(rawHints, &progress.ReleaseHints) != nil ||
+		progress.ReleaseHints == nil || len(progress.ReleaseHints) != len(progress.ReleaseKeys) {
 		return nil, ErrArtistDiscographyProgressUnusable
 	}
-	for i := range keys {
-		if hints[i].ReleaseID != keys[i] {
+	for i, key := range progress.ReleaseKeys {
+		if progress.ReleaseHints[i].ReleaseID != key {
 			return nil, ErrArtistDiscographyProgressUnusable
 		}
 	}
-	return &ArtistDiscographyProgress{Total: total, ReleaseKeys: keys, ReleaseHints: hints}, nil
+	checkpoint.ReleaseKeysJSON = string(raw)
+	checkpoint.ReleaseHintsJSON = string(rawHints)
+	return &checkpoint, nil
 }
 
 func (repository *ProviderCacheRepository) LoadArtistDiscographyProgress(ctx context.Context, owner ArtistDiscographyOwner, source uuid.UUID, identity, artist string) (*ArtistDiscographyProgress, error) {
@@ -110,17 +133,25 @@ func (repository *ProviderCacheRepository) LoadArtistDiscographyProgress(ctx con
 	return progress, err
 }
 
-func validateArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, response ProviderSuccessfulResponse, artist string, requested ArtistDiscographyProgress, previousOffset int) (ArtistDiscographyProgress, error) {
-	var empty ArtistDiscographyProgress
+type artistDiscographyPageProgress struct {
+	previous *artistDiscographyCheckpoint
+	accepted ArtistDiscographyProgress
+}
+
+func validateArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, response ProviderSuccessfulResponse, key ArtistDiscographyKey, requested ArtistDiscographyProgress, previousOffset int) (*artistDiscographyPageProgress, error) {
+	artist := key.ArtistMBID
 	parts := strings.Split(response.Ticket.CacheKey, ":")
 	artistID, err := canonicalArtistMBID(artist)
 	if err != nil || artistID.String() != artist || len(parts) != 4 ||
 		parts[0] != "artist-release-browse" || parts[1] != artist {
-		return empty, errors.New("artist discography: invalid page key")
+		return nil, errors.New("artist discography: invalid page key")
 	}
 	offset, err := strconv.Atoi(parts[2])
 	if err != nil || offset < 0 || strconv.Itoa(offset) != parts[2] || parts[3] != "100" || offset%100 != 0 {
-		return empty, errors.New("artist discography: invalid page cursor")
+		return nil, errors.New("artist discography: invalid page cursor")
+	}
+	if previousOffset != offset {
+		return nil, errors.New("artist discography: requested progress does not match browse page")
 	}
 	var page struct {
 		Total    *int              `json:"release-count"`
@@ -130,23 +161,23 @@ func validateArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner Art
 	if err := json.Unmarshal(response.Payload, &page); err != nil || page.Total == nil || page.Offset == nil || page.Releases == nil ||
 		*page.Total < 0 || *page.Offset != offset || offset > *page.Total || len(page.Releases) > 100 ||
 		len(page.Releases) > *page.Total-offset || (offset+len(page.Releases) < *page.Total && len(page.Releases) != 100) {
-		return empty, errors.New("artist discography: invalid browse page")
+		return nil, errors.New("artist discography: invalid browse page")
 	}
-	previous, err := readArtistDiscographyProgress(ctx, tx, owner, response.Ticket.ProviderSourceID, response.Ticket.ConfigurationIdentity, artist)
+	previous, err := observeArtistDiscographyProgress(ctx, tx, owner, key)
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	accepted := ArtistDiscographyProgress{Total: *page.Total, ReleaseKeys: make([]string, 0, len(page.Releases)), ReleaseHints: make([]ArtistDiscographyReleaseHint, 0, len(page.Releases))}
 	if previous == nil {
 		if offset != 0 {
-			return empty, errors.New("artist discography: missing checkpoint")
+			return nil, errors.New("artist discography: missing checkpoint")
 		}
 	} else {
-		if previous.Total != *page.Total || len(previous.ReleaseKeys) != offset || offset == previous.Total {
-			return empty, errors.New("artist discography: checkpoint changed")
+		if previous.Progress.Total != *page.Total || previous.Offset != offset || offset == previous.Progress.Total {
+			return nil, errArtistDiscographyCheckpointChanged
 		}
-		accepted.ReleaseKeys = append(accepted.ReleaseKeys, previous.ReleaseKeys...)
-		accepted.ReleaseHints = append(accepted.ReleaseHints, previous.ReleaseHints...)
+		accepted.ReleaseKeys = append(accepted.ReleaseKeys, previous.Progress.ReleaseKeys...)
+		accepted.ReleaseHints = append(accepted.ReleaseHints, previous.Progress.ReleaseHints...)
 	}
 	seen := make(map[string]struct{}, len(accepted.ReleaseKeys)+len(page.Releases))
 	for _, key := range accepted.ReleaseKeys {
@@ -158,32 +189,32 @@ func validateArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner Art
 			ID string `json:"id"`
 		}
 		if err := json.Unmarshal(raw, &release); err != nil {
-			return empty, errors.New("artist discography: invalid release")
+			return nil, errors.New("artist discography: invalid release")
 		}
 		id, err := uuid.Parse(release.ID)
 		if err != nil || !strings.EqualFold(release.ID, id.String()) {
-			return empty, errors.New("artist discography: invalid release id")
+			return nil, errors.New("artist discography: invalid release id")
 		}
 		key := id.String()
 		if _, exists := seen[key]; exists {
-			return empty, errors.New("artist discography: duplicate release")
+			return nil, errors.New("artist discography: duplicate release")
 		}
 		seen[key] = struct{}{}
 		pageKeys = append(pageKeys, key)
 		accepted.ReleaseKeys = append(accepted.ReleaseKeys, key)
 		hint, err := decodeArtistDiscographyReleaseHint(raw)
 		if err != nil {
-			return empty, fmt.Errorf("artist discography: invalid release hint: %w", err)
+			return nil, fmt.Errorf("artist discography: invalid release hint: %w", err)
 		}
 		accepted.ReleaseHints = append(accepted.ReleaseHints, hint)
 	}
-	if previousOffset != offset || requested.Total != accepted.Total || !slices.Equal(requested.ReleaseKeys, accepted.ReleaseKeys) {
-		return empty, errors.New("artist discography: requested progress does not match browse page")
+	if requested.Total != accepted.Total || !slices.Equal(requested.ReleaseKeys, accepted.ReleaseKeys) {
+		return nil, errors.New("artist discography: requested progress does not match browse page")
 	}
 	if err := validateArtistDiscographyGraph(response.Graph, pageKeys, page.Releases); err != nil {
-		return empty, err
+		return nil, err
 	}
-	return accepted, nil
+	return &artistDiscographyPageProgress{previous: previous, accepted: accepted}, nil
 }
 
 func validateArtistDiscographyGraph(graph ProviderGraph, keys []string, raw []json.RawMessage) error {
@@ -222,8 +253,9 @@ func sameArtistDiscographyJSON(left, right json.RawMessage) bool {
 	return leftDecoder.Decode(&a) == nil && rightDecoder.Decode(&b) == nil && reflect.DeepEqual(a, b)
 }
 
-func saveArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, source uuid.UUID, identity, artist string, progress ArtistDiscographyProgress) error {
+func saveArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, key ArtistDiscographyKey, page *artistDiscographyPageProgress) error {
 	kind, id := artistDiscographyOwnerKey(owner)
+	progress := page.accepted
 	keys, err := json.Marshal(progress.ReleaseKeys)
 	if err != nil {
 		return err
@@ -232,13 +264,34 @@ func saveArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistD
 	if err != nil {
 		return err
 	}
-	_, err = tx.NewRaw(`INSERT INTO artist_discography_checkpoint
-		(owner_kind,owner_id,provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys,release_hints)
-		VALUES (?,?,?,?,?,?,?,?::jsonb,?::jsonb)
-		ON CONFLICT (owner_kind,owner_id) DO UPDATE SET release_total=EXCLUDED.release_total,
-		next_offset=EXCLUDED.next_offset,release_keys=EXCLUDED.release_keys,release_hints=EXCLUDED.release_hints`,
-		kind, id, source, identity, artist, progress.Total, len(progress.ReleaseKeys), string(keys), string(hints)).Exec(ctx)
-	return err
+	var result sql.Result
+	if previous := page.previous; previous == nil {
+		result, err = tx.NewRaw(`INSERT INTO artist_discography_checkpoint
+			(owner_kind,owner_id,provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys,release_hints)
+			VALUES (?,?,?,?,?,?,?,?::jsonb,?::jsonb)
+			ON CONFLICT (owner_kind,owner_id) DO NOTHING`,
+			kind, id, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID,
+			progress.Total, len(progress.ReleaseKeys), string(keys), string(hints)).Exec(ctx)
+	} else {
+		result, err = tx.NewRaw(`UPDATE artist_discography_checkpoint
+			SET release_total=?,next_offset=?,release_keys=?::jsonb,release_hints=?::jsonb
+			WHERE owner_kind=? AND owner_id=? AND provider_source_id=? AND configuration_identity=? AND artist_mbid=?
+			AND release_total=? AND next_offset=? AND release_keys=?::jsonb AND release_hints=?::jsonb`,
+			progress.Total, len(progress.ReleaseKeys), string(keys), string(hints),
+			kind, id, previous.Key.ProviderSourceID, previous.Key.ConfigurationIdentity, previous.Key.ArtistMBID,
+			previous.Progress.Total, previous.Offset, previous.ReleaseKeysJSON, previous.ReleaseHintsJSON).Exec(ctx)
+	}
+	if err != nil {
+		return fmt.Errorf("save artist discography checkpoint: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count saved artist discography checkpoints: %w", err)
+	}
+	if rows != 1 {
+		return errArtistDiscographyCheckpointChanged
+	}
+	return nil
 }
 
 const discographyOperationOwner = `id=? AND kind='provider_artist_release_browse' AND state='running'
@@ -432,7 +485,7 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		if completion.Owner == nil {
 			return errors.New("complete artist discography: owner is required")
 		}
-		if err := confirmArtistDiscographyOwner(ctx, tx, completion.ProviderSourceID, completion.ConfigurationIdentity, artist.String(), *completion.Owner); err != nil {
+		if err := observeArtistDiscographyOwner(ctx, tx, *completion.Owner, completion.ProviderSourceID, completion.ConfigurationIdentity, artist.String()); err != nil {
 			return err
 		}
 		var source ProviderSource
@@ -447,14 +500,14 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 			return fmt.Errorf("complete artist discography: source configuration changed")
 		}
 		key := ArtistDiscographyKey{ProviderSourceID: completion.ProviderSourceID, ConfigurationIdentity: completion.ConfigurationIdentity, ArtistMBID: artist.String()}
-		if err := lockArtistDiscographyClaim(ctx, tx, completion.Claim, *completion.Owner, key); err != nil {
+		if err := observeArtistDiscographyClaim(ctx, tx, completion.Claim, *completion.Owner, key); err != nil {
 			return err
 		}
-		progress, err := readArtistDiscographyProgress(ctx, tx, *completion.Owner, completion.ProviderSourceID, completion.ConfigurationIdentity, artist.String())
+		checkpoint, err := observeArtistDiscographyProgress(ctx, tx, *completion.Owner, key)
 		if err != nil {
 			return err
 		}
-		if progress == nil || progress.Total != completion.ReleaseCount || !slices.Equal(progress.ReleaseKeys, completion.ReleaseKeys) {
+		if checkpoint == nil || checkpoint.Progress.Total != completion.ReleaseCount || !slices.Equal(checkpoint.Progress.ReleaseKeys, completion.ReleaseKeys) {
 			return errors.New("complete artist discography: owner checkpoint is incomplete")
 		}
 		var releases int
@@ -477,7 +530,7 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		sortedHints := make([]ArtistDiscographyReleaseHint, 0, len(order))
 		for _, i := range order {
 			sortedKeys = append(sortedKeys, releaseKeys[i])
-			sortedHints = append(sortedHints, progress.ReleaseHints[i])
+			sortedHints = append(sortedHints, checkpoint.Progress.ReleaseHints[i])
 		}
 		rawKeys, err := json.Marshal(sortedKeys)
 		if err != nil {
@@ -485,6 +538,9 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		}
 		rawHints, err := json.Marshal(sortedHints)
 		if err != nil {
+			return err
+		}
+		if err := consumeDiscographyWalk(ctx, tx, *completion.Owner, completion.Claim.Token, checkpoint); err != nil {
 			return err
 		}
 		var revision int64
@@ -511,19 +567,32 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		}); err != nil {
 			return err
 		}
-		if completion.Owner != nil {
-			kind, id := artistDiscographyOwnerKey(*completion.Owner)
-			if _, err := tx.NewRaw(`DELETE FROM artist_discography_checkpoint WHERE owner_kind=? AND owner_id=?`, kind, id).Exec(ctx); err != nil {
-				return fmt.Errorf("complete artist discography: remove checkpoint: %w", err)
-			}
-		}
-		if _, err := tx.NewRaw(`DELETE FROM provider_artist_discography_lease WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? AND token=?`,
-			key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, completion.Claim.Token).Exec(ctx); err != nil {
-			return fmt.Errorf("complete artist discography: release claim: %w", err)
-		}
 		return nil
 	})
 	return err
+}
+
+// Consume the live lease and the original traversal order, not the sorted
+// membership projection. Both deletes roll back if publishing the result fails.
+func consumeDiscographyWalk(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, token uuid.UUID, checkpoint *artistDiscographyCheckpoint) error {
+	key := checkpoint.Key
+	if err := confirmArtistDiscographyOwner(ctx, tx, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, owner); err != nil {
+		return err
+	}
+	kind, id := artistDiscographyOwnerKey(owner)
+	result, err := tx.NewRaw(`DELETE FROM provider_artist_discography_lease
+		WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?
+		AND token=? AND owner_kind=? AND owner_id=? AND expires_at>clock_timestamp()`,
+		key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, token, kind, id).Exec(ctx)
+	if err := checkDiscographyLeaseWrite(result, err, "consume discography lease", ErrArtistDiscographyClaimStale); err != nil {
+		return err
+	}
+	result, err = tx.NewRaw(`DELETE FROM artist_discography_checkpoint
+		WHERE owner_kind=? AND owner_id=? AND provider_source_id=? AND configuration_identity=? AND artist_mbid=?
+		AND release_total=? AND next_offset=? AND release_keys=?::jsonb AND release_hints=?::jsonb`,
+		kind, id, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID,
+		checkpoint.Progress.Total, checkpoint.Offset, checkpoint.ReleaseKeysJSON, checkpoint.ReleaseHintsJSON).Exec(ctx)
+	return checkDiscographyLeaseWrite(result, err, "consume discography checkpoint", errArtistDiscographyCheckpointChanged)
 }
 
 func canonicalArtistMBID(value string) (uuid.UUID, error) {

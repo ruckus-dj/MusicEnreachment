@@ -39,22 +39,35 @@ func (repository *ProviderCacheRepository) ApplySuccessfulArtistBrowse(ctx conte
 }
 
 func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx context.Context, response ProviderSuccessfulResponse, owner ArtistDiscographyOwner, artist string, progress ArtistDiscographyProgress, previousOffset int, claim *ArtistDiscographyClaim) error {
-	var accepted ArtistDiscographyProgress
+	key := ArtistDiscographyKey{
+		ProviderSourceID: response.Ticket.ProviderSourceID, ConfigurationIdentity: response.Ticket.ConfigurationIdentity,
+		ArtistMBID: artist,
+	}
+	var page *artistDiscographyPageProgress
 	return repository.applySuccessfulDiscovery(ctx, response,
 		func(ctx context.Context, tx bun.Tx) error {
-			return confirmArtistDiscographyOwner(ctx, tx, response.Ticket.ProviderSourceID, response.Ticket.ConfigurationIdentity, artist, owner)
+			return observeArtistDiscographyOwner(ctx, tx, owner, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID)
 		},
 		func(ctx context.Context, tx bun.Tx) error {
-			key := ArtistDiscographyKey{ProviderSourceID: response.Ticket.ProviderSourceID, ConfigurationIdentity: response.Ticket.ConfigurationIdentity, ArtistMBID: artist}
-			if err := lockArtistDiscographyClaim(ctx, tx, claim, owner, key); err != nil {
+			if err := observeArtistDiscographyClaim(ctx, tx, claim, owner, key); err != nil {
 				return err
 			}
+			// A projection retry must still advance the checkpoint that this page validated.
+			if page != nil {
+				return nil
+			}
 			var err error
-			accepted, err = validateArtistDiscographyProgress(ctx, tx, owner, response, artist, progress, previousOffset)
+			page, err = validateArtistDiscographyProgress(ctx, tx, owner, response, key, progress, previousOffset)
 			return err
 		},
 		func(ctx context.Context, tx bun.Tx) error {
-			return saveArtistDiscographyProgress(ctx, tx, owner, response.Ticket.ProviderSourceID, response.Ticket.ConfigurationIdentity, artist, accepted)
+			if claim == nil || claim.Key != key {
+				return ErrArtistDiscographyClaimStale
+			}
+			if err := renewArtistDiscographyClaim(ctx, tx, claim, owner); err != nil {
+				return err
+			}
+			return saveArtistDiscographyProgress(ctx, tx, owner, key, page)
 		})
 }
 

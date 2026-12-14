@@ -461,6 +461,24 @@ func TestM022ExpiredDiscographyLeaseFencesOldOwnerPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	completion.Owner, completion.Claim = &newOwner, next
+	if _, err := db.ExecContext(ctx, `ALTER TABLE provider_artist_discography ADD CONSTRAINT reject_completion CHECK (false)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.CompleteArtistDiscography(ctx, completion); err == nil {
+		t.Fatal("completion succeeded despite rejected snapshot")
+	}
+	var retained bool
+	if err := db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM provider_artist_discography_lease l JOIN artist_discography_checkpoint c
+		USING (provider_source_id,configuration_identity,artist_mbid,owner_kind,owner_id)
+		WHERE l.token=? AND l.owner_id=? AND c.release_total=0 AND c.next_offset=0
+	) AND NOT EXISTS (SELECT 1 FROM provider_artist_discography WHERE provider_source_id=?)`,
+		next.Token, newOwner.Inline, source.ID).Scan(ctx, &retained); err != nil || !retained {
+		t.Fatalf("rejected snapshot did not restore lease and checkpoint: retained=%t err=%v", retained, err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE provider_artist_discography DROP CONSTRAINT reject_completion`); err != nil {
+		t.Fatal(err)
+	}
 	if err := cache.CompleteArtistDiscography(ctx, completion); err != nil {
 		t.Fatal(err)
 	}
