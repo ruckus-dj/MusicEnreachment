@@ -5,7 +5,6 @@ package persistence
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -326,23 +325,145 @@ func TestOperationDiagnosticPrunedRetryIsNotTerminalFailureEvidence(t *testing.T
 	f.assertCurrent(t, "failed", "", 0, time.Time{})
 }
 
-func TestOperationDiagnosticRiverLockContentionIsNotStale(t *testing.T) {
+func TestOperationDiagnosticConcurrentExecutionStampChange(t *testing.T) {
 	t.Parallel()
-	f := newOperationDiagnosticFixture(t)
-	owner := f.find(t, f.stamp, true)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	tx, err := f.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, f.stamp.JobID); err != nil {
-		t.Fatal(err)
-	}
-	changed, err := f.store.Record(ctx, owner, f.stamp, deliverydiagnostic.Facts{Reason: "database_contention"}, false)
-	var state interface{ SQLState() string }
-	if changed || !errors.As(err, &state) || state.SQLState() != "55P03" {
-		t.Fatalf("locked River job: changed=%v err=%v; want SQLSTATE 55P03", changed, err)
+	for _, action := range []string{"save", "clear", "rebind-save", "rebind-clear"} {
+		for _, commit := range []bool{true, false} {
+			name := "rollback"
+			if commit {
+				name = "commit"
+			}
+			t.Run(action+"/"+name, func(t *testing.T) {
+				f := newOperationDiagnosticFixture(t)
+				owner := f.find(t, f.stamp, true)
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				clearSlot := strings.HasSuffix(action, "clear")
+				incoming := deliverydiagnostic.Facts{Reason: "network_error"}
+				f.exec(t, `UPDATE river_job SET metadata='{"output":{"fixture":true}}' WHERE id=?`, f.stamp.JobID)
+				if clearSlot {
+					f.record(t, owner, f.stamp, incoming, false, true)
+					f.record(t, owner, f.stamp, incoming, false, false)
+					f.exec(t, `UPDATE operation SET state='succeeded',finished_at=now() WHERE id=?`, f.id)
+					incoming = deliverydiagnostic.Facts{}
+				}
+
+				// Change the execution after FindOwner; let Record reach its
+				// River write before deciding the outcome of that change.
+				blocker, err := f.db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = blocker.Rollback() }()
+				var blockerPID int
+				if err := blocker.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID); err != nil {
+					t.Fatal(err)
+				}
+				if strings.HasPrefix(action, "rebind") {
+					_, err = blocker.ExecContext(ctx, `UPDATE operation SET river_job_id=? WHERE id=?`,
+						f.insertJob(t, f.id, "genre_catalog_refresh_v1", MusicBrainzFetchQueue), f.id)
+				} else {
+					_, err = blocker.ExecContext(ctx, `UPDATE river_job SET attempted_at=? WHERE id=?`,
+						f.stamp.AttemptedAt.Add(time.Minute), f.stamp.JobID)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				type result struct {
+					changed bool
+					err     error
+				}
+				done := make(chan result, 1)
+				go func() {
+					changed, err := f.store.Record(ctx, owner, f.stamp, incoming, false)
+					done <- result{changed, err}
+				}()
+				for {
+					var waiting bool
+					err := f.db.QueryRowContext(ctx, `SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))
+				)`, blockerPID).Scan(&waiting)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if waiting {
+						break
+					}
+					select {
+					case got := <-done:
+						t.Fatalf("Record returned before synchronization: %+v", got)
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+				if commit {
+					err = blocker.Commit()
+				} else {
+					err = blocker.Rollback()
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := <-done
+				if got.err != nil || got.changed != !commit {
+					t.Fatalf("Record: changed=%v err=%v; want changed=%v", got.changed, got.err, !commit)
+				}
+				var count int
+				if err := f.db.QueryRowContext(ctx, `SELECT count(*) FROM operation_delivery_diagnostic WHERE operation_id=?`, f.id).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				wantRevision := 0
+				if clearSlot {
+					wantRevision++
+				}
+				if !commit {
+					wantRevision++
+				}
+				var exact bool
+				if err := f.db.NewRaw(`SELECT delivery_diagnostic_revision=?
+				AND COALESCE((metadata->>'melotrove_diagnostic_revision')::bigint,0)=?
+				AND metadata->'output'='{"fixture":true}'::jsonb
+				FROM operation op CROSS JOIN river_job j WHERE op.id=? AND j.id=?`,
+					wantRevision, wantRevision, f.id, f.stamp.JobID).Scan(ctx, &exact); err != nil || !exact {
+					t.Fatalf("expected paired revision %d with unchanged output: exact=%t err=%v", wantRevision, exact, err)
+				}
+				if clearSlot {
+					if (commit && count != 1) || (!commit && count != 0) {
+						t.Fatalf("clear after concurrent commit=%t left %d slots", commit, count)
+					}
+					return
+				}
+				if commit {
+					if count != 0 {
+						t.Fatalf("stale execution left %d diagnostics", count)
+					}
+					return
+				}
+				if count != 1 {
+					t.Fatalf("rollback left %d diagnostics, want 1", count)
+				}
+				var jobID int64
+				var attempt int
+				var attemptedAt time.Time
+				var facts string
+				if err := f.db.QueryRowContext(ctx, `SELECT river_job_id, river_attempt, river_attempted_at, facts::text
+				FROM operation_delivery_diagnostic WHERE operation_id=?`, f.id).Scan(&jobID, &attempt, &attemptedAt, &facts); err != nil {
+					t.Fatal(err)
+				}
+				var parsed deliverydiagnostic.Facts
+				if err := json.Unmarshal([]byte(facts), &parsed); err != nil {
+					t.Fatal(err)
+				}
+				if jobID != f.stamp.JobID || attempt != f.stamp.Attempt || !attemptedAt.Equal(f.stamp.AttemptedAt) ||
+					parsed.Reason != "network_error" {
+					t.Fatalf("unexpected diagnostic: job=%d attempt=%d attempted_at=%v facts=%s", jobID, attempt, attemptedAt, facts)
+				}
+				f.record(t, owner, f.stamp, deliverydiagnostic.Facts{}, false, false) // no-work preserves the slot
+				if err := f.db.QueryRowContext(ctx, `SELECT count(*) FROM operation_delivery_diagnostic WHERE operation_id=?`, f.id).Scan(&count); err != nil || count != 1 {
+					t.Fatalf("no-work acknowledgement: count=%d err=%v", count, err)
+				}
+			})
+		}
 	}
 }

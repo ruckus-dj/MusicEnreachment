@@ -93,7 +93,7 @@ const operationDiagnosticRunningStamp = `delivery.id=$2 AND delivery.attempt=$3
 	AND delivery.attempted_at=$4 AND delivery.state='running'`
 
 // FindOwner snapshots verified ownership before invoking the worker. Record
-// repeats verification under locks; this lookup alone authorizes no write.
+// repeats verification in conditional writes; this lookup alone authorizes no write.
 func (store *OperationDiagnosticStore) FindOwner(ctx context.Context, stamp deliverydiagnostic.ExecutionStamp, operationID uuid.UUID) (OperationDiagnosticOwner, bool, error) {
 	if operationID == uuid.Nil || !stamp.Valid() {
 		return OperationDiagnosticOwner{}, false, nil
@@ -118,6 +118,15 @@ func (store *OperationDiagnosticStore) Record(ctx context.Context, owner Operati
 	if owner.OperationID == uuid.Nil || owner.OperationAttempt < 1 || !stamp.Valid() {
 		return false, nil
 	}
+	for attempt := 1; ; attempt++ {
+		changed, err := store.recordAttempt(ctx, owner, stamp, facts.Safe(), businessFailed)
+		if attempt == 3 || ctx.Err() != nil || !isMatchingWriteContention(err) {
+			return changed, err
+		}
+	}
+}
+
+func (store *OperationDiagnosticStore) recordAttempt(ctx context.Context, owner OperationDiagnosticOwner, stamp deliverydiagnostic.ExecutionStamp, facts deliverydiagnostic.Facts, businessFailed bool) (bool, error) {
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("begin operation diagnostic: %w", err)
@@ -125,37 +134,41 @@ func (store *OperationDiagnosticStore) Record(ctx context.Context, owner Operati
 	defer func() { _ = tx.Rollback() }()
 
 	var state string
-	err = tx.QueryRowContext(ctx, `SELECT state FROM operation WHERE id=$1 AND attempt=$2 AND river_job_id=$3 FOR UPDATE`,
-		owner.OperationID, owner.OperationAttempt, stamp.JobID).Scan(&state)
+	var revision int64
+	clearSlot := facts == (deliverydiagnostic.Facts{}) && !businessFailed
+	err = tx.QueryRowContext(ctx, `UPDATE operation SET delivery_diagnostic_revision=delivery_diagnostic_revision+1
+		WHERE id=$1 AND attempt=$2 AND river_job_id=$3 AND (state='succeeded')=$4
+		AND (NOT $4 OR EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=$1))
+		RETURNING state,delivery_diagnostic_revision`,
+		owner.OperationID, owner.OperationAttempt, stamp.JobID, clearSlot).Scan(&state, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("lock operation diagnostic owner: %w", err)
+		return false, fmt.Errorf("advance operation diagnostic revision: %w", err)
 	}
 
-	// Other paths may already hold River before the operation. Don't wait for
-	// that lock while holding the operation, and don't mask contention as stale.
+	// A slot change is not a new worker output. Keep only the corresponding
+	// revision on this execution, including when success clears the slot.
 	var jobID int64
-	err = tx.QueryRowContext(ctx, `SELECT delivery.id FROM operation op JOIN river_job delivery ON `+
-		operationDiagnosticDeliveryMatch+` WHERE op.id=$1 AND `+operationDiagnosticRunningStamp+` FOR UPDATE OF delivery NOWAIT`,
-		owner.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(&jobID)
+	err = tx.QueryRowContext(ctx, `UPDATE river_job AS delivery
+		SET metadata=jsonb_set(delivery.metadata,'{melotrove_diagnostic_revision}',to_jsonb($5::bigint),true)
+		FROM operation op WHERE op.id=$1 AND `+operationDiagnosticDeliveryMatch+` AND `+operationDiagnosticRunningStamp+`
+		RETURNING delivery.id`, owner.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, revision).Scan(&jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("lock River execution for operation diagnostic: %w", err)
+		return false, fmt.Errorf("record River diagnostic revision: %w", err)
 	}
 
-	facts = facts.Safe()
 	var changed bool
-	switch {
-	case state == "succeeded" && facts == (deliverydiagnostic.Facts{}) && !businessFailed:
+	if clearSlot {
 		changed, err = clearOperationDiagnostic(ctx, tx, owner.OperationID)
-	case state != "succeeded" && (facts != (deliverydiagnostic.Facts{}) || businessFailed):
+	} else {
 		changed, err = saveOperationDiagnostic(ctx, tx, owner, stamp, facts, businessFailed, state == "failed", nil)
 	}
-	if err != nil {
+	if err != nil || !changed {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

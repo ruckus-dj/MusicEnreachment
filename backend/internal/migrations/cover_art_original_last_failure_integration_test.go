@@ -61,7 +61,7 @@ func TestCoverArtOriginalLastFailureMigrationKeepsHistoryUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{coverArtOriginalLastFailureMigration, publicationResultReceiptMigration, publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration, lookupOutcomeMigration, providerDeliveryResultMigration}, "rolled back failure migration")
+	assertMigrationGroup(t, group, []string{coverArtOriginalLastFailureMigration, publicationResultReceiptMigration, publicationReconciliationRequiresCurrentMigration, musicBrainzBindingEligibilityMigration, trackEditionRevisionMigration, catalogEdgeRevisionMigration, providerLayoutRevisionMigration, musicBrainzGraphRevisionMigration, musicBrainzEvidenceRevisionMigration, lookupOutcomeMigration, providerDeliveryResultMigration, operationDiagnosticRevisionMigration}, "rolled back failure migration")
 	var count int
 	if err := db.NewRaw(`SELECT request_count FROM cover_art_original_request_budget WHERE release_mbid=?`, edition).
 		Scan(ctx, &count); err != nil || count != 30 {
