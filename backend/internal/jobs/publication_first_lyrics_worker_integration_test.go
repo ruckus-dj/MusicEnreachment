@@ -48,7 +48,7 @@ func TestFirstLyricsSiblingSettlementsAreIndependentPostgreSQL(t *testing.T) {
 	}
 	secondLookup := firstLookup
 	secondLookup.PositionID = second
-	repo := persistence.NewSetupManagerRepository(db)
+	repo := persistence.NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, db))
 	lookups := []persistence.AutomaticAlbumFirstLyricsArgs{firstLookup, secondLookup}
 	for range 2 {
 		if enqueued, err := repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, client); err != nil || !enqueued {
@@ -109,7 +109,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}
 	defer listener.Close()
 
-	repository := persistence.NewSetupManagerRepository(db)
+	repository := persistence.NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, db))
 	applyID, editionID, trackID, posID, siblingID, publishedID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	scanID, groupID := uuid.New(), uuid.New()
 	releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, applyID, editionID.String())
@@ -341,8 +341,8 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		t.Fatalf("missing position was not a no-op: %v", err)
 	}
 
-	// A winning result wakes every outstanding demand, even if the album and
-	// scan attribution rows are held by another writer.
+	// A winning result wakes every outstanding demand without reserving
+	// the album, scan attribution or editable position metadata.
 	parallelApply, parallelDelivery, routedApply, routedDelivery := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	addDemand := func(applyIDForDemand, deliveryForDemand uuid.UUID) {
 		t.Helper()
@@ -375,11 +375,14 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	if _, err := lock.ExecContext(ctx, `SELECT apply_operation_id FROM scan_pipeline_album WHERE apply_operation_id=? FOR UPDATE`, applyID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := lock.ExecContext(ctx, `UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, posID); err != nil {
+		t.Fatal(err)
+	}
 	writeCtx, cancelWrite := context.WithTimeout(ctx, 3*time.Second)
 	err = repository.SavePublicationFirstLyricsResult(writeCtx, args, witness, noMatch, client)
 	cancelWrite()
 	if err != nil {
-		t.Fatalf("position result waited on album or scan attribution lock: %v", err)
+		t.Fatalf("position result waited on an album, scan attribution, or editable metadata row: %v", err)
 	}
 	if err := lock.Rollback(); err != nil {
 		t.Fatal(err)

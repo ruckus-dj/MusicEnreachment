@@ -253,9 +253,6 @@ func (repository *SetupManagerRepository) consumePublicationSourceCleanupRequest
 		if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
 			return fmt.Errorf("consume publication source cleanup request: lock policy gate: %w", err)
 		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return fmt.Errorf("consume publication source cleanup request: lock source mutation compatibility: %w", err)
-		}
 		var request struct {
 			PositionID    uuid.UUID  `bun:"position_id"`
 			Epoch         uuid.UUID  `bun:"output_epoch"`

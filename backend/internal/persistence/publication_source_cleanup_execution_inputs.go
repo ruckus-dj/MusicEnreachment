@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -20,31 +21,49 @@ import (
 func (repository *SetupManagerRepository) StartPublicationSourceCleanupExecution(ctx context.Context, guard PublicationSourceCleanupDeliveryGuard) (bool, error) {
 	started := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		witness, err := readPublicationSourceCleanupDeliveryWitness(ctx, tx, guard.OperationID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("start publication source cleanup: read delivery witness: %w", err)
+		}
 		valid, err := validatePublicationSourceCleanupExecutionInputsTx(ctx, tx, guard)
 		if err != nil || !valid {
 			return err
 		}
 		var itemCount int64
-		if err := tx.NewRaw(`SELECT count(*) FROM source_cleanup_item WHERE operation_id=? AND state='queued'`, guard.OperationID).Scan(ctx, &itemCount); err != nil {
+		if err := tx.NewRaw(`SELECT jsonb_array_length(?::jsonb->'items')`, witness).Scan(ctx, &itemCount); err != nil {
 			return fmt.Errorf("start publication source cleanup: count validated items: %w", err)
 		}
 		if itemCount == 0 {
 			return fmt.Errorf("start publication source cleanup: validated items are missing")
 		}
-		operation, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running',stage='running',started_at=now(),updated_at=now()
-			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='queued' AND attempt=? AND river_job_id=?`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		operation, err := tx.NewRaw(operationWriteSQL(`UPDATE operation o SET state='running',stage='running',started_at=now(),updated_at=now()
+			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='queued' AND attempt=? AND river_job_id=?
+			AND (`+publicationSourceCleanupDeliveryWitnessSQL+`)=?::jsonb`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, witness).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("start publication source cleanup: update operation: %w", err)
 		}
-		if err := requireRowsAffected(operation, 1, "start publication source cleanup operation"); err != nil {
+		if err := expectPublicationSourceCleanupWrite(operation, 1); err != nil {
 			return err
 		}
-		items, err := tx.NewRaw(`UPDATE source_cleanup_item SET state='claimed' WHERE operation_id=? AND state='queued'`, guard.OperationID).Exec(ctx)
+		items, err := tx.NewRaw(`UPDATE source_cleanup_item i SET state='claimed' WHERE operation_id=? AND state='queued'
+			AND to_jsonb(i) IN (SELECT value FROM jsonb_array_elements(?::jsonb->'items'))`, guard.OperationID, witness).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("start publication source cleanup: claim items: %w", err)
 		}
-		if err := requireRowsAffected(items, itemCount, "start publication source cleanup items"); err != nil {
+		if err := expectPublicationSourceCleanupWrite(items, itemCount); err != nil {
 			return err
+		}
+		// If a write waited for another transaction, recheck current inputs
+		// rather than starting on the facts read before the wait.
+		valid, err = validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx, tx, guard, publicationSourceCleanupRemovalPhase)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return errStalePublicationSourceCleanupWrite
 		}
 		if err := validatePublicationOperationOwnership(ctx, tx, guard.OperationID); err != nil {
 			return err
@@ -52,6 +71,9 @@ func (repository *SetupManagerRepository) StartPublicationSourceCleanupExecution
 		started = true
 		return nil
 	})
+	if errors.Is(err, errStalePublicationSourceCleanupWrite) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -61,7 +83,8 @@ func (repository *SetupManagerRepository) StartPublicationSourceCleanupExecution
 // validatePublicationSourceCleanupExecutionInputsTx validates the retained
 // delivery and frozen source evidence against current database facts. Callers
 // must invoke it in the transaction that immediately starts execution; a result
-// from an earlier transaction is not execution authority.
+// from an earlier transaction is not execution authority. The caller must
+// compare the observed authority in its write; validation does not lock rows.
 func validatePublicationSourceCleanupExecutionInputsTx(ctx context.Context, tx bun.Tx, guard PublicationSourceCleanupDeliveryGuard) (bool, error) {
 	return validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx, tx, guard, publicationSourceCleanupQueuedPhase)
 }
@@ -86,54 +109,6 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 	if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
 		return false, fmt.Errorf("validate publication source cleanup inputs: lock cleanup policy: %w", err)
 	}
-	if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-		return false, fmt.Errorf("validate publication source cleanup inputs: lock source mutation compatibility: %w", err)
-	}
-	// Discover candidate identities before taking row locks. The values are only
-	// used to establish deterministic lock order; every fact is read again below.
-	var preliminaryItems []struct {
-		ID             uuid.UUID       `bun:"id"`
-		SourceSnapshot json.RawMessage `bun:"source_snapshot"`
-	}
-	if err := tx.NewRaw(`SELECT id,source_snapshot FROM source_cleanup_item WHERE operation_id=? ORDER BY id`, guard.OperationID).Scan(ctx, &preliminaryItems); err != nil {
-		return false, fmt.Errorf("validate publication source cleanup inputs: discover items: %w", err)
-	}
-	var candidates []PublicationSourceCleanupCandidate
-	retainedIdentities := make(map[string]bool, len(preliminaryItems))
-	for _, item := range preliminaryItems {
-		var frozen publicationSourceCleanupSnapshot
-		if err := decodeStrictJSON(item.SourceSnapshot, &frozen); err != nil {
-			return false, fmt.Errorf("validate publication source cleanup inputs: decode frozen source snapshot: %w", err)
-		}
-		if frozen.Version != 1 {
-			return false, nil
-		}
-		candidate := PublicationSourceCleanupCandidate{WorkID: frozen.WorkID, SourceRootID: frozen.SourceRootID, SourceLocationID: frozen.SourceLocationID, MediaVariantID: frozen.MediaVariantID}
-		candidates = append(candidates, candidate)
-		retainedIdentities[cleanupIdentityKey(candidate)] = true
-	}
-	initial := PublicationSourceCleanupAssessment{PositionID: guard.PositionID}
-	if err := readPublicationSourceCleanupAssessmentTx(ctx, tx, guard.PositionID, &initial); err != nil {
-		if err == sql.ErrNoRows {
-			return false, nil
-		}
-		return false, fmt.Errorf("validate publication source cleanup inputs: discover current candidates: %w", err)
-	}
-	candidates = append(candidates, initial.Candidates...)
-	var err error
-	candidates, err = filterHandledSourceCleanupCandidatesExcept(ctx, tx, candidates, retainedIdentities)
-	if err != nil {
-		return false, err
-	}
-	if len(candidates) == 0 {
-		return false, nil
-	}
-	if err := lockCleanupCandidateRows(ctx, tx, candidates); err != nil {
-		if err == sql.ErrNoRows {
-			return false, nil
-		}
-		return false, fmt.Errorf("validate publication source cleanup inputs: lock source identities: %w", err)
-	}
 	var epoch uuid.UUID
 	// Reset is the only epoch writer and is excluded by output admission.
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
@@ -142,15 +117,8 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 	if epoch != guard.Epoch {
 		return false, nil
 	}
-	lockedPositions, err := lockCleanupBorrowerPositions(ctx, tx, guard.PositionID, candidates)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return false, nil
-		}
-		return false, fmt.Errorf("validate publication source cleanup inputs: lock borrower positions: %w", err)
-	}
 	var operation Operation
-	if err := tx.NewSelect().Model(&operation).Where("id = ?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&operation).Where("id = ?", guard.OperationID).Scan(ctx); err != nil {
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -174,7 +142,7 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 		return false, nil
 	}
 	var setting string
-	err = tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='publication_remove_sources'`).Scan(ctx, &setting)
+	err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='publication_remove_sources'`).Scan(ctx, &setting)
 	switch err {
 	case nil:
 		enabled, parseErr := strconv.ParseBool(setting)
@@ -192,24 +160,27 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 		return false, fmt.Errorf("validate publication source cleanup inputs: read setting: %w", err)
 	}
 	var items []SourceCleanupItem
-	if err := tx.NewSelect().Model(&items).Where("operation_id=?", guard.OperationID).Order("id ASC").For("UPDATE").Scan(ctx); err != nil && err != sql.ErrNoRows {
-		return false, fmt.Errorf("validate publication source cleanup inputs: lock items: %w", err)
+	if err := tx.NewSelect().Model(&items).Where("operation_id=?", guard.OperationID).Order("id ASC").Scan(ctx); err != nil && err != sql.ErrNoRows {
+		return false, fmt.Errorf("validate publication source cleanup inputs: read items: %w", err)
 	}
 	if len(items) == 0 {
 		return false, nil
 	}
 	var owners []SourceCleanupOwner
-	if err := tx.NewSelect().Model(&owners).Where("operation_id=?", guard.OperationID).Order("item_id ASC").For("UPDATE").Scan(ctx); err != nil && err != sql.ErrNoRows {
-		return false, fmt.Errorf("validate publication source cleanup inputs: lock owners: %w", err)
+	if err := tx.NewSelect().Model(&owners).Where("operation_id=?", guard.OperationID).Order("item_id ASC").Scan(ctx); err != nil && err != sql.ErrNoRows {
+		return false, fmt.Errorf("validate publication source cleanup inputs: read owners: %w", err)
 	}
 	if len(owners) != len(items) {
 		return false, nil
 	}
-	if phase != publicationSourceCleanupExplicitRetryPhase && phase != publicationSourceCleanupExplicitRetryAcknowledgementPhase && phase != publicationSourceCleanupExplicitRetryReplacementPhase {
-		var riverKind, riverState string
+	activeDelivery := phase == publicationSourceCleanupQueuedPhase || phase == publicationSourceCleanupRemovalPhase
+	if activeDelivery {
+		var riverKind, riverState, riverQueue string
 		var riverAttempt int
+		var riverAttemptedAt *time.Time
 		var args json.RawMessage
-		if err := tx.NewRaw(`SELECT kind,state,attempt,args FROM river_job WHERE id=? FOR UPDATE`, guard.RiverJobID).Scan(ctx, &riverKind, &riverState, &riverAttempt, &args); err != nil {
+		if err := tx.NewRaw(`SELECT kind,state,queue,attempt,attempted_at,args FROM river_job WHERE id=?`, guard.RiverJobID).
+			Scan(ctx, &riverKind, &riverState, &riverQueue, &riverAttempt, &riverAttemptedAt, &args); err != nil {
 			if err == sql.ErrNoRows {
 				return false, nil
 			}
@@ -219,42 +190,48 @@ func validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx context.Context,
 		if err := decodeStrictJSON(args, &jobArgs); err != nil {
 			return false, fmt.Errorf("validate publication source cleanup inputs: decode River args: %w", err)
 		}
-		if riverKind != jobArgs.Kind() || riverState != "running" || riverAttempt != guard.RiverAttempt || jobArgs.OperationID != guard.OperationID || jobArgs.OperationID == uuid.Nil {
+		if riverKind != jobArgs.Kind() || riverState != "running" || riverAttempt != guard.RiverAttempt ||
+			jobArgs.OperationID != guard.OperationID || !publicationSourceCleanupStampMatches(ctx, guard, riverQueue, riverAttemptedAt) {
 			return false, nil
 		}
 	}
-	var extraClaims []PublicationExecutionClaim
-	if err := tx.NewSelect().Model(&extraClaims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").For("UPDATE").Scan(ctx); err != nil && err != sql.ErrNoRows {
-		return false, fmt.Errorf("validate publication source cleanup inputs: lock execution claims: %w", err)
+	var claims []PublicationExecutionClaim
+	if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Scan(ctx); err != nil && err != sql.ErrNoRows {
+		return false, fmt.Errorf("validate publication source cleanup inputs: read execution claims: %w", err)
 	}
-	if len(extraClaims) != 1 {
+	if len(claims) != 1 {
 		return false, nil
-	}
-	var claim PublicationExecutionClaim
-	if err := tx.NewSelect().Model(&claim).Where("operation_id=? AND application_attempt=?", guard.OperationID, guard.ApplicationAttempt).For("UPDATE").Scan(ctx); err != nil {
-		if err == sql.ErrNoRows {
-			return false, nil
-		}
-		return false, fmt.Errorf("validate publication source cleanup inputs: read execution claim: %w", err)
 	}
 	wantClaimState := "executing"
 	if phase == publicationSourceCleanupExplicitRetryPhase || phase == publicationSourceCleanupExplicitRetryAcknowledgementPhase || phase == publicationSourceCleanupExplicitRetryReplacementPhase {
 		wantClaimState = "recovery_required"
 	}
-	if !publicationSourceCleanupClaimMatches(claim, guard) || claim.State != wantClaimState || extraClaims[0].ApplicationAttempt != guard.ApplicationAttempt {
+	if !publicationSourceCleanupClaimMatches(claims[0], guard) || claims[0].State != wantClaimState ||
+		activeDelivery && !publicationSourceCleanupClaimStampMatches(ctx, claims[0]) {
 		return false, nil
+	}
+	retainedIdentities := make(map[string]bool, len(items))
+	for _, item := range items {
+		var frozen publicationSourceCleanupSnapshot
+		if err := decodeStrictJSON(item.SourceSnapshot, &frozen); err != nil {
+			return false, fmt.Errorf("validate publication source cleanup inputs: decode frozen source snapshot: %w", err)
+		}
+		if frozen.Version != 1 {
+			return false, nil
+		}
+		retainedIdentities[cleanupSnapshotIdentityKey(frozen)] = true
 	}
 	var assessment PublicationSourceCleanupAssessment
 	assessment.PositionID = guard.PositionID
 	if err := readPublicationSourceCleanupAssessmentTx(ctx, tx, guard.PositionID, &assessment); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
 		return false, fmt.Errorf("validate publication source cleanup inputs: read current publication: %w", err)
 	}
 	assessment.Candidates, err = filterHandledSourceCleanupCandidatesExcept(ctx, tx, assessment.Candidates, retainedIdentities)
 	if err != nil {
 		return false, err
-	}
-	if !cleanupCandidateScopeCovers(candidates, assessment.Candidates, lockedPositions) {
-		return false, nil
 	}
 	if assessment.Epoch != guard.Epoch || assessment.Generation == uuid.Nil || assessment.ValidatedAt == nil || assessment.ValidatedAt.IsZero() {
 		return false, nil

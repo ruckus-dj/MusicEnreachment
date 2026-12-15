@@ -21,9 +21,6 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanup(ctx con
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("settle publication source cleanup: acquire output gate: %w", err)
 		}
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return fmt.Errorf("settle publication source cleanup: lock source mutation compatibility: %w", err)
-		}
 		var epoch uuid.UUID
 		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 			return fmt.Errorf("settle publication source cleanup: read output epoch: %w", err)
@@ -32,19 +29,19 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanup(ctx con
 			return nil
 		}
 		var positionID uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? FOR UPDATE`, guard.PositionID).Scan(ctx, &positionID); err != nil {
+		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id=?`, guard.PositionID).Scan(ctx, &positionID); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
-			return fmt.Errorf("settle publication source cleanup: lock position: %w", err)
+			return fmt.Errorf("settle publication source cleanup: read position: %w", err)
 		}
 
-		var operation Operation
-		if err := tx.NewSelect().Model(&operation).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+		var operation cleanupDeliveryOperation
+		if err := tx.NewRaw(readCleanupDeliveryOperationSQL, guard.OperationID).Scan(ctx, &operation); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
-			return fmt.Errorf("settle publication source cleanup: lock operation: %w", err)
+			return fmt.Errorf("settle publication source cleanup: read operation: %w", err)
 		}
 		var summary publicationSourceCleanupOperationSnapshot
 		if err := decodeStrictJSON(operation.InputSnapshot, &summary); err != nil {
@@ -54,16 +51,16 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanup(ctx con
 			return nil
 		}
 
-		var items []SourceCleanupItem
-		if err := tx.NewSelect().Model(&items).Where("operation_id=?", guard.OperationID).Order("id ASC").For("UPDATE").Scan(ctx); err != nil && err != sql.ErrNoRows {
-			return fmt.Errorf("settle publication source cleanup: lock items: %w", err)
+		var items []cleanupDeliveryItem
+		if err := tx.NewRaw(readCleanupDeliveryItemsSQL, guard.OperationID).Scan(ctx, &items); err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("settle publication source cleanup: read items: %w", err)
 		}
 		if len(items) == 0 {
 			return nil
 		}
-		var owners []SourceCleanupOwner
-		if err := tx.NewSelect().Model(&owners).Where("operation_id=?", guard.OperationID).Order("item_id ASC").For("UPDATE").Scan(ctx); err != nil && err != sql.ErrNoRows {
-			return fmt.Errorf("settle publication source cleanup: lock owners: %w", err)
+		var owners []cleanupDeliveryOwner
+		if err := tx.NewRaw(readCleanupDeliveryOwnersSQL, guard.OperationID).Scan(ctx, &owners); err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("settle publication source cleanup: read owners: %w", err)
 		}
 		if len(owners) != len(items) {
 			return nil
@@ -88,11 +85,11 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanup(ctx con
 		var riverKind, riverState string
 		var riverAttempt int
 		var riverArgs []byte
-		if err := tx.NewRaw(`SELECT kind,state,attempt,args FROM river_job WHERE id=? FOR UPDATE`, guard.RiverJobID).Scan(ctx, &riverKind, &riverState, &riverAttempt, &riverArgs); err != nil {
+		if err := tx.NewRaw(readCleanupDeliveryRiverSQL, guard.RiverJobID).Scan(ctx, &riverKind, &riverState, &riverAttempt, &riverArgs); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
-			return fmt.Errorf("settle publication source cleanup: lock River job: %w", err)
+			return fmt.Errorf("settle publication source cleanup: read River job: %w", err)
 		}
 		var args publicationSourceCleanupJobArgs
 		if err := decodeStrictJSON(riverArgs, &args); err != nil {
@@ -103,40 +100,24 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanup(ctx con
 		}
 
 		var claims []PublicationExecutionClaim
-		if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").For("UPDATE").Scan(ctx); err != nil && err != sql.ErrNoRows {
-			return fmt.Errorf("settle publication source cleanup: lock execution claims: %w", err)
+		if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").Scan(ctx); err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("settle publication source cleanup: read execution claims: %w", err)
 		}
 		if len(claims) != 1 || claims[0].State != "executing" || !publicationSourceCleanupClaimMatches(claims[0], guard) {
 			return nil
 		}
 
-		ownerDelete, err := tx.NewRaw(`DELETE FROM source_cleanup_owner WHERE operation_id=?`, guard.OperationID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("settle publication source cleanup: delete owners: %w", err)
-		}
-		if err := requireRowsAffected(ownerDelete, int64(len(owners)), "settle publication source cleanup owners"); err != nil {
+		if err := transitionCleanupDeliveryTx(ctx, tx, guard, operation, riverArgs, items, owners, 1,
+			`state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL`); err != nil {
 			return err
 		}
-		itemDelete, err := tx.NewRaw(`DELETE FROM source_cleanup_item WHERE operation_id=? AND state='claimed'`, guard.OperationID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("settle publication source cleanup: delete items: %w", err)
-		}
-		if err := requireRowsAffected(itemDelete, int64(len(items)), "settle publication source cleanup items"); err != nil {
+		if err := deleteCleanupDeliveryItemsTx(ctx, tx, guard.OperationID, items, owners); err != nil {
 			return err
 		}
-		claimDelete, err := tx.NewRaw(`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=? AND state='executing'`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("settle publication source cleanup: delete execution claim: %w", err)
-		}
-		if err := requireRowsAffected(claimDelete, 1, "settle publication source cleanup execution claim"); err != nil {
+		if err := releaseCleanupDeliveryClaimTx(ctx, tx, guard, 1); err != nil {
 			return err
 		}
-		operationUpdate, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL
-			WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='running' AND attempt=? AND river_job_id=?`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("settle publication source cleanup: succeed operation: %w", err)
-		}
-		if err := requireRowsAffected(operationUpdate, 1, "settle publication source cleanup operation"); err != nil {
+		if err := verifyCleanupDeliveryRiverTx(ctx, tx, guard, riverArgs); err != nil {
 			return err
 		}
 		settled = true

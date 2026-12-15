@@ -34,12 +34,12 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanupExplicit
 		if len(refs) == 0 {
 			return nil
 		}
-		proof, _, valid, err := repository.lockPublicationSourceCleanupRetryResolutionProof(ctx, tx, guard, refs[0].ItemID, publicationSourceCleanupExplicitRetryAcknowledgementPhase)
+		proof, _, valid, err := repository.readPublicationSourceCleanupRetryResolutionProof(ctx, tx, guard, refs[0].ItemID, publicationSourceCleanupExplicitRetryAcknowledgementPhase)
 		if err != nil || !valid {
 			return err
 		}
 		grant := proof.grant
-		// Rebuild binding from the locked, authoritative rows using the same
+		// Rebuild binding from retained evidence using the same
 		// identity used by claim and resolution admission.
 		var oldClaim PublicationExecutionClaim
 		if err := tx.NewSelect().Model(&oldClaim).Where("operation_id=?", proof.oldGuard.OperationID).Scan(ctx); err != nil {
@@ -76,8 +76,8 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanupExplicit
 			}
 		}
 		var resolutions []SourceCleanupExplicitRetryResolution
-		if err := tx.NewSelect().Model(&resolutions).Where("retry_id=?", grant.ID).Order("item_id ASC").For("UPDATE").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("settle explicit publication source cleanup retry: lock resolutions: %w", err)
+		if err := tx.NewSelect().Model(&resolutions).Where("retry_id=?", grant.ID).Order("item_id ASC").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("settle explicit publication source cleanup retry: read resolutions: %w", err)
 		}
 		if len(resolutions) != len(items) {
 			return nil
@@ -85,7 +85,7 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanupExplicit
 		frontierKinds := map[uuid.UUID]SourceCleanupRecoveryItem{}
 		if grant.FrontierRevision != nil {
 			var revision uuid.UUID
-			if err := tx.NewRaw(`SELECT revision FROM source_cleanup_recovery_state WHERE original_operation_id=? FOR UPDATE`, proof.oldGuard.OperationID).Scan(ctx, &revision); err != nil {
+			if err := tx.NewRaw(`SELECT revision FROM source_cleanup_recovery_state WHERE original_operation_id=?`, proof.oldGuard.OperationID).Scan(ctx, &revision); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
@@ -95,11 +95,14 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanupExplicit
 				return nil
 			}
 			var current []SourceCleanupRecoveryItem
-			if err := tx.NewSelect().Model(&current).Where("original_operation_id=?", proof.oldGuard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(&current).Where("original_operation_id=?", proof.oldGuard.OperationID).Scan(ctx); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
 				return fmt.Errorf("settle explicit publication source cleanup retry: read current frontier items: %w", err)
+			}
+			if len(current) != len(items) {
+				return nil
 			}
 			for _, v := range current {
 				frontierKinds[v.ItemID] = v
@@ -117,7 +120,7 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanupExplicit
 				case "native_removed", "absent_after_explicit_retry", "original_native_completed":
 					validKind = resolution.ResolutionKind != nil && *resolution.ResolutionKind == frontier.Kind
 				}
-			} else {
+			} else if grant.FrontierRevision == nil {
 				validKind = resolution.ResolutionKind != nil && validRetryResolutionKind(*resolution.ResolutionKind, item)
 			}
 			if resolution.ItemID != item.ItemID || !publicationSourceCleanupRetryResolutionMatches(resolution, grant.ID, item.ItemID, guard) || resolution.NoMutationAt != nil || resolution.CompletedAt == nil || resolution.CompletedAt.IsZero() || !validKind {
@@ -125,21 +128,25 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanupExplicit
 			}
 		}
 		var retry Operation
-		if err := tx.NewSelect().Model(&retry).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+		if err := tx.NewSelect().Model(&retry).Where("id=?", guard.OperationID).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
-			return fmt.Errorf("settle explicit publication source cleanup retry: lock retry operation: %w", err)
+			return fmt.Errorf("settle explicit publication source cleanup retry: read retry operation: %w", err)
 		}
 		if retry.Kind != "retry_publication_sources_v1" || retry.State != "running" || retry.Stage != "cleanup_retry_running" || retry.Attempt != guard.ApplicationAttempt || retry.RiverJobID == nil || *retry.RiverJobID != guard.RiverJobID {
 			return nil
 		}
-		if err := terminalizeRetryAndDeleteEvidence(ctx, tx, guard, proof.oldGuard, grant, refs, resolutions, original); err != nil {
+		if err := terminalizeRetryAndDeleteEvidence(ctx, tx, guard, proof.oldGuard, grant, refs, resolutions, items, frontierKinds,
+			original, retry, oldClaim.RiverAttemptedAt, proof.riverAttemptedAt); err != nil {
 			return err
 		}
 		settled = true
 		return nil
 	})
+	if errors.Is(err, errPublicationSourceCleanupRetryChanged) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -177,49 +184,99 @@ func retryMutationTime(value *string) (time.Time, bool) {
 	return parsed, err == nil
 }
 
-func terminalizeRetryAndDeleteEvidence(ctx context.Context, tx bun.Tx, guard, oldGuard PublicationSourceCleanupDeliveryGuard, grant SourceCleanupExplicitRetry, refs []SourceCleanupExplicitRetryItem, resolutions []SourceCleanupExplicitRetryResolution, original Operation) error {
-	var frontierItems int64
-	if grant.FrontierRevision != nil {
-		if err := tx.NewRaw(`SELECT count(*) FROM source_cleanup_recovery_item WHERE original_operation_id=?`, oldGuard.OperationID).Scan(ctx, &frontierItems); err != nil {
-			return fmt.Errorf("settle explicit publication source cleanup retry: count current frontier: %w", err)
+func terminalizeRetryAndDeleteEvidence(ctx context.Context, tx bun.Tx, guard, oldGuard PublicationSourceCleanupDeliveryGuard,
+	grant SourceCleanupExplicitRetry, refs []SourceCleanupExplicitRetryItem, resolutions []SourceCleanupExplicitRetryResolution,
+	items []publicationSourceCleanupRetryItemBinding, frontier map[uuid.UUID]SourceCleanupRecoveryItem, original, retry Operation,
+	oldAttemptedAt, retryAttemptedAt *time.Time,
+) error {
+	write := func(action, query string, args ...any) error {
+		result, err := tx.NewRaw(query, args...).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("settle explicit publication source cleanup retry: %s: %w", action, err)
 		}
+		return requireCleanupRetryWrite(result, 1, action)
 	}
-	update, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL WHERE id=? AND state='running' AND stage='cleanup_retry_running' AND attempt=? AND river_job_id=?`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("settle explicit publication source cleanup retry: terminalize retry: %w", err)
-	}
-	if err := requireRowsAffected(update, 1, "terminalize explicit publication source cleanup retry"); err != nil {
+	args := []any{guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, string(retry.InputSnapshot)}
+	args = append(args, cleanupRetryOwnerArguments(ctx, guard, grant.ID)...)
+	args = append(args, cleanupRetryJobArguments(guard, retryAttemptedAt)...)
+	if err := write("terminalize retry", operationWriteSQL(`UPDATE operation
+		SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL
+		WHERE id=? AND kind='retry_publication_sources_v1' AND state='running' AND stage='cleanup_retry_running'
+		AND attempt=? AND river_job_id=? AND input_snapshot=?::jsonb AND `+cleanupRetryExecutingOwner+`
+		AND `+cleanupRetryRunningJob), args...); err != nil {
 		return err
 	}
-	deleteBy := []struct {
-		query, label string
-		args         []any
-	}{
-		{`DELETE FROM source_cleanup_explicit_retry_resolution WHERE retry_id=?`, "delete retry resolutions", []any{grant.ID}},
-		{`DELETE FROM source_cleanup_explicit_retry_item WHERE retry_id=? AND original_operation_id=?`, "delete retry item references", []any{grant.ID, oldGuard.OperationID}},
-		{`DELETE FROM source_cleanup_explicit_retry WHERE id=? AND recovery_operation_id=?`, "delete retry grant", []any{grant.ID, guard.OperationID}},
-		{`DELETE FROM source_cleanup_owner WHERE operation_id=?`, "delete original cleanup owners", []any{oldGuard.OperationID}},
-		{`DELETE FROM source_cleanup_recovery_item WHERE original_operation_id=?`, "delete current cleanup frontier items", []any{oldGuard.OperationID}},
-		{`DELETE FROM source_cleanup_recovery_state WHERE original_operation_id=?`, "delete current cleanup frontier", []any{oldGuard.OperationID}},
-		{`DELETE FROM source_cleanup_item WHERE operation_id=?`, "delete original cleanup items", []any{oldGuard.OperationID}},
-		{`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=?`, "delete original execution claim", []any{oldGuard.OperationID, oldGuard.ApplicationAttempt, oldGuard.RiverJobID, oldGuard.RiverAttempt, oldGuard.ClaimUUID, oldGuard.BootUUID, oldGuard.DeliveryToken, oldGuard.Epoch}},
-		{`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=?`, "delete retry execution claim", []any{guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch}},
-		{operationWriteSQL(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='failed' AND stage='cleanup_recovery_required' AND attempt=? AND river_job_id=? AND input_snapshot=?`), "settle original cleanup operation", []any{original.ID, oldGuard.ApplicationAttempt, oldGuard.RiverJobID, original.InputSnapshot}},
-		{operationWriteSQL(`DELETE FROM operation WHERE id=? AND kind='retry_publication_sources_v1' AND state='succeeded' AND stage='finished' AND attempt=? AND river_job_id=?`), "delete settled retry operation", []any{guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID}},
-	}
-	frontierStates := int64(0)
-	if grant.FrontierRevision != nil {
-		frontierStates = 1
-	}
-	expected := []int64{int64(len(resolutions)), int64(len(refs)), 1, int64(len(refs)), frontierItems, frontierStates, int64(len(refs)), 1, 1, 1, 1}
-	for i, statement := range deleteBy {
-		result, err := tx.NewRaw(statement.query, statement.args...).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("settle explicit publication source cleanup retry: %s: %w", statement.label, err)
-		}
-		if err := requireRowsAffected(result, expected[i], statement.label); err != nil {
+	for _, row := range resolutions {
+		if err := write("delete retry resolution", `DELETE FROM source_cleanup_explicit_retry_resolution
+			WHERE retry_id=? AND item_id=? AND recovery_operation_id=? AND application_attempt=? AND river_job_id=?
+			AND claim_uuid=? AND started_at=? AND completed_at=? AND resolution_kind=? AND no_mutation_at IS NULL`,
+			row.RetryID, row.ItemID, row.RecoveryOperationID, row.ApplicationAttempt, row.RiverJobID,
+			row.ClaimUUID, row.StartedAt, row.CompletedAt, row.ResolutionKind); err != nil {
 			return err
 		}
 	}
-	return nil
+	for _, ref := range refs {
+		if err := write("delete retry item reference", `DELETE FROM source_cleanup_explicit_retry_item
+			WHERE retry_id=? AND original_operation_id=? AND item_id=? AND owner_uuid=?`,
+			ref.RetryID, ref.OriginalOperationID, ref.ItemID, ref.OwnerUUID); err != nil {
+			return err
+		}
+	}
+	if err := write("delete retry grant", `DELETE FROM source_cleanup_explicit_retry g WHERE `+
+		cleanupRetryGrantIdentity, cleanupRetryGrantArguments(grant)...); err != nil {
+		return err
+	}
+	for _, item := range items {
+		if err := write("delete original cleanup owner", `DELETE FROM source_cleanup_owner
+			WHERE item_id=? AND operation_id=? AND application_attempt=? AND river_job_id=? AND owner_uuid=?
+			AND source_root_id=? AND source_location_id=? AND work_id=?`,
+			item.ItemID, oldGuard.OperationID, oldGuard.ApplicationAttempt, oldGuard.RiverJobID,
+			item.OwnerUUID, item.SourceRootID, item.SourceLocationID, item.WorkID); err != nil {
+			return err
+		}
+		if row, ok := frontier[item.ItemID]; ok {
+			if err := write("delete cleanup frontier item", `DELETE FROM source_cleanup_recovery_item
+				WHERE original_operation_id=? AND item_id=? AND kind=?
+				AND started_at IS NOT DISTINCT FROM ? AND completed_at IS NOT DISTINCT FROM ?`,
+				row.OriginalOperationID, row.ItemID, row.Kind, row.StartedAt, row.CompletedAt); err != nil {
+				return err
+			}
+		}
+		if err := write("delete original cleanup item", `DELETE FROM source_cleanup_item
+			WHERE id=? AND operation_id=? AND position_id=? AND epoch=? AND publication_generation=?
+			AND state=? AND source_snapshot=?::jsonb AND borrower_revision=?
+			AND safe_error IS NOT DISTINCT FROM ? AND mutation_claim_uuid IS NOT DISTINCT FROM ?
+			AND mutation_started_at IS NOT DISTINCT FROM ?::timestamptz AND mutation_completed_at IS NOT DISTINCT FROM ?::timestamptz`,
+			item.ItemID, oldGuard.OperationID, oldGuard.PositionID, oldGuard.Epoch, grant.PublicationGeneration,
+			item.State, string(item.SourceSnapshot), item.BorrowerRevision, item.SafeError, item.MutationClaimUUID,
+			item.MutationStartedAt, item.MutationCompletedAt); err != nil {
+			return err
+		}
+	}
+	if grant.FrontierRevision != nil {
+		if err := write("delete cleanup frontier", `DELETE FROM source_cleanup_recovery_state WHERE original_operation_id=? AND revision=?`,
+			oldGuard.OperationID, *grant.FrontierRevision); err != nil {
+			return err
+		}
+	}
+	if err := write("delete original execution claim", `DELETE FROM publication_execution_claim WHERE `+
+		cleanupRetryClaimIdentity+` AND river_attempted_at IS NOT DISTINCT FROM ?`,
+		append(cleanupRetryClaimArguments(oldGuard, "recovery_required"), oldAttemptedAt)...); err != nil {
+		return err
+	}
+	if err := write("delete retry execution claim", `DELETE FROM publication_execution_claim WHERE `+
+		cleanupRetryClaimIdentity+` AND river_attempted_at IS NOT DISTINCT FROM ?`,
+		append(cleanupRetryClaimArguments(guard, "executing"), retryAttemptedAt)...); err != nil {
+		return err
+	}
+	if err := write("settle original cleanup operation", operationWriteSQL(`UPDATE operation
+		SET state='succeeded',stage='finished',finished_at=now(),updated_at=now(),safe_error=NULL
+		WHERE id=? AND kind='cleanup_publication_sources_v1' AND state='failed' AND stage='cleanup_recovery_required'
+		AND attempt=? AND river_job_id=? AND input_snapshot=?::jsonb AND safe_error=? AND finished_at=?`),
+		original.ID, oldGuard.ApplicationAttempt, oldGuard.RiverJobID, string(original.InputSnapshot), original.SafeError, original.FinishedAt); err != nil {
+		return err
+	}
+	return write("delete settled retry operation", operationWriteSQL(`DELETE FROM operation
+		WHERE id=? AND kind='retry_publication_sources_v1' AND state='succeeded' AND stage='finished' AND attempt=? AND river_job_id=?
+		AND input_snapshot=?::jsonb`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, string(retry.InputSnapshot))
 }

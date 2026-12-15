@@ -51,6 +51,7 @@ func (resume CoverArtArchiveResume) Witness() CoverArtArchiveResumeWitness {
 // ReadCoverArtArchiveResume returns a resumable prefix for the exact release,
 // image and MIME. An expired prefix is reported as absent and left for the
 // periodic cleanup so a concurrent newer save is never deleted.
+// A cached original does not invalidate an independent checkpoint.
 func (repository *LibraryRepository) ReadCoverArtArchiveResume(ctx context.Context, releaseMBID, imageID, mime string) (CoverArtArchiveResume, bool, error) {
 	mbid, err := canonicalCoverArtArchiveMBID(releaseMBID)
 	if err != nil {
@@ -68,8 +69,8 @@ func (repository *LibraryRepository) ReadCoverArtArchiveResume(ctx context.Conte
 	// Expired prefixes are filtered here rather than deleted by a bare key, so a
 	// concurrent save of newer progress cannot be removed by this read.
 	err = repository.db.NewRaw(`SELECT image_id, mime, etag, total_size_bytes, data, updated_at, generation
-		FROM cover_art_archive_resume WHERE release_mbid=? AND image_id=? AND mime=?
-		AND updated_at >= ?`, mbid, id, mime, time.Now().Add(-CoverArtArchiveResumeTTL)).
+		FROM cover_art_archive_resume WHERE release_mbid=? AND image_id=? AND mime=? AND updated_at >= ?`,
+		mbid, id, mime, time.Now().Add(-CoverArtArchiveResumeTTL)).
 		Scan(ctx, &result.ImageID, &result.MIME, &result.ETag, &result.TotalSizeBytes, &result.Data, &result.UpdatedAt, &result.Generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CoverArtArchiveResume{}, false, nil
@@ -86,8 +87,8 @@ func (repository *LibraryRepository) ReadCoverArtArchiveResume(ctx context.Conte
 
 // SaveCoverArtArchiveResume stores a verified partial prefix. The exact release,
 // image and MIME form the identity. For the same validator and total, the
-// longest prefix wins. A canonical original already committed under the release
-// lock suppresses the save entirely. It never writes cached image bytes.
+// longest prefix wins. A committed canonical original prevents new saves, not
+// reads of checkpoints that were never observed by the successful request.
 func (repository *LibraryRepository) SaveCoverArtArchiveResume(ctx context.Context, releaseMBID string, resume CoverArtArchiveResume) error {
 	mbid, err := canonicalCoverArtArchiveMBID(releaseMBID)
 	if err != nil {
@@ -99,15 +100,8 @@ func (repository *LibraryRepository) SaveCoverArtArchiveResume(ctx context.Conte
 	}
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release (release_mbid) VALUES (?)
-			ON CONFLICT (release_mbid) DO UPDATE SET updated_at=now()`, mbid).Exec(ctx); err != nil {
+			ON CONFLICT (release_mbid) DO NOTHING`, mbid).Exec(ctx); err != nil {
 			return fmt.Errorf("save cover art archive resume: ensure release cache: %w", err)
-		}
-		cached, err := hasCachedCoverArtArchiveOriginal(ctx, tx, mbid, resume.ImageID)
-		if err != nil {
-			return fmt.Errorf("save cover art archive resume: %w", err)
-		}
-		if cached {
-			return nil
 		}
 		if _, err := writeCoverArtArchiveResume(ctx, tx, mbid, resume); err != nil {
 			return fmt.Errorf("save cover art archive resume: %w", err)
@@ -139,8 +133,8 @@ func canonicalCoverArtArchiveResume(resume CoverArtArchiveResume) (CoverArtArchi
 	return resume, nil
 }
 
-// The release row must already be locked, so this cannot race a canonical
-// original being committed.
+// Report whether the current snapshot has a canonical original. The resume
+// write also checks its own snapshot and never writes to the original cache.
 func hasCachedCoverArtArchiveOriginal(ctx context.Context, tx bun.Tx, mbid, id string) (bool, error) {
 	var cached int
 	err := tx.NewRaw(`SELECT 1 FROM cover_art_archive_image
@@ -155,40 +149,49 @@ func hasCachedCoverArtArchiveOriginal(ctx context.Context, tx bun.Tx, mbid, id s
 	return true, nil
 }
 
-// writeCoverArtArchiveResume requires the release lock and returns only the
-// number of bytes written by this attempt, not the length of a preexisting row.
+// writeCoverArtArchiveResume counts only newly written bytes, not a TTL refresh.
+// Only the observed generation can change representations or refresh the TTL.
+// A concurrent save for the same representation can still extend its prefix.
 func writeCoverArtArchiveResume(ctx context.Context, tx bun.Tx, mbid string, resume CoverArtArchiveResume) (int, error) {
 	var written int
-	err := tx.NewRaw(`INSERT INTO cover_art_archive_resume
+	err := tx.NewRaw(`WITH input AS MATERIALIZED (
+		SELECT ?::uuid AS release_mbid, ?::text AS image_id, ?::text AS mime, ?::text AS etag,
+			?::bigint AS total_size_bytes, ?::bytea AS data, clock_timestamp() AS updated_at,
+			clock_timestamp() - (? * interval '1 second') AS cutoff
+	), previous AS MATERIALIZED (
+		SELECT r.generation
+		FROM cover_art_archive_resume r JOIN input i USING (release_mbid, image_id, mime)
+	)
+	INSERT INTO cover_art_archive_resume AS r
 		(release_mbid, image_id, mime, etag, total_size_bytes, data, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, clock_timestamp())
+		SELECT i.release_mbid, i.image_id, i.mime, i.etag, i.total_size_bytes, i.data, i.updated_at FROM input i
+		WHERE NOT EXISTS (SELECT 1 FROM cover_art_archive_image c
+			WHERE c.release_mbid=i.release_mbid AND c.image_id=i.image_id AND c.original_mime IS NOT NULL)
 		ON CONFLICT (release_mbid, image_id, mime) DO UPDATE SET
 			etag=EXCLUDED.etag, total_size_bytes=EXCLUDED.total_size_bytes,
-			data=EXCLUDED.data, updated_at=EXCLUDED.updated_at, generation=EXCLUDED.generation
-		WHERE cover_art_archive_resume.etag <> EXCLUDED.etag
-			OR cover_art_archive_resume.total_size_bytes <> EXCLUDED.total_size_bytes
-			OR octet_length(cover_art_archive_resume.data) < octet_length(EXCLUDED.data)
-			OR cover_art_archive_resume.updated_at < EXCLUDED.updated_at - (? * interval '1 second')
-		RETURNING octet_length(data)`,
+			data=CASE WHEN r.etag<>EXCLUDED.etag OR r.total_size_bytes<>EXCLUDED.total_size_bytes
+				OR r.updated_at<(SELECT cutoff FROM input) OR octet_length(r.data)<octet_length(EXCLUDED.data)
+				THEN EXCLUDED.data ELSE r.data END,
+			updated_at=GREATEST(r.updated_at, EXCLUDED.updated_at), generation=EXCLUDED.generation
+		WHERE r.generation=(SELECT generation FROM previous)
+			OR (r.etag=EXCLUDED.etag AND r.total_size_bytes=EXCLUDED.total_size_bytes
+				AND octet_length(r.data)<octet_length(EXCLUDED.data))
+		RETURNING CASE WHEN old.generation IS NULL OR old.etag<>new.etag OR old.total_size_bytes<>new.total_size_bytes
+			OR old.updated_at<(SELECT cutoff FROM input) OR octet_length(old.data)<octet_length(new.data)
+			THEN octet_length(new.data) ELSE 0 END`,
 		mbid, resume.ImageID, resume.MIME, resume.ETag, resume.TotalSizeBytes, resume.Data,
 		int64(CoverArtArchiveResumeTTL/time.Second)).Scan(ctx, &written)
 	if err == nil {
 		return written, nil
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("store prefix: %w", err)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
 	}
-	// Preserve the legacy TTL refresh for shorter attempts, but that is not
-	// payload progress.
-	if _, err := tx.NewRaw(`UPDATE cover_art_archive_resume SET updated_at=clock_timestamp(), generation=gen_random_uuid()
-		WHERE release_mbid=? AND image_id=? AND mime=?`, mbid, resume.ImageID, resume.MIME).Exec(ctx); err != nil {
-		return 0, fmt.Errorf("refresh prefix: %w", err)
-	}
-	return 0, nil
+	return 0, fmt.Errorf("store prefix: %w", err)
 }
 
-// The release and live claim must already be locked. A missing or superseded
-// witness is a no-op, not permission to delete the current checkpoint.
+// A missing or superseded witness is a no-op, not permission to delete the
+// current checkpoint. Claim settlement must still succeed before commit.
 func deleteObservedCoverArtArchiveResume(ctx context.Context, tx bun.Tx, release uuid.UUID, observed *CoverArtArchiveResumeWitness) error {
 	if observed == nil {
 		return nil

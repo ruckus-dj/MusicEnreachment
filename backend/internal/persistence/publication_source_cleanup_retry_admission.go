@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -110,8 +111,8 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanupExplicitR
 		return result, fmt.Errorf("admit explicit publication source cleanup retry: original operation and River client are required")
 	}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		// This unlocked read only discovers the lock set and guard. The phase
-		// validator below re-reads every identity after acquiring canonical gates.
+		// Discover the original tuple and validate current inputs before
+		// attempting to publish a grant for that exact retained authority.
 		var original Operation
 		if err := tx.NewSelect().Model(&original).Where("id=?", originalOperationID).Scan(ctx); err != nil {
 			if err == sql.ErrNoRows {
@@ -188,15 +189,45 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanupExplicitR
 		if err := repository.enqueueOwnedCleanupOperationTx(ctx, tx, recoveryOperation, client, publicationSourceCleanupRetryJobArgs{OperationID: recoveryOperationID}); err != nil {
 			return fmt.Errorf("admit explicit publication source cleanup retry: enqueue recovery operation: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO source_cleanup_explicit_retry
+		args := []any{grantID, recoveryOperationID, originalOperationID, original.Attempt, *original.RiverJobID,
+			claim.ClaimUUID, summary.PositionID, summary.OutputEpoch, binding.PublicationGeneration, string(encodedBinding),
+			originalOperationID, original.Attempt, *original.RiverJobID, string(original.InputSnapshot)}
+		args = append(args, cleanupRetryClaimArguments(guard, "recovery_required")...)
+		args = append(args, originalOperationID, summary.PositionID, summary.OutputEpoch, binding.PublicationGeneration)
+		inserted, err := tx.NewRaw(`INSERT INTO source_cleanup_explicit_retry
 			(id,recovery_operation_id,original_operation_id,original_application_attempt,original_river_job_id,original_claim_uuid,position_id,epoch,publication_generation,binding)
-			VALUES (?,?,?,?,?,?,?,?,?,?::jsonb)`, grantID, recoveryOperationID, originalOperationID, original.Attempt, *original.RiverJobID,
-			claim.ClaimUUID, summary.PositionID, summary.OutputEpoch, binding.PublicationGeneration, string(encodedBinding)).Exec(ctx); err != nil {
+			SELECT ?::uuid,?::uuid,?::uuid,?,?,?::uuid,?::uuid,?::uuid,?::uuid,?::jsonb
+			WHERE EXISTS (SELECT 1 FROM operation WHERE id=? AND kind='cleanup_publication_sources_v1'
+				AND state='failed' AND stage='cleanup_recovery_required' AND attempt=? AND river_job_id=? AND input_snapshot=?::jsonb)
+			AND EXISTS (SELECT 1 FROM publication_execution_claim WHERE `+cleanupRetryClaimIdentity+`)
+			AND NOT EXISTS (SELECT 1 FROM source_cleanup_recovery_state WHERE original_operation_id=?)
+			AND EXISTS (SELECT 1 FROM track_publication WHERE position_id=? AND epoch=? AND generation=?)
+			ON CONFLICT (original_operation_id, original_claim_uuid) DO NOTHING`, args...).Exec(ctx)
+		if err != nil {
 			return fmt.Errorf("admit explicit publication source cleanup retry: insert grant: %w", err)
 		}
+		if err := requireCleanupRetryWrite(inserted, 1, "insert explicit publication source cleanup retry grant"); err != nil {
+			return err
+		}
 		for _, item := range binding.Items {
-			if _, err := tx.NewRaw(`INSERT INTO source_cleanup_explicit_retry_item(retry_id,original_operation_id,item_id,owner_uuid) VALUES (?,?,?,?)`, grantID, originalOperationID, item.ItemID, item.OwnerUUID).Exec(ctx); err != nil {
+			bound, err := tx.NewRaw(`INSERT INTO source_cleanup_explicit_retry_item(retry_id,original_operation_id,item_id,owner_uuid)
+				SELECT ?::uuid, i.operation_id, i.id, owner.owner_uuid FROM source_cleanup_item i
+				JOIN source_cleanup_owner owner ON owner.item_id=i.id AND owner.operation_id=i.operation_id
+				WHERE i.id=? AND i.operation_id=? AND i.position_id=? AND i.epoch=? AND i.publication_generation=?
+				AND i.state=? AND i.source_snapshot=?::jsonb AND i.borrower_revision=?
+				AND i.safe_error IS NOT DISTINCT FROM ? AND i.mutation_claim_uuid IS NOT DISTINCT FROM ?
+				AND i.mutation_started_at IS NOT DISTINCT FROM ?::timestamptz AND i.mutation_completed_at IS NOT DISTINCT FROM ?::timestamptz
+				AND owner.application_attempt=? AND owner.river_job_id=? AND owner.owner_uuid=?
+				AND owner.source_root_id=? AND owner.source_location_id=? AND owner.work_id=?`,
+				grantID, item.ItemID, originalOperationID, guard.PositionID, guard.Epoch, binding.PublicationGeneration,
+				item.State, string(item.SourceSnapshot), item.BorrowerRevision, item.SafeError, item.MutationClaimUUID,
+				item.MutationStartedAt, item.MutationCompletedAt, guard.ApplicationAttempt, guard.RiverJobID,
+				item.OwnerUUID, item.SourceRootID, item.SourceLocationID, item.WorkID).Exec(ctx)
+			if err != nil {
 				return fmt.Errorf("admit explicit publication source cleanup retry: bind retained item: %w", err)
+			}
+			if err := requireCleanupRetryWrite(bound, 1, "bind retained cleanup retry item"); err != nil {
+				return err
 			}
 		}
 		if err := requirePublicationSourceCleanupRetryOwnership(ctx, tx, recoveryOperationID, originalOperationID); err != nil {
@@ -205,6 +236,9 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanupExplicitR
 		result.OperationID = recoveryOperationID
 		return nil
 	})
+	if errors.Is(err, errPublicationSourceCleanupRetryChanged) {
+		return PublicationSourceCleanupExplicitRetryResult{Blockers: []string{"original cleanup delivery or retry grant changed during admission"}}, nil
+	}
 	if err != nil {
 		return PublicationSourceCleanupExplicitRetryResult{}, err
 	}
@@ -212,8 +246,7 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanupExplicitR
 }
 
 // Check the complete graph in the same transaction that publishes a retry.
-// The original cleanup's admission gates serialize this check with legitimate
-// writers; foreign keys and conditional mutations still fence row identity.
+// Foreign keys and conditional mutations fence the retained row identities.
 func requirePublicationSourceCleanupRetryOwnership(ctx context.Context, tx bun.IDB, retryID, originalID uuid.UUID) error {
 	exact, err := publicationSourceCleanupRetryOwnershipMatches(ctx, tx, retryID, originalID)
 	if err != nil {

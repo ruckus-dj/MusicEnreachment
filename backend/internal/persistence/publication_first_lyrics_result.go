@@ -118,8 +118,8 @@ func (repository *SetupManagerRepository) SavePublicationFirstLyricsResult(
 		digest = result.LyricsSHA256
 	}
 	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		// Serialize only the position's manual metadata row with the check
-		// and insert. No album, source or planning guard is acquired.
+		// Check the sampled input versions at the insert. A provider result is
+		// a fallback fact, not authority to replace later manual metadata.
 		insert, err := tx.NewRaw(`INSERT INTO publication_first_lyrics_result(position_id,outcome,lyrics,lyrics_sha256)
 			SELECT position.id,?,?,?
 			FROM release_track position
@@ -147,7 +147,6 @@ func (repository *SetupManagerRepository) SavePublicationFirstLyricsResult(
 							WHERE p.apply_operation_id=album.apply_operation_id AND p.position_id=position.id
 								AND (p.done OR p.album_delivery=album.album_delivery))
 				)
-			FOR NO KEY UPDATE OF position
 			ON CONFLICT (position_id) DO NOTHING`,
 			result.Outcome, result.Lyrics, digest, witness.OutputEpoch, witness.AssociationID,
 			args.PositionID, witness.ReleaseID, witness.MetadataRevision, witness.MediaVariantID, witness.DecisionMethod,

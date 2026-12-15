@@ -126,11 +126,18 @@ func (repository *IncomingMatchCandidateRepository) requestManualAutoAlbumPublic
 		return errors.New("unknown matching confirmation kind")
 	}
 	delivery := uuid.New()
-	if _, err := tx.NewRaw(`INSERT INTO publication_automatic_album
+	insert, err := tx.NewRaw(`INSERT INTO publication_automatic_album
 		(apply_operation_id,album_delivery,output_epoch,release_id,scope,manual_receipt_request_id,local_receipt_request_id)
-		VALUES (?,?,?,?,?::jsonb,?,?)`, id, delivery, confirmation.Epoch, confirmation.ReleaseID, string(payload),
-		manualReceipt, localReceipt).Exec(ctx); err != nil {
-		return fmt.Errorf("store confirmation's automatic first publication request: %w", err)
+		SELECT ?,?,namespace.output_epoch,?,?::jsonb,?,?
+		FROM publication_namespace_state namespace WHERE `+automaticAlbumRequestEpochSQL+`
+			AND (EXISTS (SELECT 1 FROM manual_matching_receipt
+				WHERE request_id=? AND local_release_id=? AND retired_by_operation_id IS NULL)
+			OR EXISTS (SELECT 1 FROM local_matching_receipt
+				WHERE request_id=? AND response->>'local_release_id'=?))`,
+		id, delivery, confirmation.ReleaseID, string(payload), manualReceipt, localReceipt, confirmation.Epoch,
+		manualReceipt, confirmation.ReleaseID, localReceipt, confirmation.ReleaseID.String()).Exec(ctx)
+	if created, err := automaticAlbumRequestCreated(insert, err); err != nil || !created {
+		return err
 	}
 	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{
 		ApplyOperationID: id, Delivery: delivery,
@@ -183,9 +190,6 @@ func readPublicationManualAutoAlbum(ctx context.Context, db bun.IDB, id, deliver
 		WHERE album.apply_operation_id=? AND album.album_delivery=?
 			AND (manual.request_id IS NOT NULL OR local.request_id IS NOT NULL)
 			AND EXISTS (SELECT 1 FROM app_setting WHERE setting_name='publication_auto_complete_albums' AND setting_value='true')`
-	if _, locking := db.(bun.Tx); locking {
-		query += ` FOR SHARE OF album, grouping`
-	}
 	if err := db.NewRaw(query, id, delivery).Scan(ctx, &row); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil

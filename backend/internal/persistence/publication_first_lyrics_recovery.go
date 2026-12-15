@@ -42,7 +42,7 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstLyricsDeliveries(
 	var result error
 	for _, owner := range owners {
 		err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, owner.ApplyID, owner.Delivery)
+			row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, owner.ApplyID, owner.Delivery)
 			if err != nil || row == nil {
 				return err
 			}
@@ -65,30 +65,21 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstLyricsDeliveries(
 				if err != nil {
 					return err
 				}
-				// Once the position has a definitive result, its old in-flight
-				// lookup witness is no longer needed.
-				if fact != nil {
-					position.FirstLyricsLookup = nil
-					if err := saveAutomaticFirstLyricsLookup(ctx, tx, row, position.PositionID, nil); err != nil {
-						return err
-					}
-					changedPosition = position.PositionID
-					continue
-				}
 				present, err := automaticFirstLyricsDeliveryExists(ctx, tx, owner.ApplyID, position.PositionID, lookup)
 				if err != nil {
 					return err
 				}
-				if !present {
-					// The dispatcher must re-read the lookup and either
-					// reuse an applicable fact or admit a replacement.
-					position.FirstLyricsLookup = nil
-				} else {
-					lookup.JobID = 0
-					lookup.Exhausted = true
-				}
-				if err := saveAutomaticFirstLyricsLookup(ctx, tx, row, position.PositionID, position.FirstLyricsLookup); err != nil {
+				// Only a terminal job without a definitive result exhausts
+				// the lookup. Never clear a concurrently admitted successor.
+				if err := retireAutomaticFirstLyricsLookup(ctx, tx, row, position.PositionID, *lookup, present && fact == nil); err != nil {
 					return err
+				}
+				active, err = automaticFirstLyricsDeliveryActive(ctx, tx, owner.ApplyID, position.PositionID, lookup)
+				if err != nil {
+					return err
+				}
+				if active {
+					return ErrPublicationAdmissionConflict
 				}
 				changedPosition = position.PositionID
 			}
@@ -99,7 +90,9 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstLyricsDeliveries(
 				ApplyOperationID: owner.ApplyID, PositionID: changedPosition,
 			}, client)
 		})
-		result = errors.Join(result, err)
+		if !errors.Is(err, ErrPublicationAdmissionConflict) {
+			result = errors.Join(result, err)
+		}
 	}
 	return result
 }

@@ -224,9 +224,6 @@ func TestMusicBrainzPublicationDeltaPersistencePostgreSQL(t *testing.T) {
 	}
 	admitted := delta("A", "B")
 	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := lockPublicationReconciliationRequest(ctx, tx, epoch, position); err != nil {
-			return err
-		}
 		return settleMusicBrainzPublicationDeltaTx(ctx, tx, epoch, position, &PublicationProviderTagInput{
 			Current: PublicationCurrentWitness{RelativePath: "A.flac"}, ProviderSourceID: source,
 			Endpoint: admitted.Endpoint, ConfigurationIdentity: admitted.ConfigurationIdentity,

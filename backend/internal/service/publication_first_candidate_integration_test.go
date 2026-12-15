@@ -25,6 +25,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -86,7 +87,8 @@ func runT11FirstPublication(t *testing.T, run func(*t11FirstPublication), templa
 	var fixture *t11FirstPublication
 	testPublicationSourceExecution(t, "Track.flac", true, func(db *bun.DB, releaseID, positionID, trackID, epoch uuid.UUID, publications *LibraryPublications) {
 		ctx := context.Background()
-		manager := persistence.NewSetupManagerRepository(db)
+		manager := persistence.NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, db))
+		publications.repository = manager
 		store := persistence.NewSettingsRepository(db)
 		if len(templates) > 0 {
 			if err := store.Set(ctx, settings.PublicationPathTemplateKey, templates[0]); err != nil {

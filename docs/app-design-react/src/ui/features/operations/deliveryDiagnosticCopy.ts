@@ -117,6 +117,10 @@ export const deliveryFactLabels = {
       "Lock album for return to matching",
       "Блокировка альбома для возврата к сопоставлению",
     ),
+    update_automatic_album_position: label(
+      "Update automatic publication status for a track",
+      "Обновление статуса автоматической публикации трека",
+    ),
   },
   impact: {
     failed: label("Failed", "Сбой"),

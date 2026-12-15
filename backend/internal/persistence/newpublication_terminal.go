@@ -38,7 +38,7 @@ const terminalPublicationCandidates = `
 // TerminalPublicationCandidate is a bounded maintenance candidate for a
 // publication whose currently registered River job is terminal or missing.
 // The caller must pass the captured identity back to FailTerminalPublication;
-// that method rechecks it under lock before changing state.
+// that method checks it again when changing state.
 type TerminalPublicationCandidate struct {
 	OperationID        uuid.UUID
 	ApplicationAttempt int
@@ -62,7 +62,7 @@ func (repository *SetupManagerRepository) ListTerminalPublicationCandidates(ctx 
 }
 
 // RecoverTerminalPublicationJob handles one notified delivery, not a general
-// maintenance sweep. The locked guard in FailTerminalPublication rechecks
+// maintenance sweep. The conditional write in FailTerminalPublication rechecks
 // both the registered delivery and its current River state.
 func (repository *SetupManagerRepository) RecoverTerminalPublicationJob(ctx context.Context, jobID int64) error {
 	var candidates []TerminalPublicationCandidate
@@ -132,70 +132,30 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("fail terminal publication: lock output admission gate: %w", err)
 		}
-		var epoch uuid.UUID
-		if candidate.RiverState == "missing" && repository.riverInserter != nil {
-			if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton FOR SHARE`).
-				Scan(ctx, &epoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("restore missing publication: lock namespace epoch: %w", err)
-			}
+		snapshot, err := readMissingPublicationDelivery(ctx, tx, candidate.OperationID)
+		if err != nil || snapshot == nil {
+			return err
 		}
-		var positionID uuid.UUID
-		if err := tx.NewRaw(`SELECT position_id FROM track_publication_attempt WHERE operation_id=?`, candidate.OperationID).Scan(ctx, &positionID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("fail terminal publication: read attempt position: %w", err)
-		}
-		var lockedPosition uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? FOR UPDATE`, positionID).Scan(ctx, &lockedPosition); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("fail terminal publication: lock position: %w", err)
-		}
-		attempt := new(TrackPublicationAttempt)
-		if err := tx.NewSelect().Model(attempt).Where("operation_id=?", candidate.OperationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("fail terminal publication: lock attempt: %w", err)
-		}
-		operation := new(Operation)
-		if err := tx.NewSelect().Model(operation).Where("id=?", candidate.OperationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("fail terminal publication: lock operation: %w", err)
-		}
+		operation, attempt := &snapshot.operation, &snapshot.attempt
 		if operation.Kind != "publish_track_v1" || (operation.State != "queued" && operation.State != "running") ||
-			operation.Attempt != candidate.ApplicationAttempt || operation.RiverJobID == nil || *operation.RiverJobID != candidate.RiverJobID ||
-			attempt.PositionID != positionID {
+			operation.Attempt != candidate.ApplicationAttempt || operation.RiverJobID == nil || *operation.RiverJobID != candidate.RiverJobID {
 			return nil
 		}
 		// Business completion and handoff update the operation atomically.
 		// An exact owner that remains active after River completed has no
 		// recorded outcome; completion is not proof its claim is quiescent.
-		var riverState string
-		var riverAttempt int
-		var matchingDelivery, installerJob bool
-		err := tx.NewRaw(`SELECT j.state,j.attempt,
-			`+terminalPublicationDeliveryRoute+` AND j.args=jsonb_build_object('operation_id',?::text),
-			j.kind=? AND j.queue=?
-			FROM river_job j WHERE j.id=? FOR UPDATE`, candidate.OperationID.String(),
-			(publication.TrackArgs{}).Kind(), publication.Queue, candidate.RiverJobID).
-			Scan(ctx, &riverState, &riverAttempt, &matchingDelivery, &installerJob)
-		if errors.Is(err, sql.ErrNoRows) {
-			riverState = "missing"
-		} else if err != nil {
-			return fmt.Errorf("fail terminal publication: lock River job: %w", err)
-		} else if !matchingDelivery {
+		job, err := readPublicationRetryJob(ctx, tx, operation.ID, candidate.RiverJobID)
+		if err != nil {
+			return err
+		}
+		riverState := job.State
+		track := job.Kind == (publication.TrackArgs{}).Kind() && (job.Queue == publication.Queue || job.Queue == publication.PreparationQueue)
+		assets := job.Kind == (publication.AssetsArgs{}).Kind() && job.Queue == publication.AssetsQueue
+		if riverState != candidate.RiverState || riverState != "missing" && (!job.ArgsMatch || !track && !assets) {
 			return nil
 		}
-		if riverState != candidate.RiverState {
-			return nil
-		}
-		if riverState == "missing" && epoch != uuid.Nil {
-			restored, err := restoreMissingPublicationDeliveryTx(ctx, tx, repository.riverInserter, epoch, operation, attempt)
+		if riverState == "missing" {
+			restored, err := snapshot.restore(ctx, tx, repository.riverInserter)
 			if err != nil {
 				return fmt.Errorf("restore missing publication delivery: %w", err)
 			}
@@ -207,15 +167,30 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		if riverState == "completed" || riverState == "missing" {
 			safeError = incompletePublicationDeliveryError
 		}
-		pending, rearmed, err := repository.recoverTerminalPublicationInstallTx(ctx, tx, candidate, attempt, riverAttempt, installerJob)
-		if err != nil || rearmed {
+		pending, rearmed, err := repository.recoverTerminalPublicationInstallTx(ctx, tx, candidate, attempt, job)
+		if err != nil {
 			return err
+		}
+		if rearmed {
+			var current bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM operation o JOIN track_publication_attempt a ON a.operation_id=o.id
+				WHERE o.id=? AND to_jsonb(o)=?::jsonb AND to_jsonb(a)=?::jsonb)`,
+				operation.ID, snapshot.operationRow, snapshot.attemptRow).Scan(ctx, &current); err != nil {
+				return err
+			}
+			if !current {
+				return errPublicationDeliveryChanged
+			}
+			return nil
 		}
 		if pending {
 			stage, safeError = "native_install_recovery_required", pendingNativeInstallRecoveryError
 		}
 		err = tx.NewRaw(operationWriteReturningSQL(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=now(),updated_at=now()
-			WHERE id=? AND kind='publish_track_v1' AND state IN ('queued','running') AND attempt=? AND river_job_id=?`, "finished_at, id", "finished_at"), stage, safeError, candidate.OperationID, candidate.ApplicationAttempt, candidate.RiverJobID).
+			WHERE id=? AND to_jsonb(operation)=?::jsonb AND EXISTS (
+				SELECT 1 FROM track_publication_attempt a JOIN release_track p ON p.id=a.position_id
+				WHERE a.operation_id=operation.id AND to_jsonb(a)=?::jsonb)`, "finished_at, id", "finished_at"),
+			stage, safeError, candidate.OperationID, snapshot.operationRow, snapshot.attemptRow).
 			Scan(ctx, &operation.FinishedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -232,14 +207,29 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 			return err
 		}
 		if riverState != "missing" {
-			if err := snapshotTerminalPublicationDiagnosticTx(ctx, tx, candidate, riverState); err != nil {
+			if err := snapshotTerminalPublicationDiagnosticTx(ctx, tx, candidate, job); err != nil {
 				return err
 			}
+		} else if current, err := readPublicationRetryJob(ctx, tx, operation.ID, candidate.RiverJobID); err != nil {
+			return err
+		} else if current.State != "missing" {
+			return errPublicationDeliveryChanged
+		}
+		var sameAttempt bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM track_publication_attempt a
+			WHERE operation_id=? AND to_jsonb(a)=?::jsonb)`, operation.ID, snapshot.attemptRow).Scan(ctx, &sameAttempt); err != nil {
+			return err
+		}
+		if !sameAttempt {
+			return errPublicationDeliveryChanged
 		}
 		// A newer reconciliation request may have arrived while this
 		// delivery was still active and therefore not yet supersedable.
 		return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
 	})
+	if errors.Is(err, errPublicationDeliveryChanged) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -250,8 +240,9 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 // can grant one automatic redelivery into the native lease/inspection path;
 // every other disposition retains the permit, claim, and holds for recovery.
 func (repository *SetupManagerRepository) recoverTerminalPublicationInstallTx(ctx context.Context, tx bun.Tx,
-	candidate TerminalPublicationCandidate, attempt *TrackPublicationAttempt, riverAttempt int, installerJob bool,
+	candidate TerminalPublicationCandidate, attempt *TrackPublicationAttempt, job publicationRetryJob,
 ) (pending, rearmed bool, err error) {
+	riverAttempt := job.Attempt
 	var permits []struct {
 		Token     uuid.UUID
 		Rearmable bool
@@ -274,17 +265,13 @@ func (repository *SetupManagerRepository) recoverTerminalPublicationInstallTx(ct
 		candidate.RiverJobID, riverAttempt, candidate.OperationID).Scan(ctx, &permits); err != nil {
 		return false, false, fmt.Errorf("fail terminal publication: read pending native install: %w", err)
 	}
-	retrier, ok := repository.riverInserter.(RiverRetrier)
-	if len(permits) != 1 || !permits[0].Rearmable || !installerJob || !ok {
+	_, ok := repository.riverInserter.(RiverRetrier)
+	if len(permits) != 1 || !permits[0].Rearmable || job.Queue != publication.Queue || !ok {
 		return len(permits) > 0, false, nil
 	}
 	permit := permits[0]
-	job, err := retrier.JobRetryTx(ctx, tx.Tx, candidate.RiverJobID)
-	if err != nil {
+	if err := job.rearm(ctx, tx, candidate.OperationID); err != nil {
 		return true, false, fmt.Errorf("rearm publication installation for recovery: %w", err)
-	}
-	if job == nil || job.ID != candidate.RiverJobID || string(job.State) != "available" {
-		return true, false, errors.New("publication installation recovery delivery was not rearmed")
 	}
 	query := `UPDATE publication_ordinary_install_permit SET automatic_recovery_rearmed=true
 		WHERE token=? AND operation_id=? AND application_attempt=? AND position_id=? AND epoch=? AND candidate_generation=?
@@ -306,34 +293,35 @@ func (repository *SetupManagerRepository) recoverTerminalPublicationInstallTx(ct
 	return true, true, nil
 }
 
-// The terminal job is already locked. Never borrow output from an earlier
-// execution of the same job, or lock/snapshot a job on an unverified route.
-func snapshotTerminalPublicationDiagnosticTx(ctx context.Context, tx bun.Tx, candidate TerminalPublicationCandidate, riverState string) error {
-	stamp := deliverydiagnostic.ExecutionStamp{JobID: candidate.RiverJobID}
-	var attemptedAt sql.NullTime
+// Acknowledge the exact terminal execution and obtain its diagnostic in
+// the same write. An intervening retry invalidates the whole settlement.
+func snapshotTerminalPublicationDiagnosticTx(ctx context.Context, tx bun.Tx, candidate TerminalPublicationCandidate, job publicationRetryJob) error {
 	var raw []byte
-	err := tx.Tx.QueryRowContext(ctx, `SELECT delivery.attempt, delivery.attempted_at,
-		COALESCE(delivery.metadata->'output','null'::jsonb)::text
-		FROM operation op JOIN river_job delivery ON `+operationDiagnosticDeliveryMatch+`
-		WHERE op.id=$1 AND op.attempt=$2 AND delivery.id=$3`,
-		candidate.OperationID, candidate.ApplicationAttempt, candidate.RiverJobID).
-		Scan(&stamp.Attempt, &attemptedAt, &raw)
+	args := append([]any{candidate.ApplicationAttempt}, job.identity(candidate.OperationID)...)
+	err := tx.NewRaw(`UPDATE river_job SET metadata=metadata || jsonb_build_object(
+		'publication_terminal_receipt',jsonb_build_object('application_attempt',?::int,
+		'state',state,'attempt',attempt,'attempted_at',attempted_at))
+		WHERE `+publicationRetryJobIdentity+`
+		RETURNING COALESCE(metadata->'output','null'::jsonb)::text`, args...).Scan(ctx, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return errPublicationDeliveryChanged
 	}
 	if err != nil {
-		return fmt.Errorf("read terminal publication diagnostic: %w", err)
+		return fmt.Errorf("acknowledge terminal publication diagnostic: %w", err)
 	}
-	stamp.AttemptedAt = attemptedAt.Time
+	if job.AttemptedAt == nil {
+		return nil
+	}
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: candidate.RiverJobID, Attempt: job.Attempt, AttemptedAt: *job.AttemptedAt}
 	if !stamp.Valid() {
 		return nil
 	}
 	output, exact := deliverydiagnostic.DecodeOutput(raw, stamp.AttemptedAt, stamp.Attempt)
 	facts := output.Facts
 	switch {
-	case riverState == "cancelled" && (!exact || !output.Cancelled):
+	case job.State == "cancelled" && (!exact || !output.Cancelled):
 		facts = deliverydiagnostic.Facts{Reason: "cancelled", Impact: deliverydiagnostic.ImpactCancelled}
-	case riverState == "cancelled" && facts.Reason == "reason_unknown":
+	case job.State == "cancelled" && facts.Reason == "reason_unknown":
 		facts.Reason = "cancelled"
 	case !exact:
 		return nil

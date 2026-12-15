@@ -26,7 +26,7 @@ func (repository *LibraryRepository) ReadReleaseMusicBrainzReleaseID(ctx context
 	if releaseID == uuid.Nil {
 		return "", false, errors.New("release identity is required")
 	}
-	return readReleaseMusicBrainzReleaseID(ctx, repository.db, releaseID, false)
+	return readReleaseMusicBrainzReleaseID(ctx, repository.db, releaseID)
 }
 
 // ReadLibraryReleaseIDsForMusicBrainzRelease returns the visible local releases
@@ -63,24 +63,12 @@ func (repository *LibraryRepository) ReadLibraryReleaseIDsForMusicBrainzRelease(
 	return ids, nil
 }
 
-func readReleaseMusicBrainzReleaseID(ctx context.Context, database bun.IDB, releaseID uuid.UUID, lock bool) (string, bool, error) {
-	var exists bool
-	if err := database.NewRaw(`SELECT EXISTS (SELECT 1 FROM local_release WHERE id=?)`, releaseID).Scan(ctx, &exists); err != nil {
-		return "", false, fmt.Errorf("read library release identity: %w", err)
-	}
-	if !exists {
-		return "", false, fmt.Errorf("read library release identity: %w", ErrLibraryReleaseNotFound)
-	}
+func readReleaseMusicBrainzReleaseID(ctx context.Context, database bun.IDB, releaseID uuid.UUID) (string, bool, error) {
 	var mbid sql.NullString
-	query := releaseMusicBrainzEditionQuery + `?`
-	if lock {
-		// The pending write uses the same transaction; locking the binding row
-		// makes a concurrent relink wait for the CAS decision.
-		query += ` FOR UPDATE OF provider_local_release`
-	}
-	err := database.NewRaw(query, releaseID).Scan(ctx, &mbid)
+	err := database.NewRaw(`SELECT (`+releaseMusicBrainzEditionQuery+`local_release.id)
+		FROM local_release WHERE id=?`, releaseID).Scan(ctx, &mbid)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+		return "", false, fmt.Errorf("read library release identity: %w", ErrLibraryReleaseNotFound)
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("read library release identity: %w", err)

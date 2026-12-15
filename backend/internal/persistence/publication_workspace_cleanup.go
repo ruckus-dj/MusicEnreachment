@@ -82,7 +82,7 @@ func (repository *SetupManagerRepository) WithPublicationWorkspaceCleanup(
 	err := repository.WithOutputAdmissionSession(ctx, func(session *OutputAdmissionSession) (resultErr error) {
 		key := publicationWorkspaceCleanupLockKey(workspace.ID)
 		var locked bool
-		if err := session.conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil {
+		if err := session.conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1) AS workspace_cleanup`, key).Scan(&locked); err != nil {
 			// A cancelled reply can leave ownership of a session lock unknown.
 			_ = session.conn.Raw(func(any) error { return driver.ErrBadConn })
 			return fmt.Errorf("acquire publication workspace cleanup lock: %w", err)

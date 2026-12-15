@@ -69,13 +69,10 @@ func settleScanPipelinePublicationReconciliation(ctx context.Context, tx bun.Tx,
 // settled requests keep their disposition across retries; the operation's
 // frozen history does not prevent a later attempt from settling new requests.
 func recordScanPipelinePublicationManual(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, failed *Operation) error {
-	current, err := lockPublicationReconciliationRequest(ctx, tx, attempt.Epoch, attempt.PositionID)
-	if err != nil || !current {
-		return err
-	}
 	if _, err := tx.NewRaw(`UPDATE scan_pipeline_publication_request AS scan
 		SET settled_at=GREATEST(op.finished_at,clock_timestamp()), manual=true
 		FROM publication_reconciliation_request r
+		JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=r.output_epoch
 		JOIN track_publication_attempt a ON a.epoch=r.output_epoch AND a.position_id=r.position_id
 		JOIN operation op ON op.id=a.operation_id
 		WHERE op.id=? AND op.attempt=? AND op.river_job_id=? AND op.state='failed' AND op.finished_at=?

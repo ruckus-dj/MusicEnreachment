@@ -99,7 +99,7 @@ type DeliveryDiagnosticContext struct {
 	Role           deliverydiagnostic.Role           `json:"role,omitempty" enum:"source,publication_staging,writer_marker,cover_original,source_file,staged_output,installed_output,provider_response,provider_cache,album_position,reconciliation,analysis_artifact,tool" doc:"Kind of affected object, not its identity, location or contents."`
 	OSCode         int                               `json:"os_code,omitempty" minimum:"1" maximum:"4095"`
 	SQLState       string                            `json:"sqlstate,omitempty" pattern:"^[0-9A-Z]{5}$"`
-	DatabaseAction deliverydiagnostic.DatabaseAction `json:"database_action,omitempty" enum:"lock_publication_binding_owner,lock_publication_binding_rows,lock_publication_artist_owners,lock_publication_return_album"`
+	DatabaseAction deliverydiagnostic.DatabaseAction `json:"database_action,omitempty" enum:"lock_publication_binding_owner,lock_publication_binding_rows,lock_publication_artist_owners,lock_publication_return_album,update_automatic_album_position"`
 	Impact         deliverydiagnostic.Impact         `json:"impact,omitempty" enum:"failed,waiting,deferred,cancelled,fallback" doc:"Recorded effect on this execution, not the current operation state."`
 	RetryCondition deliverydiagnostic.RetryCondition `json:"retry_condition,omitempty" enum:"resource_available,dependency_ready,provider_available,inputs_refreshed,not_applicable" doc:"Recorded condition affecting another attempt, not a planned retry."`
 	NextStep       deliverydiagnostic.NextStep       `json:"next_step,omitempty" enum:"wait,inspect_logs,check_inputs,check_permissions,use_fallback" doc:"Recorded guidance, not an available command."`

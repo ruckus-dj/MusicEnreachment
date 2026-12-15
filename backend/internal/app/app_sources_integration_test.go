@@ -266,7 +266,10 @@ func TestApplicationSourcesEndpointsRefuseScanOnAMismatchedPlatform(t *testing.T
 // server-verified confirmation and prove the deletion touched no source file.
 func TestApplicationSourcesEndpointsDriveTheProductionWorker(t *testing.T) {
 	t.Parallel()
-	fixture := newSourceApplicationFixture(t, startSourceApplicationDatabase(t))
+	tc := startSourceApplicationDatabase(t)
+	checkInventory := testpostgres.CheckRoutineInventory(t, tc.database)
+	fixture := newSourceApplicationFixture(t, tc)
+	checkInventory("source application startup")
 	fixture.provisionManagedFFprobe(t)
 	fixture.provisionManagedFPCalc(t)
 	if err := fixture.registry.CompleteSetup(context.Background()); err != nil {
@@ -302,6 +305,7 @@ func TestApplicationSourcesEndpointsDriveTheProductionWorker(t *testing.T) {
 	// The scan mutation goes through the composed router; the traversal is the
 	// production worker invoked with the operation the composition queued.
 	fixture.runScan(t, root.ID)
+	checkInventory("source worker execution")
 
 	var page api.SourceLocationsBody
 	decodeInto(t, fixture.request(t, http.MethodGet, "/sources/"+root.ID.String()+"/locations", ""), &page)

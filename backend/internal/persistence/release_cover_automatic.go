@@ -6,7 +6,6 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
-	"github.com/uptrace/bun"
 )
 
 // SelectAutomaticFirstCover selects exactly the cached edition front. It
@@ -19,19 +18,17 @@ func (repository *LibraryRepository) SelectAutomaticFirstCover(ctx context.Conte
 		return err
 	}
 	digest := sha256.Sum256(data)
-	_, err := repository.mutateReleaseCover(ctx, releaseID, revision, func(tx bun.Tx, cover ReleaseCover) error {
-		mbid, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, true)
-		if err != nil {
+	_, err := repository.mutateReleaseCover(ctx, releaseID, revision, func(write *releaseCoverMutation) error {
+		cover := write.current
+		write.guardEdition(editionID.String(), ErrPublicationAlbumEditionChanged)
+		if err := write.check(ctx, revision); err != nil {
 			return err
-		}
-		if !linked || mbid != editionID.String() {
-			return ErrPublicationAlbumEditionChanged
 		}
 		if cover.Mode != "automatic" || cover.AcquisitionOwner != nil {
 			return ErrReleaseCoverConflict
 		}
 		if cover.SelectedGeneration != nil {
-			previous, err := readAutomaticFirstSourceCoverDecision(ctx, tx, releaseID)
+			previous, err := readAutomaticFirstSourceCoverDecision(ctx, write.tx, releaseID)
 			if err != nil {
 				return err
 			}
@@ -39,17 +36,11 @@ func (repository *LibraryRepository) SelectAutomaticFirstCover(ctx context.Conte
 				return ErrReleaseCoverConflict
 			}
 		}
-		front, err := readAutomaticFirstCoverFront(ctx, tx, editionID)
-		if err != nil {
-			return err
-		}
-		if front.Status != CoverArtArchiveFrontPresent || string(front.Digest) != string(digest[:]) {
-			return ErrPublicationAlbumArtworkChanged
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=?,
-			selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,automatic_source_cover=NULL,warning=NULL,updated_at=now() WHERE release_id=?`,
-			uuid.New(), data, mime, digest[:], len(data), releaseID)
-		return err
+		write.guard(ErrPublicationAlbumArtworkChanged, `EXISTS (SELECT 1 `+automaticFirstCoverFrontRows+
+			` AND r.front_status=? AND `+automaticFirstCoverFrontDigest+`=?)`, editionID, CoverArtArchiveFrontPresent, digest[:])
+		return write.update(ctx, `selected_generation=?,
+			selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,automatic_source_cover=NULL,warning=NULL`,
+			uuid.New(), data, mime, digest[:], len(data))
 	})
 	return err
 }
@@ -63,8 +54,7 @@ func (repository *LibraryRepository) RecordAutomaticReleaseCoverSelection(ctx co
 
 // RecordAutomaticReleaseCoverSelectionForMBID commits a provider image only if
 // the release still points at the exact MusicBrainz release that produced it.
-// The binding row is locked and compared in the same transaction as the cover
-// CAS so a concurrent provider rebind cannot persist stale artwork.
+// The binding is checked by the cover CAS and rechecked before commit.
 func (repository *LibraryRepository) RecordAutomaticReleaseCoverSelectionForMBID(ctx context.Context, releaseID uuid.UUID, revision int64, data []byte, mime string, warning *string, expectedMBID string) (ReleaseCover, error) {
 	if expectedMBID == "" {
 		return ReleaseCover{}, errors.New("release cover provider MBID is required")
@@ -78,32 +68,24 @@ func (repository *LibraryRepository) recordAutomaticReleaseCoverSelection(ctx co
 			return ReleaseCover{}, err
 		}
 	}
-	return repository.mutateReleaseCover(ctx, releaseID, revision, func(tx bun.Tx, current ReleaseCover) error {
+	return repository.mutateReleaseCover(ctx, releaseID, revision, func(write *releaseCoverMutation) error {
+		current := write.current
 		if current.Mode != "automatic" || current.AcquisitionOwner != nil {
 			return ErrReleaseCoverConflict
 		}
 		if expectedMBID != nil {
-			linkedMBID, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, true)
-			if err != nil {
-				return err
-			}
-			if !linked || linkedMBID != *expectedMBID {
-				return ErrReleaseCoverConflict
-			}
+			write.guardEdition(*expectedMBID, ErrReleaseCoverConflict)
 		}
 		if len(data) == 0 {
-			_, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,warning=?,updated_at=now() WHERE release_id=?`, warning, releaseID)
-			return err
+			return write.update(ctx, `warning=?`, warning)
 		}
 		digest := sha256.Sum256(data)
 		if current.SelectedGeneration != nil && string(current.SelectedSHA256) == string(digest[:]) && current.SelectedMIME != nil && *current.SelectedMIME == mime {
 			if current.Warning == nil {
 				return nil
 			}
-			_, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,warning=NULL,updated_at=now() WHERE release_id=?`, releaseID)
-			return err
+			return write.update(ctx, `warning=NULL`)
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=?,selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,warning=NULL,updated_at=now() WHERE release_id=?`, uuid.New(), data, mime, digest[:], int64(len(data)), releaseID)
-		return err
+		return write.update(ctx, `selected_generation=?,selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,warning=NULL`, uuid.New(), data, mime, digest[:], int64(len(data)))
 	})
 }

@@ -10,63 +10,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
-func TestPublicationReleaseBindingGuardFencesAbsentAndExistingBinding(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	db := testpostgres.OpenMigrated(t)
-	provider, edition, otherEdition := uuid.New(), uuid.New(), uuid.New()
-	release := seedReleaseCoverRelease(t, db, ctx)
-	otherRelease := seedReleaseCoverRelease(t, db, ctx)
-	exec := func(query string, args ...any) {
-		t.Helper()
-		if _, err := db.ExecContext(ctx, query, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	exec(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider)
-	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Edition'),(?,?,?,'Other')`,
-		edition, provider, edition.String(), otherEdition, provider, otherEdition.String())
-	insert := testpostgres.ManualBindingSQL("release", 1)
-	const remove = `DELETE FROM provider_local_release WHERE local_release_id=?`
-
-	t.Run("empty binding cannot be inserted", func(t *testing.T) {
-		guard, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = guard.Rollback() }()
-		if err := lockPublicationReleaseBinding(ctx, guard, release); err != nil {
-			t.Fatal(err)
-		}
-		if err := publicationGuardWriteWithTimeout(ctx, db, insert, provider, otherEdition, otherRelease); err != nil {
-			t.Fatalf("disjoint release binding was blocked: %v", err)
-		}
-		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, insert, provider, edition, release))
-	})
-	exec(insert, provider, edition, release)
-
-	t.Run("existing binding cannot be removed", func(t *testing.T) {
-		guard, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = guard.Rollback() }()
-		if err := lockPublicationReleaseBinding(ctx, guard, release); err != nil {
-			t.Fatal(err)
-		}
-		if err := publicationGuardWriteWithTimeout(ctx, db, remove, otherRelease); err != nil {
-			t.Fatalf("disjoint release detach was blocked: %v", err)
-		}
-		assertPublicationLockTimeout(t, publicationGuardWriteWithTimeout(ctx, db, remove, release))
-	})
-}
-
-func TestPublicationProjectionGuardCoordinatesWithRefreshForAbsentGraph(t *testing.T) {
+func TestPublicationProjectionSnapshotDetectsRefreshOfAbsentGraph(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
@@ -186,12 +134,4 @@ func publicationGuardWriteWithTimeout(ctx context.Context, db *bun.DB, query str
 		_, err := tx.ExecContext(ctx, query, args...)
 		return err
 	})
-}
-
-func assertPublicationLockTimeout(t *testing.T, err error) {
-	t.Helper()
-	var pgerr *pgconn.PgError
-	if !errors.As(err, &pgerr) || pgerr.Code != "55P03" {
-		t.Fatalf("same-scope write error = %v, want lock_not_available", err)
-	}
 }

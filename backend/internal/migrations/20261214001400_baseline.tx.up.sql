@@ -2195,6 +2195,7 @@ CREATE TABLE public.publication_automatic_album_cover_demand (
     job_id bigint,
     exhausted boolean DEFAULT false NOT NULL,
     fallback boolean DEFAULT false NOT NULL,
+    planner_wake_generation uuid,
     CONSTRAINT publication_automatic_album_cover_demand_job_id_check CHECK (((job_id IS NULL) OR (job_id > 0)))
 );
 

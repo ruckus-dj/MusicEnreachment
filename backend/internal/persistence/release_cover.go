@@ -137,18 +137,17 @@ func (repository *LibraryRepository) SetPendingReleaseCover(ctx context.Context,
 	if err := validateNewReleaseCoverImage(generation, data, mime); err != nil {
 		return ReleaseCover{}, err
 	}
-	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(tx bun.Tx, current ReleaseCover) error {
+	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(write *releaseCoverMutation) error {
 		digest := sha256.Sum256(data)
 		size := int64(len(data))
-		_, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,mode='manual',pending_generation=?,pending_bytes=?,pending_mime=?,pending_sha256=?,pending_size=?,acquisition_owner=NULL,updated_at=now() WHERE release_id=?`, generation, data, mime, digest[:], size, releaseID)
-		return err
+		return write.update(ctx, `mode='manual',pending_generation=?,pending_bytes=?,pending_mime=?,pending_sha256=?,pending_size=?,acquisition_owner=NULL`, generation, data, mime, digest[:], size)
 	})
 }
 
 // SetPendingReleaseCoverFromMusicBrainz records a manual choice only while the
 // release is still linked to the exact MusicBrainz release MBID used to list
-// the selected image. The binding check shares the revision CAS transaction, so
-// a relink cannot race the pending write.
+// the selected image. The binding is checked by the revision CAS and
+// rechecked before commit.
 func (repository *LibraryRepository) SetPendingReleaseCoverFromMusicBrainz(ctx context.Context, releaseID uuid.UUID, expectedRevision int64, releaseMBID string, generation uuid.UUID, data []byte, mime string) (ReleaseCover, error) {
 	if releaseMBID == "" {
 		return ReleaseCover{}, errors.New("MusicBrainz release identity is required")
@@ -156,24 +155,21 @@ func (repository *LibraryRepository) SetPendingReleaseCoverFromMusicBrainz(ctx c
 	if err := validateNewReleaseCoverImage(generation, data, mime); err != nil {
 		return ReleaseCover{}, err
 	}
-	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(tx bun.Tx, current ReleaseCover) error {
-		mbid, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, true)
-		if err != nil {
-			return err
-		}
-		if !linked || mbid != releaseMBID {
-			return ErrReleaseCoverConflict
-		}
+	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(write *releaseCoverMutation) error {
+		write.guardEdition(releaseMBID, ErrReleaseCoverConflict)
 		digest := sha256.Sum256(data)
 		size := int64(len(data))
-		_, err = tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,mode='manual',pending_generation=?,pending_bytes=?,pending_mime=?,pending_sha256=?,pending_size=?,acquisition_owner=NULL,updated_at=now() WHERE release_id=?`, generation, data, mime, digest[:], size, releaseID)
-		return err
+		return write.update(ctx, `mode='manual',pending_generation=?,pending_bytes=?,pending_mime=?,pending_sha256=?,pending_size=?,acquisition_owner=NULL`, generation, data, mime, digest[:], size)
 	})
 }
 
 func (repository *LibraryRepository) ApplyPendingReleaseCover(ctx context.Context, releaseID uuid.UUID, expectedRevision int64, pendingGeneration uuid.UUID) (ReleaseCover, error) {
-	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(tx bun.Tx, current ReleaseCover) error {
-		return applyPendingReleaseCoverTx(ctx, tx, current, pendingGeneration)
+	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(write *releaseCoverMutation) error {
+		if err := applyPendingReleaseCoverTx(ctx, write.tx, write.current, pendingGeneration); err != nil {
+			return err
+		}
+		write.changed = true
+		return nil
 	})
 }
 
@@ -192,9 +188,8 @@ func applyPendingReleaseCoverTx(ctx context.Context, tx bun.Tx, current ReleaseC
 }
 
 func (repository *LibraryRepository) ReturnReleaseCoverToAutomatic(ctx context.Context, releaseID uuid.UUID, expectedRevision int64) (ReleaseCover, error) {
-	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(tx bun.Tx, current ReleaseCover) error {
-		_, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,mode='automatic',pending_generation=NULL,pending_bytes=NULL,pending_mime=NULL,pending_sha256=NULL,pending_size=NULL,acquisition_owner=NULL,updated_at=now() WHERE release_id=?`, releaseID)
-		return err
+	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(write *releaseCoverMutation) error {
+		return write.update(ctx, `mode='automatic',pending_generation=NULL,pending_bytes=NULL,pending_mime=NULL,pending_sha256=NULL,pending_size=NULL,acquisition_owner=NULL`)
 	})
 }
 
@@ -204,12 +199,11 @@ func (repository *LibraryRepository) ClaimReleaseCoverAcquisition(ctx context.Co
 	if owner == uuid.Nil {
 		return ReleaseCover{}, errors.New("release cover acquisition owner is required")
 	}
-	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(tx bun.Tx, current ReleaseCover) error {
-		if current.Mode != "automatic" {
+	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(write *releaseCoverMutation) error {
+		if write.current.Mode != "automatic" || write.current.AcquisitionOwner != nil {
 			return ErrReleaseCoverConflict
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,acquisition_owner=?,updated_at=now() WHERE release_id=? AND acquisition_owner IS NULL`, owner, releaseID)
-		return requireOneReleaseCoverRow(result, err)
+		return write.update(ctx, `acquisition_owner=?`, owner)
 	})
 }
 
@@ -217,14 +211,14 @@ func (repository *LibraryRepository) FinishReleaseCoverAcquisition(ctx context.C
 	if err := validateNewReleaseCoverImage(uuid.New(), data, mime); err != nil {
 		return ReleaseCover{}, err
 	}
-	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(tx bun.Tx, current ReleaseCover) error {
+	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(write *releaseCoverMutation) error {
+		current := write.current
 		if current.AcquisitionOwner == nil || *current.AcquisitionOwner != owner || current.Mode != "automatic" {
 			return ErrReleaseCoverConflict
 		}
 		digest := sha256.Sum256(data)
 		size := int64(len(data))
-		_, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=?,selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,acquisition_owner=NULL,warning=NULL,updated_at=now() WHERE release_id=?`, uuid.New(), data, mime, digest[:], size, releaseID)
-		return err
+		return write.update(ctx, `selected_generation=?,selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,acquisition_owner=NULL,warning=NULL`, uuid.New(), data, mime, digest[:], size)
 	})
 }
 
@@ -232,51 +226,125 @@ func (repository *LibraryRepository) FailReleaseCoverAcquisition(ctx context.Con
 	if warning == "" {
 		return ReleaseCover{}, errors.New("release cover warning is required")
 	}
-	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(tx bun.Tx, current ReleaseCover) error {
+	return repository.mutateReleaseCover(ctx, releaseID, expectedRevision, func(write *releaseCoverMutation) error {
+		current := write.current
 		if current.AcquisitionOwner == nil || *current.AcquisitionOwner != owner || current.Mode != "automatic" {
 			return ErrReleaseCoverConflict
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,acquisition_owner=NULL,warning=?,updated_at=now() WHERE release_id=?`, warning, releaseID)
-		return err
+		return write.update(ctx, `acquisition_owner=NULL,warning=?`, warning)
 	})
 }
 
-func (repository *LibraryRepository) mutateReleaseCover(ctx context.Context, releaseID uuid.UUID, expectedRevision int64, mutate func(bun.Tx, ReleaseCover) error) (ReleaseCover, error) {
+type releaseCoverMutation struct {
+	tx      bun.Tx
+	current ReleaseCover
+	guards  []releaseCoverMutationGuard
+	changed bool
+}
+
+type releaseCoverMutationGuard struct {
+	predicate string
+	args      []any
+	conflict  error
+}
+
+// Guards are trusted SQL predicates checked in the write statement and again
+// after any waits in that statement or its transactional side effects.
+func (write *releaseCoverMutation) guard(conflict error, predicate string, args ...any) {
+	write.guards = append(write.guards, releaseCoverMutationGuard{predicate, args, conflict})
+}
+
+func (write *releaseCoverMutation) guardEdition(mbid string, conflict error) {
+	write.guard(conflict, `COALESCE((`+releaseMusicBrainzEditionQuery+`?), '')=?`, write.current.ReleaseID, mbid)
+}
+
+func (write *releaseCoverMutation) check(ctx context.Context, revision int64) error {
+	queries := []string{`EXISTS (SELECT 1 FROM release_publication_cover WHERE release_id=? AND revision=?)`}
+	args := []any{write.current.ReleaseID, revision}
+	valid := make([]bool, 1+len(write.guards))
+	dest := []any{&valid[0]}
+	for i, guard := range write.guards {
+		queries = append(queries, guard.predicate)
+		args = append(args, guard.args...)
+		dest = append(dest, &valid[i+1])
+	}
+	if err := write.tx.NewRaw(`SELECT `+strings.Join(queries, `, `), args...).Scan(ctx, dest...); err != nil {
+		return err
+	}
+	if !valid[0] {
+		return ErrReleaseCoverConflict
+	}
+	for i, guard := range write.guards {
+		if !valid[i+1] {
+			return guard.conflict
+		}
+	}
+	return nil
+}
+
+func (write *releaseCoverMutation) update(ctx context.Context, assignments string, args ...any) error {
+	query := `UPDATE release_publication_cover SET revision=revision+1,updated_at=now(),` + assignments +
+		` WHERE release_id=? AND revision=?`
+	args = append(args, write.current.ReleaseID, write.current.Revision)
+	for _, guard := range write.guards {
+		query += ` AND (` + guard.predicate + `)`
+		args = append(args, guard.args...)
+	}
+	result, err := write.tx.ExecContext(ctx, query, args...)
+	if err := requireOneReleaseCoverRow(result, err); err != nil {
+		if errors.Is(err, ErrReleaseCoverConflict) {
+			if cause := write.check(ctx, write.current.Revision); cause != nil {
+				return cause
+			}
+		}
+		return err
+	}
+	write.changed = true
+	return nil
+}
+
+func (repository *LibraryRepository) mutateReleaseCover(ctx context.Context, releaseID uuid.UUID, expectedRevision int64, mutate func(*releaseCoverMutation) error) (ReleaseCover, error) {
 	if releaseID == uuid.Nil || expectedRevision < 1 {
 		return ReleaseCover{}, errors.New("invalid release cover identity or revision")
 	}
 	var result ReleaseCover
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := ensureReleaseCoverRow(ctx, tx, releaseID); err != nil {
-			return err
-		}
-		var locked uuid.UUID
-		if err := tx.NewRaw(`SELECT release_id FROM release_publication_cover WHERE release_id=? FOR UPDATE`, releaseID).Scan(ctx, &locked); err != nil {
-			return err
-		}
 		current, err := readReleaseCover(ctx, tx, releaseID)
+		if errors.Is(err, sql.ErrNoRows) && expectedRevision == 1 {
+			if err := ensureReleaseCoverRow(ctx, tx, releaseID); err != nil {
+				return err
+			}
+			current, err = readReleaseCover(ctx, tx, releaseID)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrReleaseCoverConflict
+		}
 		if err != nil {
 			return err
 		}
 		if current.Revision != expectedRevision {
 			return ErrReleaseCoverConflict
 		}
-		if err := mutate(tx, current); err != nil {
+		write := releaseCoverMutation{tx: tx, current: current}
+		if err := mutate(&write); err != nil {
 			return err
 		}
-		result, err = readReleaseCover(ctx, tx, releaseID)
-		if err != nil {
-			return err
-		}
-		if result.Revision != current.Revision {
+		result = current
+		if write.changed {
+			result, err = readReleaseCover(ctx, tx, releaseID)
+			if err != nil {
+				return err
+			}
 			if err := notifyLibraryTargetQuery(ctx, tx, true, false, `SELECT 'release'::text,?::uuid`, releaseID); err != nil {
 				return err
 			}
 		}
 		if result.Mode != current.Mode || !sameOptionalUUID(result.SelectedGeneration, current.SelectedGeneration) {
-			return repository.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID})
+			if err := repository.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID}); err != nil {
+				return err
+			}
 		}
-		return nil
+		return write.check(ctx, result.Revision)
 	})
 	if err != nil {
 		if errors.Is(err, ErrReleaseCoverConflict) {

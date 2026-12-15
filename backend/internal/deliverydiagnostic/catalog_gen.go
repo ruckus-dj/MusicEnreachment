@@ -171,15 +171,17 @@ const (
 type DatabaseAction string
 
 const (
-	LockPublicationBindingOwner DatabaseAction = "lock_publication_binding_owner"
-	LockPublicationBindingRows  DatabaseAction = "lock_publication_binding_rows"
-	LockPublicationArtistOwners DatabaseAction = "lock_publication_artist_owners"
-	LockPublicationReturnAlbum  DatabaseAction = "lock_publication_return_album"
+	LockPublicationBindingOwner  DatabaseAction = "lock_publication_binding_owner"
+	LockPublicationBindingRows   DatabaseAction = "lock_publication_binding_rows"
+	LockPublicationArtistOwners  DatabaseAction = "lock_publication_artist_owners"
+	LockPublicationReturnAlbum   DatabaseAction = "lock_publication_return_album"
+	UpdateAutomaticAlbumPosition DatabaseAction = "update_automatic_album_position"
 )
 
 func (value DatabaseAction) safe() DatabaseAction {
 	switch value {
-	case LockPublicationBindingOwner, LockPublicationBindingRows, LockPublicationArtistOwners, LockPublicationReturnAlbum:
+	case LockPublicationBindingOwner, LockPublicationBindingRows, LockPublicationArtistOwners, LockPublicationReturnAlbum,
+		UpdateAutomaticAlbumPosition:
 		return value
 	default:
 		return ""

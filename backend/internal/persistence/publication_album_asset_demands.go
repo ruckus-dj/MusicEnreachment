@@ -47,22 +47,16 @@ func readAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *automati
 }
 
 // Keep the durable demand marker even when its query has been released.
-func saveAutomaticFirstLyricsLookup(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, lookup *automaticFirstLyricsLookup) error {
-	var key any
-	var jobID, jobDelivery any
-	var exhausted bool
-	if lookup != nil {
-		key, exhausted = lookup.Key, lookup.Exhausted
-		if lookup.JobID > 0 {
-			jobID, jobDelivery = lookup.JobID, lookup.JobDelivery
-		}
-	}
-	_, err := tx.NewRaw(`UPDATE publication_automatic_album_lyrics_demand
-		SET lookup_key=?,job_id=?,job_delivery=?,exhausted=?
-		WHERE apply_operation_id=? AND album_delivery=? AND position_id=?`,
-		key, jobID, jobDelivery, exhausted, row.ApplyOperationID, row.Delivery, positionID).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("save automatic first lyrics lookup: %w", err)
-	}
-	return nil
+func retireAutomaticFirstLyricsLookup(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, old automaticFirstLyricsLookup, exhausted bool) error {
+	result, err := tx.NewRaw(`UPDATE publication_automatic_album_lyrics_demand d
+		SET lookup_key=CASE WHEN ? THEN d.lookup_key END,job_id=NULL,job_delivery=NULL,exhausted=?
+		FROM publication_automatic_album album
+		WHERE album.apply_operation_id=d.apply_operation_id AND album.album_delivery=d.album_delivery
+		AND d.apply_operation_id=? AND d.album_delivery=? AND d.position_id=?
+		AND album.release_id=? AND album.output_epoch=?
+		AND d.lookup_key=? AND d.job_id=? AND d.job_delivery=? AND NOT d.exhausted
+		AND `+automaticAlbumDispatchPositionAvailableSQL,
+		exhausted, exhausted, row.ApplyOperationID, row.Delivery, positionID, row.ReleaseID, row.OutputEpoch,
+		old.Key, old.JobID, old.JobDelivery).Exec(ctx)
+	return checkAutomaticAlbumDispatchWrite(result, err, "retire automatic first lyrics lookup")
 }

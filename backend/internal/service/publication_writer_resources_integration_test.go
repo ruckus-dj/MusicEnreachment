@@ -106,7 +106,8 @@ func TestPreparedNativeInstallDoesNotHoldDatabaseRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = fixture.manager.RunOutputSemanticsRefresh(ctx, persistence.OutputSemanticsRefreshRequest{
+		admin := persistence.NewSetupManagerRepository(fixture.db)
+		err = admin.RunOutputSemanticsRefresh(ctx, persistence.OutputSemanticsRefreshRequest{
 			ExpectedToolsRoot: runtime.ToolsDirectory, ExpectedOutputRoot: fixture.output,
 			Refresh: func(context.Context) (map[string]string, error) {
 				t.Error("output semantics probe ran during a pending native install")

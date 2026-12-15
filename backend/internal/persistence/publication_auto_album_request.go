@@ -148,14 +148,14 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	if err != nil {
 		return fmt.Errorf("read automatic album matching evidence: %w", err)
 	}
-	threshold, err := matchingLayoutTargetPairThreshold(ctx, tx)
+	threshold, err := readMatchingLayoutPairThreshold(ctx, tx, false)
 	if err != nil {
 		return err
 	}
 	if evidence.Threshold == nil || *evidence.Threshold != threshold {
 		return nil
 	}
-	source, err := readCurrentArtistSource(ctx, tx, true)
+	source, err := readCurrentArtistSource(ctx, tx, false)
 	if err != nil {
 		return err
 	}
@@ -238,16 +238,38 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 		return err
 	}
 	delivery := uuid.New()
-	_, err = tx.NewRaw(`INSERT INTO publication_automatic_album (apply_operation_id,album_delivery,output_epoch,release_id,scope)
-		VALUES (?,?,?,?,?::jsonb)`, operationID, delivery, request.OutputEpoch, request.ReleaseID, string(payload)).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("store automatic album request: %w", err)
+	insert, err := tx.NewRaw(`INSERT INTO publication_automatic_album (apply_operation_id,album_delivery,output_epoch,release_id,scope)
+		SELECT ?,?,namespace.output_epoch,?,?::jsonb
+		FROM publication_namespace_state namespace
+		WHERE `+automaticAlbumRequestEpochSQL+`
+			AND EXISTS (SELECT 1 FROM app_setting
+				WHERE setting_name='musicbrainz_config_identity' AND setting_value=?)
+			AND EXISTS (SELECT 1 FROM provider_source source
+				WHERE source.id=? AND source.provider_id=? AND source.endpoint=? AND source.configuration_identity=?)`,
+		operationID, delivery, request.ReleaseID, string(payload), request.OutputEpoch,
+		source.ConfigurationIdentity, source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity).Exec(ctx)
+	if created, err := automaticAlbumRequestCreated(insert, err); err != nil || !created {
+		return err
 	}
 	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID, Delivery: delivery}, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
 	if err != nil {
 		return err
 	}
 	return recordScanPipelineAlbum(ctx, tx, operationID, job.Job.ID)
+}
+
+const automaticAlbumRequestEpochSQL = `namespace.singleton AND namespace.output_epoch=?
+	AND EXISTS (SELECT 1 FROM app_setting WHERE setting_name='publication_auto_complete_albums' AND setting_value='true')`
+
+func automaticAlbumRequestCreated(result sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, fmt.Errorf("store automatic album request: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read automatic album request insertion count: %w", err)
+	}
+	return count == 1, nil
 }
 
 // ReadPublicationAutoAlbumDelivery loads only the exact current album job. A
@@ -286,9 +308,6 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery
 		AND op.input_snapshot->>'group_id'=apply.group_id::text
 		AND op.input_snapshot->>'parent_run_id'=apply.parent_run_id::text
 		AND EXISTS (SELECT 1 FROM app_setting WHERE setting_name='publication_auto_complete_albums' AND setting_value='true')`
-	if _, locking := db.(bun.Tx); locking {
-		query += ` FOR SHARE OF album, grouping, apply, receipt, op`
-	}
 	err := db.NewRaw(query, applyID, CurrentArtistApplySchemaVersion, delivery).Scan(ctx, &row)
 	if errors.Is(err, sql.ErrNoRows) {
 		var stale bool
@@ -313,8 +332,7 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery
 	return &row.PublicationAutoAlbumRequest, nil
 }
 
-// A snapshot uses the same queries and transaction as the caller, but selects
-// the nonlocking branch of grant readers that otherwise detect a write Tx.
+// automaticAlbumReadSnapshot is retained for existing snapshot callers.
 type automaticAlbumReadSnapshot struct{ bun.IDB }
 
 func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest) error {
@@ -322,7 +340,7 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		expected.ReleaseID != admission.ExpectedReleaseID || expected.OutputEpoch != admission.ExpectedEpoch {
 		return ErrPublicationAdmissionConflict
 	}
-	current, err := readPublicationAutoAlbum(ctx, automaticAlbumReadSnapshot{tx}, expected.ApplyOperationID, expected.Delivery)
+	current, err := readPublicationAutoAlbum(ctx, tx, expected.ApplyOperationID, expected.Delivery)
 	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
 		return ErrPublicationAdmissionConflict
 	}
@@ -333,7 +351,7 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		return ErrPublicationAdmissionConflict
 	}
 	if expected.LocalLayout != nil {
-		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected, false)
+		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected)
 	}
 	position := expected.position(admission.PositionID)
 	if expected.ConfirmationID != uuid.Nil {
@@ -425,24 +443,7 @@ func (repository *SetupManagerRepository) CompletePublicationAutoAlbumDelivery(c
 	if applyID == uuid.Nil || delivery == uuid.Nil {
 		return ErrPublicationAlbumDeliveryStale
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, applyID, delivery)
-		if err != nil || row == nil {
-			return err
-		}
-		active, allDone, childFailed := classifyCurrentAutomaticAlbumPositions(scope)
-		if active {
-			return nil
-		}
-		if allDone {
-			return closeAutomaticAlbumPositionsTx(ctx, tx, row, childFailed)
-		}
-		_, err = tx.NewRaw(`WITH request AS (
-			DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? RETURNING apply_operation_id
-		) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?
-		WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, applyID, delivery, failed).Exec(ctx)
-		return err
-	})
+	return repository.SettleAutomaticAlbumPlanner(ctx, applyID, delivery, failed, nil)
 }
 
 // AutomaticAlbumPositionsAlreadyDispatched prevents planner replays from

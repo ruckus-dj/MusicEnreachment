@@ -143,7 +143,7 @@ func prepareBoundPublicationProvider(t *testing.T, f publicationExecutionFixture
 	}
 	var baselineContext *PublicationProviderTagContext
 	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return readPublicationProviderTagContextForPositionTx(ctx, tx, release, position, source.Endpoint, pendingGraphTestIdentity, false, &baselineContext)
+		return readPublicationProviderTagContextForPositionTx(ctx, tx, release, position, source.Endpoint, pendingGraphTestIdentity, &baselineContext)
 	}); err != nil || baselineContext == nil || baselineContext.Position.ID != graph.Tracks[0].ID {
 		t.Fatalf("valid accepted provider binding baseline = %+v, %v", baselineContext, err)
 	}

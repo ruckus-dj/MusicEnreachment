@@ -269,8 +269,8 @@ func TestPublicationSourceCleanupExplicitRetryFailureFencesPostgreSQL(t *testing
 func stampCleanupRetryDelivery(t *testing.T, f *retryResolutionFixture) deliverydiagnostic.ExecutionStamp {
 	t.Helper()
 	var start time.Time
-	if err := f.fixture.db.NewRaw(`UPDATE river_job SET attempted_at=clock_timestamp(),queue=? WHERE id=? RETURNING attempted_at`,
-		MaintenanceQueue, f.newGuard.RiverJobID).Scan(f.ctx, &start); err != nil {
+	if err := f.fixture.db.NewRaw(`SELECT attempted_at FROM river_job WHERE id=?`,
+		f.newGuard.RiverJobID).Scan(f.ctx, &start); err != nil {
 		t.Fatal(err)
 	}
 	return deliverydiagnostic.ExecutionStamp{JobID: f.newGuard.RiverJobID, Attempt: f.newGuard.RiverAttempt, AttemptedAt: start}

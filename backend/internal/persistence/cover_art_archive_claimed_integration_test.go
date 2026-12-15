@@ -169,8 +169,11 @@ func TestCoverArtOriginalRequestClaimedFrontAtomicAcceptance(t *testing.T) {
 	if err != nil || !front.Found || !bytes.Equal(front.Data, full) {
 		t.Fatalf("committed front = %+v, %v", front, err)
 	}
-	if _, found, err := repository.ReadCoverArtArchiveResume(ctx, edition.String(), prefix.ImageID, prefix.MIME); err != nil || found {
-		t.Fatalf("observed checkpoint survived acceptance: found=%v, err=%v", found, err)
+	var observedStored bool
+	if err := f.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM cover_art_archive_resume
+		WHERE release_mbid=? AND image_id=? AND mime=?)`, edition, prefix.ImageID, prefix.MIME).
+		Scan(ctx, &observedStored); err != nil || observedStored {
+		t.Fatalf("observed checkpoint survived acceptance: found=%v, err=%v", observedStored, err)
 	}
 	requireCoverArtCheckpoint(t, repository, edition, sibling)
 	requireCoverArtWakeCount(t, f.db, 1)
@@ -218,6 +221,80 @@ func TestCoverArtOriginalRequestClaimedGalleryRejectsWrongKeyAndImmutableBytes(t
 	}
 	if requireCoverArtCheckpoint(t, repository, otherRelease, prefix).Witness() != foreign {
 		t.Fatal("acceptance deleted foreign checkpoint")
+	}
+}
+
+func TestCoverArtArchiveGalleryCompletionRechecksReplacement(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	repository := NewLibraryRepository(db)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	release := uuid.NewString()
+	requireCoverArtSave(t, repository.SaveCoverArtArchiveGalleryCandidates(ctx, release, nil))
+	tx, err := db.BeginTx(ctx, nil)
+	requireCoverArtSave(t, err)
+	defer tx.Rollback()
+	var pid int
+	requireCoverArtSave(t, tx.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &pid))
+	requireCoverArtSave(t, saveCoverArtArchiveGalleryCandidates(ctx, tx, release, []CoverArtArchiveImage{{ID: "42"}}))
+
+	done := make(chan error, 1)
+	go func() { done <- repository.CompleteCoverArtArchiveGallery(ctx, release) }()
+	waitCoverFactWakeBlocked(t, ctx, db, pid, done)
+	requireCoverArtSave(t, tx.Commit())
+	if err := <-done; err == nil {
+		t.Fatal("completion accepted a replacement listing with a missing download")
+	}
+	state, err := repository.ReadCoverArtArchiveRelease(ctx, release)
+	if err != nil || state.GalleryStatus != CoverArtArchiveUnchecked || len(state.Images) != 1 || state.Images[0].Cached {
+		t.Fatalf("replacement listing = %+v, %v", state, err)
+	}
+}
+
+func TestCoverArtArchiveResumeConcurrentRepresentations(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	repository := NewLibraryRepository(db)
+	for _, tt := range []struct {
+		name, winnerETag, wantData string
+	}{
+		{"longer same representation", `"A"`, "longer"},
+		{"preserve changed representation", `"B"`, "new"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			release := uuid.NewString()
+			prefix := CoverArtArchiveResume{ImageID: "42", MIME: "image/png", ETag: `"A"`, TotalSizeBytes: 16, Data: []byte("old")}
+			requireCoverArtSave(t, repository.SaveCoverArtArchiveResume(ctx, release, prefix))
+			tx, err := db.BeginTx(ctx, nil)
+			requireCoverArtSave(t, err)
+			defer tx.Rollback()
+			var pid int
+			requireCoverArtSave(t, tx.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &pid))
+			_, err = tx.NewRaw(`UPDATE cover_art_archive_resume SET etag=?, data=?, generation=gen_random_uuid()
+				WHERE release_mbid=? AND image_id=? AND mime=?`, tt.winnerETag, []byte("new"), release, prefix.ImageID, prefix.MIME).Exec(ctx)
+			requireCoverArtSave(t, err)
+
+			prefix.Data = []byte("longer")
+			done := make(chan error, 1)
+			go func() { done <- repository.SaveCoverArtArchiveResume(ctx, release, prefix) }()
+			waitCoverFactWakeBlocked(t, ctx, db, pid, done)
+			requireCoverArtSave(t, tx.Commit())
+			requireCoverArtSave(t, <-done)
+			saved, found, err := repository.ReadCoverArtArchiveResume(ctx, release, prefix.ImageID, prefix.MIME)
+			if err != nil || !found || saved.ETag != tt.winnerETag || string(saved.Data) != tt.wantData {
+				t.Fatalf("checkpoint = %+v, found=%v, err=%v", saved, found, err)
+			}
+			requireCoverArtSave(t, repository.SaveCoverArtArchiveImageData(ctx, release, prefix.ImageID, []byte("canonical"), prefix.MIME, true))
+			prefix.Data = []byte("stale attempt")
+			requireCoverArtSave(t, repository.SaveCoverArtArchiveResume(ctx, release, prefix))
+			preserved, found, err := repository.ReadCoverArtArchiveResume(ctx, release, prefix.ImageID, prefix.MIME)
+			if err != nil || !found || preserved.Generation != saved.Generation || !bytes.Equal(preserved.Data, saved.Data) {
+				t.Fatalf("canonical original or late save changed independent checkpoint: %+v, found=%v, err=%v", preserved, found, err)
+			}
+		})
 	}
 }
 

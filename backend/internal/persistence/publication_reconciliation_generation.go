@@ -178,22 +178,3 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationUn
 	}
 	return repository.acknowledgeObservedPublication(ctx, guard, releaseID, uuid.Nil, revision)
 }
-
-func lockPublicationReconciliationRequest(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID) (bool, error) {
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		return false, fmt.Errorf("lock publication reconciliation output admission: %w", err)
-	}
-	var current uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &current); err != nil {
-		return false, err
-	}
-	if current != epoch {
-		return false, nil
-	}
-	var generation int64
-	err := tx.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=? FOR UPDATE`, epoch, position).Scan(ctx, &generation)
-	if err == sql.ErrNoRows {
-		return false, nil
-	}
-	return err == nil, err
-}

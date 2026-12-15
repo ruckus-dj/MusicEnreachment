@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -48,6 +47,7 @@ type publicationSourceCleanupRetryResolutionProof struct {
 	originalDone      bool
 	originalUncertain bool
 	effectiveKind     string
+	riverAttemptedAt  *time.Time
 }
 
 // ResolvePublicationSourceCleanupRetryItem durably starts a one-shot item
@@ -68,7 +68,7 @@ func (repository *SetupManagerRepository) ResolvePublicationSourceCleanupRetryIt
 	noMutationProof := publicationSourceCleanupRetryNoMutationProof{guard: guard, itemID: itemID}
 	var ackOnly, originalDone bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		proof, existing, valid, err := repository.lockPublicationSourceCleanupRetryResolutionProof(ctx, tx, guard, itemID, publicationSourceCleanupExplicitRetryAcknowledgementPhase)
+		proof, existing, valid, err := repository.readPublicationSourceCleanupRetryResolutionProof(ctx, tx, guard, itemID, publicationSourceCleanupExplicitRetryAcknowledgementPhase)
 		if err != nil || !valid {
 			return err
 		}
@@ -87,6 +87,22 @@ func (repository *SetupManagerRepository) ResolvePublicationSourceCleanupRetryIt
 			if err := recordSourceCleanupCompletion(ctx, tx, frozen, kind); err != nil {
 				return err
 			}
+			var stillOwned bool
+			args := []any{proof.grant.ID, itemID, guard.OperationID, guard.ApplicationAttempt,
+				guard.RiverJobID, guard.ClaimUUID, existing.StartedAt, existing.CompletedAt, existing.ResolutionKind}
+			args = append(args, cleanupRetryOwnerArguments(ctx, guard, proof.grant.ID)...)
+			args = append(args, cleanupRetryJobArguments(guard, proof.riverAttemptedAt)...)
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM source_cleanup_explicit_retry_resolution
+				WHERE retry_id=? AND item_id=? AND recovery_operation_id=? AND application_attempt=?
+				AND river_job_id=? AND claim_uuid=? AND started_at=? AND completed_at=?
+				AND resolution_kind=? AND no_mutation_at IS NULL AND `+cleanupRetryExecutingOwner+`
+				AND `+cleanupRetryRunningJob+`)`, args...).Scan(ctx, &stillOwned); err != nil {
+				return fmt.Errorf("recheck acknowledged explicit retry resolution: %w", err)
+			}
+			if !stillOwned {
+				return errPublicationSourceCleanupRetryChanged
+			}
 			ackOnly = true
 			return nil
 		}
@@ -95,18 +111,28 @@ func (repository *SetupManagerRepository) ResolvePublicationSourceCleanupRetryIt
 			if remove == nil {
 				return nil
 			}
-			// This same full proof with the permission-enforcing phase is the only
-			// path to a new native callback.
-			if _, _, valid, err := repository.lockPublicationSourceCleanupRetryResolutionProof(ctx, tx, guard, itemID, publicationSourceCleanupExplicitRetryPhase); err != nil || !valid {
+			// Validate with permission enabled before persisting a native start.
+			nativeProof, existing, valid, err := repository.readPublicationSourceCleanupRetryResolutionProof(ctx, tx, guard, itemID, publicationSourceCleanupExplicitRetryPhase)
+			if err != nil || !valid || existing != nil || nativeProof.grant.ID != proof.grant.ID || nativeProof.originalDone {
 				return err
 			}
+			proof = nativeProof
 		}
 		noMutationProof.retryID = proof.grant.ID
 		noMutationProof.acknowledgementKind = proof.effectiveKind
+		args := []any{proof.grant.ID, itemID, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID}
+		args = append(args, cleanupRetryOwnerArguments(ctx, guard, proof.grant.ID)...)
+		args = append(args, cleanupRetryJobArguments(guard, proof.riverAttemptedAt)...)
+		args = append(args, cleanupRetryGrantArguments(proof.grant)...)
+		args = append(args, proof.grant.ID, itemID, proof.oldGuard.OperationID, proof.itemBinding.OwnerUUID)
 		if err := tx.NewRaw(`INSERT INTO source_cleanup_explicit_retry_resolution
 			(retry_id,item_id,recovery_operation_id,application_attempt,river_job_id,claim_uuid,started_at)
-			VALUES (?,?,?,?,?,?,clock_timestamp()) ON CONFLICT (retry_id,item_id) DO NOTHING RETURNING started_at`,
-			proof.grant.ID, itemID, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID).Scan(ctx, &noMutationProof.startedAt); err != nil {
+			SELECT ?::uuid,?::uuid,?::uuid,?,?,?::uuid,clock_timestamp()
+			WHERE `+cleanupRetryExecutingOwner+` AND `+cleanupRetryRunningJob+`
+			AND EXISTS (SELECT 1 FROM source_cleanup_explicit_retry g WHERE `+cleanupRetryGrantIdentity+`)
+			AND EXISTS (SELECT 1 FROM source_cleanup_explicit_retry_item
+				WHERE retry_id=? AND item_id=? AND original_operation_id=? AND owner_uuid=?)
+			ON CONFLICT (retry_id,item_id) DO NOTHING RETURNING started_at`, args...).Scan(ctx, &noMutationProof.startedAt); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -122,6 +148,9 @@ func (repository *SetupManagerRepository) ResolvePublicationSourceCleanupRetryIt
 		return blocked, cause
 	}
 	if err != nil {
+		if errors.Is(err, errPublicationSourceCleanupRetryChanged) && start.IsZero() {
+			return blocked, nil
+		}
 		if !start.IsZero() {
 			// A start commit can succeed even when its acknowledgement is lost.
 			return finishWithoutMutation(err)
@@ -139,18 +168,20 @@ func (repository *SetupManagerRepository) ResolvePublicationSourceCleanupRetryIt
 	}
 
 	var completed, invoked, noMutation bool
-	// Validation and native work observe delivery cancellation, but all locks
-	// must stay held until the synchronous callback has returned.
+	// Revalidate just before native work without pinning mutable inputs. The
+	// committed start is one-shot, and only its owner returns after the
+	// synchronous callback stops. A completed native action is never replayed.
 	err = repository.db.RunInTx(context.WithoutCancel(ctx), nil, func(_ context.Context, tx bun.Tx) error {
 		phase := publicationSourceCleanupExplicitRetryPhase
 		if originalDone {
 			phase = publicationSourceCleanupExplicitRetryAcknowledgementPhase
 		}
-		proof, resolution, valid, err := repository.lockPublicationSourceCleanupRetryResolutionProof(ctx, tx, guard, itemID, phase)
+		proof, resolution, valid, err := repository.readPublicationSourceCleanupRetryResolutionProof(ctx, tx, guard, itemID, phase)
 		if err != nil || !valid {
 			return err
 		}
-		if resolution == nil || resolution.NoMutationAt != nil || resolution.CompletedAt != nil || resolution.ResolutionKind != nil || !publicationSourceCleanupRetryResolutionMatches(*resolution, noMutationProof.retryID, itemID, guard) || !resolution.StartedAt.Equal(start) {
+		if proof.originalDone != originalDone || proof.effectiveKind != noMutationProof.acknowledgementKind ||
+			resolution == nil || resolution.NoMutationAt != nil || resolution.CompletedAt != nil || resolution.ResolutionKind != nil || !publicationSourceCleanupRetryResolutionMatches(*resolution, noMutationProof.retryID, itemID, guard) || !resolution.StartedAt.Equal(start) {
 			return nil
 		}
 		var kind string
@@ -223,11 +254,13 @@ func (repository *SetupManagerRepository) ResolvePublicationSourceCleanupRetryIt
 }
 
 func completePublicationSourceCleanupRetryResolution(ctx context.Context, tx bun.IDB, guard PublicationSourceCleanupDeliveryGuard, grantID, itemID uuid.UUID, start time.Time, kind string) error {
+	args := []any{kind, grantID, itemID, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID, start}
+	args = append(args, cleanupRetryOwnerArguments(ctx, guard, grantID)...)
 	result, err := tx.NewRaw(`UPDATE source_cleanup_explicit_retry_resolution
 		SET completed_at=clock_timestamp(),resolution_kind=?
 		WHERE retry_id=? AND item_id=? AND recovery_operation_id=? AND application_attempt=? AND river_job_id=? AND claim_uuid=?
-		AND started_at=? AND completed_at IS NULL AND resolution_kind IS NULL AND no_mutation_at IS NULL`, kind, grantID, itemID,
-		guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID, start).Exec(ctx)
+		AND started_at=? AND completed_at IS NULL AND resolution_kind IS NULL AND no_mutation_at IS NULL
+		AND `+cleanupRetryExecutingOwner, args...).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("resolve explicit publication source cleanup retry item: record completion: %w", err)
 	}
@@ -253,32 +286,15 @@ func (proof publicationSourceCleanupRetryNoMutationProof) record(ctx context.Con
 
 func (proof publicationSourceCleanupRetryNoMutationProof) mark(ctx context.Context, db *bun.DB) error {
 	g := proof.guard
-	// Lock the executing operation before the claim and consumed grant, matching
-	// owner-return lock order. No current River state or filesystem input can
-	// authorize this write without the full prior claim and journal tuple.
-	result, err := db.NewRaw(`WITH owning_operation AS MATERIALIZED (
-		SELECT id FROM operation WHERE id=? AND kind='retry_publication_sources_v1'
-		  AND state='running' AND stage='cleanup_retry_running' AND attempt=? AND river_job_id=?
-		FOR UPDATE
-	), exact_owner AS MATERIALIZED (
-		SELECT grant_row.id FROM owning_operation o
-		JOIN publication_execution_claim c ON c.operation_id=o.id
-		JOIN source_cleanup_explicit_retry grant_row ON grant_row.recovery_operation_id=o.id
-		WHERE c.state='executing' AND c.application_attempt=? AND c.river_job_id=? AND c.river_attempt=?
-		  AND c.claim_uuid=? AND c.boot_uuid=? AND c.delivery_token=? AND c.epoch=?
-		  AND grant_row.id=? AND grant_row.position_id=? AND grant_row.epoch=?
-		  AND grant_row.consumed_application_attempt=c.application_attempt
-		  AND grant_row.consumed_river_job_id=c.river_job_id AND grant_row.consumed_claim_uuid=c.claim_uuid
-		FOR UPDATE OF c, grant_row
-	)
-	UPDATE source_cleanup_explicit_retry_resolution r SET no_mutation_at=clock_timestamp()
-	FROM exact_owner WHERE r.retry_id=exact_owner.id AND r.item_id=? AND r.recovery_operation_id=?
+	// The exact journal and current consumed claim authorize this write,
+	// even when mutable execution inputs or River have changed.
+	args := []any{proof.retryID, proof.itemID, g.OperationID, g.ApplicationAttempt, g.RiverJobID, g.ClaimUUID, proof.startedAt}
+	args = append(args, cleanupRetryOwnerArguments(ctx, g, proof.retryID)...)
+	result, err := db.NewRaw(`UPDATE source_cleanup_explicit_retry_resolution r SET no_mutation_at=clock_timestamp()
+	WHERE r.retry_id=? AND r.item_id=? AND r.recovery_operation_id=?
 	  AND r.application_attempt=? AND r.river_job_id=? AND r.claim_uuid=? AND r.started_at=?
-	  AND r.completed_at IS NULL AND r.resolution_kind IS NULL AND r.no_mutation_at IS NULL`,
-		g.OperationID, g.ApplicationAttempt, g.RiverJobID,
-		g.ApplicationAttempt, g.RiverJobID, g.RiverAttempt, g.ClaimUUID, g.BootUUID, g.DeliveryToken, g.Epoch,
-		proof.retryID, g.PositionID, g.Epoch,
-		proof.itemID, g.OperationID, g.ApplicationAttempt, g.RiverJobID, g.ClaimUUID, proof.startedAt).Exec(ctx)
+	  AND r.completed_at IS NULL AND r.resolution_kind IS NULL AND r.no_mutation_at IS NULL
+	  AND `+cleanupRetryExecutingOwner, args...).Exec(ctx)
 	if err != nil {
 		return err
 	}
@@ -323,7 +339,7 @@ func recordPublicationSourceCleanupRetryNoMutation(ctx context.Context, write fu
 	return fmt.Errorf("record explicit publication source cleanup retry no mutation: %w", journalErr)
 }
 
-func (repository *SetupManagerRepository) lockPublicationSourceCleanupRetryResolutionProof(
+func (repository *SetupManagerRepository) readPublicationSourceCleanupRetryResolutionProof(
 	ctx context.Context,
 	tx bun.Tx,
 	guard PublicationSourceCleanupDeliveryGuard,
@@ -371,11 +387,11 @@ func (repository *SetupManagerRepository) lockPublicationSourceCleanupRetryResol
 		return proof, nil, false, err
 	}
 	var retry Operation
-	if err := tx.NewSelect().Model(&retry).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+	if err := tx.NewSelect().Model(&retry).Where("id=?", guard.OperationID).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return proof, nil, false, nil
 		}
-		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: lock retry operation: %w", err)
+		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: read retry operation: %w", err)
 	}
 	if retry.State != "running" || retry.Stage != "cleanup_retry_running" || retry.Attempt != guard.ApplicationAttempt || retry.RiverJobID == nil || *retry.RiverJobID != guard.RiverJobID {
 		return proof, nil, false, nil
@@ -384,29 +400,16 @@ func (repository *SetupManagerRepository) lockPublicationSourceCleanupRetryResol
 	if decodeStrictJSON(retry.InputSnapshot, &currentRetrySummary) != nil || currentRetrySummary != retrySummary {
 		return proof, nil, false, nil
 	}
-	var riverKind, riverState string
-	var riverAttempt int
-	var args json.RawMessage
-	if err := tx.NewRaw(`SELECT kind,state,attempt,args FROM river_job WHERE id=? FOR UPDATE`, guard.RiverJobID).Scan(ctx, &riverKind, &riverState, &riverAttempt, &args); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return proof, nil, false, nil
-		}
-		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: lock new River job: %w", err)
-	}
-	var jobArgs publicationSourceCleanupRetryJobArgs
-	if decodeStrictJSON(args, &jobArgs) != nil || riverKind != jobArgs.Kind() || riverState != "running" || riverAttempt != guard.RiverAttempt || jobArgs.OperationID != guard.OperationID {
-		return proof, nil, false, nil
-	}
 	var claims []PublicationExecutionClaim
-	if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").For("UPDATE").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: lock new claims: %w", err)
+	if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: read new claims: %w", err)
 	}
-	if len(claims) != 1 || claims[0].State != "executing" || !publicationSourceCleanupClaimMatches(claims[0], guard) {
+	if len(claims) != 1 || claims[0].State != "executing" || !cleanupRetryClaimMatchesContext(ctx, claims[0], guard) {
 		return proof, nil, false, nil
 	}
 	var grants []SourceCleanupExplicitRetry
-	if err := tx.NewSelect().Model(&grants).Where("recovery_operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: lock grant: %w", err)
+	if err := tx.NewSelect().Model(&grants).Where("recovery_operation_id=?", guard.OperationID).Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: read grant: %w", err)
 	}
 	if len(grants) != 1 {
 		return proof, nil, false, nil
@@ -467,11 +470,17 @@ func (repository *SetupManagerRepository) lockPublicationSourceCleanupRetryResol
 		proof.effectiveKind = "original_native_completed"
 	}
 	var resolution SourceCleanupExplicitRetryResolution
-	err = tx.NewSelect().Model(&resolution).Where("retry_id=? AND item_id=?", grant.ID, itemID).For("UPDATE").Scan(ctx)
+	err = tx.NewSelect().Model(&resolution).Where("retry_id=? AND item_id=?", grant.ID, itemID).Scan(ctx)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: lock resolution: %w", err)
+		return proof, nil, false, fmt.Errorf("resolve explicit publication source cleanup retry item: read resolution: %w", err)
 	}
-	if errors.Is(err, sql.ErrNoRows) {
+	found := err == nil
+	attemptedAt, current, err := readCleanupRetryRunningJob(ctx, tx, guard)
+	if err != nil || !current || !samePublicationExecutionTime(claims[0].RiverAttemptedAt, attemptedAt) {
+		return proof, nil, false, err
+	}
+	proof.riverAttemptedAt = attemptedAt
+	if !found {
 		return proof, nil, true, nil
 	}
 	return proof, &resolution, true, nil

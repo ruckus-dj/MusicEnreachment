@@ -4,7 +4,6 @@ package persistence
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -12,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -35,7 +35,7 @@ func TestFirstCoverDispatchFinishesOnlyExactExecutionPostgreSQL(t *testing.T) {
 	if _, err := blocker.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, execution.ID); err != nil {
 		t.Fatal(err)
 	}
-	repo := NewSetupManagerRepository(f.db)
+	repo := NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, f.db))
 	transitionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	stale := execution
@@ -110,7 +110,9 @@ func TestCoverFactWakeExcludesIneligibleJobsPostgreSQL(t *testing.T) {
 	var attributed bool
 	if err := f.db.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM scan_pipeline_album s JOIN river_job j ON j.id=s.job_id
+		JOIN publication_automatic_album_cover_demand demand ON demand.apply_operation_id=s.apply_operation_id
 		WHERE s.apply_operation_id=? AND j.id>? AND j.kind=? AND j.queue=? AND j.args=?::jsonb
+			AND j.metadata->>'first_cover_wake_generation'=demand.planner_wake_generation::text
 			AND j.state='available' AND j.attempt=0 AND j.attempted_at IS NULL)`,
 		args.ApplyOperationID, lastID, args.Kind(), PublicationAutoAlbumQueue, encoded).Scan(ctx, &attributed); err != nil || !attributed {
 		t.Fatalf("scan not attributed to the new exact wake: err=%v", err)
@@ -173,27 +175,15 @@ func TestCoverFactWakeConcurrentClaimAndRollbackPostgreSQL(t *testing.T) {
 		t.Fatalf("racing producers left %d available jobs", got)
 	}
 
-	producer, _ := beginPublicationNamespaceBlocker(t, ctx, f.db)
-	defer func() { _ = producer.Rollback() }()
-	if err := wake(producer); err != nil {
-		t.Fatal(err)
-	}
-	var id int64
-	if err := f.db.NewRaw(`SELECT id FROM river_job WHERE id=? FOR UPDATE SKIP LOCKED`, original).Scan(ctx, &id); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("River could select the reused wake before commit: id=%d err=%v", id, err)
-	}
-	if err := producer.Commit(); err != nil {
-		t.Fatal(err)
-	}
-
-	claim, _ := beginPublicationNamespaceBlocker(t, ctx, f.db)
+	claim, claimPID := beginPublicationNamespaceBlocker(t, ctx, f.db)
 	defer func() { _ = claim.Rollback() }()
+	var id int64
 	if err := claim.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now()
 		WHERE id=? AND state='available' RETURNING id`, original).Scan(ctx, &id); err != nil {
 		t.Fatal(err)
 	}
-	// The running state is uncommitted: a plain read would see the old
-	// available row. The cover commit instead skips it and writes a successor.
+	// A plain read sees the available job until the claim commits. Attaching
+	// the fact to that job must lose to the exact claim and insert a successor.
 	write := func(tx bun.Tx) error {
 		if _, err := tx.NewRaw(`UPDATE release_publication_cover SET revision=revision+1 WHERE release_id=?`, f.release).Exec(ctx); err != nil {
 			return err
@@ -208,29 +198,44 @@ func TestCoverFactWakeConcurrentClaimAndRollbackPostgreSQL(t *testing.T) {
 		}
 		return revision
 	}
-	before := readRevision()
-	abort := errors.New("abort fact write")
-	if err := f.db.RunInTx(ctx, nil, func(_ context.Context, tx bun.Tx) error {
-		if err := write(tx); err != nil {
-			return err
+	readSignal := func() uuid.UUID {
+		t.Helper()
+		var generation uuid.UUID
+		if err := f.db.NewRaw(`SELECT planner_wake_generation FROM publication_automatic_album_cover_demand
+			WHERE apply_operation_id=? AND album_delivery=?`, args.ApplyOperationID, args.Delivery).Scan(ctx, &generation); err != nil {
+			t.Fatal(err)
 		}
-		return abort
-	}); !errors.Is(err, abort) {
+		return generation
+	}
+	before := readRevision()
+	signal := readSignal()
+	abort := errors.New("abort fact write")
+	rolledBack := make(chan error, 1)
+	go func() {
+		rolledBack <- f.db.RunInTx(ctx, nil, func(_ context.Context, tx bun.Tx) error {
+			if err := write(tx); err != nil {
+				return err
+			}
+			return abort
+		})
+	}()
+	waitCoverFactWakeBlocked(t, ctx, f.db, claimPID, rolledBack)
+	if err := claim.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-rolledBack; !errors.Is(err, abort) {
 		t.Fatalf("fact transaction did not roll back: %v", err)
 	}
-	if got := readRevision(); got != before || attributedJob() != original {
+	if got := readRevision(); got != before || attributedJob() != original || readSignal() != signal {
 		t.Fatalf("rollback changed fact or scan attribution: revision=%d", got)
 	}
-	if got := countAvailable(); got != 1 {
+	if got := countAvailable(); got != 0 {
 		t.Fatalf("rollback leaked a successor: %d available jobs", got)
 	}
 	if err := f.db.RunInTx(ctx, nil, func(_ context.Context, tx bun.Tx) error { return write(tx) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := claim.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if got := readRevision(); got != before+1 || attributedJob() == original {
+	if got := readRevision(); got != before+1 || attributedJob() == original || readSignal() == signal {
 		t.Fatalf("fact did not commit with an attributed successor: revision=%d", got)
 	}
 	if got := countAvailable(); got != 1 {
@@ -279,21 +284,8 @@ func testCoverFactWakeFollowsReturnedDelivery(t *testing.T, started, noDemand, n
 
 	gate, gatePID := beginPublicationNamespaceBlocker(t, ctx, f.db)
 	defer func() { _ = gate.Rollback() }()
-	returnAlbum := func(ctx context.Context, tx bun.Tx) error {
-		return resumeAutomaticAlbumDispatcher(ctx, tx, library.firstCoverWakes, args.ApplyOperationID, args.Delivery)
-	}
-	if started {
-		// Pause after demand discovery so the return can commit and its
-		// dispatcher can start before the producer reaches the scan row.
-		if err := lockAutomaticAlbumCoverFactWake(ctx, gate, args.ApplyOperationID); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		// Pause on the scan row itself, exercising the fresh snapshot
-		// after a return that was uncommitted when the scan lock began.
-		if err := returnAlbum(ctx, gate); err != nil {
-			t.Fatal(err)
-		}
+	if err := resumeAutomaticAlbumDispatcher(ctx, gate, library.firstCoverWakes, args.ApplyOperationID, args.Delivery); err != nil {
+		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -305,41 +297,30 @@ func testCoverFactWakeFollowsReturnedDelivery(t *testing.T, started, noDemand, n
 		<-done
 	}()
 	waitCoverFactWakeBlocked(t, ctx, f.db, gatePID, done)
-	if started {
-		if err := f.db.RunInTx(ctx, nil, returnAlbum); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		if err := gate.Commit(); err != nil {
-			t.Fatal(err)
-		}
-	}
 	current := PublicationAutoAlbumArgs{ApplyOperationID: args.ApplyOperationID}
-	if err := f.db.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?`,
+	if err := gate.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?`,
 		args.ApplyOperationID).Scan(ctx, &current.Delivery); err != nil || current.Delivery == args.Delivery {
 		t.Fatalf("return did not rotate the delivery: %+v, %v", current, err)
 	}
 	currentJSON := string(mustJSON(current))
 	var returnedJob int64
-	if err := f.db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args=?::jsonb AND state='available'`,
+	if err := gate.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args=?::jsonb AND state='available'`,
 		args.Kind(), currentJSON).Scan(ctx, &returnedJob); err != nil {
 		t.Fatal(err)
 	}
 	if noDemand {
-		f.exec(`DELETE FROM publication_automatic_album_cover_demand WHERE apply_operation_id=? AND album_delivery=?`,
-			args.ApplyOperationID, current.Delivery)
-	}
-	if started {
-		f.exec(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp() WHERE id=?`, returnedJob)
-		var observed int64
-		if err := f.db.NewRaw(`SELECT cover.revision FROM release_publication_cover cover
-			JOIN river_job j ON j.id=? AND j.state='running' AND j.attempt=1 AND j.attempted_at IS NOT NULL AND j.args=?::jsonb
-			WHERE cover.release_id=?`, returnedJob, currentJSON, f.release).Scan(ctx, &observed); err != nil || observed != 1 {
-			t.Fatalf("rotated planner did not read the previous cover while running: revision=%d err=%v", observed, err)
-		}
-		if err := gate.Commit(); err != nil {
+		if _, err := gate.ExecContext(ctx, `DELETE FROM publication_automatic_album_cover_demand WHERE apply_operation_id=? AND album_delivery=?`,
+			args.ApplyOperationID, current.Delivery); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if started {
+		if _, err := gate.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp() WHERE id=?`, returnedJob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gate.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)

@@ -60,12 +60,10 @@ func TestSettleMusicBrainzPublicationDeltaPostgreSQL(t *testing.T) {
 				}
 			}
 			err = repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				exists, err := lockPublicationReconciliationRequest(ctx, tx, epoch, position)
-				if err != nil {
+				var generation int64
+				if err := tx.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request
+					WHERE output_epoch=? AND position_id=?`, epoch, position).Scan(ctx, &generation); err != nil {
 					return err
-				}
-				if !exists {
-					t.Fatal("request missing")
 				}
 				return settleMusicBrainzPublicationDeltaTx(ctx, tx, epoch, position, &PublicationProviderTagInput{
 					Refresh: &PublicationProviderTagRefresh{DeltaDigest: admitted.Digest(), ObservedGeneration: 1},

@@ -404,15 +404,17 @@ func (repository *SetupManagerRepository) FinishAutomaticAlbumFirstCover(ctx con
 }
 
 func enqueueAutomaticAlbumDispatcherWake(ctx context.Context, tx bun.Tx, args PublicationAutoAlbumArgs, client RiverInserter) error {
-	jobID, err := insertAutomaticAlbumDispatcherWake(ctx, tx, args, client)
+	jobID, err := insertAutomaticAlbumDispatcherWake(ctx, tx, args, client, nil)
 	if err != nil {
 		return err
 	}
 	result, err := tx.NewRaw(`UPDATE scan_pipeline_album scan SET job_id=?
-		WHERE scan.apply_operation_id=? AND scan.completed_at IS NULL
+		WHERE scan.apply_operation_id=? AND scan.completed_at IS NULL AND scan.job_id<>?
+			AND scan.job_id=(SELECT observed.job_id FROM scan_pipeline_album observed
+				WHERE observed.apply_operation_id=scan.apply_operation_id)
 			AND EXISTS (SELECT 1 FROM publication_automatic_album album
 				WHERE album.apply_operation_id=scan.apply_operation_id AND album.album_delivery=?)`,
-		jobID, args.ApplyOperationID, args.Delivery).Exec(ctx)
+		jobID, args.ApplyOperationID, jobID, args.Delivery).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("hand off exact automatic album dispatcher wake: %w", err)
 	}
@@ -434,11 +436,11 @@ func enqueueAutomaticAlbumDispatcherWake(ctx context.Context, tx bun.Tx, args Pu
 	return nil
 }
 
-func insertAutomaticAlbumDispatcherWake(ctx context.Context, tx bun.Tx, args PublicationAutoAlbumArgs, client RiverInserter) (int64, error) {
+func insertAutomaticAlbumDispatcherWake(ctx context.Context, tx bun.Tx, args PublicationAutoAlbumArgs, client RiverInserter, metadata json.RawMessage) (int64, error) {
 	if client == nil {
 		return 0, errors.New("enqueue automatic album dispatcher wake: missing client")
 	}
-	job, err := client.InsertTx(ctx, tx.Tx, args, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
+	job, err := client.InsertTx(ctx, tx.Tx, args, &river.InsertOpts{Queue: PublicationAutoAlbumQueue, Metadata: metadata})
 	if err != nil {
 		return 0, fmt.Errorf("enqueue automatic album dispatcher wake: %w", err)
 	}
@@ -448,68 +450,74 @@ func insertAutomaticAlbumDispatcherWake(ctx context.Context, tx bun.Tx, args Pub
 	return job.Job.ID, nil
 }
 
-func lockAutomaticAlbumCoverFactWake(ctx context.Context, tx bun.Tx, applyID uuid.UUID) error {
-	// Serialize cover producers for this apply even if its delivery rotates.
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(?, 0))`, "cover-fact-wake:"+applyID.String()); err != nil {
-		return fmt.Errorf("serialize automatic album dispatcher cover wake: %w", err)
-	}
-	return nil
-}
-
 func enqueueAutomaticAlbumDispatcherCoverFactWake(ctx context.Context, tx bun.Tx, applyID uuid.UUID, key automaticFirstCoverDemandKey, client RiverInserter) error {
-	if err := lockAutomaticAlbumCoverFactWake(ctx, tx, applyID); err != nil {
-		return err
-	}
-
-	// A return rotates the delivery and changes scan attribution atomically.
-	// Lock only the scan row, then find the current demand for the same
-	// producer in a fresh snapshot. The returned planner may already have
-	// read the old cover by now, so it too can need a durable successor.
-	var hasScan bool
-	err := tx.NewRaw(`SELECT true FROM scan_pipeline_album WHERE apply_operation_id=? FOR UPDATE`, applyID).Scan(ctx, &hasScan)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("lock automatic album dispatcher cover wake attribution: %w", err)
-	}
 	filter, value := key.demandFilter()
 	args := PublicationAutoAlbumArgs{ApplyOperationID: applyID}
-	err = tx.NewRaw(`SELECT album.album_delivery`+filter+` AND album.apply_operation_id=?`, value, applyID).Scan(ctx, &args.Delivery)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("resolve current automatic album cover wake demand: %w", err)
+	generation := uuid.New()
+	for tries := 0; ; tries++ {
+		err := tx.NewRaw(`SELECT album.album_delivery`+filter+` AND album.apply_operation_id=?`, value, applyID).Scan(ctx, &args.Delivery)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("resolve current automatic album cover wake demand: %w", err)
+		}
+		if tries == 4 {
+			return fmt.Errorf("automatic album cover wake repeatedly lost its delivery: %w", ErrPublicationAdmissionConflict)
+		}
+		// Record the actual producer signal on its current demand, whether
+		// or not there is a scan to attribute it to. A return can rotate
+		// the demand while we write; in that case resolve the new grant.
+		var observed uuid.UUID
+		err = tx.NewRaw(`UPDATE publication_automatic_album_cover_demand target SET planner_wake_generation=?
+			WHERE target.apply_operation_id=? AND target.album_delivery=?
+				AND EXISTS (SELECT 1`+filter+` AND album.apply_operation_id=target.apply_operation_id
+					AND album.album_delivery=target.album_delivery)
+			RETURNING target.planner_wake_generation`,
+			generation, applyID, args.Delivery, value).Scan(ctx, &observed)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("record automatic album cover wake generation: %w", err)
+		}
+		break
 	}
 	encoded, err := json.Marshal(args)
 	if err != nil {
 		return fmt.Errorf("encode automatic album dispatcher wake: %w", err)
 	}
+	receipt, err := json.Marshal(map[string]uuid.UUID{"first_cover_wake_generation": generation})
+	if err != nil {
+		return fmt.Errorf("encode automatic album cover wake generation: %w", err)
+	}
 
-	// A locked or previously attempted job might already have read the
-	// old cover. Only reuse a ready job we can pin until the fact commits.
-	// Never wait on an existing River row while holding the scan row.
+	// Attach the fact generation only to a job River has not started. If a
+	// concurrent claim wins, the UPDATE rechecks the state and we insert a
+	// successor instead. An already-running planner may have read old facts.
+	const ready = `state='available' AND attempt=0 AND attempted_at IS NULL AND scheduled_at<=statement_timestamp()`
 	var jobID int64
-	err = tx.NewRaw(`SELECT id FROM river_job
-		WHERE state='available' AND queue=? AND kind=? AND args=?::jsonb
-			AND attempt=0 AND attempted_at IS NULL AND scheduled_at<=statement_timestamp()
-		ORDER BY id DESC LIMIT 1 FOR UPDATE SKIP LOCKED`,
-		PublicationAutoAlbumQueue, args.Kind(), string(encoded)).Scan(ctx, &jobID)
+	err = tx.NewRaw(`UPDATE river_job SET metadata=metadata || ?::jsonb
+		WHERE id=(SELECT id FROM river_job WHERE queue=? AND kind=? AND args=?::jsonb AND `+ready+`
+			ORDER BY id DESC LIMIT 1)
+			AND `+ready+` RETURNING id`, string(receipt), PublicationAutoAlbumQueue, args.Kind(), string(encoded)).Scan(ctx, &jobID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		jobID, err = insertAutomaticAlbumDispatcherWake(ctx, tx, args, client)
+		jobID, err = insertAutomaticAlbumDispatcherWake(ctx, tx, args, client, receipt)
 		if err != nil {
 			return err
 		}
 	case err != nil:
-		return fmt.Errorf("select ready automatic album dispatcher wake: %w", err)
+		return fmt.Errorf("attach cover generation to unstarted automatic album dispatcher: %w", err)
 	}
-	// Without a scan row, a return need not wait for this transaction. Wake
-	// the visible matching demand as before, but don't update any later scan
-	// row: it would not be protected by the delivery read. Avoid an album
-	// lock here, which would invert the cover/admission order.
-	if !hasScan {
-		return nil
+	if _, err := tx.NewRaw(`UPDATE scan_pipeline_album scan SET job_id=?
+		WHERE scan.apply_operation_id=? AND scan.completed_at IS NULL AND scan.job_id<>?
+			AND EXISTS (SELECT 1 FROM publication_automatic_album album
+				WHERE album.apply_operation_id=scan.apply_operation_id AND album.album_delivery=?)`,
+		jobID, applyID, jobID, args.Delivery).Exec(ctx); err != nil {
+		return fmt.Errorf("hand off automatic album cover wake: %w", err)
 	}
-	return handOffAutomaticAlbumJob(ctx, tx, args.ApplyOperationID, jobID)
+	return nil
 }
 
 func (repository *LibraryRepository) WithAutomaticFirstCoverWakes(client RiverInserter) *LibraryRepository {
@@ -541,9 +549,8 @@ func (key automaticFirstCoverDemandKey) demandFilter() (string, any) {
 	}
 }
 
-// Wake producers don't lock album rows: the first publication admission
-// transaction may already own the album while reading a guarded cover fact.
-// Multiple wakes take their producer and scan locks in apply order.
+// Wake producers never reserve album rows. Publish the exact outstanding
+// demand generations in apply order when a fact covers multiple albums.
 func (repository *LibraryRepository) wakeAutomaticFirstCoverDemandTx(ctx context.Context, tx bun.Tx, key automaticFirstCoverDemandKey) error {
 	if repository.firstCoverWakes == nil {
 		return nil

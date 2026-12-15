@@ -21,6 +21,7 @@ const (
 var (
 	ErrRegisteredOutputPathChanged = errors.New("registered output path no longer matches the configured output")
 	ErrRegisteredOutputChanged     = errors.New("registered output metadata changed")
+	errStaleObsoleteOutputCleanup  = errors.New("obsolete output cleanup authority is stale")
 )
 
 // ReadObsoletePublicationOutputCleanup returns the live authority for a cleanup
@@ -37,9 +38,9 @@ func (repository *SetupManagerRepository) ReadObsoletePublicationOutputCleanup(c
 	return row, nil
 }
 
-// ExecuteObsoletePublicationOutputCleanup holds the output-admission gate and
-// all relevant durable authority locks while remove verifies and removes the
-// exact output. The callback is never invoked for stale or terminal deliveries.
+// ExecuteObsoletePublicationOutputCleanup fences the exact delivery, acquires
+// endpoint custody and consumes the old namespace authority before calling
+// remove. The callback is never invoked for stale or terminal deliveries.
 // Callback failures and parked install dependencies retain failed authority.
 // Only callback failures are returned after commit; a parked dependency has
 // already settled this delivery without invoking remove.
@@ -59,50 +60,29 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: lock output admission gate: %w", err)
 		}
-		var activeEpoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &activeEpoch); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace epoch: %w", err)
-		}
-		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: lock operation: %w", err)
-		}
-		if operation.Kind != ObsoletePublicationOutputCleanupOperationKind || operation.Attempt != applicationAttempt || operation.RiverJobID == nil || *operation.RiverJobID != riverJobID || (operation.State != "queued" && operation.State != "running") {
-			return nil
-		}
+		operation := &Operation{ID: operationID, Kind: ObsoletePublicationOutputCleanupOperationKind, Attempt: applicationAttempt, RiverJobID: &riverJobID}
 		row := new(ObsoletePublicationOutputCleanup)
-		if err := tx.NewSelect().Model(row).Where("operation_id = ?", operationID).For("UPDATE").Scan(ctx); err != nil {
+		if err := tx.NewRaw(`SELECT o.operation_id,o.epoch,o.position_id,o.generation,o.relative_path,o.native_path,
+			o.namespace_claim_id,o.file_size,o.modified_at,o.state,o.safe_error
+			FROM obsolete_publication_output_cleanup o
+			JOIN operation op ON op.id=o.operation_id
+			JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=o.epoch
+			WHERE o.operation_id=? AND o.state IN ('queued','running')
+			AND op.kind=? AND op.attempt=? AND op.river_job_id=? AND op.state IN ('queued','running')`,
+			operationID, operation.Kind, applicationAttempt, riverJobID).Scan(ctx, row); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
-			return fmt.Errorf("execute obsolete publication output cleanup: lock authority: %w", err)
+			return fmt.Errorf("execute obsolete publication output cleanup: read authority: %w", err)
 		}
-		if activeEpoch != row.Epoch {
-			return nil
-		}
-		// Match install admission's position fence even when a new candidate
-		// uses a different path. The retired position need not still exist.
-		if _, err := tx.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, row.PositionID); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: lock retired position: %w", err)
-		}
-		claim := new(PublicationNamespaceClaim)
-		if err := tx.NewSelect().Model(claim).Where("id = ? AND epoch = ? AND relative_path = ? AND node_kind = 'file' AND owner_position_id = ?", row.NamespaceClaimID, row.Epoch, row.RelativePath, row.PositionID).For("UPDATE").Scan(ctx); err != nil {
+		endpoint := publicationInstallEndpoint{PositionID: row.PositionID, RelativePath: row.RelativePath}
+		if err := tx.NewRaw(`SELECT c.canonical_key FROM publication_namespace_claim c WHERE `+obsoletePublicationOutputClaimMatch,
+			row.NamespaceClaimID, row.Epoch, row.RelativePath, row.PositionID).Scan(ctx, &endpoint.CanonicalKey); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
-			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace claim: %w", err)
+			return fmt.Errorf("execute obsolete publication output cleanup: read namespace claim: %w", err)
 		}
-		reservation := new(PublicationNamespaceReservation)
-		if err := tx.NewSelect().Model(reservation).Where("namespace_claim_id = ? AND position_id = ? AND generation = ?", row.NamespaceClaimID, row.PositionID, row.Generation).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace reservation: %w", err)
-		}
-		endpoint := publicationInstallEndpoint{PositionID: row.PositionID, CanonicalKey: claim.CanonicalKey, RelativePath: row.RelativePath}
 		conflict := readPublicationInstallEndpointConflictsTx(ctx, tx, row.Epoch, uuid.Nil, endpoint)
 		if conflict != nil {
 			ordinary := errors.Is(conflict, ErrOrdinaryPublicationInstallPending)
@@ -119,44 +99,28 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 			}
 			return fmt.Errorf("execute obsolete publication output cleanup: wait for native install custody: %w", conflict)
 		}
-		var protected bool
-		if err := tx.NewRaw(`
-			SELECT EXISTS (
-				SELECT 1 FROM publication_namespace_reservation r
-				JOIN track_publication p ON p.position_id = r.position_id AND p.epoch = ? AND p.generation = r.generation
-				WHERE r.namespace_claim_id = ?
-				UNION ALL
-				SELECT 1 FROM publication_namespace_reservation r
-				JOIN track_publication_attempt a ON a.position_id = r.position_id AND a.epoch = ? AND a.candidate_generation = r.generation
-				WHERE r.namespace_claim_id = ?
-				UNION ALL
-				SELECT 1 FROM publication_root_abandonment archived
-				WHERE archived.epoch = ? AND ? = ANY(archived.namespace_claim_ids)
-				UNION ALL
-				SELECT 1 FROM publication_namespace_reservation r
-				WHERE r.namespace_claim_id = ? AND NOT (r.position_id = ? AND r.generation = ?)
-			)`, row.Epoch, row.NamespaceClaimID, row.Epoch, row.NamespaceClaimID, row.Epoch, row.NamespaceClaimID, row.NamespaceClaimID, row.PositionID, row.Generation).Scan(ctx, &protected); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: check namespace consumers: %w", err)
-		}
-		if protected {
-			return nil
-		}
-		if err := reservePublicationRemovalEndpoint(ctx, tx, row.Epoch, operationID, endpoint); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: reserve native removal: %w", err)
-		}
-
 		now := time.Now().UTC()
 		operation.State, operation.Stage, operation.StartedAt, operation.FinishedAt = "running", "cleanup", &now, nil
 		operation.SafeError, operation.UpdatedAt = nil, now
-		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "started_at", "finished_at", "safe_error", "updated_at").WherePK()); err != nil {
+		if err := updateObsoleteOutputCleanupOperation(ctx, tx, operation, "state", "stage", "started_at", "finished_at", "safe_error", "updated_at"); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: mark running: %w", err)
 		}
-		row.State, row.SafeError = "running", nil
-		if _, err := tx.NewUpdate().Model(row).Column("state", "safe_error").WherePK().Exec(ctx); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: mark authority running: %w", err)
+		// Position custody also excludes installers targeting a different path.
+		if err := reservePublicationRemovalEndpoint(ctx, tx, row.Epoch, operationID, endpoint); err != nil {
+			return fmt.Errorf("execute obsolete publication output cleanup: reserve native removal: %w", err)
 		}
+		// Retire the claim before unlinking, so neither another deleter nor a
+		// new reservation can race the callback. Restore it on callback failure.
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT obsolete_output_retirement`); err != nil {
+			return fmt.Errorf("execute obsolete publication output cleanup: start retirement: %w", err)
+		}
+		if err := retireObsoleteOutputCleanupAuthority(ctx, tx, row, endpoint.CanonicalKey); err != nil {
+			return err
+		}
+		removal := *row
+		removal.State, removal.SafeError = "running", nil
 		acquired = true
-		callbackErr = remove(ctx, *row)
+		callbackErr = remove(ctx, removal)
 		finished := time.Now().UTC()
 		reason, safeError := obsoleteOutputCleanupCause(callbackErr)
 		level := slog.LevelDebug
@@ -170,33 +134,29 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT obsolete_output_retirement`); err != nil {
+				return fmt.Errorf("execute obsolete publication output cleanup: restore authority: %w", err)
+			}
 			if err := failObsoleteOutputCleanupTx(ctx, tx, operation, row, finished, safeError); err != nil {
 				return err
 			}
-			return deletePublicationInstallEndpoints(ctx, tx, row.Epoch, operationID, publicationRemovalEndpointKind)
-		}
-		if _, err := tx.NewDelete().Model(row).WherePK().Exec(ctx); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: retire authority: %w", err)
-		}
-		if _, err := tx.NewDelete().Model(reservation).WherePK().Exec(ctx); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: release reservation: %w", err)
-		}
-		var reservationsRemain bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_namespace_reservation WHERE namespace_claim_id = ?)`, row.NamespaceClaimID).Scan(ctx, &reservationsRemain); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: check remaining reservations: %w", err)
-		}
-		if !reservationsRemain && claim.NodeKind != "directory" {
-			if _, err := tx.NewDelete().Model(claim).WherePK().Exec(ctx); err != nil {
-				return fmt.Errorf("execute obsolete publication output cleanup: release namespace claim: %w", err)
+		} else {
+			operation.State, operation.Stage, operation.FinishedAt, operation.SafeError, operation.UpdatedAt = "succeeded", "finished", &finished, nil, finished
+			if err := updateObsoleteOutputCleanupOperation(ctx, tx, operation, "state", "stage", "finished_at", "safe_error", "updated_at"); err != nil {
+				return fmt.Errorf("execute obsolete publication output cleanup: finish operation: %w", err)
 			}
 		}
-		operation.State, operation.Stage, operation.FinishedAt, operation.SafeError, operation.UpdatedAt = "succeeded", "finished", &finished, nil, finished
-		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK()); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: finish operation: %w", err)
+		result, err := tx.ExecContext(ctx, `DELETE FROM publication_install_endpoint
+			WHERE epoch=? AND operation_id=? AND permit_kind=?`, row.Epoch, operationID, publicationRemovalEndpointKind)
+		if err != nil {
+			return fmt.Errorf("execute obsolete publication output cleanup: release removal endpoints: %w", err)
 		}
-		return deletePublicationInstallEndpoints(ctx, tx, row.Epoch, operationID, publicationRemovalEndpointKind)
+		return requireRowsAffected(result, 3, "release obsolete output position, canonical and path endpoints")
 	})
 	if err != nil {
+		if !acquired && errors.Is(err, errStaleObsoleteOutputCleanup) {
+			return false, nil
+		}
 		return false, err
 	}
 	if acquired && callbackErr != nil {
@@ -205,18 +165,74 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 	return acquired, nil
 }
 
+const obsoleteOutputCleanupAuthorityMatch = `operation_id=? AND epoch=? AND position_id=? AND generation=?
+	AND relative_path=? AND native_path=? AND namespace_claim_id=? AND file_size=? AND modified_at=? AND state=?`
+
+func obsoleteOutputCleanupAuthorityArgs(row *ObsoletePublicationOutputCleanup) []any {
+	return []any{row.OperationID, row.Epoch, row.PositionID, row.Generation, row.RelativePath, row.NativePath,
+		row.NamespaceClaimID, row.FileSize, row.ModifiedAt, row.State}
+}
+
+func retireObsoleteOutputCleanupAuthority(ctx context.Context, tx bun.Tx, row *ObsoletePublicationOutputCleanup, canonicalKey string) error {
+	result, err := tx.ExecContext(ctx, `DELETE FROM obsolete_publication_output_cleanup WHERE `+obsoleteOutputCleanupAuthorityMatch,
+		obsoleteOutputCleanupAuthorityArgs(row)...)
+	if err := checkObsoleteOutputCleanupWrite(result, err); err != nil {
+		return fmt.Errorf("execute obsolete publication output cleanup: retire authority: %w", err)
+	}
+	result, err = tx.ExecContext(ctx, `DELETE FROM publication_namespace_reservation r USING publication_namespace_claim c
+		WHERE `+obsoletePublicationOutputClaimMatch+` AND c.canonical_key=? AND r.namespace_claim_id=c.id
+		AND r.position_id=c.owner_position_id AND r.generation=?`+obsoletePublicationOutputUnprotected,
+		row.NamespaceClaimID, row.Epoch, row.RelativePath, row.PositionID, canonicalKey, row.Generation)
+	if err := checkObsoleteOutputCleanupWrite(result, err); err != nil {
+		return fmt.Errorf("execute obsolete publication output cleanup: release reservation: %w", err)
+	}
+	rows, claimReused, err := execPublicationNamespaceClaimDML(ctx, tx, `DELETE FROM publication_namespace_claim c
+		WHERE `+obsoletePublicationOutputClaimMatch+` AND c.canonical_key=?
+		AND NOT EXISTS (SELECT 1 FROM publication_namespace_reservation r WHERE r.namespace_claim_id=c.id)`,
+		row.NamespaceClaimID, row.Epoch, row.RelativePath, row.PositionID, canonicalKey)
+	if err != nil {
+		return fmt.Errorf("execute obsolete publication output cleanup: retire file claim: %w", err)
+	}
+	if rows != 1 || claimReused {
+		return errStaleObsoleteOutputCleanup
+	}
+	return nil
+}
+
+func updateObsoleteOutputCleanupOperation(ctx context.Context, tx bun.Tx, operation *Operation, columns ...string) error {
+	result, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column(columns...).WherePK().
+		Where("operation.kind=? AND operation.attempt=? AND operation.river_job_id=? AND operation.state IN ('queued','running')",
+			operation.Kind, operation.Attempt, operation.RiverJobID))
+	return checkObsoleteOutputCleanupWrite(result, err)
+}
+
+func checkObsoleteOutputCleanupWrite(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return errStaleObsoleteOutputCleanup
+	}
+	return nil
+}
+
 func failObsoleteOutputCleanupTx(
 	ctx context.Context, tx bun.Tx, operation *Operation, row *ObsoletePublicationOutputCleanup,
 	finished time.Time, safeError string,
 ) error {
-	row.State, row.SafeError = "failed", &safeError
-	if _, err := tx.NewUpdate().Model(row).Column("state", "safe_error").WherePK().Exec(ctx); err != nil {
-		return fmt.Errorf("execute obsolete publication output cleanup: record failure authority: %w", err)
-	}
 	operation.State, operation.Stage = "failed", obsoleteOutputCleanupFailureStage
 	operation.FinishedAt, operation.SafeError, operation.UpdatedAt = &finished, &safeError, finished
-	if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK()); err != nil {
+	if err := updateObsoleteOutputCleanupOperation(ctx, tx, operation, "state", "stage", "finished_at", "safe_error", "updated_at"); err != nil {
 		return fmt.Errorf("execute obsolete publication output cleanup: record failure: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE obsolete_publication_output_cleanup SET state='failed',safe_error=? WHERE `+obsoleteOutputCleanupAuthorityMatch,
+		append([]any{safeError}, obsoleteOutputCleanupAuthorityArgs(row)...)...)
+	if err := checkObsoleteOutputCleanupWrite(result, err); err != nil {
+		return fmt.Errorf("execute obsolete publication output cleanup: record failure authority: %w", err)
 	}
 	return nil
 }

@@ -159,6 +159,17 @@ func TestObsoleteOutputCleanupRespectsInstallEndpointCustodyPostgreSQL(t *testin
 	if err := f.db.RunInTx(ctx, nil, tryInsert); deliverydiagnostic.SQLStateOf(err) != "55P03" {
 		t.Fatalf("installer should wait for canonical endpoint while removal callback is active: %v", err)
 	}
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout='100ms'`); err != nil {
+			return err
+		}
+		_, err := tx.NewInsert().Model(&PublicationNamespaceReservation{
+			NamespaceClaimID: old.NamespaceClaimID, PositionID: old.PositionID, Generation: uuid.New(),
+		}).Exec(ctx)
+		return err
+	}); deliverydiagnostic.SQLStateOf(err) != "55P03" {
+		t.Fatalf("reservation should wait for claim retirement while removal callback is active: %v", err)
+	}
 	close(unblock)
 	resultValue := <-done
 	finished = true

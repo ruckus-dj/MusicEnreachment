@@ -117,7 +117,7 @@ func TestPublicationSourceCleanupExplicitRetrySchemaGuardsPostgreSQL(t *testing.
 	if err := fixture.db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, grant.RecoveryOperationID).Scan(ctx, &recoveryJobID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, recoveryJobID).Exec(ctx); err != nil {
+	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1,queue=?,attempted_at=clock_timestamp() WHERE id=?`, MaintenanceQueue, recoveryJobID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	guard := PublicationSourceCleanupDeliveryGuard{OperationID: grant.RecoveryOperationID, ApplicationAttempt: 1,

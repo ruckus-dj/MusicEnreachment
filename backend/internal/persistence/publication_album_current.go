@@ -263,7 +263,7 @@ func automaticAlbumSnapshotCover(ctx context.Context, db bun.IDB, snapshot *Libr
 	}
 	var needsFallbackProof bool
 	if snapshot.ArtworkEditionMBID != uuid.Nil {
-		front, err := readAutomaticFirstCoverFrontSnapshot(ctx, db, snapshot.ArtworkEditionMBID)
+		front, err := readAutomaticFirstCoverFront(ctx, db, snapshot.ArtworkEditionMBID)
 		if err != nil {
 			return false, fmt.Errorf("read current automatic album front: %w", err)
 		}
@@ -296,16 +296,18 @@ func automaticAlbumSnapshotCover(ctx context.Context, db bun.IDB, snapshot *Libr
 	return !candidate, err
 }
 
-func automaticAlbumHasSavedSourceCover(ctx context.Context, db bun.IDB, releaseID uuid.UUID) (bool, error) {
-	var candidate bool
-	err := db.NewRaw(`SELECT EXISTS (
+const automaticAlbumSavedSourceCoverExists = `EXISTS (
 		SELECT 1 FROM release_track position
 		JOIN track_source association ON association.track_id=position.track_id
 		LEFT JOIN media_metadata_result result ON result.id=association.source_metadata_result_id
 		WHERE position.release_id=? AND (result.cover_error IS NOT NULL
 			OR (result.cover_observed AND result.cover_data IS NOT NULL)
 			OR (association.selected AND result.cover_observed IS DISTINCT FROM true))
-	)`, releaseID).Scan(ctx, &candidate)
+	)`
+
+func automaticAlbumHasSavedSourceCover(ctx context.Context, db bun.IDB, releaseID uuid.UUID) (bool, error) {
+	var candidate bool
+	err := db.NewRaw(`SELECT `+automaticAlbumSavedSourceCoverExists, releaseID).Scan(ctx, &candidate)
 	if err != nil {
 		return false, fmt.Errorf("read current automatic album source cover: %w", err)
 	}
@@ -320,29 +322,16 @@ type automaticFirstCoverFront struct {
 	AbsenceVerified bool       `bun:"front_absence_verified"`
 }
 
-func readAutomaticFirstCoverFront(ctx context.Context, db bun.IDB, editionID uuid.UUID) (automaticFirstCoverFront, error) {
-	return queryAutomaticFirstCoverFront(ctx, db, editionID, true)
-}
+const automaticFirstCoverFrontDigest = `COALESCE(r.front_sha256,i.sha256)`
 
-func readAutomaticFirstCoverFrontSnapshot(ctx context.Context, db bun.IDB, editionID uuid.UUID) (automaticFirstCoverFront, error) {
-	return queryAutomaticFirstCoverFront(ctx, db, editionID, false)
-}
-
-func queryAutomaticFirstCoverFront(ctx context.Context, db bun.IDB, editionID uuid.UUID, reserve bool) (automaticFirstCoverFront, error) {
-	var front automaticFirstCoverFront
-	query := `SELECT r.front_status,r.front_checked_at,r.front_error,r.front_absence_verified,COALESCE(r.front_sha256,i.sha256) AS digest
-		FROM cover_art_archive_release r LEFT JOIN cover_art_archive_image i
+const automaticFirstCoverFrontRows = `FROM cover_art_archive_release r LEFT JOIN cover_art_archive_image i
 		ON i.release_mbid=r.release_mbid AND i.image_id=r.front_image_id AND i.original_mime=r.front_image_mime
 		WHERE r.release_mbid=?`
-	if reserve {
-		// All CAA writers use this exact unique key. Materializing the
-		// default fences a first front observation just like an existing row.
-		if _, err := db.ExecContext(ctx, `INSERT INTO cover_art_archive_release(release_mbid) VALUES (?) ON CONFLICT (release_mbid) DO NOTHING`, editionID); err != nil {
-			return front, err
-		}
-		query += ` FOR SHARE OF r`
-	}
-	err := db.NewRaw(query, editionID).Scan(ctx, &front)
+
+func readAutomaticFirstCoverFront(ctx context.Context, db bun.IDB, editionID uuid.UUID) (automaticFirstCoverFront, error) {
+	var front automaticFirstCoverFront
+	err := db.NewRaw(`SELECT r.front_status,r.front_checked_at,r.front_error,r.front_absence_verified,`+
+		automaticFirstCoverFrontDigest+` AS digest `+automaticFirstCoverFrontRows, editionID).Scan(ctx, &front)
 	if errors.Is(err, sql.ErrNoRows) {
 		return automaticFirstCoverFront{}, nil
 	}

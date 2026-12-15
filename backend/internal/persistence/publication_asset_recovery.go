@@ -70,23 +70,6 @@ func (repository *SetupManagerRepository) recoverMissingPublicationDelivery(ctx 
 	return err
 }
 
-// A restore error must roll back this owner's settlement; it says nothing
-// about other terminal owners.
-func restoreMissingPublicationDeliveryTx(ctx context.Context, tx bun.Tx, client RiverInserter, epoch uuid.UUID,
-	operation *Operation, attempt *TrackPublicationAttempt,
-) (bool, error) {
-	snapshot, err := readMissingPublicationDelivery(ctx, tx, operation.ID)
-	if err != nil || snapshot == nil {
-		return false, err
-	}
-	if snapshot.attempt.Epoch != epoch || snapshot.attempt.PositionID != attempt.PositionID ||
-		snapshot.attempt.CandidateGeneration != attempt.CandidateGeneration ||
-		snapshot.operation.Attempt != operation.Attempt || !sameOptionalInt64(snapshot.operation.RiverJobID, operation.RiverJobID) {
-		return false, errPublicationDeliveryChanged
-	}
-	return snapshot.restore(ctx, tx, client)
-}
-
 type missingPublicationDeliverySnapshot struct {
 	operation                Operation
 	attempt                  TrackPublicationAttempt

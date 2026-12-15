@@ -7,11 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -79,7 +77,7 @@ type PublicationProviderTagOwner struct {
 func (repository *SetupManagerRepository) ReadPublicationProviderTagContext(ctx context.Context, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string) (*PublicationProviderTagContext, error) {
 	var result *PublicationProviderTagContext
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		return readPublicationProviderTagContextTx(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, releaseKey, trackKey, false, &result)
+		return readPublicationProviderTagContextTx(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, releaseKey, trackKey, &result)
 	})
 	if err != nil {
 		return nil, err
@@ -96,7 +94,7 @@ func (repository *SetupManagerRepository) ReadPublicationProviderTagContextForPo
 	}
 	var result *PublicationProviderTagContext
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		return readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, false, &result)
+		return readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, &result)
 	})
 	if err != nil {
 		return nil, err
@@ -105,28 +103,19 @@ func (repository *SetupManagerRepository) ReadPublicationProviderTagContextForPo
 }
 
 // readPublicationProviderTagContextForPositionTx derives the provider keys from
-// the selected local bindings inside the caller's transaction. With lockRows,
-// use READ COMMITTED: the keyed reader takes projection/binding locks and then
-// verifies that the selected binding still identifies this exact position.
-func readPublicationProviderTagContextForPositionTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, lockRows bool, result **PublicationProviderTagContext) error {
-	return readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, lockRows, result, nil)
+// the selected local bindings inside the caller's transaction without taking
+// locks.
+func readPublicationProviderTagContextForPositionTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, result **PublicationProviderTagContext) error {
+	return readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, result, nil)
 }
 
 // readPublicationProviderTagContextForPositionTxWithAvailability is used by
 // reconciliation, which may defer only when the accepted release graph itself
 // has not arrived. All other failures remain errors, as they are for strict
 // admission readers.
-func readPublicationProviderTagContextForPositionTxWithAvailability(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, lockRows bool, result **PublicationProviderTagContext, graphPending *bool) error {
+func readPublicationProviderTagContextForPositionTxWithAvailability(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, result **PublicationProviderTagContext, graphPending *bool) error {
 	if releaseID == uuid.Nil || positionID == uuid.Nil || endpoint == "" || expectedIdentity == "" {
 		return fmt.Errorf("read publication provider tag context: required identity is missing")
-	}
-	if lockRows {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("read publication provider tag context: acquire output gate: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return fmt.Errorf("read publication provider tag context: lock configuration: %w", err)
-		}
 	}
 	var binding struct {
 		ReleaseKey string `bun:"release_key"`
@@ -152,28 +141,17 @@ func readPublicationProviderTagContextForPositionTxWithAvailability(ctx context.
 	if binding.ReleaseKey == "" || binding.TrackKey == "" {
 		return fmt.Errorf("read publication provider tag context: selected local provider binding is incomplete: %w", ErrPublicationAdmissionConflict)
 	}
-	return readPublicationProviderTagContextTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, binding.ReleaseKey, binding.TrackKey, lockRows, result, graphPending)
+	return readPublicationProviderTagContextTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, binding.ReleaseKey, binding.TrackKey, result, graphPending)
 }
 
 // readPublicationProviderTagContextTx is reusable in an existing transaction.
-// With lockRows, callers must use READ COMMITTED; it acquires output/config
-// gates, then locks projection, binding, and local-owner rows in order. The
-// standalone repeatable-read API uses lockRows=false and is a factual snapshot.
-func readPublicationProviderTagContextTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string, lockRows bool, result **PublicationProviderTagContext) error {
-	return readPublicationProviderTagContextTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, releaseKey, trackKey, lockRows, result, nil)
+func readPublicationProviderTagContextTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string, result **PublicationProviderTagContext) error {
+	return readPublicationProviderTagContextTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, releaseKey, trackKey, result, nil)
 }
 
-func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string, lockRows bool, result **PublicationProviderTagContext, graphPending *bool) error {
+func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string, result **PublicationProviderTagContext, graphPending *bool) error {
 	if releaseID == uuid.Nil || positionID == uuid.Nil || endpoint == "" || expectedIdentity == "" || releaseKey == "" || trackKey == "" {
 		return fmt.Errorf("read publication provider tag context: required identity is missing")
-	}
-	if lockRows {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("read publication provider tag context: acquire output gate: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return fmt.Errorf("read publication provider tag context: lock configuration: %w", err)
-		}
 	}
 	var source ProviderSource
 	if err := tx.NewRaw(`SELECT id,provider_id,namespace,endpoint,configuration_identity FROM provider_source
@@ -182,7 +160,7 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 		endpoint, expectedIdentity).Scan(ctx, &source); err != nil {
 		return fmt.Errorf("read publication provider tag context: read active source: %w", err)
 	}
-	snapshot, err := readPublicationProviderProjection(ctx, tx, source, releaseKey, trackKey, lockRows)
+	snapshot, err := readPublicationProviderProjection(ctx, tx, source, releaseKey, trackKey)
 	if err != nil {
 		return fmt.Errorf("read publication provider tag context: read accepted projection: %w", err)
 	}
@@ -216,7 +194,7 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 	if selected == nil {
 		return fmt.Errorf("read publication provider tag context: selected release-track edge is unavailable")
 	}
-	// Freeze projection rows before explicit bindings and local owner rows.
+	// Capture accepted projection and local owner facts for the authority digest.
 	var ctxSnapshot PublicationProviderTagContext
 	ctxSnapshot.Source, ctxSnapshot.Release, ctxSnapshot.Position = snapshot.Source, *release, *selected
 	ctxSnapshot.Source.CreatedAt, ctxSnapshot.Source.UpdatedAt = time.Time{}, time.Time{}
@@ -229,22 +207,17 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 			ctxSnapshot.ArtistEntities = append(ctxSnapshot.ArtistEntities, entity)
 		}
 	}
-	if err := readPublicationProviderTagOwners(ctx, tx, release.ID, selected.ID, releaseID, positionID, lockRows, &ctxSnapshot); err != nil {
+	if err := readPublicationProviderTagOwners(ctx, tx, release.ID, selected.ID, releaseID, positionID, &ctxSnapshot); err != nil {
 		return fmt.Errorf("read publication provider tag context: read local owners: %w", err)
 	}
 	ctxSnapshot.GenreArtists = []FirstPublicationGenreArtist{}
 	if ctxSnapshot.PositionOwner.RecordingID != nil {
-		if lockRows {
-			if err := lockPublicationGenreArtistBindings(ctx, tx, *ctxSnapshot.PositionOwner.RecordingID); err != nil {
-				return fmt.Errorf("read publication provider tag context: guard recording artist genres: %w", err)
-			}
-		}
-		ctxSnapshot.GenreArtists, err = readFirstPublicationGenreArtists(ctx, tx, *ctxSnapshot.PositionOwner.RecordingID, lockRows)
+		ctxSnapshot.GenreArtists, err = readFirstPublicationGenreArtists(ctx, tx, *ctxSnapshot.PositionOwner.RecordingID)
 		if err != nil {
 			return fmt.Errorf("read publication provider tag context: read recording artist genres: %w", err)
 		}
 	}
-	ctxSnapshot.ArtistFacts, err = readPublicationProviderTagArtists(ctx, tx, source.ProviderID, ctxSnapshot.ArtistEntities, lockRows)
+	ctxSnapshot.ArtistFacts, err = readPublicationProviderTagArtists(ctx, tx, source.ProviderID, ctxSnapshot.ArtistEntities)
 	if err != nil {
 		return fmt.Errorf("read publication provider tag context: read local artist metadata: %w", err)
 	}
@@ -264,7 +237,7 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 	return nil
 }
 
-func readPublicationProviderTagArtists(ctx context.Context, tx bun.Tx, providerID uuid.UUID, entities []MatchingProjectionEntity, lockRows bool) ([]PublicationProviderTagArtist, error) {
+func readPublicationProviderTagArtists(ctx context.Context, tx bun.Tx, providerID uuid.UUID, entities []MatchingProjectionEntity) ([]PublicationProviderTagArtist, error) {
 	keys := make([]string, 0, len(entities))
 	seen := make(map[string]struct{}, len(entities))
 	for _, entity := range entities {
@@ -290,57 +263,14 @@ func readPublicationProviderTagArtists(ctx context.Context, tx bun.Tx, providerI
 		JOIN provider_artist artist ON artist.id=binding.provider_artist_id AND artist.provider_id=binding.provider_id
 		JOIN local_artist local ON local.id=binding.local_artist_id
 		WHERE binding.provider_id=? AND artist.provider_key IN (?) ORDER BY artist.provider_key`
-	if lockRows {
-		query += ` FOR SHARE OF binding, artist, local NOWAIT`
+	rows := []PublicationProviderTagArtist{}
+	if err := tx.NewRaw(query, providerID, bun.List(keys)).Scan(ctx, &rows); err != nil && err != sql.ErrNoRows {
+		return nil, fmt.Errorf("read bound local artist metadata: %w", err)
 	}
-	readBindings := func(keys []string) ([]PublicationProviderTagArtist, error) {
-		rows := []PublicationProviderTagArtist{}
-		if err := tx.NewRaw(query, providerID, bun.List(keys)).Scan(ctx, &rows); err != nil && err != sql.ErrNoRows {
-			if lockRows {
-				err = deliverydiagnostic.WithDatabaseAction(err, deliverydiagnostic.LockPublicationArtistOwners)
-			}
-			return nil, fmt.Errorf("read bound local artist metadata: %w", err)
-		}
-		return rows, nil
-	}
-	rows, err := readBindings(keys)
-	if err != nil || !lockRows || len(rows) == len(keys) {
-		return rows, err
-	}
-	bound := make(map[string]bool, len(rows))
-	for _, row := range rows {
-		bound[row.ProviderKey] = true
-	}
-	var missing []string
-	for _, key := range keys {
-		if !bound[key] {
-			missing = append(missing, key)
-		}
-	}
-	// A shared lock on an existing binding is sufficient: its primary key
-	// (provider_id, provider_artist_id) excludes another binding for that
-	// registry artist. Only absence needs an exclusive FK-parent lock. Re-read
-	// after it under READ COMMITTED in case the insertion already committed.
-	// Projection keys guard artists whose registry rows are still absent.
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM provider_artist WHERE provider_id=? AND provider_key IN (?)
-		ORDER BY id FOR UPDATE NOWAIT`, providerID, bun.List(missing)); err != nil {
-		return nil, fmt.Errorf("guard provider artist bindings: %w", deliverydiagnostic.WithDatabaseAction(err, deliverydiagnostic.LockPublicationArtistOwners))
-	}
-	added, err := readBindings(missing)
-	if err != nil {
-		return nil, err
-	}
-	rows = append(rows, added...)
-	sort.Slice(rows, func(i, j int) bool { return rows[i].ProviderKey < rows[j].ProviderKey })
 	return rows, nil
 }
 
-func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerReleaseID, providerTrackID, requestedReleaseID, requestedPositionID uuid.UUID, lockRows bool, result *PublicationProviderTagContext) error {
-	if lockRows {
-		if err := lockPublicationReleaseBinding(ctx, tx, requestedReleaseID); err != nil {
-			return err
-		}
-	}
+func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerReleaseID, providerTrackID, requestedReleaseID, requestedPositionID uuid.UUID, result *PublicationProviderTagContext) error {
 	var releaseOwner struct {
 		ID       uuid.UUID       `bun:"id,type:uuid"`
 		Title    string          `bun:"title"`
@@ -350,9 +280,6 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Policy   *string         `bun:"policy_version"`
 	}
 	queryRelease := `SELECT r.id,r.title,r.metadata,r.metadata_revision,m.method,m.policy_version FROM provider_local_release m JOIN local_release r ON r.id=m.local_release_id WHERE m.provider_id=? AND m.provider_release_id=? AND r.id=?`
-	if lockRows {
-		queryRelease += ` FOR SHARE OF m,r`
-	}
 	if err := tx.NewRaw(queryRelease, result.Source.ProviderID, providerReleaseID, requestedReleaseID).Scan(ctx, &releaseOwner); err != nil {
 		return fmt.Errorf("read bound release owner: %w", err)
 	}
@@ -369,18 +296,10 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Revision        int64           `bun:"metadata_revision"`
 	}
 	queryEdge := `SELECT track.id,track.track_id,track.recording_id,track.medium,track.position,track.displayed_number,track.metadata,track.metadata_revision FROM release_track track WHERE track.release_id=? AND track.id=?`
-	if lockRows {
-		queryEdge += ` FOR UPDATE NOWAIT`
-	}
 	if err := tx.NewRaw(queryEdge, requestedReleaseID, requestedPositionID).Scan(ctx, &edge); err != nil {
 		return fmt.Errorf("read local release-track edge: %w", err)
 	}
 	result.PositionOwner = PublicationProviderTagEdge{TrackID: edge.TrackID, RecordingID: edge.RecordingID, Medium: edge.Medium, Position: edge.Position, DisplayedNumber: edge.DisplayedNumber, Owner: publicationTagOwner(edge.ID, edge.Metadata, edge.Revision, "", nil)}
-	if lockRows {
-		if err := lockPublicationLocalBinding(ctx, tx, "track", edge.TrackID); err != nil {
-			return err
-		}
-	}
 	var trackOwner struct {
 		ID       uuid.UUID       `bun:"id,type:uuid"`
 		Title    string          `bun:"title"`
@@ -390,9 +309,6 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Policy   *string         `bun:"policy_version"`
 	}
 	queryTrack := `SELECT local_track.id,local_track.title,local_track.metadata,local_track.metadata_revision,m.method,m.policy_version FROM provider_local_track m JOIN local_track ON local_track.id=m.local_track_id WHERE m.provider_id=? AND m.provider_track_id=? AND m.local_track_id=?`
-	if lockRows {
-		queryTrack += ` FOR SHARE OF m,local_track`
-	}
 	if err := tx.NewRaw(queryTrack, result.Source.ProviderID, providerTrackID, edge.TrackID).Scan(ctx, &trackOwner); err != nil {
 		return fmt.Errorf("read bound local track owner: %w", err)
 	}
@@ -401,11 +317,6 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 	if edge.RecordingID == nil {
 		return nil
 	}
-	if lockRows {
-		if err := lockPublicationLocalBinding(ctx, tx, "recording", *edge.RecordingID); err != nil {
-			return err
-		}
-	}
 	var recordingOwner struct {
 		ID       uuid.UUID       `bun:"id,type:uuid"`
 		Title    string          `bun:"title"`
@@ -413,9 +324,6 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Revision int64           `bun:"metadata_revision"`
 	}
 	queryRecording := `SELECT recording.id,recording.title,recording.metadata,recording.metadata_revision FROM local_recording recording WHERE recording.id=?`
-	if lockRows {
-		queryRecording += ` FOR SHARE`
-	}
 	if err := tx.NewRaw(queryRecording, *edge.RecordingID).Scan(ctx, &recordingOwner); err != nil {
 		return fmt.Errorf("read bound recording owner: %w", err)
 	}
@@ -426,9 +334,6 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Policy *string `bun:"policy_version"`
 	}
 	queryBinding := `SELECT m.method,m.policy_version FROM provider_local_recording m JOIN provider_recording pr ON pr.id=m.provider_recording_id AND pr.provider_id=m.provider_id WHERE m.provider_id=? AND pr.provider_key=? AND m.local_recording_id=?`
-	if lockRows {
-		queryBinding += ` FOR SHARE OF m, pr`
-	}
 	if err := tx.NewRaw(queryBinding, result.Source.ProviderID, result.Position.RecordingProviderKey, *edge.RecordingID).Scan(ctx, &binding); err != nil {
 		if err == sql.ErrNoRows {
 			return nil

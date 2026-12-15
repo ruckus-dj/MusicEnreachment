@@ -29,7 +29,7 @@ func TestProviderArtworkResumesInterruptedFrontWithPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	repository := persistence.NewLibraryRepository(db)
+	repository := persistence.NewLibraryRepository(testpostgres.CheckOptimisticSQL(t, db))
 	release := uuid.New()
 	mbid := release.String()
 	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)

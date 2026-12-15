@@ -218,9 +218,12 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 		return fmt.Errorf("encode automatic Local album scope: %w", err)
 	}
 	delivery := uuid.New()
-	if _, err := tx.NewRaw(`INSERT INTO publication_automatic_album (apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
-		VALUES (?,?,?,?,?::jsonb,?::jsonb)`, operationID, delivery, outputEpoch, incumbent.LocalReleaseID, string(scopeJSON), string(layoutJSON)).Exec(ctx); err != nil {
-		return fmt.Errorf("store automatic Local album request: %w", err)
+	insert, err := tx.NewRaw(`INSERT INTO publication_automatic_album (apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
+		SELECT ?,?,namespace.output_epoch,?,?::jsonb,?::jsonb
+		FROM publication_namespace_state namespace WHERE `+automaticAlbumRequestEpochSQL,
+		operationID, delivery, incumbent.LocalReleaseID, string(scopeJSON), string(layoutJSON), outputEpoch).Exec(ctx)
+	if created, err := automaticAlbumRequestCreated(insert, err); err != nil || !created {
+		return err
 	}
 	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID, Delivery: delivery}, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
 	if err != nil {
@@ -397,9 +400,6 @@ func readPublicationLocalAutoAlbum(ctx context.Context, db bun.IDB, applyID, del
 	query := `SELECT apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout
 		FROM publication_automatic_album WHERE apply_operation_id=? AND local_layout IS NOT NULL
 		AND album_delivery=?`
-	if _, locking := db.(bun.Tx); locking {
-		query += ` FOR SHARE`
-	}
 	err := db.NewRaw(query, applyID, delivery).Scan(ctx, &request)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -441,11 +441,6 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 		AND COALESCE(authority.mode,'automatic')='automatic' AND COALESCE(authority.revision,0)=?
 		AND EXISTS (SELECT 1 FROM app_setting WHERE setting_name='publication_auto_complete_albums' AND setting_value='true')
 		AND NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id=op.id AND state='publishing')`
-	if _, locking := db.(bun.Tx); locking {
-		// Use the Local apply order: generation, then group and authority when
-		// the full layout target is recaptured.
-		query += ` FOR SHARE OF generation`
-	}
 	var snapshot string
 	var needsRefresh, reconciled bool
 	err := db.NewRaw(query, layout.GroupID, layout.GroupRevision, layout.OutageRunID, layout.HighWater,
@@ -478,7 +473,7 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 // the first-publication admission transaction. It proves the frozen layout
 // target, the selected-only Local catalog snapshot and every release/position/
 // source binding before any namespace or publication row is written.
-func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest, locking bool) error {
+func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest) error {
 	layout, err := decodePublicationLocalLayout(expected.LocalLayout)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPublicationAdmissionConflict, err)
@@ -493,7 +488,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 	if !publicationLocalSourceForPosition(layout, admission.PositionID, admission.Source) {
 		return ErrPublicationAdmissionConflict
 	}
-	captures, err := recheckMatchingLayoutTarget(ctx, tx, layout.GroupID, layout.PolicyVersion, layout.LayoutTarget, locking)
+	captures, err := recheckMatchingLayoutTarget(ctx, tx, layout.GroupID, layout.PolicyVersion, layout.LayoutTarget, false)
 	if err != nil {
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, sql.ErrNoRows) {
 			return ErrPublicationAdmissionConflict
@@ -509,11 +504,6 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 			return ErrPublicationAdmissionConflict
 		}
 		capturesByLocation[capture.LocationID] = capture
-	}
-	if locking {
-		if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, []uuid.UUID{layout.ProviderReleaseID}, false); err != nil {
-			return err
-		}
 	}
 	selected, err := readMatchingLocalSelectionSnapshotTx(ctx, tx, []uuid.UUID{layout.ProviderReleaseID})
 	if err != nil {
@@ -547,7 +537,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 			FileMemberID: source.FileMemberID, MediaVariantID: source.MediaVariantID,
 			ProviderTrackID: source.ProviderTrackID, LocalTrackID: source.LocalTrackID,
 			ReleaseTrackID: source.ReleaseTrackID, TrackSourceID: source.TrackSourceID, Inserted: source.TrackSourceInserted,
-		}, locking); err != nil {
+		}, false); err != nil {
 			if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) {
 				return ErrPublicationAdmissionConflict
 			}

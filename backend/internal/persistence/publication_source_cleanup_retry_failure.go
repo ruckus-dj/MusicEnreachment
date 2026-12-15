@@ -25,11 +25,11 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 	var failed, diagnosticWritten bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var retry Operation
-		if err := tx.NewSelect().Model(&retry).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+		if err := tx.NewSelect().Model(&retry).Where("id=?", guard.OperationID).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
-			return fmt.Errorf("fail explicit publication source cleanup retry delivery: lock operation: %w", err)
+			return fmt.Errorf("fail explicit publication source cleanup retry delivery: read operation: %w", err)
 		}
 		var summary publicationSourceCleanupRetryOperationSnapshot
 		if err := decodeStrictJSON(retry.InputSnapshot, &summary); err != nil {
@@ -39,16 +39,16 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 			return nil
 		}
 		var claims []PublicationExecutionClaim
-		if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").For("UPDATE").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("fail explicit publication source cleanup retry delivery: lock claim: %w", err)
+		if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("fail explicit publication source cleanup retry delivery: read claim: %w", err)
 		}
-		if len(claims) != 1 || claims[0].State != "executing" || !publicationSourceCleanupClaimMatches(claims[0], guard) {
+		if len(claims) != 1 || claims[0].State != "executing" || !cleanupRetryClaimMatchesContext(ctx, claims[0], guard) {
 			return nil
 		}
 
 		var grants []SourceCleanupExplicitRetry
-		if err := tx.NewSelect().Model(&grants).Where("recovery_operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("fail explicit publication source cleanup retry delivery: lock grant: %w", err)
+		if err := tx.NewSelect().Model(&grants).Where("recovery_operation_id=?", guard.OperationID).Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("fail explicit publication source cleanup retry delivery: read grant: %w", err)
 		}
 		if len(grants) != 1 {
 			return nil
@@ -102,8 +102,8 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 			return nil
 		}
 		var resolutions []SourceCleanupExplicitRetryResolution
-		if err := tx.NewSelect().Model(&resolutions).Where("retry_id=?", grant.ID).For("UPDATE").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("fail explicit publication source cleanup retry delivery: lock resolutions: %w", err)
+		if err := tx.NewSelect().Model(&resolutions).Where("retry_id=?", grant.ID).Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("fail explicit publication source cleanup retry delivery: read resolutions: %w", err)
 		}
 		if len(resolutions) > len(binding.Items) {
 			return nil
@@ -124,18 +124,27 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 			}
 		}
 
-		claimResult, err := tx.NewRaw(`UPDATE publication_execution_claim SET state='recovery_required' WHERE operation_id=? AND application_attempt=? AND river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=? AND state='executing'`, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, guard.RiverAttempt, guard.ClaimUUID, guard.BootUUID, guard.DeliveryToken, guard.Epoch).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("fail explicit publication source cleanup retry delivery: mark claim recovery required: %w", err)
-		}
-		if err := requireRowsAffected(claimResult, 1, "fail explicit publication source cleanup retry claim"); err != nil {
-			return err
-		}
-		operationResult, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed',stage='cleanup_retry_recovery_required',finished_at=now(),updated_at=now(),safe_error=? WHERE id=? AND kind='retry_publication_sources_v1' AND state='running' AND stage='cleanup_retry_running' AND attempt=? AND river_job_id=?`), safeError, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		args := []any{safeError, guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, string(retry.InputSnapshot)}
+		args = append(args, cleanupRetryOwnerArguments(ctx, guard, grant.ID)...)
+		args = append(args, cleanupRetryGrantArguments(grant)...)
+		operationResult, err := tx.NewRaw(operationWriteSQL(`UPDATE operation
+			SET state='failed',stage='cleanup_retry_recovery_required',finished_at=now(),updated_at=now(),safe_error=?
+			WHERE id=? AND kind='retry_publication_sources_v1' AND state='running' AND stage='cleanup_retry_running'
+			AND attempt=? AND river_job_id=? AND input_snapshot=?::jsonb AND `+cleanupRetryExecutingOwner+`
+			AND EXISTS (SELECT 1 FROM source_cleanup_explicit_retry g WHERE `+cleanupRetryGrantIdentity+`)`), args...).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("fail explicit publication source cleanup retry delivery: fail operation: %w", err)
 		}
-		if err := requireRowsAffected(operationResult, 1, "fail explicit publication source cleanup retry operation"); err != nil {
+		if err := requireCleanupRetryWrite(operationResult, 1, "fail explicit publication source cleanup retry operation"); err != nil {
+			return err
+		}
+		claimArgs := append(cleanupRetryClaimArguments(guard, "executing"), claims[0].RiverAttemptedAt)
+		claimResult, err := tx.NewRaw(`UPDATE publication_execution_claim SET state='recovery_required' WHERE `+
+			cleanupRetryClaimIdentity+` AND river_attempted_at IS NOT DISTINCT FROM ?`, claimArgs...).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("fail explicit publication source cleanup retry delivery: mark claim recovery required: %w", err)
+		}
+		if err := requireCleanupRetryWrite(claimResult, 1, "fail explicit publication source cleanup retry claim"); err != nil {
 			return err
 		}
 		diagnosticWritten, err = writeExplicitRetryFailureDiagnosticTx(ctx, tx, guard, facts)
@@ -145,6 +154,9 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 		failed = true
 		return nil
 	})
+	if errors.Is(err, errPublicationSourceCleanupRetryChanged) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -156,31 +168,43 @@ func (repository *SetupManagerRepository) FailPublicationSourceCleanupExplicitRe
 
 func writeExplicitRetryFailureDiagnosticTx(ctx context.Context, tx bun.Tx, guard PublicationSourceCleanupDeliveryGuard, facts deliverydiagnostic.Facts) (bool, error) {
 	stamp, tracked := deliverydiagnostic.ExecutionStampFromContext(ctx)
-	if !tracked || stamp.JobID != guard.RiverJobID || stamp.Attempt != guard.RiverAttempt {
+	if !tracked || !stamp.Valid() || stamp.JobID != guard.RiverJobID || stamp.Attempt != guard.RiverAttempt {
 		return false, nil
 	}
-	var jobID int64
-	err := tx.Tx.QueryRowContext(ctx, `SELECT delivery.id FROM operation op JOIN river_job delivery ON `+
-		operationDiagnosticDeliveryMatch+` WHERE op.id=$1 AND op.attempt=$5 AND `+
-		operationDiagnosticRunningStamp+` FOR UPDATE OF delivery NOWAIT`,
-		guard.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, guard.ApplicationAttempt).Scan(&jobID)
-	if errors.Is(err, sql.ErrNoRows) {
+	output := deliverydiagnostic.DeliveryOutput{
+		Failed: true, Facts: facts, Object: &deliverydiagnostic.WorkObject{Kind: "cleanup_retry", ID: guard.OperationID},
+	}
+	raw, err := json.Marshal(output.SafeFor(stamp))
+	if err != nil {
+		return false, fmt.Errorf("encode explicit retry delivery diagnostic: %w", err)
+	}
+	// Replacement can delete this failed operation before River acknowledges
+	// it. Write the detached output first, using the exact delivery CAS to
+	// authorize both diagnostics without treating River state as owner return.
+	result, err := tx.Tx.ExecContext(ctx, `UPDATE river_job delivery SET metadata=jsonb_set(delivery.metadata,'{output}',$6::jsonb,true)
+		FROM operation op WHERE op.id=$1 AND op.attempt=$5 AND `+
+		operationDiagnosticDeliveryMatch+` AND `+operationDiagnosticRunningStamp,
+		guard.OperationID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, guard.ApplicationAttempt, string(raw))
+	if err != nil {
+		return false, fmt.Errorf("write exact explicit retry delivery diagnostic: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("count explicit retry delivery diagnostic writes: %w", err)
+	}
+	if count == 0 {
 		// Owner-returned recovery is also valid after River has rescued or
 		// removed the job. That does not authorize either diagnostic write.
 		return false, nil
 	}
-	if err != nil {
-		return false, fmt.Errorf("lock exact explicit retry delivery: %w", err)
+	if count != 1 {
+		return false, fmt.Errorf("expected one explicit retry delivery diagnostic write, got %d", count)
 	}
 	owner := OperationDiagnosticOwner{OperationID: guard.OperationID, OperationAttempt: guard.ApplicationAttempt}
 	if _, err := saveOperationDiagnostic(ctx, tx.Tx, owner, stamp, facts, true, true, nil); err != nil {
 		return false, err
 	}
-	// Replacement can delete this failed operation before River acknowledges
-	// the delivery. Keep its one bounded output in the same commit.
-	return writeDetachedFailureDiagnosticTx(ctx, tx.Tx, jobID, deliverydiagnostic.DeliveryOutput{
-		Facts: facts, Object: &deliverydiagnostic.WorkObject{Kind: "cleanup_retry", ID: guard.OperationID},
-	})
+	return true, nil
 }
 
 func grantBindingOriginalClaimState(raw json.RawMessage) string {

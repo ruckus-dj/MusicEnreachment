@@ -7,8 +7,10 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -90,7 +92,7 @@ func newRetryResolutionFixtureWithDatabase(t *testing.T, db *bun.DB, scope strin
 	if err := fixture.db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, admitted.OperationID).Scan(ctx, &jobID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID).Exec(ctx); err != nil {
+	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1,queue=?,attempted_at=clock_timestamp() WHERE id=?`, MaintenanceQueue, jobID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var grant SourceCleanupExplicitRetry
@@ -109,6 +111,7 @@ func newRetryResolutionFixtureWithDatabase(t *testing.T, db *bun.DB, scope strin
 func TestPublicationSourceCleanupRetryResolutionLifecyclePostgreSQL(t *testing.T) {
 	t.Parallel()
 	runRetryResolutionScenarios(t, []retryResolutionScenario{
+		{"native callback does not pin River pickup", retryResolutionDoesNotPinRiverPickup},
 		{"owner-returned frontier", retryReplacementOwnerReturnedScenario},
 		{"two replacement frontier", retryReplacementTwoFrontiersScenario},
 		{"same revision rewrite", retryReplacementSameRevisionScenario},
@@ -117,6 +120,31 @@ func TestPublicationSourceCleanupRetryResolutionLifecyclePostgreSQL(t *testing.T
 		{"enqueue rollback", retryReplacementEnqueueFailureScenario},
 		{"concurrent replacement", retryReplacementConcurrentScenario},
 	})
+}
+
+func retryResolutionDoesNotPinRiverPickup(t *testing.T, db *bun.DB, scope string) {
+	f := newRetryResolutionFixtureWithDatabase(t, db, scope)
+	stamp := stampCleanupRetryDelivery(t, &f)
+	ownerCtx := deliverydiagnostic.WithExecutionStamp(f.ctx, stamp)
+	called := false
+	got, err := f.repository.ResolvePublicationSourceCleanupRetryItem(ownerCtx, f.newGuard, f.itemIDs[2],
+		func(ctx context.Context, _ PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+			called = true
+			writerCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			// A separate connection must be able to advance the River pickup
+			// while native work is running. The old owner must still record
+			// the result of its already-started one-shot action.
+			if _, err := db.NewRaw(`UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=?`,
+				stamp.JobID).Exec(writerCtx); err != nil {
+				t.Errorf("advance River pickup during native callback: %v", err)
+				return PublicationSourceCleanupNativeUnresolved, err
+			}
+			return PublicationSourceCleanupNativeRemoved, nil
+		})
+	if !called || got != PublicationSourceCleanupRetryResolutionCompleted || err != nil {
+		t.Fatalf("resolution after live pickup changed: called=%t outcome=%s err=%v", called, got, err)
+	}
 }
 
 type retryResolutionScenario struct {

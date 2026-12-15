@@ -2,7 +2,7 @@ package persistence
 
 import (
 	"context"
-	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -113,6 +113,9 @@ func (repository *SetupManagerRepository) SettleAutomaticAlbumPlanner(ctx contex
 		diagnosticSaved, err = settleAutomaticAlbumPlannerTx(ctx, tx, applyID, delivery, failed, diagnostic)
 		return err
 	})
+	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
+		return nil
+	}
 	if err == nil && diagnosticSaved {
 		deliverydiagnostic.ReportCommittedRiverFailure(ctx, *diagnostic)
 	}
@@ -120,7 +123,7 @@ func (repository *SetupManagerRepository) SettleAutomaticAlbumPlanner(ctx contex
 }
 
 func settleAutomaticAlbumPlannerTx(ctx context.Context, tx bun.Tx, applyID, delivery uuid.UUID, failed bool, diagnostic *deliverydiagnostic.Facts) (bool, error) {
-	row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, applyID, delivery)
+	row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, applyID, delivery)
 	if err != nil || row == nil {
 		return false, err
 	}
@@ -128,8 +131,9 @@ func settleAutomaticAlbumPlannerTx(ctx context.Context, tx bun.Tx, applyID, deli
 	if active {
 		return false, nil
 	}
+	proof, proofArgs := automaticAlbumDispatchGrantProof(ctx, row)
 	if allDone {
-		return false, closeAutomaticAlbumPositionsTx(ctx, tx, row, childFailed)
+		return false, closeAutomaticAlbumPositionsChecked(ctx, tx, row, childFailed, automaticAlbumAllPositionsDone+" AND "+proof, proofArgs)
 	}
 	state, reason := automaticPositionSuperseded, ""
 	var diagnosticSaved bool
@@ -137,31 +141,77 @@ func settleAutomaticAlbumPlannerTx(ctx context.Context, tx bun.Tx, applyID, deli
 		state, reason = automaticPositionBlocked, "automatic_publication_preparation_failed"
 		stamp, tracked := deliverydiagnostic.ExecutionStampFromContext(ctx)
 		if diagnostic != nil && tracked {
-			// The grant is already locked; don't wait on a River row locked by a competing transaction.
-			var jobID int64
-			err := tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND kind=? AND queue=? AND state='running'
-				AND attempt=? AND attempted_at=? AND args->>'apply_operation_id'=? AND args->>'delivery'=? FOR UPDATE NOWAIT`,
-				stamp.JobID, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue,
-				stamp.Attempt, stamp.AttemptedAt, applyID.String(), delivery.String()).Scan(ctx, &jobID)
-			if errors.Is(err, sql.ErrNoRows) {
-				return false, nil
-			}
-			if err != nil {
-				return false, fmt.Errorf("lock automatic album planner job: %w", err)
-			}
-			diagnosticSaved, err = writeDetachedFailureDiagnosticTx(ctx, tx.Tx, jobID, deliverydiagnostic.DeliveryOutput{
-				Facts: *diagnostic, Object: &deliverydiagnostic.WorkObject{Kind: "album_delivery", ID: delivery},
-			})
+			diagnosticSaved, err = writeAutomaticAlbumFailureDiagnostic(ctx, tx, stamp, (PublicationAutoAlbumArgs{}).Kind(),
+				applyID, delivery, "album_delivery", delivery, *diagnostic)
 			if err != nil {
 				return false, err
 			}
+			if !diagnosticSaved {
+				return false, ErrPublicationAlbumDeliveryStale
+			}
+		}
+	}
+	return diagnosticSaved, settleUnconsumedAutomaticAlbumPositions(ctx, tx, row, scope, state, reason, failed, proof, proofArgs)
+}
+
+func writeAutomaticAlbumFailureDiagnostic(ctx context.Context, tx bun.Tx, stamp deliverydiagnostic.ExecutionStamp, kind string,
+	applyID, delivery uuid.UUID, objectKind string, objectID uuid.UUID, facts deliverydiagnostic.Facts) (bool, error) {
+	if !stamp.Valid() {
+		return false, nil
+	}
+	output := deliverydiagnostic.DeliveryOutput{
+		Facts: facts, Failed: true, Object: &deliverydiagnostic.WorkObject{Kind: objectKind, ID: objectID},
+	}
+	raw, err := json.Marshal(output.SafeFor(stamp))
+	if err != nil {
+		return false, fmt.Errorf("encode automatic album diagnostic: %w", err)
+	}
+	result, err := tx.NewRaw(`UPDATE river_job SET metadata=jsonb_set(metadata,'{output}',?::jsonb,true)
+		WHERE id=? AND kind=? AND queue=? AND state='running' AND attempt=? AND attempted_at=?
+		AND args->>'apply_operation_id'=? AND args->>'delivery'=?
+		AND (?<>'position' OR args->>'position_id'=?)`, string(raw), stamp.JobID, kind, PublicationAutoAlbumQueue,
+		stamp.Attempt, stamp.AttemptedAt, applyID.String(), delivery.String(), objectKind, objectID.String()).Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("write automatic album diagnostic: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("confirm automatic album diagnostic: %w", err)
+	}
+	return changed == 1, nil
+}
+
+func settleUnconsumedAutomaticAlbumPositions(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow,
+	scope []automaticAlbumScopePosition, state automaticPositionOutcome, reason string, failed bool, proof string, proofArgs []any) error {
+	// Claim each unconsumed position as finished before writing its outcome.
+	// A concurrent dispatch competes on the same ledger key, not on a shared
+	// album read lock. A lost claim rolls back all outcomes and diagnostics.
+	for _, position := range scope {
+		if position.consumedCurrent() {
+			continue
+		}
+		args := append([]any{position.PositionID, failed, row.ApplyOperationID, row.Delivery}, proofArgs...)
+		result, err := tx.NewRaw(`INSERT INTO publication_automatic_album_position
+			(apply_operation_id,position_id,album_delivery,done,failed)
+			SELECT album.apply_operation_id,?,album.album_delivery,true,? FROM publication_automatic_album album
+			WHERE album.apply_operation_id=? AND album.album_delivery=? AND (`+proof+`)
+			ON CONFLICT (apply_operation_id,position_id) DO NOTHING`, args...).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("settle unconsumed automatic album position: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("confirm unconsumed automatic album position settlement: %w", err)
+		}
+		if changed != 1 {
+			return ErrPublicationAlbumDeliveryStale
 		}
 	}
 	if err := recordUnconsumedAutomaticPositionOutcomes(ctx, tx, row, scope, state, reason); err != nil {
-		return false, err
+		return err
 	}
 	for _, position := range scope {
 		failed = failed || position.Prerequisites != nil && position.Prerequisites.Failed
 	}
-	return diagnosticSaved, closeAutomaticAlbumPositionsTx(ctx, tx, row, failed)
+	return closeAutomaticAlbumPositionsChecked(ctx, tx, row, failed, proof, proofArgs)
 }

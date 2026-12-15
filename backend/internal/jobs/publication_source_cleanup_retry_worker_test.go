@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -24,15 +25,22 @@ func (executor publicationSourceCleanupRetryExecutorFunc) ExecutePublicationSour
 
 func TestPublicationSourceCleanupRetryWorkerForwardsActualRiverIdentity(t *testing.T) {
 	opID := uuid.New()
+	attemptedAt := time.Now().UTC()
 	called := false
-	worker := NewPublicationSourceCleanupRetryWorker(publicationSourceCleanupRetryExecutorFunc(func(_ context.Context, gotID uuid.UUID, jobID int64, attempt int) (service.PublicationSourceCleanupRunOutcome, error) {
+	worker := NewPublicationSourceCleanupRetryWorker(publicationSourceCleanupRetryExecutorFunc(func(ctx context.Context, gotID uuid.UUID, jobID int64, attempt int) (service.PublicationSourceCleanupRunOutcome, error) {
 		called = true
 		if gotID != opID || jobID != 87 || attempt != 4 {
 			t.Fatalf("executor identity = %s %d %d, want %s 87 4", gotID, jobID, attempt, opID)
 		}
+		stamp, tracked := deliverydiagnostic.ExecutionStampFromContext(ctx)
+		if !tracked || stamp.JobID != jobID || stamp.Attempt != attempt || !stamp.AttemptedAt.Equal(attemptedAt) {
+			t.Fatalf("executor stamp = %+v, tracked=%t", stamp, tracked)
+		}
 		return service.PublicationSourceCleanupCompleted, nil
 	}))
-	if err := worker.Work(context.Background(), publicationSourceCleanupRetryTestJob(opID, 87, 4)); err != nil {
+	job := publicationSourceCleanupRetryTestJob(opID, 87, 4)
+	job.State, job.AttemptedAt = rivertype.JobStateRunning, &attemptedAt
+	if err := worker.Work(context.Background(), job); err != nil {
 		t.Fatal(err)
 	}
 	if !called {

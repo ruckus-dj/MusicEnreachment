@@ -6,12 +6,77 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
+
+func TestMatchingRejectsUnlinkedOwnersBeforeCommit(t *testing.T) {
+	t.Parallel()
+	fixture := testpostgres.OpenMigrated(t)
+	db := testpostgres.CheckOptimisticSQL(t, fixture)
+	ctx := t.Context()
+	for _, owner := range []string{"release", "recording"} {
+		id := uuid.New()
+		table := "local_" + owner
+		err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+`(id,title) VALUES (?,'Unlinked')`, id); err != nil {
+				return err
+			}
+			if owner == "release" {
+				return requireMatchingReleaseArtist(ctx, tx, id)
+			}
+			return requireMatchingRecordingPositions(ctx, tx, []uuid.UUID{id})
+		})
+		if !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("unlinked %s: %v", owner, err)
+		}
+		var leaked bool
+		if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM `+table+` WHERE id=?)`, id).Scan(ctx, &leaked); err != nil || leaked {
+			t.Fatalf("unlinked %s retained=%v, err=%v", owner, leaked, err)
+		}
+	}
+
+	// A check of the committed edges must not write either parent. In
+	// particular, the former deferred SET id=id would wait for this edit.
+	release, recording := uuid.New(), uuid.New()
+	insertTrackEditionReleases(t, fixture, release)
+	if _, err := fixture.ExecContext(ctx, `WITH medium AS (
+			INSERT INTO release_medium(release_id,medium) VALUES (?,0) RETURNING release_id
+		), track AS (INSERT INTO local_track(id) VALUES (?) RETURNING id),
+		rec AS (INSERT INTO local_recording(id) VALUES (?) RETURNING id)
+		INSERT INTO release_track(id,release_id,track_id,position,recording_id)
+		SELECT ?,medium.release_id,track.id,1,rec.id FROM medium,track,rec`,
+		release, uuid.New(), recording, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	edit, err := fixture.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = edit.Rollback() }()
+	for table, id := range map[string]uuid.UUID{"local_release": release, "local_recording": recording} {
+		if _, err := edit.ExecContext(ctx, `UPDATE `+table+` SET title='Edited' WHERE id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := db.RunInTx(check, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := requireMatchingReleaseArtist(ctx, tx, release); err != nil {
+			return err
+		}
+		return requireMatchingRecordingPositions(ctx, tx, []uuid.UUID{recording})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestCatalogEdgeRevisionWriters(t *testing.T) {
 	t.Parallel()

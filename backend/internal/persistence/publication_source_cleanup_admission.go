@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -102,9 +101,6 @@ func (repository *SetupManagerRepository) AdmitPublicationSourceCleanup(ctx cont
 			if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
 				return fmt.Errorf("admit publication source cleanup: lock policy gate: %w", err)
 			}
-			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-				return fmt.Errorf("admit publication source cleanup: lock source mutation compatibility: %w", err)
-			}
 			admissionResult, err := repository.admitPublicationSourceCleanupTx(ctx, tx, request, client)
 			result = admissionResult
 			return err
@@ -171,119 +167,6 @@ func cleanupAdmissionBlockers(a PublicationSourceCleanupAssessment, epoch uuid.U
 	return uniquePublicationCleanupStrings(blockers)
 }
 
-func lockCleanupCandidateRows(ctx context.Context, tx bun.IDB, candidates []PublicationSourceCleanupCandidate) error {
-	roots, locations, works, variants := map[uuid.UUID]bool{}, map[uuid.UUID]bool{}, map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
-	for _, c := range candidates {
-		if c.SourceRootID != uuid.Nil {
-			roots[c.SourceRootID] = true
-		}
-		if c.SourceLocationID != uuid.Nil {
-			locations[c.SourceLocationID] = true
-		}
-		if c.WorkID != uuid.Nil {
-			works[c.WorkID] = true
-		}
-		if c.MediaVariantID != uuid.Nil {
-			variants[c.MediaVariantID] = true
-		}
-	}
-	for _, group := range []struct {
-		query string
-		ids   map[uuid.UUID]bool
-	}{
-		{`SELECT id FROM source_root WHERE id=? FOR SHARE`, roots},
-		{`SELECT id FROM source_location WHERE id=? FOR UPDATE`, locations},
-		{`SELECT id FROM source_analysis_work WHERE id=? FOR UPDATE`, works},
-	} {
-		ids := sortedCleanupIDs(group.ids)
-		for _, id := range ids {
-			var locked uuid.UUID
-			if err := tx.NewRaw(group.query, id).Scan(ctx, &locked); err != nil {
-				return err
-			}
-		}
-	}
-	// Work locks protect their current identity. Lock the variants themselves
-	// in digest order to fence analysis promotion and association writers,
-	// including a new borrower whose association does not exist yet.
-	if len(variants) != 0 {
-		var locked []uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM media_variant WHERE id IN (?)
-			ORDER BY source_sha256 NULLS LAST,id FOR SHARE`, bun.List(sortedCleanupIDs(variants))).Scan(ctx, &locked); err != nil {
-			return err
-		}
-		if len(locked) != len(variants) {
-			return sql.ErrNoRows
-		}
-	}
-	return nil
-}
-
-func lockCleanupBorrowerPositions(ctx context.Context, tx bun.IDB, position uuid.UUID, candidates []PublicationSourceCleanupCandidate) (map[uuid.UUID]bool, error) {
-	variants := map[uuid.UUID]bool{}
-	for _, c := range candidates {
-		if c.MediaVariantID != uuid.Nil {
-			variants[c.MediaVariantID] = true
-		}
-	}
-	// Lock the FK anchors as well as today's positions: an existing borrower
-	// track can gain a release position without rewriting its source links.
-	// The origin track can also gain a new alternative to a different variant.
-	query := `SELECT id FROM local_track WHERE id IN (SELECT track_id FROM release_track WHERE id=?`
-	args := []any{position}
-	if len(variants) != 0 {
-		query += ` UNION SELECT track_id FROM track_source WHERE media_variant_id IN (?)`
-		args = append(args, bun.List(sortedCleanupIDs(variants)))
-	}
-	var tracks []uuid.UUID
-	if err := tx.NewRaw(query+`) ORDER BY id FOR UPDATE`, args...).Scan(ctx, &tracks); err != nil {
-		return nil, err
-	}
-	if len(tracks) == 0 {
-		return nil, sql.ErrNoRows
-	}
-	var positions []uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM release_track
-		WHERE track_id IN (?) ORDER BY id FOR UPDATE`, bun.List(tracks)).Scan(ctx, &positions); err != nil {
-		return nil, err
-	}
-	locked := make(map[uuid.UUID]bool, len(positions))
-	for _, id := range positions {
-		locked[id] = true
-	}
-	if !locked[position] {
-		return nil, sql.ErrNoRows
-	}
-	return locked, nil
-}
-
-func cleanupCandidateScopeCovers(discovered, current []PublicationSourceCleanupCandidate, lockedPositions map[uuid.UUID]bool) bool {
-	identities := make(map[string]bool, len(discovered))
-	for _, candidate := range discovered {
-		identities[cleanupIdentityKey(candidate)] = true
-	}
-	for _, candidate := range current {
-		if !identities[cleanupIdentityKey(candidate)] {
-			return false
-		}
-		for _, borrower := range candidate.Borrowers {
-			if !lockedPositions[borrower.PositionID] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func sortedCleanupIDs(ids map[uuid.UUID]bool) []uuid.UUID {
-	out := make([]uuid.UUID, 0, len(ids))
-	for id := range ids {
-		out = append(out, id)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
-	return out
-}
-
 func hasExistingCleanupOwner(ctx context.Context, tx bun.IDB, candidates []PublicationSourceCleanupCandidate) (bool, error) {
 	for _, c := range candidates {
 		var exists bool
@@ -310,33 +193,26 @@ func verifyCleanupCandidateFacts(ctx context.Context, tx bun.IDB, candidates []P
 }
 
 func insertCleanupOwner(ctx context.Context, tx bun.IDB, op *Operation, request PublicationSourceCleanupAdmission, epoch uuid.UUID, snapshot publicationSourceCleanupSnapshot) error {
+	if op.RiverJobID == nil {
+		return fmt.Errorf("river job identity is required")
+	}
 	encoded, err := json.Marshal(snapshot)
 	if err != nil {
 		return err
 	}
 	itemID, revision := uuid.New(), uuid.New()
 	if _, err = tx.NewRaw(`INSERT INTO source_cleanup_item(id,operation_id,position_id,epoch,publication_generation,state,source_snapshot,borrower_revision) VALUES (?,?,?,?,?,'queued',?::jsonb,?)`, itemID, op.ID, request.PositionID, epoch, request.ExpectedGeneration, string(encoded), revision).Exec(ctx); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == "source_cleanup_item_position_fkey" {
+			return errPublicationCleanupScopeChanged
+		}
 		return err
 	}
-	if op.RiverJobID == nil {
-		return fmt.Errorf("river job identity is required")
-	}
+	matchArgs := cleanupOwnerAdmissionMatchArgs(request, epoch, snapshot)
 	result, err := tx.NewRaw(`INSERT INTO source_cleanup_owner(item_id,operation_id,application_attempt,
 		river_job_id,owner_uuid,source_root_id,source_location_id,work_id)
-		SELECT ?::uuid,?::uuid,?,?::bigint,?::uuid,root.id,loc.id,work.id
-		FROM source_root root
-		JOIN source_location loc ON loc.source_root_id=root.id
-		JOIN source_analysis_work work ON work.source_root_id=root.id AND work.location_id=loc.id AND work.current_location_id=loc.id
-		JOIN source_work_variant_identity identity ON identity.work_id=work.id AND identity.media_variant_id=loc.media_variant_id
-		WHERE root.id=? AND loc.id=? AND work.id=? AND identity.media_variant_id=?
-		AND root.configured_path=? AND root.inventory_path=?
-		AND loc.relative_path=? AND loc.size_bytes=? AND loc.mtime=?::timestamptz
-		AND work.invalidated_at IS NULL AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
-		AND work.relative_path=loc.relative_path AND work.size_bytes=loc.size_bytes AND work.mtime=loc.mtime
-		AND EXISTS (SELECT 1 FROM track_publication p WHERE p.position_id=? AND p.epoch=? AND p.generation=?)`,
-		itemID, op.ID, op.Attempt, *op.RiverJobID, uuid.New(), snapshot.SourceRootID, snapshot.SourceLocationID, snapshot.WorkID,
-		snapshot.MediaVariantID, snapshot.ConfiguredPath, snapshot.InventoryPath, snapshot.RelativePath,
-		snapshot.SizeBytes, snapshot.Mtime, request.PositionID, epoch, request.ExpectedGeneration).Exec(ctx)
+		SELECT ?::uuid,?::uuid,?,?::bigint,?::uuid,root.id,loc.id,work.id `+cleanupOwnerAdmissionMatch,
+		append([]any{itemID, op.ID, op.Attempt, *op.RiverJobID, uuid.New()}, matchArgs...)...).Exec(ctx)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -357,12 +233,38 @@ func insertCleanupOwner(ctx context.Context, tx bun.IDB, op *Operation, request 
 	return nil
 }
 
-// Owner arbitration can wait for an in-flight hold transaction. Check the
-// source and borrower evidence again without taking discovery locks. Native
-// removal still uses its own immediate pre-unlink revalidation.
+const cleanupOwnerAdmissionMatch = `FROM source_root root
+	JOIN source_location loc ON loc.source_root_id=root.id
+	JOIN source_analysis_work work ON work.source_root_id=root.id AND work.location_id=loc.id AND work.current_location_id=loc.id
+	JOIN source_work_variant_identity identity ON identity.work_id=work.id AND identity.media_variant_id=loc.media_variant_id
+	WHERE root.id=? AND loc.id=? AND work.id=? AND identity.media_variant_id=?
+	AND root.configured_path=? AND root.inventory_path=?
+	AND loc.relative_path=? AND loc.size_bytes=? AND loc.mtime=?::timestamptz
+	AND work.invalidated_at IS NULL AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
+	AND work.relative_path=loc.relative_path AND work.size_bytes=loc.size_bytes AND work.mtime=loc.mtime
+	AND EXISTS (
+		SELECT 1 FROM track_publication p
+		JOIN release_track position ON position.id=p.position_id
+		JOIN track_source association ON association.track_id=position.track_id AND association.media_variant_id=identity.media_variant_id
+		WHERE p.position_id=? AND p.epoch=? AND p.generation=?
+	)
+	AND NOT EXISTS (SELECT 1 FROM publication_source_hold held WHERE held.source_location_id=loc.id OR held.work_id=work.id)`
+
+func cleanupOwnerAdmissionMatchArgs(request PublicationSourceCleanupAdmission, epoch uuid.UUID, snapshot publicationSourceCleanupSnapshot) []any {
+	return []any{snapshot.SourceRootID, snapshot.SourceLocationID, snapshot.WorkID, snapshot.MediaVariantID,
+		snapshot.ConfiguredPath, snapshot.InventoryPath, snapshot.RelativePath, snapshot.SizeBytes, snapshot.Mtime,
+		request.PositionID, epoch, request.ExpectedGeneration}
+}
+
+// Check the owner predicate and complete borrower evidence after the writes in
+// fresh read-committed statements. Native removal still uses its own immediate
+// pre-unlink revalidation.
 func recheckCleanupAdmissionSnapshots(ctx context.Context, tx bun.IDB, request PublicationSourceCleanupAdmission, sources []publicationSourceCleanupSnapshot) error {
 	current := PublicationSourceCleanupAssessment{PositionID: request.PositionID}
 	if err := readPublicationSourceCleanupAssessmentTx(ctx, tx, request.PositionID, &current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errPublicationCleanupScopeChanged
+		}
 		return fmt.Errorf("recheck publication cleanup sources: %w", err)
 	}
 	if err := filterHandledSourceCleanupAssessment(ctx, tx, &current); err != nil {
@@ -376,8 +278,8 @@ func recheckCleanupAdmissionSnapshots(ctx context.Context, tx bun.IDB, request P
 			return errPublicationCleanupScopeChanged
 		}
 	}
-	// Our own owners appear as holds to the assessment. The lifecycle write
-	// has independently ruled out actual publication holds on these keys.
+	// Our own owners appear as holds to the assessment. The exact owner
+	// predicate independently checks for actual publication holds.
 	for i, candidate := range current.Candidates {
 		observed, err := capturePublicationSourceCleanupSnapshot(ctx, tx, candidate)
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errCleanupCandidateConflict) {
@@ -387,6 +289,14 @@ func recheckCleanupAdmissionSnapshots(ctx context.Context, tx bun.IDB, request P
 			return err
 		}
 		if !cleanupSnapshotEqual(sources[i], observed) {
+			return errPublicationCleanupScopeChanged
+		}
+		var matches bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 `+cleanupOwnerAdmissionMatch+`)`,
+			cleanupOwnerAdmissionMatchArgs(request, request.ExpectedEpoch, sources[i])...).Scan(ctx, &matches); err != nil {
+			return fmt.Errorf("recheck publication cleanup owner evidence: %w", err)
+		}
+		if !matches {
 			return errPublicationCleanupScopeChanged
 		}
 	}

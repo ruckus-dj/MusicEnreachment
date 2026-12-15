@@ -4,7 +4,7 @@ package persistence
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,9 +12,88 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
+
+func TestPublicationSourceCleanupRequiresExactStampedDeliveryPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f, _, _ := publicationSourceCleanupReadyFixture(t)
+	repo := NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, f.db))
+	if _, err := f.db.NewRaw(`UPDATE source_root SET status=?`, SourceRootStatusAvailable).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	inserter := new(publicationSourceCleanupTestInserter)
+	request := PublicationSourceCleanupAdmission{PositionID: f.guard.ExpectedPositionID, ExpectedEpoch: f.guard.Epoch, ExpectedGeneration: f.guard.CandidateGeneration}
+	admitted, err := repo.AdmitPublicationSourceCleanup(ctx, request, inserter)
+	if err != nil || admitted.OperationID == uuid.Nil {
+		t.Fatalf("admit cleanup = %+v, %v", admitted, err)
+	}
+	args, err := json.Marshal(inserter.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := deliverydiagnostic.ExecutionStamp{Attempt: 1, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	if err := f.db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, admitted.OperationID).Scan(ctx, &stamp.JobID); err != nil {
+		t.Fatal(err)
+	}
+	guard := PublicationSourceCleanupDeliveryGuard{OperationID: admitted.OperationID, ApplicationAttempt: 1, RiverJobID: stamp.JobID,
+		RiverAttempt: stamp.Attempt, ClaimUUID: uuid.New(), BootUUID: uuid.New(), DeliveryToken: "stamped-cleanup",
+		Epoch: f.guard.Epoch, PositionID: request.PositionID}
+	setJob := func(queue string, attemptedAt time.Time) {
+		t.Helper()
+		if _, err := f.db.NewRaw(`UPDATE river_job SET state='running',attempt=1,queue=?,attempted_at=?,args=?::jsonb WHERE id=?`,
+			queue, attemptedAt, string(args), stamp.JobID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := deliverydiagnostic.WithExecutionStamp(ctx, stamp)
+	reused := stamp
+	reused.AttemptedAt = stamp.AttemptedAt.Add(time.Second)
+	reusedCtx := deliverydiagnostic.WithExecutionStamp(ctx, reused)
+	setJob("default", stamp.AttemptedAt)
+	if outcome, err := repo.ClaimPublicationSourceCleanupDelivery(live, guard); outcome != PublicationDeliveryBlocked || err != nil {
+		t.Fatalf("claim on wrong queue = %v, %v", outcome, err)
+	}
+	setJob(MaintenanceQueue, stamp.AttemptedAt)
+	if outcome, err := repo.ClaimPublicationSourceCleanupDelivery(reusedCtx, guard); outcome != PublicationDeliveryBlocked || err != nil {
+		t.Fatalf("claim with wrong timestamp = %v, %v", outcome, err)
+	}
+	if outcome, err := repo.ClaimPublicationSourceCleanupDelivery(live, guard); outcome != PublicationDeliveryAcquired || err != nil {
+		t.Fatalf("claim for exact execution = %v, %v", outcome, err)
+	}
+	setJob(MaintenanceQueue, reused.AttemptedAt)
+	if started, err := repo.StartPublicationSourceCleanupExecution(reusedCtx, guard); started || err != nil {
+		t.Fatalf("start under a reused River attempt and old claim = %v, %v", started, err)
+	}
+	setJob(MaintenanceQueue, stamp.AttemptedAt)
+	if started, err := repo.StartPublicationSourceCleanupExecution(live, guard); !started || err != nil {
+		t.Fatalf("start for exact execution = %v, %v", started, err)
+	}
+	itemID := mustCleanupItemID(t, ctx, f, admitted.OperationID)
+	setJob("default", stamp.AttemptedAt)
+	refuse := func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		t.Error("native callback ran without the exact stamped authority")
+		return PublicationSourceCleanupNativeUnresolved, nil
+	}
+	if outcome, proof, err := repo.RemovePublicationSourceCleanupItem(live, guard, itemID, refuse); outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || err != nil {
+		t.Fatalf("remove with a wrong queue = %v, %v, %v", outcome, proof, err)
+	}
+	setJob(MaintenanceQueue, reused.AttemptedAt)
+	if outcome, proof, err := repo.RemovePublicationSourceCleanupItem(live, guard, itemID, refuse); outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || err != nil {
+		t.Fatalf("remove after River reused the attempt = %v, %v, %v", outcome, proof, err)
+	}
+	setJob(MaintenanceQueue, stamp.AttemptedAt)
+	outcome, proof, err := repo.RemovePublicationSourceCleanupItem(live, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+		setJob(MaintenanceQueue, reused.AttemptedAt)
+		return PublicationSourceCleanupNativeRemoved, nil
+	})
+	if outcome != PublicationSourceCleanupRemovalCompleted || proof != nil || err != nil {
+		t.Fatalf("successful native completion after River changed = %v, %v, %v", outcome, proof, err)
+	}
+}
 
 func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *testing.T) {
 	t.Parallel()
@@ -79,18 +158,18 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 
 	// A second invocation against the same source cannot run while the first
 	// callback still has authority.
-	blockedCtx, stopBlocked := context.WithTimeout(runCtx, 250*time.Millisecond)
+	blockedCtx, stopBlocked := context.WithTimeout(runCtx, time.Second)
 	outcome, proof, err := repo.RemovePublicationSourceCleanupItem(blockedCtx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 		t.Error("overlapping same-source callback entered")
 		return PublicationSourceCleanupNativeUnresolved, nil
 	})
 	stopBlocked()
-	if outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || !errors.Is(err, context.DeadlineExceeded) {
+	if outcome != PublicationSourceCleanupRemovalBlocked || proof != nil || err != nil {
 		t.Fatalf("overlapping same-source removal = %v, %v", outcome, err)
 	}
-	// Adding a position for an existing borrower track needs no new source
-	// link, but must still wait for the in-flight unlink authorization.
-	borrowerCtx, stopBorrower := context.WithTimeout(runCtx, 250*time.Millisecond)
+	// A new borrower can commit during the already-authorized callback. It is
+	// not evidence for a new unlink, which would have to revalidate its inputs.
+	borrowerCtx, stopBorrower := context.WithTimeout(runCtx, time.Second)
 	_, err = db.NewRaw(`WITH fixture_position AS (
 		INSERT INTO release_track(release_id,position,track_id,medium)
 		SELECT release_id,position+1000,track_id,medium FROM release_track WHERE id=? RETURNING release_id, medium
@@ -101,8 +180,8 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 	) SELECT 1 FROM fixture_position`,
 		guard.PositionID).Exec(borrowerCtx)
 	stopBorrower()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("late borrower insert did not wait for unlink: %v", err)
+	if err != nil {
+		t.Fatalf("late borrower insert was blocked by the cleanup callback: %v", err)
 	}
 
 	otherGuard, otherOperation := admitAndClaimReadySourceCleanup(t, runCtx, other, repo)
@@ -116,6 +195,28 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 	}
 	if settled, err := repo.SettlePublicationSourceCleanup(runCtx, otherGuard); !settled || err != nil {
 		t.Fatalf("unrelated settlement = %v, %v", settled, err)
+	}
+	// A terminal River event can change the visible status but cannot release
+	// the retained owner, infer writer exit, or allow an explicit retry.
+	if _, err := f.db.NewRaw(`UPDATE river_job SET state='discarded',queue=?,finalized_at=now() WHERE id=?`,
+		MaintenanceQueue, guard.RiverJobID).Exec(runCtx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecoverTerminalPublicationSourceCleanupExecutions(runCtx, guard.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	assertCleanupOperationState(t, runCtx, repo, operationID, "failed", "cleanup_recovery_required")
+	assertCleanupRemovalRetained(t, runCtx, f, operationID)
+	var executingWithUnresolvedStart bool
+	if err := f.db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM publication_execution_claim c JOIN source_cleanup_item i ON i.operation_id=c.operation_id
+		WHERE c.operation_id=? AND c.claim_uuid=? AND c.state='executing'
+		AND i.id=? AND i.mutation_started_at IS NOT NULL AND i.mutation_completed_at IS NULL)`,
+		operationID, guard.ClaimUUID, itemID).Scan(runCtx, &executingWithUnresolvedStart); err != nil || !executingWithUnresolvedStart {
+		t.Fatalf("executing claim and unresolved start while callback is live = %v, %v", executingWithUnresolvedStart, err)
+	}
+	if retry, err := repo.AdmitPublicationSourceCleanupExplicitRetry(runCtx, operationID, new(publicationSourceCleanupTestInserter)); err != nil || retry.OperationID != uuid.Nil || len(retry.Blockers) == 0 {
+		t.Fatalf("explicit retry while callback is live = %+v, %v; want blocked", retry, err)
 	}
 	unblock()
 	select {

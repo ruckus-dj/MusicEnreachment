@@ -7,6 +7,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -49,6 +51,14 @@ func (worker *PublicationSourceCleanupRetryWorker) Work(ctx context.Context, job
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if job.State == rivertype.JobStateRunning && (job.AttemptedAt == nil || job.AttemptedAt.IsZero()) {
+		return errors.New("publication source cleanup retry River execution timestamp is missing")
+	}
+	if job.AttemptedAt != nil {
+		ctx = deliverydiagnostic.WithExecutionStamp(ctx, deliverydiagnostic.ExecutionStamp{
+			JobID: job.ID, Attempt: job.Attempt, AttemptedAt: *job.AttemptedAt,
+		})
 	}
 
 	started := time.Now()

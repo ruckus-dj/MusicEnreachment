@@ -109,9 +109,8 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 			result.Blockers = []string{"original cleanup evidence or current facts changed"}
 			return nil
 		}
-		// The shared validator serializes work on the original cleanup. Re-read
-		// the returned delivery after those gates; guarded deletes below ensure
-		// no changed evidence can be retired.
+		// Re-read the returned delivery after checking current inputs. Guarded
+		// deletes below ensure no changed evidence can be retired.
 		var currentRecovery Operation
 		if err := tx.NewSelect().Model(&currentRecovery).Where("id=?", expectedFailedRecoveryID).Scan(ctx); err != nil {
 			if err == sql.ErrNoRows {
@@ -121,15 +120,15 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 			return fmt.Errorf("replace explicit publication source cleanup retry: reread returned recovery: %w", err)
 		}
 		if currentRecovery.Kind != recovery.Kind || currentRecovery.Attempt != recovery.Attempt || currentRecovery.RiverJobID == nil || *currentRecovery.RiverJobID != *recovery.RiverJobID || currentRecovery.State != recovery.State || currentRecovery.Stage != recovery.Stage || !bytes.Equal(currentRecovery.InputSnapshot, recovery.InputSnapshot) {
-			result.Blockers = []string{"returned recovery changed while acquiring current-evidence locks"}
+			result.Blockers = []string{"returned recovery changed during current-evidence validation"}
 			return nil
 		}
 		var currentClaims []PublicationExecutionClaim
 		if err := tx.NewSelect().Model(&currentClaims).Where("operation_id=?", expectedFailedRecoveryID).Scan(ctx); err != nil && err != sql.ErrNoRows {
 			return fmt.Errorf("replace explicit publication source cleanup retry: reread returned claim: %w", err)
 		}
-		if len(currentClaims) != 1 || currentClaims[0] != returned {
-			result.Blockers = []string{"returned recovery claim changed while acquiring current-evidence locks"}
+		if len(currentClaims) != 1 || !sameReturnedCleanupClaim(currentClaims[0], returned) {
+			result.Blockers = []string{"returned recovery claim changed during current-evidence validation"}
 			return nil
 		}
 		var oldGrants []SourceCleanupExplicitRetry
@@ -223,9 +222,10 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 				(SELECT value FROM jsonb_array_elements(?::jsonb))`,
 				"retire incoming frontier items", int64(frontier.incomingCount), []any{originalOperationID, frontier.incomingJSON}},
 			{`DELETE FROM publication_execution_claim WHERE operation_id=? AND application_attempt=? AND
-				river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=? AND state='recovery_required'`,
+				river_job_id=? AND river_attempt=? AND claim_uuid=? AND boot_uuid=? AND delivery_token=? AND epoch=? AND state='recovery_required'
+				AND river_attempted_at IS NOT DISTINCT FROM ?`,
 				"retire returned recovery claim", 1, []any{expectedFailedRecoveryID, returned.ApplicationAttempt, returned.RiverJobID,
-					returned.RiverAttempt, returned.ClaimUUID, returned.BootUUID, returned.DeliveryToken, returned.Epoch}},
+					returned.RiverAttempt, returned.ClaimUUID, returned.BootUUID, returned.DeliveryToken, returned.Epoch, returned.RiverAttemptedAt}},
 			{operationWriteSQL(`DELETE FROM operation WHERE id=? AND kind='retry_publication_sources_v1' AND state='failed' AND
 				stage='cleanup_retry_recovery_required' AND attempt=? AND river_job_id=? AND input_snapshot=?::jsonb`),
 				"retire returned recovery operation", 1, []any{expectedFailedRecoveryID, recovery.Attempt, returned.RiverJobID, string(recovery.InputSnapshot)}},
@@ -273,6 +273,14 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 		return PublicationSourceCleanupExplicitRetryResult{}, err
 	}
 	return result, nil
+}
+
+func sameReturnedCleanupClaim(a, b PublicationExecutionClaim) bool {
+	if !samePublicationExecutionTime(a.RiverAttemptedAt, b.RiverAttemptedAt) {
+		return false
+	}
+	a.RiverAttemptedAt, b.RiverAttemptedAt = nil, nil
+	return a == b
 }
 
 func writePublicationSourceCleanupFrontier(ctx context.Context, tx bun.Tx, state *SourceCleanupRecoveryState, previousRevision *uuid.UUID, previousProof string) error {

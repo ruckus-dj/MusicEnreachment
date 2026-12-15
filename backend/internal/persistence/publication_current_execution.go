@@ -331,7 +331,7 @@ func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPu
 	}
 	var snapshot *PublicationProviderTagContext
 	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, release, attempt.PositionID,
-		provider.Endpoint, provider.ConfigurationIdentity, false, &snapshot); err != nil {
+		provider.Endpoint, provider.ConfigurationIdentity, &snapshot); err != nil {
 		return err
 	}
 	if snapshot == nil || snapshot.Source.ID != provider.ProviderSourceID {

@@ -966,7 +966,7 @@ func firstPublicationLocalGenreWinner(owners []struct {
 	return nil, "", nil, false, nil
 }
 
-func readFirstPublicationGenreArtists(ctx context.Context, tx bun.IDB, recordingID uuid.UUID, lockRows ...bool) ([]FirstPublicationGenreArtist, error) {
+func readFirstPublicationGenreArtists(ctx context.Context, tx bun.IDB, recordingID uuid.UUID) ([]FirstPublicationGenreArtist, error) {
 	var rows []struct {
 		ArtistID         uuid.UUID       `bun:"artist_id,type:uuid"`
 		CreditPosition   int             `bun:"position"`
@@ -976,9 +976,6 @@ func readFirstPublicationGenreArtists(ctx context.Context, tx bun.IDB, recording
 	query := `SELECT credit.artist_id, credit.position, artist.metadata_revision, artist.metadata
 		FROM recording_artist credit JOIN local_artist artist ON artist.id=credit.artist_id
 		WHERE credit.recording_id=? ORDER BY credit.position`
-	if len(lockRows) != 0 && lockRows[0] {
-		query += ` FOR SHARE OF credit, artist`
-	}
 	if err := tx.NewRaw(query, recordingID).Scan(ctx, &rows); err != nil && err != sql.ErrNoRows {
 		return nil, fmt.Errorf("read first publication recording artist genres: %w", err)
 	}
@@ -1075,7 +1072,7 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 		return nil, nil
 	}
 	var result *PublicationProviderTagContext
-	if err := readPublicationProviderTagContextForPositionTx(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, false, &result); err != nil {
+	if err := readPublicationProviderTagContextForPositionTx(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, &result); err != nil {
 		if (errors.Is(err, ErrPublicationAdmissionConflict) && !errors.Is(err, errPublicationProjectionChanged)) || errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}

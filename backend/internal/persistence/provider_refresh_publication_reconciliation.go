@@ -128,7 +128,7 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 		}
 		var provider *PublicationProviderTagContext
 		var pending bool
-		err = readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, position, source.Endpoint, ticket.ConfigurationIdentity, false, &provider, &pending)
+		err = readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, position, source.Endpoint, ticket.ConfigurationIdentity, &provider, &pending)
 		if pending || errors.Is(err, ErrPublicationAdmissionConflict) {
 			continue
 		}
@@ -239,7 +239,7 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		var after *PublicationProviderTagContext
 		var pending bool
 		err := readPublicationProviderTagContextTxWithAvailability(ctx, tx, before.context.ReleaseOwner.ID, position,
-			source.Endpoint, ticket.ConfigurationIdentity, before.context.Release.ProviderKey, before.context.Position.ID.String(), false, &after, &pending)
+			source.Endpoint, ticket.ConfigurationIdentity, before.context.Release.ProviderKey, before.context.Position.ID.String(), &after, &pending)
 		if pending || errors.Is(err, ErrPublicationAdmissionConflict) {
 			continue
 		}

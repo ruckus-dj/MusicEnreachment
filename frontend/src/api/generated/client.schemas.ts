@@ -287,6 +287,7 @@ export const DeliveryFailureCauseDatabaseAction = {
   lock_publication_binding_rows: 'lock_publication_binding_rows',
   lock_publication_artist_owners: 'lock_publication_artist_owners',
   lock_publication_return_album: 'lock_publication_return_album',
+  update_automatic_album_position: 'update_automatic_album_position',
 } as const;
 
 /**
@@ -471,6 +472,7 @@ export const DeliveryDiagnosticDatabaseAction = {
   lock_publication_binding_rows: 'lock_publication_binding_rows',
   lock_publication_artist_owners: 'lock_publication_artist_owners',
   lock_publication_return_album: 'lock_publication_return_album',
+  update_automatic_album_position: 'update_automatic_album_position',
 } as const;
 
 /**

@@ -104,33 +104,38 @@ func (repository *LibraryRepository) saveClaimedCoverArtArchiveOriginal(ctx cont
 }
 
 func saveClaimedCoverArtArchiveGalleryTx(ctx context.Context, tx bun.Tx, mbid, id string, data []byte, mime string, digest []byte, size int64) error {
-	var existingMIME *string
-	var existingSHA []byte
-	err := tx.NewRaw(`SELECT original_mime, sha256 FROM cover_art_archive_image
-		WHERE release_mbid=? AND image_id=? FOR UPDATE`, mbid, id).Scan(ctx, &existingMIME, &existingSHA)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-	case err != nil:
-		return fmt.Errorf("inspect claimed gallery original: %w", err)
-	case existingMIME != nil:
-		if *existingMIME != mime || !bytes.Equal(existingSHA, digest) {
-			return errCoverArtOriginalNotApplied
-		}
-		return nil
-	}
 	result, err := saveCoverArtArchiveImageDataTx(ctx, tx, mbid, id, data, mime, digest, size, true)
 	if err != nil {
 		return err
 	}
-	return requireClaimedCoverArtWrite(result)
+	written, err := coverArtArchiveWriteApplied(result)
+	if err != nil || written {
+		return err
+	}
+	// A certified original is immutable. A concurrent exact winner accepts the
+	// claim without rewriting that winner; a different winner does not.
+	var existingMIME string
+	var existingSHA []byte
+	err = tx.NewRaw(`SELECT original_mime, sha256 FROM cover_art_archive_image
+		WHERE release_mbid=? AND image_id=? AND original_mime IS NOT NULL`, mbid, id).Scan(ctx, &existingMIME, &existingSHA)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errCoverArtOriginalNotApplied
+	}
+	if err != nil {
+		return fmt.Errorf("inspect claimed gallery original: %w", err)
+	}
+	if existingMIME != mime || !bytes.Equal(existingSHA, digest) {
+		return errCoverArtOriginalNotApplied
+	}
+	return nil
 }
 
 func requireClaimedCoverArtWrite(result sql.Result) error {
-	count, err := result.RowsAffected()
+	written, err := coverArtArchiveWriteApplied(result)
 	if err != nil {
-		return fmt.Errorf("check claimed cover art write: %w", err)
+		return err
 	}
-	if count == 0 {
+	if !written {
 		return errCoverArtOriginalNotApplied
 	}
 	return nil

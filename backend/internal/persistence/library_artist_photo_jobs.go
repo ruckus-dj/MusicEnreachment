@@ -94,7 +94,7 @@ func enqueueLibraryReleaseArtworkTx(ctx context.Context, tx bun.Tx, client River
 			return fmt.Errorf("enqueue library artist photo for %s: %w", artist.ID, err)
 		}
 	}
-	edition, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, false)
+	edition, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID)
 	if err != nil || !linked {
 		return err
 	}

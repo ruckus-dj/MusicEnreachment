@@ -7,8 +7,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -23,7 +25,7 @@ func admittedRunningCleanupRetryWithDatabase(t *testing.T, db *bun.DB, scope str
 	if err := fixture.db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, result.OperationID).Scan(ctx, &jobID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID).Exec(ctx); err != nil {
+	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1,queue=?,attempted_at=clock_timestamp() WHERE id=?`, MaintenanceQueue, jobID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var grant SourceCleanupExplicitRetry
@@ -116,6 +118,64 @@ func testClaimPublicationSourceCleanupExplicitRetryDeliveryConcurrentPostgreSQL(
 	}
 	if acquired != 1 || replay != 1 {
 		t.Fatalf("concurrent claim outcomes acquired=%d replay=%d", acquired, replay)
+	}
+}
+
+func testCleanupRetrySameAttemptRedeliveryPostgreSQL(t *testing.T, db *bun.DB) {
+	preservePublicationRemoveSourcesSetting(t, db)
+	ctx, _, repo, _, guard := admittedRunningCleanupRetryWithDatabase(t, db, uuid.NewString())
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: guard.RiverJobID, Attempt: guard.RiverAttempt}
+	if err := db.NewRaw(`SELECT attempted_at FROM river_job WHERE id=?`, stamp.JobID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := deliverydiagnostic.WithExecutionStamp(ctx, stamp)
+	if _, err := db.NewRaw(`UPDATE river_job SET queue='default' WHERE id=?`, stamp.JobID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := repo.ClaimPublicationSourceCleanupExplicitRetryDelivery(ownerCtx, guard); got != PublicationDeliveryBlocked || err != nil {
+		t.Fatalf("wrong queue claim=%s,%v", got, err)
+	}
+	if _, err := db.NewRaw(`UPDATE river_job SET queue=? WHERE id=?`, MaintenanceQueue, stamp.JobID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stale := stamp
+	stale.AttemptedAt = stale.AttemptedAt.Add(-time.Second)
+	if got, err := repo.ClaimPublicationSourceCleanupExplicitRetryDelivery(deliverydiagnostic.WithExecutionStamp(ctx, stale), guard); got != PublicationDeliveryBlocked || err != nil {
+		t.Fatalf("stale pickup claim=%s,%v", got, err)
+	}
+	if got, err := repo.ClaimPublicationSourceCleanupExplicitRetryDelivery(ownerCtx, guard); got != PublicationDeliveryAcquired || err != nil {
+		t.Fatalf("current pickup claim=%s,%v", got, err)
+	}
+	if got, err := repo.ClaimPublicationSourceCleanupExplicitRetryDelivery(ownerCtx, guard); got != PublicationDeliveryAlreadyOwned || err != nil {
+		t.Fatalf("current pickup replay=%s,%v", got, err)
+	}
+	var itemID uuid.UUID
+	if err := db.NewRaw(`SELECT item_id FROM source_cleanup_explicit_retry_item WHERE retry_id IN
+		(SELECT id FROM source_cleanup_explicit_retry WHERE recovery_operation_id=?)`, guard.OperationID).Scan(ctx, &itemID); err != nil {
+		t.Fatal(err)
+	}
+	takeover := stamp
+	if err := db.NewRaw(`UPDATE river_job SET attempted_at=attempted_at+interval '1 second'
+		WHERE id=? RETURNING attempted_at`, stamp.JobID).Scan(ctx, &takeover.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	takeoverCtx := deliverydiagnostic.WithExecutionStamp(ctx, takeover)
+	for _, workerCtx := range []context.Context{ownerCtx, takeoverCtx} {
+		if got, err := repo.ClaimPublicationSourceCleanupExplicitRetryDelivery(workerCtx, guard); got != PublicationDeliveryBlocked || err != nil {
+			t.Fatalf("replay after takeover=%s,%v", got, err)
+		}
+		if got, err := repo.ResolvePublicationSourceCleanupRetryItem(workerCtx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+			t.Fatal("takeover allowed a native callback under the old claim")
+			return PublicationSourceCleanupNativeUnresolved, nil
+		}); got != PublicationSourceCleanupRetryResolutionBlocked || err != nil {
+			t.Fatalf("resolution after takeover=%s,%v", got, err)
+		}
+	}
+	if failed, err := repo.FailPublicationSourceCleanupExplicitRetryDelivery(takeoverCtx, guard, "safe failure"); err != nil || failed {
+		t.Fatalf("takeover returned another pickup's claim=%t,%v", failed, err)
+	}
+	if failed, err := repo.FailPublicationSourceCleanupExplicitRetryDelivery(ownerCtx, guard, "safe failure"); err != nil || !failed {
+		t.Fatalf("original pickup could not return claim=%t,%v", failed, err)
 	}
 }
 

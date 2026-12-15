@@ -63,6 +63,33 @@ func automaticFirstSourceCoverMatches(decision AutomaticSourceCoverDecision, fac
 	return false
 }
 
+func (write *releaseCoverMutation) guardSourceCoverFront(editionID uuid.UUID, fallback bool) {
+	const definitiveAbsence = `r.front_status=? AND r.front_absence_verified AND r.front_error IS NULL
+		AND r.front_checked_at > statement_timestamp() - (? * interval '1 second')`
+	ttl := int64(CoverArtArchiveFrontAbsentTTL / time.Second)
+	if fallback {
+		write.guard(ErrPublicationAlbumArtworkChanged, `NOT EXISTS (SELECT 1 FROM cover_art_archive_release r
+			WHERE r.release_mbid=? AND (r.front_status=? OR (`+definitiveAbsence+`)))`,
+			editionID, CoverArtArchiveFrontPresent, CoverArtArchiveFrontAbsent, ttl)
+		return
+	}
+	write.guard(ErrPublicationAlbumArtworkChanged, `EXISTS (SELECT 1 FROM cover_art_archive_release r
+		WHERE r.release_mbid=? AND `+definitiveAbsence+`)`, editionID, CoverArtArchiveFrontAbsent, ttl)
+}
+
+func (write *releaseCoverMutation) guardCoverRankingFacts(facts []releaseCoverRankingFact) {
+	if facts == nil {
+		facts = []releaseCoverRankingFact{}
+	}
+	// The caller just checked the producer's hash, which sorts facts by ID.
+	// Compare that exact projection, including the empty set, in SQL as well.
+	write.guard(ErrPublicationAlbumArtworkChanged, `(SELECT COALESCE(jsonb_agg(jsonb_build_object(
+			'ID', ranked.id, 'SHA256', encode(ranked.cover_sha256, 'base64'),
+			'MIME', ranked.cover_mime, 'Size', ranked.cover_size_bytes) ORDER BY ranked.id), '[]'::jsonb)
+		FROM (SELECT DISTINCT result.id,result.cover_sha256,result.cover_mime,result.cover_size_bytes `+
+		savedSourceCoverCandidatesQuery+`) ranked)=?::jsonb`, write.current.ReleaseID, string(mustJSON(facts)))
+}
+
 // SelectAutomaticFirstSourceCover commits the producer's ranked saved source
 // decision only if its exact candidate scope and edition binding still hold.
 // Linked editions require definitive front absence or an explicit exhausted
@@ -80,168 +107,124 @@ func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context
 		}
 	}
 	digest := sha256.Sum256(data)
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+	_, err := repository.mutateReleaseCover(ctx, releaseID, revision, func(write *releaseCoverMutation) error {
+		tx, cover := write.tx, write.current
+		var mbid string
+		if editionID != uuid.Nil {
+			mbid = editionID.String()
+		}
+		write.guardEdition(mbid, ErrPublicationAlbumEditionChanged)
+		if err := write.check(ctx, revision); err != nil {
 			return err
 		}
-		writer := *repository
-		writer.db = tx
-		_, err := writer.mutateReleaseCover(ctx, releaseID, revision, func(tx bun.Tx, cover ReleaseCover) error {
-			if err := lockPublicationReleaseBinding(ctx, tx, releaseID); err != nil {
-				return fmt.Errorf("guard saved source cover edition: %w", err)
-			}
-			if err := lockPublicationReleaseCoverSources(ctx, tx, releaseID); err != nil {
-				return fmt.Errorf("guard saved source cover ranking: %w", err)
-			}
-			mbid, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, true)
-			if err != nil {
+		if cover.Mode != "automatic" || cover.AcquisitionOwner != nil {
+			return ErrReleaseCoverConflict
+		}
+		if editionID != uuid.Nil {
+			write.guardSourceCoverFront(editionID, fallback)
+			if err := write.check(ctx, revision); err != nil {
 				return err
 			}
-			if linked != (editionID != uuid.Nil) || linked && mbid != editionID.String() {
-				return ErrPublicationAlbumEditionChanged
+		}
+		previous, err := readAutomaticFirstSourceCoverDecision(ctx, tx, releaseID)
+		if err != nil {
+			return err
+		}
+		ownsSelection := cover.SelectedGeneration != nil && previous != nil && previous.SelectedGeneration == *cover.SelectedGeneration
+		var warning *string
+		if fallback {
+			text := AutomaticFirstCoverProviderWarning
+			warning = &text
+		}
+		if empty {
+			if cover.SelectedGeneration == nil && !fallback {
+				return nil
 			}
-			if cover.Mode != "automatic" || cover.AcquisitionOwner != nil {
+			if cover.SelectedGeneration != nil && !ownsSelection {
 				return ErrReleaseCoverConflict
 			}
-			if linked {
-				front, err := readAutomaticFirstCoverFront(ctx, tx, editionID)
+			if !fallback {
+				write.guard(ErrPublicationAlbumArtworkChanged, `NOT `+automaticAlbumSavedSourceCoverExists, releaseID)
+			}
+			var raw *string
+			if fallback {
+				facts, err := readReleaseCoverRankingFacts(ctx, tx, releaseID)
 				if err != nil {
 					return err
 				}
-				if fallback && (front.Status == CoverArtArchiveFrontPresent || automaticFirstFrontDefinitivelyAbsent(front)) ||
-					!fallback && !automaticFirstFrontDefinitivelyAbsent(front) {
+				if decision.CandidateSetSHA256 != releaseCoverRankingFactsSHA256(facts) {
 					return ErrPublicationAlbumArtworkChanged
 				}
-			}
-			previous, err := readAutomaticFirstSourceCoverDecision(ctx, tx, releaseID)
-			if err != nil {
-				return err
-			}
-			ownsSelection := cover.SelectedGeneration != nil && previous != nil && previous.SelectedGeneration == *cover.SelectedGeneration
-			var warning *string
-			if fallback {
-				text := AutomaticFirstCoverProviderWarning
-				warning = &text
-			}
-			if empty {
-				if cover.SelectedGeneration == nil && !fallback {
-					return nil
-				}
-				if cover.SelectedGeneration != nil && !ownsSelection {
-					return ErrReleaseCoverConflict
-				}
-				if !fallback {
-					blocked, err := automaticAlbumHasSavedSourceCover(ctx, tx, releaseID)
-					if err != nil {
-						return err
-					}
-					if blocked {
-						return ErrPublicationAlbumArtworkChanged
-					}
-				}
-				var raw *string
-				if fallback {
-					facts, err := readReleaseCoverRankingFacts(ctx, tx, releaseID)
-					if err != nil {
-						return err
-					}
-					if decision.CandidateSetSHA256 != releaseCoverRankingFactsSHA256(facts) {
-						return ErrPublicationAlbumArtworkChanged
-					}
-					decision.SelectedGeneration = uuid.Nil
-					if previous != nil && *previous == decision {
-						return nil
-					}
-					encoded, err := json.Marshal(decision)
-					if err != nil {
-						return fmt.Errorf("encode automatic first coverless fallback: %w", err)
-					}
-					text := string(encoded)
-					raw = &text
-				}
-				if _, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=NULL,
-					selected_bytes=NULL,selected_mime=NULL,selected_sha256=NULL,selected_size=NULL,automatic_source_cover=?::jsonb,
-					warning=?,updated_at=now() WHERE release_id=?`, raw, warning, releaseID); err != nil {
-					return err
-				}
-				if cover.SelectedGeneration == nil {
-					return writer.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID})
-				}
-				return nil
-			}
-			facts, err := readReleaseCoverRankingFacts(ctx, tx, releaseID)
-			if err != nil {
-				return err
-			}
-			if !automaticFirstSourceCoverMatches(decision, facts, digest[:], &mime) {
-				return ErrPublicationAlbumArtworkChanged
-			}
-			derivative, err := ReadPublicationCoverDerivative(ctx, tx, digest[:], false)
-			if err != nil {
-				return err
-			}
-			if derivative.State != PublicationCoverDerivativeReady {
-				if derivative.State == PublicationCoverDerivativeUnusable {
-					return ErrAutomaticAlbumFirstCoverUnavailable
-				}
-				return ErrAutomaticAlbumCurrentCoverNotReady
-			}
-			sameImage := cover.SelectedGeneration != nil && bytes.Equal(cover.SelectedSHA256, digest[:]) &&
-				cover.SelectedMIME != nil && *cover.SelectedMIME == mime
-			if cover.SelectedGeneration != nil && !sameImage && !ownsSelection {
-				// Do not infer that a previously selected image was an automatic
-				// fallback merely because the owner has returned to auto mode.
-				return ErrReleaseCoverConflict
-			}
-			if sameImage {
-				decision.SelectedGeneration = *cover.SelectedGeneration
+				write.guardCoverRankingFacts(facts)
+				decision.SelectedGeneration = uuid.Nil
 				if previous != nil && *previous == decision {
 					return nil
 				}
-			} else {
-				decision.SelectedGeneration = uuid.New()
+				encoded, err := json.Marshal(decision)
+				if err != nil {
+					return fmt.Errorf("encode automatic first coverless fallback: %w", err)
+				}
+				text := string(encoded)
+				raw = &text
 			}
-			raw, err := json.Marshal(decision)
-			if err != nil {
-				return fmt.Errorf("encode automatic first source cover decision: %w", err)
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=?,
-				selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,automatic_source_cover=?::jsonb,
-				warning=?,updated_at=now() WHERE release_id=?`,
-				decision.SelectedGeneration, data, mime, digest[:], len(data), string(raw), warning, releaseID); err != nil {
+			if err := write.update(ctx, `selected_generation=NULL,
+					selected_bytes=NULL,selected_mime=NULL,selected_sha256=NULL,selected_size=NULL,automatic_source_cover=?::jsonb,
+					warning=?`, raw, warning); err != nil {
 				return err
 			}
-			if sameImage {
-				return writer.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID})
+			if cover.SelectedGeneration == nil {
+				return repository.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID})
 			}
 			return nil
-		})
-		return err
+		}
+		facts, err := readReleaseCoverRankingFacts(ctx, tx, releaseID)
+		if err != nil {
+			return err
+		}
+		if !automaticFirstSourceCoverMatches(decision, facts, digest[:], &mime) {
+			return ErrPublicationAlbumArtworkChanged
+		}
+		write.guardCoverRankingFacts(facts)
+		derivative, err := ReadPublicationCoverDerivative(ctx, tx, digest[:], false)
+		if err != nil {
+			return err
+		}
+		if derivative.State != PublicationCoverDerivativeReady {
+			if derivative.State == PublicationCoverDerivativeUnusable {
+				return ErrAutomaticAlbumFirstCoverUnavailable
+			}
+			return ErrAutomaticAlbumCurrentCoverNotReady
+		}
+		write.guard(ErrAutomaticAlbumCurrentCoverNotReady, `EXISTS (SELECT 1 FROM publication_cover_derivative
+				WHERE original_sha256=? AND transform_version=? AND state=?)`, digest[:], PublicationCoverTransformVersion, PublicationCoverDerivativeReady)
+		sameImage := cover.SelectedGeneration != nil && bytes.Equal(cover.SelectedSHA256, digest[:]) &&
+			cover.SelectedMIME != nil && *cover.SelectedMIME == mime
+		if cover.SelectedGeneration != nil && !sameImage && !ownsSelection {
+			// Do not infer that a previously selected image was an automatic
+			// fallback merely because the owner has returned to auto mode.
+			return ErrReleaseCoverConflict
+		}
+		if sameImage {
+			decision.SelectedGeneration = *cover.SelectedGeneration
+			if previous != nil && *previous == decision {
+				return nil
+			}
+		} else {
+			decision.SelectedGeneration = uuid.New()
+		}
+		raw, err := json.Marshal(decision)
+		if err != nil {
+			return fmt.Errorf("encode automatic first source cover decision: %w", err)
+		}
+		if err := write.update(ctx, `selected_generation=?,
+				selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,automatic_source_cover=?::jsonb,
+				warning=?`, decision.SelectedGeneration, data, mime, digest[:], len(data), string(raw), warning); err != nil {
+			return err
+		}
+		if sameImage {
+			return repository.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID})
+		}
+		return nil
 	})
-}
-
-// The release parent fences a new placement, and the placement rows fence
-// deletion or reassignment. Each track parent and its current associations
-// similarly fence additions and changes to the complete candidate set.
-func lockPublicationReleaseCoverSources(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) error {
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR SHARE NOWAIT`, releaseID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT track.id FROM local_track track
-		WHERE EXISTS(SELECT 1 FROM release_track position WHERE position.release_id=? AND position.track_id=track.id)
-		ORDER BY track.id FOR UPDATE OF track NOWAIT`, releaseID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT association.id FROM track_source association
-		WHERE EXISTS(SELECT 1 FROM release_track position WHERE position.release_id=? AND position.track_id=association.track_id)
-		ORDER BY association.id FOR SHARE OF association NOWAIT`, releaseID); err != nil {
-		return err
-	}
-	// Include results without covers: one could acquire a cover and enter the
-	// ranking without changing the existing source association.
-	_, err := tx.ExecContext(ctx, `SELECT result.id FROM media_metadata_result result
-		WHERE EXISTS(SELECT 1 FROM release_track position JOIN track_source association ON association.track_id=position.track_id
-			WHERE position.release_id=? AND association.source_metadata_result_id=result.id)
-		ORDER BY result.id FOR SHARE OF result NOWAIT`, releaseID)
 	return err
 }

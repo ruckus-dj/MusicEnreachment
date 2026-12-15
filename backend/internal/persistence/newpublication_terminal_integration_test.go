@@ -17,13 +17,15 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestRecoverTerminalPublicationJobPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	f := newPublicationExecutionFixture(t)
-	repo := NewSetupManagerRepository(f.db)
+	db := testpostgres.CheckOptimisticSQL(t, f.db)
+	repo := NewSetupManagerRepository(db)
 	assertState := func(want string) {
 		t.Helper()
 		op, err := repo.GetOperation(ctx, f.guard.OperationID)
@@ -54,6 +56,19 @@ func TestRecoverTerminalPublicationJobPostgreSQL(t *testing.T) {
 	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, replacement); err != nil {
 		t.Fatal(err)
 	}
+	// A later execution can also finish discarded. The state and job ID
+	// alone cannot justify settling it from the first observation.
+	barrier := &publicationInstallWriteBarrier{match: "UPDATE operation SET state='failed'", before: func() {
+		writeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if _, err := f.db.ExecContext(writeCtx, `UPDATE river_job SET attempted_at=clock_timestamp() WHERE id=?`, replacement); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if err := NewSetupManagerRepository(db.WithQueryHook(barrier)).RecoverTerminalPublicationJob(ctx, replacement); err != nil || !barrier.hit {
+		t.Fatalf("terminal settlement race: hit=%v err=%v", barrier.hit, err)
+	}
+	assertState("queued")
 	if err := repo.RecoverTerminalPublicationJob(ctx, replacement); err != nil {
 		t.Fatal(err)
 	}

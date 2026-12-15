@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -52,10 +51,11 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 
 	blocker, _ := beginPublicationNamespaceBlocker(t, ctx, db)
 	defer func() { _ = blocker.Rollback() }()
-	if ready, err := lockRunningAutomaticAlbumPosition(ctx, blocker, args[0], executions[0]); err != nil || ready == nil {
-		t.Fatalf("lock first child: %v, %v", ready, err)
+	if err := consumeAutomaticAlbumReadyPosition(ctx, blocker, args[0], executions[0], "", nil); err != nil {
+		t.Fatalf("hold uncommitted first child completion: %v", err)
 	}
-	repo := NewSetupManagerRepository(db)
+	checked := testpostgres.CheckOptimisticSQL(t, db)
+	repo := NewSetupManagerRepository(checked)
 	siblingCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	if err := db.RunInTx(siblingCtx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -64,11 +64,11 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 			return err
 		}
 		if ready == nil {
-			return errors.New("locked child is no longer ready")
+			return errors.New("uncommitted child completion is visible")
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("read transactional readiness of already locked child: %v", err)
+		t.Fatalf("read transactional readiness during uncommitted completion: %v", err)
 	}
 	if ready, err := repo.ReadAutomaticAlbumReadyPosition(siblingCtx, args[0], executions[0]); err != nil || ready == nil {
 		t.Fatalf("read-only readiness waited on the already locked child: %v, %v", ready, err)
@@ -98,6 +98,24 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 	if err := blocker.Rollback(); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, executions[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	retry := &publicationInstallWriteBarrier{match: "'album_interruption'", before: func() {
+		writeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := db.NewRaw(`UPDATE river_job SET state='running',finalized_at=NULL,attempted_at=clock_timestamp()
+			WHERE id=? RETURNING attempted_at`, executions[0].ID).Scan(writeCtx, executions[0].AttemptedAt); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	recovery := NewSetupManagerRepository(checked.WithQueryHook(retry))
+	if err := recovery.RecoverTerminalAutomaticAlbumChild(ctx, executions[0].ID); err != nil || !retry.hit {
+		t.Fatalf("terminal child race: hit=%t, err=%v", retry.hit, err)
+	}
+	if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, args[0], executions[0]); err != nil || ready == nil {
+		t.Fatalf("recovery retired the new execution: %v, %v", ready, err)
+	}
 	deliveryCtx, stamp := automaticAlbumDiagnosticContext(ctx, executions[0])
 	if err := repo.CompleteAutomaticAlbumReadyPosition(deliveryCtx, args[0], executions[0], true, &facts); err != nil {
 		t.Fatal(err)
@@ -111,6 +129,12 @@ func TestCurrentAutomaticAlbumSiblingCompletionsDoNotSerializePostgreSQL(t *test
 	assertAutomaticAlbumDiagnostic(t, ctx, db, executions[0], &want)
 	if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, args[0], executions[0]); err != nil || ready != nil {
 		t.Fatalf("finished child retains dispatch authority: %v, %v", ready, err)
+	}
+	var finished bool
+	if err := db.NewRaw(`SELECT NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id=?)
+		AND (SELECT count(*) FROM automatic_publication_outcome WHERE apply_operation_id=?)=2`,
+		row.ApplyOperationID, row.ApplyOperationID).Scan(ctx, &finished); err != nil || !finished {
+		t.Fatalf("sibling completions did not converge: finished=%t, %v", finished, err)
 	}
 }
 
@@ -216,22 +240,31 @@ func TestAutomaticAlbumPlannerTerminalDiagnosticPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAutomaticAlbumDiagnostic(t, ctx, db, execution, nil)
-	deliveryCtx, stamp := automaticAlbumDiagnosticContext(ctx, execution)
-	blocker, _ := beginPublicationNamespaceBlocker(t, ctx, db)
+	deliveryCtx, _ := automaticAlbumDiagnosticContext(ctx, execution)
+	blocker, pid := beginPublicationNamespaceBlocker(t, ctx, db)
 	defer func() { _ = blocker.Rollback() }()
-	if _, err := blocker.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, execution.ID); err != nil {
+	if _, err := blocker.ExecContext(ctx, `UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=?`, execution.ID); err != nil {
 		t.Fatal(err)
 	}
-	var pgErr *pgconn.PgError
-	if err := repo.SettleAutomaticAlbumPlanner(deliveryCtx, args.ApplyOperationID, args.Delivery, true, &facts); !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
-		t.Fatalf("planner settlement on a locked job = %v, want NOWAIT contention", err)
+	done := make(chan error, 1)
+	go func() {
+		done <- repo.SettleAutomaticAlbumPlanner(deliveryCtx, args.ApplyOperationID, args.Delivery, true, &facts)
+	}()
+	waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+	if err := blocker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 	if deliverydiagnostic.RiverFailureWasPersisted(deliveryCtx) {
 		t.Fatal("rolled back settlement reported a committed diagnostic")
 	}
-	if err := blocker.Rollback(); err != nil {
+	assertAutomaticAlbumDiagnostic(t, ctx, db, execution, nil)
+	if err := db.NewRaw(`SELECT attempted_at FROM river_job WHERE id=?`, execution.ID).Scan(ctx, &execution.AttemptedAt); err != nil {
 		t.Fatal(err)
 	}
+	deliveryCtx, stamp := automaticAlbumDiagnosticContext(ctx, execution)
 	if err := repo.SettleAutomaticAlbumPlanner(deliveryCtx, args.ApplyOperationID, args.Delivery, true, &facts); err != nil {
 		t.Fatal(err)
 	}

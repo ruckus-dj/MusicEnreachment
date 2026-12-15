@@ -6,13 +6,59 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/uptrace/bun"
 )
+
+func TestPublicationSourceCleanupAdmissionRechecksAfterItemInsertWaitPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	f, repo, variantID := publicationSourceCleanupReadyFixture(t)
+	request := PublicationSourceCleanupAdmission{
+		PositionID: f.guard.ExpectedPositionID, ExpectedEpoch: f.guard.Epoch, ExpectedGeneration: f.guard.CandidateGeneration,
+	}
+	writer, pid := beginPublicationNamespaceBlocker(t, ctx, f.db)
+	if _, err := writer.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR UPDATE`, request.PositionID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- f.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return err
+			}
+			if err := lockPublicationSourceCleanupPolicy(ctx, tx, true); err != nil {
+				return err
+			}
+			_, err := repo.admitPublicationSourceCleanupTx(ctx, tx, request, new(publicationSourceCleanupTestInserter))
+			return err
+		})
+	}()
+	assertPublicationSourceWriteWait(t, ctx, f.db, pid, done, "INSERT INTO source_cleanup_item")
+	if _, err := writer.ExecContext(ctx, `UPDATE track_source SET updated_at=updated_at+interval '1 second' WHERE media_variant_id=?`, variantID); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, errPublicationCleanupScopeChanged) {
+		t.Fatalf("admission accepted stale source links: %v", err)
+	}
+	var artifacts int
+	if err := f.db.NewRaw(`SELECT (SELECT count(*) FROM source_cleanup_item)
+		+ (SELECT count(*) FROM source_cleanup_owner)
+		+ (SELECT count(*) FROM operation WHERE kind='cleanup_publication_sources_v1')
+		+ (SELECT count(*) FROM river_job WHERE kind='cleanup_publication_sources_v1')`).Scan(ctx, &artifacts); err != nil || artifacts != 0 {
+		t.Fatalf("scope conflict left %d cleanup artifacts: %v", artifacts, err)
+	}
+}
 
 type publicationSourceCleanupTestInserter struct {
 	args river.JobArgs

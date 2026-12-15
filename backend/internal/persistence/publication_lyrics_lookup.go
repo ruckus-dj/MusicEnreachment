@@ -141,54 +141,47 @@ func (repository *SetupManagerRepository) StartPublicationLyricsLookup(
 	}
 	var result *PublicationLyricsLookup
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		row := &PublicationLyricsLookup{
-			ID: uuid.New(), LookupKey: start.LookupKey, ReleaseID: start.ReleaseID, PositionID: start.PositionID,
-			CurrentGeneration: start.CurrentGeneration, SourceAuthorityRevision: start.SourceAuthorityRevision,
-			AssociationID: start.AssociationID, CanonicalSourceSHA256: append([]byte{}, start.CanonicalSourceSHA256...),
-			Lookup: start.Lookup, SourceTags: clonePublicationStringSliceMap(start.SourceTags),
-			State: PublicationLyricsLookupQueued, OperationID: start.OperationID,
-		}
-		inserted, err := tx.NewInsert().Model(row).On("CONFLICT (lookup_key) DO NOTHING").Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("start publication lyrics lookup: insert intent: %w", err)
-		}
-		affected, err := inserted.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("start publication lyrics lookup: read insert result: %w", err)
-		}
-		if affected == 0 {
-			existing := new(PublicationLyricsLookup)
-			if err := tx.NewSelect().Model(existing).Where("lookup_key = ?", start.LookupKey).For("UPDATE").Scan(ctx); err != nil {
-				return fmt.Errorf("start publication lyrics lookup: read existing intent: %w", err)
-			}
-			if err := validatePublicationLyricsLookupRow(existing); err != nil {
+		for {
+			existing, err := readPublicationLyricsLookup(ctx, tx, start.LookupKey)
+			if err != nil {
 				return err
 			}
-			switch existing.State {
-			case PublicationLyricsLookupReady, PublicationLyricsLookupQueued, PublicationLyricsLookupRunning:
+			if existing == nil {
+				row := &PublicationLyricsLookup{
+					ID: uuid.New(), LookupKey: start.LookupKey, ReleaseID: start.ReleaseID, PositionID: start.PositionID,
+					CurrentGeneration: start.CurrentGeneration, SourceAuthorityRevision: start.SourceAuthorityRevision,
+					AssociationID: start.AssociationID, CanonicalSourceSHA256: append([]byte{}, start.CanonicalSourceSHA256...),
+					Lookup: start.Lookup, SourceTags: clonePublicationStringSliceMap(start.SourceTags),
+					State: PublicationLyricsLookupQueued, OperationID: start.OperationID,
+				}
+				inserted, err := tx.NewInsert().Model(row).On("CONFLICT (lookup_key) DO NOTHING").Exec(ctx)
+				if err := checkPublicationLyricsLookupWrite("insert intent", inserted, err); err != nil {
+					if errors.Is(err, errPublicationLyricsLookupChanged) {
+						continue
+					}
+					return err
+				}
+				result = row
+				break
+			}
+			if existing.State != PublicationLyricsLookupFailed {
 				result = existing
 				return nil
-			case PublicationLyricsLookupFailed:
-				updated, err := tx.NewRaw(`UPDATE publication_lyrics_lookup
-					SET state='queued', operation_id=?, source='', lyrics='', sha256='', warning_code='', safe_error='', updated_at=now()
-					WHERE id=? AND state='failed'`, start.OperationID, existing.ID).Exec(ctx)
-				if err != nil {
-					return fmt.Errorf("start publication lyrics lookup: reset failed intent: %w", err)
-				}
-				if changed, err := updated.RowsAffected(); err != nil || changed != 1 {
-					return fmt.Errorf("start publication lyrics lookup: reset failed intent: rows=%d err=%v", changed, err)
-				}
-				existing.OperationID = start.OperationID
-				existing.State = PublicationLyricsLookupQueued
-				result = existing
-			default:
-				return fmt.Errorf("start publication lyrics lookup: unsupported state %q", existing.State)
 			}
-		} else {
-			result = row
-		}
-		if result.OperationID != start.OperationID {
-			return fmt.Errorf("start publication lyrics lookup: reserved operation identity changed")
+			reset, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup
+				SET state='queued', operation_id=?, source='', lyrics='', sha256='', warning_code='', safe_error='', updated_at=now()
+				WHERE id=? AND operation_id=? AND state='failed'`, start.OperationID, existing.ID, existing.OperationID)
+			if err := checkPublicationLyricsLookupWrite("reset failed intent", reset, err); err != nil {
+				if errors.Is(err, errPublicationLyricsLookupChanged) {
+					continue
+				}
+				return err
+			}
+			result, err = readPublicationLyricsLookup(ctx, tx, start.LookupKey)
+			if err != nil {
+				return err
+			}
+			break
 		}
 		operation := &Operation{
 			ID: start.OperationID, Kind: publication.LyricsPreparationOperationKind,
@@ -214,54 +207,31 @@ func (repository *SetupManagerRepository) ClaimPublicationLyricsLookupDelivery(c
 	}
 	var result *PublicationLyricsLookup
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		var operationKind, operationState string
-		var operationAttempt int
-		var operationJob *int64
-		if err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id FROM operation WHERE id=? FOR UPDATE`, operationID).
-			Scan(ctx, &operationKind, &operationState, &operationAttempt, &operationJob); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim publication lyrics lookup: read operation: %w", err)
+		job, err := readPublicationLyricsExecution(ctx, tx, operationID, jobID, riverAttempt)
+		if err != nil {
+			return err
 		}
-		var riverKind, riverQueue, riverState string
-		var riverJobAttempt int
-		if err := tx.NewRaw(`SELECT kind,queue,state,attempt FROM river_job WHERE id=? AND args->>'operation_id'=?`, jobID, operationID.String()).
-			Scan(ctx, &riverKind, &riverQueue, &riverState, &riverJobAttempt); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim publication lyrics lookup: read River job: %w", err)
-		}
-		if operationKind != publication.LyricsPreparationOperationKind || operationState != "queued" && operationState != "running" ||
-			operationAttempt < 1 || operationJob == nil || *operationJob != jobID ||
-			riverKind != publication.LyricsPreparationOperationKind || riverQueue != publication.AssetsQueue ||
-			riverState != "running" || riverJobAttempt != riverAttempt {
-			return nil
-		}
-		lookup := new(PublicationLyricsLookup)
-		if err := tx.NewSelect().Model(lookup).Where("operation_id = ?", operationID).For("UPDATE").Scan(ctx); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim publication lyrics lookup: read intent: %w", err)
-		}
-		if lookup.State != PublicationLyricsLookupQueued && lookup.State != PublicationLyricsLookupRunning {
-			return nil
-		}
-		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running', stage='fetching_lyrics',
+		claimed, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='running', stage='fetching_lyrics',
 			started_at=COALESCE(started_at, now()), updated_at=now()
-			WHERE id=? AND state IN ('queued','running') AND river_job_id=?`), operationID, jobID).Exec(ctx); err != nil {
-			return fmt.Errorf("claim publication lyrics lookup: mark operation running: %w", err)
+			WHERE id=? AND kind=? AND attempt>0 AND state IN ('queued','running') AND river_job_id=?`),
+			operationID, publication.LyricsPreparationOperationKind, jobID)
+		if err := checkPublicationLyricsLookupWrite("claim operation", claimed, err); err != nil {
+			return err
 		}
-		if _, err := tx.NewRaw(`UPDATE publication_lyrics_lookup SET state='running', updated_at=now()
-			WHERE operation_id=? AND state IN ('queued','running')`, operationID).Exec(ctx); err != nil {
-			return fmt.Errorf("claim publication lyrics lookup: mark intent running: %w", err)
+		updated, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup SET state='running', updated_at=now()
+			WHERE operation_id=? AND state IN ('queued','running')`, operationID)
+		if err := checkPublicationLyricsLookupWrite("claim intent", updated, err); err != nil {
+			return err
 		}
-		lookup.State = PublicationLyricsLookupRunning
-		result = lookup
-		return nil
+		if err := job.writeMilestone(ctx, tx, operationID, jobID, "fetching_lyrics"); err != nil {
+			return err
+		}
+		result = new(PublicationLyricsLookup)
+		return tx.NewSelect().Model(result).Where("operation_id = ?", operationID).Scan(ctx)
 	})
+	if errors.Is(err, errPublicationLyricsLookupChanged) || errors.Is(err, errPublicationLyricsExecutionStampChanged) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -277,45 +247,30 @@ func (repository *SetupManagerRepository) CompletePublicationLyricsLookup(ctx co
 	if err := prepared.Validate(); err != nil {
 		return false, fmt.Errorf("complete publication lyrics lookup: %w", err)
 	}
-	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
+		job, err := readPublicationLyricsExecution(ctx, tx, operationID, jobID, riverAttempt)
 		if err != nil {
 			return err
 		}
-		if operation.Kind != publication.LyricsPreparationOperationKind || operation.RiverJobID == nil || *operation.RiverJobID != jobID ||
-			operation.State != "running" {
-			return nil
-		}
-		current, err := publicationLyricsRiverAttemptCurrent(ctx, tx, jobID, riverAttempt)
-		if err != nil {
+		settled, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='succeeded', stage='lyrics_ready',
+			finished_at=now(), updated_at=now() WHERE id=? AND kind=? AND state='running' AND river_job_id=?`),
+			operationID, publication.LyricsPreparationOperationKind, jobID)
+		if err := checkPublicationLyricsLookupWrite("complete operation", settled, err); err != nil {
 			return err
 		}
-		if !current {
-			return nil
-		}
-		updated, err := tx.NewRaw(`UPDATE publication_lyrics_lookup
+		updated, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup
 			SET state='ready', source=?, lyrics=?, sha256=?, warning_code='', safe_error='', updated_at=now()
 			WHERE operation_id=? AND state IN ('queued','running')`,
-			prepared.Source, prepared.Lyrics, prepared.SHA256, operationID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("complete publication lyrics lookup: save result: %w", err)
+			prepared.Source, prepared.Lyrics, prepared.SHA256, operationID)
+		if err := checkPublicationLyricsLookupWrite("save result", updated, err); err != nil {
+			return err
 		}
-		if affected, err := updated.RowsAffected(); err != nil || affected != 1 {
-			return fmt.Errorf("complete publication lyrics lookup: save result: rows=%d err=%v", affected, err)
-		}
-		settled, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='succeeded', stage='lyrics_ready',
-			finished_at=now(), updated_at=now() WHERE id=? AND state='running' AND river_job_id=?`), operationID, jobID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("complete publication lyrics lookup: settle operation: %w", err)
-		}
-		if affected, err := settled.RowsAffected(); err != nil || affected != 1 {
-			return fmt.Errorf("complete publication lyrics lookup: settle operation: rows=%d err=%v", affected, err)
-		}
-		changed = true
-		return nil
+		return job.writeMilestone(ctx, tx, operationID, jobID, "lyrics_ready")
 	})
-	return changed, err
+	if errors.Is(err, errPublicationLyricsLookupChanged) || errors.Is(err, errPublicationLyricsExecutionStampChanged) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // FailPublicationLyricsLookup records a terminal preparation failure so the
@@ -325,63 +280,137 @@ func (repository *SetupManagerRepository) FailPublicationLyricsLookup(ctx contex
 	if repository == nil || repository.db == nil || operationID == uuid.Nil || jobID <= 0 || riverAttempt <= 0 || safe == "" {
 		return false, errors.New("fail publication lyrics lookup: invalid identity or empty error")
 	}
-	var changed, diagnosticWritten bool
+	var diagnosticWritten bool
+	hasFacts := facts != (deliverydiagnostic.Facts{})
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
+		job, err := readPublicationLyricsExecution(ctx, tx, operationID, jobID, riverAttempt)
 		if err != nil {
 			return err
 		}
-		if operation.Kind != publication.LyricsPreparationOperationKind || operation.RiverJobID == nil || *operation.RiverJobID != jobID ||
-			operation.State != "running" && operation.State != "queued" {
-			return nil
-		}
-		current, err := publicationLyricsRiverAttemptCurrent(ctx, tx, jobID, riverAttempt)
-		if err != nil {
-			return err
-		}
-		if !current {
-			return nil
-		}
-		if _, err := tx.NewRaw(`UPDATE publication_lyrics_lookup
-			SET state='failed', source='', lyrics='', sha256='', warning_code=?, safe_error=?, updated_at=now()
-			WHERE operation_id=? AND state IN ('queued','running')`, safe, safe, operationID).Exec(ctx); err != nil {
-			return fmt.Errorf("fail publication lyrics lookup: save failure: %w", err)
-		}
-		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='failed', stage='lyrics_preparation_failed',
+		settled, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='failed', stage='lyrics_preparation_failed',
 			safe_error=?, finished_at=now(), updated_at=now()
-			WHERE id=? AND state IN ('queued','running') AND river_job_id=?`), safe, operationID, jobID).Exec(ctx); err != nil {
-			return fmt.Errorf("fail publication lyrics lookup: settle operation: %w", err)
+			WHERE id=? AND kind=? AND state IN ('queued','running') AND river_job_id=?`),
+			safe, operationID, publication.LyricsPreparationOperationKind, jobID)
+		if err := checkPublicationLyricsLookupWrite("fail operation", settled, err); err != nil {
+			return err
 		}
-		if facts != (deliverydiagnostic.Facts{}) {
-			diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, OperationDiagnosticOwner{
-				OperationID: operation.ID, OperationAttempt: operation.Attempt,
-			}, jobID, facts)
+		if err := failPublicationLyricsLookupIntent(ctx, tx, operationID, safe); err != nil {
+			return err
+		}
+		if hasFacts {
+			var owner OperationDiagnosticOwner
+			owner.OperationID = operationID
+			if err := tx.NewRaw(`SELECT attempt FROM operation WHERE id=?`, operationID).Scan(ctx, &owner.OperationAttempt); err != nil {
+				return fmt.Errorf("fail publication lyrics lookup: read diagnostic owner: %w", err)
+			}
+			diagnosticWritten, err = writeTerminalOperationDiagnosticTx(ctx, tx.Tx, owner, jobID, facts)
 			if err != nil {
 				return fmt.Errorf("fail publication lyrics lookup: save diagnostic: %w", err)
 			}
 		}
-		changed = true
+		// The diagnostic revision is itself a guarded write on River's exact execution.
+		if !diagnosticWritten {
+			return job.writeMilestone(ctx, tx, operationID, jobID, "lyrics_preparation_failed")
+		}
 		return nil
 	})
+	if errors.Is(err, errPublicationLyricsLookupChanged) {
+		return false, nil
+	}
+	if errors.Is(err, errPublicationLyricsExecutionStampChanged) {
+		if hasFacts {
+			return false, fmt.Errorf("fail publication lyrics lookup: diagnostic execution changed: %w", sql.ErrNoRows)
+		}
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
 	if diagnosticWritten {
 		deliverydiagnostic.ReportCommittedFailure(ctx, facts)
 	}
-	return changed, nil
+	return true, nil
 }
 
-func publicationLyricsRiverAttemptCurrent(ctx context.Context, tx bun.Tx, jobID int64, riverAttempt int) (bool, error) {
-	var state string
-	var attempt int
-	if err := tx.NewRaw(`SELECT state,attempt FROM river_job WHERE id=? FOR UPDATE`, jobID).Scan(ctx, &state, &attempt); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read publication lyrics River attempt: %w", err)
+var (
+	errPublicationLyricsLookupChanged         = errors.New("publication lyrics lookup authority changed")
+	errPublicationLyricsExecutionStampChanged = errors.New("publication lyrics lookup execution stamp changed")
+)
+
+func checkPublicationLyricsLookupWrite(action string, result sql.Result, err error) error {
+	if err != nil {
+		return fmt.Errorf("publication lyrics lookup: %s: %w", action, err)
 	}
-	return state == "running" && attempt == riverAttempt, nil
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("publication lyrics lookup: count %s: %w", action, err)
+	}
+	switch rows {
+	case 0:
+		return errPublicationLyricsLookupChanged
+	case 1:
+		return nil
+	default:
+		return fmt.Errorf("publication lyrics lookup: %s affected %d rows", action, rows)
+	}
+}
+
+func failPublicationLyricsLookupIntent(ctx context.Context, tx bun.Tx, operationID uuid.UUID, safe string) error {
+	updated, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup
+		SET state='failed', source='', lyrics='', sha256='', warning_code=?, safe_error=?, updated_at=now()
+		WHERE operation_id=? AND state IN ('queued','running')`, safe, safe, operationID)
+	return checkPublicationLyricsLookupWrite("save failure", updated, err)
+}
+
+type publicationLyricsJob struct {
+	state       string
+	attempt     int
+	attemptedAt *time.Time
+}
+
+func readPublicationLyricsJob(ctx context.Context, tx bun.Tx, operationID uuid.UUID, jobID *int64) (publicationLyricsJob, error) {
+	var job publicationLyricsJob
+	if jobID == nil {
+		return job, nil
+	}
+	err := tx.NewRaw(`SELECT state,attempt,attempted_at FROM river_job WHERE id=? AND kind=? AND queue=? AND args->>'operation_id'=?`,
+		*jobID, publication.LyricsPreparationOperationKind, publication.AssetsQueue, operationID.String()).
+		Scan(ctx, &job.state, &job.attempt, &job.attemptedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return job, nil
+	}
+	if err != nil {
+		return job, fmt.Errorf("read publication lyrics River job: %w", err)
+	}
+	return job, nil
+}
+
+func readPublicationLyricsExecution(ctx context.Context, tx bun.Tx, operationID uuid.UUID, jobID int64, attempt int) (publicationLyricsJob, error) {
+	job, err := readPublicationLyricsJob(ctx, tx, operationID, &jobID)
+	if err != nil {
+		return job, err
+	}
+	if job.state != "running" || job.attempt != attempt {
+		return job, errPublicationLyricsLookupChanged
+	}
+	if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok &&
+		(!stamp.Valid() || stamp.JobID != jobID || stamp.Attempt != attempt || job.attemptedAt == nil || !stamp.AttemptedAt.Equal(*job.attemptedAt)) {
+		return job, errPublicationLyricsExecutionStampChanged
+	}
+	return job, nil
+}
+
+// Record the actual lookup milestone on the River execution. Cross-table
+// predicates alone cannot fence a River state or execution change while a
+// domain write waits. A miss here rolls back the operation and lookup writes.
+func (job publicationLyricsJob) writeMilestone(ctx context.Context, tx bun.Tx, operationID uuid.UUID, jobID int64, milestone string) error {
+	updated, err := tx.ExecContext(ctx, `UPDATE river_job SET metadata=jsonb_set(metadata,'{melotrove_lyrics_lookup}',receipt.value)
+		FROM (SELECT jsonb_build_object('milestone',?::text,'attempt',?::int,'attempted_at',?::timestamptz) AS value) receipt
+		WHERE id=? AND kind=? AND queue=? AND args->>'operation_id'=? AND state=? AND attempt=?
+		AND attempted_at IS NOT DISTINCT FROM ? AND metadata->'melotrove_lyrics_lookup' IS DISTINCT FROM receipt.value`,
+		milestone, job.attempt, job.attemptedAt, jobID, publication.LyricsPreparationOperationKind, publication.AssetsQueue,
+		operationID.String(), job.state, job.attempt, job.attemptedAt)
+	return checkPublicationLyricsLookupWrite("record River milestone", updated, err)
 }
 
 func validatePublicationLyricsLookupRow(row *PublicationLyricsLookup) error {

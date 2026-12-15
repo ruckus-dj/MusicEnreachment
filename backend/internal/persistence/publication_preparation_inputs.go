@@ -30,7 +30,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 	// Input loading is an observation, not permission to install. Use a single
 	// coherent snapshot for the frozen inputs and their supporting authorities.
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		if err := checkProviderTagDeliveryAuthority(ctx, tx, guard, true, false); err != nil {
+		if err := checkProviderTagDeliveryAuthority(ctx, tx, guard, true); err != nil {
 			return err
 		}
 		snapshot, err := readLivePublicationDelivery(ctx, tx, guard, "read publication preparation inputs", true)

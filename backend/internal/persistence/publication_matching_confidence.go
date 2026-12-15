@@ -90,7 +90,7 @@ func publicationMatchingProvider(ctx context.Context, tx bun.Tx, releaseID, posi
 	if err == nil {
 		var provider *PublicationProviderTagContext
 		var pending bool
-		err := readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, false, &provider, &pending)
+		err := readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, &provider, &pending)
 		if err != nil && !errors.Is(err, ErrPublicationAdmissionConflict) {
 			return nil, fmt.Errorf("read provider facts for publication matching: %w", err)
 		}

@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -39,9 +40,9 @@ type PublicationSourceCleanupNoMutationProof struct {
 }
 
 // RemovePublicationSourceCleanupItem performs the durable mutation-start
-// fence, invokes remove synchronously while the second validation transaction
-// is held, and records completion only after successful removal. The callback
-// must never be deferred to a background mutation.
+// fence and invokes remove synchronously after acquiring the exact completion
+// transition. Completion is committed only after successful removal. The
+// callback must never be deferred to a background mutation.
 func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 	ctx context.Context,
 	guard PublicationSourceCleanupDeliveryGuard,
@@ -55,12 +56,19 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 	var start time.Time
 	var existingDone bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		witness, err := readPublicationSourceCleanupDeliveryWitness(ctx, tx, guard.OperationID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("remove publication source cleanup item: read delivery witness: %w", err)
+		}
 		valid, err := validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx, tx, guard, publicationSourceCleanupRemovalPhase)
 		if err != nil || !valid {
 			return err
 		}
 		var item SourceCleanupItem
-		if err := tx.NewSelect().Model(&item).Where("id=? AND operation_id=?", itemID, guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+		if err := tx.NewSelect().Model(&item).Where("id=? AND operation_id=?", itemID, guard.OperationID).Scan(ctx); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
@@ -74,6 +82,13 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 				return nil
 			}
 			if item.MutationCompletedAt != nil {
+				current, err := readPublicationSourceCleanupDeliveryWitness(ctx, tx, guard.OperationID)
+				if errors.Is(err, sql.ErrNoRows) || err == nil && current != witness {
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("remove publication source cleanup item: recheck completed delivery: %w", err)
+				}
 				var frozen publicationSourceCleanupSnapshot
 				if err := decodeStrictJSON(item.SourceSnapshot, &frozen); err != nil {
 					return fmt.Errorf("remove publication source cleanup item: decode completed source: %w", err)
@@ -89,9 +104,10 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 		if item.MutationStartedAt != nil || item.MutationCompletedAt != nil {
 			return nil
 		}
-		if err := tx.NewRaw(`UPDATE source_cleanup_item SET mutation_claim_uuid=?,mutation_started_at=clock_timestamp()
-			WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid IS NULL AND mutation_started_at IS NULL AND mutation_completed_at IS NULL
-			RETURNING mutation_started_at`, guard.ClaimUUID, itemID, guard.OperationID).Scan(ctx, &start); err != nil {
+		if err := tx.NewRaw(`UPDATE source_cleanup_item i SET mutation_claim_uuid=?,mutation_started_at=clock_timestamp()
+			WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid IS NULL AND mutation_started_at IS NULL AND mutation_completed_at IS NULL`+
+			publicationSourceCleanupItemWriteWitnessSQL+` RETURNING mutation_started_at`,
+			guard.ClaimUUID, itemID, guard.OperationID, witness, witness).Scan(ctx, &start); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
@@ -116,15 +132,22 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 
 	var completed, invoked bool
 	var native PublicationSourceCleanupNativeOutcome
-	// Delivery cancellation must not roll back the transaction (and drop its
-	// locks) while the synchronous native callback is still executing.
+	// Delivery cancellation must not roll back the completion transition while
+	// the synchronous native callback is still executing.
 	err = repository.db.RunInTx(context.WithoutCancel(ctx), nil, func(_ context.Context, tx bun.Tx) error {
+		witness, err := readPublicationSourceCleanupDeliveryWitness(ctx, tx, guard.OperationID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("remove publication source cleanup item: reread delivery witness: %w", err)
+		}
 		valid, err := validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx, tx, guard, publicationSourceCleanupRemovalPhase)
 		if err != nil || !valid {
 			return err
 		}
 		var item SourceCleanupItem
-		if err := tx.NewSelect().Model(&item).Where("id=? AND operation_id=?", itemID, guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+		if err := tx.NewSelect().Model(&item).Where("id=? AND operation_id=?", itemID, guard.OperationID).Scan(ctx); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
@@ -141,6 +164,26 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 		mtime = fileversion.NormalizeMTime(mtime)
 		if err != nil || mtime.IsZero() || frozen.Version != 1 || frozen.ConfiguredPath == "" || frozen.RelativePath == "" || frozen.SizeBytes < 0 {
 			return nil
+		}
+		// Prepare the real completion write before unlink. If authorization is
+		// stale or native removal fails, it rolls back to the durable start.
+		result, err := tx.NewRaw(`UPDATE source_cleanup_item i SET mutation_completed_at=clock_timestamp()
+			WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid=? AND mutation_started_at=? AND mutation_completed_at IS NULL`+
+			publicationSourceCleanupItemWriteWitnessSQL, itemID, guard.OperationID, guard.ClaimUUID, start, witness, witness).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("remove publication source cleanup item: prepare mutation completion: %w", err)
+		}
+		if err := expectPublicationSourceCleanupWrite(result, 1); err != nil {
+			return err
+		}
+		// Recheck source and delivery facts after any wait on the completion
+		// write. The uncommitted completion is valid within the removal phase.
+		valid, err = validatePublicationSourceCleanupExecutionInputsPhaseTx(ctx, tx, guard, publicationSourceCleanupRemovalPhase)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return errStalePublicationSourceCleanupWrite
 		}
 		request := PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: frozen.ConfiguredPath, RelativePath: frozen.RelativePath, SizeBytes: frozen.SizeBytes, MTime: mtime}
 		if err := ctx.Err(); err != nil {
@@ -159,17 +202,12 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 		if err := recordSourceCleanupCompletion(completionCtx, tx, frozen, "native_removed"); err != nil {
 			return err
 		}
-		result, err := tx.NewRaw(`UPDATE source_cleanup_item SET mutation_completed_at=clock_timestamp()
-			WHERE id=? AND operation_id=? AND state='claimed' AND mutation_claim_uuid=? AND mutation_started_at=? AND mutation_completed_at IS NULL`, itemID, guard.OperationID, guard.ClaimUUID, start).Exec(completionCtx)
-		if err != nil {
-			return fmt.Errorf("remove publication source cleanup item: record mutation completion: %w", err)
-		}
-		if err := requireRowsAffected(result, 1, "complete publication source cleanup item"); err != nil {
-			return err
-		}
 		completed = true
 		return nil
 	})
+	if !invoked && errors.Is(err, errStalePublicationSourceCleanupWrite) {
+		err = nil
+	}
 	if !invoked || native == PublicationSourceCleanupNativeMissingLeaf || native == PublicationSourceCleanupNativeNotRemoved {
 		// Transfer the process-local proof to the owner-return transaction.
 		// Neither a start surviving process loss nor a transaction error after
@@ -181,3 +219,7 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 	}
 	return PublicationSourceCleanupRemovalCompleted, nil, nil
 }
+
+const publicationSourceCleanupItemWriteWitnessSQL = `
+	AND to_jsonb(i) IN (SELECT value FROM jsonb_array_elements(?::jsonb->'items'))
+	AND EXISTS (SELECT 1 FROM operation o WHERE o.id=i.operation_id AND (` + publicationSourceCleanupDeliveryWitnessSQL + `)=?::jsonb)`

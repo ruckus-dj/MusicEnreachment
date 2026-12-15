@@ -13,13 +13,13 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func checkPublicationProviderTagAuthority(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, input PublicationInputs, lock bool) error {
+func checkPublicationProviderTagAuthority(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, input PublicationInputs) error {
 	if !validProviderTagRewrite(input) {
 		return fmt.Errorf("validate provider-tag authority: invalid frozen contract: %w", ErrPublicationAdmissionConflict)
 	}
 	provider := input.ProviderTags
 	var snapshot *PublicationProviderTagContext
-	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, positionID, provider.Endpoint, provider.ConfigurationIdentity, lock, &snapshot); err != nil {
+	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, positionID, provider.Endpoint, provider.ConfigurationIdentity, &snapshot); err != nil {
 		return fmt.Errorf("validate provider-tag authority: read accepted context: %w", err)
 	}
 	protection, err := BuildPublicationProviderTagProtection(snapshot)
@@ -90,10 +90,10 @@ func sameProviderNotices(left, right []string) bool {
 }
 
 func readProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard) error {
-	return checkProviderTagDeliveryAuthority(ctx, tx, guard, false, false)
+	return checkProviderTagDeliveryAuthority(ctx, tx, guard, false)
 }
 
-func checkProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, allowRetainedCandidateLoad, lock bool) error {
+func checkProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, allowRetainedCandidateLoad bool) error {
 	var selector struct {
 		Effective          string     `bun:"effective"`
 		MarkedAdmission    *string    `bun:"marked_admission"`
@@ -158,5 +158,5 @@ func checkProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard Pub
 		// proves settlement of the exact native rename already performed.
 		return nil
 	}
-	return checkPublicationProviderTagAuthority(ctx, tx, selector.ReleaseID, guard.ExpectedPositionID, input, lock)
+	return checkPublicationProviderTagAuthority(ctx, tx, selector.ReleaseID, guard.ExpectedPositionID, input)
 }

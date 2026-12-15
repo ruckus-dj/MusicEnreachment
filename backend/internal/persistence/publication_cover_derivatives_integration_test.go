@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -75,18 +75,17 @@ func TestPublicationCoverDerivativeRoundTripAndVersionBindingPostgreSQL(t *testi
 
 func TestPublicationCoverDerivativeEvidenceIndependencePostgreSQL(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.OpenMigrated(t)
+	db := testpostgres.CheckOptimisticSQL(t, testpostgres.OpenMigrated(t))
 	ctx := t.Context()
 	selected := sha256.Sum256([]byte("selected cover"))
 	other := sha256.Sum256([]byte("other cover"))
-	guard, err := db.BeginTx(ctx, nil)
+	guard, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = guard.Rollback() }()
-	if _, err := guard.NewRaw(`SELECT pg_advisory_xact_lock_shared(hashtextextended(?, 0))`,
-		publicationCoverDerivativeWriteKey(selected[:], PublicationCoverTransformVersion)).Exec(ctx); err != nil {
-		t.Fatal(err)
+	if before, err := ReadPublicationCoverDerivative(ctx, guard, selected[:], false); err != nil || before.State != "" {
+		t.Fatalf("initial derivative = %v, %v", before.State, err)
 	}
 	withShortLockTimeout := func(write func(bun.Tx) error) error {
 		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -109,8 +108,8 @@ func TestPublicationCoverDerivativeEvidenceIndependencePostgreSQL(t *testing.T) 
 	err = withShortLockTimeout(func(tx bun.Tx) error {
 		return SavePublicationCoverDerivativeReady(ctx, tx, selected[:], []byte("current transform"))
 	})
-	if err == nil || !strings.Contains(err.Error(), "55P03") {
-		t.Fatalf("same derivative did not wait for the guarded absence: %v", err)
+	if err != nil {
+		t.Fatalf("reader blocked the first committed derivative: %v", err)
 	}
 	pending, err := ReadPublicationCoverDerivative(ctx, guard, selected[:], false)
 	if err != nil || pending.State != "" {
@@ -119,8 +118,8 @@ func TestPublicationCoverDerivativeEvidenceIndependencePostgreSQL(t *testing.T) 
 	if err := guard.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := SavePublicationCoverDerivativeReady(ctx, db, selected[:], []byte("current transform")); err != nil {
-		t.Fatalf("same derivative could not commit after release: %v", err)
+	if after, err := ReadPublicationCoverDerivative(ctx, db, selected[:], false); err != nil || after.State != PublicationCoverDerivativeReady {
+		t.Fatalf("fresh derivative = %v, %v", after.State, err)
 	}
 }
 

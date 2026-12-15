@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -56,67 +57,69 @@ func insertAutomaticAlbumPosition(ctx context.Context, tx bun.Tx, row *automatic
 	return nil
 }
 
-// lockAutomaticAlbumPosition pins the exact grant with a shared lock, then
-// locks just the selected position. Dispatch and delivery rotation take the
-// exclusive parent lock; sibling admissions do not lock one another here.
-func lockAutomaticAlbumPosition(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, jobID int64) (*automaticAlbumPrerequisiteRow, error) {
+// The position ledger is the write target. The assignment and job predicate
+// are fixed by the caller (completion or recovery), never by job arguments.
+func changeAutomaticAlbumPosition(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, jobID int64,
+	assignment string, value any, jobProof string, jobArgs []any) (*automaticAlbumPrerequisiteRow, error) {
 	var row automaticAlbumPrerequisiteRow
-	err := tx.NewRaw(`SELECT apply_operation_id,album_delivery,output_epoch,release_id
-		FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?
-		AND scope @> jsonb_build_array(jsonb_build_object('position_id',?::text)) FOR SHARE`,
-		args.ApplyOperationID, args.Delivery, args.PositionID).Scan(ctx, &row)
+	queryArgs := append([]any{value, args.ApplyOperationID, args.Delivery, args.PositionID, jobID}, jobArgs...)
+	err := tx.NewRaw(`UPDATE publication_automatic_album_position AS p SET `+assignment+
+		automaticAlbumPositionGrantProof+jobProof+`
+		RETURNING album.apply_operation_id,album.album_delivery,album.output_epoch,album.release_id`,
+		queryArgs...).Scan(ctx, &row)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, ErrPublicationAlbumDeliveryStale
 	}
 	if err != nil {
-		return nil, fmt.Errorf("guard automatic album position grant: %w", err)
-	}
-	var registeredJobID int64
-	err = tx.NewRaw(`SELECT position_job_id FROM publication_automatic_album_position
-		WHERE apply_operation_id=? AND position_id=? AND album_delivery=? AND position_job_id=? AND NOT done FOR UPDATE`,
-		args.ApplyOperationID, args.PositionID, args.Delivery, jobID).Scan(ctx, &registeredJobID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("lock automatic album position: %w", err)
+		return nil, fmt.Errorf("consume ready automatic album position: %w",
+			deliverydiagnostic.WithDatabaseAction(err, deliverydiagnostic.UpdateAutomaticAlbumPosition))
 	}
 	return &row, nil
 }
 
-func completeAutomaticAlbumPosition(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, jobID int64, failed bool) error {
-	result, err := tx.NewRaw(`UPDATE publication_automatic_album_position SET done=true,failed=?
-		WHERE apply_operation_id=? AND position_id=? AND album_delivery=? AND position_job_id=? AND NOT done`,
-		failed, args.ApplyOperationID, args.PositionID, args.Delivery, jobID).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("complete automatic album position: %w", err)
+// An UPDATE that waited rechecks its target, but not a fresh snapshot of its
+// joined rows. Check the grant and job again before committing any side effects.
+func recheckAutomaticAlbumPositionAuthority(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, jobProof string, jobArgs []any) error {
+	args := append([]any{row.ApplyOperationID, row.Delivery, row.ReleaseID, row.OutputEpoch, positionID}, jobArgs...)
+	var current bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM publication_automatic_album
+		WHERE apply_operation_id=? AND album_delivery=? AND release_id=? AND output_epoch=?
+		AND scope @> jsonb_build_array(jsonb_build_object('position_id',?::text)) AND `+jobProof+`)`, args...).Scan(ctx, &current); err != nil {
+		return fmt.Errorf("recheck automatic album position authority: %w", err)
 	}
-	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
-		return fmt.Errorf("complete automatic album position: %w", errors.Join(ErrPublicationAdmissionConflict, err))
+	if !current {
+		return ErrPublicationAlbumDeliveryStale
 	}
 	return nil
 }
 
-// Settlement runs only after a child transaction commits, avoiding an upgrade
-// from its shared grant lock. The last visible completion can close the grant;
+// Settlement runs only after a child transaction commits. The last visible completion can close the grant;
 // reconnect recovery repeats this check if the worker exits between commits.
 func (repository *SetupManagerRepository) finishCurrentAutomaticAlbumPositions(ctx context.Context, applyID, delivery uuid.UUID) error {
-	var allDone bool
-	if err := repository.db.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM publication_automatic_album album WHERE apply_operation_id=? AND album_delivery=?
-		AND NOT EXISTS (
-			SELECT 1 FROM jsonb_array_elements(album.scope) AS scope(slot)
-			WHERE NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
-				WHERE p.apply_operation_id=album.apply_operation_id AND p.position_id::text=slot->>'position_id' AND p.done)
-		)
-	)`, applyID, delivery).Scan(ctx, &allDone); err != nil || !allDone {
-		return err
-	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		row, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, applyID, delivery)
-		if err != nil || row == nil {
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		row := automaticAlbumPrerequisiteRow{ApplyOperationID: applyID, Delivery: delivery}
+		var failed bool
+		err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM publication_automatic_album_position p
+			WHERE p.apply_operation_id=album.apply_operation_id AND p.done AND p.failed
+			AND album.scope @> jsonb_build_array(jsonb_build_object('position_id',p.position_id::text)))
+			FROM publication_automatic_album album WHERE apply_operation_id=? AND album_delivery=?
+			AND `+automaticAlbumAllPositionsDone, applyID, delivery).Scan(ctx, &failed)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		return finishAutomaticAlbumPositionsTx(ctx, tx, row, scope)
+		return closeAutomaticAlbumPositionsChecked(ctx, tx, &row, failed, automaticAlbumAllPositionsDone, nil)
 	})
+	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
+		return nil
+	}
+	return err
 }
+
+const automaticAlbumAllPositionsDone = `jsonb_array_length(album.scope)>0 AND NOT EXISTS (
+	SELECT 1 FROM jsonb_array_elements(album.scope) AS scope(slot)
+	WHERE NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+		WHERE p.apply_operation_id=album.apply_operation_id AND p.position_id::text=slot->>'position_id' AND p.done))`

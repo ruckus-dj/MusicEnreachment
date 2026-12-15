@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"strings"
 	"testing"
 	"time"
 
@@ -23,7 +22,7 @@ func TestPublicationR31PostgreSQLBaseline(t *testing.T) {
 	f := newPublicationWorkloadFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	repo := NewSetupManagerRepository(f.db)
+	repo := NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, f.db))
 	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, f.guard.OperationID)
 
 	cover := f.album(f.positions[:2]...)
@@ -69,7 +68,7 @@ func TestPublicationR31PostgreSQLBaseline(t *testing.T) {
 		positions, positionRows+plannerRows+trackRows+coverRows, positionRows, plannerRows, trackRows, coverRows, workload.Active, workload.Ready, workload.WaitingDependency)
 
 	f.baselineTrackPositionIndependence(ctx, repo, replacement)
-	f.baselinePlannerNowait(ctx, repo, planner, plannerJob)
+	f.baselinePlannerGrantDrift(ctx, repo, planner, plannerJob)
 	f.baselinePositionVersionConflict(ctx, repo, AutomaticAlbumPositionArgs{
 		ApplyOperationID: children.parent, Delivery: children.delivery, PositionID: f.positions[2],
 	}, childJobs[0])
@@ -81,12 +80,13 @@ func TestPublicationR31PostgreSQLBaselinePlannerWakes(t *testing.T) {
 	f := newPublicationWorkloadFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	repo := NewSetupManagerRepository(f.db)
+	db := testpostgres.CheckOptimisticSQL(t, f.db)
+	repo := NewSetupManagerRepository(db)
 	client, err := river.NewClient(riverdatabasesql.New(f.db.DB), &river.Config{})
 	if err != nil {
 		t.Fatal("create River inserter")
 	}
-	library := NewLibraryRepository(f.db).WithAutomaticFirstCoverWakes(client)
+	library := NewLibraryRepository(db).WithAutomaticFirstCoverWakes(client)
 	album := f.album(f.positions...)
 	edition, providerRelease := uuid.New(), uuid.New()
 	f.exec(testpostgres.ResolvedBindingSQL("release", `WITH provider_row AS (
@@ -128,7 +128,7 @@ func TestPublicationR31PostgreSQLBaselinePlannerWakes(t *testing.T) {
 		// the real River client in the same transaction. No provider is called.
 		data := []byte{revision}
 		if err := library.SaveCoverArtArchiveFront(ctx, edition.String(), "", data, "image/png"); err != nil {
-			t.Fatalf("commit fixture front: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
+			t.Fatalf("commit fixture front: %v", err)
 		}
 		front, err := library.ReadCoverArtArchiveFront(ctx, edition.String())
 		if err != nil || !front.Found || !bytes.Equal(front.Data, data) {
@@ -276,39 +276,49 @@ func (f publicationWorkloadFixture) baselineTrackPositionIndependence(ctx contex
 		time.Since(start).Microseconds())
 }
 
-func (f publicationWorkloadFixture) baselinePlannerNowait(ctx context.Context, repo *SetupManagerRepository, args PublicationAutoAlbumArgs, id int64) {
+func (f publicationWorkloadFixture) baselinePlannerGrantDrift(ctx context.Context, repo *SetupManagerRepository, args PublicationAutoAlbumArgs, id int64) {
 	f.t.Helper()
 	execution := f.baselineAlbumExecution(ctx, id)
 	deliveryCtx, _ := automaticAlbumDiagnosticContext(ctx, execution)
 	facts := deliverydiagnostic.Facts{Reason: "database_unavailable", Impact: deliverydiagnostic.ImpactFailed, SQLState: "08006"}
-	holder, _ := beginPublicationNamespaceBlocker(f.t, ctx, f.db)
+	holder, pid := beginPublicationNamespaceBlocker(f.t, ctx, f.db)
 	defer func() { _ = holder.Rollback() }()
-	if _, err := holder.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, id); err != nil {
-		f.t.Fatalf("hold planner job: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
+	if _, err := holder.ExecContext(ctx, `UPDATE river_job SET metadata=metadata || '{"baseline":true}'::jsonb WHERE id=?`, id); err != nil {
+		f.t.Fatalf("stage concurrent River metadata edit: %v", err)
 	}
-	err := repo.SettleAutomaticAlbumPlanner(deliveryCtx, args.ApplyOperationID, args.Delivery, true, &facts)
-	state := deliverydiagnostic.SQLStateOf(err)
-	if state != "55P03" || !strings.HasPrefix(err.Error(), "lock automatic album planner job:") ||
-		deliverydiagnostic.RiverFailureWasPersisted(deliveryCtx) {
-		f.t.Fatalf("planner NOWAIT did not return contention and roll back: sqlstate=%s", state)
+	done := make(chan error, 1)
+	go func() {
+		done <- repo.SettleAutomaticAlbumPlanner(deliveryCtx, args.ApplyOperationID, args.Delivery, true, &facts)
+	}()
+	waitForPublicationNamespaceBlocker(f.t, ctx, f.db, pid, done)
+	// The attempted River write has the old snapshot. Change the grant and
+	// commit before it resumes; no prerequisite read may pin the parent.
+	editCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if _, err := holder.ExecContext(editCtx, `UPDATE publication_automatic_album SET scope=jsonb_set(scope,'{0,r31_drift}','true')
+		WHERE apply_operation_id=? AND album_delivery=?`, args.ApplyOperationID, args.Delivery); err != nil {
+		f.t.Fatalf("edit planner grant while diagnostic write is paused: %v", err)
+	}
+	if err := holder.Commit(); err != nil {
+		f.t.Fatalf("commit concurrent grant edit: %v", err)
+	}
+	if err := <-done; err != nil || deliverydiagnostic.RiverFailureWasPersisted(deliveryCtx) {
+		f.t.Fatalf("planner with stale grant did not roll back: %v", err)
 	}
 	var unchanged bool
 	if err := f.db.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM publication_automatic_album a JOIN scan_pipeline_album s USING (apply_operation_id)
-		WHERE a.apply_operation_id=? AND a.album_delivery=? AND s.completed_at IS NULL
+		WHERE a.apply_operation_id=? AND a.album_delivery=? AND a.scope->0->>'r31_drift'='true' AND s.completed_at IS NULL
 		) AND NOT EXISTS (SELECT 1 FROM automatic_publication_outcome WHERE apply_operation_id=?)
-		AND NOT EXISTS (SELECT 1 FROM river_job WHERE id=? AND metadata ? 'output')`,
+		AND EXISTS (SELECT 1 FROM river_job WHERE id=? AND metadata @> '{"baseline":true}' AND NOT metadata ? 'output')`,
 		args.ApplyOperationID, args.Delivery, args.ApplyOperationID, id).Scan(ctx, &unchanged); err != nil || !unchanged {
-		f.t.Fatalf("planner NOWAIT changed durable state: unchanged=%t sqlstate=%s", unchanged, deliverydiagnostic.SQLStateOf(err))
-	}
-	if err := holder.Rollback(); err != nil {
-		f.t.Fatalf("release planner job: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
+		f.t.Fatalf("planner with stale grant changed durable state: unchanged=%t sqlstate=%s", unchanged, deliverydiagnostic.SQLStateOf(err))
 	}
 	if err := repo.SettleAutomaticAlbumPlanner(deliveryCtx, args.ApplyOperationID, args.Delivery, true, &facts); err != nil ||
 		!deliverydiagnostic.RiverFailureWasPersisted(deliveryCtx) {
-		f.t.Fatalf("planner settlement could not commit after release: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
+		f.t.Fatalf("fresh planner settlement could not commit: sqlstate=%s", deliverydiagnostic.SQLStateOf(err))
 	}
-	f.t.Logf("r31 nowait kind=publication_auto_album_v1 statement=settle_lock_planner_job relation=river_job sqlstate=%s count=1 action=rollback_then_explicit_retry_commits river_worker_action=unmeasured", state)
+	f.t.Log("r31 grant drift kind=publication_auto_album_v1 action=rollback_then_fresh_settlement_commits")
 }
 
 func (f publicationWorkloadFixture) baselinePositionVersionConflict(ctx context.Context, repo *SetupManagerRepository, args AutomaticAlbumPositionArgs, id int64) {
@@ -337,7 +347,7 @@ func (f publicationWorkloadFixture) baselinePositionVersionConflict(ctx context.
 	operationID := uuid.New()
 	err = completeAutomaticAlbumReadyPositionTx(ctx, snapshot, args, execution, "", &operationID)
 	state := deliverydiagnostic.SQLStateOf(err)
-	if state != "40001" || !strings.HasPrefix(err.Error(), "consume ready automatic album position:") {
+	if state != "40001" || deliverydiagnostic.DatabaseActionOf(err) != deliverydiagnostic.UpdateAutomaticAlbumPosition {
 		f.t.Fatalf("expected a stale MVCC version conflict on consumption: sqlstate=%s", state)
 	}
 	if err := snapshot.Rollback(); err != nil {

@@ -542,20 +542,28 @@ func materializeMatchingLocalRelease(ctx context.Context, tx bun.Tx, preview Mat
 			}
 		}
 	}
-	if len(unplacedRecordings) > 0 {
-		// A later assignment may place a recording that reused an existing
-		// track on its first assignment. Check after all positions are written.
-		var orphan bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM local_recording r WHERE r.id IN (?)
-			AND NOT EXISTS (SELECT 1 FROM release_track p WHERE p.recording_id=r.id))`,
-			bun.List(unplacedRecordings)).Scan(ctx, &orphan); err != nil {
-			return uuid.Nil, fmt.Errorf("check local recording reachability: %w", err)
-		}
-		if orphan {
-			return uuid.Nil, fmt.Errorf("local recording must have at least one release track: %w", ErrIncomingMatchConflict)
-		}
+	// A later assignment may place a recording that reused an existing
+	// track on its first assignment. Check after all positions are written.
+	if err := requireMatchingRecordingPositions(ctx, tx, unplacedRecordings); err != nil {
+		return uuid.Nil, err
 	}
 	return release, nil
+}
+
+func requireMatchingRecordingPositions(ctx context.Context, tx bun.Tx, recordings []uuid.UUID) error {
+	if len(recordings) == 0 {
+		return nil
+	}
+	var orphan bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM local_recording r WHERE r.id IN (?)
+		AND NOT EXISTS (SELECT 1 FROM release_track p WHERE p.recording_id=r.id))`,
+		bun.List(recordings)).Scan(ctx, &orphan); err != nil {
+		return fmt.Errorf("check local recording reachability: %w", err)
+	}
+	if orphan {
+		return fmt.Errorf("local recording must have at least one release track: %w", ErrIncomingMatchConflict)
+	}
+	return nil
 }
 
 func attachLayoutLocalSource(ctx context.Context, tx bun.Tx, release, localTrack, localRecording uuid.UUID, track MatchingLocalTrack, assignment MatchingLocalAssignment, variant uuid.UUID, metadataID *uuid.UUID, authority materializationAuthority) (matchingLocalMaterializedSource, error) {

@@ -3,6 +3,7 @@
 package persistence_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -177,6 +178,65 @@ func TestCoverArtOriginalRequestRollsBackPrefixOnSettlementFailure(t *testing.T)
 	f.assertPrefix(`"A"`, 3)
 	f.assertWitness(`"A"`, 3)
 	f.assertBudget(2, 0)
+}
+
+func TestCoverArtOriginalRequestRollsBackPrefixWhenCompetingSettlementWins(t *testing.T) {
+	t.Parallel()
+	f := newOriginalProgressFixture(t)
+	f.partial(originalRequestPrefix(f.id, `"A"`, 2))
+	token := f.reserve()
+	before := f.assertPrefix(`"A"`, 2)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var pid int
+	if err := tx.NewRaw(`SELECT pg_backend_pid() FROM cover_art_archive_resume
+		WHERE release_mbid=? AND image_id=? AND mime=? FOR UPDATE`, f.release, f.id, before.MIME).Scan(ctx, &pid); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- f.repo.FinishCoverArtOriginalRequestWithPrefix(ctx, f.release, f.id, token,
+			originalRequestPrefix(f.id, `"A"`, 3))
+	}()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var blocked bool
+		if err := f.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))`, pid).
+			Scan(ctx, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("prefix settlement did not wait for the checkpoint: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-tick.C:
+		}
+	}
+	if err := f.repo.FinishCoverArtOriginalRequest(ctx, f.release, f.id, token, persistence.CoverArtOriginalRequestRedirect); err != nil {
+		t.Fatalf("settle while competing prefix is blocked: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("losing settlement: %v", err)
+	}
+	if after := f.assertPrefix(`"A"`, 2); after.Generation != before.Generation || !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatal("losing settlement changed the checkpoint")
+	}
+	f.assertWitness(`"A"`, 2)
+	f.assertBudget(1, 1)
 }
 
 type originalProgressFixture struct {

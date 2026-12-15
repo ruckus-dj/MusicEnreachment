@@ -146,7 +146,7 @@ func retryReplacementOwnerReturnedScenario(t *testing.T, db *bun.DB, scope strin
 	if err := f.fixture.db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, replaced.OperationID).Scan(f.ctx, &jobID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID).Exec(f.ctx); err != nil {
+	if _, err := f.fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1,queue=?,attempted_at=clock_timestamp() WHERE id=?`, MaintenanceQueue, jobID).Exec(f.ctx); err != nil {
 		t.Fatal(err)
 	}
 	var successorGrant SourceCleanupExplicitRetry
@@ -471,7 +471,7 @@ func claimReplacementRetryForTest(t *testing.T, f retryResolutionFixture, result
 		t.Fatalf("replacement %s has no River job", result.OperationID)
 	}
 	jobID := *operation.RiverJobID
-	if _, err := f.fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID).Exec(f.ctx); err != nil {
+	if _, err := f.fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1,queue=?,attempted_at=clock_timestamp() WHERE id=?`, MaintenanceQueue, jobID).Exec(f.ctx); err != nil {
 		t.Fatal(err)
 	}
 	var grant SourceCleanupExplicitRetry

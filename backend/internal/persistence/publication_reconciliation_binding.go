@@ -186,7 +186,7 @@ func readPublicationBindingProviderArtistKeys(
 		return uuid.Nil, nil, err
 	}
 	if releaseKey != "" {
-		projection, err := readPublicationProviderProjection(ctx, tx, selectedSource, releaseKey, trackKey, false)
+		projection, err := readPublicationProviderProjection(ctx, tx, selectedSource, releaseKey, trackKey)
 		if err != nil {
 			return uuid.Nil, nil, err
 		}

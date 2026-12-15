@@ -25,6 +25,7 @@ func TestPublicationSourceCleanupRetryScenariosPostgreSQL(t *testing.T) {
 		{"admission rolls back actual River insert", testAdmitPublicationSourceCleanupExplicitRetryRollsBackActualRiverInsertErrorPostgreSQL},
 		{"retry delivery acquires and replays", testClaimPublicationSourceCleanupExplicitRetryDeliveryAcquiresAndReplaysPostgreSQL},
 		{"retry delivery concurrent claim", testClaimPublicationSourceCleanupExplicitRetryDeliveryConcurrentPostgreSQL},
+		{"retry delivery fences same-attempt redelivery", testCleanupRetrySameAttemptRedeliveryPostgreSQL},
 		{"retry delivery rejects stale bindings", testClaimPublicationSourceCleanupExplicitRetryDeliveryRejectsStaleBindingsPostgreSQL},
 		{"retry delivery commit rollback", testClaimPublicationSourceCleanupExplicitRetryDeliveryCommitFailureRollsBackPostgreSQL},
 		{"retry advisory state", testReadPublicationSourceCleanupExplicitRetryStatePostgreSQL},

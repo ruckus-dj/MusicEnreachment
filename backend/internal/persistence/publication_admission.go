@@ -264,7 +264,7 @@ func (repository *SetupManagerRepository) AdmitPublicationWithProviderTags(ctx c
 	// Read binding, projection and manual protection at one point in time.
 	// The admission write still proves CURRENT, path and pending generation.
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		return checkPublicationProviderTagAuthority(ctx, tx, request.ExpectedReleaseID, request.PositionID, input, false)
+		return checkPublicationProviderTagAuthority(ctx, tx, request.ExpectedReleaseID, request.PositionID, input)
 	})
 	if err != nil {
 		return uuid.Nil, err
@@ -360,15 +360,6 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	var pinnedInstallation *ToolInstallation
 	var sourceSelectionTrackID uuid.UUID
 	var sourceSelectionChanged bool
-	firstPlanning := request.firstAdmission != nil || request.sourceRepublishAdmission != nil
-	if request.Source != nil || firstPlanning || repository.publicationScorer != nil {
-		// The selected source, candidate variants, and their holds are
-		// fenced below by identity. The matching bridge may already hold this
-		// shared gate with the relevant source rows; never upgrade it.
-		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
-			return uuid.Nil, fmt.Errorf("admit publication: coordinate source mutations: %w", err)
-		}
-	}
 	if request.validatedProviderTags {
 		if request.ExpectedReleaseID == uuid.Nil || request.ExpectedGeneration == nil || input.ProviderTags == nil {
 			return uuid.Nil, fmt.Errorf("admit provider tag publication: missing current identity: %w", ErrPublicationAdmissionConflict)
@@ -376,7 +367,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		// Matching admissions use the bridge transaction's own projection,
 		// which is not yet visible to a standalone snapshot.
 		if input.ProviderTags.MatchingRecheckID != nil {
-			if err := checkPublicationProviderTagAuthority(ctx, tx, request.ExpectedReleaseID, request.PositionID, input, false); err != nil {
+			if err := checkPublicationProviderTagAuthority(ctx, tx, request.ExpectedReleaseID, request.PositionID, input); err != nil {
 				return uuid.Nil, err
 			}
 		}

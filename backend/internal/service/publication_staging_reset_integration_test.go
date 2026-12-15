@@ -25,7 +25,10 @@ func TestPublicationPreparationFencesOutputResetAndRetiresQueuedCandidate(t *tes
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}, started: make(chan struct{}, 1), release: make(chan struct{})}
 		coordinator := publication.NewCoordinator()
 		executor := fixture.newExecutor(coordinator, runner, uuid.New())
-		reset := NewOutputReset(fixture.manager, settings.NewResetFilesystem(), nil).WithPublicationCoordinator(coordinator)
+		// Reset is the competing administrator, not part of the publication
+		// delivery whose SQL the fixture traces.
+		admin := persistence.NewSetupManagerRepository(fixture.db)
+		reset := NewOutputReset(admin, settings.NewResetFilesystem(), nil).WithPublicationCoordinator(coordinator)
 		reset.registry = fixture.registry
 		runtime, err := fixture.registry.ReadRuntimeSettings(ctx)
 		if err != nil {

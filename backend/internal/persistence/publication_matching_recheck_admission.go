@@ -359,7 +359,7 @@ func validateMatchingRecheckNoOpProofTx(
 	}
 	var snapshot *PublicationProviderTagContext
 	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, proof.PositionID,
-		proof.Endpoint, proof.ConfigurationIdentity, false, &snapshot); err != nil {
+		proof.Endpoint, proof.ConfigurationIdentity, &snapshot); err != nil {
 		return fmt.Errorf("admit matching recheck publications: read no-op accepted context: %w", err)
 	}
 	if snapshot == nil || snapshot.ReleaseOwner.ID != releaseID || snapshot.PositionOwner.Owner.ID != proof.PositionID ||

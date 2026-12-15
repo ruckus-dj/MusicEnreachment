@@ -14,8 +14,8 @@ import (
 
 var errPublicationProjectionChanged = errors.New("publication provider projection changed")
 
-// ErrPublicationProjectionBusy indicates that a concurrent transaction holds a
-// projection key needed to read the current publication inputs.
+// ErrPublicationProjectionBusy is retained for compatibility with callers
+// classifying historical projection contention. Snapshot reads do not emit it.
 var ErrPublicationProjectionBusy = errors.New("publication provider projection is busy")
 
 // A publication reads the accepted projection; it never owns those keys.
@@ -88,19 +88,21 @@ func publicationProjectionArtistKeys(release MatchingRelease, track MatchingRele
 
 // readPublicationProviderProjection preserves the release layout for totals
 // and matching, but hydrates independent recording data only for trackKey.
-func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source ProviderSource, releaseKey, trackKey string, lockRows bool) (ProviderMatchingSnapshot, error) {
+// Observe the relevant cards before reading them so READ COMMITTED callers
+// detect a committed refresh that races the multi-statement snapshot.
+func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source ProviderSource, releaseKey, trackKey string) (ProviderMatchingSnapshot, error) {
 	evidence := musicBrainzGraphCapture{sourceID: source.ID}
-	if lockRows {
-		if err := evidence.observe(ctx, tx, "release", releaseKey); err != nil {
-			return ProviderMatchingSnapshot{}, err
-		}
+	if err := evidence.observe(ctx, tx, "release", releaseKey); err != nil {
+		return ProviderMatchingSnapshot{}, err
 	}
 	snapshot := ProviderMatchingSnapshot{Source: source}
 	if err := readMatchingReleases(ctx, tx, source.ID, source.ProviderID, []string{releaseKey}, &snapshot.Releases); err != nil {
 		return ProviderMatchingSnapshot{}, fmt.Errorf("read publication release graph: %w", err)
 	}
 	if len(snapshot.Releases) != 1 {
-		return snapshot, nil // The caller handles missing or ambiguous release graphs.
+		// The caller handles missing or ambiguous graphs, but only after
+		// confirming the observation, which can include absence.
+		return snapshot, validatePublicationProjection(ctx, tx, &evidence)
 	}
 	release := &snapshot.Releases[0]
 	var selected *MatchingReleaseTrack
@@ -119,17 +121,15 @@ func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source Pr
 		position = *selected
 	}
 	if position.RecordingProviderKey != "" {
-		if lockRows {
-			if err := evidence.observe(ctx, tx, "recording", position.RecordingProviderKey); err != nil {
-				return ProviderMatchingSnapshot{}, err
-			}
+		if err := evidence.observe(ctx, tx, "recording", position.RecordingProviderKey); err != nil {
+			return ProviderMatchingSnapshot{}, err
 		}
 		if err := readPublicationProjectionEntities(ctx, tx, source, "recording", []string{position.RecordingProviderKey}, &recordings); err != nil {
 			return ProviderMatchingSnapshot{}, err
 		}
 	}
 	artists := publicationProjectionArtistKeys(*release, position, recordings)
-	if lockRows && len(artists) != 0 {
+	if len(artists) != 0 {
 		if err := evidence.observe(ctx, tx, "artist", artists...); err != nil {
 			return ProviderMatchingSnapshot{}, err
 		}

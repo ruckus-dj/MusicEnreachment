@@ -20,9 +20,9 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupExplicitR
 		return PublicationDeliveryBlocked, errors.New("invalid publication source cleanup explicit retry delivery guard")
 	}
 	outcome := PublicationDeliveryBlocked
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		// Discover the retry snapshot and original retained identity without taking
-		// locks. The phase validator below establishes canonical source/namespace locks.
+	claimDelivery := func(ctx context.Context, tx bun.Tx) error {
+		// Discover the retained identity for current-input validation. Only
+		// the conditional operation, claim and grant writes confer ownership.
 		var discoveredRetry Operation
 		if err := tx.NewSelect().Model(&discoveredRetry).Where("id=?", guard.OperationID).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -72,11 +72,11 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupExplicitR
 		}
 
 		var newOperation Operation
-		if err := tx.NewSelect().Model(&newOperation).Where("id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+		if err := tx.NewSelect().Model(&newOperation).Where("id=?", guard.OperationID).Scan(ctx); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
-			return fmt.Errorf("claim explicit publication source cleanup retry: lock retry operation: %w", err)
+			return fmt.Errorf("claim explicit publication source cleanup retry: read retry operation: %w", err)
 		}
 		var newSummary publicationSourceCleanupRetryOperationSnapshot
 		if err := decodeStrictJSON(newOperation.InputSnapshot, &newSummary); err != nil {
@@ -86,8 +86,8 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupExplicitR
 			return nil
 		}
 		var grants []SourceCleanupExplicitRetry
-		if err := tx.NewSelect().Model(&grants).Where("original_operation_id=? AND original_claim_uuid=?", oldGuard.OperationID, oldGuard.ClaimUUID).For("UPDATE").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("claim explicit publication source cleanup retry: lock grant: %w", err)
+		if err := tx.NewSelect().Model(&grants).Where("original_operation_id=? AND original_claim_uuid=?", oldGuard.OperationID, oldGuard.ClaimUUID).Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("claim explicit publication source cleanup retry: read grant: %w", err)
 		}
 		if len(grants) != 1 {
 			return nil
@@ -118,57 +118,79 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupExplicitR
 			return nil
 		}
 
-		var riverKind, riverState string
-		var riverAttempt int
-		var args json.RawMessage
-		if err := tx.NewRaw(`SELECT kind,state,attempt,args FROM river_job WHERE id=? FOR UPDATE`, guard.RiverJobID).Scan(ctx, &riverKind, &riverState, &riverAttempt, &args); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("claim explicit publication source cleanup retry: lock River job: %w", err)
-		}
-		var jobArgs publicationSourceCleanupRetryJobArgs
-		if err := decodeStrictJSON(args, &jobArgs); err != nil {
-			return nil
-		}
-		if riverKind != jobArgs.Kind() || riverState != "running" || riverAttempt != guard.RiverAttempt || jobArgs.OperationID != guard.OperationID || jobArgs.OperationID == uuid.Nil {
-			return nil
+		attemptedAt, current, err := readCleanupRetryRunningJob(ctx, tx, guard)
+		if err != nil || !current {
+			return err
 		}
 		var claims []PublicationExecutionClaim
-		if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").For("UPDATE").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("claim explicit publication source cleanup retry: lock retry claims: %w", err)
+		if err := tx.NewSelect().Model(&claims).Where("operation_id=?", guard.OperationID).Order("application_attempt ASC").Scan(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("claim explicit publication source cleanup retry: read retry claims: %w", err)
 		}
 		consumed := grant.ConsumedApplicationAttempt != nil && grant.ConsumedRiverJobID != nil && grant.ConsumedClaimUUID != nil
 		if consumed {
-			if *grant.ConsumedApplicationAttempt == guard.ApplicationAttempt && *grant.ConsumedRiverJobID == guard.RiverJobID && *grant.ConsumedClaimUUID == guard.ClaimUUID && newOperation.State == "running" && len(claims) == 1 && claims[0].State == "executing" && publicationSourceCleanupClaimMatches(claims[0], guard) {
-				outcome = PublicationDeliveryAlreadyOwned
+			if *grant.ConsumedApplicationAttempt == guard.ApplicationAttempt && *grant.ConsumedRiverJobID == guard.RiverJobID && *grant.ConsumedClaimUUID == guard.ClaimUUID {
+				if newOperation.State == "queued" {
+					return errPublicationSourceCleanupRetryChanged
+				}
+				if newOperation.State == "running" && len(claims) == 1 && claims[0].State == "executing" &&
+					cleanupRetryClaimMatchesContext(ctx, claims[0], guard) && samePublicationExecutionTime(claims[0].RiverAttemptedAt, attemptedAt) {
+					outcome = PublicationDeliveryAlreadyOwned
+				}
 			}
 			return nil
+		}
+		if newOperation.State == "queued" && len(claims) != 0 {
+			return errPublicationSourceCleanupRetryChanged
 		}
 		if grant.ConsumedApplicationAttempt != nil || grant.ConsumedRiverJobID != nil || grant.ConsumedClaimUUID != nil || newOperation.State != "queued" || newOperation.Stage != "queued" || len(claims) != 0 {
 			return nil
 		}
-		claim := PublicationExecutionClaim{OperationID: guard.OperationID, ApplicationAttempt: guard.ApplicationAttempt, RiverJobID: guard.RiverJobID, RiverAttempt: guard.RiverAttempt, ClaimUUID: guard.ClaimUUID, BootUUID: guard.BootUUID, DeliveryToken: guard.DeliveryToken, Epoch: guard.Epoch, State: "executing"}
-		if _, err := tx.NewInsert().Model(&claim).Exec(ctx); err != nil {
-			return fmt.Errorf("claim explicit publication source cleanup retry: insert retry claim: %w", err)
-		}
-		consumedResult, err := tx.NewRaw(`UPDATE source_cleanup_explicit_retry SET consumed_application_attempt=?,consumed_river_job_id=?,consumed_claim_uuid=? WHERE id=? AND consumed_application_attempt IS NULL AND consumed_river_job_id IS NULL AND consumed_claim_uuid IS NULL`, guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID, grant.ID).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("claim explicit publication source cleanup retry: consume grant: %w", err)
-		}
-		if err := requireRowsAffected(consumedResult, 1, "consume explicit publication source cleanup retry grant"); err != nil {
-			return err
-		}
-		started, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='running',stage='cleanup_retry_running',started_at=now(),updated_at=now() WHERE id=? AND kind='retry_publication_sources_v1' AND state='queued' AND stage='queued' AND attempt=? AND river_job_id=?`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID).Exec(ctx)
+		argsForStart := []any{guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, string(newOperation.InputSnapshot)}
+		argsForStart = append(argsForStart, cleanupRetryJobArguments(guard, attemptedAt)...)
+		argsForStart = append(argsForStart, cleanupRetryGrantArguments(grant)...)
+		started, err := tx.NewRaw(operationWriteSQL(`UPDATE operation
+			SET state='running',stage='cleanup_retry_running',started_at=now(),updated_at=now()
+			WHERE id=? AND kind='retry_publication_sources_v1' AND state='queued' AND stage='queued'
+			AND attempt=? AND river_job_id=? AND input_snapshot=?::jsonb AND `+cleanupRetryRunningJob+`
+			AND NOT EXISTS (SELECT 1 FROM publication_execution_claim c WHERE c.operation_id=operation.id)
+			AND EXISTS (SELECT 1 FROM source_cleanup_explicit_retry g WHERE `+cleanupRetryGrantIdentity+`)`), argsForStart...).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("claim explicit publication source cleanup retry: start retry operation: %w", err)
 		}
-		if err := requireRowsAffected(started, 1, "start explicit publication source cleanup retry operation"); err != nil {
+		if err := requireCleanupRetryWrite(started, 1, "start explicit publication source cleanup retry operation"); err != nil {
+			return err
+		}
+		claim := PublicationExecutionClaim{OperationID: guard.OperationID, ApplicationAttempt: guard.ApplicationAttempt, RiverJobID: guard.RiverJobID, RiverAttempt: guard.RiverAttempt, RiverAttemptedAt: attemptedAt, ClaimUUID: guard.ClaimUUID, BootUUID: guard.BootUUID, DeliveryToken: guard.DeliveryToken, Epoch: guard.Epoch, State: "executing"}
+		inserted, err := tx.NewInsert().Model(&claim).On("CONFLICT DO NOTHING").Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("claim explicit publication source cleanup retry: insert retry claim: %w", err)
+		}
+		if err := requireCleanupRetryWrite(inserted, 1, "insert explicit publication source cleanup retry claim"); err != nil {
+			return err
+		}
+		argsForGrant := append([]any{guard.ApplicationAttempt, guard.RiverJobID, guard.ClaimUUID}, cleanupRetryGrantArguments(grant)...)
+		argsForGrant = append(argsForGrant, cleanupRetryJobArguments(guard, attemptedAt)...)
+		consumedResult, err := tx.NewRaw(`UPDATE source_cleanup_explicit_retry g
+			SET consumed_application_attempt=?,consumed_river_job_id=?,consumed_claim_uuid=?
+			WHERE `+cleanupRetryGrantIdentity+` AND `+cleanupRetryRunningJob, argsForGrant...).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("claim explicit publication source cleanup retry: consume grant: %w", err)
+		}
+		if err := requireCleanupRetryWrite(consumedResult, 1, "consume explicit publication source cleanup retry grant"); err != nil {
 			return err
 		}
 		outcome = PublicationDeliveryAcquired
 		return nil
-	})
+	}
+	err := repository.db.RunInTx(ctx, nil, claimDelivery)
+	if errors.Is(err, errPublicationSourceCleanupRetryChanged) {
+		// A concurrent identical claimant may have won the queued-to-running
+		// transition. Re-observe the committed owner before reporting replay.
+		err = repository.db.RunInTx(ctx, nil, claimDelivery)
+	}
+	if errors.Is(err, errPublicationSourceCleanupRetryChanged) {
+		return PublicationDeliveryBlocked, nil
+	}
 	if err != nil {
 		return PublicationDeliveryBlocked, err
 	}
