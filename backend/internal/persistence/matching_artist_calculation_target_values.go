@@ -242,21 +242,9 @@ func currentArtistScoringTags(observed, correction json.RawMessage) (currentArti
 	if err := json.Unmarshal(observed, &tags); err != nil {
 		return currentArtistTags{}, fmt.Errorf("decode current artist tags: %w", err)
 	}
-	if len(correction) > 0 {
-		var report tagencoding.Report
-		if err := json.Unmarshal(correction, &report); err != nil {
-			return currentArtistTags{}, fmt.Errorf("decode current artist tag corrections: %w", err)
-		}
-		if report.Version != tagencoding.ReportVersion {
-			return currentArtistTags{}, fmt.Errorf("unsupported current artist tag correction version %d", report.Version)
-		}
-		if len(report.Automatic.Entries) > 0 {
-			var err error
-			tags, err = report.Automatic.Apply(tags)
-			if err != nil {
-				return currentArtistTags{}, fmt.Errorf("apply current artist tag corrections: %w", err)
-			}
-		}
+	tags, _, err := tagencoding.ProjectSaved(tags, correction)
+	if err != nil {
+		return currentArtistTags{}, fmt.Errorf("project current artist scoring tags: %w", err)
 	}
 	fields := make(map[string][]string)
 	for _, key := range slices.Sorted(maps.Keys(tags)) {

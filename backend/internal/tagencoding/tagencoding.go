@@ -17,6 +17,7 @@ package tagencoding
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -306,6 +307,30 @@ func Analyze(tags map[string][]string) Report {
 	sortEntries(report.Automatic.Entries)
 	sortCandidates(report.Candidates)
 	return report
+}
+
+// ProjectSaved applies only the saved report's effective entries: automatic
+// repairs and confirmed candidates. A missing report or an empty overlay
+// returns the original tags, which callers must treat as read-only.
+func ProjectSaved(tags map[string][]string, saved json.RawMessage) (map[string][]string, Report, error) {
+	var report Report
+	if len(saved) == 0 {
+		return tags, report, nil
+	}
+	if err := json.Unmarshal(saved, &report); err != nil {
+		return nil, Report{}, fmt.Errorf("decode saved tag corrections: %w", err)
+	}
+	if report.Version != ReportVersion {
+		return nil, Report{}, fmt.Errorf("unsupported tag correction version %d", report.Version)
+	}
+	if len(report.Automatic.Entries) == 0 {
+		return tags, report, nil
+	}
+	effective, err := report.Automatic.Apply(tags)
+	if err != nil {
+		return nil, Report{}, fmt.Errorf("apply saved tag corrections: %w", err)
+	}
+	return effective, report, nil
 }
 
 // Apply returns a cloned tag map with the overlay's sparse replacements. Every

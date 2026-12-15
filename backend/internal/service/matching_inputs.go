@@ -111,12 +111,9 @@ func buildMatchingInputs(
 		if err != nil {
 			return nil, err
 		}
-		tags := file.Tags
-		if options.layoutPolicy {
-			tags, err = matchingLayoutTags(tags, capture.TagEncoding)
-			if err != nil {
-				return nil, err
-			}
+		tags, err := matchingLayoutTags(file.Tags, capture.TagEncoding)
+		if err != nil {
+			return nil, err
 		}
 		fields := matchingSourceFields(tags)
 		technical, err := ParseSourceTechnicalAnalysis(capture.ProbeResult)
@@ -249,22 +246,9 @@ func matchingCompleteTotal(complete bool, total int) *int {
 // matchingLayoutTags uses only the saved overlay. Unlike the display path,
 // automatic calculation must not silently drop a mismatched or invalid report.
 func matchingLayoutTags(tags map[string][]string, saved json.RawMessage) (map[string][]string, error) {
-	if len(saved) == 0 {
-		return tags, nil
-	}
-	var report tagencoding.Report
-	if err := json.Unmarshal(saved, &report); err != nil {
-		return nil, fmt.Errorf("decode saved matching tag corrections: %w", err)
-	}
-	if report.Version != tagencoding.ReportVersion {
-		return nil, fmt.Errorf("unsupported matching tag correction version %d", report.Version)
-	}
-	if len(report.Automatic.Entries) == 0 {
-		return tags, nil
-	}
-	effective, err := report.Automatic.Apply(tags)
+	effective, _, err := tagencoding.ProjectSaved(tags, saved)
 	if err != nil {
-		return nil, fmt.Errorf("apply saved matching tag corrections: %w", err)
+		return nil, fmt.Errorf("project matching tags: %w", err)
 	}
 	return effective, nil
 }

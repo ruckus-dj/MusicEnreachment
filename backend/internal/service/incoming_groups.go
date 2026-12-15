@@ -513,11 +513,11 @@ func trimIncomingDiagnostics(groups []IncomingGroup) {
 // an unsupported schema, or one that no longer matches the captured values
 // falls back to the raw text rather than failing the read-only snapshot.
 func incomingTagDisplay(tags map[string][]string, encoded json.RawMessage) (map[string][]string, *IncomingTagCorrection) {
-	if len(tags) == 0 || len(encoded) == 0 || string(encoded) == "null" {
+	if len(tags) == 0 {
 		return nil, nil
 	}
-	var report tagencoding.Report
-	if err := json.Unmarshal(encoded, &report); err != nil || report.Version != tagencoding.ReportVersion {
+	display, report, err := tagencoding.ProjectSaved(tags, encoded)
+	if err != nil {
 		return nil, nil
 	}
 	automatic, candidates := len(report.Automatic.Entries), len(report.Candidates)
@@ -527,10 +527,6 @@ func incomingTagDisplay(tags map[string][]string, encoded json.RawMessage) (map[
 	correction := &IncomingTagCorrection{Automatic: automatic, Candidates: candidates}
 	if automatic == 0 {
 		return nil, correction
-	}
-	display, err := report.Automatic.Apply(tags)
-	if err != nil {
-		return nil, nil
 	}
 	return display, correction
 }

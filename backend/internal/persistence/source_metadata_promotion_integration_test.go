@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -36,10 +38,21 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 	fixture := newAnalysisStepFixture(t, ctx, db, repository, client, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, false, nil)
 	metadataAttempt := fixture.claim(persistence.SourceStepMetadata)
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
+	const (
+		rawArtist      = "ÝîòLinX"
+		readableArtist = "ЭотLinX"
+		rawAlbum       = "Ìè Ìè Ìè"
+		readableAlbum  = "Ми Ми Ми"
+	)
+	rawTags := map[string][]string{"ARTIST": {rawArtist}, "ALBUM": {rawAlbum}}
+	observed, err := json.Marshal(rawTags)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result, err := repository.ApplySourceMetadata(ctx, persistence.SourceMetadataApply{
 		WorkID: work.ID, OperationID: fixture.operation.ID, OperationAttempt: fixture.operation.Attempt,
 		JobID: *fixture.operation.RiverJobID, StepAttempt: metadataAttempt,
-		ObservedTags: json.RawMessage(`{"ARTIST":["ÝîòLinX"]}`),
+		ObservedTags: observed,
 		Provenance:   json.RawMessage(`{"reader":"promotion"}`), ObservedAt: stamp,
 	})
 	if err != nil {
@@ -73,7 +86,8 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 		t.Fatalf("promoted selection = %s, %v; want %s", selectedID, err, result.ID)
 	}
 
-	groups := service.NewIncomingGroups(persistence.NewIncomingGroupingRepository(db))
+	grouping := persistence.NewIncomingGroupingRepository(db)
+	groups := service.NewIncomingGroups(grouping)
 	if err := groups.RefreshIfNeeded(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -82,19 +96,88 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 		t.Fatalf("expected one visible group: %+v, %v", snapshot, err)
 	}
 	group := snapshot.Groups[0]
+	assertMatchingTags := func(stage, artist, album string, withoutReport bool) {
+		t.Helper()
+		view, err := groups.Snapshot(ctx)
+		if err != nil || len(view.Groups) != 1 || len(view.Files) != 1 ||
+			view.Groups[0].ID != group.ID || view.Groups[0].Revision != group.Revision {
+			t.Fatalf("%s: encoding repair changed grouping: %+v, %v", stage, view, err)
+		}
+		regrouped, err := service.GroupIncomingFiles(view.Files)
+		if err != nil || len(regrouped) != 1 || regrouped[0].ID != group.ID {
+			t.Fatalf("%s: encoding repair changed the computed group key: %+v, %v", stage, regrouped, err)
+		}
+		captures, err := grouping.CurrentCaptures(ctx)
+		if err != nil || len(captures) != 1 {
+			t.Fatalf("%s: expected one current capture: %v", stage, err)
+		}
+		file := view.Files[0]
+		if withoutReport {
+			// Compare the same observation before any repair was saved.
+			captures[0].TagEncoding = nil
+			file.DisplayTags = nil
+		}
+		want := map[string][]string{"ARTIST": {artist}, "ALBUM": {album}}
+		display := file.DisplayTags
+		if display == nil {
+			display = file.Tags
+		}
+		if !reflect.DeepEqual(display, want) ||
+			!reflect.DeepEqual(file.Tags, rawTags) || !sameJSON(captures[0].Tags, observed) {
+			t.Fatalf("%s: display = %v, original = %v", stage, display, file.Tags)
+		}
+
+		members, err := service.MatchingLayoutRetrievalMembers(captures)
+		if err != nil || len(members) != 1 {
+			t.Fatalf("%s: expected one retrieval member: %v", stage, err)
+		}
+		var retrievalTags map[string][]string
+		if err := json.Unmarshal(members[0].Tags, &retrievalTags); err != nil || !reflect.DeepEqual(retrievalTags, want) {
+			t.Fatalf("%s: retrieval tags = %v, %v; want %v", stage, retrievalTags, err, want)
+		}
+		pairs, err := service.BuildLayoutMatchingInputs(captures, persistence.ProviderMatchingSnapshot{
+			Releases: []persistence.MatchingRelease{{
+				ProviderKey: "edition", Name: readableAlbum,
+				Credits: []persistence.MatchingReleaseCredit{{Name: readableArtist}},
+				Tracks:  []persistence.MatchingReleaseTrack{{RecordingTitle: "Track"}},
+			}},
+		}, nil, nil)
+		if err != nil || len(pairs) != 1 {
+			t.Fatalf("%s: expected one scoring pair: %v", stage, err)
+		}
+		input := pairs[0].ReleaseScoreInput
+		if !slices.Equal(input.ReleaseArtist.Source, want["ARTIST"]) ||
+			!slices.Equal(input.ReleaseTitle.Source, want["ALBUM"]) {
+			t.Fatalf("%s: scoring tags = %v / %v; want %v", stage, input.ReleaseArtist.Source, input.ReleaseTitle.Source, want)
+		}
+	}
+	assertMatchingTags("raw", rawArtist, rawAlbum, true)
+	assertMatchingTags("automatic", readableArtist, rawAlbum, false)
+
 	corrections := persistence.NewIncomingTagEncodingRepository(db)
 	preview, err := corrections.Preview(ctx, group.ID)
 	if err != nil || len(preview.Members) != 1 || !preview.Members[0].Stored ||
-		len(preview.Members[0].Report.Automatic.Entries) != 1 {
+		len(preview.Members[0].Report.Automatic.Entries) != 1 || len(preview.Members[0].Report.Candidates) != 1 {
 		t.Fatalf("expected saved automatic repair: %+v, %v", preview, err)
 	}
 	repair := preview.Members[0].Report.Automatic.Entries[0]
-	if repair.Key != "ARTIST" || repair.Original != "ÝîòLinX" || repair.Replacement != "ЭотLinX" {
+	if repair.Key != "ARTIST" || repair.Original != rawArtist || repair.Replacement != readableArtist {
 		t.Fatalf("expected automatic repair of mixed-script artist, got %+v", repair)
 	}
-	undo := persistence.IncomingTagEncodingConfirmation{
+	confirmed, err := corrections.Confirm(ctx, group.ID, persistence.IncomingTagEncodingConfirmation{
 		Generation: preview.Generation, GroupRevision: preview.GroupRevision,
 		Digest: preview.Digest, CorrectionRevision: preview.CorrectionRevision,
+		Members: []persistence.IncomingTagEncodingCorrection{{
+			VariantID: preview.Members[0].VariantID, MetadataResultID: selectedID, CandidateIndexes: []int{0},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("confirm encoding candidate: %v", err)
+	}
+	assertMatchingTags("confirmed", readableArtist, readableAlbum, false)
+	undo := persistence.IncomingTagEncodingConfirmation{
+		Generation: confirmed.Generation, GroupRevision: confirmed.GroupRevision,
+		Digest: confirmed.Digest, CorrectionRevision: confirmed.CorrectionRevision,
 		Members: []persistence.IncomingTagEncodingCorrection{{
 			VariantID: preview.Members[0].VariantID, MetadataResultID: selectedID, Undo: true,
 		}},
@@ -125,7 +208,7 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 	updated, err := corrections.Confirm(confirmCtx, group.ID, undo)
 	if err != nil || len(updated.Members) != 1 || !updated.Members[0].Stored ||
 		len(updated.Members[0].Report.Automatic.Entries) != 0 ||
-		updated.CorrectionRevision == preview.CorrectionRevision {
+		updated.CorrectionRevision == confirmed.CorrectionRevision {
 		t.Fatalf("expected saved undo without a repair: %+v, %v", updated, err)
 	}
 	if err := holder.Rollback(); err != nil {
@@ -149,10 +232,7 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 		!sameJSON(json.RawMessage(raw), result.ObservedTags) {
 		t.Fatalf("correction rewrote raw tags: %q, %v", raw, err)
 	}
-	unchanged, err := groups.Snapshot(ctx)
-	if err != nil || len(unchanged.Groups) != 1 || unchanged.Groups[0].Revision != group.Revision {
-		t.Fatalf("encoding repair changed grouping: %+v, %v", unchanged, err)
-	}
+	assertMatchingTags("undo", rawArtist, rawAlbum, false)
 	t.Run("losing digestless capture retains its correction", func(t *testing.T) {
 		assertLosingDigestlessMetadataCarriesUserRevision(t, db)
 	})
