@@ -5,7 +5,7 @@
 решение о повторе, кто сохраняет и кто выводит диагностику. Источник — чтение
 кода рабочей копии 13 декабря 2026 г.; стенд, `/downloads` и производственные
 данные не использовались. Это входная база для D1 плана
-[`18-path-based-files-and-background-failures.md`](../plans/todo/18-path-based-files-and-background-failures.md),
+[`18-path-based-files-and-background-failures.md`](../plans/done/18-path-based-files-and-background-failures.md),
 а не доказательство исправления. Ссылки на строки — якоря текущего дерева.
 Разделы «Сейчас» и «Рекомендация» разделены намеренно.
 

@@ -8,9 +8,6 @@
 
 ## Текущий статус
 
-- [План 18: файлы по путям, понятные ошибки и завершение фонового прогона](todo/18-path-based-files-and-background-failures.md) —
-  отказ от физических ID, восстановление публикации, диагностика, повторы
-  MusicBrainz и докачка галерей. Дополняет [план фоновых задач](todo/background-tasks-current-state-and-diagnostics.md).
 - [Ускорение фоновой обработки и живые обновления экранов](todo/16-background-pipeline-and-live-updates.md) —
   сканирование и порождённые задачи, независимые пулы и точечные SSE-обновления.
 
@@ -23,6 +20,10 @@
 остаётся в [отдельной проработке](to-decompose/replaygain-r128.md).
 
 ## Завершено
+
+- [План 18: файлы по путям, понятные ошибки и завершение фонового прогона](done/18-path-based-files-and-background-failures.md) —
+  [холодная приёмка на основном стенде](../reports/plan18-cold-acceptance.md)
+  и [тайминги](../reports/plan18-cold-timings.md) для `c4cf0043`.
 
 - [План 17: версии данных MusicBrainz и перепубликация](done/17-versioned-musicbrainz-data-and-republication.md)
   — M01–M06, [приёмка на штатном стенде и замеры](../reports/plan17-musicbrainz-acceptance-2026-12-06.md).
