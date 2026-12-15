@@ -36,6 +36,12 @@ func TestMatchingReviewRegisteredRouteReadsSavedSnapshotAndValidatesGroupID(t *t
 	reader := &matchingReviewHTTPReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
 		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "saved-revision", EvaluationEvidence: proposal},
 		Members: []uuid.UUID{memberID},
+		AutomaticHistory: &persistence.IncomingMatchAutomaticHistory{
+			Revision: "older-automatic-revision", Status: "no_results",
+			Stages: []persistence.IncomingMatchAutomaticStage{
+				{Stage: "artist", Query: `artist:"Fixture Artist"`, Count: new(0), Reason: "artist_search_no_results"},
+			},
+		},
 		Candidates: []persistence.IncomingMatchCandidate{{FileMemberID: memberID, ProviderID: uuid.New(), ProviderSourceID: uuid.New(), ReleaseID: uuid.New(), Score: .8,
 			Evidence:  json.RawMessage(`{"edge_evidence":[{"schema_version":1,"medium":1,"position":1,"assignment_profile":{"profile":"recording_release","confidence":0.6}}]}`),
 			Positions: []persistence.IncomingMatchPosition{{TrackID: trackID, Medium: 1, Position: 1}}}},
@@ -47,7 +53,11 @@ func TestMatchingReviewRegisteredRouteReadsSavedSnapshotAndValidatesGroupID(t *t
 	if response.Code != http.StatusOK {
 		t.Fatalf("GET matching status = %d, body: %s", response.Code, response.Body.String())
 	}
-	for _, expected := range []string{`"evaluation_revision":"saved-revision"`, `"release_confidence":0.8`, `"assignment_confidence":0.6`} {
+	for _, expected := range []string{
+		`"evaluation_revision":"saved-revision"`, `"release_confidence":0.8`, `"assignment_confidence":0.6`,
+		`"automatic_history":{"revision":"older-automatic-revision","status":"no_results","stages":[`,
+		`"stage":"artist","query":"artist:\"Fixture Artist\"","count":0,"reason":"artist_search_no_results"`,
+	} {
 		if !strings.Contains(response.Body.String(), expected) {
 			t.Errorf("response missing %s: %s", expected, response.Body.String())
 		}

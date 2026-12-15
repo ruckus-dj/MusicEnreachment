@@ -573,6 +573,7 @@ function useLiveMatchingReview(
   }, [groupId, invalidateReleaseIntent, selectedReleaseId]);
   evaluationRevisionRef.current = review?.evaluation_revision ?? "";
   const proposal = parsedProposal(review);
+  const automaticHistory = review?.automatic_history;
   const releases = review?.releases ?? [];
   const savedSelectedId = proposal.selected_release?.provider_release_id ?? "";
 
@@ -1704,6 +1705,11 @@ function useLiveMatchingReview(
           })()
         : undefined,
       evaluation: evaluationModel,
+      automaticHistory: automaticHistory
+        ? { ...automaticHistory, stages: automaticHistory.stages ?? [] }
+        : review
+          ? null
+          : undefined,
       authority: authorityModel,
       search: {
         useModel: bindIncomingHook(useManualSearchPicker, {

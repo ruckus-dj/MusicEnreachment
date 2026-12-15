@@ -174,6 +174,7 @@ type IncomingMatchEvaluationHeader struct {
 }
 
 type IncomingMatchReviewSnapshot struct {
+	AutomaticHistory                  *IncomingMatchAutomaticHistory
 	Header                            *IncomingMatchEvaluationHeader
 	Candidates                        []IncomingMatchCandidate
 	Members                           []uuid.UUID
@@ -1246,6 +1247,11 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 			WHERE member.group_id=? ORDER BY identity.media_variant_id`, groupID).Scan(ctx, &result.CurrentLinkedManualMediaSourceIDs); err != nil {
 			return fmt.Errorf("get incoming match review manual links: %w", err)
 		}
+		history, err := readIncomingMatchAutomaticHistory(ctx, tx, groupID)
+		if err != nil {
+			return err
+		}
+		result.AutomaticHistory = history
 		header, err := readIncomingMatchEvaluationHeader(ctx, tx, groupID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil

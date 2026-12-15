@@ -214,6 +214,69 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 					t.Fatalf("fallback exact stage recording proof: used=%v independent=%v truthful=%v err=%v", used, independent, truthful, err)
 				}
 			}
+			matches := persistence.NewIncomingMatchCandidateRepository(f.db)
+			snapshot, err := matches.GetReviewSnapshot(ctx, start.Target.GroupID)
+			if err != nil || snapshot == nil || snapshot.AutomaticHistory == nil {
+				t.Fatalf("read fallback history: snapshot=%+v err=%v", snapshot, err)
+			}
+			history := snapshot.AutomaticHistory
+			wantStatus, searches := "review", 0
+			if tc.withSearch {
+				wantStatus, searches = "no_results", *stageIndex+1
+			}
+			if selected {
+				wantStatus = "unique"
+			}
+			wantStages := searches
+			if selected {
+				wantStages += 2 // releases and layout, but not the queued apply
+			}
+			if history.Status != wantStatus || len(history.Stages) != wantStages || history.Revision == "" {
+				t.Fatalf("fallback history: %+v; want %s and %d stages", history, wantStatus, wantStages)
+			}
+			for index, saved := range history.Stages[:searches] {
+				wantCount := 0
+				if selected {
+					wantCount = 1
+				}
+				if saved.Query != plan.Stages[index].Query || saved.Count == nil || *saved.Count != wantCount {
+					t.Fatalf("fallback stage %d: %+v; want original query and count %d", index, saved, wantCount)
+				}
+			}
+			if tc.withSearch && !selected {
+				// A recording hit with no associated releases still produces the
+				// same exhausted decision, but it is not an empty search.
+				exec(`UPDATE matching_fallback_stage_fact
+					SET fact=jsonb_set(fact,'{result,hits}',
+						jsonb_build_array(jsonb_build_object('id',?::text,'score',null,'release_ids','[]'::jsonb)))
+					WHERE run_id=? AND stage_index=0 AND fact->'result'->>'kind'='provider_recording_search'`, recordingID, f.runID)
+				snapshot, err := matches.GetReviewSnapshot(ctx, start.Target.GroupID)
+				if err != nil || snapshot == nil || snapshot.AutomaticHistory == nil {
+					t.Fatalf("read candidate-less fallback history: snapshot=%+v err=%v", snapshot, err)
+				}
+				history := snapshot.AutomaticHistory
+				if history.Status != "review" || len(history.Stages) != searches ||
+					history.Stages[0].Reason != "no_candidates" || history.Stages[0].Count == nil || *history.Stages[0].Count != 1 {
+					t.Fatalf("recording hit without releases: %+v", history)
+				}
+			}
+			if selected {
+				outcome, want := "applied", "applied"
+				if tc.partial {
+					outcome, want = "review_required", "apply_conflict"
+				}
+				exec(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome)
+					SELECT apply_operation_id,group_id,? FROM matching_apply_request WHERE parent_run_id=?`, outcome, f.runID)
+				snapshot, err := matches.GetReviewSnapshot(ctx, start.Target.GroupID)
+				if err != nil || snapshot == nil || snapshot.AutomaticHistory == nil {
+					t.Fatalf("read fallback apply history: snapshot=%+v err=%v", snapshot, err)
+				}
+				history := snapshot.AutomaticHistory
+				last := history.Stages[len(history.Stages)-1]
+				if history.Status != want || last.Stage != "apply" || last.Reason != want || last.Count != nil {
+					t.Fatalf("fallback apply history: %+v; want %s", history, want)
+				}
+			}
 		})
 	}
 }

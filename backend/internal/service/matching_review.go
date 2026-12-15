@@ -28,18 +28,19 @@ func NewMatchingReviewService(reader matchingReviewReader) *MatchingReviewServic
 }
 
 type MatchingReview struct {
-	Evaluated                         bool                               `json:"evaluated"`
-	ProposalAvailable                 bool                               `json:"proposal_available"`
-	EvaluationRevision                string                             `json:"evaluation_revision,omitempty"`
-	GroupID                           uuid.UUID                          `json:"group_id"`
-	Proposal                          json.RawMessage                    `json:"proposal,omitempty"`
-	Releases                          []MatchingReviewRelease            `json:"releases"`
-	Candidates                        []MatchingReviewCandidate          `json:"candidates"`
-	AutomaticAssignment               *MatchingReviewAutomaticAssignment `json:"automatic_assignment,omitempty"`
-	Members                           []uuid.UUID                        `json:"members"`
-	AuthorityMode                     string                             `json:"authority_mode"`
-	AuthorityRevision                 int64                              `json:"authority_revision"`
-	CurrentLinkedManualMediaSourceIDs []uuid.UUID                        `json:"current_linked_manual_media_source_ids"`
+	Evaluated                         bool                                       `json:"evaluated"`
+	ProposalAvailable                 bool                                       `json:"proposal_available"`
+	EvaluationRevision                string                                     `json:"evaluation_revision,omitempty"`
+	GroupID                           uuid.UUID                                  `json:"group_id"`
+	Proposal                          json.RawMessage                            `json:"proposal,omitempty"`
+	Releases                          []MatchingReviewRelease                    `json:"releases"`
+	Candidates                        []MatchingReviewCandidate                  `json:"candidates"`
+	AutomaticAssignment               *MatchingReviewAutomaticAssignment         `json:"automatic_assignment,omitempty"`
+	AutomaticHistory                  *persistence.IncomingMatchAutomaticHistory `json:"automatic_history,omitempty"`
+	Members                           []uuid.UUID                                `json:"members"`
+	AuthorityMode                     string                                     `json:"authority_mode"`
+	AuthorityRevision                 int64                                      `json:"authority_revision"`
+	CurrentLinkedManualMediaSourceIDs []uuid.UUID                                `json:"current_linked_manual_media_source_ids"`
 }
 
 // MatchingReviewAutomaticAssignment is the validated unique matching decision
@@ -127,10 +128,12 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 			mode = "automatic"
 		}
 		return MatchingReview{GroupID: groupID, AuthorityMode: mode, AuthorityRevision: snapshot.AuthorityRevision,
+			AutomaticHistory:                  snapshot.AutomaticHistory,
 			CurrentLinkedManualMediaSourceIDs: snapshot.CurrentLinkedManualMediaSourceIDs, Releases: []MatchingReviewRelease{}, Candidates: []MatchingReviewCandidate{}, Members: []uuid.UUID{}}, nil
 	}
 	result := MatchingReview{Evaluated: true, GroupID: groupID, EvaluationRevision: snapshot.Header.EvaluationRevision,
 		AuthorityMode: snapshot.AuthorityMode, AuthorityRevision: snapshot.AuthorityRevision,
+		AutomaticHistory:                  snapshot.AutomaticHistory,
 		CurrentLinkedManualMediaSourceIDs: snapshot.CurrentLinkedManualMediaSourceIDs,
 		Releases:                          []MatchingReviewRelease{}, Candidates: make([]MatchingReviewCandidate, 0, len(snapshot.Candidates)), Members: append([]uuid.UUID(nil), snapshot.Members...)}
 	var envelope struct {

@@ -1160,6 +1160,68 @@ export interface IncomingGroupsBody {
   revision: string;
 }
 
+export type IncomingMatchAutomaticHistoryStatus = typeof IncomingMatchAutomaticHistoryStatus[keyof typeof IncomingMatchAutomaticHistoryStatus];
+
+
+export const IncomingMatchAutomaticHistoryStatus = {
+  not_started: 'not_started',
+  unknown: 'unknown',
+  running: 'running',
+  no_results: 'no_results',
+  no_layout: 'no_layout',
+  ambiguous: 'ambiguous',
+  provider_unavailable: 'provider_unavailable',
+  failed: 'failed',
+  review: 'review',
+  unique: 'unique',
+  applied: 'applied',
+  apply_conflict: 'apply_conflict',
+} as const;
+
+export type IncomingMatchAutomaticStageReason = typeof IncomingMatchAutomaticStageReason[keyof typeof IncomingMatchAutomaticStageReason];
+
+
+export const IncomingMatchAutomaticStageReason = {
+  artist_not_fit: 'artist_not_fit',
+  artist_search_no_results: 'artist_search_no_results',
+  catalog_no_results: 'catalog_no_results',
+  no_candidates: 'no_candidates',
+  no_layout: 'no_layout',
+  ambiguous: 'ambiguous',
+  provider_unavailable: 'provider_unavailable',
+  failed: 'failed',
+  apply_conflict: 'apply_conflict',
+  unique: 'unique',
+  applied: 'applied',
+} as const;
+
+export type IncomingMatchAutomaticStageStage = typeof IncomingMatchAutomaticStageStage[keyof typeof IncomingMatchAutomaticStageStage];
+
+
+export const IncomingMatchAutomaticStageStage = {
+  artist: 'artist',
+  catalog: 'catalog',
+  releases: 'releases',
+  album: 'album',
+  track: 'track',
+  layout: 'layout',
+  apply: 'apply',
+} as const;
+
+export interface IncomingMatchAutomaticStage {
+  /** @minimum 0 */
+  count?: number;
+  query?: string;
+  reason?: IncomingMatchAutomaticStageReason;
+  stage: IncomingMatchAutomaticStageStage;
+}
+
+export interface IncomingMatchAutomaticHistory {
+  revision: string;
+  stages: IncomingMatchAutomaticStage[];
+  status: IncomingMatchAutomaticHistoryStatus;
+}
+
 export interface IncomingTagEncodingEvidenceBody {
   cyrillic_runes: number;
   high_bytes: number;
@@ -2804,6 +2866,7 @@ export interface MatchingReview {
   authority_mode: string;
   authority_revision: number;
   automatic_assignment?: MatchingReviewAutomaticAssignment;
+  automatic_history?: IncomingMatchAutomaticHistory;
   /** @nullable */
   candidates: MatchingReviewCandidate[] | null;
   /** @nullable */

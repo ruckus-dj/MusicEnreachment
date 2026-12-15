@@ -1162,11 +1162,48 @@ it("keeps the exact prepare action available when recordings are incomplete", as
 
 it("changes locale without resetting assignments, preview, feedback, or queries", async () => {
   const counts: RequestCounts = { groups: 0, review: 0, preview: 0 };
-  setup(review(), "ru", counts, true, {
-    view: "matching",
-    groupId: ids.group,
-  });
+  setup(
+    review({
+      automatic_history: {
+        revision: "synthetic-automatic-revision",
+        status: "apply_conflict",
+        stages: [
+          { stage: "artist", query: "Synthetic artist", count: 2 },
+          {
+            stage: "releases",
+            query: "Synthetic release",
+            count: 0,
+            reason: "no_candidates",
+          },
+          { stage: "apply", reason: "apply_conflict" },
+        ],
+      },
+    }),
+    "ru",
+    counts,
+    true,
+    { view: "matching", groupId: ids.group },
+  );
   await chooseRelease();
+  const historyTitle = screen.getByText(
+    "История автоматического сопоставления",
+  );
+  const history = historyTitle.closest("details");
+  if (!history) throw new Error("Missing automatic history disclosure");
+  expect(history).not.toHaveAttribute("open");
+  expect(history).toHaveTextContent("Конфликт применения");
+  const requestsBeforeOpeningHistory = { ...counts };
+  fireEvent.click(historyTitle);
+  expect(history).toHaveAttribute("open");
+  expect(history).toHaveTextContent("Ревизия: synthetic-automatic-revision");
+  const releaseHistory = within(history).getByText("Релизы").parentElement;
+  expect(releaseHistory).toHaveTextContent("Запрос: Synthetic release");
+  expect(releaseHistory).toHaveTextContent("Результаты: 0");
+  expect(history).toHaveTextContent("Конфликт помешал применить совпадение");
+  expect(within(history).getByText("Каталог").parentElement).toHaveTextContent(
+    "Нет данных об этом этапе",
+  );
+  expect(counts).toEqual(requestsBeforeOpeningHistory);
   assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
   const tagOverrideTitle = "Теги позиции · Диск 1 · трек 1 · Открытие";
   fireEvent.click(screen.getAllByText(tagOverrideTitle)[0]);
@@ -1246,6 +1283,13 @@ it("changes locale without resetting assignments, preview, feedback, or queries"
   expect(
     await screen.findByRole("heading", { name: "Preview assignments" }),
   ).toBeInTheDocument();
+  expect(history).toHaveAttribute("open");
+  expect(history).toHaveTextContent("Automatic matching history");
+  expect(history).toHaveTextContent("Conflict while applying match");
+  expect(within(history).getByText("Catalog").parentElement).toHaveTextContent(
+    "No data for this stage",
+  );
+  expect(history).toHaveTextContent("Query: Synthetic release");
   expectAssigned("folder/01.flac", "Disc 1 · track 1 · Открытие", "en");
   expect(screen.getByLabelText("Title")).toHaveValue("Локальное название");
   expect(screen.getByLabelText("Artist 1")).toHaveValue(

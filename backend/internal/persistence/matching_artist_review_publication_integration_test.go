@@ -226,6 +226,16 @@ func TestAutomaticArtistTerminalOutageWakesOnlyAdmittedGeneration(t *testing.T) 
 	if state.State != "failed" || state.Stage != "local_fallback_pending" || state.SafeError == nil || *state.SafeError == "" {
 		t.Fatalf("terminal outage parent = state %q stage %q safe_error %v", state.State, state.Stage, state.SafeError)
 	}
+	review, err := service.NewMatchingReviewService(persistence.NewIncomingMatchCandidateRepository(run.db)).Get(run.ctx, groupID)
+	if err != nil || review.Evaluated || review.AutomaticHistory == nil ||
+		review.AutomaticHistory.Revision != run.source.group.Revision || review.AutomaticHistory.Status != "provider_unavailable" {
+		t.Fatalf("outage history without evaluation = %+v, evaluated=%t, err=%v",
+			review.AutomaticHistory, review.Evaluated, err)
+	}
+	if stages := review.AutomaticHistory.Stages; len(stages) != 1 || stages[0].Stage != "artist" ||
+		stages[0].Query == "" || stages[0].Count != nil || stages[0].Reason != "provider_unavailable" {
+		t.Fatalf("outage artist stage should have a saved query but no count: %+v", stages)
+	}
 	var pendingAfter int
 	if err := run.db.NewRaw(`SELECT count(*) FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(run.ctx, &pendingAfter); err != nil {
 		t.Fatalf("count pending current wakes after outage: %v", err)
@@ -376,9 +386,35 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 		reviewEvidence.Accepted.RequestID == uuid.Nil || reviewEvidence.Accepted.CacheKey == "" {
 		t.Fatalf("persisted artist review evidence is incomplete: %s err=%v", evidence, err)
 	}
-	review, err := service.NewMatchingReviewService(persistence.NewIncomingMatchCandidateRepository(run.db)).Get(run.ctx, run.source.group.ID)
+	// Another accepted dependency is not the search proved by the acquisition.
+	unrelatedRequest := uuid.New()
+	const unrelatedCacheKey = `artist-search:0:10:artist:"Unrelated Artist"`
+	if _, err := run.db.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,provider_cache_key,
+		provider_source_id,provider_configuration_identity,finished_at)
+		SELECT ?,'provider_artist_search','succeeded','complete','{"query":"artist:\"Unrelated Artist\""}',?,
+			provider_source_id,provider_configuration_identity,now()
+		FROM operation WHERE id=?`, unrelatedRequest, unrelatedCacheKey, reviewEvidence.Accepted.RequestID).Exec(run.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run.db.NewRaw(`INSERT INTO matching_provider_dependency
+		(parent_run_id,request_id,cache_key,terminal_outcome,settled_at,accepted_artist_response)
+		VALUES (?,?,?,'succeeded',now(),jsonb_build_object('kind','provider_artist_search','cache_key',?::text,
+			'payload','{"artists":[{"name":"Unrelated Artist"}]}'::jsonb))`,
+		runID, unrelatedRequest, unrelatedCacheKey, unrelatedCacheKey).Exec(run.ctx); err != nil {
+		t.Fatal(err)
+	}
+	reviews := service.NewMatchingReviewService(persistence.NewIncomingMatchCandidateRepository(run.db))
+	review, err := reviews.Get(run.ctx, run.source.group.ID)
 	if err != nil || !review.Evaluated || !review.ProposalAvailable {
 		t.Fatalf("read completed artist review: evaluated=%t proposal=%t err=%v", review.Evaluated, review.ProposalAvailable, err)
+	}
+	history := review.AutomaticHistory
+	if history == nil || history.Status != "no_results" || history.Revision != review.EvaluationRevision ||
+		len(history.Stages) != 1 || history.Stages[0].Stage != "artist" ||
+		history.Stages[0].Query != `(artist:"Fixture Artist" OR artist:"fixture artist")` ||
+		history.Stages[0].Count == nil || *history.Stages[0].Count != 0 ||
+		history.Stages[0].Reason != "artist_search_no_results" {
+		t.Fatalf("empty artist search history = %+v; evaluation revision = %q", history, review.EvaluationRevision)
 	}
 
 	// The handoff has no live background work, so the startup ownership proof
@@ -401,6 +437,17 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	if err := run.db.NewRaw(`SELECT consumed_at IS NOT NULL FROM matching_delivery
 		WHERE run_id=? AND river_job_id=?`, runID, run.jobID).Scan(run.ctx, &consumed); err != nil || !consumed {
 		t.Fatalf("parked review delivery consumed=%t err=%v; want the claimed handoff consumed", consumed, err)
+	}
+	if _, err := run.db.NewRaw(`UPDATE matching_acquisition_phase SET response_provenance='[]' WHERE run_id=?`,
+		runID).Exec(run.ctx); err != nil {
+		t.Fatal(err)
+	}
+	review, err = reviews.Get(run.ctx, run.source.group.ID)
+	if err != nil || review.AutomaticHistory == nil || len(review.AutomaticHistory.Stages) != 1 {
+		t.Fatalf("history without search attribution = %+v, err=%v", review.AutomaticHistory, err)
+	}
+	if stage := review.AutomaticHistory.Stages[0]; stage.Query != "" || stage.Count != nil {
+		t.Fatalf("unattributed artist history guessed a query or count: %+v", stage)
 	}
 }
 

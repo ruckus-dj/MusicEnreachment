@@ -11,6 +11,10 @@ import {
 import type { IncomingTagComparisonSource } from "../incoming/incomingTagComparisonModel";
 import type { ManualReleasePreparationSource } from "./ManualReleasePreparationOutlet";
 import type { ManualSearchSource } from "./ManualSearchOutlet";
+import {
+  type MatchingAutomaticHistory,
+  MatchingAutomaticHistoryView,
+} from "./MatchingAutomaticHistoryView";
 import { MatchingBoard, type MatchingBoardProps } from "./MatchingBoard";
 import { MatchingEvidenceInspector } from "./MatchingEvidenceInspector";
 import { MatchingPreview, type MatchingPreviewRow } from "./MatchingPreview";
@@ -209,6 +213,8 @@ export type MatchingScreenViewWorkspace = {
   };
   encoding?: IncomingTagEncodingReviewSource;
   tagComparison?: IncomingTagComparisonSource;
+  /** Null means the review was read but has no automatic history. */
+  automaticHistory?: MatchingAutomaticHistory | null;
   evaluation?: {
     loading?: string;
     error?: { text: string; retry: MatchingScreenViewAction };
@@ -819,6 +825,13 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
         <p className="rounded-lg border border-[var(--line)] p-3 text-sm">
           {model.evaluation.noReleases}
         </p>
+      ) : null}
+      {model.automaticHistory !== undefined ? (
+        <MatchingAutomaticHistoryView
+          key={model.groupSelect?.value}
+          history={model.automaticHistory}
+          locale={model.locale}
+        />
       ) : null}
       <MatchingReviewSearchView
         locale={model.locale}
