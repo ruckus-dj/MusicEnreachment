@@ -108,12 +108,13 @@ func (repository *SourceInventoryRepository) ReadPendingCurrentRequests(ctx cont
 }
 
 // AcknowledgeCurrentRequestWith acknowledges no more than the generation the
-// consumer observed. A concurrent later request remains pending.
+// consumer observed. A concurrent later request remains pending. Acknowledgment
+// alone does not change mandatory artist search authority.
 func (repository *SourceInventoryRepository) AcknowledgeCurrentRequestWith(ctx context.Context, tx bun.IDB, groupID uuid.UUID, observedGeneration int64) error {
 	if tx == nil || groupID == uuid.Nil || observedGeneration < 1 {
 		return fmt.Errorf("acknowledge current incoming matching request: valid transaction, group, and generation are required")
 	}
-	result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation
+	result, err := tx.NewRaw(`UPDATE incoming_matching_generation
 		SET reconciled_generation=GREATEST(reconciled_generation, ?), updated_at=now()
 		WHERE group_id=? AND requested_generation >= ? AND reconciled_generation < ?`,
 		observedGeneration, groupID, observedGeneration, observedGeneration).Exec(ctx)
@@ -161,6 +162,7 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedCurrentGroup(ctx 
 		if exists {
 			return nil
 		}
+		// Unlike acknowledgment alone, this write can clear the current run.
 		result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation generation
 				SET reconciled_generation=GREATEST(generation.reconciled_generation, ?),
 					current_run_id=CASE WHEN EXISTS (
@@ -237,7 +239,7 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedActiveCurrentGrou
 		if len(activity.ActiveMembers) > 0 {
 			return nil
 		}
-		result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation
+		result, err := tx.NewRaw(`UPDATE incoming_matching_generation
 				SET reconciled_generation=GREATEST(reconciled_generation, ?), updated_at=now()
 				WHERE group_id=? AND requested_generation >= ? AND reconciled_generation < ?`,
 			observedGeneration, groupID, observedGeneration, observedGeneration).Exec(ctx)

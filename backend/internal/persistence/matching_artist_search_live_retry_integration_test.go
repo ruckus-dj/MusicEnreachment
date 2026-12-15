@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
@@ -118,6 +119,82 @@ func TestMandatoryArtistSearchRetriesParentDispatchPostgreSQL(t *testing.T) {
 			}
 			if hook.observations != wantObservations || hook.intervene != nil {
 				t.Fatalf("scope observations=%d, want %d; barrier run=%v", hook.observations, wantObservations, hook.intervene == nil)
+			}
+		})
+	}
+}
+
+func TestMandatoryArtistSearchClaimDuringCurrentRequestReconciliationPostgreSQL(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"acknowledgment", "displacement", "displacement ABA"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			run := prepareMandatoryArtistSearchBudget(t)
+			ctx, cancel := context.WithTimeout(run.ctx, 10*time.Second)
+			defer cancel()
+			groupID := run.source.group.ID
+			inventory := persistence.NewSourceInventoryRepository(run.db)
+			var requested, reconciled int64
+			if err := run.db.NewRaw(`SELECT requested_generation,reconciled_generation
+				FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &requested, &reconciled); err != nil {
+				t.Fatal(err)
+			}
+			if requested <= reconciled {
+				t.Fatalf("fixture has no pending acknowledgment: requested=%d reconciled=%d", requested, reconciled)
+			}
+			run.exec(t, `UPDATE operation SET provider_delivery_claimed_at=NULL WHERE id=?`, run.fence.OperationID)
+
+			// Commit the reconciliation change after the child has observed the
+			// revision, but before its provisional claim and final confirmation.
+			hook := mandatorySearchDispatchBarrier{query: "UPDATE operation SET state='running', stage='fetching_provider'",
+				intervene: func(ctx context.Context) {
+					if err := run.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						if change == "acknowledgment" {
+							return inventory.AcknowledgeCurrentRequestWith(ctx, tx, groupID, requested)
+						}
+						return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{groupID})
+					}); err != nil {
+						t.Fatalf("intervening reconciliation: %v", err)
+					}
+					if change == "displacement ABA" {
+						// Restore the old generation after the real request
+						// commits, without undoing that writer's hard revision.
+						if _, err := run.db.NewRaw(`UPDATE incoming_matching_generation SET requested_generation=? WHERE group_id=?`,
+							requested, groupID).Exec(ctx); err != nil {
+							t.Fatalf("restore requested generation: %v", err)
+						}
+					}
+				}}
+			cache := persistence.NewProviderCacheRepository(run.db.WithQueryHook(&hook))
+			got, _, err := cache.ClaimMandatoryArtistSearchDelivery(ctx, run.fence.OperationID, run.fence.Attempt, run.fence.RiverJobID)
+			if hook.intervene != nil || hook.observations != 1 {
+				t.Fatalf("claim interleaving: ran=%v observations=%d", hook.intervene == nil, hook.observations)
+			}
+			wantEpoch := run.fence.ExecutionEpoch
+			switch change {
+			case "acknowledgment":
+				wantEpoch++
+				wantFence := run.fence
+				wantFence.ExecutionEpoch = wantEpoch
+				if err != nil || got != wantFence {
+					t.Fatalf("claim after acknowledgment: %+v, %v; want %+v", got, err, wantFence)
+				}
+				reconciled = requested
+			default:
+				if !errors.Is(err, persistence.ErrMandatoryArtistSearchStale) || got != (persistence.ProviderDeliveryFence{}) {
+					t.Fatalf("claim after %s: %+v, %v; want stale and no fence", change, got, err)
+				}
+				if change == "displacement" {
+					requested++
+				}
+			}
+			var intact bool
+			if err := run.db.NewRaw(`SELECT op.provider_execution_epoch=? AND (op.provider_delivery_claimed_at IS NOT NULL)=?
+				AND op.mandatory_artist_search_attempts=0 AND op.mandatory_artist_search_last_charged_epoch IS NULL
+				AND generation.requested_generation=? AND generation.reconciled_generation=?
+				FROM operation op CROSS JOIN incoming_matching_generation generation WHERE op.id=? AND generation.group_id=?`,
+				wantEpoch, change == "acknowledgment", requested, reconciled, run.fence.OperationID, groupID).Scan(ctx, &intact); err != nil || !intact {
+				t.Fatalf("committed claim, budget or generation mismatch: intact=%v err=%v", intact, err)
 			}
 		})
 	}
