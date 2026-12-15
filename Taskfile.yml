@@ -221,7 +221,7 @@ tasks:
     cmds:
       # deadcode reports findings on stdout without failing.
       - |
-        findings=$(go run golang.org/x/tools/cmd/deadcode@v0.53.0 -test=false ./cmd/server ./internal/...) || exit $?
+        findings=$(go run golang.org/x/tools/cmd/deadcode@v0.53.0 -test=false ./cmd/server ./cmd/matching-replay ./internal/...) || exit $?
         if [ -n "$findings" ]; then
           printf '%s\n' "$findings"
           exit 1
@@ -231,7 +231,7 @@ tasks:
     internal: true
     dir: backend
     cmds:
-      - golangci-lint run --default=none -E unused --tests=false --issues-exit-code=1 --max-issues-per-linter=0 --max-same-issues=0 ./cmd/server ./internal/...
+      - golangci-lint run --default=none -E unused --tests=false --issues-exit-code=1 --max-issues-per-linter=0 --max-same-issues=0 ./cmd/server ./cmd/matching-replay ./internal/...
 
   check:unused:knip:
     internal: true

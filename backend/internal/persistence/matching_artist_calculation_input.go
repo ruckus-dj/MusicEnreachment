@@ -85,28 +85,33 @@ func readCurrentArtistCalculationInput(ctx context.Context, tx bun.Tx, groupID u
 	if err != nil {
 		return input, err
 	}
+	err = readCurrentArtistCalculationGraph(ctx, tx, &input, releaseIDs, lock)
+	return input, err
+}
+
+func readCurrentArtistCalculationGraph(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, releaseIDs []string, lock bool) error {
 	input.Witness.ReleaseIDs = append([]string{}, releaseIDs...)
 	source, err := readCurrentArtistSource(ctx, tx, lock)
 	if err != nil {
-		return input, err
+		return err
 	}
 	input.Projection = ProviderMatchingSnapshot{Source: source}
 	if len(releaseIDs) != 0 {
 		input.Projection, err = readCurrentArtistMatchingProjection(ctx, tx, source, releaseIDs)
 		if err != nil {
-			return input, err
+			return err
 		}
 		for _, release := range input.Projection.Releases {
 			if !release.Complete {
-				return input, ErrMatchingCanonicalGraphUnavailable
+				return ErrMatchingCanonicalGraphUnavailable
 			}
 		}
-		if err := readCurrentArtistMaterializations(ctx, tx, &input); err != nil {
-			return input, err
+		if err := readCurrentArtistMaterializations(ctx, tx, input); err != nil {
+			return err
 		}
 	}
-	input.Witness.EffectiveGraphSHA256, err = currentArtistGraphDigest(input)
-	return input, err
+	input.Witness.EffectiveGraphSHA256, err = currentArtistGraphDigest(*input)
+	return err
 }
 
 func readCurrentMatchingCalculationTargetTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID) (CurrentArtistCalculationInput, error) {
@@ -190,17 +195,23 @@ func readCurrentArtistTarget(ctx context.Context, tx bun.Tx, input *CurrentArtis
 		return err
 	}
 	input.Witness.ActiveGroupRevision = IncomingActiveRevision(input.GroupRevision, activity.ReadyCount, activity.ActiveReady)
-	target := automaticArtistTargetCapture{GroupID: input.GroupID}
-	members := make(map[uuid.UUID]int, len(activity.ActiveReady))
-	for _, id := range activity.ActiveReady {
-		members[id] = len(target.Members)
-		target.Members = append(target.Members, automaticArtistTargetMember{VariantID: id, Ready: true})
+	return readCurrentArtistTargetCaptures(ctx, tx, input, activity.ActiveReady, activity.ActiveLocations)
+}
+
+func readCurrentArtistTargetCaptures(
+	ctx context.Context,
+	tx bun.Tx,
+	input *CurrentArtistCalculationInput,
+	memberIDs []uuid.UUID,
+	locations []IncomingGroupingMemberLocation,
+) error {
+	members := make(map[uuid.UUID]struct{}, len(memberIDs))
+	for _, id := range memberIDs {
+		members[id] = struct{}{}
 	}
-	var locationIDs []uuid.UUID
-	for _, location := range activity.ActiveLocations {
-		if i, ok := members[location.VariantID]; ok {
-			target.Members[i].Locations = append(target.Members[i].Locations, location)
-			input.Locations = append(input.Locations, location)
+	locationIDs := make([]uuid.UUID, 0, len(locations))
+	for _, location := range locations {
+		if _, ok := members[location.VariantID]; ok {
 			locationIDs = append(locationIDs, location.LocationID)
 		}
 	}
@@ -211,11 +222,33 @@ func readCurrentArtistTarget(ctx context.Context, tx bun.Tx, input *CurrentArtis
 	if err != nil {
 		return err
 	}
+	return projectArtistTargetCaptures(input, memberIDs, locations, captures)
+}
+
+func projectArtistTargetCaptures(
+	input *CurrentArtistCalculationInput,
+	memberIDs []uuid.UUID,
+	locations []IncomingGroupingMemberLocation,
+	captures []IncomingGroupingCapture,
+) error {
+	target := automaticArtistTargetCapture{GroupID: input.GroupID}
+	members := make(map[uuid.UUID]int, len(memberIDs))
+	for _, id := range memberIDs {
+		members[id] = len(target.Members)
+		target.Members = append(target.Members, automaticArtistTargetMember{VariantID: id, Ready: true})
+	}
+	for _, location := range locations {
+		if i, ok := members[location.VariantID]; ok {
+			target.Members[i].Locations = append(target.Members[i].Locations, location)
+			input.Locations = append(input.Locations, location)
+		}
+	}
 	for _, capture := range captures {
 		if i, ok := members[capture.VariantID]; ok {
 			target.Members[i].Captures = append(target.Members[i].Captures, capture)
 		}
 	}
+	var err error
 	input.Captures, err = matchingLayoutTargetReadyCaptures(target)
 	return err
 }
