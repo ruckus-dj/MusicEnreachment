@@ -90,10 +90,15 @@ func (preparation PublicationSimplePreparation) PrepareAudioUpgrade(
 	if err := preparation.buildAudioCandidate(ctx, input.Format, sourceFacts, privateSource, outputPath); err != nil {
 		return PublicationSimplePreparationResult{}, fmt.Errorf("transform audio-upgrade candidate: %w", err)
 	}
-	if _, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(input.DesiredTags), nil); err != nil {
+	if err := preparation.modifyCandidate(ctx, outputPath, func() error {
+		_, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(input.DesiredTags), nil)
+		return err
+	}); err != nil {
 		return PublicationSimplePreparationResult{}, fmt.Errorf("restore current publication metadata: %w", err)
 	}
-	if err := metadata.RestoreArtworkSnapshot(ctx, outputPath, artworkSnapshot); err != nil {
+	if err := preparation.modifyCandidate(ctx, outputPath, func() error {
+		return metadata.RestoreArtworkSnapshot(ctx, outputPath, artworkSnapshot)
+	}); err != nil {
 		return PublicationSimplePreparationResult{}, fmt.Errorf("restore current publication artwork: %w", err)
 	}
 	finalCapture, err := preparation.MetadataReader.Read(ctx, outputPath, request)

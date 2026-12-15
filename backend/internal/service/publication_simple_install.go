@@ -596,7 +596,7 @@ const simplePublicationPrivateInputName = "source-input"
 // copyHeldPublicationSource copies only bytes whose opened-file size and mtime
 // still match the frozen inventory facts. The copy is made after tool resolution
 // so a source changed since the earlier hold check can never reach a transformer.
-func copyHeldPublicationSource(ctx context.Context, input *persistence.PublicationAudioInput, destination string) (resultErr error) {
+func copyHeldPublicationSource(ctx context.Context, input *persistence.PublicationAudioInput, destination string, record ...func(fs.FileInfo) error) (resultErr error) {
 	root, err := sourcefs.NewOpener().OpenRoot(ctx, input.ConfiguredRootPath)
 	if err != nil {
 		return fmt.Errorf("open held publication source root for private copy: %w", err)
@@ -639,9 +639,7 @@ func copyHeldPublicationSource(ctx context.Context, input *persistence.Publicati
 	if copyErr == nil {
 		syncErr = output.Sync()
 	}
-	closeErr := output.Close()
-	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
-		_ = os.Remove(destination)
+	if err := finishPublicationPreparationCopy(output, errors.Join(copyErr, syncErr), record); err != nil {
 		return fmt.Errorf("copy held publication source to private input: %w", err)
 	}
 	return nil
@@ -812,7 +810,13 @@ func audioUpgradeTargetRelativePath(currentRelative string, format publication.A
 // no-follow handle. Size, modification time and digest must match the frozen
 // witness, and the source must not change during the copy; the private snapshot
 // is the only CURRENT bytes the preparation reader sees.
-func copyFrozenAudioUpgradeInspection(ctx context.Context, file sourcefs.RegularFile, ownership persistence.PublicationFileIdentity, destination string) (resultErr error) {
+func copyFrozenAudioUpgradeInspection(
+	ctx context.Context,
+	file sourcefs.RegularFile,
+	ownership persistence.PublicationFileIdentity,
+	destination string,
+	record ...func(fs.FileInfo) error,
+) error {
 	if file == nil || ownership.SizeBytes == nil || *ownership.SizeBytes < 0 || ownership.MTime == nil || len(ownership.SHA256) != 2*sha256.Size {
 		return errors.New("current audio-upgrade publication witness is incomplete")
 	}
@@ -856,9 +860,7 @@ func copyFrozenAudioUpgradeInspection(ctx context.Context, file sourcefs.Regular
 		}
 	}
 	syncErr := output.Sync()
-	closeErr := output.Close()
-	if err := errors.Join(copyErr, statErr, syncErr, closeErr); err != nil {
-		_ = os.Remove(destination)
+	if err := finishPublicationPreparationCopy(output, errors.Join(copyErr, statErr, syncErr), record); err != nil {
 		return fmt.Errorf("copy current audio-upgrade publication: %w", err)
 	}
 	return nil

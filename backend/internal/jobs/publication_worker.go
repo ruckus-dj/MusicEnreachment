@@ -46,6 +46,16 @@ func NewPublicationWorker(executor PublicationDeliveryExecutor, operations publi
 	return &PublicationWorker{executor: executor, operations: operations}
 }
 
+// Preparation includes source copying, waiting for a shared subprocess slot,
+// transcoding, metadata writes and verification. A one-minute deadline can
+// repeatedly interrupt the same large input before the private handoff.
+func (*PublicationWorker) Timeout(job *river.Job[publication.TrackArgs]) time.Duration {
+	if job != nil && job.JobRow != nil && job.Queue == publication.PreparationQueue {
+		return 15 * time.Minute
+	}
+	return 0 // Keep the client timeout for installation and recovery.
+}
+
 func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[publication.TrackArgs]) error {
 	if worker == nil || worker.executor == nil || job == nil || job.JobRow == nil || job.Args.OperationID == uuid.Nil || job.ID < 1 || job.Attempt < 1 {
 		return errors.New("publication worker or delivery identity is incomplete")

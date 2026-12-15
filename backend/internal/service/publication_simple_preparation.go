@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -40,6 +41,7 @@ type PublicationSimplePreparation struct {
 	// PrivateAudioInput is an already verified copy owned by the caller.
 	PrivateAudioInput bool
 	rememberScratch   func(context.Context, string) error
+	preparedFiles     *preparedPublicationFiles
 	// AudioCandidateLimit bounds staging transcodes; reaching it is an error,
 	// never a successful truncated publication.
 	AudioCandidateLimit int64
@@ -352,20 +354,15 @@ func (preparation PublicationSimplePreparation) Prepare(
 	if input.Audio != nil && preparation.PrivateAudioInput {
 		tempInput = inputPath
 	} else {
-		if err := copyCurrentPublication(inputPath, tempInput); err != nil {
+		if err := preparation.copyPreparationScratch(ctx, inputPath, tempInput); err != nil {
 			return PublicationSimplePreparationResult{}, err
-		}
-		if preparation.rememberScratch != nil {
-			if err := preparation.rememberScratch(ctx, tempInput); err != nil {
-				return PublicationSimplePreparationResult{}, err
-			}
 		}
 	}
 	facts := sourceFacts.AudioSourceFacts()
 	if input.Rewrite != nil && input.Format == publication.AudioFormatSource {
 		// Rewrites retain the current container and its artwork; a transform is
 		// needed only when the requested format differs from the current one.
-		if err := copyCurrentPublication(tempInput, outputPath); err != nil {
+		if err := preparation.copyPreparationCandidate(ctx, tempInput, outputPath); err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("copy native publication candidate: %w", err)
 		}
 	} else {
@@ -374,7 +371,9 @@ func (preparation PublicationSimplePreparation) Prepare(
 		}
 	}
 	if input.Audio != nil {
-		if err := metadata.ClearArtwork(ctx, outputPath); err != nil {
+		if err := preparation.modifyCandidate(ctx, outputPath, func() error {
+			return metadata.ClearArtwork(ctx, outputPath)
+		}); err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("clear source artwork from first publication candidate: %w", err)
 		}
 	}
@@ -465,20 +464,24 @@ func (preparation PublicationSimplePreparation) Prepare(
 			if !ok {
 				nativeWriter = nativeFlacArtworkMetadataWriter{}
 			}
-			_, err := nativeWriter.WriteFlacTagsPreservingArtwork(ctx, outputPath, tags, snapshot)
-			return err
+			return preparation.modifyCandidate(ctx, outputPath, func() error {
+				_, err := nativeWriter.WriteFlacTagsPreservingArtwork(ctx, outputPath, tags, snapshot)
+				return err
+			})
 		}
-		_, err := preparation.Metadata.Write(ctx, outputPath, tags, nil)
-		return err
+		return preparation.modifyCandidate(ctx, outputPath, func() error {
+			_, err := preparation.Metadata.Write(ctx, outputPath, tags, nil)
+			return err
+		})
 	}
 	// Rebuild only this private candidate from the copied input. This bounded
 	// path has no journal or acknowledgement protocol.
 	rebuildWithoutLyrics := func() error {
-		if err := os.Remove(outputPath); err != nil {
+		if err := preparation.removeCandidateForRebuild(ctx, outputPath); err != nil {
 			return fmt.Errorf("remove initial publication candidate after optional lyrics failure: %w", err)
 		}
 		if input.Rewrite != nil && input.Format == publication.AudioFormatSource {
-			if err := copyCurrentPublication(tempInput, outputPath); err != nil {
+			if err := preparation.copyPreparationCandidate(ctx, tempInput, outputPath); err != nil {
 				return fmt.Errorf("rebuild initial publication candidate without lyrics: %w", err)
 			}
 		} else if err := preparation.buildAudioCandidate(ctx, input.Format, facts, tempInput, outputPath); err != nil {
@@ -559,13 +562,8 @@ func (preparation PublicationSimplePreparation) Prepare(
 			return PublicationSimplePreparationResult{}, fmt.Errorf("observe first-audio cover baseline: %w", assetsErr)
 		}
 		baseline := filepath.Join(tempDir, "cover-baseline."+string(sourceFacts.Container))
-		if err := copyCurrentPublication(outputPath, baseline); err != nil {
+		if err := preparation.copyPreparationScratch(ctx, outputPath, baseline); err != nil {
 			return PublicationSimplePreparationResult{}, err
-		}
-		if preparation.rememberScratch != nil {
-			if err := preparation.rememberScratch(ctx, baseline); err != nil {
-				return PublicationSimplePreparationResult{}, err
-			}
 		}
 		cover, err := publicationCoverFromDerivative(receipt)
 		if err != nil {
@@ -585,7 +583,11 @@ func (preparation PublicationSimplePreparation) Prepare(
 			if !ok {
 				return PublicationSimplePreparationResult{}, errors.New("cover-only publication writer is unavailable")
 			}
-			writeResult, err = coverOnlyWriter.WriteCoverOnly(ctx, outputPath, cover)
+			err = preparation.modifyCandidate(ctx, outputPath, func() error {
+				var writeErr error
+				writeResult, writeErr = coverOnlyWriter.WriteCoverOnly(ctx, outputPath, cover)
+				return writeErr
+			})
 		} else {
 			optionalWriter, ok := preparation.Metadata.(interface {
 				WriteWithOptionalAssets(context.Context, string, map[string][]string, *metadata.Cover) (metadata.OptionalAssetsWriteResult, error)
@@ -593,7 +595,11 @@ func (preparation PublicationSimplePreparation) Prepare(
 			if !ok {
 				return PublicationSimplePreparationResult{}, errors.New("optional publication cover writer is unavailable")
 			}
-			writeResult, err = optionalWriter.WriteWithOptionalAssets(ctx, outputPath, tags, cover)
+			err = preparation.modifyCandidate(ctx, outputPath, func() error {
+				var writeErr error
+				writeResult, writeErr = optionalWriter.WriteWithOptionalAssets(ctx, outputPath, tags, cover)
+				return writeErr
+			})
 		}
 		if err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("write publication candidate optional assets: %w", err)
@@ -620,10 +626,10 @@ func (preparation PublicationSimplePreparation) Prepare(
 			}
 		}
 		if warning != "" {
-			if err := os.Remove(outputPath); err != nil {
+			if err := preparation.removeCandidateForRebuild(ctx, outputPath); err != nil {
 				return PublicationSimplePreparationResult{}, err
 			}
-			if err := copyCurrentPublication(baseline, outputPath); err != nil {
+			if err := preparation.copyPreparationCandidate(ctx, baseline, outputPath); err != nil {
 				return PublicationSimplePreparationResult{}, fmt.Errorf("restore candidate after optional cover failure: %w", err)
 			}
 		}
@@ -846,6 +852,9 @@ func (preparation PublicationSimplePreparation) buildAudioCandidate(
 	if runErr != nil {
 		return runErr
 	}
+	if err := preparation.rememberCreatedCandidate(ctx, outputPath); err != nil {
+		return err
+	}
 	if preparation.AudioCandidateLimit > 0 {
 		info, err := os.Stat(outputPath)
 		if err != nil {
@@ -891,7 +900,7 @@ func simpleInitialLyricsProjection(
 	return projection, nil
 }
 
-func copyCurrentPublication(source, destination string) (resultErr error) {
+func copyCurrentPublication(source, destination string, record ...func(fs.FileInfo) error) (resultErr error) {
 	sourceFile, err := os.Open(source)
 	if err != nil {
 		return fmt.Errorf("open current publication for rewrite: %w", err)
@@ -907,9 +916,7 @@ func copyCurrentPublication(source, destination string) (resultErr error) {
 	}
 	_, copyErr := io.Copy(output, sourceFile)
 	syncErr := output.Sync()
-	closeErr := output.Close()
-	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
-		_ = os.Remove(destination)
+	if err := finishPublicationPreparationCopy(output, errors.Join(copyErr, syncErr), record); err != nil {
 		return fmt.Errorf("copy current publication to temporary input: %w", err)
 	}
 	return nil

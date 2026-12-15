@@ -119,26 +119,15 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	}
 	staging := work.staging
 	defer func() { resultErr = errors.Join(resultErr, staging.close()) }()
-	scratch := make(map[string]fs.FileInfo)
+	fileName := "candidate" + path.Ext(manifest.RelativePath)
+	files := &preparedPublicationFiles{
+		work: work, candidateName: fileName, scratch: make(map[string]fs.FileInfo),
+	}
+	preparation.preparedFiles = files
 	receipt := persistence.PublicationPreparedCandidate{OutputPath: filepath.Clean(outputPath), DirectoryName: work.name}
 	private := true
 	defer func() {
-		if private && resultErr != nil && !commands.QuiescenceUnknown() {
-			if abortStore, ok := store.(preparedAbortStore); ok {
-				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-				defer cancel()
-				resultErr = errors.Join(resultErr, work.abortPreparation(cleanupCtx, abortStore, guard, receipt, scratch))
-				return
-			}
-		}
-		resultErr = errors.Join(resultErr, work.dir.Close())
-		if commands.QuiescenceUnknown() {
-			// A runner that cannot prove that it returned cannot free either
-			// the space or the writer fence while this process is still alive.
-			retainPublicationStagingLease(work.lease)
-			return
-		}
-		resultErr = errors.Join(resultErr, work.lease.Close())
+		resultErr = errors.Join(resultErr, files.finish(ctx, store, guard, receipt, private && resultErr != nil, commands.QuiescenceUnknown()))
 		if resultErr == nil {
 			// A referenced file is charged at the smaller bound only after
 			// .writer has been released.
@@ -156,27 +145,12 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		})
 		return prepared, err
 	}
-	fileName := "candidate" + path.Ext(manifest.RelativePath)
 	privateSource := filepath.Join(work.absolute, simplePublicationPrivateInputName)
-	preparation.rememberScratch = func(ctx context.Context, filename string) error {
-		if filepath.Dir(filename) != work.absolute {
-			return errors.New("publication scratch file is outside private staging")
-		}
-		name := filepath.Base(filename)
-		info, _, err := observePublicationCandidate(ctx, work.dir, name, false)
-		if err == nil {
-			scratch[name] = info
-		}
-		return err
-	}
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
 	if input.Audio != nil {
-		if err := copyHeldPublicationSource(ctx, input.Audio, privateSource); err != nil {
-			return err
-		}
-		if err := preparation.rememberScratch(ctx, privateSource); err != nil {
+		if err := copyHeldPublicationSource(ctx, input.Audio, privateSource, files.recordScratchCopy(ctx, privateSource)); err != nil {
 			return err
 		}
 	}
@@ -199,11 +173,8 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 			return fmt.Errorf("open current provider-tag publication: %w", openErr)
 		}
 		inspection := filepath.Join(work.absolute, "current"+path.Ext(current.RelativePath))
-		copyErr := copyFrozenAudioUpgradeInspection(ctx, file, current.Ownership, inspection)
+		copyErr := copyFrozenAudioUpgradeInspection(ctx, file, current.Ownership, inspection, files.recordScratchCopy(ctx, inspection))
 		if err := errors.Join(copyErr, file.Close()); err != nil {
-			return err
-		}
-		if err := preparation.rememberScratch(ctx, inspection); err != nil {
 			return err
 		}
 		prepared, err = withLease(func(ctx context.Context) (PublicationSimplePreparationResult, error) {
@@ -229,11 +200,8 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 			return fmt.Errorf("open current audio-upgrade publication: %w", openErr)
 		}
 		inspection := filepath.Join(work.absolute, "current"+path.Ext(current.RelativePath))
-		copyErr := copyFrozenAudioUpgradeInspection(ctx, file, current.Ownership, inspection)
+		copyErr := copyFrozenAudioUpgradeInspection(ctx, file, current.Ownership, inspection, files.recordScratchCopy(ctx, inspection))
 		if err := errors.Join(copyErr, file.Close()); err != nil {
-			return err
-		}
-		if err := preparation.rememberScratch(ctx, inspection); err != nil {
 			return err
 		}
 		prepared, err = withLease(func(ctx context.Context) (PublicationSimplePreparationResult, error) {
@@ -255,7 +223,7 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if err != nil {
 		return err
 	}
-	if digest != prepared.Observation.PayloadSHA256 || info.Size() > publicationStagingFinalBytes {
+	if !files.matchesCandidate(info) || digest != prepared.Observation.PayloadSHA256 || info.Size() > publicationStagingFinalBytes {
 		return errors.New("publication staging file does not match the validated candidate or exceeds its size limit")
 	}
 	size, mtime := info.Size(), fileversion.NormalizeMTime(info.ModTime()).UnixMicro()
@@ -283,10 +251,10 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	if err := work.removeMeasuredFiles(ctx, scratch, fileName, publicationStagingWriterLock); err != nil {
+	if err := files.prune(ctx, true); err != nil {
 		return err
 	}
-	clear(scratch)
+	clear(files.scratch)
 	if err := syncPublicationDirectories(ctx, work.dir, staging.dir, staging.analysis, root); err != nil {
 		return err
 	}
@@ -319,19 +287,35 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	return nil
 }
 
-// Persist the abort while the producer still holds .writer. After closing
-// both handles, use the normal journal and reacquire custody for every unlink.
-func (work *publicationStagingCandidate) abortPreparation(ctx context.Context, store preparedAbortStore,
-	guard persistence.PublicationDeliveryGuard, receipt persistence.PublicationPreparedCandidate, scratch map[string]fs.FileInfo,
+func (files *preparedPublicationFiles) finish(ctx context.Context, store publicationStagingStore,
+	guard persistence.PublicationDeliveryGuard, receipt persistence.PublicationPreparedCandidate, abort, quiescenceUnknown bool,
 ) error {
-	err := work.removeMeasuredFiles(ctx, scratch, receipt.FileName, publicationStagingWriterLock)
+	work := files.work
+	if quiescenceUnknown {
+		// An unsettled writer may still use the files, or launch descendants.
+		retainPublicationStagingLease(work.lease)
+		return work.dir.Close()
+	}
+	abortStore, ok := store.(preparedAbortStore)
+	if !abort || !ok {
+		return errors.Join(work.dir.Close(), work.lease.Close())
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	// Once the full digest is available, retain the journal's stronger
+	// payload check and restartable unlink. Only earlier failures need
+	// producer-local removal before recording a marker-only abort.
+	err := files.prune(ctx, receipt.FileName != "")
 	if err == nil {
-		err = store.MarkPreparedPublicationWorkspaceAborted(ctx, guard, receipt)
+		err = syncPublicationDirectories(ctx, work.dir)
+	}
+	if err == nil {
+		err = abortStore.MarkPreparedPublicationWorkspaceAborted(ctx, guard, receipt)
 	}
 	if err = errors.Join(err, work.dir.Close(), work.lease.Close()); err != nil {
 		return fmt.Errorf("abort prepared publication workspace: %w", err)
 	}
-	return work.cleanRegisteredWorkspace(ctx, store)
+	return work.cleanRegisteredWorkspace(ctx, abortStore)
 }
 
 func (executor *PublicationExecutor) installFirstPublicationCandidate(

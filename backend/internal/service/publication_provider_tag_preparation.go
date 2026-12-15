@@ -39,13 +39,8 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 		return PublicationSimplePreparationResult{}, fmt.Errorf("create provider-tag temporary directory: %w", err)
 	}
 	privateCurrent := filepath.Join(tempDir, "provider-current"+filepath.Ext(input.Rewrite.RelativePath))
-	if err := copyCurrentPublication(currentPath, privateCurrent); err != nil {
+	if err := preparation.copyPreparationScratch(ctx, currentPath, privateCurrent); err != nil {
 		return PublicationSimplePreparationResult{}, err
-	}
-	if preparation.rememberScratch != nil {
-		if err := preparation.rememberScratch(ctx, privateCurrent); err != nil {
-			return PublicationSimplePreparationResult{}, err
-		}
 	}
 	witness := input.ProviderTags.Current
 	request := metadata.ReadRequest{CoverInspection: true, LimitSourceCover: false}
@@ -77,14 +72,19 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 	if beforeHash != input.ProviderTags.AudioPayloadSHA256 {
 		return PublicationSimplePreparationResult{}, errors.New("provider-tag CURRENT encoded audio changed")
 	}
-	if err := copyCurrentPublication(privateCurrent, outputPath); err != nil {
+	if err := preparation.copyPreparationCandidate(ctx, privateCurrent, outputPath); err != nil {
 		return PublicationSimplePreparationResult{}, err
 	}
 	if input.ProviderTags.Refresh == nil || !equalTags(before.Tags, input.DesiredTags) {
-		if _, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(input.DesiredTags), nil); err != nil {
+		if err := preparation.modifyCandidate(ctx, outputPath, func() error {
+			_, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(input.DesiredTags), nil)
+			return err
+		}); err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("write provider-tag candidate metadata: %w", err)
 		}
-		if err := metadata.RestoreArtworkSnapshot(ctx, outputPath, artwork); err != nil {
+		if err := preparation.modifyCandidate(ctx, outputPath, func() error {
+			return metadata.RestoreArtworkSnapshot(ctx, outputPath, artwork)
+		}); err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("restore provider-tag candidate artwork: %w", err)
 		}
 	}

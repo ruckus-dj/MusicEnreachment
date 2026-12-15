@@ -21,6 +21,18 @@ import (
 
 type publicationExecutorFunc func(context.Context, uuid.UUID, int64, int) error
 
+func TestPublicationWorkerExtendsOnlyPreparationTimeout(t *testing.T) {
+	worker := NewPublicationWorker(nil, nil)
+	job := &river.Job[publication.TrackArgs]{JobRow: &rivertype.JobRow{Queue: publication.PreparationQueue}}
+	if got := worker.Timeout(job); got != 15*time.Minute {
+		t.Fatalf("preparation timeout = %s", got)
+	}
+	job.Queue = publication.Queue
+	if got := worker.Timeout(job); got != 0 {
+		t.Fatalf("installer should inherit the client timeout, got %s", got)
+	}
+}
+
 func (executor publicationExecutorFunc) ExecutePublicationDelivery(ctx context.Context, id uuid.UUID, jobID int64, attempt int) error {
 	return executor(ctx, id, jobID, attempt)
 }
