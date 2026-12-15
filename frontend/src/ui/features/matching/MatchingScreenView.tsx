@@ -3,10 +3,12 @@ import { Input, Label, TextField } from "react-aria-components";
 import { AppBreadcrumbs } from "../../components/AppBreadcrumbs";
 import { AppButton } from "../../components/AppButton";
 import { focusView } from "../../components/useViewFocus";
+import { IncomingTagComparisonView } from "../incoming/IncomingTagComparisonView";
 import {
   IncomingTagEncodingReviewOutlet,
   type IncomingTagEncodingReviewSource,
 } from "../incoming/IncomingTagEncodingReviewOutlet";
+import type { IncomingTagComparisonSource } from "../incoming/incomingTagComparisonModel";
 import type { ManualReleasePreparationSource } from "./ManualReleasePreparationOutlet";
 import type { ManualSearchSource } from "./ManualSearchOutlet";
 import { MatchingBoard, type MatchingBoardProps } from "./MatchingBoard";
@@ -206,6 +208,7 @@ export type MatchingScreenViewWorkspace = {
     onChange: (value: string) => void;
   };
   encoding?: IncomingTagEncodingReviewSource;
+  tagComparison?: IncomingTagComparisonSource;
   evaluation?: {
     loading?: string;
     error?: { text: string; retry: MatchingScreenViewAction };
@@ -734,6 +737,13 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
             ))}
           </select>
         </label>
+      ) : null}
+      {model.tagComparison ? (
+        <IncomingTagComparisonView
+          key={model.groupSelect?.value}
+          locale={model.locale}
+          source={model.tagComparison}
+        />
       ) : null}
       {model.encoding ? (
         <IncomingTagEncodingReviewOutlet

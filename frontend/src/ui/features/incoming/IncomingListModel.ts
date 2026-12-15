@@ -1,5 +1,6 @@
 import type { Locale } from "../../i18n/types";
 import type { IncomingPublicationModel } from "./incomingPublicationModel";
+import type { IncomingTagComparisonSource } from "./incomingTagComparisonModel";
 
 export type IncomingGroupName = {
   album?: string;
@@ -69,6 +70,10 @@ export type IncomingListModel = {
   groups?: {
     rows: readonly IncomingListGroup[];
     regrouping?: "moving" | "moved" | "split" | "stale" | "failed";
+    comparison?: (
+      groupId: string,
+      names: ReadonlyMap<string, string>,
+    ) => IncomingTagComparisonSource;
     move: (
       groupId: string,
       fileId: string,

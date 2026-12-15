@@ -40,6 +40,7 @@ import type {
   IncomingReviewRequest,
 } from "../../ui/features/incoming/IncomingMatchingOutlet";
 import type { IncomingWorkspaceData } from "../../ui/features/incoming/IncomingWorkspaceView";
+import { incomingGroupNames as overviewGroupNames } from "../../ui/features/incoming/incomingGroupNames";
 import { incomingGroupsListHref } from "../../ui/features/incoming/incomingGroupsRoute";
 import {
   type IncomingFeedback,
@@ -319,6 +320,7 @@ export function useProductionIncomingModel(): IncomingWorkspaceData {
   const groupsPanel = useIncomingGroupsPanel({
     snapshot: groupsQuery.data,
     groupNames,
+    locale,
   });
   const list: IncomingListModel = {
     locale,
@@ -340,6 +342,7 @@ export function useProductionIncomingModel(): IncomingWorkspaceData {
       groupsQuery,
       groupNames,
       locale,
+      groupsPanel,
     }),
     creationData: {
       locale,
@@ -384,6 +387,7 @@ type ReviewInputs = {
   groupsQuery: ReturnType<typeof useIncomingGroupsSnapshot>;
   groupNames: ReturnType<typeof incomingGroupNames>;
   locale: Parameters<typeof incomingFeedbackText>[0];
+  groupsPanel: IncomingListModel["groups"];
 };
 
 function useReviewQuery(groupId: string, enabled: boolean) {
@@ -440,6 +444,7 @@ function useLiveMatchingReview(
     groupsQuery,
     groupNames,
     locale,
+    groupsPanel,
     reviewQuery,
     review,
   }: ReviewInputs & {
@@ -1688,6 +1693,16 @@ function useLiveMatchingReview(
           disabled: sameGroupInFlight,
         }),
       },
+      tagComparison: groupsPanel?.comparison
+        ? (() => {
+            const names = overviewGroupNames(groupsPanel.rows, locale);
+            const { read } = groupsPanel.comparison(
+              group.id,
+              new Map(groupsPanel.rows.map((row, i) => [row.id, names[i]])),
+            );
+            return { read };
+          })()
+        : undefined,
       evaluation: evaluationModel,
       authority: authorityModel,
       search: {

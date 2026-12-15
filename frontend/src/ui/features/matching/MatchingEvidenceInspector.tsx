@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   type EvidenceOverrideMessages,
   evidenceOverrideMessages,
@@ -133,6 +134,59 @@ function selectedEdge(
   );
 }
 
+export function CapturedTagsInspector({
+  rawTags,
+  displayTags,
+  locale,
+  lazy = false,
+}: Pick<
+  MatchingEvidenceInspectorProps,
+  "rawTags" | "displayTags" | "locale"
+> & {
+  lazy?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  if (!rawTags) return null;
+  const copy = evidenceOverrideMessages[locale];
+  const render = open || !lazy;
+  const readableTags =
+    render && displayTags && !sameTags(rawTags, displayTags)
+      ? displayTags
+      : undefined;
+  const tagText = `whitespace-pre-wrap rounded bg-[var(--surface)] p-2 ${lazy ? "wrap-anywhere" : "overflow-x-auto overscroll-x-contain"}`;
+  return (
+    <details
+      className="mt-2 text-sm"
+      onToggle={lazy ? (event) => setOpen(event.currentTarget.open) : undefined}
+    >
+      <summary className="cursor-pointer rounded font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus)]">
+        {copy.rawTags}
+      </summary>
+      {render &&
+        (readableTags ? (
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <div className="min-w-0">
+              <p className="font-medium">{copy.originalTags}</p>
+              <pre className={`mt-1 ${tagText}`}>
+                {JSON.stringify(rawTags, null, 2)}
+              </pre>
+            </div>
+            <div className="min-w-0">
+              <p className="font-medium">{copy.readableTags}</p>
+              <pre className={`mt-1 ${tagText}`}>
+                {JSON.stringify(readableTags, null, 2)}
+              </pre>
+            </div>
+          </div>
+        ) : (
+          <pre className={`${tagText} mt-2`}>
+            {JSON.stringify(rawTags, null, 2)}
+          </pre>
+        ))}
+    </details>
+  );
+}
+
 export function MatchingEvidenceInspector({
   candidate,
   position,
@@ -160,10 +214,6 @@ export function MatchingEvidenceInspector({
   const savedFactorCount = savedFactors(assignmentProfile).length;
   const skippedFactorCount = savedFactorCount - factors.length;
   const number = position.displayed_number || `${position.position + 1}`;
-  const readableTags =
-    rawTags && displayTags && !sameTags(rawTags, displayTags)
-      ? displayTags
-      : undefined;
 
   return (
     <section
@@ -207,33 +257,11 @@ export function MatchingEvidenceInspector({
           <p className="mt-1 text-sm">{copy.missingCandidate}</p>
         )}
       </div>
-      {rawTags ? (
-        <details className="mt-2 text-sm">
-          <summary className="cursor-pointer font-medium">
-            {copy.rawTags}
-          </summary>
-          {readableTags ? (
-            <div className="mt-2 grid gap-2 sm:grid-cols-2">
-              <div className="min-w-0">
-                <p className="font-medium">{copy.originalTags}</p>
-                <pre className="mt-1 overflow-x-auto overscroll-x-contain whitespace-pre-wrap rounded bg-[var(--surface)] p-2">
-                  {JSON.stringify(rawTags, null, 2)}
-                </pre>
-              </div>
-              <div className="min-w-0">
-                <p className="font-medium">{copy.readableTags}</p>
-                <pre className="mt-1 overflow-x-auto overscroll-x-contain whitespace-pre-wrap rounded bg-[var(--surface)] p-2">
-                  {JSON.stringify(readableTags, null, 2)}
-                </pre>
-              </div>
-            </div>
-          ) : (
-            <pre className="mt-2 overflow-x-auto overscroll-x-contain whitespace-pre-wrap rounded bg-[var(--surface)] p-2">
-              {JSON.stringify(rawTags, null, 2)}
-            </pre>
-          )}
-        </details>
-      ) : null}
+      <CapturedTagsInspector
+        locale={locale}
+        rawTags={rawTags}
+        displayTags={displayTags}
+      />
       {edge ? (
         <details className="mt-2 text-sm">
           <summary className="cursor-pointer font-medium">

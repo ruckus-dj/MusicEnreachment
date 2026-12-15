@@ -423,7 +423,90 @@ it.each([
 });
 
 it("opens one group matching route from the list and keeps the draft when returning", async () => {
-  setup();
+  const fixture = incomingGroups();
+  const [first, second] = fixture.files ?? [];
+  const [group] = fixture.groups ?? [];
+  const [location] = first?.locations ?? [];
+  if (!first || !second || !group || !location)
+    throw new Error("Missing group fixture");
+  const longCatalog = `SYNTHETIC-${"X".repeat(160)}`;
+  const releaseMBID = "00000000-abcd-4000-8000-000000000001";
+  const encodingRead = vi.fn();
+  server.use(
+    http.get("/api/incoming-groups/:groupId/tag-encoding", () => {
+      encodingRead();
+      return HttpResponse.json({}, { status: 503 });
+    }),
+  );
+  const counts: RequestCounts = { groups: 0, review: 0, preview: 0 };
+  setup(review(), "ru", counts, true, incomingGroupsListRoute, {
+    ...fixture,
+    groups: [
+      ...(fixture.groups ?? []),
+      { ...group, id: "synthetic-neighbor", members: ["synthetic-file"] },
+      { ...group, id: "synthetic-other", members: ["synthetic-other-file"] },
+    ],
+    files: [
+      {
+        ...first,
+        tags: {
+          ...first.tags,
+          ARTIST: ["Encoded artist"],
+          ALBUMARTIST: ["\u0085"],
+          CATALOGNUMBER: [longCatalog],
+          "\u0085year\u0085": [" 2026 ", "Équinoxe"],
+          "MUSICBRAINZ ALBUM RELEASE COUNTRY": [" jp ", "JP"],
+          RELEASE_COUNTRY: ["US"],
+          RELEASEMBID: [
+            `URN:UUID:${releaseMBID.toUpperCase()}`,
+            `{${releaseMBID}}`,
+            "invalid",
+          ],
+          ISRC: ["ZZXYZ2600002", "ZZXYZ2600001"],
+        },
+        display_tags: { ARTIST: ["Readable artist"] },
+        tag_correction: { automatic: 1, candidates: 0 },
+      },
+      {
+        ...second,
+        tags: {
+          ...second.tags,
+          ARTIST: ["Encoded artist"],
+          ALBUM: ["исходник"],
+          CATALOG: [longCatalog],
+          DATE: ["2026", "E\u0301QUINOXE"],
+          RELEASECOUNTRY: ["JP", "US"],
+          MUSICBRAINZ_ALBUMID: [releaseMBID.replaceAll("-", "")],
+        },
+      },
+      {
+        ...first,
+        variant_id: "synthetic-file",
+        tags: {
+          ALBUM: ["Исходник"],
+          ALBUMARTIST: ["Another artist"],
+          "CATALOG NO": [longCatalog],
+          ALBUMDATE: ["2026", "équinoxe"],
+          MUSICBRAINZ_RELEASECOUNTRY: ["US", "JP"],
+          MUSICBRAINZ_RELEASE_ID: [`[${releaseMBID}]`],
+        },
+        locations: [
+          { ...location, relative_path: "temp/../folder//./03.flac/" },
+        ],
+      },
+      {
+        ...first,
+        variant_id: "synthetic-other-file",
+        tags: { ALBUM: ["Not a folder neighbor"] },
+        locations: [
+          { ...location, relative_path: "../folder/04.flac" },
+          { ...location, relative_path: "/folder/04.flac" },
+          { ...location, relative_path: "folder\\04.flac" },
+          { ...location, root_id: "root-2", relative_path: "./folder/04.flac" },
+        ],
+      },
+    ],
+  });
   expect(
     await screen.findByRole("region", { name: "Разбор входящих групп" }),
   ).toBeVisible();
@@ -432,7 +515,58 @@ it("opens one group matching route from the list and keeps the draft when return
   ).not.toBeInTheDocument();
 
   fireEvent.click(
-    await screen.findByRole("link", { name: "Сопоставить группу «Исходник»" }),
+    await screen.findByRole("button", { name: /Файлы.*01\.flac/ }),
+  );
+  fireEvent.click(await screen.findByText("Сравнить теги файлов"));
+  const comparison = await screen.findByRole("region", {
+    name: "Другие группы в той же папке",
+  });
+  expect(within(comparison).getByText("Another artist")).toBeVisible();
+  expect(comparison).not.toHaveTextContent("Not a folder neighbor");
+  expect(comparison).toHaveTextContent("/inbox/folder");
+  expect(
+    [...comparison.querySelectorAll("dt")].map((label) => label.textContent),
+  ).toEqual(["Исполнитель альбома (ALBUMARTIST)", "Страна издания"]);
+  expect(
+    [...comparison.querySelectorAll("ol")].map((list) =>
+      [...list.querySelectorAll("li")].map((item) => item.textContent?.trim()),
+    ),
+  ).toEqual([
+    ["jp", "US"],
+    ["US", "JP"],
+  ]);
+  expect(within(comparison).getByText(/Реконструкция/)).toBeVisible();
+  expect(
+    within(comparison).getByText(
+      /При отсутствии ALBUMARTIST используется ARTIST/,
+    ),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Readable artist", { selector: "bdi" }),
+  ).toBeVisible();
+  expect(screen.getByText(/Отличается · Исправлено/)).toBeVisible();
+  const firstISRC = screen.getByText("ZZXYZ2600002").closest("li");
+  expect(firstISRC?.nextElementSibling).toHaveTextContent("ZZXYZ2600001");
+  expect(screen.getAllByText(longCatalog)).toHaveLength(2);
+  expect(screen.getAllByText("Не задано").length).toBeGreaterThan(0);
+  expect(counts.review).toBe(0);
+  expect(encodingRead).not.toHaveBeenCalled();
+  fireEvent.click(screen.getAllByText("Исходные теги файла")[0]);
+  expect(await screen.findByText(/"Encoded artist"/)).toBeVisible();
+  fireEvent.click(screen.getByText("Кодировка тегов"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Не удалось прочитать поправки кодировки.",
+  );
+  expect(encodingRead).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByText("Switch locale"));
+  expect(await screen.findByText("Compare file tags")).toBeVisible();
+  expect(
+    screen.getByText(/Reconstructed from current original tags/),
+  ).toBeVisible();
+  fireEvent.click(screen.getByText("Switch locale"));
+
+  fireEvent.click(
+    await screen.findByRole("link", { name: /Сопоставить группу.*01\.flac/ }),
   );
   await waitFor(() =>
     expect(window.location.hash).toBe(incomingGroupMatchingHref(ids.group)),
@@ -441,6 +575,8 @@ it("opens one group matching route from the list and keeps the draft when return
   expect(
     screen.queryByRole("region", { name: "Разбор входящих групп" }),
   ).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Сравнить теги файлов"));
+  expect(await screen.findByText("Another artist")).toBeVisible();
 
   await chooseRelease();
   expect(window.location.hash).toBe(
@@ -455,7 +591,7 @@ it("opens one group matching route from the list and keeps the draft when return
     screen.queryByRole("region", { name: /Сопоставление/ }),
   ).not.toBeInTheDocument();
   fireEvent.click(
-    await screen.findByRole("link", { name: "Сопоставить группу «Исходник»" }),
+    await screen.findByRole("link", { name: /Сопоставить группу.*01\.flac/ }),
   );
   await waitFor(() =>
     expect(window.location.hash).toBe(incomingGroupMatchingHref(ids.group)),

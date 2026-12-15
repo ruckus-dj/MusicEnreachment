@@ -18,12 +18,17 @@ import type {
   IncomingListModel,
   IncomingRegrouped,
 } from "../../ui/features/incoming/IncomingListModel";
+import type { Locale } from "../../ui/i18n/types";
 import {
   incomingSourceFileName,
   readIncomingSourceTrackOrder,
 } from "./apiMatchingSources";
 import { incomingGroupCountQueryKey } from "./incomingGroupsQueryKeys";
 import { incomingOverviewOrder } from "./incomingOverviewOrder";
+import {
+  incomingComparisonEncoding,
+  incomingTagComparisons,
+} from "./incomingTagComparison";
 
 function tag(file: IncomingFileResponse | undefined, ...keys: string[]) {
   for (const key of keys) {
@@ -58,9 +63,11 @@ function groupContaining(
 export function useIncomingGroupsPanel({
   snapshot,
   groupNames,
+  locale,
 }: {
   snapshot?: IncomingGroupsBody;
   groupNames: ReadonlyMap<string, IncomingGroupName>;
+  locale: Locale;
 }): IncomingListModel["groups"] {
   const queryClient = useQueryClient();
   const busy = useRef(false);
@@ -74,6 +81,10 @@ export function useIncomingGroupsPanel({
   const { groups, folderPaths } = useMemo(
     () => incomingOverviewOrder(snapshot?.groups ?? [], files),
     [snapshot?.groups, files],
+  );
+  const comparison = useMemo(
+    () => incomingTagComparisons(groups, files),
+    [groups, files],
   );
   const key = getGetIncomingGroupsQueryKey();
 
@@ -258,5 +269,14 @@ export function useIncomingGroupsPanel({
     [files, folderPaths, groups, groupNames],
   );
   if (!snapshot) return undefined;
-  return { rows, move, split, regrouping: feedback };
+  return {
+    rows,
+    move,
+    split,
+    regrouping: feedback,
+    comparison: (groupId, names) => ({
+      read: () => comparison(groupId, names, locale),
+      encoding: incomingComparisonEncoding(groupId, feedback === "moving"),
+    }),
+  };
 }
