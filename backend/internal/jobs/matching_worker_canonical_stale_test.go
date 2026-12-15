@@ -16,12 +16,13 @@ import (
 
 type canonicalStaleWorkerRepository struct {
 	*missingReceiptRepository
-	groupID   uuid.UUID
-	refreshOp uuid.UUID
-	attempt   int
-	jobID     int64
-	claim     persistence.MatchingDeliveryClaim
-	cause     error
+	groupID      uuid.UUID
+	refreshOp    uuid.UUID
+	attempt      int
+	jobID        int64
+	claim        persistence.MatchingDeliveryClaim
+	cause        error
+	releaseCalls int
 }
 
 func (r *canonicalStaleWorkerRepository) GetMatchingRunFence(context.Context, uuid.UUID) (persistence.MatchingRunFenceSnapshot, bool, error) {
@@ -35,6 +36,14 @@ func (r *canonicalStaleWorkerRepository) RefreshStaleArtistMatchingDelivery(_ co
 	return true, nil
 }
 
+func (r *canonicalStaleWorkerRepository) ReleaseMatchingDeliveryClaim(_ context.Context, op uuid.UUID, attempt int, jobID int64, claim persistence.MatchingDeliveryClaim) (bool, error) {
+	r.releaseCalls++
+	if op != r.operation.ID || attempt != r.operation.Attempt || jobID != *r.operation.RiverJobID || claim.ExecutionEpoch != 7 {
+		return false, errors.New("incorrect delivery fence")
+	}
+	return true, nil
+}
+
 func TestMatchingWorkerCanonicalStaleAcquisition(t *testing.T) {
 	transient := errors.New("database unavailable")
 	for _, tc := range []struct {
@@ -43,8 +52,10 @@ func TestMatchingWorkerCanonicalStaleAcquisition(t *testing.T) {
 		consume     bool
 		wantErr     error
 		wantRefresh int
+		wantSnooze  bool
 	}{
 		{name: "wrapped stale dependencies", readErr: fmt.Errorf("read: %w", persistence.ErrMatchingCanonicalDependenciesStale), wantRefresh: 1},
+		{name: "validation contention", readErr: persistence.ErrMatchingAcquisitionValidationContention, wantSnooze: true},
 		{name: "transient", readErr: transient, wantErr: transient},
 		{name: "completed delivery replay", readErr: persistence.ErrMatchingCanonicalDependenciesStale, consume: true},
 	} {
@@ -64,8 +75,16 @@ func TestMatchingWorkerCanonicalStaleAcquisition(t *testing.T) {
 				WithAcquisition(service.NewMatchingAcquisitionService(repo, missingReceiptProvider{}, missingReceiptRiver{}))
 			job := &river.Job[service.MatchingEvaluationOperationArgs]{JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1}, Args: service.MatchingEvaluationOperationArgs{OperationID: op.ID}}
 			err := worker.Work(context.Background(), job)
-			if !errors.Is(err, tc.wantErr) || repo.refresh != tc.wantRefresh || repo.failCalls != 0 {
+			if repo.refresh != tc.wantRefresh || repo.failCalls != 0 {
 				t.Fatalf("error=%v refresh=%d fail=%d", err, repo.refresh, repo.failCalls)
+			}
+			if tc.wantSnooze {
+				var snooze *river.JobSnoozeError
+				if !errors.As(err, &snooze) || repo.releaseCalls != 1 || describeDeliveryCause(err).Reason != "inputs_changed" {
+					t.Fatalf("contention must release and snooze as inputs_changed: err=%v releases=%d facts=%+v", err, repo.releaseCalls, describeDeliveryCause(err))
+				}
+			} else if !errors.Is(err, tc.wantErr) || repo.releaseCalls != 0 {
+				t.Fatalf("err=%v, want %v; unexpected releases=%d", err, tc.wantErr, repo.releaseCalls)
 			}
 			if tc.wantRefresh != 0 && (repo.refreshOp != op.ID || repo.attempt != op.Attempt || repo.jobID != job.ID || repo.claim.ExecutionEpoch != 7 || !errors.Is(repo.cause, tc.readErr)) {
 				t.Fatalf("wrong refresh ownership: operation=%s attempt=%d job=%d claim=%+v", repo.refreshOp, repo.attempt, repo.jobID, repo.claim)

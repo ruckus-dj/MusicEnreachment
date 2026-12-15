@@ -29,6 +29,10 @@ const (
 	MatchingAcquisitionReleaseHydration  = "release_hydration"
 )
 
+// ErrMatchingAcquisitionValidationContention means the acquisition exhausted
+// its proof retries without proving that the saved dependencies changed.
+var ErrMatchingAcquisitionValidationContention = errors.New("matching acquisition validation contention")
+
 // StartMatchingReleaseHydration atomically records an explicit catalog shortlist
 // and admits its release-lookup children. It is deliberately separate from the
 // delivery-driven catalog cursor: policy callers must provide the shortlist.
@@ -865,7 +869,7 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 		return false, fmt.Errorf("advance matching acquisition: exactly one accepted page response is required")
 	}
 	changed := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.runMatchingAcquisitionTransition(ctx, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("advance matching acquisition: lock output gate: %w", err)
 		}
@@ -1237,6 +1241,23 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 		return nil
 	})
 	return changed, err
+}
+
+// A competing validator can advance the proof without changing the canonical
+// data. Roll back the entire transition and recheck all fences in a fresh
+// transaction, with the original claim, proposed phase and owned receipts.
+func (repository *SetupManagerRepository) runMatchingAcquisitionTransition(ctx context.Context, transition func(context.Context, bun.Tx) error) error {
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, transition)
+		if !isMatchingCanonicalValidationContention(err) {
+			return err
+		}
+		if attempt == maxAttempts {
+			// Don't propagate the stale classification: no mismatch was proven.
+			return fmt.Errorf("%w: %v", ErrMatchingAcquisitionValidationContention, err)
+		}
+	}
 }
 
 type matchingAcquisitionResponseProvenance struct {

@@ -246,8 +246,8 @@ func (o *currentArtistRoute) updateOperation(
 		set = "state='succeeded',stage='stale',safe_error=NULL,provider_delivery_claimed_at=NULL,finished_at=?,updated_at=?"
 		args = []any{now, now}
 	}
-	return writeCurrentMatchingRow(ctx, tx, "transition current artist operation",
-		operationWriteSQL(`UPDATE operation SET `+set+` WHERE `+currentArtistOperationOwner), append(args, o.operationOwnerArgs()...)...)
+	return writeCurrentMatchingOperationBeforeRun(ctx, tx, "transition current artist operation",
+		`UPDATE operation SET `+set+` WHERE `+currentArtistOperationOwner, append(args, o.operationOwnerArgs()...)...)
 }
 
 const currentArtistRunOwner = `id=? AND operation_id=id AND execution_epoch=? AND current_river_job_id=? AND state=? AND quiesced_at IS NULL

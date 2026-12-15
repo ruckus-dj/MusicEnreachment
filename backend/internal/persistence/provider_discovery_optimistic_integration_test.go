@@ -43,7 +43,7 @@ func TestProviderDiscoveryDetectsFirstConcurrentCard(t *testing.T) {
 		}
 	}}
 	var order int64
-	err := NewProviderCacheRepository(db.WithQueryHook(hook)).applyDiscoveryAttempt(ctx, response, &order, nil, nil, nil)
+	err := NewProviderCacheRepository(db.WithQueryHook(hook)).applyDiscoveryAttempt(ctx, response, &order, nil, nil, nil, &mandatoryArtistSearchRetry{})
 	if hook.run != nil || !errors.Is(err, errMusicBrainzMergeStale) {
 		t.Fatalf("discovery used superseded absence: %v", err)
 	}

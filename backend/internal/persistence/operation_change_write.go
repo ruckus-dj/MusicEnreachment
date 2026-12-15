@@ -43,9 +43,18 @@ func execOperationModelWrite(ctx context.Context, db bun.IDB, write bun.Query) (
 }
 
 func execOperationUpdate(ctx context.Context, db bun.IDB, write *bun.UpdateQuery) (sql.Result, error) {
+	return execOperationUpdateWithArtistSearchRevision(ctx, db, write, artistSearchRevisionUpdate)
+}
+
+// Only an active parent claim/park may use this for state/stage changes.
+func execMatchingDispatchOperationUpdate(ctx context.Context, db bun.IDB, write *bun.UpdateQuery) (sql.Result, error) {
+	return execOperationUpdateWithArtistSearchRevision(ctx, db, write, artistSearchDeliveryRevisionUpdate)
+}
+
+func execOperationUpdateWithArtistSearchRevision(ctx context.Context, db bun.IDB, write *bun.UpdateQuery, bump string) (sql.Result, error) {
 	return db.NewSelect().With("operation_write", write.Returning("operation.id, "+artistSearchOperationKey)).
 		With("artist_search_affected", db.NewRaw(artistSearchOperationAffected)).
-		With("artist_search_bump", db.NewRaw(artistSearchRevisionUpdate)).
+		With("artist_search_bump", db.NewRaw(bump)).
 		ColumnExpr(operationChangeNotifySQL).Table("operation_write").Exec(ctx)
 }
 

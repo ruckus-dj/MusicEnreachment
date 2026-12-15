@@ -237,3 +237,54 @@ func TestProviderFailureSettlesPriorObservation(t *testing.T) {
 		t.Fatalf("prior observation retained=%t err=%v", matches, err)
 	}
 }
+
+func TestProviderFailureRetriesWakeDeadlockPostgreSQL(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		withIssue    bool
+		wantRevision int
+	}{
+		{name: "failure"},
+		{name: "failure with lookup issue", withIssue: true, wantRevision: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f, ticket, fence := failureDeliveryFixture(t)
+			ctx := t.Context()
+			parent := transitionDependencyFixture(t, f, ticket, fence)
+			client := c07RiverClient(t, ctx, f.db)
+			injectProviderWakeRollback(t, f.db)
+			repo := persistence.NewSetupManagerRepository(f.db)
+			now := time.Now().UTC()
+			transition := func(op *persistence.Operation) error {
+				message := "lookup failed"
+				op.State, op.SafeError, op.FinishedAt = "failed", &message, &now
+				return nil
+			}
+			var changed bool
+			var err error
+			if tc.withIssue {
+				issue := persistence.MusicBrainzLookupIssue{Status: persistence.MusicBrainzLookupNotFound, ObservedAt: now}
+				changed, err = repo.FailProviderOperationWithMusicBrainzLookupIssue(
+					ctx, fence, client, ticket, issue, deliverydiagnostic.Outcome{}, transition)
+			} else {
+				changed, err = repo.FailProviderOperationForDelivery(ctx, fence, client, deliverydiagnostic.Outcome{}, transition)
+			}
+			if err != nil || !changed {
+				t.Fatalf("settle failure after rollback: changed=%t err=%v", changed, err)
+			}
+			assertFailureIssueState(t, f, ticket, tc.withIssue)
+			var settled bool
+			err = f.db.NewRaw(`SELECT o.state='failed' AND o.provider_execution_epoch=? AND o.provider_result_revision=?
+				AND o.provider_delivery_claimed_at IS NOT NULL AND d.terminal_outcome='failed' AND d.settled_at IS NOT NULL
+				AND r.provider_wake_generation=1 AND (SELECT last_value=2 FROM provider_wake_attempts)
+				AND (SELECT count(*)=1 FROM matching_delivery WHERE run_id=r.id)
+				FROM operation o JOIN matching_provider_dependency d ON d.request_id=o.id
+				JOIN matching_run r ON r.id=d.parent_run_id WHERE o.id=? AND r.id=?`,
+				fence.ExecutionEpoch, tc.wantRevision, fence.OperationID, parent).Scan(ctx, &settled)
+			if err != nil || !settled {
+				t.Fatalf("expected one failure and wake with unchanged execution fence: settled=%t err=%v", settled, err)
+			}
+		})
+	}
+}

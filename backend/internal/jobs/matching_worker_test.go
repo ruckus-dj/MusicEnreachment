@@ -150,6 +150,48 @@ func (pendingAcquisitionTestRepository) ParkMatchingAcquisitionForDelivery(conte
 	return false, errors.New("unexpected acquisition park")
 }
 
+type artistWakeTestRepository struct {
+	pendingAcquisitionTestRepository
+	err error
+}
+
+func (r artistWakeTestRepository) ContinueCurrentArtistCalculationForWake(context.Context, persistence.RiverInserter, uuid.UUID, int64, int) (bool, bool, error) {
+	return true, false, r.err
+}
+
+func TestMatchingWorkerHandlesCurrentArtistWakeErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error
+		snooze bool
+	}{
+		{name: "inputs displaced", err: persistence.ErrCurrentArtistWakeInputsChanged, snooze: true},
+		{name: "database error", err: errors.New("database unavailable")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			op := matchingWorkerTestOperation()
+			repo := &matchingWorkerTestRepository{operation: op}
+			worker := NewMatchingEvaluationWorker(repo, &service.MatchingEvaluationService{}, service.NewOperations(&matchingOperationTestRepository{op: op})).
+				WithAcquisition(service.NewMatchingAcquisitionService(artistWakeTestRepository{err: tt.err}, nil, nil))
+			job := &river.Job[service.MatchingEvaluationOperationArgs]{
+				JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1},
+				Args:   service.MatchingEvaluationOperationArgs{OperationID: op.ID},
+			}
+			err := worker.Work(t.Context(), job)
+			var snooze *river.JobSnoozeError
+			if errors.As(err, &snooze) != tt.snooze || !tt.snooze && !errors.Is(err, tt.err) {
+				t.Fatalf("worker error = %v, want snooze=%v from %v", err, tt.snooze, tt.err)
+			}
+			if tt.snooze && describeDeliveryCause(err).Reason != "inputs_changed" {
+				t.Fatalf("snooze diagnostic = %+v, want inputs_changed", describeDeliveryCause(err))
+			}
+			if repo.claimCalls != 0 || repo.consumeCalls != 0 || repo.failCalls != 0 {
+				t.Fatalf("wake touched legacy delivery: claim=%d consume=%d fail=%d", repo.claimCalls, repo.consumeCalls, repo.failCalls)
+			}
+		})
+	}
+}
+
 func TestMatchingWorkerConsumesPendingDeliveryBeforeAcquisition(t *testing.T) {
 	op := matchingWorkerTestOperation()
 	repo := &matchingV2WorkerTestRepository{&matchingWorkerTestRepository{operation: op, outcome: persistence.MatchingDeliveryClaimed, consume: true}}

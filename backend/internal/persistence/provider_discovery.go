@@ -74,12 +74,13 @@ func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx co
 
 func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.Context, response ProviderSuccessfulResponse, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error) error {
 	var fetchOrder int64
+	var retry mandatoryArtistSearchRetry
 	if response.Delivery != nil {
 		fence := *response.Delivery
 		response.Delivery = &fence
 	}
 	err := retryProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
-		return repository.applyDiscoveryAttempt(ctx, attempt, &fetchOrder, beforeSource, beforeGraph, afterGraph)
+		return repository.applyDiscoveryAttempt(ctx, attempt, &fetchOrder, beforeSource, beforeGraph, afterGraph, &retry)
 	})
 	if errors.Is(err, errArtistReceiptAlreadyCaptured) {
 		return nil
@@ -87,7 +88,7 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 	return err
 }
 
-func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Context, response ProviderSuccessfulResponse, fetchOrder *int64, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error) error {
+func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Context, response ProviderSuccessfulResponse, fetchOrder *int64, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error, retry *mandatoryArtistSearchRetry) error {
 	ticket := response.Ticket
 	kind := ""
 	for prefix, operation := range map[string]string{
@@ -128,7 +129,7 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 		var mandatory *mandatoryArtistSearchScope
 		if kind == "provider_artist_search" && response.Delivery != nil {
 			var err error
-			mandatory, err = observeMandatoryArtistSearchCapture(ctx, tx, response.Delivery.OperationID)
+			mandatory, err = retry.observe(ctx, tx, response.Delivery.OperationID)
 			if err != nil {
 				return err
 			}
@@ -236,7 +237,7 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 			if err := captureMandatoryArtistSearch(ctx, tx, mandatory, response.Payload, nullablePointer(response.Revision)); err != nil {
 				return fmt.Errorf("apply successful discovery: capture mandatory artist search: %w", err)
 			}
-			if err := mandatory.confirm(ctx, tx); err != nil {
+			if err := mandatory.confirmDelivery(ctx, tx); err != nil {
 				return err
 			}
 			// A lock wait at either late write can outlast the claim even

@@ -81,7 +81,8 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 		{name: "public cooldown before first dispatch", statuses: []int{http.StatusOK}, publicCool: true},
 		{name: "transient journal failure", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, deferFailures: 1},
 		{name: "uncertain journal waits for claim expiry", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, deferFailures: 2},
-		{name: "reservation journal failure never dispatches", statuses: []int{http.StatusOK}, reservationFailures: 1},
+		{name: "reservation rollback retries before one dispatch", statuses: []int{http.StatusOK}, reservationFailures: 1},
+		{name: "exhausted reservation retries never dispatch", statuses: []int{http.StatusOK}, reservationFailures: 7},
 		{name: "another charge won the same execution", competingCharge: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -502,7 +503,7 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 		advanceGate()
 		makeRetryDue()
 	}
-	if reservationFailures > 0 {
+	if reservationFailures == 7 {
 		recoverUncertainClaim(worker.Work(ctx, job), 0)
 	}
 	for i, status := range statuses {
@@ -522,6 +523,12 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 			workCtx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
 		}
 		err := worker.Work(workCtx, job)
+		if i == 0 && reservationFailures > 0 {
+			var writes int
+			if err := db.NewRaw(`SELECT last_value FROM test_artist_journal_writes`).Scan(ctx, &writes); err != nil || writes != reservationFailures+1 {
+				t.Fatalf("reservation writes = %d, want %d: %v", writes, reservationFailures+1, err)
+			}
+		}
 		if i == 0 && deferFailures > 0 {
 			var writes int
 			if err := db.NewRaw(`SELECT last_value FROM test_artist_journal_writes`).Scan(ctx, &writes); err != nil || writes != 2 {

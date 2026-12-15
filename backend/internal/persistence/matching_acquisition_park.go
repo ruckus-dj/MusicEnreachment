@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -55,7 +54,7 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 	artistNotFit := output.Reason == "artist_not_fit"
 
 	changed := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.runMatchingAcquisitionTransition(ctx, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("park matching acquisition: lock output gate: %w", err)
 		}

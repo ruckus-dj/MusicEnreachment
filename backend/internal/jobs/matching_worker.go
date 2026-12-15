@@ -68,6 +68,9 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 		if changed {
 			worker.operations.Notify(operation.ID)
 		}
+		if handled && errors.Is(err, persistence.ErrCurrentArtistWakeInputsChanged) {
+			return snoozeDelivery(time.Second, err)
+		}
 		if handled || err != nil {
 			return err
 		}
@@ -196,6 +199,10 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			}
 			var safeError string
 			switch {
+			case errors.Is(err, persistence.ErrMatchingAcquisitionValidationContention):
+				return worker.snoozeClaimedDelivery(ctx, operation, claim, job.ID, deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
+					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
+				}))
 			case errors.Is(err, persistence.ErrMatchingArtistHeaderInputsChanged):
 				return worker.snoozeClaimedDelivery(ctx, operation, claim, job.ID, err)
 			case errors.Is(err, service.ErrMatchingAcquisitionReceiptMissing):

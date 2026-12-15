@@ -23,6 +23,7 @@ var (
 	ErrMandatoryArtistSearchStale           = errors.New("mandatory artist search execution is stale")
 	ErrMandatoryArtistSearchDeliveryChanged = fmt.Errorf("%w: delivery claim changed", ErrMandatoryArtistSearchStale)
 	errMandatoryArtistSearchBusy            = errors.New("mandatory artist search operation changed during reservation")
+	errMandatoryArtistSearchDispatchRace    = errors.New("matching parent delivery changed during mandatory artist search")
 )
 
 // MandatoryArtistSearchBudget is the durable upstream request budget of an
@@ -37,8 +38,9 @@ type MandatoryArtistSearchBudget struct {
 func (repository *ProviderCacheRepository) ClaimMandatoryArtistSearchDelivery(ctx context.Context, id uuid.UUID, attempt int, jobID int64) (ProviderDeliveryFence, ProviderSource, error) {
 	var fence ProviderDeliveryFence
 	var source ProviderSource
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, id)
+	err := runLiveMandatoryArtistSearchTx(ctx, repository.db, func(ctx context.Context, tx bun.Tx, retry *mandatoryArtistSearchRetry) error {
+		fence, source = ProviderDeliveryFence{}, ProviderSource{}
+		scope, err := retry.observe(ctx, tx, id)
 		if err != nil {
 			return err
 		}
@@ -76,11 +78,17 @@ func (repository *ProviderCacheRepository) ClaimMandatoryArtistSearchDelivery(ct
 		if !live {
 			return ErrMandatoryArtistSearchExpired
 		}
+		if err := scope.confirmDelivery(ctx, tx); err != nil {
+			return err
+		}
 		fence = ProviderDeliveryFence{OperationID: id, Attempt: attempt, RiverJobID: jobID, ExecutionEpoch: epoch}
 		source = scope.Source
-		return scope.confirm(ctx, tx)
+		return nil
 	})
-	return fence, source, err
+	if err != nil {
+		return ProviderDeliveryFence{}, ProviderSource{}, err
+	}
+	return fence, source, nil
 }
 
 // ReadMandatoryArtistSearchBudget returns nil only for unrelated provider work.
@@ -102,8 +110,8 @@ func (repository *ProviderCacheRepository) ReadMandatoryArtistSearchBudget(ctx c
 // before its upstream request. The transaction ends before the caller can send.
 func (repository *ProviderCacheRepository) ReserveMandatoryArtistSearchAttempt(ctx context.Context, fence ProviderDeliveryFence) (int, error) {
 	var attempts int
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
+	err := runLiveMandatoryArtistSearchTx(ctx, repository.db, func(ctx context.Context, tx bun.Tx, retry *mandatoryArtistSearchRetry) error {
+		scope, err := retry.observe(ctx, tx, fence.OperationID)
 		if err != nil {
 			return err
 		}
@@ -141,7 +149,7 @@ func (repository *ProviderCacheRepository) ReserveMandatoryArtistSearchAttempt(c
 		if !live {
 			return ErrMandatoryArtistSearchExpired
 		}
-		return scope.confirm(ctx, tx)
+		return scope.confirmDelivery(ctx, tx)
 	})
 	if err != nil {
 		return 0, err
@@ -223,34 +231,119 @@ func readMandatoryArtistSearchBudget(ctx context.Context, tx bun.Tx, fence Provi
 }
 
 type mandatoryArtistSearchScope struct {
-	Revision      int64
-	Operation     *Operation
-	RunID         uuid.UUID
-	ParentID      uuid.UUID
-	RunState      string
-	ParentState   string
-	ParentAttempt int
-	ParentStage   string
-	Source        ProviderSource
-	Outcome       sql.NullString
-	Receipt       sql.NullString
-	Now           time.Time
+	Revision          int64
+	AuthorityRevision int64
+	retryDelivery     bool
+	Operation         *Operation
+	RunID             uuid.UUID
+	ParentID          uuid.UUID
+	RunState          string
+	ParentState       string
+	ParentAttempt     int
+	ParentStage       string
+	Source            ProviderSource
+	Outcome           sql.NullString
+	Receipt           sql.NullString
+	Now               time.Time
 }
 
 // Compare the authority before our first write, even if a provisional edge
 // or wake has already advanced the revision in this transaction.
 func (scope *mandatoryArtistSearchScope) confirm(ctx context.Context, tx bun.Tx) error {
+	matched, err := scope.confirmRevision(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !matched {
+		return ErrMandatoryArtistSearchStale
+	}
+	return nil
+}
+
+func (scope *mandatoryArtistSearchScope) confirmRevision(ctx context.Context, tx bun.Tx) (bool, error) {
 	result, err := tx.ExecContext(ctx, `UPDATE artist_search_revision
 		SET revision=revision+1, last_writer=pg_current_xact_id(), base_revision=?
 		WHERE run_id=? AND CASE WHEN last_writer=pg_current_xact_id()
 			THEN base_revision ELSE revision END=?`, scope.Revision, scope.RunID, scope.Revision)
 	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n > 1 {
+		return false, errors.Join(ErrMandatoryArtistSearchStale, err)
+	}
+	return n == 1, nil
+}
+
+// Recovery and other direct callers retain strict revision semantics. Only a
+// live retryable transaction can use dispatch-only changes to justify a retry.
+func (scope *mandatoryArtistSearchScope) confirmDelivery(ctx context.Context, tx bun.Tx) error {
+	if !scope.retryDelivery {
+		return scope.confirm(ctx, tx)
+	}
+	matched, err := scope.confirmRevision(ctx, tx)
+	if err != nil || matched {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return errors.Join(ErrMandatoryArtistSearchStale, err)
+	var authorityRevision int64
+	// Our provisional writes can advance the full (hard) revision, but never
+	// delivery_bumps. Compare the authority as it was before those writes.
+	err = tx.NewRaw(`SELECT (CASE WHEN last_writer=pg_current_xact_id() THEN base_revision ELSE revision END)
+		- delivery_bumps FROM artist_search_revision WHERE run_id=?`, scope.RunID).Scan(ctx, &authorityRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrMandatoryArtistSearchStale
 	}
-	return nil
+	if err != nil {
+		return fmt.Errorf("classify mandatory artist search revision miss: %w", err)
+	}
+	if authorityRevision != scope.AuthorityRevision {
+		return ErrMandatoryArtistSearchStale
+	}
+	return errMandatoryArtistSearchDispatchRace
+}
+
+// Keep the first authority observation across rolled back attempts: a fresh
+// read must not accept true displacement (even if it cycles back) or claim a
+// replacement epoch. The full scope and lease are still re-read every time.
+type mandatoryArtistSearchRetry struct {
+	runID             uuid.UUID
+	parentID          uuid.UUID
+	authorityRevision int64
+	epoch             int64
+}
+
+func (retry *mandatoryArtistSearchRetry) observe(ctx context.Context, tx bun.Tx, id uuid.UUID) (*mandatoryArtistSearchScope, error) {
+	scope, err := observeMandatoryArtistSearchCapture(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if retry.runID != uuid.Nil {
+		if scope == nil || scope.RunID != retry.runID || scope.ParentID != retry.parentID ||
+			scope.AuthorityRevision != retry.authorityRevision {
+			return nil, ErrMandatoryArtistSearchStale
+		}
+		if scope.Operation.ProviderExecutionEpoch != retry.epoch {
+			return nil, ErrMandatoryArtistSearchDeliveryChanged
+		}
+	} else if scope != nil {
+		*retry = mandatoryArtistSearchRetry{
+			runID: scope.RunID, parentID: scope.ParentID, authorityRevision: scope.AuthorityRevision,
+			epoch: scope.Operation.ProviderExecutionEpoch,
+		}
+	}
+	if scope != nil {
+		scope.retryDelivery = true
+	}
+	return scope, nil
+}
+
+func runLiveMandatoryArtistSearchTx(ctx context.Context, db bun.IDB, run func(context.Context, bun.Tx, *mandatoryArtistSearchRetry) error) error {
+	var retry mandatoryArtistSearchRetry
+	return retryProviderDBRollback(ctx, func() error {
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return run(ctx, tx, &retry)
+		})
+	})
 }
 
 const mandatoryArtistSearchCASWhere = ` WHERE ` + mandatoryArtistSearchCAS
@@ -385,7 +478,8 @@ func observeMandatoryArtistSearchCapture(ctx context.Context, tx bun.Tx, operati
 		return nil, ErrMandatoryArtistSearchStale
 	}
 	scope := &mandatoryArtistSearchScope{RunID: owners[0]}
-	if err := tx.NewRaw(`SELECT revision FROM artist_search_revision WHERE run_id=?`, scope.RunID).Scan(ctx, &scope.Revision); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.NewRaw(`SELECT revision, revision-delivery_bumps FROM artist_search_revision WHERE run_id=?`,
+		scope.RunID).Scan(ctx, &scope.Revision, &scope.AuthorityRevision); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMandatoryArtistSearchStale
 	} else if err != nil {
 		return nil, err

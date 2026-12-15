@@ -145,11 +145,21 @@ const artistSearchRunsForWorksSuffix = `)
 // observed before our own provisional writes can still confirm it. A committed
 // intervening change is visible even if the authority's other values cycle back.
 // Only the affected runs participate; never lock them in a preliminary read.
-const artistSearchRevisionUpdate = `
+const artistSearchRevisionIncrement = `
 	UPDATE artist_search_revision revision SET
 		base_revision=CASE WHEN last_writer=pg_current_xact_id() THEN base_revision ELSE revision.revision END,
 		last_writer=pg_current_xact_id(),
-		revision=revision.revision+1
+		revision=revision.revision+1`
+
+const artistSearchRevisionUpdate = artistSearchRevisionIncrement + artistSearchRevisionWhere
+
+// Only known parent dispatch bookkeeping uses this increment. A live child
+// can distinguish those writes from authority changes without weakening the
+// full revision CAS used by recovery and other observers.
+const artistSearchDeliveryRevisionUpdate = artistSearchRevisionIncrement + `,
+		delivery_bumps=revision.delivery_bumps+1` + artistSearchRevisionWhere
+
+const artistSearchRevisionWhere = `
 	WHERE run_id IN (SELECT * FROM artist_search_affected)`
 
 const artistSearchOperationKey = `CASE WHEN old.kind='matching_evaluation_v1' AND new.id IS NOT NULL
@@ -171,6 +181,12 @@ type artistSearchMutationQuery struct {
 
 func artistSearchWrite(db bun.IDB, mutation artistSearchMutation, statement string, args ...any) artistSearchMutationQuery {
 	return artistSearchMutationQuery{query: artistSearchWriteReturning(db, mutation, statement, "", "count(*)", args...)}
+}
+
+func artistSearchDeliveryWrite(db bun.IDB, mutation artistSearchMutation, statement string, args ...any) artistSearchMutationQuery {
+	return artistSearchMutationQuery{query: db.NewRaw(
+		artistSearchMutationCTEsWithBump(mutation, statement, "", artistSearchDeliveryRevisionUpdate)+
+			` SELECT count(*) FROM artist_search_change`, args...)}
 }
 
 func (write artistSearchMutationQuery) Exec(ctx context.Context) (sql.Result, error) {
@@ -196,13 +212,17 @@ func artistSearchMutationSQL(mutation artistSearchMutation, statement, returning
 }
 
 func artistSearchMutationCTEs(mutation artistSearchMutation, statement, returning string) string {
+	return artistSearchMutationCTEsWithBump(mutation, statement, returning, artistSearchRevisionUpdate)
+}
+
+func artistSearchMutationCTEsWithBump(mutation artistSearchMutation, statement, returning, bump string) string {
 	if returning != "" {
 		returning += ", "
 	}
 	return `WITH artist_search_change AS (` + statement + ` RETURNING ` + returning + mutation.keys + `),
 		artist_search_keys AS (` + artistSearchKeysSQL + `),
 		artist_search_affected AS (` + mutation.runs + `),
-		artist_search_bump AS (` + artistSearchRevisionUpdate + `)`
+		artist_search_bump AS (` + bump + `)`
 }
 
 const artistSearchKeysSQL = `

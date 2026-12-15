@@ -335,8 +335,9 @@ func (repository *ProviderCacheRepository) ReplayMatchingArtistResponse(ctx cont
 // attempt without a network request or another budget charge.
 func (repository *ProviderCacheRepository) SettleAcceptedMandatoryArtistSearch(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, stage string) (bool, error) {
 	var settled bool
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
+	err := runLiveMandatoryArtistSearchTx(ctx, repository.db, func(ctx context.Context, tx bun.Tx, retry *mandatoryArtistSearchRetry) error {
+		settled = false
+		scope, err := retry.observe(ctx, tx, fence.OperationID)
 		if err != nil {
 			return err
 		}

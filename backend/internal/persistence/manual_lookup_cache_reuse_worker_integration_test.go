@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -26,6 +27,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/jobfixture"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 type manualCacheReuseRiverInserter struct {
@@ -40,30 +42,43 @@ func (inserter *manualCacheReuseRiverInserter) InsertTx(ctx context.Context, tx 
 }
 
 func TestManualLookupCacheReuseRunsProviderWorkerAndSealsExactResponsePostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false, false, false)
+	testManualLookupCacheReuseWorker(t, manualLookupWorkerScenario{})
+}
+
+func TestManualLookupCacheReuseRetriesWakeDeadlockPostgreSQL(t *testing.T) {
+	testManualLookupCacheReuseWorker(t, manualLookupWorkerScenario{rollbackWake: true})
 }
 
 func TestManualLookupCorruptPregapProjectionFailsClosedPostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, true, false, false)
+	testManualLookupCacheReuseWorker(t, manualLookupWorkerScenario{stalePregap: true})
 }
 
 func TestManualLookupRawCacheWithoutCanonicalReadinessFetchesPostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false, false, false, false, false, true)
+	testManualLookupCacheReuseWorker(t, manualLookupWorkerScenario{missingCanonical: true})
 }
 
 func TestManualLookupWorkerReplaysUnsettledCaptureAfterReplacementPostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false, true, false)
+	testManualLookupCacheReuseWorker(t, manualLookupWorkerScenario{replayAfterReplacement: true})
 }
 
 func TestManualLookupSelectedReleaseChangesBeforePublicationPostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false, false, true)
+	testManualLookupCacheReuseWorker(t, manualLookupWorkerScenario{changeBeforePublish: true})
 }
 
 func TestManualLookupPublicationTakesMutationGateBeforeProviderSourcePostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false, false, false, false, true)
+	testManualLookupCacheReuseWorker(t, manualLookupWorkerScenario{checkPublicationLockOrder: true})
 }
 
-func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterReplacement, changeBeforePublish bool, refreshReview ...bool) {
+type manualLookupWorkerScenario struct {
+	stalePregap               bool
+	replayAfterReplacement    bool
+	changeBeforePublish       bool
+	checkPublicationLockOrder bool
+	missingCanonical          bool
+	rollbackWake              bool
+}
+
+func testManualLookupCacheReuseWorker(t *testing.T, scenario manualLookupWorkerScenario) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -96,7 +111,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 	}
 	cacheKey := "release-lookup:" + selected.String()
 	payloadA := json.RawMessage(`{"id":"` + selected.String() + `","title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Fixture Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","position":1,"title":"Fixture Track","number":"1","recording":{"id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","title":"Fixture Track"}}]}]}`)
-	if stalePregap {
+	if scenario.stalePregap {
 		pregap := `"pregap":{"id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","position":0,"number":"0","title":"Hidden","recording":{"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","title":"Hidden"}},`
 		payloadA = json.RawMessage(strings.Replace(string(payloadA), `"tracks":[`, pregap+`"tracks":[`, 1))
 	}
@@ -110,7 +125,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 	}); err != nil {
 		t.Fatalf("prepopulate complete accepted release response: %v", err)
 	}
-	if stalePregap {
+	if scenario.stalePregap {
 		var before []byte
 		if err := db.NewRaw(`SELECT fields FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, selected.String()).Scan(ctx, &before); err != nil {
 			t.Fatal(err)
@@ -127,8 +142,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		t.Fatalf("read accepted cache response: response=%+v err=%v", acceptedResponse, err)
 	}
 	payloadA = acceptedResponse.Payload
-	missingCanonical := len(refreshReview) > 2 && refreshReview[2]
-	if missingCanonical {
+	if scenario.missingCanonical {
 		if _, err := db.NewRaw(`UPDATE provider_response_cache SET accepted_generation=NULL, accepted_payload_sha256=NULL,
 			accepted_configuration_identity=NULL WHERE provider_source_id=? AND cache_key=?`, source.ID, cacheKey).Exec(ctx); err != nil {
 			t.Fatal(err)
@@ -189,9 +203,19 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		t.Fatal("manual admission did not enqueue parent and lookup jobs")
 	}
 
+	if scenario.rollbackWake {
+		injectProviderWakeRollback(t, db)
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: *child.Operation.RiverJobID, Attempt: 1}
+		if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now()
+			WHERE id=? RETURNING attempted_at`, stamp.JobID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+			t.Fatal(err)
+		}
+		ctx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
+	}
+
 	var originalProjection []byte
 	var replacementResponse *persistence.ProviderCachedResponse
-	if replayAfterReplacement {
+	if scenario.replayAfterReplacement {
 		failing := &failMatchingWakeInserter{delegate: client, fail: true}
 		riverInserter.client = failing
 		job := &river.Job[service.ProviderFetchOperationArgs]{
@@ -266,7 +290,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stalePregap {
+	if scenario.stalePregap {
 		if completed.State != "failed" || requests.Load() != 0 {
 			t.Fatalf("corrupt projection: state=%q requests=%d", completed.State, requests.Load())
 		}
@@ -276,14 +300,14 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		}
 		return
 	}
-	if missingCanonical {
+	if scenario.missingCanonical {
 		if completed.State != "succeeded" || completed.Stage != "provider_response_saved" || requests.Load() != 1 {
 			t.Fatalf("missing canonical readiness: state=%q stage=%q requests=%d", completed.State, completed.Stage, requests.Load())
 		}
 		return
 	}
 	wantStage := "provider_cache_reused"
-	if replayAfterReplacement {
+	if scenario.replayAfterReplacement {
 		wantStage = "provider_result_reused"
 	}
 	if completed.State != "succeeded" || completed.Stage != wantStage {
@@ -300,11 +324,28 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		t.Fatalf("cache reuse finished_at %v outside worker window [%v, %v]", completed.FinishedAt, workerStarted, workerFinished)
 	}
 	wantRequests := int32(0)
-	if stalePregap {
+	if scenario.stalePregap {
 		wantRequests = 1
 	}
 	if requests.Load() != wantRequests {
 		t.Fatalf("delivery made %d provider HTTP requests, want %d", requests.Load(), wantRequests)
+	}
+	if scenario.rollbackWake {
+		var verified bool
+		err := db.NewRaw(`SELECT
+			(SELECT last_value=2 FROM provider_wake_attempts)
+			AND (SELECT provider_wake_generation=1 FROM matching_run WHERE id=?)
+			AND (SELECT count(*)=1 FROM matching_delivery WHERE run_id=? AND river_job_id<>?)
+			AND (SELECT count(*)=1 FROM river_job WHERE kind='matching_evaluation_v1'
+				AND args=jsonb_build_object('operation_id',?::text) AND id<>?)
+			AND (SELECT metadata->'melotrove_provider_transition' @> '{"epoch":1,"state":"succeeded","attempt":1}'::jsonb
+				FROM river_job WHERE id=?)
+			AND NOT EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=?)`,
+			parent.ID, parent.ID, *parent.RiverJobID, parent.ID, *parent.RiverJobID,
+			*child.Operation.RiverJobID, childID).Scan(ctx, &verified)
+		if err != nil || !verified || completed.ProviderExecutionEpoch != 1 {
+			t.Fatalf("retried settlement: verified=%t epoch=%d err=%v", verified, completed.ProviderExecutionEpoch, err)
+		}
 	}
 
 	var seal struct {
@@ -318,7 +359,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 	if string(seal.Payload) != string(wantDigest[:]) {
 		t.Fatalf("sealed payload digest %x, want accepted cached response A %x", seal.Payload, wantDigest)
 	}
-	if replayAfterReplacement {
+	if scenario.replayAfterReplacement {
 		if string(seal.Projection) != string(originalProjection) {
 			t.Fatalf("replayed receipt projection changed: got %x want %x", seal.Projection, originalProjection)
 		}
@@ -339,7 +380,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		}
 	}
 
-	if !stalePregap && !replayAfterReplacement {
+	if !scenario.stalePregap && !scenario.replayAfterReplacement {
 		// A new raw receipt with identical canonical content must not prevent
 		// the captured manual proposal from being published.
 		payloadB := json.RawMessage(string(payloadA[:len(payloadA)-1]) + `,"fixture":"equivalent"}`)
@@ -359,7 +400,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, wakeID); err != nil {
 			t.Fatal(err)
 		}
-		if len(refreshReview) > 1 && refreshReview[1] {
+		if scenario.checkPublicationLockOrder {
 			snapshot, exists, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
 			if err != nil || !exists {
 				t.Fatalf("read manual receipt: exists=%t err=%v", exists, err)
@@ -443,7 +484,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 			}
 			return
 		}
-		if changeBeforePublish {
+		if scenario.changeBeforePublish {
 			snapshot, exists, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
 			if err != nil || !exists {
 				t.Fatalf("read manual receipt: exists=%t err=%v", exists, err)
@@ -496,5 +537,25 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 			state, _ := repository.GetOperation(ctx, parent.ID)
 			t.Fatalf("manual proposal was not published with canonical dependencies: header=%+v operation=%+v err=%v", header, state, err)
 		}
+	}
+}
+
+func injectProviderWakeRollback(t *testing.T, db *bun.DB) {
+	t.Helper()
+	// A sequence counts both attempts because PostgreSQL does not roll back nextval.
+	if _, err := db.ExecContext(t.Context(), `
+		CREATE SEQUENCE provider_wake_attempts;
+		CREATE FUNCTION inject_provider_wake_rollback() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('provider_wake_attempts') = 1 THEN
+				RAISE EXCEPTION USING ERRCODE='40P01', MESSAGE='injected provider wake deadlock';
+			END IF;
+			RETURN NEW;
+		END;
+		$$;
+		CREATE TRIGGER inject_provider_wake_rollback BEFORE UPDATE OF provider_wake_generation ON matching_run
+		FOR EACH ROW EXECUTE FUNCTION inject_provider_wake_rollback()
+	`); err != nil {
+		t.Fatal(err)
 	}
 }

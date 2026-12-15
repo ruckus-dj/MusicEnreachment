@@ -29,6 +29,16 @@ func writeCurrentMatchingRow(ctx context.Context, tx bun.Tx, target, query strin
 	return nil
 }
 
+// Only use this for an operation CAS paired with a required same-run CAS
+// using artistSearchRunMutation in the same transaction. The run CAS bumps
+// the revision after locking the run, matching provider wake settlement's order.
+// The operation notification still commits (or rolls back) with both writes.
+func writeCurrentMatchingOperationBeforeRun(ctx context.Context, tx bun.Tx, target, query string, args ...any) error {
+	return writeCurrentMatchingRow(ctx, tx, target,
+		`WITH operation_write AS (`+query+` RETURNING id)
+		SELECT `+operationChangeNotifySQL+` FROM operation_write`, args...)
+}
+
 func writeCurrentMatchingAuthorityRow(
 	ctx context.Context, tx bun.Tx, mutation artistSearchMutation, target, query string, args ...any,
 ) error {
@@ -116,8 +126,9 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 		AND args=jsonb_build_object('operation_id',?::text)`, claim.ExecutionEpoch, o.jobID, o.kind, MatchingLocalQueue, o.riverAttempt, o.attemptedAt, o.runID); err != nil {
 		return MatchingDeliveryClaim{}, err
 	}
-	if err := write("operation", operationWriteSQL(`UPDATE operation SET state='running',started_at=COALESCE(started_at,?),updated_at=?,river_job_id=?
-		WHERE id=? AND kind='matching_evaluation_v1' AND attempt=? AND river_job_id=? AND state=? AND stage=?`),
+	if err := writeCurrentMatchingOperationBeforeRun(ctx, tx, "claim matching operation",
+		`UPDATE operation SET state='running',started_at=COALESCE(started_at,?),updated_at=?,river_job_id=?
+		WHERE id=? AND kind='matching_evaluation_v1' AND attempt=? AND river_job_id=? AND state=? AND stage=?`,
 		now, now, o.jobID, o.runID, o.attempt, o.current, o.state, o.stage); err != nil {
 		return MatchingDeliveryClaim{}, err
 	}

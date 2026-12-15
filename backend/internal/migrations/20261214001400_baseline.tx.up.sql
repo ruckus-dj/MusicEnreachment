@@ -45,7 +45,8 @@ CREATE TABLE public.artist_search_revision (
     run_id uuid NOT NULL,
     revision bigint DEFAULT 1 NOT NULL,
     last_writer xid8 DEFAULT pg_current_xact_id() NOT NULL,
-    base_revision bigint DEFAULT 0 NOT NULL
+    base_revision bigint DEFAULT 0 NOT NULL,
+    delivery_bumps bigint DEFAULT 0 NOT NULL
 );
 
 

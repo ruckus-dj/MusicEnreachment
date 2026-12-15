@@ -967,24 +967,28 @@ func (repository *ProviderCacheRepository) ReleaseBusyArtistDiscographyDelivery(
 
 // TransitionProviderOperationForDelivery applies a transition only for the
 // currently claimed execution, fencing work from an expired lease.
+// The transition callback may be replayed and must only mutate the operation.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, transition func(*Operation) error) (bool, error) {
 	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, false, nil, transition)
 }
 
 // TransitionProviderOperationForDeliveryWithMatchingWake also settles matching
 // dependencies and records durable parent wake deliveries in the same commit.
+// The transition callback may be replayed and must only mutate the operation.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDeliveryWithMatchingWake(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
 	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, nil, transition)
 }
 
 // TransitionLibraryRecordingSearchReplay checks the owned result's current
 // MusicBrainz authority in the same transaction that commits the transition.
+// The transition callback may be replayed and must only mutate the operation.
 func (repository *SetupManagerRepository) TransitionLibraryRecordingSearchReplay(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
 	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, true, nil, transition)
 }
 
 // FailProviderOperationForDelivery commits the failure and its diagnostic
 // together for the current provider delivery.
+// The transition callback may be replayed and must only mutate the operation.
 func (repository *SetupManagerRepository) FailProviderOperationForDelivery(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
 	changed, err := repository.transitionProviderOperationForDelivery(ctx, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, client, false, &outcome, transition)
 	if err != nil {
@@ -1012,6 +1016,7 @@ func (repository *SetupManagerRepository) releaseUnsettledProviderOperationFailu
 
 // FailProviderOperationWithMusicBrainzLookupIssue records the observation and
 // settles the delivery, its cooldown, and matching dependencies in one commit.
+// The transition callback may be replayed and must only mutate the operation.
 func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLookupIssue(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, ticket ProviderRefreshTicket, issue MusicBrainzLookupIssue, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
 	kind, _, ok := musicBrainzDirectLookupKey(ticket.CacheKey)
 	if !ok {
@@ -1023,7 +1028,7 @@ func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLo
 	identity := []any{fence.OperationID, "provider_" + kind + "_lookup", fence.Attempt, fence.RiverJobID,
 		fence.ExecutionEpoch, ticket.ProviderSourceID, ticket.ConfigurationIdentity, ticket.CacheKey}
 	changed := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	apply := func(ctx context.Context, tx bun.Tx) error {
 		operation := new(Operation)
 		err := tx.NewRaw(`SELECT operation.* FROM operation WHERE `+deliveryMatch, identity...).Scan(ctx, operation)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1074,13 +1079,17 @@ func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLo
 		}
 		changed = true
 		return nil
+	}
+	err := retryProviderDBRollback(ctx, func() error {
+		changed = false
+		return repository.db.RunInTx(ctx, nil, apply)
 	})
 	return changed && err == nil, err
 }
 
 func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, outcome *deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
 	changed := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	apply := func(ctx context.Context, tx bun.Tx) error {
 		scope, scopeErr := observeMandatoryArtistSearchCapture(ctx, tx, id)
 		if scopeErr != nil && !errors.Is(scopeErr, ErrMandatoryArtistSearchStale) {
 			return scopeErr
@@ -1191,6 +1200,12 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 		}
 		changed = true
 		return nil
+	}
+	// Reobserve the same delivery fence and replay all transactional writes
+	// together, including the River wake. Provider I/O and cleanup stay outside.
+	err := retryProviderDBRollback(ctx, func() error {
+		changed = false
+		return repository.db.RunInTx(ctx, nil, apply)
 	})
 	if errors.Is(err, errProviderTransitionExecutionLost) && outcome == nil {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -1384,8 +1399,10 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 
 func (parent matchingDependencyWake) enqueue(ctx context.Context, tx bun.Tx, client RiverInserter) error {
 	// Never wait on a dispatcher holding the job while we own the run.
-	// A wake starting during settlement checks the run generation again
-	// before consuming its input snapshot.
+	// A wake starting during settlement either rechecks the wake generation
+	// (current artist calculation) or checks header dependencies under the run
+	// lock (release headers). A job already running needs a queued successor;
+	// a scheduled deadline is not a substitute for one.
 	var queued bool
 	err := tx.NewRaw(`SELECT EXISTS (
 			SELECT 1 FROM matching_run run
@@ -1393,8 +1410,9 @@ func (parent matchingDependencyWake) enqueue(ctx context.Context, tx bun.Tx, cli
 			JOIN operation current ON current.id=run.operation_id
 			JOIN matching_delivery delivery ON delivery.run_id=run.id AND delivery.operation_attempt=current.attempt
 			JOIN river_job candidate ON candidate.id=delivery.river_job_id
-			WHERE run.id=? AND acquisition.current_phase='artist_current_calculation'
-				AND run.state='waiting_provider' AND delivery.consumed_at IS NULL
+			WHERE run.id=? AND delivery.consumed_at IS NULL
+				AND ((acquisition.current_phase='artist_current_calculation' AND run.state='waiting_provider')
+					OR (acquisition.current_phase='artist_release_headers' AND run.state IN ('queued','running','waiting_provider')))
 				AND candidate.kind='matching_evaluation_v1' AND candidate.state IN ('available','pending')
 				AND candidate.queue=? AND candidate.args=jsonb_build_object('operation_id',current.id::text)
 			)`, parent.RunID, MatchingLocalQueue).Scan(ctx, &queued)

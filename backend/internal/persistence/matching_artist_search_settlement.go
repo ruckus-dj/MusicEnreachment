@@ -13,11 +13,13 @@ import (
 )
 
 // FailMandatoryArtistSearchDelivery commits a live failure only while the
-// same lease still owns the current frozen dependency.
+// same lease still owns the current frozen dependency. The transition only
+// edits the supplied operation and may run again after a confirmed rollback.
 func (repository *SetupManagerRepository) FailMandatoryArtistSearchDelivery(ctx context.Context, fence ProviderDeliveryFence, client RiverInserter, outcome deliverydiagnostic.Outcome, transition func(*Operation) error) (bool, error) {
 	settled := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
+	err := runLiveMandatoryArtistSearchTx(ctx, repository.db, func(ctx context.Context, tx bun.Tx, retry *mandatoryArtistSearchRetry) error {
+		settled = false
+		scope, err := retry.observe(ctx, tx, fence.OperationID)
 		if err != nil {
 			return err
 		}
@@ -105,7 +107,7 @@ func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, clien
 		return frozen.confirm(ctx, tx)
 	}
 	if !scope.parentActive() {
-		return scope.confirm(ctx, tx)
+		return scope.confirmDelivery(ctx, tx)
 	}
 	if changed != 1 {
 		return ErrMandatoryArtistSearchDeliveryChanged
@@ -127,6 +129,15 @@ func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, clien
 		return fmt.Errorf("register mandatory artist search wake: %w", err)
 	}
 	if err := requireRowsAffected(result, 1, "register mandatory artist search wake"); err != nil {
+		// If dispatch moved the observed parent stage, the registration
+		// guard can miss before the final confirmation. Retry only when
+		// confirmation also proves dispatch-only revision churn.
+		if scope.retryDelivery {
+			confirmErr := scope.confirmDelivery(ctx, tx)
+			if errors.Is(confirmErr, errMandatoryArtistSearchDispatchRace) || isMatchingWriteContention(confirmErr) {
+				return confirmErr
+			}
+		}
 		return err
 	}
 	if scope.ParentStage == matchingArtistSearchRetryWaitStage {
@@ -134,7 +145,7 @@ func settleMandatoryArtistSearchDependency(ctx context.Context, tx bun.Tx, clien
 			return err
 		}
 	}
-	return scope.confirm(ctx, tx)
+	return scope.confirmDelivery(ctx, tx)
 }
 
 // Stale configuration, target or parent state do not erase the saved owner.

@@ -18,6 +18,13 @@ const MatchingCanonicalDependenciesSchemaVersion = 1
 
 var ErrMatchingCanonicalDependenciesStale = errors.New("matching canonical dependencies are stale")
 
+// isMatchingCanonicalValidationContention distinguishes a lost validation CAS
+// from an observed change to a dependency. Existing callers can still treat
+// both as stale, but acquisition can recheck the same receipts in a fresh transaction.
+func isMatchingCanonicalValidationContention(err error) bool {
+	return errors.Is(err, ErrMatchingCanonicalDependenciesStale) && errors.Is(err, errMusicBrainzMergeStale)
+}
+
 type MatchingCanonicalScope struct {
 	ProviderSourceID      uuid.UUID `json:"provider_source_id"`
 	ConfigurationIdentity string    `json:"configuration_identity"`

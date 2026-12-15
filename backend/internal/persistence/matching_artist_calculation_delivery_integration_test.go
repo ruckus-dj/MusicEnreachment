@@ -222,7 +222,11 @@ func (hook *currentArtistWakeGenerationHook) AfterQuery(_ context.Context, event
 		return
 	}
 	hook.seen++
-	if hook.seen != 1 || hook.mutation == "observe" {
+	limit := 1
+	if hook.mutation == "generation exhaustion" {
+		limit = 3
+	}
+	if hook.seen > limit || hook.mutation == "observe" {
 		return
 	}
 	// This must commit independently after the observation and before the route
@@ -289,6 +293,7 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 		{name: "missing inputs park and recover using the same operation"},
 		{name: "wake start changes after observation", race: "start"},
 		{name: "wake consumed after observation", race: "consumed"},
+		{name: "wake snoozes after three generation changes then dispatches", race: "generation exhaustion"},
 		{name: "expired input wait records a terminal matching diagnostic", expiredWait: true},
 		{name: "explicit empty shortlist computes without cards", empty: true},
 		{name: "discarded compute settles until explicit retry", empty: true, failedState: "discarded"},
@@ -533,11 +538,43 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 				}
 				hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: wakeID, mutation: tt.race, enabled: true}
 				db.AddQueryHook(hook)
-				err := wakeWorker.Work(deliverydiagnostic.WithExecutionStamp(ctx, stamp), &river.Job[service.MatchingEvaluationOperationArgs]{
+				wakeJob := &river.Job[service.MatchingEvaluationOperationArgs]{
 					JobRow: &rivertype.JobRow{ID: wakeID, Attempt: 1},
 					Args:   service.MatchingEvaluationOperationArgs{OperationID: runID},
-				})
+				}
+				err := wakeWorker.Work(deliverydiagnostic.WithExecutionStamp(ctx, stamp), wakeJob)
 				hook.enabled = false
+				if tt.race == "generation exhaustion" {
+					var snooze *river.JobSnoozeError
+					if !errors.As(err, &snooze) || hook.err != nil || hook.seen != 3 {
+						t.Fatalf("exhausted wake: observations=%d hook err=%v worker err=%v; want snooze", hook.seen, hook.err, err)
+					}
+					var untouched bool
+					if err := db.NewRaw(`SELECT EXISTS (
+						SELECT 1 FROM matching_run r JOIN operation op ON op.id=r.id
+						JOIN matching_delivery d ON d.run_id=r.id AND d.river_job_id=r.current_river_job_id
+						JOIN river_job j ON j.id=d.river_job_id
+						WHERE r.id=? AND op.river_job_id=? AND op.attempt=1 AND op.state='queued' AND op.stage='waiting_provider'
+						AND r.state='waiting_provider' AND r.active_river_job_id IS NULL
+						AND d.consumed_at IS NULL AND d.claimed_execution_epoch IS NULL
+						AND NOT jsonb_exists(j.metadata, 'melotrove_matching_consumed'))`, runID, wakeID).Scan(ctx, &untouched); err != nil || !untouched {
+						t.Fatalf("snoozed wake changed owner or registration: untouched=%t err=%v", untouched, err)
+					}
+					// River reuses the same attempt number after a snooze but
+					// gives the next execution its own attempted_at.
+					staleStamp := stamp
+					if err := db.NewRaw(`UPDATE river_job SET attempted_at=attempted_at+interval '1 second'
+						WHERE id=? RETURNING attempted_at`, wakeID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+						t.Fatal(err)
+					}
+					if err := wakeWorker.Work(deliverydiagnostic.WithExecutionStamp(ctx, staleStamp), wakeJob); err != nil {
+						t.Fatalf("replay of snoozed execution: %v", err)
+					}
+					if jobFor(wakeKind, "waiting_provider") != wakeID {
+						t.Fatal("snoozed execution displaced the wake")
+					}
+					err = wakeWorker.Work(deliverydiagnostic.WithExecutionStamp(ctx, stamp), wakeJob)
+				}
 				if err != nil || hook.err != nil || hook.seen < 1 || tt.race == "" && hook.seen < 2 {
 					t.Fatalf("route intervention: phase observations=%d hook err=%v worker err=%v", hook.seen, hook.err, err)
 				}
@@ -550,7 +587,7 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					Scan(ctx, &afterDeliveries, &afterConsumed, &afterWakes, &afterPhases, &afterJobs); err != nil {
 					t.Fatal(err)
 				}
-				if tt.race != "" {
+				if tt.race == "start" || tt.race == "consumed" {
 					wantConsumed := beforeConsumed
 					if tt.race == "consumed" {
 						wantConsumed++

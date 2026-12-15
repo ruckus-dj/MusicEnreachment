@@ -714,7 +714,8 @@ func retryProviderDBRollback(ctx context.Context, run func() error) error {
 		}
 		err := run()
 		if err == nil || attempt == maxAttempts ||
-			(!errors.Is(err, errMusicBrainzMergeStale) && !isMatchingWriteContention(err)) {
+			(!errors.Is(err, errMusicBrainzMergeStale) && !isMatchingWriteContention(err) &&
+				!errors.Is(err, errMandatoryArtistSearchDispatchRace)) {
 			return err
 		}
 		timer := time.NewTimer(delay/2 + rand.N(delay/2))

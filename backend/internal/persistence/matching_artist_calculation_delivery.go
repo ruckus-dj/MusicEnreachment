@@ -222,7 +222,8 @@ func (repository *SetupManagerRepository) DispatchCurrentArtistCalculationForHyd
 
 // ContinueCurrentArtistCalculationForWake intercepts existing matching wakes
 // once they belong to the current-values route. They must never claim legacy
-// acquisition or enter the old sealed evaluator.
+// acquisition or enter the old sealed evaluator. If the wake generation keeps
+// changing, the caller can snooze the still-unconsumed delivery.
 func (repository *SetupManagerRepository) ContinueCurrentArtistCalculationForWake(
 	ctx context.Context, client RiverInserter, runID uuid.UUID, jobID int64, riverAttempt int,
 ) (handled, changed bool, err error) {
@@ -233,6 +234,12 @@ func (repository *SetupManagerRepository) ContinueCurrentArtistCalculationForWak
 		return handled, false, err
 	}
 	changed, err = repository.dispatchCurrentArtistCalculation(ctx, client, runID, currentArtistDispatch{JobID: jobID, RiverAttempt: riverAttempt})
+	if errors.Is(err, errArtistWakeAdvanced) {
+		if ctx.Err() != nil {
+			return handled, false, ctx.Err()
+		}
+		return handled, false, ErrCurrentArtistWakeInputsChanged
+	}
 	return handled, changed, err
 }
 
@@ -249,6 +256,10 @@ func (repository *SetupManagerRepository) dispatchCurrentArtistCalculation(
 }
 
 var errArtistWakeAdvanced = errors.New("matching provider wake changed during input read")
+
+// ErrCurrentArtistWakeInputsChanged means a live artist wake exhausted its
+// input observation retries without consuming its delivery.
+var ErrCurrentArtistWakeInputsChanged = errors.New("current artist wake inputs changed")
 
 type currentArtistDispatchExecution struct {
 	observed    bool
