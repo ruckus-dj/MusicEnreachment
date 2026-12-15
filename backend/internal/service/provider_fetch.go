@@ -1645,6 +1645,7 @@ func fetchProviderResponsePinnedAcceptedMissingOnly[T any](service *ProviderFetc
 		return zero, err
 	}
 	defer release()
+	catalogEntityLookup := false
 	if missingOnly {
 		kind, mbid, ok := strings.Cut(cacheKey, "-lookup:")
 		if !ok || (kind != "artist" && kind != "release" && kind != "recording") {
@@ -1662,6 +1663,7 @@ func fetchProviderResponsePinnedAcceptedMissingOnly[T any](service *ProviderFetc
 				}
 			}
 		} else {
+			catalogEntityLookup = true
 			ready, err := service.cache.MusicBrainzCatalogEntityReady(ctx, source.ID, config.Identity, kind, mbid)
 			if err != nil {
 				return zero, err
@@ -1720,6 +1722,10 @@ func fetchProviderResponsePinnedAcceptedMissingOnly[T any](service *ProviderFetc
 			// A consumer with last-good data can continue while the durable TTL
 			// sweep retries. A cold consumer still receives the outage.
 			service.fetchGate.pause(key)
+			if catalogEntityLookup {
+				// Catalog enrichment never reuses a last-good response here.
+				return zero, catalogEntityUnavailable(err)
+			}
 			return readLastGood()
 		}
 		return zero, service.recordMusicBrainzLookupIssue(ctx, ticket, err)

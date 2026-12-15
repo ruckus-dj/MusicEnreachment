@@ -3,10 +3,15 @@
 package jobs
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/google/uuid"
@@ -84,6 +89,88 @@ func TestCatalogEntityWorkerReplacesLegacyCachePostgreSQL(t *testing.T) {
 			}
 			if err := worker.Work(ctx, &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args}); err != nil || calls.Load() != 1 {
 				t.Fatalf("repeat calls=%d err=%v", calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestCatalogEntityWorkerFailureDiagnosticsPostgreSQL(t *testing.T) {
+	const (
+		mbid     = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		endpoint = "https://provider.invalid"
+		private  = "untrusted upstream detail"
+		valid    = `{"id":"` + mbid + `","title":"Recording","artist-credit":[],"releases":[]}`
+	)
+	for _, tt := range []struct {
+		name        string
+		status      int
+		transport   error
+		calls       int32
+		reason      string
+		httpStatus  int
+		unavailable bool
+	}{
+		{name: "502 after all HTTP attempts", status: http.StatusBadGateway, calls: 6, reason: "http_status", httpStatus: http.StatusBadGateway, unavailable: true},
+		{name: "HTTP deadline", transport: fmt.Errorf("%s: %w", private, context.DeadlineExceeded), calls: 1, reason: "http_deadline", unavailable: true},
+		{name: "connection reset", transport: fmt.Errorf("%s: %w", private, syscall.ECONNRESET), calls: 1, reason: "network_error", unavailable: true},
+		{name: "invalid response", status: http.StatusOK, calls: 1, reason: "invalid_response"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := testpostgres.OpenMigrated(t)
+			ctx := t.Context()
+			registry := settings.New(persistence.NewSettingsRepository(db), nil)
+			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint); err != nil {
+				t.Fatal(err)
+			}
+			config, err := registry.GetMusicBrainzConfig(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache := persistence.NewProviderCacheRepository(db)
+			source, err := cache.ResolveMusicBrainzSource(ctx, musicbrainz.APIEndpoint(endpoint), config.Identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			client := &http.Client{Transport: lookupRetryTransport(func(*http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, valid
+				if calls.Add(1) <= tt.calls {
+					if tt.transport != nil {
+						return nil, tt.transport
+					}
+					status, body = tt.status, private
+				}
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			})}
+			worker := NewProviderCatalogEntityWorker(service.NewProviderFetchService(registry,
+				service.NewProviderFactory(registry, nil, nil, client, nil), cache))
+			job := &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: persistence.MusicBrainzCatalogEntityArgs{
+				SourceID: source.ID, ConfigurationIdentity: config.Identity, EntityKind: "recording", MBID: mbid,
+			}}
+
+			err = worker.Work(ctx, job)
+			facts, safeErr := safeDeliveryError(ctx, err)
+			if facts.Reason != tt.reason || facts.HTTPStatus != tt.httpStatus {
+				t.Errorf("delivery diagnostic = %q, HTTP %d; want %q, HTTP %d", facts.Reason, facts.HTTPStatus, tt.reason, tt.httpStatus)
+			}
+			var cancel *river.JobCancelError
+			var snooze *river.JobSnoozeError
+			if err == nil || safeErr == nil || errors.As(safeErr, &cancel) || errors.As(safeErr, &snooze) ||
+				errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) != tt.unavailable {
+				t.Fatal("expected an ordinary retryable error with its original availability classification")
+			}
+			if strings.Contains(err.Error(), private) || strings.Contains(safeErr.Error(), private) || strings.Contains(safeErr.Error(), endpoint) {
+				t.Fatal("unexpected upstream details in delivery error")
+			}
+			if got := calls.Load(); got != tt.calls {
+				t.Fatalf("first delivery made %d HTTP attempts; want %d", got, tt.calls)
+			}
+			if err := worker.Work(ctx, job); err != nil || calls.Load() != tt.calls+1 {
+				t.Fatalf("second delivery: calls=%d, error=%v", calls.Load(), err)
 			}
 		})
 	}

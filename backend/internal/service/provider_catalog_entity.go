@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -68,6 +69,25 @@ func (service *ProviderFetchService) ExecuteCatalogEntity(ctx context.Context, a
 		return service.catalogEntityFenceError(ctx, args, err)
 	}
 	return nil
+}
+
+// Keep the generic retryable outage error, attaching only confirmed transport
+// facts. Do not retain upstream error text or change the error's retry identity.
+func catalogEntityUnavailable(cause error) error {
+	code, status, _ := musicbrainz.FailureDiagnostic(cause)
+	switch code {
+	case "http_status":
+		if status >= deliverydiagnostic.HTTPStatusMin && status <= deliverydiagnostic.HTTPStatusMax {
+			return deliverydiagnostic.WithFacts(musicbrainz.ErrTemporarilyUnavailable, deliverydiagnostic.Facts{
+				Reason: code, HTTPStatus: status,
+			})
+		}
+	case "http_deadline":
+		return deliverydiagnostic.WithFacts(musicbrainz.ErrTemporarilyUnavailable, deliverydiagnostic.Facts{Reason: code})
+	case "network_failure":
+		return deliverydiagnostic.WithFacts(musicbrainz.ErrTemporarilyUnavailable, deliverydiagnostic.Facts{Reason: "network_error"})
+	}
+	return musicbrainz.ErrTemporarilyUnavailable
 }
 
 func (service *ProviderFetchService) catalogEntityFenceError(ctx context.Context, args persistence.MusicBrainzCatalogEntityArgs, cause error) error {
