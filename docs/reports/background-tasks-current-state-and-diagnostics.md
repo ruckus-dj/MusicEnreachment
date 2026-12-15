@@ -1,7 +1,7 @@
 # Фоновые задачи: реализация и проверка
 
 Этот отчёт фиксирует состояние реализации задания
-[`background-tasks-current-state-and-diagnostics.md`](../plans/todo/background-tasks-current-state-and-diagnostics.md).
+[`background-tasks-current-state-and-diagnostics.md`](../plans/done/background-tasks-current-state-and-diagnostics.md).
 Целевое поведение описано в [продуктовом контракте](../design/decisions.md).
 Точные виды доставок, пулы и исполнители вне River перечислены отдельно
 в [реестре контрактов](background-executor-contracts.md).
