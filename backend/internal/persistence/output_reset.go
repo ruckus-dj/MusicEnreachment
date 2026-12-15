@@ -732,6 +732,9 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_namespace_claim`); err != nil {
 		return fmt.Errorf("clear publication namespace claims: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_namespace_parent_revision`); err != nil {
+		return fmt.Errorf("clear publication namespace parent revisions: %w", err)
+	}
 	if len(cleanupOwners) != 0 {
 		cancelledJobs := make(map[int64]bool)
 		for _, owner := range cleanupOwners {

@@ -80,6 +80,7 @@ type currentAlbumFixture struct {
 	coverReady      bool
 	redispatched    int
 	admissionWrites int
+	admissionErr    error
 }
 
 func (*currentAlbumFixture) ReadAutomaticAlbumConsumedPositions(context.Context, uuid.UUID, uuid.UUID) ([]uuid.UUID, error) {
@@ -115,6 +116,9 @@ func (r *currentAlbumFixture) AdmitAutomaticAlbumFirstPublication(ctx context.Co
 		Installations: []persistence.ToolInstallation{*r.installation},
 	}, first.PublicationAdmission); err != nil {
 		return uuid.Nil, err
+	}
+	if r.admissionErr != nil {
+		return uuid.Nil, r.admissionErr
 	}
 	r.admissionWrites++
 	return uuid.New(), nil
@@ -163,6 +167,15 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 		wantReceipt string
 	}{
 		{name: "uses source lyrics changed after dispatch", wantWrites: 1, wantReceipt: "source"},
+		{name: "does not report a corrupt namespace as a superseded grant", wantErr: ErrAutomaticAlbumNamespaceUnavailable, change: func(r *currentAlbumFixture) {
+			r.snapshot.NamespaceClaims = []persistence.PublicationNamespaceClaim{
+				{CanonicalKey: "a", RelativePath: "artist", NodeKind: "dir"},
+				{CanonicalKey: "a", RelativePath: "album", NodeKind: "dir"},
+			}
+		}},
+		{name: "replans after a sibling claims a shared directory", wantErr: ErrAutomaticAlbumCurrentInputsChanged, change: func(r *currentAlbumFixture) {
+			r.admissionErr = persistence.ErrPublicationNamespaceChanged
+		}},
 		{name: "preserves current manual lyrics", wantWrites: 1, wantReceipt: "manual", change: func(r *currentAlbumFixture) {
 			r.snapshot.Metadata.Position.Envelope.Desired = map[string]librarymetadata.FieldValue{
 				"synced_lyrics": librarymetadata.ManualFieldValue(librarymetadata.StateValue, "[00:01.00] manual", true),

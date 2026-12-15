@@ -375,6 +375,7 @@ func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context
 	plannerRequest.firstAdmission = nil
 	plannerRequest.sourceRepublishAdmission = nil
 	plannerRequest.reconciliationGuard = nil
+	plannerRequest.NamespacePlan = nil
 	plannerRequest.FrozenInputs = append(json.RawMessage(nil), request.FrozenInputs...)
 	plannerRequest.Tools = append([]SourceAnalysisToolSelection(nil), request.Tools...)
 	plannerRequest.NamespaceManifest = append([]PublicationNamespaceNode(nil), request.NamespaceManifest...)
@@ -386,6 +387,7 @@ func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context
 		source := *request.Source
 		plannerRequest.Source = &source
 	}
+	claims := append([]PublicationNamespaceClaim(nil), snapshot.Claims...)
 	manifest, err := prepare(ctx, *snapshot, plannerRequest)
 	if err != nil {
 		return nil, fmt.Errorf("admit first publication: prepare native namespace: %w", err)
@@ -393,6 +395,7 @@ func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context
 	if err := validatePublicationManifest(manifest); err != nil {
 		return nil, err
 	}
+	request.NamespacePlan = CapturePublicationNamespacePlan(manifest, claims)
 	return manifest, nil
 }
 

@@ -21,12 +21,6 @@ func planFirstPublicationNamespace(ctx context.Context, outputRoot string, posit
 	return planPublicationNamespace(ctx, outputRoot, positionID, candidates, claims, false)
 }
 
-// planExactTargetPublicationNamespace reserves the requested file names exactly,
-// without reusing an older filename or choosing a collision suffix.
-func planExactTargetPublicationNamespace(ctx context.Context, outputRoot string, positionID uuid.UUID, candidates []publication.NamespaceCandidate, claims []persistence.PublicationNamespaceClaim) (_ []persistence.PublicationNamespaceNode, resultErr error) {
-	return planPublicationNamespace(ctx, outputRoot, positionID, candidates, claims, true)
-}
-
 func planPublicationNamespace(ctx context.Context, outputRoot string, positionID uuid.UUID, candidates []publication.NamespaceCandidate, claims []persistence.PublicationNamespaceClaim, exactTarget bool) (_ []persistence.PublicationNamespaceNode, resultErr error) {
 	return planPublicationNamespaceWithCurrentExemption(ctx, outputRoot, positionID, candidates, claims, exactTarget, false, "", nil, nil)
 }

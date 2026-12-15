@@ -10,6 +10,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 type automaticAlbumPositionWorkerFixture struct {
@@ -26,6 +27,20 @@ func (fixture *automaticAlbumPositionWorkerFixture) AdmitAutomaticAlbumPosition(
 func (fixture *automaticAlbumPositionWorkerFixture) CompleteAutomaticAlbumReadyPosition(_ context.Context, _ persistence.AutomaticAlbumPositionArgs, _ persistence.AutomaticAlbumJobExecution, failed bool, diagnostic *deliverydiagnostic.Facts) error {
 	fixture.completed, fixture.failed, fixture.diagnostic = true, failed, diagnostic
 	return nil
+}
+
+func TestAutomaticAlbumPositionWorkerReplansChangedInputs(t *testing.T) {
+	t.Parallel()
+	fixture := &automaticAlbumPositionWorkerFixture{err: service.ErrAutomaticAlbumCurrentInputsChanged}
+	worker := NewAutomaticAlbumPositionWorker(fixture, fixture, nil)
+	job := &river.Job[persistence.AutomaticAlbumPositionArgs]{
+		JobRow: &rivertype.JobRow{ID: 1, Attempt: 1, MaxAttempts: 2},
+	}
+	err := worker.Work(t.Context(), job)
+	var snooze *river.JobSnoozeError
+	if !errors.As(err, &snooze) || snooze.Duration != publicationAutoAlbumTransientSnooze || fixture.completed {
+		t.Fatalf("changed inputs: err=%v completed=%t", err, fixture.completed)
+	}
 }
 
 func TestAutomaticAlbumPositionWorkerReportsOnlyTerminalFailure(t *testing.T) {

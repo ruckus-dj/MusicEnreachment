@@ -86,6 +86,7 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	}
 	target := snapshot.Current.Record.RelativePath
 	var namespace []persistence.PublicationNamespaceNode
+	var namespacePlan *persistence.PublicationNamespacePlan
 	pathTemplate := ""
 	if !reflect.DeepEqual(delta.BeforePathTokens, delta.AfterPathTokens) {
 		settings, err := planningReader.ReadPublicationPlanningSettings(ctx)
@@ -104,6 +105,9 @@ func (service *LibraryPublications) reconcileProviderDelta(
 			target, namespace, err = planReconciliationProviderPath(ctx, first, settings.OutputDirectory, settings.PublicationPathTemplate, snapshot, delta, liveTokens)
 			if err != nil {
 				return false, err
+			}
+			if len(namespace) != 0 {
+				namespacePlan = persistence.CapturePublicationNamespacePlan(namespace, first.NamespaceClaims)
 			}
 		}
 		if target != snapshot.Current.Record.RelativePath {
@@ -132,6 +136,7 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	if prepared == nil || prepared.Admission == nil {
 		return false, persistence.ErrPublicationAdmissionConflict
 	}
+	prepared.Admission.NamespacePlan = namespacePlan
 	id, err := repository.AdmitPublicationProviderTagsFromReconciliation(ctx, *prepared.Admission, guard, service.river)
 	if err != nil {
 		return false, err

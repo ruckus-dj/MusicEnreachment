@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,13 @@ func (i *pausedFirstInserter) InsertTx(ctx context.Context, tx *sql.Tx, args riv
 func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"commit", "rollback", "template", "cover"} {
+		t.Run(scenario, func(t *testing.T) { testPausedFirstAdmission(t, scenario) })
+	}
+}
+
+func TestFirstPublicationNamespacePlanningRacePostgreSQL(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"exact path", "native alias"} {
 		t.Run(scenario, func(t *testing.T) { testPausedFirstAdmission(t, scenario) })
 	}
 }
@@ -130,6 +138,10 @@ func testPausedFirstAdmission(t *testing.T, scenario string) {
 		t.Fatal(err)
 	}
 	request := PublicationAdmission{PositionID: positionID, ExpectedReleaseID: releaseID, ExpectedEpoch: epoch, CandidateGeneration: uuid.New(), IntentKind: "audio", ToolsReadRequired: true, Tools: tools, Source: &PublicationSourceSelection{RootID: rootID, LocationID: locationID, WorkID: workID, MediaVariantID: variantID, ConfiguredPath: rootPath, InventoryPath: rootPath, RelativePath: "track.flac", SizeBytes: 42, MTime: now, HoldUUID: uuid.New()}, FrozenInputs: frozen, NamespaceManifest: []PublicationNamespaceNode{{CanonicalKey: "root", RelativePath: "root", NodeKind: "dir", DirectoryScope: "root"}, {CanonicalKey: "root/provisional.flac", RelativePath: "root/provisional.flac", NodeKind: "file"}}}
+	if scenario == "exact path" || scenario == "native alias" {
+		testFirstPublicationNamespacePlanningRace(t, ctx, db, repo, request, scenario == "native alias")
+		return
+	}
 	otherPublication, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -258,5 +270,153 @@ func testPausedFirstAdmission(t *testing.T, scenario string) {
 	var linked bool
 	if err := db.NewRaw(`SELECT EXISTS(SELECT FROM track_source WHERE id=? AND track_id=? AND media_variant_id=?)`, newAssociationID, trackID, newVariantID).Scan(ctx, &linked); err != nil || !linked {
 		t.Fatalf("concurrent association lost: %v", err)
+	}
+}
+
+func testFirstPublicationNamespacePlanningRace(t *testing.T, ctx context.Context, db *bun.DB, repo *SetupManagerRepository, first PublicationAdmission, alias bool) {
+	t.Helper()
+	second := first
+	second.ExpectedReleaseID, second.PositionID, second.CandidateGeneration = uuid.New(), uuid.New(), uuid.New()
+	source := *first.Source
+	source.HoldUUID = uuid.New()
+	second.Source = &source
+	track := uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `WITH release AS (
+			INSERT INTO local_release(id,title) VALUES (?,'neighbor release') RETURNING id
+		), neighbor AS (
+			INSERT INTO local_track(id,title) VALUES (?,'neighbor') RETURNING id
+		), linked AS (
+			INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
+			SELECT ?,id,?,true,true,'manual','{}' FROM neighbor
+		), position AS (
+			INSERT INTO release_track(id,release_id,track_id,position)
+			SELECT ?,release.id,neighbor.id,0 FROM release CROSS JOIN neighbor RETURNING release_id, medium
+		) INSERT INTO release_medium(release_id,medium) SELECT release_id,medium FROM position`,
+			second.ExpectedReleaseID, track, uuid.New(), source.MediaVariantID, second.PositionID); err != nil {
+			return err
+		}
+		return seedRecordingCreditBaselineTx(ctx, tx, second.PositionID, track, "neighbor", "Namespace artist")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repo.SetPublicationMatchingScorer(func(IncomingGroupingCapture, PublicationProviderTagContext) (*float64, error) {
+		return nil, nil
+	})
+	compare := func(_ context.Context, _, a, b string) (bool, error) { return strings.EqualFold(a, b), nil }
+	ready, start := make(chan int, 2), make(chan struct{})
+	requests := []PublicationAdmission{first, second}
+	prepare := func(i int, race bool) FirstPublicationAdmission {
+		return FirstPublicationAdmission{
+			PublicationAdmission: requests[i],
+			PreviewDigest:        strings.Repeat("a", 64),
+			PrepareFirst: func(ctx context.Context, snapshot FirstPublicationAdmissionSnapshot, req PublicationAdmission) ([]PublicationNamespaceNode, error) {
+				parent := "album"
+				if alias && i == 1 {
+					parent = "Album"
+				}
+				published := []string{"one.flac", "two.flac"}
+				candidates := []publication.NamespaceCandidate{
+					{RelativePath: parent, NodeKind: "directory", DirectoryScope: "album", PositionID: req.PositionID},
+					{RelativePath: parent + "/" + published[i], NodeKind: "file", PositionID: req.PositionID},
+				}
+				var claims []publication.NamespaceClaim
+				for _, claim := range snapshot.Claims {
+					kind, scope := claim.NodeKind, ""
+					if kind == "dir" {
+						kind, scope = "directory", *claim.DirectoryScopeKey
+					}
+					claims = append(claims, publication.NamespaceClaim{
+						CanonicalKey: claim.CanonicalKey, RelativePath: claim.RelativePath, NodeKind: kind,
+						DirectoryScope: scope, OwnerPositionID: claim.OwnerPositionID,
+					})
+				}
+				nodes, err := publication.PlanNativeNamespace(ctx, candidates, claims, compare)
+				if err != nil {
+					return nil, err
+				}
+				if race {
+					if len(claims) != 0 {
+						return nil, fmt.Errorf("initial planner saw %d claims, want none", len(claims))
+					}
+					ready <- i
+					select {
+					case <-start:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				manifest := make([]PublicationNamespaceNode, 0, len(nodes))
+				for _, node := range nodes {
+					kind := node.NodeKind
+					if kind == "directory" {
+						kind = "dir"
+					}
+					manifest = append(manifest, PublicationNamespaceNode{
+						CanonicalKey: node.CanonicalKey, RelativePath: node.RelativePath, NodeKind: kind, DirectoryScope: node.DirectoryScope,
+					})
+				}
+				return manifest, nil
+			},
+		}
+	}
+	type result struct {
+		index int
+		err   error
+	}
+	done := make(chan result, 2)
+	for i := range requests {
+		go func() {
+			_, err := repo.AdmitFirstPublicationFromPreview(ctx, prepare(i, true), &publicationAdmissionInserter{})
+			done <- result{i, err}
+		}()
+	}
+	for range requests {
+		select {
+		case <-ready:
+		case result := <-done:
+			t.Fatalf("admission %d did not reach planning barrier: %v", result.index, result.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(start)
+	loser, wins := -1, 0
+	for range requests {
+		select {
+		case result := <-done:
+			switch {
+			case result.err == nil:
+				wins++
+			case errors.Is(result.err, ErrPublicationNamespaceChanged) && errors.Is(result.err, ErrPublicationAdmissionConflict):
+				loser = result.index
+			default:
+				t.Fatalf("admission %d: %v", result.index, result.err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if wins != 1 || loser < 0 {
+		t.Fatalf("got %d committed admissions and stale loser %d", wins, loser)
+	}
+	var directoryID uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM publication_namespace_claim WHERE epoch=? AND node_kind='dir'`, first.ExpectedEpoch).
+		Scan(ctx, &directoryID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.AdmitFirstPublicationFromPreview(ctx, prepare(loser, false), &publicationAdmissionInserter{}); err != nil {
+		t.Fatalf("retry with fresh namespace: %v", err)
+	}
+	var claims, shared, attempts int
+	if err := db.NewRaw(`SELECT
+		(SELECT count(*) FROM publication_namespace_claim WHERE epoch=?) AS claims,
+		(SELECT count(*) FROM publication_namespace_reservation WHERE namespace_claim_id=?) AS shared,
+		(SELECT count(*) FROM track_publication_attempt WHERE epoch=?) AS attempts`,
+		first.ExpectedEpoch, directoryID, first.ExpectedEpoch).Scan(ctx, &claims, &shared, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if claims != 3 || shared != 2 || attempts != 2 {
+		t.Fatalf("retry did not reuse the winning directory: claims=%d shared=%d attempts=%d", claims, shared, attempts)
 	}
 }

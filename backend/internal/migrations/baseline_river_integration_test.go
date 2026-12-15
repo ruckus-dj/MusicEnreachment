@@ -29,7 +29,7 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 		WHERE n.nspname='public' AND c.relkind='r' AND c.relname NOT LIKE 'bun\_%' ESCAPE '\'`).Scan(ctx, &tableCount); err != nil {
 		t.Fatal(err)
 	}
-	const currentApplicationTables = 166
+	const currentApplicationTables = 167
 	if tableCount != currentApplicationTables {
 		t.Fatalf("current schema contains %d application tables, want %d", tableCount, currentApplicationTables)
 	}
@@ -63,6 +63,9 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 	}
 	if _, err := migrations.RollbackLastGroup(ctx, database); err != nil {
 		t.Fatalf("roll back empty current application schema alongside River: %v", err)
+	}
+	if relationName(t, database, "publication_namespace_parent_revision") != nil {
+		t.Fatal("rollback retained publication namespace parent revisions")
 	}
 	var jobs, riverHistoryAfter, unrelated int
 	if err := database.NewRaw(`SELECT count(*) FROM river_job WHERE id=?`, jobID).Scan(ctx, &jobs); err != nil {

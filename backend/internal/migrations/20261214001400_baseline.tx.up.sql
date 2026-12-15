@@ -2394,6 +2394,18 @@ CREATE TABLE public.publication_namespace_claim (
 
 
 --
+-- Name: publication_namespace_parent_revision; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_namespace_parent_revision (
+    epoch uuid NOT NULL,
+    parent_digest bytea NOT NULL CHECK (octet_length(parent_digest) = 32),
+    revision bigint NOT NULL CHECK (revision > 0),
+    PRIMARY KEY (epoch, parent_digest)
+);
+
+
+--
 -- Name: publication_namespace_reservation; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6158,6 +6170,14 @@ CREATE UNIQUE INDEX publication_lyrics_lookup_operation_id_key ON public.publica
 --
 
 CREATE INDEX publication_namespace_claim_owner_idx ON public.publication_namespace_claim USING btree (owner_position_id);
+
+-- Escape the bytea input's only special character so the digest hashes the
+-- exact database text bytes (independently of path length or collation).
+CREATE UNIQUE INDEX publication_namespace_claim_path_unique ON public.publication_namespace_claim
+    USING btree (epoch, sha256(replace(relative_path COLLATE "C", chr(92), repeat(chr(92), 2))::bytea));
+
+CREATE INDEX publication_namespace_claim_parent_idx ON public.publication_namespace_claim
+    USING btree (epoch, sha256(replace(regexp_replace(relative_path COLLATE "C", '(^|/)[^/]*$', ''), chr(92), repeat(chr(92), 2))::bytea));
 
 
 --

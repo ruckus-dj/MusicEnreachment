@@ -118,6 +118,8 @@ func deliveryDomainReason(err error) string {
 		return "worker_panic"
 	case errors.Is(err, persistence.ErrPublicationProjectionBusy):
 		return "database_contention"
+	case errors.Is(err, service.ErrAutomaticAlbumNamespaceUnavailable):
+		return "filesystem_error"
 	case errors.Is(err, persistence.ErrCoverArtOriginalRequestNotDue):
 		return "provider_cooldown"
 	case errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy):

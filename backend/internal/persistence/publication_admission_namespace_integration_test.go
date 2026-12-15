@@ -33,6 +33,106 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 			return reservePublicationNamespace(ctx, tx, req)
 		})
 	}
+	plan := func(req PublicationAdmission) PublicationAdmission {
+		t.Helper()
+		claims, err := readPublicationNamespaceClaims(ctx, db, epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.NamespacePlan = CapturePublicationNamespacePlan(req.NamespaceManifest, claims)
+		return req
+	}
+
+	t.Run("exact path cannot be inserted under another key", func(t *testing.T) {
+		first := request(positions[0], "exact-path.flac")
+		if err := reserve(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		other := request(positions[1], "exact-path.flac")
+		other.NamespaceManifest[0].CanonicalKey = "another-key.flac"
+		if err := reserve(ctx, other); !errors.Is(err, ErrPublicationNamespaceChanged) {
+			t.Fatalf("reserve already claimed exact path using another key: %v", err)
+		}
+	})
+
+	t.Run("native plans in unrelated established parents do not wait", func(t *testing.T) {
+		for _, path := range []string{"left/already.flac", "right/already.flac"} {
+			if err := reserve(ctx, request(positions[0], path)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		left, right := plan(request(positions[0], "left/new.flac")), plan(request(positions[1], "right/new.flac"))
+		tx, _ := beginPublicationNamespaceBlocker(t, ctx, db)
+		if err := reservePublicationNamespace(ctx, tx, left); err != nil {
+			t.Fatal(err)
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := reserve(waitCtx, right); err != nil {
+			t.Fatalf("independent parent could not reserve: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("native plan loses parent CAS after waiting for a creator", func(t *testing.T) {
+		if err := reserve(ctx, plan(request(positions[0], "cas/already.flac"))); err != nil {
+			t.Fatal(err)
+		}
+		first := plan(request(positions[0], "cas/one.flac"))
+		second := plan(request(positions[1], "cas/ONE.flac"))
+		tx, pid := beginPublicationNamespaceBlocker(t, ctx, db)
+		if err := reservePublicationNamespace(ctx, tx, first); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- reserve(ctx, second) }()
+		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrPublicationNamespaceChanged) {
+			t.Fatalf("reserve with a stale revision after waiting: %v", err)
+		}
+		third := plan(request(positions[0], "cas/three.flac"))
+		blocker, _ := beginPublicationNamespaceBlocker(t, ctx, db)
+		if err := reservePublicationNamespace(ctx, blocker, third); err != nil {
+			t.Fatal(err)
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := reserve(waitCtx, second); !errors.Is(err, ErrPublicationNamespaceChanged) {
+			t.Fatalf("already stale sibling set should not wait for a parent writer: %v", err)
+		}
+		if err := blocker.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("native plan never recreates or substitutes an observed key", func(t *testing.T) {
+		first := request(positions[0], "planned-retirement.flac")
+		if err := reserve(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		stale := plan(request(positions[0], "planned-retirement.flac"))
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return releaseUninstalledPublicationNamespaceTx(ctx, tx, &TrackPublicationAttempt{
+				Epoch: epoch, PositionID: first.PositionID, CandidateGeneration: first.CandidateGeneration,
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reserve(ctx, stale); !errors.Is(err, ErrPublicationNamespaceChanged) {
+			t.Fatalf("stale plan after retirement: %v", err)
+		}
+		if err := reserve(ctx, plan(request(positions[0], "planned-retirement.flac"))); err != nil {
+			t.Fatalf("fresh plan after retirement: %v", err)
+		}
+		if err := reserve(ctx, stale); !errors.Is(err, ErrPublicationNamespaceChanged) {
+			t.Fatalf("stale plan after replacement: %v", err)
+		}
+	})
 
 	t.Run("established directory permits independent files", func(t *testing.T) {
 		if err := reserve(ctx, request(positions[0], "established/seed.flac")); err != nil {

@@ -53,7 +53,7 @@ DECLARE
         'publication_automatic_album_legacy_position', 'publication_automatic_album_lyrics_demand', 'publication_automatic_album_position',
         'publication_cover_derivative', 'publication_execution_claim', 'publication_first_lyrics_result',
         'publication_install_endpoint', 'publication_lyrics_lookup', 'publication_manual_lyrics_receipt',
-        'publication_namespace_claim', 'publication_namespace_reservation', 'publication_namespace_state',
+        'publication_namespace_claim', 'publication_namespace_parent_revision', 'publication_namespace_reservation', 'publication_namespace_state',
         'publication_ordinary_install_permit', 'publication_owner_revision', 'publication_prepared_install_permit',
         'publication_reconciliation_dirty_scope', 'publication_reconciliation_request', 'publication_result_receipt',
         'publication_root_abandonment', 'publication_source_cleanup_hold_wait', 'publication_source_cleanup_request',
@@ -162,9 +162,9 @@ BEGIN
     LOOP
         -- Derivatives are a regenerable cache. Any publication receipt that
         -- relies on one is protected by the guard on its own table.
-        -- Source lifecycle revisions do not own files or retain deliveries.
+        -- Source lifecycle and namespace parent revisions do not own files or retain deliveries.
         IF relation_name IN ('genre_catalog', 'incoming_grouping_state', 'publication_namespace_state', 'provider',
-                             'publication_cover_derivative', 'publication_source_lifecycle') THEN
+                             'publication_cover_derivative', 'publication_source_lifecycle', 'publication_namespace_parent_revision') THEN
             CONTINUE;
         END IF;
         EXECUTE format('SELECT EXISTS (SELECT 1 FROM public.%I)', relation_name) INTO populated;

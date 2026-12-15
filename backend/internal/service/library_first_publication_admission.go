@@ -30,6 +30,10 @@ type FirstPublicationConfirmation struct {
 	Receipt            *persistence.MatchingReceiptPublicationSource
 }
 
+// ErrAutomaticAlbumNamespaceUnavailable is a planning failure, not evidence
+// that another delivery superseded the position's grant.
+var ErrAutomaticAlbumNamespaceUnavailable = errors.New("automatic publication output namespace unavailable")
+
 type firstPublicationAdmissionRepository interface {
 	firstPublicationContextReader
 	GetInstallation(context.Context, uuid.UUID) (*persistence.ToolInstallation, error)
@@ -221,6 +225,9 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
 	initialManifest, err := finalizeFirstPublicationNamespace(ctx, snapshot, runtimeSettings.OutputDirectory, runtimeSettings.PublicationPathTemplate, &preview)
+	if err != nil && currentAlbum && ctx.Err() == nil {
+		return uuid.Nil, ErrAutomaticAlbumNamespaceUnavailable
+	}
 	var currentNamespace *persistence.CurrentFirstPublicationNamespace
 	if err == nil && currentAlbum {
 		currentNamespace, err = currentFirstPublicationNamespace(snapshot, runtimeSettings, preview)
@@ -417,6 +424,9 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				return nil, persistence.ErrPublicationAdmissionConflict
 			}
 			transactionManifest, err := finalizeFirstPublicationNamespace(ctx, authoritative.Context, transactionSettings.OutputDirectory, transactionSettings.PublicationPathTemplate, &transactionPreview)
+			if err != nil && currentAlbum && ctx.Err() == nil {
+				return nil, ErrAutomaticAlbumNamespaceUnavailable
+			}
 			if err == nil && currentAlbum {
 				namespace, namespaceErr := currentFirstPublicationNamespace(authoritative.Context, transactionSettings, transactionPreview)
 				if namespaceErr != nil || !reflect.DeepEqual(namespace, currentNamespace) {

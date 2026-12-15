@@ -183,6 +183,7 @@ func admitMatchingRecheckMoveTx(
 			return ErrPublicationAdmissionConflict
 		}
 	}
+	claims := append([]PublicationNamespaceClaim(nil), contextSnapshot.NamespaceClaims...)
 	request, err := prepare(ctx, MatchingRecheckMoveSnapshot{
 		Context: contextSnapshot, Settings: options, Installations: installations, Predecessor: previous, PredecessorClaim: claim,
 		SourceAssociationID: associationID, MediaVariantID: move.source.MediaVariantID, LocationID: move.source.SourceLocationID,
@@ -198,6 +199,7 @@ func admitMatchingRecheckMoveTx(
 		return ErrPublicationAdmissionConflict
 	}
 	request.planningWitness = planningWitness
+	request.NamespacePlan = CapturePublicationNamespacePlan(request.NamespaceManifest, claims)
 	cover, err := readEffectiveReleaseCoverInput(ctx, tx, releaseID, contextSnapshot.EffectiveCover)
 	if err != nil {
 		return fmt.Errorf("read matching move effective cover: %w", err)

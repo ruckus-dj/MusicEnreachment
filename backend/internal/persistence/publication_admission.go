@@ -52,6 +52,7 @@ type PublicationAdmission struct {
 	Source                        *PublicationSourceSelection
 	FrozenInputs                  json.RawMessage
 	NamespaceManifest             []PublicationNamespaceNode
+	NamespacePlan                 *PublicationNamespacePlan
 	manualLyrics                  *PublicationManualLyricsInput
 	validatedManualLyrics         bool
 	validatedManualCover          bool
@@ -828,6 +829,9 @@ func samePublicationTools(left, right []SourceAnalysisToolSelection) bool {
 }
 
 func reservePublicationNamespace(ctx context.Context, tx bun.Tx, request PublicationAdmission) error {
+	if err := fencePublicationNamespacePlan(ctx, tx, request); err != nil {
+		return err
+	}
 	manifest := append([]PublicationNamespaceNode(nil), request.NamespaceManifest...)
 	sort.Slice(manifest, func(i, j int) bool { return manifest[i].CanonicalKey < manifest[j].CanonicalKey })
 	adopted := 0
@@ -852,17 +856,19 @@ func reservePublicationNamespace(ctx context.Context, tx bun.Tx, request Publica
 }
 
 func reservePublicationNamespaceNode(ctx context.Context, tx bun.Tx, request PublicationAdmission, n PublicationNamespaceNode) (bool, error) {
-	for {
+	// The second try is only for legacy manifests that specify deterministic
+	// keys rather than reusing a claim chosen by a native plan.
+	for range 2 {
 		claim, err := readOrCreatePublicationNamespaceClaim(ctx, tx, request, n)
 		if err != nil {
 			return false, err
 		}
 		if claim.CanonicalKey != n.CanonicalKey {
-			return false, fmt.Errorf("admit publication: namespace digest collision")
+			return false, fmt.Errorf("admit publication: namespace digest collision: %w", ErrPublicationNamespaceChanged)
 		}
 		if n.RelativePath != claim.RelativePath || n.NodeKind != claim.NodeKind ||
 			n.NodeKind == "dir" && (claim.DirectoryScopeKey == nil || *claim.DirectoryScopeKey != n.DirectoryScope) {
-			return false, fmt.Errorf("admit publication: namespace conflict at %q: %w", n.RelativePath, ErrPublicationAdmissionConflict)
+			return false, fmt.Errorf("admit publication: namespace claim does not match manifest: %w", ErrPublicationNamespaceChanged)
 		}
 		adopted := false
 		if n.NodeKind == "file" {
@@ -878,8 +884,8 @@ func reservePublicationNamespaceNode(ctx context.Context, tx bun.Tx, request Pub
 		}
 
 		// The reservation FK protects the exact claim without serializing
-		// independent reservations of an established directory. A retiree
-		// can win the FK check after we observe the claim; retry by key.
+		// independent reservations of an established directory. Native plans
+		// must not resurrect or substitute a claim retired before the FK check.
 		rows, claimRetired, err := execPublicationNamespaceClaimDML(ctx, tx, `INSERT INTO publication_namespace_reservation
 			(namespace_claim_id,position_id,generation)
 			SELECT c.id,?,? FROM publication_namespace_claim c
@@ -894,9 +900,15 @@ func reservePublicationNamespaceNode(ctx context.Context, tx bun.Tx, request Pub
 			return false, fmt.Errorf("admit publication: reserve generation: %w", err)
 		}
 		if claimRetired {
+			if request.NamespacePlan != nil {
+				break
+			}
 			continue
 		}
 		if rows != 1 {
+			if request.NamespacePlan != nil {
+				break
+			}
 			// Retirement can also commit before the INSERT sees its source.
 			var stillPresent bool
 			if err := tx.NewRaw(`SELECT EXISTS (
@@ -922,6 +934,7 @@ func reservePublicationNamespaceNode(ctx context.Context, tx bun.Tx, request Pub
 		}
 		return adopted, nil
 	}
+	return false, fmt.Errorf("admit publication: namespace reservation changed: %w", ErrPublicationNamespaceChanged)
 }
 
 func validateReservedPublicationFile(ctx context.Context, tx bun.Tx, claim PublicationNamespaceClaim) error {
@@ -945,10 +958,31 @@ func validateReservedPublicationFile(ctx context.Context, tx bun.Tx, claim Publi
 	return nil
 }
 
-// The unique index arbitrates creation. A fresh snapshot sees the raced
-// creator's commit, or retries the insert if the claim was already retired.
+// The unique indexes arbitrate creation by both key and exact rendered path.
 func readOrCreatePublicationNamespaceClaim(ctx context.Context, tx bun.Tx, request PublicationAdmission, node PublicationNamespaceNode) (PublicationNamespaceClaim, error) {
 	digest := sha256.Sum256([]byte(node.CanonicalKey))
+	read := func() (PublicationNamespaceClaim, error) {
+		var claim PublicationNamespaceClaim
+		err := tx.NewSelect().Model(&claim).Where("epoch=? AND key_digest=?", request.ExpectedEpoch, digest[:]).Scan(ctx)
+		return claim, err
+	}
+	if plan := request.NamespacePlan; plan != nil {
+		expected, planned := plan.claims[node]
+		if !planned {
+			return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: missing namespace proof: %w", ErrPublicationNamespaceChanged)
+		}
+		if expected != uuid.Nil {
+			claim, err := read()
+			switch {
+			case err == nil && claim.ID == expected:
+				return claim, nil
+			case err != nil && !errors.Is(err, sql.ErrNoRows):
+				return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: read planned namespace claim: %w", err)
+			default:
+				return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: planned namespace claim changed: %w", ErrPublicationNamespaceChanged)
+			}
+		}
+	}
 	candidate := PublicationNamespaceClaim{
 		ID: uuid.New(), Epoch: request.ExpectedEpoch, KeyDigest: digest[:],
 		CanonicalKey: node.CanonicalKey, RelativePath: node.RelativePath, NodeKind: node.NodeKind,
@@ -958,36 +992,38 @@ func readOrCreatePublicationNamespaceClaim(ctx context.Context, tx bun.Tx, reque
 		// Compatible shared directories need only the reservation FK. An
 		// insertion probe could otherwise wait for an unrelated release's
 		// revision update, even when the directory remains referenced.
-		var claim PublicationNamespaceClaim
-		err := tx.NewSelect().Model(&claim).Where("epoch=? AND key_digest=?", request.ExpectedEpoch, digest[:]).Scan(ctx)
-		if err == nil && claim.CanonicalKey == node.CanonicalKey && claim.RelativePath == node.RelativePath &&
-			claim.NodeKind == node.NodeKind && claim.DirectoryScopeKey != nil && *claim.DirectoryScopeKey == node.DirectoryScope {
-			return claim, nil
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: read directory namespace claim: %w", err)
+		if request.NamespacePlan == nil {
+			claim, err := read()
+			if err == nil && claim.CanonicalKey == node.CanonicalKey && claim.RelativePath == node.RelativePath &&
+				claim.NodeKind == node.NodeKind && claim.DirectoryScopeKey != nil && *claim.DirectoryScopeKey == node.DirectoryScope {
+				return claim, nil
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: read directory namespace claim: %w", err)
+			}
 		}
 	} else {
 		candidate.OwnerPositionID = &request.PositionID
 	}
-	for {
-		result, err := tx.NewRaw(`INSERT INTO publication_namespace_claim
-			(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id,directory_scope_key)
-			VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (epoch,key_digest) DO NOTHING`,
-			candidate.ID, candidate.Epoch, candidate.KeyDigest, candidate.CanonicalKey, candidate.RelativePath,
-			candidate.NodeKind, candidate.OwnerPositionID, candidate.DirectoryScopeKey).Exec(ctx)
-		if err != nil {
-			return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: create namespace claim: %w", err)
-		}
-		rows, err := result.RowsAffected()
-		if err != nil {
-			return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: check namespace claim creation: %w", err)
-		}
-		if rows == 1 {
-			return candidate, nil
-		}
-		var claim PublicationNamespaceClaim
-		err = tx.NewSelect().Model(&claim).Where("epoch=? AND key_digest=?", request.ExpectedEpoch, digest[:]).Scan(ctx)
+	result, err := tx.NewRaw(`INSERT INTO publication_namespace_claim
+		(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id,directory_scope_key)
+		VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+		candidate.ID, candidate.Epoch, candidate.KeyDigest, candidate.CanonicalKey, candidate.RelativePath,
+		candidate.NodeKind, candidate.OwnerPositionID, candidate.DirectoryScopeKey).Exec(ctx)
+	if err != nil {
+		return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: create namespace claim: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: check namespace claim creation: %w", err)
+	}
+	if rows == 1 {
+		return candidate, nil
+	}
+	if request.NamespacePlan == nil {
+		// Legacy deterministic manifests may share an exact key. Do not retry
+		// a missed insertion if a different key won or the winner disappeared.
+		claim, err := read()
 		switch {
 		case err == nil:
 			return claim, nil
@@ -995,6 +1031,7 @@ func readOrCreatePublicationNamespaceClaim(ctx context.Context, tx bun.Tx, reque
 			return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: read namespace claim: %w", err)
 		}
 	}
+	return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: conflicting namespace claim: %w", ErrPublicationNamespaceChanged)
 }
 
 // execPublicationNamespaceClaimDML lets the reservation FK arbitrate concurrent

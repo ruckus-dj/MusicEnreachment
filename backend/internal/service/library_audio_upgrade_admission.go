@@ -148,7 +148,10 @@ func (service *LibraryPublications) admitAutomaticAudioUpgrade(
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
 
-	manifest, err := automaticAudioUpgradeNamespace(ctx, runtimeSettings.OutputDirectory, positionID, targetRelative, firstSnapshot.NamespaceClaims, currentSnapshot.NamespaceManifest)
+	manifest, err := planAudioUpgradeNamespace(
+		ctx, runtimeSettings.OutputDirectory, positionID, targetRelative, firstSnapshot.NamespaceClaims,
+		currentSnapshot.NamespaceManifest, current.Record.RelativePath, &claimID,
+	)
 	if err != nil {
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
@@ -191,6 +194,7 @@ func (service *LibraryPublications) admitAutomaticAudioUpgrade(
 		PositionID: positionID, ExpectedReleaseID: releaseID, ExpectedEpoch: guard.OutputEpoch,
 		ExpectedGeneration: &generation, CandidateGeneration: uuid.New(), IntentKind: "audio",
 		ToolsReadRequired: true, Tools: selectedTools, FrozenInputs: frozen, NamespaceManifest: manifest,
+		NamespacePlan: persistence.CapturePublicationNamespacePlan(manifest, firstSnapshot.NamespaceClaims),
 		Source: &persistence.PublicationSourceSelection{
 			RootID: selected.Input.RootID, LocationID: selected.Input.LocationID, WorkID: selected.Input.WorkID,
 			MediaVariantID: selected.Input.MediaVariantID, ConfiguredPath: selected.Input.ConfiguredRootPath,
@@ -243,73 +247,58 @@ func cloneFileIdentity(identity persistence.PublicationFileIdentity) persistence
 	return identity
 }
 
-func automaticAudioUpgradeNamespace(
-	ctx context.Context,
-	outputRoot string,
-	positionID uuid.UUID,
-	targetRelative string,
-	claims []persistence.PublicationNamespaceClaim,
-	_ []persistence.LibraryPublicationNamespaceNode,
-) ([]persistence.PublicationNamespaceNode, error) {
-	return planAudioUpgradeNamespace(ctx, outputRoot, positionID, targetRelative, claims, nil, "", nil)
-}
-
 func planAudioUpgradeNamespace(ctx context.Context, outputRoot string, positionID uuid.UUID, targetRelative string, claims []persistence.PublicationNamespaceClaim, currentNodes []persistence.LibraryPublicationNamespaceNode, currentPath string, currentClaimID *uuid.UUID) ([]persistence.PublicationNamespaceNode, error) {
-	if outputRoot == "" || positionID == uuid.Nil || targetRelative == "" {
+	if outputRoot == "" || positionID == uuid.Nil || targetRelative == "" ||
+		currentClaimID == nil || *currentClaimID == uuid.Nil || currentPath == "" ||
+		path.Dir(targetRelative) != path.Dir(currentPath) {
 		return nil, persistence.ErrPublicationAdmissionConflict
 	}
 	components := strings.Split(targetRelative, "/")
 	candidates := make([]publication.NamespaceCandidate, 0, len(components))
+	expectedDirectories := make([]persistence.PublicationNamespaceNode, 0, len(components)-1)
 	for index := 1; index < len(components); index++ {
 		directory := strings.Join(components[:index], "/")
-		var scope string
-		found := false
+		var expected persistence.PublicationNamespaceNode
 		for _, claim := range claims {
-			kind := claim.NodeKind
-			if kind == "dir" {
-				kind = "directory"
-			}
-			if claim.RelativePath != directory || kind != "directory" || claim.DirectoryScopeKey == nil || *claim.DirectoryScopeKey == "" {
+			isDirectory := claim.NodeKind == "dir" || claim.NodeKind == "directory"
+			if claim.RelativePath != directory || !isDirectory ||
+				claim.DirectoryScopeKey == nil || *claim.DirectoryScopeKey == "" {
 				continue
 			}
-			if currentClaimID != nil && !slices.ContainsFunc(currentNodes, func(node persistence.LibraryPublicationNamespaceNode) bool {
+			if !slices.ContainsFunc(currentNodes, func(node persistence.LibraryPublicationNamespaceNode) bool {
 				return node.Claim.ID == claim.ID
 			}) {
 				continue
 			}
-			scope, found = *claim.DirectoryScopeKey, true
+			expected = persistence.PublicationNamespaceNode{
+				CanonicalKey: claim.CanonicalKey, RelativePath: directory,
+				NodeKind: "dir", DirectoryScope: *claim.DirectoryScopeKey,
+			}
 			break
 		}
-		if !found {
+		if expected.CanonicalKey == "" {
 			return nil, persistence.ErrPublicationAdmissionConflict
 		}
+		expectedDirectories = append(expectedDirectories, expected)
+		// Different names can share a scope. Resolve by native name, then verify
+		// the planner reused this exact CURRENT directory claim.
 		candidates = append(candidates, publication.NamespaceCandidate{
-			RelativePath: directory, NodeKind: "directory", DirectoryScope: scope, PositionID: positionID,
+			RelativePath: directory, NodeKind: "directory", DirectoryScope: expected.DirectoryScope,
+			PositionID: positionID, ShareDirectory: true,
 		})
 	}
 	candidates = append(candidates, publication.NamespaceCandidate{RelativePath: targetRelative, NodeKind: "file", PositionID: positionID})
-	var manifest []persistence.PublicationNamespaceNode
-	var err error
-	if currentClaimID != nil {
-		manifest, err = planCurrentComparisonNamespace(ctx, outputRoot, positionID, candidates, claims, currentPath, currentClaimID)
-	} else {
-		manifest, err = planExactTargetPublicationNamespace(ctx, outputRoot, positionID, candidates, claims)
-	}
+	manifest, err := planCurrentComparisonNamespace(ctx, outputRoot, positionID, candidates, claims, currentPath, currentClaimID)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]persistence.PublicationNamespaceNode, 0, len(manifest))
-	for _, node := range manifest {
-		kind := node.NodeKind
-		if kind == "directory" {
-			kind = "dir"
-		}
-		result = append(result, persistence.PublicationNamespaceNode{
-			CanonicalKey: node.CanonicalKey, RelativePath: node.RelativePath,
-			NodeKind: kind, DirectoryScope: node.DirectoryScope,
-		})
+	if len(manifest) != len(candidates) || !slices.Equal(manifest[:len(expectedDirectories)], expectedDirectories) {
+		return nil, persistence.ErrPublicationAdmissionConflict
 	}
-	return result, nil
+	if leaf := manifest[len(expectedDirectories)]; leaf.RelativePath != targetRelative || leaf.NodeKind != "file" {
+		return nil, persistence.ErrPublicationAdmissionConflict
+	}
+	return manifest, nil
 }
 
 // automaticAudioUpgradeSourceChoice chooses a compatible, single-audio source

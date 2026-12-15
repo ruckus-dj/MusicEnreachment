@@ -52,7 +52,8 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 		}
 		return snoozeDelivery(time.Minute, err)
 	}
-	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) {
+	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) ||
+		errors.Is(err, service.ErrAutomaticAlbumCurrentInputsChanged) {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
 	if errors.Is(err, persistence.ErrPublicationAdmissionConflict) ||
@@ -66,7 +67,6 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 		return err
 	}
 	if errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) ||
-		errors.Is(err, service.ErrAutomaticAlbumCurrentInputsChanged) ||
 		errors.Is(err, service.ErrProviderArtworkPending) {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}

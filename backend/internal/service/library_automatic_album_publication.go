@@ -230,7 +230,9 @@ func (service *LibraryPublications) AdmitAutomaticAlbumPosition(ctx context.Cont
 		}
 		return current.RedispatchCurrentAutomaticAlbumPosition(ctx, args, execution, service.river)
 	}
-	if errors.Is(err, persistence.ErrAutomaticAlbumCurrentSourceChanged) {
+	// A sibling can claim the shared directory after planning. This invalidates
+	// the manifest, not this position's grant. Never complete it as obsolete.
+	if errors.Is(err, persistence.ErrAutomaticAlbumCurrentSourceChanged) || errors.Is(err, persistence.ErrPublicationNamespaceChanged) {
 		return ErrAutomaticAlbumCurrentInputsChanged
 	}
 	return err

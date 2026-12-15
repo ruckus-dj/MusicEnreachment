@@ -187,6 +187,7 @@ func (service *LibraryPublications) admitCurrentAudioUpgradeFromMatchingReceipt(
 		Source:            &sourceSelection,
 		FrozenInputs:      rawFrozen,
 		NamespaceManifest: append([]persistence.PublicationNamespaceNode(nil), plan.NamespaceManifest...),
+		NamespacePlan:     plan.NamespacePlan,
 	}
 	return repository.AdmitMatchingReceiptAudioUpgrade(ctx, persistence.MatchingReceiptAudioUpgradeAdmission{
 		PublicationAdmission: request,
@@ -216,6 +217,7 @@ type matchingReceiptAudioUpgradePlan struct {
 	TargetRelativePath string
 	Transform          *publication.AudioTransformPlan
 	NamespaceManifest  []persistence.PublicationNamespaceNode
+	NamespacePlan      *persistence.PublicationNamespacePlan
 	CurrentWitness     *persistence.PublicationCurrentWitness
 	DesiredTags        map[string][]string
 	Frozen             persistence.PublicationInputs
@@ -308,6 +310,7 @@ func (*LibraryPublications) buildMatchingReceiptAudioUpgradePlan(ctx context.Con
 			plan.Blockers = append(plan.Blockers, "the CURRENT replacement target conflicts with an existing namespace claim")
 		} else {
 			plan.NamespaceManifest = manifest
+			plan.NamespacePlan = persistence.CapturePublicationNamespacePlan(manifest, snapshot.NamespaceClaims)
 		}
 	}
 
