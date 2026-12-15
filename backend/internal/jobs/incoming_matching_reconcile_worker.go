@@ -12,6 +12,9 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
+// Keep a changed snapshot retry short but above the scheduler interval.
+const incomingMatchingInputsChangedSnooze = 6 * time.Second
+
 type incomingMatchingReconcileWorkerRepository interface {
 	ClaimIncomingMatchingReconciliationDeliveryWithOutcome(context.Context, uuid.UUID, int64, int) (int64, persistence.IncomingMatchingReconciliationClaimOutcome, error)
 	ReleaseIncomingMatchingReconciliationClaim(context.Context, uuid.UUID, int64, int, int64) (bool, error)
@@ -55,21 +58,29 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 	// they must not admit a run with generation zero when a newer
 	// current-generation obligation exists.
 	if err := worker.consumer.ReconcileCurrent(ctx, delivery); err != nil {
-		if errors.Is(err, service.ErrIncomingMatchingReconciliationDeferred) {
-			released, releaseErr := worker.repository.ReleaseIncomingMatchingReconciliationClaim(context.WithoutCancel(ctx), delivery.EventID, delivery.RiverJobID, delivery.RiverAttempt, delivery.Epoch)
-			if releaseErr != nil {
-				return fmt.Errorf("release deferred incoming matching reconciliation claim: %w", releaseErr)
-			}
-			if !released {
-				return nil
-			}
-			return snoozeDelivery(time.Minute, err)
+		var delay time.Duration
+		switch {
+		case errors.Is(err, persistence.ErrIncomingGroupingConflict), errors.Is(err, persistence.ErrIncomingMatchConflict):
+			delay = incomingMatchingInputsChangedSnooze
+		case errors.Is(err, service.ErrIncomingMatchingReconciliationDeferred):
+			delay = time.Minute
 		}
-		return errors.Join(err, worker.release(ctx, delivery))
+		released, releaseErr := worker.releaseClaim(ctx, delivery)
+		if delay == 0 {
+			return errors.Join(err, releaseErr)
+		}
+		if releaseErr != nil {
+			return releaseErr
+		}
+		if !released {
+			return nil // A takeover already owns the work; do not snooze it.
+		}
+		return snoozeDelivery(delay, err)
 	}
 	completed, err := worker.repository.MarkIncomingMatchingReconciliationComplete(ctx, delivery.EventID, delivery.RiverJobID, delivery.RiverAttempt, delivery.Epoch)
 	if err != nil {
-		return errors.Join(fmt.Errorf("complete incoming matching reconciliation: %w", err), worker.release(ctx, delivery))
+		_, releaseErr := worker.releaseClaim(ctx, delivery)
+		return errors.Join(fmt.Errorf("complete incoming matching reconciliation: %w", err), releaseErr)
 	}
 	if !completed {
 		return nil // A takeover made this delivery stale; it owns no completion.
@@ -77,12 +88,12 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 	return nil
 }
 
-func (worker *IncomingMatchingReconcileWorker) release(ctx context.Context, delivery service.IncomingMatchingReconcileDelivery) error {
-	_, err := worker.repository.ReleaseIncomingMatchingReconciliationClaim(context.WithoutCancel(ctx), delivery.EventID, delivery.RiverJobID, delivery.RiverAttempt, delivery.Epoch)
+func (worker *IncomingMatchingReconcileWorker) releaseClaim(ctx context.Context, delivery service.IncomingMatchingReconcileDelivery) (bool, error) {
+	released, err := worker.repository.ReleaseIncomingMatchingReconciliationClaim(context.WithoutCancel(ctx), delivery.EventID, delivery.RiverJobID, delivery.RiverAttempt, delivery.Epoch)
 	if err != nil {
-		return fmt.Errorf("release incoming matching reconciliation claim: %w", err)
+		return false, fmt.Errorf("release incoming matching reconciliation claim: %w", err)
 	}
-	return nil
+	return released, nil
 }
 
 var _ river.Worker[persistence.IncomingMatchingReconcileJobArgs] = (*IncomingMatchingReconcileWorker)(nil)

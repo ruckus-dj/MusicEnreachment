@@ -1,11 +1,16 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"testing/synctest"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 func TestIncomingGroupingPoolUsesSuccessorForNewRequests(t *testing.T) {
@@ -91,4 +96,36 @@ func TestIncomingGroupingPoolWakesDispatchOnlyAfterSuccessfulRefresh(t *testing.
 		release <- nil
 		<-dispatch
 	})
+}
+
+func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		err    error
+		level  string
+		reason string
+	}{
+		{name: "grouping conflict", err: fmt.Errorf("refresh: %w", persistence.ErrIncomingGroupingConflict), level: "DEBUG", reason: "inputs_changed"},
+		{name: "unexpected failure", err: errors.New("refresh failed"), level: "WARN", reason: "reason_unknown"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			pool := NewIncomingGroupingPool(func(context.Context) error { return test.err })
+			go pool.run(ctx, make(chan struct{}, 1), logger)
+
+			err := pool.RefreshIfNeeded(ctx)
+			stop()
+			<-pool.stopped
+			if !errors.Is(err, test.err) {
+				t.Fatalf("refresh error = %v, want %v", err, test.err)
+			}
+			if log := logs.String(); !strings.Contains(log, "level="+test.level) || !strings.Contains(log, "reason="+test.reason) {
+				t.Fatalf("grouping log = %q, want level=%s reason=%s", log, test.level, test.reason)
+			}
+		})
+	}
 }

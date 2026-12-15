@@ -613,7 +613,18 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	if prior.CanonicalMode != "canonical_artist_v1" {
 		return false, true, fmt.Errorf("unsupported canonical artist mode")
 	}
-	return acquisition.startArtistReleaseHeaders(ctx, snapshot, runID, attempt, riverJobID, claim, catalog, prior.ArtistRef, responseRequestID, cacheKey, response.Payload)
+	for range 3 {
+		changed, acquired, err := acquisition.startArtistReleaseHeaders(ctx, snapshot, runID, attempt, riverJobID, claim, catalog, prior.ArtistRef, responseRequestID, cacheKey, response.Payload)
+		if !errors.Is(err, persistence.ErrMatchingArtistHeaderInputsChanged) {
+			return changed, acquired, err
+		}
+		// Admission rolled back before consuming this delivery. Re-read the
+		// current cards and rebuild the wave using the same receipt and claim.
+		if err := ctx.Err(); err != nil {
+			return false, true, err
+		}
+	}
+	return false, true, persistence.ErrMatchingArtistHeaderInputsChanged
 }
 
 func acquisitionPhase(revision int64, phase string, input, output []byte, requestID uuid.UUID, cacheKey string, payload []byte) persistence.MatchingAcquisitionPhase {

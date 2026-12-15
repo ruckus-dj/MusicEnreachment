@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -23,6 +24,32 @@ func TestArtistReleaseHeadersTransitionScope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := validMatchingAcquisitionTransition(tc.current, tc.next, nil); got != tc.want {
 				t.Fatalf("transition allowed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestArtistHeaderLookupPartition(t *testing.T) {
+	const ready, missing, outside = "ready", "missing", "outside"
+	for _, tc := range []struct {
+		name        string
+		requested   []string
+		wantErr     bool
+		wantChanged bool
+	}{
+		{name: "exact partition", requested: []string{missing}},
+		{name: "newly usable requested card", requested: []string{ready, missing}, wantErr: true, wantChanged: true},
+		{name: "omitted missing card", requested: []string{ready}, wantErr: true},
+		{name: "lookup outside catalog", requested: []string{ready, missing, outside}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookups := make(map[string]struct{}, len(tc.requested))
+			for _, id := range tc.requested {
+				lookups[id] = struct{}{}
+			}
+			err := validateArtistHeaderLookupPartition([]string{ready, missing}, lookups, map[string]bool{ready: true})
+			if (err != nil) != tc.wantErr || errors.Is(err, ErrMatchingArtistHeaderInputsChanged) != tc.wantChanged {
+				t.Fatalf("partition error = %v, want error %t, changed inputs %t", err, tc.wantErr, tc.wantChanged)
 			}
 		})
 	}

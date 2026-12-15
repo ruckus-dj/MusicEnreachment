@@ -196,6 +196,8 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			}
 			var safeError string
 			switch {
+			case errors.Is(err, persistence.ErrMatchingArtistHeaderInputsChanged):
+				return worker.snoozeClaimedDelivery(ctx, operation, claim, job.ID, err)
 			case errors.Is(err, service.ErrMatchingAcquisitionReceiptMissing):
 				err = deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
 					Reason: "provider_result_missing", Role: deliverydiagnostic.RoleProviderResponse,
@@ -312,7 +314,7 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 	prepared, err := worker.evaluator.PrepareManualReleaseLookup(ctx, snapshot)
 	if err != nil {
 		if errors.Is(err, service.ErrMatchingGroupingDirty) {
-			return worker.snoozeDirtyGrouping(ctx, operation, claim, jobID)
+			return worker.snoozeClaimedDelivery(ctx, operation, claim, jobID, service.ErrMatchingGroupingDirty)
 		}
 		return fail(deliverydiagnostic.FactsOf(err))
 	}
@@ -329,7 +331,7 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 	return nil
 }
 
-func (worker *MatchingEvaluationWorker) snoozeDirtyGrouping(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64) error {
+func (worker *MatchingEvaluationWorker) snoozeClaimedDelivery(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64, cause error) error {
 	releaser, ok := worker.repository.(interface {
 		ReleaseMatchingDeliveryClaim(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim) (bool, error)
 	})
@@ -340,7 +342,7 @@ func (worker *MatchingEvaluationWorker) snoozeDirtyGrouping(ctx context.Context,
 	if err != nil || !released {
 		return err
 	}
-	return snoozeDelivery(time.Second, service.ErrMatchingGroupingDirty)
+	return snoozeDelivery(time.Second, cause)
 }
 
 func manualRevisionMatches(left, right *string) bool {

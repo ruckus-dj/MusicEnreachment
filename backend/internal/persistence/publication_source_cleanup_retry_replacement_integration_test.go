@@ -585,6 +585,8 @@ func retryReplacementConcurrentScenario(t *testing.T, db *bun.DB, scope string) 
 		result PublicationSourceCleanupExplicitRetryResult
 		err    error
 	}
+	// Both calls must finish reading the old proof before either DELETE.
+	ready := make(chan struct{}, 2)
 	start := make(chan struct{})
 	results := make(chan outcome, 2)
 	var wg sync.WaitGroup
@@ -592,14 +594,26 @@ func retryReplacementConcurrentScenario(t *testing.T, db *bun.DB, scope string) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			select {
-			case <-ctx.Done():
-				results <- outcome{err: ctx.Err()}
-			case <-start:
-				result, err := f.repository.ReplacePublicationSourceCleanupExplicitRetry(ctx, f.originalID, f.newGuard.OperationID, new(publicationSourceCleanupTestInserter))
-				results <- outcome{result: result, err: err}
-			}
+			barrier := &publicationInstallWriteBarrier{match: "DELETE FROM source_cleanup_explicit_retry_resolution", before: func() {
+				ready <- struct{}{}
+				select {
+				case <-ctx.Done():
+				case <-start:
+				}
+			}}
+			repository := NewSetupManagerRepository(db.WithQueryHook(barrier))
+			result, err := repository.ReplacePublicationSourceCleanupExplicitRetry(ctx, f.originalID, f.newGuard.OperationID, new(publicationSourceCleanupTestInserter))
+			results <- outcome{result: result, err: err}
 		}()
+	}
+	for range 2 {
+		select {
+		case <-ready:
+		case early := <-results:
+			t.Fatalf("replacement returned before retirement: %+v, %v", early.result, early.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
 	close(start)
 	got := make([]outcome, 0, 2)

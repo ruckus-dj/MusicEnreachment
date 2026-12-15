@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"strings"
@@ -689,18 +690,41 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 // delivery fence, but take new database observations and discard remapped IDs
 // from the failed attempt. Never repeat an uncertain commit or a stale ticket.
 func retryProviderProjection(ctx context.Context, response ProviderSuccessfulResponse, save func(ProviderSuccessfulResponse) error) error {
-	for attempt := 1; ; attempt++ {
+	return retryProviderDBRollback(ctx, func() error {
 		current := response
 		current.Graph.Artists = slices.Clone(response.Graph.Artists)
 		current.Graph.Releases = slices.Clone(response.Graph.Releases)
 		current.Graph.Recordings = slices.Clone(response.Graph.Recordings)
 		current.Graph.Tracks = slices.Clone(response.Graph.Tracks)
 		current.Graph.Credits = slices.Clone(response.Graph.Credits)
-		err := save(current)
-		if err == nil || attempt == 3 || ctx.Err() != nil ||
+		return save(current)
+	})
+}
+
+// Each attempt must do only database work and start with fresh observations.
+// The allowed errors are evidence of an aborted attempt, even at COMMIT;
+// connection failures and other ambiguous outcomes are not.
+func retryProviderDBRollback(ctx context.Context, run func() error) error {
+	const maxAttempts = 7
+	const maxDelay = 80 * time.Millisecond
+	delay := 5 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := run()
+		if err == nil || attempt == maxAttempts ||
 			(!errors.Is(err, errMusicBrainzMergeStale) && !isMatchingWriteContention(err)) {
 			return err
 		}
+		timer := time.NewTimer(delay/2 + rand.N(delay/2))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		delay = min(2*delay, maxDelay)
 	}
 }
 

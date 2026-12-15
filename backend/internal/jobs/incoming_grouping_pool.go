@@ -2,10 +2,12 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -143,7 +145,7 @@ func (pool *IncomingGroupingPool) run(ctx context.Context, dispatch chan<- struc
 		started := time.Now()
 		pass.err = pool.refresh(ctx)
 		level := slog.LevelDebug
-		if pass.err != nil {
+		if pass.err != nil && !errors.Is(pass.err, persistence.ErrIncomingGroupingConflict) {
 			level = slog.LevelWarn
 		}
 		logger.Log(ctx, level, "refresh incoming grouping", "stage", "matching", "reason",

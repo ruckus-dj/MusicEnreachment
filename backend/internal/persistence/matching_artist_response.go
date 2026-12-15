@@ -675,7 +675,9 @@ func (batch *artistReceiptBatch) capture(ctx context.Context, tx bun.Tx, fence P
 			}
 			batch.confirm = nil
 		}
-		result, err := artistSearchWrite(tx, artistSearchDependencyMutation, `UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
+		// This receipt belongs to a nonmandatory child and cannot change the
+		// frozen initial search's authority. Compare-and-set only this edge.
+		result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
 			WHERE parent_run_id=? AND request_id=? AND cache_key=?
 				AND terminal_outcome IS NULL AND accepted_artist_response IS NULL`,
 			string(raw), row.RunID, fence.OperationID, key).Exec(ctx)
@@ -768,6 +770,22 @@ func validateCapturedMatchingArtistResponse(
 // CaptureMatchingArtistResponseReuse confirms delivery only when a dependency
 // needs a new receipt. Source and cache authority remain separate from it.
 func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ctx context.Context, fence ProviderDeliveryFence, expected *ProviderCachedResponse) (bool, error) {
+	var captured, attempted bool
+	err := retryProviderDBRollback(ctx, func() error {
+		var err error
+		captured, err = repository.captureMatchingArtistResponseReuseOnce(ctx, fence, expected)
+		if attempted && err == nil && !captured {
+			// A conflict in cache-only capture must not turn into a cache miss
+			// when the next transaction finds different eligibility.
+			return errors.New("artist matching response lost eligibility after a cache reuse conflict")
+		}
+		attempted = true
+		return err
+	})
+	return captured && err == nil, err
+}
+
+func (repository *ProviderCacheRepository) captureMatchingArtistResponseReuseOnce(ctx context.Context, fence ProviderDeliveryFence, expected *ProviderCachedResponse) (bool, error) {
 	var needed bool
 	if err := repository.db.NewRaw(`SELECT EXISTS(SELECT 1 `+artistResponseScope+`
 		AND dependency.request_id=? AND NOT child.mandatory_artist_search)`, fence.OperationID).Scan(ctx, &needed); err != nil || !needed {

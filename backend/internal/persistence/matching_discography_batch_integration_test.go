@@ -5,7 +5,7 @@ package persistence
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,7 +212,7 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 			return acceptedGeneration, name
 		}
 		generation, _ := readCard()
-		for _, change := range []string{"accepted generation", "projection"} {
+		for _, change := range []string{"accepted generation", "projection", "eligibility"} {
 			hook := &discographyCASRaceHook{target: "UPDATE OPERATION SET UPDATED_AT"}
 			hook.change = func(ctx context.Context) error {
 				if change == "projection" {
@@ -235,11 +235,28 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 						return evidence.advanceChanges(ctx, tx)
 					})
 				}
-				return accept(ctx)
+				if err := accept(ctx); err != nil {
+					return err
+				}
+				if change == "eligibility" {
+					_, err := db.ExecContext(ctx, `DELETE FROM matching_provider_dependency WHERE request_id=?`, request)
+					return err
+				}
+				return nil
 			}
 			captured, err := NewProviderCacheRepository(db.WithQueryHook(hook)).CaptureMatchingArtistResponseReuse(ctx, delivery, cached)
-			if !hook.fired || hook.err != nil || hook.lockingRead != "" || captured || !errors.Is(err, errMusicBrainzMergeStale) {
+			if !hook.fired || hook.err != nil || hook.lockingRead != "" {
 				t.Fatalf("%s: fired=%t writer=%v locking read=%s captured=%t err=%v", change, hook.fired, hook.err, hook.lockingRead, captured, err)
+			}
+			if change == "eligibility" {
+				if captured || err == nil || !strings.Contains(err.Error(), "lost eligibility") {
+					t.Fatalf("eligibility changed after rollback: captured=%t err=%v; want a terminal error, not a cache miss", captured, err)
+				}
+				exec(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`, parent, request, lookup)
+				continue
+			}
+			if !captured || err != nil {
+				t.Fatalf("%s: cache-only retry did not capture the receipt: captured=%t err=%v", change, captured, err)
 			}
 			next, name := readCard()
 			if change == "accepted generation" && (next <= generation || name != "Artist") ||
@@ -247,6 +264,8 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 				t.Fatalf("%s changed the wrong evidence: previous generation=%d generation=%d artist=%q", change, generation, next, name)
 			}
 			generation = next
+			exec(`DELETE FROM matching_provider_dependency WHERE request_id=?`, request)
+			exec(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`, parent, request, lookup)
 		}
 		for _, commit := range []bool{true, false} {
 			hook := &discographyCASRaceHook{target: "UPDATE OPERATION SET UPDATED_AT"}

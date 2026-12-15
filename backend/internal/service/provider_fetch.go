@@ -136,17 +136,14 @@ func (service *ProviderFetchService) WithDurableOperations(repository durablePro
 // enqueueing it. Coordinators use this to create the provider operation and
 // their own durable plan in one transaction.
 func (service *ProviderFetchService) PrepareOperation(ctx context.Context, kind, queryOrMBID string, offset, limit int, explicitRefresh bool) (*persistence.Operation, error) {
-	config, err := service.registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("read MusicBrainz provider configuration: %w", err)
-	}
-	if config.Identity == "" {
-		return nil, ErrMusicBrainzConfigurationMissing
-	}
-	source, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	source, err := service.ResolveCurrentMusicBrainzSource(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return prepareMusicBrainzOperation(source, kind, queryOrMBID, offset, limit, explicitRefresh)
+}
+
+func prepareMusicBrainzOperation(source persistence.AutomaticFallbackProviderSource, kind, queryOrMBID string, offset, limit int, explicitRefresh bool) (*persistence.Operation, error) {
 	intent := providerFetchIntent{SchemaVersion: 1}
 	var key string
 	switch kind {
@@ -212,7 +209,7 @@ func (service *ProviderFetchService) PrepareOperation(ctx context.Context, kind,
 	if intent.Discography {
 		operationKind = "provider_artist_release_browse"
 	}
-	identity, cacheKey, sourceID := config.Identity, key, source.ID
+	identity, cacheKey, sourceID := source.ConfigurationIdentity, key, source.ID
 	operation := &persistence.Operation{
 		ID: uuid.New(), Kind: operationKind, State: "queued", Stage: "queued", InputSnapshot: snapshot,
 		ProviderSourceID: &sourceID, ProviderConfigurationIdentity: &identity,

@@ -3,12 +3,14 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -23,6 +25,7 @@ type reconcileWorkerRepositoryFake struct {
 	released   []any
 	completeOK bool
 	releaseOK  bool
+	releaseErr error
 }
 
 func (fake *reconcileWorkerRepositoryFake) ClaimIncomingMatchingReconciliationDeliveryWithOutcome(_ context.Context, eventID uuid.UUID, jobID int64, attempt int) (int64, persistence.IncomingMatchingReconciliationClaimOutcome, error) {
@@ -32,7 +35,7 @@ func (fake *reconcileWorkerRepositoryFake) ClaimIncomingMatchingReconciliationDe
 
 func (fake *reconcileWorkerRepositoryFake) ReleaseIncomingMatchingReconciliationClaim(_ context.Context, eventID uuid.UUID, jobID int64, attempt int, epoch int64) (bool, error) {
 	fake.released = []any{eventID, jobID, attempt, epoch}
-	return fake.releaseOK, nil
+	return fake.releaseOK, fake.releaseErr
 }
 
 func (fake *reconcileWorkerRepositoryFake) MarkIncomingMatchingReconciliationComplete(_ context.Context, eventID uuid.UUID, jobID int64, attempt int, epoch int64) (bool, error) {
@@ -104,7 +107,7 @@ func TestIncomingMatchingReconcileWorkerDeferredErrorAndSuccessFences(t *testing
 		repository := &reconcileWorkerRepositoryFake{epoch: epoch, outcome: persistence.IncomingMatchingReconciliationClaimed, releaseOK: true}
 		consumer := &reconcileWorkerConsumerFake{err: errors.New("consumer failed")}
 		err := NewIncomingMatchingReconcileWorker(repository, consumer).Work(ctx, reconcileWorkerTestJob(eventID, jobID, attempt))
-		if err == nil || !equalReconcileWorkerFence(repository.released, delivery) || len(repository.completed) != 0 {
+		if !errors.Is(err, consumer.err) || !equalReconcileWorkerFence(repository.released, delivery) || len(repository.completed) != 0 {
 			t.Fatalf("Work error=%v released=%v completed=%v", err, repository.released, repository.completed)
 		}
 	})
@@ -122,6 +125,53 @@ func TestIncomingMatchingReconcileWorkerDeferredErrorAndSuccessFences(t *testing
 			t.Fatalf("consumer deliveries = %#v", consumer.deliveries)
 		}
 	})
+}
+
+func TestIncomingMatchingReconcileWorkerChangedInputs(t *testing.T) {
+	t.Parallel()
+	eventID := uuid.New()
+	const jobID, attempt, epoch = int64(47), 3, int64(11)
+	releaseErr := errors.New("release unavailable")
+	for _, test := range []struct {
+		name       string
+		conflict   error
+		released   bool
+		releaseErr error
+	}{
+		{name: "grouping conflict", conflict: persistence.ErrIncomingGroupingConflict, released: true},
+		{name: "match conflict", conflict: persistence.ErrIncomingMatchConflict, released: true},
+		{name: "claim lost", conflict: persistence.ErrIncomingGroupingConflict},
+		{name: "release failed", conflict: persistence.ErrIncomingMatchConflict, releaseErr: releaseErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repository := &reconcileWorkerRepositoryFake{
+				epoch: epoch, outcome: persistence.IncomingMatchingReconciliationClaimed,
+				releaseOK: test.released, releaseErr: test.releaseErr,
+			}
+			consumer := &reconcileWorkerConsumerFake{err: fmt.Errorf("reconcile current: %w", test.conflict)}
+			err := NewIncomingMatchingReconcileWorker(repository, consumer).Work(t.Context(), reconcileWorkerTestJob(eventID, jobID, attempt))
+			if !equalReconcileWorkerFence(repository.released, []any{eventID, jobID, attempt, epoch}) || len(repository.completed) != 0 {
+				t.Fatalf("changed-input delivery fence mismatch: released=%v completed=%v", repository.released, repository.completed)
+			}
+			facts, safeErr := safeDeliveryError(t.Context(), err)
+			var snooze *river.JobSnoozeError
+			switch {
+			case test.releaseErr != nil:
+				if !errors.Is(safeErr, test.releaseErr) || errors.As(safeErr, &snooze) || facts.Impact != deliverydiagnostic.ImpactFailed {
+					t.Fatalf("release failure = %v, facts = %+v; want failed release, not snooze", err, facts)
+				}
+			case !test.released:
+				if safeErr != nil {
+					t.Fatalf("stale claim returned %v, want no-op", safeErr)
+				}
+			default:
+				if !errors.As(safeErr, &snooze) || snooze.Duration != 6*time.Second ||
+					facts.Reason != "inputs_changed" || facts.Impact != deliverydiagnostic.ImpactDeferred {
+					t.Fatalf("Work error = %v, facts = %+v; want short inputs_changed snooze", safeErr, facts)
+				}
+			}
+		})
+	}
 }
 
 func equalReconcileWorkerFence(actual, expected []any) bool {

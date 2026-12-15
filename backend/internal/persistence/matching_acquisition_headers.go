@@ -2,7 +2,6 @@ package persistence
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +9,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
+
+// ErrMatchingArtistHeaderInputsChanged means the proposed lookup wave includes
+// a card that is now usable. The caller must rebuild the wave on the same delivery.
+var ErrMatchingArtistHeaderInputsChanged = errors.New("matching artist header inputs changed")
 
 // validateCanonicalArtistHeadersAdvance validates the header-registration wave
 // only. Ranking, lookup settlement and sealing belong to later transitions.
@@ -74,10 +77,11 @@ func validateCanonicalArtistHeadersAdvance(ctx context.Context, tx bun.Tx, runID
 	if err != nil {
 		return fmt.Errorf("advance matching acquisition: encode discography membership: %w", err)
 	}
-	if err := tx.NewRaw(`SELECT release_mbids FROM provider_artist_discography WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? FOR SHARE`, source.SourceID, source.Identity, cursor.Artist).Scan(ctx, &membership); err != nil || !matchingJSONEqual(membership, expectedMembership) {
+	// Dependency validation already fenced this discography row.
+	if err := tx.NewRaw(`SELECT release_mbids FROM provider_artist_discography WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?`, source.SourceID, source.Identity, cursor.Artist).Scan(ctx, &membership); err != nil || !matchingJSONEqual(membership, expectedMembership) {
 		return fmt.Errorf("advance matching acquisition: discography membership changed")
 	}
-	lookups := make(map[string]int, len(children))
+	lookups := make(map[string]struct{}, len(children))
 	seenRequests := make(map[uuid.UUID]bool, len(children))
 	for i, lookup := range output.Lookups {
 		if !validCanonicalID(lookup.ReleaseID) || lookup.RequestID == uuid.Nil || lookup.CacheKey != "release-lookup:"+lookup.ReleaseID || seenRequests[lookup.RequestID] {
@@ -86,7 +90,7 @@ func validateCanonicalArtistHeadersAdvance(ctx context.Context, tx bun.Tx, runID
 		if _, exists := lookups[lookup.ReleaseID]; exists {
 			return fmt.Errorf("advance matching acquisition: duplicate release lookup")
 		}
-		lookups[lookup.ReleaseID], seenRequests[lookup.RequestID] = i, true
+		lookups[lookup.ReleaseID], seenRequests[lookup.RequestID] = struct{}{}, true
 		child := children[i]
 		op := child.Operation
 		if op == nil || op.ID != lookup.RequestID || op.Kind != "provider_release_lookup" || op.State != "queued" || op.ProviderSourceID == nil || *op.ProviderSourceID != source.SourceID ||
@@ -118,29 +122,50 @@ func validateCanonicalArtistHeadersAdvance(ctx context.Context, tx bun.Tx, runID
 		if !validCanonicalID(id) {
 			return fmt.Errorf("advance matching acquisition: invalid catalog release")
 		}
-		var row struct {
-			Name     string        `bun:"name"`
-			Fields   []byte        `bun:"fields"`
-			Evidence []byte        `bun:"field_evidence"`
-			Complete bool          `bun:"complete"`
-			Revision sql.NullInt64 `bun:"content_revision"`
+	}
+	usable := make(map[string]bool, len(snapshot.ReleaseKeys))
+	if len(snapshot.ReleaseKeys) != 0 {
+		var rows []struct {
+			ID       string `bun:"provider_key"`
+			Name     string `bun:"name"`
+			Fields   []byte `bun:"fields"`
+			Evidence []byte `bun:"field_evidence"`
+			Complete bool   `bun:"complete"`
 		}
-		err := tx.NewRaw(`SELECT name,fields,field_evidence,complete,content_revision FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=? FOR SHARE`, source.SourceID, id).Scan(ctx, &row)
-		usable := false
-		if err == nil && row.Revision.Valid && row.Revision.Int64 > 0 {
-			_, usable, err = canonicalMatchingDirectFields("release", row.Name, row.Fields, row.Evidence, row.Complete)
+		// Header admission only observes release availability. Don't lock rows
+		// that sibling provider operations are writing.
+		if err := tx.NewRaw(`SELECT provider_key,name,fields,field_evidence,complete FROM provider_source_entity
+			WHERE provider_source_id=? AND entity_kind='release' AND provider_key IN (?) AND content_revision>0`, source.SourceID, bun.List(snapshot.ReleaseKeys)).Scan(ctx, &rows); err != nil {
+			return fmt.Errorf("advance matching acquisition: read release cards: %w", err)
 		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("advance matching acquisition: read release card: %w", err)
+		for _, row := range rows {
+			_, ready, err := canonicalMatchingDirectFields("release", row.Name, row.Fields, row.Evidence, row.Complete)
+			if err != nil {
+				return fmt.Errorf("advance matching acquisition: read release card: %w", err)
+			}
+			usable[row.ID] = ready
 		}
+	}
+	return validateArtistHeaderLookupPartition(snapshot.ReleaseKeys, lookups, usable)
+}
+
+func validateArtistHeaderLookupPartition(releaseIDs []string, lookups map[string]struct{}, usable map[string]bool) error {
+	inputsChanged, requestedInCatalog := false, 0
+	for _, id := range releaseIDs {
 		_, requested := lookups[id]
-		if usable == requested {
+		if !usable[id] && !requested {
 			return fmt.Errorf("advance matching acquisition: release cards and lookups do not partition catalog")
 		}
-		delete(lookups, id)
+		if requested {
+			requestedInCatalog++
+			inputsChanged = inputsChanged || usable[id]
+		}
 	}
-	if len(lookups) != 0 {
+	if requestedInCatalog != len(lookups) {
 		return fmt.Errorf("advance matching acquisition: lookup is outside catalog")
+	}
+	if inputsChanged {
+		return ErrMatchingArtistHeaderInputsChanged
 	}
 	return nil
 }

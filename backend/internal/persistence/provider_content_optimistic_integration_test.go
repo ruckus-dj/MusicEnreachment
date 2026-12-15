@@ -111,7 +111,7 @@ func TestProviderContentOptimisticConcurrentCardWrite(t *testing.T) {
 				hook := &optimisticCardHook{db: f.db, sourceID: f.source.ID, rollback: rollback}
 				repo := persistence.NewProviderCacheRepository(f.db.WithQueryHook(hook))
 				accepted, err := repo.ApplySuccessfulResponseWithAcceptedPayload(t.Context(), response)
-				wantReads := 3
+				wantReads := 7
 				if rollback {
 					wantReads = 1
 				}

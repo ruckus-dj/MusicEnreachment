@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -331,6 +332,92 @@ func TestMandatoryDiscoveryConcurrentReceiptWinnerPostgreSQL(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMatchingArtistSiblingReceiptDoesNotBumpMandatoryRevisionPostgreSQL(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	ctx, db := run.ctx, run.db
+	runID := run.admission.OriginalRunID
+	if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, run.fence); err != nil {
+		t.Fatal(err)
+	}
+
+	artist := uuid.NewString()
+	key := "artist-lookup:" + artist
+	lookup := &persistence.Operation{
+		ID: uuid.New(), Kind: "provider_artist_lookup", State: "queued", Stage: "queued", Attempt: 1,
+		InputSnapshot:    json.RawMessage(fmt.Sprintf(`{"schema_version":1,"mbid":%q}`, artist)),
+		ProviderSourceID: run.operation.ProviderSourceID, ProviderID: run.operation.ProviderID,
+		ProviderConfigurationIdentity: run.operation.ProviderConfigurationIdentity,
+		ProviderEndpoint:              run.operation.ProviderEndpoint, ProviderCacheKey: &key,
+	}
+	if err := run.repository.CreateOperationAndEnqueue(ctx, lookup, run.client,
+		service.ProviderFetchOperationArgs{OperationID: lookup.ID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	run.exec(t, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`, runID, lookup.ID, key)
+	run.exec(t, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *lookup.RiverJobID)
+	epoch, claimed, err := run.repository.ClaimProviderOperationDelivery(ctx, lookup.ID, 1, *lookup.RiverJobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim sibling lookup: claimed=%t err=%v", claimed, err)
+	}
+	run.exec(t, `UPDATE operation SET state='running' WHERE id=?`, lookup.ID)
+	ticket, err := run.cache.BeginRefresh(ctx, *lookup.ProviderSourceID, key, *lookup.ProviderConfigurationIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"Sibling artist","sort-name":"Sibling artist"}`, artist))
+	graph, err := service.NormalizeMusicBrainzArtistLookup(musicbrainz.LookupResult{
+		Entity: musicbrainz.Entity{ID: artist, Raw: payload},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readRevision := func(ctx context.Context) int64 {
+		t.Helper()
+		var revision int64
+		if err := db.NewRaw(`SELECT revision FROM artist_search_revision WHERE run_id=?`, runID).Scan(ctx, &revision); err != nil {
+			t.Fatal(err)
+		}
+		return revision
+	}
+	before := readRevision(ctx)
+	var mandatoryRevision int64
+	// Commit the mandatory receipt after the sibling's repeatable-read
+	// snapshot has started, but before the sibling writes its own receipt.
+	hook := &deliveryOptimisticHook{compete: func(ctx context.Context) {
+		writer, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		page := json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
+		if err := run.cache.ApplySuccessfulDiscovery(writer, acceptedMandatorySearchFixture(run, page)); err != nil {
+			t.Fatalf("capture mandatory receipt during sibling transaction: %v", err)
+		}
+		mandatoryRevision = readRevision(writer)
+		if mandatoryRevision <= before {
+			t.Fatalf("mandatory capture did not advance revision: before=%d after=%d", before, mandatoryRevision)
+		}
+	}}
+	fence := persistence.ProviderDeliveryFence{
+		OperationID: lookup.ID, Attempt: 1, RiverJobID: *lookup.RiverJobID, ExecutionEpoch: epoch,
+	}
+	repo := persistence.NewProviderCacheRepository(db.WithQueryHook(hook))
+	err = repo.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph, Delivery: &fence,
+	})
+	if err != nil || hook.compete != nil || hook.reads != 1 {
+		t.Fatalf("sibling capture must commit without a database retry: attempts=%d err=%v", hook.reads, err)
+	}
+	if got := readRevision(ctx); got != mandatoryRevision {
+		t.Fatalf("sibling capture advanced mandatory revision: got=%d want=%d", got, mandatoryRevision)
+	}
+	var saved bool
+	if err := db.NewRaw(`SELECT COALESCE(accepted_artist_response->'payload'=?::jsonb,false)
+		FROM matching_provider_dependency WHERE parent_run_id=? AND request_id=? AND cache_key=?`,
+		string(payload), runID, lookup.ID, key).Scan(ctx, &saved); err != nil || !saved {
+		t.Fatalf("sibling receipt committed=%t err=%v", saved, err)
 	}
 }
 

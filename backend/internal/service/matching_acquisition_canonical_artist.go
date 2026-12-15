@@ -201,14 +201,32 @@ func (acquisition *MatchingAcquisitionService) startArtistReleaseHeaders(ctx con
 			acquisitionPhase(snapshot.Revision+1, "waiting_policy", snapshot.Output, output, requestID, cacheKey, payload))
 		return changed, true, err
 	}
+	membership := make(map[string]bool, len(catalog.ReleaseKeys))
+	for _, id := range catalog.ReleaseKeys {
+		membership[id] = true
+	}
 	missing := make([]string, 0, len(data.Missing))
 	for _, key := range data.Missing {
-		if key.Kind != "release" || !slices.Contains(catalog.ReleaseKeys, key.MBID) {
+		if key.Kind != "release" || !membership[key.MBID] {
 			return false, true, fmt.Errorf("canonical artist snapshot has invalid missing keys")
 		}
 		missing = append(missing, key.MBID)
 	}
 	sort.Strings(missing)
+	prepare := func(id string) (*persistence.Operation, error) {
+		return acquisition.providers.PrepareOperation(ctx, "release_lookup", id, 0, 0, false)
+	}
+	if resolver, ok := acquisition.providers.(interface {
+		ResolveCurrentMusicBrainzSource(context.Context) (persistence.AutomaticFallbackProviderSource, error)
+	}); ok && len(missing) != 0 {
+		source, err := resolver.ResolveCurrentMusicBrainzSource(ctx)
+		if err != nil {
+			return false, true, err
+		}
+		prepare = func(id string) (*persistence.Operation, error) {
+			return prepareMusicBrainzOperation(source, "release_lookup", id, 0, 0, false)
+		}
+	}
 	children := make([]persistence.MatchingProviderRequest, 0, len(missing))
 	wave := artistHeaderWave{CanonicalMode: "canonical_artist_v1", ArtistMBID: catalog.Key.ArtistMBID, ArtistRef: artistRef,
 		DiscographyRef: data.Dependencies.Discographies[0], CatalogRequest: requestID, CatalogCacheKey: cacheKey, Lookups: []artistHeaderLookup{}}
@@ -216,7 +234,7 @@ func (acquisition *MatchingAcquisitionService) startArtistReleaseHeaders(ctx con
 		if i > 0 && missing[i-1] == id {
 			return false, true, fmt.Errorf("canonical artist snapshot repeats missing keys")
 		}
-		child, err := acquisition.providers.PrepareOperation(ctx, "release_lookup", id, 0, 0, false)
+		child, err := prepare(id)
 		if err != nil {
 			return false, true, err
 		}

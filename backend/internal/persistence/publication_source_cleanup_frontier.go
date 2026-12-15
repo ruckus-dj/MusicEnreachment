@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -60,6 +61,7 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 	if originalOperationID == uuid.Nil || expectedFailedRecoveryID == uuid.Nil || client == nil {
 		return result, fmt.Errorf("replace explicit publication source cleanup retry: original operation, expected failed recovery, and River client are required")
 	}
+	replaced := errors.New("returned recovery was already replaced")
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var recovery Operation
 		if err := tx.NewSelect().Model(&recovery).Where("id=?", expectedFailedRecoveryID).Scan(ctx); err != nil {
@@ -114,7 +116,7 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 		var currentRecovery Operation
 		if err := tx.NewSelect().Model(&currentRecovery).Where("id=?", expectedFailedRecoveryID).Scan(ctx); err != nil {
 			if err == sql.ErrNoRows {
-				result.Blockers = []string{"returned recovery was already replaced"}
+				result.Blockers = []string{replaced.Error()}
 				return nil
 			}
 			return fmt.Errorf("replace explicit publication source cleanup retry: reread returned recovery: %w", err)
@@ -234,8 +236,24 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 			if err != nil {
 				return fmt.Errorf("replace explicit publication source cleanup retry: %s: %w", action.label, err)
 			}
-			if err := requireRowsAffected(deleted, action.count, action.label); err != nil {
-				return err
+			count, err := deleted.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("read %s count: %w", action.label, err)
+			}
+			if count != action.count {
+				// A competing replacement can commit after both callers read
+				// the same proof. Check the successor in a fresh statement, but
+				// roll back any partial retirement before reporting a blocker.
+				var successor bool
+				if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM source_cleanup_explicit_retry
+					WHERE original_operation_id=? AND recovery_operation_id<>?)`,
+					originalOperationID, expectedFailedRecoveryID).Scan(ctx, &successor); err != nil {
+					return err
+				}
+				if successor && count < action.count {
+					return replaced
+				}
+				return fmt.Errorf("%s affected %d rows, expected %d", action.label, count, action.count)
 			}
 		}
 		state := SourceCleanupRecoveryState{OriginalOperationID: originalOperationID, Revision: newRevision, ReturnedRecoveryOperationID: expectedFailedRecoveryID,
@@ -269,6 +287,9 @@ func (repository *SetupManagerRepository) ReplacePublicationSourceCleanupExplici
 		result.OperationID = newOperationID
 		return nil
 	})
+	if err == replaced {
+		return PublicationSourceCleanupExplicitRetryResult{Blockers: []string{replaced.Error()}}, nil
+	}
 	if err != nil {
 		return PublicationSourceCleanupExplicitRetryResult{}, err
 	}

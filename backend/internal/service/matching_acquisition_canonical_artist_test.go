@@ -102,3 +102,105 @@ func TestCanonicalArtistHeaderWave(t *testing.T) {
 		})
 	}
 }
+
+type resolvingHeaderProviderFixture struct {
+	canonicalArtistProviderFixture
+	source   persistence.AutomaticFallbackProviderSource
+	resolves int
+}
+
+func (provider *resolvingHeaderProviderFixture) ResolveCurrentMusicBrainzSource(context.Context) (persistence.AutomaticFallbackProviderSource, error) {
+	provider.resolves++
+	return provider.source, nil
+}
+
+type retryHeaderAdmissionFixture struct {
+	matchingAcquisitionRepositoryFixture
+	admit func(uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64, []persistence.MatchingProviderRequest) error
+}
+
+func (repository *retryHeaderAdmissionFixture) AdvanceMatchingAcquisitionForDelivery(ctx context.Context, river persistence.RiverInserter, runID uuid.UUID, attempt int, jobID int64, claim persistence.MatchingDeliveryClaim, revision int64, phase persistence.MatchingAcquisitionPhase, children []persistence.MatchingProviderRequest) (bool, error) {
+	if err := repository.admit(runID, attempt, jobID, claim, revision, children); err != nil {
+		return false, err
+	}
+	return repository.matchingAcquisitionRepositoryFixture.AdvanceMatchingAcquisitionForDelivery(ctx, river, runID, attempt, jobID, claim, revision, phase, children)
+}
+
+func TestCanonicalArtistHeaderWaveRetriesWithNewlyUsableCard(t *testing.T) {
+	artist := uuid.NewString()
+	source := persistence.AutomaticFallbackProviderSource{ID: uuid.New(), ProviderID: uuid.New(), ConfigurationIdentity: "config", Endpoint: "https://example.com"}
+	scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
+	artistRef := persistence.MatchingCanonicalEntityRef{Kind: "artist", MBID: artist, ContentRevision: 3}
+	catalog := persistence.ArtistDiscographySnapshot{Key: persistence.ArtistDiscographyKey{
+		ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist,
+	}, ContentRevision: 7, LastVerifiedAt: time.Now()}
+	provider := &resolvingHeaderProviderFixture{source: source}
+	for i := 1; i <= 3; i++ {
+		id := fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
+		catalog.ReleaseKeys = append(catalog.ReleaseKeys, id)
+		catalog.ReleaseHints = append(catalog.ReleaseHints, persistence.ArtistDiscographyReleaseHint{ReleaseID: id})
+		provider.data.Missing = append(provider.data.Missing, persistence.MatchingCanonicalKey{Kind: "release", MBID: id})
+	}
+	provider.data.Discographies = []persistence.ArtistDiscographySnapshot{catalog}
+	provider.data.Entities = []persistence.MatchingCanonicalEntity{{Ref: artistRef}}
+	provider.data.Dependencies = persistence.MatchingCanonicalDependencies{
+		SchemaVersion: 1, Scope: scope, Entities: []persistence.MatchingCanonicalEntityRef{artistRef},
+		Discographies: []persistence.MatchingCanonicalDiscographyRef{{ArtistMBID: artist, ContentRevision: catalog.ContentRevision}},
+	}
+	repository := &retryHeaderAdmissionFixture{}
+	requestID, runID := uuid.New(), uuid.New()
+	cacheKey := "artist-discography:" + artist
+	payload, _ := json.Marshal(catalog)
+	cursor, _ := json.Marshal(map[string]any{"canonical_mode": "canonical_artist_v1", "artist_mbid": artist, "artist_ref": artistRef, "next_offset": 0, "next_request_id": requestID, "next_cache_key": cacheKey})
+	repository.snapshot = persistence.MatchingAcquisitionSnapshot{
+		Revision: 4, Phase: persistence.MatchingAcquisitionArtistCatalogPage, Intent: persistence.MatchingAcquisitionIntent{SchemaVersion: 2},
+		Input: json.RawMessage(fmt.Sprintf(`{"artist_mbid":%q,"offset":0,"limit":100}`, artist)), Output: cursor,
+	}
+	repository.acceptArtistResponse(requestID, "provider_artist_release_browse", cacheKey, payload)
+
+	claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 5, RiverAttempt: 2}
+	admissions := 0
+	seen := make(map[uuid.UUID]bool)
+	repository.admit = func(gotRun uuid.UUID, attempt int, jobID int64, gotClaim persistence.MatchingDeliveryClaim, revision int64, children []persistence.MatchingProviderRequest) error {
+		if gotRun != runID || attempt != 1 || jobID != 17 || gotClaim != claim || revision != 4 {
+			t.Fatalf("admission %d did not use the original delivery fence", admissions)
+		}
+		if admissions >= 2 || len(children) != len(catalog.ReleaseKeys)-admissions {
+			t.Fatalf("admission %d received %d children", admissions, len(children))
+		}
+		for i, child := range children {
+			op := child.Operation
+			id := catalog.ReleaseKeys[i+admissions]
+			var intent providerFetchIntent
+			if op == nil || op.ID == uuid.Nil || seen[op.ID] || op.Kind != "provider_release_lookup" || op.State != "queued" ||
+				op.ProviderCacheKey == nil || *op.ProviderCacheKey != "release-lookup:"+id || op.ProviderExplicitRefresh ||
+				op.ProviderSourceID == nil || *op.ProviderSourceID != source.ID || op.ProviderID == nil || *op.ProviderID != source.ProviderID ||
+				op.ProviderConfigurationIdentity == nil || *op.ProviderConfigurationIdentity != source.ConfigurationIdentity || op.ProviderEndpoint != source.Endpoint ||
+				json.Unmarshal(op.InputSnapshot, &intent) != nil || intent != (providerFetchIntent{SchemaVersion: 1, MBID: id}) ||
+				child.Args != (ProviderFetchOperationArgs{OperationID: op.ID}) {
+				t.Fatalf("admission %d received invalid child for %s: %+v", admissions, id, child)
+			}
+			seen[op.ID] = true
+		}
+		admissions++
+		if admissions == 1 {
+			// A sibling's accepted lookup made the first card usable just before admission.
+			ref := persistence.MatchingCanonicalEntityRef{Kind: "release", MBID: catalog.ReleaseKeys[0], ContentRevision: 1}
+			provider.data.Missing = provider.data.Missing[1:]
+			provider.data.Entities = append(provider.data.Entities, persistence.MatchingCanonicalEntity{Ref: ref})
+			provider.data.Dependencies.Entities = append(provider.data.Dependencies.Entities, ref)
+			return persistence.ErrMatchingArtistHeaderInputsChanged
+		}
+		return nil
+	}
+	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
+	changed, acquired, err := acquisition.Advance(t.Context(), runID, 1, 17, claim)
+	if !changed || !acquired || err != nil {
+		t.Fatalf("advance = (%t, %t, %v)", changed, acquired, err)
+	}
+	if admissions != 2 || provider.resolves != 2 || len(provider.prepared) != 0 ||
+		len(repository.phases) != 1 || len(repository.parked) != 0 || repository.snapshot.Revision != 5 {
+		t.Fatalf("admissions=%d resolves=%d individually prepared=%d committed=%d parked=%d revision=%d",
+			admissions, provider.resolves, len(provider.prepared), len(repository.phases), len(repository.parked), repository.snapshot.Revision)
+	}
+}

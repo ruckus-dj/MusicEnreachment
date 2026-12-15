@@ -38,22 +38,24 @@ func (r *matchingReleaseTestRepository) ReleaseMatchingDeliveryClaim(_ context.C
 	return r.released, r.err
 }
 
-func TestMatchingWorkerDirtyGroupingReleasesBeforeSnooze(t *testing.T) {
+func TestMatchingWorkerReleasesClaimBeforeSnooze(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		released bool
+		cause    error
 		err      error
 		snooze   bool
 	}{
-		{name: "released", released: true, snooze: true},
-		{name: "stale claim"},
-		{name: "release failed", err: errors.New("database unavailable")},
+		{name: "dirty grouping", released: true, cause: service.ErrMatchingGroupingDirty, snooze: true},
+		{name: "changed headers", released: true, cause: persistence.ErrMatchingArtistHeaderInputsChanged, snooze: true},
+		{name: "stale claim", cause: persistence.ErrMatchingArtistHeaderInputsChanged},
+		{name: "release failed", cause: persistence.ErrMatchingArtistHeaderInputsChanged, err: errors.New("database unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			op := matchingWorkerTestOperation()
 			repo := &matchingReleaseTestRepository{matchingWorkerTestRepository: &matchingWorkerTestRepository{operation: op}, released: tc.released, err: tc.err}
 			worker := NewMatchingEvaluationWorker(repo, nil, nil)
-			err := worker.snoozeDirtyGrouping(context.Background(), op, persistence.MatchingDeliveryClaim{ExecutionEpoch: 7}, *op.RiverJobID)
+			err := worker.snoozeClaimedDelivery(context.Background(), op, persistence.MatchingDeliveryClaim{ExecutionEpoch: 7}, *op.RiverJobID, tc.cause)
 			var snooze *river.JobSnoozeError
 			if errors.As(err, &snooze) != tc.snooze || tc.err != nil && !errors.Is(err, tc.err) || tc.err == nil && !tc.snooze && err != nil {
 				t.Fatalf("release result: %v", err)

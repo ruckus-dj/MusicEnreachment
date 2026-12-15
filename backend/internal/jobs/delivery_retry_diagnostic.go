@@ -138,6 +138,9 @@ func deliveryDomainReason(err error) string {
 		errors.Is(err, persistence.ErrArtistDiscographyBusy):
 		return "resource_busy"
 	case errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh),
+		errors.Is(err, persistence.ErrMatchingArtistHeaderInputsChanged),
+		errors.Is(err, persistence.ErrIncomingGroupingConflict),
+		errors.Is(err, persistence.ErrIncomingMatchConflict),
 		errors.Is(err, service.ErrMatchingGroupingDirty),
 		errors.Is(err, service.ErrAutomaticAlbumCurrentInputsChanged),
 		errors.Is(err, persistence.ErrPublicationAdmissionConflict),
