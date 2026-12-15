@@ -10,7 +10,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matchingfit"
 	"github.com/uptrace/bun"
 )
 
@@ -331,11 +330,7 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 				if len(intent.CapturedMembers) == 0 {
 					return fmt.Errorf("park matching acquisition: saved metadata capture is empty")
 				}
-				tags := make([]json.RawMessage, 0, len(intent.CapturedMembers))
-				for _, member := range intent.CapturedMembers {
-					tags = append(tags, member.Tags)
-				}
-				fit, available, fitErr := matchingfit.Fit(tags, top.Name)
+				fit, available, fitErr := MatchingCapturedArtistFit(intent.CapturedMembers, top.Name)
 				if fitErr != nil {
 					return fmt.Errorf("park matching acquisition: evaluate accepted artist fit: %w", fitErr)
 				}
@@ -542,11 +537,7 @@ func validateCanonicalArtistNotFit(ctx context.Context, tx bun.Tx, runID uuid.UU
 	if json.Unmarshal(receipt.Payload, &artist) != nil || strings.TrimSpace(artist.Name) == "" || len(intent.CapturedMembers) == 0 {
 		return nil, nil, fmt.Errorf("park matching acquisition: artist card or metadata capture is invalid")
 	}
-	tags := make([]json.RawMessage, 0, len(intent.CapturedMembers))
-	for _, member := range intent.CapturedMembers {
-		tags = append(tags, member.Tags)
-	}
-	fit, available, err := matchingfit.Fit(tags, artist.Name)
+	fit, available, err := MatchingCapturedArtistFit(intent.CapturedMembers, artist.Name)
 	if err != nil {
 		return nil, nil, fmt.Errorf("park matching acquisition: evaluate artist card fit: %w", err)
 	}

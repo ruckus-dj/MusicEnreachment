@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/anyascii/go"
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -699,13 +698,9 @@ func validateLocalRecheckShortlist(snapshot persistence.ProviderMatchingSnapshot
 }
 
 func (service *ProviderFetchService) retrieveArtistlessLocalRecheck(ctx context.Context, captures []persistence.IncomingGroupingCapture, members []persistence.MatchingAcquisitionCapturedMember, threshold float64, providerScope *matchingLocalRecheckProviderScope) (MatchingLocalRecheckMusicBrainzRetrieval, error) {
-	tags := make([]map[string][]string, 0, len(members))
-	for _, member := range members {
-		var values map[string][]string
-		if err := json.Unmarshal(member.Tags, &values); err != nil {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
-		}
-		tags = append(tags, values)
+	tags, err := persistence.MatchingCapturedTagSets(members)
+	if err != nil {
+		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
 	plan, artistBearing := policy.PlanFallbackQueries(tags)
 	if artistBearing {
@@ -876,38 +871,10 @@ func (service *ProviderFetchService) matchingRecheckFallbackSearch(ctx context.C
 		})
 }
 
-// matchingLocalRecheckArtistQuery derives the same album-artist-first query
-// terms used by automatic reconciliation, after the saved encoding corrections
-// already applied by MatchingLayoutRetrievalMembers.
 func matchingLocalRecheckArtistQuery(members []persistence.MatchingAcquisitionCapturedMember) (string, error) {
-	terms := make([]string, 0)
-	for _, member := range members {
-		var tags map[string][]string
-		if err := json.Unmarshal(member.Tags, &tags); err != nil {
-			return "", fmt.Errorf("decode Local recheck capture tags: %w", err)
-		}
-		albumArtist, present := sourceTagValues(tags, "ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST")
-		values := albumArtist
-		if !present {
-			values, _ = sourceTagValues(tags, "ARTIST")
-		}
-		for _, value := range values {
-			if !hasNonWhitespaceRune(value) {
-				continue
-			}
-			terms = append(terms, value, canonicalMatchingText(value), canonicalMatchingText(anyascii.Transliterate(value)))
-		}
+	tags, err := persistence.MatchingCapturedTagSets(members)
+	if err != nil {
+		return "", fmt.Errorf("project Local recheck capture tags: %w", err)
 	}
-	terms = stableUniqueMatchingValues(terms)
-	if len(terms) == 0 {
-		return "", nil
-	}
-	quoted := make([]string, len(terms))
-	for i, term := range terms {
-		quoted[i] = `artist:"` + escapeLucenePhrase(term) + `"`
-	}
-	if len(quoted) == 1 {
-		return quoted[0], nil
-	}
-	return "(" + strings.Join(quoted, " OR ") + ")", nil
+	return policy.PlanArtistQuery(tags), nil
 }

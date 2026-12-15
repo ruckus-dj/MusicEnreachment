@@ -21,9 +21,11 @@ func TestMatchingArtistFitUsesFullValuesAndExcludesMissing(t *testing.T) {
 	if err != nil || !available || fit >= 1 {
 		t.Fatalf("artist fit must not maximize individual values: %v, available=%v, err=%v", fit, available, err)
 	}
-	fallback, available, err := MatchingArtistFit([]persistence.MatchingAcquisitionCapturedMember{
-		matchingRetrievalMember(`{"ARTIST":["Alpha Beta"]}`),
-	}, "Alpha Beta")
+	member := matchingRetrievalMember(`{"ARTIST":["Unrelated"]}`)
+	member.TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[
+		{"key":"ARTIST","index":0,"original":"Unrelated","replacement":"Alpha Beta"}
+	]}}`)
+	fallback, available, err := MatchingArtistFit([]persistence.MatchingAcquisitionCapturedMember{member}, "Alpha Beta")
 	if err != nil || !available || fallback != 1 {
 		t.Fatalf("ARTIST fallback fit = %v, available=%v, err=%v", fallback, available, err)
 	}

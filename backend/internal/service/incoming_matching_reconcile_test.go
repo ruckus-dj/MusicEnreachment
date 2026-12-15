@@ -218,13 +218,23 @@ func TestIncomingMatchingCurrentReconciliationAcksObservedGenerationOnly(t *test
 	groupID := uuid.New()
 	requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{{GroupID: groupID, RequestedGeneration: 7, ReconciledGeneration: 4}}}
 	provider, admission := &reconcileProviderStub{}, &reconcileAdmissionStub{}
-	snapshot := reconcileTestSnapshot(t, map[uuid.UUID]string{groupID: "Artist"}, nil)
+	snapshot := reconcileTestSnapshot(t, map[uuid.UUID]string{groupID: "Original"}, nil)
+	group := snapshot.Groups[0]
+	captures := group.MemberCaptures[group.Group.Members[0]]
+	captures[0].TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[
+		{"key":"ARTIST","index":0,"original":"Original","replacement":"Corrected"}
+	]}}`)
 	reconciler := NewIncomingMatchingReconciliation(&reconcileRefreshStub{}, reconcileSnapshotStub{snapshot}, provider, admission, reconcileRiverStub{}, requests)
 	if err := reconciler.ReconcileCurrent(context.Background(), IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 17, RiverAttempt: 2, Epoch: 9}); err != nil {
 		t.Fatal(err)
 	}
 	if len(admission.groups) != 1 || len(requests.acked) != 1 || requests.acked[0].GroupID != groupID || requests.acked[0].RequestedGeneration != 7 {
 		t.Fatalf("admissions=%v acknowledgements=%#v", admission.groups, requests.acked)
+	}
+	localQuery, err := matchingLocalRecheckArtistQuery(persistence.MatchingMembersFromCaptures(captures))
+	if err != nil || len(provider.queries) != 1 || provider.queries[0] != localQuery ||
+		localQuery != `(artist:"Corrected" OR artist:"corrected")` {
+		t.Fatalf("provider queries=%v; Local recheck=%q, %v", provider.queries, localQuery, err)
 	}
 }
 

@@ -524,8 +524,8 @@ func preparePendingAutomaticArtistDelivery(t *testing.T, setup func(context.Cont
 	if err := db.NewRaw(`SELECT provider_id,endpoint,configuration_identity FROM provider_source WHERE id=?`, sourceFixture.source).Scan(ctx, &source); err != nil {
 		t.Fatalf("read provider source fence: %v", err)
 	}
-	query := json.RawMessage(`{"schema_version":1,"query":"Fixture Artist","offset":0,"limit":10}`)
-	cacheKey := "artist-search:0:10:Fixture Artist"
+	query := json.RawMessage(`{"schema_version":1,"query":"(artist:\"Fixture Artist\" OR artist:\"fixture artist\")","offset":0,"limit":10}`)
+	cacheKey := `artist-search:0:10:(artist:"Fixture Artist" OR artist:"fixture artist")`
 	parent := &persistence.Operation{ID: uuid.New(), Kind: "matching_evaluation_v1", State: "queued", Stage: "waiting_provider", InputSnapshot: json.RawMessage(`{}`), Attempt: 1}
 	providerOperation := &persistence.Operation{
 		ID: uuid.New(), Kind: "provider_artist_search", State: "queued", Stage: "queued", InputSnapshot: query,

@@ -213,7 +213,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 			intent.FallbackProviderSource.ProviderID != source.ProviderID || intent.FallbackProviderSource.Endpoint != source.Endpoint {
 			return ErrCurrentFallbackScopeChanged
 		}
-		if err := validateCurrentFallbackPlan(ctx, tx, target, plan); err != nil {
+		if err := validateCurrentFallbackPlan(target.Captures, plan); err != nil {
 			return err
 		}
 		selection, err := route.selection(plan)
@@ -227,7 +227,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 		if !generation.Owned || observed.Order > 0 && generation.Committed >= observed.Order {
 			return ErrIncomingMatchConflict
 		}
-		if err := validateCurrentFallbackStillMissing(ctx, tx, runID, source, missing); err != nil {
+		if err := validateCurrentFallbackStillMissing(ctx, tx, runID, source, target.ScoringCaptures, missing); err != nil {
 			return err
 		}
 		now := time.Now().UTC()
@@ -255,7 +255,14 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 // Recheck the missing observation before using any child outcome. The caller
 // holds the live scope's provider-source lock, shared with the scoring read
 // and incompatible with card writers.
-func validateCurrentFallbackStillMissing(ctx context.Context, tx bun.Tx, runID uuid.UUID, source ProviderSource, missing CurrentFallbackInputMissing) error {
+func validateCurrentFallbackStillMissing(
+	ctx context.Context,
+	tx bun.Tx,
+	runID uuid.UUID,
+	source ProviderSource,
+	captures []IncomingGroupingCapture,
+	missing CurrentFallbackInputMissing,
+) error {
 	fact, err := readMatchingFallbackStageFact(ctx, tx, runID, missing.StageIndex)
 	if err != nil {
 		return err
@@ -286,7 +293,7 @@ func validateCurrentFallbackStillMissing(ctx context.Context, tx bun.Tx, runID u
 	if err != nil {
 		return err
 	}
-	rankSHA256, err := currentFallbackRankInputsSHA256(releases)
+	rankSHA256, err := currentFallbackRankInputsSHA256(captures, releases)
 	if err != nil {
 		return err
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
 
@@ -180,20 +181,25 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if err != nil {
 			return err
 		}
-		metadataCapture, err := captureMatchingAdmissionMetadata(ctx, tx, []MatchingTarget{{GroupID: admission.GroupID, Revision: group.Revision}}, activity.ActiveReady)
+		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(
+			capture, grouping.Revision, pairThreshold, MatchingLayoutPolicyVersion,
+		)
 		if err != nil {
-			return err
+			return fmt.Errorf("automatic artist matching admission: freeze layout target: %w", err)
 		}
-		metadataInputDigests := make(map[uuid.UUID]string)
-		for _, member := range capture.Members {
-			for _, input := range member.AnalysisInputs {
-				if input.Step == "metadata" && input.InputDigest != nil {
-					metadataInputDigests[input.WorkID] = *input.InputDigest
-				}
-			}
+		metadataCapture := matchingAdmissionMembers(capture, readyCaptures)
+		tagSets, err := MatchingCapturedTagSets(metadataCapture)
+		if err != nil {
+			return fmt.Errorf("automatic artist matching admission: project captured tags: %w", err)
 		}
-		for index := range metadataCapture {
-			metadataCapture[index].AnalysisInputSHA256 = metadataInputDigests[metadataCapture[index].WorkID]
+		var request struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal(descriptor, &request); err != nil {
+			return fmt.Errorf("automatic artist matching admission: decode artist query: %w", err)
+		}
+		if expected := policy.PlanArtistQuery(tagSets); expected == "" || expected != request.Query {
+			return fmt.Errorf("automatic artist matching query differs from captured metadata: %w", ErrIncomingMatchConflict)
 		}
 		metadataDigest, err := matchingMetadataCaptureDigest(metadataCapture)
 		if err != nil {
@@ -216,10 +222,6 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			return err
 		}
 		targetDigest := hex.EncodeToString(captureDigest[:])
-		layoutEvidence, _, err := buildMatchingLayoutTargetEvidence(capture, grouping.Revision, pairThreshold, MatchingLayoutPolicyVersion)
-		if err != nil {
-			return fmt.Errorf("automatic artist matching admission: freeze layout target: %w", err)
-		}
 		layoutTarget, err := json.Marshal(layoutEvidence)
 		if err != nil {
 			return fmt.Errorf("automatic artist matching admission: encode layout target: %w", err)

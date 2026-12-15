@@ -3,7 +3,6 @@
 package matchingfit
 
 import (
-	"encoding/json"
 	"fmt"
 	"math/big"
 	"sort"
@@ -19,17 +18,13 @@ import (
 
 // Fit averages one full-value comparison per captured member. Missing artist
 // fields are excluded; aliases and fallback behavior match saved-tag matching.
-func Fit(captures []json.RawMessage, artist string) (float64, bool, error) {
+func Fit(captures []map[string][]string, artist string) (float64, bool, error) {
 	if strings.TrimSpace(artist) == "" {
 		return 0, false, nil
 	}
 	total := new(big.Rat)
 	count := 0
-	for _, capture := range captures {
-		var tags map[string][]string
-		if err := json.Unmarshal(capture, &tags); err != nil {
-			return 0, false, fmt.Errorf("decode captured metadata for artist fit: %w", err)
-		}
+	for _, tags := range captures {
 		values := make([]string, 0)
 		keys := make([]string, 0, len(tags))
 		for key := range tags {

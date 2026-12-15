@@ -5,7 +5,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/anyascii/go"
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -56,21 +55,14 @@ func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcil
 		if group.Authority.Mode != "automatic" || group.Group.ID == uuid.Nil || group.Group.Revision == "" || len(group.Group.UnreadyMembers) > 0 {
 			continue
 		}
-		artists, err := reconcileGroupArtists(group)
+		tagSets, err := reconcileGroupTagSets(group)
 		if err != nil {
 			return IncomingMatchingReconcilePlan{}, err
 		}
-		if len(artists) == 0 {
+		query := policy.PlanArtistQuery(tagSets)
+		if query == "" {
 			plan.DeferredGroupIDs = append(plan.DeferredGroupIDs, group.Group.ID)
 			continue
-		}
-		terms := make([]string, len(artists))
-		for i, artist := range artists {
-			terms[i] = `artist:"` + escapeLucenePhrase(artist) + `"`
-		}
-		query := terms[0]
-		if len(terms) > 1 {
-			query = "(" + strings.Join(terms, " OR ") + ")"
 		}
 		plan.PlannedGroups = append(plan.PlannedGroups, IncomingMatchingReconcileTarget{GroupID: group.Group.ID, GroupRevision: group.Group.Revision, Query: query})
 	}
@@ -84,9 +76,7 @@ func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcil
 // neither still yields a typed empty plan so no eligible group is silently
 // dropped. Artist-bearing groups are excluded using the exact reconcile
 // artist semantics (album artist when present per file, otherwise artist), so a
-// present-but-empty album artist is not treated as artist-bearing. This is a
-// planner contract only; reconciliation deliberately does not admit or execute
-// these plans until the fallback stage engine is available.
+// present-but-empty album artist is not treated as artist-bearing.
 func PlanIncomingMatchingFallbacks(snapshot persistence.IncomingMatchingReconcileSnapshot) ([]IncomingMatchingFallbackTarget, error) {
 	groups := append([]persistence.IncomingMatchingReconcileGroup(nil), snapshot.Groups...)
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Group.ID.String() < groups[j].Group.ID.String() })
@@ -95,23 +85,9 @@ func PlanIncomingMatchingFallbacks(snapshot persistence.IncomingMatchingReconcil
 		if group.Authority.Mode != "automatic" || group.Group.ID == uuid.Nil || group.Group.Revision == "" || len(group.Group.UnreadyMembers) > 0 {
 			continue
 		}
-		view, err := incomingFilesFromCaptures(flattenReconcileCaptures(group))
+		tagSets, err := reconcileGroupTagSets(group)
 		if err != nil {
-			return nil, fmt.Errorf("select incoming fallback metadata captures: %w", err)
-		}
-		files := make(map[uuid.UUID]IncomingFile, len(view.Files))
-		for _, file := range view.Files {
-			files[file.VariantID] = file
-		}
-		members := append([]uuid.UUID(nil), group.Group.Members...)
-		sort.Slice(members, func(i, j int) bool { return members[i].String() < members[j].String() })
-		tagSets := make([]map[string][]string, 0, len(members))
-		for _, member := range members {
-			file, ok := files[member]
-			if !ok {
-				continue
-			}
-			tagSets = append(tagSets, file.Tags)
+			return nil, err
 		}
 		fallbackPlan, artistBearing := policy.PlanFallbackQueries(tagSets)
 		if artistBearing {
@@ -140,66 +116,12 @@ func convertFallbackStages(stages []policy.TypedFallbackQueryStage) []TypedFallb
 	return converted
 }
 
-func reconcileGroupArtists(group persistence.IncomingMatchingReconcileGroup) ([]string, error) {
-	memberIDs := append([]uuid.UUID(nil), group.Group.Members...)
-	sort.Slice(memberIDs, func(i, j int) bool { return memberIDs[i].String() < memberIDs[j].String() })
-	captures := make([]persistence.IncomingGroupingCapture, 0)
-	for _, memberID := range memberIDs {
-		captures = append(captures, group.MemberCaptures[memberID]...)
-	}
-	view, err := incomingFilesFromCaptures(captures)
-	if err != nil {
+func reconcileGroupTagSets(group persistence.IncomingMatchingReconcileGroup) ([]map[string][]string, error) {
+	captures := flattenReconcileCaptures(group)
+	if _, err := incomingFilesFromCaptures(captures); err != nil {
 		return nil, fmt.Errorf("select incoming matching metadata captures: %w", err)
 	}
-	filesByID := make(map[uuid.UUID]IncomingFile, len(view.Files))
-	for _, file := range view.Files {
-		filesByID[file.VariantID] = file
-	}
-	artists := make([]string, 0)
-	for _, memberID := range memberIDs {
-		file, selected := filesByID[memberID]
-		if !selected {
-			continue
-		}
-		if len(file.Tags) == 0 {
-			continue
-		}
-		tags := file.Tags
-		albumArtist, present := sourceTagValues(tags, "ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST")
-		values := albumArtist
-		if !present {
-			values, _ = sourceTagValues(tags, "ARTIST")
-		}
-		for _, value := range values {
-			if !hasNonWhitespaceRune(value) {
-				continue
-			}
-			artists = append(artists, value, canonicalMatchingText(value), canonicalMatchingText(anyascii.Transliterate(value)))
-		}
-	}
-	return stableUniqueMatchingValues(artists), nil
-}
-
-func sourceTagValues(tags map[string][]string, aliases ...string) ([]string, bool) {
-	lookup := make(map[string]struct{}, len(aliases))
-	for _, alias := range aliases {
-		lookup[strings.ToUpper(strings.TrimSpace(alias))] = struct{}{}
-	}
-	keys := make([]string, 0, len(tags))
-	for key := range tags {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	values := make([]string, 0)
-	present := false
-	for _, key := range keys {
-		if _, ok := lookup[strings.ToUpper(strings.TrimSpace(key))]; !ok {
-			continue
-		}
-		present = true
-		values = append(values, tags[key]...)
-	}
-	return values, present
+	return persistence.MatchingCapturedTagSets(persistence.MatchingMembersFromCaptures(captures))
 }
 
 func escapeLucenePhrase(value string) string {

@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -52,32 +51,17 @@ func (stage MatchingLayoutStage) DurableDecision() (persistence.MatchingLayoutDe
 	}, nil
 }
 
-// MatchingLayoutRetrievalMembers projects saved corrections for ranking only.
-// These are comparison inputs, not replacements for the raw evidence on the
-// target capture. The caller must retain the capture and correction revision.
+// MatchingLayoutRetrievalMembers selects the raw tags and saved corrections
+// for each member. Consumers project corrections when comparing the tags.
 func MatchingLayoutRetrievalMembers(captures []persistence.IncomingGroupingCapture) ([]persistence.MatchingAcquisitionCapturedMember, error) {
-	view, _, err := matchingLayoutStageFiles(captures)
-	if err != nil {
+	if _, _, err := matchingLayoutStageFiles(captures); err != nil {
 		return nil, err
 	}
-	members := make([]persistence.MatchingAcquisitionCapturedMember, 0, len(view.Files))
-	for _, file := range view.Files {
-		capture, err := matchingCaptureForFile(captures, file.VariantID)
-		if err != nil {
+	members := persistence.MatchingMembersFromCaptures(captures)
+	for _, member := range members {
+		if _, err := matchingCaptureForFile(captures, member.MemberID); err != nil {
 			return nil, err
 		}
-		tags, err := matchingLayoutTags(file.Tags, capture.TagEncoding)
-		if err != nil {
-			return nil, err
-		}
-		encoded, err := json.Marshal(tags)
-		if err != nil {
-			return nil, fmt.Errorf("encode matching retrieval tags: %w", err)
-		}
-		members = append(members, persistence.MatchingAcquisitionCapturedMember{
-			MemberID: file.VariantID,
-			Tags:     encoded,
-		})
 	}
 	return members, nil
 }

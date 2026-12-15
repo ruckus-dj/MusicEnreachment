@@ -214,7 +214,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		return input, ErrCurrentFallbackScopeChanged
 	}
 	input.Target.Projection.Source = source
-	if err := validateCurrentFallbackPlan(ctx, tx, input.Target, plan); err != nil {
+	if err := validateCurrentFallbackPlan(input.Target.Captures, plan); err != nil {
 		return input, err
 	}
 	input.PlanSHA256, err = digestCurrentArtistValues("melo:matching:fallback:plan:v1", plan)
@@ -267,7 +267,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		if err != nil {
 			return input, err
 		}
-		stage.Witness.RankInputsSHA256, err = currentFallbackRankInputsSHA256(releases)
+		stage.Witness.RankInputsSHA256, err = currentFallbackRankInputsSHA256(input.Target.ScoringCaptures, releases)
 		if err != nil {
 			return input, err
 		}
@@ -313,9 +313,21 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 	return input, nil
 }
 
-// Keep in step with matchingCanonicalReleaseHeader: only header inputs and
-// the count of direct normalized positions contribute to ranking.
-func currentFallbackRankInputsSHA256(releases []MatchingRelease) (string, error) {
+// The target digest already binds the source text and member count. Bind the
+// remaining source rank hints here, together with the direct release headers.
+func currentFallbackRankInputsSHA256(captures []IncomingGroupingCapture, releases []MatchingRelease) (string, error) {
+	type hints struct {
+		Dates, CatalogNumbers []string
+	}
+	tagSets, err := MatchingCapturedTagSets(MatchingMembersFromCaptures(captures))
+	if err != nil {
+		return "", err
+	}
+	source := make([]hints, 0, len(tagSets))
+	for _, tags := range tagSets {
+		dates, catalogs := policy.ReleaseRankHints(tags)
+		source = append(source, hints{Dates: dates, CatalogNumbers: catalogs})
+	}
 	type header struct {
 		ID, Title, Disambiguation, Date string
 		Artists                         []struct {
@@ -352,29 +364,16 @@ func currentFallbackRankInputsSHA256(releases []MatchingRelease) (string, error)
 		}
 		headers = append(headers, value)
 	}
-	return digestCurrentArtistValues("melo:matching:fallback:rank:v1", headers)
+	return digestCurrentArtistValues("melo:matching:fallback:rank:v1", struct {
+		Source  []hints
+		Headers []header
+	}{Source: source, Headers: headers})
 }
 
-func validateCurrentFallbackPlan(ctx context.Context, tx bun.Tx, target CurrentArtistCalculationInput, plan policy.TypedFallbackQueryPlan) error {
-	var members []uuid.UUID
-	seen := make(map[uuid.UUID]bool)
-	for _, capture := range target.Captures {
-		if !seen[capture.VariantID] {
-			members = append(members, capture.VariantID)
-			seen[capture.VariantID] = true
-		}
-	}
-	metadata, err := captureMatchingAdmissionMetadata(ctx, tx, []MatchingTarget{{GroupID: target.GroupID}}, members)
+func validateCurrentFallbackPlan(captures []IncomingGroupingCapture, plan policy.TypedFallbackQueryPlan) error {
+	tags, err := MatchingCapturedTagSets(MatchingMembersFromCaptures(captures))
 	if err != nil {
-		return err
-	}
-	tags := make([]map[string][]string, 0, len(metadata))
-	for _, member := range metadata {
-		var values map[string][]string
-		if err := json.Unmarshal(member.Tags, &values); err != nil {
-			return fmt.Errorf("decode current fallback search tags: %w", err)
-		}
-		tags = append(tags, values)
+		return fmt.Errorf("project current fallback search tags: %w", err)
 	}
 	live, artistBearing := policy.PlanFallbackQueries(tags)
 	if artistBearing || live.SchemaVersion != plan.SchemaVersion || !slices.Equal(live.Stages, plan.Stages) {

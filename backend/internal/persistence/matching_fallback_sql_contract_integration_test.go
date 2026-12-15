@@ -140,6 +140,7 @@ type fallbackSQLRun struct {
 	runID      uuid.UUID
 	requestID  uuid.UUID
 	sourceID   uuid.UUID
+	metadataID uuid.UUID
 	cacheKey   string
 	identity   string
 	admission  persistence.AutomaticFallbackMatchingAdmission
@@ -176,14 +177,17 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool) fallbackSQLRun {
 		t.Fatalf("seed current source work: %v", err)
 	}
 	tags := json.RawMessage(`{}`)
+	var corrections any
 	if withSearch {
-		tags, err = json.Marshal(map[string][]string{"ALBUM": {"Fixture Album"}, "TITLE": {"Fallback Track"}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		tags = json.RawMessage(`{"ALBUM":["Raw album"],"TITLE":["Raw track"]}`)
+		corrections = `{"version":1,"automatic":{"version":1,"entries":[
+			{"key":"ALBUM","index":0,"original":"Raw album","replacement":"Fixture Album"},
+			{"key":"TITLE","index":0,"original":"Raw track","replacement":"Fallback Track"}
+		]}}`
 	}
-	if _, err := db.NewRaw(`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
-		VALUES (?,?::jsonb,'{"source":"fixture"}'::jsonb,now(),?,?)`, metadataID, string(tags), metadataID, analysisID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO media_metadata_result(id,observed_tags,tag_encoding,provenance,observed_at,winning_result_id,applied_operation_id)
+		VALUES (?,?::jsonb,?::jsonb,'{"source":"fixture"}'::jsonb,now(),?,?)`,
+		metadataID, string(tags), corrections, metadataID, analysisID).Exec(ctx); err != nil {
 		t.Fatalf("seed current metadata result: %v", err)
 	}
 	if _, err := db.NewRaw(`INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_metadata_result_id)
@@ -289,5 +293,8 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool) fallbackSQLRun {
 	if err != nil || admitted.AlreadyAdmitted || admitted.Operation == nil {
 		t.Fatalf("admit durable fallback SQL fixture: result=%+v err=%v", admitted, err)
 	}
-	return fallbackSQLRun{ctx: ctx, db: db, repository: repository, runID: runID, requestID: requestID, sourceID: source.ID, cacheKey: cacheKey, identity: identity, admission: admission}
+	return fallbackSQLRun{
+		ctx: ctx, db: db, repository: repository, runID: runID, requestID: requestID,
+		sourceID: source.ID, metadataID: metadataID, cacheKey: cacheKey, identity: identity, admission: admission,
+	}
 }

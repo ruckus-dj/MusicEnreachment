@@ -189,6 +189,17 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 			publish(start, result, false, persistence.ErrIncomingMatchConflict)
 			start = readStart()
 			result = resultFor(start)
+			if tc.withSearch {
+				// Date changes only ranking, not provider queries or layout pair scores.
+				exec(`UPDATE media_metadata_result
+					SET observed_tags=observed_tags || '{"DATE":["2001"]}'::jsonb,
+						tag_encoding=jsonb_insert(tag_encoding,'{automatic,entries,-1}',
+							'{"key":"DATE","index":0,"original":"2001","replacement":"2002"}'::jsonb,true)
+					WHERE id=?`, f.metadataID)
+				publish(start, result, false, persistence.ErrCurrentFallbackCalculationInputsChanged)
+				start = readStart()
+				result = resultFor(start)
+			}
 			exec(`UPDATE incoming_group SET revision=revision || '-refreshed' WHERE id=?`, start.Target.GroupID)
 			publish(start, result, true, nil)
 			publish(start, result, false, nil)

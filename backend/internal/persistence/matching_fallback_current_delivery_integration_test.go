@@ -108,6 +108,19 @@ func TestCurrentFallbackDispatchConsumesActualAcceptedEmptyStage(t *testing.T) {
 		start.Stages[0].Fact.Result.ReleaseIDs == nil || len(start.Stages[0].Fact.Result.Hits) != 0 {
 		t.Fatalf("scoring did not read an explicit empty stage: %+v, %v", start, err)
 	}
+	var correction string
+	if err := f.db.NewRaw(`SELECT tag_encoding::text FROM media_metadata_result WHERE id=?`, f.metadataID).Scan(ctx, &correction); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.NewRaw(`UPDATE media_metadata_result SET tag_encoding=NULL WHERE id=?`, f.metadataID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.repository.ReadCurrentFallbackCalculationStart(ctx, f.runID, service.RankCurrentFallbackReleases); !errors.Is(err, persistence.ErrCurrentFallbackScopeChanged) {
+		t.Fatalf("fallback search fact survived a changed effective query: %v", err)
+	}
+	if _, err := f.db.NewRaw(`UPDATE media_metadata_result SET tag_encoding=?::jsonb WHERE id=?`, correction, f.metadataID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
 	next := persistence.ProviderSource{
 		ID: uuid.New(), ProviderID: providerID, Namespace: "fallback-source-switch", Endpoint: "https://different.example/ws/2",
 		ConfigurationIdentity: "different-source-config",

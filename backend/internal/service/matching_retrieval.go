@@ -1,15 +1,14 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
 	"math/big"
 	"sort"
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matchingfit"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 // matchingRetrievalCandidate is the neutral catalog material used before full
@@ -39,18 +38,7 @@ type matchingRetrievalSourceFile struct {
 // Missing artist fields are excluded, and all source values are concatenated
 // before comparison (never individually maximized).
 func MatchingArtistFit(captured []persistence.MatchingAcquisitionCapturedMember, artistCredit string) (float64, bool, error) {
-	tags := make([]json.RawMessage, 0, len(captured))
-	seenMembers := make(map[uuid.UUID]struct{}, len(captured))
-	for _, member := range captured {
-		if member.MemberID != uuid.Nil {
-			if _, exists := seenMembers[member.MemberID]; exists {
-				return 0, false, fmt.Errorf("matching artist fit capture contains duplicate member id %q", member.MemberID)
-			}
-			seenMembers[member.MemberID] = struct{}{}
-		}
-		tags = append(tags, member.Tags)
-	}
-	return matchingfit.Fit(tags, artistCredit)
+	return persistence.MatchingCapturedArtistFit(captured, artistCredit)
 }
 
 // matchingRetrievalSourceFiles decodes the frozen capture once so every
@@ -66,32 +54,12 @@ func matchingRetrievalSourceFiles(captured []persistence.MatchingAcquisitionCapt
 			return nil, fmt.Errorf("matching retrieval capture contains duplicate member id %q", member.MemberID)
 		}
 		seenFiles[member.MemberID] = struct{}{}
-		var tags map[string][]string
-		if err := json.Unmarshal(member.Tags, &tags); err != nil {
+		tags, err := member.EffectiveTags()
+		if err != nil {
 			return nil, fmt.Errorf("decode captured metadata for matching retrieval: %w", err)
 		}
 		fields := matchingSourceFields(tags)
-		keys := make([]string, 0, len(tags))
-		for key := range tags {
-			if strings.EqualFold(strings.TrimSpace(key), "DATE") {
-				keys = append(keys, key)
-			}
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			fields["date"] = append(fields["date"], tags[key]...)
-		}
-		keys = keys[:0]
-		for key := range tags {
-			canonical := strings.ToUpper(strings.TrimSpace(key))
-			if canonical == "CATALOGNUMBER" || canonical == "CATALOG NUMBER" || canonical == "CATALOG_NUMBER" {
-				keys = append(keys, key)
-			}
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			fields["catalog_number"] = append(fields["catalog_number"], tags[key]...)
-		}
+		fields["date"], fields["catalog_number"] = policy.ReleaseRankHints(tags)
 		files = append(files, matchingRetrievalSourceFile{id: member.MemberID, fields: fields})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].id.String() < files[j].id.String() })

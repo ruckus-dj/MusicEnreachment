@@ -161,8 +161,12 @@ func TestPlanIncomingMatchingReconcileRejectsConflictingSelectedMetadata(t *test
 
 func TestPlanIncomingMatchingFallbackUsesFiniteTypedStagesAndWholeTagValues(t *testing.T) {
 	groupID, memberID := uuid.New(), uuid.New()
-	capture := selectedReconcileCapture(`{"ALBUM":["Björk / Live; Vol. 2"],"TITLE":["Песня / версия; live"]}`)
+	capture := selectedReconcileCapture(`{"ALBUM":["Raw album"],"TITLE":["Raw track"]}`)
 	capture.VariantID = memberID
+	capture.TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[
+		{"key":"ALBUM","index":0,"original":"Raw album","replacement":"Björk / Live; Vol. 2"},
+		{"key":"TITLE","index":0,"original":"Raw track","replacement":"Песня / версия; live"}
+	]}}`)
 	snapshot := persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{{
 		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "rev", Members: []uuid.UUID{memberID}},
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
@@ -183,8 +187,9 @@ func TestPlanIncomingMatchingFallbackUsesFiniteTypedStagesAndWholeTagValues(t *t
 		t.Fatalf("stage order = %+v", got.Stages)
 	}
 	for _, stage := range got.Stages {
-		if stage.Offset != 0 || stage.Limit != 10 || !strings.Contains(stage.Query, "/") || !strings.Contains(stage.Query, ";") {
-			t.Fatalf("stage = %+v, expected bounded query preserving '/' and ';'", stage)
+		if stage.Offset != 0 || stage.Limit != 10 || !strings.Contains(stage.Query, "/") ||
+			!strings.Contains(stage.Query, ";") || strings.Contains(stage.Query, "Raw") {
+			t.Fatalf("stage = %+v, expected bounded effective query preserving '/' and ';'", stage)
 		}
 	}
 	if !strings.Contains(got.Stages[0].Query, `) AND (`) || !strings.Contains(got.Stages[0].Query, `release:`) || !strings.Contains(got.Stages[0].Query, `recording:`) {

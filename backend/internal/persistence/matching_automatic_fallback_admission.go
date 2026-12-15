@@ -164,17 +164,16 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		if err != nil {
 			return err
 		}
-		metadata, err := captureMatchingAdmissionMetadata(ctx, tx, []MatchingTarget{{GroupID: admission.GroupID, Revision: group.Revision}}, activity.ActiveReady)
+		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(
+			capture, grouping.Revision, pairThreshold, MatchingLayoutPolicyVersion,
+		)
 		if err != nil {
-			return err
+			return fmt.Errorf("automatic fallback matching admission: freeze layout target: %w", err)
 		}
-		tagSets := make([]map[string][]string, 0, len(metadata))
-		for _, member := range metadata {
-			var tags map[string][]string
-			if err := json.Unmarshal(member.Tags, &tags); err != nil {
-				return fmt.Errorf("automatic fallback matching captured tags are invalid: %w", err)
-			}
-			tagSets = append(tagSets, tags)
+		metadata := matchingAdmissionMembers(capture, readyCaptures)
+		tagSets, err := MatchingCapturedTagSets(metadata)
+		if err != nil {
+			return fmt.Errorf("automatic fallback matching captured tags are invalid: %w", err)
 		}
 		expectedPlan, artistBearing := policy.PlanFallbackQueries(tagSets)
 		expectedRaw, err := json.Marshal(expectedPlan)
@@ -186,18 +185,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return fmt.Errorf("automatic fallback matching captured plan is invalid: %w", err)
 		}
 		if artistBearing || !bytes.Equal(planBytes, expectedBytes) {
-			return fmt.Errorf("automatic fallback matching plan differs from captured metadata")
-		}
-		inputDigests := make(map[uuid.UUID]string)
-		for _, member := range capture.Members {
-			for _, input := range member.AnalysisInputs {
-				if input.Step == "metadata" && input.InputDigest != nil {
-					inputDigests[input.WorkID] = *input.InputDigest
-				}
-			}
-		}
-		for index := range metadata {
-			metadata[index].AnalysisInputSHA256 = inputDigests[metadata[index].WorkID]
+			return fmt.Errorf("automatic fallback matching plan differs from captured metadata: %w", ErrIncomingMatchConflict)
 		}
 		metadataDigest, err := matchingMetadataCaptureDigest(metadata)
 		if err != nil {
@@ -212,10 +200,6 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return err
 		}
 		targetDigest := hex.EncodeToString(targetHash[:])
-		layoutEvidence, _, err := buildMatchingLayoutTargetEvidence(capture, grouping.Revision, pairThreshold, MatchingLayoutPolicyVersion)
-		if err != nil {
-			return fmt.Errorf("automatic fallback matching admission: freeze layout target: %w", err)
-		}
 		layoutTarget, err := json.Marshal(layoutEvidence)
 		if err != nil {
 			return fmt.Errorf("automatic fallback matching admission: encode layout target: %w", err)

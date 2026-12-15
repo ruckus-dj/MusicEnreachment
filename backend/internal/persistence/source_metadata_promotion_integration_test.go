@@ -9,6 +9,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,12 +128,26 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 			t.Fatalf("%s: display = %v, original = %v", stage, display, file.Tags)
 		}
 
+		reconcile, err := grouping.MatchingReconcileSnapshot(ctx)
+		if err != nil || len(reconcile.Groups) != 1 {
+			t.Fatalf("%s: expected one reconciliation group: %v", stage, err)
+		}
+		if withoutReport {
+			reconcile.Groups[0].MemberCaptures[captures[0].VariantID] = captures
+		}
+		plan, err := service.PlanIncomingMatchingReconcile(reconcile)
+		if err != nil || len(plan.PlannedGroups) != 1 ||
+			!strings.Contains(plan.PlannedGroups[0].Query, `artist:"`+artist+`"`) ||
+			(artist != rawArtist && strings.Contains(plan.PlannedGroups[0].Query, rawArtist)) {
+			t.Fatalf("%s: reconciliation planned %+v, %v; want artist %q", stage, plan, err, artist)
+		}
+
 		members, err := service.MatchingLayoutRetrievalMembers(captures)
 		if err != nil || len(members) != 1 {
 			t.Fatalf("%s: expected one retrieval member: %v", stage, err)
 		}
-		var retrievalTags map[string][]string
-		if err := json.Unmarshal(members[0].Tags, &retrievalTags); err != nil || !reflect.DeepEqual(retrievalTags, want) {
+		retrievalTags, err := members[0].EffectiveTags()
+		if err != nil || !reflect.DeepEqual(retrievalTags, want) || !sameJSON(members[0].Tags, observed) {
 			t.Fatalf("%s: retrieval tags = %v, %v; want %v", stage, retrievalTags, err, want)
 		}
 		pairs, err := service.BuildLayoutMatchingInputs(captures, persistence.ProviderMatchingSnapshot{

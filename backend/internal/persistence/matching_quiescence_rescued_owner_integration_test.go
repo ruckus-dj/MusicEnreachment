@@ -5,6 +5,7 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -56,8 +57,8 @@ func TestQuiescencePreservesRescuedActiveOwnerPostgreSQL(t *testing.T) {
 	if err := db.NewRaw(`SELECT provider_id,endpoint,configuration_identity FROM provider_source WHERE id=?`, fixture.source).Scan(ctx, &providerSource); err != nil {
 		t.Fatalf("read provider fence: %v", err)
 	}
-	query := json.RawMessage(`{"schema_version":1,"query":"Fixture Artist","offset":0,"limit":10}`)
-	cacheKey := "artist-search:0:10:Fixture Artist"
+	query := json.RawMessage(`{"schema_version":1,"query":"(artist:\"Fixture Artist\" OR artist:\"fixture artist\")","offset":0,"limit":10}`)
+	cacheKey := `artist-search:0:10:(artist:"Fixture Artist" OR artist:"fixture artist")`
 	parent := &persistence.Operation{ID: uuid.New(), Kind: "matching_evaluation_v1", State: "queued", Stage: "waiting_provider", InputSnapshot: json.RawMessage(`{}`), Attempt: 1}
 	child := &persistence.Operation{
 		ID: uuid.New(), Kind: "provider_artist_search", State: "queued", Stage: "queued", InputSnapshot: query,
@@ -65,14 +66,29 @@ func TestQuiescencePreservesRescuedActiveOwnerPostgreSQL(t *testing.T) {
 		ProviderConfigurationIdentity: &providerSource.Identity, ProviderEndpoint: providerSource.Endpoint,
 		ProviderCacheKey: &cacheKey, Attempt: 1,
 	}
-	admission, err := setup.AdmitAutomaticArtistMatchingRun(ctx, client, persistence.AutomaticArtistMatchingAdmission{
+	request := persistence.AutomaticArtistMatchingAdmission{
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: parent.ID},
 		Provider: persistence.MatchingProviderRequest{Operation: child, Args: service.ProviderFetchOperationArgs{OperationID: child.ID}},
 		GroupID:  fixture.group.ID, ExpectedGroupRevision: fixture.group.Revision,
 		PolicyVersion: "matching-rapidfuzz-v1", ArtistQueryPlanVersion: 1, QueryDescriptor: query,
 		EventID: event.ID, EventRiverJobID: *dispatched.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: eventEpoch,
 		RequestGeneration: generation,
-	})
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result
+		SET tag_encoding='{"version":1,"automatic":{"version":1,"entries":[
+			{"key":"ARTIST","index":0,"original":"Fixture Artist","replacement":"Corrected Artist"}
+		]}}'::jsonb WHERE id IN (SELECT step.success_metadata_result_id FROM source_analysis_step step
+			JOIN incoming_group_member_location location ON location.work_id=step.work_id
+			WHERE location.group_id=? AND step.step='metadata')`, fixture.group.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setup.AdmitAutomaticArtistMatchingRun(ctx, client, request); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("admitted the raw artist query for corrected metadata: %v", err)
+	}
+	query = json.RawMessage(`{"schema_version":1,"query":"(artist:\"Corrected Artist\" OR artist:\"corrected artist\")","offset":0,"limit":10}`)
+	cacheKey = `artist-search:0:10:(artist:"Corrected Artist" OR artist:"corrected artist")`
+	child.InputSnapshot, request.QueryDescriptor = query, query
+	admission, err := setup.AdmitAutomaticArtistMatchingRun(ctx, client, request)
 	if err != nil {
 		t.Fatalf("admit automatic artist matching run: %v", err)
 	}
@@ -110,6 +126,9 @@ func TestQuiescencePreservesRescuedActiveOwnerPostgreSQL(t *testing.T) {
 	var newerGeneration int64
 	if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, fixture.group.ID).Scan(ctx, &newerGeneration); err != nil {
 		t.Fatalf("read newer request generation: %v", err)
+	}
+	if _, err := setup.AdmitAutomaticArtistMatchingRun(ctx, client, request); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("replayed admission across a newer request generation: %v", err)
 	}
 	newChild := &persistence.Operation{
 		ID: uuid.New(), Kind: "provider_artist_search", State: "queued", Stage: "queued", InputSnapshot: query,

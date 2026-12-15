@@ -48,12 +48,7 @@ func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan,
 	releaseTerms, recordingTerms := make([]string, 0), make([]string, 0)
 	artistBearing := false
 	for _, tags := range tagSets {
-		albumArtist, present := fallbackTagValues(tags, "ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST")
-		artists := albumArtist
-		if !present {
-			artists, _ = fallbackTagValues(tags, "ARTIST")
-		}
-		for _, artist := range artists {
+		for _, artist := range queryArtistValues(tags) {
 			if fallbackHasText(artist) {
 				artistBearing = true
 			}

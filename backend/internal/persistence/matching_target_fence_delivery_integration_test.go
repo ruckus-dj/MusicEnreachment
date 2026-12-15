@@ -352,9 +352,9 @@ func newAutomaticMatchingTargetFenceFixtureWithDatabase(t *testing.T, database *
 	if err != nil || !claimed {
 		t.Fatalf("claim source-analysis reconciliation event: claimed=%v err=%v", claimed, err)
 	}
-	query := json.RawMessage(`{"schema_version":1,"query":"Fixture Artist","offset":0,"limit":1}`)
+	query := json.RawMessage(`{"schema_version":1,"query":"(artist:\"Fixture Artist\" OR artist:\"fixture artist\")","offset":0,"limit":1}`)
 	providerID, sourceID := source.ProviderID, incoming.source
-	identity, endpoint, key := source.Identity, source.Endpoint, "artist-search:0:1:Fixture Artist"
+	identity, endpoint, key := source.Identity, source.Endpoint, `artist-search:0:1:(artist:"Fixture Artist" OR artist:"fixture artist")`
 	parentID, providerOperationID := uuid.New(), uuid.New()
 	parent := &persistence.Operation{ID: parentID, Kind: "matching_evaluation_v1", State: "queued", Stage: "waiting_provider", InputSnapshot: json.RawMessage(`{}`), Attempt: 1}
 	provider := &persistence.Operation{

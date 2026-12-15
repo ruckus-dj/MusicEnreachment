@@ -55,6 +55,18 @@ func TestRankMatchingReleaseShortlistUsesKnownCountBeforeStableID(t *testing.T) 
 	if !slices.Equal(repeated, expected) {
 		t.Fatalf("shortlist changed with input order: %v, want %v", repeated, expected)
 	}
+	captured[0].Tags = json.RawMessage(`{"ALBUM":["Album"],"DATE":["2001"],"CATALOGNUMBER":["Raw"]}`)
+	captured[0].TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[
+		{"key":"DATE","index":0,"original":"2001","replacement":"2002"},
+		{"key":"CATALOGNUMBER","index":0,"original":"Raw","replacement":"Corrected"}
+	]}}`)
+	raw, effective := header(1, intPointer(2)), header(2, intPointer(2))
+	raw.Date, raw.CatalogNumbers = "2001", []string{"Raw"}
+	effective.Date, effective.CatalogNumbers = "2002", []string{"Corrected"}
+	ranked, err = RankMatchingReleaseShortlist(captured, []MatchingReleaseHeader{raw, effective})
+	if err != nil || !slices.Equal(ranked, []string{id(2), id(1)}) {
+		t.Fatalf("shortlist ignored corrected rank hints: %v, %v", ranked, err)
+	}
 	duplicates := []MatchingReleaseHeader{
 		header(1, intPointer(2)),
 		header(1, intPointer(2)),

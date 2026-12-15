@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matchingfit"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
@@ -399,14 +398,16 @@ type MatchingFallbackProviderSource struct {
 }
 
 // MatchingAcquisitionCapturedMember is the exact persisted metadata snapshot
-// attached to one selected group member at admission. It is intentionally
-// neutral data: later matching stages must not reread source files or metadata.
+// attached to one selected group member at admission. Tags are the raw
+// observation; TagEncoding is the saved report for that same observation.
+// Later matching stages must not reread source files or metadata.
 type MatchingAcquisitionCapturedMember struct {
 	MemberID            uuid.UUID       `json:"member_id"`
 	WorkID              uuid.UUID       `json:"work_id"`
 	CaptureAnalysisID   *uuid.UUID      `json:"capture_analysis_id,omitempty"`
 	AnalysisInputSHA256 string          `json:"analysis_input_sha256,omitempty"`
 	Tags                json.RawMessage `json:"tags"`
+	TagEncoding         json.RawMessage `json:"tag_encoding,omitempty"`
 }
 
 type MatchingAcquisitionProviderRequest struct {
@@ -779,13 +780,10 @@ func canonicalMatchingAcquisitionIntentBytes(intent MatchingAcquisitionIntent) (
 		}
 		intent.LayoutTarget = canonicalLayoutTarget
 	}
-	intent.CapturedMembers = append([]MatchingAcquisitionCapturedMember(nil), intent.CapturedMembers...)
-	for index := range intent.CapturedMembers {
-		canonicalTags, err := canonicalMatchingJSON(intent.CapturedMembers[index].Tags)
-		if err != nil {
-			return nil, err
-		}
-		intent.CapturedMembers[index].Tags = canonicalTags
+	var err error
+	intent.CapturedMembers, err = normalizeCapturedMatchingMembers(intent.CapturedMembers)
+	if err != nil {
+		return nil, err
 	}
 	intent.InitialProviderInputs = append([]MatchingAcquisitionProviderRequest(nil), intent.InitialProviderInputs...)
 	for index := range intent.InitialProviderInputs {
@@ -1354,11 +1352,7 @@ func validateCanonicalArtistCardAdvance(ctx context.Context, tx bun.Tx, runID uu
 	if json.Unmarshal(receipt.Payload, &artist) != nil || strings.TrimSpace(artist.Name) == "" || len(intent.CapturedMembers) == 0 {
 		return fmt.Errorf("advance matching acquisition: artist card or metadata capture is invalid")
 	}
-	tags := make([]json.RawMessage, 0, len(intent.CapturedMembers))
-	for _, member := range intent.CapturedMembers {
-		tags = append(tags, member.Tags)
-	}
-	fit, available, err := matchingfit.Fit(tags, artist.Name)
+	fit, available, err := MatchingCapturedArtistFit(intent.CapturedMembers, artist.Name)
 	if err != nil {
 		return fmt.Errorf("advance matching acquisition: evaluate artist card fit: %w", err)
 	}

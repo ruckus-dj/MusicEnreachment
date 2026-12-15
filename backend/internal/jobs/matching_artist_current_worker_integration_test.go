@@ -124,7 +124,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 				name = "Completely Different Performer"
 			}
 			_, _ = fmt.Fprintf(w, `{"id":%q,"name":%q,"sort-name":%q,"genres":[]}`, artistID, name, name)
-		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist" && r.URL.Query().Get("query") == "artist:Fixture Artist":
+		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist" && r.URL.Query().Get("query") == `(artist:"Fixture Artist" OR artist:"fixture artist")`:
 			requestMu.Lock()
 			artistSearches++
 			requestMu.Unlock()
@@ -290,7 +290,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		t.Fatalf("claim source-analysis reconciliation event: claimed=%v err=%v", claimed, err)
 	}
 
-	artistSearch, err := fetch.PrepareOperation(ctx, "artist_search", "artist:Fixture Artist", 0, 1, false)
+	artistSearch, err := fetch.PrepareOperation(ctx, "artist_search", `(artist:"Fixture Artist" OR artist:"fixture artist")`, 0, 1, false)
 	if err != nil {
 		t.Fatalf("prepare initial artist search: %v", err)
 	}
