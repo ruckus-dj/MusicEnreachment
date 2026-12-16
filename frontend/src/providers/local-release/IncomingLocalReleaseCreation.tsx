@@ -25,18 +25,28 @@ import {
 } from "./localReleaseWrites";
 import { useProviderGenreCatalog } from "./ProviderCatalogGenreField";
 
+function tagValues(
+  tags: IncomingFileResponse["tags"] | undefined,
+  key: string,
+) {
+  const entries = Object.entries(tags ?? {}).filter(
+    ([tag]) => tag.trim().toUpperCase().replace(/[ _]/g, "") === key,
+  );
+  if (entries.length) return entries.flatMap(([, values]) => values ?? []);
+}
+
 function uniqueTag(files: readonly IncomingFileResponse[], key: string) {
   const distinct = new Map<string, string>();
   for (const file of files) {
-    for (const [tag, values] of Object.entries(file.tags ?? {})) {
-      if (tag.trim().toUpperCase() !== key) continue;
-      for (const raw of values ?? []) {
-        const value = raw.trim();
-        if (value) distinct.set(value.normalize("NFC").toLowerCase(), value);
-      }
+    const values =
+      tagValues(file.display_tags, key) ?? tagValues(file.tags, key);
+    for (const raw of values ?? []) {
+      const value = raw.trim();
+      if (value) distinct.set(value.normalize("NFC").toLowerCase(), value);
     }
   }
-  return distinct.size === 1 ? (distinct.values().next().value ?? "") : "";
+  if (!distinct.size) return undefined;
+  return distinct.size === 1 ? distinct.values().next().value : "";
 }
 
 const options = (signal?: AbortSignal): RequestInit => ({
@@ -70,13 +80,17 @@ export function useIncomingLocalReleaseCreation({
   const [localEditions, setLocalEditions] = useState<ReadonlySet<string>>(
     new Set(),
   );
-  const suggestedArtist = uniqueTag(files, "ALBUMARTIST");
+  // A track artist can seed a single-file search, not an entire compilation.
+  const suggestedArtist =
+    uniqueTag(files, "ALBUMARTIST") ??
+    (files.length === 1 ? uniqueTag(files, "ARTIST") : undefined) ??
+    "";
 
   return {
     locale,
     incomingLabel: label,
     suggestedArtist,
-    suggestedTitle: uniqueTag(files, "ALBUM"),
+    suggestedTitle: uniqueTag(files, "ALBUM") ?? "",
     artists,
     recordings: [],
     checkRelease: async (artist, title, signal) => {

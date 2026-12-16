@@ -42,6 +42,8 @@ export type ManualSearchSelection = {
 export type ManualSearchViewProps = {
 	locale: ManualSearchViewLocale;
 	variant?: ManualSearchVariant;
+	compact?: boolean;
+	suggestedQuery?: string;
 	query: string;
 	limit: string;
 	offset: number;
@@ -75,7 +77,14 @@ export const manualSearchViewMessages = {
 		searchDescriptionEditions:
 			"Enter an artist, a release title, or both to search Local and MusicBrainz.",
 		searchQuery: "Artist and release title",
+		searchQueryCompact: "Artist, release title, or both",
+		searchScopeEditions: "Searches Local and MusicBrainz.",
+		searchScope: "Searches MusicBrainz.",
+		useFileTags: "Use file tags",
+		replaceWithFileTags: "Replace query with file tags",
 		resultLimit: "Number of results",
+		resultsPerPage: "Results per page",
+		invalidPageSize: "Enter a whole number from 1 to 100.",
 		search: "Search",
 		searching: "Searching MusicBrainz…",
 		searchingEditions: "Searching editions…",
@@ -118,7 +127,14 @@ export const manualSearchViewMessages = {
 		searchDescriptionEditions:
 			"Введите артиста, название издания или оба поля в одной строке. Поиск идёт по каталогам Local и MusicBrainz.",
 		searchQuery: "Артист и название издания",
+		searchQueryCompact: "Артист, название издания или оба",
+		searchScopeEditions: "Поиск в Local и MusicBrainz.",
+		searchScope: "Поиск в MusicBrainz.",
+		useFileTags: "Подставить теги файла",
+		replaceWithFileTags: "Заменить запрос тегами файла",
 		resultLimit: "Количество результатов",
+		resultsPerPage: "Результатов на странице",
+		invalidPageSize: "Введите целое число от 1 до 100.",
 		search: "Искать",
 		searching: "Поиск MusicBrainz…",
 		searchingEditions: "Ищем издания…",

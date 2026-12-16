@@ -1,7 +1,11 @@
 import { useId, useMemo, useState } from "react";
 import { AppButton } from "../../components/AppButton";
+import {
+	type MatchingBoardSource,
+	MatchingBoardSourceLabel,
+	MatchingBoardSourcePath,
+} from "./MatchingBoardSourceLabel";
 import { MatchingDropZone, MatchingFileDragHandle } from "./MatchingDnD";
-import { MatchingSourcePathLabel } from "./MatchingSourcePathLabel";
 import { MatchingSourceSortSelect } from "./MatchingSourceSortSelect";
 import { matchingBoardMessages } from "./matchingBoardMessages";
 import {
@@ -27,7 +31,6 @@ import type {
 	MatchingWorkspaceLocale,
 	MatchingWorkspaceRelease,
 	MatchingWorkspaceSavedScores,
-	MatchingWorkspaceSource,
 } from "./types";
 
 export type MatchingBoardProps = {
@@ -35,7 +38,7 @@ export type MatchingBoardProps = {
 	release: MatchingWorkspaceRelease;
 	members: readonly string[];
 	/** Every group member, including already assigned files. */
-	sources: readonly MatchingWorkspaceSource[];
+	sources: readonly MatchingBoardSource[];
 	/** Manual draft assignments, member id to selected release track id. */
 	assignments?: Readonly<Record<string, string>>;
 	/**
@@ -151,7 +154,7 @@ export function MatchingBoard({
 
 	const assignmentMap = assignments ?? {};
 	const sourceById = new Map(sources.map((source) => [source.id, source]));
-	const sourceFor = (memberId: string): MatchingWorkspaceSource =>
+	const sourceFor = (memberId: string): MatchingBoardSource =>
 		sourceById.get(memberId) ?? { id: memberId, label: memberId };
 	const positions = sortedPositions(release);
 	const trackIds = new Set(positions.map((position) => position.track_id));
@@ -520,14 +523,18 @@ export function MatchingBoard({
 					hidden={hidden}
 				/>
 				<ul className={matchingBoardClass.list}>
-					{freeMembersInOrder.map((memberId) => {
+					{freeMembersInOrder.map((memberId, index) => {
 						const source = sourceFor(memberId);
 						const selected = selection === memberId;
 						const available = !disabled && source.available !== false;
+						const sourceDescriptionId = `${sourcesTitleId}-${index}`;
 						return (
 							<li key={memberId} className={matchingBoardClass.listItem}>
 								<div
-									className={matchingBoardClass.source}
+									className={matchingBoardClasses(
+										matchingBoardClass.source,
+										"gap-y-0",
+									)}
 									data-selected={selected || undefined}
 								>
 									<button
@@ -538,6 +545,7 @@ export function MatchingBoard({
 										)}
 										aria-pressed={selected}
 										aria-label={copy.selectSource(source.label)}
+										aria-describedby={sourceDescriptionId}
 										disabled={!available}
 										title={source.path ?? source.label}
 										onClick={() => {
@@ -549,12 +557,10 @@ export function MatchingBoard({
 											onInspectSource?.(memberId);
 										}}
 									>
-										<MatchingSourcePathLabel source={source} />
-										{source.detail ? (
-											<span className={matchingBoardClass.sourceMeta}>
-												{source.detail}
-											</span>
-										) : null}
+										<MatchingBoardSourceLabel
+											source={source}
+											id={sourceDescriptionId}
+										/>
 										{source.available === false ? (
 											<span className={matchingBoardClass.sourceMeta}>
 												{copy.unavailable}
@@ -568,6 +574,7 @@ export function MatchingBoard({
 										available={available}
 										label={copy.dragFile(source.label)}
 									/>
+									<MatchingBoardSourcePath source={source} locale={locale} />
 								</div>
 							</li>
 						);

@@ -15,6 +15,7 @@ import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
 import { ManualSearchOutlet } from "../../ui/features/matching/ManualSearchOutlet";
+import { MatchingReviewSearchView } from "../../ui/features/matching/MatchingReviewSearchView";
 import { useManualSearchPicker } from "./ManualSearchPicker";
 
 const { unsubscribe } = vi.hoisted(() => ({ unsubscribe: vi.fn() }));
@@ -350,6 +351,13 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
     new Set(["operation-1", "operation-2", "operation-3"]),
   );
 
+  fireEvent.change(
+    screen.getByRole("textbox", { name: "Artist and release title" }),
+    { target: { value: "New draft" } },
+  );
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(starts).toBe(3);
+
   queryClient.clear();
 });
 
@@ -418,9 +426,13 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   const musicBrainzReleaseId = "11111111-1111-4111-8111-111111111111";
   const onSelectRelease = vi.fn();
   const onSelectLocalRelease = vi.fn();
+  const onPrepare = vi.fn();
+  const localSearch = vi.fn();
+  const musicBrainzSearch = vi.fn();
   server.use(
-    http.get("/api/provider-catalog/releases", () =>
-      HttpResponse.json({
+    http.get("/api/provider-catalog/releases", ({ request }) => {
+      localSearch(new URL(request.url).searchParams.get("q"));
+      return HttpResponse.json({
         items: [
           {
             id: localReleaseId,
@@ -441,10 +453,17 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
         total: 1,
         limit: 10,
         offset: 0,
-      }),
-    ),
-    http.post("/api/incoming-groups/group-1/manual-search", () =>
-      HttpResponse.json({ operation_id: "operation-1" }, { status: 202 }),
+      });
+    }),
+    http.post(
+      "/api/incoming-groups/group-1/manual-search",
+      async ({ request }) => {
+        musicBrainzSearch(await request.json());
+        return HttpResponse.json(
+          { operation_id: "operation-1" },
+          { status: 202 },
+        );
+      },
     ),
     http.get("/api/operations/:operationId", ({ params }) =>
       HttpResponse.json({
@@ -479,25 +498,100 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  render(
+  function ReviewMount({
+    sourceTags,
+  }: {
+    sourceTags?: Record<string, readonly string[] | null>;
+  }) {
+    const { locale } = useI18n();
+    const search = useManualSearchPicker({
+      groupId: "group-1",
+      groupRevision: "revision-1",
+      onSelectRelease,
+      onSelectLocalRelease,
+    });
+    return (
+      <MatchingReviewSearchView
+        locale={locale}
+        search={search}
+        preparation={{
+          value: `https://musicbrainz.org/release/${musicBrainzReleaseId}`,
+          onValueChange: vi.fn(),
+          onPrepare,
+        }}
+        sourceTags={sourceTags}
+        createLocalReleaseHref="/local/create"
+      />
+    );
+  }
+  const view = (sourceTags?: Record<string, readonly string[] | null>) => (
     <I18nProvider>
       <QueryClientProvider client={queryClient}>
-        <PickerMount
-          groupId="group-1"
-          groupRevision="revision-1"
-          onSelectRelease={onSelectRelease}
-          onSelectLocalRelease={onSelectLocalRelease}
-        />
+        <LocaleToggle />
+        <ReviewMount sourceTags={sourceTags} />
       </QueryClientProvider>
-    </I18nProvider>,
+    </I18nProvider>
   );
 
-  fireEvent.change(
-    screen.getByRole("textbox", { name: "Artist and release title" }),
-    { target: { value: freeformQuery } },
+  const { rerender } = render(
+    view({ TITLE: ["Not an edition title"], ALBUM: null }),
   );
+  const query = screen.getByRole("textbox", {
+    name: "Artist, release title, or both",
+  });
+  expect(query).toHaveAccessibleDescription("Searches Local and MusicBrainz.");
+  expect(
+    screen.queryByRole("button", { name: "Use file tags" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByText("Results per page").closest("details"),
+  ).not.toHaveAttribute("open");
+  expect(
+    screen.getByRole("link", { name: "Create your own release" }),
+  ).toHaveAttribute("href", "/local/create");
+  const exact = screen.getByText("Use a MusicBrainz MBID or link");
+  expect(exact.closest("details")).not.toHaveAttribute("open");
+  fireEvent.click(exact);
+  expect(exact.closest("details")).toHaveAttribute("open");
+  expect(
+    screen.getByRole("textbox", { name: "Release MBID or official URL" }),
+  ).toHaveValue(`https://musicbrainz.org/release/${musicBrainzReleaseId}`);
+  fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
+  expect(onPrepare).toHaveBeenCalledOnce();
+  fireEvent.click(exact);
+
+  fireEvent.change(query, { target: { value: "manual draft" } });
+  rerender(
+    view({
+      album_artist: [" ", " Synthetic Artist "],
+      ARTIST: ["Track artist"],
+      ALBUM: ["Synthetic Compilation"],
+      DATE: ["2024"],
+      TITLE: ["Track title"],
+    }),
+  );
+  expect(query).toHaveValue("manual draft");
+  const replacement = screen.getByRole("button", {
+    name: "Replace query with file tags",
+  });
+  const suggested = "Synthetic Artist Synthetic Compilation";
+  expect(replacement).toHaveAccessibleDescription(suggested);
+  fireEvent.click(replacement);
+  expect(query).toHaveValue(suggested);
+  expect(query).toHaveFocus();
+  expect(localSearch).not.toHaveBeenCalled();
+  expect(musicBrainzSearch).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
   await screen.findByText("Results 1–2 of 2");
+  expect(localSearch).toHaveBeenCalledExactlyOnceWith(suggested);
+  expect(musicBrainzSearch).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      query: suggested,
+      entity: "release",
+      offset: 0,
+      limit: 9,
+    }),
+  );
 
   const localRow = screen.getByText("Local anthology").closest("li");
   const musicBrainzRow = screen
@@ -519,6 +613,17 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   ).not.toBeInTheDocument();
   expect(onSelectRelease).not.toHaveBeenCalled();
   expect(onSelectLocalRelease).not.toHaveBeenCalled();
+
+  rerender(view({ ARTIST: ["Другой артист"], ALBUM: ["Другой альбом"] }));
+  fireEvent.click(screen.getByRole("button", { name: "Switch locale" }));
+  expect(
+    screen.getByRole("textbox", { name: "Артист, название издания или оба" }),
+  ).toHaveValue(suggested);
+  expect(
+    screen.getByRole("button", { name: "Заменить запрос тегами файла" }),
+  ).toHaveAccessibleDescription("Другой артист Другой альбом");
+  expect(localSearch).toHaveBeenCalledOnce();
+  expect(musicBrainzSearch).toHaveBeenCalledOnce();
 
   queryClient.clear();
 });

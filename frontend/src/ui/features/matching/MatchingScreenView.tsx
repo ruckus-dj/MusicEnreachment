@@ -16,6 +16,7 @@ import {
   MatchingAutomaticHistoryView,
 } from "./MatchingAutomaticHistoryView";
 import { MatchingBoard, type MatchingBoardProps } from "./MatchingBoard";
+import type { MatchingBoardSource } from "./MatchingBoardSourceLabel";
 import { MatchingEvidenceInspector } from "./MatchingEvidenceInspector";
 import { MatchingPreview, type MatchingPreviewRow } from "./MatchingPreview";
 import { MatchingReviewSearchView } from "./MatchingReviewSearchView";
@@ -24,6 +25,11 @@ import {
   MatchingSavedReceiptView,
 } from "./MatchingSavedReceiptView";
 import { MatchingSourcePathLabel } from "./MatchingSourcePathLabel";
+import {
+  MatchingSourceDetails,
+  type MatchingSourceInspection,
+  MatchingSourceList,
+} from "./MatchingSourceReview";
 import { MatchingSourceSortSelect } from "./MatchingSourceSortSelect";
 import {
   MatchingWorkspaceLayout,
@@ -151,6 +157,7 @@ type MatchingScreenViewInspector = {
   title: string;
   context?: string;
   evidence: MatchingScreenViewEvidence | null;
+  source?: MatchingSourceInspection;
   emptyText: string;
   actions?: MatchingScreenViewInspectorActions;
 };
@@ -170,14 +177,6 @@ type MatchingScreenViewEmptyBoard = {
   };
 };
 
-type MatchingScreenViewSummaryTable = {
-  label: string;
-  heading: string;
-  columns: readonly [string, string, string, string];
-  values: readonly [string, string, string, string];
-  note: string;
-};
-
 type MatchingScreenViewReview = {
   releaseSelection: {
     heading: string;
@@ -192,7 +191,6 @@ type MatchingScreenViewReview = {
   candidates: {
     heading: string;
     rows: readonly MatchingScreenViewCandidateRow[];
-    emptyText: string;
   };
 };
 
@@ -204,7 +202,6 @@ export type MatchingScreenViewWorkspace = {
   feedback?: { text: string; visible: boolean };
   summary?: { assigned: string; free: string; detail: string };
   status?: { loading?: string; error?: string };
-  draftHint?: string;
   groupSelect?: {
     label: string;
     value: string;
@@ -218,15 +215,11 @@ export type MatchingScreenViewWorkspace = {
   evaluation?: {
     loading?: string;
     error?: { text: string; retry: MatchingScreenViewAction };
-    notRun?: string;
     unavailable?: string;
-    noReleases?: string;
   };
   authority?: {
     heading: string;
-    modeLabel: string;
-    mode: string;
-    explanation: string;
+    mode?: string;
     notice?: string;
     returnToAutomatic?: MatchingScreenViewAction;
     refresh?: MatchingScreenViewAction;
@@ -237,7 +230,14 @@ export type MatchingScreenViewWorkspace = {
   review?: MatchingScreenViewReview;
   board: MatchingScreenViewBoard | null;
   emptyBoard?: MatchingScreenViewEmptyBoard;
-  summaryTable?: MatchingScreenViewSummaryTable;
+  sourceReview?: {
+    heading: string;
+    emptyText: string;
+    sources: readonly MatchingBoardSource[];
+    onSelect: (id: string) => void;
+    loading?: string;
+    retry?: MatchingScreenViewAction;
+  };
   inspector: MatchingScreenViewInspector;
   recording?: MatchingScreenViewRecording | null;
   footer?: MatchingScreenViewFooter | null;
@@ -299,31 +299,42 @@ const recordingInputClass =
 function ScreenHeader({
   heading,
   workspace,
+  compact,
 }: {
   heading: MatchingScreenViewHeading;
   workspace: boolean;
+  compact: boolean;
 }) {
   return (
     <header className={workspace ? "mb-4 min-[1400px]:shrink-0" : undefined}>
-      <AppBreadcrumbs
-        label={heading.backLabel}
-        items={[
-          {
-            id: "back",
-            label: heading.backLabel,
-            href: heading.backHref,
-          },
-          ...(workspace && heading.sourceDirectoryLabel && heading.sourcePath
-            ? [
-                {
-                  id: "source",
-                  label: `${heading.sourceDirectoryLabel}: ${heading.sourcePath}`,
-                },
-              ]
-            : []),
-          { id: "current", label: heading.title },
-        ]}
-      />
+      {compact ? (
+        <a
+          href={heading.backHref}
+          className="inline-block rounded-sm text-sm text-[var(--muted)] underline-offset-2 hover:text-[var(--ink)] hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+        >
+          {heading.backLabel}
+        </a>
+      ) : (
+        <AppBreadcrumbs
+          label={heading.backLabel}
+          items={[
+            {
+              id: "back",
+              label: heading.backLabel,
+              href: heading.backHref,
+            },
+            ...(workspace && heading.sourceDirectoryLabel && heading.sourcePath
+              ? [
+                  {
+                    id: "source",
+                    label: `${heading.sourceDirectoryLabel}: ${heading.sourcePath}`,
+                  },
+                ]
+              : []),
+            { id: "current", label: heading.title },
+          ]}
+        />
+      )}
       <h1
         id={heading.id}
         ref={heading.headingRef}
@@ -343,7 +354,7 @@ function ReviewSelection({ review }: { review: MatchingScreenViewReview }) {
   const { releaseSelection, candidates } = review;
   return (
     <div className="mt-3 space-y-3">
-      <h3 className="font-medium">{releaseSelection.heading}</h3>
+      <h3 className="sr-only">{releaseSelection.heading}</h3>
       <label className="block text-sm font-medium">
         {releaseSelection.label}
         <select
@@ -363,11 +374,11 @@ function ReviewSelection({ review }: { review: MatchingScreenViewReview }) {
       {releaseSelection.savedText ? (
         <p className="text-sm">{releaseSelection.savedText}</p>
       ) : null}
-      <details className="rounded border border-[var(--line)] p-2">
-        <summary className="cursor-pointer font-medium">
-          {candidates.heading}
-        </summary>
-        {candidates.rows.length ? (
+      {candidates.rows.length ? (
+        <details className="text-sm">
+          <summary className="cursor-pointer font-medium">
+            {candidates.heading}
+          </summary>
           <ul className="mt-2 max-h-[22rem] space-y-2 overflow-y-auto text-sm">
             {candidates.rows.map((row) => (
               <li
@@ -380,10 +391,8 @@ function ReviewSelection({ review }: { review: MatchingScreenViewReview }) {
               </li>
             ))}
           </ul>
-        ) : (
-          <p className="text-sm">{candidates.emptyText}</p>
-        )}
-      </details>
+        </details>
+      ) : null}
     </div>
   );
 }
@@ -391,25 +400,48 @@ function ReviewSelection({ review }: { review: MatchingScreenViewReview }) {
 function Inspector({
   locale,
   inspector,
+  standalone = false,
 }: {
   locale: MatchingWorkspaceLocale;
   inspector: MatchingScreenViewInspector;
+  standalone?: boolean;
 }) {
   const { actions } = inspector;
+  const fileTitle = locale === "ru" ? "Сведения о файле" : "File details";
   return (
     <section
       data-matching-inspector
-      aria-label={inspector.ariaLabel}
-      className={matchingInspectorPanel}
+      aria-label={standalone ? fileTitle : inspector.ariaLabel}
+      className={standalone ? surfacePanel : matchingInspectorPanel}
     >
-      <div className={matchingInspectorContent}>
-        <h2 className={sectionHeadingClass}>{inspector.title}</h2>
+      <div className={standalone ? "min-w-0" : matchingInspectorContent}>
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+          <h2 className={sectionHeadingClass}>
+            {standalone ? fileTitle : inspector.title}
+          </h2>
+          {inspector.source?.analysisHref ? (
+            <a
+              className="inline-flex min-h-8 items-center rounded text-sm text-[var(--accent)] underline underline-offset-3 focus-visible:outline-2 focus-visible:outline-[var(--focus)]"
+              href={inspector.source.analysisHref}
+            >
+              {locale === "ru" ? "Полный анализ" : "Full analysis"}
+            </a>
+          ) : null}
+        </div>
         {inspector.context ? (
           <p className="mt-1 text-sm wrap-anywhere">{inspector.context}</p>
         ) : inspector.evidence?.fileName ? (
           <p className="mt-1 text-sm wrap-anywhere">
             {inspector.evidence.fileName}
           </p>
+        ) : null}
+        {inspector.source && !inspector.evidence ? (
+          <MatchingSourceDetails
+            key={inspector.source.id}
+            source={inspector.source}
+            locale={locale}
+            showOriginals
+          />
         ) : null}
         {inspector.evidence ? (
           <MatchingEvidenceInspector
@@ -419,16 +451,34 @@ function Inspector({
             candidate={inspector.evidence.candidate}
             locale={locale}
           />
-        ) : (
+        ) : !inspector.source && !standalone ? (
           <p className="mt-2 text-sm text-[var(--muted)]">
             {inspector.emptyText}
           </p>
-        )}
+        ) : null}
+        {inspector.source && inspector.evidence ? (
+          <details className="mt-2 text-sm">
+            <summary className="cursor-pointer rounded font-medium focus-visible:outline-2 focus-visible:outline-[var(--focus)]">
+              {fileTitle}
+            </summary>
+            <div className="mt-2">
+              <MatchingSourceDetails
+                source={inspector.source}
+                locale={locale}
+                showOriginals={false}
+              />
+            </div>
+          </details>
+        ) : null}
       </div>
       {actions ? (
         <aside
           data-matching-actions
-          className={matchingInspectorActions}
+          className={
+            standalone
+              ? "mt-3 flex flex-wrap items-start gap-2"
+              : matchingInspectorActions
+          }
           aria-label={actions.ariaLabel}
         >
           {actions.error ? (
@@ -578,50 +628,13 @@ function EmptyBoard({
   );
 }
 
-function SummaryTable({
-  summaryTable,
-}: {
-  summaryTable: MatchingScreenViewSummaryTable;
-}) {
-  return (
-    <section
-      className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
-      aria-label={summaryTable.label}
-    >
-      <h2 className="font-semibold">{summaryTable.heading}</h2>
-      <div className="mt-2 overflow-x-auto">
-        <table className="w-full border-collapse text-left text-sm">
-          <thead>
-            <tr>
-              {summaryTable.columns.map((column) => (
-                <th key={column} className="border-b p-2">
-                  {column}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              {summaryTable.values.map((value, index) => (
-                <td key={summaryTable.columns[index]} className="border-b p-2">
-                  {value}
-                </td>
-              ))}
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p className="mt-2 text-sm">{summaryTable.note}</p>
-    </section>
-  );
-}
-
 export function MatchingScreenView({
   model,
 }: {
   model: MatchingScreenViewModel;
 }) {
   const workspace = model.kind === "workspace";
+  const compact = workspace && Boolean(model.sourceReview);
   const spacedSections =
     workspace && Boolean(model.status || model.groupSelect || model.review);
   return (
@@ -629,7 +642,7 @@ export function MatchingScreenView({
       data-matching-screen={workspace ? "" : undefined}
       hidden={model.hidden}
       aria-labelledby={model.heading.id}
-      className={`${workspace ? workspaceSectionClass : pageSectionClass}${spacedSections ? " space-y-4" : ""}`}
+      className={`${workspace ? workspaceSectionClass : pageSectionClass}${compact ? " space-y-3" : spacedSections ? " space-y-4" : ""}`}
       onKeyDown={
         workspace
           ? (event) => {
@@ -638,7 +651,11 @@ export function MatchingScreenView({
           : undefined
       }
     >
-      <ScreenHeader heading={model.heading} workspace={workspace} />
+      <ScreenHeader
+        heading={model.heading}
+        workspace={workspace}
+        compact={compact}
+      />
       <MatchingScreenContent model={model} />
     </section>
   );
@@ -723,14 +740,11 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
         <p role="status">{model.status.loading}</p>
       ) : null}
       {model.status?.error ? <p role="alert">{model.status.error}</p> : null}
-      {model.draftHint ? (
-        <p className="m-0 text-sm text-[var(--muted)]">{model.draftHint}</p>
-      ) : null}
       {model.groupSelect ? (
-        <label className="block max-w-2xl text-sm font-medium">
+        <label className="flex max-w-2xl flex-wrap items-center gap-x-3 gap-y-1 text-sm font-medium">
           {model.groupSelect.label}
           <select
-            className="mt-1 block w-full rounded border border-[var(--control)] bg-[var(--surface)] p-2"
+            className="min-w-0 flex-1 basis-48 rounded border border-[var(--control)] bg-[var(--surface)] p-1.5"
             value={model.groupSelect.value}
             onChange={(event) =>
               model.groupSelect?.onChange(event.target.value)
@@ -743,19 +757,6 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
             ))}
           </select>
         </label>
-      ) : null}
-      {model.tagComparison ? (
-        <IncomingTagComparisonView
-          key={model.groupSelect?.value}
-          locale={model.locale}
-          source={model.tagComparison}
-        />
-      ) : null}
-      {model.encoding ? (
-        <IncomingTagEncodingReviewOutlet
-          source={model.encoding}
-          locale={model.locale}
-        />
       ) : null}
       {model.evaluation?.loading ? (
         <p role="status">{model.evaluation.loading}</p>
@@ -771,23 +772,17 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
           </AppButton>
         </div>
       ) : null}
-      {model.evaluation?.notRun ? (
-        <p className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[var(--warning-soft)] p-3 text-sm text-[var(--warning)]">
-          {model.evaluation.notRun}
-        </p>
-      ) : null}
       {model.authority ? (
         <section
-          className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
+          className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm"
           aria-labelledby="authority-title"
         >
-          <h2 id="authority-title" className="font-semibold">
-            {model.authority.heading}
+          <h2
+            id="authority-title"
+            className={model.authority.mode ? "font-semibold" : "sr-only"}
+          >
+            {model.authority.mode ?? model.authority.heading}
           </h2>
-          <p className="mt-1 text-sm">
-            {model.authority.modeLabel} <strong>{model.authority.mode}</strong>
-          </p>
-          <p className="mt-1 text-sm">{model.authority.explanation}</p>
           {model.authority.notice ? (
             <p
               role="status"
@@ -797,14 +792,12 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
             </p>
           ) : null}
           {model.authority.returnToAutomatic ? (
-            <div className="mt-3">
-              <AppButton
-                isDisabled={model.authority.returnToAutomatic.disabled}
-                onPress={model.authority.returnToAutomatic.onPress}
-              >
-                {model.authority.returnToAutomatic.label}
-              </AppButton>
-            </div>
+            <AppButton
+              isDisabled={model.authority.returnToAutomatic.disabled}
+              onPress={model.authority.returnToAutomatic.onPress}
+            >
+              {model.authority.returnToAutomatic.label}
+            </AppButton>
           ) : null}
           {model.authority.refresh ? (
             <AppButton
@@ -821,14 +814,9 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
           {model.evaluation.unavailable}
         </p>
       ) : null}
-      {model.evaluation?.noReleases ? (
-        <p className="rounded-lg border border-[var(--line)] p-3 text-sm">
-          {model.evaluation.noReleases}
-        </p>
-      ) : null}
       {model.automaticHistory !== undefined ? (
         <MatchingAutomaticHistoryView
-          key={model.groupSelect?.value}
+          key={`automatic-history:${model.groupSelect?.value ?? ""}`}
           history={model.automaticHistory}
           locale={model.locale}
         />
@@ -837,32 +825,66 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
         locale={model.locale}
         createLocalReleaseHref={model.createLocalReleaseHref}
         search={model.search}
+        sourceTags={inspector.source?.tags}
         preparation={model.preparation}
       >
         {model.review ? <ReviewSelection review={model.review} /> : null}
       </MatchingReviewSearchView>
-      <MatchingWorkspaceLayout>
-        {board ? (
-          <MatchingBoard
-            {...board}
-            hidden={model.hidden}
-            sourceSort={sourceSort}
-            onSourceSortChange={setSourceSort}
-          />
-        ) : model.emptyBoard ? (
-          <EmptyBoard
-            board={model.emptyBoard}
-            locale={model.locale}
-            sourceSort={sourceSort}
-            onSourceSortChange={setSourceSort}
-            hidden={model.hidden}
-          />
-        ) : null}
-        <Inspector locale={model.locale} inspector={inspector} />
-      </MatchingWorkspaceLayout>
-      {model.summaryTable ? (
-        <SummaryTable summaryTable={model.summaryTable} />
-      ) : null}
+      {!board && model.sourceReview ? (
+        <>
+          {model.sourceReview.loading ? (
+            <p role="status">{model.sourceReview.loading}</p>
+          ) : null}
+          {model.sourceReview.retry ? (
+            <AppButton
+              isDisabled={model.sourceReview.retry.disabled}
+              onPress={model.sourceReview.retry.onPress}
+            >
+              {model.sourceReview.retry.label}
+            </AppButton>
+          ) : null}
+          <div
+            data-matching-workspace
+            className="grid items-start gap-3 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]"
+          >
+            <MatchingSourceList
+              {...model.sourceReview}
+              selectedId={inspector.source?.id}
+              locale={model.locale}
+              sort={sourceSort}
+              onSortChange={setSourceSort}
+              hidden={model.hidden}
+            />
+            {inspector.source || inspector.actions ? (
+              <Inspector
+                locale={model.locale}
+                inspector={inspector}
+                standalone
+              />
+            ) : null}
+          </div>
+        </>
+      ) : (
+        <MatchingWorkspaceLayout>
+          {board ? (
+            <MatchingBoard
+              {...board}
+              hidden={model.hidden}
+              sourceSort={sourceSort}
+              onSourceSortChange={setSourceSort}
+            />
+          ) : model.emptyBoard ? (
+            <EmptyBoard
+              board={model.emptyBoard}
+              locale={model.locale}
+              sourceSort={sourceSort}
+              onSourceSortChange={setSourceSort}
+              hidden={model.hidden}
+            />
+          ) : null}
+          <Inspector locale={model.locale} inspector={inspector} />
+        </MatchingWorkspaceLayout>
+      )}
       {recording && (
         <section
           className={`matching-recording ${surfacePanel} mt-3 min-[1400px]:max-h-[25dvh] min-[1400px]:shrink-0 min-[1400px]:overflow-y-auto`}
@@ -947,6 +969,19 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
           ) : null}
         </MatchingPreview>
       )}
+      {model.tagComparison ? (
+        <IncomingTagComparisonView
+          key={`tag-comparison:${model.groupSelect?.value ?? ""}`}
+          locale={model.locale}
+          source={model.tagComparison}
+        />
+      ) : null}
+      {model.encoding ? (
+        <IncomingTagEncodingReviewOutlet
+          source={model.encoding}
+          locale={model.locale}
+        />
+      ) : null}
     </>
   );
 }

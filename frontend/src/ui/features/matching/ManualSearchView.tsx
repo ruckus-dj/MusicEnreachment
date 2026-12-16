@@ -1,4 +1,6 @@
+import { useId, useRef } from "react";
 import { Button as AriaButton, type ButtonProps } from "react-aria-components";
+import { AppButton } from "../../components/AppButton";
 import {
 	type ManualSearchMessageKey,
 	type ManualSearchSelection,
@@ -114,6 +116,8 @@ function pageLimitValue(limit: string) {
 export function ManualSearchView({
 	locale,
 	variant = "editions",
+	compact = false,
+	suggestedQuery,
 	query,
 	limit,
 	offset,
@@ -129,6 +133,8 @@ export function ManualSearchView({
 	onPrevious,
 	onNext,
 }: ManualSearchViewProps) {
+	const id = useId();
+	const queryRef = useRef<HTMLInputElement>(null);
 	const message = (
 		key: ManualSearchMessageKey,
 		values?: Record<string, string | number>,
@@ -138,54 +144,131 @@ export function ManualSearchView({
 	const showProviders = variant === "editions";
 	const selection = normalizedSelection(selectedItem);
 	const safeOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+	const Heading = compact ? "h3" : "h2";
+	const queryLabel = message(compact ? "searchQueryCompact" : "searchQuery");
+	const limitField = (
+		<>
+			<label className="sr-only" htmlFor={`${id}-limit`}>
+				{message("resultLimit")}
+			</label>
+			<input
+				id={`${id}-limit`}
+				type="number"
+				min="1"
+				max="100"
+				step="1"
+				aria-invalid={!pageLimit || undefined}
+				aria-describedby={
+					compact && !pageLimit ? `${id}-limit-hint` : undefined
+				}
+				className="h-9 w-24 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] hover:border-[var(--control)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 max-[600px]:h-10"
+				value={limit}
+				disabled={pending || disabled}
+				onChange={(event) => onLimitChange(event.target.value)}
+			/>
+		</>
+	);
 
 	return (
 		<section
 			className="grid min-w-0 content-start gap-2"
-			aria-labelledby="manual-search-title"
+			aria-labelledby={`${id}-title`}
 		>
-			<h2 id="manual-search-title" className="m-0 text-sm font-semibold">
+			<Heading
+				id={`${id}-title`}
+				className={compact ? "sr-only" : "m-0 text-sm font-semibold"}
+			>
 				{message(showProviders ? "searchTitleEditions" : "searchTitle")}
-			</h2>
-			<p className="m-0 text-sm text-[var(--muted)]">
-				{message(
-					showProviders ? "searchDescriptionEditions" : "searchDescription",
-				)}
-			</p>
+			</Heading>
+			{compact ? null : (
+				<p className="m-0 text-sm text-[var(--muted)]">
+					{message(
+						showProviders ? "searchDescriptionEditions" : "searchDescription",
+					)}
+				</p>
+			)}
 			<form
-				className="mt-3 flex flex-wrap gap-2"
+				className={compact ? "grid min-w-0 gap-2" : "mt-3 grid gap-2"}
 				onSubmit={(event) => {
 					event.preventDefault();
 					if (canSearch) onSearch();
 				}}
 			>
-				<label className="sr-only" htmlFor="manual-search-query">
-					{message("searchQuery")}
+				<label className="sr-only" htmlFor={`${id}-query`}>
+					{queryLabel}
 				</label>
-				<input
-					id="manual-search-query"
-					className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--control)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] placeholder:text-[var(--muted)] hover:border-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 max-[600px]:h-10"
-					value={query}
-					disabled={pending || disabled}
-					onChange={(event) => onQueryChange(event.target.value)}
-				/>
-				<label className="sr-only" htmlFor="manual-search-limit">
-					{message("resultLimit")}
-				</label>
-				<input
-					id="manual-search-limit"
-					type="number"
-					min="1"
-					max="100"
-					aria-label={message("resultLimit")}
-					className="h-9 w-24 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] hover:border-[var(--control)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 max-[600px]:h-10"
-					value={limit}
-					disabled={pending || disabled}
-					onChange={(event) => onLimitChange(event.target.value)}
-				/>
-				<Button type="submit" isDisabled={!canSearch}>
-					{message("search")}
-				</Button>
+				<div className="flex min-w-0 flex-wrap items-stretch gap-2">
+					<input
+						ref={queryRef}
+						id={`${id}-query`}
+						placeholder={compact ? queryLabel : undefined}
+						aria-describedby={compact ? `${id}-scope` : undefined}
+						className="min-h-9 min-w-0 flex-1 rounded-lg border border-[var(--control)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] placeholder:text-[var(--muted)] hover:border-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 max-[600px]:text-base pointer-coarse:min-h-11"
+						value={query}
+						disabled={pending || disabled}
+						onChange={(event) => onQueryChange(event.target.value)}
+					/>
+					{compact ? (
+						<AppButton
+							variant="primary"
+							type="submit"
+							isDisabled={!canSearch}
+							className="pointer-coarse:min-h-11"
+						>
+							{message("search")}
+						</AppButton>
+					) : (
+						<>
+							{limitField}
+							<Button type="submit" isDisabled={!canSearch}>
+								{message("search")}
+							</Button>
+						</>
+					)}
+				</div>
+				{compact ? (
+					<div className="flex flex-wrap items-baseline justify-between gap-x-4">
+						<p id={`${id}-scope`} className="m-0 text-sm text-[var(--muted)]">
+							{message(showProviders ? "searchScopeEditions" : "searchScope")}
+						</p>
+						<details className="min-w-0 text-sm text-[var(--muted)]">
+							<summary className="w-fit cursor-pointer rounded-sm py-1 hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:py-3">
+								{message("resultsPerPage")}
+								{!pageLimit ? (
+									<span
+										id={`${id}-limit-hint`}
+										className="ml-1 text-[var(--error)]"
+									>
+										{message("invalidPageSize")}
+									</span>
+								) : null}
+							</summary>
+							{limitField}
+						</details>
+					</div>
+				) : null}
+				{suggestedQuery && suggestedQuery !== query.trim() ? (
+					<div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+						<Button
+							type="button"
+							aria-describedby={`${id}-suggestion`}
+							isDisabled={disabled || pending}
+							onPress={() => {
+								onQueryChange(suggestedQuery);
+								queryRef.current?.focus();
+							}}
+						>
+							{message(query.trim() ? "replaceWithFileTags" : "useFileTags")}
+						</Button>
+						<p
+							id={`${id}-suggestion`}
+							dir="auto"
+							className="m-0 min-w-0 text-sm text-[var(--muted)] wrap-anywhere"
+						>
+							{suggestedQuery}
+						</p>
+					</div>
+				) : null}
 			</form>
 			{pending ? (
 				<p role="status" className="mt-2">
@@ -227,7 +310,7 @@ export function ManualSearchView({
 										className="flex flex-wrap items-start justify-between gap-3 px-3 py-2.5"
 									>
 										<div className="min-w-0 flex-1">
-											<p className="font-medium">
+											<p className="font-medium wrap-anywhere">
 												<span>{item.title}</span>
 												{item.disambiguation ? (
 													<span className="ml-1 text-sm font-normal text-[var(--muted)]">
@@ -284,7 +367,7 @@ export function ManualSearchView({
 					)}
 					{pageLimit > 0 && results.count > 0 && safeOffset < results.count ? (
 						<div className="mt-3 flex flex-wrap items-center gap-2">
-							<span>
+							<span role="status">
 								{message("resultRange", {
 									start: safeOffset + 1,
 									end: Math.min(safeOffset + pageLimit, results.count),

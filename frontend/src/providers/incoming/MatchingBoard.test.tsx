@@ -14,6 +14,7 @@ import type {
   MatchingWorkspaceAutomaticAssignments,
   MatchingWorkspaceSavedScores,
 } from "../../ui/features/matching/types";
+import { apiMatchingSources } from "./apiMatchingSources";
 import { matchingBoardScoresFromCandidates } from "./MatchingBoard";
 
 function MatchingBoard(props: Omit<MatchingBoardProps, "locale">) {
@@ -174,13 +175,47 @@ it("prefers paired inspection over the separate source and position handlers", (
 it("assigns from the free source rail without dragging", () => {
   const onAssign = vi.fn();
   const onUnassign = vi.fn();
+  const { sources: taggedSources } = apiMatchingSources(
+    ["member-2"],
+    [
+      {
+        variant_id: "member-2",
+        capture_analysis_id: "analysis-2",
+        capture_identity: "capture-2",
+        tags: {
+          TITLE: ["Raw text"],
+          artist: [" ", "Readable Artist"],
+          ALBUM: ["Source Album"],
+          YEAR: ["2006"],
+          DISCNUMBER: ["2"],
+          TRACKNUMBER: ["3"],
+        },
+        display_tags: { TITLE: [" Readable Title "], ALBUM: [" "] },
+        locations: [
+          {
+            location_id: "location-2",
+            relative_path: "album/02.flac",
+            configured_path: "/inbox",
+            inventory_path: "/inbox",
+            root_id: "root-1",
+            size_bytes: 100,
+            mtime: "2026-01-01",
+            technical_identity: "tech-2",
+            work_id: "work-2",
+          },
+        ],
+      },
+    ],
+    new Map(),
+    "File",
+  );
   render(
     <I18nProvider>
       <MatchingBoard
         groupId="group-1"
         release={release}
         members={["member-1", "member-2", "member-3"]}
-        sources={sources}
+        sources={[sources[0], ...taggedSources, sources[2]]}
         assignments={{ "member-1": "track-2" }}
         onAssign={onAssign}
         onUnassign={onUnassign}
@@ -188,14 +223,29 @@ it("assigns from the free source rail without dragging", () => {
     </I18nProvider>,
   );
 
-  const select = screen.getByRole("button", { name: "Select member-2.flac" });
+  const select = screen.getByRole("button", { name: "Select album/02.flac" });
+  expect(select).toHaveAccessibleDescription(
+    /2\.3.*Readable Title.*Readable Artist.*Source Album · 2006.*02\.flac/,
+  );
+  expect(select).not.toHaveTextContent("Raw text");
+  expect(within(select).getByText("Readable Title")).toBeVisible();
+  const fallback = screen.getByRole("button", { name: "Select member-3.flac" });
+  expect(fallback).toHaveTextContent(/^member-3\.flac$/);
+  const row = select.closest("li");
+  if (!row) throw new Error("Missing source row");
+  const filePath = within(row).getByText("album/02.flac");
+  expect(filePath).not.toBeVisible();
+  fireEvent.click(within(row).getByText("File path"));
+  expect(filePath).toBeVisible();
+  expect(select).toHaveAttribute("aria-pressed", "false");
+
   fireEvent.click(select);
   expect(select).toHaveAttribute("aria-pressed", "true");
 
   const second = positionRow("Second");
   fireEvent.click(
     within(second).getByRole("button", {
-      name: "Add member-2.flac to Disc 2 · track 2 · Second",
+      name: "Add album/02.flac to Disc 2 · track 2 · Second",
     }),
   );
   expect(onAssign).toHaveBeenCalledWith("member-2", "track-2");

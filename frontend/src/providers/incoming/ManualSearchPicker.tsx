@@ -425,7 +425,11 @@ export function useManualSearchPicker({
   }
 
   const errors: ManualSearchViewError[] = [];
-  if (state.error || state.errorKey || operation?.state === "failed") {
+  if (
+    state.error ||
+    state.errorKey ||
+    (bodyIsCurrent && operation?.state === "failed")
+  ) {
     errors.push({
       id: "search",
       message:
@@ -436,14 +440,18 @@ export function useManualSearchPicker({
         }),
     });
   }
-  if (currentOperationId && operationErrors[currentOperationId]) {
+  if (
+    bodyIsCurrent &&
+    currentOperationId &&
+    operationErrors[currentOperationId]
+  ) {
     errors.push({
       id: "operation",
       message: operationErrors[currentOperationId].message,
       onRetry: () => void refreshers.current[currentOperationId]?.(),
     });
   }
-  if (resultQuery?.isError) {
+  if (bodyIsCurrent && resultQuery?.isError) {
     errors.push({
       id: "results",
       message:

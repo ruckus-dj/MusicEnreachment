@@ -16,9 +16,11 @@ import {
   confirmIncomingGroupManualMatching,
   getGetIncomingGroupMatchingQueryKey,
   getGetIncomingGroupsQueryKey,
+  getGetSourceLocationQueryKey,
   getIncomingGroupMatching,
   getIncomingGroupMatchingSelectedEditionRecordings,
   getIncomingGroups,
+  getSourceLocation,
   prepareIncomingGroupMatchingSelectedEditionRecordings,
   previewIncomingGroupManualMatching,
   returnIncomingGroupMatchingToAutomatic,
@@ -58,10 +60,15 @@ import type {
 } from "../../ui/features/matching/MatchingScreenView";
 import { matchingLinksCopy } from "../../ui/features/matching/matchingLinksCopy";
 import {
+  compareSourceFiles,
+  sourceOrderKey,
+} from "../../ui/features/matching/sourceFileOrder";
+import {
   emptyTrackTagOverride,
   type TrackTagOverrideDraft,
 } from "../../ui/features/matching/TrackTagOverrides";
 import type { MatchingWorkspacePosition } from "../../ui/features/matching/types";
+import { sourceLocationHref } from "../../ui/features/sources/sourcesRoute";
 import { apiMatchingSources } from "./apiMatchingSources";
 import { bindIncomingHook } from "./bindIncomingHook";
 import {
@@ -130,6 +137,11 @@ const selectedEditionRecordingDataRequiredType =
 // bounded number of times, then keep the exact prepare action available.
 const recordingRecoveryPollIntervalMs = 500;
 const recordingRecoveryPollAttempts = 60;
+
+function trimCapturedTag(text: string) {
+  // Match the source grouping rules for Unicode whitespace.
+  return text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
 
 function waitForRecordingRecovery(ms: number) {
   return new Promise<void>((resolve) => {
@@ -461,6 +473,7 @@ function useLiveMatchingReview(
     readEvaluation,
     creationHref,
     inspection: { memberId: inspectedMemberId, trackId: inspectedTrackId },
+    onInspectSource,
     onSelectGroup,
     onSelectEdition,
   }: IncomingReviewRequest,
@@ -752,6 +765,45 @@ function useLiveMatchingReview(
   const workspaceAssignments = localMode
     ? local.assignments
     : assignmentsByMember;
+  const selectedSource =
+    workspaceSources.find((source) => source.id === inspectedMemberId) ??
+    (() => {
+      const collator = new Intl.Collator(locale, {
+        numeric: true,
+        sensitivity: "base",
+      });
+      return workspaceSources.reduce<
+        (typeof workspaceSources)[number] | undefined
+      >(
+        (first, file) =>
+          !first ||
+          compareSourceFiles(
+            sourceOrderKey(file),
+            sourceOrderKey(first),
+            "track",
+            collator,
+          ) < 0
+            ? file
+            : first,
+        undefined,
+      );
+    })();
+  const inspectedFile = groupFiles.find(
+    (file) => file.variant_id === selectedSource?.id,
+  );
+  const selectedLocation = inspectedFile?.locations?.find(
+    (location) => location.root_id && location.location_id,
+  );
+  const rootId = selectedLocation?.root_id ?? "";
+  const locationId = selectedLocation?.location_id ?? "";
+  const sourceAnalysis = useQuery({
+    queryKey: getGetSourceLocationQueryKey(rootId, locationId),
+    queryFn: async ({ signal }) => {
+      const response = await getSourceLocation(rootId, locationId, { signal });
+      return response.status === 200 ? (response.data.result ?? null) : null;
+    },
+    enabled: matchingActive && Boolean(rootId && locationId),
+  }).data;
   function assignWorkspaceFile(memberId: string, trackId: string) {
     if (!localMode) return false;
     if (
@@ -1190,25 +1242,33 @@ function useLiveMatchingReview(
     setNotice({ key: "refreshNotice" });
   }
 
-  const inspectedFileMemberId = workspaceMembers.includes(inspectedMemberId)
-    ? inspectedMemberId
-    : "";
+  const inspectedFileMemberId = selectedSource?.id ?? "";
   const inspectedPosition: MatchingWorkspacePosition | undefined =
     workspaceRelease?.positions?.find(
       (position) => position.track_id === inspectedTrackId,
     );
-  const inspectedFile = groupFiles.find(
-    (file) => file.variant_id === inspectedFileMemberId,
-  );
   const inspectedSavedFacts = localMode
     ? undefined
     : proposalFiles.get(inspectedFileMemberId);
-  const inspectedFileTitle =
-    inspectedFile?.display_tags?.TITLE?.[0] ||
-    inspectedSavedFacts?.raw_tags?.TITLE?.[0] ||
-    inspectedFile?.tags?.TITLE?.[0] ||
-    inspectedFile?.locations?.[0]?.relative_path.split(/[\\/]/).at(-1) ||
-    copy.file;
+  const sourceRawTags = inspectedFile?.tags ?? inspectedSavedFacts?.raw_tags;
+  const sourceDisplayTags = inspectedFile?.display_tags;
+  const selectedTags =
+    sourceRawTags || sourceDisplayTags
+      ? Object.fromEntries(
+          [
+            ...Object.entries(sourceRawTags ?? {}),
+            ...Object.entries(sourceDisplayTags ?? {}),
+          ].map(([key, values]) => [
+            trimCapturedTag(key).toUpperCase(),
+            values?.map(trimCapturedTag) ?? null,
+          ]),
+        )
+      : undefined;
+  const pairedPosition =
+    inspectedPosition &&
+    workspaceAssignments[inspectedFileMemberId] === inspectedPosition.track_id
+      ? inspectedPosition
+      : undefined;
   const inspectedCandidate = !localMode
     ? review?.candidates?.find(
         (item) =>
@@ -1263,29 +1323,21 @@ function useLiveMatchingReview(
       }
     : null;
 
-  const emptyBoardModel = {
-    positions: {
-      heading: copy.positionHeading,
-      loading:
-        local.status === "loading"
-          ? localMatchingCopy.loadingTracks
-          : undefined,
-      error:
-        local.status === "error"
-          ? { label: copy.retryReading, onPress: () => void local.read() }
-          : undefined,
-      instruction: copy.choosePrepareRelease,
-    },
-    sources: {
-      heading: copy.sourceFilesHeading,
-      instruction: copy.sourceInstructions,
-      members: workspaceSources,
-      emptyText: copy.noFilesInGroup,
-    },
+  const sourceReviewModel = {
+    heading: copy.sourceFilesHeading,
+    loading:
+      local.status === "loading" ? localMatchingCopy.loadingTracks : undefined,
+    retry:
+      local.status === "error"
+        ? { label: copy.retryReading, onPress: () => void local.read() }
+        : undefined,
+    sources: workspaceSources,
+    emptyText: copy.noFilesInGroup,
+    onSelect: onInspectSource,
   };
 
   const reviewSelectionModel =
-    review?.evaluated && review.proposal_available
+    review?.evaluated && review.proposal_available && releases.length > 0
       ? {
           releaseSelection: {
             heading: copy.savedEvaluation,
@@ -1314,7 +1366,6 @@ function useLiveMatchingReview(
               copy,
               fileLabel,
             ),
-            emptyText: copy.noCandidateEdges,
           },
         }
       : undefined;
@@ -1336,68 +1387,56 @@ function useLiveMatchingReview(
           },
         }
       : undefined,
-    notRun: review && !review.evaluated ? copy.evaluationNotRun : undefined,
     unavailable:
       review?.evaluated && !review.proposal_available
         ? copy.proposalUnavailable
         : undefined,
-    noReleases:
-      review?.evaluated &&
-      review.proposal_available &&
-      review.releases?.length === 0
-        ? copy.noReleaseLayouts
-        : undefined,
   };
 
-  const authorityModel = review
-    ? {
-        heading: copy.authorityHeading,
-        modeLabel: copy.modeLabel,
-        mode:
-          review.authority_mode === "manual"
-            ? copy.manualMatching
-            : copy.automaticMatching,
-        explanation: copy.savedEvaluationExplanation,
-        notice: authorityNotice
-          ? incomingFeedbackText(locale, authorityNotice)
-          : undefined,
-        returnToAutomatic:
-          review.authority_mode === "manual"
-            ? {
-                label:
-                  currentAuthorityIntent?.action === "automatic"
-                    ? copy.retryReturnAutomatic
-                    : copy.returnAutomatic,
-                disabled: workspaceBusy,
-                onPress: () => void performAuthorityAction(),
-              }
+  const authorityModel =
+    review &&
+    (review.authority_mode === "manual" ||
+      authorityNotice ||
+      error?.refresh === "authority")
+      ? {
+          heading: copy.authorityHeading,
+          mode:
+            review.authority_mode === "manual"
+              ? copy.manualMatching
+              : undefined,
+          notice: authorityNotice
+            ? incomingFeedbackText(locale, authorityNotice)
             : undefined,
-        refresh:
-          error?.refresh === "authority"
-            ? {
-                label: copy.refreshAuthority,
-                disabled: sameGroupInFlight,
-                onPress: () => {
-                  setAuthorityIntent(undefined);
-                  void Promise.all([
-                    groupsQuery.refetch(),
-                    reviewQuery.refetch(),
-                  ]);
-                },
-              }
-            : undefined,
-      }
-    : undefined;
-
-  const inspectorContext = [
-    inspectedFileMemberId ? inspectedFileTitle : "",
-    inspectedPosition ? positionLabel(inspectedPosition, copy) : "",
-  ]
-    .filter(Boolean)
-    .join(" → ");
+          returnToAutomatic:
+            review.authority_mode === "manual"
+              ? {
+                  label:
+                    currentAuthorityIntent?.action === "automatic"
+                      ? copy.retryReturnAutomatic
+                      : copy.returnAutomatic,
+                  disabled: workspaceBusy,
+                  onPress: () => void performAuthorityAction(),
+                }
+              : undefined,
+          refresh:
+            error?.refresh === "authority"
+              ? {
+                  label: copy.refreshAuthority,
+                  disabled: sameGroupInFlight,
+                  onPress: () => {
+                    setAuthorityIntent(undefined);
+                    void Promise.all([
+                      groupsQuery.refetch(),
+                      reviewQuery.refetch(),
+                    ]);
+                  },
+                }
+              : undefined,
+        }
+      : undefined;
 
   const inspectorButtons: MatchingScreenViewAction[] = [];
-  if (localMode) {
+  if (localMode && workspaceRelease) {
     inspectorButtons.push({
       label: local.busy === "preview" ? copy.processing : linkCopy.preview,
       disabled: workspaceBusy || !local.canPreview,
@@ -1410,16 +1449,17 @@ function useLiveMatchingReview(
         onPress: () => void local.confirm(),
       });
     }
-  } else {
-    inspectorButtons.push({
-      label: busy && !currentRetryIntent ? copy.processing : linkCopy.preview,
-      disabled:
-        workspaceBusy ||
-        recordingRecoveryPending ||
-        !release ||
-        !review?.evaluation_revision,
-      onPress: () => void createPreview(),
-    });
+  } else if (!localMode) {
+    if (release) {
+      inspectorButtons.push({
+        label: busy && !currentRetryIntent ? copy.processing : linkCopy.preview,
+        disabled:
+          workspaceBusy ||
+          recordingRecoveryPending ||
+          !review?.evaluation_revision,
+        onPress: () => void createPreview(),
+      });
+    }
     if (
       recordingRecoveryPending ||
       error?.key === "selectedEditionRecordingDataRequired" ||
@@ -1443,84 +1483,79 @@ function useLiveMatchingReview(
     }
   }
 
+  const inspectorActions = {
+    ariaLabel: copy.assignmentActions,
+    error: localMode
+      ? local.error
+      : error
+        ? incomingFeedbackText(locale, error)
+        : undefined,
+    notice: localMode
+      ? local.notice
+        ? localMatchingCopy.notice(local.notice)
+        : undefined
+      : notice
+        ? incomingFeedbackText(locale, notice)
+        : undefined,
+    stale: localMode && local.stale ? localMatchingCopy.staleNotice : undefined,
+    buttons: inspectorButtons,
+  };
+  const sourceRoot =
+    selectedLocation?.configured_path || selectedLocation?.inventory_path;
+  const sourcePath = selectedLocation?.relative_path ?? selectedSource?.path;
+  const inspectedTags = inspectedSavedFacts?.raw_tags ?? inspectedFile?.tags;
   const inspectorModel = {
     ariaLabel: copy.inspectorLabel,
     title: copy.inspectorLabel,
-    context: inspectorContext || undefined,
-    evidence:
-      inspectedFileMemberId && inspectedPosition
-        ? {
-            position: inspectedPosition,
-            rawTags:
-              inspectedSavedFacts?.raw_tags ?? inspectedFile?.tags ?? undefined,
-            displayTags: inspectedFile?.display_tags ?? undefined,
-            candidate: inspectedCandidate,
-          }
-        : null,
-    emptyText: copy.inspectAssignment,
-    actions: {
-      ariaLabel: copy.assignmentActions,
-      error: localMode
-        ? local.error
-        : error
-          ? incomingFeedbackText(locale, error)
-          : undefined,
-      notice: localMode
-        ? local.notice
-          ? localMatchingCopy.notice(local.notice)
-          : undefined
-        : notice
-          ? incomingFeedbackText(locale, notice)
-          : undefined,
-      stale:
-        localMode && local.stale ? localMatchingCopy.staleNotice : undefined,
-      buttons: inspectorButtons,
-    },
-  };
-
-  const summaryTableModel =
-    review?.evaluated && review.proposal_available
+    context:
+      inspectedPosition && !pairedPosition
+        ? positionLabel(inspectedPosition, copy)
+        : undefined,
+    source: selectedSource
       ? {
-          label: copy.groupSummaryLabel,
-          heading: copy.groupDraftHeading,
-          columns: [
-            copy.uniqueFilesPaths,
-            copy.draftAssignedTotal,
-            copy.sourceSnapshot,
-            copy.providerSnapshot,
-          ] as const,
-          values: [
-            `${new Set(memberIds).size} / ${
-              new Set(
-                groupFiles.flatMap(
-                  (file) =>
-                    file.locations?.map(
-                      (location) =>
-                        `${location.root_id}:${location.relative_path}`,
-                    ) ?? [],
-                ),
-              ).size
-            }`,
-            `${
-              Object.keys(assignmentsByMember).filter((memberId) =>
-                memberIds.includes(memberId),
-              ).length
-            } / ${memberIds.length}`,
-            copy.savedFacts(
-              groupFiles.filter(
-                (file) => file.capture_identity || file.locations?.length,
-              ).length,
-              groupFiles.length,
-            ),
-            review.candidates?.length
-              ? copy.savedCandidates(review.candidates.length)
-              : copy.noCandidates,
-          ] as const,
-          note: `${copy.linkedManualFiles} ${
-            review.current_linked_manual_media_source_ids?.length ?? 0
-          }. ${copy.draftDoesNotChangeLinks}`,
+          ...selectedSource,
+          path:
+            sourceRoot && sourcePath
+              ? `${sourceRoot.replace(/[\\/]$/, "")}/${sourcePath}`
+              : sourcePath,
+          tags: selectedTags,
+          rawTags: sourceRawTags,
+          displayTags: sourceDisplayTags
+            ? { ...sourceRawTags, ...sourceDisplayTags }
+            : undefined,
+          analysisHref:
+            rootId && locationId
+              ? sourceLocationHref(rootId, locationId)
+              : undefined,
+          durationMs:
+            sourceAnalysis?.container?.duration_ms ??
+            sourceAnalysis?.streams?.find(
+              (stream) => stream.duration_ms !== undefined,
+            )?.duration_ms,
+          format:
+            sourceAnalysis?.container?.long_name ||
+            sourceAnalysis?.container?.name ||
+            sourceAnalysis?.streams?.find((stream) => stream.codec_name)
+              ?.codec_name,
         }
-      : undefined;
+      : undefined,
+    evidence: pairedPosition
+      ? {
+          position: pairedPosition,
+          rawTags: inspectedTags,
+          displayTags: inspectedFile?.display_tags ?? undefined,
+          candidate: inspectedCandidate,
+        }
+      : null,
+    emptyText: copy.inspectAssignment,
+    actions:
+      inspectorButtons.length ||
+      inspectorActions.error ||
+      inspectorActions.notice ||
+      inspectorActions.stale
+        ? inspectorActions
+        : undefined,
+  };
 
   const localPreviewModel: MatchingScreenViewPreview | null =
     group && localMode && local.previewResult
@@ -1670,9 +1705,8 @@ function useLiveMatchingReview(
             )
           : undefined,
       },
-      draftHint: copy.matchingDraftHint,
       groupSelect:
-        groups.length > 0
+        groups.length > 1
           ? {
               label: copy.incomingGroupsLabel,
               value: groupId,
@@ -1708,7 +1742,11 @@ function useLiveMatchingReview(
       automaticHistory: automaticHistory
         ? { ...automaticHistory, stages: automaticHistory.stages ?? [] }
         : review
-          ? null
+          ? {
+              revision: "",
+              stages: [],
+              status: review.evaluated ? "unknown" : "not_started",
+            }
           : undefined,
       authority: authorityModel,
       search: {
@@ -1762,8 +1800,7 @@ function useLiveMatchingReview(
       createLocalReleaseHref: releaseSelectionLocked ? undefined : creationHref,
       review: reviewSelectionModel,
       board: matchingBoardModel,
-      emptyBoard: emptyBoardModel,
-      summaryTable: summaryTableModel,
+      sourceReview: sourceReviewModel,
       inspector: inspectorModel,
       preview: manualPreviewModel ?? localPreviewModel,
     };

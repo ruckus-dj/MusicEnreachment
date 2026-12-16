@@ -26,14 +26,13 @@ const stages = [
 const messages = {
   en: {
     heading: "Automatic matching history",
-    revision: "Revision",
     query: "Query",
     count: "Results",
     reason: "Reason",
-    noRevision: "Not recorded",
-    noStage: "No data for this stage",
     noDetails: "No details recorded",
     unknownReason: "Unknown reason",
+    artistNotFound: "MusicBrainz did not find the artist",
+    artistNotFit: "MusicBrainz did not find a suitable artist",
     stages: {
       artist: "Artist",
       catalog: "Catalog",
@@ -73,14 +72,13 @@ const messages = {
   },
   ru: {
     heading: "История автоматического сопоставления",
-    revision: "Ревизия",
     query: "Запрос",
     count: "Результаты",
     reason: "Причина",
-    noRevision: "Не записана",
-    noStage: "Нет данных об этом этапе",
     noDetails: "Подробности не записаны",
     unknownReason: "Неизвестная причина",
+    artistNotFound: "MusicBrainz не нашёл исполнителя",
+    artistNotFit: "MusicBrainz не нашёл подходящего исполнителя",
     stages: {
       artist: "Исполнитель",
       catalog: "Каталог",
@@ -132,7 +130,7 @@ export function MatchingAutomaticHistoryView({
   locale: MatchingWorkspaceLocale;
 }) {
   const copy = messages[locale];
-  const status =
+  const genericStatus =
     (history && labelFor(copy.statuses, history.status)) ??
     copy.statuses.unknown;
   const entries = new Map<string, [number, AutomaticStage][]>();
@@ -141,6 +139,14 @@ export function MatchingAutomaticHistoryView({
     records.push([index, entry]);
     entries.set(entry.stage, records);
   }
+  const artistReason = entries.get("artist")?.at(-1)?.[1].reason;
+  const status =
+    history?.status === "no_results" &&
+    artistReason === "artist_search_no_results"
+      ? copy.artistNotFound
+      : history?.status === "review" && artistReason === "artist_not_fit"
+        ? copy.artistNotFit
+        : genericStatus;
   const formatCount = new Intl.NumberFormat(locale);
 
   return (
@@ -150,23 +156,18 @@ export function MatchingAutomaticHistoryView({
         <span className="text-[var(--muted)]"> · {status}</span>
       </summary>
       <div className="space-y-2 border-t border-[var(--line)] px-3 py-2 min-[1400px]:max-h-[max(16rem,25dvh)] min-[1400px]:overflow-y-auto">
-        <p className="text-[var(--muted)]">
-          {copy.revision}:{" "}
-          <bdi className="[overflow-wrap:anywhere]">
-            {history?.revision || copy.noRevision}
-          </bdi>
-        </p>
-        <dl className="space-y-1">
-          {stages.map((stage) => {
-            const records = entries.get(stage);
-            return (
-              <div
-                key={stage}
-                className="grid gap-x-3 gap-y-0.5 sm:grid-cols-[8rem_minmax(0,1fr)]"
-              >
-                <dt className="font-medium">{copy.stages[stage]}</dt>
-                {records ? (
-                  records.map(([key, record]) => (
+        {entries.size ? (
+          <dl className="space-y-1">
+            {stages.map((stage) => {
+              const records = entries.get(stage);
+              if (!records?.length) return null;
+              return (
+                <div
+                  key={stage}
+                  className="grid gap-x-3 gap-y-0.5 sm:grid-cols-[8rem_minmax(0,1fr)]"
+                >
+                  <dt className="font-medium">{copy.stages[stage]}</dt>
+                  {records.map(([key, record]) => (
                     <dd
                       key={key}
                       className="flex flex-wrap gap-x-3 gap-y-0.5 sm:col-start-2"
@@ -199,14 +200,14 @@ export function MatchingAutomaticHistoryView({
                         </span>
                       ) : null}
                     </dd>
-                  ))
-                ) : (
-                  <dd className="text-[var(--muted)]">{copy.noStage}</dd>
-                )}
-              </div>
-            );
-          })}
-        </dl>
+                  ))}
+                </div>
+              );
+            })}
+          </dl>
+        ) : (
+          <p className="text-[var(--muted)]">{copy.noDetails}</p>
+        )}
       </div>
     </details>
   );

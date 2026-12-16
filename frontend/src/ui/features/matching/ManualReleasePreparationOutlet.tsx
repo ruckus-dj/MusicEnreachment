@@ -23,43 +23,56 @@ export type ManualReleasePreparationSource =
   | MountedIncomingModel<ManualReleasePreparationModel>
   | (Omit<MatchingPreparationController, "locale"> & { key: string });
 
-type PreparationLocale = Pick<ManualReleasePreparationViewProps, "locale">;
+type PreparationPresentation = Pick<
+  ManualReleasePreparationViewProps,
+  "locale"
+> & {
+  compact?: boolean;
+};
 
-function MatchingPreparationContent(props: MatchingPreparationController) {
+function MatchingPreparationContent({
+  compact,
+  ...props
+}: MatchingPreparationController & PreparationPresentation) {
   const model = useMatchingPreparation(props);
   return (
-    <ManualReleasePreparationContent model={model} locale={props.locale} />
+    <ManualReleasePreparationContent
+      model={model}
+      locale={props.locale}
+      compact={compact}
+    />
   );
 }
 
 function ManualReleasePreparationContent({
   model: { observers, ...model },
-  locale,
-}: { model: ManualReleasePreparationModel } & PreparationLocale) {
+  ...presentation
+}: { model: ManualReleasePreparationModel } & PreparationPresentation) {
   return (
     <>
       <IncomingObservers observers={observers} />
-      <ManualReleasePreparationView {...model} locale={locale} />
+      <ManualReleasePreparationView {...model} {...presentation} />
     </>
   );
 }
 
 function MountedManualReleasePreparationView({
   useModel,
-  locale,
-}: MountedIncomingModel<ManualReleasePreparationModel> & PreparationLocale) {
+  ...presentation
+}: MountedIncomingModel<ManualReleasePreparationModel> &
+  PreparationPresentation) {
   const model = useModel();
-  return <ManualReleasePreparationContent model={model} locale={locale} />;
+  return <ManualReleasePreparationContent model={model} {...presentation} />;
 }
 
 export function ManualReleasePreparationOutlet({
   source,
-  locale,
-}: { source: ManualReleasePreparationSource } & PreparationLocale) {
+  ...presentation
+}: { source: ManualReleasePreparationSource } & PreparationPresentation) {
   if ("prepare" in source) {
     const { key, ...controller } = source;
     return (
-      <MatchingPreparationContent key={key} {...controller} locale={locale} />
+      <MatchingPreparationContent key={key} {...controller} {...presentation} />
     );
   }
   if ("useModel" in source)
@@ -67,8 +80,8 @@ export function ManualReleasePreparationOutlet({
       <MountedManualReleasePreparationView
         key={source.key}
         useModel={source.useModel}
-        locale={locale}
+        {...presentation}
       />
     );
-  return <ManualReleasePreparationContent model={source} locale={locale} />;
+  return <ManualReleasePreparationContent model={source} {...presentation} />;
 }

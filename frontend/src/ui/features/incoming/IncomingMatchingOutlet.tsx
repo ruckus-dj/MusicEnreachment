@@ -29,6 +29,7 @@ export type IncomingReviewRequest = {
   readEvaluation: boolean;
   creationHref: string;
   inspection: { memberId: string; trackId: string };
+  onInspectSource: (memberId: string) => void;
   onSelectGroup: (groupId: string) => void;
   onSelectEdition: (selection: {
     kind: "local" | "provider";
@@ -76,7 +77,15 @@ export function IncomingReviewRouteOutlet({
     groupId: string;
     id: string;
   }>();
-  const [inspection, inspect] = useState({ memberId: "", trackId: "" });
+  const [selection, setSelection] = useState<{
+    groupId: string;
+    memberId: string;
+    trackId: string;
+  }>();
+  const inspection =
+    selection?.groupId === groupId ? selection : { memberId: "", trackId: "" };
+  const inspect = (memberId: string, trackId: string) =>
+    setSelection({ groupId, memberId, trackId });
   const [dismissedReceiptId, dismissReceipt] = useState("");
   const { releaseSelection, useModel } = useReviewModel({
     groupId,
@@ -111,6 +120,7 @@ export function IncomingReviewRouteOutlet({
     visible,
     readEvaluation,
     inspection,
+    onInspectSource: (memberId) => inspect(memberId, ""),
     creationHref: incomingGroupMatchingHref(groupId, releaseId, {
       localReleaseId,
       prepareReleaseId,
@@ -169,31 +179,30 @@ export function IncomingReviewRouteOutlet({
         ...board,
         onAssign: assignLocal
           ? (memberId, trackId) => {
-              if (assignLocal(memberId, trackId))
-                inspect({ memberId, trackId });
+              if (assignLocal(memberId, trackId)) inspect(memberId, trackId);
             }
           : board.onAssign,
         onUnassign: assignLocal
           ? (memberId) => {
-              if (assignLocal(memberId, "")) inspect({ memberId, trackId: "" });
+              if (assignLocal(memberId, "")) inspect(memberId, "");
             }
           : board.onUnassign,
         onInspectPosition: (trackId) => {
           const assigned = board.members.filter(
             (id) => assignments[id] === trackId,
           );
-          inspect((current) => ({
-            trackId,
-            memberId: assigned.includes(current.memberId)
-              ? current.memberId
+          inspect(
+            assigned.includes(inspection.memberId)
+              ? inspection.memberId
               : assigned.length === 1
                 ? assigned[0]
-                : "",
-          }));
+                : inspection.memberId,
+            trackId,
+          );
         },
         onInspectSource: (memberId) =>
-          inspect({ memberId, trackId: assignments[memberId] ?? "" }),
-        onInspectPair: (memberId, trackId) => inspect({ memberId, trackId }),
+          inspect(memberId, assignments[memberId] ?? ""),
+        onInspectPair: inspect,
       },
     };
   }

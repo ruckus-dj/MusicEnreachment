@@ -254,6 +254,19 @@ function LocaleToggle() {
   );
 }
 
+function sourceAnalysisFixture(
+  locationId: string | readonly string[] | undefined,
+) {
+  return HttpResponse.json({
+    result: {
+      container: {
+        long_name: "FLAC",
+        duration_ms: locationId === "location-1" ? 212000 : 183000,
+      },
+    },
+  });
+}
+
 function setup(
   reviewBody = review(),
   locale: "en" | "ru" = "ru",
@@ -285,6 +298,9 @@ function setup(
       if (counts) counts.review += 1;
       return HttpResponse.json(reviewBody);
     }),
+    http.get("/api/sources/:rootId/locations/:locationId", ({ params }) =>
+      sourceAnalysisFixture(params.locationId),
+    ),
     http.post("/api/incoming-groups/:groupId/matching/preview", () => {
       if (counts) counts.preview += 1;
       return HttpResponse.json(preview(1));
@@ -432,6 +448,7 @@ it("opens one group matching route from the list and keeps the draft when return
   const longCatalog = `SYNTHETIC-${"X".repeat(160)}`;
   const releaseMBID = "00000000-abcd-4000-8000-000000000001";
   const encodingRead = vi.fn();
+  const analysisRead = vi.fn();
   server.use(
     http.get("/api/incoming-groups/:groupId/tag-encoding", () => {
       encodingRead();
@@ -507,6 +524,12 @@ it("opens one group matching route from the list and keeps the draft when return
       },
     ],
   });
+  server.use(
+    http.get("/api/sources/:rootId/locations/:locationId", ({ params }) => {
+      analysisRead(params.locationId);
+      return sourceAnalysisFixture(params.locationId);
+    }),
+  );
   expect(
     await screen.findByRole("region", { name: "Разбор входящих групп" }),
   ).toBeVisible();
@@ -551,6 +574,7 @@ it("opens one group matching route from the list and keeps the draft when return
   expect(screen.getAllByText("Не задано").length).toBeGreaterThan(0);
   expect(counts.review).toBe(0);
   expect(encodingRead).not.toHaveBeenCalled();
+  expect(analysisRead).not.toHaveBeenCalled();
   fireEvent.click(screen.getAllByText("Исходные теги файла")[0]);
   expect(await screen.findByText(/"Encoded artist"/)).toBeVisible();
   fireEvent.click(screen.getByText("Кодировка тегов"));
@@ -575,6 +599,40 @@ it("opens one group matching route from the list and keeps the draft when return
   expect(
     screen.queryByRole("region", { name: "Разбор входящих групп" }),
   ).not.toBeInTheDocument();
+  const fileList = screen.getByRole("region", { name: /Файлы источников/ });
+  const firstFile = within(fileList).getByRole("button", {
+    name: /Открытие.*Readable artist.*Исходник.*01\.flac/,
+  });
+  const secondFile = within(fileList).getByRole("button", {
+    name: /Без ребра/,
+  });
+  const fileInspector = within(
+    screen.getByRole("region", { name: "Сведения о файле" }),
+  );
+  const search = within(screen.getByRole("region", { name: "Найти издание" }));
+  expect(firstFile).toHaveAttribute("aria-pressed", "true");
+  expect(search.getByText("Readable artist Исходник")).toBeVisible();
+  expect(fileInspector.getByText("Readable artist")).toBeVisible();
+  expect(fileInspector.getByText("/inbox/folder/01.flac")).toBeVisible();
+  expect(await fileInspector.findByText("3:32")).toBeVisible();
+  expect(analysisRead.mock.calls).toEqual([["location-1"]]);
+  expect(fileInspector.getByText("FLAC")).toBeVisible();
+  expect(
+    screen.queryByRole("region", { name: "Позиции релиза" }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText("Текущий режим:")).not.toBeInTheDocument();
+  fireEvent.click(secondFile);
+  expect(secondFile).toHaveAttribute("aria-pressed", "true");
+  expect(secondFile).toHaveTextContent("2026");
+  expect(search.getByText("Encoded artist исходник")).toBeVisible();
+  expect(fileInspector.getByText("Без ребра")).toBeVisible();
+  expect(await fileInspector.findByText("3:03")).toBeVisible();
+  expect(analysisRead.mock.calls).toEqual([["location-1"], ["location-2"]]);
+  expect(
+    fileInspector.getByRole("link", { name: "Полный анализ" }),
+  ).toHaveAttribute("href", "#/sources/root-1/locations/location-2");
+  fireEvent.click(fileInspector.getByText("Исходные теги файла"));
+  expect(await fileInspector.findByText(/"ARTIST"/)).toBeVisible();
   fireEvent.click(screen.getByText("Сравнить теги файлов"));
   expect(await screen.findByText("Another artist")).toBeVisible();
 
@@ -601,11 +659,31 @@ it("opens one group matching route from the list and keeps the draft when return
 });
 
 it("mounts the Local creation editor only on its route and preserves the matching draft", async () => {
-  setup(review(), "ru", undefined, false, {
-    view: "matching",
-    groupId: ids.group,
-    releaseId: ids.releaseOne,
-  });
+  const fixture = incomingGroups();
+  const [file] = fixture.files ?? [];
+  const [group] = fixture.groups ?? [];
+  if (!file || !group) throw new Error("Missing group fixture");
+  setup(
+    review(),
+    "ru",
+    undefined,
+    false,
+    { view: "matching", groupId: ids.group, releaseId: ids.releaseOne },
+    {
+      ...fixture,
+      groups: [{ ...group, members: [file.variant_id] }],
+      files: [
+        {
+          ...file,
+          tags: { ...file.tags, ARTIST: ["Encoded artist"] },
+          display_tags: {
+            ARTIST: ["Readable artist"],
+            ALBUM: ["Readable album"],
+          },
+        },
+      ],
+    },
+  );
   const create = await screen.findByRole("link", {
     name: "Создать свой релиз",
   });
@@ -619,6 +697,10 @@ it("mounts the Local creation editor only on its route and preserves the matchin
   expect(
     await screen.findByRole("heading", { name: "Создать свой релиз" }),
   ).toHaveFocus();
+  expect(screen.getByLabelText("Исполнитель")).toHaveValue("Readable artist");
+  expect(screen.getByLabelText("Название релиза")).toHaveValue(
+    "Readable album",
+  );
   expect(
     screen.queryByRole("region", { name: /Сопоставление/ }),
   ).not.toBeInTheDocument();
@@ -833,7 +915,7 @@ it("sorts source files before an edition is selected", async () => {
   );
 
   const sources = within(
-    await screen.findByRole("region", { name: "Source files" }),
+    await screen.findByRole("region", { name: /^Source files/ }),
   );
   const names = () =>
     sources
@@ -841,10 +923,14 @@ it("sorts source files before an edition is selected", async () => {
       .map((row) => row.textContent?.match(/[a-z]+\.flac/)?.[0]);
   const trackOrder = ["zulu.flac", "mike.flac", "alpha.flac", "aaa.flac"];
   expect(names()).toEqual(trackOrder);
+  const defaultFile = sources.getByRole("button", { name: /zulu\.flac/ });
+  expect(defaultFile).toHaveAttribute("aria-pressed", "true");
+  expect(defaultFile).toHaveTextContent("1.1");
 
   fireEvent.click(sources.getByRole("button", { name: /sort/i }));
   fireEvent.click(await screen.findByRole("option", { name: "By file name" }));
   expect(names()).toEqual(["aaa.flac", "alpha.flac", "mike.flac", "zulu.flac"]);
+  expect(defaultFile).toHaveAttribute("aria-pressed", "true");
 
   fireEvent.click(sources.getByRole("button", { name: /sort/i }));
   fireEvent.click(
@@ -1166,16 +1252,14 @@ it("changes locale without resetting assignments, preview, feedback, or queries"
     review({
       automatic_history: {
         revision: "synthetic-automatic-revision",
-        status: "apply_conflict",
+        status: "no_results",
         stages: [
-          { stage: "artist", query: "Synthetic artist", count: 2 },
           {
-            stage: "releases",
-            query: "Synthetic release",
+            stage: "artist",
+            query: "Synthetic artist",
             count: 0,
-            reason: "no_candidates",
+            reason: "artist_search_no_results",
           },
-          { stage: "apply", reason: "apply_conflict" },
         ],
       },
     }),
@@ -1191,18 +1275,19 @@ it("changes locale without resetting assignments, preview, feedback, or queries"
   const history = historyTitle.closest("details");
   if (!history) throw new Error("Missing automatic history disclosure");
   expect(history).not.toHaveAttribute("open");
-  expect(history).toHaveTextContent("Конфликт применения");
+  expect(history.querySelector("summary")).toHaveTextContent(
+    "MusicBrainz не нашёл исполнителя",
+  );
   const requestsBeforeOpeningHistory = { ...counts };
   fireEvent.click(historyTitle);
   expect(history).toHaveAttribute("open");
-  expect(history).toHaveTextContent("Ревизия: synthetic-automatic-revision");
-  const releaseHistory = within(history).getByText("Релизы").parentElement;
-  expect(releaseHistory).toHaveTextContent("Запрос: Synthetic release");
-  expect(releaseHistory).toHaveTextContent("Результаты: 0");
-  expect(history).toHaveTextContent("Конфликт помешал применить совпадение");
-  expect(within(history).getByText("Каталог").parentElement).toHaveTextContent(
-    "Нет данных об этом этапе",
+  expect(history).not.toHaveTextContent("synthetic-automatic-revision");
+  expect(history).toHaveTextContent("Запрос: Synthetic artist");
+  expect(history).toHaveTextContent("Результаты: 0");
+  expect(history).toHaveTextContent(
+    "Причина: Поиск исполнителя не дал результатов",
   );
+  expect(within(history).queryByText("Каталог")).not.toBeInTheDocument();
   expect(counts).toEqual(requestsBeforeOpeningHistory);
   assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
   const tagOverrideTitle = "Теги позиции · Диск 1 · трек 1 · Открытие";
@@ -1285,11 +1370,11 @@ it("changes locale without resetting assignments, preview, feedback, or queries"
   ).toBeInTheDocument();
   expect(history).toHaveAttribute("open");
   expect(history).toHaveTextContent("Automatic matching history");
-  expect(history).toHaveTextContent("Conflict while applying match");
-  expect(within(history).getByText("Catalog").parentElement).toHaveTextContent(
-    "No data for this stage",
+  expect(history.querySelector("summary")).toHaveTextContent(
+    "MusicBrainz did not find the artist",
   );
-  expect(history).toHaveTextContent("Query: Synthetic release");
+  expect(within(history).queryByText("Catalog")).not.toBeInTheDocument();
+  expect(history).toHaveTextContent("Query: Synthetic artist");
   expectAssigned("folder/01.flac", "Disc 1 · track 1 · Открытие", "en");
   expect(screen.getByLabelText("Title")).toHaveValue("Локальное название");
   expect(screen.getByLabelText("Artist 1")).toHaveValue(
@@ -1747,9 +1832,7 @@ describe("incoming manual group review", () => {
     await chooseRelease();
 
     const inspector = within(screen.getByRole("region", { name: "Осмотр" }));
-    const prompt =
-      "Выберите файл в позиции релиза, чтобы увидеть совпадение для этой пары.";
-    expect(inspector.getByText(prompt)).toBeVisible();
+    expect(inspector.getByText("/inbox/folder/01.flac")).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", { name: "Выбрать folder/02.flac" }),
     );
@@ -1762,7 +1845,7 @@ describe("incoming manual group review", () => {
     expect(
       inspector.getByText("Диск 2 · трек 2 · Открытие (повтор записи)"),
     ).toBeVisible();
-    expect(inspector.getByText(prompt)).toBeVisible();
+    expect(inspector.getByText("/inbox/folder/02.flac")).toBeVisible();
     expect(
       inspector.queryByRole("region", {
         name: "Доказательства текущей оценки",
