@@ -13,6 +13,8 @@ export type MatchingWorkspacePosition = {
   displayed_number?: string | null;
   recording_id?: string;
   title: string;
+  artist?: string;
+  durationMs?: number;
 };
 
 /** Release layout used by the assignment board. Generated API releases are

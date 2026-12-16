@@ -1,4 +1,5 @@
 import type { MatchingReceiptPublicationSource } from "./MatchingReceiptPublicationOutlet";
+import type { MatchingSourceInspection } from "./MatchingSourceReview";
 import type {
   ManualSearchSelection,
   ManualSearchViewResults,
@@ -6,7 +7,6 @@ import type {
 import type {
   MatchingWorkspaceLocale,
   MatchingWorkspaceRelease,
-  MatchingWorkspaceSource,
 } from "./types";
 
 export type MatchingTarget = {
@@ -36,16 +36,14 @@ export type MatchingGroupData = {
   id: string;
   title: string;
   sourcePath: string;
-  sources: readonly (MatchingWorkspaceSource & {
-    rawTags?: Record<string, string[]>;
-  })[];
+  sources: readonly MatchingSourceInspection[];
   defaultTarget: MatchingTarget | null;
+  compilation?: boolean;
 };
 
 export type MatchingBoardData = {
   release: MatchingWorkspaceRelease;
   associations: Readonly<Record<string, readonly string[]>>;
-  evidenceSourceIds: Readonly<Record<string, string | null>>;
   positionLabels: Readonly<Record<string, string>>;
 };
 
@@ -80,6 +78,12 @@ export type MatchingPreparationRequest = {
 export type MatchingWorkspaceData = {
   locale: MatchingWorkspaceLocale;
   group: MatchingGroupData | null;
+  navigation?: {
+    previous?: string;
+    next?: string;
+    index: number;
+    total: number;
+  };
   targets: readonly MatchingTarget[];
   revision: MatchingSaveRequest["revision"];
   initialSearchLimit: number;

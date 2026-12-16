@@ -3,6 +3,7 @@ import {
   type EvidenceOverrideMessages,
   evidenceOverrideMessages,
 } from "./evidenceOverrideMessages";
+import { MatchingTagCopy, MatchingTagTable } from "./MatchingTagTable";
 import type {
   MatchingWorkspaceCandidate,
   MatchingWorkspaceLocale,
@@ -27,28 +28,6 @@ type AppliedFactor = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function sameTags(
-  left: Record<string, string[] | null>,
-  right: Record<string, string[] | null>,
-) {
-  const leftKeys = Object.keys(left).sort();
-  const rightKeys = Object.keys(right).sort();
-  return (
-    leftKeys.length === rightKeys.length &&
-    leftKeys.every((key, index) => {
-      if (key !== rightKeys[index]) return false;
-      const leftValues = left[key] ?? [];
-      const rightValues = right[key] ?? [];
-      return (
-        leftValues.length === rightValues.length &&
-        leftValues.every(
-          (value, valueIndex) => value === rightValues[valueIndex],
-        )
-      );
-    })
-  );
 }
 
 function fieldLabel(key: string): string {
@@ -148,12 +127,6 @@ export function CapturedTagsInspector({
   const [open, setOpen] = useState(false);
   if (!rawTags) return null;
   const copy = evidenceOverrideMessages[locale];
-  const render = open || !lazy;
-  const readableTags =
-    render && displayTags && !sameTags(rawTags, displayTags)
-      ? displayTags
-      : undefined;
-  const tagText = `whitespace-pre-wrap rounded bg-[var(--surface)] p-2 ${lazy ? "wrap-anywhere" : "overflow-x-auto overscroll-x-contain"}`;
   return (
     <details
       className="mt-2 text-sm"
@@ -162,27 +135,22 @@ export function CapturedTagsInspector({
       <summary className="cursor-pointer rounded font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus)]">
         {copy.rawTags}
       </summary>
-      {render &&
-        (readableTags ? (
-          <div className="mt-2 grid gap-2 sm:grid-cols-2">
-            <div className="min-w-0">
-              <p className="font-medium">{copy.originalTags}</p>
-              <pre className={`mt-1 ${tagText}`}>
-                {JSON.stringify(rawTags, null, 2)}
-              </pre>
-            </div>
-            <div className="min-w-0">
-              <p className="font-medium">{copy.readableTags}</p>
-              <pre className={`mt-1 ${tagText}`}>
-                {JSON.stringify(readableTags, null, 2)}
-              </pre>
-            </div>
+      {open || !lazy ? (
+        <>
+          <div className="flex flex-wrap items-center justify-end gap-x-2 px-3">
+            <MatchingTagCopy
+              locale={locale}
+              rawTags={rawTags}
+              displayTags={displayTags}
+            />
           </div>
-        ) : (
-          <pre className={`${tagText} mt-2`}>
-            {JSON.stringify(rawTags, null, 2)}
-          </pre>
-        ))}
+          <MatchingTagTable
+            locale={locale}
+            rawTags={rawTags}
+            displayTags={displayTags}
+          />
+        </>
+      ) : null}
     </details>
   );
 }

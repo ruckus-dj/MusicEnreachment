@@ -137,7 +137,11 @@ it("adapts the Road Notes Local compilation with identities for unresolved track
     providerId: "cbfbb2dc-e452-40bd-9e4d-95df962290b4",
     artistId: "local-artist-various",
   });
-  expect(compilation?.tracks.slice(2)).toMatchObject([
+  expect(compilation?.tracks).toHaveLength(36);
+  expect(
+    new Set(compilation?.tracks.map((track) => track.artistId)).size,
+  ).toBeGreaterThan(2);
+  expect(compilation?.tracks.slice(2, 5)).toMatchObject([
     {
       id: "mix-local-road-notes-track-3",
       localRecordingId: "local-recording-mix-green-room",
@@ -158,7 +162,7 @@ it("adapts the Road Notes Local compilation with identities for unresolved track
     compilation?.tracks.slice(2).every((track) => track.recordingId === null),
   ).toBe(true);
   expect(
-    compilation?.tracks.slice(2).map((track) => track.localRecordingId),
+    compilation?.tracks.slice(2, 5).map((track) => track.localRecordingId),
   ).toEqual([
     "local-recording-mix-green-room",
     "local-recording-mix-night-sketch",

@@ -8,11 +8,13 @@ import {
   sourceDetailHref,
   sourcesHref,
 } from "../../../ui/features/sources/sourcesRoute";
+import { fixtureMatchingProbe } from "../../fixtures/fixtureMatchingReview";
 import type { SourceFiles } from "../library/catalogData";
 import type { SourceRoot } from "./SourcesScreen";
 import {
   inventoryPathStale,
   retainedInventoryLocations,
+  scanScopeLocations,
 } from "./sourceInventory";
 import { sourceMessage } from "./sourceInventoryMessages";
 import {
@@ -47,11 +49,22 @@ export function sourceInspectorDemoProvider({
   workDirectory: string;
   scanning: boolean;
 }): SourceInspectorViewProps {
+  const capturedFile = Object.values(files).find((file) =>
+    file.locations?.some(
+      (item) => item.rootId === rootId && item.id === locationId,
+    ),
+  );
+  const capturedProbe = fixtureMatchingProbe(capturedFile);
   const location = root
-    ? retainedInventoryLocations(files, root).find(
+    ? (retainedInventoryLocations(files, root).find(
         (item) => item.id === locationId,
-      )
+      ) ??
+      (capturedProbe
+        ? scanScopeLocations(files, root).find((item) => item.id === locationId)
+        : undefined))
     : undefined;
+  const probe =
+    location && capturedProbe ? { result: capturedProbe } : undefined;
   const stale = root ? inventoryPathStale(root) : false;
   const fileId = `${rootId}:${locationId}`;
   const work = location
@@ -79,6 +92,7 @@ export function sourceInspectorDemoProvider({
     };
     retryAvailable[name] = canRetry && step.status === "failed";
   }
+  if (probe && !steps.probe) steps.probe = { state: "succeeded" };
   const onRetryStep = (name: SourceInspectorStepName) => {
     if (!retryAvailable[name]) return;
     const step = work?.steps.find((item) => stepNames[item.id] === name);
@@ -126,6 +140,7 @@ export function sourceInspectorDemoProvider({
           }
         : undefined,
     steps,
+    probe: steps.probe?.state === "succeeded" ? probe : undefined,
     retryAvailable,
     onRetryStep,
     artifact: copy

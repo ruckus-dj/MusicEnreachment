@@ -126,8 +126,8 @@ it("shows manual assignments, saved automatic facts, and release-scoped scores",
   expect(within(second).queryByText("score 99%")).toBeNull();
   expect(within(second).queryByText("score 88%")).toBeNull();
   expect(
-    screen.queryByRole("button", { name: "Select member-1.flac" }),
-  ).toBeNull();
+    screen.getByRole("button", { name: "Select member-1.flac" }),
+  ).toHaveAccessibleDescription(/Assigned.*Second/);
 
   fireEvent.click(
     within(first).getByRole("button", {
@@ -224,19 +224,17 @@ it("assigns from the free source rail without dragging", () => {
   );
 
   const select = screen.getByRole("button", { name: "Select album/02.flac" });
-  expect(select).toHaveAccessibleDescription(
-    /2\.3.*Readable Title.*Readable Artist.*Source Album · 2006.*02\.flac/,
+  expect(select).toHaveAccessibleDescription("Unassigned");
+  expect(select).toHaveTextContent(
+    /2\.3.*Readable Title.*Readable Artist.*Source Album · 2006/,
   );
   expect(select).not.toHaveTextContent("Raw text");
   expect(within(select).getByText("Readable Title")).toBeVisible();
   const fallback = screen.getByRole("button", { name: "Select member-3.flac" });
-  expect(fallback).toHaveTextContent(/^member-3\.flac$/);
+  expect(fallback).toHaveTextContent("member-3.flac");
   const row = select.closest("li");
   if (!row) throw new Error("Missing source row");
-  const filePath = within(row).getByText("album/02.flac");
-  expect(filePath).not.toBeVisible();
-  fireEvent.click(within(row).getByText("File path"));
-  expect(filePath).toBeVisible();
+  expect(select).toHaveAttribute("title", "album/02.flac");
   expect(select).toHaveAttribute("aria-pressed", "false");
 
   fireEvent.click(select);
@@ -245,11 +243,16 @@ it("assigns from the free source rail without dragging", () => {
   const second = positionRow("Second");
   fireEvent.click(
     within(second).getByRole("button", {
+      name: "Inspect position Disc 2 · track 2 · Second",
+    }),
+  );
+  fireEvent.click(
+    screen.getByRole("button", {
       name: "Add album/02.flac to Disc 2 · track 2 · Second",
     }),
   );
   expect(onAssign).toHaveBeenCalledWith("member-2", "track-2");
-  expect(select).toHaveAttribute("aria-pressed", "false");
+  expect(select).toHaveAttribute("aria-pressed", "true");
 
   fireEvent.click(
     within(second).getByRole("button", {
@@ -298,7 +301,7 @@ it("sorts free files by disc and track tags, then toggles to file names", async 
     </I18nProvider>,
   );
 
-  const rail = screen.getByRole("region", { name: /free source/i });
+  const rail = screen.getByRole("region", { name: /files/i });
   const railOrder = () =>
     within(rail)
       .getAllByRole("button", { name: /^Select / })
@@ -309,6 +312,7 @@ it("sorts free files by disc and track tags, then toggles to file names", async 
     "Select Bravo.flac",
     "Select Alpha.flac",
     "Select Delta.flac",
+    "Select Assigned.flac",
   ]);
 
   const selected = screen.getByRole("button", { name: "Select Bravo.flac" });
@@ -321,6 +325,7 @@ it("sorts free files by disc and track tags, then toggles to file names", async 
   // Names come from the actual file name, not the display label.
   expect(railOrder()).toEqual([
     "Select Delta.flac",
+    "Select Assigned.flac",
     "Select Alpha.flac",
     "Select Bravo.flac",
   ]);
@@ -329,12 +334,10 @@ it("sorts free files by disc and track tags, then toggles to file names", async 
   expect(
     screen.getByRole("button", { name: "Select Bravo.flac" }),
   ).toHaveAttribute("aria-pressed", "true");
-  expect(screen.getByRole("status")).toHaveTextContent(
-    "Selected Bravo.flac. Choose Add on a position.",
-  );
+  expect(screen.getByRole("status")).toHaveTextContent("Select a position");
   expect(
-    within(rail).queryByRole("button", { name: "Select Assigned.flac" }),
-  ).toBeNull();
+    within(rail).getByRole("button", { name: "Select Assigned.flac" }),
+  ).toHaveAccessibleDescription(/Assigned.*Second/);
   expect(
     within(positionRow("Second")).getByText("Assigned.flac"),
   ).toBeVisible();
@@ -345,6 +348,7 @@ it("sorts free files by disc and track tags, then toggles to file names", async 
     "Select Bravo.flac",
     "Select Alpha.flac",
     "Select Delta.flac",
+    "Select Assigned.flac",
   ]);
   expect(
     screen.getByRole("button", { name: "Select Bravo.flac" }),

@@ -67,7 +67,7 @@ it("renders one four-column overview with source paths and link navigation", () 
     "Состояние оценки",
   ]);
   expect(
-    screen.getByText("Группы: 3 · очередь источников"),
+    screen.getByText("Группы: 4 · очередь источников"),
   ).toBeInTheDocument();
 
   const north = screen.getByRole("link", {
@@ -168,7 +168,7 @@ it.each([
 
   expect(screen.getAllByRole("table")).toHaveLength(1);
   expect(screen.getAllByRole("columnheader")).toHaveLength(4);
-  expect(screen.getAllByRole("row")).toHaveLength(4);
+  expect(screen.getAllByRole("row")).toHaveLength(5);
 });
 
 function SplitHarness({
@@ -273,7 +273,7 @@ it("splits one exact file only on a menu action, preserving unrelated drafts", a
   );
 
   expect(
-    screen.getByText("Группы: 4 · очередь источников"),
+    screen.getByRole("tab", { name: "Сопоставление: 5" }),
   ).toBeInTheDocument();
   expect(onChange).toHaveBeenCalledTimes(1);
   const latest = onChange.mock.calls[0][0];
@@ -401,6 +401,7 @@ it("renders the existing Matching route for the split group without a dangling t
     screen.getByRole("heading", { name: "Сопоставление · Northern Lines" }),
   ).toBeInTheDocument();
   expect(screen.queryByText("Цель сопоставления не найдена")).toBeNull();
-  expect(screen.getByText("Назначено позиций: 0 из 10")).toBeInTheDocument();
-  expect(screen.getByText("Доступно файлов: 1")).toBeInTheDocument();
+  expect(screen.getByText("Назначено 0/1")).toBeVisible();
+  expect(screen.getByText("Свободно 1")).toBeVisible();
+  expect(screen.getByText("Пустых треков 10")).toBeVisible();
 });

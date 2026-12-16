@@ -1,4 +1,4 @@
-import { type ReactNode, useId } from "react";
+import type { ReactNode } from "react";
 import { localReleaseMessages } from "../local-release/localReleaseMessages";
 import {
   ManualReleasePreparationOutlet,
@@ -8,7 +8,6 @@ import {
   ManualSearchOutlet,
   type ManualSearchSource,
 } from "./ManualSearchOutlet";
-import { matchingCandidatesPanel } from "./MatchingWorkspaceLayout";
 
 type MatchingReviewSearchViewProps = {
   locale: "en" | "ru";
@@ -16,6 +15,7 @@ type MatchingReviewSearchViewProps = {
   preparation: ManualReleasePreparationSource;
   /** Effective (corrected where available) tags of the currently selected file. */
   sourceTags?: Record<string, readonly string[] | null>;
+  compilation?: boolean;
   createLocalReleaseHref?: string;
   children?: ReactNode;
 };
@@ -30,56 +30,53 @@ export function MatchingReviewSearchView({
   search,
   preparation,
   sourceTags,
+  compilation = false,
   createLocalReleaseHref,
   children,
 }: MatchingReviewSearchViewProps) {
-  const headingId = useId();
   return (
-    <section
+    <div
       data-matching-candidates
-      className={matchingCandidatesPanel}
-      aria-labelledby={headingId}
+      className="h-full min-h-0 min-w-0 overflow-y-auto p-1"
     >
-      <h2
-        id={headingId}
-        data-matching-search-heading
-        className="m-0 mb-3 text-base font-semibold"
-      >
-        {locale === "ru" ? "Найти издание" : "Find a release"}
-      </h2>
       <ManualSearchOutlet
         source={search}
         locale={locale}
         compact
-        suggestedQuery={queryFromTags(sourceTags)}
+        suggestedQuery={queryFromTags(sourceTags, compilation)}
+        actions={
+          <>
+            <ManualReleasePreparationOutlet
+              source={preparation}
+              locale={locale}
+              compact
+            />
+            {createLocalReleaseHref ? (
+              <a
+                className="inline-flex min-h-9 w-fit max-w-full items-center rounded-sm text-sm font-medium underline decoration-[var(--control)] underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:min-h-11"
+                href={createLocalReleaseHref}
+              >
+                {localReleaseMessages[locale].title}
+              </a>
+            ) : null}
+          </>
+        }
       />
-      <div className="mt-2 grid min-w-0 items-start gap-x-4 border-t border-[var(--line)] pt-1 sm:grid-cols-[minmax(0,1fr)_auto]">
-        <ManualReleasePreparationOutlet
-          source={preparation}
-          locale={locale}
-          compact
-        />
-        {createLocalReleaseHref ? (
-          <a
-            className="inline-flex min-h-9 w-fit max-w-full items-center rounded-sm text-sm font-medium text-[var(--ink)] underline decoration-[var(--control)] underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:min-h-11"
-            href={createLocalReleaseHref}
-          >
-            {localReleaseMessages[locale].title}
-          </a>
-        ) : null}
-      </div>
       {children}
-    </section>
+    </div>
   );
 }
 
-function queryFromTags(tags: MatchingReviewSearchViewProps["sourceTags"]) {
+export function queryFromTags(
+  tags: MatchingReviewSearchViewProps["sourceTags"],
+  compilation: boolean,
+) {
   const fields = new Map<string, string>();
   for (const [key, values] of Object.entries(tags ?? {})) {
     const field = key
       .trim()
       .toUpperCase()
-      .replace(/[\s_]+/g, "");
+      .replace(/[\s_-]+/g, "");
     if (
       !["ALBUMARTIST", "ARTIST", "ALBUM"].includes(field) ||
       fields.has(field)
@@ -88,6 +85,7 @@ function queryFromTags(tags: MatchingReviewSearchViewProps["sourceTags"]) {
     const value = values?.map((text) => text.trim()).find(Boolean);
     if (value) fields.set(field, value);
   }
+  if (compilation) return fields.get("ALBUM") ?? "";
   const artist = fields.get("ALBUMARTIST") ?? fields.get("ARTIST");
   return [artist, fields.get("ALBUM")].filter(Boolean).join(" ");
 }

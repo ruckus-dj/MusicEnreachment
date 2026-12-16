@@ -122,6 +122,7 @@ function IncomingListGroups({
     sensitivity: "base",
   });
   const names = incomingGroupNames(rows, locale);
+  const namesById = new Map(rows.map((row, i) => [row.id, names[i]]));
   const destinations = rows.map((row, i) => ({
     id: row.id,
     name: names[i],
@@ -140,6 +141,7 @@ function IncomingListGroups({
         }
       >
         <IncomingGroupsOverviewView
+          locale={locale}
           labels={{
             caption: msg("overviewCaption"),
             group: msg("group"),
@@ -175,6 +177,9 @@ function IncomingListGroups({
               ready: row.ready,
               matchingHref: incomingGroupMatchingHref(row.id),
               opened,
+              comparison: opened
+                ? groups.comparison?.(row.id, namesById)
+                : undefined,
               files: opened
                 ? [...row.files]
                     .sort((a, b) => compareSourceFiles(a, b, "track", collator))

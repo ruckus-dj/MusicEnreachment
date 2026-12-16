@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { MatchingEvidenceInspector } from "./MatchingEvidenceInspector";
 import type {
   MatchingWorkspaceCandidate,
@@ -131,8 +131,10 @@ it("shows one short percentage for the selected track", () => {
   expect(evidence).not.toHaveTextContent("track-1");
 });
 
-it("keeps raw tags and diagnostics collapsed until requested", () => {
-  renderInspector();
+it("keeps raw tags and diagnostics collapsed until requested", async () => {
+  renderInspector({
+    displayTags: { ...rawTags, ARTIST: ["Readable artist", "Guest artist"] },
+  });
   const evidence = evidenceRegion();
   const rawDetails = within(evidence)
     .getByText("Raw file tags")
@@ -146,8 +148,41 @@ it("keeps raw tags and diagnostics collapsed until requested", () => {
 
   fireEvent.click(within(evidence).getByText("Raw file tags"));
   expect(rawDetails).toHaveAttribute("open");
-  const rawTagsPre = within(evidence).getByText(/"ARTIST"/);
-  expect(JSON.parse(rawTagsPre.textContent ?? "")).toEqual(rawTags);
+  const table = within(evidence).getByRole("table", { name: "File tags" });
+  const tags = within(table).getAllByRole("rowheader");
+  expect(tags.map((tag) => tag.textContent)).toEqual([
+    "TITLE",
+    "ARTIST",
+    "ALBUM",
+  ]);
+  const artist = within(tags[1].closest("tr") as HTMLTableRowElement);
+  expect(artist.getByText("Original values")).toBeVisible();
+  expect(artist.getByText("Source artist")).toBeVisible();
+  expect(artist.getByText("Readable artist")).toBeVisible();
+  expect(artist.getByText("Guest artist")).toBeVisible();
+
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const clipboardDescriptor = Object.getOwnPropertyDescriptor(
+    navigator,
+    "clipboard",
+  );
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  try {
+    fireEvent.click(
+      within(evidence).getByRole("button", { name: "Copy tags" }),
+    );
+    expect(await within(evidence).findByText("Copied")).toBeVisible();
+    expect(writeText).toHaveBeenCalledWith(
+      "TITLE: Source title\nARTIST: Readable artist\nGuest artist\nOriginal values: Source artist\nALBUM: Source album",
+    );
+  } finally {
+    if (clipboardDescriptor)
+      Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
 
   fireEvent.click(within(evidence).getByText("Diagnostics for this track"));
   expect(diagnostics).toHaveAttribute("open");

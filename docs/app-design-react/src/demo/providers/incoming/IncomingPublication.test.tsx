@@ -26,8 +26,8 @@ beforeEach(() => {
 it("adds matching and both publication queues into the Incoming count", () => {
   renderDemo();
   const nav = screen.getByRole("link", { name: /^Входящие/ });
-  expect(within(nav).getByText("5")).toBeVisible();
-  expect(screen.getByRole("tab", { name: "Сопоставление: 3" })).toHaveAttribute(
+  expect(within(nav).getByText("6")).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Сопоставление: 4" })).toHaveAttribute(
     "aria-selected",
     "true",
   );
@@ -42,7 +42,7 @@ it("adds matching and both publication queues into the Incoming count", () => {
   ).toHaveAttribute("aria-selected", "true");
   fireEvent.click(screen.getByRole("tab", { name: "Готовы к публикации: 1" }));
   expect(screen.getByText("Small Hours")).toBeVisible();
-  expect(within(nav).getByText("5")).toBeVisible();
+  expect(within(nav).getByText("6")).toBeVisible();
 });
 
 it("returns from the ready deep link to its expanded matching group", () => {
@@ -50,7 +50,7 @@ it("returns from the ready deep link to its expanded matching group", () => {
   expect(
     screen.getByRole("tab", { name: "Готовы к публикации: 1" }),
   ).toHaveAttribute("aria-selected", "true");
-  fireEvent.click(screen.getByRole("tab", { name: "Сопоставление: 3" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Сопоставление: 4" }));
   expect(window.location.hash).toBe("#/incoming-groups?group=north");
   expect(
     screen.getByRole("button", { name: "Файлы группы «Northern lines»" }),

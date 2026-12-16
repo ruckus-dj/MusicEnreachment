@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+
 /** Search presentation contract. Provider loading and preparation stay in the controller. */
 export type ManualSearchViewLocale = "en" | "ru";
 
@@ -43,7 +45,7 @@ export type ManualSearchViewProps = {
 	locale: ManualSearchViewLocale;
 	variant?: ManualSearchVariant;
 	compact?: boolean;
-	suggestedQuery?: string;
+	actions?: ReactNode;
 	query: string;
 	limit: string;
 	offset: number;
@@ -77,11 +79,8 @@ export const manualSearchViewMessages = {
 		searchDescriptionEditions:
 			"Enter an artist, a release title, or both to search Local and MusicBrainz.",
 		searchQuery: "Artist and release title",
-		searchQueryCompact: "Artist, release title, or both",
-		searchScopeEditions: "Searches Local and MusicBrainz.",
-		searchScope: "Searches MusicBrainz.",
-		useFileTags: "Use file tags",
-		replaceWithFileTags: "Replace query with file tags",
+		searchPlaceholder: "Artist or release title",
+		searchScopeEditions: "Search Local and MusicBrainz",
 		resultLimit: "Number of results",
 		resultsPerPage: "Results per page",
 		invalidPageSize: "Enter a whole number from 1 to 100.",
@@ -127,11 +126,8 @@ export const manualSearchViewMessages = {
 		searchDescriptionEditions:
 			"Введите артиста, название издания или оба поля в одной строке. Поиск идёт по каталогам Local и MusicBrainz.",
 		searchQuery: "Артист и название издания",
-		searchQueryCompact: "Артист, название издания или оба",
-		searchScopeEditions: "Поиск в Local и MusicBrainz.",
-		searchScope: "Поиск в MusicBrainz.",
-		useFileTags: "Подставить теги файла",
-		replaceWithFileTags: "Заменить запрос тегами файла",
+		searchPlaceholder: "Исполнитель или название издания",
+		searchScopeEditions: "Поиск в Local и MusicBrainz",
 		resultLimit: "Количество результатов",
 		resultsPerPage: "Результатов на странице",
 		invalidPageSize: "Введите целое число от 1 до 100.",

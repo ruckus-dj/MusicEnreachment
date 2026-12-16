@@ -73,7 +73,8 @@ it("queues inventory records without mutating fixed data and preserves size/mtim
   expect(changed).not.toBe(originalWork);
   expect(changed).toMatchObject({ status: "queued", observedSize: 2048 });
   expect(changed?.copyId).toBeUndefined();
-  expect(location.size).toBeUndefined();
+  expect(location.size).toBe(24300000);
+  expect(location.mtime).toBeUndefined();
 });
 
 it("starts processing with the scan, keeps step outcomes independent, and retries only the failed step", () => {

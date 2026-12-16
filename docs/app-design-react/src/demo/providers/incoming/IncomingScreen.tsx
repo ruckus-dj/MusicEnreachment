@@ -9,6 +9,7 @@ import { readSourceTrackOrder } from "../../../ui/features/matching/sourceFileOr
 import { useI18n } from "../demoPreferences";
 import type { CatalogArtist } from "../library/catalogData";
 import { formatUiNotice } from "../notices/uiNotice";
+import { demoIncomingComparison } from "./demoIncomingComparison";
 import {
   artistName,
   createIncomingState,
@@ -202,6 +203,8 @@ export function useIncomingScreenDemoProvider({
         },
       ),
       move: moveFile,
+      comparison: (groupId, names) =>
+        demoIncomingComparison({ groupId, groups, files, locale, names }),
       split: splitFile,
     },
   };

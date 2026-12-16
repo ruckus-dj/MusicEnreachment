@@ -1,4 +1,4 @@
-import { render } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { useEffect } from "react";
 import { expect, it, vi } from "vitest";
 import type { IncomingObserver } from "../incoming/IncomingObservers";
@@ -36,6 +36,7 @@ it.each([
   const onMount = vi.fn();
   const onUpdate = vi.fn();
   const onCleanup = vi.fn();
+  const onSearch = vi.fn();
   const observe = (id: string, status = "queued"): IncomingObserver => ({
     key: id,
     useObserver: useTestObserver.bind(null, {
@@ -49,12 +50,12 @@ it.each([
   const noop = () => {};
   const view = (observers: readonly IncomingObserver[]) => {
     const model: ManualSearchModel = {
-      query: "",
+      query: "Northern Lines",
       limit: "10",
       offset: 0,
       onQueryChange: noop,
       onLimitChange: noop,
-      onSearch: noop,
+      onSearch,
       onSelectItem: noop,
       onPrevious: noop,
       onNext: noop,
@@ -63,6 +64,7 @@ it.each([
     return (
       <ManualSearchOutlet
         locale="en"
+        compact
         source={sourceKind === "lazy" ? { useModel: () => model } : model}
       />
     );
@@ -70,6 +72,9 @@ it.each([
 
   const { rerender, unmount } = render(view([observe("a"), observe("b")]));
   expect(onMount.mock.calls).toEqual([["a"], ["b"]]);
+  expect(
+    screen.getByRole("textbox", { name: "Search Local and MusicBrainz" }),
+  ).toHaveValue("Northern Lines");
 
   rerender(view([observe("b", "running"), observe("a")]));
   expect(onMount).toHaveBeenCalledTimes(2);
@@ -79,6 +84,9 @@ it.each([
   rerender(view([observe("b", "running"), observe("c")]));
   expect(onMount.mock.calls).toEqual([["a"], ["b"], ["c"]]);
   expect(onCleanup.mock.calls).toEqual([["a"]]);
+  expect(onSearch).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  expect(onSearch).toHaveBeenCalledTimes(1);
 
   unmount();
   expect(onCleanup.mock.calls).toEqual([["a"], ["b"], ["c"]]);

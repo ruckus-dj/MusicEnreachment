@@ -14,7 +14,7 @@ import { useMatchingSearch } from "./useMatchingSearch";
 /** Search presentation data; the portable shell supplies the locale. */
 export type ManualSearchModel = Omit<
   ManualSearchViewProps,
-  "locale" | "compact" | "suggestedQuery"
+  "locale" | "compact" | "actions"
 > & {
   observers?: readonly IncomingObserver[];
 };
@@ -26,8 +26,10 @@ export type ManualSearchSource =
 
 type SearchPresentation = Pick<
   ManualSearchViewProps,
-  "locale" | "compact" | "suggestedQuery"
+  "locale" | "compact" | "actions"
 >;
+
+type SearchSuggestion = { suggestedQuery?: string };
 
 type MatchingSearchController = {
   searchData: Pick<MatchingWorkspaceData, "initialSearchLimit" | "search">;
@@ -39,12 +41,14 @@ function MatchingSearchContent({
   searchData,
   selectedItem,
   onSelect,
+  suggestedQuery,
   ...presentation
-}: MatchingSearchController & SearchPresentation) {
+}: MatchingSearchController & SearchPresentation & SearchSuggestion) {
   const model = useMatchingSearch(
     { ...searchData, locale: presentation.locale },
     selectedItem,
     onSelect,
+    suggestedQuery,
   );
   return <ManualSearchContent model={model} {...presentation} />;
 }
@@ -71,10 +75,17 @@ function MountedManualSearchView({
 
 export function ManualSearchOutlet({
   source,
+  suggestedQuery,
   ...presentation
-}: { source: ManualSearchSource } & SearchPresentation) {
+}: { source: ManualSearchSource } & SearchPresentation & SearchSuggestion) {
   if ("searchData" in source)
-    return <MatchingSearchContent {...source} {...presentation} />;
+    return (
+      <MatchingSearchContent
+        {...source}
+        {...presentation}
+        suggestedQuery={suggestedQuery}
+      />
+    );
   if ("useModel" in source)
     return (
       <MountedManualSearchView

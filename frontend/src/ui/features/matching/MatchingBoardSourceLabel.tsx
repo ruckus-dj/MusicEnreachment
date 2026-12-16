@@ -3,9 +3,10 @@ import {
   matchingBoardClasses,
 } from "./matchingBoardStyles";
 import { readMatchingSourcePath } from "./matchingSourcePath";
-import type { MatchingWorkspaceLocale, MatchingWorkspaceSource } from "./types";
+import type { MatchingWorkspaceSource } from "./types";
 
 export type MatchingBoardSource = MatchingWorkspaceSource & {
+  durationMs?: number;
   music?: {
     title?: string;
     artist?: string;
@@ -25,9 +26,11 @@ function comparable(text: string) {
 export function MatchingBoardSourceLabel({
   source,
   id,
+  compact = false,
 }: {
   source: MatchingBoardSource;
   id?: string;
+  compact?: boolean;
 }) {
   const fileName = sourceFileName(source);
   const { title, artist, album, date } = source.music ?? {};
@@ -46,6 +49,27 @@ export function MatchingBoardSourceLabel({
     comparable(fileName.replace(/\.[^.]+$/, "")) !== comparable(title)
       ? fileName
       : undefined;
+
+  if (compact) {
+    return (
+      <span id={id} className="flex min-w-0 items-baseline gap-2 text-left">
+        <strong className="truncate text-sm font-medium leading-5" dir="auto">
+          {name}
+        </strong>
+        {artist ? (
+          <span
+            className={matchingBoardClasses(
+              "max-w-2/5 shrink-0",
+              matchingBoardClass.sourceMeta,
+            )}
+            dir="auto"
+          >
+            {artist}
+          </span>
+        ) : null}
+      </span>
+    );
+  }
 
   return (
     <span id={id} className="block min-w-0 max-w-full [overflow-wrap:anywhere]">
@@ -84,33 +108,5 @@ export function MatchingBoardSourceLabel({
         </span>
       ) : null}
     </span>
-  );
-}
-
-export function MatchingBoardSourcePath({
-  source,
-  locale,
-}: {
-  source: MatchingBoardSource;
-  locale: MatchingWorkspaceLocale;
-}) {
-  const fileName = sourceFileName(source);
-  if (!source.path || (!source.music?.title && source.path === fileName)) {
-    return null;
-  }
-  return (
-    <details className="col-span-full min-w-0 text-xs leading-5 text-[var(--muted)]">
-      <summary
-        className={matchingBoardClasses(
-          "w-fit cursor-pointer rounded hover:text-[var(--ink)]",
-          matchingBoardClass.focusRing,
-        )}
-      >
-        {locale === "ru" ? "Путь к файлу" : "File path"}
-      </summary>
-      <p className="m-0 select-text [overflow-wrap:anywhere]" dir="auto">
-        {source.path}
-      </p>
-    </details>
   );
 }

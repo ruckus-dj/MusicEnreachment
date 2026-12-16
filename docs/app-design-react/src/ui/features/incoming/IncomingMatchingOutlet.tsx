@@ -29,6 +29,7 @@ export type IncomingReviewRequest = {
   readEvaluation: boolean;
   creationHref: string;
   inspection: { memberId: string; trackId: string };
+  onInspectSource: (memberId: string) => void;
   onSelectGroup: (groupId: string) => void;
   onSelectEdition: (selection: {
     kind: "local" | "provider";
@@ -76,7 +77,15 @@ export function IncomingReviewRouteOutlet({
     groupId: string;
     id: string;
   }>();
-  const [inspection, inspect] = useState({ memberId: "", trackId: "" });
+  const [selection, setSelection] = useState<{
+    groupId: string;
+    memberId: string;
+    trackId: string;
+  }>();
+  const inspection =
+    selection?.groupId === groupId ? selection : { memberId: "", trackId: "" };
+  const inspect = (memberId: string, trackId: string) =>
+    setSelection({ groupId, memberId, trackId });
   const [dismissedReceiptId, dismissReceipt] = useState("");
   const { releaseSelection, useModel } = useReviewModel({
     groupId,
@@ -111,6 +120,7 @@ export function IncomingReviewRouteOutlet({
     visible,
     readEvaluation,
     inspection,
+    onInspectSource: (memberId) => inspect(memberId, ""),
     creationHref: incomingGroupMatchingHref(groupId, releaseId, {
       localReleaseId,
       prepareReleaseId,
@@ -129,13 +139,13 @@ export function IncomingReviewRouteOutlet({
     },
   });
   useEffect(() => {
-    if (!visible || !groupId) return;
+    if (!visible || !groupId || workspace.kind === "loading") return;
     focusView(headingRef.current, {
       scroll: { block: "start", inline: "nearest" },
       scrollFirst: true,
       preventScroll: true,
     });
-  }, [groupId, visible]);
+  }, [groupId, visible, workspace.kind]);
   useEffect(() => {
     if (
       !visible ||
@@ -147,7 +157,10 @@ export function IncomingReviewRouteOutlet({
     pickRelease({ groupId, id: preparedEdition.id });
     navigateHash(incomingGroupMatchingHref(groupId, preparedEdition.id));
   }, [groupId, preparedEdition, visible]);
-  let model: MatchingScreenViewModel = workspace;
+  let model: MatchingScreenViewModel =
+    workspace.kind === "workspace"
+      ? { ...workspace, groupId, prepareReleaseId }
+      : workspace;
   if (visible && receipt && receipt.id !== dismissedReceiptId) {
     model = {
       kind: "receipt",
@@ -162,38 +175,23 @@ export function IncomingReviewRouteOutlet({
     };
   } else if (model.kind === "workspace" && model.board) {
     const board = model.board;
-    const assignments = board.assignments ?? {};
     model = {
       ...model,
       board: {
         ...board,
         onAssign: assignLocal
           ? (memberId, trackId) => {
-              if (assignLocal(memberId, trackId))
-                inspect({ memberId, trackId });
+              if (assignLocal(memberId, trackId)) inspect(memberId, trackId);
             }
           : board.onAssign,
         onUnassign: assignLocal
           ? (memberId) => {
-              if (assignLocal(memberId, "")) inspect({ memberId, trackId: "" });
+              if (assignLocal(memberId, "")) inspect(memberId, "");
             }
           : board.onUnassign,
-        onInspectPosition: (trackId) => {
-          const assigned = board.members.filter(
-            (id) => assignments[id] === trackId,
-          );
-          inspect((current) => ({
-            trackId,
-            memberId: assigned.includes(current.memberId)
-              ? current.memberId
-              : assigned.length === 1
-                ? assigned[0]
-                : "",
-          }));
-        },
-        onInspectSource: (memberId) =>
-          inspect({ memberId, trackId: assignments[memberId] ?? "" }),
-        onInspectPair: (memberId, trackId) => inspect({ memberId, trackId }),
+        onInspectPosition: (trackId) => inspect(inspection.memberId, trackId),
+        onInspectSource: (memberId) => inspect(memberId, ""),
+        onInspectPair: inspect,
       },
     };
   }

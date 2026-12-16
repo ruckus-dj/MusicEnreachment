@@ -279,7 +279,7 @@ it("keeps matching search and preparation while the open group is re-read", () =
 
   const search = within(
     screen.getByRole("region", { name: "Поиск изданий" }),
-  ).getByRole("textbox", { name: "Артист и название издания" });
+  ).getByRole("textbox", { name: "Поиск в Local и MusicBrainz" });
   const mbid = screen.getByRole("textbox", {
     name: "MBID или официальная ссылка на издание",
   });
@@ -320,13 +320,16 @@ it("updates only the shell incoming count for an incoming-count signal", () => {
 
   const reviewLink = () => screen.getByRole("link", { name: /Входящие/ });
   expect(reviewLink().textContent).not.toContain("42");
-  expect(screen.getByText("Группы: 3 · очередь источников")).toBeVisible();
+  const groupCount = screen.getByText(
+    /Группы: \d+ · очередь источников/,
+  ).textContent;
+  expect(groupCount).toBeTruthy();
 
   event = demoDataChanged.incomingCount(42);
   act(() => source.publish("incoming-count"));
 
   expect(reviewLink().textContent).toContain("42");
-  expect(screen.getByText("Группы: 3 · очередь источников")).toBeVisible();
+  expect(screen.getByText(groupCount ?? "")).toBeVisible();
 });
 
 it("re-reads the active snapshot after a stream reconnect", () => {

@@ -1,11 +1,19 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MatchingScreenHarness as MatchingRoute } from "../../../test/MatchingScreenHarness";
+import {
+  replaceHashState,
+  useHashLocation,
+} from "../../../ui/app/hashLocation";
 import { IncomingWorkspaceView } from "../../../ui/features/incoming/IncomingWorkspaceView";
+import {
+  incomingGroupMatchingHref,
+  parseIncomingGroupsRoute,
+} from "../../../ui/features/incoming/incomingGroupsRoute";
+import { sourceLocationHref } from "../../../ui/features/sources/sourcesRoute";
 import { I18nProvider, useI18n } from "../demoPreferences";
 import { useDemoIncomingWorkspaceData } from "../incoming/IncomingWorkspaceAnchor";
-import type { IncomingGroupsRoute } from "../incoming/incomingGroupsRoute";
 import {
   assignFile,
   createIncomingState,
@@ -17,11 +25,6 @@ import {
   createLocalProviderState,
   localProviderReleases,
 } from "../local-catalog/localProviderModel";
-
-const incomingGroupsListRoute: IncomingGroupsRoute = {
-  view: "list",
-  expandedGroupIds: [],
-};
 
 const originalScrollIntoView = Object.getOwnPropertyDescriptor(
   HTMLElement.prototype,
@@ -115,16 +118,38 @@ function LocaleSwitch() {
   );
 }
 
-it("mounts matching on first selection and keeps its search draft through list and creation routes", () => {
+function selectPosition(region: HTMLElement, title: string) {
+  fireEvent.click(
+    within(region).getByRole("button", {
+      name: new RegExp(`^Открыть позицию .* · ${title}$`),
+    }),
+  );
+}
+
+function assignFirstLight(region: HTMLElement, title = "First Light") {
+  selectPosition(region, title);
+  fireEvent.click(
+    within(region).getByRole("button", {
+      name: /^Добавить 01 - First Light\.flac к позиции/,
+    }),
+  );
+}
+
+it("reviews standalone files, resolves album tags, and keeps search drafts through list and creation routes", async () => {
   const state = createIncomingState();
-  const matchingRoute = {
-    view: "matching",
-    groupId: state.groupId,
-    releaseId: "p-japan",
-  } satisfies IncomingGroupsRoute;
-  function Workspace({ route }: { route: IncomingGroupsRoute }) {
+  const groupId = "paper-orbits";
+  const matchingHref = incomingGroupMatchingHref(groupId);
+  const navigate = (href: string) => act(() => replaceHashState(href));
+  function Workspace() {
+    const route = parseIncomingGroupsRoute(useHashLocation());
     const data = useDemoIncomingWorkspaceData({
-      list: { state },
+      list: {
+        state,
+        providers: [
+          ...incomingFixtures.providerReleases,
+          ...localProviderReleases(createLocalProviderState()),
+        ],
+      },
       creationData: {
         locale: "en",
         useCreationData: () => ({
@@ -135,28 +160,95 @@ it("mounts matching on first selection and keeps its search draft through list a
     });
     return <IncomingWorkspaceView {...data} route={route} />;
   }
-  const workspace = (route: IncomingGroupsRoute) => <Workspace route={route} />;
-  const { container, rerender } = render(workspace(incomingGroupsListRoute));
+  navigate("#/incoming-groups");
+  const { container } = render(<Workspace />);
   expect(container.querySelector("[data-matching-screen]")).toBeNull();
 
-  rerender(workspace(matchingRoute));
+  navigate(matchingHref);
+  expect(screen.getByText(/MusicBrainz не нашёл исполнителя/)).toBeVisible();
+  expect(container.querySelector("[data-matching-positions]")).toBeNull();
+  const details = () =>
+    within(container.querySelector<HTMLElement>("[data-matching-inspector]")!);
+  const inspector = details();
+  expect(inspector.getByText("3:17")).toBeVisible();
+  expect(inspector.getAllByText("Paper Orbits")).toHaveLength(2);
+  expect(
+    inspector.getByRole("link", { name: "Полный анализ" }),
+  ).toHaveAttribute("href", sourceLocationHref("root-inbox", "loc-paper-f1"));
+  expect(
+    within(
+      container.querySelector<HTMLElement>("[data-matching-sources]")!,
+    ).getAllByRole("listitem"),
+  ).toHaveLength(1);
   const search = screen.getByRole("textbox", {
-    name: "Артист и название издания",
+    name: "Поиск в Local и MusicBrainz",
   });
-  fireEvent.change(search, { target: { value: "Northern Lines" } });
+  expect(search).toHaveValue("Paper Orbits Unlit Maps");
+  expect(screen.queryByText("Совпадений нет.")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Искать" }));
+  expect(await screen.findByText("Совпадений нет.")).toBeVisible();
 
-  rerender(workspace(incomingGroupsListRoute));
+  navigate("#/incoming-groups");
   expect(search).toBeInTheDocument();
   expect(search).not.toBeVisible();
 
-  rerender(workspace({ ...matchingRoute, creatingLocalRelease: true }));
+  navigate(
+    incomingGroupMatchingHref(groupId, undefined, {
+      creatingLocalRelease: true,
+    }),
+  );
   expect(screen.getByText("Loading creation")).toBeVisible();
   expect(search).not.toBeVisible();
 
-  rerender(workspace(matchingRoute));
+  navigate(matchingHref);
   expect(search).toBeVisible();
-  expect(search).toHaveValue("Northern Lines");
-});
+  expect(search).toHaveValue("Paper Orbits Unlit Maps");
+
+  navigate(incomingGroupMatchingHref("hours"));
+  expect(container.querySelector("[data-matching-positions]")).toBeNull();
+  expect(
+    screen.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
+  ).toHaveValue("Arden Trio Small Hours");
+  fireEvent.click(screen.getByRole("button", { name: "Искать" }));
+  const edition = await screen.findByRole("button", {
+    name: /^Выбрать «Small Hours» \(MusicBrainz,/,
+  });
+  fireEvent.click(edition);
+  await screen.findByRole("region", { name: "Позиции · Small Hours" });
+
+  navigate(incomingGroupMatchingHref("north"));
+  expect(
+    screen.getByRole("button", { name: "Выбрать 01 - First Light.flac" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  const row = screen.getByRole("button", {
+    name: "Выбрать 03 - Northbound (live?).flac",
+  });
+  expect(within(row).getByText("Northbound (live?)")).toBeVisible();
+  expect(within(row).getByText("Northern lines · 2020")).toBeVisible();
+  fireEvent.click(row);
+  expect(
+    details().getAllByText(/Northbound \(live\?\)/).length,
+  ).toBeGreaterThan(0);
+  const north = screen.getByRole("region", {
+    name: "Позиции · Northern Lines",
+  });
+  selectPosition(north, "Northbound");
+  expect(details().getByRole("table")).toHaveTextContent("Northbound (live?)");
+  expect(details().getByText("3:46")).toBeVisible();
+  expect(screen.getByText("Назначено 7/9")).toBeVisible();
+  fireEvent.click(
+    within(north).getByRole("button", { name: /^Добавить 03 - Northbound/ }),
+  );
+  expect(screen.getByText("Назначено 8/9")).toBeVisible();
+  expect(
+    screen.getByRole("link", { name: "Предыдущая группа" }),
+  ).toHaveAttribute("href", incomingGroupMatchingHref("hours"));
+
+  navigate(incomingGroupMatchingHref("mix"));
+  expect(screen.getByText(/^[1-4] \/ 4$/)).toBeVisible();
+  expect(screen.getByText("Назначено 5/36")).toBeVisible();
+  expect(screen.getByText("Пустых треков 31")).toBeVisible();
+}, 10_000);
 
 it("switches between Local and MusicBrainz search results without losing the draft", async () => {
   render(
@@ -167,54 +259,50 @@ it("switches between Local and MusicBrainz search results without losing the dra
       ]}
     />,
   );
-  const before = screen.getByRole("region", {
-    name: "Позиции · Northern Lines",
-  });
-  const search = within(screen.getByRole("region", { name: "Поиск изданий" }));
+  const openSearch = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Сменить издание" }));
+    return within(screen.getByRole("region", { name: "Поиск изданий" }));
+  };
+  const positions = () =>
+    screen.getByRole("region", { name: "Позиции · Northern Lines" });
+  const search = openSearch();
   expect(search.queryByRole("list")).not.toBeInTheDocument();
   fireEvent.change(
-    search.getByRole("textbox", { name: "Артист и название издания" }),
+    search.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
     { target: { value: "Northern Lines" } },
   );
   fireEvent.click(search.getByRole("button", { name: "Искать" }));
   const local = await search.findByRole("button", {
     name: /^Выбрать «Northern Lines» \(Local,/,
   });
-  const remote = search.getAllByRole("button", {
-    name: /^Выбрать «Northern Lines» \(MusicBrainz,/,
-  })[0];
+  const remote = () =>
+    search.getAllByRole("button", {
+      name: /^Выбрать «Northern Lines» \(MusicBrainz,/,
+    })[0];
   expect(local).toHaveAccessibleName(/Исполнитель: Mira Vale.*Треков: 1\b/);
-  expect(remote).toHaveAccessibleName(/Исполнитель: Mira Vale.*Треков: 11\b/);
+  expect(remote()).toHaveAccessibleName(/Исполнитель: Mira Vale.*Треков: 11\b/);
   expect(search.getByRole("button", { pressed: true })).toHaveAccessibleName(
     /MusicBrainz/,
   );
   fireEvent.click(local);
-  expect(
-    screen.getByRole("region", {
-      name: "Позиции · Northern Lines",
-    }),
-  ).toBe(before);
-  expect(screen.getByText(/Назначено позиций: 0 из /)).toBeInTheDocument();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Выбрать 01 - First Light.flac" }),
-  );
-  fireEvent.click(
-    within(before).getAllByRole("button", {
-      name: /^Добавить 01 - First Light\.flac к позиции/,
-    })[0],
-  );
-  expect(screen.getByText(/Назначено позиций: 1 из /)).toBeInTheDocument();
-  fireEvent.click(remote);
+  expect(screen.getByText("Назначено 0/9")).toBeVisible();
+  assignFirstLight(positions(), "Green Room");
+  expect(screen.getByText("Назначено 1/9")).toBeVisible();
+  openSearch();
+  fireEvent.click(remote());
+  openSearch();
   expect(search.getByRole("button", { pressed: true })).toHaveAccessibleName(
     /MusicBrainz/,
   );
   fireEvent.click(
     search.getByRole("button", { name: /^Выбрать «Northern Lines» \(Local,/ }),
   );
+  openSearch();
   expect(search.getByRole("button", { pressed: true })).toHaveAccessibleName(
     /Local/,
   );
-  expect(screen.getByText(/Назначено позиций: 1 из /)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "К трекам" }));
+  expect(screen.getByText("Назначено 1/9")).toBeVisible();
 });
 
 it("routes a provider edition and writes assignments into that edition's draft", () => {
@@ -222,16 +310,10 @@ it("routes a provider edition and writes assignments into that edition's draft",
   const positions = screen.getByRole("region", {
     name: "Позиции · Northern Lines",
   });
-  expect(screen.getByText(/Назначено позиций: 0 из 11/)).toBeInTheDocument();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Выбрать 01 - First Light.flac" }),
-  );
-  fireEvent.click(
-    within(positions).getAllByRole("button", {
-      name: /^Добавить 01 - First Light\.flac к позиции/,
-    })[0],
-  );
-  expect(screen.getByText(/Назначено позиций: 1 из 11/)).toBeInTheDocument();
+  expect(screen.getByText("Пустых треков 11")).toBeVisible();
+  assignFirstLight(positions);
+  expect(screen.getByText("Назначено 1/9")).toBeVisible();
+  expect(screen.getByText("Пустых треков 10")).toBeVisible();
 });
 
 it("keeps edits local and never saves links that were not in the preview", () => {
@@ -248,16 +330,8 @@ it("keeps edits local and never saves links that were not in the preview", () =>
     />
   );
   const { rerender } = render(workspace(state));
-  const positions = within(
+  assignFirstLight(
     screen.getByRole("region", { name: "Позиции · Northern Lines" }),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Выбрать 01 - First Light.flac" }),
-  );
-  fireEvent.click(
-    positions.getAllByRole("button", {
-      name: /^Добавить 01 - First Light\.flac к позиции/,
-    })[0],
   );
   fireEvent.click(
     screen.getByRole("button", { name: "Предпросмотр назначений" }),
@@ -310,19 +384,8 @@ it("prefers an exact Local route and keeps its draft across a provider switch", 
   const localPositions = screen.getByRole("region", {
     name: "Позиции · Northern Lines",
   });
-  fireEvent.click(
-    screen.getByRole("button", { name: "Выбрать 01 - First Light.flac" }),
-  );
-  fireEvent.click(
-    within(localPositions).getAllByRole("button", {
-      name: /^Добавить 01 - First Light\.flac к позиции/,
-    })[0],
-  );
-  expect(
-    screen.getByText(
-      new RegExp(`Назначено позиций: 1 из ${local.tracks.length}`),
-    ),
-  ).toBeInTheDocument();
+  assignFirstLight(localPositions, "Green Room");
+  expect(screen.getByText("Назначено 1/9")).toBeVisible();
   rerender(
     <MatchingHarness
       providers={providers}
@@ -330,7 +393,8 @@ it("prefers an exact Local route and keeps its draft across a provider switch", 
       localReleaseId={undefined}
     />,
   );
-  expect(screen.getByText(/Назначено позиций: 0 из 11/)).toBeInTheDocument();
+  expect(screen.getByText("Назначено 0/9")).toBeVisible();
+  expect(screen.getByText("Пустых треков 11")).toBeVisible();
   rerender(
     <MatchingHarness
       providers={providers}
@@ -338,11 +402,7 @@ it("prefers an exact Local route and keeps its draft across a provider switch", 
       localReleaseId={local.id}
     />,
   );
-  expect(
-    screen.getByText(
-      new RegExp(`Назначено позиций: 1 из ${local.tracks.length}`),
-    ),
-  ).toBeInTheDocument();
+  expect(screen.getByText("Назначено 1/9")).toBeVisible();
 });
 
 it("keeps search recoverable for an unknown Local route", () => {
@@ -362,6 +422,7 @@ it("keeps search recoverable for an unknown Local route", () => {
 });
 
 afterEach(() => {
+  window.history.replaceState(null, "", "/");
   if (previousLanguagePreference === null)
     window.localStorage.removeItem("music-design-v2-language");
   else
@@ -388,39 +449,23 @@ beforeEach(() => {
 });
 
 it("opens the link preview without replacing the selected pair inspector and focuses its heading on each open", () => {
-  const scrollIntoView = vi.fn();
-  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-    configurable: true,
-    value: scrollIntoView,
-  });
-  vi.stubGlobal(
-    "matchMedia",
-    vi.fn().mockReturnValue({ matches: true, addEventListener: vi.fn() }),
-  );
-
   const { container } = render(<MatchingHarness />);
-  const inspector = screen.getByRole("region", {
-    name: "Доказательства текущей оценки",
-  });
+  const inspector = () => container.querySelector("[data-matching-inspector]");
+  const before = inspector();
   const openPreview = () =>
     fireEvent.click(
       screen.getByRole("button", { name: "Предпросмотр назначений" }),
     );
-  expect(screen.getByText(/Назначено файлов: 7/)).toBeInTheDocument();
+  expect(screen.getByText("Назначено 7/9")).toBeVisible();
   openPreview();
   expect(container.querySelector(".matching-commit")).not.toBeInTheDocument();
-  expect(
-    screen.getByRole("region", { name: "Доказательства текущей оценки" }),
-  ).toBe(inspector);
+  expect(inspector()).toBe(before);
+  expect(before).not.toBeVisible();
 
   const heading = screen.getByRole("heading", {
     name: "Предпросмотр назначений",
   });
   expect(heading).toHaveFocus();
-  expect(scrollIntoView).toHaveBeenLastCalledWith({
-    behavior: "auto",
-    block: "start",
-  });
   expect(
     screen.queryByRole("region", { name: "Сравнить метаданные" }),
   ).not.toBeInTheDocument();
@@ -438,16 +483,15 @@ it("opens the link preview without replacing the selected pair inspector and foc
 
   fireEvent.click(screen.getByRole("button", { name: "Вернуться к объекту" }));
   expect(container.querySelector(".matching-commit")).toBeInTheDocument();
+  expect(before).toBeVisible();
   openPreview();
   expect(
     screen.getByRole("heading", { name: "Предпросмотр назначений" }),
   ).toHaveFocus();
-  expect(scrollIntoView).toHaveBeenCalledTimes(2);
 });
 
-it("reserves a bounded inspector grid row and keeps the target list independently scrollable on wide desktop", () => {
+it("places files before positions, with a details pane and separate commit footer below", () => {
   const { container } = render(<MatchingHarness />);
-  const main = container.querySelector<HTMLElement>("[data-matching-screen]");
   const layout = container.querySelector<HTMLElement>(
     "[data-matching-workspace]",
   );
@@ -460,42 +504,26 @@ it("reserves a bounded inspector grid row and keeps the target list independentl
   const sources = container.querySelector<HTMLElement>(
     "[data-matching-sources]",
   );
-  const search = container.querySelector<HTMLElement>(
-    "[data-matching-candidates]",
+  const grid = sources?.parentElement;
+  expect(layout).toContainElement(grid ?? null);
+  expect(grid).toHaveClass("grid");
+  expect(sources?.nextElementSibling).toBe(target);
+  expect(inspector).toHaveAccessibleName("Сведения о файле");
+  expect(inspector?.parentElement).toBe(grid?.parentElement);
+  expect(grid?.compareDocumentPosition(inspector!)).toBe(
+    Node.DOCUMENT_POSITION_FOLLOWING,
   );
-  expect(main?.className).toContain("min-[1400px]:h-full");
-  expect(main?.className).toContain("min-[1400px]:flex-col");
-  expect(layout?.className).toContain(
-    "min-[1400px]:h-[clamp(520px,72dvh,880px)]",
-  );
-  expect(layout?.className).toContain("min-[1400px]:shrink-0");
-  expect(layout?.className).toContain(
-    "min-[1400px]:grid-rows-[minmax(0,1fr)_minmax(180px,min(32dvh,340px))]",
-  );
-  expect(inspector).not.toBeNull();
-  expect(inspector?.parentElement).toBe(layout);
-  expect(layout?.className).toContain(
-    "[&>[data-matching-inspector]]:col-span-full",
-  );
-  expect(layout?.previousElementSibling).toBe(search);
-  expect(inspector?.className).not.toContain("min-[1400px]:fixed");
-  expect(target?.parentElement).toBe(layout);
-  expect(sources?.parentElement).toBe(layout);
-  expect(target?.className).toContain("min-[1400px]:overflow-y-auto");
-  expect(target?.className).toContain("min-[1400px]:min-h-0");
+  const footer = layout!.querySelector<HTMLElement>(".matching-commit")!;
+  expect(grid).not.toContainElement(footer);
+  expect(within(footer).getByText("Назначено 7/9")).toBeVisible();
+  expect(within(footer).getByText("Свободно 2")).toBeVisible();
+  expect(within(footer).getByText("Пустых треков 3")).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Поиск изданий" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Сменить издание" }));
+  expect(screen.getByRole("region", { name: "Поиск изданий" })).toBeVisible();
 });
 
 it("does not move focus back to the preview after a locale change", () => {
-  const scrollIntoView = vi.fn();
-  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-    configurable: true,
-    value: scrollIntoView,
-  });
-  vi.stubGlobal(
-    "matchMedia",
-    vi.fn().mockReturnValue({ matches: false, addEventListener: vi.fn() }),
-  );
-
   render(
     <I18nProvider>
       <LocaleSwitch />
@@ -514,7 +542,6 @@ it("does not move focus back to the preview after a locale change", () => {
 
   expect(switchLocale).toHaveFocus();
   expect(heading).not.toHaveFocus();
-  expect(scrollIntoView).toHaveBeenCalledTimes(1);
 });
 
 it("blocks saving a stale link preview without a confirmation dialog", () => {

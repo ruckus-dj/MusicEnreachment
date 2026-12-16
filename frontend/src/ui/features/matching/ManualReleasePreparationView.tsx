@@ -49,7 +49,8 @@ export function ManualReleasePreparationView({
       </label>
       <input
         id={`${id}-value`}
-        aria-describedby={`${id}-description`}
+        aria-describedby={compact ? undefined : `${id}-description`}
+        placeholder={compact ? message("releaseMBIDOrURL") : undefined}
         className="min-h-9 min-w-0 flex-[1_1_12rem] rounded-lg border border-[var(--control)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] placeholder:text-[var(--muted)] hover:border-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 max-[600px]:text-base pointer-coarse:min-h-11"
         value={value}
         disabled={pending || disabled}
@@ -62,16 +63,12 @@ export function ManualReleasePreparationView({
   );
   const description = (
     <p id={`${id}-description`} className="m-0 text-sm text-[var(--muted)]">
-      {compact
-        ? locale === "ru"
-          ? "Введите MBID издания или ссылку на его страницу на MusicBrainz."
-          : "Enter the release MBID or its official MusicBrainz URL."
-        : message("selectReleaseDescription")}
+      {message("selectReleaseDescription")}
     </p>
   );
   return (
     <section
-      className="grid min-w-0 content-start gap-2"
+      className={`grid min-w-0 content-start gap-2 ${compact ? "has-[details[open]]:basis-full" : ""}`}
       aria-labelledby={`${id}-title`}
     >
       {compact ? (
@@ -81,13 +78,10 @@ export function ManualReleasePreparationView({
             className="w-fit cursor-pointer rounded-sm py-2 text-sm font-medium hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:py-3"
           >
             {locale === "ru"
-              ? "Указать MBID или ссылку MusicBrainz"
-              : "Use a MusicBrainz MBID or link"}
+              ? "MBID или ссылка MusicBrainz"
+              : "MusicBrainz MBID or link"}
           </summary>
-          <div className="grid min-w-0 gap-2 pt-1">
-            {description}
-            {form}
-          </div>
+          {form}
         </details>
       ) : (
         <>

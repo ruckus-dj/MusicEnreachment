@@ -117,7 +117,7 @@ export function MatchingPreview({
         </table>
       ) : null}
       {children}
-      <div className="flex flex-wrap justify-end gap-2">
+      <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-[var(--line)] bg-[var(--surface)] py-2">
         {secondary ? (
           <Button
             className={`${actionClass} bg-[var(--surface)] text-[var(--ink)] enabled:hover:bg-[var(--raised)]`}

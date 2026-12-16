@@ -1,8 +1,11 @@
 import { Fragment, useRef, useState } from "react";
+import type { Locale } from "../../i18n/types";
 import {
   IncomingFileActions,
   type IncomingFileDestination,
 } from "./IncomingFileActions";
+import { IncomingTagComparisonView } from "./IncomingTagComparisonView";
+import type { IncomingTagComparisonSource } from "./incomingTagComparisonModel";
 
 type IncomingGroupViewFile = {
   id: string;
@@ -33,6 +36,7 @@ type IncomingGroupViewRow = {
   files: readonly IncomingGroupViewFile[];
   pathEvidence?: readonly IncomingGroupViewPath[];
   destinations: readonly IncomingFileDestination[];
+  comparison?: IncomingTagComparisonSource;
 };
 
 type IncomingGroupsOverviewLabels = {
@@ -62,6 +66,7 @@ type IncomingGroupMoveHandler = (
 ) => void;
 
 type IncomingGroupsOverviewViewProps = {
+  locale: Locale;
   labels: IncomingGroupsOverviewLabels;
   rows: readonly IncomingGroupViewRow[];
   onToggle: (groupId: string) => void;
@@ -83,6 +88,7 @@ const innerCell =
   "border-b border-[var(--line)] px-3! py-2.5! align-top! wrap-anywhere";
 
 export function IncomingGroupsOverviewView({
+  locale,
   labels,
   rows,
   onToggle,
@@ -97,7 +103,7 @@ export function IncomingGroupsOverviewView({
 
   return (
     <div
-      className={`min-w-0 overflow-x-auto overscroll-x-contain ${className}`}
+      className={`@container min-w-0 overflow-x-auto overscroll-x-contain ${className}`}
     >
       <table
         className={`w-full table-fixed border-collapse text-left text-sm! ${rows.length ? "min-w-[36rem]" : ""}`}
@@ -265,6 +271,14 @@ export function IncomingGroupsOverviewView({
                 {row.opened && (
                   <tr id={detailsId} className="bg-[var(--raised)]">
                     <td className="p-0!" colSpan={4}>
+                      {row.comparison ? (
+                        <div className="sticky left-0 w-[100cqw] px-4 pt-3">
+                          <IncomingTagComparisonView
+                            locale={locale}
+                            source={row.comparison}
+                          />
+                        </div>
+                      ) : null}
                       <div className="px-4 py-3">
                         <div className="overflow-x-auto overscroll-x-contain rounded-md border border-[var(--line)] bg-[var(--surface)]">
                           <table

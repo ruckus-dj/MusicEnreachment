@@ -4,10 +4,12 @@ import type {
   MatchingTarget,
   MatchingWorkspaceData,
 } from "../../../ui/features/matching/matchingWorkspaceData";
+import { sourceLocationHref } from "../../../ui/features/sources/sourcesRoute";
 import {
   fixtureMatchingBoard,
   fixtureMatchingSources,
 } from "../../fixtures/fixtureMatchingBoard";
+import { fixtureMatchingProbe } from "../../fixtures/fixtureMatchingReview";
 import { useI18n } from "../demoPreferences";
 import {
   assignFile,
@@ -22,7 +24,6 @@ import {
   incomingFixtures,
   type MatchingLinkReceipt,
   providerReleases,
-  selectedSourceId,
   sourceIds,
   unassignFile,
   usableFile,
@@ -34,7 +35,10 @@ import { searchDemoMatchingEditions } from "./matchingEditionSearch";
 import { saveMatchingLinks } from "./matchingLinks";
 import { readDemoReceiptPublication } from "./matchingReceiptPublicationData";
 import type { MatchingReceiptPublicationQueuePort } from "./matchingReceiptPublicationQueue";
-import { DEFAULT_MATCHING_PAGE_SIZE } from "./matchingSearch";
+import {
+  DEFAULT_MATCHING_PAGE_SIZE,
+  matchingArtistCredit,
+} from "./matchingSearch";
 import { useDemoReceiptPublicationData } from "./useDemoReceiptPublicationData";
 
 type DemoMatchingInputs = {
@@ -52,12 +56,14 @@ type DemoMatchingInputs = {
 function describeTarget(
   release: OriginalRelease,
   mode: MatchingTarget["mode"],
+  artists: CatalogArtist[],
 ): MatchingTarget {
   return {
     id: release.id,
     mode,
     hasTrackList: release.tracks.length > 0,
     detail: [
+      matchingArtistCredit(release, artists),
       release.provider ?? "MusicBrainz",
       release.year,
       release.country,
@@ -152,21 +158,41 @@ export function useDemoMatchingData({
           id: group.id,
           title: group.title,
           sourcePath: `/mnt/inbox/${group.id}`,
+          compilation: group.compilation,
           sources: fixtureMatchingSources(group.fileIds, files).map(
-            (source) => ({
-              ...source,
-              rawTags: files[source.id]?.tags,
-            }),
+            (source) => {
+              const file = files[source.id];
+              const probe = fixtureMatchingProbe(file);
+              const location = file?.locations?.[0];
+              const stream = probe?.streams[0];
+              return {
+                ...source,
+                tags: file?.tags,
+                rawTags: file?.tags,
+                format: probe?.container.longName ?? file?.codec,
+                sampleRateHz: stream?.sampleRateHz,
+                bitsPerSample: stream?.bitsPerSample,
+                channels: stream?.channels,
+                sizeBytes: location?.size,
+                analysisHref:
+                  probe && location
+                    ? sourceLocationHref(location.rootId, location.id)
+                    : undefined,
+              };
+            },
           ),
-          defaultTarget: storedTarget
-            ? describeTarget(storedTarget, group.mode)
-            : null,
+          defaultTarget:
+            storedTarget &&
+            (group.mode === "local" || !group.reviewBeforeSelection)
+              ? describeTarget(storedTarget, group.mode, artists)
+              : null,
         }
       : null,
     targets: providers.map((release) =>
       describeTarget(
         release,
         release.provider === "Local" ? "local" : "provider",
+        artists,
       ),
     ),
     search: (request) =>
@@ -188,16 +214,11 @@ export function useDemoMatchingData({
         release,
         files,
         assignments,
+        (id) => artists.find((artist) => artist.id === id)?.name,
       );
       return {
         release: board.release,
         associations: board.associations,
-        evidenceSourceIds: Object.fromEntries(
-          Object.entries(assignments).map(([id, assignment]) => [
-            id,
-            selectedSourceId(assignment),
-          ]),
-        ),
         positionLabels: Object.fromEntries(
           release.tracks.map((track) => [
             track.id,

@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { Button as AriaButton, type ButtonProps } from "react-aria-components";
 import {
   type ManualReleasePreparationMessageKey,
@@ -16,6 +17,7 @@ function Button({ className, ...props }: ButtonProps) {
 
 export function ManualReleasePreparationView({
   locale,
+  compact = false,
   value,
   disabled = false,
   pending = false,
@@ -24,7 +26,8 @@ export function ManualReleasePreparationView({
   errors = [],
   onValueChange,
   onPrepare,
-}: ManualReleasePreparationViewProps) {
+}: ManualReleasePreparationViewProps & { compact?: boolean }) {
+  const id = useId();
   const message = (
     key: ManualReleasePreparationMessageKey,
     values?: Record<string, string | number>,
@@ -33,32 +36,62 @@ export function ManualReleasePreparationView({
     value.trim() && !pending && !disabled && !prepareDisabled,
   );
 
+  const form = (
+    <form
+      className="flex flex-wrap gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (canPrepare) onPrepare();
+      }}
+    >
+      <label className="sr-only" htmlFor={`${id}-value`}>
+        {message("releaseMBIDOrURL")}
+      </label>
+      <input
+        id={`${id}-value`}
+        aria-describedby={compact ? undefined : `${id}-description`}
+        placeholder={compact ? message("releaseMBIDOrURL") : undefined}
+        className="min-h-9 min-w-0 flex-[1_1_12rem] rounded-lg border border-[var(--control)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] placeholder:text-[var(--muted)] hover:border-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 max-[600px]:text-base pointer-coarse:min-h-11"
+        value={value}
+        disabled={pending || disabled}
+        onChange={(event) => onValueChange(event.target.value)}
+      />
+      <Button type="submit" isDisabled={!canPrepare}>
+        {message("prepareRelease")}
+      </Button>
+    </form>
+  );
+  const description = (
+    <p id={`${id}-description`} className="m-0 text-sm text-[var(--muted)]">
+      {message("selectReleaseDescription")}
+    </p>
+  );
   return (
     <section
-      className="grid min-w-0 content-start gap-2"
-      aria-labelledby="manual-release-title"
+      className={`grid min-w-0 content-start gap-2 ${compact ? "has-[details[open]]:basis-full" : ""}`}
+      aria-labelledby={`${id}-title`}
     >
-      <h2 id="manual-release-title" className="m-0 text-sm font-semibold">
-        {message("selectReleaseTitle")}
-      </h2>
-      <p className="m-0 text-sm text-[var(--muted)]">
-        {message("selectReleaseDescription")}
-      </p>
-      <div className="flex flex-wrap gap-2">
-        <label className="sr-only" htmlFor="manual-release-value">
-          {message("releaseMBIDOrURL")}
-        </label>
-        <input
-          id="manual-release-value"
-          className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--control)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] placeholder:text-[var(--muted)] hover:border-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 max-[600px]:h-10"
-          value={value}
-          disabled={pending || disabled}
-          onChange={(event) => onValueChange(event.target.value)}
-        />
-        <Button onPress={onPrepare} isDisabled={!canPrepare}>
-          {message("prepareRelease")}
-        </Button>
-      </div>
+      {compact ? (
+        <details>
+          <summary
+            id={`${id}-title`}
+            className="w-fit cursor-pointer rounded-sm py-2 text-sm font-medium hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:py-3"
+          >
+            {locale === "ru"
+              ? "MBID или ссылка MusicBrainz"
+              : "MusicBrainz MBID or link"}
+          </summary>
+          {form}
+        </details>
+      ) : (
+        <>
+          <h2 id={`${id}-title`} className="m-0 text-sm font-semibold">
+            {message("selectReleaseTitle")}
+          </h2>
+          {description}
+          {form}
+        </>
+      )}
       {pending ? (
         <p role="status" className="mt-2">
           {message("preparingRelease")}

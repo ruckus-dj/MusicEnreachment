@@ -150,12 +150,15 @@ export function MatchingAutomaticHistoryView({
   const formatCount = new Intl.NumberFormat(locale);
 
   return (
-    <details className="rounded-lg border border-[var(--line)] bg-[var(--surface)] text-sm min-[1400px]:shrink-0">
-      <summary className="cursor-pointer rounded-lg px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
-        <strong className="font-semibold">{copy.heading}</strong>
-        <span className="text-[var(--muted)]"> · {status}</span>
+    <details className="shrink-0 text-sm">
+      <summary className="cursor-pointer rounded px-1 py-1 text-[var(--muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]">
+        <span>{status}</span>
+        <span className="ml-2 text-[var(--accent)] underline underline-offset-2">
+          {locale === "ru" ? "Подробности" : "Details"}
+        </span>
       </summary>
-      <div className="space-y-2 border-t border-[var(--line)] px-3 py-2 min-[1400px]:max-h-[max(16rem,25dvh)] min-[1400px]:overflow-y-auto">
+      <div className="max-h-[16dvh] space-y-2 overflow-y-auto border-t border-[var(--line)] px-1 py-2">
+        <h3 className="font-medium">{copy.heading}</h3>
         {entries.size ? (
           <dl className="space-y-1">
             {stages.map((stage) => {

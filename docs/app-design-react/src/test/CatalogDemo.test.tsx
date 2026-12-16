@@ -623,7 +623,7 @@ it("retains matching search and preparation while creating a Local release", asy
   render(<CatalogDemo />);
   const search = within(screen.getByRole("region", { name: "Поиск изданий" }));
   fireEvent.change(
-    search.getByRole("textbox", { name: "Артист и название издания" }),
+    search.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
     { target: { value: "Northern Lines" } },
   );
   fireEvent.click(search.getByRole("button", { name: "Искать" }));
@@ -656,7 +656,7 @@ it("retains matching search and preparation while creating a Local release", asy
     screen.getByRole("heading", { name: "Создать свой релиз" }),
   ).toHaveFocus();
   expect(
-    screen.queryByRole("textbox", { name: "Артист и название издания" }),
+    screen.queryByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
   ).not.toBeInTheDocument();
   expect(
     within(matchingScreen).getByDisplayValue("Northern Lines"),
@@ -690,7 +690,7 @@ it("retains matching search and preparation while creating a Local release", asy
     }),
   ).toBeInTheDocument();
   expect(
-    screen.getByRole("textbox", { name: "Артист и название издания" }),
+    screen.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
   ).toHaveValue("Northern Lines");
   expect(
     screen.getByRole("textbox", {

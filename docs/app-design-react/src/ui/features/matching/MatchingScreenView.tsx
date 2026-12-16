@@ -1,39 +1,29 @@
-import { type Ref, useEffect, useMemo, useRef, useState } from "react";
+import { type Ref, useEffect, useRef, useState } from "react";
 import { Input, Label, TextField } from "react-aria-components";
 import { AppBreadcrumbs } from "../../components/AppBreadcrumbs";
 import { AppButton } from "../../components/AppButton";
 import { focusView } from "../../components/useViewFocus";
-import {
-  IncomingTagEncodingReviewOutlet,
-  type IncomingTagEncodingReviewSource,
-} from "../incoming/IncomingTagEncodingReviewOutlet";
 import type { ManualReleasePreparationSource } from "./ManualReleasePreparationOutlet";
 import type { ManualSearchSource } from "./ManualSearchOutlet";
+import {
+  type MatchingAutomaticHistory,
+  MatchingAutomaticHistoryView,
+} from "./MatchingAutomaticHistoryView";
 import { MatchingBoard, type MatchingBoardProps } from "./MatchingBoard";
-import { MatchingEvidenceInspector } from "./MatchingEvidenceInspector";
+import type { MatchingBoardSource } from "./MatchingBoardSourceLabel";
 import { MatchingPreview, type MatchingPreviewRow } from "./MatchingPreview";
 import { MatchingReviewSearchView } from "./MatchingReviewSearchView";
 import {
   type MatchingSavedReceiptModel,
   MatchingSavedReceiptView,
 } from "./MatchingSavedReceiptView";
-import { MatchingSourcePathLabel } from "./MatchingSourcePathLabel";
-import { MatchingSourceSortSelect } from "./MatchingSourceSortSelect";
 import {
-  MatchingWorkspaceLayout,
-  matchingInspectorActions,
-  matchingInspectorContent,
-  matchingInspectorPanel,
-} from "./MatchingWorkspaceLayout";
-import {
-  matchingBoardClass,
-  matchingBoardClasses,
-} from "./matchingBoardStyles";
-import {
-  compareSourceFiles,
-  type SourceFileSort,
-  sourceOrderKey,
-} from "./sourceFileOrder";
+  MatchingFileDetails,
+  type MatchingSourceInspection,
+  MatchingSourceList,
+} from "./MatchingSourceReview";
+import { MatchingWorkspaceLayout } from "./MatchingWorkspaceLayout";
+import type { SourceFileSort } from "./sourceFileOrder";
 import type {
   MatchingWorkspaceCandidate,
   MatchingWorkspaceLocale,
@@ -51,6 +41,7 @@ export type MatchingScreenViewHeading = {
   backHref: string;
   backLabel: string;
   sourceDirectoryLabel?: string;
+  shortTitle?: string;
   sourcePath?: string;
   title: string;
   hint?: string;
@@ -145,6 +136,7 @@ type MatchingScreenViewInspector = {
   title: string;
   context?: string;
   evidence: MatchingScreenViewEvidence | null;
+  source?: MatchingSourceInspection;
   emptyText: string;
   actions?: MatchingScreenViewInspectorActions;
 };
@@ -164,14 +156,6 @@ type MatchingScreenViewEmptyBoard = {
   };
 };
 
-type MatchingScreenViewSummaryTable = {
-  label: string;
-  heading: string;
-  columns: readonly [string, string, string, string];
-  values: readonly [string, string, string, string];
-  note: string;
-};
-
 type MatchingScreenViewReview = {
   releaseSelection: {
     heading: string;
@@ -186,38 +170,43 @@ type MatchingScreenViewReview = {
   candidates: {
     heading: string;
     rows: readonly MatchingScreenViewCandidateRow[];
-    emptyText: string;
   };
 };
 
 export type MatchingScreenViewWorkspace = {
   kind: "workspace";
+  groupId?: string;
+  navigation?: {
+    previous?: string;
+    next?: string;
+    index: number;
+    total: number;
+  };
+  selectedEdition?: { title: string; detail: string };
+  compilation?: boolean;
+  prepareReleaseId?: string;
   locale: MatchingWorkspaceLocale;
   hidden?: boolean;
   heading: MatchingScreenViewHeading;
   feedback?: { text: string; visible: boolean };
   summary?: { assigned: string; free: string; detail: string };
   status?: { loading?: string; error?: string };
-  draftHint?: string;
   groupSelect?: {
     label: string;
     value: string;
     options: readonly MatchingScreenViewOption[];
     onChange: (value: string) => void;
   };
-  encoding?: IncomingTagEncodingReviewSource;
+  /** Null means the review was read but has no automatic history. */
+  automaticHistory?: MatchingAutomaticHistory | null;
   evaluation?: {
     loading?: string;
     error?: { text: string; retry: MatchingScreenViewAction };
-    notRun?: string;
     unavailable?: string;
-    noReleases?: string;
   };
   authority?: {
     heading: string;
-    modeLabel: string;
-    mode: string;
-    explanation: string;
+    mode?: string;
     notice?: string;
     returnToAutomatic?: MatchingScreenViewAction;
     refresh?: MatchingScreenViewAction;
@@ -228,7 +217,14 @@ export type MatchingScreenViewWorkspace = {
   review?: MatchingScreenViewReview;
   board: MatchingScreenViewBoard | null;
   emptyBoard?: MatchingScreenViewEmptyBoard;
-  summaryTable?: MatchingScreenViewSummaryTable;
+  sourceReview?: {
+    heading: string;
+    emptyText: string;
+    sources: readonly MatchingBoardSource[];
+    onSelect: (id: string) => void;
+    loading?: string;
+    retry?: MatchingScreenViewAction;
+  };
   inspector: MatchingScreenViewInspector;
   recording?: MatchingScreenViewRecording | null;
   footer?: MatchingScreenViewFooter | null;
@@ -271,14 +267,7 @@ export type MatchingScreenViewModel =
 const pageSectionClass =
   "relative mx-auto w-full max-w-[1500px] px-0 text-[var(--ink)]";
 
-const workspaceSectionClass = [
-  "relative mx-auto w-full max-w-[1500px] px-0 text-[var(--ink)]",
-  "min-[1400px]:flex min-[1400px]:h-full min-[1400px]:min-h-0 min-[1400px]:flex-col",
-].join(" ");
-
 const pageTitleClass =
-  "m-0 mt-2 text-[26px]/[1.2] font-semibold tracking-[-.02em] [text-wrap:balance]";
-const workspaceTitleClass =
   "m-0 mt-2 text-[26px]/[1.2] font-semibold tracking-[-.02em] [text-wrap:balance]";
 const sectionHeadingClass = "m-0 mb-3 text-base font-semibold";
 const surfacePanel =
@@ -287,54 +276,11 @@ const recordingFieldClass = "min-w-0";
 const recordingInputClass =
   "h-9 min-w-0 w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] hover:border-[var(--control)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0";
 
-function ScreenHeader({
-  heading,
-  workspace,
-}: {
-  heading: MatchingScreenViewHeading;
-  workspace: boolean;
-}) {
-  return (
-    <header className={workspace ? "mb-4 min-[1400px]:shrink-0" : undefined}>
-      <AppBreadcrumbs
-        label={heading.backLabel}
-        items={[
-          {
-            id: "back",
-            label: heading.backLabel,
-            href: heading.backHref,
-          },
-          ...(workspace && heading.sourceDirectoryLabel && heading.sourcePath
-            ? [
-                {
-                  id: "source",
-                  label: `${heading.sourceDirectoryLabel}: ${heading.sourcePath}`,
-                },
-              ]
-            : []),
-          { id: "current", label: heading.title },
-        ]}
-      />
-      <h1
-        id={heading.id}
-        ref={heading.headingRef}
-        tabIndex={heading.headingRef || heading.id ? -1 : undefined}
-        className={workspace ? workspaceTitleClass : pageTitleClass}
-      >
-        {heading.title}
-      </h1>
-      {heading.hint ? (
-        <p className="mt-1 text-[var(--muted)]">{heading.hint}</p>
-      ) : null}
-    </header>
-  );
-}
-
 function ReviewSelection({ review }: { review: MatchingScreenViewReview }) {
   const { releaseSelection, candidates } = review;
   return (
     <div className="mt-3 space-y-3">
-      <h3 className="font-medium">{releaseSelection.heading}</h3>
+      <h3 className="sr-only">{releaseSelection.heading}</h3>
       <label className="block text-sm font-medium">
         {releaseSelection.label}
         <select
@@ -354,11 +300,11 @@ function ReviewSelection({ review }: { review: MatchingScreenViewReview }) {
       {releaseSelection.savedText ? (
         <p className="text-sm">{releaseSelection.savedText}</p>
       ) : null}
-      <details className="rounded border border-[var(--line)] p-2">
-        <summary className="cursor-pointer font-medium">
-          {candidates.heading}
-        </summary>
-        {candidates.rows.length ? (
+      {candidates.rows.length ? (
+        <details className="text-sm">
+          <summary className="cursor-pointer font-medium">
+            {candidates.heading}
+          </summary>
           <ul className="mt-2 max-h-[22rem] space-y-2 overflow-y-auto text-sm">
             {candidates.rows.map((row) => (
               <li
@@ -371,239 +317,9 @@ function ReviewSelection({ review }: { review: MatchingScreenViewReview }) {
               </li>
             ))}
           </ul>
-        ) : (
-          <p className="text-sm">{candidates.emptyText}</p>
-        )}
-      </details>
-    </div>
-  );
-}
-
-function Inspector({
-  locale,
-  inspector,
-}: {
-  locale: MatchingWorkspaceLocale;
-  inspector: MatchingScreenViewInspector;
-}) {
-  const { actions } = inspector;
-  return (
-    <section
-      data-matching-inspector
-      aria-label={inspector.ariaLabel}
-      className={matchingInspectorPanel}
-    >
-      <div className={matchingInspectorContent}>
-        <h2 className={sectionHeadingClass}>{inspector.title}</h2>
-        {inspector.context ? (
-          <p className="mt-1 text-sm wrap-anywhere">{inspector.context}</p>
-        ) : inspector.evidence?.fileName ? (
-          <p className="mt-1 text-sm wrap-anywhere">
-            {inspector.evidence.fileName}
-          </p>
-        ) : null}
-        {inspector.evidence ? (
-          <MatchingEvidenceInspector
-            position={inspector.evidence.position}
-            rawTags={inspector.evidence.rawTags}
-            displayTags={inspector.evidence.displayTags}
-            candidate={inspector.evidence.candidate}
-            locale={locale}
-          />
-        ) : (
-          <p className="mt-2 text-sm text-[var(--muted)]">
-            {inspector.emptyText}
-          </p>
-        )}
-      </div>
-      {actions ? (
-        <aside
-          data-matching-actions
-          className={matchingInspectorActions}
-          aria-label={actions.ariaLabel}
-        >
-          {actions.error ? (
-            <p
-              role="alert"
-              className="w-full rounded-lg border border-[color-mix(in_srgb,var(--error)_25%,transparent)] bg-[var(--error-soft)] p-2.5 text-sm text-[var(--error)]"
-            >
-              {actions.error}
-            </p>
-          ) : null}
-          {actions.notice ? (
-            <p
-              role="status"
-              className="w-full rounded-lg border border-[color-mix(in_srgb,var(--success)_25%,transparent)] bg-[var(--success-soft)] p-2.5 text-sm text-[var(--success)]"
-            >
-              {actions.notice}
-            </p>
-          ) : null}
-          {actions.stale ? <p role="status">{actions.stale}</p> : null}
-          {actions.buttons.map((button) => (
-            <AppButton
-              key={button.label}
-              isDisabled={button.disabled}
-              onPress={button.onPress}
-            >
-              {button.label}
-            </AppButton>
-          ))}
-        </aside>
+        </details>
       ) : null}
-    </section>
-  );
-}
-
-function EmptyBoard({
-  board,
-  locale,
-  sourceSort,
-  onSourceSortChange,
-  hidden = false,
-}: {
-  board: MatchingScreenViewEmptyBoard;
-  locale: MatchingWorkspaceLocale;
-  sourceSort: SourceFileSort;
-  onSourceSortChange: (sort: SourceFileSort) => void;
-  hidden?: boolean;
-}) {
-  const collator = useMemo(
-    () => new Intl.Collator(locale, { numeric: true, sensitivity: "base" }),
-    [locale],
-  );
-  const sources = useMemo(
-    () =>
-      [...board.sources.members].sort((left, right) =>
-        compareSourceFiles(
-          sourceOrderKey(left),
-          sourceOrderKey(right),
-          sourceSort,
-          collator,
-        ),
-      ),
-    [board.sources.members, collator, sourceSort],
-  );
-  return (
-    <>
-      <section
-        data-matching-positions
-        className={matchingBoardClass.panel}
-        aria-labelledby="assignment-board-title"
-      >
-        <h2 id="assignment-board-title" className={matchingBoardClass.heading}>
-          {board.positions.heading}
-        </h2>
-        {board.positions.loading ? (
-          <p role="status" className={matchingBoardClass.instructions}>
-            {board.positions.loading}
-          </p>
-        ) : board.positions.error ? (
-          <AppButton
-            isDisabled={board.positions.error.disabled}
-            onPress={board.positions.error.onPress}
-          >
-            {board.positions.error.label}
-          </AppButton>
-        ) : (
-          <p className={matchingBoardClass.instructions}>
-            {board.positions.instruction}
-          </p>
-        )}
-      </section>
-      <section
-        data-matching-sources
-        className={matchingBoardClass.panel}
-        aria-labelledby="matching-sources-title"
-      >
-        <h2 id="matching-sources-title" className={matchingBoardClass.heading}>
-          {board.sources.heading}
-        </h2>
-        <p className={matchingBoardClass.instructions}>
-          {board.sources.instruction}
-        </p>
-        <MatchingSourceSortSelect
-          locale={locale}
-          value={sourceSort}
-          onChange={onSourceSortChange}
-          disabled={sources.length < 2}
-          hidden={hidden}
-        />
-        {sources.length ? (
-          <ul className={matchingBoardClass.list}>
-            {sources.map((member) => (
-              <li
-                key={member.id}
-                className={matchingBoardClasses(
-                  matchingBoardClass.source,
-                  matchingBoardClass.listItem,
-                )}
-              >
-                {member.path ? (
-                  <details className="min-w-0">
-                    <summary
-                      aria-label={member.path}
-                      className={matchingBoardClasses(
-                        "cursor-pointer rounded text-xs marker:text-[var(--muted)]",
-                        matchingBoardClass.focusRing,
-                      )}
-                    >
-                      <span className="inline-block max-w-[calc(100%_-_1rem)] align-middle">
-                        <MatchingSourcePathLabel source={member} />
-                      </span>
-                    </summary>
-                    <p className="m-0 mt-1 wrap-anywhere text-xs text-[var(--muted)]">
-                      {member.path}
-                    </p>
-                  </details>
-                ) : (
-                  <MatchingSourcePathLabel source={member} />
-                )}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className={matchingBoardClass.empty}>{board.sources.emptyText}</p>
-        )}
-      </section>
-    </>
-  );
-}
-
-function SummaryTable({
-  summaryTable,
-}: {
-  summaryTable: MatchingScreenViewSummaryTable;
-}) {
-  return (
-    <section
-      className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
-      aria-label={summaryTable.label}
-    >
-      <h2 className="font-semibold">{summaryTable.heading}</h2>
-      <div className="mt-2 overflow-x-auto">
-        <table className="w-full border-collapse text-left text-sm">
-          <thead>
-            <tr>
-              {summaryTable.columns.map((column) => (
-                <th key={column} className="border-b p-2">
-                  {column}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              {summaryTable.values.map((value, index) => (
-                <td key={summaryTable.columns[index]} className="border-b p-2">
-                  {value}
-                </td>
-              ))}
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p className="mt-2 text-sm">{summaryTable.note}</p>
-    </section>
+    </div>
   );
 }
 
@@ -612,49 +328,46 @@ export function MatchingScreenView({
 }: {
   model: MatchingScreenViewModel;
 }) {
-  const workspace = model.kind === "workspace";
-  const spacedSections =
-    workspace && Boolean(model.status || model.groupSelect || model.review);
+  const { heading } = model;
+  if (model.kind === "workspace")
+    return (
+      <Desk
+        key={
+          model.groupId ??
+          model.groupSelect?.value ??
+          model.board?.groupId ??
+          heading.id
+        }
+        model={model}
+      />
+    );
   return (
-    <section
-      data-matching-screen={workspace ? "" : undefined}
-      hidden={model.hidden}
-      aria-labelledby={model.heading.id}
-      className={`${workspace ? workspaceSectionClass : pageSectionClass}${spacedSections ? " space-y-4" : ""}`}
-      onKeyDown={
-        workspace
-          ? (event) => {
-              if (event.key === "Escape") model.onEscape?.();
-            }
-          : undefined
-      }
-    >
-      <ScreenHeader heading={model.heading} workspace={workspace} />
-      <MatchingScreenContent model={model} />
+    <section hidden={model.hidden} className={pageSectionClass}>
+      <AppBreadcrumbs
+        label={heading.backLabel}
+        items={[
+          { id: "back", label: heading.backLabel, href: heading.backHref },
+          { id: "current", label: heading.title },
+        ]}
+      />
+      <h1
+        className={pageTitleClass}
+        ref={heading.headingRef}
+        id={heading.id}
+        tabIndex={-1}
+      >
+        {heading.title}
+      </h1>
+      <Outcome model={model} />
     </section>
   );
 }
 
-function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
-  const [sourceSort, setSourceSort] = useState<SourceFileSort>("track");
-  const previewHeading = useRef<HTMLHeadingElement>(null);
-  const lastRevision = useRef<string | undefined>(undefined);
-  const previewRevision =
-    model.kind === "workspace" ? model.preview?.revision : undefined;
-  const visible = !model.hidden;
-  useEffect(() => {
-    if (lastRevision.current === previewRevision) return;
-    lastRevision.current = previewRevision;
-    if (!previewRevision || !visible) return;
-    const reduced = window.matchMedia?.(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-    focusView(previewHeading.current, {
-      scroll: { block: "start", behavior: reduced ? "auto" : "smooth" },
-      scrollFirst: true,
-      preventScroll: true,
-    });
-  }, [previewRevision, visible]);
+function Outcome({
+  model,
+}: {
+  model: Exclude<MatchingScreenViewModel, MatchingScreenViewWorkspace>;
+}) {
   if (model.kind === "loading" || model.kind === "error") {
     return (
       <>
@@ -680,166 +393,336 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
   if (model.kind === "receipt") {
     return <MatchingSavedReceiptView key={model.body.key} model={model.body} />;
   }
+}
 
-  const { inspector, recording, footer, preview } = model;
-  const board = model.board;
-
-  return (
-    <>
-      {model.feedback ? (
-        <div className="mb-3 min-w-0" data-matching-feedback>
-          <div
-            role="status"
-            aria-live="polite"
-            className={
-              model.feedback.visible
-                ? "m-0 rounded-lg border border-[var(--line)] bg-[var(--accent-soft)] px-3.5 py-2 text-sm text-[var(--ink)]"
-                : "m-0 min-h-0 text-sm text-[var(--muted)]"
-            }
-          >
-            {model.feedback.text}
-          </div>
-        </div>
-      ) : null}
-      {model.summary ? (
-        <div className="incoming-summary mb-4 flex flex-wrap items-center gap-x-6 gap-y-2 rounded-lg border border-[var(--line)] bg-[var(--raised)] px-4 py-2.5 text-sm text-[var(--muted)] min-[1400px]:shrink-0">
-          <strong className="text-[var(--ink)]">
-            {model.summary.assigned}
-          </strong>
-          <span>{model.summary.free}</span>
-          <span>{model.summary.detail}</span>
-        </div>
-      ) : null}
-      {model.status?.loading ? (
-        <p role="status">{model.status.loading}</p>
-      ) : null}
-      {model.status?.error ? <p role="alert">{model.status.error}</p> : null}
-      {model.draftHint ? (
-        <p className="m-0 text-sm text-[var(--muted)]">{model.draftHint}</p>
-      ) : null}
-      {model.groupSelect ? (
-        <label className="block max-w-2xl text-sm font-medium">
-          {model.groupSelect.label}
-          <select
-            className="mt-1 block w-full rounded border border-[var(--control)] bg-[var(--surface)] p-2"
-            value={model.groupSelect.value}
-            onChange={(event) =>
-              model.groupSelect?.onChange(event.target.value)
-            }
-          >
-            {model.groupSelect.options.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </label>
-      ) : null}
-      {model.encoding ? (
-        <IncomingTagEncodingReviewOutlet
-          source={model.encoding}
-          locale={model.locale}
-        />
-      ) : null}
-      {model.evaluation?.loading ? (
-        <p role="status">{model.evaluation.loading}</p>
-      ) : null}
-      {model.evaluation?.error ? (
-        <div role="alert" className="space-y-2">
-          <p>{model.evaluation.error.text}</p>
-          <AppButton
-            isDisabled={model.evaluation.error.retry.disabled}
-            onPress={model.evaluation.error.retry.onPress}
-          >
-            {model.evaluation.error.retry.label}
-          </AppButton>
-        </div>
-      ) : null}
-      {model.evaluation?.notRun ? (
-        <p className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[var(--warning-soft)] p-3 text-sm text-[var(--warning)]">
-          {model.evaluation.notRun}
-        </p>
-      ) : null}
-      {model.authority ? (
-        <section
-          className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
-          aria-labelledby="authority-title"
+function Desk({ model }: { model: MatchingScreenViewWorkspace }) {
+  const {
+    board,
+    locale,
+    heading,
+    inspector,
+    sourceReview,
+    preview,
+    recording,
+    selectedEdition,
+    navigation,
+    groupSelect,
+  } = model;
+  const ru = locale === "ru";
+  const [sort, setSort] = useState<SourceFileSort>("track");
+  const [searchFor, change] = useState<string | null>();
+  const release = board?.release;
+  const preparing =
+    "releaseId" in model.preparation
+      ? model.preparation.releaseId
+      : model.prepareReleaseId;
+  const searching =
+    !release ||
+    release.release_id === searchFor ||
+    Boolean(preparing && searchFor === undefined);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const revision = preview?.revision;
+  useEffect(() => {
+    if (revision && !model.hidden)
+      focusView(previewHeading.current, { preventScroll: true });
+  }, [revision, model.hidden]);
+  const switchAction = board && (
+    <AppButton
+      size="sm"
+      onPress={() => change(searching ? null : release?.release_id)}
+    >
+      {searching
+        ? ru
+          ? "К трекам"
+          : "Back to tracks"
+        : ru
+          ? "Сменить издание"
+          : "Change edition"}
+    </AppButton>
+  );
+  const editionHeader = (
+    <div className="flex w-full min-w-0 items-center justify-between gap-2">
+      <div className="min-w-0">
+        <h2
+          className="truncate font-semibold"
+          title={selectedEdition?.title ?? release?.title}
         >
-          <h2 id="authority-title" className="font-semibold">
-            {model.authority.heading}
-          </h2>
-          <p className="mt-1 text-sm">
-            {model.authority.modeLabel} <strong>{model.authority.mode}</strong>
+          {selectedEdition?.title ?? release?.title}
+        </h2>
+        {selectedEdition && (
+          <p
+            className="truncate text-xs text-[var(--muted)]"
+            title={selectedEdition.detail}
+          >
+            {selectedEdition.detail}
           </p>
-          <p className="mt-1 text-sm">{model.authority.explanation}</p>
-          {model.authority.notice ? (
-            <p
-              role="status"
-              className="mt-2 rounded-lg border border-[color-mix(in_srgb,var(--success)_25%,transparent)] bg-[var(--success-soft)] p-3 text-sm text-[var(--success)]"
+        )}
+      </div>
+      {switchAction}
+    </div>
+  );
+  const source = inspector.source;
+  const search = model.search;
+  const editionSearch: ManualSearchSource =
+    "searchData" in search
+      ? {
+          ...search,
+          onSelect(selection) {
+            const accepted = search.onSelect(selection);
+            if (accepted) change(null);
+            return accepted;
+          },
+        }
+      : search;
+  const { actions } = inspector;
+  return (
+    <section
+      data-matching-screen=""
+      data-fill-window=""
+      hidden={model.hidden}
+      aria-labelledby={heading.id}
+      className={`${pageSectionClass} flex h-full min-h-[360px] flex-col gap-2 overflow-clip`}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.defaultPrevented)
+          model.onEscape?.();
+      }}
+    >
+      <header className="flex min-h-9 items-center gap-3">
+        <a
+          className="shrink-0 rounded text-sm text-[var(--muted)] hover:underline"
+          href={heading.backHref}
+          aria-label={heading.backLabel}
+        >
+          ← <span className="max-[700px]:hidden">{heading.backLabel}</span>
+        </a>
+        <h1
+          id={heading.id}
+          ref={heading.headingRef}
+          tabIndex={-1}
+          title={heading.title}
+          aria-label={heading.title}
+          className="min-w-0 flex-1 truncate font-semibold"
+        >
+          <span className="max-[700px]:hidden">{heading.title}</span>
+          <span className="min-[700px]:hidden">
+            {heading.shortTitle ?? heading.title}
+          </span>
+        </h1>
+        {navigation ? (
+          <nav
+            className="flex items-center gap-1 tabular-nums"
+            aria-label={groupSelect?.label ?? (ru ? "Группы" : "Groups")}
+          >
+            {navigation.previous && (
+              <a
+                className="grid size-9 place-items-center rounded text-xl hover:bg-[var(--raised)]"
+                aria-label={ru ? "Предыдущая группа" : "Previous group"}
+                href={navigation.previous}
+              >
+                ‹
+              </a>
+            )}
+            <span className="whitespace-nowrap text-sm">
+              {navigation.index} / {navigation.total}
+            </span>
+            {navigation.next && (
+              <a
+                className="grid size-9 place-items-center rounded text-xl hover:bg-[var(--raised)]"
+                aria-label={ru ? "Следующая группа" : "Next group"}
+                href={navigation.next}
+              >
+                ›
+              </a>
+            )}
+          </nav>
+        ) : (
+          groupSelect && (
+            <select
+              className="w-1/3 truncate rounded border p-1"
+              aria-label={groupSelect.label}
+              value={groupSelect.value}
+              onChange={(event) => groupSelect.onChange(event.target.value)}
             >
-              {model.authority.notice}
-            </p>
-          ) : null}
-          {model.authority.returnToAutomatic ? (
-            <div className="mt-3">
+              {groupSelect.options.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          )
+        )}
+      </header>
+      <div className="max-h-[20dvh] shrink-0 overflow-y-auto empty:hidden">
+        {model.status?.loading ? (
+          <p role="status">{model.status.loading}</p>
+        ) : null}
+        {model.status?.error ? <p role="alert">{model.status.error}</p> : null}
+        {model.evaluation?.loading ? (
+          <p role="status">{model.evaluation.loading}</p>
+        ) : null}
+        {model.evaluation?.error ? (
+          <div role="alert" className="space-y-2">
+            <p>{model.evaluation.error.text}</p>
+            <AppButton
+              isDisabled={model.evaluation.error.retry.disabled}
+              onPress={model.evaluation.error.retry.onPress}
+            >
+              {model.evaluation.error.retry.label}
+            </AppButton>
+          </div>
+        ) : null}
+        {model.authority ? (
+          <section
+            className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm"
+            aria-labelledby="authority-title"
+          >
+            <h2
+              id="authority-title"
+              className={model.authority.mode ? "font-semibold" : "sr-only"}
+            >
+              {model.authority.mode ?? model.authority.heading}
+            </h2>
+            {model.authority.notice ? (
+              <p
+                role="status"
+                className="mt-2 rounded-lg border border-[color-mix(in_srgb,var(--success)_25%,transparent)] bg-[var(--success-soft)] p-3 text-sm text-[var(--success)]"
+              >
+                {model.authority.notice}
+              </p>
+            ) : null}
+            {model.authority.returnToAutomatic ? (
               <AppButton
                 isDisabled={model.authority.returnToAutomatic.disabled}
                 onPress={model.authority.returnToAutomatic.onPress}
               >
                 {model.authority.returnToAutomatic.label}
               </AppButton>
-            </div>
-          ) : null}
-          {model.authority.refresh ? (
-            <AppButton
-              isDisabled={model.authority.refresh.disabled}
-              onPress={model.authority.refresh.onPress}
-            >
-              {model.authority.refresh.label}
-            </AppButton>
-          ) : null}
-        </section>
-      ) : null}
-      {model.evaluation?.unavailable ? (
-        <p className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[var(--warning-soft)] p-3 text-sm text-[var(--warning)]">
-          {model.evaluation.unavailable}
-        </p>
-      ) : null}
-      {model.evaluation?.noReleases ? (
-        <p className="rounded-lg border border-[var(--line)] p-3 text-sm">
-          {model.evaluation.noReleases}
-        </p>
-      ) : null}
-      <MatchingReviewSearchView
-        locale={model.locale}
-        createLocalReleaseHref={model.createLocalReleaseHref}
-        search={model.search}
-        preparation={model.preparation}
-      >
-        {model.review ? <ReviewSelection review={model.review} /> : null}
-      </MatchingReviewSearchView>
-      <MatchingWorkspaceLayout>
-        {board ? (
-          <MatchingBoard
-            {...board}
-            hidden={model.hidden}
-            sourceSort={sourceSort}
-            onSourceSortChange={setSourceSort}
-          />
-        ) : model.emptyBoard ? (
-          <EmptyBoard
-            board={model.emptyBoard}
-            locale={model.locale}
-            sourceSort={sourceSort}
-            onSourceSortChange={setSourceSort}
-            hidden={model.hidden}
-          />
+            ) : null}
+            {model.authority.refresh ? (
+              <AppButton
+                isDisabled={model.authority.refresh.disabled}
+                onPress={model.authority.refresh.onPress}
+              >
+                {model.authority.refresh.label}
+              </AppButton>
+            ) : null}
+          </section>
         ) : null}
-        <Inspector locale={model.locale} inspector={inspector} />
-      </MatchingWorkspaceLayout>
-      {model.summaryTable ? (
-        <SummaryTable summaryTable={model.summaryTable} />
-      ) : null}
+        {model.evaluation?.unavailable ? (
+          <p className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[var(--warning-soft)] p-3 text-sm text-[var(--warning)]">
+            {model.evaluation.unavailable}
+          </p>
+        ) : null}
+        {sourceReview?.loading && <p role="status">{sourceReview.loading}</p>}
+        {sourceReview?.retry && (
+          <AppButton
+            onPress={sourceReview.retry.onPress}
+            isDisabled={sourceReview.retry.disabled}
+          >
+            {sourceReview.retry.label}
+          </AppButton>
+        )}
+        {actions && (
+          <aside
+            data-matching-actions
+            aria-label={actions.ariaLabel}
+            className="flex flex-wrap items-center gap-2"
+          >
+            {actions.error && <p role="alert">{actions.error}</p>}
+            {actions.notice && <p role="status">{actions.notice}</p>}
+            {actions.stale && <p role="status">{actions.stale}</p>}
+            {actions.buttons.map((button) => (
+              <AppButton
+                key={button.label}
+                onPress={button.onPress}
+                isDisabled={button.disabled}
+              >
+                {button.label}
+              </AppButton>
+            ))}
+          </aside>
+        )}
+      </div>
+      <div hidden={!!preview} className="min-h-0 flex-1">
+        <MatchingWorkspaceLayout
+          model={model}
+          searching={searching}
+          details={
+            source && (
+              <MatchingFileDetails
+                key={source.id}
+                source={source}
+                position={searching ? undefined : inspector.evidence?.position}
+                candidate={inspector.evidence?.candidate}
+                capturedTags={inspector.evidence?.rawTags}
+                locale={locale}
+              />
+            )
+          }
+        >
+          {board ? (
+            <MatchingBoard
+              {...board}
+              hidden={model.hidden}
+              positionsHidden={searching}
+              editionHeader={editionHeader}
+              sourceSort={sort}
+              onSourceSortChange={setSort}
+            />
+          ) : sourceReview ? (
+            <MatchingSourceList
+              {...sourceReview}
+              selectedId={source?.id}
+              locale={locale}
+              sort={sort}
+              onSortChange={setSort}
+              hidden={model.hidden}
+            />
+          ) : (
+            <MatchingSourceList
+              heading={
+                model.emptyBoard?.sources.heading ?? (ru ? "Файлы" : "Files")
+              }
+              sources={model.emptyBoard?.sources.members ?? []}
+              emptyText={
+                model.emptyBoard?.sources.emptyText ?? inspector.emptyText
+              }
+              onSelect={() => {}}
+              locale={locale}
+              sort={sort}
+              onSortChange={setSort}
+            />
+          )}
+          <section
+            hidden={!searching}
+            data-edition-search
+            className="flex min-h-0 flex-col gap-2 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-semibold">
+                {ru ? "Подобрать издание" : "Find an edition"}
+              </h2>
+              {switchAction}
+            </div>
+            {model.automaticHistory && (
+              <MatchingAutomaticHistoryView
+                history={model.automaticHistory}
+                locale={locale}
+              />
+            )}
+            <MatchingReviewSearchView
+              locale={locale}
+              createLocalReleaseHref={model.createLocalReleaseHref}
+              search={editionSearch}
+              compilation={model.compilation}
+              sourceTags={source?.tags}
+              preparation={model.preparation}
+            >
+              {model.review && <ReviewSelection review={model.review} />}
+            </MatchingReviewSearchView>
+          </section>
+        </MatchingWorkspaceLayout>
+      </div>
       {recording && (
         <section
           className={`matching-recording ${surfacePanel} mt-3 min-[1400px]:max-h-[25dvh] min-[1400px]:shrink-0 min-[1400px]:overflow-y-auto`}
@@ -881,49 +764,34 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
           </ul>
         </section>
       )}
-      {footer && (
-        <div className="matching-commit m-0 mt-4 flex flex-wrap items-center justify-between gap-x-5 gap-y-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-4 py-3 shadow-[var(--shadow)] max-[520px]:items-stretch">
-          <strong className="text-sm font-semibold text-[var(--ink)]">
-            {footer.assignedLabel}
-          </strong>
-          <span className="min-w-[220px] flex-1 text-xs text-[var(--muted)] max-[800px]:hidden">
-            {footer.summary}
-          </span>
-          <AppButton
-            className="max-[520px]:w-full"
-            isDisabled={footer.previewDisabled}
-            onPress={footer.onPreview}
+      {preview && (
+        <div className="min-h-0 flex-1 overflow-y-auto" key={preview.revision}>
+          <MatchingPreview
+            locale={model.locale}
+            headingRef={previewHeading}
+            heading={preview.heading}
+            releaseTitle={preview.releaseTitle}
+            summary={preview.summary}
+            rows={preview.rows}
+            notice={preview.notice}
+            primary={preview.primary}
+            secondary={preview.secondary}
           >
-            {footer.previewLabel}
-          </AppButton>
+            {preview.details?.items.length ? (
+              <div className="mt-2 text-sm">
+                <h3 className="font-medium">{preview.details.heading}</h3>
+                <ul className="list-inside list-disc">
+                  {preview.details.items.map((item) => (
+                    <li key={item.key}>
+                      {item.title}: {item.text}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </MatchingPreview>
         </div>
       )}
-      {preview && (
-        <MatchingPreview
-          locale={model.locale}
-          headingRef={previewHeading}
-          heading={preview.heading}
-          releaseTitle={preview.releaseTitle}
-          summary={preview.summary}
-          rows={preview.rows}
-          notice={preview.notice}
-          primary={preview.primary}
-          secondary={preview.secondary}
-        >
-          {preview.details?.items.length ? (
-            <div className="mt-2 text-sm">
-              <h3 className="font-medium">{preview.details.heading}</h3>
-              <ul className="list-inside list-disc">
-                {preview.details.items.map((item) => (
-                  <li key={item.key}>
-                    {item.title}: {item.text}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-        </MatchingPreview>
-      )}
-    </>
+    </section>
   );
 }

@@ -22,8 +22,10 @@ export function useMatchingSearch(
   }: Pick<MatchingWorkspaceData, "locale" | "search" | "initialSearchLimit">,
   selectedItem: ManualSearchSelection | null,
   onSelect: (selection: ManualSearchSelection) => boolean,
+  suggestedQuery = "",
 ): ManualSearchModel {
-  const [query, setQuery] = useState("");
+  const [draft, setDraft] = useState<string>();
+  const query = draft ?? suggestedQuery;
   const [limit, setLimit] = useState(String(initialSearchLimit));
   const [result, setResult] = useState<MatchingSearchResult>();
   const [pending, setPending] = useState(false);
@@ -43,6 +45,8 @@ export function useMatchingSearch(
 
   async function submit() {
     if (!query.trim() || !limitValue(limit) || pending) return;
+    // Keep a submitted suggestion paired with its results when the file changes.
+    setDraft(query);
     setPending(true);
     setResult(undefined);
     setSearchError(false);
@@ -85,7 +89,7 @@ export function useMatchingSearch(
     ],
     selectedItem,
     onQueryChange: (value) => {
-      setQuery(value);
+      setDraft(value);
       resetResults();
     },
     onLimitChange: (value) => {

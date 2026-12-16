@@ -18,10 +18,11 @@ it("names groups from album evidence and reports unique paths separately from so
     "Small Hours",
     "Road Notes",
     "Northern lines",
+    "Unlit Maps",
   ]);
-  expect(rows.map((row) => row.memberCount)).toEqual([8, 5, 9]);
-  expect(rows.map((row) => row.pathCount)).toEqual([8, 5, 10]);
-  expect(rows.map((row) => row.readyCount)).toEqual([8, 5, 9]);
+  expect(rows.map((row) => row.memberCount)).toEqual([8, 36, 9, 1]);
+  expect(rows.map((row) => row.pathCount)).toEqual([8, 36, 10, 1]);
+  expect(rows.map((row) => row.readyCount)).toEqual([8, 36, 9, 1]);
   const north = rows.find((row) => row.group.id === "north");
   expect(north?.paths).toEqual(
     expect.arrayContaining([

@@ -1,6 +1,13 @@
+import { useLayoutEffect, useRef } from "react";
+import { useHashLocation } from "../../../ui/app/hashLocation";
 import type { IncomingCreationData } from "../../../ui/features/incoming/IncomingCreationOutlet";
+import type { IncomingMatchingSource } from "../../../ui/features/incoming/IncomingMatchingOutlet";
 import type { IncomingWorkspaceData } from "../../../ui/features/incoming/IncomingWorkspaceView";
-import { useDemoMatchingData } from "../matching/useDemoMatchingData";
+import {
+  type IncomingMatchingRoute,
+  parseIncomingGroupsRoute,
+} from "../../../ui/features/incoming/incomingGroupsRoute";
+import { useDemoMatchingReview } from "../matching/useDemoMatchingReview";
 import {
   type IncomingScreenProps,
   useIncomingScreenDemoProvider,
@@ -14,12 +21,29 @@ type DemoIncomingInputs = {
 export function useDemoIncomingWorkspaceData({
   list,
   creationData,
-}: DemoIncomingInputs): IncomingWorkspaceData {
+}: DemoIncomingInputs): IncomingWorkspaceData & {
+  matching?: IncomingMatchingSource;
+} {
+  const route = parseIncomingGroupsRoute(useHashLocation());
+  const current = route?.view === "matching" ? route : undefined;
+  const last = useRef<IncomingMatchingRoute>(undefined);
+  useLayoutEffect(() => {
+    if (current) last.current = current;
+  }, [current]);
+  const matching = current ?? last.current;
+  const listModel = useIncomingScreenDemoProvider(list);
   return {
     creationData,
-    list: useIncomingScreenDemoProvider(list),
-    useMatchingData: function useMatchingData(request) {
-      return useDemoMatchingData({ ...list, ...request });
-    },
+    list: listModel,
+    matching: matching
+      ? {
+          useModel: useDemoMatchingReview.bind(null, {
+            ...list,
+            route: matching,
+            hidden: !current || Boolean(current.creatingLocalRelease),
+            rows: listModel.groups?.rows ?? [],
+          }),
+        }
+      : undefined,
   };
 }

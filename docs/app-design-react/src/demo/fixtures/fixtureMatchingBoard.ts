@@ -1,4 +1,5 @@
 import type { MatchingBoardProps } from "../../ui/features/matching/MatchingBoard";
+import type { MatchingBoardSource } from "../../ui/features/matching/MatchingBoardSourceLabel";
 import { readSourceTrackOrder } from "../../ui/features/matching/sourceFileOrder";
 import {
   type Assignment,
@@ -14,19 +15,28 @@ import {
 export function fixtureMatchingSources(
   memberIds: readonly string[],
   files: IncomingFiles,
-) {
+): MatchingBoardSource[] {
   return memberIds.map((id) => {
     const file = files[id];
+    const tag = (...keys: string[]) =>
+      keys
+        .flatMap((key) => file?.tags[key] ?? [])
+        .map((value) => value.trim())
+        .find(Boolean);
     return file
       ? {
           id,
           label: file.name,
           path: file.locations?.[0]?.path || file.path,
           fileName: file.name,
+          durationMs: file.duration * 1000,
           ...readSourceTrackOrder(file.tags),
-          detail: [file.tags.ARTIST?.[0], file.tags.TITLE?.[0]]
-            .filter(Boolean)
-            .join(" · "),
+          music: {
+            title: tag("TITLE"),
+            artist: tag("ARTIST", "ALBUMARTIST"),
+            album: tag("ALBUM"),
+            date: tag("DATE", "YEAR", "ALBUMDATE"),
+          },
           available: usableFile(file),
         }
       : { id, label: id };
@@ -39,6 +49,7 @@ export function fixtureMatchingBoard(
   target: OriginalRelease,
   files: IncomingFiles,
   assignments: Record<string, Assignment>,
+  artistName?: (id: string) => string | undefined,
 ) {
   const positions = target.tracks.map((track) => ({
     track_id: track.id,
@@ -46,6 +57,12 @@ export function fixtureMatchingBoard(
     position: (track.mediumPosition ?? track.position) - 1,
     displayed_number: trackNumberLabel(target, track),
     title: track.title,
+    artist:
+      track.recordingCredits
+        ?.map(({ creditName, joinPhrase }) => `${creditName}${joinPhrase}`)
+        .join("")
+        .trim() || (track.artistId ? artistName?.(track.artistId) : undefined),
+    durationMs: track.duration == null ? undefined : track.duration * 1000,
   }));
   const media = new Map<number, number[]>();
   for (const { medium, position } of positions) {

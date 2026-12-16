@@ -75,7 +75,7 @@ export function useMatchingWorkspace({
   onSelect,
 }: Props): MatchingScreenViewModel {
   const { locale, group, targets } = data;
-  const [selectedSourceId, selectSource] = useState<string | null>(null);
+  const [sourceDeselected, deselectSource] = useState(false);
   const [inspectedId, inspectPosition] = useState<string>();
   const [inspectedSourceId, inspectSource] = useState<string>();
   const [editsByTarget, setEditsByTarget] = useState<
@@ -115,7 +115,7 @@ export function useMatchingWorkspace({
   useLayoutEffect(() => {
     if (hidden || lastActiveTarget.current === targetKey) return;
     lastActiveTarget.current = targetKey;
-    selectSource(null);
+    deselectSource(false);
     inspectPosition(undefined);
     inspectSource(undefined);
     setPreview(undefined);
@@ -156,7 +156,7 @@ export function useMatchingWorkspace({
       },
     };
   }
-  if (!group || (!target && !localMode)) {
+  if (!group) {
     return {
       kind: "missing",
       locale,
@@ -164,10 +164,7 @@ export function useMatchingWorkspace({
       heading: {
         backHref,
         backLabel,
-        title: matchingMessage(
-          locale,
-          group ? "targetNotFound" : "groupNotFound",
-        ),
+        title: matchingMessage(locale, "groupNotFound"),
       },
     };
   }
@@ -191,7 +188,7 @@ export function useMatchingWorkspace({
         : !localMode && (!releaseId || releaseId === candidate.id))
     )
       return true;
-    selectSource(null);
+    deselectSource(false);
     inspectPosition(undefined);
     inspectSource(undefined);
     setPreview(undefined);
@@ -203,15 +200,28 @@ export function useMatchingWorkspace({
   }
 
   const boardCopy = matchingBoardMessages[locale];
+  const incomingCopy = incomingMessages[locale];
+  const allSources = new Map(group.sources.map((file) => [file.id, file]));
+  const inspectedFile =
+    (inspectedSourceId ? allSources.get(inspectedSourceId) : undefined) ??
+    group.sources[0];
+  const inspectFile = (id: string) => {
+    if (!allSources.has(id)) return;
+    deselectSource(false);
+    inspectSource(id);
+  };
   const common = {
     kind: "workspace" as const,
     locale,
     hidden,
+    compilation: group.compilation ?? false,
+    navigation: data.navigation,
     heading: {
       backHref,
       backLabel: matchingMessage(locale, "incomingLink"),
       sourceDirectoryLabel: matchingMessage(locale, "sourceDirectory"),
       sourcePath: group.sourcePath,
+      shortTitle: group.title,
       title: matchingTitle(group.title),
       hint: matchingMessage(
         locale,
@@ -252,18 +262,28 @@ export function useMatchingWorkspace({
       prepare: data.prepare,
       onPrepared: (id: string) => choose({ id, provider: "MusicBrainz" }, true),
     },
+    sourceReview: {
+      heading: incomingCopy.sourceFilesHeading,
+      emptyText: incomingCopy.noFilesInGroup,
+      sources: group.sources,
+      onSelect: inspectFile,
+    },
   };
   const inspector = {
     ariaLabel: matchingMessage(locale, "ariaTrackInspector"),
     title: matchingMessage(locale, "inspectorTitle", { track: group.title }),
     evidence: null,
     emptyText: matchingMessage(locale, "noEvidenceFile"),
+    source: inspectedFile,
   };
   const board = target ? data.readBoard(target) : null;
   if (!target || !board) {
     return {
       ...common,
-      status: { error: matchingMessage(locale, "targetNotFound") },
+      status:
+        target || localReleaseId || releaseId
+          ? { error: matchingMessage(locale, "targetNotFound") }
+          : undefined,
       board: null,
       emptyBoard: {
         positions: {
@@ -284,7 +304,6 @@ export function useMatchingWorkspace({
   }
 
   const edits = editsByTarget.get(targetKey) ?? noEdits;
-  const allSources = new Map(group.sources.map((file) => [file.id, file]));
   const activeFileIds = new Set(
     group.sources.filter((file) => file.available).map((file) => file.id),
   );
@@ -294,27 +313,20 @@ export function useMatchingWorkspace({
     new Set(allSources.keys()),
   );
   const positions = board.release.positions ?? [];
-  const inspected =
-    positions.find(({ track_id }) => track_id === inspectedId) ?? positions[0];
-  const inspectedSources = associations[inspected?.track_id] ?? [];
-  const originalEvidenceSource = board.evidenceSourceIds[inspected?.track_id];
-  const removedEvidence = edits.some(
-    ({ trackId, sourceId, action }) =>
-      trackId === inspected?.track_id &&
-      sourceId === originalEvidenceSource &&
-      action === "remove",
+  const positionById = new Map(
+    positions.map((position) => [position.track_id, position]),
   );
-  const selectedEvidenceSource = removedEvidence
-    ? null
-    : originalEvidenceSource;
-  const evidenceFile = allSources.get(
-    (inspectedSourceId && inspectedSources.includes(inspectedSourceId)
-      ? inspectedSourceId
-      : selectedEvidenceSource &&
-          inspectedSources.includes(selectedEvidenceSource)
-        ? selectedEvidenceSource
-        : "") ?? "",
-  );
+  const inspected = inspectedId ? positionById.get(inspectedId) : undefined;
+  const detail =
+    target.mode === "local"
+      ? matchingMessage(locale, "localOrder")
+      : target.detail.filter(Boolean).join(" · ");
+
+  function inspectPair(sourceId: string, trackId: string) {
+    if (!allSources.has(sourceId) || !positionById.has(trackId)) return;
+    inspectFile(sourceId);
+    inspectPosition(trackId);
+  }
   const assignedTracks = Object.keys(associations).length;
   const used = new Set(Object.values(associations).flat());
   const free = [...activeFileIds].filter((id) => !used.has(id)).length;
@@ -358,16 +370,17 @@ export function useMatchingWorkspace({
 
   return {
     ...common,
+    selectedEdition: {
+      title: board.release.title,
+      detail: target.detail.filter(Boolean).join(" · "),
+    },
     summary: {
       assigned: matchingMessage(locale, "assignedCount", {
         assigned: assignedTracks,
         total: positions.length,
       }),
       free: matchingMessage(locale, "freeCount", { count: free }),
-      detail:
-        target.mode === "local"
-          ? matchingMessage(locale, "localOrder")
-          : target.detail.filter(Boolean).join(" · "),
+      detail,
     },
     board: {
       locale,
@@ -376,9 +389,13 @@ export function useMatchingWorkspace({
       members: group.sources.map(({ id }) => id),
       sources: group.sources,
       associations,
-      selectedSourceId,
+      selectedSourceId: sourceDeselected ? null : (inspectedFile?.id ?? null),
       inspectedTrackId: inspected?.track_id,
-      onSelectedSourceChange: selectSource,
+      onSelectedSourceChange: (id) => {
+        if (id) inspectFile(id);
+        else deselectSource(true);
+      },
+      onInspectSource: inspectFile,
       onAssign: (sourceId, trackId) => {
         const file = allSources.get(sourceId);
         if (!file?.available) {
@@ -386,42 +403,37 @@ export function useMatchingWorkspace({
           return;
         }
         if (associations[trackId]?.includes(sourceId)) {
+          inspectPair(sourceId, trackId);
           setFeedback({ id: "alreadyAssigned", file: file.label });
           return;
         }
-        const valid = positions.some(({ track_id }) => track_id === trackId);
-        if (valid) edit({ trackId, sourceId, action: "add" });
-        else setPreview(undefined);
-        selectSource(null);
-        if (inspectedId !== trackId) inspectSource(undefined);
-        inspectPosition(trackId);
+        const valid = positionById.has(trackId);
+        if (valid) {
+          edit({ trackId, sourceId, action: "add" });
+          inspectPair(sourceId, trackId);
+        } else setPreview(undefined);
         setFeedback({ id: valid ? "assigned" : "addFailed", file: file.label });
       },
       onUnassign: (sourceId, trackId) => {
         edit({ trackId, sourceId, action: "remove" });
-        if (inspectedId === trackId && inspectedSourceId === sourceId)
-          inspectSource(undefined);
       },
       onInspectPosition: (trackId) => {
-        inspectPosition(trackId);
-        inspectSource(undefined);
+        if (positionById.has(trackId)) inspectPosition(trackId);
       },
-      onInspectPair: (sourceId, trackId) => {
-        inspectPosition(trackId);
-        inspectSource(sourceId);
-      },
+      onInspectPair: inspectPair,
     },
     inspector: {
       ...inspector,
       title: matchingMessage(locale, "inspectorTitle", {
         track: inspected?.title ?? group.title,
       }),
+      context: inspected?.title,
       evidence:
-        inspected && evidenceFile?.rawTags
+        inspected && inspectedFile?.rawTags
           ? {
-              fileName: evidenceFile.label,
+              fileName: inspectedFile.fileName ?? inspectedFile.label,
               position: inspected,
-              rawTags: evidenceFile.rawTags,
+              rawTags: inspectedFile.rawTags,
             }
           : null,
     },
@@ -506,6 +518,6 @@ export function useMatchingWorkspace({
           },
         }
       : null,
-    onEscape: () => selectSource(null),
+    onEscape: () => deselectSource(true),
   };
 }

@@ -93,7 +93,7 @@ export function shellControls(themeStore: ThemePreferenceStore): ShellControls {
 
 function ShellContent({ children }: { children: ReactNode }) {
 	return (
-		<div className="min-w-0 px-6 py-6 max-[700px]:px-3 max-[700px]:py-4">
+		<div className="min-w-0 px-6 py-6 has-[[data-fill-window]:not([hidden])]:h-full max-[700px]:px-3 max-[700px]:py-4">
 			{children}
 		</div>
 	);
@@ -213,7 +213,7 @@ function ShellView({
 			>
 				{skipLabel}
 			</button>
-			<div className="grid h-dvh grid-cols-[240px_minmax(0,1fr)] grid-rows-[56px_minmax(0,1fr)] max-[599px]:flex max-[599px]:h-auto max-[599px]:min-h-dvh max-[599px]:flex-col">
+			<div className="grid h-dvh grid-cols-[240px_minmax(0,1fr)] grid-rows-[56px_minmax(0,1fr)] max-[599px]:flex max-[599px]:h-auto max-[599px]:min-h-dvh max-[599px]:flex-col max-[599px]:has-[[data-fill-window]:not([hidden])]:h-dvh">
 				<aside className="row-span-2 flex min-h-0 flex-col overflow-auto border-r border-[var(--line)] bg-[var(--surface)] px-4 py-5 max-[599px]:overflow-visible max-[599px]:border-r-0 max-[599px]:border-b max-[599px]:px-3 max-[599px]:py-3">
 					<a
 						className="mb-7 flex items-center gap-2.5 rounded-lg text-[15px] font-semibold tracking-[-.01em] text-[var(--ink)] no-underline focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2 max-[599px]:hidden"
@@ -310,7 +310,7 @@ function ShellView({
 					id="content"
 					ref={content}
 					tabIndex={-1}
-					className="relative min-h-0 min-w-0 overflow-auto max-[599px]:overflow-visible"
+					className="relative min-h-0 min-w-0 overflow-auto max-[599px]:overflow-visible max-[599px]:has-[[data-fill-window]:not([hidden])]:flex-1 max-[599px]:has-[[data-fill-window]:not([hidden])]:overflow-auto"
 				>
 					{children}
 				</main>

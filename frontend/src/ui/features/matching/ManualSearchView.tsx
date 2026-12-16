@@ -1,4 +1,4 @@
-import { useId, useRef } from "react";
+import { useId } from "react";
 import { Button as AriaButton, type ButtonProps } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
 import {
@@ -117,7 +117,7 @@ export function ManualSearchView({
 	locale,
 	variant = "editions",
 	compact = false,
-	suggestedQuery,
+	actions,
 	query,
 	limit,
 	offset,
@@ -134,7 +134,6 @@ export function ManualSearchView({
 	onNext,
 }: ManualSearchViewProps) {
 	const id = useId();
-	const queryRef = useRef<HTMLInputElement>(null);
 	const message = (
 		key: ManualSearchMessageKey,
 		values?: Record<string, string | number>,
@@ -144,8 +143,16 @@ export function ManualSearchView({
 	const showProviders = variant === "editions";
 	const selection = normalizedSelection(selectedItem);
 	const safeOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
-	const Heading = compact ? "h3" : "h2";
-	const queryLabel = message(compact ? "searchQueryCompact" : "searchQuery");
+	const searchTitle = message(
+		showProviders ? "searchTitleEditions" : "searchTitle",
+	);
+	const queryLabel = message(
+		compact
+			? showProviders
+				? "searchScopeEditions"
+				: "searchTitle"
+			: "searchQuery",
+	);
 	const limitField = (
 		<>
 			<label className="sr-only" htmlFor={`${id}-limit`}>
@@ -172,20 +179,20 @@ export function ManualSearchView({
 	return (
 		<section
 			className="grid min-w-0 content-start gap-2"
-			aria-labelledby={`${id}-title`}
+			aria-label={compact ? searchTitle : undefined}
+			aria-labelledby={compact ? undefined : `${id}-title`}
 		>
-			<Heading
-				id={`${id}-title`}
-				className={compact ? "sr-only" : "m-0 text-sm font-semibold"}
-			>
-				{message(showProviders ? "searchTitleEditions" : "searchTitle")}
-			</Heading>
 			{compact ? null : (
-				<p className="m-0 text-sm text-[var(--muted)]">
-					{message(
-						showProviders ? "searchDescriptionEditions" : "searchDescription",
-					)}
-				</p>
+				<>
+					<h2 id={`${id}-title`} className="m-0 text-sm font-semibold">
+						{searchTitle}
+					</h2>
+					<p className="m-0 text-sm text-[var(--muted)]">
+						{message(
+							showProviders ? "searchDescriptionEditions" : "searchDescription",
+						)}
+					</p>
+				</>
 			)}
 			<form
 				className={compact ? "grid min-w-0 gap-2" : "mt-3 grid gap-2"}
@@ -194,15 +201,17 @@ export function ManualSearchView({
 					if (canSearch) onSearch();
 				}}
 			>
-				<label className="sr-only" htmlFor={`${id}-query`}>
+				<label
+					className={compact ? "text-sm font-medium" : "sr-only"}
+					htmlFor={`${id}-query`}
+				>
 					{queryLabel}
 				</label>
 				<div className="flex min-w-0 flex-wrap items-stretch gap-2">
 					<input
-						ref={queryRef}
 						id={`${id}-query`}
-						placeholder={compact ? queryLabel : undefined}
-						aria-describedby={compact ? `${id}-scope` : undefined}
+						dir="auto"
+						placeholder={compact ? message("searchPlaceholder") : undefined}
 						className="min-h-9 min-w-0 flex-1 rounded-lg border border-[var(--control)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] placeholder:text-[var(--muted)] hover:border-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 max-[600px]:text-base pointer-coarse:min-h-11"
 						value={query}
 						disabled={pending || disabled}
@@ -226,52 +235,30 @@ export function ManualSearchView({
 						</>
 					)}
 				</div>
-				{compact ? (
-					<div className="flex flex-wrap items-baseline justify-between gap-x-4">
-						<p id={`${id}-scope`} className="m-0 text-sm text-[var(--muted)]">
-							{message(showProviders ? "searchScopeEditions" : "searchScope")}
-						</p>
-						<details className="min-w-0 text-sm text-[var(--muted)]">
-							<summary className="w-fit cursor-pointer rounded-sm py-1 hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:py-3">
-								{message("resultsPerPage")}
-								{!pageLimit ? (
-									<span
-										id={`${id}-limit-hint`}
-										className="ml-1 text-[var(--error)]"
-									>
-										{message("invalidPageSize")}
-									</span>
-								) : null}
-							</summary>
-							{limitField}
-						</details>
-					</div>
-				) : null}
-				{suggestedQuery && suggestedQuery !== query.trim() ? (
-					<div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-						<Button
-							type="button"
-							aria-describedby={`${id}-suggestion`}
-							isDisabled={disabled || pending}
-							onPress={() => {
-								onQueryChange(suggestedQuery);
-								queryRef.current?.focus();
-							}}
-						>
-							{message(query.trim() ? "replaceWithFileTags" : "useFileTags")}
-						</Button>
-						<p
-							id={`${id}-suggestion`}
-							dir="auto"
-							className="m-0 min-w-0 text-sm text-[var(--muted)] wrap-anywhere"
-						>
-							{suggestedQuery}
-						</p>
-					</div>
-				) : null}
 			</form>
+			{compact ? (
+				<div className="flex min-w-0 flex-wrap items-start gap-x-4">
+					{actions}
+					<details className="min-w-0 text-sm text-[var(--muted)]">
+						<summary className="w-fit cursor-pointer rounded-sm py-2 hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:py-3">
+							{message("resultsPerPage")}
+							{!pageLimit ? (
+								<span
+									id={`${id}-limit-hint`}
+									className="ml-1 text-[var(--error)]"
+								>
+									{message("invalidPageSize")}
+								</span>
+							) : null}
+						</summary>
+						{limitField}
+					</details>
+				</div>
+			) : (
+				actions
+			)}
 			{pending ? (
-				<p role="status" className="mt-2">
+				<p role="status" className="m-0 text-sm text-[var(--muted)]">
 					{message(showProviders ? "searchingEditions" : "searching")}
 				</p>
 			) : null}
@@ -296,21 +283,23 @@ export function ManualSearchView({
 			{results ? (
 				<>
 					{results.items.length === 0 ? (
-						<p role="status" className="mt-3">
+						<p role="status" className="m-0 text-sm text-[var(--muted)]">
 							{message("noMatches")}
 						</p>
 					) : (
-						<ul className="m-0 max-h-64 list-none divide-y divide-[var(--line)] overflow-y-auto rounded-lg border border-[var(--line)] p-0">
+						<ul
+							className={`m-0 list-none divide-y divide-[var(--line)] rounded-lg border border-[var(--line)] p-0 ${compact ? "" : "max-h-64 overflow-y-auto"}`}
+						>
 							{results.items.map((item) => {
 								const details = editionDetails(item, message);
 								const selected = isItemSelected(item, selection);
 								return (
 									<li
 										key={`${item.provider}:${item.id}`}
-										className="flex flex-wrap items-start justify-between gap-3 px-3 py-2.5"
+										className="flex items-start justify-between gap-2 px-3 py-2"
 									>
 										<div className="min-w-0 flex-1">
-											<p className="font-medium wrap-anywhere">
+											<p className="m-0 font-medium wrap-anywhere">
 												<span>{item.title}</span>
 												{item.disambiguation ? (
 													<span className="ml-1 text-sm font-normal text-[var(--muted)]">
@@ -319,7 +308,7 @@ export function ManualSearchView({
 												) : null}
 											</p>
 											{showProviders ? (
-												<p className="mt-1 flex flex-wrap items-center gap-2 text-sm wrap-anywhere">
+												<p className="mt-1 mb-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere">
 													<span className="rounded border border-[var(--line)] bg-[var(--raised)] px-1.5 py-0.5 text-xs text-[var(--muted)]">
 														{item.provider}
 													</span>
@@ -332,14 +321,14 @@ export function ManualSearchView({
 													) : null}
 												</p>
 											) : item.artistCredit ? (
-												<p className="text-sm">
+												<p className="m-0 text-sm">
 													{message("releaseArtist", {
 														artist: item.artistCredit,
 													})}
 												</p>
 											) : null}
 											{details.length ? (
-												<p className="mt-1 text-xs text-[var(--muted)] wrap-anywhere">
+												<p className="mt-1 mb-0 text-xs text-[var(--muted)] wrap-anywhere">
 													{details.join(" · ")}
 												</p>
 											) : null}
@@ -366,28 +355,37 @@ export function ManualSearchView({
 						</ul>
 					)}
 					{pageLimit > 0 && results.count > 0 && safeOffset < results.count ? (
-						<div className="mt-3 flex flex-wrap items-center gap-2">
-							<span role="status">
+						<div className="flex flex-wrap items-center gap-2">
+							<span
+								role="status"
+								className="mr-auto text-sm text-[var(--muted)] tabular-nums"
+							>
 								{message("resultRange", {
 									start: safeOffset + 1,
 									end: Math.min(safeOffset + pageLimit, results.count),
 									count: results.count,
 								})}
 							</span>
-							<Button
-								onPress={onPrevious}
-								isDisabled={disabled || safeOffset === 0 || pending}
-							>
-								{message("previous")}
-							</Button>
-							<Button
-								onPress={onNext}
-								isDisabled={
-									disabled || safeOffset + pageLimit >= results.count || pending
-								}
-							>
-								{message("next")}
-							</Button>
+							{!compact || results.count > pageLimit ? (
+								<>
+									<Button
+										onPress={onPrevious}
+										isDisabled={disabled || safeOffset === 0 || pending}
+									>
+										{message("previous")}
+									</Button>
+									<Button
+										onPress={onNext}
+										isDisabled={
+											disabled ||
+											safeOffset + pageLimit >= results.count ||
+											pending
+										}
+									>
+										{message("next")}
+									</Button>
+								</>
+							) : null}
 						</div>
 					) : null}
 				</>

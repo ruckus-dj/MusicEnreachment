@@ -92,7 +92,10 @@ it("finds the fixture recordings and appends one catalog kind without touching t
   ).toEqual([
     { id: "demo-rec-north-1", provider: "MusicBrainz", title: "First Light" },
   ]);
-  expect(findDemoRecordings(recordings, "Still Water")).toEqual([]);
+  expect(findDemoRecordings(recordings, "Still Water")).toEqual([
+    expect.objectContaining({ provider: "Local", title: "Still Water" }),
+  ]);
+  expect(findDemoRecordings(recordings, "Unlisted recording")).toEqual([]);
 
   const localRecording = recordings.find(
     (item) => item.provider === "Local" && item.id === "local-recording-green",

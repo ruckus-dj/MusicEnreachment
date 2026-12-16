@@ -1,4 +1,5 @@
 export const incomingScreenClass = [
+  "has-[[data-fill-window]:not([hidden])]:h-full",
   "mx-auto max-w-[1800px] space-y-4 wrap-anywhere text-sm/[18px] text-[var(--ink)]",
   "[&_:is(section,fieldset,.grid>*)]:min-w-0 [&_h1]:text-[20px]/[26px] [&_:is(h2,h3):not([data-matching-search-heading])]:text-[14px]/5",
   "[&_.bg-white]:bg-[var(--surface)] [&_:is(.border-stone-200,.border-stone-300,.border-stone-400)]:border-[var(--line)]",

@@ -30,6 +30,7 @@ import {
 type ManualSearchPickerProps = {
   groupId: string;
   groupRevision: string;
+  suggestedQuery?: string;
   disabled?: boolean;
   selectedReleaseId?: string;
   selectedLocalReleaseId?: string;
@@ -53,7 +54,7 @@ type SearchRequest = {
   offset: number;
 };
 type GroupState = {
-  query: string;
+  query?: string;
   limit: string;
   offset: number;
   body?: ManualPickerSearchBody;
@@ -301,6 +302,7 @@ function parseLocalPage(
 export function useManualSearchPicker({
   groupId,
   groupRevision,
+  suggestedQuery = "",
   disabled = false,
   selectedReleaseId,
   selectedLocalReleaseId,
@@ -326,11 +328,11 @@ export function useManualSearchPicker({
     : selectedReleaseId
       ? { provider: "MusicBrainz", id: selectedReleaseId }
       : undefined;
-  const state = states[groupId] ?? {
-    query: "",
+  const state: GroupState = states[groupId] ?? {
     limit: "10",
     offset: 0,
   };
+  const query = state.query ?? suggestedQuery;
   const operations = Object.entries(states).filter(
     ([, item]) => item.operationId,
   );
@@ -381,7 +383,7 @@ export function useManualSearchPicker({
   const requestBody = state.body;
   const requestIsCurrent = Boolean(
     request &&
-      request.query === state.query &&
+      request.query === query &&
       request.limit === pageLimit &&
       request.offset === state.offset,
   );
@@ -508,7 +510,7 @@ export function useManualSearchPicker({
   }
 
   async function submit(offset = state.offset) {
-    const submittedQuery = state.query;
+    const submittedQuery = query;
     if (
       !submittedQuery.trim() ||
       !Number.isInteger(pageLimit) ||
@@ -533,6 +535,7 @@ export function useManualSearchPicker({
       ...current,
       [requestGroup]: {
         ...(current[requestGroup] ?? state),
+        query: submittedQuery,
         offset,
         request,
         body: undefined,
@@ -738,7 +741,7 @@ export function useManualSearchPicker({
       }),
     })),
     variant: localEnabled ? "editions" : "musicbrainz",
-    query: state.query,
+    query,
     limit: state.limit,
     offset: state.offset,
     disabled,

@@ -2717,12 +2717,14 @@
         {
           "id": "loc-north-f1",
           "rootId": "root-inbox",
-          "path": "/mnt/inbox/north/01 - First Light.flac"
+          "path": "/mnt/inbox/north/01 - First Light.flac",
+          "size": 24300000
         },
         {
           "id": "loc-north-f1-backup",
           "rootId": "root-backup",
-          "path": "/mnt/backup/Northern Lines/01 - First Light.flac"
+          "path": "/mnt/backup/Northern Lines/01 - First Light.flac",
+          "size": 24300000
         }
       ],
       "sha256": "demo-sha256-north-f1"
@@ -2780,7 +2782,8 @@
         {
           "id": "loc-north-f2",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/north/02 - Still Water.flac"
+          "path": "/mnt/inbox/north/02 - Still Water.flac",
+          "size": 26600000
         }
       ]
     },
@@ -2837,7 +2840,8 @@
         {
           "id": "loc-north-f3-final",
           "rootId": "root-library",
-          "path": "/mnt/inbox/north/03 - Northbound (live?).flac"
+          "path": "/mnt/inbox/north/03 - Northbound (live?).flac",
+          "size": 28900000
         }
       ]
     },
@@ -2894,7 +2898,8 @@
         {
           "id": "loc-north-f4",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/north/04 - The Long Way Home.flac"
+          "path": "/mnt/inbox/north/04 - The Long Way Home.flac",
+          "size": 31200000
         }
       ]
     },
@@ -2951,7 +2956,8 @@
         {
           "id": "loc-north-f5",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/north/05 - Pine Forest.flac"
+          "path": "/mnt/inbox/north/05 - Pine Forest.flac",
+          "size": 33500000
         }
       ]
     },
@@ -3008,7 +3014,8 @@
         {
           "id": "loc-north-f6",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/north/06 - Under the Bridge.flac"
+          "path": "/mnt/inbox/north/06 - Under the Bridge.flac",
+          "size": 35800000
         }
       ]
     },
@@ -3065,7 +3072,8 @@
         {
           "id": "loc-north-f7",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/north/07 - Low Tide.flac"
+          "path": "/mnt/inbox/north/07 - Low Tide.flac",
+          "size": 38100000
         }
       ]
     },
@@ -3122,7 +3130,8 @@
         {
           "id": "loc-north-f8",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/north/08 - Open Country.flac"
+          "path": "/mnt/inbox/north/08 - Open Country.flac",
+          "size": 40400000
         }
       ]
     },
@@ -3179,7 +3188,8 @@
         {
           "id": "loc-hours-f1",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/hours/01 - Green Room.flac"
+          "path": "/mnt/inbox/hours/01 - Green Room.flac",
+          "size": 24300000
         }
       ]
     },
@@ -3236,7 +3246,8 @@
         {
           "id": "loc-hours-f2",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/hours/02 - After Midnight.flac"
+          "path": "/mnt/inbox/hours/02 - After Midnight.flac",
+          "size": 26600000
         }
       ]
     },
@@ -3293,7 +3304,8 @@
         {
           "id": "loc-hours-f3",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/hours/03 - Slow Motion.flac"
+          "path": "/mnt/inbox/hours/03 - Slow Motion.flac",
+          "size": 28900000
         }
       ]
     },
@@ -3350,7 +3362,8 @@
         {
           "id": "loc-hours-f4",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/hours/04 - Blue Window.flac"
+          "path": "/mnt/inbox/hours/04 - Blue Window.flac",
+          "size": 31200000
         }
       ]
     },
@@ -3407,7 +3420,8 @@
         {
           "id": "loc-hours-f5",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/hours/05 - On the Corner.flac"
+          "path": "/mnt/inbox/hours/05 - On the Corner.flac",
+          "size": 33500000
         }
       ]
     },
@@ -3464,7 +3478,8 @@
         {
           "id": "loc-hours-f6",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/hours/06 - Paper Moon.flac"
+          "path": "/mnt/inbox/hours/06 - Paper Moon.flac",
+          "size": 35800000
         }
       ]
     },
@@ -3521,7 +3536,8 @@
         {
           "id": "loc-hours-f7",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/hours/07 - Before Dawn.flac"
+          "path": "/mnt/inbox/hours/07 - Before Dawn.flac",
+          "size": 38100000
         }
       ]
     },
@@ -3578,7 +3594,8 @@
         {
           "id": "loc-hours-f8",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/hours/08 - Small Hours.flac"
+          "path": "/mnt/inbox/hours/08 - Small Hours.flac",
+          "size": 40400000
         }
       ]
     },
@@ -4427,7 +4444,8 @@
         {
           "id": "loc-mix-f1",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/mix/01 - First Light.mp3"
+          "path": "/mnt/inbox/mix/01 - First Light.mp3",
+          "size": 24300000
         }
       ]
     },
@@ -4484,7 +4502,8 @@
         {
           "id": "loc-mix-f2",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/mix/02 - Relay.mp3"
+          "path": "/mnt/inbox/mix/02 - Relay.mp3",
+          "size": 26600000
         }
       ]
     },
@@ -4541,7 +4560,8 @@
         {
           "id": "loc-mix-f3",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/mix/03 - Green Room.mp3"
+          "path": "/mnt/inbox/mix/03 - Green Room.mp3",
+          "size": 28900000
         }
       ]
     },
@@ -4598,7 +4618,8 @@
         {
           "id": "loc-mix-f4",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/mix/04 - Night Sketch.mp3"
+          "path": "/mnt/inbox/mix/04 - Night Sketch.mp3",
+          "size": 31200000
         }
       ]
     },
@@ -4655,7 +4676,8 @@
         {
           "id": "loc-mix-f5",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/mix/05 - Unknown Signal.mp3"
+          "path": "/mnt/inbox/mix/05 - Unknown Signal.mp3",
+          "size": 33500000
         }
       ]
     },
@@ -4673,6 +4695,8 @@
         "ALBUM": [
           "Northern lines"
         ],
+        "ALBUMARTIST": ["Mira Vale"],
+        "DATE": ["2020"],
         "COMMENT": [
           "Unidentified fragment"
         ]
@@ -4690,7 +4714,8 @@
         {
           "id": "loc-north-extra",
           "rootId": "root-backup",
-          "path": "/mnt/inbox/north/session fragment.flac"
+          "path": "/mnt/inbox/north/session fragment.flac",
+          "size": 24300000
         }
       ]
     },
@@ -4806,6 +4831,997 @@
           "id": "loc-north-f3-mp3",
           "rootId": "root-backup",
           "path": "/mnt/backup/Northbound.mp3"
+        }
+      ]
+    },
+    "mix-f6": {
+      "id": "mix-f6",
+      "name": "06 - Forma - Carrier.flac",
+      "path": "/mnt/inbox/mix/06 - Forma - Carrier.flac",
+      "tags": {
+        "TITLE": ["Carrier"],
+        "ARTIST": ["Forma"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["6"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Electronic"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 198,
+      "size": "34.2 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f6",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/06 - Forma - Carrier.flac",
+          "size": 34214400
+        }
+      ]
+    },
+    "mix-f7": {
+      "id": "mix-f7",
+      "name": "07 - Mira Vale - Morning Room.flac",
+      "path": "/mnt/inbox/mix/07 - Mira Vale - Morning Room.flac",
+      "tags": {
+        "TITLE": ["Morning Room"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["7"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 229,
+      "size": "24.2 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f7",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/07 - Mira Vale - Morning Room.flac",
+          "size": 24237360
+        }
+      ]
+    },
+    "mix-f8": {
+      "id": "mix-f8",
+      "name": "08 - Mira Vale - Still Water.mp3",
+      "path": "/mnt/inbox/mix/08 - Mira Vale - Still Water.mp3",
+      "tags": {
+        "TITLE": ["Still Water"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["8"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "MP3",
+      "bitrate": 320,
+      "sampleRate": 44100,
+      "duration": 308,
+      "size": "12.3 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f8",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/08 - Mira Vale - Still Water.mp3",
+          "size": 12320000
+        }
+      ]
+    },
+    "mix-f9": {
+      "id": "mix-f9",
+      "name": "09 - Arden Trio - After Midnight.flac",
+      "path": "/mnt/inbox/mix/09 - Arden Trio - After Midnight.flac",
+      "tags": {
+        "TITLE": ["After Midnight"],
+        "ARTIST": ["Arden Trio"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["9"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Contemporary jazz"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 312,
+      "size": "53.9 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f9",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/09 - Arden Trio - After Midnight.flac",
+          "size": 53913600
+        }
+      ]
+    },
+    "mix-f10": {
+      "id": "mix-f10",
+      "name": "10 - Mira Vale - North Window.flac",
+      "path": "/mnt/inbox/mix/10 - Mira Vale - North Window.flac",
+      "tags": {
+        "TITLE": ["North Window"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["10"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 301,
+      "size": "31.9 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f10",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/10 - Mira Vale - North Window.flac",
+          "size": 31857840
+        }
+      ]
+    },
+    "mix-f11": {
+      "id": "mix-f11",
+      "name": "11 - Mira Vale - Northbound.flac",
+      "path": "/mnt/inbox/mix/11 - Mira Vale - Northbound.flac",
+      "tags": {
+        "TITLE": ["Northbound"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["11"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 226,
+      "size": "23.9 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f11",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/11 - Mira Vale - Northbound.flac",
+          "size": 23919840
+        }
+      ]
+    },
+    "mix-f12": {
+      "id": "mix-f12",
+      "name": "12 - Arden Trio - Slow Motion.mp3",
+      "path": "/mnt/inbox/mix/12 - Arden Trio - Slow Motion.mp3",
+      "tags": {
+        "TITLE": ["Slow Motion"],
+        "ARTIST": ["Arden Trio"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["12"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Contemporary jazz"]
+      },
+      "codec": "MP3",
+      "bitrate": 320,
+      "sampleRate": 48000,
+      "duration": 241,
+      "size": "9.6 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f12",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/12 - Arden Trio - Slow Motion.mp3",
+          "size": 9640000
+        }
+      ]
+    },
+    "mix-f13": {
+      "id": "mix-f13",
+      "name": "13 - Forma - Frequency.flac",
+      "path": "/mnt/inbox/mix/13 - Forma - Frequency.flac",
+      "tags": {
+        "TITLE": ["Frequency"],
+        "ARTIST": ["Forma"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["13"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Electronic"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 287,
+      "size": "30.4 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f13",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/13 - Forma - Frequency.flac",
+          "size": 30376080
+        }
+      ]
+    },
+    "mix-f14": {
+      "id": "mix-f14",
+      "name": "14 - Mira Vale - The Long Way Home.flac",
+      "path": "/mnt/inbox/mix/14 - Mira Vale - The Long Way Home.flac",
+      "tags": {
+        "TITLE": ["The Long Way Home"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["14"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 381,
+      "size": "40.3 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f14",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/14 - Mira Vale - The Long Way Home.flac",
+          "size": 40325040
+        }
+      ]
+    },
+    "mix-f15": {
+      "id": "mix-f15",
+      "name": "15 - Arden Trio - Blue Window.flac",
+      "path": "/mnt/inbox/mix/15 - Arden Trio - Blue Window.flac",
+      "tags": {
+        "TITLE": ["Blue Window"],
+        "ARTIST": ["Arden Trio"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["15"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Contemporary jazz"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 298,
+      "size": "51.5 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f15",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/15 - Arden Trio - Blue Window.flac",
+          "size": 51494400
+        }
+      ]
+    },
+    "mix-f16": {
+      "id": "mix-f16",
+      "name": "16 - Forma - Return Path.mp3",
+      "path": "/mnt/inbox/mix/16 - Forma - Return Path.mp3",
+      "tags": {
+        "TITLE": ["Return Path"],
+        "ARTIST": ["Forma"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["16"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Electronic"]
+      },
+      "codec": "MP3",
+      "bitrate": 320,
+      "sampleRate": 44100,
+      "duration": 226,
+      "size": "9.0 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f16",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/16 - Forma - Return Path.mp3",
+          "size": 9040000
+        }
+      ]
+    },
+    "mix-f17": {
+      "id": "mix-f17",
+      "name": "17 - Mira Vale - Half Light.flac",
+      "path": "/mnt/inbox/mix/17 - Mira Vale - Half Light.flac",
+      "tags": {
+        "TITLE": ["Half Light"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["17"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 217,
+      "size": "23.0 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f17",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/17 - Mira Vale - Half Light.flac",
+          "size": 22967280
+        }
+      ]
+    },
+    "mix-f18": {
+      "id": "mix-f18",
+      "name": "18 - Mira Vale - Pine Forest.flac",
+      "path": "/mnt/inbox/mix/18 - Mira Vale - Pine Forest.flac",
+      "tags": {
+        "TITLE": ["Pine Forest"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["18"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 264,
+      "size": "45.6 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f18",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/18 - Mira Vale - Pine Forest.flac",
+          "size": 45619200
+        }
+      ]
+    },
+    "mix-f19": {
+      "id": "mix-f19",
+      "name": "19 - Arden Trio - On the Corner.flac",
+      "path": "/mnt/inbox/mix/19 - Arden Trio - On the Corner.flac",
+      "tags": {
+        "TITLE": ["On the Corner"],
+        "ARTIST": ["Arden Trio"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["19"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Contemporary jazz"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 329,
+      "size": "34.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f19",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/19 - Arden Trio - On the Corner.flac",
+          "size": 34821360
+        }
+      ]
+    },
+    "mix-f20": {
+      "id": "mix-f20",
+      "name": "20 - Forma - Static.mp3",
+      "path": "/mnt/inbox/mix/20 - Forma - Static.mp3",
+      "tags": {
+        "TITLE": ["Static"],
+        "ARTIST": ["Forma"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["20"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Electronic"]
+      },
+      "codec": "MP3",
+      "bitrate": 320,
+      "sampleRate": 44100,
+      "duration": 214,
+      "size": "8.6 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f20",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/20 - Forma - Static.mp3",
+          "size": 8560000
+        }
+      ]
+    },
+    "mix-f21": {
+      "id": "mix-f21",
+      "name": "21 - Mira Vale - Stone Steps.flac",
+      "path": "/mnt/inbox/mix/21 - Mira Vale - Stone Steps.flac",
+      "tags": {
+        "TITLE": ["Stone Steps"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["21"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 284,
+      "size": "49.1 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f21",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/21 - Mira Vale - Stone Steps.flac",
+          "size": 49075200
+        }
+      ]
+    },
+    "mix-f22": {
+      "id": "mix-f22",
+      "name": "22 - Mira Vale - Under the Bridge.flac",
+      "path": "/mnt/inbox/mix/22 - Mira Vale - Under the Bridge.flac",
+      "tags": {
+        "TITLE": ["Under the Bridge"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["22"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 198,
+      "size": "21.0 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f22",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/22 - Mira Vale - Under the Bridge.flac",
+          "size": 20956320
+        }
+      ]
+    },
+    "mix-f23": {
+      "id": "mix-f23",
+      "name": "23 - Arden Trio - Paper Moon.flac",
+      "path": "/mnt/inbox/mix/23 - Arden Trio - Paper Moon.flac",
+      "tags": {
+        "TITLE": ["Paper Moon"],
+        "ARTIST": ["Arden Trio"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["23"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Contemporary jazz"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 246,
+      "size": "26.0 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f23",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/23 - Arden Trio - Paper Moon.flac",
+          "size": 26036640
+        }
+      ]
+    },
+    "mix-f24": {
+      "id": "mix-f24",
+      "name": "24 - Forma - Signal Lost.mp3",
+      "path": "/mnt/inbox/mix/24 - Forma - Signal Lost.mp3",
+      "tags": {
+        "TITLE": ["Signal Lost"],
+        "ARTIST": ["Forma"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["24"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Electronic"]
+      },
+      "codec": "MP3",
+      "bitrate": 320,
+      "sampleRate": 48000,
+      "duration": 272,
+      "size": "10.9 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f24",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/24 - Forma - Signal Lost.mp3",
+          "size": 10880000
+        }
+      ]
+    },
+    "mix-f25": {
+      "id": "mix-f25",
+      "name": "25 - Mira Vale - Second Floor.flac",
+      "path": "/mnt/inbox/mix/25 - Mira Vale - Second Floor.flac",
+      "tags": {
+        "TITLE": ["Second Floor"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["25"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 266,
+      "size": "28.2 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f25",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/25 - Mira Vale - Second Floor.flac",
+          "size": 28153440
+        }
+      ]
+    },
+    "mix-f26": {
+      "id": "mix-f26",
+      "name": "26 - Mira Vale - Low Tide.flac",
+      "path": "/mnt/inbox/mix/26 - Mira Vale - Low Tide.flac",
+      "tags": {
+        "TITLE": ["Low Tide"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["26"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 291,
+      "size": "30.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f26",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/26 - Mira Vale - Low Tide.flac",
+          "size": 30799440
+        }
+      ]
+    },
+    "mix-f27": {
+      "id": "mix-f27",
+      "name": "27 - Arden Trio - Before Dawn.flac",
+      "path": "/mnt/inbox/mix/27 - Arden Trio - Before Dawn.flac",
+      "tags": {
+        "TITLE": ["Before Dawn"],
+        "ARTIST": ["Arden Trio"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["27"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Contemporary jazz"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 271,
+      "size": "46.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f27",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/27 - Arden Trio - Before Dawn.flac",
+          "size": 46828800
+        }
+      ]
+    },
+    "mix-f28": {
+      "id": "mix-f28",
+      "name": "28 - Mira Vale - Quiet Street.mp3",
+      "path": "/mnt/inbox/mix/28 - Mira Vale - Quiet Street.mp3",
+      "tags": {
+        "TITLE": ["Quiet Street"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["28"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "MP3",
+      "bitrate": 320,
+      "sampleRate": 44100,
+      "duration": 246,
+      "size": "9.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f28",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/28 - Mira Vale - Quiet Street.mp3",
+          "size": 9840000
+        }
+      ]
+    },
+    "mix-f29": {
+      "id": "mix-f29",
+      "name": "29 - Mira Vale - Open Country.flac",
+      "path": "/mnt/inbox/mix/29 - Mira Vale - Open Country.flac",
+      "tags": {
+        "TITLE": ["Open Country"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["29"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 244,
+      "size": "25.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f29",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/29 - Mira Vale - Open Country.flac",
+          "size": 25824960
+        }
+      ]
+    },
+    "mix-f30": {
+      "id": "mix-f30",
+      "name": "30 - Arden Trio - Small Hours.flac",
+      "path": "/mnt/inbox/mix/30 - Arden Trio - Small Hours.flac",
+      "tags": {
+        "TITLE": ["Small Hours"],
+        "ARTIST": ["Arden Trio"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["30"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Contemporary jazz"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 356,
+      "size": "61.5 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f30",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/30 - Arden Trio - Small Hours.flac",
+          "size": 61516800
+        }
+      ]
+    },
+    "mix-f31": {
+      "id": "mix-f31",
+      "name": "31 - Mira Vale - Home Again.flac",
+      "path": "/mnt/inbox/mix/31 - Mira Vale - Home Again.flac",
+      "tags": {
+        "TITLE": ["Home Again"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["31"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 329,
+      "size": "34.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f31",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/31 - Mira Vale - Home Again.flac",
+          "size": 34821360
+        }
+      ]
+    },
+    "mix-f32": {
+      "id": "mix-f32",
+      "name": "32 - Mira Vale - Winter Birds.mp3",
+      "path": "/mnt/inbox/mix/32 - Mira Vale - Winter Birds.mp3",
+      "tags": {
+        "TITLE": ["Winter Birds"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["32"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "MP3",
+      "bitrate": 320,
+      "sampleRate": 44100,
+      "duration": 318,
+      "size": "12.7 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f32",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/32 - Mira Vale - Winter Birds.mp3",
+          "size": 12720000
+        }
+      ]
+    },
+    "mix-f33": {
+      "id": "mix-f33",
+      "name": "33 - Mira Vale - Last Train.flac",
+      "path": "/mnt/inbox/mix/33 - Mira Vale - Last Train.flac",
+      "tags": {
+        "TITLE": ["Last Train"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["33"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 207,
+      "size": "35.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f33",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/33 - Mira Vale - Last Train.flac",
+          "size": 35769600
+        }
+      ]
+    },
+    "mix-f34": {
+      "id": "mix-f34",
+      "name": "34 - Mira Vale - Afterglow (bonus).flac",
+      "path": "/mnt/inbox/mix/34 - Mira Vale - Afterglow (bonus).flac",
+      "tags": {
+        "TITLE": ["Afterglow (bonus)"],
+        "ARTIST": ["Mira Vale"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["34"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Ambient / Folk"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 267,
+      "size": "28.3 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f34",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/34 - Mira Vale - Afterglow (bonus).flac",
+          "size": 28259280
+        }
+      ]
+    },
+    "mix-f35": {
+      "id": "mix-f35",
+      "name": "35 - Forma - Signal at Dusk.flac",
+      "path": "/mnt/inbox/mix/35 - Forma - Signal at Dusk.flac",
+      "tags": {
+        "TITLE": ["Signal at Dusk"],
+        "ARTIST": ["Forma"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["35"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Electronic"]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 263,
+      "size": "27.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f35",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/35 - Forma - Signal at Dusk.flac",
+          "size": 27835920
+        }
+      ]
+    },
+    "mix-f36": {
+      "id": "mix-f36",
+      "name": "36 - Arden Trio - Empty Platform.mp3",
+      "path": "/mnt/inbox/mix/36 - Arden Trio - Empty Platform.mp3",
+      "tags": {
+        "TITLE": ["Empty Platform"],
+        "ARTIST": ["Arden Trio"],
+        "ALBUM": ["Road Notes"],
+        "ALBUMARTIST": ["Various Artists"],
+        "DATE": ["2023"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["36"],
+        "TRACKTOTAL": ["36"],
+        "GENRE": ["Contemporary jazz"]
+      },
+      "codec": "MP3",
+      "bitrate": 320,
+      "sampleRate": 48000,
+      "duration": 217,
+      "size": "8.7 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-mix-f36",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/mix/36 - Arden Trio - Empty Platform.mp3",
+          "size": 8680000
+        }
+      ]
+    },
+    "paper-f1": {
+      "id": "paper-f1",
+      "name": "01 - Glass Compass.flac",
+      "path": "/mnt/inbox/paper-orbits/01 - Glass Compass.flac",
+      "tags": {
+        "TITLE": ["Glass Compass"],
+        "ARTIST": ["Paper Orbits"],
+        "ALBUMARTIST": ["Paper Orbits"],
+        "ALBUM": ["Unlit Maps"],
+        "DATE": ["2024"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["1"],
+        "GENRE": ["Ambient"]
+      },
+      "codec": "FLAC",
+      "bits": 24,
+      "sampleRate": 48000,
+      "duration": 197,
+      "size": "24.1 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-paper-f1",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/paper-orbits/01 - Glass Compass.flac",
+          "size": 24100000
+        }
+      ]
+    },
+    "paper-f2": {
+      "id": "paper-f2",
+      "name": "02 - Folded Horizon.flac",
+      "path": "/mnt/inbox/paper-orbits/02 - Folded Horizon.flac",
+      "tags": {
+        "TITLE": ["Folded Horizon"],
+        "ARTIST": ["Paper Orbits feat. Echo Vane"],
+        "ALBUMARTIST": ["Paper Orbits"],
+        "ALBUM": ["Unlit Maps"],
+        "DATE": ["2024"],
+        "DISCNUMBER": ["1"],
+        "TRACKNUMBER": ["2"],
+        "GENRE": [
+          "Ambient",
+          "Minimal"
+        ]
+      },
+      "codec": "FLAC",
+      "bits": 16,
+      "sampleRate": 44100,
+      "duration": 242,
+      "size": "20.8 MB",
+      "available": true,
+      "locations": [
+        {
+          "id": "loc-paper-f2",
+          "rootId": "root-inbox",
+          "path": "/mnt/inbox/paper-orbits/02 - Folded Horizon.flac",
+          "size": 20800000
         }
       ]
     }
@@ -5548,6 +6564,7 @@
         "hours-f8"
       ],
       "candidateId": "p-hours",
+      "reviewBeforeSelection": true,
       "mode": "provider",
       "autoEligible": true,
       "reason": "8 / 8: все назначения уверенные",
@@ -5564,12 +6581,57 @@
         "mix-f2",
         "mix-f3",
         "mix-f4",
-        "mix-f5"
+        "mix-f5",
+        "mix-f6",
+        "mix-f7",
+        "mix-f8",
+        "mix-f9",
+        "mix-f10",
+        "mix-f11",
+        "mix-f12",
+        "mix-f13",
+        "mix-f14",
+        "mix-f15",
+        "mix-f16",
+        "mix-f17",
+        "mix-f18",
+        "mix-f19",
+        "mix-f20",
+        "mix-f21",
+        "mix-f22",
+        "mix-f23",
+        "mix-f24",
+        "mix-f25",
+        "mix-f26",
+        "mix-f27",
+        "mix-f28",
+        "mix-f29",
+        "mix-f30",
+        "mix-f31",
+        "mix-f32",
+        "mix-f33",
+        "mix-f34",
+        "mix-f35",
+        "mix-f36"
       ],
       "candidateId": null,
+      "compilation": true,
       "mode": "local",
       "autoEligible": false,
       "reason": "Релиза нет у провайдера; композиции из разных альбомов",
+      "processed": false,
+      "drafts": {}
+    },
+    {
+      "id": "paper-orbits",
+      "title": "Unlit Maps",
+      "artistId": "",
+      "releaseId": null,
+      "fileIds": ["paper-f1"],
+      "candidateId": null,
+      "mode": "provider",
+      "autoEligible": false,
+      "reason": "artist_search_no_results",
       "processed": false,
       "drafts": {}
     }
@@ -6245,6 +7307,192 @@
             "recordingId": "local-recording-mix-unknown-signal",
             "titleOverride": "",
             "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-6",
+            "recordingId": "local-recording-mix-6",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-7",
+            "recordingId": "local-recording-mix-7",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-8",
+            "recordingId": "local-recording-mix-8",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-9",
+            "recordingId": "local-recording-mix-9",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-10",
+            "recordingId": "local-recording-mix-10",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-11",
+            "recordingId": "local-recording-mix-11",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-12",
+            "recordingId": "local-recording-mix-12",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-13",
+            "recordingId": "local-recording-mix-13",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-14",
+            "recordingId": "local-recording-mix-14",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-15",
+            "recordingId": "local-recording-mix-15",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-16",
+            "recordingId": "local-recording-mix-16",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-17",
+            "recordingId": "local-recording-mix-17",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-18",
+            "recordingId": "local-recording-mix-18",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-19",
+            "recordingId": "local-recording-mix-19",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-20",
+            "recordingId": "local-recording-mix-20",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-21",
+            "recordingId": "local-recording-mix-21",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-22",
+            "recordingId": "local-recording-mix-22",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-23",
+            "recordingId": "local-recording-mix-23",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-24",
+            "recordingId": "local-recording-mix-24",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-25",
+            "recordingId": "local-recording-mix-25",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-26",
+            "recordingId": "local-recording-mix-26",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-27",
+            "recordingId": "local-recording-mix-27",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-28",
+            "recordingId": "local-recording-mix-28",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-29",
+            "recordingId": "local-recording-mix-29",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-30",
+            "recordingId": "local-recording-mix-30",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-31",
+            "recordingId": "local-recording-mix-31",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-32",
+            "recordingId": "local-recording-mix-32",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-33",
+            "recordingId": "local-recording-mix-33",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-34",
+            "recordingId": "local-recording-mix-34",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-35",
+            "recordingId": "local-recording-mix-35",
+            "titleOverride": "",
+            "durationOverrideMs": ""
+          },
+          {
+            "id": "local-road-notes-track-36",
+            "recordingId": "local-recording-mix-36",
+            "titleOverride": "",
+            "durationOverrideMs": ""
           }
         ]
       },
@@ -6376,6 +7624,409 @@
         "genreNamesById": {
           "demo-genre-electronic": "electronic"
         },
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-6",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000006",
+        "provider": "Local",
+        "title": "Carrier",
+        "artistIds": ["mb-artist-forma"],
+        "duration_ms": "198000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-7",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000007",
+        "provider": "Local",
+        "title": "Morning Room",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "229000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-8",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000008",
+        "provider": "Local",
+        "title": "Still Water",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "308000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-9",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000009",
+        "provider": "Local",
+        "title": "After Midnight",
+        "artistIds": ["local-artist-trio"],
+        "duration_ms": "312000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-10",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000010",
+        "provider": "Local",
+        "title": "North Window",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "301000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-11",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000011",
+        "provider": "Local",
+        "title": "Northbound",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "226000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-12",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000012",
+        "provider": "Local",
+        "title": "Slow Motion",
+        "artistIds": ["local-artist-trio"],
+        "duration_ms": "241000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-13",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000013",
+        "provider": "Local",
+        "title": "Frequency",
+        "artistIds": ["mb-artist-forma"],
+        "duration_ms": "287000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-14",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000014",
+        "provider": "Local",
+        "title": "The Long Way Home",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "381000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-15",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000015",
+        "provider": "Local",
+        "title": "Blue Window",
+        "artistIds": ["local-artist-trio"],
+        "duration_ms": "298000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-16",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000016",
+        "provider": "Local",
+        "title": "Return Path",
+        "artistIds": ["mb-artist-forma"],
+        "duration_ms": "226000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-17",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000017",
+        "provider": "Local",
+        "title": "Half Light",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "217000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-18",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000018",
+        "provider": "Local",
+        "title": "Pine Forest",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "264000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-19",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000019",
+        "provider": "Local",
+        "title": "On the Corner",
+        "artistIds": ["local-artist-trio"],
+        "duration_ms": "329000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-20",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000020",
+        "provider": "Local",
+        "title": "Static",
+        "artistIds": ["mb-artist-forma"],
+        "duration_ms": "214000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-21",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000021",
+        "provider": "Local",
+        "title": "Stone Steps",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "284000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-22",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000022",
+        "provider": "Local",
+        "title": "Under the Bridge",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "198000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-23",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000023",
+        "provider": "Local",
+        "title": "Paper Moon",
+        "artistIds": ["local-artist-trio"],
+        "duration_ms": "246000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-24",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000024",
+        "provider": "Local",
+        "title": "Signal Lost",
+        "artistIds": ["mb-artist-forma"],
+        "duration_ms": "272000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-25",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000025",
+        "provider": "Local",
+        "title": "Second Floor",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "266000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-26",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000026",
+        "provider": "Local",
+        "title": "Low Tide",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "291000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-27",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000027",
+        "provider": "Local",
+        "title": "Before Dawn",
+        "artistIds": ["local-artist-trio"],
+        "duration_ms": "271000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-28",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000028",
+        "provider": "Local",
+        "title": "Quiet Street",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "246000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-29",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000029",
+        "provider": "Local",
+        "title": "Open Country",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "244000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-30",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000030",
+        "provider": "Local",
+        "title": "Small Hours",
+        "artistIds": ["local-artist-trio"],
+        "duration_ms": "356000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-31",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000031",
+        "provider": "Local",
+        "title": "Home Again",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "329000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-32",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000032",
+        "provider": "Local",
+        "title": "Winter Birds",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "318000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-33",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000033",
+        "provider": "Local",
+        "title": "Last Train",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "207000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-34",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000034",
+        "provider": "Local",
+        "title": "Afterglow (bonus)",
+        "artistIds": ["local-artist-vale"],
+        "duration_ms": "267000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-35",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000035",
+        "provider": "Local",
+        "title": "Signal at Dusk",
+        "artistIds": ["mb-artist-forma"],
+        "duration_ms": "263000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
+        "tags": ""
+      },
+      {
+        "id": "local-recording-mix-36",
+        "key": "0e74501d-7340-4b2d-8fe1-000000000036",
+        "provider": "Local",
+        "title": "Empty Platform",
+        "artistIds": ["local-artist-trio"],
+        "duration_ms": "217000",
+        "disambiguation": "",
+        "explicit": "",
+        "isrcs": "",
+        "genres": [],
         "tags": ""
       }
     ]

@@ -15,7 +15,10 @@ import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
 import { ManualSearchOutlet } from "../../ui/features/matching/ManualSearchOutlet";
-import { MatchingReviewSearchView } from "../../ui/features/matching/MatchingReviewSearchView";
+import {
+  MatchingReviewSearchView,
+  queryFromTags,
+} from "../../ui/features/matching/MatchingReviewSearchView";
 import { useManualSearchPicker } from "./ManualSearchPicker";
 
 const { unsubscribe } = vi.hoisted(() => ({ unsubscribe: vi.fn() }));
@@ -505,6 +508,7 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   }) {
     const { locale } = useI18n();
     const search = useManualSearchPicker({
+      suggestedQuery: queryFromTags(sourceTags, false),
       groupId: "group-1",
       groupRevision: "revision-1",
       onSelectRelease,
@@ -537,19 +541,16 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
     view({ TITLE: ["Not an edition title"], ALBUM: null }),
   );
   const query = screen.getByRole("textbox", {
-    name: "Artist, release title, or both",
+    name: "Search Local and MusicBrainz",
   });
-  expect(query).toHaveAccessibleDescription("Searches Local and MusicBrainz.");
-  expect(
-    screen.queryByRole("button", { name: "Use file tags" }),
-  ).not.toBeInTheDocument();
+  expect(query).toHaveValue("");
   expect(
     screen.getByText("Results per page").closest("details"),
   ).not.toHaveAttribute("open");
   expect(
     screen.getByRole("link", { name: "Create your own release" }),
   ).toHaveAttribute("href", "/local/create");
-  const exact = screen.getByText("Use a MusicBrainz MBID or link");
+  const exact = screen.getByText("MusicBrainz MBID or link");
   expect(exact.closest("details")).not.toHaveAttribute("open");
   fireEvent.click(exact);
   expect(exact.closest("details")).toHaveAttribute("open");
@@ -560,7 +561,6 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   expect(onPrepare).toHaveBeenCalledOnce();
   fireEvent.click(exact);
 
-  fireEvent.change(query, { target: { value: "manual draft" } });
   rerender(
     view({
       album_artist: [" ", " Synthetic Artist "],
@@ -570,15 +570,8 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
       TITLE: ["Track title"],
     }),
   );
-  expect(query).toHaveValue("manual draft");
-  const replacement = screen.getByRole("button", {
-    name: "Replace query with file tags",
-  });
   const suggested = "Synthetic Artist Synthetic Compilation";
-  expect(replacement).toHaveAccessibleDescription(suggested);
-  fireEvent.click(replacement);
   expect(query).toHaveValue(suggested);
-  expect(query).toHaveFocus();
   expect(localSearch).not.toHaveBeenCalled();
   expect(musicBrainzSearch).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
@@ -617,11 +610,11 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   rerender(view({ ARTIST: ["Другой артист"], ALBUM: ["Другой альбом"] }));
   fireEvent.click(screen.getByRole("button", { name: "Switch locale" }));
   expect(
-    screen.getByRole("textbox", { name: "Артист, название издания или оба" }),
+    screen.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
   ).toHaveValue(suggested);
-  expect(
-    screen.getByRole("button", { name: "Заменить запрос тегами файла" }),
-  ).toHaveAccessibleDescription("Другой артист Другой альбом");
+  fireEvent.change(query, { target: { value: "manual draft" } });
+  rerender(view({ ALBUM: ["New album"] }));
+  expect(query).toHaveValue("manual draft");
   expect(localSearch).toHaveBeenCalledOnce();
   expect(musicBrainzSearch).toHaveBeenCalledOnce();
 

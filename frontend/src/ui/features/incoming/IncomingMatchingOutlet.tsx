@@ -139,13 +139,13 @@ export function IncomingReviewRouteOutlet({
     },
   });
   useEffect(() => {
-    if (!visible || !groupId) return;
+    if (!visible || !groupId || workspace.kind === "loading") return;
     focusView(headingRef.current, {
       scroll: { block: "start", inline: "nearest" },
       scrollFirst: true,
       preventScroll: true,
     });
-  }, [groupId, visible]);
+  }, [groupId, visible, workspace.kind]);
   useEffect(() => {
     if (
       !visible ||
@@ -157,7 +157,10 @@ export function IncomingReviewRouteOutlet({
     pickRelease({ groupId, id: preparedEdition.id });
     navigateHash(incomingGroupMatchingHref(groupId, preparedEdition.id));
   }, [groupId, preparedEdition, visible]);
-  let model: MatchingScreenViewModel = workspace;
+  let model: MatchingScreenViewModel =
+    workspace.kind === "workspace"
+      ? { ...workspace, groupId, prepareReleaseId }
+      : workspace;
   if (visible && receipt && receipt.id !== dismissedReceiptId) {
     model = {
       kind: "receipt",
@@ -172,7 +175,6 @@ export function IncomingReviewRouteOutlet({
     };
   } else if (model.kind === "workspace" && model.board) {
     const board = model.board;
-    const assignments = board.assignments ?? {};
     model = {
       ...model,
       board: {
@@ -187,21 +189,8 @@ export function IncomingReviewRouteOutlet({
               if (assignLocal(memberId, "")) inspect(memberId, "");
             }
           : board.onUnassign,
-        onInspectPosition: (trackId) => {
-          const assigned = board.members.filter(
-            (id) => assignments[id] === trackId,
-          );
-          inspect(
-            assigned.includes(inspection.memberId)
-              ? inspection.memberId
-              : assigned.length === 1
-                ? assigned[0]
-                : inspection.memberId,
-            trackId,
-          );
-        },
-        onInspectSource: (memberId) =>
-          inspect(memberId, assignments[memberId] ?? ""),
+        onInspectPosition: (trackId) => inspect(inspection.memberId, trackId),
+        onInspectSource: (memberId) => inspect(memberId, ""),
         onInspectPair: inspect,
       },
     };

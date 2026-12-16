@@ -82,9 +82,12 @@ export type IncomingGroup = {
   id: string;
   title: string;
   artistId: string;
-  releaseId: string;
+  releaseId: string | null;
   fileIds: string[];
   candidateId: string | null;
+  /** Automatic evidence exists, but this edition still needs manual selection. */
+  reviewBeforeSelection?: boolean;
+  compilation?: boolean;
   mode: "local" | "provider";
   autoEligible: boolean;
   processed: boolean;

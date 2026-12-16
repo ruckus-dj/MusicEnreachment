@@ -37,6 +37,7 @@ type MatchingFileDragHandleProps = {
   name: string;
   available: boolean;
   label: string;
+  onDragChange?: (fileId: string | null) => void;
 };
 
 /**
@@ -49,6 +50,7 @@ export function MatchingFileDragHandle({
   name,
   available,
   label,
+  onDragChange,
 }: MatchingFileDragHandleProps) {
   const { dragProps, isDragging } = useDrag({
     getItems: () => [
@@ -58,6 +60,8 @@ export function MatchingFileDragHandle({
       },
     ],
     getAllowedDropOperations: () => ["copy"],
+    onDragStart: () => onDragChange?.(fileId),
+    onDragEnd: () => onDragChange?.(null),
     isDisabled: !available,
   });
 
@@ -96,7 +100,8 @@ type MatchingDropZoneProps = {
   trackName: string;
   dropHint: string;
   dropTargetLabel: string;
-  onAssign: (fileId: string) => boolean;
+  onAssign: (fileId: string) => void;
+  durationDifference?: string;
   disabled?: boolean;
   children: ReactNode;
 };
@@ -112,6 +117,7 @@ export function MatchingDropZone({
   dropHint,
   dropTargetLabel,
   onAssign,
+  durationDifference,
   disabled = false,
   children,
 }: MatchingDropZoneProps) {
@@ -157,7 +163,7 @@ export function MatchingDropZone({
       />
       {isDropTarget ? (
         <span aria-hidden="true" className={matchingBoardClass.dropHint}>
-          {dropHint} · {trackName}
+          {durationDifference ?? `${dropHint} · ${trackName}`}
         </span>
       ) : null}
     </div>
