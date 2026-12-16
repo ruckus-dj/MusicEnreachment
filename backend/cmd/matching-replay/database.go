@@ -24,9 +24,7 @@ func readDatabase(dsn string, report *totals) {
 			*report = totals{DatabaseErrors: 1}
 		}
 	}()
-	sqldb := sql.OpenDB(pgdriver.NewConnector(pgdriver.WithDSN(dsn)))
-	sqldb.SetMaxOpenConns(1)
-	db := bun.NewDB(sqldb, pgdialect.New())
+	db := openReplayDatabase(dsn)
 	defer func() { _ = db.Close() }()
 
 	err := persistence.ReadMatchingDiagnosticSnapshot(context.Background(), db, func(saved persistence.MatchingDiagnosticDatabaseRow) {
@@ -39,4 +37,10 @@ func readDatabase(dsn string, report *totals) {
 	if err != nil {
 		*report = totals{DatabaseErrors: 1}
 	}
+}
+
+func openReplayDatabase(dsn string) *bun.DB {
+	sqldb := sql.OpenDB(pgdriver.NewConnector(pgdriver.WithDSN(dsn)))
+	sqldb.SetMaxOpenConns(1)
+	return bun.NewDB(sqldb, pgdialect.New())
 }

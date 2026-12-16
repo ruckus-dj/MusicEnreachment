@@ -2,14 +2,16 @@
 -- not a grouping rule or proof of a wrong release.
 WITH members AS (
     SELECT DISTINCT l.source_root_id, regexp_replace(l.relative_path, '[^/]+$', '') AS folder,
-           l.group_id, l.variant_id, v.observed_tags->'ALBUM' AS album,
-           split_part(v.observed_tags#>>'{TRACK,0}', '/', 1) AS track,
+           l.group_id, l.variant_id, metadata.observed_tags->'ALBUM' AS album,
+           split_part(coalesce(metadata.observed_tags#>>'{TRACKNUMBER,0}',
+                               metadata.observed_tags#>>'{TRACK,0}'), '/', 1) AS track,
            EXISTS (
                SELECT FROM matching_apply_receipt r
                WHERE r.group_id = l.group_id AND r.outcome = 'applied'
            ) AS applied
     FROM incoming_group_member_location l
-    JOIN media_variant v ON v.id = l.variant_id
+    JOIN source_analysis_step step ON step.work_id = l.work_id
+    JOIN media_metadata_result metadata ON metadata.id = step.success_metadata_result_id
 ), split_albums AS (
     SELECT source_root_id, folder, album
     FROM members
