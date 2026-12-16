@@ -586,6 +586,16 @@ func normalizedIncomingMtime(value time.Time) string {
 }
 
 func reconcileIncomingGroups(view incomingCaptureView, persisted []persistence.IncomingGroupingGroup) ([]IncomingGroup, error) {
+	return reconcileIncomingGroupsWith(view, persisted, func(fresh []IncomingFile) ([]IncomingGroup, error) {
+		return groupIncomingFilesWithCompilations(fresh, view.Files, view.Dormant)
+	})
+}
+
+func reconcileIncomingGroupsWith(
+	view incomingCaptureView,
+	persisted []persistence.IncomingGroupingGroup,
+	groupFresh func([]IncomingFile) ([]IncomingGroup, error),
+) ([]IncomingGroup, error) {
 	filesByID := incomingFilesByVariant(view.Files)
 	occupied := make(map[uuid.UUID]bool)
 	retained := make([]IncomingGroup, 0, len(persisted))
@@ -650,7 +660,7 @@ func reconcileIncomingGroups(view incomingCaptureView, persisted []persistence.I
 			fresh = append(fresh, file)
 		}
 	}
-	derived, err := GroupIncomingFiles(fresh)
+	derived, err := groupFresh(fresh)
 	if err != nil {
 		return nil, err
 	}

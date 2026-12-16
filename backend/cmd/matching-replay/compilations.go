@@ -19,6 +19,7 @@ type compilationReport struct {
 	Review         compilationCounts     `json:"review"`
 	Strong         compilationCounts     `json:"strong_candidate"`
 	Partition      compilationComparison `json:"partition"`
+	Reconciled     compilationComparison `json:"with_saved_groups"`
 }
 
 type compilationCounts struct {
@@ -98,7 +99,6 @@ func summarizeCompilations(
 		}
 	}
 	outcomes := make(map[service.IncomingCompilationOutcome]*compilationOutcomeTotals)
-	strong := make([][]uuid.UUID, 0)
 	seen := make(map[uuid.UUID]bool, len(replay.Files))
 	for _, assessment := range assessments {
 		if len(assessment.Members) == 0 {
@@ -124,9 +124,7 @@ func summarizeCompilations(
 			}
 		}
 		switch assessment.Outcome {
-		case service.IncomingCompilationStrongCandidate:
-			strong = append(strong, assessment.Members)
-		case service.IncomingCompilationReview, service.IncomingCompilationExcluded:
+		case service.IncomingCompilationStrongCandidate, service.IncomingCompilationReview, service.IncomingCompilationExcluded:
 		default:
 			return compilationReport{ReplayErrors: 1}
 		}
@@ -142,41 +140,34 @@ func summarizeCompilations(
 		}
 		return compilationCounts{}
 	}
+	// Execute the production rule on detached inputs rather than imitating
+	// the partition by replacing sets in the baseline.
+	fresh, err := service.GroupIncomingFiles(replay.Files)
+	if err != nil {
+		return compilationReport{ReplayErrors: 1}
+	}
 	return compilationReport{
 		SkippedFolders: replay.SkippedFolders,
 		Excluded:       counts(service.IncomingCompilationExcluded),
 		Review:         counts(service.IncomingCompilationReview),
 		Strong:         counts(service.IncomingCompilationStrongCandidate),
-		Partition:      compareCompilationPartitions(replay, strong),
+		Partition:      compareCompilationPartitions(replay.FreshBaseline, fresh, replay.Linked),
+		Reconciled:     compareCompilationPartitions(replay.Baseline, replay.Reconciled, replay.Linked),
 	}
 }
 
 func compareCompilationPartitions(
-	replay service.IncomingCompilationReplay, strong [][]uuid.UUID,
+	baseline, groups []service.IncomingGroup, linked map[uuid.UUID]bool,
 ) compilationComparison {
-	// Replace only exact strong sets. Keep the remaining members of each
-	// baseline group together, without pulling them into a proposed set.
-	proposed := make(map[uuid.UUID][]uuid.UUID, len(replay.Files))
-	for _, group := range strong {
-		group := sortedCompilationMembers(group)
-		for _, member := range group {
-			proposed[member] = group
+	proposed := make(map[uuid.UUID][]uuid.UUID)
+	for _, group := range groups {
+		members := sortedCompilationMembers(group.Members)
+		for _, member := range members {
+			proposed[member] = members
 		}
 	}
-	comparison := compilationComparison{BaselineGroups: len(replay.Baseline), ProposedGroups: len(strong)}
-	for _, group := range replay.Baseline {
-		remainder := slices.DeleteFunc(slices.Clone(group.Members), func(member uuid.UUID) bool {
-			return proposed[member] != nil
-		})
-		if len(remainder) != 0 {
-			comparison.ProposedGroups++
-			slices.SortFunc(remainder, compareUUID)
-			for _, member := range remainder {
-				proposed[member] = remainder
-			}
-		}
-	}
-	for _, group := range replay.Baseline {
+	comparison := compilationComparison{BaselineGroups: len(baseline), ProposedGroups: len(groups)}
+	for _, group := range baseline {
 		before := sortedCompilationMembers(group.Members)
 		if slices.Equal(before, proposed[before[0]]) {
 			comparison.UnchangedGroups++
@@ -184,7 +175,7 @@ func compareCompilationPartitions(
 		}
 		comparison.ChangedFiles += len(before)
 		for _, member := range before {
-			if replay.Linked[member] {
+			if linked[member] {
 				comparison.ChangedLinkedFiles++
 			}
 		}

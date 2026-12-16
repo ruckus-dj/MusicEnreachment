@@ -42,9 +42,15 @@ func ProviderKindForFallbackStage(stageKind string) (providerKind, cachePrefix s
 }
 
 // PlanFallbackQueries derives the approved finite fallback plan from selected
-// metadata captures. The bool reports whether any file has usable artist
-// metadata under the album-artist-first source semantics.
+// metadata captures. The bool reports whether the group can use the artist
+// search instead.
 func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan, bool) {
+	if album := compilationSearchAlbum(tagSets); album != "" {
+		query := fallbackFieldQuery("release", fallbackUnique(appendFallbackQueryTerms(nil, []string{album})))
+		return TypedFallbackQueryPlan{SchemaVersion: 1, Stages: []TypedFallbackQueryStage{
+			{Kind: "album", Query: query, Limit: 10},
+		}}, false
+	}
 	releaseTerms, recordingTerms := make([]string, 0), make([]string, 0)
 	artistBearing := false
 	for _, tags := range tagSets {

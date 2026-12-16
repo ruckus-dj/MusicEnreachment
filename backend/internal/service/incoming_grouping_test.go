@@ -97,6 +97,19 @@ func TestGroupIncomingFilesEditionFieldsAndDiscNumber(t *testing.T) {
 			t.Errorf("edition field case %d should split, got %#v", index, split)
 		}
 	}
+
+	// A continuous sequence can bridge track artists, but not a disc boundary.
+	a.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Amber Kite"}, "TRACKNUMBER": {"1"}, "DISC": {"1"}}
+	b.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Blue Lantern"}, "TRACKNUMBER": {"2"}, "DISC": {"1"}}
+	groups, err = GroupIncomingFiles([]IncomingFile{a, b})
+	if err != nil || len(groups) != 1 || len(groups[0].Members) != 2 {
+		t.Fatalf("split compilation: groups=%v err=%v", groups, err)
+	}
+	b.Tags["DISC"] = []string{"2"}
+	groups, err = GroupIncomingFiles([]IncomingFile{a, b})
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("compilation crossed discs: groups=%v err=%v", groups, err)
+	}
 }
 
 func TestGroupIncomingFilesFallbackAndMultiValueNormalization(t *testing.T) {

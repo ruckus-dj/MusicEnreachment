@@ -19,11 +19,16 @@ func TestReconcileIncomingGroupsPreservesOnlyUnchangedManualMembers(t *testing.T
 	duplicate.RootID = uuid.New()
 	duplicate.RelativePath = "backup/unchanged.flac"
 	unchanged.Locations = append(unchanged.Locations, duplicate)
-	changed := incomingTestFile("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000022", "album/changed.flac", nil)
+	root := unchanged.Locations[0].RootID.String()
+	changed := incomingTestFile("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000012", root, "album/changed.flac", nil)
 	changed.Locations[0].Mtime = "2026-10-09T11:01:00Z"
-	newcomer := incomingTestFile("00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000013", "00000000-0000-4000-8000-000000000023", "album/new.flac", nil)
+	newcomer := incomingTestFile("00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000013", root, "album/new.flac", nil)
+	// Tracks 1 and 2 alone would form a compilation, but track 3 is retained.
+	changed.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"First"}, "TRACK": {"1"}}
+	newcomer.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Second"}, "TRACK": {"2"}}
+	unchanged.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Third"}, "TRACK": {"3"}}
 	oldLocation := incomingMemberLocations(unchanged.VariantID, []IncomingLocation{incomingTestLocation("00000000-0000-4000-8000-000000000021", "album/unchanged.flac")})
-	oldLocation = append(oldLocation, incomingMemberLocations(changed.VariantID, []IncomingLocation{incomingTestLocation("00000000-0000-4000-8000-000000000022", "album/changed.flac")})...)
+	oldLocation = append(oldLocation, incomingMemberLocations(changed.VariantID, []IncomingLocation{incomingTestLocation(root, "album/changed.flac")})...)
 	manual, _ := json.Marshal([]IncomingGroupingDiagnostic(nil))
 	persisted := []persistence.IncomingGroupingGroup{{ID: manualID, Manual: true, Revision: "old", Members: []uuid.UUID{unchanged.VariantID, changed.VariantID}, Diagnostics: manual, Locations: oldLocation}}
 	files := []IncomingFile{unchanged, changed, newcomer}
@@ -32,7 +37,9 @@ func TestReconcileIncomingGroupsPreservesOnlyUnchangedManualMembers(t *testing.T
 	for _, file := range files {
 		physical[file.VariantID], ready[file.VariantID] = file.Locations, true
 	}
-	groups, err := reconcileIncomingGroups(incomingCaptureView{Files: files, Locations: physical, Ready: ready}, persisted)
+	groups, err := reconcileIncomingGroups(incomingCaptureView{
+		Files: files, Locations: physical, Ready: ready, Dormant: map[uuid.UUID]bool{unchanged.VariantID: true},
+	}, persisted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +59,7 @@ func TestReconcileIncomingGroupsPreservesOnlyUnchangedManualMembers(t *testing.T
 			}
 		}
 	}
-	if !retained || !reset || !newAuto {
+	if !retained || !reset || !newAuto || len(groups) != 3 {
 		t.Fatalf("manual reconciliation retained=%v changed-reset=%v newcomer-auto=%v groups=%+v", retained, reset, newAuto, groups)
 	}
 	wantRevision, err := incomingGroupRevision([]uuid.UUID{unchanged.VariantID}, incomingFilesByVariant(files))

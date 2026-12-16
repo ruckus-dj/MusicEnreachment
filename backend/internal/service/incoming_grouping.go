@@ -11,8 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
+	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 )
 
 // IncomingLocation describes one current inventory location for a file
@@ -91,35 +90,68 @@ type incomingGroupKey struct {
 	Variant string            `json:"variant,omitempty"`
 	Fields  incomingTagFields `json:"fields,omitempty"`
 	MBID    string            `json:"mbid,omitempty"`
+	Disc    int               `json:"disc,omitempty"`
 }
 
 // GroupIncomingFiles partitions new files by source root and direct folder,
-// then by their captured edition evidence.
+// then by captured edition evidence, including strong compilation assessments.
 func GroupIncomingFiles(files []IncomingFile) ([]IncomingGroup, error) {
+	return groupIncomingFilesWithCompilations(files, files, nil)
+}
+
+func groupIncomingFilesWithCompilations(
+	fresh, contextFiles []IncomingFile, linked map[uuid.UUID]bool,
+) ([]IncomingGroup, error) {
+	if len(fresh) == 0 {
+		return nil, nil
+	}
+	assessments, err := AssessIncomingCompilations(contextFiles)
+	if err != nil {
+		return nil, err
+	}
+
+	eligible := make(map[uuid.UUID]bool, len(fresh))
+	for _, file := range fresh {
+		eligible[file.VariantID] = !linked[file.VariantID]
+	}
+	compilationKeys := make(map[uuid.UUID]incomingGroupKey)
+	for _, assessment := range assessments {
+		if assessment.Outcome != IncomingCompilationStrongCandidate {
+			continue
+		}
+		// Never form a partial compilation around retained or linked members.
+		if slices.ContainsFunc(assessment.Members, func(member uuid.UUID) bool { return !eligible[member] }) {
+			continue
+		}
+		key := incomingGroupKey{
+			Kind:   "compilation",
+			Root:   assessment.RootID.String(),
+			Folder: assessment.Folder,
+			Fields: incomingTagFields{Album: []string{assessment.Album}},
+			MBID:   assessment.ReleaseMBID,
+			Disc:   assessment.Disc,
+		}
+		for _, member := range assessment.Members {
+			compilationKeys[member] = key
+		}
+	}
+	return groupIncomingFilesByEdition(fresh, compilationKeys)
+}
+
+// groupIncomingFilesByEdition uses ordinary edition keys when no overrides are supplied.
+func groupIncomingFilesByEdition(
+	files []IncomingFile, compilationKeys map[uuid.UUID]incomingGroupKey,
+) ([]IncomingGroup, error) {
 	keys := make(map[string][]uuid.UUID)
 	diagnostics := make(map[uuid.UUID][]IncomingGroupingDiagnostic)
 	filesByVariant := make(map[uuid.UUID]IncomingFile, len(files))
 	for _, file := range files {
-		if file.VariantID == uuid.Nil {
-			return nil, fmt.Errorf("incoming file variant ID is required")
-		}
 		if _, exists := filesByVariant[file.VariantID]; exists {
 			return nil, fmt.Errorf("incoming file variant %s is duplicated", file.VariantID)
 		}
-		if file.CaptureAnalysisID == uuid.Nil {
-			return nil, fmt.Errorf("incoming file capture analysis ID is required")
-		}
-		if len(file.Locations) == 0 {
-			return nil, fmt.Errorf("incoming file %s has no current location", file.VariantID)
-		}
-		folder := incomingDirectFolder(file.Locations[0].RootID, file.Locations[0].RelativePath)
-		for _, location := range file.Locations {
-			if err := validateIncomingLocation(location); err != nil {
-				return nil, fmt.Errorf("incoming file %s location: %w", file.VariantID, err)
-			}
-			if candidate := incomingDirectFolder(location.RootID, location.RelativePath); candidate.less(folder) {
-				folder = candidate
-			}
+		folder, err := incomingCompilationFolder(file)
+		if err != nil {
+			return nil, err
 		}
 		locations := make([]IncomingLocation, 0, len(file.Locations))
 		for _, location := range file.Locations {
@@ -130,6 +162,9 @@ func GroupIncomingFiles(files []IncomingFile) ([]IncomingGroup, error) {
 		file.Locations = locations
 		filesByVariant[file.VariantID] = file
 		key, issues := incomingEditionKey(file, folder)
+		if compilationKey, ok := compilationKeys[file.VariantID]; ok {
+			key = compilationKey
+		}
 		diagnostics[file.VariantID] = issues
 		encoded, err := json.Marshal(key)
 		if err != nil {
@@ -233,7 +268,7 @@ func incomingFields(tags map[string][]string) incomingTagFields {
 }
 
 func normalizeIncomingTag(value string) string {
-	return cases.Fold().String(norm.NFC.String(strings.TrimSpace(value)))
+	return compilation.Normalize(value)
 }
 
 func incomingMBIDs(values []string) (valid, invalid []string) {

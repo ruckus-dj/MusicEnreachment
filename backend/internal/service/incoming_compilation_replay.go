@@ -6,11 +6,12 @@ import (
 )
 
 // IncomingCompilationReplay holds detached inputs for a diagnostic comparison.
-// The baseline is the ordinary grouping projected onto the eligible files,
-// without removing linked members.
+// FreshBaseline ignores saved membership; Baseline and Reconciled retain it.
 type IncomingCompilationReplay struct {
 	Files          []IncomingFile
 	Baseline       []IncomingGroup
+	FreshBaseline  []IncomingGroup
+	Reconciled     []IncomingGroup
 	Linked         map[uuid.UUID]bool
 	SkippedFolders int
 }
@@ -37,13 +38,25 @@ func PrepareIncomingCompilationReplay(partition persistence.IncomingGroupingPart
 	if err != nil {
 		return IncomingCompilationReplay{}, err
 	}
-	groups, err := reconcileIncomingGroups(view, partition.Groups)
+	groups, err := reconcileIncomingGroupsWith(view, partition.Groups, func(fresh []IncomingFile) ([]IncomingGroup, error) {
+		return groupIncomingFilesByEdition(fresh, nil)
+	})
+	if err != nil {
+		return IncomingCompilationReplay{}, err
+	}
+	reconciled, err := reconcileIncomingGroups(view, partition.Groups)
+	if err != nil {
+		return IncomingCompilationReplay{}, err
+	}
+	freshBaseline, err := groupIncomingFilesByEdition(view.Files, nil)
 	if err != nil {
 		return IncomingCompilationReplay{}, err
 	}
 	return IncomingCompilationReplay{
 		Files:          view.Files,
+		FreshBaseline:  freshBaseline,
 		Baseline:       visibleIncomingGroups(groups),
+		Reconciled:     visibleIncomingGroups(reconciled),
 		Linked:         linked,
 		SkippedFolders: len(pending),
 	}, nil

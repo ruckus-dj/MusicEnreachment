@@ -199,20 +199,41 @@ func TestPlanIncomingMatchingFallbackUsesFiniteTypedStagesAndWholeTagValues(t *t
 
 func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 	groupID, memberID := uuid.New(), uuid.New()
-	plans, err := PlanIncomingMatchingFallbacks(fallbackSnapshot(groupID, memberID, `{"ALBUM":["Only album"]}`))
+	snapshot := fallbackSnapshot(groupID, memberID, `{"ALBUM":["only album"]}`)
+	assertAlbumOnly := func() {
+		t.Helper()
+		plans, err := PlanIncomingMatchingFallbacks(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plans) != 1 {
+			t.Fatalf("plans = %+v, want one plan", plans)
+		}
+		plan := plans[0].Plan
+		want := TypedFallbackQueryStage{Kind: "album", Query: `release:"only album"`, Limit: 10}
+		if plan.SchemaVersion != TypedFallbackQueryPlanVersion || len(plan.Stages) != 1 || plan.Stages[0] != want {
+			t.Fatalf("plan = %+v, want single bounded album stage %+v", plan, want)
+		}
+	}
+	assertAlbumOnly()
+
+	// Adding the compilation's tracks must not expand the query by their
+	// titles or turn a participant into the release-wide artist.
+	group := &snapshot.Groups[0]
+	first := group.MemberCaptures[memberID]
+	first[0].Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["a feat. b"],"TITLE":["first"],"TCMP":["YES"]}`)
+	second := selectedReconcileCapture(`{"ALBUM":["only album"],"ARTIST":["a & c"],"TITLE":["second"]}`)
+	group.Group.Members = append(group.Group.Members, second.VariantID)
+	group.MemberCaptures[second.VariantID] = []persistence.IncomingGroupingCapture{second}
+
+	artist, err := PlanIncomingMatchingReconcile(snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plans) != 1 {
-		t.Fatalf("plans = %+v, want one plan", plans)
+	if len(artist.PlannedGroups) != 0 {
+		t.Fatalf("artist plan = %+v, want no artist search for compilation", artist)
 	}
-	stages := plans[0].Plan.Stages
-	if plans[0].Plan.SchemaVersion != TypedFallbackQueryPlanVersion || len(stages) != 1 {
-		t.Fatalf("plan = %+v, want current version and a single album stage", plans[0].Plan)
-	}
-	if stages[0].Kind != "album" || stages[0].Offset != 0 || stages[0].Limit != 10 || !strings.Contains(stages[0].Query, `release:"Only album"`) {
-		t.Fatalf("stage = %+v, want bounded album query", stages[0])
-	}
+	assertAlbumOnly()
 }
 
 func TestPlanIncomingMatchingFallbackPlansTitleOnlyAsTrackStage(t *testing.T) {

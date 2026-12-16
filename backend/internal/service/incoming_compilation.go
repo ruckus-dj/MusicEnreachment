@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
 
@@ -59,7 +59,7 @@ func AssessIncomingCompilations(files []IncomingFile) ([]IncomingCompilationAsse
 		}
 		seen[file.VariantID] = struct{}{}
 		tags := incomingCompilationTags(file.Tags)
-		disc, invalidDisc, conflictingDisc := incomingCompilationPosition(tags["disc_number"])
+		disc, invalidDisc, conflictingDisc := compilation.Position(tags["disc_number"])
 		evidence := incomingCompilationFile{id: file.VariantID, tags: tags}
 		switch {
 		case folder.root == uuid.Nil:
@@ -138,7 +138,7 @@ func incomingCompilationTags(tags map[string][]string) map[string][]string {
 			continue
 		}
 		for _, raw := range values {
-			if value := normalizeIncomingTag(raw); value != "" {
+			if value := compilation.Normalize(raw); value != "" {
 				fields[field] = append(fields[field], value)
 			}
 		}
@@ -363,34 +363,12 @@ func incomingCompilationDatePrefix(shorter, longer string) bool {
 		librarymetadata.ValidPartialDate(shorter) && librarymetadata.ValidPartialDate(longer)
 }
 
-func incomingCompilationPosition(values []string) (position int, invalid, conflicting bool) {
-	// Number and number/total tags carry the same position; the total is not
-	// used to infer missing tracks or to decide edition identity.
-	for _, value := range values {
-		head, total, hasTotal := strings.Cut(value, "/")
-		number, err := strconv.Atoi(strings.TrimSpace(head))
-		if err != nil || number < 1 {
-			invalid = true
-			continue
-		}
-		if hasTotal {
-			count, err := strconv.Atoi(strings.TrimSpace(total))
-			invalid = invalid || err != nil || count < number
-		}
-		if position != 0 && position != number {
-			return 0, invalid, true
-		}
-		position = number
-	}
-	return position, invalid, false
-}
-
 func incomingCompilationSequence(files []incomingCompilationFile) (bool, string) {
 	seen := make(map[int]bool, len(files))
 	complete := true
 	var duplicate bool
 	for _, file := range files {
-		position, invalid, conflicting := incomingCompilationPosition(file.tags["track_number"])
+		position, invalid, conflicting := compilation.Position(file.tags["track_number"])
 		if conflicting {
 			return false, "conflicting_track_numbers"
 		}
@@ -411,28 +389,20 @@ func incomingCompilationSequence(files []incomingCompilationFile) (bool, string)
 func incomingCompilationHeuristic(
 	files []incomingCompilationFile, sequence, missingArtist, sharedMBID bool,
 ) (IncomingCompilationOutcome, string) {
-	var marked, unmarked, invalidFlag, invalidDate bool
+	var flags compilation.Flags
+	var invalidDate bool
 	for _, file := range files {
-		for _, flag := range file.tags["compilation"] {
-			switch flag {
-			case "1", "true", "yes":
-				marked = true
-			case "0", "false", "no":
-				unmarked = true
-			default:
-				invalidFlag = true
-			}
-		}
+		flags.Add(file.tags["compilation"])
 		for _, date := range file.tags["date"] {
 			invalidDate = invalidDate || !librarymetadata.ValidPartialDate(date)
 		}
 	}
 	switch {
-	case marked && unmarked:
+	case flags.Marked && flags.Unmarked:
 		return IncomingCompilationExcluded, "conflicting_compilation_flags"
-	case unmarked:
+	case flags.Unmarked:
 		return IncomingCompilationExcluded, "explicitly_not_compilation"
-	case invalidFlag:
+	case flags.Invalid:
 		return IncomingCompilationReview, "invalid_compilation_flag"
 	case invalidDate:
 		return IncomingCompilationReview, "invalid_release_date"
@@ -446,7 +416,7 @@ func incomingCompilationHeuristic(
 		}
 		return IncomingCompilationReview, "ambiguous_album"
 	}
-	if marked {
+	if flags.Marked {
 		if sharedMBID {
 			return IncomingCompilationStrongCandidate, "shared_release_mbid"
 		}
@@ -489,16 +459,12 @@ func commonIncomingCompilationCredit(files []incomingCompilationFile, field stri
 }
 
 func incomingCompilationHasSharedPerformer(files []incomingCompilationFile, albumArtist []string) bool {
-	albumPerformers := incomingCompilationPerformers(albumArtist)
-	shared := incomingCompilationPerformers(files[0].tags["artist"])
+	albumPerformers := compilation.Performers(albumArtist)
+	shared := compilation.Performers(files[0].tags["artist"])
 	allTracksCreditAlbumPerformer := true
 	for _, file := range files {
-		performers := incomingCompilationPerformers(file.tags["artist"])
-		for name := range shared {
-			if !performers[name] {
-				delete(shared, name)
-			}
-		}
+		performers := compilation.Performers(file.tags["artist"])
+		shared.KeepShared(performers)
 		hasAlbumPerformer := false
 		for name := range performers {
 			hasAlbumPerformer = hasAlbumPerformer || albumPerformers[name]
@@ -506,24 +472,4 @@ func incomingCompilationHasSharedPerformer(files []incomingCompilationFile, albu
 		allTracksCreditAlbumPerformer = allTracksCreditAlbumPerformer && hasAlbumPerformer
 	}
 	return len(shared) > 0 || allTracksCreditAlbumPerformer
-}
-
-// Joined credits are only used as a collaboration guard. Never turn these
-// guessed components into artist tags or identities.
-var incomingCompilationCreditJoiners = strings.NewReplacer(
-	" feat. ", "\x00", " feat ", "\x00", " ft. ", "\x00", " ft ", "\x00", " featuring ", "\x00",
-	" & ", "\x00", " and ", "\x00", " with ", "\x00", " x ", "\x00", " + ", "\x00", " / ", "\x00", ", ", "\x00",
-)
-
-func incomingCompilationPerformers(credits []string) map[string]bool {
-	result := make(map[string]bool, len(credits))
-	for _, credit := range credits {
-		result[credit] = true
-		for _, name := range strings.Split(incomingCompilationCreditJoiners.Replace(credit), "\x00") {
-			if name = strings.TrimSpace(name); name != "" {
-				result[name] = true
-			}
-		}
-	}
-	return result
 }
