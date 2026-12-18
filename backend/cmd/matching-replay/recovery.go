@@ -19,6 +19,59 @@ type recoveryReport struct {
 	NoInputs       int            `json:"no_inputs"`
 	Planned        map[string]int `json:"planned_groups"`
 	Inputs         map[string]int `json:"planned_inputs"`
+	ISRC           isrcReport     `json:"isrc"`
+}
+
+type isrcReport struct {
+	WithLocalHits int `json:"groups_with_local_hits"`
+	Candidates    int `json:"candidate_editions"`
+	OnePosition   int `json:"single_position_editions"`
+	Partial       int `json:"partial_multi_position_editions"`
+	Full          int `json:"full_multi_position_editions"`
+	MultipleFull  int `json:"groups_with_multiple_full_editions"`
+	FullDistinct  int `json:"groups_full_with_multiple_codes"`
+	MaxCoverage   int `json:"max_file_position_pairs"`
+	Missing       int `json:"missing_codes"`
+	Searches      int `json:"planned_recording_searches"`
+	Deferred      int `json:"deferred_codes"`
+}
+
+func (report *isrcReport) add(plan policy.ISRCRecoveryPlan, files int) {
+	report.Missing += len(plan.MissingCodes)
+	if search := plan.RecordingSearch; search != nil {
+		report.Searches++
+		report.Deferred += max(0, len(plan.MissingCodes)-search.Limit)
+	}
+	if len(plan.Candidates) == 0 {
+		return
+	}
+	report.WithLocalHits++
+	report.Candidates += len(plan.Candidates)
+	full := 0
+	distinct := false
+	for _, candidate := range plan.Candidates {
+		report.MaxCoverage = max(report.MaxCoverage, candidate.Coverage)
+		// One hit covers a singleton group, but is still weak evidence. Count
+		// all competing full editions independently of the coverage buckets.
+		if candidate.Coverage == files {
+			full++
+			distinct = distinct || candidate.Codes > 1
+		}
+		switch {
+		case candidate.Coverage == 1:
+			report.OnePosition++
+		case candidate.Coverage < files:
+			report.Partial++
+		default:
+			report.Full++
+		}
+	}
+	if full > 1 {
+		report.MultipleFull++
+	}
+	if distinct {
+		report.FullDistinct++
+	}
 }
 
 func runRecovery(dsn string, output io.Writer) int {
@@ -47,12 +100,8 @@ func readRecovery(dsn string) (report recoveryReport) {
 	return report
 }
 
-func (report *recoveryReport) add(group persistence.IncomingGroupingGroup, intent persistence.MatchingAcquisitionIntent) {
-	tags, err := persistence.MatchingCapturedTagSets(intent.CapturedMembers)
-	if err != nil || len(tags) == 0 {
-		report.Rejected++
-		return
-	}
+func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput) {
+	group, intent, tags := input.Group, input.Intent, input.Tags
 	// M07 uses the raw observation for grouping. Only retrieval sees the
 	// saved encoding correction, exactly as in the original admission.
 	files := make([]service.IncomingFile, len(tags))
@@ -86,9 +135,16 @@ func (report *recoveryReport) add(group persistence.IncomingGroupingGroup, inten
 	if len(stages) == 0 {
 		report.NoInputs++
 	}
-	// Dry run: measure the maximum work if no earlier stage resolves the
-	// group. Do not fetch anything or report a hypothetical search as a hit.
-	result, err := policy.ExecuteRecoverySearch(stages, measureStage)
+	// Candidate coverage is not a layout decision. Continue through later
+	// stages even when a local release covers every file.
+	result, err := policy.ExecuteRecoverySearch(stages, func(stage policy.RecoveryStage) (policy.RecoveryStageResult[stageCost], error) {
+		cost := stageCost{kind: stage.Kind, inputs: len(stage.Inputs)}
+		if stage.Kind == "isrc" {
+			plan := policy.PlanISRCRecovery(tags, input.Positions)
+			cost.isrc = &plan
+		}
+		return policy.RecoveryStageResult[stageCost]{Response: cost}, nil
+	})
 	if err != nil {
 		report.Rejected++
 		return
@@ -96,16 +152,14 @@ func (report *recoveryReport) add(group persistence.IncomingGroupingGroup, inten
 	for _, step := range result.ByKey {
 		report.Planned[step.Response.kind]++
 		report.Inputs[step.Response.kind] += step.Response.inputs
+		if plan := step.Response.isrc; plan != nil {
+			report.ISRC.add(*plan, len(tags))
+		}
 	}
 }
 
 type stageCost struct {
 	kind   string
 	inputs int
-}
-
-func measureStage(stage policy.RecoveryStage) (policy.RecoveryStageResult[stageCost], error) {
-	return policy.RecoveryStageResult[stageCost]{
-		Response: stageCost{kind: stage.Kind, inputs: len(stage.Inputs)},
-	}, nil
+	isrc   *policy.ISRCRecoveryPlan
 }

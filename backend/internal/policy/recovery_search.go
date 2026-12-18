@@ -30,10 +30,7 @@ type RecoveryStage struct {
 	Inputs []string
 }
 
-var (
-	recoveryISRC      = regexp.MustCompile(`^([A-Z]{2}[A-Z0-9]{3}[0-9]{7}|[A-Z]{2}-[A-Z0-9]{3}-[0-9]{2}-[0-9]{5})$`)
-	recoveryFeaturing = regexp.MustCompile(`(?i)[[:space:]]+(feat\.?|ft\.?|featuring)[[:space:]]+`)
-)
+var recoveryFeaturing = regexp.MustCompile(`(?i)[[:space:]]+(feat\.?|ft\.?|featuring)[[:space:]]+`)
 
 // PlanRecoverySearch uses effective tags only after a successful, empty artist
 // search. It neither performs searches nor changes the original search plan.
@@ -44,14 +41,8 @@ func PlanRecoverySearch(outcome RecoveryOutcome, tags []map[string][]string, com
 
 	var codes, albums []string
 	for _, file := range tags {
-		values, _ := fallbackTagValues(file, "ISRC", "TSRC")
-		for _, value := range values {
-			code := strings.ToUpper(strings.TrimSpace(value))
-			if recoveryISRC.MatchString(code) {
-				codes = append(codes, strings.ReplaceAll(code, "-", ""))
-			}
-		}
-		values, _ = fallbackTagValues(file, "ALBUM", "ALBUMTITLE", "ALBUM TITLE")
+		codes = append(codes, RecoveryISRCCodes(file)...)
+		values, _ := fallbackTagValues(file, "ALBUM", "ALBUMTITLE", "ALBUM TITLE")
 		albums = append(albums, values...)
 	}
 

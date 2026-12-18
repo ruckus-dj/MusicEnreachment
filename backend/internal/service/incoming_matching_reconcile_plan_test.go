@@ -275,7 +275,11 @@ func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
 		name string
 		tags string
 	}{
-		{name: "album artist", tags: `{"ALBUMARTIST":["Artist feat. Guest"],"ALBUM":["Album"],"TITLE":["Title"],"ISRC":["XXABC2600001"]}`},
+		{
+			name: "album artist",
+			tags: `{"ALBUMARTIST":["Artist feat. Guest"],"ALBUM":["Album"],"TITLE":["Title"],` +
+				`"ISRC":[" xx-abc-26-00001 ","XXABC2600001","invalid"]}`,
+		},
 		{name: "artist fallback", tags: `{"ARTIST":["Artist / Guest"],"ALBUM":["Album"],"TITLE":["Title"]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -309,11 +313,65 @@ func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
 			want := []string{"album"}
 			if tags["ALBUMARTIST"] != nil {
 				want = []string{"isrc", "participants", "album"}
+				if len(stages) == 0 || !slices.Equal(stages[0].Inputs, []string{"XXABC2600001"}) {
+					t.Fatalf("ISRC recovery stage = %+v, want the normalized code", stages)
+				}
+				assertISRCRecoveryPlan(t, tags)
 			}
 			if err != nil || !slices.Equal(calls, want) || len(result.ByKey) != len(want) {
 				t.Fatalf("recovery stages = %v, want %v, error: %v", calls, want, err)
 			}
 		})
+	}
+}
+
+func assertISRCRecoveryPlan(t *testing.T, tags map[string][]string) {
+	t.Helper()
+	const first, second, third = "XXABC2600001", "XXABC2600002", "XXABC2600003"
+	missing := []string{
+		"XXABC2600010", "XXABC2600011", "XXABC2600012", "XXABC2600013", "XXABC2600014", "XXABC2600015",
+		"XXABC2600016", "XXABC2600017", "XXABC2600018", "XXABC2600019", "XXABC2600020",
+	}
+	files := []map[string][]string{
+		tags,
+		{" tsrc ": {" xx-abc-26-00003 ", first, "garbage"}},
+		{"ISRC": append([]string{second, second, missing[10]}, missing[:10]...)},
+	}
+	positions := []policy.ISRCPosition{
+		{ReleaseID: "b-full", RecordingID: "rec1", Medium: 0, Position: 1, Codes: []string{first}},
+		{ReleaseID: "b-full", RecordingID: "rec3", Medium: 1, Position: 1, Codes: []string{third}},
+		{ReleaseID: "b-full", RecordingID: "rec2", Medium: 1, Position: 2, Codes: []string{second}},
+		{ReleaseID: "a-full", RecordingID: "rec1", Medium: 0, Position: 1, Codes: []string{first}},
+		{ReleaseID: "a-full", RecordingID: "rec3", Medium: 1, Position: 1, Codes: []string{third}},
+		{ReleaseID: "a-full", RecordingID: "rec2", Medium: 1, Position: 2, Codes: []string{second}},
+		{ReleaseID: "c-constrained", RecordingID: "rec1", Position: 1, Codes: []string{first}},
+		{ReleaseID: "c-constrained", RecordingID: "rec2", Position: 2, Codes: []string{second}},
+		{ReleaseID: "c-constrained", RecordingID: "rec2", Position: 3, Codes: []string{second}},
+		{ReleaseID: "0-single", RecordingID: "rec1", Position: 1, Codes: []string{first, " xx-abc-26-00001 "}},
+		{ReleaseID: "0-single", RecordingID: "rec1", Position: 1, Codes: []string{first}},
+		{ReleaseID: "0-single", RecordingID: "unmatched", Position: 2, Codes: []string{"XXABC2699999"}},
+		{RecordingID: "no-edition", Position: 1, Codes: []string{missing[0]}},
+		{ReleaseID: "no-recording", Position: 1, Codes: []string{missing[1]}},
+		{ReleaseID: "invalid-position", RecordingID: "rec", Position: -1, Codes: []string{missing[2]}},
+	}
+	plan := policy.PlanISRCRecovery(files, positions)
+	want := []policy.ISRCRecoveryCandidate{
+		{ReleaseID: "a-full", Files: 3, Positions: 3, Codes: 3, Coverage: 3},
+		{ReleaseID: "b-full", Files: 3, Positions: 3, Codes: 3, Coverage: 3},
+		{ReleaseID: "c-constrained", Files: 3, Positions: 3, Codes: 2, Coverage: 2},
+		{ReleaseID: "0-single", Files: 2, Positions: 1, Codes: 1, Coverage: 1},
+	}
+	if !slices.Equal(plan.Candidates, want) || !slices.Equal(plan.MissingCodes, missing) {
+		t.Fatalf("ISRC recovery plan = %+v, want candidates %+v and missing codes %v", plan, want, missing)
+	}
+	query := `(isrc:"` + strings.Join(missing[:10], `" OR isrc:"`) + `")`
+	search := policy.TypedFallbackQueryStage{Kind: "track", Query: query, Limit: 10}
+	if plan.RecordingSearch == nil || *plan.RecordingSearch != search {
+		t.Fatalf("recording search = %+v, want %+v", plan.RecordingSearch, search)
+	}
+	local := policy.PlanISRCRecovery(files[:2], positions)
+	if len(local.MissingCodes) != 0 || local.RecordingSearch != nil {
+		t.Fatalf("locally covered codes must not trigger a recording search: %+v", local)
 	}
 }
 

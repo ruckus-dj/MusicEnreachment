@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 func TestFallbackSearchReleaseKeysExpandsReleaseUnion(t *testing.T) {
@@ -28,7 +30,15 @@ func TestFallbackSearchReleaseKeysExpandsReleaseUnion(t *testing.T) {
 		recordings = append(recordings, fmt.Sprintf(`{"id":%q,"score":%d,"releases":[%s]}`, recordingID, hit, strings.Join(releases, ",")))
 	}
 	payload := json.RawMessage(fmt.Sprintf(`{"count":10,"offset":0,"recordings":[%s]}`, strings.Join(recordings, ",")))
-	ids, err := fallbackSearchReleaseKeys("provider_recording_search", payload)
+	plan := policy.PlanISRCRecovery([]map[string][]string{{"ISRC": {"XXAAA2600001"}}}, nil)
+	if plan.RecordingSearch == nil {
+		t.Fatal("missing ISRC did not plan a recording search")
+	}
+	kind, _, ok := policy.ProviderKindForFallbackStage(plan.RecordingSearch.Kind)
+	if !ok || kind != "provider_recording_search" {
+		t.Fatalf("ISRC recovery planned %q instead of a recording search", kind)
+	}
+	ids, err := fallbackSearchReleaseKeys(kind, payload)
 	if err != nil {
 		t.Fatalf("fallbackSearchReleaseKeys() error = %v", err)
 	}

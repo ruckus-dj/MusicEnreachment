@@ -6,8 +6,16 @@ import (
 	"encoding/json"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
+
+type RecoveryDiagnosticInput struct {
+	Group     IncomingGroupingGroup
+	Intent    MatchingAcquisitionIntent
+	Tags      []map[string][]string
+	Positions []policy.ISRCPosition
+}
 
 // ReadEmptyArtistSearches visits only current automatic targets parked on an
 // empty initial search. Neither an absent receipt nor an empty catalogue is
@@ -15,17 +23,18 @@ import (
 func ReadEmptyArtistSearches(
 	ctx context.Context,
 	db *bun.DB,
-	visit func(IncomingGroupingGroup, MatchingAcquisitionIntent),
+	visit func(RecoveryDiagnosticInput),
 ) (rejected int, err error) {
 	options := &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 	err = db.RunInTx(ctx, options, func(ctx context.Context, tx bun.Tx) error {
 		var rows []struct {
 			RunID      uuid.UUID
 			GroupID    uuid.UUID
+			SourceID   uuid.UUID
 			Intent     json.RawMessage
 			Provenance json.RawMessage
 		}
-		err := tx.NewRaw(`SELECT run.id AS run_id, target.group_id, acquisition.intent,
+		err := tx.NewRaw(`SELECT run.id AS run_id, target.group_id, run.provider_source_id AS source_id, acquisition.intent,
 				phase.response_provenance AS provenance
 			FROM matching_run run
 			JOIN matching_run_target target ON target.run_id=run.id
@@ -36,6 +45,7 @@ func ReadEmptyArtistSearches(
 			JOIN matching_acquisition_phase phase ON phase.run_id=run.id AND phase.revision=acquisition.revision
 			JOIN provider_source source ON source.id=run.provider_source_id
 				AND source.configuration_identity=run.provider_configuration_identity
+			JOIN provider ON provider.id=source.provider_id AND provider.code='musicbrainz'
 			JOIN app_setting config ON config.setting_name='musicbrainz_config_identity'
 				AND config.setting_value=run.provider_configuration_identity
 			WHERE run.immutable_plan->>'mode'='automatic'
@@ -53,6 +63,7 @@ func ReadEmptyArtistSearches(
 		for _, group := range groups {
 			byID[group.ID] = group
 		}
+		inputs := make(map[uuid.UUID][]RecoveryDiagnosticInput)
 		for _, row := range rows {
 			group := byID[row.GroupID]
 			var intent MatchingAcquisitionIntent
@@ -74,13 +85,73 @@ func ReadEmptyArtistSearches(
 				rejected++
 				continue
 			}
-			visit(group, intent)
+			tags, err := MatchingCapturedTagSets(intent.CapturedMembers)
+			if err != nil || len(tags) == 0 {
+				rejected++
+				continue
+			}
+			inputs[row.SourceID] = append(inputs[row.SourceID], RecoveryDiagnosticInput{
+				Group: group, Intent: intent, Tags: tags,
+			})
+		}
+		// Read one catalogue slice per source, under the same snapshot as the
+		// original searches. Never combine observations from different mirrors.
+		for source, batch := range inputs {
+			positions, err := recoveryISRCPositions(ctx, tx, source, batch)
+			if err != nil {
+				return err
+			}
+			for _, input := range batch {
+				input.Positions = positions
+				visit(input)
+			}
 		}
 		// Surface an aborted transaction even if its last receipt was rejected.
 		var open bool
 		return tx.NewRaw(`SELECT true`).Scan(ctx, &open)
 	})
 	return rejected, err
+}
+
+func recoveryISRCPositions(
+	ctx context.Context,
+	tx bun.Tx,
+	source uuid.UUID,
+	batch []RecoveryDiagnosticInput,
+) ([]policy.ISRCPosition, error) {
+	codes := make(map[string]bool)
+	for _, input := range batch {
+		for _, tags := range input.Tags {
+			for _, code := range policy.RecoveryISRCCodes(tags) {
+				codes[code] = true
+			}
+		}
+	}
+	if len(codes) == 0 {
+		return nil, nil
+	}
+	// Use the source's recording binding and winning track list, not the
+	// global registry's original binding or tracks superseded by a refresh.
+	var positions []policy.ISRCPosition
+	err := tx.NewRaw(`SELECT rel.provider_key AS release_id, rec.provider_key AS recording_id,
+			t.medium, t.position, recording.fields->'isrcs' AS codes
+		FROM provider_source_entity recording
+		JOIN provider_recording rec ON rec.provider_id=recording.provider_id AND rec.provider_key=recording.provider_key
+		JOIN provider_source_release_track t ON t.recording_id=rec.id AND t.provider_id=rec.provider_id
+			AND t.provider_source_id=recording.provider_source_id AND t.present
+		JOIN provider_release rel ON rel.id=t.release_id AND rel.provider_id=t.provider_id
+		JOIN provider_source_entity edition ON edition.provider_source_id=t.provider_source_id
+			AND edition.provider_id=t.provider_id AND edition.entity_kind='release' AND edition.provider_key=rel.provider_key
+			AND (edition.field_evidence->'__tracks'->>'authority')::integer=t.authority
+			AND (edition.field_evidence->'__tracks'->>'fetch_order')::bigint=t.fetch_order
+		WHERE recording.provider_source_id=? AND recording.entity_kind='recording'
+			AND recording.content_revision IS NOT NULL AND edition.content_revision IS NOT NULL
+			AND recording.field_evidence->'isrcs' IS NOT NULL
+			AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+				CASE WHEN jsonb_typeof(recording.fields->'isrcs')='array' THEN recording.fields->'isrcs' END
+			) AS raw(code) WHERE upper(replace(trim(raw.code), '-', '')) IN (?))`,
+		source, bun.List(mapKeys(codes))).Scan(ctx, &positions)
+	return positions, err
 }
 
 func emptyInitialArtistPage(payload json.RawMessage) bool {
