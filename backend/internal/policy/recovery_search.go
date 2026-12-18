@@ -18,7 +18,7 @@ const (
 	RecoveryUnsuitable    RecoveryOutcome = "unsuitable"
 	RecoveryDeliveryError RecoveryOutcome = "delivery_error"
 
-	recoveryPlanVersion      = 2
+	recoveryPlanVersion      = 3
 	recoverySearchLimit      = 10
 	recoveryParticipantLimit = 10
 )

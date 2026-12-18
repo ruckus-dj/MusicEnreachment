@@ -236,6 +236,26 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 		t.Fatalf("artist plan = %+v, want no artist search for compilation", artist)
 	}
 	assertAlbumOnly()
+
+	// Discovery may simplify an edition label, not a series number, disc
+	// identifier or meaningful parenthesized title.
+	albums := []string{"Signals 3 (Night) Disc 2 [Deluxe Edition]", "Signals 4 (Night)"}
+	exact := `(release:"Signals 3 \(Night\) Disc 2 \[Deluxe Edition\]" OR release:"Signals 4 \(Night\)")`
+	if query := policy.RecoveryAlbumQuery(albums, ""); query != exact {
+		t.Fatalf("initial album search = %q", query)
+	}
+	oversized := append([]string{strings.Repeat("X", 2049)}, albums...)
+	if query := policy.RecoveryAlbumQuery(oversized, ""); query != exact {
+		t.Fatalf("oversized title displaced complete album names: %q", query)
+	}
+	if query := policy.RecoveryAlbumQuery(albums, policy.RecoveryEmpty); query != `release:"Signals 3 \(Night\) Disc 2"` {
+		t.Fatalf("album variant = %q", query)
+	}
+	if policy.RecoveryAlbumQuery(albums, policy.RecoverySuccess) != "" ||
+		policy.RecoveryAlbumQuery(albums, policy.RecoveryDeliveryError) != "" ||
+		policy.RecoveryAlbumQuery(albums, policy.RecoveryUnsuitable) != "" {
+		t.Fatal("only a successful empty album search permits title variants")
+	}
 }
 
 func TestPlanIncomingMatchingFallbackPlansTitleOnlyAsTrackStage(t *testing.T) {

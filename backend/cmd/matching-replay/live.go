@@ -19,6 +19,12 @@ type liveReport struct {
 	Catalogues          int          `json:"participant_catalogues"`
 	Shortlisted         int          `json:"participant_shortlisted"`
 	ParticipantLayouts  layoutReport `json:"participant_layouts"`
+	AlbumSearches       int          `json:"album_searches"`
+	AlbumEmpty          int          `json:"album_empty"`
+	VariantSearches     int          `json:"album_variant_searches"`
+	VariantHits         int          `json:"album_variant_hits"`
+	AlbumShortlisted    int          `json:"album_shortlisted"`
+	AlbumLayouts        layoutReport `json:"album_layouts"`
 }
 
 type layoutReport struct {
@@ -113,4 +119,41 @@ func (p *liveProbe) participants(input persistence.RecoveryDiagnosticInput, stag
 	}
 	p.stats.Catalogues++
 	return ids, nil
+}
+
+func (p *liveProbe) albums(input persistence.RecoveryDiagnosticInput, stage policy.RecoveryStage) ([]string, error) {
+	if input.ConfigurationIdentity != p.identity {
+		return nil, settings.ErrSettingsConflict
+	}
+	var outcome policy.RecoveryOutcome
+	for {
+		query := policy.RecoveryAlbumQuery(stage.Inputs, outcome)
+		if query == "" {
+			return nil, nil
+		}
+		if outcome == policy.RecoveryEmpty {
+			p.stats.VariantSearches++
+		} else {
+			p.stats.AlbumSearches++
+		}
+		page, err := p.provider.SearchReleases(p.ctx, query, 0, stage.Limit)
+		if err != nil {
+			return nil, err
+		}
+		if page.Offset != 0 || page.Count < len(page.Items) || len(page.Items) > stage.Limit ||
+			(len(page.Items) == 0 && page.Count != 0) {
+			return nil, musicbrainz.ErrInvalidResponse
+		}
+		if len(page.Items) != 0 {
+			if outcome == policy.RecoveryEmpty {
+				p.stats.VariantHits++
+			}
+			return service.RankRecoveryReleases(input.Intent.CapturedMembers, page.Items)
+		}
+		if outcome == policy.RecoveryEmpty {
+			return nil, nil
+		}
+		p.stats.AlbumEmpty++
+		outcome = policy.RecoveryEmpty
+	}
 }

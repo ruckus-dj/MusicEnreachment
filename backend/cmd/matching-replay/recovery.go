@@ -171,9 +171,13 @@ func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput, pro
 		case "isrc":
 			plan := policy.PlanISRCRecovery(tags, input.Positions)
 			cost.isrc = &plan
-		case "participants":
+		case "participants", "album":
 			if probe != nil {
-				ids, err := probe.participants(input, stage)
+				search := probe.participants
+				if stage.Kind == "album" {
+					search = probe.albums
+				}
+				ids, err := search(input, stage)
 				if err != nil {
 					return policy.RecoveryStageResult[stageCost]{}, err
 				}
@@ -190,9 +194,15 @@ func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput, pro
 		}
 	}
 	for _, step := range result.ByKey {
-		if step.Response.kind == "participants" && probe != nil {
-			probe.stats.Shortlisted += len(step.Response.shortlist)
-			if err := probe.compare(input, step.Response.shortlist, &probe.stats.ParticipantLayouts); err != nil {
+		if len(step.Response.shortlist) > 0 && probe != nil {
+			layouts := &probe.stats.ParticipantLayouts
+			if step.Response.kind == "album" {
+				probe.stats.AlbumShortlisted += len(step.Response.shortlist)
+				layouts = &probe.stats.AlbumLayouts
+			} else {
+				probe.stats.Shortlisted += len(step.Response.shortlist)
+			}
+			if err := probe.compare(input, step.Response.shortlist, layouts); err != nil {
 				probe.stats.Errors++
 			}
 		}
