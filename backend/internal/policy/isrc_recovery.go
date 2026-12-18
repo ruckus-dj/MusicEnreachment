@@ -31,6 +31,7 @@ type ISRCRecoveryCandidate struct {
 // an optional bounded recording search for the first missing codes.
 type ISRCRecoveryPlan struct {
 	MissingCodes    []string
+	OmittedCodes    int
 	Candidates      []ISRCRecoveryCandidate
 	RecordingSearch *TypedFallbackQueryStage
 }
@@ -116,6 +117,7 @@ func PlanISRCRecovery(tags []map[string][]string, positions []ISRCPosition) ISRC
 	sort.Strings(plan.MissingCodes)
 	if len(plan.MissingCodes) > 0 {
 		codes := plan.MissingCodes[:min(len(plan.MissingCodes), recoveryISRCQueryCodeLimit)]
+		plan.OmittedCodes = len(plan.MissingCodes) - len(codes)
 		plan.RecordingSearch = &TypedFallbackQueryStage{
 			Kind:  "track",
 			Query: fallbackFieldQuery("isrc", codes),

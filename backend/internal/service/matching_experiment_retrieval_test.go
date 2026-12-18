@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -47,8 +49,49 @@ func TestRankMatchingReleaseShortlistUsesKnownCountBeforeStableID(t *testing.T) 
 	if !slices.Equal(ranked, expected) {
 		t.Fatalf("shortlist = %v, want %v", ranked, expected)
 	}
-	slices.Reverse(headers)
-	repeated, err := RankMatchingReleaseShortlist(captured, headers)
+
+	local, err := RecoveryLocalHeader(id(1), json.RawMessage(`{
+		"title":"Album","track-count":99,"normalized_tracks":[{},{}]
+	}`))
+	if err != nil || local.PositionCount == nil || *local.PositionCount != 2 {
+		t.Fatalf("local header lost its normalized count: %+v, %v", local, err)
+	}
+	directInput := make([]musicbrainz.Entity, 0, len(headers)-2)
+	for _, candidate := range headers[2:] {
+		directInput = append(directInput, musicbrainz.Entity{
+			ID: candidate.ID,
+			Raw: json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Album","track-count":%d}`,
+				candidate.ID, *candidate.PositionCount)),
+		})
+	}
+	direct, err := RecoveryReleaseHeaders(directInput)
+	if err != nil || len(direct) != len(directInput) {
+		t.Fatalf("release headers were truncated before ranking: %d, %v", len(direct), err)
+	}
+	recording := fmt.Sprintf(`{"id":%q,"releases":[
+		{"id":%q,"title":"Album","media":[{"track-count":4}]},
+		{"id":%q,"title":"Album"},
+		{"id":%q}
+	]}`, id(200), id(100), " "+id(1)+" ", id(100))
+	page := musicbrainz.SearchResult{
+		Raw: json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[%s]}`, recording)),
+	}
+	nested, err := RecoveryRecordingHeaders(page)
+	if err != nil || len(nested) != 2 || nested[1].ID != id(100) ||
+		nested[1].Title != "Album" || nested[1].PositionCount != nil {
+		t.Fatalf("recording search did not preserve distinct partial release headers: %+v, %v", nested, err)
+	}
+	page.Raw = json.RawMessage(`{"count":11,"offset":0,"recordings":[` + strings.Repeat(recording+",", 10) + recording + `]}`)
+	if _, err := RecoveryRecordingHeaders(page); err == nil {
+		t.Fatal("recording search accepted more than ten hits")
+	}
+	ranked, err = RankRecoveryCandidates(captured, nested, direct, []MatchingReleaseHeader{local})
+	if err != nil || !slices.Equal(ranked, expected) {
+		t.Fatalf("combined shortlist = %v, %v; want %v", ranked, err, expected)
+	}
+	slices.Reverse(direct)
+	slices.Reverse(nested)
+	repeated, err := RankRecoveryCandidates(captured, []MatchingReleaseHeader{local}, direct, nested)
 	if err != nil {
 		t.Fatal(err)
 	}

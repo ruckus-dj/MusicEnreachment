@@ -77,8 +77,8 @@ func (report *isrcReport) add(plan policy.ISRCRecoveryPlan, files int) {
 	}
 }
 
-func runRecovery(dsn string, output io.Writer, live bool) int {
-	report := readRecovery(dsn, live)
+func runRecovery(dsn string, output io.Writer, live, full bool) int {
+	report := readRecovery(dsn, live, full)
 	if json.NewEncoder(output).Encode(report) != nil || report.DatabaseErrors != 0 || report.Rejected != 0 ||
 		(report.Live != nil && report.Live.Errors != 0) {
 		return 1
@@ -86,7 +86,7 @@ func runRecovery(dsn string, output io.Writer, live bool) int {
 	return 0
 }
 
-func readRecovery(dsn string, live bool) (report recoveryReport) {
+func readRecovery(dsn string, live, full bool) (report recoveryReport) {
 	defer func() {
 		if recover() != nil {
 			report = recoveryReport{DatabaseErrors: 1}
@@ -115,11 +115,17 @@ func readRecovery(dsn string, live bool) (report recoveryReport) {
 		if err != nil {
 			report.Live = &liveReport{Errors: 1}
 		} else {
+			probe.full = full
 			report.Live = &probe.stats
 		}
 	}
+	started := time.Now()
 	for _, input := range inputs {
 		report.add(input, probe)
+	}
+	if probe != nil {
+		probe.stats.ElapsedMS = time.Since(started).Milliseconds()
+		probe.stats.Requests = probe.requests.Load()
 	}
 	return report
 }
@@ -163,57 +169,11 @@ func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput, pro
 		report.Planned[stage.Kind]++
 		report.Inputs[stage.Kind] += len(stage.Inputs)
 	}
-	// Candidate coverage is not a layout decision. Continue through later
-	// stages even when a local release covers every file.
-	result, err := policy.ExecuteRecoverySearch(stages, func(stage policy.RecoveryStage) (policy.RecoveryStageResult[stageCost], error) {
-		cost := stageCost{kind: stage.Kind}
-		switch stage.Kind {
-		case "isrc":
-			plan := policy.PlanISRCRecovery(tags, input.Positions)
-			cost.isrc = &plan
-		case "participants", "album":
-			if probe != nil {
-				search := probe.participants
-				if stage.Kind == "album" {
-					search = probe.albums
-				}
-				ids, err := search(input, stage)
-				if err != nil {
-					return policy.RecoveryStageResult[stageCost]{}, err
-				}
-				cost.shortlist = ids
-			}
-		}
-		return policy.RecoveryStageResult[stageCost]{Response: cost}, nil
-	})
-	if err != nil {
-		if probe != nil {
+	plan := policy.PlanISRCRecovery(tags, input.Positions)
+	report.ISRC.add(plan, len(tags))
+	if probe != nil {
+		if err := probe.compare(input, stages, plan); err != nil {
 			probe.stats.Errors++
-		} else {
-			report.Rejected++
 		}
 	}
-	for _, step := range result.ByKey {
-		if len(step.Response.shortlist) > 0 && probe != nil {
-			layouts := &probe.stats.ParticipantLayouts
-			if step.Response.kind == "album" {
-				probe.stats.AlbumShortlisted += len(step.Response.shortlist)
-				layouts = &probe.stats.AlbumLayouts
-			} else {
-				probe.stats.Shortlisted += len(step.Response.shortlist)
-			}
-			if err := probe.compare(input, step.Response.shortlist, layouts); err != nil {
-				probe.stats.Errors++
-			}
-		}
-		if plan := step.Response.isrc; plan != nil {
-			report.ISRC.add(*plan, len(tags))
-		}
-	}
-}
-
-type stageCost struct {
-	kind      string
-	isrc      *policy.ISRCRecoveryPlan
-	shortlist []string
 }

@@ -2,8 +2,10 @@ package service_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,10 +88,23 @@ func (rt *providerFactoryRoundTripper) RoundTrip(request *http.Request) (*http.R
 func TestProviderFactoryReadsCurrentMusicBrainzConfiguration(t *testing.T) {
 	ctx := context.Background()
 	var firstCalls, secondCalls atomic.Int32
+	var recordingCalls atomic.Int32
+	const release = "10000000-0000-4000-8000-000000000001"
+	const recording = "10000000-0000-4000-8000-000000000002"
+	const track = "10000000-0000-4000-8000-000000000003"
 	newServer := func(calls *atomic.Int32) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			calls.Add(1)
 			writer.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(request.URL.Path, "/release/"+release) {
+				_, _ = fmt.Fprintf(writer, `{"id":%q,"title":"Album","artist-credit":[],"media":[{"track-count":1,"track-offset":0,"tracks":[{"id":%q,"title":"Track title","number":"1","position":1,"recording":{"id":%q,"title":"Embedded title"}}]}]}`, release, track, recording)
+				return
+			}
+			if strings.HasSuffix(request.URL.Path, "/recording/"+recording) {
+				recordingCalls.Add(1)
+				_, _ = fmt.Fprintf(writer, `{"id":%q,"title":"Direct title","artist-credit":[],"releases":[]}`, recording)
+				return
+			}
 			_, _ = writer.Write([]byte(`{"count":0,"offset":0,"created":"2026-01-01T00:00:00Z","releases":[]}`))
 		}))
 	}
@@ -122,6 +137,27 @@ func TestProviderFactoryReadsCurrentMusicBrainzConfiguration(t *testing.T) {
 	}
 	if firstCalls.Load() != 1 || secondCalls.Load() != 1 {
 		t.Fatalf("request counts = (%d, %d), want (1, 1)", firstCalls.Load(), secondCalls.Load())
+	}
+	cache := make(service.RecoveryRecordings)
+	for i := 0; i < 2; i++ {
+		snapshot, err := cache.FetchRecoverySnapshot(ctx, provider, " "+strings.ToUpper(release)+" ")
+		if err != nil {
+			t.Fatalf("recovery snapshot %d: %v", i, err)
+		}
+		if len(snapshot.Releases) != 1 || len(snapshot.Releases[0].Tracks) != 1 || len(snapshot.ProjectionEntities) != 1 {
+			t.Fatalf("recovery snapshot %d: unexpected contents: %+v", i, snapshot)
+		}
+		got := snapshot.Releases[0].Tracks[0]
+		if got.RecordingProviderKey != recording || got.RecordingTitle != "Direct title" || got.TrackTitle != "Track title" ||
+			got.Medium != 0 || got.Position != 0 || got.DisplayedNumber != "1" {
+			t.Fatalf("recovery snapshot %d: unexpected track: %+v", i, got)
+		}
+		if snapshot.ProjectionEntities[0].ProviderKey != recording {
+			t.Fatalf("recovery snapshot %d: unexpected recording: %+v", i, snapshot.ProjectionEntities[0])
+		}
+	}
+	if recordingCalls.Load() != 1 || firstCalls.Load() != 1 || secondCalls.Load() != 4 {
+		t.Fatalf("recovery requests: recordings=%d first=%d second=%d", recordingCalls.Load(), firstCalls.Load(), secondCalls.Load())
 	}
 }
 

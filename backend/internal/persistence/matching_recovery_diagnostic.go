@@ -16,6 +16,66 @@ type RecoveryDiagnosticInput struct {
 	Intent                MatchingAcquisitionIntent
 	Tags                  []map[string][]string
 	Positions             []policy.ISRCPosition
+	ReleaseFields         map[string]json.RawMessage
+}
+
+// ProjectRecoveryTracks applies the production track projection to detached
+// observations. A release-embedded recording alone cannot qualify a layout.
+func ProjectRecoveryTracks(snapshot *ProviderMatchingSnapshot) error {
+	for i := range snapshot.Releases {
+		release := &snapshot.Releases[i]
+		if !release.Complete || !canonicalMatchingReleaseComplete(*release) {
+			return ErrMatchingCanonicalGraphUnavailable
+		}
+		canonicalMatchingReleaseCredits(release)
+	}
+	required, err := MatchingRequiredRecordingIDs(snapshot.Releases)
+	if err != nil {
+		return err
+	}
+	present := make(map[string]bool)
+	artists := make(map[string]bool)
+	for i := range snapshot.ProjectionEntities {
+		entity := &snapshot.ProjectionEntities[i]
+		if entity.Kind == "artist" && entity.Name != "" {
+			artists[entity.ProviderKey] = true
+		}
+		if entity.Kind != "recording" || !matchingDirectRecordingMarker(entity.FieldEvidence) {
+			continue
+		}
+		// Fresh normalized lookups are not merged database rows. There is no
+		// persisted fetch order to validate, and we must not invent one.
+		if snapshot.CanonicalDependencies == nil {
+			present[entity.ProviderKey] = entity.Authority == 3 && entity.Name != ""
+			continue
+		}
+		fields, usable, err := canonicalMatchingDirectFields(
+			"recording", entity.Name, entity.Fields, entity.FieldEvidence, entity.Complete,
+		)
+		if err != nil {
+			return err
+		}
+		if usable {
+			entity.Fields = fields
+			present[entity.ProviderKey] = true
+		}
+	}
+	for _, id := range required {
+		if !present[id] {
+			return ErrMatchingRecordingCardsUnavailable
+		}
+	}
+	for _, entity := range snapshot.ProjectionEntities {
+		if entity.Kind == "recording" {
+			for _, id := range canonicalMatchingRecordingArtistKeys(entity.Fields) {
+				if !artists[id] {
+					return ErrMatchingRecordingCardsUnavailable
+				}
+			}
+		}
+	}
+	applyCanonicalMatchingTrackProjections(snapshot.Releases, snapshot.ProjectionEntities)
+	return nil
 }
 
 // ReadEmptyArtistSearches visits only current automatic targets parked on an
@@ -103,8 +163,13 @@ func ReadEmptyArtistSearches(
 			if err != nil {
 				return err
 			}
+			fields, err := recoveryReleaseFields(ctx, tx, source, positions)
+			if err != nil {
+				return err
+			}
 			for _, input := range batch {
 				input.Positions = positions
+				input.ReleaseFields = fields
 				visit(input)
 			}
 		}
@@ -113,6 +178,36 @@ func ReadEmptyArtistSearches(
 		return tx.NewRaw(`SELECT true`).Scan(ctx, &open)
 	})
 	return rejected, err
+}
+
+// Load each header once even when many album tracks share ISRC evidence.
+func recoveryReleaseFields(
+	ctx context.Context,
+	tx bun.Tx,
+	source uuid.UUID,
+	positions []policy.ISRCPosition,
+) (map[string]json.RawMessage, error) {
+	if len(positions) == 0 {
+		return nil, nil
+	}
+	ids := make(map[string]bool)
+	for _, position := range positions {
+		ids[position.ReleaseID] = true
+	}
+	var rows []struct {
+		ProviderKey string
+		Fields      json.RawMessage
+	}
+	if err := tx.NewRaw(`SELECT provider_key, fields FROM provider_source_entity
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key IN (?)`,
+		source, bun.List(mapKeys(ids))).Scan(ctx, &rows); err != nil {
+		return nil, err
+	}
+	fields := make(map[string]json.RawMessage, len(rows))
+	for _, row := range rows {
+		fields[row.ProviderKey] = row.Fields
+	}
+	return fields, nil
 }
 
 func recoveryISRCPositions(
