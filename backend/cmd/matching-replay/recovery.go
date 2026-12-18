@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type recoveryReport struct {
@@ -20,6 +22,7 @@ type recoveryReport struct {
 	Planned        map[string]int `json:"planned_groups"`
 	Inputs         map[string]int `json:"planned_inputs"`
 	ISRC           isrcReport     `json:"isrc"`
+	Live           *liveReport    `json:"live,omitempty"`
 }
 
 type isrcReport struct {
@@ -74,15 +77,16 @@ func (report *isrcReport) add(plan policy.ISRCRecoveryPlan, files int) {
 	}
 }
 
-func runRecovery(dsn string, output io.Writer) int {
-	report := readRecovery(dsn)
-	if json.NewEncoder(output).Encode(report) != nil || report.DatabaseErrors != 0 || report.Rejected != 0 {
+func runRecovery(dsn string, output io.Writer, live bool) int {
+	report := readRecovery(dsn, live)
+	if json.NewEncoder(output).Encode(report) != nil || report.DatabaseErrors != 0 || report.Rejected != 0 ||
+		(report.Live != nil && report.Live.Errors != 0) {
 		return 1
 	}
 	return 0
 }
 
-func readRecovery(dsn string) (report recoveryReport) {
+func readRecovery(dsn string, live bool) (report recoveryReport) {
 	defer func() {
 		if recover() != nil {
 			report = recoveryReport{DatabaseErrors: 1}
@@ -92,15 +96,35 @@ func readRecovery(dsn string) (report recoveryReport) {
 	defer func() { _ = db.Close() }()
 	report.Planned = make(map[string]int)
 	report.Inputs = make(map[string]int)
-	rejected, err := persistence.ReadEmptyArtistSearches(context.Background(), db, report.add)
+	ctx := context.Background()
+	var inputs []persistence.RecoveryDiagnosticInput
+	rejected, err := persistence.ReadEmptyArtistSearches(ctx, db, func(input persistence.RecoveryDiagnosticInput) {
+		inputs = append(inputs, input)
+	})
 	if err != nil {
 		return recoveryReport{DatabaseErrors: 1}
 	}
 	report.Rejected += rejected
+	// No network call may hold the diagnostic database snapshot open.
+	var probe *liveProbe
+	if live && len(inputs) > 0 {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+		registry := settings.New(persistence.NewSettingsRepository(db), nil)
+		probe, err = newLiveProbe(ctx, registry, persistence.NewProviderCacheRepository(db))
+		if err != nil {
+			report.Live = &liveReport{Errors: 1}
+		} else {
+			report.Live = &probe.stats
+		}
+	}
+	for _, input := range inputs {
+		report.add(input, probe)
+	}
 	return report
 }
 
-func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput) {
+func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput, probe *liveProbe) {
 	group, intent, tags := input.Group, input.Intent, input.Tags
 	// M07 uses the raw observation for grouping. Only retrieval sees the
 	// saved encoding correction, exactly as in the original admission.
@@ -135,23 +159,43 @@ func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput) {
 	if len(stages) == 0 {
 		report.NoInputs++
 	}
+	for _, stage := range stages {
+		report.Planned[stage.Kind]++
+		report.Inputs[stage.Kind] += len(stage.Inputs)
+	}
 	// Candidate coverage is not a layout decision. Continue through later
 	// stages even when a local release covers every file.
 	result, err := policy.ExecuteRecoverySearch(stages, func(stage policy.RecoveryStage) (policy.RecoveryStageResult[stageCost], error) {
-		cost := stageCost{kind: stage.Kind, inputs: len(stage.Inputs)}
-		if stage.Kind == "isrc" {
+		cost := stageCost{kind: stage.Kind}
+		switch stage.Kind {
+		case "isrc":
 			plan := policy.PlanISRCRecovery(tags, input.Positions)
 			cost.isrc = &plan
+		case "participants":
+			if probe != nil {
+				ids, err := probe.participants(input, stage)
+				if err != nil {
+					return policy.RecoveryStageResult[stageCost]{}, err
+				}
+				cost.shortlist = ids
+			}
 		}
 		return policy.RecoveryStageResult[stageCost]{Response: cost}, nil
 	})
 	if err != nil {
-		report.Rejected++
-		return
+		if probe != nil {
+			probe.stats.Errors++
+		} else {
+			report.Rejected++
+		}
 	}
 	for _, step := range result.ByKey {
-		report.Planned[step.Response.kind]++
-		report.Inputs[step.Response.kind] += step.Response.inputs
+		if step.Response.kind == "participants" && probe != nil {
+			probe.stats.Shortlisted += len(step.Response.shortlist)
+			if err := probe.compare(input, step.Response.shortlist, &probe.stats.ParticipantLayouts); err != nil {
+				probe.stats.Errors++
+			}
+		}
 		if plan := step.Response.isrc; plan != nil {
 			report.ISRC.add(*plan, len(tags))
 		}
@@ -159,7 +203,7 @@ func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput) {
 }
 
 type stageCost struct {
-	kind   string
-	inputs int
-	isrc   *policy.ISRCRecoveryPlan
+	kind      string
+	isrc      *policy.ISRCRecoveryPlan
+	shortlist []string
 }

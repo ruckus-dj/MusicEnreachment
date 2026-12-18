@@ -277,7 +277,11 @@ func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
 	}{
 		{
 			name: "album artist",
-			tags: `{"ALBUMARTIST":["Artist feat. Guest"],"ALBUM":["Album"],"TITLE":["Title"],` +
+			tags: `{"ALBUMARTIST":["Album Lead feat. Album Guest ft. Overflow","Already Searched"],` +
+				`"ALBUMARTISTS":["First / Name; Duo & Co, \"Quoted\"\\Mix","Guest 2"],` +
+				`"ARTISTS":[" first / name; duo & co, \"quoted\"\\mix ","already searched",` +
+				`"Guest 3","Guest 4","Guest 5","Guest 6","Guest 7"],` +
+				`"ARTIST":["Track Credit"],"ALBUM":["Album"],"TITLE":["Title"],` +
 				`"ISRC":[" xx-abc-26-00001 ","XXABC2600001","invalid"]}`,
 		},
 		{name: "artist fallback", tags: `{"ARTIST":["Artist / Guest"],"ALBUM":["Album"],"TITLE":["Title"]}`},
@@ -313,8 +317,30 @@ func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
 			want := []string{"album"}
 			if tags["ALBUMARTIST"] != nil {
 				want = []string{"isrc", "participants", "album"}
-				if len(stages) == 0 || !slices.Equal(stages[0].Inputs, []string{"XXABC2600001"}) {
+				if len(stages) != len(want) || !slices.Equal(stages[0].Inputs, []string{"XXABC2600001"}) {
 					t.Fatalf("ISRC recovery stage = %+v, want the normalized code", stages)
+				}
+				wantParticipants := []string{
+					`First / Name; Duo & Co, "Quoted"\Mix`, "Guest 2", "Guest 3", "Guest 4", "Guest 5",
+					"Guest 6", "Guest 7", "Track Credit", "Album Lead", "Album Guest",
+				}
+				if stage := stages[1]; stage.Kind != "participants" || !slices.Equal(stage.Inputs, wantParticipants) {
+					t.Fatalf("participant recovery stage = %+v, want %q", stage, wantParticipants)
+				}
+				wantQuery := `(artist:"First \/ Name; Duo \& Co, \"Quoted\"\\Mix" OR artist:"Guest 2" OR ` +
+					`artist:"Guest 3" OR artist:"Guest 4" OR artist:"Guest 5" OR artist:"Guest 6" OR artist:"Guest 7" OR ` +
+					`artist:"Track Credit" OR artist:"Album Lead" OR artist:"Album Guest")`
+				if query := policy.RecoveryParticipantQuery(stages[1].Inputs); query != wantQuery {
+					t.Fatalf("participant query = %s, want %s", query, wantQuery)
+				}
+				oversized := append([]string{" ", wantParticipants[0]}, wantParticipants...)
+				oversized = append(oversized, "Extra")
+				if query := policy.RecoveryParticipantQuery(oversized); query != wantQuery {
+					t.Fatalf("oversized participant query = %s, want %s", query, wantQuery)
+				}
+				compilation := policy.PlanRecoverySearch(policy.RecoveryEmpty, input, true)
+				if len(compilation) != 2 || compilation[0].Kind != "isrc" || compilation[1].Kind != "album" {
+					t.Fatalf("compilation recovery stages = %+v, want no participants", compilation)
 				}
 				assertISRCRecoveryPlan(t, tags)
 			}

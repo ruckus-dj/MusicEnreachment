@@ -11,10 +11,11 @@ import (
 )
 
 type RecoveryDiagnosticInput struct {
-	Group     IncomingGroupingGroup
-	Intent    MatchingAcquisitionIntent
-	Tags      []map[string][]string
-	Positions []policy.ISRCPosition
+	ConfigurationIdentity string
+	Group                 IncomingGroupingGroup
+	Intent                MatchingAcquisitionIntent
+	Tags                  []map[string][]string
+	Positions             []policy.ISRCPosition
 }
 
 // ReadEmptyArtistSearches visits only current automatic targets parked on an
@@ -31,11 +32,12 @@ func ReadEmptyArtistSearches(
 			RunID      uuid.UUID
 			GroupID    uuid.UUID
 			SourceID   uuid.UUID
+			Identity   string
 			Intent     json.RawMessage
 			Provenance json.RawMessage
 		}
 		err := tx.NewRaw(`SELECT run.id AS run_id, target.group_id, run.provider_source_id AS source_id, acquisition.intent,
-				phase.response_provenance AS provenance
+				phase.response_provenance AS provenance, source.configuration_identity AS identity
 			FROM matching_run run
 			JOIN matching_run_target target ON target.run_id=run.id
 			JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
@@ -91,7 +93,7 @@ func ReadEmptyArtistSearches(
 				continue
 			}
 			inputs[row.SourceID] = append(inputs[row.SourceID], RecoveryDiagnosticInput{
-				Group: group, Intent: intent, Tags: tags,
+				Group: group, Intent: intent, Tags: tags, ConfigurationIdentity: row.Identity,
 			})
 		}
 		// Read one catalogue slice per source, under the same snapshot as the

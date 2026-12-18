@@ -18,8 +18,9 @@ const (
 	RecoveryUnsuitable    RecoveryOutcome = "unsuitable"
 	RecoveryDeliveryError RecoveryOutcome = "delivery_error"
 
-	recoveryPlanVersion = 1
-	recoverySearchLimit = 10
+	recoveryPlanVersion      = 2
+	recoverySearchLimit      = 10
+	recoveryParticipantLimit = 10
 )
 
 // RecoveryStage is one logical search. Inputs are unescaped search values.
@@ -64,33 +65,60 @@ func PlanRecoverySearch(outcome RecoveryOutcome, tags []map[string][]string, com
 }
 
 func recoveryParticipants(tags []map[string][]string) []string {
-	original := make(map[string]bool)
-	var candidates, jointCredits []string
+	seen := make(map[string]bool)
+	for _, term := range artistQueryTerms(tags) {
+		seen[compilation.Normalize(term)] = true
+	}
+	var albumParticipants, trackParticipants, trackCredits, jointCredits []string
 	for _, file := range tags {
 		credits := queryArtistValues(file)
-		for _, value := range appendFallbackQueryTerms(nil, credits) {
-			original[fallbackCanonicalText(value)] = true
-		}
+		albumArtists, _ := fallbackTagValues(file, "ALBUMARTISTS")
+		trackArtists, _ := fallbackTagValues(file, "ARTISTS")
 		artists, _ := fallbackTagValues(file, "ARTIST")
-		candidates = append(candidates, artists...)
+		albumParticipants = append(albumParticipants, albumArtists...)
+		trackParticipants = append(trackParticipants, trackArtists...)
+		trackCredits = append(trackCredits, artists...)
 		jointCredits = append(jointCredits, credits...)
 		jointCredits = append(jointCredits, artists...)
 	}
 	// Prefer structured tags. Only explicit featuring words introduce text
 	// hypotheses; a slash, semicolon, comma or ampersand can be part of a name.
+	candidates := append(albumParticipants, trackParticipants...)
+	candidates = append(candidates, trackCredits...)
 	for _, credit := range jointCredits {
 		parts := recoveryFeaturing.Split(credit, -1)
 		if len(parts) > 1 {
 			candidates = append(candidates, parts...)
 		}
 	}
-	var alternatives []string
-	for _, value := range recoveryTextValues(candidates) {
-		if !original[fallbackCanonicalText(value)] {
-			alternatives = append(alternatives, value)
+	return boundedRecoveryParticipants(candidates, seen)
+}
+
+// RecoveryParticipantQuery builds one artist search from a participant stage's
+// unescaped inputs. It returns an empty string when there are no usable terms.
+func RecoveryParticipantQuery(inputs []string) string {
+	values := boundedRecoveryParticipants(inputs, make(map[string]bool))
+	if len(values) == 0 {
+		return ""
+	}
+	return fallbackFieldQuery("artist", values)
+}
+
+func boundedRecoveryParticipants(values []string, seen map[string]bool) []string {
+	inputs := make([]string, 0, min(len(values), recoveryParticipantLimit))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		key := compilation.Normalize(value)
+		if !fallbackHasText(value) || seen[key] {
+			continue
+		}
+		seen[key] = true
+		inputs = append(inputs, value)
+		if len(inputs) == recoveryParticipantLimit {
+			break
 		}
 	}
-	return alternatives
+	return inputs
 }
 
 func recoveryTextValues(values []string) []string {
