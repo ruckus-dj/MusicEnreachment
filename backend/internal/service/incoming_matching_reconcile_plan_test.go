@@ -2,11 +2,13 @@ package service
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 func TestPlanIncomingMatchingReconcileUsesCompleteArtistValuesDeterministically(t *testing.T) {
@@ -273,8 +275,8 @@ func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
 		name string
 		tags string
 	}{
-		{name: "album artist", tags: `{"ALBUMARTIST":["Artist"],"ALBUM":["Album"],"TITLE":["Title"]}`},
-		{name: "artist fallback", tags: `{"ARTIST":["Artist"],"ALBUM":["Album"],"TITLE":["Title"]}`},
+		{name: "album artist", tags: `{"ALBUMARTIST":["Artist feat. Guest"],"ALBUM":["Album"],"TITLE":["Title"],"ISRC":["XXABC2600001"]}`},
+		{name: "artist fallback", tags: `{"ARTIST":["Artist / Guest"],"ALBUM":["Album"],"TITLE":["Title"]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			groupID, memberID := uuid.New(), uuid.New()
@@ -284,6 +286,32 @@ func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
 			}
 			if len(plans) != 0 {
 				t.Fatalf("plans = %+v, want artist-bearing group excluded from fallbacks", plans)
+			}
+			var tags map[string][]string
+			if err := json.Unmarshal([]byte(test.tags), &tags); err != nil {
+				t.Fatal(err)
+			}
+			input := []map[string][]string{tags}
+			if len(policy.PlanRecoverySearch(policy.RecoverySuccess, input, false)) != 0 ||
+				len(policy.PlanRecoverySearch(policy.RecoveryUnsuitable, input, false)) != 0 ||
+				len(policy.PlanRecoverySearch(policy.RecoveryDeliveryError, input, false)) != 0 {
+				t.Fatal("only a confirmed empty search permits recovery")
+			}
+			stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, input, false)
+			var calls []string
+			result, err := policy.ExecuteRecoverySearch(stages, func(stage policy.RecoveryStage) (policy.RecoveryStageResult[string], error) {
+				if stage.Limit != 10 || stage.Key == "" {
+					t.Fatalf("invalid recovery stage: %+v", stage)
+				}
+				calls = append(calls, stage.Kind)
+				return policy.RecoveryStageResult[string]{Response: stage.Kind}, nil
+			})
+			want := []string{"album"}
+			if tags["ALBUMARTIST"] != nil {
+				want = []string{"isrc", "participants", "album"}
+			}
+			if err != nil || !slices.Equal(calls, want) || len(result.ByKey) != len(want) {
+				t.Fatalf("recovery stages = %v, want %v, error: %v", calls, want, err)
 			}
 		})
 	}

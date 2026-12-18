@@ -59,8 +59,9 @@ type decision struct {
 
 func main() {
 	compilations := len(os.Args) == 2 && os.Args[1] == "--compilations"
-	if len(os.Args) != 1 && !compilations {
-		fmt.Fprintln(os.Stderr, "usage: matching-replay [--compilations]")
+	recovery := len(os.Args) == 2 && os.Args[1] == "--recovery"
+	if len(os.Args) != 1 && !compilations && !recovery {
+		fmt.Fprintln(os.Stderr, "usage: matching-replay [--compilations | --recovery]")
 		os.Exit(2)
 	}
 	dsn := os.Getenv("MATCHING_REPLAY_DSN")
@@ -70,6 +71,9 @@ func main() {
 	}
 	if compilations {
 		os.Exit(runCompilations(dsn, os.Stdout))
+	}
+	if recovery {
+		os.Exit(runRecovery(dsn, os.Stdout))
 	}
 	os.Exit(runDatabase(dsn, os.Stdout))
 }
