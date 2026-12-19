@@ -15,31 +15,32 @@ import (
 )
 
 type combinedReport struct {
-	Distinct          int            `json:"distinct_editions"`
-	Shortlisted       int            `json:"shortlisted"`
-	Checked           int            `json:"checked"`
-	Fetched           int            `json:"fresh_editions"`
-	Passing           int            `json:"passing_editions"`
-	Empty             int            `json:"groups_without_candidates"`
-	NoLayout          int            `json:"groups_without_layout"`
-	Incomplete        int            `json:"groups_incomplete"`
-	Ambiguous         int            `json:"groups_ambiguous"`
-	Single            int            `json:"groups_one_passing"`
-	SingleFiles       int            `json:"files_one_passing"`
-	PositionRisk      int            `json:"single_groups_position_conflict"`
-	Partial           int            `json:"single_groups_partial_layout"`
-	FullISRC          int            `json:"local_multi_code_full_coverage"`
-	FullISRCInTop     int            `json:"local_multi_code_shortlisted"`
-	FullISRCPassing   int            `json:"local_multi_code_passing"`
-	FullISRCAssigned  int            `json:"local_multi_code_aligned"`
-	FullISRCExact     int            `json:"local_multi_code_exact_text"`
-	FullISRCCompeting int            `json:"local_multi_code_competing"`
-	Truncated         int            `json:"groups_truncated_page"`
-	Outside           int            `json:"single_groups_outside_shortlist"`
-	TextRisk          int            `json:"single_groups_title_or_album_not_exact"`
-	FirstSource       map[string]int `json:"single_groups_first_source"`
-	StrictSource      map[string]int `json:"full_exact_untrimmed_by_first_source"`
-	VerifiedCodes     int            `json:"full_exact_multi_code_assignments"`
+	Audit             map[string]map[string]int `json:"assignment_audit"`
+	Distinct          int                       `json:"distinct_editions"`
+	Shortlisted       int                       `json:"shortlisted"`
+	Checked           int                       `json:"checked"`
+	Fetched           int                       `json:"fresh_editions"`
+	Passing           int                       `json:"passing_editions"`
+	Empty             int                       `json:"groups_without_candidates"`
+	NoLayout          int                       `json:"groups_without_layout"`
+	Incomplete        int                       `json:"groups_incomplete"`
+	Ambiguous         int                       `json:"groups_ambiguous"`
+	Single            int                       `json:"groups_one_passing"`
+	SingleFiles       int                       `json:"files_one_passing"`
+	PositionRisk      int                       `json:"single_groups_position_conflict"`
+	Partial           int                       `json:"single_groups_partial_layout"`
+	FullISRC          int                       `json:"local_multi_code_full_coverage"`
+	FullISRCInTop     int                       `json:"local_multi_code_shortlisted"`
+	FullISRCPassing   int                       `json:"local_multi_code_passing"`
+	FullISRCAssigned  int                       `json:"local_multi_code_aligned"`
+	FullISRCExact     int                       `json:"local_multi_code_exact_text"`
+	FullISRCCompeting int                       `json:"local_multi_code_competing"`
+	Truncated         int                       `json:"groups_truncated_page"`
+	Outside           int                       `json:"single_groups_outside_shortlist"`
+	TextRisk          int                       `json:"single_groups_title_or_album_not_exact"`
+	FirstSource       map[string]int            `json:"single_groups_first_source"`
+	StrictSource      map[string]int            `json:"full_exact_untrimmed_by_first_source"`
+	VerifiedCodes     int                       `json:"full_exact_multi_code_assignments"`
 }
 
 func (p *liveProbe) compare(
@@ -145,6 +146,7 @@ func (p *liveProbe) checkShortlist(
 	var conflict, partial, exact, verifiedCodes bool
 	var source string
 	var multiPassed bool
+	var audits []editionAudit
 	for _, id := range ids {
 		snapshot, err := p.cache.GetCanonicalMusicBrainzMatchingSnapshot(
 			p.ctx, persistence.NormalizeMusicBrainzEndpoint(p.provider.Endpoint()), p.identity, []string{id}, nil,
@@ -165,7 +167,7 @@ func (p *liveProbe) checkShortlist(
 		if err != nil {
 			return err
 		}
-		layout, err := service.CheckRecoveryEdition(p.ctx, input, snapshot)
+		layout, edges, err := service.CheckRecoveryEdition(p.ctx, input, snapshot)
 		if err != nil {
 			return err
 		}
@@ -183,6 +185,11 @@ func (p *liveProbe) checkShortlist(
 			partial = !layout.Decision.FullEdition || files != len(input.Tags)
 			source = sources[id]
 			conflict, exact, verifiedCodes = checkAssignments(input, snapshot, layout.Assignments)
+			audit, err := auditEdition(input, snapshot.Releases[0], layout.Assignments, edges)
+			if err != nil {
+				return err
+			}
+			audits = append(audits, audit)
 			if fullCodes[id] {
 				multiPassed = true
 				if verifiedCodes && !conflict && !partial {
@@ -208,7 +215,15 @@ func (p *liveProbe) checkShortlist(
 		stats.NoLayout++
 	case passing > 1:
 		stats.Ambiguous++
+		stats.auditGroup("ambiguous", audits)
 	default:
+		category := "other_single"
+		if multiPassed {
+			category = "multiple_isrc"
+		} else if !partial && !conflict && exact && len(sources) == len(ids) {
+			category = "full_exact"
+		}
+		stats.auditGroup(category, audits)
 		stats.Single++
 		stats.SingleFiles += files
 		if stats.FirstSource == nil {

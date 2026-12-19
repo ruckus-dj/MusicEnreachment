@@ -18,22 +18,25 @@ func CheckRecoveryEdition(
 	ctx context.Context,
 	input persistence.RecoveryDiagnosticInput,
 	snapshot persistence.ProviderMatchingSnapshot,
-) (MatchingLayoutStage, error) {
+) (MatchingLayoutStage, []MatchingInput, error) {
 	captures, threshold, err := persistence.DecodeMatchingLayoutTarget(
 		input.Intent.LayoutTarget, input.Group.ID, MatchingLayoutPolicyVersion,
 	)
 	if err != nil {
-		return MatchingLayoutStage{}, err
+		return MatchingLayoutStage{}, nil, err
 	}
 	if len(snapshot.Releases) != 1 {
-		return MatchingLayoutStage{}, fmt.Errorf("expected a single diagnostic release")
+		return MatchingLayoutStage{}, nil, fmt.Errorf("expected a single diagnostic release")
 	}
-	return calculateIncomingMatchingLayoutStage(
+	var edges []MatchingInput
+	stage, err := calculateIncomingMatchingLayoutStage(
 		ctx, captures, []string{snapshot.Releases[0].ProviderKey}, snapshot.Releases, threshold,
 		func() ([]MatchingInput, error) {
-			return BuildLayoutMatchingInputs(captures, snapshot, nil, nil)
+			edges, err = BuildLayoutMatchingInputs(captures, snapshot, nil, nil)
+			return edges, err
 		},
 	)
+	return stage, edges, err
 }
 
 // RecoveryParticipantHeaders reads the complete catalogue of a fitting
