@@ -357,6 +357,9 @@ func (service *ProviderFetchService) retrieveMatchingArtistCatalog(ctx context.C
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: accepted artist search is malformed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
 	}
 	if len(*artists.Values) == 0 {
+		if !policy.EmptyInitialArtistPage(search) {
+			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: inconsistent empty artist search page", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+		}
 		return service.finishLocalRecheckRetrieval(ctx, nil, expected, matchingLocalRecheckArtistNoResults, cachedOnly, scope)
 	}
 	top := (*artists.Values)[0]

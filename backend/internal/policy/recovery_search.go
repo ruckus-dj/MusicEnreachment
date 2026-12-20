@@ -2,6 +2,7 @@ package policy
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -22,6 +23,18 @@ const (
 	recoverySearchLimit      = 10
 	recoveryParticipantLimit = 10
 )
+
+// EmptyInitialArtistPage requires an explicit empty first page, not just
+// an absent artist, an out-of-range page, or a malformed response.
+func EmptyInitialArtistPage(payload json.RawMessage) bool {
+	var page struct {
+		Artists []json.RawMessage `json:"artists"`
+		Count   *int              `json:"count"`
+		Offset  *int              `json:"offset"`
+	}
+	return json.Unmarshal(payload, &page) == nil && page.Artists != nil && len(page.Artists) == 0 &&
+		page.Count != nil && *page.Count == 0 && page.Offset != nil && *page.Offset == 0
+}
 
 // RecoveryStage is one logical search. Inputs are unescaped search values.
 type RecoveryStage struct {

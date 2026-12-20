@@ -116,21 +116,87 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 		captures = append(captures, matchingLayoutIncomingCapture(id, root, index+1))
 	}
 	album := matchingLayoutIncomingRelease("album", 2, `{"release-group":{"primary-type":"Album"}}`)
+	length := int64(200000)
+	for i := range album.Tracks {
+		album.Tracks[i].ReleaseLengthMS = &length
+		album.Tracks[i].RecordingLengthMS = &length
+	}
 	edges := make([]MatchingInput, 0, 2)
 	for position := 0; position < 2; position++ {
 		edges = append(edges, matchingLayoutIncomingExactEdge(files[position], "album", position))
 	}
 
-	t.Run("album with exact identity splits a proper subset", func(t *testing.T) {
-		stage, err := calculateIncomingMatchingLayoutStage(
-			t.Context(), captures, []string{"album"}, []persistence.MatchingRelease{album}, 0.5,
-			func() ([]MatchingInput, error) { return edges, nil },
-		)
+	t.Run("full recovery edition beats an independently passing partial edition", func(t *testing.T) {
+		groupID := uuid.New()
+		members := make([]map[string]any, 0, len(captures))
+		tagEvidence := make([]map[string]any, 0, len(captures))
+		for _, capture := range captures {
+			location := persistence.IncomingGroupingMemberLocation{
+				VariantID: capture.VariantID, RootID: capture.RootID, WorkID: capture.WorkID,
+				LocationID: capture.LocationID, RelativePath: capture.RelativePath,
+				ConfiguredPath: capture.ConfiguredPath, InventoryPath: capture.InventoryPath,
+				SizeBytes: capture.SizeBytes, Mtime: capture.Mtime,
+			}
+			members = append(members, map[string]any{
+				"variant_id": capture.VariantID, "ready": true,
+				"locations": []persistence.IncomingGroupingMemberLocation{location},
+				"captures":  []persistence.IncomingGroupingCapture{capture},
+			})
+			tagEvidence = append(tagEvidence, map[string]any{"location_id": capture.LocationID, "tag_encoding": nil})
+		}
+		target, err := json.Marshal(map[string]any{
+			"schema_version": 1, "policy_version": MatchingLayoutPolicyVersion,
+			"pair_threshold": "0.5", "captures": tagEvidence,
+			"target": map[string]any{
+				"schema_version": 2, "group_id": groupID, "group_revision": "r1", "members": members,
+			},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stage.Decision.Status != MatchingLayoutSelectionSelected || !stage.Decision.FullEdition || !stage.SplitLeftovers {
+		input := persistence.RecoveryDiagnosticInput{
+			Group:  persistence.IncomingGroupingGroup{ID: groupID},
+			Intent: persistence.MatchingAcquisitionIntent{LayoutTarget: target},
+		}
+
+		expanded := matchingLayoutIncomingRelease("expanded", 4, `{"release-group":{"primary-type":"Album"}}`)
+		sharedRecording := album.Tracks[0].RecordingProviderKey
+		expanded.Tracks[3].RecordingProviderKey = sharedRecording
+		for i := range expanded.Tracks {
+			expanded.Tracks[i].ReleaseLengthMS = &length
+			expanded.Tracks[i].RecordingLengthMS = &length
+		}
+		ids := []string{expanded.ProviderKey, album.ProviderKey}
+		snapshots := []persistence.ProviderMatchingSnapshot{
+			{Releases: []persistence.MatchingRelease{expanded}},
+			{Releases: []persistence.MatchingRelease{album}},
+		}
+		partial, _, err := CheckRecoveryEdition(t.Context(), input, snapshots[0])
+		if err != nil || partial.Decision.Status != MatchingLayoutSelectionSelected || partial.Decision.FullEdition {
+			t.Fatalf("expanded edition alone = %#v, %v; want a selected partial edition", partial, err)
+		}
+		stage, scored, err := SelectRecoveryLayout(t.Context(), input, ids, snapshots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stage.Decision.Status != MatchingLayoutSelectionSelected || stage.Decision.ReleaseID != album.ProviderKey ||
+			!stage.Decision.FullEdition || !stage.SplitLeftovers {
 			t.Fatalf("stage = %#v", stage)
+		}
+		if len(scored) != len(files)*(len(expanded.Tracks)+len(album.Tracks)) || stage.ScoredPairs != len(scored) {
+			t.Fatalf("scored %d pairs (stage counted %d)", len(scored), stage.ScoredPairs)
+		}
+		for _, edge := range scored {
+			if edge.RecordingID != sharedRecording {
+				continue
+			}
+			want := "Track 1"
+			if edge.ReleaseID == expanded.ProviderKey {
+				want = "Track 4"
+			}
+			if titles := edge.AssignmentInput.RecordingTitle.Candidate; len(titles) != 1 || titles[0] != want {
+				t.Fatalf("release %q borrowed recording evidence: got %v, want %q", edge.ReleaseID, titles, want)
+			}
 		}
 		if len(stage.Assignments) != 2 || len(stage.Decision.Choices) != 2 {
 			t.Fatalf("assignments = %#v choices = %#v", stage.Assignments, stage.Decision.Choices)

@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 const matchingCatalogPageSize = 100
@@ -419,6 +420,9 @@ func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Con
 		return false, true, fmt.Errorf("accepted artist search payload is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
 	if len(*page.Artists) == 0 {
+		if !policy.EmptyInitialArtistPage(response.Payload) {
+			return false, true, fmt.Errorf("%w: inconsistent empty artist search page", ErrInvalidMatchingAcquisitionResponse)
+		}
 		input := json.RawMessage(initial.Input)
 		output, _ := json.Marshal(map[string]string{"state": "waiting_policy", "reason": "artist_search_no_results"})
 		changed, err := acquisition.repository.ParkMatchingAcquisitionForDelivery(ctx, runID, attempt, riverJobID, claim, snapshot.Revision,

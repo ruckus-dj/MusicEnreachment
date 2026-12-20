@@ -15,6 +15,8 @@ import (
 )
 
 type combinedReport struct {
+	Steps             map[string]*stepReport    `json:"cumulative_steps"`
+	Joint             jointReport               `json:"joint"`
 	Audit             map[string]map[string]int `json:"assignment_audit"`
 	Distinct          int                       `json:"distinct_editions"`
 	Shortlisted       int                       `json:"shortlisted"`
@@ -75,6 +77,7 @@ func (p *liveProbe) compare(
 	}
 	var sources []headers
 	distinct := make(map[string]string)
+	var steps []searchStep
 	for _, stage := range stages {
 		items := results.ByKey[stage.Key].Response
 		for _, item := range items {
@@ -83,13 +86,14 @@ func (p *liveProbe) compare(
 			}
 		}
 		sources = append(sources, items)
-	}
-	ids, err := service.RankRecoveryCandidates(input.Intent.CapturedMembers, sources...)
-	if err != nil {
-		return err
+		ids, err := service.RankRecoveryCandidates(input.Intent.CapturedMembers, sources...)
+		if err != nil {
+			return err
+		}
+		steps = append(steps, searchStep{kind: stage.Kind, ids: ids})
 	}
 	p.stats.Combined.Distinct += len(distinct)
-	return p.checkShortlist(input, plan, ids, distinct)
+	return p.checkShortlist(input, plan, steps, distinct)
 }
 
 func (p *liveProbe) recordingHeaders(
@@ -124,9 +128,13 @@ func (p *liveProbe) recordingHeaders(
 }
 
 func (p *liveProbe) checkShortlist(
-	input persistence.RecoveryDiagnosticInput, plan policy.ISRCRecoveryPlan, ids []string, sources map[string]string,
+	input persistence.RecoveryDiagnosticInput, plan policy.ISRCRecoveryPlan, steps []searchStep, sources map[string]string,
 ) error {
 	stats := &p.stats.Combined
+	var ids []string
+	if len(steps) != 0 {
+		ids = steps[len(steps)-1].ids
+	}
 	stats.Shortlisted += len(ids)
 	fullCodes := make(map[string]bool)
 	for _, candidate := range plan.Candidates {
@@ -147,6 +155,8 @@ func (p *liveProbe) checkShortlist(
 	var source string
 	var multiPassed bool
 	var audits []editionAudit
+	var snapshots []persistence.ProviderMatchingSnapshot
+	var passed []service.MatchingLayoutSelection
 	for _, id := range ids {
 		snapshot, err := p.cache.GetCanonicalMusicBrainzMatchingSnapshot(
 			p.ctx, persistence.NormalizeMusicBrainzEndpoint(p.provider.Endpoint()), p.identity, []string{id}, nil,
@@ -167,6 +177,7 @@ func (p *liveProbe) checkShortlist(
 		if err != nil {
 			return err
 		}
+		snapshots = append(snapshots, snapshot)
 		layout, edges, err := service.CheckRecoveryEdition(p.ctx, input, snapshot)
 		if err != nil {
 			return err
@@ -176,6 +187,7 @@ func (p *liveProbe) checkShortlist(
 		case service.MatchingLayoutSelectionNone:
 			continue
 		case service.MatchingLayoutSelectionSelected:
+			passed = append(passed, layout.Decision)
 			passing++
 			stats.Passing++
 			if fullCodes[id] {
@@ -205,6 +217,26 @@ func (p *liveProbe) checkShortlist(
 	}
 	if multiPassed && passing > 1 {
 		stats.FullISRCCompeting++
+	}
+	if len(ids) != 0 {
+		var stage service.MatchingLayoutStage
+		if len(snapshots) != len(ids) {
+			stats.Joint.Unavailable++
+			stage.Decision.Status = service.MatchingLayoutSelectionIndeterminate
+		} else {
+			var edges []service.MatchingInput
+			var err error
+			stage, edges, err = service.SelectRecoveryLayout(p.ctx, input, ids, snapshots)
+			if err != nil {
+				return err
+			}
+			if err := stats.recordJoint(input, snapshots, stage, edges, passed, incomplete, fullCodes[stage.Decision.ReleaseID]); err != nil {
+				return err
+			}
+		}
+		if err := p.compareSteps(input, steps, snapshots, stage); err != nil {
+			return err
+		}
 	}
 	switch {
 	case incomplete:

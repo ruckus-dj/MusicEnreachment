@@ -43,12 +43,18 @@ func TestMatchingAcquisitionClassifiesMalformedAcceptedSearch(t *testing.T) {
 	}}}
 	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Phase: "admitted", Output: json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`)}}
 	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{cacheKey: []byte(`{"artists":[`)}}
-	repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, provider.responses[cacheKey])
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-
-	_, _, err := acquisition.Advance(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
-	if !errors.Is(err, ErrInvalidMatchingAcquisitionResponse) {
-		t.Fatalf("advance error=%v; expected invalid accepted-response sentinel", err)
+	for _, payload := range []string{
+		string(provider.responses[cacheKey]),
+		`{"artists":[]}`,
+		`{"artists":[],"count":1,"offset":0}`,
+		`{"artists":[],"count":0,"offset":100}`,
+	} {
+		repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, []byte(payload))
+		_, _, err := acquisition.Advance(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
+		if !errors.Is(err, ErrInvalidMatchingAcquisitionResponse) || len(repository.parked) != 0 || len(provider.prepared) != 0 {
+			t.Fatalf("malformed page %q must fail without parking or another search: %v", payload, err)
+		}
 	}
 }
 

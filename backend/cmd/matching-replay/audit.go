@@ -44,12 +44,34 @@ func auditEdition(input persistence.RecoveryDiagnosticInput, release persistence
 	}
 	for _, edge := range edges {
 		track, ok := selected[edge.FileID]
-		if !ok || track.Medium != edge.Medium || track.Position != edge.Track {
+		if !ok || edge.ReleaseID != release.ProviderKey || track.Medium != edge.Medium || track.Position != edge.Track {
 			continue
 		}
 		delete(selected, edge.FileID)
 		a.recordings[edge.FileID] = edge.RecordingID
 		in := edge.AssignmentInput
+		for _, factor := range edge.AssignmentScore.Factors {
+			if factor.Component != service.MatchingRecordingTitle && factor.Component != service.MatchingReleaseTitle {
+				continue
+			}
+			if factor.State != service.MatchingFactorAvailable {
+				continue
+			}
+			key := string(factor.Component)
+			if factor.SourceNormalized != factor.CandidateNormalized {
+				a.counts[key+"_"+differenceKind(factor.SourceNormalized, factor.CandidateNormalized)]++
+			}
+			switch {
+			case factor.SourceNormalized == factor.CandidateNormalized:
+				a.counts[key+"_normalized"]++
+			case factor.TransliteratedSourceNormalized != "" && factor.TransliteratedSourceNormalized == factor.TransliteratedCandidateNormalized:
+				a.counts[key+"_transliterated"]++
+			case factor.Value < 0.5:
+				a.counts[key+"_below_half"]++
+			default:
+				a.counts[key+"_similar"]++
+			}
+		}
 		dates, catalog := policy.ReleaseRankHints(tags[edge.FileID])
 		a.counts["date_"+dateDifference(dates, header.Date)]++
 		a.counts["catalog_"+textDifference(service.MatchingTextPair{Source: catalog, Candidate: header.CatalogNumbers})]++
@@ -75,6 +97,55 @@ func auditEdition(input persistence.RecoveryDiagnosticInput, release persistence
 		return editionAudit{}, errors.New("missing selected recovery edge")
 	}
 	return a, nil
+}
+
+// Classification only: never strip version or contributor terms when scoring.
+func differenceKind(source, candidate string) string {
+	remixes := func(value string) string {
+		return strings.ReplaceAll(" "+value+" ", " remixes ", " remix ")
+	}
+	if remixes(source) == remixes(candidate) {
+		return "remix_plural"
+	}
+	sourceTokens, candidateTokens := strings.Fields(source), strings.Fields(candidate)
+	if len(sourceTokens) == len(candidateTokens) {
+		remaining := make(map[string]int)
+		for i, word := range sourceTokens {
+			remaining[word]++
+			remaining[candidateTokens[i]]--
+		}
+		same := true
+		for _, n := range remaining {
+			same = same && n == 0
+		}
+		if same {
+			return "word_order"
+		}
+	}
+	for _, marker := range []string{"remix", "mix", "live", "remastered", "remaster", "edit", "version", "instrumental", "acoustic", "feat", "featuring", "ft"} {
+		has := func(s string) bool { return strings.Contains(" "+s+" ", " "+marker+" ") }
+		if has(source) != has(candidate) {
+			if has(source) {
+				return "source_marker_" + marker
+			}
+			return "provider_marker_" + marker
+		}
+	}
+	if strings.ReplaceAll(source, " ", "") == strings.ReplaceAll(candidate, " ", "") {
+		return "word_boundaries"
+	}
+	if strings.Contains(source, candidate) || strings.Contains(candidate, source) {
+		return "extra_text"
+	}
+	if strings.ContainsFunc(source, unicode.IsLetter) && strings.ContainsFunc(candidate, unicode.IsLetter) {
+		for _, script := range []*unicode.RangeTable{unicode.Latin, unicode.Cyrillic, unicode.Han, unicode.Hangul, unicode.Katakana, unicode.Hiragana} {
+			has := func(r rune) bool { return unicode.Is(script, r) }
+			if strings.ContainsFunc(source, has) != strings.ContainsFunc(candidate, has) {
+				return "different_scripts"
+			}
+		}
+	}
+	return "other_text"
 }
 
 func dateDifference(dates []string, candidate string) string {

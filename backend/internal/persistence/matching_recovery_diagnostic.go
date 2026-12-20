@@ -143,7 +143,7 @@ func ReadEmptyArtistSearches(
 				continue
 			}
 			receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, row.RunID, proof[0])
-			if err != nil || receipt.Kind != initial.Kind || !emptyInitialArtistPage(receipt.Payload) {
+			if err != nil || receipt.Kind != initial.Kind || !policy.EmptyInitialArtistPage(receipt.Payload) {
 				rejected++
 				continue
 			}
@@ -249,14 +249,4 @@ func recoveryISRCPositions(
 			) AS raw(code) WHERE upper(replace(trim(raw.code), '-', '')) IN (?))`,
 		source, bun.List(mapKeys(codes))).Scan(ctx, &positions)
 	return positions, err
-}
-
-func emptyInitialArtistPage(payload json.RawMessage) bool {
-	var page struct {
-		Artists []json.RawMessage `json:"artists"`
-		Count   *int              `json:"count"`
-		Offset  *int              `json:"offset"`
-	}
-	return json.Unmarshal(payload, &page) == nil && page.Artists != nil && len(page.Artists) == 0 &&
-		page.Count != nil && *page.Count == 0 && page.Offset != nil && *page.Offset == 0
 }
