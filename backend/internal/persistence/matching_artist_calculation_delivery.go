@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
 
@@ -35,7 +36,10 @@ func (CurrentArtistCalculationJobArgs) InsertOpts() river.InsertOpts {
 }
 
 type currentArtistSelection struct {
-	ReleaseIDs []string `json:"release_ids"`
+	ReleaseIDs            []string                       `json:"release_ids"`
+	RecoveryVersion       int                            `json:"recovery_version,omitempty"`
+	RecoveryDependencies  *MatchingCanonicalDependencies `json:"recovery_dependencies,omitempty"`
+	RecoveryGroupRevision string                         `json:"recovery_group_revision,omitempty"`
 }
 
 type currentArtistDeliveryPhase struct {
@@ -56,10 +60,11 @@ type currentArtistWait struct {
 // CurrentArtistCalculationDelivery is the logical selection for one exact
 // compute claim, not a snapshot of its calculation inputs.
 type CurrentArtistCalculationDelivery struct {
-	GroupID    uuid.UUID
-	ReleaseIDs []string
-	Attempt    int
-	Claim      MatchingDeliveryClaim
+	RecoveryVersion int
+	GroupID         uuid.UUID
+	ReleaseIDs      []string
+	Attempt         int
+	Claim           MatchingDeliveryClaim
 }
 
 func (repository *SetupManagerRepository) ClaimCurrentArtistCalculationDelivery(
@@ -89,7 +94,7 @@ func (repository *SetupManagerRepository) ClaimCurrentArtistCalculationDelivery(
 		if err != nil {
 			return err
 		}
-		delivery = &CurrentArtistCalculationDelivery{GroupID: phase.GroupID, ReleaseIDs: selection.ReleaseIDs, Attempt: observed.attempt, Claim: claim}
+		delivery = &CurrentArtistCalculationDelivery{GroupID: phase.GroupID, ReleaseIDs: selection.ReleaseIDs, Attempt: observed.attempt, Claim: claim, RecoveryVersion: selection.RecoveryVersion}
 		return nil
 	})
 	if errors.Is(err, errMatchingClaimLost) {
@@ -188,6 +193,12 @@ func (phase currentArtistDeliveryPhase) selection(fromHydration bool) (currentAr
 		slices.Sort(selection.ReleaseIDs)
 	} else if err := json.Unmarshal(phase.Input, &selection); err != nil || selection.ReleaseIDs == nil {
 		return selection, errors.New("invalid saved current artist shortlist")
+	}
+	if selection.RecoveryVersion != 0 || selection.RecoveryDependencies != nil || selection.RecoveryGroupRevision != "" {
+		if selection.RecoveryVersion != policy.RecoveryPlanVersion || selection.RecoveryDependencies == nil ||
+			selection.RecoveryGroupRevision == "" || !canonicalDependenciesValid(*selection.RecoveryDependencies) || len(selection.ReleaseIDs) == 0 {
+			return selection, errors.New("invalid recovery selection")
+		}
 	}
 	if len(selection.ReleaseIDs) > MatchingReleaseShortlistLimit || !slices.IsSorted(selection.ReleaseIDs) {
 		return selection, errors.New("invalid current artist shortlist size or order")

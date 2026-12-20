@@ -46,6 +46,7 @@ type matchingLocalRecheckProviderScope struct {
 // artist branch; transport, malformed, or incomplete evidence is returned as an
 // error instead.
 type MatchingLocalRecheckMusicBrainzRetrieval struct {
+	Recovery                     *recoveryDiscovery
 	CanonicalDependencies        *persistence.MatchingCanonicalDependencies
 	CanonicalScoringDependencies *persistence.MatchingCanonicalDependencies
 	Snapshot                     persistence.ProviderMatchingSnapshot
@@ -113,7 +114,11 @@ func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: non-lookup continuation cache key", ErrMatchingLocalRecheckMusicBrainzIncomplete)
 		}
 	}
-	if err := validateLocalArtistlessCanonicalWitness(result); err != nil {
+	if result.Recovery != nil {
+		if err := validateRecoveryContinuation(result); err != nil {
+			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
+		}
+	} else if err := validateLocalArtistlessCanonicalWitness(result); err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
 	if service == nil || service.registry == nil || service.cache == nil || service.factory == nil {
@@ -135,7 +140,11 @@ func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, errMatchingLocalRecheckProviderChanged
 		}
 	}
-	if result.CanonicalDependencies == nil {
+	if result.Recovery != nil {
+		if err := service.cache.CheckRecoveryDependencies(ctx, *result.CanonicalDependencies); err != nil {
+			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: recovery dependencies changed: %w", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
+		}
+	} else if result.CanonicalDependencies == nil {
 		if result.Reason == matchingLocalRecheckArtistNotFit || result.Reason == matchingLocalRecheckCatalogNoResults ||
 			(!result.NoResult && len(result.SearchKeys) == 0) {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: canonical dependencies are missing", ErrMatchingLocalRecheckMusicBrainzIncomplete)
@@ -209,6 +218,7 @@ func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: accepted projection changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
 	}
 	return MatchingLocalRecheckMusicBrainzRetrieval{
+		Recovery: result.Recovery,
 		Snapshot: snapshot, Shortlist: result.Shortlist, CacheKeys: result.CacheKeys,
 		SearchKeys: result.SearchKeys, Evidence: result.Evidence, Reason: result.Reason, CanonicalDependencies: result.CanonicalDependencies,
 		CanonicalScoringDependencies: result.CanonicalScoringDependencies,
@@ -316,6 +326,11 @@ func (service *ProviderFetchService) retrieveMatchingLocalRecheckMusicBrainz(
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
+	if result.NoResult && result.Reason == matchingLocalRecheckArtistNoResults {
+		if err := service.recoverLocalSearch(ctx, scope, captures, members, &result); err != nil {
+			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
+		}
+	}
 	if err := sealLocalRecheckProviderRevision(&result); err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
@@ -373,42 +388,11 @@ func (service *ProviderFetchService) retrieveMatchingArtistCatalog(ctx context.C
 	if cachedOnly || scope == nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, ErrMatchingLocalRecheckMusicBrainzIncomplete
 	}
-	canonicalScope := persistence.MatchingCanonicalScope{ProviderSourceID: scope.Source.ID, ConfigurationIdentity: scope.Source.ConfigurationIdentity}
-	artistKey := persistence.MatchingCanonicalKey{Kind: "artist", MBID: artistID}
-	artistData, err := service.cache.ReadCanonicalMatchingData(ctx, canonicalScope, []persistence.MatchingCanonicalKey{artistKey}, nil)
+	artistData, fits, err := service.matchingCatalogArtistFit(ctx, scope, members, artistID)
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
-	if len(artistData.Missing) != 0 {
-		_, err = fetchProviderResponseForConfig(service, ctx, scope.Config, scope.Source, "artist-lookup:"+artistID,
-			func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
-				lookup, err := provider.LookupArtist(ctx, artistID)
-				if err != nil {
-					return lookup, persistence.ProviderGraph{}, nil, "", err
-				}
-				graph, err := NormalizeMusicBrainzArtistLookup(lookup)
-				return lookup, graph, lookup.Raw, "", err
-			})
-		if err != nil {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("look up MusicBrainz artist: %w", err)
-		}
-		artistData, err = service.cache.ReadCanonicalMatchingData(ctx, canonicalScope, []persistence.MatchingCanonicalKey{artistKey}, nil)
-		if err != nil {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
-		}
-	}
-	if len(artistData.Missing) != 0 || len(artistData.Entities) != 1 {
-		return MatchingLocalRecheckMusicBrainzRetrieval{}, ErrMatchingLocalRecheckMusicBrainzIncomplete
-	}
-	name, err := matchingCanonicalArtistName(artistData.Entities[0])
-	if err != nil {
-		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: %v", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
-	}
-	fit, available, err := MatchingArtistFit(members, name)
-	if err != nil {
-		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("score MusicBrainz artist fit: %w", err)
-	}
-	if !available || fit < matchingLocalRecheckArtistFitMinimum {
+	if !fits {
 		result, err := service.finishLocalRecheckRetrieval(ctx, nil, expected, matchingLocalRecheckArtistNotFit, cachedOnly, scope)
 		result.CanonicalDependencies = &artistData.Dependencies
 		return result, err
@@ -427,6 +411,8 @@ func (service *ProviderFetchService) retrieveMatchingArtistCatalog(ctx context.C
 	if catalog == nil || catalog.Key != key {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: artist catalog source changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
 	}
+	canonicalScope := artistData.Dependencies.Scope
+	artistKey := persistence.MatchingCanonicalKey{Kind: "artist", MBID: artistID}
 	keys := []persistence.MatchingCanonicalKey{artistKey}
 	for _, id := range catalog.ReleaseKeys {
 		keys = append(keys, persistence.MatchingCanonicalKey{Kind: "release", MBID: id})

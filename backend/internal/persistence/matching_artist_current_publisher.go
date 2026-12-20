@@ -22,10 +22,11 @@ var ErrCurrentArtistCalculationInputsChanged = fmt.Errorf("current artist calcul
 // CurrentArtistCalculationResult is the scorer's result over one detached input.
 // The scope includes members and releases with no candidate edges.
 type CurrentArtistCalculationResult struct {
-	GroupID    uuid.UUID
-	ReleaseIDs []string
-	MemberIDs  []uuid.UUID
-	Evidence   json.RawMessage
+	RecoveryVersion int
+	GroupID         uuid.UUID
+	ReleaseIDs      []string
+	MemberIDs       []uuid.UUID
+	Evidence        json.RawMessage
 }
 
 // PublishCurrentArtistCalculationForDelivery persists a current artist result
@@ -96,6 +97,28 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		if start.Witness.TargetSHA256 != live.Witness.TargetSHA256 ||
 			start.Witness.EffectiveGraphSHA256 != live.Witness.EffectiveGraphSHA256 {
 			return ErrCurrentArtistCalculationInputsChanged
+		}
+		phase, err := readCurrentArtistDeliveryPhase(ctx, tx, runID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var selection currentArtistSelection
+		if phase.Name == MatchingAcquisitionCurrentArtistCalculation || result.RecoveryVersion != 0 {
+			selection, err = phase.selection(false)
+			if err != nil || result.RecoveryVersion != selection.RecoveryVersion || !slices.Equal(selection.ReleaseIDs, result.ReleaseIDs) {
+				return ErrIncomingMatchConflict
+			}
+		}
+		if selection.RecoveryVersion != 0 {
+			if selection.RecoveryGroupRevision != live.GroupRevision || selection.RecoveryDependencies.Scope.ProviderSourceID != live.Projection.Source.ID {
+				return ErrIncomingMatchConflict
+			}
+			if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *selection.RecoveryDependencies); err != nil {
+				if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
+					return ErrIncomingMatchConflict
+				}
+				return err
+			}
 		}
 		members, err := validateCurrentArtistResult(live, result, outcome)
 		if err != nil {

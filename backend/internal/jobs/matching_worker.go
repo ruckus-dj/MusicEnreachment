@@ -42,6 +42,13 @@ func (worker *MatchingEvaluationWorker) WithAcquisition(acquisition *service.Mat
 	return worker
 }
 
+func (*MatchingEvaluationWorker) Timeout(job *river.Job[service.MatchingEvaluationOperationArgs]) time.Duration {
+	if job != nil && job.Args.RecoveryVersion != 0 {
+		return 30 * time.Minute
+	}
+	return 0
+}
+
 func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job[service.MatchingEvaluationOperationArgs]) error {
 	if worker == nil || worker.repository == nil || worker.evaluator == nil || worker.operations == nil || job == nil || job.Args.OperationID == uuid.Nil || job.ID < 1 || job.Attempt < 1 {
 		return fmt.Errorf("matching evaluation worker is not configured")
@@ -166,7 +173,11 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			worker.operations.Notify(operation.ID)
 			return nil
 		}
-		changed, acquired, err := worker.acquisition.Advance(ctx, operation.ID, operation.Attempt, job.ID, claim)
+		version := job.Args.RecoveryVersion
+		if version != 0 && job.Queue != persistence.MusicBrainzFetchQueue {
+			return worker.failSavedPlan(ctx, operation, claim, job.ID, deliverydiagnostic.Facts{})
+		}
+		changed, acquired, err := worker.acquisition.AdvanceDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, version)
 		if err != nil {
 			var dependencyFailure service.MatchingAcquisitionDependencyFailure
 			if errors.As(err, &dependencyFailure) {

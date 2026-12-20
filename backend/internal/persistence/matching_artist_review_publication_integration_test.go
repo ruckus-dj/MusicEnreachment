@@ -3,7 +3,9 @@
 package persistence_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -74,6 +77,7 @@ func TestArtistMatchingReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
 	if err != nil || !changed || !acquired {
 		t.Fatalf("park owned empty search without cache: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
+	finishEmptyRecovery(t, run)
 	snapshot, found, err = run.repository.GetMatchingAcquisition(run.ctx, run.admission.OriginalRunID)
 	if err != nil || !found || snapshot.Phase != "waiting_policy" {
 		t.Fatalf("owned search did not park for review: phase=%q found=%t err=%v", snapshot.Phase, found, err)
@@ -92,6 +96,7 @@ func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing
 	if err != nil || !changed || !acquired {
 		t.Fatalf("park empty search: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
+	finishEmptyRecovery(t, run)
 	var hasDiagnostic bool
 	if err := run.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=?)`,
 		run.admission.OriginalRunID).Scan(ctx, &hasDiagnostic); err != nil || hasDiagnostic {
@@ -118,6 +123,134 @@ func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing
 	}
 	if err := json.Unmarshal(encoded, &decision); err != nil || decision.Outcome != "review" || string(decision.SelectedRelease) != "null" {
 		t.Fatalf("empty search decision = %s, err=%v", encoded, err)
+	}
+
+	recovered := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`))
+	changed, acquired, err = recovered.acquisition.Advance(recovered.ctx, recovered.admission.OriginalRunID, 1, recovered.jobID, recovered.claim)
+	if err != nil || !changed || !acquired {
+		t.Fatalf("park second empty search: changed=%t acquired=%t err=%v", changed, acquired, err)
+	}
+	if _, err := recovered.db.NewRaw(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,authority,fetch_order,complete,content_revision,last_successful_check_at)
+		VALUES (?,?,'recording','dddddddd-dddd-4ddd-8ddd-dddddddddddd','Fixture Track',
+		'{"title":"Fixture Track","artist-credit":[]}',
+		'{"__direct_recording_lookup":{"authority":3,"fetch_order":2},"artist-credit":{"authority":3,"fetch_order":2},"name":{"authority":3,"fetch_order":2},"title":{"authority":3,"fetch_order":2}}',3,2,true,1,now())
+		ON CONFLICT (provider_source_id,entity_kind,provider_key) DO UPDATE SET name=EXCLUDED.name,fields=EXCLUDED.fields,
+		field_evidence=EXCLUDED.field_evidence,authority=EXCLUDED.authority,fetch_order=EXCLUDED.fetch_order,complete=true,content_revision=1,last_successful_check_at=now()`,
+		recovered.source.source, recovered.source.provider).Exec(recovered.ctx); err != nil {
+		t.Fatal(err)
+	}
+	finishEmptyRecovery(t, recovered, recovered.source.releaseKeys[0])
+	var calculationJob int64
+	if err := recovered.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=(SELECT river_job_id FROM operation WHERE id=?) RETURNING id`,
+		recovered.admission.OriginalRunID).Scan(recovered.ctx, &calculationJob); err != nil {
+		t.Fatal(err)
+	}
+	delivery, err := recovered.repository.ClaimCurrentArtistCalculationDelivery(recovered.ctx, recovered.admission.OriginalRunID, calculationJob, 1)
+	if err != nil || delivery == nil || delivery.RecoveryVersion != policy.RecoveryPlanVersion || len(delivery.ReleaseIDs) != 1 || delivery.ReleaseIDs[0] != recovered.source.releaseKeys[0] {
+		t.Fatalf("claim recovery calculation: delivery=%+v err=%v", delivery, err)
+	}
+	start, err := recovered.repository.ReadCurrentArtistCalculationStart(recovered.ctx, delivery.GroupID, delivery.ReleaseIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.CalculateArtistDeliveryResult(recovered.ctx, start.CurrentArtistCalculationInput, delivery.RecoveryVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := recovered.repository.PublishCurrentArtistCalculationForDelivery(recovered.ctx, recovered.admission.OriginalRunID, delivery.Attempt, calculationJob, delivery.Claim, start, result)
+	if err != nil || !published {
+		t.Fatalf("publish recovery calculation: published=%t err=%v", published, err)
+	}
+}
+
+func finishEmptyRecovery(t *testing.T, recovery *automaticArtistReviewDelivery, releaseIDs ...string) {
+	t.Helper()
+	client := openScanEnqueueRiver(t, recovery.db)
+	runID := recovery.admission.OriginalRunID
+	snapshot, found, err := recovery.repository.GetMatchingAcquisition(recovery.ctx, runID)
+	if err != nil || !found || len(snapshot.Intent.InitialProviderInputs) != 1 {
+		t.Fatalf("read recovery acquisition: found=%t err=%v", found, err)
+	}
+	request := snapshot.Intent.InitialProviderInputs[0]
+	receipt, err := recovery.repository.GetMatchingArtistResponse(recovery.ctx, runID, request.OperationID)
+	if err != nil || receipt == nil {
+		t.Fatalf("read initial receipt: %v", err)
+	}
+	digest := sha256.Sum256(receipt.Payload)
+	provenance, err := json.Marshal([]map[string]any{{"request_id": request.OperationID, "cache_key": request.CacheKey, "payload_sha256": fmt.Sprintf("%x", digest)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase := persistence.MatchingAcquisitionPhase{
+		Revision: snapshot.Revision + 1, Phase: "waiting_policy",
+		Input: json.RawMessage(request.Input), Output: json.RawMessage(`{"state":"waiting_policy","reason":"artist_search_no_results"}`),
+		ResponseProvenance: provenance,
+	}
+	var job struct {
+		ID    int64           `bun:"id"`
+		Queue string          `bun:"queue"`
+		Args  json.RawMessage `bun:"args"`
+	}
+	if err := recovery.db.NewRaw(`SELECT id, queue, args FROM river_job WHERE args->>'operation_id'=? AND args->>'recovery_version'=? ORDER BY id DESC LIMIT 1`,
+		runID.String(), fmt.Sprint(policy.RecoveryPlanVersion)).Scan(recovery.ctx, &job); err != nil {
+		t.Fatalf("read recovery delivery: %v", err)
+	}
+	if job.ID == recovery.jobID || job.Queue != persistence.MusicBrainzFetchQueue {
+		t.Fatalf("unexpected recovery delivery: %+v", job)
+	}
+	if _, err := recovery.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, job.ID).Exec(recovery.ctx); err != nil {
+		t.Fatal(err)
+	}
+	claim, outcome, err := recovery.repository.ClaimMatchingDelivery(recovery.ctx, runID, 1, job.ID, 1)
+	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+		t.Fatalf("claim recovery delivery: claim=%+v outcome=%v err=%v", claim, outcome, err)
+	}
+	var identity string
+	if err := recovery.db.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=?`, recovery.source.source).Scan(recovery.ctx, &identity); err != nil {
+		t.Fatal(err)
+	}
+	result := &persistence.MatchingRecoveryResult{
+		ReleaseIDs: []string{},
+		Dependencies: persistence.MatchingCanonicalDependencies{
+			SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion,
+			Scope:         persistence.MatchingCanonicalScope{ProviderSourceID: recovery.source.source, ConfigurationIdentity: identity},
+			Entities:      []persistence.MatchingCanonicalEntityRef{}, Discographies: []persistence.MatchingCanonicalDiscographyRef{},
+		},
+	}
+	if len(releaseIDs) > 0 {
+		projection, err := recovery.cache.GetCanonicalMusicBrainzMatchingSnapshot(recovery.ctx, "https://musicbrainz.example/ws/2", identity, releaseIDs, nil)
+		if err != nil || projection.CanonicalDependencies == nil {
+			t.Fatalf("read recovery projection: err=%v", err)
+		}
+		result.ReleaseIDs = releaseIDs
+		result.Dependencies = *projection.CanonicalDependencies
+	}
+	stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, []map[string][]string{{"ALBUM": {"Test Album"}}}, false)
+	result.Evidence, err = json.Marshal(map[string]any{
+		"version": policy.RecoveryPlanVersion, "shortlist": result.ReleaseIDs,
+		"receipts": []map[string]any{
+			{"stage": "initial", "key": request.CacheKey, "digest": fmt.Sprintf("%x", digest), "count": 0},
+			{"stage": stages[0].Key, "key": "release-search:0:10:Test Album", "digest": fmt.Sprintf("%x", sha256.Sum256([]byte("album response"))), "count": len(releaseIDs)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := recovery.repository.RouteEmptyArtistRecovery(recovery.ctx, client, runID, 1, job.ID, claim, snapshot.Revision, phase, result)
+	if err != nil || !changed {
+		t.Fatalf("park empty recovery result: changed=%t err=%v", changed, err)
+	}
+	var evidence []byte
+	recovery.jobID, recovery.claim = job.ID, claim
+	phaseName := "waiting_policy"
+	if len(releaseIDs) > 0 {
+		phaseName = "artist_recovery"
+	}
+	if err := recovery.db.NewRaw(`SELECT output FROM matching_acquisition_phase WHERE run_id=? AND phase=?`, runID, phaseName).Scan(recovery.ctx, &evidence); err != nil {
+		t.Fatalf("read recovery review evidence: %v", err)
+	}
+	if !json.Valid(evidence) || !bytes.Contains(evidence, []byte("recovery")) {
+		t.Fatalf("missing recovery attempt evidence: %s", evidence)
 	}
 }
 
@@ -325,6 +458,7 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	if err != nil || !changed || !acquired {
 		t.Fatalf("park empty artist search: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
+	finishEmptyRecovery(t, run)
 
 	operation, err := run.repository.GetOperation(run.ctx, runID)
 	if err != nil {
@@ -410,7 +544,9 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	}
 	history := review.AutomaticHistory
 	if history == nil || history.Status != "no_results" || history.Revision != review.EvaluationRevision ||
-		len(history.Stages) != 1 || history.Stages[0].Stage != "artist" ||
+		len(history.Stages) != 2 || history.Stages[0].Stage != "artist" ||
+		history.Stages[1].Stage != "album" || history.Stages[1].Query != "Test Album" ||
+		history.Stages[1].Count == nil || *history.Stages[1].Count != 0 ||
 		history.Stages[0].Query != `(artist:"Fixture Artist" OR artist:"fixture artist")` ||
 		history.Stages[0].Count == nil || *history.Stages[0].Count != 0 ||
 		history.Stages[0].Reason != "artist_search_no_results" {
@@ -443,7 +579,7 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	review, err = reviews.Get(run.ctx, run.source.group.ID)
-	if err != nil || review.AutomaticHistory == nil || len(review.AutomaticHistory.Stages) != 1 {
+	if err != nil || review.AutomaticHistory == nil || len(review.AutomaticHistory.Stages) != 2 {
 		t.Fatalf("history without search attribution = %+v, err=%v", review.AutomaticHistory, err)
 	}
 	if stage := review.AutomaticHistory.Stages[0]; stage.Query != "" || stage.Count != nil {

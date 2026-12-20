@@ -186,6 +186,19 @@ func readAutomaticArtistHistory(ctx context.Context, tx bun.Tx, run incomingMatc
 			ORDER BY revision DESC LIMIT 1), ''
 		WHERE EXISTS (SELECT 1 FROM phases WHERE phase IN ('artist_release_headers','release_hydration'))
 			OR EXISTS (SELECT 1 FROM provider WHERE kind IN ('provider_release_lookup','provider_recording_lookup') AND attempted)
+		UNION ALL
+		SELECT 3+receipt.ordinality,
+			CASE split_part(entry->>'key',':',1)
+				WHEN 'release-search' THEN 'album' WHEN 'artist-search' THEN 'artist' ELSE 'track' END,
+			regexp_replace(entry->>'key','^[a-z]+-search:0:[0-9]+:',''),
+			(entry->>'count')::int, ''
+		FROM phases CROSS JOIN LATERAL jsonb_array_elements(output->'recovery'->'receipts')
+			WITH ORDINALITY AS receipt(entry,ordinality)
+		WHERE entry->>'stage'<>'initial' AND split_part(entry->>'key',':',1)
+			IN ('artist-search','release-search','recording-search')
+		UNION ALL
+		SELECT 100, 'releases', '', jsonb_array_length(output->'recovery'->'shortlist'), ''
+		FROM phases WHERE phase='artist_recovery'
 	) stages ORDER BY position`, run.ID, run.ID).Scan(ctx, &stages)
 	if err != nil {
 		return fmt.Errorf("read automatic artist history: %w", err)

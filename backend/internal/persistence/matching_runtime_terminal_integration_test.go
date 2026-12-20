@@ -5,10 +5,12 @@ package persistence_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
 
@@ -118,9 +120,35 @@ func TestMatchingRuntimeRecoversEarlyLostDeliveryAtomicallyPostgreSQL(t *testing
 	if after.Attempt != before.Attempt || !reflect.DeepEqual(after.InputSnapshot, before.InputSnapshot) {
 		t.Fatal("recovery changed the admitted attempt or intent")
 	}
-	if _, err := f.db.ExecContext(f.ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, currentJobID); err != nil {
-		t.Fatal(err)
+	recoveryArgs := fmt.Sprintf(`{"operation_id":%q,"recovery_version":%d}`, f.runID, policy.RecoveryPlanVersion)
+	setTerminalDelivery := func(queue, args string) {
+		t.Helper()
+		if _, err := f.db.NewRaw(`UPDATE river_job SET state='discarded',finalized_at=now(),queue=?,args=?::jsonb WHERE id=?`,
+			queue, args, currentJobID).Exec(f.ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
+	for _, invalid := range []struct {
+		name, queue, args string
+	}{
+		{name: "wrong queue", queue: persistence.MatchingLocalQueue, args: recoveryArgs},
+		{name: "wrong version", queue: persistence.MusicBrainzFetchQueue,
+			args: fmt.Sprintf(`{"operation_id":%q,"recovery_version":%d}`, f.runID, policy.RecoveryPlanVersion+1)},
+		{name: "wrong operation", queue: persistence.MusicBrainzFetchQueue,
+			args: fmt.Sprintf(`{"operation_id":"00000000-0000-0000-0000-000000000000","recovery_version":%d}`, policy.RecoveryPlanVersion)},
+		{name: "extra args", queue: persistence.MusicBrainzFetchQueue,
+			args: fmt.Sprintf(`{"operation_id":%q,"recovery_version":%d,"extra":true}`, f.runID, policy.RecoveryPlanVersion)},
+	} {
+		setTerminalDelivery(invalid.queue, invalid.args)
+		if err := f.repository.RecoverMatchingRuntimeForTerminalJob(f.ctx, client, currentJobID); err != nil {
+			t.Fatal(err)
+		}
+		unchanged, err := f.repository.GetOperation(f.ctx, f.runID)
+		if err != nil || !reflect.DeepEqual(unchanged, after) {
+			t.Fatalf("%s changed the operation: %+v %v", invalid.name, unchanged, err)
+		}
+	}
+	setTerminalDelivery(persistence.MusicBrainzFetchQueue, recoveryArgs)
 	if err := f.repository.RecoverMatchingRuntimeForTerminalJob(f.ctx, client, currentJobID); err != nil {
 		t.Fatal(err)
 	}

@@ -186,12 +186,19 @@ func (acquisition *MatchingAcquisitionService) HydrateShortlist(ctx context.Cont
 }
 
 func (acquisition *MatchingAcquisitionService) Advance(ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
+	return acquisition.AdvanceDelivery(ctx, runID, attempt, riverJobID, claim, 0)
+}
+
+func (acquisition *MatchingAcquisitionService) AdvanceDelivery(ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim, recoveryVersion int) (bool, bool, error) {
 	if acquisition == nil || acquisition.repository == nil || acquisition.providers == nil || acquisition.river == nil {
 		return false, false, fmt.Errorf("matching acquisition service is unavailable")
 	}
 	snapshot, exists, err := acquisition.repository.GetMatchingAcquisition(ctx, runID)
 	if err != nil || !exists {
 		return false, exists, err
+	}
+	if recoveryVersion != 0 && (snapshot.Phase != "admitted" || recoveryVersion != policy.RecoveryPlanVersion) {
+		return false, true, ErrMatchingAcquisitionReceiptMissing
 	}
 	if checker, ok := acquisition.repository.(matchingAcquisitionDeliveryCurrentChecker); ok {
 		current, err := checker.IsMatchingDeliveryCurrent(ctx, runID, attempt, riverJobID, claim)
@@ -215,7 +222,7 @@ func (acquisition *MatchingAcquisitionService) Advance(ctx context.Context, runI
 		return acquisition.hydrateArtistRecordings(ctx, snapshot, runID, attempt, riverJobID, claim)
 	}
 	if snapshot.Phase == "admitted" {
-		return acquisition.startArtistBrowse(ctx, snapshot, runID, attempt, riverJobID, claim)
+		return acquisition.startArtistBrowse(ctx, snapshot, runID, attempt, riverJobID, claim, recoveryVersion)
 	}
 	if snapshot.Phase == "artist_card_lookup" {
 		return acquisition.advanceArtistCard(ctx, snapshot, runID, attempt, riverJobID, claim)
@@ -395,7 +402,7 @@ func (acquisition *MatchingAcquisitionService) acceptedArtistResponse(
 	return response, nil
 }
 
-func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
+func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim, recoveryVersion int) (bool, bool, error) {
 	var marker struct {
 		CanonicalMode string `json:"canonical_mode"`
 	}
@@ -425,9 +432,12 @@ func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Con
 		}
 		input := json.RawMessage(initial.Input)
 		output, _ := json.Marshal(map[string]string{"state": "waiting_policy", "reason": "artist_search_no_results"})
-		changed, err := acquisition.repository.ParkMatchingAcquisitionForDelivery(ctx, runID, attempt, riverJobID, claim, snapshot.Revision,
-			acquisitionPhase(snapshot.Revision+1, "waiting_policy", input, output, initial.OperationID, initial.CacheKey, response.Payload))
+		phase := acquisitionPhase(snapshot.Revision+1, "waiting_policy", input, output, initial.OperationID, initial.CacheKey, response.Payload)
+		changed, err := acquisition.routeRecovery(ctx, snapshot, runID, attempt, riverJobID, claim, phase, response.Payload, recoveryVersion)
 		return changed, true, err
+	}
+	if recoveryVersion != 0 {
+		return false, true, ErrMatchingAcquisitionReceiptMissing
 	}
 	var top struct {
 		ID string `json:"id"`

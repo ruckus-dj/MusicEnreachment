@@ -43,7 +43,7 @@ func (worker *CurrentArtistCalculationWorker) Work(ctx context.Context, job *riv
 	if err != nil {
 		return worker.settleWithoutResult(ctx, runID, job.ID, *delivery, err, false)
 	}
-	result, err := service.CalculateCurrentArtistResult(ctx, start.CurrentArtistCalculationInput)
+	result, err := service.CalculateArtistDeliveryResult(ctx, start.CurrentArtistCalculationInput, delivery.RecoveryVersion)
 	if err != nil {
 		return fmt.Errorf("score current artist calculation: %w", err)
 	}

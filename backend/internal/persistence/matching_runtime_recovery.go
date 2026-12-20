@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
 
@@ -157,9 +158,16 @@ func (repository *SetupManagerRepository) recoverEarlyMatchingDelivery(
 			State string
 			Exact bool
 		}
-		err := tx.NewRaw(`SELECT state,kind=? AND queue=? AND args=jsonb_build_object('operation_id',?::text) AS exact
-			FROM river_job WHERE id=? FOR UPDATE`, (MatchingEvaluationWakeArgs{}).Kind(), MatchingLocalQueue, candidate.RunID.String(), jobID).
-			Scan(ctx, &job)
+		operationID := candidate.RunID.String()
+		err := tx.NewRaw(`SELECT state,kind=? AND (
+				(queue=? AND args=jsonb_build_object('operation_id',?::text)) OR
+				(queue=? AND args=jsonb_build_object('operation_id',?::text,'recovery_version',?::integer))
+			) AS exact FROM river_job WHERE id=? FOR UPDATE`,
+			(MatchingEvaluationWakeArgs{}).Kind(),
+			MatchingLocalQueue, operationID,
+			MusicBrainzFetchQueue, operationID, policy.RecoveryPlanVersion,
+			jobID,
+		).Scan(ctx, &job)
 		missing := errors.Is(err, sql.ErrNoRows)
 		if err != nil && !missing {
 			return err

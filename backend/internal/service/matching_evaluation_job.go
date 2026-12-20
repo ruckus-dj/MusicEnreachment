@@ -7,7 +7,8 @@ import (
 )
 
 type MatchingEvaluationOperationArgs struct {
-	OperationID uuid.UUID `json:"operation_id"`
+	OperationID     uuid.UUID `json:"operation_id"`
+	RecoveryVersion int       `json:"recovery_version,omitempty"`
 }
 
 func (MatchingEvaluationOperationArgs) Kind() string { return "matching_evaluation_v1" }

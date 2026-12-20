@@ -333,6 +333,15 @@ func MergeMatchingCanonicalDependencies(sets ...MatchingCanonicalDependencies) (
 	return result, nil
 }
 
+// CheckRecoveryDependencies validates discovery revisions without requiring
+// full direct lookups for candidates outside the shortlist. Settlement still
+// repeats the validation in the transaction that changes the assignment.
+func (repository *ProviderCacheRepository) CheckRecoveryDependencies(ctx context.Context, deps MatchingCanonicalDependencies) error {
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		return validateMatchingCanonicalDependenciesTx(ctx, tx, deps)
+	})
+}
+
 // validateMatchingCanonicalDependenciesTx holds the same configuration and source
 // fences as provider writes until the caller's transaction finishes.
 func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, deps MatchingCanonicalDependencies) error {

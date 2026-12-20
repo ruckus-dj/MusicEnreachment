@@ -8,13 +8,23 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 // CalculateCurrentArtistResult scores the detached current artist input with
 // the incoming two-pass selector. It supplies no cache or acquisition receipts
 // as search evidence and returns no legacy publication fences.
 func CalculateCurrentArtistResult(ctx context.Context, input persistence.CurrentArtistCalculationInput) (persistence.CurrentArtistCalculationResult, error) {
+	return CalculateArtistDeliveryResult(ctx, input, 0)
+}
+
+// CalculateArtistDeliveryResult preserves normal artist ranking. Only recovery
+// requires an edition winner independent of the final stable-ID tie break.
+func CalculateArtistDeliveryResult(ctx context.Context, input persistence.CurrentArtistCalculationInput, recoveryVersion int) (persistence.CurrentArtistCalculationResult, error) {
 	var result persistence.CurrentArtistCalculationResult
+	if recoveryVersion != 0 && recoveryVersion != policy.RecoveryPlanVersion {
+		return result, fmt.Errorf("unsupported recovery version")
+	}
 	if input.GroupID == uuid.Nil {
 		return result, fmt.Errorf("current artist calculation requires a group")
 	}
@@ -25,6 +35,23 @@ func CalculateCurrentArtistResult(ctx context.Context, input persistence.Current
 		})
 	if err != nil {
 		return result, err
+	}
+	tied := false
+	if recoveryVersion != 0 && len(shortlist) > 1 && layout.Decision.Status == MatchingLayoutSelectionSelected {
+		otherIDs, otherSnapshot := recoveryAlternatives(projection, layout.Decision.ReleaseID)
+		other, err := calculateIncomingMatchingLayoutStage(ctx, captures, otherIDs, otherSnapshot.Releases, input.PairThreshold,
+			func() ([]MatchingInput, error) {
+				return BuildLayoutMatchingInputs(captures, otherSnapshot, nil, nil)
+			})
+		if err != nil {
+			return result, err
+		}
+		tied = RecoveryLayoutsTied(layout.Decision, other.Decision)
+		if other.Decision.Status == MatchingLayoutSelectionIndeterminate || tied {
+			layout = MatchingLayoutStage{Decision: MatchingLayoutSelection{
+				Status: MatchingLayoutSelectionNone, Reason: "recovery has no unambiguous edition winner",
+			}}
+		}
 	}
 	// Scoring copies retain the representative's observed raw tags for review,
 	// but avoid treating equivalent location observations as conflicting tags.
@@ -39,6 +66,9 @@ func CalculateCurrentArtistResult(ctx context.Context, input persistence.Current
 		memberIDs = append(memberIDs, file.VariantID)
 	}
 	core := matchingLayoutReviewCore(projection.Releases, nil, layout)
+	if tied {
+		core.Outcome = MatchingDecisionOutcomeTie
+	}
 	decision := MatchingEvaluationDecision{
 		Version: matchingDecisionVersion, GroupID: input.GroupID, PolicyVersion: MatchingPolicyVersion,
 		Outcome: core.Outcome, Assignments: []MatchingDecisionAssignment{},
@@ -64,6 +94,7 @@ func CalculateCurrentArtistResult(ctx context.Context, input persistence.Current
 		return result, fmt.Errorf("encode current artist result evidence: %w", err)
 	}
 	return persistence.CurrentArtistCalculationResult{
-		GroupID: input.GroupID, ReleaseIDs: slices.Clone(shortlist), MemberIDs: memberIDs, Evidence: evidence,
+		RecoveryVersion: recoveryVersion,
+		GroupID:         input.GroupID, ReleaseIDs: slices.Clone(shortlist), MemberIDs: memberIDs, Evidence: evidence,
 	}, nil
 }

@@ -42,6 +42,7 @@ type MatchingLocalRecheckTargetWitness struct {
 // graph is never serialized: canonical lookup keys reconstruct it without HTTP,
 // while run-owned search scores preserve discovery inputs for scoring.
 type MatchingLocalRecheckRetrievalResult struct {
+	Recovery                     *recoveryDiscovery                                    `json:"recovery,omitempty"`
 	Owner                        *MatchingLocalRecheckContinuationOwner                `json:"owner,omitempty"`
 	CanonicalDependencies        *persistence.MatchingCanonicalDependencies            `json:"canonical_dependencies,omitempty"`
 	CanonicalScoringDependencies *persistence.MatchingCanonicalDependencies            `json:"canonical_scoring_dependencies,omitempty"`
@@ -335,6 +336,15 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 	}
 	switch result.Status {
 	case MatchingLayoutRecheckMusicBrainz:
+		if retrieval.Recovery != nil {
+			tied, err := recoveryRecheckTied(ctx, target, retrieval, result.MusicBrainz.Decision)
+			if err != nil {
+				return errors.Join(err, service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
+			}
+			if tied {
+				return service.retain(ctx, *target, retrieval.Evidence)
+			}
+		}
 		decision, err := result.MusicBrainz.DurableDecision()
 		if err != nil {
 			return errors.Join(fmt.Errorf("project MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
@@ -487,6 +497,7 @@ func (witness MatchingLocalRecheckTargetWitness) matches(target *persistence.Mat
 
 func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrainzRetrieval) MatchingLocalRecheckRetrievalResult {
 	return MatchingLocalRecheckRetrievalResult{
+		Recovery:                     retrieval.Recovery,
 		CanonicalDependencies:        retrieval.CanonicalDependencies,
 		CanonicalScoringDependencies: retrieval.CanonicalScoringDependencies,
 		Evidence:                     retrieval.Evidence,

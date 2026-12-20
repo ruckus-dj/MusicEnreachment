@@ -3,6 +3,8 @@
 package service
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +24,8 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	const recording = "10000000-0000-4000-8000-000000000002"
 	const track = "10000000-0000-4000-8000-000000000003"
 	var lookups atomic.Int32
+	var recordingLookups atomic.Int32
+	var recordingSearches atomic.Int32
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -31,11 +35,21 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 			fmt.Fprintf(w, `{"id":"%s","title":"Album","artist-credit":[],"media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"%s","title":"Song","number":"1","position":1,"recording":{"id":"%s","title":"Song"}}]}]}`, release, track, recording)
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, "/recording/"+recording) {
+			recordingLookups.Add(1)
+			fmt.Fprintf(w, `{"id":"%s","title":"Direct Song","artist-credit":[],"length":12345,"isrcs":["USABC1234567"],"releases":[]}`, recording)
+			return
+		}
+		if strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/artist") {
+			fmt.Fprint(w, `{"created":"2026-01-01T00:00:00Z","count":0,"offset":0,"artists":[]}`)
+			return
+		}
 		if strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/release") {
 			fmt.Fprintf(w, `{"created":"2026-01-01T00:00:00Z","count":1,"offset":0,"releases":[{"id":"%s","title":"misleading discovery title","score":99}]}`, release)
 			return
 		}
 		if strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/recording") {
+			recordingSearches.Add(1)
 			fmt.Fprint(w, `{"created":"2026-01-01T00:00:00Z","count":0,"offset":0,"recordings":[]}`)
 			return
 		}
@@ -60,6 +74,19 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	}
 	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
 	scope := &matchingLocalRecheckProviderScope{Config: config, Source: source}
+	for i := range 2 {
+		snapshot, err := fetch.hydrateRecoveryShortlist(ctx, scope, []string{release})
+		if err != nil {
+			t.Fatalf("hydrate shortlist %d: %v", i, err)
+		}
+		tracks := snapshot.Releases[0].Tracks
+		if len(tracks) != 1 || tracks[0].RecordingTitle != "Direct Song" {
+			t.Fatalf("hydrate shortlist %d did not project the direct recording: %+v", i, tracks)
+		}
+		if snapshot.CanonicalDependencies == nil || snapshot.Responses["release-lookup:"+release] == nil {
+			t.Fatalf("hydrate shortlist %d lacks canonical continuation evidence", i)
+		}
+	}
 	analysis := uuid.New()
 	captures := []persistence.IncomingGroupingCapture{{
 		VariantID: uuid.New(), WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(),
@@ -109,5 +136,67 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	}
 	if got := lookups.Load(); got != 1 {
 		t.Fatalf("direct lookups = %d, want one across both retrievals", got)
+	}
+	if got := recordingLookups.Load(); got != 1 {
+		t.Fatalf("direct recording lookups = %d, want one across both hydrations", got)
+	}
+
+	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"ALBUM":["Album"],"TITLE":["Direct Song"]}`)
+	recovered, err := fetch.retrieveMatchingLocalRecheckMusicBrainz(ctx, captures, 1, scope)
+	if err != nil {
+		t.Fatalf("recovery after empty artist search: %v", err)
+	}
+	if recovered.NoResult || recovered.Recovery == nil || len(recovered.Shortlist) != 1 || recovered.Shortlist[0] != release {
+		t.Fatalf("unexpected recovery shortlist: %+v", recovered)
+	}
+	if len(recovered.Snapshot.Releases) != 1 || len(recovered.Snapshot.Releases[0].Tracks) != 1 ||
+		recovered.Snapshot.Releases[0].Tracks[0].RecordingTitle != "Direct Song" {
+		t.Fatalf("recovery missing direct recording: %+v", recovered.Snapshot.Releases)
+	}
+	saved := matchingLocalRecheckRetrievalResult(recovered)
+	saved.Owner = &MatchingLocalRecheckContinuationOwner{RecheckID: uuid.New(), Due: time.Now()}
+	payload, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored MatchingLocalRecheckRetrievalResult
+	if err := json.Unmarshal(payload, &restored); err != nil {
+		t.Fatal(err)
+	}
+	providerSource := persistence.AutomaticFallbackProviderSource{
+		ID: source.ID, ProviderID: source.ProviderID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
+	}
+	requestCount = requests.Load()
+	resumed, err := fetch.ResumeMatchingLocalRecheckMusicBrainz(ctx, providerSource, restored)
+	if err != nil {
+		t.Errorf("resume recovered shortlist: %v (search scores: %+v)", err, restored.SearchScores)
+	} else if len(resumed.Shortlist) != 1 || resumed.Shortlist[0] != release ||
+		len(resumed.Snapshot.Releases) != 1 || len(resumed.Snapshot.Releases[0].Tracks) != 1 ||
+		resumed.Snapshot.Releases[0].Tracks[0].RecordingTitle != "Direct Song" {
+		t.Errorf("resume did not restore shortlist: %+v", resumed)
+	}
+	if requests.Load() != requestCount {
+		t.Error("resume made a provider request")
+	}
+	restored.Recovery.Version++
+	requestCount = requests.Load()
+	if _, err := fetch.ResumeMatchingLocalRecheckMusicBrainz(ctx, providerSource, restored); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+		t.Fatalf("stale recovery version: got %v, want incomplete", err)
+	}
+	if requests.Load() != requestCount {
+		t.Fatal("stale recovery continuation made a provider request")
+	}
+
+	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"ALBUM":["Album"],"TITLE":["Direct Song"],"ISRC":["USABC1234567"]}`)
+	searchCount := recordingSearches.Load()
+	repeated, err := fetch.retrieveMatchingLocalRecheckMusicBrainz(ctx, captures, 1, scope)
+	if err != nil {
+		t.Fatalf("recovery with cached recording ISRC: %v", err)
+	}
+	if repeated.NoResult || len(repeated.Shortlist) != 1 || repeated.Shortlist[0] != release {
+		t.Fatalf("unexpected ISRC recovery shortlist: %+v", repeated)
+	}
+	if recordingSearches.Load() != searchCount {
+		t.Fatal("cached recording ISRC triggered recording search")
 	}
 }

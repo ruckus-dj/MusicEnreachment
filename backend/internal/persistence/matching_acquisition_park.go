@@ -24,6 +24,19 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 	expectedRevision int64,
 	phase MatchingAcquisitionPhase,
 ) (bool, error) {
+	return repository.parkMatchingAcquisition(ctx, operationID, attempt, riverJobID, claim, expectedRevision, phase, nil)
+}
+
+func (repository *SetupManagerRepository) parkMatchingAcquisition(
+	ctx context.Context,
+	operationID uuid.UUID,
+	attempt int,
+	riverJobID int64,
+	claim MatchingDeliveryClaim,
+	expectedRevision int64,
+	phase MatchingAcquisitionPhase,
+	recovery *emptyArtistRecovery,
+) (bool, error) {
 	if operationID == uuid.Nil || attempt < 1 || riverJobID < 1 || claim.ExecutionEpoch < 1 || claim.RiverAttempt < 1 ||
 		expectedRevision < 0 || phase.Revision != expectedRevision+1 || phase.Phase != "waiting_policy" {
 		return false, fmt.Errorf("park matching acquisition: invalid transition fence")
@@ -51,6 +64,9 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 	}
 	catalogEmpty := output.Reason == "catalog_no_results" || output.Reason == "no_candidates"
 	artistNotFit := output.Reason == "artist_not_fit"
+	if recovery != nil && (output.Reason != "artist_search_no_results" || expectedRevision != 0) {
+		return false, fmt.Errorf("route empty artist recovery: expected the initial empty search")
+	}
 
 	changed := false
 	err := repository.runMatchingAcquisitionTransition(ctx, func(ctx context.Context, tx bun.Tx) error {
@@ -359,6 +375,21 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 				}
 			}
 		}
+		if recovery != nil {
+			if fenceVersion != 2 || acquisition.Version != matchingAutomaticAcquisitionIntentVersion ||
+				canonicalDeps == nil || len(targets) != 1 {
+				return fmt.Errorf("route empty artist recovery: expected canonical artist acquisition")
+			}
+			if _, err := acceptedArtistSearchNamespace(ctx, tx, operationID, searchRequest, searchProvenance, sourceFence); err != nil {
+				return err
+			}
+			handled, routed, err := recovery.route(ctx, tx, operation, riverJobID, claim, &phase, sourceFence, targets[0], searchProvenance)
+			if err != nil || handled {
+				changed = routed
+				return err
+			}
+			canonicalDeps = &recovery.result.Dependencies
+		}
 		if acquisition.Version == matchingAutomaticAcquisitionIntentVersion && (!catalogEmpty || canonicalEmptyCatalog) {
 			if err := persistAutomaticArtistSearchReview(ctx, tx, operationID, intent, searchRequest, searchProvenance, acceptedSearchPayload, sourceFence, canonicalDeps, cardEvidence); err != nil {
 				return fmt.Errorf("park matching acquisition: persist artist-search review: %w", err)
@@ -366,16 +397,8 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 		}
 
 		now := time.Now().UTC()
-		result, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_acquisition SET current_phase=?, revision=? WHERE run_id=? AND revision=?`, phase.Phase, phase.Revision, operationID, expectedRevision).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("park matching acquisition: update phase cursor: %w", err)
-		}
-		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-			return nil
-		}
-		if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance)
-			VALUES (?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)`, operationID, phase.Revision, phase.Phase, string(phase.Input), string(phase.Output), string(phase.ResponseProvenance)).Exec(ctx); err != nil {
-			return fmt.Errorf("park matching acquisition: append phase: %w", err)
+		if err := appendArtistAcquisitionOutcome(ctx, tx, operationID, expectedPhase, phase); err != nil {
+			return err
 		}
 		consume, err := artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`, now, operationID, riverJobID, attempt).Exec(ctx)
 		if err != nil {
@@ -399,7 +422,19 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 		changed = true
 		return nil
 	})
-	return changed, err
+	return changed && err == nil, err
+}
+
+func appendArtistAcquisitionOutcome(ctx context.Context, tx bun.Tx, runID uuid.UUID, expectedPhase string, phase MatchingAcquisitionPhase) error {
+	if err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "advance artist acquisition outcome",
+		`UPDATE matching_acquisition SET current_phase=?,revision=? WHERE run_id=? AND current_phase=? AND revision=?`,
+		phase.Phase, phase.Revision, runID, expectedPhase, phase.Revision-1); err != nil {
+		return err
+	}
+	return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "append artist acquisition outcome",
+		`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+		VALUES (?,?,?,?::jsonb,?::jsonb,?::jsonb)`,
+		runID, phase.Revision, phase.Phase, string(phase.Input), string(phase.Output), string(phase.ResponseProvenance))
 }
 
 type matchingArtistCardReviewEvidence struct {

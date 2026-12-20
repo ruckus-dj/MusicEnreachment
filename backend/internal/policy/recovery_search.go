@@ -2,6 +2,7 @@ package policy
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -9,6 +10,47 @@ import (
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 )
+
+// RecoveryReceipt identifies an observed page, not a mutable cache entry.
+type RecoveryReceipt struct {
+	Count  int    `json:"count"`
+	Stage  string `json:"stage"`
+	Key    string `json:"key"`
+	Digest string `json:"digest"`
+}
+
+func (r RecoveryReceipt) Valid(initial bool) bool {
+	digest, err := hex.DecodeString(r.Digest)
+	if err != nil || len(digest) != sha256.Size || r.Count < 0 {
+		return false
+	}
+	if initial {
+		return r.Stage == "initial" && r.Count == 0 && strings.HasPrefix(r.Key, "artist-search:0:")
+	}
+	stage := strings.Split(r.Stage, ":")
+	if len(stage) != 4 || stage[0] != "recovery" || stage[1] != fmt.Sprintf("v%d", RecoveryPlanVersion) {
+		return false
+	}
+	if hash, err := hex.DecodeString(stage[3]); err != nil || len(hash) != sha256.Size {
+		return false
+	}
+	if stage[2] == "isrc" && r.Key == "local-isrc:"+r.Stage {
+		return true
+	}
+	var kind string
+	switch stage[2] {
+	case "isrc":
+		kind = "recording"
+	case "participants":
+		kind = "artist"
+	case "album":
+		kind = "release"
+	default:
+		return false
+	}
+	query, ok := strings.CutPrefix(r.Key, fmt.Sprintf("%s-search:0:%d:", kind, recoverySearchLimit))
+	return ok && strings.TrimSpace(query) != "" && r.Count <= recoverySearchLimit
+}
 
 // RecoveryOutcome describes the original artist search, not its transport alone.
 type RecoveryOutcome string
@@ -19,7 +61,7 @@ const (
 	RecoveryUnsuitable    RecoveryOutcome = "unsuitable"
 	RecoveryDeliveryError RecoveryOutcome = "delivery_error"
 
-	recoveryPlanVersion      = 3
+	RecoveryPlanVersion      = 4
 	recoverySearchLimit      = 10
 	recoveryParticipantLimit = 10
 )
@@ -66,7 +108,7 @@ func PlanRecoverySearch(outcome RecoveryOutcome, tags []map[string][]string, com
 			return
 		}
 		digest := sha256.Sum256([]byte(fmt.Sprintf("%q", inputs)))
-		key := fmt.Sprintf("recovery:v%d:%s:%x", recoveryPlanVersion, kind, digest)
+		key := fmt.Sprintf("recovery:v%d:%s:%x", RecoveryPlanVersion, kind, digest)
 		stages = append(stages, RecoveryStage{Kind: kind, Limit: recoverySearchLimit, Key: key, Inputs: inputs})
 	}
 	add("isrc", fallbackUnique(codes))
