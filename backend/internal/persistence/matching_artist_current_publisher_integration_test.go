@@ -381,7 +381,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	// bookkeeping is not authority for the already-admitted child.
 	exec(`UPDATE matching_run SET state='waiting_provider' WHERE id=?`, last.runID)
 	exec(`UPDATE operation SET state='running',stage='waiting_provider',finished_at=NULL WHERE id=?`, last.runID)
-	runCurrentArtistApplyJobs(t, db, setup, newest.runID, last.runID)
+	runCurrentArtistApplyJobs(t, db, setup, newest.runID, last.runID, fixture.provider, fixture.releaseID)
 	var replaced int
 	if err := persistence.ReadMatchingApplyDiagnostics(ctx, db, func(row persistence.MatchingApplyDiagnostic) {
 		if row.Unavailable == "evaluation_replaced" {
@@ -401,7 +401,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	assertScanFailures(2)
 }
 
-func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.SetupManagerRepository, supersededRun, currentRun uuid.UUID) {
+func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.SetupManagerRepository, supersededRun, currentRun, provider, release uuid.UUID) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -437,6 +437,17 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 	setup.SetRiverInserter(client)
 	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted, river.EventKindJobFailed)
 	defer unsubscribe()
+	// A second delivery has created the same release but has not committed
+	// yet. The worker must wait before looking up that mapping.
+	winner, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = winner.Rollback() }()
+	local, err := persistence.CreateConcurrentMatchingRelease(ctx, winner, provider, release, service.MatchingPolicyVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := client.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -447,6 +458,22 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 			t.Error(err)
 		}
 	}()
+	for {
+		var blocked bool
+		if err := winner.NewRaw(`SELECT EXISTS(SELECT 1 FROM pg_locks
+			WHERE locktype='advisory' AND NOT granted AND objsubid=1
+			AND objid=hashtext(?)::oid AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`,
+			"frozen-apply-release:"+provider.String()+":"+release.String()).Scan(ctx, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := winner.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	await := make(map[int64]bool)
 	for _, child := range children {
 		await[child.JobID] = true
@@ -501,6 +528,10 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 				}
 			}
 		}
+	}
+	var releases []uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM local_release`).Scan(ctx, &releases); err != nil || len(releases) != 1 || releases[0] != local {
+		t.Fatalf("expected only the competing release: %v, %v", releases, err)
 	}
 	var title string
 	if err := db.NewRaw(`SELECT title FROM local_recording`).Scan(ctx, &title); err != nil || title != "D before apply" {

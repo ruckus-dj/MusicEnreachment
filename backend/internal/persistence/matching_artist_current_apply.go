@@ -278,13 +278,34 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 			return nil, err
 		}
 	}
+	// Different editions can share recordings in opposite track order.
+	// Lock canonical identities before taking any artist locks, without
+	// changing track order or the original IDs checked by ensureLocalTrack.
+	resolved := make(map[uuid.UUID]uuid.UUID, len(plan.assignments))
+	for _, assignment := range plan.assignments {
+		id := assignment.recordingID
+		if _, ok := resolved[id]; ok {
+			continue
+		}
+		canonical, err := resolveMatchingAlias(ctx, tx, source.ProviderID, id, "recording")
+		if err != nil {
+			return nil, err
+		}
+		resolved[id] = canonical
+	}
+	for _, id := range slices.Compact(slices.SortedFunc(maps.Values(resolved), compareMatchingUUIDs)) {
+		if err := lockAutomaticBinding(ctx, tx, "recording", source.ProviderID, id); err != nil {
+			return nil, err
+		}
+	}
+	authority.recordingAliases = resolved
 	if err := writeCredits(created, localRelease, "release_artist", release.Credits); err != nil {
 		return nil, err
 	}
 	trackIDs := make([]uuid.UUID, 0, len(plan.assignments))
 	for _, assignment := range plan.assignments {
 		track := assignment.track
-		localRecording, recordingCreated, err := ensureAutomaticLocalRecording(ctx, tx, source.ProviderID, assignment.recordingID, track.RecordingTitle, policy, bindings)
+		localRecording, recordingCreated, err := ensureAutomaticLocalRecording(ctx, tx, source.ProviderID, resolved[assignment.recordingID], track.RecordingTitle, policy, bindings)
 		if err != nil {
 			return nil, err
 		}

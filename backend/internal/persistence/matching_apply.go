@@ -859,7 +859,23 @@ func (authority materializationAuthority) canReuseLocalCatalogBinding(providerID
 		providerID == localProviderID && existingMethod == "manual"
 }
 
+// FOR UPDATE cannot lock a missing binding. Serialize automatic creators
+// before the lookup, in a separate statement so READ COMMITTED observes
+// the winner. The normal mapping and manual protection checks still apply.
+func lockAutomaticBinding(ctx context.Context, tx bun.Tx, kind string, providerID, entityID uuid.UUID) error {
+	key := "frozen-apply-" + kind + ":" + providerID.String() + ":" + entityID.String()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, key); err != nil {
+		return fmt.Errorf("lock automatic %s binding: %w", kind, err)
+	}
+	return nil
+}
+
 func ensureLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerReleaseID uuid.UUID, title string, authority materializationAuthority) (uuid.UUID, bool, error) {
+	if authority.method == "automatic" && !authority.snapshotBindings {
+		if err := lockAutomaticBinding(ctx, tx, "release", providerID, providerReleaseID); err != nil {
+			return uuid.Nil, false, err
+		}
+	}
 	if err := requireCurrentMatchingRelease(ctx, tx, providerID, providerReleaseID); err != nil {
 		return uuid.Nil, false, err
 	}
@@ -1655,15 +1671,11 @@ func ensureMatchingManualLocalRecording(ctx context.Context, tx bun.Tx, provider
 
 // ensureAutomaticLocalRecording keeps the provider recording's title separate
 // from any release-track title override.
+// The caller locks the resolved recording identities in canonical order.
 func ensureAutomaticLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title, policy string, bindings matchingBindingChanges) (uuid.UUID, bool, error) {
-	var err error
-	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
-	if err != nil {
-		return uuid.Nil, false, err
-	}
 	var localID uuid.UUID
 	var method string
-	err = tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording
+	err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording
 		WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method != "automatic" {
@@ -1730,8 +1742,8 @@ func materializeProjectedMatchingCredits(ctx context.Context, tx bun.Tx, sourceI
 	}
 	sort.Slice(orderedIDs, func(i, j int) bool { return orderedIDs[i].String() < orderedIDs[j].String() })
 	for _, id := range orderedIDs {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "frozen-apply-artist:"+providerID.String()+":"+id.String()); err != nil {
-			return fmt.Errorf("apply matching operation: lock frozen artist identity: %w", err)
+		if err := lockAutomaticBinding(ctx, tx, "artist", providerID, id); err != nil {
+			return err
 		}
 	}
 	for _, credit := range credits {

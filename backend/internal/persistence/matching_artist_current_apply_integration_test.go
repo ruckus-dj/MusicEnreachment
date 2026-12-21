@@ -37,7 +37,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	const firstRecording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	const secondRecording = "aaaaaaaa-dddd-4ddd-8ddd-dddddddddddd"
 	paths := []string{"album/one.flac", "album/two.flac"}
-	if split {
+	if split || !fallback {
 		paths = append(paths, "album/leftover.flac")
 	}
 	fixture := newIncomingMatchFixtureWithPaths(t, ctx, db, paths)
@@ -52,7 +52,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	}
 	evaluation := fixture.evaluation(nil)
 	var omitted uuid.UUID
-	if split {
+	if split || !fallback {
 		captures, err := persistence.NewIncomingGroupingRepository(db).CurrentCaptures(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -71,7 +71,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		}
 	}
 	if err := repository.Replace(ctx, evaluation); err != nil {
-		t.Fatal(err)
+		t.Fatalf("replace evaluation: %v", err)
 	}
 	header, _ := mustIncomingMatchResult(t, ctx, repository, fixture.group.ID)
 	releaseKey := fixture.releaseKeys[0]
@@ -133,6 +133,40 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		current_artist_input=?::jsonb, fence_version=3, target_run_id=?, provider_fences=NULL,
 		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,evaluation_evidence=?::jsonb WHERE group_id=?`,
 		persistence.MatchingArtistCurrentResultKind, string(input), runID, string(evidence), fixture.group.ID)
+	var otherGroup, otherVariant uuid.UUID
+	if !split && !fallback {
+		// Model two independently evaluated incoming groups targeting the same
+		// provider position, with distinct canonical media variants.
+		otherGroup = uuid.New()
+		exec(`INSERT INTO incoming_group(id,revision) VALUES (?,'second-group')`, otherGroup)
+		exec(`WITH moved AS (
+			UPDATE incoming_group_member SET group_id=? WHERE group_id=? AND variant_id=? RETURNING group_id,variant_id)
+			UPDATE incoming_group_member_location l SET group_id=m.group_id FROM moved m WHERE l.variant_id=m.variant_id`,
+			otherGroup, fixture.group.ID, omitted)
+		if err := db.NewRaw(`SELECT identity.media_variant_id FROM incoming_group_member_location location
+			JOIN source_work_variant_identity identity ON identity.work_id=location.work_id WHERE location.group_id=?`, otherGroup).Scan(ctx, &otherVariant); err != nil {
+			t.Fatal(err)
+		}
+		secondDecision := decision
+		secondDecision.GroupID = otherGroup
+		secondDecision.Assignments = []service.MatchingDecisionAssignment{{FileMemberID: omitted, ProviderTrackID: fixture.trackID, Medium: 1, Position: 1}}
+		secondEvidence, err := json.Marshal(map[string]any{"evaluation_decision": secondDecision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO incoming_match_evaluation(group_id,group_revision,groups_revision,grouping_epoch,policy_version,
+			provider_source_id,provider_id,provider_configuration_identity,provider_namespace,provider_endpoint,
+			evaluation_revision,evaluation_evidence,fence_version,target_run_id,result_kind,calc_order,current_artist_input)
+			SELECT ?,'second-group',groups_revision,grouping_epoch,policy_version,provider_source_id,provider_id,
+			provider_configuration_identity,provider_namespace,provider_endpoint,'second-evaluation',?::jsonb,
+			fence_version,target_run_id,result_kind,nextval('incoming_match_calculation_start_seq'),
+			jsonb_set(current_artist_input,'{active_group_revision}','"second-group"'::jsonb)
+			FROM incoming_match_evaluation WHERE group_id=?`, otherGroup, string(secondEvidence), fixture.group.ID)
+		exec(`WITH moved AS (
+			UPDATE incoming_match_evaluation_member SET group_id=? WHERE group_id=? AND file_member_id=? RETURNING group_id,file_member_id)
+			UPDATE incoming_match_evaluation_location l SET group_id=m.group_id FROM moved m
+			WHERE l.group_id=? AND l.file_member_id=m.file_member_id`, otherGroup, fixture.group.ID, omitted, fixture.group.ID)
+	}
 	var fallbackInput persistence.CurrentFallbackInputV1
 	setFallbackInput := func() {
 		t.Helper()
@@ -347,7 +381,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		}
 	}
 	if err := apply(header.EvaluationRevision); err != nil {
-		t.Fatal(err)
+		t.Fatalf("apply first group: %v", err)
 	}
 	var rows []struct {
 		Title      string
@@ -370,6 +404,22 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	for _, row := range rows {
 		if row.Recording != "New Direct Title" || winners[row.VariantID] == uuid.Nil || row.Winner != winners[row.VariantID] || row.Provenance != "2" {
 			t.Fatalf("current source, recording or provenance was not written: %+v", row)
+		}
+	}
+	if otherGroup != uuid.Nil {
+		if linkedVariant == uuid.Nil || otherVariant == uuid.Nil || linkedVariant == otherVariant || rows[0].VariantID != linkedVariant {
+			t.Fatalf("first position and second group must use distinct canonical variants: first=%s second=%s first row=%s", linkedVariant, otherVariant, rows[0].VariantID)
+		}
+		if err := repository.ApplyCurrentMatchingEvaluation(ctx, otherGroup, "second-evaluation"); err != nil {
+			t.Fatalf("apply second automatic group to the same position: %v", err)
+		}
+		var count int
+		if err := db.NewRaw(`SELECT count(DISTINCT s.media_variant_id) FROM provider_local_release release
+			JOIN release_track p ON p.release_id=release.local_release_id
+			JOIN track_source s ON s.track_id=p.track_id
+			WHERE release.provider_id=? AND release.provider_release_id=? AND p.position=0
+			AND s.media_variant_id IN (?,?)`, fixture.provider, fixture.releaseID, linkedVariant, otherVariant).Scan(ctx, &count); err != nil || count != 2 {
+			t.Fatalf("same position must retain both variant links: count=%d err=%v", count, err)
 		}
 	}
 	if split {
