@@ -672,7 +672,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			return service.failProviderOperation(ctx, operations, operation, epoch, errMusicBrainzLookupDeadline)
 		}
 		if delay := service.fetchGate.cooldownRemaining(fetchKey); delay > 0 {
-			return service.snoozeMusicBrainzLookup(ctx, operations, operation, artistDelivery, lookupDeadline, delay)
+			return service.snoozeMusicBrainzLookup(ctx, operations, operation, artistDelivery, lookupDeadline, delay, nil)
 		}
 	}
 	ticket := persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, CacheKey: *operation.ProviderCacheKey, ConfigurationIdentity: config.Identity}
@@ -812,15 +812,14 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		if errors.Is(context.Cause(requestCtx), errMusicBrainzLookupDeadline) {
 			return service.failProviderOperation(ctx, operations, operation, epoch, errMusicBrainzLookupDeadline)
 		}
-		var cooldown *musicbrainz.LookupCooldownError
-		if errors.As(err, &cooldown) && ctx.Err() == nil {
-			return service.snoozeMusicBrainzLookup(ctx, operations, operation, artistDelivery, lookupDeadline, cooldown.Remaining)
+		if delay := lookupDeferral(err); delay > 0 && ctx.Err() == nil {
+			return service.snoozeMusicBrainzLookup(ctx, operations, operation, artistDelivery, lookupDeadline, delay, err)
 		}
 	}
 	if !intent.TTLRefresh && ctx.Err() == nil && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) && !isDiscoveryKey(fetchKey.cacheKey) {
 		service.fetchGate.pause(fetchKey)
 	}
-	retryReason := musicBrainzLookupRetryReason(err)
+	retryReason := musicbrainz.UnavailableReason(err)
 	if ctx.Err() == nil && retryReason != "" && canRetryMusicBrainzLookup(operation.Kind, riverAttempt, riverMaxAttempts) {
 		if err := service.releaseMusicBrainzLookupDelivery(ctx, artistDelivery); err != nil {
 			return err
@@ -828,6 +827,9 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		// Returning an error lets River back off and count the retry on this
 		// same job. Do not settle the operation or wake matching yet.
 		return musicBrainzRetryError(ctx, err, retryReason)
+	}
+	if boundedLookup && retryReason != "" && ctx.Err() == nil {
+		err = errors.Join(errMusicBrainzLookupAttemptsExhausted, err)
 	}
 	if err == nil && len(payload) == 0 {
 		err = musicbrainz.ErrEmptyResponse
@@ -872,7 +874,11 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 		if code == "" {
 			code = "provider_unavailable"
 		}
-		safe = reason + " Cached data was retained. Retry the operation when MusicBrainz is available."
+		safe = reason
+		if errors.Is(cause, errMusicBrainzLookupAttemptsExhausted) {
+			safe += " Retry limit reached."
+		}
+		safe += " Cached data was retained. Retry the operation when MusicBrainz is available."
 	case errors.Is(cause, musicbrainz.ErrLookupAdmissionTimeout):
 		code, safe = musicBrainzAdmissionDiagnostic(activeStage)
 		safe += " Cached data was retained. Retry when provider load is lower."
@@ -932,16 +938,32 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 
 // This deadline is per durable attempt, not per River delivery. StartedAt is
 // retained across redelivery and reset by an explicit operation retry.
-const musicBrainzLookupRetryWindow = 2 * time.Minute
+// Queue waits between deliveries, admission and HTTP share this outer bound.
+// The transport still gives each admitted request at most 60 seconds.
+const musicBrainzLookupRetryWindow = 10 * time.Minute
 const musicBrainzLookupAdmissionTimeoutMessage = "The MusicBrainz lookup timed out waiting for provider capacity."
 
 var (
-	errMusicBrainzLookupDeadline    = errors.New("MusicBrainz lookup retry window expired")
-	errProviderResultSave           = errors.New("provider result save failed")
-	errProviderConfigurationChanged = errors.New("provider configuration changed")
+	errMusicBrainzLookupAttemptsExhausted = errors.New("MusicBrainz lookup retry limit reached")
+	errMusicBrainzLookupDeadline          = errors.New("MusicBrainz lookup retry window expired")
+	errProviderResultSave                 = errors.New("provider result save failed")
+	errProviderConfigurationChanged       = errors.New("provider configuration changed")
 )
 
-func (service *ProviderFetchService) snoozeMusicBrainzLookup(ctx context.Context, operations *Operations, operation *persistence.Operation, fence persistence.ProviderDeliveryFence, deadline time.Time, delay time.Duration) error {
+// Only pre-dispatch waits can defer the same attempt, including the last one.
+func lookupDeferral(err error) time.Duration {
+	var cooldown *musicbrainz.LookupCooldownError
+	switch {
+	case errors.As(err, &cooldown):
+		return cooldown.Remaining
+	case errors.Is(err, musicbrainz.ErrLookupAdmissionTimeout):
+		return time.Second
+	default:
+		return 0
+	}
+}
+
+func (service *ProviderFetchService) snoozeMusicBrainzLookup(ctx context.Context, operations *Operations, operation *persistence.Operation, fence persistence.ProviderDeliveryFence, deadline time.Time, delay time.Duration, cause error) error {
 	now := operations.now()
 	remaining := deadline.Sub(now)
 	if remaining <= 0 {
@@ -954,15 +976,22 @@ func (service *ProviderFetchService) snoozeMusicBrainzLookup(ctx context.Context
 	// wakes and fails the operation rather than extending the cooldown wait.
 	pause := min(remaining, delay)
 	retryAt := now.Add(pause)
+	code, safe := "provider_cooldown", "MusicBrainz is in a server-directed cooldown."
+	admissionTimeout := errors.Is(cause, musicbrainz.ErrLookupAdmissionTimeout)
+	if admissionTimeout {
+		code, safe = musicBrainzAdmissionDiagnostic(provideractivity.FailedStage(ctx))
+	}
 	provideractivity.MarkDeferredRetry(ctx, retryAt)
 	if delivery, ok := provideractivity.DeliveryFromContext(ctx); ok {
 		slog.DebugContext(ctx, "MusicBrainz lookup retry requested",
 			"operation_id", delivery.OperationID, "job_id", delivery.RiverJobID, "attempt", delivery.Attempt, "execution_epoch", delivery.ExecutionEpoch,
-			"stage", provideractivity.StageDeferredRetry, "reason", "provider_cooldown", "requested_retry_at", retryAt)
+			"stage", provideractivity.StageDeferredRetry, "reason", code, "requested_retry_at", retryAt)
 	}
-	return providerRetryError{
-		cause: river.JobSnooze(pause), code: "provider_cooldown", safe: "MusicBrainz is in a server-directed cooldown.",
+	retry := providerRetryError{cause: river.JobSnooze(pause), code: code, safe: safe}
+	if admissionTimeout {
+		return deliverydiagnostic.WithFacts(retry, deliverydiagnostic.FactsOf(cause))
 	}
+	return retry
 }
 
 func (service *ProviderFetchService) releaseMusicBrainzLookupDelivery(ctx context.Context, fence persistence.ProviderDeliveryFence) error {
@@ -981,13 +1010,6 @@ func (service *ProviderFetchService) releaseMusicBrainzLookupDelivery(ctx contex
 func canRetryMusicBrainzLookup(kind string, attempt, maxAttempts int) bool {
 	const maxLookupAttempts = 3
 	return isDirectMusicBrainzLookupKind(kind) && attempt > 0 && attempt < min(maxLookupAttempts, maxAttempts)
-}
-
-func musicBrainzLookupRetryReason(err error) string {
-	if errors.Is(err, musicbrainz.ErrLookupAdmissionTimeout) {
-		return musicBrainzLookupAdmissionTimeoutMessage
-	}
-	return musicbrainz.UnavailableReason(err)
 }
 
 func isDirectMusicBrainzLookupKind(kind string) bool {

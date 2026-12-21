@@ -148,6 +148,13 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 			attempt, wantRequests := 1, 1 // Include the last-good seed.
 			for i, status := range tt.statuses {
 				wireAttempt = i
+				if tt.name == "timeout recovers" && i == 1 {
+					// Model a redelivery more than five minutes after the first
+					// timeout, but still inside the ten-minute lookup window.
+					if _, err := db.ExecContext(ctx, `UPDATE operation SET started_at=now()-interval '6 minutes' WHERE id=?`, op.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if status == configurationChanged {
 					if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://new-provider.invalid"); err != nil {
 						t.Fatal(err)
@@ -216,7 +223,7 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 					}
 					if isSnooze {
 						if snooze.Duration <= musicbrainz.RequestTimeout ||
-							(tt.retryAfter == time.Hour && snooze.Duration > 2*time.Minute) ||
+							(tt.retryAfter == time.Hour && (snooze.Duration <= 9*time.Minute || snooze.Duration > 10*time.Minute)) ||
 							(tt.retryAfter != time.Hour && snooze.Duration != tt.retryAfter) {
 							t.Fatalf("incorrect cooldown snooze: %s", snooze.Duration)
 						}
@@ -231,6 +238,9 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 					wantState = "failed"
 					if current.SafeError == nil || !strings.Contains(*current.SafeError, tt.safeReason) || strings.Contains(*current.SafeError, secret) {
 						t.Fatalf("bad terminal diagnostic: %+v", current)
+					}
+					if tt.stage == persistence.MusicBrainzUnavailableStage && !strings.Contains(*current.SafeError, "Retry limit reached") {
+						t.Fatalf("missing exhaustion diagnostic: %s", *current.SafeError)
 					}
 				}
 				if err != nil || current.State != wantState || current.Stage != tt.stage || outcome != wantState || wakes != 1 {

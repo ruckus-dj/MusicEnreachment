@@ -31,8 +31,8 @@ func (*ProviderFetchWorker) Timeout(job *river.Job[service.ProviderFetchOperatio
 		// five-minute provider delivery lease.
 		return 4 * time.Minute
 	}
-	// Leave room for a full MusicBrainz request and for the worker to settle
-	// its own two-minute lookup retry window.
+	// One delivery covers admission, one HTTP request and settlement.
+	// The longer retry window spans deliveries of this same job.
 	return 3 * time.Minute
 }
 

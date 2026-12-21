@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/uptrace/bun/driver/pgdriver"
 )
@@ -17,6 +19,11 @@ func (err testSQLStateError) Error() string    { return "database failure" }
 func (err testSQLStateError) SQLState() string { return string(err) }
 
 func TestProviderOutcomeNormalizesOnlySafeDiagnosticCodes(t *testing.T) {
+	if lookupDeferral(fmt.Errorf("wait for slot: %w", musicbrainz.ErrLookupAdmissionTimeout)) != time.Second ||
+		lookupDeferral(&musicbrainz.LookupCooldownError{Remaining: time.Minute}) != time.Minute ||
+		lookupDeferral(context.DeadlineExceeded) != 0 || lookupDeferral(musicbrainz.ErrTemporarilyUnavailable) != 0 {
+		t.Fatal("only waits before dispatch should preserve the current lookup attempt")
+	}
 	for _, tt := range []struct {
 		providerCode string
 		status       int
