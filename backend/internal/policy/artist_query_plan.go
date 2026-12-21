@@ -60,6 +60,7 @@ func compilationSearchAlbum(tagSets []map[string][]string) string {
 	var sharedPerformers compilation.PerformerSet
 	var flags compilation.Flags
 	var hasAlbumArtist, differentArtists bool
+	allAlbumArtistsRepeatTrackArtist := true
 	continuous := true
 	positions := make([]bool, len(tagSets))
 	for i, tags := range tagSets {
@@ -90,6 +91,7 @@ func compilationSearchAlbum(tagSets []map[string][]string) string {
 		albumArtists, _ := fallbackTagValues(tags, "ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST")
 		albumCredits := compilation.Credits(albumArtists)
 		hasAlbumArtist = hasAlbumArtist || len(albumCredits) > 0
+		allAlbumArtistsRepeatTrackArtist = allAlbumArtistsRepeatTrackArtist && slices.Equal(albumCredits, trackCredits)
 		if i == 0 {
 			firstArtist = trackCredits
 			sharedPerformers, sharedAlbumArtists = compilation.Performers(trackCredits), albumCredits
@@ -121,7 +123,7 @@ func compilationSearchAlbum(tagSets []map[string][]string) string {
 	if !differentArtists || len(sharedAlbumArtists) > 0 {
 		return ""
 	}
-	inferred := continuous && !hasAlbumArtist && len(sharedPerformers) == 0
+	inferred := continuous && (!hasAlbumArtist || allAlbumArtistsRepeatTrackArtist) && len(sharedPerformers) == 0
 	if flags.Marked || inferred {
 		return album
 	}

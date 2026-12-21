@@ -171,7 +171,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return fmt.Errorf("automatic fallback matching admission: freeze layout target: %w", err)
 		}
 		metadata := matchingAdmissionMembers(capture, readyCaptures)
-		tagSets, err := MatchingCapturedTagSets(metadata)
+		tagSets, err := MatchingQueryTagSets(metadata, readyCaptures)
 		if err != nil {
 			return fmt.Errorf("automatic fallback matching captured tags are invalid: %w", err)
 		}

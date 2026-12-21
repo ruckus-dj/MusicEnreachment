@@ -315,7 +315,7 @@ func (service *ProviderFetchService) retrieveMatchingLocalRecheckMusicBrainz(
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("prepare Local recheck retrieval members: %w", err)
 	}
-	query, err := matchingLocalRecheckArtistQuery(members)
+	query, err := matchingLocalRecheckArtistQuery(members, captures)
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
@@ -687,7 +687,7 @@ func validateLocalRecheckShortlist(snapshot persistence.ProviderMatchingSnapshot
 }
 
 func (service *ProviderFetchService) retrieveArtistlessLocalRecheck(ctx context.Context, captures []persistence.IncomingGroupingCapture, members []persistence.MatchingAcquisitionCapturedMember, threshold float64, providerScope *matchingLocalRecheckProviderScope) (MatchingLocalRecheckMusicBrainzRetrieval, error) {
-	tags, err := persistence.MatchingCapturedTagSets(members)
+	tags, err := persistence.MatchingQueryTagSets(members, captures)
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
@@ -860,8 +860,8 @@ func (service *ProviderFetchService) matchingRecheckFallbackSearch(ctx context.C
 		})
 }
 
-func matchingLocalRecheckArtistQuery(members []persistence.MatchingAcquisitionCapturedMember) (string, error) {
-	tags, err := persistence.MatchingCapturedTagSets(members)
+func matchingLocalRecheckArtistQuery(members []persistence.MatchingAcquisitionCapturedMember, captures []persistence.IncomingGroupingCapture) (string, error) {
+	tags, err := persistence.MatchingQueryTagSets(members, captures)
 	if err != nil {
 		return "", fmt.Errorf("project Local recheck capture tags: %w", err)
 	}

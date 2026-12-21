@@ -371,7 +371,7 @@ func currentFallbackRankInputsSHA256(captures []IncomingGroupingCapture, release
 }
 
 func validateCurrentFallbackPlan(captures []IncomingGroupingCapture, plan policy.TypedFallbackQueryPlan) error {
-	tags, err := MatchingCapturedTagSets(MatchingMembersFromCaptures(captures))
+	tags, err := MatchingQueryTagSets(MatchingMembersFromCaptures(captures), captures)
 	if err != nil {
 		return fmt.Errorf("project current fallback search tags: %w", err)
 	}

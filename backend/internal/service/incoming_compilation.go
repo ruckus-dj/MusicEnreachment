@@ -36,9 +36,10 @@ type IncomingCompilationAssessment struct {
 }
 
 type incomingCompilationFile struct {
-	id   uuid.UUID
-	tags map[string][]string
-	mbid string
+	id           uuid.UUID
+	tags         map[string][]string
+	mbid         string
+	relativePath string
 }
 
 // AssessIncomingCompilations evaluates ready captures before edition grouping.
@@ -61,6 +62,9 @@ func AssessIncomingCompilations(files []IncomingFile) ([]IncomingCompilationAsse
 		tags := incomingCompilationTags(file.Tags)
 		disc, invalidDisc, conflictingDisc := compilation.Position(tags["disc_number"])
 		evidence := incomingCompilationFile{id: file.VariantID, tags: tags}
+		if len(file.Locations) == 1 {
+			evidence.relativePath = file.Locations[0].RelativePath
+		}
 		switch {
 		case folder.root == uuid.Nil:
 			result = append(result, excludedIncomingCompilation(folder, disc, evidence, "unknown_source"))
@@ -364,6 +368,13 @@ func incomingCompilationDatePrefix(shorter, longer string) bool {
 }
 
 func incomingCompilationSequence(files []incomingCompilationFile) (bool, string) {
+	if !slices.ContainsFunc(files, func(f incomingCompilationFile) bool { return len(f.tags["track_number"]) != 0 }) {
+		paths := make([]string, len(files))
+		for i, file := range files {
+			paths[i] = file.relativePath
+		}
+		return compilation.FilenameSequence(paths) != nil, ""
+	}
 	seen := make(map[int]bool, len(files))
 	complete := true
 	var duplicate bool
@@ -424,11 +435,18 @@ func incomingCompilationHeuristic(
 	}
 	albumArtist := commonIncomingCompilationCredit(files, "album_artist")
 	if albumArtist == nil {
-		repeated := false
+		var anyRepeated bool
+		allRepeated := true
 		for _, file := range files {
-			repeated = repeated || slices.Equal(file.tags["album_artist"], file.tags["artist"])
+			repeats := slices.Equal(file.tags["album_artist"], file.tags["artist"])
+			anyRepeated = anyRepeated || repeats
+			allRepeated = allRepeated && repeats
 		}
-		if repeated {
+		switch {
+		case allRepeated && sequence:
+			// These tags provide no release credit beyond the track credits.
+			albumArtist = []string{}
+		case anyRepeated:
 			return IncomingCompilationReview, "album_artist_repeats_track_artist"
 		}
 	}

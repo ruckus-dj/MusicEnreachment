@@ -188,7 +188,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			return fmt.Errorf("automatic artist matching admission: freeze layout target: %w", err)
 		}
 		metadataCapture := matchingAdmissionMembers(capture, readyCaptures)
-		tagSets, err := MatchingCapturedTagSets(metadataCapture)
+		tagSets, err := MatchingQueryTagSets(metadataCapture, readyCaptures)
 		if err != nil {
 			return fmt.Errorf("automatic artist matching admission: project captured tags: %w", err)
 		}

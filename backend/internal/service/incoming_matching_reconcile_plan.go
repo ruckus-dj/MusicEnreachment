@@ -121,7 +121,7 @@ func reconcileGroupTagSets(group persistence.IncomingMatchingReconcileGroup) ([]
 	if _, err := incomingFilesFromCaptures(captures); err != nil {
 		return nil, fmt.Errorf("select incoming matching metadata captures: %w", err)
 	}
-	return persistence.MatchingCapturedTagSets(persistence.MatchingMembersFromCaptures(captures))
+	return persistence.MatchingQueryTagSets(persistence.MatchingMembersFromCaptures(captures), captures)
 }
 
 func escapeLucenePhrase(value string) string {

@@ -228,14 +228,44 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 	group.Group.Members = append(group.Group.Members, second.VariantID)
 	group.MemberCaptures[second.VariantID] = []persistence.IncomingGroupingCapture{second}
 
-	artist, err := PlanIncomingMatchingReconcile(snapshot)
-	if err != nil {
-		t.Fatal(err)
+	assertCompilationSearch := func(scenario string) {
+		t.Helper()
+		artist, err := PlanIncomingMatchingReconcile(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(artist.PlannedGroups) != 0 {
+			t.Fatalf("%s: artist plan = %+v, want no artist search for compilation", scenario, artist)
+		}
+		assertAlbumOnly()
 	}
-	if len(artist.PlannedGroups) != 0 {
-		t.Fatalf("artist plan = %+v, want no artist search for compilation", artist)
+	assertCompilationSearch("explicit compilation")
+
+	first[0].Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["a"],"ALBUMARTIST":["A"],"TITLE":["first"],"TRACKNUMBER":["1"]}`)
+	second.Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["b"],"ALBUM ARTIST":["b"],"TITLE":["second"],"TRACKNUMBER":["2"]}`)
+	group.MemberCaptures[second.VariantID] = []persistence.IncomingGroupingCapture{second}
+	assertCompilationSearch("repeated album artists")
+	first[0].Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["a"],"TITLE":["first"]}`)
+	first[0].RelativePath = "set/01 - Wind.flac"
+	second.Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["b"],"TITLE":["second"]}`)
+	second.RelativePath = "set/02 - Moon.flac"
+	second.RootID = first[0].RootID
+	group.MemberCaptures[second.VariantID] = []persistence.IncomingGroupingCapture{second}
+	assertCompilationSearch("numbers only in filenames")
+	captures := flattenReconcileCaptures(*group)
+	members := persistence.MatchingMembersFromCaptures(captures)
+	if query, err := matchingLocalRecheckArtistQuery(members, captures); err != nil || query != "" {
+		t.Fatalf("unexpected Local artist query %q: %v", query, err)
 	}
-	assertAlbumOnly()
+	for _, member := range members {
+		if tags, err := member.EffectiveTags(); err != nil || tags["TRACKNUMBER"] != nil {
+			t.Fatal("filename hints leaked into scoring tags")
+		}
+	}
+	captures[0].RelativePath = "other/" + captures[0].RelativePath
+	if query, err := matchingLocalRecheckArtistQuery(members, captures); err != nil || query == "" {
+		t.Fatalf("cross-folder filename hints suppressed artist search: %v", err)
+	}
 
 	// Discovery may simplify an edition label, not a series number, disc
 	// identifier or meaningful parenthesized title.

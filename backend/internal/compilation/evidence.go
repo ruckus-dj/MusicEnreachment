@@ -2,6 +2,7 @@
 package compilation
 
 import (
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -9,6 +10,31 @@ import (
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
+
+// FilenameSequence accepts only a complete 1..N sequence of leading numbers
+// in audio basenames, never a disc number from a parent directory.
+func FilenameSequence(paths []string) []string {
+	if len(paths) < 2 {
+		return nil
+	}
+	positions := make([]string, len(paths))
+	seen := make([]bool, len(paths))
+	for i, relative := range paths {
+		name := path.Base(relative)
+		stem := strings.TrimSuffix(name, path.Ext(name))
+		end := strings.IndexAny(stem, " ._-")
+		if end < 1 || end > 3 || strings.Trim(stem[end:], " ._-") == "" {
+			return nil
+		}
+		n, err := strconv.Atoi(stem[:end])
+		if err != nil || stem[0] == '+' || n < 1 || n > len(paths) || seen[n-1] {
+			return nil
+		}
+		seen[n-1] = true
+		positions[i] = strconv.Itoa(n)
+	}
+	return positions
+}
 
 func Normalize(value string) string {
 	return cases.Fold().String(norm.NFC.String(strings.TrimSpace(value)))

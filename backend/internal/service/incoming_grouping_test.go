@@ -98,17 +98,56 @@ func TestGroupIncomingFilesEditionFieldsAndDiscNumber(t *testing.T) {
 		}
 	}
 
-	// A continuous sequence can bridge track artists, but not a disc boundary.
+	// A continuous sequence can bridge track artists even when ALBUMARTIST repeats ARTIST.
 	a.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Amber Kite"}, "TRACKNUMBER": {"1"}, "DISC": {"1"}}
 	b.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Blue Lantern"}, "TRACKNUMBER": {"2"}, "DISC": {"1"}}
-	groups, err = GroupIncomingFiles([]IncomingFile{a, b})
-	if err != nil || len(groups) != 1 || len(groups[0].Members) != 2 {
-		t.Fatalf("split compilation: groups=%v err=%v", groups, err)
+	assertCompilation := func(scenario string) {
+		t.Helper()
+		groups, err := GroupIncomingFiles([]IncomingFile{a, b})
+		if err != nil || len(groups) != 1 || len(groups[0].Members) != 2 {
+			t.Fatalf("%s: split compilation: groups=%v err=%v", scenario, groups, err)
+		}
 	}
-	b.Tags["DISC"] = []string{"2"}
+	assertCompilation("absent album artists")
+	a.Tags["ALBUMARTIST"] = []string{" amber kite "}
+	b.Tags["ALBUMARTIST"] = b.Tags["ARTIST"]
+	assertCompilation("repeated album artists")
+
+	for _, scenario := range []struct {
+		name, field string
+		values      []string
+	}{
+		{"disc boundary", "DISC", []string{"2"}},
+		{"track gap", "TRACKNUMBER", []string{"3"}},
+		{"missing track number", "TRACKNUMBER", nil},
+		{"duplicate track number", "TRACKNUMBER", []string{"1"}},
+		{"mixed album credits", "ALBUMARTIST", []string{"Real credit"}},
+		{"missing album credit on one track", "ALBUMARTIST", nil},
+		{"explicitly not a compilation", "COMPILATION", []string{"0"}},
+	} {
+		original := b.Tags[scenario.field]
+		b.Tags[scenario.field] = scenario.values
+		groups, err := GroupIncomingFiles([]IncomingFile{a, b})
+		if err != nil || len(groups) != 2 {
+			t.Errorf("%s: expected separate groups, got %v, err=%v", scenario.name, groups, err)
+		}
+		b.Tags[scenario.field] = original
+	}
+	a.Locations[0].RelativePath = "mix/01 - Wind.flac"
+	b.Locations[0].RelativePath = "mix/02. Moon.flac"
+	delete(b.Tags, "TRACKNUMBER")
 	groups, err = GroupIncomingFiles([]IncomingFile{a, b})
 	if err != nil || len(groups) != 2 {
-		t.Fatalf("compilation crossed discs: groups=%v err=%v", groups, err)
+		t.Fatal("filename filled a gap in partial track tags")
+	}
+	delete(a.Tags, "TRACKNUMBER")
+	assertCompilation("only filename numbers")
+	for _, name := range []string{"01. Moon.flac", "03. Moon.flac", "02Moon.flac", "Moon 02.flac"} {
+		b.Locations[0].RelativePath = "mix/" + name
+		groups, err = GroupIncomingFiles([]IncomingFile{a, b})
+		if err != nil || len(groups) != 2 {
+			t.Errorf("unexpected filename sequence for %q: groups=%v err=%v", name, groups, err)
+		}
 	}
 }
 
