@@ -79,6 +79,7 @@ func (service *ProviderFetchService) discoverRecovery(
 				return nil, nil, err
 			}
 			d.accept(stage.Key, "local-isrc:"+stage.Key, observed, len(plan.Candidates))
+			d.Receipts[len(d.Receipts)-1].MissingISRC = plan.MissingCodes[:len(plan.MissingCodes)-plan.OmittedCodes]
 			dependencies = append(dependencies, data.Dependencies)
 			var headers []MatchingReleaseHeader
 			for _, candidate := range plan.Candidates {

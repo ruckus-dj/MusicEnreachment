@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
@@ -16,6 +17,8 @@ import (
 
 type combinedReport struct {
 	Steps             map[string]*stepReport    `json:"cumulative_steps"`
+	Discovery         map[string]*searchCost    `json:"discovery"`
+	Hydration         searchCost                `json:"shared_hydration"`
 	Joint             jointReport               `json:"joint"`
 	Audit             map[string]map[string]int `json:"assignment_audit"`
 	Distinct          int                       `json:"distinct_editions"`
@@ -57,7 +60,16 @@ func (p *liveProbe) compare(
 	// Discovery stages do not return passing editions. Even a single hit
 	// may have competitors in later stages. Rank once over the entire union.
 	type headers = []service.MatchingReleaseHeader
+	if p.stats.Combined.Discovery == nil {
+		p.stats.Combined.Discovery = make(map[string]*searchCost)
+	}
 	results, err := policy.ExecuteRecoverySearch(stages, func(stage policy.RecoveryStage) (policy.RecoveryStageResult[headers], error) {
+		cost := p.stats.Combined.Discovery[stage.Kind]
+		if cost == nil {
+			cost = new(searchCost)
+			p.stats.Combined.Discovery[stage.Kind] = cost
+		}
+		defer cost.measure(p, time.Now(), p.requests.Load())
 		var response headers
 		var err error
 		switch stage.Kind {
@@ -169,7 +181,9 @@ func (p *liveProbe) checkShortlist(
 				incomplete = true
 				continue
 			}
+			start, requests := time.Now(), p.requests.Load()
 			snapshot, err = p.recordings.FetchRecoverySnapshot(p.ctx, p.provider, id)
+			stats.Hydration.measure(p, start, requests)
 			if err == nil {
 				stats.Fetched++
 			}

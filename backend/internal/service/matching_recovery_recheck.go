@@ -66,6 +66,26 @@ func (d *recoveryDiscovery) queryKeys() []string {
 	return slices.Compact(keys)
 }
 
+func validateRecoveryTarget(captures []persistence.IncomingGroupingCapture, d *recoveryDiscovery) error {
+	members, err := MatchingLayoutRetrievalMembers(captures)
+	if err != nil {
+		return ErrMatchingLocalRecheckMusicBrainzIncomplete
+	}
+	tags, err := persistence.MatchingCapturedTagSets(members)
+	if err != nil {
+		return ErrMatchingLocalRecheckMusicBrainzIncomplete
+	}
+	query := strings.TrimSpace(policy.PlanArtistQuery(tags))
+	if query == "" || len(d.Receipts) < 2 || d.Receipts[0].Key != "artist-search:0:1:"+query {
+		return ErrMatchingLocalRecheckMusicBrainzIncomplete
+	}
+	stages, err := recoveryStages(captures, tags)
+	if err != nil || !policy.MatchRecoveryReceipts(stages, d.Receipts[1:]) {
+		return ErrMatchingLocalRecheckMusicBrainzIncomplete
+	}
+	return nil
+}
+
 func validateRecoveryContinuation(result MatchingLocalRecheckRetrievalResult) error {
 	d := result.Recovery
 	if d.Version != policy.RecoveryPlanVersion || len(d.Receipts) < 2 || !strings.HasPrefix(d.Receipts[0].Key, "artist-search:0:1:") || len(result.Evidence) != 1 ||

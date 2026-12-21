@@ -167,6 +167,17 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 		ID: source.ID, ProviderID: source.ProviderID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
 	}
 	requestCount = requests.Load()
+	if err := validateRecoveryTarget(captures, restored.Recovery); err != nil {
+		t.Fatal(err)
+	}
+	originalKey := restored.Recovery.Receipts[1].Key
+	restored.Recovery.Receipts[1].Key += " changed"
+	restored.Evidence[0].QueryKeys[1] = restored.Recovery.Receipts[1].Key
+	if !errors.Is(validateRecoveryTarget(captures, restored.Recovery), ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+		t.Fatal("accepted a different album query in both copies of the receipt")
+	}
+	restored.Recovery.Receipts[1].Key = originalKey
+	restored.Evidence[0].QueryKeys[1] = originalKey
 	resumed, err := fetch.ResumeMatchingLocalRecheckMusicBrainz(ctx, providerSource, restored)
 	if err != nil {
 		t.Errorf("resume recovered shortlist: %v (search scores: %+v)", err, restored.SearchScores)
@@ -198,5 +209,21 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	}
 	if recordingSearches.Load() != searchCount {
 		t.Fatal("cached recording ISRC triggered recording search")
+	}
+	if err := validateRecoveryTarget(captures, repeated.Recovery); err != nil {
+		t.Fatal(err)
+	}
+	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"ALBUM":["Album"],"TITLE":["Direct Song"],"ISRC":["USABC1234567","USABC1234568"]}`)
+	mixed, err := fetch.retrieveMatchingLocalRecheckMusicBrainz(ctx, captures, 1, scope)
+	if err != nil || mixed.Recovery == nil || recordingSearches.Load() != searchCount+1 {
+		t.Fatalf("expected one search for the missing code: %v", err)
+	}
+	if err := validateRecoveryTarget(captures, mixed.Recovery); err != nil {
+		t.Fatal(err)
+	}
+	receipts := mixed.Recovery.Receipts
+	mixed.Recovery.Receipts = append(receipts[:2], receipts[3:]...)
+	if !errors.Is(validateRecoveryTarget(captures, mixed.Recovery), ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+		t.Fatal("accepted a missing recording search after a partial local ISRC hit")
 	}
 }

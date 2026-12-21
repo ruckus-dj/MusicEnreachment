@@ -280,6 +280,9 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 	} else {
 		err = validateLocalRecheckContinuationOwner(target, result.Owner)
 	}
+	if err == nil && result.Recovery != nil {
+		err = validateRecoveryTarget(target.Captures, result.Recovery)
+	}
 	if err == nil {
 		retrieval, err = service.retriever.ResumeMatchingLocalRecheckMusicBrainz(ctx, source, result)
 	}

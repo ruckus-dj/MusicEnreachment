@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
@@ -19,12 +20,45 @@ type searchStep struct {
 	ids  []string
 }
 
+// Discovery runs serially. Hydration is shared across the final shortlist,
+// not charged to whichever branch happened to mention an edition first.
+type searchCost struct {
+	Requests  int64 `json:"requests"`
+	ElapsedUS int64 `json:"elapsed_us"`
+}
+
+func (c *searchCost) measure(p *liveProbe, start time.Time, before int64) {
+	c.Requests += p.requests.Load() - before
+	c.ElapsedUS += time.Since(start).Microseconds()
+}
+
 type stepReport struct {
+	delta
+	AfterTieCheck delta `json:"after_tie_check"`
+	Tied          int   `json:"tied_groups"`
+	TiedFiles     int   `json:"tied_files"`
+}
+
+type delta struct {
 	Added      int `json:"added_groups"`
 	AddedFiles int `json:"added_files"`
 	Changed    int `json:"changed_groups"`
 	Lost       int `json:"lost_groups"`
 	Unknown    int `json:"not_comparable"`
+}
+
+func (d *delta) compare(prev, current service.MatchingLayoutSelection) {
+	switch {
+	case prev.Status == service.MatchingLayoutSelectionIndeterminate || current.Status == service.MatchingLayoutSelectionIndeterminate:
+		d.Unknown++
+	case prev.Status == service.MatchingLayoutSelectionNone && current.Status == service.MatchingLayoutSelectionSelected:
+		d.Added++
+		d.AddedFiles += len(current.Choices)
+	case prev.Status == service.MatchingLayoutSelectionSelected && current.Status == service.MatchingLayoutSelectionNone:
+		d.Lost++
+	case current.ReleaseID != prev.ReleaseID || !maps.Equal(current.Choices, prev.Choices):
+		d.Changed++
+	}
 }
 
 // Re-rank each prefix but never hydrate beyond the final group budget. If an
@@ -41,6 +75,7 @@ func (p *liveProbe) compareSteps(input persistence.RecoveryDiagnosticInput, step
 		available[snapshot.Releases[0].ProviderKey] = snapshot
 	}
 	prev := service.MatchingLayoutSelection{Status: service.MatchingLayoutSelectionNone}
+	previousEligible := prev
 	for _, step := range steps {
 		if stats.Steps[step.kind] == nil {
 			stats.Steps[step.kind] = new(stepReport)
@@ -66,17 +101,33 @@ func (p *liveProbe) compareSteps(input persistence.RecoveryDiagnosticInput, step
 				current = stage.Decision
 			}
 		}
-		switch {
-		case prev.Status == service.MatchingLayoutSelectionIndeterminate || current.Status == service.MatchingLayoutSelectionIndeterminate:
-			report.Unknown++
-		case prev.Status == service.MatchingLayoutSelectionNone && current.Status == service.MatchingLayoutSelectionSelected:
-			report.Added++
-			report.AddedFiles += len(current.Choices)
-		case prev.Status == service.MatchingLayoutSelectionSelected && current.Status == service.MatchingLayoutSelectionNone:
-			report.Lost++
-		case current.ReleaseID != prev.ReleaseID || !maps.Equal(current.Choices, prev.Choices):
-			report.Changed++
+		report.compare(prev, current)
+		eligible := current
+		// Match CalculateArtistDeliveryResult: rerun the selector without
+		// the winner, rather than comparing independent per-edition scores.
+		if current.Status == service.MatchingLayoutSelectionSelected && len(step.ids) > 1 {
+			var otherIDs []string
+			var others []persistence.ProviderMatchingSnapshot
+			for _, id := range step.ids {
+				if id != current.ReleaseID {
+					otherIDs = append(otherIDs, id)
+					others = append(others, available[id])
+				}
+			}
+			alt, _, err := service.SelectRecoveryLayout(p.ctx, input, otherIDs, others)
+			if err != nil {
+				return err
+			}
+			if service.RecoveryLayoutsTied(alt.Decision, current) {
+				report.Tied++
+				report.TiedFiles += len(current.Choices)
+				eligible = service.MatchingLayoutSelection{Status: service.MatchingLayoutSelectionNone}
+			} else if alt.Decision.Status == service.MatchingLayoutSelectionIndeterminate {
+				eligible = alt.Decision
+			}
 		}
+		report.AfterTieCheck.compare(previousEligible, eligible)
+		previousEligible = eligible
 		prev = current
 	}
 	return nil

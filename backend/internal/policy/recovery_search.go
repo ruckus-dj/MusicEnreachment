@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
@@ -13,10 +14,11 @@ import (
 
 // RecoveryReceipt identifies an observed page, not a mutable cache entry.
 type RecoveryReceipt struct {
-	Count  int    `json:"count"`
-	Stage  string `json:"stage"`
-	Key    string `json:"key"`
-	Digest string `json:"digest"`
+	MissingISRC []string `json:"missing_isrc,omitempty"`
+	Count       int      `json:"count"`
+	Stage       string   `json:"stage"`
+	Key         string   `json:"key"`
+	Digest      string   `json:"digest"`
 }
 
 func (r RecoveryReceipt) Valid(initial bool) bool {
@@ -50,6 +52,64 @@ func (r RecoveryReceipt) Valid(initial bool) bool {
 	}
 	query, ok := strings.CutPrefix(r.Key, fmt.Sprintf("%s-search:0:%d:", kind, recoverySearchLimit))
 	return ok && strings.TrimSpace(query) != "" && r.Count <= recoverySearchLimit
+}
+
+// MatchRecoveryReceipts checks the exact request sequence after the initial
+// empty page. Never re-run local ISRC discovery against a newer cache.
+func MatchRecoveryReceipts(stages []RecoveryStage, receipts []RecoveryReceipt) bool {
+	for _, stage := range stages {
+		take := func(key string) bool {
+			if len(receipts) == 0 || receipts[0].Stage != stage.Key || receipts[0].Key != key {
+				return false
+			}
+			receipts = receipts[1:]
+			return true
+		}
+		page := func(kind, query string) bool {
+			return query != "" && take(fmt.Sprintf("%s-search:0:%d:%s", kind, stage.Limit, query))
+		}
+		switch stage.Kind {
+		case "isrc":
+			if len(receipts) == 0 {
+				return false
+			}
+			local := receipts[0]
+			if !take("local-isrc:" + stage.Key) {
+				return false
+			}
+			codes := local.MissingISRC
+			if len(codes) > recoveryISRCQueryCodeLimit || local.Count == 0 && len(codes) != min(len(stage.Inputs), recoveryISRCQueryCodeLimit) {
+				return false
+			}
+			for i, code := range codes {
+				if !slices.Contains(stage.Inputs, code) || i > 0 && codes[i-1] >= code {
+					return false
+				}
+			}
+			if len(codes) != 0 && !page("recording", fallbackFieldQuery("isrc", codes)) {
+				return false
+			}
+		case "participants":
+			if !page("artist", RecoveryParticipantQuery(stage.Inputs)) {
+				return false
+			}
+		case "album":
+			query := RecoveryAlbumQuery(stage.Inputs, "")
+			if query == "" {
+				continue
+			}
+			empty := len(receipts) > 0 && receipts[0].Count == 0
+			if !page("release", query) {
+				return false
+			}
+			if retry := RecoveryAlbumQuery(stage.Inputs, RecoveryEmpty); empty && retry != "" && !page("release", retry) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(receipts) == 0
 }
 
 // RecoveryOutcome describes the original artist search, not its transport alone.
