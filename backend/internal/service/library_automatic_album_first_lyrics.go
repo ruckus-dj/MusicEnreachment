@@ -100,6 +100,16 @@ func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx co
 	if !ok || !canPlan || service.river == nil || service.lyrics == nil || service.lyrics.lookup == nil {
 		return errors.New("automatic album first lyrics worker is unavailable")
 	}
+	// Several album deliveries can target the same position. Once its result
+	// exists, release this exact demand without reconstructing the album or
+	// waiting for a source that's already being published by another delivery.
+	current, err := repository.ReadPublicationFirstLyricsResult(ctx, args.PositionID)
+	if err != nil {
+		return err
+	}
+	if current != nil {
+		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
+	}
 	request, err := repository.ReadAutomaticAlbumFirstLyricsRequest(ctx, args.ApplyOperationID)
 	if err != nil || request == nil {
 		return err
@@ -112,14 +122,6 @@ func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx co
 		return err
 	}
 	if lookup == nil || lookup.ExactLookupKey() != args.LookupKey {
-		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
-	}
-	current, err := repository.ReadPublicationFirstLyricsResult(ctx, args.PositionID)
-	if err != nil {
-		return err
-	}
-	if current != nil {
-		// Another demand may already have supplied the position's result.
 		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
 	}
 	remote, err := service.lyrics.lookup.Lookup(ctx, *lookup)

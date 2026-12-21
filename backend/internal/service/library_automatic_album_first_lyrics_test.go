@@ -218,9 +218,11 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || len(fixture.results) != 1 || fixture.wakes != 4 {
 		t.Fatalf("replacement input has no definitive absence: %+v, %v", fixture, err)
 	}
-	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || len(result.metadata) != 1 {
-		t.Fatalf("definitive absence caused another provider call: %+v, %v", result.metadata, err)
+	snapshot.Library.ActiveAttempt = &persistence.LibraryPublicationOperation{ID: owner}
+	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || len(result.metadata) != 1 || fixture.wakes != 5 {
+		t.Fatalf("settled lyrics should release duplicate demand even during publication: %+v, %v", result.metadata, err)
 	}
+	snapshot.Library.ActiveAttempt = nil
 	dispatch()
 	if len(fixture.dispatched) != 1 || fixture.dispatched[0] != position || fixture.admissionWrites != 0 {
 		t.Fatalf("exact absence was not sufficient for position delivery: %+v", fixture)
