@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -132,8 +133,12 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 }
 
 func (repository *SetupManagerRepository) materializeCurrentArtistOperationTx(ctx context.Context, tx bun.Tx, intent currentArtistApplyIntent) (string, error) {
+	rejected := func(cause error) {
+		LogMatchingRejection(ctx, "current_apply", cause, slog.String("operation_id", intent.ApplyOperationID.String()))
+	}
 	header, err := readIncomingMatchEvaluationHeader(ctx, tx, intent.GroupID)
 	if errors.Is(err, sql.ErrNoRows) {
+		rejected(matchConflict("apply_evaluation_missing"))
 		return "review_required", nil
 	}
 	if err != nil {
@@ -141,6 +146,7 @@ func (repository *SetupManagerRepository) materializeCurrentArtistOperationTx(ct
 	}
 	if header.ResultKind != intent.Mode || header.TargetRunID != intent.ParentRunID ||
 		header.EvaluationRevision != intent.EvaluationRevision {
+		rejected(matchConflict("apply_evaluation_replaced"))
 		return "review_required", nil
 	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT current_artist_apply_materialization`); err != nil {
@@ -158,6 +164,7 @@ func (repository *SetupManagerRepository) materializeCurrentArtistOperationTx(ct
 		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT current_artist_apply_materialization`); err != nil {
 			return "", fmt.Errorf("rollback conflicted current artist apply: %w", err)
 		}
+		rejected(err)
 		outcome = "review_required"
 	} else if err != nil {
 		return "", err

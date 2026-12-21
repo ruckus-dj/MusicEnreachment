@@ -58,18 +58,22 @@ type decision struct {
 }
 
 func main() {
+	conflicts := len(os.Args) == 2 && os.Args[1] == "--apply-conflicts"
 	compilations := len(os.Args) == 2 && os.Args[1] == "--compilations"
 	recovery := len(os.Args) == 2 && os.Args[1] == "--recovery"
 	full := len(os.Args) == 2 && os.Args[1] == "--recovery-full"
 	live := full || len(os.Args) == 2 && os.Args[1] == "--recovery-live"
-	if len(os.Args) != 1 && !compilations && !recovery && !live {
-		fmt.Fprintln(os.Stderr, "usage: matching-replay [--compilations | --recovery | --recovery-live | --recovery-full]")
+	if len(os.Args) != 1 && !compilations && !recovery && !live && !conflicts {
+		fmt.Fprintln(os.Stderr, "usage: matching-replay [--apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
 		os.Exit(2)
 	}
 	dsn := os.Getenv("MATCHING_REPLAY_DSN")
 	if dsn == "" {
 		fmt.Fprintln(os.Stderr, "matching-replay: MATCHING_REPLAY_DSN is required")
 		os.Exit(1)
+	}
+	if conflicts {
+		os.Exit(runApplyConflicts(dsn, os.Stdout))
 	}
 	if compilations {
 		os.Exit(runCompilations(dsn, os.Stdout))

@@ -15,38 +15,49 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// Preserve the original cause (including manual protection and SQL state)
+// while identifying which check failed before the savepoint was rolled back.
+func currentApplyCheck(check string, err error) error {
+	var detail *matchingDiagnosticConflict
+	if !errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) ||
+		errors.Is(err, ErrMatchingTargetNeedsRefresh) || errors.As(err, &detail) {
+		return err
+	}
+	return errors.Join(matchConflict(check), err)
+}
+
 // applyArtistCurrentEvaluationTx materializes the decision against the facts
 // at apply time, not the values or provider evidence observed by calculation.
 // The caller holds the output admission and exact source mutation fences.
 func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluationTx(ctx context.Context, tx bun.Tx, observed IncomingMatchEvaluationHeader) error {
 	selected, _, err := currentAutomaticApplyDecision(observed)
 	if err != nil {
-		return err
+		return currentApplyCheck("apply_decision", err)
 	}
 	input, err := readCurrentArtistCalculationInputTx(ctx, tx, observed.GroupID, []string{selected.SelectedRelease.ProviderReleaseKey})
 	switch {
 	case errors.Is(err, ErrMatchingCanonicalGraphUnavailable), errors.Is(err, ErrMatchingRecordingCardsUnavailable),
 		errors.Is(err, ErrMatchingTargetNeedsRefresh), errors.Is(err, ErrIncomingMatchingTargetInactive):
-		return fmt.Errorf("read current artist apply inputs: %w: %w", ErrIncomingMatchConflict, err)
+		return currentApplyCheck("apply_live_inputs", fmt.Errorf("read current artist apply inputs: %w: %w", ErrIncomingMatchConflict, err))
 	case err != nil:
-		return err
+		return currentApplyCheck("apply_live_inputs", err)
 	}
 
 	header, err := lockCurrentArtistEvaluationHeader(ctx, tx, observed.GroupID, observed.EvaluationRevision)
 	if err != nil {
-		return err
+		return currentApplyCheck("apply_locked_evaluation_revision", err)
 	}
 	decision, fullEdition, err := currentAutomaticApplyDecision(header)
 	if err != nil {
-		return err
+		return currentApplyCheck("apply_locked_decision", err)
 	}
 	if header.ResultKind != observed.ResultKind || *decision.SelectedRelease != *selected.SelectedRelease || header.TargetRunID != observed.TargetRunID ||
 		header.ProviderID != input.Projection.Source.ProviderID ||
 		len(input.Projection.Releases) != 1 || len(input.Materializations) != 1 {
-		return ErrIncomingMatchConflict
+		return matchConflict("apply_selected_release")
 	}
 	if header.ResultKind == MatchingFallbackCurrentResultKind && !fallbackDecisionFitsCurrentRelease(decision, fullEdition, input.Projection.Releases[0]) {
-		return ErrIncomingMatchConflict
+		return matchConflict("apply_fallback_tracklist")
 	}
 	var evaluated []uuid.UUID
 	if err := tx.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, header.GroupID).Scan(ctx, &evaluated); err != nil {
@@ -54,20 +65,20 @@ func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluation
 	}
 	plan, err := planCurrentArtistApply(input, evaluated, decision)
 	if err != nil {
-		return err
+		return currentApplyCheck("apply_assignment_plan", err)
 	}
 	bindings := make(matchingBindingChanges)
 	positions, err := materializeCurrentArtistApply(ctx, tx, repository.riverInserter, plan, header.PolicyVersion, input.Witness.EffectiveGraphSHA256, bindings)
 	if err != nil {
-		return err
+		return currentApplyCheck("apply_catalog_materialization", err)
 	}
 	if err := persistMatchingLeftoverGroup(ctx, tx, header.GroupID, header.EvaluationRevision, plan.omitted, plan.leftoverLocations); err != nil {
-		return err
+		return currentApplyCheck("apply_leftover_group", err)
 	}
 	if err := requestMatchingApplyPublicationReconciliation(ctx, tx, header.TargetRunID, positions); err != nil {
-		return err
+		return currentApplyCheck("apply_publication", err)
 	}
-	return bindings.request(ctx, tx, positions)
+	return currentApplyCheck("apply_bindings", bindings.request(ctx, tx, positions))
 }
 
 // Lock order matches the publisher: the live target/authority and provider
@@ -289,10 +300,10 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 			assignment.recordingID, localRelease, track.Medium, track.Position, track.Title, track.RecordingTitle,
 			matchingPositionValues{DisplayedNumber: track.DisplayedNumber, DurationMS: track.TrackLengthMS, MediumTitle: track.MediumTitle, MediumFormat: track.MediumFormat}, authority)
 		if err != nil {
-			return nil, err
+			return nil, currentApplyCheck("apply_track_binding", err)
 		}
 		if mappedRecording != localRecording {
-			return nil, ErrIncomingMatchConflict
+			return nil, matchConflict("apply_track_recording")
 		}
 		if !trackCreated {
 			var placed bool
@@ -301,7 +312,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 				return nil, fmt.Errorf("check retained current artist track position: %w", err)
 			}
 			if !placed {
-				return nil, ErrIncomingMatchConflict
+				return nil, matchConflict("apply_track_position")
 			}
 		}
 		if trackCreated {
@@ -323,7 +334,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 		for _, variant := range variants {
 			resultID := assignment.sources[variant]
 			if err := attachAutomaticTrackSource(ctx, tx, localTrack, variant, policy, &resultID); err != nil {
-				return nil, err
+				return nil, currentApplyCheck("apply_track_source", err)
 			}
 		}
 		trackIDs = append(trackIDs, localTrack)

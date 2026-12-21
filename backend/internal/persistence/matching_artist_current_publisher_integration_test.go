@@ -352,8 +352,29 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	publish(last, lastStart, claim, true, nil)
 	publish(last, lastStart, claim, false, nil)
 	assertCommitted(last, lastStart)
+	// Model an unresolved receipt on the exact current evaluation. Reading
+	// it must not settle the real queued child or materialize its sources.
+	exec(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome)
+		SELECT apply_operation_id,group_id,'review_required' FROM matching_apply_request WHERE parent_run_id=?`, last.runID)
+	checkReview := func(changed bool) {
+		t.Helper()
+		var rows []persistence.MatchingApplyDiagnostic
+		if err := persistence.ReadMatchingApplyDiagnostics(ctx, db, func(row persistence.MatchingApplyDiagnostic) {
+			rows = append(rows, row)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || rows[0].Unavailable != "" || !rows[0].PlanValid || rows[0].PositionOccupied ||
+			rows[0].SourceLinked || rows[0].TargetChanged != changed || rows[0].GraphChanged != changed {
+			t.Fatalf("unexpected review observations after change=%t: %+v", changed, rows)
+		}
+	}
+	checkReview(false)
 	setRecording("D before apply", 7)
 	exec(`UPDATE incoming_group SET revision=revision || '-before-apply' WHERE id=?`, fixture.group.ID)
+	checkReview(true)
+	exec(`DELETE FROM matching_apply_receipt WHERE apply_operation_id IN
+		(SELECT apply_operation_id FROM matching_apply_request WHERE parent_run_id=?)`, last.runID)
 	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_auto_complete_albums','true')
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
 	// The exact request and its current evaluation are committed. Parent
@@ -361,6 +382,14 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	exec(`UPDATE matching_run SET state='waiting_provider' WHERE id=?`, last.runID)
 	exec(`UPDATE operation SET state='running',stage='waiting_provider',finished_at=NULL WHERE id=?`, last.runID)
 	runCurrentArtistApplyJobs(t, db, setup, newest.runID, last.runID)
+	var replaced int
+	if err := persistence.ReadMatchingApplyDiagnostics(ctx, db, func(row persistence.MatchingApplyDiagnostic) {
+		if row.Unavailable == "evaluation_replaced" {
+			replaced++
+		}
+	}); err != nil || replaced != 1 {
+		t.Fatalf("superseded review should not use the latest evaluation: replaced=%d err=%v", replaced, err)
+	}
 	parent, err := setup.GetOperation(ctx, last.runID)
 	if err != nil || parent.State != "running" || parent.Stage != "waiting_provider" {
 		t.Fatalf("applying child changed parent bookkeeping: %+v, %v", parent, err)
