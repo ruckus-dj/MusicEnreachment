@@ -116,6 +116,8 @@ func buildMatchingInputs(
 			return nil, err
 		}
 		fields := matchingSourceFields(tags)
+		trackNumber, trackTotal := matchingPositionAndTotal(fields["track_number"], fields["track_total"])
+		discNumber, discTotal := matchingPositionAndTotal(fields["disc_number"], fields["disc_total"])
 		technical, err := ParseSourceTechnicalAnalysis(capture.ProbeResult)
 		if err != nil && !isEmptyProbe(capture.ProbeResult) {
 			return nil, fmt.Errorf("parse saved source technical analysis: %w", err)
@@ -153,8 +155,8 @@ func buildMatchingInputs(
 					ReleaseArtist:                  MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
 					ReleaseTitle:                   MatchingTextPair{Source: fields["album"], Candidate: []string{release.Name}, Provenance: "saved metadata tags / provider release title"},
 					ReleaseExpectedDurationSeconds: cloneFloat(duration), ReleaseActualDurationSeconds: releaseDuration, ReleaseMusicBrainzScore: releaseScore,
-					TrackNumber: parseMatchingPosition(fields["track_number"]), DiscNumber: parseMatchingPosition(fields["disc_number"]),
-					TrackTotal: parseMatchingPosition(fields["track_total"]), DiscTotal: parseMatchingPosition(fields["disc_total"]),
+					TrackNumber: trackNumber, DiscNumber: discNumber,
+					TrackTotal: trackTotal, DiscTotal: discTotal,
 					CandidateTrack: intPointer(track.Position + 1), CandidateDisc: intPointer(track.Medium + 1),
 					CandidateTrackTotal: matchingCompleteTotal(release.Complete, tracksPerMedium[track.Medium]), CandidateDiscTotal: matchingCompleteTotal(release.Complete, len(mediumCount)),
 					Evidence: MatchingEvidence{ReleaseMBID: releaseMBID},
@@ -201,8 +203,8 @@ func buildMatchingInputs(
 					ReleaseExpectedDurationSeconds: cloneFloat(duration), ReleaseActualDurationSeconds: cloneFloat(releaseDuration), ReleaseMusicBrainzScore: releaseScore,
 					RecordingExpectedDurationSeconds: cloneFloat(duration), RecordingActualDurationSeconds: recordingDuration,
 					RecordingMusicBrainzScore: trackScore, AcoustIDScore: acoustID,
-					TrackNumber: parseMatchingPosition(fields["track_number"]), DiscNumber: parseMatchingPosition(fields["disc_number"]),
-					TrackTotal: parseMatchingPosition(fields["track_total"]), DiscTotal: parseMatchingPosition(fields["disc_total"]),
+					TrackNumber: trackNumber, DiscNumber: discNumber,
+					TrackTotal: trackTotal, DiscTotal: discTotal,
 					CandidateTrack: intPointer(track.Position + 1), CandidateDisc: intPointer(track.Medium + 1),
 					CandidateTrackTotal: matchingCompleteTotal(release.Complete, tracksPerMedium[track.Medium]), CandidateDiscTotal: matchingCompleteTotal(release.Complete, len(mediumCount)),
 					Evidence: MatchingEvidence{ReleaseMBID: releaseMBID, RecordingMBID: recordingMBID, TrackMBID: track.RecordingProviderKey},
@@ -416,10 +418,32 @@ func matchingMBIDDiagnostics(fileID uuid.UUID, fields map[string][]string) []Inc
 
 func intPointer(value int) *int { return &value }
 
+// A dedicated total takes precedence over the optional denominator in N/T.
+// Only use a compound tag when both parts form a valid position.
+func matchingPositionAndTotal(values, totals []string) (*int, *int) {
+	total := parseMatchingPosition(totals)
+	for _, value := range values {
+		head, tail, compound := strings.Cut(value, "/")
+		number, err := strconv.Atoi(strings.TrimSpace(head))
+		if err != nil || number < 1 {
+			continue
+		}
+		if compound {
+			count, err := strconv.Atoi(strings.TrimSpace(tail))
+			if err != nil || count < number {
+				continue
+			}
+			if total == nil {
+				total = &count
+			}
+		}
+		return &number, total
+	}
+	return nil, total
+}
+
 func parseMatchingPosition(values []string) *int {
 	for _, value := range values {
-		// Keep the observed tag atomic. In particular, do not infer a position
-		// from compound text such as "2/12" without an explicit typed mapping.
 		number, err := strconv.Atoi(strings.TrimSpace(value))
 		if err == nil && number > 0 {
 			return &number

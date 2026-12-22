@@ -44,7 +44,7 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(),
 		CaptureAnalysisID: &analysisID, Ready: true, RelativePath: "disc/track.flac",
 		ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0),
-		Tags:        json.RawMessage(`{"ALBUM":["Album","Album"],"ARTIST":["Artist"],"TRACKNUMBER":["2/12"],"DISCNUMBER":["1"],"MUSICBRAINZ_ALBUMID":["bad","also-bad"],"RELEASECOUNTRY":["ZZ"]}`),
+		Tags:        json.RawMessage(`{"ALBUM":["Album","Album"],"ARTIST":["Artist"],"TRACKNUMBER":["2/12"],"DISCNUMBER":["01/02"],"MUSICBRAINZ_ALBUMID":["bad","also-bad"],"RELEASECOUNTRY":["ZZ"]}`),
 		ProbeResult: json.RawMessage(`{"format":{"duration":"12.5"},"streams":[{"codec_type":"audio","duration":"12.5"}]}`),
 	}}
 	snapshot := persistence.ProviderMatchingSnapshot{
@@ -94,8 +94,16 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 	if input.AssignmentInput.Evidence.ReleaseMBID != "" {
 		t.Fatalf("invalid/multiple source MBIDs were selected: %+v", input.AssignmentInput.Evidence)
 	}
-	if input.AssignmentInput.TrackNumber != nil || input.AssignmentInput.CandidateTrack == nil || *input.AssignmentInput.CandidateTrack != 1 {
+	if input.AssignmentInput.TrackNumber == nil || *input.AssignmentInput.TrackNumber != 2 ||
+		input.AssignmentInput.TrackTotal == nil || *input.AssignmentInput.TrackTotal != 12 ||
+		input.AssignmentInput.DiscNumber == nil || *input.AssignmentInput.DiscNumber != 1 ||
+		input.AssignmentInput.DiscTotal == nil || *input.AssignmentInput.DiscTotal != 2 ||
+		input.AssignmentInput.CandidateTrack == nil || *input.AssignmentInput.CandidateTrack != 1 {
 		t.Fatalf("track position projection incorrect: %+v", input.AssignmentInput)
+	}
+	number, total := matchingPositionAndTotal([]string{"4/3", "2/3/4", "01 / 02"}, []string{"3"})
+	if number == nil || *number != 1 || total == nil || *total != 3 {
+		t.Fatal("invalid compound positions must be skipped and explicit totals preserved")
 	}
 	if len(input.Diagnostics) != 1 || input.Diagnostics[0].Code != "invalid_release_mbid" {
 		t.Fatalf("invalid MBIDs should remain diagnostic-only: %#v", input.Diagnostics)
@@ -127,7 +135,7 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 	if acoustIDFactor.State != MatchingFactorMissing {
 		t.Fatal("absent AcoustID evidence should remain missing")
 	}
-	if acoustIDFactor.Weight != 4 || input.AssignmentScore.TotalWeight != 19 {
+	if acoustIDFactor.Weight != 4 || input.AssignmentScore.TotalWeight != 21 {
 		t.Fatalf("missing AcoustID should not enter the score denominator: factor=%+v weight=%d", acoustIDFactor, input.AssignmentScore.TotalWeight)
 	}
 	if input.ReleaseScore.FactorsContainRecordingEvidence() {
