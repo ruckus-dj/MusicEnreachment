@@ -113,12 +113,17 @@ func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx
 	if client == nil {
 		return fmt.Errorf("dispatch matching reconciliations: River client is required")
 	}
-	query := `SELECT e.* FROM incoming_matching_reconcile_event AS e WHERE e.state='pending'`
+	// Keep the aggregate wake pending while grouping is dirty so subsequent
+	// source deliveries have a single durable successor. Do not hold up
+	// source events or exact replacement of previously registered deliveries.
+	const pending = `(e.state='pending' AND (e.reason<>'current' OR NOT (
+		SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true)))`
+	query := `SELECT e.* FROM incoming_matching_reconcile_event AS e WHERE ` + pending
 	var args []any
 	if recoverDeliveries {
 		query = `SELECT e.* FROM incoming_matching_reconcile_event AS e
 			LEFT JOIN river_job AS r ON r.id=e.registered_job_id
-			WHERE (? = 0 AND e.state='pending') OR (e.state='dispatched'
+			WHERE (? = 0 AND ` + pending + `) OR (e.state='dispatched'
 				AND (? = 0 OR e.registered_job_id=?)
 				AND (r.id IS NULL OR r.state IN ('cancelled','discarded','completed')))`
 		args = []any{jobID, jobID, jobID}

@@ -17,6 +17,13 @@ func TestMatchingReconciliationTerminalRecoveryIsExactPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	repository := persistence.NewSourceInventoryRepository(db)
 	client := openScanEnqueueRiver(t, db)
+	if err := persistence.NewIncomingGroupingRepository(db).RefreshIfNeeded(ctx, func(
+		_ []persistence.IncomingGroupingCapture, groups []persistence.IncomingGroupingGroup,
+	) ([]persistence.IncomingGroupingGroup, error) {
+		return groups, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	first, second, pending := uuid.New(), uuid.New(), uuid.New()
 	if _, err := db.NewRaw(`INSERT INTO incoming_matching_reconcile_event (id,reason) VALUES (?,'current')`, first).Exec(ctx); err != nil {
 		t.Fatal(err)

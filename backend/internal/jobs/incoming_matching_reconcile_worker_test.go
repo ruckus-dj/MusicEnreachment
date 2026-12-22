@@ -140,6 +140,7 @@ func TestIncomingMatchingReconcileWorkerChangedInputs(t *testing.T) {
 	}{
 		{name: "grouping conflict", conflict: persistence.ErrIncomingGroupingConflict, released: true},
 		{name: "match conflict", conflict: persistence.ErrIncomingMatchConflict, released: true},
+		{name: "proven grouping invalidation", conflict: persistence.ErrIncomingMatchingGroupingDirty, released: true},
 		{name: "claim lost", conflict: persistence.ErrIncomingGroupingConflict},
 		{name: "release failed", conflict: persistence.ErrIncomingMatchConflict, releaseErr: releaseErr},
 	} {
@@ -172,6 +173,14 @@ func TestIncomingMatchingReconcileWorkerChangedInputs(t *testing.T) {
 			}
 		})
 	}
+	t.Run("coalesced", func(t *testing.T) {
+		repository := &reconcileWorkerRepositoryFake{epoch: epoch, outcome: persistence.IncomingMatchingReconciliationClaimed}
+		consumer := &reconcileWorkerConsumerFake{err: service.ErrIncomingMatchingDeliverySettled}
+		err := NewIncomingMatchingReconcileWorker(repository, consumer).Work(t.Context(), reconcileWorkerTestJob(eventID, jobID, attempt))
+		if err != nil || len(repository.released) != 0 || len(repository.completed) != 0 {
+			t.Fatalf("coalesced delivery should not release or complete again: err=%v released=%v completed=%v", err, repository.released, repository.completed)
+		}
+	})
 }
 
 func equalReconcileWorkerFence(actual, expected []any) bool {

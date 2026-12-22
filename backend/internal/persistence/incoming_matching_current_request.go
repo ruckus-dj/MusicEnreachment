@@ -20,6 +20,70 @@ type IncomingMatchingCurrentRequest struct {
 	ReconciledGeneration int64     `bun:"reconciled_generation"`
 }
 
+type IncomingMatchingGroupingDisposition string
+
+const (
+	IncomingMatchingGroupingReady     IncomingMatchingGroupingDisposition = "ready"
+	IncomingMatchingGroupingRefresh   IncomingMatchingGroupingDisposition = "refresh"
+	IncomingMatchingGroupingCoalesced IncomingMatchingGroupingDisposition = "coalesced"
+	IncomingMatchingGroupingStale     IncomingMatchingGroupingDisposition = "stale"
+)
+
+// ErrIncomingMatchingGroupingDirty identifies the admission's explicit dirty
+// marker check, as distinct from revision, generation and other match fences.
+var ErrIncomingMatchingGroupingDirty = fmt.Errorf("matching grouping is dirty: %w", ErrIncomingMatchConflict)
+
+// PrepareIncomingMatchingGrouping uses the committed dirty marker as proof that
+// a source wake cannot reconcile the current projection yet. The source event
+// carries no obligation apart from waking the generation consumer. Transfer
+// that wake, not any generation, to the pending aggregate event.
+func (repository *SourceInventoryRepository) PrepareIncomingMatchingGrouping(
+	ctx context.Context, eventID uuid.UUID, jobID int64, attempt int, epoch int64,
+) (IncomingMatchingGroupingDisposition, error) {
+	if eventID == uuid.Nil || jobID < 1 || attempt < 1 || epoch < 1 {
+		return "", fmt.Errorf("prepare matching grouping: valid delivery fence is required")
+	}
+	// No grouping lock: if publication or dispatch wins the race, the pending
+	// successor will still be processed after the committed invalidation seen
+	// by this statement. The completion predicate also rechecks the fence on
+	// the updated event row, including against a concurrent takeover.
+	var outcome IncomingMatchingGroupingDisposition
+	var notifications int
+	err := repository.db.NewRaw(`WITH owned AS (
+			SELECT reason FROM incoming_matching_reconcile_event
+			WHERE id=? AND state='dispatched' AND registered_job_id=? AND highest_delivery_attempt=?
+				AND delivery_claimed AND delivery_epoch=?
+		), completed AS (
+			UPDATE incoming_matching_reconcile_event
+			SET state='done',completed_at=now(),delivery_claimed=false
+			WHERE id=? AND state='dispatched' AND registered_job_id=? AND highest_delivery_attempt=?
+				AND delivery_claimed AND delivery_epoch=? AND reason IN ('analysis_success','scan_success')
+				AND (SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true)
+			RETURNING id
+		), successor AS (
+			INSERT INTO incoming_matching_reconcile_event (id,reason)
+			SELECT ?, 'current' FROM completed
+			ON CONFLICT (reason) WHERE reason='current' AND state='pending' DO NOTHING
+			RETURNING id
+		), notified AS MATERIALIZED (
+			SELECT pg_notify(?, '') FROM successor
+		)
+		SELECT CASE
+			WHEN EXISTS (SELECT 1 FROM completed) THEN 'coalesced'
+			WHEN NOT EXISTS (SELECT 1 FROM owned) THEN 'stale'
+			WHEN (SELECT reason FROM owned) NOT IN ('analysis_success','scan_success') THEN 'refresh'
+			WHEN NOT grouping.needs_refresh THEN 'ready'
+			ELSE 'stale'
+		END, (SELECT count(*) FROM notified)
+		FROM incoming_grouping_state grouping WHERE singleton=true`,
+		eventID, jobID, attempt, epoch, eventID, jobID, attempt, epoch, uuid.New(), IncomingMatchingWakeChannel).
+		Scan(ctx, &outcome, &notifications)
+	if err != nil {
+		return "", fmt.Errorf("prepare matching grouping: %w", err)
+	}
+	return outcome, nil
+}
+
 // RequestIncomingMatchingReconciliationWith records current-state obligations
 // and a durable aggregate wake in the caller's transaction.
 func RequestIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB, groupIDs []uuid.UUID) error {

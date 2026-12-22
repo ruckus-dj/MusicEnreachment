@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -60,7 +61,13 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 	if err := worker.consumer.ReconcileCurrent(ctx, delivery); err != nil {
 		var delay time.Duration
 		switch {
+		case errors.Is(err, service.ErrIncomingMatchingDeliverySettled):
+			return nil // Coalescence completed the fence, or a takeover owns it.
+		case errors.Is(err, persistence.ErrIncomingGroupingInvalidated), errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty):
+			slog.DebugContext(ctx, "retry incoming matching reconciliation", "stage", "matching", "reason", "grouping_invalidated")
+			delay = incomingMatchingInputsChangedSnooze
 		case errors.Is(err, persistence.ErrIncomingGroupingConflict), errors.Is(err, persistence.ErrIncomingMatchConflict):
+			slog.DebugContext(ctx, "retry incoming matching reconciliation", "stage", "matching", "reason", "unclassified_conflict")
 			delay = incomingMatchingInputsChangedSnooze
 		case errors.Is(err, service.ErrIncomingMatchingReconciliationDeferred):
 			delay = time.Minute

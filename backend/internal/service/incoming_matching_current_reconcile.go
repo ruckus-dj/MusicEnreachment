@@ -19,6 +19,14 @@ type incomingMatchingCurrentRequestRepository interface {
 	AcknowledgeRemovedActiveCurrentGroup(context.Context, uuid.UUID, int64) (bool, error)
 }
 
+type incomingMatchingGroupingPreparation interface {
+	PrepareIncomingMatchingGrouping(context.Context, uuid.UUID, int64, int, int64) (persistence.IncomingMatchingGroupingDisposition, error)
+}
+
+// ErrIncomingMatchingDeliverySettled means that no worker completion or claim
+// release is required: grouping coalesced the wake, or its delivery fence moved.
+var ErrIncomingMatchingDeliverySettled = errors.New("incoming matching delivery already settled")
+
 type incomingMatchingPipelineObserver interface {
 	ObserveScanPipelineMatchingBlock(context.Context, uuid.UUID, int64) error
 }
@@ -64,6 +72,49 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 		delivery.EventID == uuid.Nil || delivery.RiverJobID < 1 || delivery.RiverAttempt < 1 || delivery.Epoch < 1 {
 		return fmt.Errorf("current incoming matching reconciliation service or delivery is incomplete")
 	}
+	groups, scheduled := service.groups.(*IncomingGroups)
+	preparation, canPrepare := service.currentRequests.(incomingMatchingGroupingPreparation)
+	if !scheduled || groups == nil || groups.store == nil || groups.scheduledRefresh == nil || !canPrepare {
+		return service.reconcileCurrent(ctx, delivery, true)
+	}
+	disposition, err := prepareIncomingMatchingGrouping(ctx, preparation, delivery)
+	if err != nil {
+		return err
+	}
+	// Aggregate deliveries still wait for the scheduled grouping pass. A
+	// source delivery that sees a clean projection can proceed without
+	// requesting a successor pass for every analysis completion.
+	if disposition == persistence.IncomingMatchingGroupingRefresh {
+		return service.reconcileCurrent(ctx, delivery, true)
+	}
+	err = service.reconcileCurrent(ctx, delivery, false)
+	if errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty) {
+		// Invalidation won after the clean preflight. Recheck only this
+		// explicit fence result, never a generic matching conflict.
+		if _, prepareErr := prepareIncomingMatchingGrouping(ctx, preparation, delivery); prepareErr != nil {
+			return prepareErr
+		}
+	}
+	return err
+}
+
+func prepareIncomingMatchingGrouping(ctx context.Context, repository incomingMatchingGroupingPreparation, delivery IncomingMatchingReconcileDelivery) (persistence.IncomingMatchingGroupingDisposition, error) {
+	outcome, err := repository.PrepareIncomingMatchingGrouping(ctx, delivery.EventID, delivery.RiverJobID, delivery.RiverAttempt, delivery.Epoch)
+	if err != nil {
+		return "", err
+	}
+	switch outcome {
+	case persistence.IncomingMatchingGroupingReady, persistence.IncomingMatchingGroupingRefresh:
+		return outcome, nil
+	case persistence.IncomingMatchingGroupingCoalesced, persistence.IncomingMatchingGroupingStale:
+		slog.DebugContext(ctx, "settle incoming matching delivery before refresh", "stage", "matching", "reason", string(outcome))
+		return outcome, ErrIncomingMatchingDeliverySettled
+	default:
+		return "", fmt.Errorf("prepare matching grouping: invalid disposition")
+	}
+}
+
+func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Context, delivery IncomingMatchingReconcileDelivery, refresh bool) error {
 	quiescenceGroups := make(map[uuid.UUID]struct{})
 	defer func() {
 		if len(quiescenceGroups) == 0 {
@@ -78,8 +129,10 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 				"group_count", len(groupIDs), "stage", "matching", "reason", "quiescence_failed")
 		}
 	}()
-	if err := service.groups.RefreshIfNeeded(ctx); err != nil {
-		return fmt.Errorf("refresh persisted incoming grouping: %w", err)
+	if refresh {
+		if err := service.groups.RefreshIfNeeded(ctx); err != nil {
+			return fmt.Errorf("refresh persisted incoming grouping: %w", err)
+		}
 	}
 	requests, err := service.currentRequests.ReadPendingCurrentRequests(ctx)
 	if err != nil {

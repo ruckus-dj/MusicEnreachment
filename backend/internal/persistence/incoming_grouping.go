@@ -16,6 +16,10 @@ import (
 
 var ErrIncomingGroupingConflict = errors.New("incoming grouping changed")
 
+// ErrIncomingGroupingInvalidated is returned by automatic refresh only when
+// committed revisions invalidate its optimistic publication attempts.
+var ErrIncomingGroupingInvalidated = fmt.Errorf("automatic grouping invalidated during refresh: %w", ErrIncomingGroupingConflict)
+
 var errIncomingGroupingSnapshotChanged = errors.New("incoming grouping snapshot changed")
 
 type IncomingGroupingState struct {
@@ -482,6 +486,9 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 	}
 	// Leave the durable dirty revision for the next wake instead of escalating
 	// to an exclusive source gate and computing with all source rows locked.
+	if onlyIfDirty {
+		return ErrIncomingGroupingInvalidated
+	}
 	return ErrIncomingGroupingConflict
 }
 

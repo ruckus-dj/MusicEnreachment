@@ -146,11 +146,15 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			return err
 		}
 		if grouping.NeedsRefresh {
-			return ErrIncomingMatchConflict
+			return ErrIncomingMatchingGroupingDirty
 		}
 		if admission.RequestGeneration > 0 {
 			var requested int64
-			if err := tx.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=? FOR UPDATE`, admission.GroupID).Scan(ctx, &requested); err != nil || requested != admission.RequestGeneration {
+			err := tx.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=? FOR UPDATE`, admission.GroupID).Scan(ctx, &requested)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("automatic artist matching admission: read request generation: %w", err)
+			}
+			if err != nil || requested != admission.RequestGeneration {
 				return ErrIncomingMatchConflict
 			}
 		}
@@ -158,7 +162,10 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			Revision string `bun:"revision"`
 		}
 		if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=?`, admission.GroupID).Scan(ctx, &group); err != nil {
-			return ErrIncomingMatchConflict
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrIncomingMatchConflict
+			}
+			return fmt.Errorf("automatic artist matching admission: read group revision: %w", err)
 		}
 		authorityRevision, err := requireAutomaticMatchingAuthority(ctx, tx, admission.GroupID)
 		if err != nil {

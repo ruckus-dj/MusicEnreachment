@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -292,6 +293,110 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	if got := refreshes.Load(); got != 1 {
 		t.Fatalf("grouping computations before release = %d; want the blocked first pass only", got)
 	}
+
+	// Producers already registered these exact deliveries in their commits.
+	// They must not queue another grouping pass or snooze while the invalidated
+	// pass is blocked. Remove the first wake to also exercise successor repair.
+	if _, err := db.NewRaw(`DELETE FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	generationGroup := uuid.New()
+	if _, err := db.NewRaw(`INSERT INTO incoming_matching_generation
+		(group_id,requested_generation,reconciled_generation) VALUES (?,7,3)`, generationGroup).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var workerRefreshes atomic.Int32
+	groups := service.NewIncomingGroups(grouping).WithScheduledRefresh(func(ctx context.Context) error {
+		workerRefreshes.Add(1)
+		return pool.RefreshIfNeeded(ctx)
+	})
+	consumer := service.NewIncomingMatchingReconciliation(groups, grouping, &service.ProviderFetchService{},
+		persistence.NewSetupManagerRepository(db), inserter, inventory)
+	worker := NewIncomingMatchingReconcileWorker(inventory, consumer)
+	const sourceJobs = 8
+	deliveries := make([]*river.Job[persistence.IncomingMatchingReconcileJobArgs], 0, sourceJobs)
+	for index := range sourceJobs {
+		args := persistence.IncomingMatchingReconcileJobArgs{EventID: uuid.New()}
+		reason := "analysis_success"
+		if index%2 == 0 {
+			reason = "scan_success"
+		}
+		var jobID int64
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			inserted, err := inserter.InsertTx(ctx, tx.Tx, args, nil)
+			if err != nil {
+				return err
+			}
+			jobID = inserted.Job.ID
+			_, err = tx.NewRaw(`INSERT INTO incoming_matching_reconcile_event
+				(id,source_operation_id,source_attempt,reason,state,registered_job_id,dispatched_at)
+				VALUES (?,?,1,?,'dispatched',?,now())`, args.EventID, uuid.New(), reason, jobID).Exec(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		deliveries = append(deliveries, &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
+			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1}, Args: args,
+		})
+	}
+	staleDelivery := deliveries[0]
+	epoch, claimed, err := inventory.ClaimIncomingMatchingReconciliationDelivery(ctx, staleDelivery.Args.EventID, staleDelivery.ID, 1)
+	if err != nil || !claimed {
+		t.Fatalf("claim synthetic source event: claimed=%v, err=%v", claimed, err)
+	}
+	if outcome, err := inventory.PrepareIncomingMatchingGrouping(ctx, staleDelivery.Args.EventID, staleDelivery.ID, 1, epoch+1); err != nil ||
+		outcome != persistence.IncomingMatchingGroupingStale {
+		t.Fatalf("prepare with stale fence: outcome=%q, err=%v", outcome, err)
+	}
+	if released, err := inventory.ReleaseIncomingMatchingReconciliationClaim(ctx, staleDelivery.Args.EventID, staleDelivery.ID, 1, epoch); err != nil || !released {
+		t.Fatalf("release synthetic source event: released=%v, err=%v", released, err)
+	}
+	assertPendingCurrent := func(want int) {
+		t.Helper()
+		var count int
+		if err := db.NewRaw(`SELECT count(*) FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &count); err != nil || count != want {
+			t.Fatalf("pending current successors = %d, err=%v; want %d", count, err, want)
+		}
+	}
+	assertPendingCurrent(0)
+	sourceResults := make(chan error, sourceJobs)
+	for _, delivery := range deliveries {
+		go func() { sourceResults <- worker.Work(ctx, delivery) }()
+	}
+	for range deliveries {
+		select {
+		case err := <-sourceResults:
+			if err != nil {
+				t.Fatalf("source delivery while grouping is blocked: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("source deliveries waited for grouping")
+		}
+	}
+	if got := workerRefreshes.Load(); got != 0 {
+		t.Fatalf("source deliveries scheduled %d grouping refreshes", got)
+	}
+	for _, delivery := range deliveries {
+		event, err := inventory.GetIncomingMatchingReconciliationEvent(ctx, delivery.Args.EventID)
+		if err != nil || event.State != "done" || event.DeliveryClaimed || event.RegisteredJobID == nil || *event.RegisteredJobID != delivery.ID {
+			t.Fatalf("coalesced source delivery did not fence-complete: event=%+v err=%v", event, err)
+		}
+	}
+	requests, err := inventory.ReadPendingCurrentRequests(ctx)
+	if err != nil || len(requests) != 1 || requests[0] != (persistence.IncomingMatchingCurrentRequest{
+		GroupID: generationGroup, RequestedGeneration: 7, ReconciledGeneration: 3,
+	}) {
+		t.Fatalf("coalescence changed current obligations: requests=%+v err=%v", requests, err)
+	}
+	assertPendingCurrent(1)
+	if err := inventory.RecoverMatchingReconciliationBatch(ctx, inserter, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertPendingCurrent(1)
+	if jobs := countMatchingHandoffJobs(t, ctx, db); jobs != sourceJobs {
+		t.Fatalf("River reconciliation deliveries during invalidation = %d; want only %d source jobs", jobs, sourceJobs)
+	}
+
 	close(releaseCompute)
 	waitMatchingHandoff(t, ctx, firstDispatch, "first dispatch after grouping commit")
 	if got := refreshes.Load(); got < 2 {
@@ -323,8 +428,8 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	if groups, err := grouping.List(ctx); err != nil || len(groups) != 0 {
 		t.Fatalf("groups after the fresh recompute = %+v, %v; want the stale result discarded", groups, err)
 	}
-	if jobs := countMatchingHandoffJobs(t, ctx, db); jobs != 1 {
-		t.Fatalf("River reconciliation deliveries = %d; want one for coalesced invalidations", jobs)
+	if jobs := countMatchingHandoffJobs(t, ctx, db); jobs != sourceJobs+1 {
+		t.Fatalf("River reconciliation deliveries = %d; want %d source jobs plus one coalesced successor", jobs, sourceJobs)
 	}
 
 	readCounts := func() (persistence.IncomingGroupingState, int) {
@@ -345,6 +450,20 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	if after, afterJobs := readCounts(); before != after || beforeJobs != afterJobs {
 		t.Fatalf("duplicate signals changed grouping or deliveries: before=(%+v, %d) after=(%+v, %d)",
 			before, beforeJobs, after, afterJobs)
+	}
+
+	var current persistence.IncomingMatchingReconcileEvent
+	if err := db.NewRaw(`SELECT * FROM incoming_matching_reconcile_event WHERE reason='current'`).Scan(ctx, &current); err != nil || current.RegisteredJobID == nil {
+		t.Fatalf("read aggregate successor: event=%+v err=%v", current, err)
+	}
+	if err := worker.Work(ctx, &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
+		JobRow: &rivertype.JobRow{ID: *current.RegisteredJobID, Attempt: 1},
+		Args:   persistence.IncomingMatchingReconcileJobArgs{EventID: current.ID},
+	}); err != nil {
+		t.Fatalf("reconcile aggregate successor after grouping: %v", err)
+	}
+	if requests, err := inventory.ReadPendingCurrentRequests(ctx); err != nil || len(requests) != 0 {
+		t.Fatalf("aggregate successor left pending requests: requests=%+v err=%v", requests, err)
 	}
 }
 
