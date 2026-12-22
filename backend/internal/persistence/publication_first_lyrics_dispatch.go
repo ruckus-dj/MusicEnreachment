@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -38,6 +39,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 	}
 	requested := false
 	settled := false
+	var grant *automaticAlbumPrerequisiteRow
 	var transitions []func(context.Context, bun.Tx) error
 	err := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
 		row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, request.ApplyOperationID, request.Delivery)
@@ -48,11 +50,11 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 			return ErrPublicationAlbumDeliveryStale
 		}
 		if row.OutputEpoch != request.OutputEpoch || row.ReleaseID != request.ReleaseID || len(scope) != len(request.Scope) {
-			return ErrPublicationAdmissionConflict
+			return automaticAlbumDispatchConflict("lyrics_demand_grant_changed", ErrPublicationAdmissionConflict)
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return ErrPublicationAdmissionConflict
+				return automaticAlbumDispatchConflict("lyrics_demand_scope_changed", ErrPublicationAdmissionConflict)
 			}
 		}
 		for _, position := range scope {
@@ -68,11 +70,11 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 		for _, lookup := range lookups {
 			if lookup.ApplyOperationID != request.ApplyOperationID || lookup.Delivery != request.Delivery ||
 				len(request.PositionWorkIDs(lookup.PositionID)) == 0 || !validSHA256(lookup.LookupKey) {
-				return ErrPublicationAdmissionConflict
+				return automaticAlbumDispatchConflict("lyrics_demand_invalid_lookup", ErrPublicationAdmissionConflict)
 			}
 			if key, exists := seen[lookup.PositionID]; exists {
 				if key != lookup.LookupKey {
-					return ErrPublicationAdmissionConflict
+					return automaticAlbumDispatchConflict("lyrics_demand_conflicting_lookup_keys", ErrPublicationAdmissionConflict)
 				}
 				continue
 			}
@@ -86,7 +88,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 			}
 			position := automaticAlbumLyricsDemandAt(scope, lookup.PositionID)
 			if position == nil || position.consumedCurrent() {
-				return ErrPublicationAdmissionConflict
+				return automaticAlbumDispatchConflict("lyrics_demand_position_unavailable", ErrPublicationAdmissionConflict)
 			}
 			if previous := position.FirstLyricsLookup; previous != nil && previous.Key == lookup.LookupKey {
 				reuse := true
@@ -134,6 +136,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 			pending = true
 		}
 		requested = true
+		grant = row
 		switch {
 		case !pending && exhausted:
 			var blocked []uuid.UUID
@@ -188,6 +191,9 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 	})
 	if err == nil && len(transitions) != 0 {
 		err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+			if err := recheckAutomaticAlbumDemandAuthority(ctx, tx, grant, "lyrics_demand_transition_grant_changed"); err != nil {
+				return err
+			}
 			for _, transition := range transitions {
 				if err := transition(ctx, tx); err != nil {
 					return err
@@ -195,11 +201,73 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 			}
 			return nil
 		})
+		if automaticAlbumDemandWriteRace(err) {
+			// All writes in the losing batch have rolled back. Accept only
+			// if every lookup now has an owner or a durable result wake.
+			handled, probeErr := repository.automaticAlbumLyricsDemandOwned(ctx, grant, lookups)
+			if probeErr != nil || handled {
+				return handled, probeErr
+			}
+		}
 	}
 	if err == nil && settled {
 		return true, ErrAutomaticAlbumFirstLyricsUnavailable
 	}
 	return requested, err
+}
+
+func automaticAlbumDemandWriteRace(err error) bool {
+	return errors.Is(err, ErrPublicationAdmissionConflict) || deliverydiagnostic.SQLStateOf(err) == "40001"
+}
+
+func (repository *SetupManagerRepository) automaticAlbumLyricsDemandOwned(ctx context.Context, grant *automaticAlbumPrerequisiteRow, lookups []AutomaticAlbumFirstLyricsArgs) (bool, error) {
+	owned := false
+	err := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		if err := recheckAutomaticAlbumDemandAuthority(ctx, tx, grant, "lyrics_demand_transition_grant_changed"); err != nil {
+			return err
+		}
+		row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, grant.ApplyOperationID, grant.Delivery)
+		if err != nil {
+			return err
+		}
+		for _, lookup := range lookups {
+			position := automaticAlbumLyricsDemandAt(scope, lookup.PositionID)
+			if position == nil {
+				return nil
+			}
+			if position.Prerequisites != nil && position.Prerequisites.CurrentData {
+				continue
+			}
+			if current := position.FirstLyricsLookup; current != nil && current.Key == lookup.LookupKey && !current.Exhausted {
+				active, err := automaticFirstLyricsDeliveryActive(ctx, tx, row.ApplyOperationID, position.PositionID, current)
+				if err != nil {
+					return err
+				}
+				if active {
+					continue
+				}
+			}
+			var woken bool
+			// Only the producer's position-specific wake proves it has read
+			// (or will read) the result. A generic running planner does not.
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM publication_first_lyrics_result result
+				JOIN river_job j ON j.args->>'first_lyrics_position'=result.position_id::text
+				WHERE result.position_id=? AND j.kind=? AND j.queue=?
+					AND j.args->>'apply_operation_id'=? AND j.args->>'delivery'=?
+					AND j.state NOT IN ('cancelled','discarded'))`,
+				position.PositionID, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue,
+				row.ApplyOperationID.String(), row.Delivery.String()).Scan(ctx, &woken); err != nil {
+				return fmt.Errorf("read concurrent automatic album lyrics wake: %w", err)
+			}
+			if !woken {
+				return nil
+			}
+		}
+		owned = true
+		return nil
+	})
+	return owned, err
 }
 
 func automaticAlbumPlanningSnapshotOptions() *sql.TxOptions {
@@ -344,10 +412,10 @@ func changeAutomaticFirstLyricsLookup(ctx context.Context, tx bun.Tx, row *autom
 
 func checkAutomaticAlbumDispatchWrite(result sql.Result, err error, operation string) error {
 	if err != nil {
-		return fmt.Errorf("%s: %w", operation, err)
+		return automaticAlbumDispatchConflict(operation, fmt.Errorf("%s: %w", operation, err))
 	}
 	if err := requireRowsAffected(result, 1, operation); err != nil {
-		return errors.Join(ErrPublicationAdmissionConflict, err)
+		return automaticAlbumDispatchConflict(operation, errors.Join(ErrPublicationAdmissionConflict, err))
 	}
 	return nil
 }

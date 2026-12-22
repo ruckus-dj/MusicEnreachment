@@ -44,6 +44,10 @@ type automaticFirstCoverDemand struct {
 var ErrAutomaticAlbumFirstCoverUnavailable = errors.New("automatic album cover unavailable; review the release cover or retry publication")
 var ErrPublicationAlbumArtworkChanged = errors.New("automatic album artwork changed")
 
+// ErrAutomaticAlbumFirstCoverSatisfied means the exact cover prerequisite is
+// already usable. The planner can continue without another repair or wake.
+var ErrAutomaticAlbumFirstCoverSatisfied = errors.New("automatic album first cover already satisfied")
+
 // EnqueueAutomaticAlbumFirstCover persists demand, not a result or provider
 // owner. A different producer can satisfy it by committing current facts.
 func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx context.Context, request PublicationAutoAlbumRequest, positionID, editionID uuid.UUID, client RiverInserter) (bool, error) {
@@ -51,6 +55,8 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 		return false, errors.New("enqueue automatic first cover: missing position or client")
 	}
 	requested, failed := false, false
+	attemptedWrite := false
+	var grant *automaticAlbumPrerequisiteRow
 	var dispatch func(context.Context, bun.Tx) error
 	err := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
 		row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, request.ApplyOperationID, request.Delivery)
@@ -61,115 +67,44 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 			return ErrPublicationAlbumDeliveryStale
 		}
 		if len(scope) == 0 || len(scope) != len(request.Scope) || row.ReleaseID != request.ReleaseID || row.OutputEpoch != request.OutputEpoch {
-			return ErrPublicationAdmissionConflict
+			return automaticAlbumDispatchConflict("cover_demand_grant_changed", ErrPublicationAdmissionConflict)
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return ErrPublicationAdmissionConflict
-			}
-			if position.Prerequisites != nil && !position.consumedCurrent() {
-				requested = position.Prerequisites.CurrentData
-				return nil
+				return automaticAlbumDispatchConflict("cover_demand_scope_changed", ErrPublicationAdmissionConflict)
 			}
 		}
-		target := automaticAlbumLyricsDemandAt(scope, positionID)
-		if target == nil || target.consumedCurrent() {
-			return ErrPublicationAdmissionConflict
-		}
-		demand := row.FirstCoverDemand
-		fallback, exhausted := false, false
-		if demand != nil && demand.EditionID == editionID {
-			exhausted = demand.Exhausted
-		}
-		if demand != nil && demand.EditionID == editionID && demand.JobID > 0 && !demand.Exhausted {
-			state, err := automaticFirstCoverDeliveryState(ctx, tx, row, demand)
-			if err != nil {
-				return err
-			}
-			if automaticFirstCoverDeliveryActive(state) {
-				requested = true
-				return nil
-			}
-			fallback, exhausted = nextAutomaticFirstCoverDelivery(state, demand)
-		}
-		var current *LibraryFirstPublicationContext
-		if err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, positionID, &current); err != nil {
+		grant = row
+		plan, err := planAutomaticFirstCoverDemand(ctx, tx, row, scope, positionID, editionID)
+		if err != nil || plan.handled {
+			requested = plan.pending
 			return err
-		}
-		if current.Library.ActiveEpoch != row.OutputEpoch {
-			return ErrPublicationAdmissionConflict
-		}
-		if current.ArtworkEditionMBID != editionID {
-			return ErrPublicationAlbumEditionChanged
-		}
-		ready, err := automaticAlbumSnapshotCover(ctx, tx, current)
-		if err != nil {
-			return err
-		}
-		if ready {
-			// A different producer repaired this decision before dispatch or
-			// terminal settlement. The current fact outranks old attempt state.
-			return ErrPublicationAlbumArtworkChanged
 		}
 		dispatch = func(ctx context.Context, tx bun.Tx) error {
+			if err := recheckAutomaticAlbumDemandAuthority(ctx, tx, row, "cover_demand_transition_grant_changed"); err != nil {
+				return err
+			}
 			live, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, row.ApplyOperationID, row.Delivery)
 			if err != nil {
 				return err
 			}
-			if live == nil {
-				return ErrPublicationAlbumDeliveryStale
-			}
-			if !reflect.DeepEqual(live, row) {
-				return ErrPublicationAdmissionConflict
-			}
-			for _, position := range scope {
-				if position.Prerequisites != nil && !position.consumedCurrent() {
-					requested = position.Prerequisites.CurrentData
-					return nil
-				}
-			}
-			if target := automaticAlbumLyricsDemandAt(scope, positionID); target == nil || target.consumedCurrent() {
-				return ErrPublicationAdmissionConflict
-			}
-			if demand != nil && demand.JobID > 0 && !demand.Exhausted && demand.EditionID == editionID {
-				state, err := automaticFirstCoverDeliveryState(ctx, tx, row, demand)
-				if err != nil {
-					return err
-				}
-				if automaticFirstCoverDeliveryActive(state) {
-					requested = true
-					return nil
-				}
-				fallback, exhausted = nextAutomaticFirstCoverDelivery(state, demand)
-			}
-			// A producer may have resolved the prerequisite between planning
-			// and its transition. Check current facts without reserving them.
-			var latest *LibraryFirstPublicationContext
-			if err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, positionID, &latest); err != nil {
+			// The mutable demand is not the grant. A producer may have
+			// finished or another planner may now own the same repair.
+			plan, err := planAutomaticFirstCoverDemand(ctx, tx, live, scope, positionID, editionID)
+			if err != nil || plan.handled {
+				requested = plan.pending
 				return err
 			}
-			if latest.ArtworkEditionMBID != editionID {
-				return ErrPublicationAlbumEditionChanged
-			}
-			if latest.Library.ActiveEpoch != row.OutputEpoch {
-				return ErrPublicationAdmissionConflict
-			}
-			ready, err := automaticAlbumSnapshotCover(ctx, tx, latest)
-			if err != nil {
-				return err
-			}
-			if ready {
-				return ErrPublicationAlbumArtworkChanged
-			}
-			if exhausted {
-				if err := settleCurrentFirstCoverFailure(ctx, tx, row); err != nil {
+			attemptedWrite = true
+			if plan.exhausted {
+				if err := settleCurrentFirstCoverFailure(ctx, tx, live); err != nil {
 					return err
 				}
-				if err := recordUnconsumedAutomaticPositionOutcomes(ctx, tx, row, scope, automaticPositionBlocked, string(ScanPipelineAutomaticAlbumCoverUnavailable)); err != nil {
+				if err := recordUnconsumedAutomaticPositionOutcomes(ctx, tx, live, scope, automaticPositionBlocked, string(ScanPipelineAutomaticAlbumCoverUnavailable)); err != nil {
 					return err
 				}
 				failed = true
-			} else if err := insertAutomaticFirstCoverDelivery(ctx, tx, row, positionID, editionID, fallback, client); err != nil {
+			} else if err := insertAutomaticFirstCoverDelivery(ctx, tx, live, positionID, editionID, plan.fallback, client); err != nil {
 				return err
 			}
 			requested = true
@@ -180,10 +115,79 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 	if err == nil && dispatch != nil {
 		err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, dispatch)
 	}
+	if attemptedWrite && automaticAlbumDemandWriteRace(err) {
+		// In particular, RR may lose to the producer's UPDATE after we
+		// inserted a repair job. RunInTx has rolled back that job.
+		var pending bool
+		probeErr := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+			if err := recheckAutomaticAlbumDemandAuthority(ctx, tx, grant, "cover_demand_transition_grant_changed"); err != nil {
+				return err
+			}
+			row, scope, err := readAutomaticAlbumDispatchSnapshot(ctx, tx, grant.ApplyOperationID, grant.Delivery)
+			if err != nil {
+				return err
+			}
+			plan, err := planAutomaticFirstCoverDemand(ctx, tx, row, scope, positionID, editionID)
+			pending = plan.pending
+			return err
+		})
+		if probeErr != nil || pending {
+			return pending, probeErr
+		}
+	}
 	if err == nil && failed {
 		return true, ErrAutomaticAlbumFirstCoverUnavailable
 	}
 	return requested, err
+}
+
+type automaticFirstCoverDemandPlan struct {
+	handled   bool // an existing handoff owns the next step
+	pending   bool // the existing handoff uses current data
+	fallback  bool
+	exhausted bool
+}
+
+// No writes or provider calls: a satisfied fact outranks retired repair work.
+func planAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition, positionID, editionID uuid.UUID) (automaticFirstCoverDemandPlan, error) {
+	var plan automaticFirstCoverDemandPlan
+	for _, position := range scope {
+		if position.Prerequisites != nil && !position.consumedCurrent() {
+			return automaticFirstCoverDemandPlan{handled: true, pending: position.Prerequisites.CurrentData}, nil
+		}
+	}
+	if target := automaticAlbumLyricsDemandAt(scope, positionID); target == nil || target.consumedCurrent() {
+		return plan, automaticAlbumDispatchConflict("cover_demand_position_unavailable", ErrPublicationAdmissionConflict)
+	}
+	demand := row.FirstCoverDemand
+	if demand != nil && demand.EditionID == editionID {
+		plan.exhausted = demand.Exhausted
+		if demand.JobID > 0 && !plan.exhausted {
+			state, err := automaticFirstCoverDeliveryState(ctx, tx, row, demand)
+			if err != nil {
+				return plan, err
+			}
+			if automaticFirstCoverDeliveryActive(state) {
+				return automaticFirstCoverDemandPlan{handled: true, pending: true}, nil
+			}
+			plan.fallback, plan.exhausted = nextAutomaticFirstCoverDelivery(state, demand)
+		}
+	}
+	var current *LibraryFirstPublicationContext
+	if err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, positionID, &current); err != nil {
+		return plan, err
+	}
+	if current.Library.ActiveEpoch != row.OutputEpoch {
+		return plan, automaticAlbumDispatchConflict("cover_demand_epoch_changed", ErrPublicationAdmissionConflict)
+	}
+	if current.ArtworkEditionMBID != editionID {
+		return plan, automaticAlbumDispatchConflict("cover_demand_edition_changed", ErrPublicationAlbumEditionChanged)
+	}
+	ready, err := automaticAlbumSnapshotCover(ctx, tx, current)
+	if ready && err == nil {
+		err = ErrAutomaticAlbumFirstCoverSatisfied
+	}
+	return plan, err
 }
 
 func insertAutomaticFirstCoverDelivery(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID, editionID uuid.UUID, fallback bool, client RiverInserter) error {
@@ -343,7 +347,7 @@ func settleCurrentFirstCoverFailure(ctx context.Context, tx bun.Tx, row *automat
 		return fmt.Errorf("settle automatic first cover and scan attribution: %w", err)
 	}
 	if !changed {
-		return ErrPublicationAdmissionConflict
+		return automaticAlbumDispatchConflict("cover_demand_terminal_write_lost", ErrPublicationAdmissionConflict)
 	}
 	return nil
 }

@@ -281,6 +281,11 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 				}
 			}
 			readiness(false)
+			if scenario.repair {
+				verifyConcurrentAlbumDemand(t, ctx, client, func(ctx context.Context, inserter persistence.RiverInserter) (bool, error) {
+					return manager.EnqueueAutomaticAlbumFirstCover(ctx, request, positionID, editionID, inserter)
+				})
+			}
 			for range 2 {
 				if ok, err := manager.EnqueueAutomaticAlbumFirstCover(ctx, request, positionID, editionID, client); err != nil || !ok {
 					t.Fatalf("request missing cover: %t, %v", ok, err)
@@ -508,12 +513,47 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 			readiness(false)
 			digest := sha256.Sum256(pngData.Bytes())
 			claimWake()
-			if err := library.SavePublicationCoverDerivativeReady(ctx, digest[:], pngData.Bytes()); err != nil {
+			// A repair planner can still be writing after the earlier
+			// provider delivery has released its demand. Pause it after
+			// its River insert, then commit the final derivative and wake.
+			if _, err := db.ExecContext(ctx, `UPDATE publication_automatic_album_cover_demand
+				SET exhausted=false,job_id=NULL WHERE apply_operation_id=?`, applyID); err != nil {
 				t.Fatal(err)
+			}
+			repairCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			repair := pausedAlbumDemandInserter{RiverInserter: client, entered: make(chan struct{}), resume: make(chan struct{})}
+			repaired := make(chan error, 1)
+			go func() {
+				_, err := manager.EnqueueAutomaticAlbumFirstCover(repairCtx, request, positionID, editionID, repair)
+				repaired <- err
+			}()
+			select {
+			case <-repair.entered:
+			case err := <-repaired:
+				t.Fatalf("repair did not attempt an insert before proof committed: %v", err)
+			case <-repairCtx.Done():
+				t.Fatal(repairCtx.Err())
+			}
+			if err := library.SavePublicationCoverDerivativeReady(repairCtx, digest[:], pngData.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+			close(repair.resume)
+			if err := <-repaired; !errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverSatisfied) {
+				t.Fatalf("lost repair did not recognize the newly satisfied cover: %v", err)
 			}
 			assertWoke()
 			readiness(true)
-			if _, err := manager.EnqueueAutomaticAlbumFirstCover(ctx, request, positionID, editionID, client); !errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) {
+			var clean bool
+			if err := db.NewRaw(`SELECT count(*)=1 FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?`,
+				args.Kind(), applyID.String()).Scan(ctx, &clean); err != nil || !clean {
+				t.Fatalf("losing repair left an orphan job: clean=%t, %v", clean, err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE publication_automatic_album_cover_demand
+				SET exhausted=true,job_id=? WHERE apply_operation_id=?`, execution.ID, applyID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.EnqueueAutomaticAlbumFirstCover(ctx, request, positionID, editionID, client); !errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverSatisfied) {
 				t.Fatalf("terminal delivery overruled repaired current proof: %v", err)
 			}
 			var pending bool

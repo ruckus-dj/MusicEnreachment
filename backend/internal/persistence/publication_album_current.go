@@ -54,11 +54,11 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 		}
 		if row.OutputEpoch != request.OutputEpoch || row.ReleaseID != request.ReleaseID || len(scope) != len(request.Scope) ||
 			!bytes.Equal(row.LocalLayout, request.LocalLayout) {
-			return ErrPublicationAdmissionConflict
+			return automaticAlbumDispatchConflict("position_dispatch_grant_changed", ErrPublicationAdmissionConflict)
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return ErrPublicationAdmissionConflict
+				return automaticAlbumDispatchConflict("position_dispatch_scope_changed", ErrPublicationAdmissionConflict)
 			}
 		}
 		for _, position := range scope {
@@ -79,14 +79,14 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 			delete(selected, position.PositionID)
 			if position.consumedCurrent() {
 				if runnable {
-					return ErrPublicationAdmissionConflict
+					return automaticAlbumDispatchConflict("position_dispatch_selected_consumed", ErrPublicationAdmissionConflict)
 				}
 				continue
 			}
 			plan = append(plan, slot{position.PositionID, runnable})
 		}
 		if len(selected) != 0 {
-			return ErrPublicationAdmissionConflict
+			return automaticAlbumDispatchConflict("position_dispatch_selected_outside_scope", ErrPublicationAdmissionConflict)
 		}
 		grant = row
 		return nil
@@ -125,17 +125,73 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 		// snapshot to reject a grant or planner execution replaced meanwhile.
 		return recheckAutomaticAlbumDispatchAuthority(ctx, tx, grant)
 	})
-	return err == nil, err
+	if !errors.Is(err, errAutomaticAlbumPositionRegistrationLost) {
+		return err == nil, err
+	}
+
+	// ON CONFLICT can see a concurrent insert that our INSERT's snapshot
+	// could not. Only inspect the winner after rolling back all our inserts.
+	var equivalent bool
+	probeErr := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
+		if err := recheckAutomaticAlbumDispatchAuthority(ctx, tx, grant); err != nil {
+			return err
+		}
+		var owned []struct {
+			PositionID uuid.UUID `bun:"position_id"`
+			Runnable   bool      `bun:"runnable"`
+		}
+		if err := tx.NewRaw(`SELECT position_id, position_job_id IS NOT NULL AS runnable
+			FROM publication_automatic_album_position WHERE apply_operation_id=? AND album_delivery=?`,
+			grant.ApplyOperationID, grant.Delivery).Scan(ctx, &owned); err != nil {
+			return fmt.Errorf("read concurrent automatic album position dispatch: %w", err)
+		}
+		byPosition := make(map[uuid.UUID]bool, len(owned))
+		for _, position := range owned {
+			byPosition[position.PositionID] = position.Runnable
+		}
+		for _, slot := range plan {
+			if runnable, ok := byPosition[slot.positionID]; !ok || runnable != slot.runnable {
+				return nil
+			}
+		}
+		equivalent = true
+		return nil
+	})
+	if probeErr != nil {
+		return false, probeErr
+	}
+	if equivalent {
+		return true, nil
+	}
+	return false, err
+}
+
+var errAutomaticAlbumPositionRegistrationLost = fmt.Errorf("automatic album position registration lost: %w", ErrPublicationAdmissionConflict)
+
+type automaticAlbumDispatchConflictError struct {
+	reason string
+	cause  error
+}
+
+func (err automaticAlbumDispatchConflictError) Error() string { return err.cause.Error() }
+func (err automaticAlbumDispatchConflictError) Unwrap() error { return err.cause }
+
+func automaticAlbumDispatchConflict(reason string, cause error) error {
+	return automaticAlbumDispatchConflictError{reason: reason, cause: cause}
+}
+
+// AutomaticAlbumDispatchConflictReason returns only a fixed dispatcher witness
+// code, not database errors or input values.
+func AutomaticAlbumDispatchConflictReason(err error) string {
+	var conflict automaticAlbumDispatchConflictError
+	if errors.As(err, &conflict) {
+		return conflict.reason
+	}
+	return ""
 }
 
 func automaticAlbumDispatchGrantProof(ctx context.Context, row *automaticAlbumPrerequisiteRow) (string, []any) {
-	var layout any
-	if row.LocalLayout != nil {
-		layout = string(row.LocalLayout)
-	}
-	proof := `album.release_id=? AND album.output_epoch=?
-		AND album.scope=?::jsonb AND album.local_layout IS NOT DISTINCT FROM ?::jsonb`
-	args := []any{row.ReleaseID, row.OutputEpoch, string(row.Scope), layout}
+	proof, args := automaticAlbumDispatchGrantWitness(row)
 	// River workers carry an exact execution stamp. Direct repository calls
 	// have no planner execution and are fenced by the grant and child writes.
 	if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
@@ -145,6 +201,16 @@ func automaticAlbumDispatchGrantProof(ctx context.Context, row *automaticAlbumPr
 		args = append(args, stamp.JobID, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue, stamp.Attempt, stamp.AttemptedAt)
 	}
 	return proof, args
+}
+
+func automaticAlbumDispatchGrantWitness(row *automaticAlbumPrerequisiteRow) (string, []any) {
+	var layout any
+	if row.LocalLayout != nil {
+		layout = string(row.LocalLayout)
+	}
+	proof := `album.release_id=? AND album.output_epoch=?
+		AND album.scope=?::jsonb AND album.local_layout IS NOT DISTINCT FROM ?::jsonb`
+	return proof, []any{row.ReleaseID, row.OutputEpoch, string(row.Scope), layout}
 }
 
 func insertCurrentAutomaticAlbumDispatchPosition(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, jobID int64) error {
@@ -168,7 +234,7 @@ func insertCurrentAutomaticAlbumDispatchPosition(ctx context.Context, tx bun.Tx,
 		if err := recheckAutomaticAlbumDispatchAuthority(ctx, tx, row); err != nil {
 			return err
 		}
-		return ErrPublicationAdmissionConflict
+		return automaticAlbumDispatchConflict("position_dispatch_registration_lost", errAutomaticAlbumPositionRegistrationLost)
 	}
 	return nil
 }
@@ -185,6 +251,29 @@ func recheckAutomaticAlbumDispatchAuthority(ctx context.Context, tx bun.Tx, row 
 		return ErrPublicationAlbumDeliveryStale
 	}
 	return nil
+}
+
+// Unlike a rotated delivery, a changed witness on the same delivery is a
+// conflict, not a stale execution that may be completed without retrying.
+func recheckAutomaticAlbumDemandAuthority(ctx context.Context, tx bun.Tx, grant *automaticAlbumPrerequisiteRow, conflictReason string) error {
+	err := recheckAutomaticAlbumDispatchAuthority(ctx, tx, grant)
+	if !errors.Is(err, ErrPublicationAlbumDeliveryStale) {
+		return err
+	}
+	proof, args := automaticAlbumDispatchGrantWitness(grant)
+	args = append(args, grant.ApplyOperationID, grant.Delivery)
+	var sameGrant bool
+	if err := tx.NewRaw(`SELECT `+proof+` FROM publication_automatic_album album WHERE apply_operation_id=? AND album_delivery=?`,
+		args...).Scan(ctx, &sameGrant); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrPublicationAlbumDeliveryStale
+		}
+		return fmt.Errorf("recheck automatic album demand grant: %w", err)
+	}
+	if !sameGrant {
+		return automaticAlbumDispatchConflict(conflictReason, ErrPublicationAdmissionConflict)
+	}
+	return ErrPublicationAlbumDeliveryStale
 }
 
 // RedispatchCurrentAutomaticAlbumPosition returns unresolved demand to the

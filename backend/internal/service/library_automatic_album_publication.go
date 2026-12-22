@@ -27,6 +27,16 @@ type automaticAlbumInputChange struct {
 func (err automaticAlbumInputChange) Error() string { return err.cause.Error() }
 func (err automaticAlbumInputChange) Unwrap() error { return err.cause }
 
+// AutomaticAlbumInputChangeReason returns the fixed code for a service-side
+// input conflict, if it was observed at a known planning step.
+func AutomaticAlbumInputChangeReason(err error) string {
+	var changed automaticAlbumInputChange
+	if errors.As(err, &changed) {
+		return changed.reason
+	}
+	return ""
+}
+
 // ErrAutomaticAlbumPrerequisitesPending means exact child deliveries own the grant.
 var ErrAutomaticAlbumPrerequisitesPending = errors.New("automatic album position prerequisites scheduled")
 
@@ -127,6 +137,9 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 		}
 		choice, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), &request, position.PositionID)
 		if err != nil {
+			if errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+				return automaticAlbumInputChange{cause: err, reason: "position_source_scope_empty"}
+			}
 			return automaticAlbumDecisionAt(request, position.PositionID, err)
 		}
 		source := firstPublicationSourceForChoice(snapshot, choice)
@@ -174,10 +187,14 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 			return errors.New("current automatic album cover dispatcher is unavailable")
 		}
 		requested, err := cover.EnqueueAutomaticAlbumFirstCover(ctx, request, coverContext.Library.PositionID, coverContext.ArtworkEditionMBID, service.river)
-		if err != nil {
+		switch {
+		case errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverSatisfied):
+			// A producer committed the exact prerequisite after our read.
+			// The position worker still re-proves live inputs at admission.
+			coverReady = true
+		case err != nil:
 			return err
-		}
-		if !requested {
+		case !requested:
 			return ErrAutomaticAlbumCurrentSourcePending
 		}
 	}
@@ -252,11 +269,8 @@ func (service *LibraryPublications) AdmitAutomaticAlbumPosition(ctx context.Cont
 }
 
 func logAutomaticAlbumPositionAdmissionConflict(ctx context.Context, args persistence.AutomaticAlbumPositionArgs, execution persistence.AutomaticAlbumJobExecution, err error) {
-	var reason string
-	var changed automaticAlbumInputChange
-	if errors.As(err, &changed) {
-		reason = changed.reason
-	} else {
+	reason := AutomaticAlbumInputChangeReason(err)
+	if reason == "" {
 		reason = persistence.PublicationAdmissionConflictReason(err)
 	}
 	if reason == "" {

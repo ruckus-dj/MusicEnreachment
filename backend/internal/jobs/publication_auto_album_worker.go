@@ -130,6 +130,7 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return ctx.Err()
 	}
+	logAutomaticAlbumDispatcherConflict(ctx, job, err)
 	finalAttempt := job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts
 	if finalAttempt && transientPublicationAutoAlbum(err) {
 		slog.WarnContext(ctx, "automatic album publication deferred for a transient dependency",
@@ -143,6 +144,46 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	// provider errors. This is never converted into a coverless success.
 	facts, _ := safeDeliveryError(ctx, err)
 	return errors.Join(err, worker.settle(ctx, id, job.Args.Delivery, &facts))
+}
+
+func logAutomaticAlbumDispatcherConflict(ctx context.Context, job *river.Job[persistence.PublicationAutoAlbumArgs], err error) {
+	reason := persistence.AutomaticAlbumDispatchConflictReason(err)
+	if reason == "" {
+		reason = service.AutomaticAlbumInputChangeReason(err)
+	}
+	if reason == "" {
+		reason = persistence.PublicationAdmissionConflictReason(err)
+	}
+	if reason == "" {
+		switch {
+		case errors.Is(err, persistence.ErrPublicationAlbumEditionChanged):
+			reason = "artwork_edition_changed"
+		case errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged):
+			reason = "artwork_witness_changed"
+		case errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh):
+			reason = "matching_target_needs_refresh"
+		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
+			reason = "unattributed_admission_conflict"
+		default:
+			return
+		}
+	}
+	attrs := []slog.Attr{
+		slog.String("job_kind", job.Args.Kind()),
+		slog.String("apply_operation_id", job.Args.ApplyOperationID.String()),
+		slog.String("album_delivery", job.Args.Delivery.String()),
+		slog.String("reason", reason),
+	}
+	if job.JobRow != nil {
+		attrs = append(attrs, slog.Int64("river_job_id", job.ID), slog.Int("river_attempt", job.Attempt))
+		if job.AttemptedAt != nil {
+			attrs = append(attrs, slog.Time("attempted_at", *job.AttemptedAt))
+		}
+	}
+	if state := deliverydiagnostic.SQLStateOf(err); state != "" {
+		attrs = append(attrs, slog.String("sqlstate", state))
+	}
+	slog.LogAttrs(ctx, slog.LevelInfo, "automatic album dispatcher conflict", attrs...)
 }
 
 func (worker *PublicationAutoAlbumWorker) deliver(ctx context.Context, id, delivery uuid.UUID) error {

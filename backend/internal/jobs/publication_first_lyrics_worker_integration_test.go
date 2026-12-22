@@ -5,6 +5,8 @@ package jobs
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -50,6 +52,9 @@ func TestFirstLyricsSiblingSettlementsAreIndependentPostgreSQL(t *testing.T) {
 	secondLookup.PositionID = second
 	repo := persistence.NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, db))
 	lookups := []persistence.AutomaticAlbumFirstLyricsArgs{firstLookup, secondLookup}
+	verifyConcurrentAlbumDemand(t, ctx, client, func(ctx context.Context, inserter persistence.RiverInserter) (bool, error) {
+		return repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, inserter)
+	})
 	for range 2 {
 		if enqueued, err := repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, client); err != nil || !enqueued {
 			t.Fatalf("register replay of sibling lookups: %t, %v", enqueued, err)
@@ -93,6 +98,59 @@ func TestFirstLyricsSiblingSettlementsAreIndependentPostgreSQL(t *testing.T) {
 		execution.ID, secondLookup.Kind(), apply.String(), (persistence.PublicationAutoAlbumArgs{}).Kind(), apply.String(), apply).
 		Scan(ctx, &consistent); err != nil || !consistent {
 		t.Fatalf("replayed sibling lookup wrote duplicate jobs or altered unrelated demand: %t, %v", consistent, err)
+	}
+}
+
+type pausedAlbumDemandInserter struct {
+	persistence.RiverInserter
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (inserter pausedAlbumDemandInserter) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	result, err := inserter.RiverInserter.InsertTx(ctx, tx, args, opts)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-inserter.entered:
+	default:
+		close(inserter.entered)
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-inserter.resume:
+		return result, nil
+	}
+}
+
+func verifyConcurrentAlbumDemand(t *testing.T, ctx context.Context, client persistence.RiverInserter, enqueue func(context.Context, persistence.RiverInserter) (bool, error)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	paused := pausedAlbumDemandInserter{RiverInserter: client, entered: make(chan struct{}), resume: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() {
+		owned, err := enqueue(ctx, paused)
+		if !owned && err == nil {
+			err = errors.New("loser did not recognize the winning demand")
+		}
+		result <- err
+	}()
+	select {
+	case <-paused.entered:
+	case err := <-result:
+		t.Fatalf("loser returned before pausing at its insert: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if owned, err := enqueue(ctx, client); err != nil || !owned {
+		t.Fatalf("winning enqueue = %t, %v", owned, err)
+	}
+	close(paused.resume)
+	if err := <-result; err != nil {
+		t.Fatalf("losing enqueue did not accept the committed demand: %v", err)
 	}
 }
 

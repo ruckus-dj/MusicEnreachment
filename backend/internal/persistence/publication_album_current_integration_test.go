@@ -65,6 +65,50 @@ func TestCurrentAutomaticAlbumDispatchRollsBackOnRevokedAuthorityPostgreSQL(t *t
 			}
 		})
 	}
+	for _, equivalent := range []bool{true, false} {
+		name := "equivalent concurrent dispatch"
+		if !equivalent {
+			name = "different concurrent dispatch"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			request := seedCurrentAutomaticAlbumDispatch(t, ctx, db)
+			repo := NewSetupManagerRepository(db)
+			loser := &pausedAutomaticAlbumDispatchInserter{entered: make(chan struct{}), resume: make(chan struct{})}
+			result := make(chan error, 1)
+			go func() {
+				dispatched, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{request.Scope[0].PositionID}, loser)
+				if dispatched != equivalent {
+					err = errors.New("unexpected disposition of a concurrent dispatch")
+				}
+				result <- err
+			}()
+			waitForPausedAutomaticAlbumDispatch(t, ctx, loser, result)
+
+			winner := &pausedAutomaticAlbumDispatchInserter{entered: make(chan struct{}), resume: make(chan struct{})}
+			close(winner.resume)
+			selected := request.Scope[0].PositionID
+			if !equivalent {
+				selected = request.Scope[1].PositionID
+			}
+			if dispatched, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{selected}, winner); err != nil || !dispatched {
+				t.Fatalf("concurrent winner did not dispatch: %t, %v", dispatched, err)
+			}
+			close(loser.resume)
+			err := <-result
+			if equivalent && err != nil || !equivalent && AutomaticAlbumDispatchConflictReason(err) != "position_dispatch_registration_lost" {
+				t.Fatalf("dispatch loser = %v", err)
+			}
+			var clean bool
+			if err := db.NewRaw(`SELECT count(*)=2 AND count(*) FILTER (WHERE position_job_id IS NOT NULL AND position_id=?)=1
+				AND (SELECT count(*) FROM river_job WHERE args->>'apply_operation_id'=?)=1
+				FROM publication_automatic_album_position WHERE apply_operation_id=?`,
+				selected, request.ApplyOperationID.String(), request.ApplyOperationID).Scan(ctx, &clean); err != nil || !clean {
+				t.Fatalf("losing dispatcher committed a job or changed ownership: %t, %v", clean, err)
+			}
+		})
+	}
 }
 
 func TestCurrentAutomaticAlbumRedispatchRollsBackOnReplacedExecutionPostgreSQL(t *testing.T) {

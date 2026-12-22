@@ -13,11 +13,12 @@ import (
 type currentAlbumCoverFixture struct {
 	*currentAlbumFixture
 	coverRequests int
+	coverResult   error
 }
 
 func (r *currentAlbumCoverFixture) EnqueueAutomaticAlbumFirstCover(_ context.Context, _ persistence.PublicationAutoAlbumRequest, _, _ uuid.UUID, _ persistence.RiverInserter) (bool, error) {
 	r.coverRequests++
-	return true, nil
+	return r.coverResult == nil, r.coverResult
 }
 
 type currentAlbumCoverAcquirer struct {
@@ -110,8 +111,12 @@ func testCurrentAutomaticAlbumDispatcherWaitsForCoverProof(t *testing.T, edition
 	if err := publications.PrepareAutomaticAlbumFirstCover(ctx, args); err != nil {
 		t.Fatal(err)
 	}
+	// Deliver an older planner observation while the enqueue-side proof
+	// already sees the repaired cover. Do not retry or wait for another wake.
+	repo.coverReady = false
+	repo.coverResult = persistence.ErrAutomaticAlbumFirstCoverSatisfied
 	dispatch()
-	if acquisitions != 2 || len(repo.dispatched) != 1 || repo.dispatched[0] != position || artwork.calls != 0 {
+	if acquisitions != 2 || repo.coverRequests != 3 || len(repo.dispatched) != 1 || repo.dispatched[0] != position || artwork.calls != 0 {
 		t.Fatalf("current proof did not wake the position: acquisitions=%d positions=%v legacy=%d", acquisitions, repo.dispatched, artwork.calls)
 	}
 }
