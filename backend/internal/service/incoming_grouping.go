@@ -93,19 +93,20 @@ type incomingGroupKey struct {
 	Disc    int               `json:"disc,omitempty"`
 }
 
-// GroupIncomingFiles partitions new files by source root and direct folder,
-// then by captured edition evidence, including strong compilation assessments.
+// GroupIncomingFiles uses a complete track sequence to group a direct
+// folder/disc when its album and release evidence permit it. Other files use
+// ordinary edition keys within their source folder.
 func GroupIncomingFiles(files []IncomingFile) ([]IncomingGroup, error) {
-	return groupIncomingFilesWithCompilations(files, files, nil)
+	return groupIncomingFilesWithAlbumSequences(files, files, nil)
 }
 
-func groupIncomingFilesWithCompilations(
+func groupIncomingFilesWithAlbumSequences(
 	fresh, contextFiles []IncomingFile, linked map[uuid.UUID]bool,
 ) ([]IncomingGroup, error) {
 	if len(fresh) == 0 {
 		return nil, nil
 	}
-	assessments, err := AssessIncomingCompilations(contextFiles)
+	assessments, err := AssessIncomingAlbumSequences(contextFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -114,17 +115,17 @@ func groupIncomingFilesWithCompilations(
 	for _, file := range fresh {
 		eligible[file.VariantID] = !linked[file.VariantID]
 	}
-	compilationKeys := make(map[uuid.UUID]incomingGroupKey)
+	albumSequenceKeys := make(map[uuid.UUID]incomingGroupKey)
 	for _, assessment := range assessments {
-		if assessment.Outcome != IncomingCompilationStrongCandidate {
+		if assessment.Outcome != IncomingAlbumSequenceStrongCandidate {
 			continue
 		}
-		// Never form a partial compilation around retained or linked members.
+		// Assess the whole folder/disc, but only override grouping for a fully fresh, unlinked set.
 		if slices.ContainsFunc(assessment.Members, func(member uuid.UUID) bool { return !eligible[member] }) {
 			continue
 		}
 		key := incomingGroupKey{
-			Kind:   "compilation",
+			Kind:   "album_sequence",
 			Root:   assessment.RootID.String(),
 			Folder: assessment.Folder,
 			Fields: incomingTagFields{Album: []string{assessment.Album}},
@@ -132,15 +133,15 @@ func groupIncomingFilesWithCompilations(
 			Disc:   assessment.Disc,
 		}
 		for _, member := range assessment.Members {
-			compilationKeys[member] = key
+			albumSequenceKeys[member] = key
 		}
 	}
-	return groupIncomingFilesByEdition(fresh, compilationKeys)
+	return groupIncomingFilesByEdition(fresh, albumSequenceKeys)
 }
 
 // groupIncomingFilesByEdition uses ordinary edition keys when no overrides are supplied.
 func groupIncomingFilesByEdition(
-	files []IncomingFile, compilationKeys map[uuid.UUID]incomingGroupKey,
+	files []IncomingFile, albumSequenceKeys map[uuid.UUID]incomingGroupKey,
 ) ([]IncomingGroup, error) {
 	keys := make(map[string][]uuid.UUID)
 	diagnostics := make(map[uuid.UUID][]IncomingGroupingDiagnostic)
@@ -149,7 +150,7 @@ func groupIncomingFilesByEdition(
 		if _, exists := filesByVariant[file.VariantID]; exists {
 			return nil, fmt.Errorf("incoming file variant %s is duplicated", file.VariantID)
 		}
-		folder, err := incomingCompilationFolder(file)
+		folder, err := incomingAlbumSequenceFolder(file)
 		if err != nil {
 			return nil, err
 		}
@@ -162,8 +163,8 @@ func groupIncomingFilesByEdition(
 		file.Locations = locations
 		filesByVariant[file.VariantID] = file
 		key, issues := incomingEditionKey(file, folder)
-		if compilationKey, ok := compilationKeys[file.VariantID]; ok {
-			key = compilationKey
+		if albumSequenceKey, ok := albumSequenceKeys[file.VariantID]; ok {
+			key = albumSequenceKey
 		}
 		diagnostics[file.VariantID] = issues
 		encoded, err := json.Marshal(key)

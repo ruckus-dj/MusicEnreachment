@@ -587,7 +587,7 @@ func normalizedIncomingMtime(value time.Time) string {
 
 func reconcileIncomingGroups(view incomingCaptureView, persisted []persistence.IncomingGroupingGroup) ([]IncomingGroup, error) {
 	return reconcileIncomingGroupsWith(view, persisted, func(fresh []IncomingFile) ([]IncomingGroup, error) {
-		return groupIncomingFilesWithCompilations(fresh, view.Files, view.Dormant)
+		return groupIncomingFilesWithAlbumSequences(fresh, view.Files, view.Dormant)
 	})
 }
 

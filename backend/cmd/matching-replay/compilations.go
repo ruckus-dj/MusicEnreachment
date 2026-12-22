@@ -64,11 +64,11 @@ func readCompilations(dsn string) (report compilationReport) {
 	if err != nil {
 		return compilationReport{DatabaseErrors: 1}
 	}
-	replay, err := service.PrepareIncomingCompilationReplay(partition)
+	replay, err := service.PrepareIncomingAlbumSequenceReplay(partition)
 	if err != nil {
 		return compilationReport{ReplayErrors: 1}
 	}
-	assessments, err := service.AssessIncomingCompilations(replay.Files)
+	assessments, err := service.AssessIncomingAlbumSequences(replay.Files)
 	if err != nil {
 		return compilationReport{ReplayErrors: 1}
 	}
@@ -87,7 +87,7 @@ type compilationOutcomeTotals struct {
 }
 
 func summarizeCompilations(
-	replay service.IncomingCompilationReplay, assessments []service.IncomingCompilationAssessment,
+	replay service.IncomingAlbumSequenceReplay, assessments []service.IncomingAlbumSequenceAssessment,
 ) compilationReport {
 	baselineByMember := make(map[uuid.UUID]int, len(replay.Files))
 	for i, group := range replay.Baseline {
@@ -98,7 +98,7 @@ func summarizeCompilations(
 			baselineByMember[member] = i
 		}
 	}
-	outcomes := make(map[service.IncomingCompilationOutcome]*compilationOutcomeTotals)
+	outcomes := make(map[service.IncomingAlbumSequenceOutcome]*compilationOutcomeTotals)
 	seen := make(map[uuid.UUID]bool, len(replay.Files))
 	for _, assessment := range assessments {
 		if len(assessment.Members) == 0 {
@@ -124,7 +124,7 @@ func summarizeCompilations(
 			}
 		}
 		switch assessment.Outcome {
-		case service.IncomingCompilationStrongCandidate, service.IncomingCompilationReview, service.IncomingCompilationExcluded:
+		case service.IncomingAlbumSequenceStrongCandidate, service.IncomingAlbumSequenceReview, service.IncomingAlbumSequenceExcluded:
 		default:
 			return compilationReport{ReplayErrors: 1}
 		}
@@ -132,7 +132,7 @@ func summarizeCompilations(
 	if len(seen) != len(baselineByMember) || len(seen) != len(replay.Files) {
 		return compilationReport{ReplayErrors: 1}
 	}
-	counts := func(outcome service.IncomingCompilationOutcome) compilationCounts {
+	counts := func(outcome service.IncomingAlbumSequenceOutcome) compilationCounts {
 		if totals := outcomes[outcome]; totals != nil {
 			totals.counts.Folders = len(totals.folders)
 			totals.counts.BaselineGroups = len(totals.groups)
@@ -148,9 +148,9 @@ func summarizeCompilations(
 	}
 	return compilationReport{
 		SkippedFolders: replay.SkippedFolders,
-		Excluded:       counts(service.IncomingCompilationExcluded),
-		Review:         counts(service.IncomingCompilationReview),
-		Strong:         counts(service.IncomingCompilationStrongCandidate),
+		Excluded:       counts(service.IncomingAlbumSequenceExcluded),
+		Review:         counts(service.IncomingAlbumSequenceReview),
+		Strong:         counts(service.IncomingAlbumSequenceStrongCandidate),
 		Partition:      compareCompilationPartitions(replay.FreshBaseline, fresh, replay.Linked),
 		Reconciled:     compareCompilationPartitions(replay.Baseline, replay.Reconciled, replay.Linked),
 	}

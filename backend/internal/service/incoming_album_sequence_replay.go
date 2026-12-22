@@ -5,9 +5,9 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// IncomingCompilationReplay holds detached inputs for a diagnostic comparison.
+// IncomingAlbumSequenceReplay holds detached inputs for a diagnostic comparison.
 // FreshBaseline ignores saved membership; Baseline and Reconciled retain it.
-type IncomingCompilationReplay struct {
+type IncomingAlbumSequenceReplay struct {
 	Files          []IncomingFile
 	Baseline       []IncomingGroup
 	FreshBaseline  []IncomingGroup
@@ -16,9 +16,9 @@ type IncomingCompilationReplay struct {
 	SkippedFolders int
 }
 
-// PrepareIncomingCompilationReplay projects a read-only grouping partition.
+// PrepareIncomingAlbumSequenceReplay projects a read-only grouping partition.
 // A pending capture blocks its whole immediate folder, even if it is linked.
-func PrepareIncomingCompilationReplay(partition persistence.IncomingGroupingPartition) (IncomingCompilationReplay, error) {
+func PrepareIncomingAlbumSequenceReplay(partition persistence.IncomingGroupingPartition) (IncomingAlbumSequenceReplay, error) {
 	pending := pendingIncomingFolders(partition.Captures)
 	captures := make([]persistence.IncomingGroupingCapture, 0, len(partition.Captures))
 	linked := make(map[uuid.UUID]bool)
@@ -36,23 +36,23 @@ func PrepareIncomingCompilationReplay(partition persistence.IncomingGroupingPart
 	}
 	view, err := incomingGroupingCaptureView(captures, partition.Groups)
 	if err != nil {
-		return IncomingCompilationReplay{}, err
+		return IncomingAlbumSequenceReplay{}, err
 	}
 	groups, err := reconcileIncomingGroupsWith(view, partition.Groups, func(fresh []IncomingFile) ([]IncomingGroup, error) {
 		return groupIncomingFilesByEdition(fresh, nil)
 	})
 	if err != nil {
-		return IncomingCompilationReplay{}, err
+		return IncomingAlbumSequenceReplay{}, err
 	}
 	reconciled, err := reconcileIncomingGroups(view, partition.Groups)
 	if err != nil {
-		return IncomingCompilationReplay{}, err
+		return IncomingAlbumSequenceReplay{}, err
 	}
 	freshBaseline, err := groupIncomingFilesByEdition(view.Files, nil)
 	if err != nil {
-		return IncomingCompilationReplay{}, err
+		return IncomingAlbumSequenceReplay{}, err
 	}
-	return IncomingCompilationReplay{
+	return IncomingAlbumSequenceReplay{
 		Files:          view.Files,
 		FreshBaseline:  freshBaseline,
 		Baseline:       visibleIncomingGroups(groups),

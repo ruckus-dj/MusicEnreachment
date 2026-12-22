@@ -98,20 +98,36 @@ func TestGroupIncomingFilesEditionFieldsAndDiscNumber(t *testing.T) {
 		}
 	}
 
-	// A continuous sequence can bridge track artists even when ALBUMARTIST repeats ARTIST.
-	a.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Amber Kite"}, "TRACKNUMBER": {"1"}, "DISC": {"1"}}
-	b.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Blue Lantern"}, "TRACKNUMBER": {"2"}, "DISC": {"1"}}
-	assertCompilation := func(scenario string) {
+	const releaseMBID = "123e4567-e89b-12d3-a456-426614174000"
+	a.Tags = map[string][]string{
+		"ALBUM": {"Sampler"}, "ARTIST": {"Same Artist"}, "ALBUMARTIST": {"First Credit"}, "TRACKNUMBER": {"1"},
+		"DISC": {"1"}, "COMPILATION": {"1"}, "DATE": {"2001"}, "CATALOG": {"first"}, "RELEASECOUNTRY": {"US"},
+	}
+	b.Tags = map[string][]string{
+		"ALBUM": {" sampler "}, "ARTIST": {"Same Artist"}, "ALBUMARTIST": {"Second Credit"}, "TRACKNUMBER": {"2"},
+		"DISC": {"1"}, "TCMP": {"0"}, "DATE": {"2002"}, "CATALOG": {"second"}, "RELEASECOUNTRY": {"GB"},
+	}
+	assertAlbumSequence := func(scenario string) {
 		t.Helper()
 		groups, err := GroupIncomingFiles([]IncomingFile{a, b})
 		if err != nil || len(groups) != 1 || len(groups[0].Members) != 2 {
-			t.Fatalf("%s: split compilation: groups=%v err=%v", scenario, groups, err)
+			t.Fatalf("%s: split album sequence: groups=%v err=%v", scenario, groups, err)
 		}
 	}
-	assertCompilation("absent album artists")
-	a.Tags["ALBUMARTIST"] = []string{" amber kite "}
-	b.Tags["ALBUMARTIST"] = b.Tags["ARTIST"]
-	assertCompilation("repeated album artists")
+	assertAlbumSequence("ignores artists, flags, and other edition fields")
+	delete(b.Tags, "ARTIST")
+	a.Tags["RELEASEMBID"] = []string{releaseMBID}
+	assertAlbumSequence("one known release MBID")
+	b.Tags["RELEASEMBID"] = []string{"not-an-id"}
+	assertAlbumSequence("malformed MBID is only a diagnostic")
+	groups, err = GroupIncomingFiles([]IncomingFile{a, b})
+	wantDiagnostics := []IncomingGroupingDiagnostic{{
+		VariantID: b.VariantID, Code: "invalid_release_mbid", Values: []string{"not-an-id"},
+	}}
+	if err != nil || len(groups) != 1 || !reflect.DeepEqual(groups[0].Diagnostics, wantDiagnostics) {
+		t.Fatalf("grouping override lost MBID diagnostics: groups=%v err=%v", groups, err)
+	}
+	delete(b.Tags, "RELEASEMBID")
 
 	for _, scenario := range []struct {
 		name, field string
@@ -121,17 +137,33 @@ func TestGroupIncomingFilesEditionFieldsAndDiscNumber(t *testing.T) {
 		{"track gap", "TRACKNUMBER", []string{"3"}},
 		{"missing track number", "TRACKNUMBER", nil},
 		{"duplicate track number", "TRACKNUMBER", []string{"1"}},
-		{"mixed album credits", "ALBUMARTIST", []string{"Real credit"}},
-		{"missing album credit on one track", "ALBUMARTIST", nil},
-		{"explicitly not a compilation", "COMPILATION", []string{"0"}},
+		{"missing ALBUM", "ALBUM", nil},
+		{"ambiguous ALBUM", "ALBUM", []string{"Sampler", "Other"}},
+		{"conflicting release MBID", "RELEASEMBID", []string{"123e4567-e89b-12d3-a456-426614174001"}},
 	} {
 		original := b.Tags[scenario.field]
 		b.Tags[scenario.field] = scenario.values
-		groups, err := GroupIncomingFiles([]IncomingFile{a, b})
-		if err != nil || len(groups) != 2 {
-			t.Errorf("%s: expected separate groups, got %v, err=%v", scenario.name, groups, err)
+		files := []IncomingFile{a, b}
+		expected, err := groupIncomingFilesByEdition(files, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		groups, err := GroupIncomingFiles(files)
+		if err != nil || !reflect.DeepEqual(groups, expected) {
+			t.Errorf("%s: groups=%v, want ordinary grouping %v; err=%v", scenario.name, groups, expected, err)
 		}
 		b.Tags[scenario.field] = original
+	}
+	extra := incomingTestFile(
+		"00000000-0000-4000-8000-000000000003",
+		"00000000-0000-4000-8000-000000000013",
+		a.Locations[0].RootID.String(),
+		"extra.flac",
+		map[string][]string{"ALBUM": {"Other"}, "TRACK": {"3"}, "DISC": {"1"}},
+	)
+	groups, err = GroupIncomingFiles([]IncomingFile{a, b, extra})
+	if err != nil || len(groups) != 3 {
+		t.Fatalf("regrouped a subset of a mixed folder/disc: groups=%v err=%v", groups, err)
 	}
 	a.Locations[0].RelativePath = "mix/01 - Wind.flac"
 	b.Locations[0].RelativePath = "mix/02. Moon.flac"
@@ -141,7 +173,19 @@ func TestGroupIncomingFilesEditionFieldsAndDiscNumber(t *testing.T) {
 		t.Fatal("filename filled a gap in partial track tags")
 	}
 	delete(a.Tags, "TRACKNUMBER")
-	assertCompilation("only filename numbers")
+	assertAlbumSequence("only filename numbers")
+	assessments, err := AssessIncomingAlbumSequences([]IncomingFile{b, a})
+	if err != nil || len(assessments) != 1 {
+		t.Fatalf("assessments=%v err=%v", assessments, err)
+	}
+	wantAssessment := IncomingAlbumSequenceAssessment{
+		RootID: a.Locations[0].RootID, Folder: "mix", Disc: 1, Album: "sampler", ReleaseMBID: releaseMBID,
+		Members: []uuid.UUID{a.VariantID, b.VariantID}, Outcome: IncomingAlbumSequenceStrongCandidate,
+		Reason: "continuous_track_sequence",
+	}
+	if !reflect.DeepEqual(assessments[0], wantAssessment) {
+		t.Fatalf("assessment=%+v, want %+v", assessments[0], wantAssessment)
+	}
 	for _, name := range []string{"01. Moon.flac", "03. Moon.flac", "02Moon.flac", "Moon 02.flac"} {
 		b.Locations[0].RelativePath = "mix/" + name
 		groups, err = GroupIncomingFiles([]IncomingFile{a, b})
