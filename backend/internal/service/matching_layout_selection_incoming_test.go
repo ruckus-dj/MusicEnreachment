@@ -211,6 +211,138 @@ func TestSelectIncomingMatchingLayoutFullEdition(t *testing.T) {
 			t.Fatalf("provider Single must not leave a file: %#v", got)
 		}
 	})
+
+	t.Run("global all-files layout outranks an eligible split beyond the shortlist limit", func(t *testing.T) {
+		files := incomingLayoutFiles(3, true)
+		input := incomingLayoutInput(files, incomingLayoutRelease("split", 2))
+		input.ReleaseLayouts[0].Fields = json.RawMessage(`{"release-group":{"primary-type":"Album"}}`)
+		for i := range MatchingReleaseShortlistLimit {
+			input.ReleaseLayouts = append(input.ReleaseLayouts, incomingLayoutRelease(fmt.Sprintf("other-%02d", i), 4))
+		}
+		input.ReleaseLayouts = append(input.ReleaseLayouts, incomingLayoutRelease("winner", 4))
+		for i, file := range files {
+			input.Inputs = append(input.Inputs, incomingLayoutEdge(file.VariantID, "winner", i, 0.60))
+			if i < 2 {
+				edge := incomingLayoutEdge(file.VariantID, "split", i, 1)
+				edge.ReleaseScore.Factors = exactGlobalSplitFactors()
+				input.Inputs = append(input.Inputs, edge)
+			}
+		}
+		got, err := SelectGlobalMatchingLayout(t.Context(), input, 0.50)
+		if err != nil || got.ReleaseID != "winner" || got.FullEdition || len(got.Choices) != 3 {
+			t.Fatalf("all members must outrank a higher-scoring split: %#v, %v", got, err)
+		}
+	})
+
+	t.Run("global coverage counts distinct positions across discs", func(t *testing.T) {
+		files := incomingLayoutFiles(3, false)
+		reuse := incomingLayoutRelease("reuse", 2)
+		discs := incomingLayoutRelease("discs", 3)
+		discs.Tracks[2].Medium, discs.Tracks[2].Position = 1, 0
+		input := incomingLayoutInput(files, reuse, discs)
+		for i, file := range files {
+			distinct := incomingLayoutEdge(file.VariantID, "discs", discs.Tracks[i].Position, 0.8125)
+			distinct.Medium = discs.Tracks[i].Medium
+			input.Inputs = append(input.Inputs, distinct, incomingLayoutEdge(file.VariantID, "reuse", 0, 0.875))
+		}
+		got, err := SelectGlobalMatchingLayout(t.Context(), input, 0.50)
+		if err != nil || got.ReleaseID != "discs" || !got.FullEdition || got.Score != 0.85 ||
+			got.exactScore == nil || got.exactScore.RatString() != "39/16" {
+			t.Fatalf("pair sum stays separate from the distinct position ranking: %#v, %v", got, err)
+		}
+
+		folderFiles := incomingLayoutFiles(2, false)
+		folderInput := incomingLayoutInput(folderFiles, incomingLayoutRelease("folders", 2))
+		for i, file := range folderFiles {
+			folderInput.Inputs = append(folderInput.Inputs,
+				incomingLayoutEdge(file.VariantID, "folders", 0, 0.875),
+			)
+			if i == 0 {
+				folderInput.Inputs = append(folderInput.Inputs,
+					incomingLayoutEdge(file.VariantID, "folders", 1, 0.625),
+				)
+			}
+		}
+		got, err = SelectGlobalMatchingLayout(t.Context(), folderInput, 0.50)
+		if err != nil || got.ReleaseID != "folders" || got.FullEdition || got.Score != 0.80 ||
+			got.exactScore == nil || got.exactScore.RatString() != "7/4" ||
+			len(got.Choices) != 2 ||
+			got.Choices[folderFiles[0].VariantID.String()] != "folders/0/0" ||
+			got.Choices[folderFiles[1].VariantID.String()] != "folders/0/0" {
+			t.Fatalf("both files must prefer position 1 with 1/2 distinct position coverage: %#v, %v", got, err)
+		}
+		copies := incomingLayoutInput(folderFiles, incomingLayoutRelease("copies", 1))
+		for _, file := range folderFiles {
+			copies.Inputs = append(copies.Inputs, incomingLayoutEdge(file.VariantID, "copies", 0, 0.875))
+		}
+		got, err = SelectGlobalMatchingLayout(t.Context(), copies, 0.50)
+		if err != nil || got.FullEdition || got.Score != 0.90 || len(got.Choices) != 2 {
+			t.Fatalf("copies cover 1/1 but cannot certify one file per position: %#v, %v", got, err)
+		}
+	})
+
+	t.Run("global exact ranking detects ties regardless of edition coverage", func(t *testing.T) {
+		files := incomingLayoutFiles(2, true)
+		input := incomingLayoutInput(files, incomingLayoutRelease("b", 2), incomingLayoutRelease("a", 4))
+		for i, file := range files {
+			input.Inputs = append(input.Inputs,
+				incomingLayoutEdge(file.VariantID, "a", i, 0.875),
+				incomingLayoutEdge(file.VariantID, "b", i, 0.75),
+			)
+		}
+		got, tied, err := SelectGlobalMatchingLayoutWithTie(t.Context(), input, 0.50)
+		if err != nil || got.ReleaseID != "a" || !tied {
+			t.Fatalf("an exact ranking tie should be flagged, with stable winner: %#v, %v, %v", got, tied, err)
+		}
+		input.Inputs[1].AssignmentScore.Confidence = math.Nextafter(0.75, 1)
+		got, tied, err = SelectGlobalMatchingLayoutWithTie(t.Context(), input, 0.50)
+		if err != nil || got.ReleaseID != "b" || tied || got.Score != 0.80 {
+			t.Fatalf("sub-float-sum ranking differences must not tie: %#v, %v, %v", got, tied, err)
+		}
+	})
+
+	t.Run("global split maximizes files and still requires exact album identity", func(t *testing.T) {
+		files := incomingLayoutFiles(5, true)
+		input := incomingLayoutInput(files,
+			incomingLayoutRelease("two", 2),
+			incomingLayoutRelease("three", 3),
+			incomingLayoutRelease("inexact", 4),
+			incomingLayoutSingleRelease("single", 4),
+		)
+		for i, release := range input.ReleaseLayouts {
+			if i != 3 {
+				input.ReleaseLayouts[i].Fields = json.RawMessage(`{"release-group":{"primary-type":"Album"}}`)
+			}
+			for j := range release.Tracks {
+				confidence := 1.0
+				if release.ProviderKey == "three" {
+					confidence = 0.625
+				}
+				edge := incomingLayoutEdge(files[j].VariantID, release.ProviderKey, j, confidence)
+				if release.ProviderKey != "inexact" {
+					edge.ReleaseScore.Factors = exactGlobalSplitFactors()
+				}
+				input.Inputs = append(input.Inputs, edge)
+			}
+		}
+		got, err := SelectGlobalMatchingLayout(t.Context(), input, 0.50)
+		if err != nil || got.ReleaseID != "three" || !got.FullEdition || len(got.Choices) != 3 {
+			t.Fatalf("the largest eligible split must win: %#v, %v", got, err)
+		}
+	})
+}
+
+func exactGlobalSplitFactors() []MatchingFactor {
+	return []MatchingFactor{
+		{
+			Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1,
+			SourceNormalized: "album", CandidateNormalized: "album",
+		},
+		{
+			Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 1,
+			SourceNormalized: "artist", CandidateNormalized: "artist",
+		},
+	}
 }
 
 func TestSelectIncomingMatchingLayoutFallback(t *testing.T) {

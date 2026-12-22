@@ -3,7 +3,6 @@ package persistence
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -86,9 +85,6 @@ func matchingFallbackUniverseFromPayload(kind string, payload json.RawMessage) (
 		id, err := uuid.Parse(rawID)
 		if err != nil || id == uuid.Nil {
 			return fmt.Errorf("fallback universe: invalid hit identity")
-		}
-		if score != nil && (math.IsNaN(*score) || math.IsInf(*score, 0) || *score < 0 || *score > 100) {
-			return fmt.Errorf("fallback universe: invalid hit score")
 		}
 		result.Hits = append(result.Hits, MatchingFallbackUniverseHit{ID: id.String(), Score: score, ReleaseIDs: releases})
 		return nil

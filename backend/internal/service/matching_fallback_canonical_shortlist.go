@@ -70,3 +70,11 @@ func rankMatchingFallbackCanonicalShortlist(
 		ReleaseIDs: ids, RankedReleaseIDs: ranked, SearchReceiptDigest: hex.EncodeToString(digest[:]),
 	}, nil
 }
+
+func betterFallbackPartial(a, b MatchingLayoutSelection) bool {
+	if b.Status != MatchingLayoutSelectionSelected {
+		return true
+	}
+	order := a.exactScore.Cmp(b.exactScore) // Every partial covers the same current source members.
+	return order > 0 || order == 0 && a.ReleaseID < b.ReleaseID
+}

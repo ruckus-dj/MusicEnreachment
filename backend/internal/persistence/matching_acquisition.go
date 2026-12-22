@@ -1416,35 +1416,37 @@ func validateCanonicalArtistLookupChild(children []MatchingProviderRequest, sour
 
 var ErrRecordingReleaseListMissing = errors.New("recording releases are missing")
 
-// FallbackSearchReleaseIDs validates the entire page before selecting a
-// bounded set of cards to hydrate. A recording can name hundreds of releases.
+// FallbackSearchReleaseIDs validates the first search page and returns every
+// distinct edition it names. The ten-hit limit does not bound nested editions.
 func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, error) {
 	var envelope struct {
 		Count      *int `json:"count"`
 		Offset     *int `json:"offset"`
 		Recordings *[]struct {
-			ID       string `json:"id"`
+			ID       string   `json:"id"`
+			Score    *float64 `json:"score"`
 			Releases *[]struct {
 				ID string `json:"id"`
 			} `json:"releases"`
 		} `json:"recordings"`
 		Releases *[]struct {
-			ID string `json:"id"`
+			ID    string   `json:"id"`
+			Score *float64 `json:"score"`
 		} `json:"releases"`
 	}
 	if json.Unmarshal(payload, &envelope) != nil || envelope.Count == nil || envelope.Offset == nil || *envelope.Count < 0 || *envelope.Offset != 0 {
 		return nil, fmt.Errorf("search response envelope is invalid")
 	}
 	set := make(map[string]struct{})
+	validScore := func(score *float64) bool {
+		return score == nil || *score >= 0 && *score <= 100
+	}
 	add := func(value string) error {
 		id, err := uuid.Parse(value)
 		if err != nil || id == uuid.Nil {
 			return fmt.Errorf("search response MBID is invalid")
 		}
-		const pageBudget = MatchingReleaseShortlistLimit * MatchingReleaseShortlistLimit
-		if len(set) < pageBudget {
-			set[id.String()] = struct{}{}
-		}
+		set[id.String()] = struct{}{}
 		return nil
 	}
 	switch kind {
@@ -1453,6 +1455,9 @@ func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, e
 			return nil, fmt.Errorf("release result list is invalid")
 		}
 		for _, hit := range *envelope.Releases {
+			if !validScore(hit.Score) {
+				return nil, errors.New("release result score is invalid")
+			}
 			if err := add(hit.ID); err != nil {
 				return nil, err
 			}
@@ -1461,24 +1466,18 @@ func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, e
 		if envelope.Recordings == nil || len(*envelope.Recordings) > 10 || *envelope.Count < len(*envelope.Recordings) {
 			return nil, fmt.Errorf("recording result list is invalid")
 		}
-		longest := 0
 		for _, hit := range *envelope.Recordings {
+			if !validScore(hit.Score) {
+				return nil, errors.New("recording result score is invalid")
+			}
 			if id, err := uuid.Parse(hit.ID); err != nil || id == uuid.Nil {
 				return nil, fmt.Errorf("recording identity is invalid")
 			}
 			if hit.Releases == nil {
 				return nil, ErrRecordingReleaseListMissing
 			}
-			longest = max(longest, len(*hit.Releases))
-		}
-		// Interleave nested lists in provider order so a popular first
-		// recording cannot consume the whole page's lookup budget.
-		for i := 0; i < longest; i++ {
-			for _, hit := range *envelope.Recordings {
-				if len(*hit.Releases) <= i {
-					continue
-				}
-				if err := add((*hit.Releases)[i].ID); err != nil {
+			for _, release := range *hit.Releases {
+				if err := add(release.ID); err != nil {
 					return nil, err
 				}
 			}

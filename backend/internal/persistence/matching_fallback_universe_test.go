@@ -69,6 +69,10 @@ func TestMatchingFallbackUniverseProjectsSearchHits(t *testing.T) {
 	if manifest.Hits[0].ID != "00000000-0000-4000-8000-0000000000aa" {
 		t.Fatalf("hit ID was not canonicalized: %s", manifest.Hits[0].ID)
 	}
+	broken := json.RawMessage(strings.Replace(string(payload), `"score":93`, `"score":101`, 1))
+	if _, err := FallbackSearchReleaseIDs("provider_recording_search", broken); err == nil {
+		t.Fatal("invalid fallback search score escaped page validation")
+	}
 }
 
 func TestMatchingFallbackUniverseRecordingHitCanExpandPastTen(t *testing.T) {
@@ -92,11 +96,15 @@ func TestMatchingFallbackUniverseRecordingHitCanExpandPastTen(t *testing.T) {
 		{"id":"00000000-0000-4000-8000-000000000201","releases":[%s]},
 		{"id":"00000000-0000-4000-8000-000000000202","releases":[{"id":"%s"}]}]}`, strings.Join(releases, ","), last))
 	ids, err := FallbackSearchReleaseIDs("provider_recording_search", payload)
-	if err != nil || len(ids) != 100 || ids[len(ids)-1] != last {
-		t.Fatalf("nested release budget starved a later recording: %d IDs, %v", len(ids), err)
+	if err != nil || len(ids) != 106 || ids[len(ids)-2] != "00000000-0000-4000-8000-000000000105" || ids[len(ids)-1] != last {
+		t.Fatalf("search did not include every nested release: %d IDs, %v", len(ids), err)
 	}
 	broken := strings.Replace(string(payload), "000000000105", "bad", 1)
 	if _, err := FallbackSearchReleaseIDs("provider_recording_search", []byte(broken)); err == nil {
-		t.Fatal("invalid nested release escaped validation after budget")
+		t.Fatal("invalid nested release escaped validation")
+	}
+	tooManyHits := strings.Repeat(`{"id":"`+last+`","releases":[]},`, 10) + `{"id":"` + last + `","releases":[]}`
+	if _, err := FallbackSearchReleaseIDs("provider_recording_search", json.RawMessage(`{"count":11,"offset":0,"recordings":[`+tooManyHits+`]}`)); err == nil {
+		t.Fatal("removing the nested release cap also removed the top-level hit limit")
 	}
 }

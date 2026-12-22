@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,11 +31,22 @@ func TestFallbackAcceptedReceiptIsStableAcrossDiscoverySQLPostgreSQL(t *testing.
 			{"id":"00000000-0000-4000-8000-000000000001","title":"Fallback Track","score":0,"releases":[
 				{"id":"00000000-0000-4000-8000-000000000004"},{"id":"00000000-0000-4000-8000-000000000003"},
 				{"id":"00000000-0000-4000-8000-000000000004"}]},
-			{"id":"00000000-0000-4000-8000-000000000002","releases":[]}]}`), 2)
+			{"id":"00000000-0000-4000-8000-000000000002","releases":[]}]}`), 2, 2)
 	})
 	t.Run("explicit empty", func(t *testing.T) {
 		t.Parallel()
-		testFallbackStageFactAcceptance(t, json.RawMessage(`{"count":0,"offset":0,"recordings":[]}`), 0)
+		testFallbackStageFactAcceptance(t, json.RawMessage(`{"count":0,"offset":0,"recordings":[]}`), 0, 0)
+	})
+	t.Run("more than one hundred nested editions", func(t *testing.T) {
+		t.Parallel()
+		releases := make([]string, 105)
+		for i := range releases {
+			releases[i] = fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d"}`, i+1)
+		}
+		payload := fmt.Sprintf(`{"count":2,"offset":0,"recordings":[
+			{"id":"10000000-0000-4000-8000-000000000001","score":0,"releases":[%s]},
+			{"id":"10000000-0000-4000-8000-000000000002","releases":[]}]}`, strings.Join(releases, ","))
+		testFallbackStageFactAcceptance(t, json.RawMessage(payload), 2, len(releases))
 	})
 	t.Run("direct lookup", testFallbackDirectReleaseReceipt)
 }
@@ -120,7 +132,7 @@ func testFallbackDirectReleaseReceipt(t *testing.T) {
 	}
 }
 
-func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hitCount int) {
+func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hitCount, releaseCount int) {
 	t.Helper()
 	f := seedFallbackSQLRun(t, true)
 	ctx := f.ctx
@@ -197,12 +209,12 @@ func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hit
 	}
 	fact, err = cache.GetMatchingFallbackStageFact(ctx, f.runID, 0)
 	if err != nil || fact == nil || fact.Stage != plan.Stages[0] || len(fact.Result.Hits) != hitCount ||
-		fact.Result.Hits == nil || fact.Result.ReleaseIDs == nil || len(fact.Result.ReleaseIDs) != hitCount {
+		fact.Result.Hits == nil || fact.Result.ReleaseIDs == nil || len(fact.Result.ReleaseIDs) != releaseCount {
 		t.Fatalf("accepted logical search fact: %+v, %v", fact, err)
 	}
 	if hitCount > 0 {
 		hit, withoutScore := fact.Result.Hits[0], fact.Result.Hits[1]
-		if hit.Score == nil || *hit.Score != 0 || withoutScore.Score != nil || len(hit.ReleaseIDs) != 2 ||
+		if hit.Score == nil || *hit.Score != 0 || withoutScore.Score != nil || len(hit.ReleaseIDs) != releaseCount ||
 			hit.ReleaseIDs[0] >= hit.ReleaseIDs[1] {
 			t.Fatalf("search hit scores and associations were not normalized: %+v", fact)
 		}

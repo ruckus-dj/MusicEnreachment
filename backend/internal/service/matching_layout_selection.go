@@ -35,11 +35,15 @@ type MatchingLayoutSelection struct {
 	Status    MatchingLayoutSelectionStatus `json:"status"`
 	ReleaseID string                        `json:"release_id,omitempty"`
 	Choices   map[string]string             `json:"choices,omitempty"`
-	Score     float64                       `json:"score"`
-	Reason    string                        `json:"reason,omitempty"`
+
+	// Score is the weighted rank for global selection and the pair sum for
+	// legacy selection.
+	Score  float64 `json:"score"`
+	Reason string  `json:"reason,omitempty"`
+
 	// FullEdition reports that every known position of the selected edition was
 	// covered. Choices may then omit source files, which the caller may split
-	// into a separate incoming group. It is false for the all-members fallback.
+	// into a separate incoming group. The legacy Local selector does not set it.
 	FullEdition bool `json:"full_edition,omitempty"`
 
 	// exactScore is the unrounded pair sum already proved by the solver. It is
@@ -52,6 +56,13 @@ type matchingLayoutSelectionScale struct {
 	shift    int
 	maxScore uint64
 	overflow bool
+}
+
+func (scale matchingLayoutSelectionScale) exactSum(score uint64) *big.Rat {
+	return new(big.Rat).SetFrac(
+		new(big.Int).SetUint64(score),
+		new(big.Int).Lsh(big.NewInt(1), uint(scale.shift)),
+	)
 }
 
 type matchingLayoutSelectionCandidate struct {
@@ -159,11 +170,7 @@ func SelectMatchingLayout(
 		if !outcome.usable {
 			continue
 		}
-		scale := scales[layout.releaseID]
-		score := new(big.Rat).SetFrac(
-			new(big.Int).SetUint64(outcome.score),
-			new(big.Int).Lsh(big.NewInt(1), uint(scale.shift)),
-		)
+		score := scales[layout.releaseID].exactSum(outcome.score)
 		if best == nil || score.Cmp(best.score) > 0 ||
 			(score.Cmp(best.score) == 0 && layout.releaseID < best.releaseID) {
 			best = &matchingLayoutSelectionCandidate{
@@ -187,6 +194,33 @@ func SelectMatchingLayout(
 		Score:      score,
 		exactScore: new(big.Rat).Set(best.score),
 	}, nil
+}
+
+func buildMatchingSelectionLayouts(input MatchingGroupEvaluationInput, threshold float64) (
+	[]*matchingExperimentLayout, map[string]matchingLayoutSelectionScale, error,
+) {
+	edges := make([]MatchingInput, 0, len(input.Inputs))
+	for _, edge := range input.Inputs {
+		if !validMatchingConfidence(edge.AssignmentScore.Confidence) ||
+			!validMatchingConfidence(edge.ReleaseScore.Confidence) {
+			return nil, nil, fmt.Errorf("matching layout selection edge has invalid confidence")
+		}
+		if matchingLayoutHasTrackEvidence(edge.AssignmentScore) {
+			edges = append(edges, edge)
+		}
+	}
+	input.Inputs = edges
+	scales := matchingLayoutSelectionScales(input, threshold)
+	shifts := make(map[string]int, len(scales))
+	for releaseID, scale := range scales {
+		// Leaving overflowing layouts at scale zero lets the builder validate
+		// inputs without constructing overflowing scores.
+		if !scale.overflow {
+			shifts[releaseID] = scale.shift
+		}
+	}
+	layouts, _, err := matchingBuildLayouts(input, threshold, shifts)
+	return layouts, scales, err
 }
 
 // Require evidence that relates the audio to a track, not merely a high

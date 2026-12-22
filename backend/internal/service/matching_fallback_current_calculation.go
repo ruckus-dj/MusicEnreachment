@@ -10,22 +10,15 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// RankCurrentFallbackReleases ranks every direct release card without
-// calculating assignments or needing any recording cards.
-func RankCurrentFallbackReleases(captures []persistence.IncomingGroupingCapture, releases []persistence.MatchingRelease) ([]string, error) {
-	headers := make([]MatchingReleaseHeader, 0, len(releases))
+// RankCurrentFallbackReleases returns the complete direct release universe in
+// canonical order. Search rank does not limit or order the scoring universe.
+func RankCurrentFallbackReleases(_ []persistence.IncomingGroupingCapture, releases []persistence.MatchingRelease) ([]string, error) {
+	keys := make([]string, 0, len(releases))
 	for _, release := range releases {
-		header, err := matchingCanonicalReleaseHeader(release.ProviderKey, release.Fields)
-		if err != nil {
-			return nil, err
-		}
-		headers = append(headers, header)
+		keys = append(keys, release.ProviderKey)
 	}
-	members, err := MatchingLayoutRetrievalMembers(captures)
-	if err != nil {
-		return nil, err
-	}
-	return RankMatchingReleaseShortlist(members, headers)
+	slices.Sort(keys)
+	return keys, nil
 }
 
 type CurrentFallbackLayout struct {
@@ -33,100 +26,79 @@ type CurrentFallbackLayout struct {
 	Layout     MatchingLayoutStage
 }
 
-// CalculateCurrentFallbackLayout scores the current stage, or at exhaustion
-// re-evaluates all accepted stages. Only a full edition can stop retrieval.
-// Make the best second-pass layout eligible only after all stages have failed
-// the first pass under the current inputs.
+// CalculateCurrentFallbackLayout scores each distinct release once, after
+// exhausting the accepted query plan. A stage is provenance, not a rank.
 func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput) (CurrentFallbackLayout, error) {
 	result := CurrentFallbackLayout{
 		StageIndex: -1,
 		Layout: MatchingLayoutStage{PolicyVersion: MatchingLayoutPolicyVersion, PairThreshold: input.Target.PairThreshold,
 			Decision: MatchingLayoutSelection{Status: MatchingLayoutSelectionNone}},
 	}
-	if len(input.Stages) == 0 && !input.Exhausted {
-		return result, fmt.Errorf("current fallback calculation has no accepted stage")
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
-	scores := make([]func() ([]MatchingInput, error), 0, len(input.Stages))
-	var firstPass *CurrentFallbackLayout
-	for _, stage := range input.Stages {
-		score := scoreCurrentFallbackStage(ctx, input.Target.ScoringCaptures, stage)
-		scores = append(scores, score)
-		layout, err := calculateCurrentFallbackStage(ctx, input.Target.ScoringCaptures, input.Target.PairThreshold,
-			stage.Shortlist, stage.Projection.Releases, score, false)
-		if err != nil {
-			return result, err
-		}
-		if firstPass == nil && (layout.Decision.Status == MatchingLayoutSelectionIndeterminate || layout.Decision.FullEdition) {
-			decided := CurrentFallbackLayout{StageIndex: stage.Index, Layout: layout}
-			if !input.Exhausted {
-				return decided, nil
-			}
-			firstPass = &decided
-		}
-	}
-	if firstPass != nil {
-		return *firstPass, nil
-	}
-	if !input.Exhausted {
+	if !input.Exhausted || len(input.Stages) == 0 {
 		return result, nil
 	}
-	for i, stage := range input.Stages {
-		layout, err := calculateCurrentFallbackStage(ctx, input.Target.ScoringCaptures, input.Target.PairThreshold,
-			stage.Shortlist, stage.Projection.Releases, scores[i], true)
-		if err != nil {
-			return result, err
-		}
-		if layout.Decision.Status == MatchingLayoutSelectionIndeterminate {
-			return CurrentFallbackLayout{StageIndex: stage.Index, Layout: layout}, nil
-		}
-		if layout.Decision.Status == MatchingLayoutSelectionSelected && betterFallbackPartial(layout.Decision, result.Layout.Decision) {
-			result = CurrentFallbackLayout{StageIndex: stage.Index, Layout: layout}
-		}
-	}
-	return result, nil
-}
 
-func betterFallbackPartial(a, b MatchingLayoutSelection) bool {
-	if b.Status != MatchingLayoutSelectionSelected {
-		return true
-	}
-	order := a.exactScore.Cmp(b.exactScore) // Every partial covers the same current source members.
-	return order > 0 || order == 0 && a.ReleaseID < b.ReleaseID
-}
-
-func calculateCurrentFallbackStage(
-	ctx context.Context, captures []persistence.IncomingGroupingCapture, threshold float64,
-	shortlist []string, releases []persistence.MatchingRelease, score func() ([]MatchingInput, error), secondPass bool,
-) (MatchingLayoutStage, error) {
-	return calculateMatchingLayoutStageWithSelection(ctx, captures, shortlist, releases, threshold, score,
-		func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
-			if secondPass {
-				return SelectMatchingLayout(ctx, input, threshold)
+	keys := make([]string, 0)
+	releases := make([]persistence.MatchingRelease, 0)
+	releaseIndex := make(map[string]int)
+	firstStage := make(map[string]int)
+	for _, stage := range input.Stages {
+		stageKeys := stage.Fact.Result.ReleaseIDs
+		expected := make(map[string]bool, len(stageKeys))
+		for _, key := range stageKeys {
+			if expected[key] {
+				return result, fmt.Errorf("repeated fallback stage release %q", key)
 			}
-			return selectIncomingMatchingLayout(ctx, input, threshold, MatchingLayoutSelectionOptions{
-				SplitEligible: matchingLayoutSplitEligible(input.ReleaseLayouts, input.Inputs),
-			}, false)
-		})
-}
-
-func scoreCurrentFallbackStage(ctx context.Context, captures []persistence.IncomingGroupingCapture, stage persistence.CurrentFallbackStageInput) func() ([]MatchingInput, error) {
-	var edges []MatchingInput
-	var scored bool
-	return func() ([]MatchingInput, error) {
-		if scored {
-			return edges, nil
+			expected[key] = true
 		}
-		fact := stage.Fact
-		var err error
-		edges, err = scoreFallbackReleases(ctx, captures, fact.Result.Kind, fact.Stage.Query, stage.Projection.Releases,
-			func(releaseKey string) (map[string]map[string]persistence.MatchingSearchScore, error) {
-				return map[string]map[string]persistence.MatchingSearchScore{
-					fact.Stage.Query: currentFallbackSearchScores(fact.Result, releaseKey),
-				}, nil
-			})
-		scored = err == nil
-		return edges, err
+		for _, release := range stage.Projection.Releases {
+			key := release.ProviderKey
+			if !expected[key] {
+				return result, fmt.Errorf("unexpected or repeated hydrated fallback stage release %q", key)
+			}
+			delete(expected, key)
+			if !release.Complete {
+				result.Layout.Decision.Status = MatchingLayoutSelectionIndeterminate
+				result.Layout.Decision.Reason = "a fallback edition has no complete hydrated tracklist"
+				return result, nil
+			}
+			if index, exists := releaseIndex[key]; exists {
+				if release.ID != releases[index].ID {
+					return result, fmt.Errorf("inconsistent hydrated fallback release identity %q", key)
+				}
+				firstStage[key] = min(firstStage[key], stage.Index)
+				continue
+			}
+			releaseIndex[key] = len(releases)
+			firstStage[key] = stage.Index
+			keys = append(keys, key)
+			releases = append(releases, release)
+		}
+		if len(expected) != 0 {
+			result.Layout.Decision.Status = MatchingLayoutSelectionIndeterminate
+			result.Layout.Decision.Reason = "a fallback edition has no complete hydrated tracklist"
+			return result, nil
+		}
 	}
+	captures, threshold := input.Target.ScoringCaptures, input.Target.PairThreshold
+	layout, err := calculateMatchingLayoutUniverse(
+		ctx, captures, keys, releases, threshold,
+		func() ([]MatchingInput, error) { return scoreFallbackReleases(ctx, captures, releases) },
+		func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
+			return SelectGlobalMatchingLayout(ctx, input, threshold)
+		},
+	)
+	if err != nil {
+		return result, err
+	}
+	if layout.Decision.Status == MatchingLayoutSelectionSelected {
+		result.StageIndex = firstStage[layout.Decision.ReleaseID]
+	}
+	result.Layout = layout
+	return result, nil
 }
 
 // CurrentFallbackTerminalResult prepares the typed handoff; only the common
@@ -144,18 +116,18 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 	switch {
 	case layout.Decision.Status == MatchingLayoutSelectionIndeterminate:
 		return result, fmt.Errorf("current fallback layout was indeterminate")
-	case len(input.Stages) == 0 && input.Exhausted:
+	case !input.Exhausted:
+		return result, fmt.Errorf("current fallback layout did not reach a terminal disposition")
+	case len(input.Stages) == 0:
 		result.Witness.Completion = "no_query"
-	case input.Exhausted:
+	case layout.Decision.FullEdition:
+		result.Witness.Completion = "full_edition"
+	default:
 		result.Witness.Completion = "exhausted"
 		last := input.Stages[len(input.Stages)-1]
 		result.Witness.TerminalInventory = &persistence.CurrentFallbackInventoryV1{
 			StageIndex: last.Index, ReleaseIDs: append([]string{}, last.Fact.Result.ReleaseIDs...),
 		}
-	case layout.Decision.FullEdition:
-		result.Witness.Completion = "full_edition"
-	default:
-		return result, fmt.Errorf("current fallback layout did not reach a terminal disposition")
 	}
 	view, err := incomingFilesFromCaptures(input.Target.ScoringCaptures)
 	if err != nil {
@@ -193,23 +165,4 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 		"fallback_full_edition": layout.Decision.FullEdition,
 	})
 	return result, err
-}
-
-func currentFallbackSearchScores(result persistence.MatchingFallbackUniverse, releaseKey string) map[string]persistence.MatchingSearchScore {
-	scores := make(map[string]persistence.MatchingSearchScore)
-	if result.Kind == "provider_release_lookup" {
-		return scores
-	}
-	for _, hit := range result.Hits {
-		if result.Kind == "provider_release_search" && hit.ID != releaseKey ||
-			result.Kind == "provider_recording_search" && !slices.Contains(hit.ReleaseIDs, releaseKey) {
-			continue
-		}
-		value := persistence.MatchingSearchScore{}
-		if hit.Score != nil {
-			value.Present, value.Value = true, *hit.Score
-		}
-		scores[hit.ID] = value
-	}
-	return scores
 }

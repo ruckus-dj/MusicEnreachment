@@ -125,26 +125,43 @@ func calculateMatchingLayoutStageWithSelection(
 	score func() ([]MatchingInput, error),
 	selectLayout func(context.Context, MatchingGroupEvaluationInput) (MatchingLayoutSelection, error),
 ) (MatchingLayoutStage, error) {
+	if len(shortlist) > MatchingReleaseShortlistLimit {
+		return MatchingLayoutStage{}, fmt.Errorf("invalid matching layout stage shortlist size")
+	}
+	return calculateMatchingLayoutUniverse(ctx, captures, shortlist, releases, threshold, score, selectLayout)
+}
+
+// calculateMatchingLayoutUniverse validates and projects a selection over the
+// caller's exact hydrated universe. Shortlist callers enforce their cap above.
+func calculateMatchingLayoutUniverse(
+	ctx context.Context,
+	captures []persistence.IncomingGroupingCapture,
+	releaseKeys []string,
+	releases []persistence.MatchingRelease,
+	threshold float64,
+	score func() ([]MatchingInput, error),
+	selectLayout func(context.Context, MatchingGroupEvaluationInput) (MatchingLayoutSelection, error),
+) (MatchingLayoutStage, error) {
 	if err := ctx.Err(); err != nil {
 		return MatchingLayoutStage{}, err
 	}
-	if !validMatchingConfidence(threshold) || len(shortlist) > MatchingReleaseShortlistLimit {
-		return MatchingLayoutStage{}, fmt.Errorf("invalid matching layout stage threshold or shortlist size")
+	if !validMatchingConfidence(threshold) {
+		return MatchingLayoutStage{}, fmt.Errorf("invalid matching layout stage threshold")
 	}
 	view, conflicts, err := matchingLayoutStageFiles(captures)
 	if err != nil {
 		return MatchingLayoutStage{}, err
 	}
 	result := MatchingLayoutStage{PolicyVersion: MatchingLayoutPolicyVersion, PairThreshold: threshold}
-	expected := make(map[string]bool, len(shortlist))
-	for _, key := range shortlist {
+	expected := make(map[string]bool, len(releaseKeys))
+	for _, key := range releaseKeys {
 		if strings.TrimSpace(key) == "" || expected[key] {
 			return MatchingLayoutStage{}, fmt.Errorf("missing or duplicate matching shortlist edition identity")
 		}
 		expected[key] = true
 	}
-	byKey := make(map[string]persistence.MatchingRelease, len(shortlist))
-	releaseIDs := make(map[uuid.UUID]bool, len(shortlist))
+	byKey := make(map[string]persistence.MatchingRelease, len(releaseKeys))
+	releaseIDs := make(map[uuid.UUID]bool, len(releaseKeys))
 	incomplete := false
 	for _, release := range releases {
 		if !expected[release.ProviderKey] || byKey[release.ProviderKey].ID != uuid.Nil ||

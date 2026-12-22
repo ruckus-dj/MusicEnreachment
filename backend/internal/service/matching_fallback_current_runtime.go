@@ -85,17 +85,7 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	if err != nil {
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 	}
-	layout, err := CalculateCurrentFallbackLayout(ctx, start.CurrentFallbackCalculationInput)
-	if err != nil {
-		return false, err
-	}
-	if layout.Layout.Decision.Status == MatchingLayoutSelectionIndeterminate {
-		return repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, jobID, delivery.Claim,
-			"The edition layout could not be calculated safely; review the incoming group.",
-			deliverydiagnostic.Facts{NextStep: deliverydiagnostic.NextCheckInputs})
-	}
-	var changed bool
-	if !start.Exhausted && !layout.Layout.Decision.FullEdition {
+	if !start.Exhausted {
 		if start.NextStage == nil {
 			return false, fmt.Errorf("current fallback calculation has no next stage")
 		}
@@ -108,7 +98,7 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		if err != nil {
 			return false, err
 		}
-		changed, err = repository.AdvanceCurrentFallbackSearchForDelivery(ctx, acquisition.river, runID, *delivery, start, child)
+		changed, err := repository.AdvanceCurrentFallbackSearchForDelivery(ctx, acquisition.river, runID, *delivery, start, child)
 		if err != nil {
 			return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 		}
@@ -117,11 +107,20 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	if publisher == nil {
 		return false, fmt.Errorf("current fallback terminal publisher is unavailable")
 	}
+	layout, err := CalculateCurrentFallbackLayout(ctx, start.CurrentFallbackCalculationInput)
+	if err != nil {
+		return false, err
+	}
+	if layout.Layout.Decision.Status == MatchingLayoutSelectionIndeterminate {
+		return repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, jobID, delivery.Claim,
+			"The edition layout could not be calculated safely; review the incoming group.",
+			deliverydiagnostic.Facts{NextStep: deliverydiagnostic.NextCheckInputs})
+	}
 	result, err := CurrentFallbackTerminalResult(start.CurrentFallbackCalculationInput, layout)
 	if err != nil {
 		return false, err
 	}
-	changed, err = publisher.PublishCurrentFallbackCalculationForDelivery(ctx, runID, *delivery, start, result)
+	changed, err := publisher.PublishCurrentFallbackCalculationForDelivery(ctx, runID, *delivery, start, result)
 	if err != nil {
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 	}

@@ -5,9 +5,7 @@ package persistence_test
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
@@ -307,55 +305,37 @@ func seedCurrentFallbackRetirement(t *testing.T) currentFallbackRetirementFixtur
 
 	releaseID, recordingID := uuid.NewString(), uuid.NewString()
 	seedCurrentFallbackEdition(t, f, releaseID, recordingID, false)
-	search, err := repository.GetOperation(ctx, f.requestID)
-	if err != nil || search == nil || search.RiverJobID == nil {
-		t.Fatalf("read first search delivery: %+v, %v", search, err)
-	}
-	epoch, claimed, err := repository.ClaimProviderOperationDelivery(ctx, search.ID, search.Attempt, *search.RiverJobID)
-	if err != nil || !claimed {
-		t.Fatalf("claim first search: %v, %v", claimed, err)
-	}
-	exec(`UPDATE operation SET state='running',stage='fetching_provider',started_at=now() WHERE id=?`, search.ID)
-	var payload json.RawMessage
-	switch search.Kind {
-	case "provider_release_search":
-		payload = json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"releases":[{"id":%q,"score":100}]}`, releaseID))
-	case "provider_recording_search":
-		payload = json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[{"id":%q,"score":100,"releases":[{"id":%q}]}]}`, recordingID, releaseID))
-	default:
-		t.Fatalf("unexpected first search kind %q", search.Kind)
-	}
-	fence := persistence.ProviderDeliveryFence{OperationID: search.ID, Attempt: search.Attempt, RiverJobID: *search.RiverJobID, ExecutionEpoch: epoch}
 	cache := persistence.NewProviderCacheRepository(db)
-	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: persistence.ProviderRefreshTicket{ProviderSourceID: f.sourceID, ProviderID: f.admission.Source.ProviderID,
-			CacheKey: f.cacheKey, ConfigurationIdentity: f.identity},
-		Delivery: &fence, FetchedAt: time.Now().UTC(), Payload: payload,
-	}); err != nil {
-		t.Fatalf("accept current fallback search: %v", err)
-	}
-	// Only the accepted provider fact was needed above. Seed its already
-	// delivered terminal state so cleanup can exercise its dependency hold.
-	exec(`UPDATE operation SET state='succeeded',stage='provider_response_saved',finished_at=now(),provider_delivery_claimed_at=NULL
-		WHERE id=?`, search.ID)
-	exec(`UPDATE matching_provider_dependency SET terminal_outcome='succeeded',settled_at=now()
-		WHERE parent_run_id=? AND request_id=?`, f.runID, search.ID)
-	exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, *search.RiverJobID)
-
 	client := openScanEnqueueRiver(t, db)
 	repository.SetRiverInserter(client)
 	provider := currentFallbackProviderFixture{sourceID: f.sourceID, identity: f.identity, providerID: f.admission.Source.ProviderID}
 	acquisition := service.NewMatchingAcquisitionService(repository, provider, client)
-	wakeID := currentFallbackRunningJob(t, f)
-	if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, wakeID, 1); err != nil || !handled || !changed {
-		t.Fatalf("dispatch current fallback calculation: handled=%v changed=%v err=%v", handled, changed, err)
-	}
-	scoreID := currentFallbackRunningJob(t, f)
 	worker := jobs.NewCurrentFallbackCalculationWorker(acquisition, repository, service.NewOperations(repository))
-	if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
-		JobRow: &rivertype.JobRow{ID: scoreID, Attempt: 1}, Args: persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
-	}); err != nil {
-		t.Fatalf("publish current fallback result: %v", err)
+	for index := range readFallbackFixturePlan(t, f).Stages {
+		stageReleaseID, stageRecordingID := "", ""
+		if index == 0 {
+			stageReleaseID, stageRecordingID = releaseID, recordingID
+		}
+		search := acceptFallbackFixtureSearch(t, f, cache, index, stageReleaseID, stageRecordingID)
+		// The accepted fact drives matching. Supply the completed provider
+		// delivery state as well so retirement can exercise every proof hold.
+		exec(`UPDATE operation SET state='succeeded',stage='provider_response_saved',finished_at=now(),provider_delivery_claimed_at=NULL
+			WHERE id=?`, search.ID)
+		exec(`UPDATE matching_provider_dependency SET terminal_outcome='succeeded',settled_at=now()
+			WHERE parent_run_id=? AND request_id=?`, f.runID, search.ID)
+		exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, *search.RiverJobID)
+		wakeID := currentFallbackRunningJob(t, f)
+		if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, wakeID, 1); err != nil || !handled || !changed {
+			t.Fatalf("dispatch current fallback calculation for stage %d: handled=%v changed=%v err=%v", index, handled, changed, err)
+		}
+		scoreID := currentFallbackRunningJob(t, f)
+		if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
+			JobRow: &rivertype.JobRow{ID: scoreID, Attempt: 1},
+			Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
+		}); err != nil {
+			t.Fatalf("finish current fallback stage %d: %v", index, err)
+		}
+		exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id IN (?,?)`, wakeID, scoreID)
 	}
 	var childID uuid.UUID
 	if err := db.NewRaw(`SELECT request.apply_operation_id FROM matching_apply_request request
@@ -370,7 +350,6 @@ func seedCurrentFallbackRetirement(t *testing.T) currentFallbackRetirementFixtur
 	if err != nil || child == nil || child.RiverJobID == nil || child.State != "queued" {
 		t.Fatalf("read queued schema-3 apply: %+v, %v", child, err)
 	}
-	exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id IN (?,?)`, wakeID, scoreID)
 	return currentFallbackRetirementFixture{fallbackSQLRun: f, child: child}
 }
 

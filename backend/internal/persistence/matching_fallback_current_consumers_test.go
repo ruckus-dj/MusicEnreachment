@@ -48,6 +48,20 @@ func TestCurrentFallbackPartialSelectionOnlyAfterExhaustion(t *testing.T) {
 		fallbackDecisionFitsCurrentRelease(decision, true, layout) {
 		t.Fatalf("exhausted partial selection is valid for apply only: full=%v decision=%+v err=%v", full, decision, err)
 	}
+	later := stage + 1
+	input := header.CurrentFallbackInput
+	input.ScoredStages = append(input.ScoredStages, CurrentFallbackScoredStageV1{
+		StageIndex: later, RankedReleaseIDs: []string{key},
+	})
+	input.TerminalInventory.StageIndex = later
+	input.SelectedStageIndex = &later
+	if _, _, err := currentFallbackSelectedDecision(header); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("later stage accepted for a winner also seen in the first stage: %v", err)
+	}
+	input.SelectedStageIndex = &stage
+	if _, _, err := currentFallbackSelectedDecision(header); err != nil {
+		t.Fatalf("first stage provenance rejected for a winner seen again later: %v", err)
+	}
 	header.CurrentFallbackInput.Completion, header.CurrentFallbackInput.TerminalInventory = "full_edition", nil
 	if _, _, err := currentFallbackSelectedDecision(header); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("early selection accepted without full coverage assertion: %v", err)

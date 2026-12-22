@@ -18,7 +18,7 @@ const MatchingFallbackCurrentResultKind = "fallback_current_v1"
 
 // CurrentFallbackInputV1 records the effective inputs of a terminal fallback
 // calculation. The terminal inventory is review scope, never automatic apply
-// authority. Apply selects from one scored stage instead.
+// authority. SelectedStageIndex records the winner's first scoring stage.
 type CurrentFallbackInputV1 struct {
 	ActiveGroupRevision string                         `json:"active_group_revision"`
 	TargetSHA256        string                         `json:"target_sha256"`
@@ -76,6 +76,9 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		return false, errors.New("publish current fallback calculation: missing full edition disposition")
 	}
 	fullEdition := *disposition.FullEdition
+	if fullEdition != (result.Witness.Completion == "full_edition") {
+		return false, errors.New("publish current fallback calculation: mismatched full edition disposition")
+	}
 	if err := rejectManualOnlyMatchingEvaluation(result.Evidence); err != nil {
 		return false, err
 	}
@@ -133,11 +136,6 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 			admitApply: !reviewOnly && outcome.Outcome == "unique",
 		}
 		for _, stage := range live.Stages {
-			// A full edition ends the first pass, even when later stages had
-			// been hydrated as part of the exhaustion read.
-			if fullEdition && stage.Index > *witness.SelectedStageIndex {
-				break
-			}
 			publication.recordingUse = append(publication.recordingUse, currentMatchingRecordingUse{
 				phase: MatchingAcquisitionCurrentFallbackWait, stageIndex: &stage.Index,
 				ids: slices.Sorted(maps.Keys(stage.Target.RecordingIDs)),
@@ -169,8 +167,7 @@ func currentFallbackWitnessMatches(input CurrentFallbackCalculationInput, witnes
 	case "no_query":
 		return input.Exhausted && len(input.Stages) == 0 && witness.TerminalInventory == nil && witness.SelectedStageIndex == nil
 	case "full_edition":
-		return !input.Exhausted && len(input.Stages) == 1 && witness.TerminalInventory == nil &&
-			witness.SelectedStageIndex != nil && *witness.SelectedStageIndex == input.Stages[0].Index
+		return input.Exhausted && len(input.Stages) != 0 && witness.TerminalInventory == nil && witness.SelectedStageIndex != nil
 	case "exhausted":
 		if !input.Exhausted || len(input.Stages) == 0 || witness.TerminalInventory == nil {
 			return false
@@ -186,33 +183,39 @@ func currentFallbackWitnessMatches(input CurrentFallbackCalculationInput, witnes
 func validateCurrentFallbackPublicationDecision(live CurrentFallbackCalculationInput, result CurrentFallbackCalculationResult,
 	outcome persistedMatchingOutcome, fullEdition bool,
 ) (map[uuid.UUID]IncomingGroupingCapture, error) {
-	var selected CurrentArtistCalculationInput
-	if result.Witness.SelectedStageIndex != nil {
-		for _, stage := range live.Stages {
-			if stage.Index == *result.Witness.SelectedStageIndex {
-				selected = stage.Target
-				break
-			}
-		}
-	}
 	if outcome.Outcome != "unique" {
 		if result.Witness.SelectedStageIndex != nil || fullEdition || outcome.SplitLeftovers {
 			return nil, errors.New("publish current fallback calculation: non-unique outcome cannot select an edition")
 		}
 		return validateCurrentArtistResult(live.Target, CurrentArtistCalculationResult{MemberIDs: result.MemberIDs}, outcome)
 	}
-	if selected.GroupID == uuid.Nil || (!fullEdition && (!live.Exhausted || outcome.SplitLeftovers)) {
+	if !live.Exhausted || result.Witness.SelectedStageIndex == nil || !fullEdition && outcome.SplitLeftovers {
 		return nil, errors.New("publish current fallback calculation: selected outcome is outside its terminal scope")
+	}
+	decision, err := decodePersistedMatchingDecision(result.Evidence)
+	if err != nil {
+		return nil, err
+	}
+	key := decision.SelectedRelease.ProviderReleaseKey
+	var selected CurrentArtistCalculationInput
+	for _, stage := range live.Stages {
+		if _, ok := slices.BinarySearch(stage.Witness.RankedReleaseIDs, key); !ok {
+			continue
+		}
+		if stage.Index != *result.Witness.SelectedStageIndex {
+			return nil, errors.New("publish current fallback calculation: invalid first selection stage")
+		}
+		selected = stage.Target
+		break
+	}
+	if selected.GroupID == uuid.Nil {
+		return nil, errors.New("publish current fallback calculation: selected release was not scored")
 	}
 	members, err := validateCurrentArtistResult(selected, CurrentArtistCalculationResult{MemberIDs: result.MemberIDs, Evidence: result.Evidence}, outcome)
 	if err != nil {
 		return nil, err
 	}
 	if fullEdition {
-		decision, err := decodePersistedMatchingDecision(result.Evidence)
-		if err != nil {
-			return nil, err
-		}
 		for _, release := range selected.Projection.Releases {
 			if release.ID == decision.SelectedRelease.ProviderReleaseID {
 				if err := matchingDecisionCoversWholeSelectedTracklist(decision, release); err != nil {

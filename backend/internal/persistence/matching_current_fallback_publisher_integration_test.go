@@ -26,7 +26,7 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 	}{
 		{name: "accepted empty stages", withSearch: true, completion: "exhausted"},
 		{name: "actual no-query plan", completion: "no_query"},
-		{name: "early full edition", withSearch: true, completion: "full_edition", full: true},
+		{name: "full edition still requires later stages", withSearch: true, completion: "full_edition", full: true},
 		{name: "partial edition after exhaustion", withSearch: true, completion: "exhausted", partial: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,11 +54,8 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 			if count := len(plan.Stages); count > 0 {
 				stageIndex = new(count - 1)
 			}
-			if tc.full {
-				if len(plan.Stages) < 2 {
-					t.Fatal("fixture must leave another logical stage after the selected one")
-				}
-				stageIndex = new(0)
+			if tc.full && len(plan.Stages) < 2 {
+				t.Fatal("fixture must leave another logical stage after the selected one")
 			}
 			selected := tc.full || tc.partial
 			if selected {
@@ -105,9 +102,6 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 			const releaseID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 			const recordingID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 			for index, stage := range plan.Stages {
-				if tc.full && index != *stageIndex {
-					break
-				}
 				kind, _, known := policy.ProviderKindForFallbackStage(stage.Kind)
 				if !known {
 					t.Fatalf("unknown fixture stage: %+v", stage)
@@ -142,6 +136,19 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 					t.Fatalf("unhydrated release is not a terminal result: %v", err)
 				}
 				seedCurrentFallbackEdition(t, f, releaseID, recordingID, tc.partial)
+				if tc.full {
+					var lateFact string
+					if err := f.db.NewRaw(`DELETE FROM matching_fallback_stage_fact WHERE run_id=? AND stage_index=?
+						RETURNING fact::text`, f.runID, *stageIndex).Scan(ctx, &lateFact); err != nil {
+						t.Fatal(err)
+					}
+					_, err := f.repository.ReadCurrentFallbackCalculationStart(ctx, f.runID, service.RankCurrentFallbackReleases)
+					if !errors.As(err, &missing) || !missing.Search || missing.StageIndex != *stageIndex {
+						t.Fatalf("early full edition bypassed an unresolved later stage: %+v, %v", missing, err)
+					}
+					exec(`INSERT INTO matching_fallback_stage_fact(run_id,stage_index,fact) VALUES (?,?,?::jsonb)`,
+						f.runID, *stageIndex, lateFact)
+				}
 				for index, child := range []*uuid.UUID{&recordingChild, &wrongStageChild} {
 					*child = uuid.New()
 					key := "recording-lookup:" + recordingID
@@ -167,13 +174,30 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				}
 				result, err := service.CurrentFallbackTerminalResult(start.CurrentFallbackCalculationInput, layout)
 				if err != nil || result.Witness.Completion != tc.completion ||
-					(result.Witness.SelectedStageIndex != nil) != selected || layout.Layout.Decision.FullEdition != tc.full {
+					len(result.Witness.ScoredStages) != len(plan.Stages) ||
+					(result.Witness.SelectedStageIndex != nil) != selected || layout.Layout.Decision.FullEdition != tc.full ||
+					selected && *result.Witness.SelectedStageIndex != 0 {
 					t.Fatalf("terminal calculation: %+v, %v", result.Witness, err)
 				}
 				return result
 			}
 			start := readStart()
 			result := resultFor(start)
+			if tc.full {
+				tampered := result
+				tampered.Witness.SelectedStageIndex = stageIndex
+				if changed, err := f.repository.PublishCurrentFallbackCalculationForDelivery(ctx, f.runID, *delivery, start, tampered); changed || err == nil {
+					t.Fatalf("published later provenance for a release already seen in stage 0: changed=%v err=%v", changed, err)
+				}
+				exec(`UPDATE matching_fallback_stage_fact SET fact=jsonb_set(fact,'{result,hits,0,score}','99')
+					WHERE run_id=? AND stage_index=?`, f.runID, *stageIndex)
+				if changed, err := f.repository.PublishCurrentFallbackCalculationForDelivery(ctx, f.runID, *delivery, start, result); changed ||
+					!errors.Is(err, persistence.ErrCurrentFallbackCalculationInputsChanged) {
+					t.Fatalf("late stage mutation escaped the commit fence: changed=%v err=%v", changed, err)
+				}
+				start = readStart()
+				result = resultFor(start)
+			}
 			exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.01')
 				ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
 			publish := func(start persistence.CurrentFallbackCalculationStart, result persistence.CurrentFallbackCalculationResult, change bool, want error) {

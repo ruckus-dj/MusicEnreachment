@@ -64,17 +64,17 @@ func currentFallbackScope(header IncomingMatchEvaluationHeader) (currentFallback
 		decision.SplitLeftovers && !scope.fullEdition {
 		return scope, ErrIncomingMatchConflict
 	}
-	var selectedStageIDs []string
-	for _, stage := range input.ScoredStages {
-		if stage.StageIndex == *input.SelectedStageIndex {
-			if selectedStageIDs != nil || !validFallbackConsumerReleaseIDs(stage.RankedReleaseIDs) {
-				return scope, ErrIncomingMatchConflict
-			}
-			selectedStageIDs = stage.RankedReleaseIDs
+	key := decision.SelectedRelease.ProviderReleaseKey
+	var firstStage *int
+	for i, stage := range input.ScoredStages {
+		if !validFallbackConsumerReleaseIDs(stage.RankedReleaseIDs) || i > 0 && input.ScoredStages[i-1].StageIndex >= stage.StageIndex {
+			return scope, ErrIncomingMatchConflict
+		}
+		if _, ok := slices.BinarySearch(stage.RankedReleaseIDs, key); ok && firstStage == nil {
+			firstStage = &stage.StageIndex
 		}
 	}
-	key := decision.SelectedRelease.ProviderReleaseKey
-	if _, ok := slices.BinarySearch(selectedStageIDs, key); !ok {
+	if firstStage == nil || *firstStage != *input.SelectedStageIndex {
 		return scope, ErrIncomingMatchConflict
 	}
 	scope.decision = &decision

@@ -109,29 +109,7 @@ func selectIncomingFullEditionLayout(
 	threshold float64,
 	options MatchingLayoutSelectionOptions,
 ) (MatchingLayoutSelection, error) {
-	edges := make([]MatchingInput, 0, len(input.Inputs))
-	for _, edge := range input.Inputs {
-		if !validMatchingConfidence(edge.AssignmentScore.Confidence) ||
-			!validMatchingConfidence(edge.ReleaseScore.Confidence) {
-			return MatchingLayoutSelection{}, fmt.Errorf("matching layout selection edge has invalid confidence")
-		}
-		if matchingLayoutHasTrackEvidence(edge.AssignmentScore) {
-			edges = append(edges, edge)
-		}
-	}
-	input.Inputs = edges
-	scales := matchingLayoutSelectionScales(input, threshold)
-	shifts := make(map[string]int, len(scales))
-	for releaseID, scale := range scales {
-		if scale.overflow {
-			// The layout is reported indeterminate below. Building it at scale
-			// zero validates inputs without constructing overflowing scores.
-			shifts[releaseID] = 0
-			continue
-		}
-		shifts[releaseID] = scale.shift
-	}
-	layouts, _, err := matchingBuildLayouts(input, threshold, shifts)
+	layouts, scales, err := buildMatchingSelectionLayouts(input, threshold)
 	if err != nil {
 		return MatchingLayoutSelection{}, err
 	}
@@ -181,15 +159,10 @@ func selectIncomingFullEditionLayout(
 		if !outcome.usable {
 			continue
 		}
-		scale := scales[layout.releaseID]
-		score := new(big.Rat).SetFrac(
-			new(big.Int).SetUint64(outcome.score),
-			new(big.Int).Lsh(big.NewInt(1), uint(scale.shift)),
-		)
 		candidate := &matchingFullEditionCandidate{
 			releaseID: layout.releaseID,
 			positions: positions,
-			score:     score,
+			score:     scales[layout.releaseID].exactSum(outcome.score),
 			choices:   outcome.choices,
 		}
 		if best == nil || matchingFullEditionCandidateBetter(candidate, best) {

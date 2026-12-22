@@ -176,7 +176,7 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 		ProviderExplicitRefresh: refresh}, nil
 }
 
-func TestCurrentFallbackDispatchWaitsForDirectRecordingsThenStopsAtFullEdition(t *testing.T) {
+func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
 	t.Parallel()
 	f := seedFallbackSQLRun(t, true)
 	ctx := f.ctx
@@ -194,26 +194,12 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsThenStopsAtFullEdition(t
 	f.repository.SetRiverInserter(client)
 	acquisition := service.NewMatchingAcquisitionService(f.repository, provider, client)
 	cache := persistence.NewProviderCacheRepository(f.db)
-	child, err := f.repository.GetOperation(ctx, f.requestID)
-	if err != nil || child == nil || child.RiverJobID == nil {
-		t.Fatalf("read first search: %+v, %v", child, err)
-	}
-	epoch, claimed, err := f.repository.ClaimProviderOperationDelivery(ctx, child.ID, child.Attempt, *child.RiverJobID)
-	if err != nil || !claimed {
-		t.Fatalf("claim first search: %v, %v", claimed, err)
-	}
-	if _, err := f.db.NewRaw(`UPDATE operation SET state='running',stage='fetching_provider',started_at=now() WHERE id=?`, child.ID).Exec(ctx); err != nil {
-		t.Fatal(err)
+	plan := readFallbackFixturePlan(t, f)
+	if len(plan.Stages) < 2 {
+		t.Fatal("fixture requires another query after the first full edition")
 	}
 	releaseID, trackID, recordingID := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	fence := persistence.ProviderDeliveryFence{OperationID: child.ID, Attempt: child.Attempt, RiverJobID: *child.RiverJobID, ExecutionEpoch: epoch}
-	payload := json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[{"id":%q,"score":100,"releases":[{"id":%q}]}]}`, recordingID, releaseID))
-	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket:   persistence.ProviderRefreshTicket{ProviderSourceID: f.sourceID, ProviderID: providerID, CacheKey: f.cacheKey, ConfigurationIdentity: f.identity},
-		Delivery: &fence, FetchedAt: time.Now().UTC(), Payload: payload,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	acceptFallbackFixtureSearch(t, f, cache, 0, releaseID, recordingID)
 	wake := func() {
 		t.Helper()
 		if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, currentFallbackRunningJob(t, f), 1); err != nil || !handled || !changed {
@@ -265,7 +251,7 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsThenStopsAtFullEdition(t
 	if err != nil || hydration == nil || hydration.RiverJobID == nil {
 		t.Fatalf("read release hydration: operation=%+v err=%v", hydration, err)
 	}
-	epoch, claimed, err = f.repository.ClaimProviderOperationDelivery(ctx, hydration.ID, hydration.Attempt, *hydration.RiverJobID)
+	epoch, claimed, err := f.repository.ClaimProviderOperationDelivery(ctx, hydration.ID, hydration.Attempt, *hydration.RiverJobID)
 	if err != nil || !claimed {
 		t.Fatalf("claim release hydration: claimed=%t err=%v", claimed, err)
 	}
@@ -367,28 +353,106 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsThenStopsAtFullEdition(t
 	}
 	wake()
 	countScorers(1)
-	score := currentFallbackRunningJob(t, f)
 	worker := jobs.NewCurrentFallbackCalculationWorker(acquisition, f.repository, service.NewOperations(f.repository))
-	if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
-		JobRow: &rivertype.JobRow{ID: score, Attempt: 1}, Args: persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
-	}); err != nil {
-		t.Fatal(err)
+	for index := range plan.Stages {
+		if index > 0 {
+			acceptFallbackFixtureSearch(t, f, cache, index, "", "")
+			wake()
+			countScorers(index + 1)
+		}
+		if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
+			JobRow: &rivertype.JobRow{ID: currentFallbackRunningJob(t, f), Attempt: 1},
+			Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
+		}); err != nil {
+			t.Fatalf("finish stage %d: %v", index, err)
+		}
+		if index+1 < len(plan.Stages) {
+			var published bool
+			if err := f.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM incoming_match_evaluation WHERE target_run_id=?)`,
+				f.runID).Scan(ctx, &published); err != nil || published {
+				t.Fatalf("stage %d published before all queries completed: published=%v err=%v", index, published, err)
+			}
+		}
 	}
 	var completed struct {
 		Completion string
 		Searches   int
+		Scored     int
+		Selected   *int
 		AppliedUse int `bun:"recording_use"`
 	}
 	if err := f.db.NewRaw(`SELECT evaluation.current_fallback_input->>'completion' AS completion,
+		jsonb_array_length(evaluation.current_fallback_input->'scored_stages') AS scored,
+		(evaluation.current_fallback_input->>'selected_stage_index')::int AS selected,
 		(SELECT count(*) FROM matching_fallback_request_registration WHERE run_id=? AND role='search') AS searches,
 		(SELECT count(*) FROM matching_provider_dependency WHERE parent_run_id=? AND current_calculation_recording_used
 			AND terminal_outcome='failed' AND parent_failure_at IS NULL) AS recording_use
 		FROM incoming_match_evaluation evaluation WHERE evaluation.target_run_id=?`, f.runID, f.runID, f.runID).Scan(ctx, &completed); err != nil {
 		t.Fatal(err)
 	}
-	if completed.Completion != "full_edition" || completed.Searches != 1 || completed.AppliedUse != 1 {
-		t.Fatalf("full edition did not stop retrieval and record actual recording use: %+v", completed)
+	if completed.Completion != "full_edition" || completed.Searches != len(plan.Stages) ||
+		completed.Scored != len(plan.Stages) || completed.Selected == nil || *completed.Selected != 0 || completed.AppliedUse != 1 {
+		t.Fatalf("full edition did not finish all queries with first-stage provenance and recording proof: %+v", completed)
 	}
+}
+
+func readFallbackFixturePlan(t *testing.T, f fallbackSQLRun) policy.TypedFallbackQueryPlan {
+	t.Helper()
+	snapshot, ok, err := f.repository.GetMatchingAcquisition(f.ctx, f.runID)
+	if err != nil || !ok {
+		t.Fatalf("read current acquisition: exists=%v err=%v", ok, err)
+	}
+	var plan policy.TypedFallbackQueryPlan
+	if err := json.Unmarshal(snapshot.Intent.FallbackQueryPlan, &plan); err != nil {
+		t.Fatalf("read current fallback plan: %v", err)
+	}
+	return plan
+}
+
+func acceptFallbackFixtureSearch(t *testing.T, f fallbackSQLRun, cache *persistence.ProviderCacheRepository, index int, releaseID, recordingID string) *persistence.Operation {
+	t.Helper()
+	ctx := f.ctx
+	var id uuid.UUID
+	if err := f.db.NewRaw(`SELECT request_id FROM matching_fallback_request_registration
+		WHERE run_id=? AND role='search' AND stage_index=?`, f.runID, index).Scan(ctx, &id); err != nil {
+		t.Fatalf("read provider request for stage %d: %v", index, err)
+	}
+	child, err := f.repository.GetOperation(ctx, id)
+	if err != nil || child == nil || child.RiverJobID == nil || child.ProviderCacheKey == nil {
+		t.Fatalf("read provider operation for stage %d: %+v, %v", index, child, err)
+	}
+	epoch, claimed, err := f.repository.ClaimProviderOperationDelivery(ctx, id, child.Attempt, *child.RiverJobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim provider delivery for stage %d: %v, %v", index, claimed, err)
+	}
+	if _, err := f.db.NewRaw(`UPDATE operation SET state='running',stage='fetching_provider',started_at=now() WHERE id=?`, id).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var payload json.RawMessage
+	switch child.Kind {
+	case "provider_release_search":
+		payload = json.RawMessage(`{"count":0,"offset":0,"releases":[]}`)
+		if releaseID != "" {
+			payload = json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"releases":[{"id":%q,"score":100}]}`, releaseID))
+		}
+	case "provider_recording_search":
+		payload = json.RawMessage(`{"count":0,"offset":0,"recordings":[]}`)
+		if releaseID != "" {
+			payload = json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[{"id":%q,"score":100,"releases":[{"id":%q}]}]}`, recordingID, releaseID))
+		}
+	default:
+		t.Fatalf("unexpected stage %d provider kind %q", index, child.Kind)
+	}
+	fence := persistence.ProviderDeliveryFence{OperationID: id, Attempt: child.Attempt, RiverJobID: *child.RiverJobID, ExecutionEpoch: epoch}
+	ticket := persistence.ProviderRefreshTicket{
+		ProviderSourceID: f.sourceID, ProviderID: f.admission.Source.ProviderID, CacheKey: *child.ProviderCacheKey, ConfigurationIdentity: f.identity,
+	}
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: ticket, Delivery: &fence, FetchedAt: time.Now().UTC(), Payload: payload,
+	}); err != nil {
+		t.Fatalf("accept stage %d provider result: %v", index, err)
+	}
+	return child
 }
 
 func TestCurrentFallbackRegisteredWorkerExhaustsExactStages(t *testing.T) {

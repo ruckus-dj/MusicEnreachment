@@ -66,8 +66,7 @@ func scoreCurrentFallbackReview(ctx context.Context, review MatchingReview, inpu
 	if len(input.Projection.Releases) != 1 || input.Projection.Releases[0].ID != selectedReleaseID {
 		return []MatchingReviewCandidate{}, nil
 	}
-	stage := persistence.CurrentFallbackStageInput{Fact: input.Fact, Projection: input.Projection}
-	edges, err := scoreCurrentFallbackStage(ctx, input.Captures, stage)()
+	edges, err := scoreFallbackReleases(ctx, input.Captures, input.Projection.Releases)
 	if err != nil {
 		return nil, err
 	}

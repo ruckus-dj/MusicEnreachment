@@ -3,35 +3,23 @@ package service
 import (
 	"context"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-func scoreFallbackReleases(ctx context.Context, captures []persistence.IncomingGroupingCapture, searchKind, query string, releases []persistence.MatchingRelease, searchScores func(string) (map[string]map[string]persistence.MatchingSearchScore, error)) ([]MatchingInput, error) {
-	key := MatchingSearchKeys{Release: query}
-	if searchKind == "provider_recording_search" {
-		key = MatchingSearchKeys{Recording: query}
-	}
-	keys := make(map[uuid.UUID]MatchingSearchKeys, len(captures))
-	for _, capture := range captures {
-		keys[capture.VariantID] = key
-	}
+// Fallback searches discover release identities but their scores do not
+// contribute to either automatic selection or reconstructed review scores.
+func scoreFallbackReleases(
+	ctx context.Context,
+	captures []persistence.IncomingGroupingCapture,
+	releases []persistence.MatchingRelease,
+) ([]MatchingInput, error) {
 	var edges []MatchingInput
 	for _, release := range releases {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// A recording hit contributes only to editions actually named by
-		// that hit, not to every edition containing that recording.
-		scores, err := searchScores(release.ProviderKey)
-		if err != nil {
-			return nil, err
-		}
-		projection := persistence.ProviderMatchingSnapshot{
-			Releases:     []persistence.MatchingRelease{release},
-			SearchScores: scores,
-		}
-		pairs, err := BuildLayoutMatchingInputs(captures, projection, keys, nil)
+		projection := persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{release}}
+		pairs, err := BuildLayoutMatchingInputs(captures, projection, nil, nil)
 		if err != nil {
 			return nil, err
 		}

@@ -28,9 +28,9 @@ type CurrentFallbackStageInput struct {
 	Target     CurrentArtistCalculationInput // Selected graph and materialization for the common writer.
 }
 
-// CurrentFallbackCalculationInput is detached from its delivery. Only the
-// selected scoring releases have mandatory direct recording cards. The final
-// stage's complete release/track inventory is retained separately for review.
+// CurrentFallbackCalculationInput is detached from its delivery. On exhaustion
+// all stages have complete scoring cards. The final stage's release/track
+// inventory is retained separately for review.
 type CurrentFallbackCalculationInput struct {
 	Target          CurrentArtistCalculationInput
 	Stages          []CurrentFallbackStageInput
@@ -110,7 +110,6 @@ type CurrentFallbackInputMissing struct {
 	Recordings []string
 	factSHA256 string
 	rankSHA256 string
-	shortlist  []string
 	required   []string
 }
 
@@ -164,10 +163,13 @@ func readCurrentFallbackCalculationForCommitTx(ctx context.Context, tx bun.Tx, r
 			if stage.Index != index {
 				continue
 			}
-			for _, id := range stage.Shortlist {
-				if !slices.ContainsFunc(releases, func(release MatchingRelease) bool { return release.ProviderKey == id }) {
-					return nil, ErrCurrentFallbackScopeChanged
-				}
+			ids := make([]string, 0, len(releases))
+			for _, release := range releases {
+				ids = append(ids, release.ProviderKey)
+			}
+			slices.Sort(ids)
+			if !slices.Equal(ids, stage.Witness.RankedReleaseIDs) {
+				return nil, ErrCurrentFallbackCalculationInputsChanged
 			}
 			return stage.Shortlist, nil
 		}
@@ -263,6 +265,9 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		stage.Witness.StageIndex = i
 		stage.Witness.RankedReleaseIDs = append([]string{}, shortlist...)
 		slices.Sort(stage.Witness.RankedReleaseIDs)
+		if !slices.Equal(stage.Witness.RankedReleaseIDs, fact.Result.ReleaseIDs) {
+			return input, errors.New("current fallback calculation must score the entire accepted release universe")
+		}
 		stage.Witness.StageFactSHA256, err = digestCurrentArtistValues("melo:matching:fallback:stage-fact:v1", fact)
 		if err != nil {
 			return input, err
@@ -272,17 +277,10 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 			return input, err
 		}
 		stage.Projection.Source = source
-		if len(shortlist) > MatchingReleaseShortlistLimit {
-			return input, errors.New("current fallback calculation shortlist exceeds its limit")
-		}
+		stage.Projection.Releases = make([]MatchingRelease, 0, len(releases))
 		for _, release := range releases {
-			if slices.Contains(shortlist, release.ProviderKey) {
-				release.Tracks = slices.Clone(release.Tracks)
-				stage.Projection.Releases = append(stage.Projection.Releases, release)
-			}
-		}
-		if len(stage.Projection.Releases) != len(shortlist) {
-			return input, errors.New("current fallback shortlist is not part of the accepted release universe")
+			release.Tracks = slices.Clone(release.Tracks)
+			stage.Projection.Releases = append(stage.Projection.Releases, release)
 		}
 		required, err := MatchingRequiredRecordingIDs(stage.Projection.Releases)
 		if err != nil {
@@ -294,7 +292,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		}
 		if len(missing) != 0 {
 			return input, CurrentFallbackInputMissing{StageIndex: i, Recordings: missing, factSHA256: stage.Witness.StageFactSHA256,
-				rankSHA256: stage.Witness.RankInputsSHA256, shortlist: slices.Clone(shortlist), required: required}
+				rankSHA256: stage.Witness.RankInputsSHA256, required: required}
 		}
 		applyCanonicalMatchingTrackProjections(stage.Projection.Releases, recordings)
 		stage.Projection.ProjectionEntities = recordings

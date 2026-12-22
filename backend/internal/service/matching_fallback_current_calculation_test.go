@@ -2,6 +2,8 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
@@ -11,37 +13,47 @@ import (
 
 func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	t.Parallel()
-	result := persistence.MatchingFallbackUniverse{
-		Kind: "provider_recording_search",
-		Hits: []persistence.MatchingFallbackUniverseHit{
-			{ID: "recording-a", Score: new(0.0), ReleaseIDs: []string{"release-a"}},
-			{ID: "recording-b", ReleaseIDs: []string{"release-a"}},
-			{ID: "recording-other", Score: new(77.0), ReleaseIDs: []string{"release-other"}},
+	capture := matchingLayoutIncomingCapture(uuid.New(), uuid.New(), 1)
+	release := matchingLayoutIncomingRelease("release", 1, `{}`)
+	captures := []persistence.IncomingGroupingCapture{capture}
+	releases := []persistence.MatchingRelease{release}
+	edges, err := scoreFallbackReleases(t.Context(), captures, releases)
+	if err != nil || len(edges) != 1 {
+		t.Fatalf("score fallback: %d pairs, %v", len(edges), err)
+	}
+	edge := edges[0]
+	if edge.ReleaseScoreInput.ReleaseMusicBrainzScore != nil ||
+		edge.AssignmentInput.ReleaseMusicBrainzScore != nil || edge.AssignmentInput.RecordingMusicBrainzScore != nil {
+		t.Fatal("fallback pair scores contain provider search confidence")
+	}
+	review := MatchingReview{
+		Members: []uuid.UUID{capture.VariantID},
+		Releases: []MatchingReviewRelease{{
+			ReleaseID: release.ProviderKey, ProviderReleaseID: release.ID,
+			Positions: []MatchingReviewLayoutPosition{{TrackID: release.Tracks[0].ID}},
+		}},
+	}
+	input := persistence.IncomingMatchFallbackReviewInputs{
+		IncomingMatchCurrentReviewInputs: persistence.IncomingMatchCurrentReviewInputs{
+			Captures: captures, Projection: persistence.ProviderMatchingSnapshot{Releases: releases},
+		},
+		Fact: persistence.MatchingFallbackStageFact{
+			Stage: policy.TypedFallbackQueryStage{Query: "album:Album"},
+			Result: persistence.MatchingFallbackUniverse{
+				Kind: "provider_release_search",
+				Hits: []persistence.MatchingFallbackUniverseHit{{ID: release.ProviderKey, Score: new(0.0)}},
+			},
 		},
 	}
-	scores := currentFallbackSearchScores(result, "release-a")
-	if got, ok := scores["recording-a"]; !ok || !got.Present || got.Value != 0 {
-		t.Fatalf("explicit zero score = %+v, present=%v", got, ok)
+	candidates, err := scoreCurrentFallbackReview(t.Context(), review, input, release.ID)
+	if err != nil || len(candidates) != 1 || len(candidates[0].Positions) != 1 {
+		t.Fatalf("reconstruct fallback review candidates: %+v, %v", candidates, err)
 	}
-	if got, ok := scores["recording-b"]; !ok || got.Present || got.Value != 0 {
-		t.Fatalf("missing score = %+v, present=%v", got, ok)
-	}
-	if len(scores) != 2 {
-		t.Fatalf("unexpected off-edition scores: %+v", scores)
-	}
-	result.Kind = "provider_release_search"
-	result.Hits = []persistence.MatchingFallbackUniverseHit{
-		{ID: "release-a", Score: new(77.0)},
-		{ID: "release-other", Score: new(42.0)},
-	}
-	scores = currentFallbackSearchScores(result, "release-a")
-	if got := scores["release-a"]; len(scores) != 1 || !got.Present || got.Value != 77 {
-		t.Fatalf("unexpected release scores: %+v", scores)
-	}
-	result.Kind = "provider_release_lookup"
-	result.Hits = []persistence.MatchingFallbackUniverseHit{{ID: "release-a"}}
-	if scores := currentFallbackSearchScores(result, "release-a"); len(scores) != 0 {
-		t.Fatalf("direct release lookup produced search scores: %+v", scores)
+	candidate := candidates[0]
+	confidence := candidate.Positions[0].AssignmentConfidence
+	if candidate.ReleaseConfidence != edge.ReleaseScore.Confidence ||
+		confidence == nil || *confidence != edge.AssignmentScore.Confidence {
+		t.Fatalf("review scores did not match calculation without search scores: %+v", candidate)
 	}
 }
 
@@ -49,6 +61,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 	t.Parallel()
 	capture := matchingLayoutIncomingCapture(uuid.New(), uuid.New(), 1)
 	capture.Tags = json.RawMessage(`{"ALBUM":["Album"],"TITLE":["Track 1"],"TRACKNUMBER":["1"]}`)
+	captures := []persistence.IncomingGroupingCapture{capture}
 	partial := matchingLayoutIncomingRelease("partial", 2, `{}`)
 	full := matchingLayoutIncomingRelease("full", 1, `{}`)
 	makeStage := func(index int, kind string, releases ...persistence.MatchingRelease) persistence.CurrentFallbackStageInput {
@@ -62,34 +75,119 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		}
 		for _, release := range releases {
 			stage.Shortlist = append(stage.Shortlist, release.ProviderKey)
+			stage.Fact.Result.ReleaseIDs = append(stage.Fact.Result.ReleaseIDs, release.ProviderKey)
 			stage.Projection.Releases = append(stage.Projection.Releases, release)
 		}
 		return stage
 	}
-	first := makeStage(0, "album", partial)
-	input := persistence.CurrentFallbackCalculationInput{
-		Target: persistence.CurrentArtistCalculationInput{PairThreshold: .7, ScoringCaptures: []persistence.IncomingGroupingCapture{capture}},
-		Stages: []persistence.CurrentFallbackStageInput{first},
+	baseInput := persistence.CurrentFallbackCalculationInput{
+		Target: persistence.CurrentArtistCalculationInput{PairThreshold: .7, ScoringCaptures: captures},
 	}
-	result, err := CalculateCurrentFallbackLayout(t.Context(), input)
-	if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionNone {
-		t.Fatalf("partial stopped retrieval: %+v, %v", result.Layout.Decision, err)
-	}
-	input.Stages = []persistence.CurrentFallbackStageInput{makeStage(1, "isrc", full)}
-	result, err = CalculateCurrentFallbackLayout(t.Context(), input)
-	if err != nil || !result.Layout.Decision.FullEdition || result.StageIndex != 1 || result.Layout.Decision.ReleaseID != full.ProviderKey {
-		t.Fatalf("full edition did not stop retrieval: %+v, %v", result.Layout.Decision, err)
-	}
-	input.Exhausted = true
-	input.Stages = []persistence.CurrentFallbackStageInput{first, makeStage(1, "isrc"), makeStage(2, "track")}
-	result, err = CalculateCurrentFallbackLayout(t.Context(), input)
-	if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionSelected || result.Layout.Decision.FullEdition ||
-		result.StageIndex != 0 || result.Layout.Decision.ReleaseID != partial.ProviderKey {
-		t.Fatalf("exhausted retrieval lost qualifying second-pass layout: %+v, %v", result.Layout.Decision, err)
-	}
-	input.Stages[2] = makeStage(2, "track", full)
-	result, err = CalculateCurrentFallbackLayout(t.Context(), input)
-	if err != nil || !result.Layout.Decision.FullEdition || result.StageIndex != 2 || result.Layout.Decision.ReleaseID != full.ProviderKey {
-		t.Fatalf("partial superseded later full edition: %+v, %v", result.Layout.Decision, err)
-	}
+
+	t.Run("a complete edition never ends acquisition early", func(t *testing.T) {
+		input := baseInput
+		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", full)}
+		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionNone || result.Layout.ScoredPairs != 0 {
+			t.Fatalf("fallback scored a non-terminal stage: %+v, %v", result, err)
+		}
+		if _, err := CurrentFallbackTerminalResult(input, result); err == nil {
+			t.Fatal("non-exhausted fallback produced a terminal witness")
+		}
+	})
+
+	t.Run("later edition wins across the uncapped universe and is scored only once", func(t *testing.T) {
+		input := baseInput
+		input.Exhausted = true
+		early := matchingLayoutIncomingRelease("zz-early", 1, `{}`)
+		crowded := make([]persistence.MatchingRelease, 0, MatchingReleaseShortlistLimit+1)
+		for i := range MatchingReleaseShortlistLimit {
+			crowded = append(crowded, matchingLayoutIncomingRelease(fmt.Sprintf("edition-%02d", i), 2, `{}`))
+		}
+		// Last in the stage but highest global rank: better position coverage
+		// than the two-position editions, and ahead of the tied early edition.
+		winner := matchingLayoutIncomingRelease("z-full", 1, `{}`)
+		crowded = append(crowded, winner)
+		input.Stages = []persistence.CurrentFallbackStageInput{
+			makeStage(0, "album", partial, early), makeStage(1, "isrc", crowded...), makeStage(2, "track", winner),
+		}
+		input.Stages[0].Fact.Result.Hits = []persistence.MatchingFallbackUniverseHit{
+			{ID: early.ProviderKey, Score: new(100.0)},
+		}
+		input.Stages[2].Fact.Result.Hits = []persistence.MatchingFallbackUniverseHit{
+			{ID: winner.Tracks[0].RecordingProviderKey, ReleaseIDs: []string{winner.ProviderKey}, Score: new(0.0)},
+		}
+		keys, err := RankCurrentFallbackReleases(captures, crowded)
+		if err != nil || len(keys) != len(crowded) || !slices.Contains(keys, winner.ProviderKey) {
+			t.Fatalf("stage omitted release identities: %v, %v", keys, err)
+		}
+		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionSelected ||
+			result.StageIndex != 1 || result.Layout.Decision.ReleaseID != winner.ProviderKey {
+			t.Fatalf("global fallback selected the wrong release or stage: %+v, %v", result, err)
+		}
+		wantPairs := 2*(MatchingReleaseShortlistLimit+1) + 2
+		if result.Layout.ScoredPairs != wantPairs {
+			t.Fatalf("scored %d pairs, want %d", result.Layout.ScoredPairs, wantPairs)
+		}
+		terminal, err := CurrentFallbackTerminalResult(input, result)
+		if err != nil || terminal.Witness.Completion != "full_edition" || len(terminal.Witness.ScoredStages) != len(input.Stages) ||
+			terminal.Witness.SelectedStageIndex == nil || *terminal.Witness.SelectedStageIndex != 1 {
+			t.Fatalf("incorrect terminal fallback witness: %+v, %v", terminal.Witness, err)
+		}
+	})
+
+	t.Run("missing hydration fails closed even when another stage has the edition", func(t *testing.T) {
+		input := baseInput
+		input.Exhausted = true
+		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", full), makeStage(1, "isrc", full)}
+		input.Stages[1].Projection.Releases = nil
+		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionIndeterminate || result.Layout.ScoredPairs != 0 {
+			t.Fatalf("fallback silently ignored missing stage hydration: %+v, %v", result, err)
+		}
+	})
+
+	t.Run("duplicate copies do not claim exact full-edition coverage", func(t *testing.T) {
+		input := baseInput
+		input.Exhausted = true
+		copyCapture := matchingLayoutIncomingCapture(uuid.New(), uuid.New(), 1)
+		input.Target.ScoringCaptures = []persistence.IncomingGroupingCapture{capture, copyCapture}
+		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", full)}
+		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionSelected ||
+			result.Layout.Decision.FullEdition || result.Layout.SplitLeftovers || len(result.Layout.Assignments) != 2 {
+			t.Fatalf("fallback mislabeled duplicate copies: %+v, %v", result, err)
+		}
+		terminal, err := CurrentFallbackTerminalResult(input, result)
+		if err != nil || terminal.Witness.Completion != "exhausted" {
+			t.Fatalf("incorrect terminal disposition for duplicate copies: %+v, %v", terminal.Witness, err)
+		}
+	})
+
+	t.Run("no qualifying assignment keeps only the last stage inventory for review", func(t *testing.T) {
+		input := baseInput
+		input.Exhausted = true
+		input.Target.PairThreshold = 1
+		reject := func(key string) persistence.MatchingRelease {
+			release := matchingLayoutIncomingRelease(key, 1, `{}`)
+			release.Name = "Unrelated"
+			release.Tracks[0].RecordingTitle = "Another song"
+			return release
+		}
+		last := reject("last")
+		input.Stages = []persistence.CurrentFallbackStageInput{
+			makeStage(0, "album", reject("first")), makeStage(1, "track", last),
+		}
+		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionNone || result.Layout.ScoredPairs != 2 {
+			t.Fatalf("fallback did not score both nonqualifying editions: %+v, %v", result, err)
+		}
+		terminal, err := CurrentFallbackTerminalResult(input, result)
+		inventory := terminal.Witness.TerminalInventory
+		if err != nil || terminal.Witness.Completion != "exhausted" || terminal.Witness.SelectedStageIndex != nil ||
+			inventory == nil || inventory.StageIndex != 1 || !slices.Equal(inventory.ReleaseIDs, []string{last.ProviderKey}) {
+			t.Fatalf("wrong no-match review inventory: %+v, %v", terminal.Witness, err)
+		}
+	})
 }

@@ -65,9 +65,9 @@ func lockCurrentFallbackGeneration(ctx context.Context, tx bun.Tx, runID, groupI
 	return generation, err
 }
 
-// AdvanceCurrentFallbackSearchForDelivery commits only a negative nonterminal
-// stage disposition and the next typed provider request. It cannot publish a
-// terminal result or advance the committed calculation order.
+// AdvanceCurrentFallbackSearchForDelivery completes a nonterminal stage and
+// admits the next typed provider request. It cannot publish a terminal result
+// or advance the committed calculation order.
 func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDelivery(ctx context.Context, client RiverInserter, runID uuid.UUID,
 	delivery CurrentFallbackCalculationDelivery, start CurrentFallbackCalculationStart, child MatchingProviderRequest,
 ) (bool, error) {
@@ -300,13 +300,7 @@ func validateCurrentFallbackStillMissing(
 	if missing.factSHA256 != factSHA256 || missing.rankSHA256 != rankSHA256 {
 		return ErrCurrentFallbackCalculationInputsChanged
 	}
-	selected := make([]MatchingRelease, 0, len(missing.shortlist))
-	for _, release := range releases {
-		if slices.Contains(missing.shortlist, release.ProviderKey) {
-			selected = append(selected, release)
-		}
-	}
-	required, err := MatchingRequiredRecordingIDs(selected)
+	required, err := MatchingRequiredRecordingIDs(releases)
 	if err != nil {
 		return err
 	}

@@ -169,8 +169,8 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 		Completion: "exhausted", ActiveGroupRevision: fixture.group.Revision, TargetSHA256: digest, PlanSHA256: digest,
 		SelectedStageIndex: &stage, TerminalInventory: &persistence.CurrentFallbackInventoryV1{StageIndex: stage, ReleaseIDs: fixture.releaseKeys},
 		ScoredStages: []persistence.CurrentFallbackScoredStageV1{
-			{StageIndex: 0, RankedReleaseIDs: []string{selected}, StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
-			{StageIndex: 1, RankedReleaseIDs: []string{selected}, StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
+			{StageIndex: 0, RankedReleaseIDs: []string{alternative}, StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
+			{StageIndex: 1, RankedReleaseIDs: fixture.releaseKeys, StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
 		},
 	}
 	decision := service.MatchingEvaluationDecision{
@@ -182,17 +182,17 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 		current_fallback_input=?::jsonb,fence_version=3,target_run_id=?,provider_fences=NULL,
 		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,evaluation_evidence=?::jsonb
 		WHERE group_id=?`, persistence.MatchingFallbackCurrentResultKind, encode(witness), runID,
-		encode(map[string]any{"fallback_full_edition": true, "evaluation_decision": decision}), fixture.group.ID)
-	earlier, chosen, unranked := 19.0, 73.0, 100.0
+		encode(map[string]any{"fallback_full_edition": false, "evaluation_decision": decision}), fixture.group.ID)
+	earlier, chosen, other := 19.0, 73.0, 100.0
 	for index, fact := range []persistence.MatchingFallbackStageFact{
 		{Stage: policy.TypedFallbackQueryStage{Kind: "album", Query: "earlier album", Limit: 10},
-			Result: persistence.MatchingFallbackUniverse{Version: 1, Kind: "provider_release_search", ReleaseIDs: []string{selected},
-				Hits: []persistence.MatchingFallbackUniverseHit{{ID: selected, Score: &earlier, ReleaseIDs: []string{selected}}}}},
+			Result: persistence.MatchingFallbackUniverse{Version: 1, Kind: "provider_release_search", ReleaseIDs: []string{alternative},
+				Hits: []persistence.MatchingFallbackUniverseHit{{ID: alternative, Score: &earlier, ReleaseIDs: []string{alternative}}}}},
 		{Stage: policy.TypedFallbackQueryStage{Kind: "track", Query: "selected recording", Limit: 10},
 			Result: persistence.MatchingFallbackUniverse{Version: 1, Kind: "provider_recording_search", ReleaseIDs: fixture.releaseKeys,
 				Hits: []persistence.MatchingFallbackUniverseHit{
 					{ID: recording, Score: &chosen, ReleaseIDs: []string{selected}},
-					{ID: alternativeRecording, Score: &unranked, ReleaseIDs: []string{alternative}},
+					{ID: alternativeRecording, Score: &other, ReleaseIDs: []string{alternative}},
 				}}},
 	} {
 		exec(`INSERT INTO matching_fallback_stage_fact(run_id,stage_index,fact) VALUES (?,?,?::jsonb)`, runID, index, encode(fact))
@@ -217,7 +217,7 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 		if err := json.Unmarshal(review.Candidates[0].Edges[0], &edge); err != nil {
 			t.Fatal(err)
 		}
-		if score := edge.Assignment.RecordingMusicBrainzScore; score == nil || *score != chosen ||
+		if edge.Assignment.RecordingMusicBrainzScore != nil ||
 			edge.Assignment.ReleaseMusicBrainzScore != nil || !reflect.DeepEqual(edge.Assignment.ReleaseTitle.Candidate, []string{releaseTitle}) ||
 			!reflect.DeepEqual(edge.Assignment.ReleaseTitle.Source, []string{sourceTitle}) {
 			t.Fatalf("confidence borrowed another stage or missed current edition values: %+v", edge)
