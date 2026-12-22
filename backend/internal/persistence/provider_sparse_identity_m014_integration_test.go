@@ -78,6 +78,11 @@ func TestM014SparseIdentitiesAndProvisionalTracks(t *testing.T) {
 	}
 	assertCard("provider_artist", artist, "name")
 	assertCard("provider_release", m014Release, "title")
+	var title string
+	if err := f.db.NewRaw(`SELECT title FROM provider_recording WHERE provider_id=? AND provider_key=?`,
+		f.source.ProviderID, recordingA).Scan(ctx, &title); err != nil || title != "direct" {
+		t.Fatalf("direct recording title: %q %v", title, err)
+	}
 	var count int
 	if err := f.db.NewRaw(`SELECT count(*) FROM provider_artist WHERE provider_id=? AND provider_key=?`, f.source.ProviderID, newArtist).Scan(ctx, &count); err != nil || count != 1 {
 		t.Fatalf("missing nested artist identity: %d %v", count, err)
@@ -112,6 +117,17 @@ func TestM014SparseIdentitiesAndProvisionalTracks(t *testing.T) {
 	}
 	assertCard("provider_artist", artist, "name")
 	assertCard("provider_recording", recordingB, "title")
+	if err := f.db.NewRaw(`SELECT title FROM provider_release WHERE provider_id=? AND provider_key=?`,
+		f.source.ProviderID, m014Release).Scan(ctx, &title); err != nil || title != "release" {
+		t.Fatalf("direct release title: %q %v", title, err)
+	}
+	if err := f.db.NewRaw(`SELECT count(*) FROM provider_source_release_artist_credit c
+		JOIN provider_artist a ON a.provider_id=c.provider_id AND a.id=c.artist_id
+		JOIN provider_release r ON r.provider_id=c.provider_id AND r.id=c.release_id
+		WHERE c.provider_source_id=? AND a.provider_key=? AND r.provider_key=?`,
+		f.source.ID, artist, m014Release).Scan(ctx, &count); err != nil || count != 1 {
+		t.Fatalf("credit with remapped release and artist IDs: %d %v", count, err)
+	}
 	if err := f.db.NewRaw(`SELECT count(*) FROM provider_release_track t
 		JOIN provider_recording r ON r.id=t.recording_id
 		JOIN provider_source_release_track s ON s.track_id=t.id AND s.recording_id=t.recording_id

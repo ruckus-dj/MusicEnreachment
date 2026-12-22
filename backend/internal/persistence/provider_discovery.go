@@ -79,7 +79,7 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 		fence := *response.Delivery
 		response.Delivery = &fence
 	}
-	err := retryProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
+	err := repository.saveProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
 		return repository.applyDiscoveryAttempt(ctx, attempt, &fetchOrder, beforeSource, beforeGraph, afterGraph, &retry)
 	})
 	if errors.Is(err, errArtistReceiptAlreadyCaptured) {

@@ -386,14 +386,17 @@ func TestMatchingArtistSiblingReceiptDoesNotBumpMandatoryRevisionPostgreSQL(t *t
 	}
 	before := readRevision(ctx)
 	var mandatoryRevision int64
-	// Commit the mandatory receipt after the sibling's repeatable-read
-	// snapshot has started, but before the sibling writes its own receipt.
+	// Commit the mandatory receipt and then parent progress after the sibling's
+	// repeatable-read snapshot starts, before it writes its own receipt.
 	hook := &deliveryOptimisticHook{compete: func(ctx context.Context) {
 		writer, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		page := json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
 		if err := run.cache.ApplySuccessfulDiscovery(writer, acceptedMandatorySearchFixture(run, page)); err != nil {
 			t.Fatalf("capture mandatory receipt during sibling transaction: %v", err)
+		}
+		if _, err := db.ExecContext(writer, `UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1 WHERE id=?`, runID); err != nil {
+			t.Fatalf("commit concurrent parent progress: %v", err)
 		}
 		mandatoryRevision = readRevision(writer)
 		if mandatoryRevision <= before {
