@@ -18,10 +18,23 @@ func (service *ProviderFetchService) hydrateRecoveryShortlist(
 	scope *matchingLocalRecheckProviderScope,
 	ids []string,
 ) (persistence.ProviderMatchingSnapshot, error) {
-	var empty persistence.ProviderMatchingSnapshot
 	if len(ids) == 0 || len(ids) > MatchingReleaseShortlistLimit {
-		return empty, fmt.Errorf("%w: recovery shortlist must contain 1 to %d releases",
+		return persistence.ProviderMatchingSnapshot{}, fmt.Errorf("%w: recovery shortlist must contain 1 to %d releases",
 			ErrMatchingLocalRecheckMusicBrainzIncomplete, MatchingReleaseShortlistLimit)
+	}
+	return service.hydrateRecoveryUniverse(ctx, scope, ids)
+}
+
+// hydrateRecoveryUniverse hydrates each distinct release and its required
+// recording cards. The discovery query limit does not bound the release set.
+func (service *ProviderFetchService) hydrateRecoveryUniverse(
+	ctx context.Context,
+	scope *matchingLocalRecheckProviderScope,
+	ids []string,
+) (persistence.ProviderMatchingSnapshot, error) {
+	var empty persistence.ProviderMatchingSnapshot
+	if len(ids) == 0 {
+		return empty, fmt.Errorf("%w: recovery universe has no releases", ErrMatchingLocalRecheckMusicBrainzIncomplete)
 	}
 	if scope == nil || scope.Config.Identity != scope.Source.ConfigurationIdentity ||
 		musicBrainzEndpoint(scope.Config) != scope.Source.Endpoint {

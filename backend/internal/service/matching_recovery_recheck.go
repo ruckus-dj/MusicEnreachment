@@ -38,7 +38,7 @@ func (service *ProviderFetchService) recoverLocalSearch(
 		}
 		return nil
 	}
-	snapshot, err := service.hydrateRecoveryShortlist(ctx, scope, discovery.Shortlist)
+	snapshot, err := service.hydrateRecoveryUniverse(ctx, scope, discovery.Shortlist)
 	if err != nil {
 		return err
 	}
@@ -90,7 +90,7 @@ func validateRecoveryContinuation(result MatchingLocalRecheckRetrievalResult) er
 	d := result.Recovery
 	if d.Version != policy.RecoveryPlanVersion || len(d.Receipts) < 2 || !strings.HasPrefix(d.Receipts[0].Key, "artist-search:0:1:") || len(result.Evidence) != 1 ||
 		result.CanonicalDependencies == nil || len(result.SearchKeys) != 0 || len(result.SearchScores) != 0 ||
-		len(d.Shortlist) > MatchingReleaseShortlistLimit || !slices.IsSorted(d.Shortlist) {
+		!slices.IsSorted(d.Shortlist) {
 		return ErrMatchingLocalRecheckMusicBrainzIncomplete
 	}
 	evidence := result.Evidence[0]
@@ -123,25 +123,6 @@ func validateRecoveryContinuation(result MatchingLocalRecheckRetrievalResult) er
 		}
 	}
 	return nil
-}
-
-// Local comparison must cover the same files as the incumbent. Excluding
-// the winner and solving once more detects ties without a second threshold.
-func recoveryRecheckTied(ctx context.Context, target *persistence.MatchingLocalRecheckTarget,
-	retrieval MatchingLocalRecheckMusicBrainzRetrieval, winner MatchingLayoutSelection,
-) (bool, error) {
-	if len(retrieval.Shortlist) < 2 {
-		return false, nil
-	}
-	ids, snapshot := recoveryAlternatives(retrieval.Snapshot, winner.ReleaseID)
-	other, err := CalculateMatchingLayoutStage(ctx, target.Captures, ids, snapshot, nil, nil, target.Threshold)
-	if err != nil {
-		return false, err
-	}
-	if other.Decision.Status == MatchingLayoutSelectionIndeterminate {
-		return false, ErrMatchingLocalRecheckMusicBrainzIncomplete
-	}
-	return RecoveryLayoutsTied(winner, other.Decision), nil
 }
 
 func recoveryAlternatives(original persistence.ProviderMatchingSnapshot, winner string) ([]string, persistence.ProviderMatchingSnapshot) {

@@ -43,6 +43,7 @@ type MatchingLocalRecheckTargetWitness struct {
 // while run-owned search scores preserve discovery inputs for scoring.
 type MatchingLocalRecheckRetrievalResult struct {
 	Recovery                     *recoveryDiscovery                                    `json:"recovery,omitempty"`
+	AlbumFirst                   []localAlbumFirstReceipt                              `json:"album_first,omitempty"`
 	Owner                        *MatchingLocalRecheckContinuationOwner                `json:"owner,omitempty"`
 	CanonicalDependencies        *persistence.MatchingCanonicalDependencies            `json:"canonical_dependencies,omitempty"`
 	CanonicalScoringDependencies *persistence.MatchingCanonicalDependencies            `json:"canonical_scoring_dependencies,omitempty"`
@@ -283,6 +284,9 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 	if err == nil && result.Recovery != nil {
 		err = validateRecoveryTarget(target.Captures, result.Recovery)
 	}
+	if err == nil && len(result.AlbumFirst) != 0 {
+		err = validateLocalAlbumFirstTarget(target.Captures, result.AlbumFirst)
+	}
 	if err == nil {
 		retrieval, err = service.retriever.ResumeMatchingLocalRecheckMusicBrainz(ctx, source, result)
 	}
@@ -324,7 +328,7 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 	if retrieval.NoResult {
 		return service.retain(ctx, *target, retrieval.Evidence)
 	}
-	result, err := RecheckMatchingLayout(ctx, MatchingLayoutRecheckInput{
+	input := MatchingLayoutRecheckInput{
 		AuthorityMode:           "automatic",
 		Captures:                target.Captures,
 		MusicBrainzShortlist:    retrieval.Shortlist,
@@ -333,21 +337,19 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 		CurrentLocal:            target.Local,
 		CurrentLocalAssignments: target.Assignments,
 		Threshold:               target.Threshold,
-	})
+	}
+	var result MatchingLayoutRecheck
+	var err error
+	if retrieval.Recovery != nil || len(retrieval.AlbumFirst) != 0 {
+		result, err = recheckLocalGlobal(ctx, input, retrieval.Recovery != nil)
+	} else {
+		result, err = RecheckMatchingLayout(ctx, input)
+	}
 	if err != nil {
 		return errors.Join(fmt.Errorf("compare Local and MusicBrainz layouts: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
 	}
 	switch result.Status {
 	case MatchingLayoutRecheckMusicBrainz:
-		if retrieval.Recovery != nil {
-			tied, err := recoveryRecheckTied(ctx, target, retrieval, result.MusicBrainz.Decision)
-			if err != nil {
-				return errors.Join(err, service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
-			}
-			if tied {
-				return service.retain(ctx, *target, retrieval.Evidence)
-			}
-		}
 		decision, err := result.MusicBrainz.DurableDecision()
 		if err != nil {
 			return errors.Join(fmt.Errorf("project MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
@@ -501,6 +503,7 @@ func (witness MatchingLocalRecheckTargetWitness) matches(target *persistence.Mat
 func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrainzRetrieval) MatchingLocalRecheckRetrievalResult {
 	return MatchingLocalRecheckRetrievalResult{
 		Recovery:                     retrieval.Recovery,
+		AlbumFirst:                   retrieval.AlbumFirst,
 		CanonicalDependencies:        retrieval.CanonicalDependencies,
 		CanonicalScoringDependencies: retrieval.CanonicalScoringDependencies,
 		Evidence:                     retrieval.Evidence,

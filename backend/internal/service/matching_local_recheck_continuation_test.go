@@ -128,34 +128,136 @@ func TestResumeLocalRecheckRejectsLegacyBeforeCacheAccess(t *testing.T) {
 
 func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 	scope := persistence.MatchingCanonicalScope{ProviderSourceID: uuid.New(), ConfigurationIdentity: "config"}
-	empty := &persistence.MatchingCanonicalDependencies{
+	deps := &persistence.MatchingCanonicalDependencies{
 		SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion, Scope: scope,
 		Entities: []persistence.MatchingCanonicalEntityRef{}, Discographies: []persistence.MatchingCanonicalDiscographyRef{},
 	}
-	stage := persistence.MatchingProviderLayoutEvidence{
-		ProviderSourceID: scope.ProviderSourceID, ConfigurationIdentity: scope.ConfigurationIdentity,
-		QueryKeys: []string{"release-search:0:10:album"}, CanonicalDependencies: empty, CanonicalScoringDependencies: empty,
+	captures := []persistence.IncomingGroupingCapture{
+		matchingLayoutRecheckCapture(uuid.New(), uuid.New(), "One", 1),
 	}
-	exhausted := MatchingLocalRecheckRetrievalResult{NoResult: true, Reason: "artistless_search_exhausted", Evidence: []persistence.MatchingProviderLayoutEvidence{stage}}
-	if err := validateLocalArtistlessCanonicalWitness(exhausted); err != nil {
-		t.Fatalf("genuine empty canonical stage: %v", err)
+	members, err := MatchingLayoutRetrievalMembers(captures)
+	if err != nil {
+		t.Fatal(err)
 	}
-	artistEmpty := MatchingLocalRecheckRetrievalResult{NoResult: true, Reason: matchingLocalRecheckArtistNoResults, Evidence: []persistence.MatchingProviderLayoutEvidence{{QueryKeys: []string{"artist-search:0:1:artist"}}}}
-	if err := validateLocalArtistlessCanonicalWitness(artistEmpty); err != nil {
-		t.Fatalf("genuine empty artist search: %v", err)
+	plan, err := localAlbumFirstPlan(members)
+	if err != nil || len(plan.Stages) < 2 {
+		t.Fatalf("missing stages: %v, %v", plan, err)
 	}
-	positive := MatchingLocalRecheckRetrievalResult{Evidence: []persistence.MatchingProviderLayoutEvidence{stage}, CanonicalDependencies: empty, CanonicalScoringDependencies: empty, SearchKeys: map[uuid.UUID]MatchingSearchKeys{uuid.New(): {Release: stage.QueryKeys[0]}}}
-	if err := validateLocalArtistlessCanonicalWitness(positive); err != nil {
-		t.Fatalf("canonical positive: %v", err)
+	var receipts []localAlbumFirstReceipt
+	for _, stage := range plan.Stages {
+		_, key, _ := localAlbumFirstStageKey(stage)
+		receipts = append(receipts, localAlbumFirstReceipt{Key: key, Digest: fmt.Sprintf("%064x", len(receipts)+1)})
 	}
-	positive.CanonicalDependencies = nil
-	if !errors.Is(validateLocalArtistlessCanonicalWitness(positive), ErrMatchingLocalRecheckMusicBrainzIncomplete) {
-		t.Fatal("positive without canonical shortlist witness accepted")
+	const universeSize = 120
+	for i := 1; i <= universeSize; i++ {
+		receipts[1].ReleaseIDs = append(receipts[1].ReleaseIDs, fmt.Sprintf("10000000-0000-4000-8000-%012x", i))
 	}
-	exhausted.Evidence[0].CanonicalScoringDependencies = nil
-	if !errors.Is(validateLocalArtistlessCanonicalWitness(exhausted), ErrMatchingLocalRecheckMusicBrainzIncomplete) {
-		t.Fatal("exhausted stage without canonical scoring witness accepted")
+	receipts[0].ReleaseIDs = receipts[1].ReleaseIDs[:1]
+	stage := localAlbumFirstEvidence(receipts)
+	stage.ProviderSourceID, stage.ConfigurationIdentity = scope.ProviderSourceID, scope.ConfigurationIdentity
+	positive := MatchingLocalRecheckRetrievalResult{
+		AlbumFirst: receipts, Evidence: []persistence.MatchingProviderLayoutEvidence{stage},
+		CanonicalDependencies: deps, CanonicalScoringDependencies: deps,
+		Shortlist: stage.ReleaseKeys, CacheKeys: stage.HydrationKeys,
 	}
+	if len(positive.Shortlist) != universeSize {
+		t.Fatalf("merged universe size = %d, want %d", len(positive.Shortlist), universeSize)
+	}
+	if err := validateLocalAlbumFirstContinuation(positive); err != nil {
+		t.Fatalf("reject complete candidate universe: %v", err)
+	}
+	if err := validateLocalAlbumFirstTarget(captures, receipts); err != nil {
+		t.Fatalf("accept exact planned stage receipts: %v", err)
+	}
+	if err := validateLocalAlbumFirstTarget(captures, receipts[:len(receipts)-1]); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+		t.Fatalf("accept an early-success continuation: %v", err)
+	}
+	positive.Shortlist = positive.Shortlist[:10]
+	if err := validateLocalAlbumFirstContinuation(positive); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+		t.Fatalf("accept an incomplete universe: %v", err)
+	}
+	positive.Shortlist = stage.ReleaseKeys
+	positive.SearchKeys = map[uuid.UUID]MatchingSearchKeys{members[0].MemberID: {Recording: receipts[1].Key}}
+	if err := validateLocalAlbumFirstContinuation(positive); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+		t.Fatalf("accept album-first search scores: %v", err)
+	}
+
+	t.Run("no usable query cannot produce an accepted empty handoff", func(t *testing.T) {
+		captures := []persistence.IncomingGroupingCapture{
+			matchingLayoutRecheckCapture(uuid.New(), uuid.New(), "One", 1),
+		}
+		captures[0].Tags = json.RawMessage(`{"TRACKNUMBER":["1"]}`)
+		members, err := MatchingLayoutRetrievalMembers(captures)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service := &ProviderFetchService{}
+		result, err := service.retrieveArtistlessLocalRecheck(t.Context(), members, nil)
+		if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) || result.NoResult {
+			t.Fatalf("missing query must fail without claiming an empty provider response: %+v, %v", result, err)
+		}
+	})
+
+	t.Run("compare exact pair sum after global ranking", func(t *testing.T) {
+		root, first, second := uuid.New(), uuid.New(), uuid.New()
+		localFirst, localSecond := uuid.New(), uuid.New()
+		input := MatchingLayoutRecheckInput{
+			AuthorityMode: "automatic",
+			Captures: []persistence.IncomingGroupingCapture{
+				matchingLayoutRecheckCapture(first, root, "One", 1),
+				matchingLayoutRecheckCapture(second, root, "Two", 2),
+			},
+			CurrentLocal: matchingLayoutRecheckRelease("local", localFirst, localSecond, "One", "Two"),
+			CurrentLocalAssignments: []MatchingLayoutAssignment{
+				{FileMemberID: first, ProviderTrackID: localFirst},
+				{FileMemberID: second, ProviderTrackID: localSecond},
+			},
+			Threshold: 0.70,
+		}
+		addEdition := func(id, title1, title2 string) {
+			input.MusicBrainzShortlist = append(input.MusicBrainzShortlist, id)
+			input.MusicBrainzSnapshot.Releases = append(input.MusicBrainzSnapshot.Releases,
+				matchingLayoutRecheckRelease(id, uuid.New(), uuid.New(), title1, title2))
+		}
+		for i := range 11 {
+			addEdition(fmt.Sprintf("a-%02d", i), "Wrong One", "Wrong Two")
+		}
+		addEdition("late-winner", "One", "Two")
+		result, err := recheckLocalGlobal(t.Context(), input, false)
+		if err != nil || result.Status != MatchingLayoutRecheckRetained ||
+			result.MusicBrainz.Decision.ReleaseID != "late-winner" || result.CurrentLocalScore != result.MusicBrainzScore {
+			t.Fatalf("equal incumbent pair sum must retain despite the winning edition's rank: %+v, %v", result, err)
+		}
+		input.CurrentLocal = matchingLayoutRecheckRelease("local", localFirst, localSecond, "Wrong One", "Wrong Two")
+		result, err = recheckLocalGlobal(t.Context(), input, false)
+		if err != nil || result.Status != MatchingLayoutRecheckMusicBrainz {
+			t.Fatalf("strict pair sum improvement must win: %+v, %v", result, err)
+		}
+		addEdition("tied-late-edition", "One", "Two")
+		result, err = recheckLocalGlobal(t.Context(), input, true)
+		if err != nil || result.Status != MatchingLayoutRecheckRetained ||
+			result.Reason != "equally scored MusicBrainz recovery editions need manual review" {
+			t.Fatalf("tied recovery cannot replace Local: %+v, %v", result, err)
+		}
+
+		third, localThird := uuid.New(), uuid.New()
+		input.Captures = append(input.Captures, matchingLayoutRecheckCapture(third, root, "Completely unrelated", 3))
+		track := input.CurrentLocal.Tracks[1]
+		track.ID, track.Position, track.DisplayedNumber = localThird, 2, "3"
+		track.RecordingTitle = "Completely unrelated"
+		input.CurrentLocal.Tracks = append(input.CurrentLocal.Tracks, track)
+		input.CurrentLocalAssignments = append(input.CurrentLocalAssignments,
+			MatchingLayoutAssignment{FileMemberID: third, ProviderTrackID: localThird})
+		split := &input.MusicBrainzSnapshot.Releases[11]
+		split.Fields = json.RawMessage(`{"release-group":{"primary-type":"Album"}}`)
+		input.MusicBrainzSnapshot.Releases = []persistence.MatchingRelease{*split}
+		input.MusicBrainzShortlist = []string{split.ProviderKey}
+		input.Threshold = 1
+		result, err = recheckLocalGlobal(t.Context(), input, false)
+		if err != nil || result.Status != MatchingLayoutRecheckRetained || !result.MusicBrainz.SplitLeftovers {
+			t.Fatalf("a proved split must keep Local without retrying: %+v, %v", result, err)
+		}
+	})
 }
 
 type localContinuationRepository struct {
@@ -180,20 +282,27 @@ func TestLocalEmptyProofsContinueToRetain(t *testing.T) {
 		SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion, Scope: scope,
 		Entities: []persistence.MatchingCanonicalEntityRef{}, Discographies: []persistence.MatchingCanonicalDiscographyRef{},
 	}
+	receipts := []localAlbumFirstReceipt{{Key: "release-search:0:10:test", Digest: fmt.Sprintf("%064x", 1)}}
+	stage := localAlbumFirstEvidence(receipts)
+	stage.ProviderSourceID, stage.ConfigurationIdentity = scope.ProviderSourceID, scope.ConfigurationIdentity
 	for _, tt := range []struct {
 		name   string
 		reason string
 		stage  persistence.MatchingProviderLayoutEvidence
+		album  bool
 	}{
-		{"empty artist search", matchingLocalRecheckArtistNoResults, persistence.MatchingProviderLayoutEvidence{QueryKeys: []string{"artist-search:0:1:test"}}},
-		{"empty canonical stage", "artistless_search_exhausted", persistence.MatchingProviderLayoutEvidence{
-			ProviderSourceID: scope.ProviderSourceID, ConfigurationIdentity: scope.ConfigurationIdentity,
-			QueryKeys: []string{"release-search:0:10:test"}, CanonicalDependencies: deps, CanonicalScoringDependencies: deps,
-		}},
+		{"empty artist search", matchingLocalRecheckArtistNoResults, persistence.MatchingProviderLayoutEvidence{QueryKeys: []string{"artist-search:0:1:test"}}, false},
+		{"empty canonical stage", localAlbumFirstNoCandidates, stage, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			retrieval := MatchingLocalRecheckRetrievalResult{NoResult: true, Reason: tt.reason, Evidence: []persistence.MatchingProviderLayoutEvidence{tt.stage}}
-			if err := validateLocalArtistlessCanonicalWitness(retrieval); err != nil {
+			validate := validateLocalArtistlessCanonicalWitness
+			if tt.album {
+				retrieval.AlbumFirst = receipts
+				retrieval.CanonicalDependencies, retrieval.CanonicalScoringDependencies = deps, deps
+				validate = validateLocalAlbumFirstContinuation
+			}
+			if err := validate(retrieval); err != nil {
 				t.Fatal(err)
 			}
 			target := persistence.MatchingLocalRecheckTarget{ID: uuid.New(), Next: time.Now()}
