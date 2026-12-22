@@ -163,6 +163,8 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	} else {
 		fixture = newAnalysisDispatchFixtureWithMetadata(t)
 	}
+	// This workflow specifically exercises mandatory artist-search retries.
+	fixture.useArtistRouteMetadata()
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	analysis := fixture.startWithMetadata(t, ctx)

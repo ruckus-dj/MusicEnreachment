@@ -85,6 +85,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	} else {
 		fixture = newAnalysisDispatchFixtureWithMetadata(t)
 	}
+	fixture.useArtistRouteMetadata()
 	database := fixture.database
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

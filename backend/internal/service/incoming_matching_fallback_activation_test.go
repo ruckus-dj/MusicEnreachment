@@ -65,7 +65,7 @@ func TestCurrentReconcileActivatesArtistlessFallbackAtObservedGeneration(t *test
 	if admission.artist != 0 || len(admission.fallbacks) != 1 || admission.fallbacks[0].RequestGeneration != 12 {
 		t.Fatalf("artist admissions=%d fallback admissions=%+v", admission.artist, admission.fallbacks)
 	}
-	if len(admission.fallbacks[0].Plan.Stages) != 3 || admission.fallbacks[0].Provider.Operation == nil || len(provider.prepared) != 1 {
+	if len(admission.fallbacks[0].Plan.Stages) != 2 || admission.fallbacks[0].Provider.Operation == nil || len(provider.prepared) != 1 || provider.prepared[0] != `release_search:release:"Album"` {
 		t.Fatalf("fallback plan=%+v provider requests=%v", admission.fallbacks[0].Plan, provider.prepared)
 	}
 	if len(requests.acked) != 1 || requests.acked[0].RequestedGeneration != 12 {

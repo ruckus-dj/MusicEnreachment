@@ -7,11 +7,14 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
-	"github.com/anyascii/go"
+	"github.com/google/uuid"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
+
+const TypedFallbackQueryPlanVersion = 2
 
 // TypedFallbackQueryPlan is an immutable, finite sequence of typed provider
 // searches. It is shared by planning and persistence so durable plans do not
@@ -32,56 +35,163 @@ type TypedFallbackQueryStage struct {
 // operation kind and cache-key prefix. The bool is false for unknown stages.
 func ProviderKindForFallbackStage(stageKind string) (providerKind, cachePrefix string, ok bool) {
 	switch stageKind {
-	case "album":
+	case "release_id":
+		return "provider_release_lookup", "release-lookup", true
+	case "album", "artist_releases":
 		return "provider_release_search", "release-search", true
-	case "album_track", "track":
+	case "isrc", "track":
 		return "provider_recording_search", "recording-search", true
 	default:
 		return "", "", false
 	}
 }
 
-// PlanFallbackQueries derives the approved finite fallback plan from selected
-// metadata captures. The bool reports whether the group can use the artist
-// search instead.
-func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan, bool) {
-	if album := compilationSearchAlbum(tagSets); album != "" {
-		query := fallbackFieldQuery("release", fallbackUnique(appendFallbackQueryTerms(nil, []string{album})))
-		return TypedFallbackQueryPlan{SchemaVersion: 1, Stages: []TypedFallbackQueryStage{
-			{Kind: "album", Query: query, Limit: 10},
-		}}, false
-	}
-	releaseTerms, recordingTerms := make([]string, 0), make([]string, 0)
-	artistBearing := false
+func editionIdentity(tagSets []map[string][]string) (string, []string) {
+	var ids, albums []string
 	for _, tags := range tagSets {
-		for _, artist := range queryArtistValues(tags) {
-			if fallbackHasText(artist) {
-				artistBearing = true
-			}
+		mbids, _ := fallbackTagValues(tags, "RELEASEMBID", "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID",
+			"MUSICBRAINZ_ALBUM_ID", "MUSICBRAINZ_RELEASEID", "MUSICBRAINZ RELEASE ID", "MUSICBRAINZ_RELEASE_ID",
+			"MUSICBRAINZ_RELEASEMBID")
+		ids = append(ids, mbids...)
+		titles, _ := fallbackTagValues(tags, "ALBUM", "ALBUMTITLE", "ALBUM TITLE")
+		albums = append(albums, titles...)
+	}
+	titles := boundedAlbumTitles(albums)
+	if keys := recoveryTextValues(ids); len(keys) == 1 {
+		if id, err := uuid.Parse(keys[0]); err == nil && id != uuid.Nil {
+			return id.String(), titles
 		}
-		album, _ := fallbackTagValues(tags, "ALBUM", "ALBUMTITLE", "ALBUM TITLE")
-		track, _ := fallbackTagValues(tags, "TITLE", "TRACK", "TRACKTITLE", "TRACK TITLE")
-		releaseTerms = appendFallbackQueryTerms(releaseTerms, album)
-		recordingTerms = appendFallbackQueryTerms(recordingTerms, track)
 	}
-	releaseTerms = fallbackUnique(releaseTerms)
-	recordingTerms = fallbackUnique(recordingTerms)
-	stages := make([]TypedFallbackQueryStage, 0, 3)
-	switch {
-	case len(releaseTerms) > 0 && len(recordingTerms) > 0:
-		albumQuery := fallbackFieldQuery("release", releaseTerms)
-		trackQuery := fallbackFieldQuery("recording", recordingTerms)
-		stages = append(stages,
-			TypedFallbackQueryStage{Kind: "album_track", Query: "(" + albumQuery + ") AND (" + trackQuery + ")", Limit: 10},
-			TypedFallbackQueryStage{Kind: "album", Query: albumQuery, Limit: 10},
-			TypedFallbackQueryStage{Kind: "track", Query: trackQuery, Limit: 10},
-		)
-	case len(releaseTerms) > 0:
-		stages = append(stages, TypedFallbackQueryStage{Kind: "album", Query: fallbackFieldQuery("release", releaseTerms), Limit: 10})
-	case len(recordingTerms) > 0:
-		stages = append(stages, TypedFallbackQueryStage{Kind: "track", Query: fallbackFieldQuery("recording", recordingTerms), Limit: 10})
+	return "", titles
+}
+
+// Require a release title but let the index rank matches using optional hints.
+// Neither a wrong date nor an incomplete set of files can veto a candidate.
+func editionQueries(titles []string, sets []map[string][]string) (string, string) {
+	var artist string
+	var dates, catalogs []string
+	for i, tags := range sets {
+		credits := recoveryTextValues(queryArtistValues(tags))
+		if len(credits) != 1 || i != 0 && !strings.EqualFold(credits[0], artist) {
+			artist = ""
+		} else if i == 0 {
+			artist = credits[0]
+		}
+		d, c := ReleaseRankHints(tags)
+		dates, catalogs = append(dates, d...), append(catalogs, c...)
 	}
-	return TypedFallbackQueryPlan{SchemaVersion: 1, Stages: stages}, artistBearing
+	terms := append(titles, recoveryAlbumVariants(titles)...)
+	query := fallbackFieldQuery("release", boundedAlbumTitles(terms))
+	var hints []string
+	if len(sets) > 1 {
+		hints = append(hints, fmt.Sprintf("tracksmedium:%d^2", len(sets)))
+	}
+	if values := recoveryTextValues(catalogs); len(values) == 1 {
+		hints = append(hints, fallbackFieldQuery("catno", values)+"^4")
+	}
+	if values := recoveryTextValues(dates); len(values) == 1 && len(values[0]) >= 4 &&
+		strings.Trim(values[0][:4], "0123456789") == "" {
+		hints = append(hints, "date:"+values[0][:4]+"*")
+	}
+	var byArtist string
+	if artist != "" {
+		credit := fallbackFieldQuery("artistname", []string{artist})
+		artistHints := []string{query + "^4"}
+		var words []string
+		for _, title := range titles {
+			words = append(words, strings.Fields(fallbackCanonicalText(title))...)
+		}
+		if words = fallbackUnique(words); len(words) != 0 {
+			artistHints = append(artistHints, fallbackFieldQuery("release", words)+"^2")
+		}
+		artistHints = append(artistHints, hints...)
+		byArtist = boostedEditionQuery(credit, artistHints)
+		if byArtist == credit {
+			// A verbose per-word clause must not displace a complete phrase.
+			byArtist = boostedEditionQuery(credit, append([]string{query + "^4"}, hints...))
+		}
+		hints = append(hints, credit+"^4")
+	}
+	return boostedEditionQuery(query, hints), byArtist
+}
+
+func boostedEditionQuery(query string, hints []string) string {
+	if len(hints) == 0 {
+		return query
+	}
+	boosted := "+(" + query + ") (" + strings.Join(hints, " OR ") + ")"
+	if len(boosted) > 2048 {
+		return query
+	}
+	return boosted
+}
+
+// PlanFallbackQueries is the common edition-first plan. The bool selects
+// artist acquisition only for groups lacking both release ID and album.
+func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan, bool) {
+	id, titles := editionIdentity(tagSets)
+	plan := TypedFallbackQueryPlan{SchemaVersion: TypedFallbackQueryPlanVersion, Stages: make([]TypedFallbackQueryStage, 0, 5)}
+	if id == "" && len(titles) == 0 && len(artistQueryTerms(tagSets)) != 0 {
+		return plan, true
+	}
+	add := func(kind, query string) {
+		plan.Stages = append(plan.Stages, TypedFallbackQueryStage{Kind: kind, Query: query, Limit: 10})
+	}
+	if id != "" {
+		add("release_id", id)
+	}
+	var byArtist string
+	if len(titles) != 0 {
+		album, artist := editionQueries(titles, tagSets)
+		byArtist = artist
+		add("album", album)
+	}
+	if search := PlanISRCRecovery(tagSets, nil).RecordingSearch; search != nil {
+		add("isrc", recordingEditionQuery(search.Query))
+	}
+	var tracks []string
+	specificity := make(map[string]int)
+	for _, tags := range tagSets {
+		names, _ := fallbackTagValues(tags, "TITLE", "TRACKTITLE", "TRACK TITLE")
+		names = recoveryTextValues(names)
+		if len(names) == 0 {
+			continue
+		}
+		track := fallbackFieldQuery("recording", names)
+		artists, _ := fallbackTagValues(tags, "ARTIST")
+		if credits := recoveryTextValues(artists); len(credits) != 0 {
+			track = "(" + track + " AND " + fallbackFieldQuery("artistname", credits) + ")"
+		} else if len(titles) > 0 {
+			track = "(" + track + " AND " + fallbackFieldQuery("release", titles) + ")"
+		}
+		if len(track) <= 600 {
+			tracks = append(tracks, track)
+			specificity[track] = utf8.RuneCountInString(names[0])
+		}
+	}
+	if len(tracks) > 0 {
+		// Prefer longer titles over generic short names, independently of
+		// the input order, script byte width, and artist credit length.
+		sort.Slice(tracks, func(i, j int) bool {
+			a, b := tracks[i], tracks[j]
+			if specificity[a] != specificity[b] {
+				return specificity[a] > specificity[b]
+			}
+			return a < b
+		})
+		tracks = fallbackUnique(tracks)
+		add("track", recordingEditionQuery(strings.Join(tracks[:min(len(tracks), 3)], " OR ")))
+	}
+	if byArtist != "" && len(byArtist) <= 2048 {
+		add("artist_releases", byArtist)
+	}
+	return plan, false
+}
+
+// Standalone recordings have no edition to match. Do not spend one of the
+// ten hits on them or treat a missing release list as a valid empty response.
+func recordingEditionQuery(query string) string {
+	return "(" + query + ") AND reid:*"
 }
 
 func fallbackTagValues(tags map[string][]string, aliases ...string) ([]string, bool) {
@@ -104,17 +214,6 @@ func fallbackTagValues(tags map[string][]string, aliases ...string) ([]string, b
 		values = append(values, tags[key]...)
 	}
 	return values, present
-}
-
-func appendFallbackQueryTerms(terms, values []string) []string {
-	for _, value := range values {
-		if !fallbackHasText(value) {
-			continue
-		}
-		canonical := fallbackCanonicalText(value)
-		terms = append(terms, value, canonical, anyascii.Transliterate(value), anyascii.Transliterate(canonical))
-	}
-	return terms
 }
 
 func fallbackFieldQuery(field string, values []string) string {
@@ -186,13 +285,20 @@ func CanonicalFallbackQueryPlan(raw json.RawMessage) (json.RawMessage, error) {
 	if err := decoder.Decode(&plan); err != nil {
 		return nil, fmt.Errorf("decode fallback query plan: %w", err)
 	}
-	if plan.SchemaVersion != 1 || len(plan.Stages) > 3 {
+	ordering := map[string]int{"release_id": 0, "album": 1, "isrc": 2, "track": 3, "artist_releases": 4}
+	if plan.SchemaVersion != TypedFallbackQueryPlanVersion || len(plan.Stages) > len(ordering) {
 		return nil, fmt.Errorf("fallback query plan version or stage count is invalid")
 	}
 	previous := -1
 	for _, stage := range plan.Stages {
-		order := map[string]int{"album_track": 0, "album": 1, "track": 2}[stage.Kind]
-		if _, ok := map[string]bool{"album_track": true, "album": true, "track": true}[stage.Kind]; !ok || order <= previous ||
+		order, ok := ordering[stage.Kind]
+		if stage.Kind == "release_id" {
+			id, err := uuid.Parse(stage.Query)
+			if err != nil || id == uuid.Nil || id.String() != stage.Query {
+				return nil, fmt.Errorf("invalid release identity")
+			}
+		}
+		if !ok || order <= previous ||
 			strings.TrimSpace(stage.Query) == "" || stage.Offset != 0 || stage.Limit != 10 {
 			return nil, fmt.Errorf("fallback query plan stage is invalid")
 		}

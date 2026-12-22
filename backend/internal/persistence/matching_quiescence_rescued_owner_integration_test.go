@@ -21,6 +21,10 @@ func TestQuiescencePreservesRescuedActiveOwnerPostgreSQL(t *testing.T) {
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	fixture := newIncomingMatchFixture(t, ctx, db)
+	// This test admits the artist route, which requires an absent album.
+	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET observed_tags=observed_tags - 'ALBUM'`); err != nil {
+		t.Fatal(err)
+	}
 	setup := persistence.NewSetupManagerRepository(db)
 	inventory := persistence.NewSourceInventoryRepository(db)
 	client := openScanEnqueueRiver(t, db)

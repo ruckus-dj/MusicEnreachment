@@ -150,7 +150,7 @@ var recoveryFeaturing = regexp.MustCompile(`(?i)[[:space:]]+(feat\.?|ft\.?|featu
 
 // PlanRecoverySearch uses effective tags only after a successful, empty artist
 // search. It neither performs searches nor changes the original search plan.
-func PlanRecoverySearch(outcome RecoveryOutcome, tags []map[string][]string, compilation bool) []RecoveryStage {
+func PlanRecoverySearch(outcome RecoveryOutcome, tags []map[string][]string) []RecoveryStage {
 	if outcome != RecoveryEmpty {
 		return nil
 	}
@@ -172,9 +172,7 @@ func PlanRecoverySearch(outcome RecoveryOutcome, tags []map[string][]string, com
 		stages = append(stages, RecoveryStage{Kind: kind, Limit: recoverySearchLimit, Key: key, Inputs: inputs})
 	}
 	add("isrc", fallbackUnique(codes))
-	if !compilation {
-		add("participants", recoveryParticipants(tags))
-	}
+	add("participants", recoveryParticipants(tags))
 	add("album", recoveryTextValues(albums))
 	return stages
 }

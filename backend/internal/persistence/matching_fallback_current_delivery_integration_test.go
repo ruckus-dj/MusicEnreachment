@@ -228,14 +228,20 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsThenStopsAtFullEdition(t
 			t.Fatalf("scoring job count=%d, want %d: %v", count, want, err)
 		}
 	}
-	saveCard := func(key string, raw json.RawMessage, graph persistence.ProviderGraph) {
+	saveCard := func(key string, raw json.RawMessage, graph persistence.ProviderGraph, delivery *persistence.ProviderDeliveryFence) {
 		t.Helper()
 		ticket, err := cache.BeginRefresh(ctx, f.sourceID, key, f.identity)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: raw, Graph: graph,
+		applyCtx := ctx
+		if delivery != nil {
+			bounded, parent := holdProviderReceiptParent(t, f.db, f.runID)
+			defer func() { _ = parent.Rollback() }()
+			applyCtx = bounded
+		}
+		if err := cache.ApplySuccessfulResponse(applyCtx, persistence.ProviderSuccessfulResponse{
+			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: raw, Graph: graph, Delivery: delivery,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -249,7 +255,28 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsThenStopsAtFullEdition(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	saveCard("release-lookup:"+releaseID, release, graph)
+	releaseKey := "release-lookup:" + releaseID
+	var hydrationID uuid.UUID
+	if err := f.db.NewRaw(`SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=? AND cache_key=?`,
+		f.runID, releaseKey).Scan(ctx, &hydrationID); err != nil {
+		t.Fatal(err)
+	}
+	hydration, err := f.repository.GetOperation(ctx, hydrationID)
+	if err != nil || hydration == nil || hydration.RiverJobID == nil {
+		t.Fatalf("read release hydration: operation=%+v err=%v", hydration, err)
+	}
+	epoch, claimed, err = f.repository.ClaimProviderOperationDelivery(ctx, hydration.ID, hydration.Attempt, *hydration.RiverJobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim release hydration: claimed=%t err=%v", claimed, err)
+	}
+	if _, err := f.db.NewRaw(`UPDATE operation SET state='running',stage='fetching_provider',started_at=now() WHERE id=?`, hydrationID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hydrationFence := persistence.ProviderDeliveryFence{OperationID: hydrationID, Attempt: hydration.Attempt, RiverJobID: *hydration.RiverJobID, ExecutionEpoch: epoch}
+	saveCard(releaseKey, release, graph, &hydrationFence)
+	if receipt, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, hydrationFence); err != nil || receipt != nil || direct {
+		t.Fatalf("release hydration is not a fallback retrieval stage: receipt=%+v direct=%t err=%v", receipt, direct, err)
+	}
 	// Lose the last registration write after the missing recording has
 	// already provisionally acquired its operation, dependency and job.
 	{
@@ -326,7 +353,7 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsThenStopsAtFullEdition(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	saveCard("recording-lookup:"+recordingID, card, graph)
+	saveCard("recording-lookup:"+recordingID, card, graph, nil)
 	request, err := provider.PrepareOperation(ctx, "recording_lookup", recordingID, 0, 0, false)
 	if err != nil {
 		t.Fatal(err)

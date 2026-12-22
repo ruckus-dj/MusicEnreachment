@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
 
 // MatchingFallbackUniverseVersion distinguishes universe hydration from legacy
@@ -28,9 +29,36 @@ type MatchingFallbackUniverse struct {
 	Hits       []MatchingFallbackUniverseHit `json:"hits"`
 }
 
+type fallbackReleaseLookupMiss struct {
+	MBID    string `json:"mbid"`
+	Outcome string `json:"lookup_outcome"`
+}
+
+// MatchingFallbackReleaseLookupMiss encodes the authoritative not-found
+// outcome separately from a successful MusicBrainz release card.
+func MatchingFallbackReleaseLookupMiss(mbid string) json.RawMessage {
+	encoded, _ := json.Marshal(fallbackReleaseLookupMiss{MBID: mbid, Outcome: "not_found"})
+	return encoded
+}
+
+// MatchingFallbackReleaseLookupIDs validates a direct response against the
+// requested edition. A direct lookup never supplies a search score.
+func MatchingFallbackReleaseLookupIDs(mbid string, payload json.RawMessage) ([]string, error) {
+	if !validCanonicalID(mbid) {
+		return nil, fmt.Errorf("fallback release lookup: invalid requested MBID")
+	}
+	if matchingJSONEqual(payload, MatchingFallbackReleaseLookupMiss(mbid)) {
+		return []string{}, nil
+	}
+	if err := musicbrainz.ValidateLookupPayload("release", mbid, payload); err != nil {
+		return nil, fmt.Errorf("fallback release lookup: %w", err)
+	}
+	return []string{mbid}, nil
+}
+
 func matchingFallbackUniverseFromPayload(kind string, payload json.RawMessage) (MatchingFallbackUniverse, error) {
 	var result MatchingFallbackUniverse
-	ids, err := fallbackReceiptReleaseIDs(kind, payload)
+	ids, err := FallbackSearchReleaseIDs(kind, payload)
 	if err != nil {
 		return result, fmt.Errorf("fallback universe: invalid search: %w", err)
 	}

@@ -17,7 +17,6 @@ type recoveryReport struct {
 	DatabaseErrors int            `json:"database_errors"`
 	Rejected       int            `json:"rejected"`
 	Empty          int            `json:"confirmed_empty"`
-	Compilations   int            `json:"compilations"`
 	NoInputs       int            `json:"no_inputs"`
 	Planned        map[string]int `json:"planned_groups"`
 	Inputs         map[string]int `json:"planned_inputs"`
@@ -151,17 +150,12 @@ func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput, pro
 			}
 		}
 	}
-	sets, err := service.AssessIncomingCompilations(files)
-	if err != nil {
+	if _, err := service.AssessIncomingAlbumSequences(files); err != nil {
 		report.Rejected++
 		return
 	}
 	report.Empty++
-	compilation := len(sets) == 1 && sets[0].Outcome == service.IncomingCompilationStrongCandidate
-	if compilation {
-		report.Compilations++
-	}
-	stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, tags, compilation)
+	stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, tags)
 	if len(stages) == 0 {
 		report.NoInputs++
 	}

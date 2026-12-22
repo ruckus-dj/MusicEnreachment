@@ -590,7 +590,8 @@ func validateCanonicalMatchingAcquisitionIntent(intent MatchingAcquisitionIntent
 	for index := range canonicalIntent.InitialProviderInputs {
 		request := &canonicalIntent.InitialProviderInputs[index]
 		if intent.SchemaVersion == matchingAutomaticFallbackAcquisitionIntentVersion {
-			if (request.Kind != "provider_release_search" && request.Kind != "provider_recording_search") || request.CacheKey == "" {
+			if (request.Kind != "provider_release_search" && request.Kind != "provider_recording_search" &&
+				request.Kind != "provider_release_lookup") || request.CacheKey == "" {
 				return fmt.Errorf("saved initial provider input is invalid")
 			}
 		} else if request.Kind != "provider_artist_search" {
@@ -1413,7 +1414,11 @@ func validateCanonicalArtistLookupChild(children []MatchingProviderRequest, sour
 	return nil
 }
 
-func fallbackReceiptReleaseIDs(kind string, payload json.RawMessage) ([]string, error) {
+var ErrRecordingReleaseListMissing = errors.New("recording releases are missing")
+
+// FallbackSearchReleaseIDs validates the entire page before selecting a
+// bounded set of cards to hydrate. A recording can name hundreds of releases.
+func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, error) {
 	var envelope struct {
 		Count      *int `json:"count"`
 		Offset     *int `json:"offset"`
@@ -1433,10 +1438,13 @@ func fallbackReceiptReleaseIDs(kind string, payload json.RawMessage) ([]string, 
 	set := make(map[string]struct{})
 	add := func(value string) error {
 		id, err := uuid.Parse(value)
-		if err != nil {
+		if err != nil || id == uuid.Nil {
 			return fmt.Errorf("search response MBID is invalid")
 		}
-		set[id.String()] = struct{}{}
+		const pageBudget = MatchingReleaseShortlistLimit * MatchingReleaseShortlistLimit
+		if len(set) < pageBudget {
+			set[id.String()] = struct{}{}
+		}
 		return nil
 	}
 	switch kind {
@@ -1453,15 +1461,24 @@ func fallbackReceiptReleaseIDs(kind string, payload json.RawMessage) ([]string, 
 		if envelope.Recordings == nil || len(*envelope.Recordings) > 10 || *envelope.Count < len(*envelope.Recordings) {
 			return nil, fmt.Errorf("recording result list is invalid")
 		}
+		longest := 0
 		for _, hit := range *envelope.Recordings {
-			if _, err := uuid.Parse(hit.ID); err != nil {
+			if id, err := uuid.Parse(hit.ID); err != nil || id == uuid.Nil {
 				return nil, fmt.Errorf("recording identity is invalid")
 			}
 			if hit.Releases == nil {
-				return nil, fmt.Errorf("recording releases are missing")
+				return nil, ErrRecordingReleaseListMissing
 			}
-			for _, release := range *hit.Releases {
-				if err := add(release.ID); err != nil {
+			longest = max(longest, len(*hit.Releases))
+		}
+		// Interleave nested lists in provider order so a popular first
+		// recording cannot consume the whole page's lookup budget.
+		for i := 0; i < longest; i++ {
+			for _, hit := range *envelope.Recordings {
+				if len(*hit.Releases) <= i {
+					continue
+				}
+				if err := add((*hit.Releases)[i].ID); err != nil {
 					return nil, err
 				}
 			}

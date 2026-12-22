@@ -136,10 +136,20 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 			reconcile.Groups[0].MemberCaptures[captures[0].VariantID] = captures
 		}
 		plan, err := service.PlanIncomingMatchingReconcile(reconcile)
-		if err != nil || len(plan.PlannedGroups) != 1 ||
-			!strings.Contains(plan.PlannedGroups[0].Query, `artist:"`+artist+`"`) ||
-			(artist != rawArtist && strings.Contains(plan.PlannedGroups[0].Query, rawArtist)) {
-			t.Fatalf("%s: reconciliation planned %+v, %v; want artist %q", stage, plan, err, artist)
+		if err != nil || len(plan.PlannedGroups) != 0 || len(plan.DeferredGroupIDs) != 1 || plan.DeferredGroupIDs[0] != group.ID {
+			t.Fatalf("%s: expected album-bearing group to defer artist search: %+v, %v", stage, plan, err)
+		}
+		fallback, err := service.PlanIncomingMatchingFallbacks(reconcile)
+		if err != nil || len(fallback) != 1 || fallback[0].GroupID != group.ID ||
+			len(fallback[0].Plan.Stages) == 0 || fallback[0].Plan.Stages[0].Kind != "album" {
+			t.Fatalf("%s: expected album-first fallback: %+v, %v", stage, fallback, err)
+		}
+		query := fallback[0].Plan.Stages[0].Query
+		if !strings.Contains(query, `release:"`+album+`"`) ||
+			!strings.Contains(query, `artistname:"`+artist+`"`) ||
+			(artist != rawArtist && strings.Contains(query, rawArtist)) ||
+			(album != rawAlbum && strings.Contains(query, rawAlbum)) {
+			t.Fatalf("%s: album query %q, want album %q and artist %q", stage, query, album, artist)
 		}
 
 		members, err := service.MatchingLayoutRetrievalMembers(captures)

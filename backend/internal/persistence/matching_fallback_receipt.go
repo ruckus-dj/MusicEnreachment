@@ -105,16 +105,22 @@ func getMatchingFallbackSearchReceipt(ctx context.Context, database bun.IDB, run
 		!fallbackStageMatchesRequest(intent, "search", registration.Kind, receipt.RequestInput, receipt.StageIndex) {
 		return nil, fmt.Errorf("read matching fallback search receipt: immutable request registration is unavailable or invalid")
 	}
+	if registration.Kind == "provider_release_lookup" {
+		if _, err := MatchingFallbackReleaseLookupIDs(plan.Stages[receipt.StageIndex].Query, receipt.Payload); err != nil {
+			return nil, fmt.Errorf("read matching fallback release lookup receipt: %w", err)
+		}
+	}
 	receipt.PayloadSHA256 = hex.EncodeToString(digest)
 	return receipt, nil
 }
 
 // ReplayAutomaticFallbackSearchReceipt returns only a receipt owned by this
-// currently claimed initial fallback delivery. The receipt's original accepted
-// fence is retained and intentionally need not equal the replay epoch.
-func (repository *ProviderCacheRepository) ReplayAutomaticFallbackSearchReceipt(ctx context.Context, fence ProviderDeliveryFence) (*MatchingFallbackSearchReceipt, error) {
+// currently claimed fallback query delivery. The bool identifies a registered
+// direct release stage, which must not settle from ordinary cache reuse.
+// The receipt's accepted fence intentionally need not equal the replay epoch.
+func (repository *ProviderCacheRepository) ReplayAutomaticFallbackSearchReceipt(ctx context.Context, fence ProviderDeliveryFence) (*MatchingFallbackSearchReceipt, bool, error) {
 	if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
-		return nil, fmt.Errorf("replay automatic fallback search receipt: delivery fence is required")
+		return nil, false, fmt.Errorf("replay automatic fallback search receipt: delivery fence is required")
 	}
 	var runID uuid.UUID
 	var kind, state, configurationIdentity, cacheKey string
@@ -123,48 +129,53 @@ func (repository *ProviderCacheRepository) ReplayAutomaticFallbackSearchReceipt(
 	var epoch int64
 	var sourceID uuid.UUID
 	var planBytes json.RawMessage
+	var registered bool
 	err := repository.db.NewRaw(`SELECT operation.kind,operation.state,operation.attempt,operation.river_job_id,
 		operation.provider_execution_epoch,operation.provider_source_id,operation.provider_configuration_identity,
-		operation.provider_cache_key,run.id,acquisition.intent->'fallback_query_plan'
+		operation.provider_cache_key,run.id,acquisition.intent->'fallback_query_plan',
+		EXISTS(SELECT 1 FROM matching_fallback_request_registration registration
+			WHERE registration.run_id=run.id AND registration.request_id=operation.id AND registration.role='search')
 		FROM operation JOIN matching_provider_dependency dependency ON dependency.request_id=operation.id
 		JOIN matching_run run ON run.id=dependency.parent_run_id
 		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND acquisition.intent_version=3
-		WHERE operation.id=?`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &jobID, &epoch, &sourceID, &configurationIdentity, &cacheKey, &runID, &planBytes)
+		WHERE operation.id=?`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &jobID, &epoch, &sourceID,
+		&configurationIdentity, &cacheKey, &runID, &planBytes, &registered)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("replay automatic fallback search receipt: read delivery: %w", err)
+		return nil, false, fmt.Errorf("replay automatic fallback search receipt: read delivery: %w", err)
 	}
-	if kind != "provider_release_search" && kind != "provider_recording_search" {
-		return nil, nil
+	direct := kind == "provider_release_lookup" && registered
+	if !direct && kind != "provider_release_search" && kind != "provider_recording_search" {
+		return nil, false, nil
 	}
 	if state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch {
-		return nil, fmt.Errorf("replay automatic fallback search receipt: delivery is stale")
+		return nil, false, fmt.Errorf("replay automatic fallback search receipt: delivery is stale")
 	}
 	receipt, err := getMatchingFallbackSearchReceipt(ctx, repository.db, runID, fence.OperationID)
 	if err != nil || receipt == nil {
-		return receipt, err
+		return receipt, direct, err
 	}
 	if receipt.ProviderSourceID != sourceID || receipt.ConfigurationIdentity != configurationIdentity || receipt.CacheKey != cacheKey {
-		return nil, fmt.Errorf("replay automatic fallback search receipt: provider scope changed")
+		return nil, false, fmt.Errorf("replay automatic fallback search receipt: provider scope changed")
 	}
 	var plan policy.TypedFallbackQueryPlan
 	if err := json.Unmarshal(planBytes, &plan); err != nil || receipt.StageIndex >= len(plan.Stages) {
-		return nil, errors.New("replay automatic fallback search receipt: logical stage is invalid")
+		return nil, false, errors.New("replay automatic fallback search receipt: logical stage is invalid")
 	}
 	expected, err := matchingFallbackStageFact(plan.Stages[receipt.StageIndex], receipt.Payload)
 	if err != nil {
-		return nil, fmt.Errorf("replay automatic fallback search receipt: %w", err)
+		return nil, false, fmt.Errorf("replay automatic fallback search receipt: %w", err)
 	}
 	saved, err := repository.GetMatchingFallbackStageFact(ctx, runID, receipt.StageIndex)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if saved == nil || !matchingFallbackStageFactEqual(*saved, expected) {
-		return nil, errors.New("replay automatic fallback search receipt: accepted stage fact is missing or changed")
+		return nil, false, errors.New("replay automatic fallback search receipt: accepted stage fact is missing or changed")
 	}
-	return receipt, nil
+	return receipt, direct, nil
 }
 
 // captureAutomaticFallbackSearchReceipt is called inside the provider

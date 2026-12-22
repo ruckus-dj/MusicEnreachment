@@ -18,7 +18,7 @@ func TestValidateFallbackRequestRegistrationBindsRequestAuthority(t *testing.T) 
 		t.Fatal(err)
 	}
 	plan, err := json.Marshal(policy.TypedFallbackQueryPlan{
-		SchemaVersion: 1,
+		SchemaVersion: policy.TypedFallbackQueryPlanVersion,
 		Stages:        []policy.TypedFallbackQueryStage{{Kind: "track", Query: "artist: Example AND recording: Track", Offset: 0, Limit: 10}},
 	})
 	if err != nil {
@@ -73,7 +73,7 @@ func TestValidateFallbackRequestRegistrationBindsRequestAuthority(t *testing.T) 
 		}},
 		{name: "run", edit: func(reg *fallbackRequestRegistration, _ *MatchingAcquisitionIntent) { reg.RunID = uuid.New() }},
 		{name: "descriptor", edit: func(_ *fallbackRequestRegistration, currentIntent *MatchingAcquisitionIntent) {
-			currentIntent.FallbackQueryPlan = json.RawMessage(`{"schema_version":1,"stages":[{"kind":"album_track","query":"different","offset":0,"limit":10}]}`)
+			currentIntent.FallbackQueryPlan = json.RawMessage(`{"schema_version":2,"stages":[{"kind":"track","query":"different","offset":0,"limit":10}]}`)
 		}},
 	}
 	for _, test := range tests {

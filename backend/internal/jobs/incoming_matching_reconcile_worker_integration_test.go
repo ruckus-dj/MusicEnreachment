@@ -32,6 +32,7 @@ func (slot *incomingMatchingReconcileInserterSlot) InsertTx(ctx context.Context,
 func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *testing.T) {
 	t.Parallel()
 	fixture := newAnalysisDispatchFixtureWithMetadata(t)
+	fixture.useArtistRouteMetadata()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 

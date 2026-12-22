@@ -11,7 +11,7 @@ import (
 
 func (service *ProviderFetchService) recoverLocalSearch(
 	ctx context.Context, scope *matchingLocalRecheckProviderScope,
-	captures []persistence.IncomingGroupingCapture, members []persistence.MatchingAcquisitionCapturedMember,
+	members []persistence.MatchingAcquisitionCapturedMember,
 	result *MatchingLocalRecheckMusicBrainzRetrieval,
 ) error {
 	if len(result.Evidence) != 1 || len(result.Evidence[0].QueryKeys) != 1 {
@@ -19,7 +19,7 @@ func (service *ProviderFetchService) recoverLocalSearch(
 	}
 	evidence := &result.Evidence[0]
 	key := evidence.QueryKeys[0]
-	discovery, deps, err := service.discoverRecovery(ctx, scope, captures, members, key, result.Discovery[key])
+	discovery, deps, err := service.discoverRecovery(ctx, scope, members, key, result.Discovery[key])
 	if err != nil || discovery == nil {
 		return err
 	}
@@ -79,8 +79,8 @@ func validateRecoveryTarget(captures []persistence.IncomingGroupingCapture, d *r
 	if query == "" || len(d.Receipts) < 2 || d.Receipts[0].Key != "artist-search:0:1:"+query {
 		return ErrMatchingLocalRecheckMusicBrainzIncomplete
 	}
-	stages, err := recoveryStages(captures, tags)
-	if err != nil || !policy.MatchRecoveryReceipts(stages, d.Receipts[1:]) {
+	stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, tags)
+	if !policy.MatchRecoveryReceipts(stages, d.Receipts[1:]) {
 		return ErrMatchingLocalRecheckMusicBrainzIncomplete
 	}
 	return nil

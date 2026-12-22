@@ -19,7 +19,101 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
+func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
+	const known = "10000000-0000-4000-8000-000000000001"
+	const missing = "10000000-0000-4000-8000-000000000002"
+	const recording = "10000000-0000-4000-8000-000000000003"
+	const track = "10000000-0000-4000-8000-000000000004"
+	var lookupHits, lookupMisses, albumSearches atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch strings.TrimSuffix(r.URL.Path, "/") {
+		case "/ws/2/release/" + known:
+			lookupHits.Add(1)
+			if r.URL.Query().Get("query") != "" || r.URL.Query().Get("limit") != "" || r.URL.Query().Get("offset") != "" {
+				t.Errorf("direct lookup unexpectedly used search parameters: %s", r.URL)
+			}
+			fmt.Fprintf(w, `{"id":"%s","title":"Album","artist-credit":[],"media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"%s","title":"Song","number":"1","position":1,"recording":{"id":"%s","title":"Song"}}]}]}`, known, track, recording)
+		case "/ws/2/release/" + missing:
+			lookupMisses.Add(1)
+			http.NotFound(w, r)
+		case "/ws/2/recording/" + recording:
+			fmt.Fprintf(w, `{"id":"%s","title":"Song","artist-credit":[],"releases":[]}`, recording)
+		case "/ws/2/release":
+			albumSearches.Add(1)
+			fmt.Fprintf(w, `{"created":"2026-01-01T00:00:00Z","count":1,"offset":0,"releases":[{"id":"%s","title":"Album"}]}`, known)
+		default:
+			t.Errorf("unexpected provider request: %s", r.URL)
+			http.Error(w, "unexpected request", http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	scope := &matchingLocalRecheckProviderScope{Config: config, Source: source}
+	for _, test := range []struct {
+		name        string
+		id          string
+		wantStages  int
+		wantSearch  int32
+		wantMissing int32
+	}{
+		{name: "accepted edition stops before search", id: known, wantStages: 1},
+		{name: "not found proceeds to album", id: missing, wantStages: 2, wantSearch: 1, wantMissing: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			analysis := uuid.New()
+			captures := []persistence.IncomingGroupingCapture{{
+				VariantID: uuid.New(), WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(),
+				RelativePath: "album/song.flac", CaptureAnalysisID: &analysis, Ready: true,
+				Tags: []byte(fmt.Sprintf(`{"RELEASEMBID":[%q],"ALBUM":["Album"],"TITLE":["Song"],"TRACKNUMBER":["1"]}`, test.id)),
+			}}
+			members, err := MatchingLayoutRetrievalMembers(captures)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := fetch.retrieveArtistlessLocalRecheck(ctx, captures, members, 0.70, scope)
+			if err != nil || result.NoResult || len(result.Shortlist) != 1 || result.Shortlist[0] != known {
+				t.Fatalf("direct release retrieval: result=%+v err=%v", result, err)
+			}
+			if len(result.Evidence) != test.wantStages || result.Evidence[0].ReleaseLookupKey != "release-lookup:"+test.id {
+				t.Fatalf("direct lookup evidence is missing or out of order: %+v", result.Evidence)
+			}
+			if lookupHits.Load() != 1 || lookupMisses.Load() != test.wantMissing || albumSearches.Load() != test.wantSearch {
+				t.Fatalf("HTTP counts: hits=%d misses=%d searches=%d", lookupHits.Load(), lookupMisses.Load(), albumSearches.Load())
+			}
+			if test.id == known && len(result.SearchKeys) != 0 {
+				t.Fatalf("lookup created search scoring keys: %+v", result.SearchKeys)
+			}
+			continuation := matchingLocalRecheckRetrievalResult(result)
+			continuation.Owner = &MatchingLocalRecheckContinuationOwner{RecheckID: uuid.New(), Due: time.Now()}
+			_, err = fetch.ResumeMatchingLocalRecheckMusicBrainz(ctx, persistence.AutomaticFallbackProviderSource{
+				ID: source.ID, ProviderID: source.ProviderID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
+			}, continuation)
+			if err != nil {
+				t.Fatalf("resume direct release retrieval: %v", err)
+			}
+		})
+	}
+}
+
 func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
+	t.Run("direct release fallback", testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL)
+
 	const release = "10000000-0000-4000-8000-000000000001"
 	const recording = "10000000-0000-4000-8000-000000000002"
 	const track = "10000000-0000-4000-8000-000000000003"
@@ -118,7 +212,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !exhausted.NoResult || len(exhausted.Evidence) != 3 || exhausted.Evidence[0].CanonicalDependencies == nil ||
+	if !exhausted.NoResult || len(exhausted.Evidence) != 2 || exhausted.Evidence[0].CanonicalDependencies == nil ||
 		len(exhausted.Evidence[0].CanonicalDependencies.Entities) == 0 {
 		t.Fatalf("exhausted stages lost their canonical dependencies: %+v", exhausted)
 	}
@@ -141,7 +235,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 		t.Fatalf("direct recording lookups = %d, want one across both hydrations", got)
 	}
 
-	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"ALBUM":["Album"],"TITLE":["Direct Song"]}`)
+	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"TITLE":["Direct Song"],"ISRC":["USABC1234567"]}`)
 	recovered, err := fetch.retrieveMatchingLocalRecheckMusicBrainz(ctx, captures, 1, scope)
 	if err != nil {
 		t.Fatalf("recovery after empty artist search: %v", err)
@@ -174,7 +268,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	restored.Recovery.Receipts[1].Key += " changed"
 	restored.Evidence[0].QueryKeys[1] = restored.Recovery.Receipts[1].Key
 	if !errors.Is(validateRecoveryTarget(captures, restored.Recovery), ErrMatchingLocalRecheckMusicBrainzIncomplete) {
-		t.Fatal("accepted a different album query in both copies of the receipt")
+		t.Fatal("accepted a different ISRC key in both copies of the receipt")
 	}
 	restored.Recovery.Receipts[1].Key = originalKey
 	restored.Evidence[0].QueryKeys[1] = originalKey
@@ -198,7 +292,6 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 		t.Fatal("stale recovery continuation made a provider request")
 	}
 
-	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"ALBUM":["Album"],"TITLE":["Direct Song"],"ISRC":["USABC1234567"]}`)
 	searchCount := recordingSearches.Load()
 	repeated, err := fetch.retrieveMatchingLocalRecheckMusicBrainz(ctx, captures, 1, scope)
 	if err != nil {
@@ -213,7 +306,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	if err := validateRecoveryTarget(captures, repeated.Recovery); err != nil {
 		t.Fatal(err)
 	}
-	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"ALBUM":["Album"],"TITLE":["Direct Song"],"ISRC":["USABC1234567","USABC1234568"]}`)
+	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"TITLE":["Direct Song"],"ISRC":["USABC1234567","USABC1234568"]}`)
 	mixed, err := fetch.retrieveMatchingLocalRecheckMusicBrainz(ctx, captures, 1, scope)
 	if err != nil || mixed.Recovery == nil || recordingSearches.Load() != searchCount+1 {
 		t.Fatalf("expected one search for the missing code: %v", err)

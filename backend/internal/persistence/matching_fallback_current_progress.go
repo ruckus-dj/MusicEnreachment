@@ -331,9 +331,7 @@ func (repository *SetupManagerRepository) admitCurrentFallbackLookups(ctx contex
 		if missing.StageIndex < 0 || missing.StageIndex >= len(plan.Stages) {
 			return nil, errors.New("missing search is outside the current fallback plan")
 		}
-		next := plan.Stages[missing.StageIndex]
-		_, prefix, _ := policy.ProviderKindForFallbackStage(next.Kind)
-		keys = append(keys, fmt.Sprintf("%s:%d:%d:%s", prefix, next.Offset, next.Limit, next.Query))
+		keys = append(keys, fallbackStageCacheKey(plan.Stages[missing.StageIndex]))
 	}
 	var recordings []MatchingRecordingLookup
 	for _, child := range children {

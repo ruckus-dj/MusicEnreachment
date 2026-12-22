@@ -48,7 +48,7 @@ func (a *MatchingAcquisitionService) routeRecovery(ctx context.Context, snapshot
 	if err != nil {
 		return false, err
 	}
-	d, deps, err := fetch.discoverRecovery(ctx, scope, captures, members, intent.InitialProviderInputs[0].CacheKey, initial)
+	d, deps, err := fetch.discoverRecovery(ctx, scope, members, intent.InitialProviderInputs[0].CacheKey, initial)
 	if err != nil {
 		return false, err
 	}

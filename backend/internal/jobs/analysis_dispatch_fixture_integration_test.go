@@ -195,16 +195,32 @@ func newAnalysisDispatchFixtureWithMetadataBytes(t *testing.T, sourceBytes []byt
 	return fixture
 }
 
-type matchingFixtureMetadataReader struct{}
+type matchingFixtureMetadataReader struct{ withoutAlbum bool }
 
-func (matchingFixtureMetadataReader) Read(context.Context, string, metadata.ReadRequest) (metadata.Capture, error) {
-	return metadata.Capture{
+func (reader matchingFixtureMetadataReader) Read(context.Context, string, metadata.ReadRequest) (metadata.Capture, error) {
+	capture := metadata.Capture{
 		Provenance: metadata.Provenance{Name: "matching-worker fixture", Version: "1", Contract: "persisted test tags"},
 		Tags: map[string][]string{
 			"ARTIST": {"Fixture Artist"}, "ALBUM": {"Fixture Album"}, "TITLE": {"Fixture Track"},
 			"TRACKNUMBER": {"1"},
 		},
-	}, nil
+	}
+	if reader.withoutAlbum {
+		delete(capture.Tags, "ALBUM")
+	}
+	return capture, nil
+}
+
+// useArtistRouteMetadata preserves artist-search coverage under album-first matching.
+func (fixture *analysisDispatchFixture) useArtistRouteMetadata() {
+	fixture.worker.WithPreparer(service.NewSourceAnalysisPreparer(service.SourceAnalysisPreparerConfig{
+		ProbeExecutable: fixture.helperPath,
+		FFProbeVersion:  analysisDispatchRelease,
+		AnalysisPolicy:  persistence.SourceAnalysisPolicyVersion,
+		ProbeResult:     persistence.SourceMediaVariant{ID: uuid.New(), SizeBytes: fixture.work.SizeBytes},
+		Cache:           fixture.inventory,
+		MetadataReader:  matchingFixtureMetadataReader{withoutAlbum: true},
+	}))
 }
 
 // installAnalysisDispatchFPCalc adds a verified fake fpcalc executable to the

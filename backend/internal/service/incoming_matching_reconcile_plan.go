@@ -15,7 +15,7 @@ type IncomingMatchingReconcilePlan struct {
 	DeferredGroupIDs []uuid.UUID                       `json:"deferred_group_ids"`
 }
 
-const TypedFallbackQueryPlanVersion = 1
+const TypedFallbackQueryPlanVersion = policy.TypedFallbackQueryPlanVersion
 
 type TypedFallbackQueryPlan struct {
 	SchemaVersion int                       `json:"schema_version"`
@@ -41,9 +41,8 @@ type IncomingMatchingReconcileTarget struct {
 	Query         string    `json:"query"`
 }
 
-// PlanIncomingMatchingReconcile deterministically plans every automatic, ready
-// group with artist metadata. Groups without usable artists are reported as
-// deferred so consumers cannot mistake them for completed work.
+// PlanIncomingMatchingReconcile reserves artist acquisition for ready groups
+// without an edition identity or title. Deferred groups use typed searches.
 func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcileSnapshot) (IncomingMatchingReconcilePlan, error) {
 	groups := append([]persistence.IncomingMatchingReconcileGroup(nil), snapshot.Groups...)
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Group.ID.String() < groups[j].Group.ID.String() })
@@ -69,14 +68,8 @@ func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcil
 	return plan, nil
 }
 
-// PlanIncomingMatchingFallbacks builds deterministic finite typed search plans
-// for ready automatic groups without artist metadata. Each metadata dimension is
-// planned independently: album and title together yield album_track, album then
-// track; album alone yields album; title alone yields track; a group with
-// neither still yields a typed empty plan so no eligible group is silently
-// dropped. Artist-bearing groups are excluded using the exact reconcile
-// artist semantics (album artist when present per file, otherwise artist), so a
-// present-but-empty album artist is not treated as artist-bearing.
+// PlanIncomingMatchingFallbacks plans edition-first retrieval and its recording
+// backups. A typed empty plan also accounts for groups with no search terms.
 func PlanIncomingMatchingFallbacks(snapshot persistence.IncomingMatchingReconcileSnapshot) ([]IncomingMatchingFallbackTarget, error) {
 	groups := append([]persistence.IncomingMatchingReconcileGroup(nil), snapshot.Groups...)
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Group.ID.String() < groups[j].Group.ID.String() })
@@ -121,7 +114,7 @@ func reconcileGroupTagSets(group persistence.IncomingMatchingReconcileGroup) ([]
 	if _, err := incomingFilesFromCaptures(captures); err != nil {
 		return nil, fmt.Errorf("select incoming matching metadata captures: %w", err)
 	}
-	return persistence.MatchingQueryTagSets(persistence.MatchingMembersFromCaptures(captures), captures)
+	return persistence.MatchingCapturedTagSets(persistence.MatchingMembersFromCaptures(captures))
 }
 
 func escapeLucenePhrase(value string) string {

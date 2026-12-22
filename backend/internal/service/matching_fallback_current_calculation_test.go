@@ -38,6 +38,11 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	if got := scores["release-a"]; len(scores) != 1 || !got.Present || got.Value != 77 {
 		t.Fatalf("unexpected release scores: %+v", scores)
 	}
+	result.Kind = "provider_release_lookup"
+	result.Hits = []persistence.MatchingFallbackUniverseHit{{ID: "release-a"}}
+	if scores := currentFallbackSearchScores(result, "release-a"); len(scores) != 0 {
+		t.Fatalf("direct release lookup produced search scores: %+v", scores)
+	}
 }
 
 func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
@@ -61,7 +66,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		}
 		return stage
 	}
-	first := makeStage(0, "album_track", partial)
+	first := makeStage(0, "album", partial)
 	input := persistence.CurrentFallbackCalculationInput{
 		Target: persistence.CurrentArtistCalculationInput{PairThreshold: .7, ScoringCaptures: []persistence.IncomingGroupingCapture{capture}},
 		Stages: []persistence.CurrentFallbackStageInput{first},
@@ -70,13 +75,13 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 	if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionNone {
 		t.Fatalf("partial stopped retrieval: %+v, %v", result.Layout.Decision, err)
 	}
-	input.Stages = []persistence.CurrentFallbackStageInput{makeStage(1, "album", full)}
+	input.Stages = []persistence.CurrentFallbackStageInput{makeStage(1, "isrc", full)}
 	result, err = CalculateCurrentFallbackLayout(t.Context(), input)
 	if err != nil || !result.Layout.Decision.FullEdition || result.StageIndex != 1 || result.Layout.Decision.ReleaseID != full.ProviderKey {
 		t.Fatalf("full edition did not stop retrieval: %+v, %v", result.Layout.Decision, err)
 	}
 	input.Exhausted = true
-	input.Stages = []persistence.CurrentFallbackStageInput{first, makeStage(1, "album"), makeStage(2, "track")}
+	input.Stages = []persistence.CurrentFallbackStageInput{first, makeStage(1, "isrc"), makeStage(2, "track")}
 	result, err = CalculateCurrentFallbackLayout(t.Context(), input)
 	if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionSelected || result.Layout.Decision.FullEdition ||
 		result.StageIndex != 0 || result.Layout.Decision.ReleaseID != partial.ProviderKey {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -35,6 +36,88 @@ func TestFallbackAcceptedReceiptIsStableAcrossDiscoverySQLPostgreSQL(t *testing.
 		t.Parallel()
 		testFallbackStageFactAcceptance(t, json.RawMessage(`{"count":0,"offset":0,"recordings":[]}`), 0)
 	})
+	t.Run("direct lookup", testFallbackDirectReleaseReceipt)
+}
+
+func testFallbackDirectReleaseReceipt(t *testing.T) {
+	const id = "10000000-0000-4000-8000-000000000001"
+	for _, test := range []struct {
+		name string
+		hit  bool
+	}{
+		{name: "accepted release", hit: true},
+		{name: "not found"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			f := seedFallbackSQLRun(t, true, id)
+			ctx := f.ctx
+			op, err := f.repository.GetOperation(ctx, f.requestID)
+			if err != nil || op == nil || op.RiverJobID == nil {
+				t.Fatalf("read direct lookup delivery: op=%+v err=%v", op, err)
+			}
+			epoch, claimed, err := f.repository.ClaimProviderOperationDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID)
+			if err != nil || !claimed {
+				t.Fatalf("claim direct lookup delivery: claimed=%t err=%v", claimed, err)
+			}
+			if _, err := f.db.NewRaw(`UPDATE operation SET state='running',stage='fetching_provider',started_at=now() WHERE id=?`, op.ID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			fence := persistence.ProviderDeliveryFence{
+				OperationID: op.ID, Attempt: op.Attempt, RiverJobID: *op.RiverJobID, ExecutionEpoch: epoch,
+			}
+			cache := persistence.NewProviderCacheRepository(f.db)
+			if receipt, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence); err != nil || receipt != nil || !direct {
+				t.Fatalf("unexecuted direct lookup: receipt=%+v direct=%t err=%v", receipt, direct, err)
+			}
+			ticket, err := cache.BeginRefresh(ctx, f.sourceID, f.cacheKey, f.identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			applyCtx, parent := holdProviderReceiptParent(t, f.db, f.runID)
+			want := 0
+			if test.hit {
+				want = 1
+				raw := json.RawMessage(`{"id":"` + id + `","title":"Album","media":[]}`)
+				direct, err := musicbrainz.ProjectAcceptedLookup("release", id, raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				graph, err := service.NormalizeMusicBrainzReleaseLookup(direct)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The card writer has a repeatable-read snapshot. Commit the
+				// unrelated progress after that snapshot to expose 40001,
+				// and count attempts so a retry cannot hide the conflict.
+				hook := &deliveryOptimisticHook{compete: func(context.Context) {
+					if err := parent.Commit(); err != nil {
+						t.Fatalf("commit concurrent parent progress: %v", err)
+					}
+				}}
+				writer := persistence.NewProviderCacheRepository(f.db.WithQueryHook(hook))
+				if err := writer.ApplySuccessfulResponse(applyCtx, persistence.ProviderSuccessfulResponse{
+					Ticket: ticket, FetchedAt: time.Now(), Payload: raw, Graph: graph, Delivery: &fence,
+				}); err != nil || hook.compete != nil || hook.reads != 1 {
+					t.Fatalf("accept lookup without retrying parent progress: attempts=%d err=%v", hook.reads, err)
+				}
+			} else if err := cache.RecordMusicBrainzLookupIssue(applyCtx, ticket, &fence, persistence.MusicBrainzLookupIssue{
+				Status: persistence.MusicBrainzLookupNotFound, ObservedAt: time.Now(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_ = parent.Rollback()
+			receipt, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence)
+			if err != nil || receipt == nil || !direct || receipt.CacheKey != "release-lookup:"+id {
+				t.Fatalf("accepted direct lookup receipt: %+v direct=%t err=%v", receipt, direct, err)
+			}
+			fact, err := cache.GetMatchingFallbackStageFact(ctx, f.runID, 0)
+			if err != nil || fact == nil || fact.Stage.Kind != "release_id" ||
+				len(fact.Result.ReleaseIDs) != want || len(fact.Result.Hits) != want {
+				t.Fatalf("accepted direct lookup fact: %+v err=%v", fact, err)
+			}
+		})
+	}
 }
 
 func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hitCount int) {
@@ -128,8 +211,8 @@ func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hit
 	if receipt.PayloadSHA256 != hex.EncodeToString(wantDigest[:]) || receipt.ExecutionEpoch != epoch {
 		t.Fatalf("receipt is not bound to accepted response fence: %+v", receipt)
 	}
-	replayed, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence)
-	if err != nil || replayed == nil || replayed.PayloadSHA256 != receipt.PayloadSHA256 || string(replayed.Payload) != string(receipt.Payload) {
+	replayed, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence)
+	if err != nil || direct || replayed == nil || replayed.PayloadSHA256 != receipt.PayloadSHA256 || string(replayed.Payload) != string(receipt.Payload) {
 		t.Fatalf("replay accepted receipt: replay=%+v err=%v", replayed, err)
 	}
 
@@ -154,7 +237,7 @@ func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hit
 		WHERE run_id=? AND stage_index=0`, f.runID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if replayed, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence); err == nil || replayed != nil {
+	if replayed, _, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence); err == nil || replayed != nil {
 		t.Fatalf("replayed a receipt whose logical stage fact had changed: %+v, %v", replayed, err)
 	}
 }
@@ -198,7 +281,7 @@ type fallbackSQLRun struct {
 // seedFallbackSQLRun establishes one real CURRENT metadata capture and group,
 // dispatches and claims a real reconciliation job, then admits a durable
 // fallback run through the repository. It does not run HTTP or workers.
-func seedFallbackSQLRun(t *testing.T, withSearch bool) fallbackSQLRun {
+func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) fallbackSQLRun {
 	t.Helper()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -228,11 +311,14 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool) fallbackSQLRun {
 	tags := json.RawMessage(`{}`)
 	var corrections any
 	if withSearch {
-		tags = json.RawMessage(`{"ALBUM":["Raw album"],"TITLE":["Raw track"]}`)
+		tags = json.RawMessage(`{"TITLE":["Raw track"],"ISRC":["USABC1200001"]}`)
 		corrections = `{"version":1,"automatic":{"version":1,"entries":[
-			{"key":"ALBUM","index":0,"original":"Raw album","replacement":"Fixture Album"},
 			{"key":"TITLE","index":0,"original":"Raw track","replacement":"Fallback Track"}
 		]}}`
+	}
+	if len(directRelease) != 0 {
+		tags = json.RawMessage(fmt.Sprintf(`{"RELEASEMBID":[%q]}`, directRelease[0]))
+		corrections = nil
 	}
 	if _, err := db.NewRaw(`INSERT INTO media_metadata_result(id,observed_tags,tag_encoding,provenance,observed_at,winning_result_id,applied_operation_id)
 		VALUES (?,?::jsonb,?::jsonb,'{"source":"fixture"}'::jsonb,now(),?,?)`,
@@ -264,7 +350,10 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool) fallbackSQLRun {
 		VALUES (?,?,?,?,?,?,?,?,?,?)`, groupID, workID, root.ID, workID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
 		t.Fatalf("seed current group location fence: %v", err)
 	}
-	tagSets := []map[string][]string{{"ALBUM": {"Fixture Album"}, "TITLE": {"Fallback Track"}}}
+	tagSets := []map[string][]string{{"TITLE": {"Fallback Track"}, "ISRC": {"USABC1200001"}}}
+	if len(directRelease) != 0 {
+		tagSets = []map[string][]string{{"RELEASEMBID": {directRelease[0]}}}
+	}
 	if _, err := db.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton=true`).Exec(ctx); err != nil {
 		t.Fatalf("mark current grouping fresh: %v", err)
 	}
@@ -298,7 +387,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool) fallbackSQLRun {
 		t.Fatalf("claim real reconciliation delivery: claimed=%v err=%v", claimed, err)
 	}
 
-	plan := policy.TypedFallbackQueryPlan{SchemaVersion: 1, Stages: []policy.TypedFallbackQueryStage{}}
+	plan := policy.TypedFallbackQueryPlan{SchemaVersion: policy.TypedFallbackQueryPlanVersion, Stages: []policy.TypedFallbackQueryStage{}}
 	var providerRequest persistence.MatchingProviderRequest
 	var requestID uuid.UUID
 	var cacheKey string
@@ -322,6 +411,10 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool) fallbackSQLRun {
 		}{1, stage.Query, 0, 10})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if kind == "provider_release_lookup" {
+			cacheKey = prefix + ":" + stage.Query
+			input = json.RawMessage(fmt.Sprintf(`{"schema_version":1,"mbid":%q}`, stage.Query))
 		}
 		requestID = uuid.New()
 		providerID, sourceID, providerIdentity := provider.ID, source.ID, identity

@@ -25,24 +25,11 @@ func (d *recoveryDiscovery) accept(stage, key string, payload []byte, count int)
 	d.Receipts = append(d.Receipts, policy.RecoveryReceipt{Stage: stage, Key: key, Digest: fmt.Sprintf("%x", sha256.Sum256(payload)), Count: count})
 }
 
-func recoveryStages(captures []persistence.IncomingGroupingCapture, tags []map[string][]string) ([]policy.RecoveryStage, error) {
-	view, err := incomingFilesFromCaptures(captures)
-	if err != nil {
-		return nil, err
-	}
-	sets, err := AssessIncomingCompilations(view.Files)
-	if err != nil {
-		return nil, err
-	}
-	compilation := len(sets) == 1 && sets[0].Outcome == IncomingCompilationStrongCandidate
-	return policy.PlanRecoverySearch(policy.RecoveryEmpty, tags, compilation), nil
-}
-
 // discoverRecovery runs only on a provider worker with a fixed source. Never
 // stop on a hit: an edition from a later stage can change the joint ranking.
 func (service *ProviderFetchService) discoverRecovery(
 	ctx context.Context, scope *matchingLocalRecheckProviderScope,
-	captures []persistence.IncomingGroupingCapture, members []persistence.MatchingAcquisitionCapturedMember,
+	members []persistence.MatchingAcquisitionCapturedMember,
 	initialKey string, initial []byte,
 ) (*recoveryDiscovery, *persistence.MatchingCanonicalDependencies, error) {
 	if !policy.EmptyInitialArtistPage(initial) {
@@ -52,9 +39,9 @@ func (service *ProviderFetchService) discoverRecovery(
 	if err != nil {
 		return nil, nil, err
 	}
-	stages, err := recoveryStages(captures, tags)
-	if err != nil || len(stages) == 0 {
-		return nil, nil, err
+	stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, tags)
+	if len(stages) == 0 {
+		return nil, nil, nil
 	}
 	d := &recoveryDiscovery{Version: policy.RecoveryPlanVersion}
 	d.accept("initial", initialKey, initial, 0)

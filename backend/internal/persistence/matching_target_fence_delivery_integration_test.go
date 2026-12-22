@@ -325,6 +325,9 @@ func newAutomaticMatchingTargetFenceFixtureWithDatabase(t *testing.T, database *
 		db = testpostgres.OpenMigratedWithRiver(t)
 	}
 	incoming := newIncomingMatchFixture(t, ctx, db)
+	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET observed_tags=observed_tags - 'ALBUM'`); err != nil {
+		t.Fatal(err)
+	}
 	setup := persistence.NewSetupManagerRepository(db)
 	inventory := persistence.NewSourceInventoryRepository(db)
 	client := openScanEnqueueRiver(t, db)

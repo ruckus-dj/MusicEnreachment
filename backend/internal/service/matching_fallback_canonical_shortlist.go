@@ -16,10 +16,17 @@ func matchingFallbackCanonicalShortlist(
 	kind string, payload json.RawMessage, captures []persistence.IncomingGroupingCapture,
 	data persistence.MatchingCanonicalData,
 ) (persistence.MatchingAcceptedShortlist, error) {
-	ids, err := fallbackSearchReleaseKeys(kind, payload)
+	ids, err := persistence.FallbackSearchReleaseIDs(kind, payload)
 	if err != nil {
 		return persistence.MatchingAcceptedShortlist{}, err
 	}
+	return rankMatchingFallbackCanonicalShortlist(ids, payload, captures, data)
+}
+
+func rankMatchingFallbackCanonicalShortlist(
+	ids []string, payload json.RawMessage, captures []persistence.IncomingGroupingCapture,
+	data persistence.MatchingCanonicalData,
+) (persistence.MatchingAcceptedShortlist, error) {
 	if len(data.Missing) != 0 || len(data.MissingDiscographies) != 0 {
 		return persistence.MatchingAcceptedShortlist{}, fmt.Errorf("fallback canonical release snapshot is incomplete")
 	}

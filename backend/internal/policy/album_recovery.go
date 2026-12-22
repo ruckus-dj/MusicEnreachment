@@ -3,6 +3,8 @@ package policy
 import (
 	"strings"
 	"unicode"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 )
 
 // RecoveryAlbumQuery builds the exact release query before any album search
@@ -46,7 +48,7 @@ func boundedAlbumTitles(inputs []string) []string {
 
 func recoveryAlbumVariants(inputs []string) []string {
 	key := func(title string) string {
-		return strings.ToLower(strings.Join(strings.Fields(title), " "))
+		return compilation.Normalize(strings.Join(strings.Fields(title), " "))
 	}
 
 	seen := make(map[string]bool, len(inputs))
@@ -54,68 +56,26 @@ func recoveryAlbumVariants(inputs []string) []string {
 		seen[key(title)] = true
 	}
 
-	variants := make([]string, 0, recoverySearchLimit)
-	add := func(title string) {
-		k := key(title)
-		// Don't search for a bare number (or punctuation) left by stripping a suffix.
-		if !seen[k] && strings.ContainsFunc(k, unicode.IsLetter) {
-			seen[k] = true
-			variants = append(variants, title)
-		}
-	}
-
+	var variants []string
 	for _, input := range inputs {
-		title := strings.TrimSpace(input)
-		for len(variants) < recoverySearchLimit {
-			base, qualifier := splitRecoveryAlbumQualifier(title)
-			switch key(qualifier) {
-			case "deluxe edition", "expanded edition", "limited edition", "special edition",
-				"collector's edition", "anniversary edition", "bonus track edition",
-				"remaster", "remastered", "remastered edition":
-				add(base)
-				title = base
-				continue
-			case "remix":
-				add(base + " (Remixes)")
-			case "remixes":
-				add(base + " (Remix)")
-			case "the remixes":
-				add(base + " (Remixes)")
+		// Separate text around punctuation without changing letters, marks,
+		// numbers or symbols.
+		spaced := strings.Map(func(r rune) rune {
+			if unicode.IsPunct(r) {
+				return ' '
 			}
-			break
+			return r
+		}, input)
+		title := strings.Join(strings.Fields(spaced), " ")
+		k := key(title)
+		if !fallbackHasText(title) || seen[k] {
+			continue
 		}
+		seen[k] = true
+		variants = append(variants, title)
 		if len(variants) == recoverySearchLimit {
 			break
 		}
 	}
 	return variants
-}
-
-// splitRecoveryAlbumQualifier recognizes only a final bracketed or dash-delimited
-// qualifier. The caller must explicitly recognize its entire contents.
-func splitRecoveryAlbumQualifier(title string) (base, qualifier string) {
-	if strings.HasSuffix(title, ")") || strings.HasSuffix(title, "]") {
-		end := len(title) - 1
-		start := strings.LastIndexAny(title[:end], "()[]")
-		if start <= 0 {
-			return "", ""
-		}
-		parenthesized := title[start] == '(' && title[end] == ')'
-		bracketed := title[start] == '[' && title[end] == ']'
-		if !parenthesized && !bracketed {
-			return "", ""
-		}
-		return strings.TrimSpace(title[:start]), title[start+1 : end]
-	}
-
-	var start, end int
-	for _, separator := range []string{" - ", " – ", " — "} {
-		if i := strings.LastIndex(title, separator); i > start {
-			start, end = i, i+len(separator)
-		}
-	}
-	if start > 0 {
-		return strings.TrimSpace(title[:start]), title[end:]
-	}
-	return "", ""
 }

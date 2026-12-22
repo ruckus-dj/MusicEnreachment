@@ -197,6 +197,9 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 
 func currentFallbackSearchScores(result persistence.MatchingFallbackUniverse, releaseKey string) map[string]persistence.MatchingSearchScore {
 	scores := make(map[string]persistence.MatchingSearchScore)
+	if result.Kind == "provider_release_lookup" {
+		return scores
+	}
 	for _, hit := range result.Hits {
 		if result.Kind == "provider_release_search" && hit.ID != releaseKey ||
 			result.Kind == "provider_recording_search" && !slices.Contains(hit.ReleaseIDs, releaseKey) {

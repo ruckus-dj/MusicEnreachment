@@ -72,7 +72,21 @@ func (repository *ProviderCacheRepository) RecordMusicBrainzLookupIssue(ctx cont
 		if err != nil {
 			return fmt.Errorf("record MusicBrainz lookup issue: read delivery: %w", err)
 		}
-		return recordMusicBrainzLookupIssue(ctx, tx, ticket, &delivery, issue)
+		if err := recordMusicBrainzLookupIssue(ctx, tx, ticket, &delivery, issue); err != nil {
+			return err
+		}
+		if delivery.kind == "provider_release_lookup" && issue.Status == MusicBrainzLookupNotFound {
+			_, mbid, _ := musicBrainzDirectLookupKey(ticket.CacheKey)
+			return repository.captureAutomaticFallbackSearchReceipt(
+				ctx,
+				tx,
+				*fence,
+				ticket,
+				MatchingFallbackReleaseLookupMiss(mbid),
+				"",
+			)
+		}
+		return nil
 	})
 }
 

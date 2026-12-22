@@ -36,26 +36,21 @@ func registerFallbackRequest(ctx context.Context, tx bun.Tx, runID uuid.UUID, st
 	if err != nil {
 		return fmt.Errorf("register fallback request: canonicalize input: %w", err)
 	}
-	var input struct {
-		SchemaVersion int    `json:"schema_version"`
-		Query         string `json:"query"`
-		MBID          string `json:"mbid"`
-		Offset        int    `json:"offset"`
-		Limit         int    `json:"limit"`
-	}
+	var input fallbackProviderInput
 	if err := json.Unmarshal(canonical, &input); err != nil {
 		return fmt.Errorf("register fallback request: decode input: %w", err)
 	}
-	if role != "search" || input.SchemaVersion != 1 || input.Query == "" || input.Offset != 0 || input.Limit != 10 ||
-		(operation.Kind != "provider_release_search" && operation.Kind != "provider_recording_search") {
+	var stage policy.TypedFallbackQueryStage
+	switch operation.Kind {
+	case "provider_release_lookup":
+		stage = policy.TypedFallbackQueryStage{Kind: "release_id", Query: input.MBID, Limit: 10}
+	case "provider_release_search":
+		stage = policy.TypedFallbackQueryStage{Kind: "album", Query: input.Query, Limit: 10}
+	case "provider_recording_search":
+		stage = policy.TypedFallbackQueryStage{Kind: "track", Query: input.Query, Limit: 10}
+	}
+	if role != "search" || !fallbackProviderInputMatches(stage, operation.Kind, *operation.ProviderCacheKey, canonical) {
 		return fmt.Errorf("register fallback request: role, provider kind, and canonical input do not match")
-	}
-	prefix := "release-search"
-	if operation.Kind == "provider_recording_search" {
-		prefix = "recording-search"
-	}
-	if *operation.ProviderCacheKey != fmt.Sprintf("%s:%d:%d:%s", prefix, input.Offset, input.Limit, input.Query) {
-		return fmt.Errorf("register fallback request: search cache key differs from input")
 	}
 	digest := sha256.Sum256(canonical)
 	_, err = tx.NewRaw(`INSERT INTO matching_fallback_request_registration
@@ -85,9 +80,7 @@ func validateFallbackRequestRegistration(registration fallbackRequestRegistratio
 		if registration.StageIndex >= len(plan.Stages) {
 			return fmt.Errorf("registered fallback request descriptor is invalid")
 		}
-		_, cachePrefix, ok := policy.ProviderKindForFallbackStage(plan.Stages[registration.StageIndex].Kind)
-		stage := plan.Stages[registration.StageIndex]
-		if !ok || cacheKey != fmt.Sprintf("%s:%d:%d:%s", cachePrefix, stage.Offset, stage.Limit, stage.Query) {
+		if cacheKey != fallbackStageCacheKey(plan.Stages[registration.StageIndex]) {
 			return fmt.Errorf("registered fallback request cache key differs from descriptor")
 		}
 	}
@@ -127,10 +120,7 @@ func fallbackStageMatchesRequest(intent MatchingAcquisitionIntent, role, kind st
 		if stageIndex < 0 || stageIndex >= len(plan.Stages) {
 			return false
 		}
-		stage := plan.Stages[stageIndex]
-		_, cachePrefix, ok := policy.ProviderKindForFallbackStage(stage.Kind)
-		return ok && queryStageIdentity(intent, stageIndex, kind,
-			fmt.Sprintf("%s:%d:%d:%s", cachePrefix, stage.Offset, stage.Limit, stage.Query), input)
+		return queryStageIdentity(intent, stageIndex, kind, fallbackStageCacheKey(plan.Stages[stageIndex]), input)
 	}
 	return false
 }
@@ -144,17 +134,7 @@ func queryStageIdentity(intent MatchingAcquisitionIntent, stageIndex int, kind, 
 		stageIndex < 0 || stageIndex >= len(plan.Stages) {
 		return false
 	}
-	stage := plan.Stages[stageIndex]
-	providerKind, cachePrefix, ok := policy.ProviderKindForFallbackStage(stage.Kind)
-	var request struct {
-		SchemaVersion int    `json:"schema_version"`
-		Query         string `json:"query"`
-		Offset        int    `json:"offset"`
-		Limit         int    `json:"limit"`
-	}
-	if !ok || providerKind != kind || json.Unmarshal(input, &request) != nil || request.SchemaVersion != 1 ||
-		request.Query != stage.Query || request.Offset != stage.Offset || request.Limit != stage.Limit ||
-		cacheKey != fmt.Sprintf("%s:%d:%d:%s", cachePrefix, stage.Offset, stage.Limit, stage.Query) {
+	if !fallbackProviderInputMatches(plan.Stages[stageIndex], kind, cacheKey, input) {
 		return false
 	}
 	if stageIndex == 0 {
@@ -162,4 +142,39 @@ func queryStageIdentity(intent MatchingAcquisitionIntent, stageIndex int, kind, 
 			matchingJSONEqual(intent.InitialProviderInputs[0].Input, input) && intent.InitialProviderInputs[0].CacheKey == cacheKey
 	}
 	return true
+}
+
+type fallbackProviderInput struct {
+	SchemaVersion int    `json:"schema_version"`
+	Query         string `json:"query,omitempty"`
+	MBID          string `json:"mbid,omitempty"`
+	Offset        int    `json:"offset,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+}
+
+func fallbackStageCacheKey(stage policy.TypedFallbackQueryStage) string {
+	kind, prefix, ok := policy.ProviderKindForFallbackStage(stage.Kind)
+	if !ok {
+		return ""
+	}
+	if kind == "provider_release_lookup" {
+		return prefix + ":" + stage.Query
+	}
+	return fmt.Sprintf("%s:%d:%d:%s", prefix, stage.Offset, stage.Limit, stage.Query)
+}
+
+func fallbackProviderInputMatches(stage policy.TypedFallbackQueryStage, kind, cacheKey string, input json.RawMessage) bool {
+	providerKind, _, ok := policy.ProviderKindForFallbackStage(stage.Kind)
+	var request fallbackProviderInput
+	if !ok || providerKind != kind || stage.Query == "" || stage.Offset != 0 || stage.Limit != 10 ||
+		cacheKey != fallbackStageCacheKey(stage) || json.Unmarshal(input, &request) != nil || request.SchemaVersion != 1 {
+		return false
+	}
+	if kind == "provider_release_lookup" {
+		expected, err := json.Marshal(fallbackProviderInput{SchemaVersion: 1, MBID: stage.Query})
+		// Lookup input has no pagination or search flags. Require the exact
+		// operation descriptor, without accepting unrelated lookup modes.
+		return err == nil && validCanonicalID(stage.Query) && matchingJSONEqual(input, expected)
+	}
+	return request.Query == stage.Query && request.Offset == stage.Offset && request.Limit == stage.Limit
 }

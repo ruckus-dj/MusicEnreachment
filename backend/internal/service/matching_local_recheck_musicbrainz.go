@@ -230,8 +230,10 @@ func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(
 func validateLocalArtistlessCanonicalWitness(result MatchingLocalRecheckRetrievalResult) error {
 	artistless := result.Reason == "artistless_search_exhausted" || len(result.SearchKeys) != 0
 	for _, stage := range result.Evidence {
+		artistless = artistless || stage.ReleaseLookupKey != ""
 		for _, key := range stage.QueryKeys {
-			artistless = artistless || strings.HasPrefix(key, "release-search:") || strings.HasPrefix(key, "recording-search:")
+			artistless = artistless || strings.HasPrefix(key, "release-search:") ||
+				strings.HasPrefix(key, "recording-search:")
 		}
 	}
 	if !artistless {
@@ -315,7 +317,7 @@ func (service *ProviderFetchService) retrieveMatchingLocalRecheckMusicBrainz(
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("prepare Local recheck retrieval members: %w", err)
 	}
-	query, err := matchingLocalRecheckArtistQuery(members, captures)
+	query, err := matchingLocalRecheckArtistQuery(members)
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
@@ -327,7 +329,7 @@ func (service *ProviderFetchService) retrieveMatchingLocalRecheckMusicBrainz(
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
 	if result.NoResult && result.Reason == matchingLocalRecheckArtistNoResults {
-		if err := service.recoverLocalSearch(ctx, scope, captures, members, &result); err != nil {
+		if err := service.recoverLocalSearch(ctx, scope, members, &result); err != nil {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 		}
 	}
@@ -551,9 +553,12 @@ func (service *ProviderFetchService) finishLocalRecheckRetrieval(ctx context.Con
 	sort.Strings(keys)
 	evidence := persistence.MatchingProviderLayoutEvidence{SchemaVersion: persistence.MatchingProviderLayoutEvidenceVersion}
 	for _, key := range keys {
-		if strings.HasPrefix(key, "artist-release-browse:") {
+		switch {
+		case strings.HasPrefix(key, "artist-release-browse:"):
 			evidence.PageKeys = append(evidence.PageKeys, key)
-		} else {
+		case strings.HasPrefix(key, "release-lookup:"):
+			evidence.ReleaseLookupKey = key
+		default:
 			evidence.QueryKeys = append(evidence.QueryKeys, key)
 		}
 	}
@@ -568,7 +573,9 @@ func (service *ProviderFetchService) finishLocalRecheckRetrieval(ctx context.Con
 		}
 		keys = append(keys, key)
 		evidence.HydrationKeys = append(evidence.HydrationKeys, key)
-		expected[key] = lookup
+		if _, queried := expected[key]; !queried {
+			expected[key] = lookup
+		}
 	}
 	endpoint, identity := "", ""
 	if scope != nil {
@@ -687,7 +694,7 @@ func validateLocalRecheckShortlist(snapshot persistence.ProviderMatchingSnapshot
 }
 
 func (service *ProviderFetchService) retrieveArtistlessLocalRecheck(ctx context.Context, captures []persistence.IncomingGroupingCapture, members []persistence.MatchingAcquisitionCapturedMember, threshold float64, providerScope *matchingLocalRecheckProviderScope) (MatchingLocalRecheckMusicBrainzRetrieval, error) {
-	tags, err := persistence.MatchingQueryTagSets(members, captures)
+	tags, err := persistence.MatchingCapturedTagSets(members)
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
@@ -697,20 +704,40 @@ func (service *ProviderFetchService) retrieveArtistlessLocalRecheck(ctx context.
 	}
 	history := make([]persistence.MatchingProviderLayoutEvidence, 0, len(plan.Stages))
 	var allDeps, shortlistDeps *persistence.MatchingCanonicalDependencies
+	var selected MatchingLocalRecheckMusicBrainzRetrieval
+	var selectedLayout MatchingLayoutSelection
+	selectedIndex := -1
 	canonicalScope := persistence.MatchingCanonicalScope{ProviderSourceID: providerScope.Source.ID, ConfigurationIdentity: providerScope.Source.ConfigurationIdentity}
 	for _, stage := range plan.Stages {
 		kind, prefix, ok := policy.ProviderKindForFallbackStage(stage.Kind)
 		if !ok {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, ErrMatchingLocalRecheckMusicBrainzIncomplete
 		}
-		response, err := service.matchingRecheckFallbackSearch(ctx, providerScope, kind, stage.Query, stage.Offset, stage.Limit)
-		if err != nil {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
-		}
+		var payload []byte
+		var ids []string
 		key := fmt.Sprintf("%s:%d:%d:%s", prefix, stage.Offset, stage.Limit, stage.Query)
-		ids, err := fallbackSearchReleaseKeys(kind, response.Raw)
+		if kind == "provider_release_lookup" {
+			key = prefix + ":" + stage.Query
+			payload, err = service.matchingRecheckReleaseLookup(ctx, providerScope, stage.Query, true)
+			if errors.Is(err, musicbrainz.ErrEntityNotFound) {
+				payload, err = persistence.MatchingFallbackReleaseLookupMiss(stage.Query), nil
+			}
+			if err != nil {
+				return MatchingLocalRecheckMusicBrainzRetrieval{}, err
+			}
+			ids, err = persistence.MatchingFallbackReleaseLookupIDs(stage.Query, payload)
+		} else {
+			var response musicbrainz.SearchResult
+			response, err = service.matchingRecheckFallbackSearch(ctx, providerScope, kind, stage.Query, stage.Offset, stage.Limit)
+			if err != nil {
+				return MatchingLocalRecheckMusicBrainzRetrieval{}, err
+			}
+			payload = response.Raw
+			ids, err = persistence.FallbackSearchReleaseIDs(kind, payload)
+		}
 		if err != nil {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: invalid fallback search: %v", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
+			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: invalid fallback stage %q: %v",
+				ErrMatchingLocalRecheckMusicBrainzIncomplete, stage.Kind, err)
 		}
 		keys := make([]persistence.MatchingCanonicalKey, 0, len(ids))
 		for _, id := range ids {
@@ -721,7 +748,7 @@ func (service *ProviderFetchService) retrieveArtistlessLocalRecheck(ctx context.
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 		}
 		for _, missing := range data.Missing {
-			if missing.Kind != "release" {
+			if missing.Kind != "release" || kind == "provider_release_lookup" {
 				return MatchingLocalRecheckMusicBrainzRetrieval{}, ErrMatchingLocalRecheckMusicBrainzIncomplete
 			}
 			if _, err := service.matchingRecheckLookupRelease(ctx, providerScope, missing.MBID); err != nil {
@@ -732,16 +759,32 @@ func (service *ProviderFetchService) retrieveArtistlessLocalRecheck(ctx context.
 		if err != nil {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 		}
-		searchScope, err := matchingFallbackCanonicalShortlist(kind, response.Raw, captures, data)
+		var searchScope persistence.MatchingAcceptedShortlist
+		if kind == "provider_release_lookup" {
+			searchScope, err = rankMatchingFallbackCanonicalShortlist(ids, payload, captures, data)
+		} else {
+			searchScope, err = matchingFallbackCanonicalShortlist(kind, payload, captures, data)
+		}
 		if err != nil {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: canonical fallback shortlist: %v", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
 		}
-		result, err := service.finishLocalRecheckRetrieval(ctx, searchScope.RankedReleaseIDs, map[string][]byte{key: response.Raw}, "", true, providerScope)
+		result, err := service.finishLocalRecheckRetrieval(ctx, searchScope.RankedReleaseIDs, map[string][]byte{key: payload}, "", true, providerScope)
 		if err != nil {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 		}
 		scores := result.Snapshot.SearchScores
-		snapshot, err := service.cache.GetCanonicalMusicBrainzMatchingSnapshot(ctx, providerScope.Source.Endpoint, providerScope.Source.ConfigurationIdentity, result.Shortlist, result.CacheKeys)
+		var snapshot persistence.ProviderMatchingSnapshot
+		if len(result.Shortlist) == 0 {
+			snapshot, err = service.cache.GetCanonicalMusicBrainzMatchingSnapshot(
+				ctx,
+				providerScope.Source.Endpoint,
+				providerScope.Source.ConfigurationIdentity,
+				result.Shortlist,
+				result.CacheKeys,
+			)
+		} else {
+			snapshot, err = service.hydrateRecoveryShortlist(ctx, providerScope, result.Shortlist)
+		}
 		if err != nil {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: canonical fallback scoring snapshot: %v", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
 		}
@@ -776,13 +819,26 @@ func (service *ProviderFetchService) retrieveArtistlessLocalRecheck(ctx context.
 		history = append(history, result.Evidence...)
 		result.SearchKeys = make(map[uuid.UUID]MatchingSearchKeys, len(members))
 		for _, member := range members {
-			if kind == "provider_recording_search" {
+			switch kind {
+			case "provider_release_lookup":
+				// Canonical lookup cards do not have a provider search score.
+			case "provider_recording_search":
 				result.SearchKeys[member.MemberID] = MatchingSearchKeys{Recording: key}
-			} else {
+			default:
 				result.SearchKeys[member.MemberID] = MatchingSearchKeys{Release: key}
 			}
 		}
-		layout, err := CalculateMatchingLayoutStage(ctx, captures, result.Shortlist, result.Snapshot, result.SearchKeys, nil, threshold)
+		layout, err := calculateMatchingLayoutStageWithSelection(
+			ctx, captures, result.Shortlist, result.Snapshot.Releases, threshold,
+			func() ([]MatchingInput, error) {
+				return BuildLayoutMatchingInputs(captures, result.Snapshot, result.SearchKeys, nil)
+			},
+			func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
+				// Local recheck can prove full coverage, but cannot split the
+				// already assigned source group.
+				return SelectIncomingMatchingLayout(ctx, input, threshold, MatchingLayoutSelectionOptions{})
+			},
+		)
 		if err != nil {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 		}
@@ -790,19 +846,31 @@ func (service *ProviderFetchService) retrieveArtistlessLocalRecheck(ctx context.
 		case MatchingLayoutSelectionIndeterminate:
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, ErrMatchingLocalRecheckMusicBrainzIncomplete
 		case MatchingLayoutSelectionSelected:
-			result.Evidence = history
-			// Preserve every prior comparison's scoring inputs, including absent
-			// optional entities. The continuation's shortlist dependencies stay
-			// direct-only because resume rereads them as required cards.
-			result.Evidence[0].CanonicalDependencies = allDeps
-			result.CanonicalDependencies = shortlistDeps
-			return result, nil
+			full := layout.Decision.FullEdition
+			if full || selectedIndex < 0 || betterFallbackPartial(layout.Decision, selectedLayout) {
+				selected, selectedLayout, selectedIndex = result, layout.Decision, len(history)-1
+			}
+		}
+		if selectedLayout.FullEdition {
+			break
 		}
 	}
 	if len(history) > 0 {
-		// Exhaustion has no selected graph to reconstruct on resume; retain the
-		// complete stage union on evidence for the settlement transaction.
+		if selectedIndex >= 0 && selectedIndex != len(history)-1 {
+			// The continuation reconstructs the selected graph from its last
+			// evidence entry while retaining all stages for comparison fencing.
+			chosen := history[selectedIndex]
+			copy(history[selectedIndex:], history[selectedIndex+1:])
+			history[len(history)-1] = chosen
+		}
 		history[0].CanonicalDependencies = allDeps
+	}
+	if selectedIndex >= 0 {
+		selected.Evidence = history
+		// The continuation rereads these direct-only shortlist dependencies as
+		// required cards. The first evidence entry retains the full union.
+		selected.CanonicalDependencies = shortlistDeps
+		return selected, nil
 	}
 	return MatchingLocalRecheckMusicBrainzRetrieval{NoResult: true, Reason: "artistless_search_exhausted", Evidence: history}, nil
 }
@@ -823,16 +891,27 @@ func (service *ProviderFetchService) matchingRecheckSearchArtists(ctx context.Co
 
 // matchingRecheckLookupRelease hydrates one shortlisted release.
 func (service *ProviderFetchService) matchingRecheckLookupRelease(ctx context.Context, scope *matchingLocalRecheckProviderScope, releaseID string) ([]byte, error) {
+	return service.matchingRecheckReleaseLookup(ctx, scope, releaseID, false)
+}
+
+func (service *ProviderFetchService) matchingRecheckReleaseLookup(
+	ctx context.Context, scope *matchingLocalRecheckProviderScope, releaseID string, fresh bool,
+) ([]byte, error) {
 	var accepted []byte
-	_, err := fetchProviderResponseForConfigAccepted(service, ctx, scope.Config, scope.Source, "release-lookup:"+strings.ToLower(releaseID),
-		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
-			result, err := provider.LookupRelease(ctx, releaseID)
-			if err != nil {
-				return result, persistence.ProviderGraph{}, nil, "", err
-			}
-			graph, err := NormalizeMusicBrainzReleaseLookup(result)
-			return result, graph, result.Raw, "", err
-		}, &accepted)
+	request := func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
+		result, err := provider.LookupRelease(ctx, releaseID)
+		if err != nil {
+			return result, persistence.ProviderGraph{}, nil, "", err
+		}
+		graph, err := NormalizeMusicBrainzReleaseLookup(result)
+		return result, graph, result.Raw, "", err
+	}
+	key := "release-lookup:" + strings.ToLower(releaseID)
+	if fresh {
+		_, err := fetchProviderResponsePinnedWithMode(service, ctx, scope.Config, scope.Source, key, request, &accepted, providerReadFresh)
+		return accepted, err
+	}
+	_, err := fetchProviderResponseForConfigAccepted(service, ctx, scope.Config, scope.Source, key, request, &accepted)
 	return accepted, err
 }
 
@@ -860,8 +939,8 @@ func (service *ProviderFetchService) matchingRecheckFallbackSearch(ctx context.C
 		})
 }
 
-func matchingLocalRecheckArtistQuery(members []persistence.MatchingAcquisitionCapturedMember, captures []persistence.IncomingGroupingCapture) (string, error) {
-	tags, err := persistence.MatchingQueryTagSets(members, captures)
+func matchingLocalRecheckArtistQuery(members []persistence.MatchingAcquisitionCapturedMember) (string, error) {
+	tags, err := persistence.MatchingCapturedTagSets(members)
 	if err != nil {
 		return "", fmt.Errorf("project Local recheck capture tags: %w", err)
 	}

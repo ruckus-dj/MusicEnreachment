@@ -5,9 +5,54 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
+func testMatchingFallbackReleaseLookupStageProjectsDirectOutcome(t *testing.T) {
+	const id = "10000000-0000-4000-8000-000000000001"
+	const otherID = "10000000-0000-4000-8000-000000000002"
+	stage := policy.TypedFallbackQueryStage{Kind: "release_id", Query: id, Limit: 10}
+	for _, test := range []struct {
+		name        string
+		payload     json.RawMessage
+		wantRelease bool
+		wantErr     bool
+	}{
+		{"direct card", json.RawMessage(`{"id":"` + id + `","title":"Album","media":[]}`), true, false},
+		{"not found", MatchingFallbackReleaseLookupMiss(id), false, false},
+		{"wrong card", json.RawMessage(`{"id":"` + otherID + `","title":"Album","media":[]}`), false, true},
+		{"wrong miss", MatchingFallbackReleaseLookupMiss(otherID), false, true},
+		{"partial card", json.RawMessage(`{"id":"` + id + `","title":"Album"}`), false, true},
+		{"search instead of lookup", json.RawMessage(`{"count":0,"offset":0,"releases":[]}`), false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fact, err := matchingFallbackStageFact(stage, test.payload)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("stage fact error = %v, wantErr %t", err, test.wantErr)
+			}
+			if test.wantErr {
+				return
+			}
+			result := fact.Result
+			if fact.Stage != stage || result.Kind != "provider_release_lookup" || result.ReleaseIDs == nil || result.Hits == nil {
+				t.Fatalf("invalid direct lookup fact: %+v", fact)
+			}
+			if test.wantRelease {
+				if len(result.ReleaseIDs) != 1 || result.ReleaseIDs[0] != id ||
+					len(result.Hits) != 1 || result.Hits[0].ID != id || result.Hits[0].Score != nil {
+					t.Fatalf("direct lookup didn't yield exactly the requested edition without a search score: %+v", result)
+				}
+			} else if len(result.ReleaseIDs) != 0 || len(result.Hits) != 0 {
+				t.Fatalf("negative lookup yielded candidates: %+v", result)
+			}
+		})
+	}
+}
+
 func TestMatchingFallbackUniverseProjectsSearchHits(t *testing.T) {
+	t.Run("direct release", testMatchingFallbackReleaseLookupStageProjectsDirectOutcome)
+
 	payload := json.RawMessage(`{"count":1,"offset":0,"recordings":[{"id":"00000000-0000-4000-8000-0000000000AA","title":"search title must not be authority","score":93,"releases":[{"id":"00000000-0000-4000-8000-000000000002","title":"wrong"},{"id":"00000000-0000-4000-8000-000000000003"}]}]}`)
 	manifest, err := matchingFallbackUniverseFromPayload("provider_recording_search", payload)
 	if err != nil {
@@ -38,5 +83,20 @@ func TestMatchingFallbackUniverseRecordingHitCanExpandPastTen(t *testing.T) {
 	}
 	if len(manifest.ReleaseIDs) != 12 || len(manifest.Hits[0].ReleaseIDs) != 12 || manifest.Hits[0].Score != nil {
 		t.Fatalf("unexpected expanded universe: %+v", manifest)
+	}
+	for i := 13; i <= 105; i++ {
+		releases = append(releases, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d"}`, i))
+	}
+	const last = "00000000-0000-4000-8000-000000000999"
+	payload = json.RawMessage(fmt.Sprintf(`{"count":2,"offset":0,"recordings":[
+		{"id":"00000000-0000-4000-8000-000000000201","releases":[%s]},
+		{"id":"00000000-0000-4000-8000-000000000202","releases":[{"id":"%s"}]}]}`, strings.Join(releases, ","), last))
+	ids, err := FallbackSearchReleaseIDs("provider_recording_search", payload)
+	if err != nil || len(ids) != 100 || ids[len(ids)-1] != last {
+		t.Fatalf("nested release budget starved a later recording: %d IDs, %v", len(ids), err)
+	}
+	broken := strings.Replace(string(payload), "000000000105", "bad", 1)
+	if _, err := FallbackSearchReleaseIDs("provider_recording_search", []byte(broken)); err == nil {
+		t.Fatal("invalid nested release escaped validation after budget")
 	}
 }

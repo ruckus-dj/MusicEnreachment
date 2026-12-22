@@ -214,11 +214,12 @@ func readAutomaticArtistHistory(ctx context.Context, tx bun.Tx, run incomingMatc
 
 func readAutomaticFallbackHistory(ctx context.Context, tx bun.Tx, run incomingMatchAutomaticRun, history *IncomingMatchAutomaticHistory) error {
 	var stages []IncomingMatchAutomaticStage
-	// Combined album + track uses recording search; retain its full query
-	// under track rather than reporting two requests.
+	// Recording searches retain their full query under track rather than
+	// reporting two requests.
 	err := tx.NewRaw(`SELECT CASE COALESCE(fact.fact->'stage'->>'kind',registration.kind)
-			WHEN 'album' THEN 'album' WHEN 'provider_release_search' THEN 'album' ELSE 'track' END AS stage,
-		COALESCE(fact.fact->'stage'->>'query',registration.canonical_input->>'query','') AS query,
+			WHEN 'album' THEN 'album' WHEN 'artist_releases' THEN 'album' WHEN 'provider_release_search' THEN 'album'
+			WHEN 'release_id' THEN 'album' WHEN 'provider_release_lookup' THEN 'album' ELSE 'track' END AS stage,
+		COALESCE(fact.fact->'stage'->>'query',registration.canonical_input->>'query',registration.canonical_input->>'mbid','') AS query,
 		CASE WHEN jsonb_typeof(fact.fact->'result'->'hits')='array'
 			THEN jsonb_array_length(fact.fact->'result'->'hits') END AS count,
 		CASE WHEN child.state='failed' AND dependency.parent_failure_at IS NOT NULL THEN

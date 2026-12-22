@@ -182,10 +182,10 @@ func TestPlanIncomingMatchingFallbackUsesFiniteTypedStagesAndWholeTagValues(t *t
 		t.Fatalf("plans = %+v, want one plan", plans)
 	}
 	got := plans[0].Plan
-	if got.SchemaVersion != TypedFallbackQueryPlanVersion || len(got.Stages) != 3 {
-		t.Fatalf("plan = %+v, want current version and three ordered stages", got)
+	if got.SchemaVersion != TypedFallbackQueryPlanVersion || len(got.Stages) != 2 {
+		t.Fatalf("plan = %+v, want current version and two ordered stages", got)
 	}
-	if got.Stages[0].Kind != "album_track" || got.Stages[1].Kind != "album" || got.Stages[2].Kind != "track" {
+	if got.Stages[0].Kind != "album" || got.Stages[1].Kind != "track" {
 		t.Fatalf("stage order = %+v", got.Stages)
 	}
 	for _, stage := range got.Stages {
@@ -194,8 +194,8 @@ func TestPlanIncomingMatchingFallbackUsesFiniteTypedStagesAndWholeTagValues(t *t
 			t.Fatalf("stage = %+v, expected bounded effective query preserving '/' and ';'", stage)
 		}
 	}
-	if !strings.Contains(got.Stages[0].Query, `) AND (`) || !strings.Contains(got.Stages[0].Query, `release:`) || !strings.Contains(got.Stages[0].Query, `recording:`) {
-		t.Fatalf("combined query = %q, want grouped release and recording AND", got.Stages[0].Query)
+	if !strings.Contains(got.Stages[1].Query, ` AND `) || !strings.Contains(got.Stages[1].Query, `release:`) || !strings.Contains(got.Stages[1].Query, `recording:`) {
+		t.Fatalf("combined query = %q, want grouped release and recording AND", got.Stages[1].Query)
 	}
 }
 
@@ -237,7 +237,11 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 		if len(artist.PlannedGroups) != 0 {
 			t.Fatalf("%s: artist plan = %+v, want no artist search for compilation", scenario, artist)
 		}
-		assertAlbumOnly()
+		plans, err := PlanIncomingMatchingFallbacks(snapshot)
+		if err != nil || len(plans) != 1 || len(plans[0].Plan.Stages) != 2 ||
+			plans[0].Plan.Stages[0].Query != `+(release:"only album") (tracksmedium:2^2)` {
+			t.Fatalf("%s: expected album first without a random participant: %+v %v", scenario, plans, err)
+		}
 	}
 	assertCompilationSearch("explicit compilation")
 
@@ -254,7 +258,7 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 	assertCompilationSearch("numbers only in filenames")
 	captures := flattenReconcileCaptures(*group)
 	members := persistence.MatchingMembersFromCaptures(captures)
-	if query, err := matchingLocalRecheckArtistQuery(members, captures); err != nil || query != "" {
+	if query, err := matchingLocalRecheckArtistQuery(members); err != nil || query != "" {
 		t.Fatalf("unexpected Local artist query %q: %v", query, err)
 	}
 	for _, member := range members {
@@ -262,15 +266,36 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 			t.Fatal("filename hints leaked into scoring tags")
 		}
 	}
-	captures[0].RelativePath = "other/" + captures[0].RelativePath
-	if query, err := matchingLocalRecheckArtistQuery(members, captures); err != nil || query == "" {
-		t.Fatalf("cross-folder filename hints suppressed artist search: %v", err)
+	id := uuid.NewString()
+	for _, key := range []string{"MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_RELEASE_ID"} {
+		direct, _ := policy.PlanFallbackQueries([]map[string][]string{{key: {id}, "ALBUM": {"Day"}}})
+		if len(direct.Stages) != 2 || direct.Stages[0].Kind != "release_id" || direct.Stages[0].Query != id || direct.Stages[1].Kind != "album" {
+			t.Fatalf("expected exact release before title for %s: %+v", key, direct)
+		}
+	}
+	var tracks []map[string][]string
+	for _, title := range []string{"A", "B", "C", "Zero Gravity Waltz"} {
+		tracks = append(tracks, map[string][]string{
+			"ALBUM": {"Live"}, "ARTIST": {"High River"}, "TITLE": {title}, "DATE": {"2022-10-10"},
+		})
+	}
+	plan, artist := policy.PlanFallbackQueries(tracks)
+	if artist || len(plan.Stages) != 3 || plan.Stages[0].Kind != "album" ||
+		!strings.HasPrefix(plan.Stages[0].Query, `+(release:"Live")`) ||
+		!strings.Contains(plan.Stages[0].Query, `artistname:"High River"^4`) ||
+		!strings.Contains(plan.Stages[0].Query, "date:2022*") ||
+		plan.Stages[1].Kind != "track" || !strings.Contains(plan.Stages[1].Query, "Zero Gravity Waltz") ||
+		!strings.HasSuffix(plan.Stages[1].Query, " AND reid:*") ||
+		plan.Stages[2].Kind != "artist_releases" ||
+		plan.Stages[2].Query != `+(artistname:"High River") (release:"Live"^4 OR release:"live"^2 OR tracksmedium:4^2 OR date:2022*)` {
+		t.Fatalf("expected title with optional hints, specific tracks, then artist releases: %+v", plan)
 	}
 
-	// Discovery may simplify an edition label, not a series number, disc
-	// identifier or meaningful parenthesized title.
-	albums := []string{"Signals 3 (Night) Disc 2 [Deluxe Edition]", "Signals 4 (Night)"}
-	exact := `(release:"Signals 3 \(Night\) Disc 2 \[Deluxe Edition\]" OR release:"Signals 4 \(Night\)")`
+	// Discovery may vary punctuation, not the words, accents or numbers.
+	albums := []string{"Signa\u0301ls 3 (Night) CD1 [Deluxe Edition]", "Signals 4 — The Remixes"}
+	exact := "(release:\"Signa\u0301ls 3 \\(Night\\) CD1 \\[Deluxe Edition\\]\" OR release:\"Signals 4 — The Remixes\")"
+	variants := []string{"Signa\u0301ls 3 Night CD1 Deluxe Edition", "Signals 4 The Remixes"}
+	retry := "(release:\"" + variants[0] + "\" OR release:\"" + variants[1] + "\")"
 	if query := policy.RecoveryAlbumQuery(albums, ""); query != exact {
 		t.Fatalf("initial album search = %q", query)
 	}
@@ -278,8 +303,46 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 	if query := policy.RecoveryAlbumQuery(oversized, ""); query != exact {
 		t.Fatalf("oversized title displaced complete album names: %q", query)
 	}
-	if query := policy.RecoveryAlbumQuery(albums, policy.RecoveryEmpty); query != `release:"Signals 3 \(Night\) Disc 2"` {
+	if query := policy.RecoveryAlbumQuery(albums, policy.RecoveryEmpty); query != retry {
 		t.Fatalf("album variant = %q", query)
+	}
+	if query := policy.RecoveryAlbumQuery(append(albums, variants...), policy.RecoveryEmpty); query != "" {
+		t.Fatalf("already searched variants must not trigger a retry: %q", query)
+	}
+	if query := policy.RecoveryAlbumQuery([]string{"Signals  3 CD1"}, policy.RecoveryEmpty); query != "" {
+		t.Fatalf("whitespace alone must not trigger a duplicate retry: %q", query)
+	}
+	edition, byArtist := policy.PlanFallbackQueries([]map[string][]string{{"ALBUM": albums}})
+	wantEdition := exact[:len(exact)-1] + " OR " + retry[1:]
+	if byArtist || len(edition.Stages) != 1 || edition.Stages[0].Kind != "album" || edition.Stages[0].Query != wantEdition {
+		t.Fatalf("edition album search = %+v, want %q", edition, wantEdition)
+	}
+	artistEdition, artistOnly := policy.PlanFallbackQueries([]map[string][]string{{
+		"ALBUM": albums, "ALBUMARTIST": {"Fjørd / Lúmen; Co."},
+	}})
+	wantWords := `(release:"signáls" OR release:"3" OR release:"night" OR release:"cd1" OR release:"deluxe" OR ` +
+		`release:"edition" OR release:"signals" OR release:"4" OR release:"the" OR release:"remixes")^2`
+	const credit = `artistname:"Fjørd \/ Lúmen; Co."`
+	wantArtist := `+(` + credit + `) (` + wantEdition + `^4 OR ` + wantWords + `)`
+	if artistOnly || len(artistEdition.Stages) != 2 || artistEdition.Stages[0].Kind != "album" ||
+		artistEdition.Stages[0].Query != "+("+wantEdition+") ("+credit+"^4)" || artistEdition.Stages[1].Kind != "artist_releases" ||
+		artistEdition.Stages[1].Query != wantArtist {
+		t.Fatalf("artist release search = %+v, want %q", artistEdition, wantArtist)
+	}
+	var longTitle strings.Builder
+	for i := 0; i < 200; i++ {
+		if i != 0 {
+			longTitle.WriteByte(' ')
+		}
+		longTitle.WriteRune(rune('a' + i%26))
+		longTitle.WriteRune(rune('a' + (i/26)%26))
+	}
+	bounded, _ := policy.PlanFallbackQueries([]map[string][]string{{
+		"ALBUM": {longTitle.String()}, "ARTIST": {"Bounded Artist"},
+	}})
+	if len(bounded.Stages) != 2 || bounded.Stages[1].Kind != "artist_releases" ||
+		bounded.Stages[1].Query != `+(artistname:"Bounded Artist") (release:"`+longTitle.String()+`"^4)` || len(bounded.Stages[1].Query) > 2048 {
+		t.Fatalf("bounded artist release search = %+v, want mandatory credit without partial title words", bounded)
 	}
 	if policy.RecoveryAlbumQuery(albums, policy.RecoverySuccess) != "" ||
 		policy.RecoveryAlbumQuery(albums, policy.RecoveryDeliveryError) != "" ||
@@ -320,7 +383,7 @@ func TestPlanIncomingMatchingFallbackRetainsTypedEmptyPlanWhenTagsAbsent(t *test
 	}
 }
 
-func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
+func TestPlanIncomingMatchingFallbackUsesAlbumBeforeArtist(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		tags string
@@ -342,20 +405,20 @@ func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(plans) != 0 {
-				t.Fatalf("plans = %+v, want artist-bearing group excluded from fallbacks", plans)
+			if len(plans) != 1 || len(plans[0].Plan.Stages) < 2 || plans[0].Plan.Stages[0].Kind != "album" {
+				t.Fatalf("plans = %+v, want album first even with artist tags", plans)
 			}
 			var tags map[string][]string
 			if err := json.Unmarshal([]byte(test.tags), &tags); err != nil {
 				t.Fatal(err)
 			}
 			input := []map[string][]string{tags}
-			if len(policy.PlanRecoverySearch(policy.RecoverySuccess, input, false)) != 0 ||
-				len(policy.PlanRecoverySearch(policy.RecoveryUnsuitable, input, false)) != 0 ||
-				len(policy.PlanRecoverySearch(policy.RecoveryDeliveryError, input, false)) != 0 {
+			if len(policy.PlanRecoverySearch(policy.RecoverySuccess, input)) != 0 ||
+				len(policy.PlanRecoverySearch(policy.RecoveryUnsuitable, input)) != 0 ||
+				len(policy.PlanRecoverySearch(policy.RecoveryDeliveryError, input)) != 0 {
 				t.Fatal("only a confirmed empty search permits recovery")
 			}
-			stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, input, false)
+			stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, input)
 			var calls []string
 			result, err := policy.ExecuteRecoverySearch(stages, func(stage policy.RecoveryStage) (policy.RecoveryStageResult[string], error) {
 				if stage.Limit != 10 || stage.Key == "" {
@@ -388,9 +451,8 @@ func TestPlanIncomingMatchingFallbackExcludesArtistBearingGroups(t *testing.T) {
 				if query := policy.RecoveryParticipantQuery(oversized); query != wantQuery {
 					t.Fatalf("oversized participant query = %s, want %s", query, wantQuery)
 				}
-				compilation := policy.PlanRecoverySearch(policy.RecoveryEmpty, input, true)
-				if len(compilation) != 2 || compilation[0].Kind != "isrc" || compilation[1].Kind != "album" {
-					t.Fatalf("compilation recovery stages = %+v, want no participants", compilation)
+				if got := plans[0].Plan.Stages; len(got) != 3 || got[1].Kind != "isrc" || got[2].Kind != "track" {
+					t.Fatalf("expected album, ISRC, recording: %+v", got)
 				}
 				assertISRCRecoveryPlan(t, tags)
 			}
@@ -460,8 +522,8 @@ func TestPlanIncomingMatchingFallbackTreatsEmptyAlbumArtistAsNonArtist(t *testin
 	if len(plans) != 1 {
 		t.Fatalf("plans = %+v, want one plan for present-but-empty album artist", plans)
 	}
-	if len(plans[0].Plan.Stages) != 3 {
-		t.Fatalf("stages = %+v, want album_track, album, track", plans[0].Plan.Stages)
+	if len(plans[0].Plan.Stages) != 2 {
+		t.Fatalf("stages = %+v, want album, track", plans[0].Plan.Stages)
 	}
 }
 

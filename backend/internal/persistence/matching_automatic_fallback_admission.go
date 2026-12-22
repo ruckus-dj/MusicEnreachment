@@ -171,7 +171,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return fmt.Errorf("automatic fallback matching admission: freeze layout target: %w", err)
 		}
 		metadata := matchingAdmissionMembers(capture, readyCaptures)
-		tagSets, err := MatchingQueryTagSets(metadata, readyCaptures)
+		tagSets, err := MatchingCapturedTagSets(metadata)
 		if err != nil {
 			return fmt.Errorf("automatic fallback matching captured tags are invalid: %w", err)
 		}
@@ -386,18 +386,9 @@ func validateAutomaticFallbackProviderSourceFence(ctx context.Context, tx bun.Tx
 }
 
 func validateFallbackProviderInput(stage policy.TypedFallbackQueryStage, operation *Operation) error {
-	kind, cachePrefix, ok := policy.ProviderKindForFallbackStage(stage.Kind)
-	if !ok {
-		return fmt.Errorf("automatic fallback matching provider stage kind is invalid")
-	}
-	var input struct {
-		SchemaVersion int    `json:"schema_version"`
-		Query         string `json:"query"`
-		Offset        int    `json:"offset"`
-		Limit         int    `json:"limit"`
-	}
 	canonical, err := canonicalMatchingJSON(operation.InputSnapshot)
-	if err != nil || json.Unmarshal(canonical, &input) != nil || operation.Kind != kind || operation.ProviderCacheKey == nil || input.SchemaVersion != 1 || input.Query != stage.Query || input.Offset != 0 || input.Limit != 10 || *operation.ProviderCacheKey != fmt.Sprintf("%s:0:10:%s", cachePrefix, stage.Query) {
+	if err != nil || operation.ProviderCacheKey == nil ||
+		!fallbackProviderInputMatches(stage, operation.Kind, *operation.ProviderCacheKey, canonical) {
 		return fmt.Errorf("automatic fallback matching prepared request differs from its first stage")
 	}
 	operation.InputSnapshot = canonical

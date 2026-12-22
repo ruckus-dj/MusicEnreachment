@@ -14,9 +14,9 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// MatchingFallbackStageFact is the accepted search result for one logical
-// stage of a run. A missing fact is not a successful empty search. An accepted
-// empty search has non-nil, empty universe lists. Neither transport identifiers
+// MatchingFallbackStageFact is the accepted retrieval result for one logical
+// stage of a run. A missing fact is not an authoritative empty result. An
+// accepted empty result has non-nil, empty universe lists. Neither transport identifiers
 // nor release and recording card fields belong to the result.
 type MatchingFallbackStageFact struct {
 	Stage  policy.TypedFallbackQueryStage `json:"stage"`
@@ -27,6 +27,20 @@ func matchingFallbackStageFact(stage policy.TypedFallbackQueryStage, payload jso
 	kind, _, ok := policy.ProviderKindForFallbackStage(stage.Kind)
 	if !ok || strings.TrimSpace(stage.Query) == "" || stage.Offset != 0 || stage.Limit != 10 {
 		return MatchingFallbackStageFact{}, fmt.Errorf("fallback stage fact: invalid logical query")
+	}
+	if kind == "provider_release_lookup" {
+		ids, err := MatchingFallbackReleaseLookupIDs(stage.Query, payload)
+		if err != nil {
+			return MatchingFallbackStageFact{}, err
+		}
+		result := MatchingFallbackUniverse{
+			Version: MatchingFallbackUniverseVersion, Kind: kind, ReleaseIDs: ids,
+			Hits: []MatchingFallbackUniverseHit{},
+		}
+		for _, id := range ids {
+			result.Hits = append(result.Hits, MatchingFallbackUniverseHit{ID: id, ReleaseIDs: []string{}})
+		}
+		return MatchingFallbackStageFact{Stage: stage, Result: result}, nil
 	}
 	result, err := matchingFallbackUniverseFromPayload(kind, payload)
 	if err != nil {
@@ -97,6 +111,16 @@ func readMatchingFallbackStageFact(ctx context.Context, db bun.IDB, runID uuid.U
 	kind, _, known := policy.ProviderKindForFallbackStage(fact.Stage.Kind)
 	if !known || kind != fact.Result.Kind || fact.Result.Version != MatchingFallbackUniverseVersion || fact.Result.ReleaseIDs == nil || fact.Result.Hits == nil {
 		return nil, errors.New("invalid saved fallback stage fact")
+	}
+	if kind == "provider_release_lookup" {
+		ids, hits := fact.Result.ReleaseIDs, fact.Result.Hits
+		if !validCanonicalID(fact.Stage.Query) || len(ids) != len(hits) || len(ids) > 1 {
+			return nil, errors.New("invalid saved fallback release lookup fact")
+		}
+		if len(ids) == 1 && (ids[0] != fact.Stage.Query || hits[0].ID != ids[0] ||
+			hits[0].Score != nil || hits[0].ReleaseIDs == nil || len(hits[0].ReleaseIDs) != 0) {
+			return nil, errors.New("invalid saved fallback release lookup hit")
+		}
 	}
 	return &fact, nil
 }

@@ -225,7 +225,7 @@ func finishEmptyRecovery(t *testing.T, recovery *automaticArtistReviewDelivery, 
 		result.ReleaseIDs = releaseIDs
 		result.Dependencies = *projection.CanonicalDependencies
 	}
-	stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, []map[string][]string{{"ALBUM": {"Test Album"}}}, false)
+	stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, []map[string][]string{{"ALBUM": {"Test Album"}}})
 	result.Evidence, err = json.Marshal(map[string]any{
 		"version": policy.RecoveryPlanVersion, "shortlist": result.ReleaseIDs,
 		"receipts": []map[string]any{
@@ -663,6 +663,10 @@ func preparePendingAutomaticArtistDelivery(t *testing.T, setup func(context.Cont
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	sourceFixture := newIncomingMatchFixture(t, ctx, db)
+	// This fixture exercises the artist-search route, which requires no album.
+	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET observed_tags=observed_tags - 'ALBUM'`); err != nil {
+		t.Fatal(err)
+	}
 	if setup != nil {
 		setup(ctx, db, sourceFixture)
 	}

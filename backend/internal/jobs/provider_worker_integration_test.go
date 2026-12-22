@@ -357,8 +357,8 @@ func TestCurrentFallbackLookupsPreserveAcceptedReleaseProjectionPostgreSQL(t *te
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch strings.TrimSuffix(r.URL.Path, "/") {
-		case "/ws/2/recording":
-			_, _ = w.Write([]byte(`{"created":"2026-10-12T00:00:00Z","count":1,"offset":0,"recordings":[{"id":"` + recordingID + `","title":"Receipt Track","releases":[{"id":"` + releaseID + `","title":"Captured Album"},{"id":"` + partialReleaseID + `","title":"Other Edition"},{"id":"` + pregapReleaseID + `","title":"Pregap Album"}]}]}`))
+		case "/ws/2/release":
+			_, _ = w.Write([]byte(`{"created":"2026-10-12T00:00:00Z","count":3,"offset":0,"releases":[{"id":"` + releaseID + `","title":"Captured Album"},{"id":"` + partialReleaseID + `","title":"Other Edition"},{"id":"` + pregapReleaseID + `","title":"Pregap Album"}]}`))
 		case "/ws/2/release/" + releaseID:
 			releaseRequests.Add(1)
 			if partialFirst.Load() {
@@ -435,7 +435,7 @@ func TestCurrentFallbackLookupsPreserveAcceptedReleaseProjectionPostgreSQL(t *te
 		t.Fatalf("claim reconciliation: %v claimed=%t", err, claimed)
 	}
 	plan, artistBearing := policy.PlanFallbackQueries([]map[string][]string{{"ALBUM": {"Captured Album"}, "TITLE": {"Receipt Track"}}})
-	if artistBearing || len(plan.Stages) == 0 || plan.Stages[0].Kind != "album_track" {
+	if artistBearing || len(plan.Stages) == 0 || plan.Stages[0].Kind != "album" {
 		t.Fatalf("fallback plan=%+v artistBearing=%t", plan, artistBearing)
 	}
 	stage := plan.Stages[0]
