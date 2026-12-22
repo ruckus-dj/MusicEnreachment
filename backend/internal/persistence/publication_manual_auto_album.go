@@ -166,7 +166,7 @@ func validatePublicationManualEdition(ctx context.Context, tx bun.Tx, releaseID 
 		return fmt.Errorf("revalidate confirmed publication edition: %w", err)
 	}
 	if !bound {
-		return ErrPublicationAdmissionConflict
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	return nil
 }

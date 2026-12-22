@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/coordination"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
@@ -25,6 +26,7 @@ import (
 type ProviderCacheRepository struct {
 	db             bun.IDB
 	libraryArtwork RiverInserter
+	projections    *coordination.Coordinator
 }
 
 func (repository *ProviderCacheRepository) WithLibraryArtworkJobs(client RiverInserter) *ProviderCacheRepository {
@@ -245,7 +247,7 @@ func (repository *ProviderCacheRepository) ApplyAcoustIDResponse(ctx context.Con
 }
 
 func NewProviderCacheRepository(db *bun.DB) *ProviderCacheRepository {
-	return &ProviderCacheRepository{db: db}
+	return &ProviderCacheRepository{db: db, projections: coordination.NewCoordinator()}
 }
 
 func (repository *ProviderCacheRepository) CreateProvider(ctx context.Context, provider *Provider) error {
@@ -678,7 +680,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 // same transaction, which may be an earlier payload when content is unchanged.
 func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPayload(ctx context.Context, response ProviderSuccessfulResponse) ([]byte, error) {
 	var accepted []byte
-	err := retryProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
+	err := repository.saveProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
 		var err error
 		accepted, err = repository.applyProviderResponse(ctx, attempt)
 		return err
@@ -1608,28 +1610,19 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 	}
 	providerID := ticket.ProviderID
 	registry := musicBrainzGraphCapture{providerID: providerID}
-	artistKeys := make([]string, 0, len(graph.Artists))
-	for _, artist := range graph.Artists {
-		artistKeys = append(artistKeys, artist.ProviderKey)
-	}
-	releaseKeys := make([]string, 0, len(graph.Releases))
-	for _, release := range graph.Releases {
-		releaseKeys = append(releaseKeys, release.ProviderKey)
-	}
-	recordingKeys := make([]string, 0, len(graph.Recordings))
-	for _, recording := range graph.Recordings {
-		recordingKeys = append(recordingKeys, recording.ProviderKey)
-	}
-	for _, group := range []struct {
-		kind string
-		keys []string
-	}{{"artist", artistKeys}, {"release", releaseKeys}, {"recording", recordingKeys}} {
+	for _, group := range providerGraphRegistryKeys(graph) {
 		if err := registry.observe(ctx, tx, group.kind, group.keys...); err != nil {
 			return err
 		}
 	}
+	identities, err := readProviderGraphIdentities(ctx, tx, providerID, graph)
+	if err != nil {
+		return err
+	}
 	searchOrBrowse := strings.Contains(ticket.CacheKey, "-search:") ||
 		strings.HasPrefix(ticket.CacheKey, "artist-release-browse:")
+	artistLookup := strings.HasPrefix(ticket.CacheKey, "artist-lookup:")
+	releaseLookup := strings.HasPrefix(ticket.CacheKey, "release-lookup:")
 	artistIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Artists))
 	releaseIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Releases))
 	recordingIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Recordings))
@@ -1656,6 +1649,17 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if searchOrBrowse {
 			insertName, insertMetadata, insertRaw = "", "{}", "{}"
 		}
+		updateMetadata := !searchOrBrowse && len(artist.Metadata) > 0
+		updateRaw := !searchOrBrowse && len(artist.RawSource) > 0
+		updateName := artistLookup && artist.Name != ""
+		inputID := artist.ID
+		// A resolved identity-only observation needs no registry write. Keep
+		// the original path for display/JSON values the insert would validate.
+		if id, ok := identities[graphIdentity{"artist", artist.ProviderKey}]; ok && insertName == "" && !updateName && !updateMetadata && !updateRaw {
+			artist.ID = id
+			artistIDs[inputID] = id
+			continue
+		}
 		if err := registry.writeRegistry(ctx, tx, "artist", artist.ProviderKey, artist.ID, `INSERT INTO provider_artist(id, provider_id, provider_key, name, metadata, raw_source)
 			VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb)
 			ON CONFLICT (provider_id, provider_key) DO UPDATE SET
@@ -1666,14 +1670,11 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=EXCLUDED.provider_key AND content_revision IS NOT NULL))
 			RETURNING old.id IS NULL`,
 			artist.ID, providerID, artist.ProviderKey, insertName, insertMetadata, insertRaw,
-			strings.HasPrefix(ticket.CacheKey, "artist-lookup:"),
-			!searchOrBrowse && len(artist.Metadata) > 0, !searchOrBrowse && len(artist.RawSource) > 0,
-			strings.HasPrefix(ticket.CacheKey, "artist-lookup:") && artist.Name != "",
-			!searchOrBrowse && len(artist.Metadata) > 0, !searchOrBrowse && len(artist.RawSource) > 0,
+			artistLookup, updateMetadata, updateRaw,
+			updateName, updateMetadata, updateRaw,
 			searchOrBrowse, ticket.ProviderSourceID); err != nil {
 			return err
 		}
-		inputID := artist.ID
 		if err := tx.NewRaw(`SELECT id FROM provider_artist WHERE provider_id=? AND provider_key=?`, providerID, artist.ProviderKey).Scan(ctx, &artist.ID); err != nil {
 			return err
 		}
@@ -1696,6 +1697,15 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if searchOrBrowse {
 			insertTitle, insertMetadata, insertRaw = "", "{}", "{}"
 		}
+		updateMetadata := !searchOrBrowse && len(release.Metadata) > 0
+		updateRaw := !searchOrBrowse && len(release.RawSource) > 0
+		updateTitle := releaseLookup && release.Title != ""
+		inputID := release.ID
+		if id, ok := identities[graphIdentity{"release", release.ProviderKey}]; ok && insertTitle == "" && !updateTitle && !updateMetadata && !updateRaw {
+			release.ID = id
+			releaseIDs[inputID] = id
+			continue
+		}
 		if err := registry.writeRegistry(ctx, tx, "release", release.ProviderKey, release.ID, `INSERT INTO provider_release(id, provider_id, provider_key, title, metadata, raw_source)
 			VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb)
 			ON CONFLICT (provider_id, provider_key) DO UPDATE SET
@@ -1706,14 +1716,11 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 				WHERE provider_source_id=? AND entity_kind='release' AND provider_key=EXCLUDED.provider_key AND content_revision IS NOT NULL))
 			RETURNING old.id IS NULL`,
 			release.ID, providerID, release.ProviderKey, insertTitle, insertMetadata, insertRaw,
-			strings.HasPrefix(ticket.CacheKey, "release-lookup:"),
-			!searchOrBrowse && len(release.Metadata) > 0, !searchOrBrowse && len(release.RawSource) > 0,
-			strings.HasPrefix(ticket.CacheKey, "release-lookup:") && release.Title != "",
-			!searchOrBrowse && len(release.Metadata) > 0, !searchOrBrowse && len(release.RawSource) > 0,
+			releaseLookup, updateMetadata, updateRaw,
+			updateTitle, updateMetadata, updateRaw,
 			searchOrBrowse, ticket.ProviderSourceID); err != nil {
 			return err
 		}
-		inputID := release.ID
 		if err := tx.NewRaw(`SELECT id FROM provider_release WHERE provider_id=? AND provider_key=?`, providerID, release.ProviderKey).Scan(ctx, &release.ID); err != nil {
 			return err
 		}
@@ -1724,6 +1731,13 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if recording.ID == uuid.Nil || recording.ProviderKey == "" {
 			return fmt.Errorf("recording id and provider key are required")
 		}
+		inputID := recording.ID
+		updateContent := recording.Title != "" || len(recording.Metadata) > 0 || len(recording.RawSource) > 0
+		if id, ok := identities[graphIdentity{"recording", recording.ProviderKey}]; ok && !updateContent {
+			recording.ID = id
+			recordingIDs[inputID] = id
+			continue
+		}
 		// Every recording named by a graph needs an identity row so release
 		// tracks and local bindings can reference it. Search hits and embedded
 		// release tracks stop at identity; only a direct observation supplies
@@ -1733,7 +1747,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			recording.ID, providerID, recording.ProviderKey); err != nil {
 			return err
 		}
-		if recording.Title != "" || len(recording.Metadata) > 0 || len(recording.RawSource) > 0 {
+		if updateContent {
 			metadata, err := providerJSON(recording.Metadata, true)
 			if err != nil {
 				return fmt.Errorf("recording metadata: %w", err)
@@ -1755,7 +1769,6 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 				return err
 			}
 		}
-		inputID := recording.ID
 		if err := tx.NewRaw(`SELECT id FROM provider_recording WHERE provider_id=? AND provider_key=?`, providerID, recording.ProviderKey).Scan(ctx, &recording.ID); err != nil {
 			return err
 		}

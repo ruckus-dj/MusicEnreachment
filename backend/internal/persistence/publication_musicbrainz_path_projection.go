@@ -2,14 +2,16 @@ package persistence
 
 import (
 	"maps"
+	"strconv"
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
 
 // BuildMusicBrainzPublicationPathTokens overlays accepted provider path facts
-// on the CURRENT local basis. Missing or invalid provider facts leave the
-// baseline intact, as do locally protected tag fields.
+// on the CURRENT local basis. Locally protected tag fields retain the baseline.
+// An exact MusicBrainz edge without a numeric position cannot supply a track
+// number; other missing provider facts leave the baseline intact.
 func BuildMusicBrainzPublicationPathTokens(context *PublicationProviderTagContext, base map[string]string, protectedKeys []string) map[string]string {
 	tokens := maps.Clone(base)
 	if tokens == nil {
@@ -25,6 +27,12 @@ func BuildMusicBrainzPublicationPathTokens(context *PublicationProviderTagContex
 	fields, err := decodeFrozenObject(context.Release.Fields)
 	if err != nil {
 		return tokens
+	}
+	if !protected["TRACKNUMBER"] && publicationProviderPositionIsExact(*context) {
+		delete(tokens, "TRACK_NUMBER")
+		if number := acceptedPublicationTrackNumber(fields, context.Release.FieldEvidence, context.Position); number != nil {
+			tokens["TRACK_NUMBER"] = strconv.Itoa(*number)
+		}
 	}
 	if !protected["ALBUM"] && hasProviderFieldEvidence(context.Release.FieldEvidence, "title") {
 		if title, present, err := acceptedProviderString(fields, "title"); err == nil && present && strings.TrimSpace(title) != "" {

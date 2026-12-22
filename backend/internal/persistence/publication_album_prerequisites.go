@@ -190,7 +190,7 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumReadyPosition(ct
 func completeAutomaticAlbumReadyPositionTx(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, reason string, operationID *uuid.UUID) error {
 	err := consumeAutomaticAlbumReadyPosition(ctx, tx, args, execution, reason, operationID)
 	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
-		return ErrPublicationAdmissionConflict
+		return fmt.Errorf("admit first publication: finish automatic album position: %w: %w", err, ErrPublicationAdmissionConflict)
 	}
 	return err
 }

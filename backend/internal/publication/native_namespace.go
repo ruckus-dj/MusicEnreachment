@@ -103,14 +103,21 @@ func PlanNativeNamespace(ctx context.Context, candidates []NamespaceCandidate, c
 		siblings[canonicalParent(e.key)] = append(siblings[canonicalParent(e.key)], e)
 	}
 	ordered := append([]NamespaceCandidate(nil), candidates...)
+	checkedParents := make(map[string]struct{}, len(requestedScopes))
 	for _, c := range ordered {
 		if !validNamespacePath(c.RelativePath) || (c.NodeKind != "file" && c.NodeKind != "directory") || c.PositionID == uuid.Nil {
 			return nil, fmt.Errorf("plan native namespace: invalid candidate")
 		}
 		for p := path.Dir(c.RelativePath); p != "."; p = path.Dir(p) {
+			// Only the static candidate chain is reusable. Native resolution
+			// below still sees new siblings and observes the current parent.
+			if _, checked := checkedParents[p]; checked {
+				break
+			}
 			if _, ok := requestedScopes[p]; !ok {
 				return nil, fmt.Errorf("plan native namespace: candidate directory chain is incomplete at %q", p)
 			}
+			checkedParents[p] = struct{}{}
 		}
 	}
 	sort.SliceStable(ordered, func(i, j int) bool {
@@ -121,19 +128,21 @@ func PlanNativeNamespace(ctx context.Context, candidates []NamespaceCandidate, c
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !validNamespacePath(c.RelativePath) || (c.NodeKind != "file" && c.NodeKind != "directory") || c.PositionID == uuid.Nil {
-			return nil, fmt.Errorf("plan native namespace: invalid candidate")
-		}
 		parts := strings.Split(c.RelativePath, "/")
 		parentPath, parentKey := "", ""
+		prefixEnd := 0
 		for i, component := range parts {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			kind, scope := "directory", requestedScopes[strings.Join(parts[:i+1], "/")]
+			prefixEnd += len(component)
+			prefix := c.RelativePath[:prefixEnd]
+			prefixEnd++ // separator before the next component
+			kind, scope := "directory", requestedScopes[prefix]
+			shared := sharedDirectories[prefix]
 			if i == len(parts)-1 {
 				kind = c.NodeKind
-				if kind == "directory" && !sharedDirectories[strings.Join(parts[:i+1], "/")] {
+				if kind == "directory" && !shared {
 					scope = c.DirectoryScope
 				}
 			}
@@ -143,7 +152,7 @@ func PlanNativeNamespace(ctx context.Context, candidates []NamespaceCandidate, c
 			}
 			var found *namespaceEntry
 			siblingsForParent := siblings[parentKey]
-			if kind == "directory" && !sharedDirectories[strings.Join(parts[:i+1], "/")] {
+			if kind == "directory" && !shared {
 				var scoped *namespaceEntry
 				for _, e := range siblingsForParent {
 					if e.kind != "directory" {
@@ -200,7 +209,7 @@ func PlanNativeNamespace(ctx context.Context, candidates []NamespaceCandidate, c
 				if found.kind != kind {
 					return nil, fmt.Errorf("plan native namespace: file/directory collision at %q", rel)
 				}
-				if kind == "directory" && found.scope != scope && !sharedDirectories[strings.Join(parts[:i+1], "/")] {
+				if kind == "directory" && found.scope != scope && !shared {
 					return nil, fmt.Errorf("plan native namespace: directory scope conflict at %q", rel)
 				}
 				if kind == "file" && found.owner != nil && *found.owner != c.PositionID {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -134,10 +133,6 @@ func readLibraryTagComparisonMusicBrainz(ctx context.Context, tx bun.Tx, binding
 	if err != nil {
 		return unavailable, nil
 	}
-	if track.DisplayedNumber != "" {
-		tags["TRACKNUMBER"] = []string{track.DisplayedNumber}
-	}
-	tags["DISCNUMBER"] = []string{strconv.Itoa(track.Medium + 1)}
 	return LibraryTagComparisonProvider{Name: libraryTagComparisonNameMusicBrainz, Status: libraryTagComparisonStatusSaved, Tags: nonEmptyProviderTags(tags)}, nil
 }
 
@@ -150,6 +145,8 @@ func libraryTagComparisonMusicBrainzTags(release MatchingRelease, track Matching
 	if err != nil {
 		return nil, err
 	}
+	values.TrackNumber = acceptedPublicationTrackNumber(releaseFields, release.FieldEvidence, track)
+	values.DiscNumber = firstPublicationIntPointer(track.Medium + 1)
 	if hasProviderFieldEvidence(release.FieldEvidence, "title") {
 		if title := jsonString(releaseFields["title"]); strings.TrimSpace(title) != "" {
 			values.ReleaseTitle = &title

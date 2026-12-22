@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -41,6 +42,7 @@ func validatePregapReuseProjection(ctx context.Context, tx bun.Tx, source Provid
 
 type pregapTrack struct {
 	ID        string `json:"id"`
+	Position  int    `json:"position"`
 	Number    string `json:"number"`
 	Recording struct {
 		ID string `json:"id"`
@@ -65,6 +67,9 @@ func pregapProjectionMatches(raw pregapRelease, release MatchingRelease, release
 		if medium.Pregap == nil {
 			continue
 		}
+		sort.SliceStable(medium.Tracks, func(i, j int) bool {
+			return medium.Tracks[i].Position < medium.Tracks[j].Position
+		})
 		tracks := append([]pregapTrack{*medium.Pregap}, medium.Tracks...)
 		var normalized, edges int
 		for _, t := range fields.Tracks {

@@ -98,6 +98,11 @@ func TestNormalizeMusicBrainzReleaseLookupPreservesOrderedCreditsTracksAndUnknow
 	if err := json.Unmarshal(releaseFields["normalized_tracks"], &normalizedTrackValues); err != nil {
 		t.Fatal(err)
 	}
+	for i, track := range normalizedTrackValues {
+		if track.MusicBrainzPosition == nil || *track.MusicBrainzPosition != i+1 || track.Position != i {
+			t.Fatalf("provider position confused with slot or printed label: %+v", track)
+		}
+	}
 	if len(graph.Recordings) != 2 || graph.Recordings[0].Title != "" || graph.Recordings[0].RawSource != nil || graph.Recordings[1].Title != "" || graph.Recordings[1].RawSource != nil {
 		t.Fatalf("embedded recordings published provider-wide details: %+v", graph.Recordings)
 	}
@@ -106,6 +111,19 @@ func TestNormalizeMusicBrainzReleaseLookupPreservesOrderedCreditsTracksAndUnknow
 	}
 	if normalizedTrackValues[0].ArtistCredit != nil {
 		t.Fatalf("track without an override invented artist credit: %s", *normalizedTrackValues[0].ArtistCredit)
+	}
+	// Array order, printed numbers and ordinal position are independent.
+	swapped := strings.Replace(string(result.Entity.Raw), `"position":1`, `"position":7`, 1)
+	result.Entity.Raw = json.RawMessage(swapped)
+	graph, err = NormalizeMusicBrainzReleaseLookup(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordered, _ := normalizedReleaseTracks(t, graph, releaseMBID)
+	if len(ordered) != 2 || ordered[1].ID != wantTrackID || ordered[1].Position != 1 ||
+		ordered[1].MusicBrainzPosition == nil || *ordered[1].MusicBrainzPosition != 7 ||
+		graph.Tracks[1].ID != wantTrackID || string(graph.Releases[0].RawSource) != swapped {
+		t.Fatalf("did not preserve MusicBrainz order and original payload: %+v", ordered)
 	}
 }
 
@@ -140,6 +158,7 @@ func TestNormalizeMusicBrainzReleaseLookupPregap(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(fields.Tracks) != tc.count || fields.Tracks[0].ArtistCredit == nil ||
+				fields.Tracks[0].MusicBrainzPosition == nil || *fields.Tracks[0].MusicBrainzPosition != 0 ||
 				!strings.Contains(string(fields.Tracks[0].TrackRecording), `"title":"Hidden"`) || !strings.Contains(string(graph.Releases[0].RawSource), `"data-tracks"`) && tc.count == 2 {
 				t.Fatalf("projection = %+v raw = %s", fields.Tracks, graph.Releases[0].RawSource)
 			}

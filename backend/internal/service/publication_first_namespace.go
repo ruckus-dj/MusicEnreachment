@@ -107,30 +107,7 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 		return child, nil
 	}
 
-	compare := func(ctx context.Context, parentRelative, a, b string) (bool, error) {
-		for p := parentRelative; ; {
-			parent, err := openParent(p)
-			if err == nil {
-				if p == parentRelative && a == b {
-					// An existing name is already representable in this
-					// directory; no scratch is needed to validate it.
-					if occupied, lookupErr := sourcefs.NativeComponentOccupied(ctx, parent, a); lookupErr == nil && occupied {
-						return true, nil
-					}
-				}
-				return sourcefs.NativeCompareComponentsIn(ctx, parent, a, b)
-			}
-			if p == "" || !errors.Is(err, fs.ErrNotExist) {
-				return false, err
-			}
-			// Sample a new child's rules beneath the closest pinned ancestor
-			// without creating any prospective publication directory.
-			p = path.Dir(p)
-			if p == "." {
-				p = ""
-			}
-		}
-	}
+	compare := newPublicationNamespaceComparator(openParent)
 
 	nativeClaims := make([]publication.NamespaceClaim, 0, len(claims))
 	abandonedClaims := make(map[string]bool, len(claims))
@@ -379,6 +356,54 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 		result[i] = persistence.PublicationNamespaceNode{CanonicalKey: node.CanonicalKey, RelativePath: node.RelativePath, NodeKind: kind, DirectoryScope: node.DirectoryScope}
 	}
 	return result, nil
+}
+
+// newPublicationNamespaceComparator is scoped to one plan. openParent must pin
+// each successful relative path to the same open directory for the whole plan.
+func newPublicationNamespaceComparator(openParent func(string) (sourcefs.OutputDirectory, error)) publication.NativeComponentComparator {
+	type comparison struct{ parent, a, b string }
+	probed := make(map[comparison]bool)
+	return func(ctx context.Context, parentRelative, a, b string) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		for p := parentRelative; ; {
+			parent, err := openParent(p)
+			if err == nil {
+				if p == parentRelative && a == b {
+					// An existing name is already representable in this
+					// directory; no scratch is needed to validate it.
+					if occupied, lookupErr := sourcefs.NativeComponentOccupied(ctx, parent, a); lookupErr == nil && occupied {
+						return true, ctx.Err()
+					}
+				}
+				// Key by the actual pinned probe parent, not the requested
+				// path: a previously missing directory may now exist.
+				key := comparison{p, a, b}
+				if eq, ok := probed[key]; ok {
+					return eq, ctx.Err()
+				}
+				eq, err := sourcefs.NativeCompareComponentsIn(ctx, parent, a, b)
+				if err != nil {
+					return false, err
+				}
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				probed[key] = eq
+				return eq, nil
+			}
+			if p == "" || !errors.Is(err, fs.ErrNotExist) {
+				return false, err
+			}
+			// Sample a new child's rules beneath the closest pinned ancestor
+			// without creating any prospective publication directory.
+			p = path.Dir(p)
+			if p == "." {
+				p = ""
+			}
+		}
+	}
 }
 
 func canonicalNamespaceParent(key string) string {

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -82,9 +81,7 @@ func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 	if publicationProviderPositionIsExact(context) {
 		discNumber := context.Position.Medium + 1
 		values.DiscNumber = &discNumber
-		if number, parseErr := strconv.Atoi(strings.TrimSpace(context.Position.DisplayedNumber)); parseErr == nil && number > 0 {
-			values.TrackNumber = &number
-		}
+		values.TrackNumber = acceptedPublicationTrackNumber(releaseFields, context.Release.FieldEvidence, context.Position)
 		if trackTotal, discTotal, ok := acceptedPublicationTotals(releaseFields, context.Release.FieldEvidence, context.Position); ok {
 			if trackTotal > 0 {
 				values.TrackTotal = &trackTotal

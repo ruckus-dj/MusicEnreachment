@@ -174,9 +174,8 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		RecordingID     *uuid.UUID `bun:"recording_id,type:uuid"`
 		Medium          int        `bun:"medium"`
 		Ordinal         int        `bun:"position"`
-		Number          string     `bun:"displayed_number"`
 	}
-	if err := tx.NewRaw(`SELECT id,primary_artist_id,track_id, recording_id, medium, position, displayed_number FROM release_track WHERE id=? AND release_id=?`, positionID, releaseID).Scan(ctx, &position); err != nil {
+	if err := tx.NewRaw(`SELECT id,primary_artist_id,track_id,recording_id,medium,position FROM release_track WHERE id=? AND release_id=?`, positionID, releaseID).Scan(ctx, &position); err != nil {
 		return fmt.Errorf("read first publication position: %w", err)
 	}
 	var track struct {
@@ -221,7 +220,6 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	result.TemplateTokens["TRACK_NAME"] = track.Title
 	result.TemplateTokens["POSITION_ID"] = positionID.String()
 	result.TemplateTokens["ALBUM_ID"] = releaseID.String()
-	result.TemplateTokens["TRACK_NUMBER"] = position.Number
 	result.TemplateTokens["DISC_NUMBER"] = strconv.Itoa(position.Medium + 1)
 	result.Tags = publication.TagProjectionInput{
 		Release:  publication.ReleaseTags{Title: release.Title, Desired: releaseEnv},
@@ -255,11 +253,6 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	result.Tags.Position.ReleaseTrackID = firstPublicationUUID(positionEnv, "release_track_mbid")
 	result.Tags.Position.RecordingID = firstPublicationUUID(positionEnv, "recording_mbid")
 	setReleaseMBIDTemplateTokens(result.TemplateTokens, result.Tags.Release.ID)
-	if position.Number != "" {
-		if n, parseErr := strconv.Atoi(position.Number); parseErr == nil {
-			result.Tags.Position.TrackNumber = &n
-		}
-	}
 	result.Tags.Position.TrackTotal = nil
 	var recordingTitle string
 	if position.RecordingID != nil {
@@ -301,6 +294,17 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	}
 	if err := readFirstPublicationProviderRelease(ctx, txValue, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result); err != nil {
 		return err
+	}
+	if result.providerFacts.TrackNumber == nil && position.Ordinal >= 0 {
+		binding, err := readLibraryTagComparisonMusicBrainzBinding(ctx, txValue, releaseID, position.TrackID)
+		if err != nil {
+			return err
+		}
+		if binding.TrackID == uuid.Nil {
+			// Standalone and Local editions use a zero-based catalog sequence.
+			// A MusicBrainz edge, on the other hand, may include a pregap.
+			result.providerFacts.TrackNumber = firstPublicationIntPointer(position.Ordinal + 1)
+		}
 	}
 	if err := resolveFirstPublicationOptionalFields(result); err != nil {
 		return err
@@ -1119,13 +1123,17 @@ func decodeFirstPublicationEnvelope(raw json.RawMessage, scope librarymetadata.S
 	return &envelope, nil
 }
 
-// applyFirstPublicationPathTokens resolves catalog type and year tokens from the
-// same effective release fields that feed publication tags, including an
-// accepted provider fallback. It never adds a hidden default.
+// applyFirstPublicationPathTokens resolves metadata tokens from the same
+// effective fields that feed publication tags. It never adds a hidden default.
 func applyFirstPublicationPathTokens(result *LibraryFirstPublicationContext) {
 	tokens := result.TemplateTokens
 	if tokens == nil {
 		return
+	}
+	if number := firstPublicationTrackNumberToken(result.Tags.Position); number != "" {
+		tokens["TRACK_NUMBER"] = number
+	} else {
+		delete(tokens, "TRACK_NUMBER")
 	}
 	delete(tokens, "ALBUM_YEAR")
 	delete(tokens, "ALBUM_PRIMARY_TYPE")
@@ -1153,6 +1161,29 @@ func applyFirstPublicationPathTokens(result *LibraryFirstPublicationContext) {
 	if albumType := firstPublicationAlbumType(primary, secondary); albumType != "" {
 		tokens["ALBUM_TYPE"] = albumType
 	}
+}
+
+func firstPublicationTrackNumberToken(position publication.PositionTags) string {
+	if position.Desired != nil {
+		override := position.Desired.Desired["track_number"]
+		switch override.State {
+		case librarymetadata.StateExplicitEmpty:
+			return ""
+		case librarymetadata.StateValue:
+			encoded, err := json.Marshal(override.Value)
+			if err != nil {
+				return ""
+			}
+			if value, err := strconv.Atoi(string(encoded)); err == nil && value >= 0 {
+				return strconv.Itoa(value)
+			}
+			return ""
+		}
+	}
+	if position.TrackNumber != nil {
+		return strconv.Itoa(*position.TrackNumber)
+	}
+	return ""
 }
 
 // firstPublicationAlbumType renders the combined path type. A primary type is

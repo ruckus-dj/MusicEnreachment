@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"reflect"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -33,6 +35,10 @@ type FirstPublicationConfirmation struct {
 // ErrAutomaticAlbumNamespaceUnavailable is a planning failure, not evidence
 // that another delivery superseded the position's grant.
 var ErrAutomaticAlbumNamespaceUnavailable = errors.New("automatic publication output namespace unavailable")
+
+// ErrAutomaticAlbumAdmissionBlocked is a deterministic refusal from the
+// current preview, not a conflict that another delivery can resolve.
+var ErrAutomaticAlbumAdmissionBlocked = errors.New("automatic album position has publication preview blockers")
 
 type firstPublicationAdmissionRepository interface {
 	firstPublicationContextReader
@@ -122,12 +128,18 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("read first publication context: %w", err)
 	}
-	if snapshot == nil || snapshot.Library == nil || snapshot.Library.ActiveEpoch != expectedEpoch {
+	if snapshot == nil || snapshot.Library == nil {
+		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
+	}
+	if snapshot.Library.ActiveEpoch != expectedEpoch {
+		if currentAlbum {
+			return uuid.Nil, persistence.ErrAutomaticAlbumPositionSuperseded
+		}
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
 	if currentAlbum {
 		if snapshot.Library.Current != nil {
-			return uuid.Nil, persistence.ErrPublicationAdmissionConflict
+			return uuid.Nil, persistence.ErrAutomaticAlbumPositionSuperseded
 		}
 		if snapshot.Library.ActiveAttempt != nil {
 			return uuid.Nil, automaticAlbumPositionBusy(snapshot.Library.ActiveAttempt.ID)
@@ -222,15 +234,26 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		return uuid.Nil, fmt.Errorf("plan first publication: %w", err)
 	}
 	if len(preview.Blockers) != 0 || preview.SelectedSource == nil || preview.Transform == nil {
+		if currentAlbum && len(preview.Blockers) != 0 {
+			return uuid.Nil, deliverydiagnostic.WithFacts(ErrAutomaticAlbumAdmissionBlocked, deliverydiagnostic.Facts{
+				Reason: "invalid_input", NextStep: deliverydiagnostic.NextCheckInputs,
+			})
+		}
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
-	initialManifest, err := finalizeFirstPublicationNamespace(ctx, snapshot, runtimeSettings.OutputDirectory, runtimeSettings.PublicationPathTemplate, &preview)
-	if err != nil && currentAlbum && ctx.Err() == nil {
-		return uuid.Nil, ErrAutomaticAlbumNamespaceUnavailable
-	}
+	var initialManifest []persistence.PublicationNamespaceNode
 	var currentNamespace *persistence.CurrentFirstPublicationNamespace
-	if err == nil && currentAlbum {
+	if currentAlbum {
+		// No user confirmed a particular suffix. Bind the rendered target now,
+		// then resolve native names once from the admission snapshot below.
 		currentNamespace, err = currentFirstPublicationNamespace(snapshot, runtimeSettings, preview)
+		if err != nil {
+			return uuid.Nil, ErrAutomaticAlbumNamespaceUnavailable
+		}
+	} else {
+		initialManifest, err = finalizeFirstPublicationNamespace(
+			ctx, snapshot, runtimeSettings.OutputDirectory, runtimeSettings.PublicationPathTemplate, &preview,
+		)
 	}
 	if err == nil && album != nil {
 		previewDigest = preview.ContextDigest
@@ -319,11 +342,18 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			if currentAlbum {
 				inputChanged = ErrAutomaticAlbumCurrentInputsChanged
 				if authoritative.Context.Library.Current != nil {
-					return nil, persistence.ErrPublicationAdmissionConflict
+					return nil, persistence.ErrAutomaticAlbumPositionSuperseded
 				}
 				if authoritative.Context.Library.ActiveAttempt != nil {
 					return nil, automaticAlbumPositionBusy(authoritative.Context.Library.ActiveAttempt.ID)
 				}
+			}
+			changed := func(reason, message string) error {
+				cause := fmt.Errorf("%s: %w", message, inputChanged)
+				if currentAlbum {
+					return automaticAlbumInputChange{cause: cause, reason: reason}
+				}
+				return cause
 			}
 			var transactionReceiptVariantID uuid.UUID
 			if hasReceipt {
@@ -339,15 +369,15 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			}
 			if authoritative.Context.ArtworkEditionMBID != preparedReleaseMBID {
 				if currentAlbum {
-					return nil, fmt.Errorf("edition changed: %w", inputChanged)
+					return nil, changed("edition_changed", "edition changed")
 				}
 				return nil, fmt.Errorf("exact MusicBrainz release changed after artwork preparation: %w", persistence.ErrPublicationAdmissionConflict)
 			}
 			if preparedAlbum != nil && !sameAlbumCoverSelection(authoritative.Context.EffectiveCover, preparedAlbum.cover) {
-				return nil, fmt.Errorf("cover choice changed: %w", inputChanged)
+				return nil, changed("cover_choice_changed", "cover choice changed")
 			}
 			if !sameInitialLyricsAuthority(authoritative.Context, frozen.InitialLyrics) {
-				return nil, fmt.Errorf("initial lyrics authority changed: %w", inputChanged)
+				return nil, changed("lyrics_authority_changed", "initial lyrics authority changed")
 			}
 			transactionSettings, err := settings.ParsePublicationPlanningValues(authoritative.Settings)
 			if err != nil {
@@ -362,6 +392,9 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			}
 			transactionTools, err := selectedFFmpegPairFromInstallation(installation, service.platform)
 			if err != nil {
+				if currentAlbum && transactionSettings.ActiveFFmpegInstallation != runtimeSettings.ActiveFFmpegInstallation {
+					return nil, changed("active_tools_changed", "active publication tools changed")
+				}
 				return nil, persistence.ErrPublicationAdmissionConflict
 			}
 			choice := sourceChoice
@@ -371,7 +404,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 					return nil, selectErr
 				}
 				if freshChoice != *choice {
-					return nil, fmt.Errorf("selected source changed: %w", inputChanged)
+					return nil, changed("source_selection_changed", "selected source changed")
 				}
 				choice = &freshChoice
 			} else if automatic {
@@ -386,6 +419,15 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				transactionPreview, err = buildFirstPublicationPreviewFromMatchingReceipt(authoritative.Context, transactionSettings, transactionTools, releaseID, positionID, choice)
 			} else {
 				transactionPreview, err = buildFirstPublicationPreviewSelected(authoritative.Context, transactionSettings, transactionTools, releaseID, positionID, choice)
+			}
+			if currentAlbum && err != nil {
+				return nil, fmt.Errorf("replan first publication: %w", err)
+			}
+			if currentAlbum && !reflect.DeepEqual(transactionTools, actual.Tools) {
+				return nil, changed("tool_selection_changed", "publication tool selections changed")
+			}
+			if currentAlbum && len(transactionPreview.Blockers) != 0 {
+				return nil, changed("preview_became_blocked", "current publication preview became blocked")
 			}
 			if err != nil || len(transactionPreview.Blockers) != 0 ||
 				transactionPreview.SelectedSource == nil || transactionPreview.Transform == nil || !reflect.DeepEqual(transactionTools, actual.Tools) {
@@ -415,9 +457,14 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				if !ready {
 					return nil, errAutomaticAlbumCurrentPrerequisites
 				}
-				if transactionSource.AssociationID != selected.AssociationID || lyrics != preparedAlbum.position.Lyrics ||
-					!sameCurrentAutomaticAlbumCover(snapshot.EffectiveCoverInput, authoritative.Context.EffectiveCoverInput) {
-					return nil, fmt.Errorf("current cover, lyrics, or source association changed: %w", inputChanged)
+				const message = "current cover, lyrics, or source association changed"
+				switch {
+				case transactionSource.AssociationID != selected.AssociationID:
+					return nil, changed("source_association_changed", message)
+				case lyrics != preparedAlbum.position.Lyrics:
+					return nil, changed("lyrics_receipt_changed", message)
+				case !sameCurrentAutomaticAlbumCover(snapshot.EffectiveCoverInput, authoritative.Context.EffectiveCoverInput):
+					return nil, changed("cover_receipt_changed", message)
 				}
 			}
 			if hasReceipt && transactionSource.AssociationID != receiptValue.TrackSourceID {
@@ -429,26 +476,32 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			}
 			if err == nil && currentAlbum {
 				namespace, namespaceErr := currentFirstPublicationNamespace(authoritative.Context, transactionSettings, transactionPreview)
-				if namespaceErr != nil || !reflect.DeepEqual(namespace, currentNamespace) {
-					return nil, fmt.Errorf("current first publication namespace witness changed: %w", inputChanged)
+				switch {
+				case namespaceErr != nil:
+					return nil, changed("path_witness_unavailable", "current first publication namespace witness changed")
+				case namespace.OutputRoot != currentNamespace.OutputRoot:
+					return nil, changed("output_root_changed", "current first publication namespace witness changed")
+				case !reflect.DeepEqual(namespace.Rendered, currentNamespace.Rendered):
+					return nil, changed("path_witness_changed", "current first publication namespace witness changed")
 				}
 			}
 			if err == nil && hasReceipt {
 				err = foldFirstPublicationReceiptDigest(&transactionPreview, receiptValue, transactionReceiptVariantID)
 			}
 			if err != nil || (!currentAlbum && transactionPreview.ContextDigest != previewDigest) ||
-				(currentAlbum && (transactionSettings.OutputDirectory != runtimeSettings.OutputDirectory ||
-					!reflect.DeepEqual(semanticNamespaceNodes(transactionManifest), semanticNamespaceNodes(initialManifest)))) {
+				(currentAlbum && transactionSettings.OutputDirectory != runtimeSettings.OutputDirectory) {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				return nil, fmt.Errorf("first publication namespace changed: %w", inputChanged)
+				return nil, changed("output_root_changed", "first publication namespace changed")
 			}
-			if !reflect.DeepEqual(transactionPreview.DesiredTags.Tags, frozen.DesiredTags) ||
-				transactionPreview.SelectedSource.RootID != actual.Source.RootID || transactionPreview.SelectedSource.LocationID != actual.Source.LocationID ||
+			if !reflect.DeepEqual(transactionPreview.DesiredTags.Tags, frozen.DesiredTags) {
+				return nil, changed("tags_changed", "first publication tags or source changed")
+			}
+			if transactionPreview.SelectedSource.RootID != actual.Source.RootID || transactionPreview.SelectedSource.LocationID != actual.Source.LocationID ||
 				transactionPreview.SelectedSource.MediaVariantID != actual.Source.MediaVariantID ||
 				transactionPreview.SelectedSource.StreamIndex != transactionSource.Quality.StreamIndex {
-				return nil, fmt.Errorf("first publication tags or source changed: %w", inputChanged)
+				return nil, changed("source_witness_changed", "first publication tags or source changed")
 			}
 			var actualFrozen persistence.PublicationInputs
 			if err := json.Unmarshal(actual.FrozenInputs, &actualFrozen); err != nil {
@@ -461,7 +514,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				InitialLyrics: initialLyricsAuthorityInput(authoritative.Context), Tools: append([]persistence.SourceAnalysisToolSelection(nil), transactionTools...),
 			}
 			if !reflect.DeepEqual(actualFrozen, expectedFrozen) {
-				return nil, fmt.Errorf("first publication selected inputs changed: %w", inputChanged)
+				return nil, changed("frozen_inputs_changed", "first publication selected inputs changed")
 			}
 			return transactionManifest, nil
 		},
@@ -483,6 +536,17 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		if !ok {
 			return uuid.Nil, errors.New("automatic album admission is unavailable")
 		}
+		// New names in the same directory compete for one sibling-set
+		// revision. Take the admission snapshot after the previous reservation,
+		// not before it. Other directories and audio preparation stay parallel.
+		if currentAlbum && service.coordinator != nil {
+			keys := automaticNamespaceResources(expectedEpoch, currentNamespace, snapshot.NamespaceClaims)
+			release, err := service.coordinator.Acquire(ctx, keys)
+			if err != nil {
+				return uuid.Nil, err
+			}
+			defer release()
+		}
 		return albumRepository.AdmitAutomaticAlbumFirstPublication(ctx, first, service.river)
 	}
 	if automatic {
@@ -495,6 +559,31 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		return automaticRepository.AdmitDefaultFirstPublicationFromPreview(ctx, first, service.river)
 	}
 	return repository.AdmitFirstPublicationFromPreview(ctx, first, service.river)
+}
+
+func automaticNamespaceResources(
+	epoch uuid.UUID,
+	namespace *persistence.CurrentFirstPublicationNamespace,
+	claims []persistence.PublicationNamespaceClaim,
+) []publication.ResourceLock {
+	// This is only a scheduling hint. Native aliases and changes after this
+	// read are still handled by native resolution and the database fence.
+	established := make(map[string]bool, len(claims))
+	for _, claim := range claims {
+		if !claim.Abandoned {
+			established[claim.RelativePath] = true
+		}
+	}
+	var keys []publication.ResourceLock
+	for _, node := range namespace.Rendered {
+		if node.NodeKind == "directory" && established[node.RelativePath] {
+			continue
+		}
+		keys = append(keys, publication.ResourceLock{
+			Key: "first-parent:" + epoch.String() + ":" + path.Dir(node.RelativePath), Mode: publication.Exclusive,
+		})
+	}
+	return keys
 }
 
 func initialLyricsAuthorityInput(snapshot *persistence.LibraryFirstPublicationContext) *persistence.PublicationInitialLyricsInput {

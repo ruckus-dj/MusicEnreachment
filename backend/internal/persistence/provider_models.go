@@ -77,6 +77,9 @@ type ProviderReleaseTrack struct {
 // ProviderNormalizedTrack preserves source track-level fields that are not part
 // of the provider track identity/position tables.
 type ProviderNormalizedTrack struct {
+	// MusicBrainzPosition is the number on the medium (zero for a pregap).
+	// Position is the internal zero-based slot, including any pregap.
+	MusicBrainzPosition  *int             `json:"musicbrainz_position,omitempty"`
 	ID                   uuid.UUID        `json:"id"`
 	RecordingID          uuid.UUID        `json:"recording_id"`
 	Medium               int              `json:"medium"`

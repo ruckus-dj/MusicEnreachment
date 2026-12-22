@@ -242,6 +242,7 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 	}
 	normalizedTracks := make([]persistence.ProviderNormalizedTrack, 0)
 	trackCollectionComplete := true
+	mediaReordered := false
 	for mediumIndex, medium := range media {
 		var mediumRaw map[string]json.RawMessage
 		if err := json.Unmarshal(medium, &mediumRaw); err != nil {
@@ -260,11 +261,57 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 		if hasPregap {
 			tracks = append([]json.RawMessage{mediumRaw["pregap"]}, tracks...)
 		}
-		for trackIndex, track := range tracks {
-			var trackRaw map[string]json.RawMessage
-			if err := json.Unmarshal(track, &trackRaw); err != nil {
+		type orderedTrack struct {
+			raw      map[string]json.RawMessage
+			position *int
+			index    int
+		}
+		ordered := make([]orderedTrack, len(tracks))
+		allPositions := true
+		for i, track := range tracks {
+			entry := &ordered[i]
+			entry.index = i
+			if err := json.Unmarshal(track, &entry.raw); err != nil {
 				return fmt.Errorf("decode MusicBrainz track: %w", err)
 			}
+			if value := entry.raw["position"]; len(value) != 0 {
+				if err := json.Unmarshal(value, &entry.position); err != nil ||
+					entry.position != nil && *entry.position < 0 {
+					return fmt.Errorf("invalid MusicBrainz track position")
+				}
+			}
+			allPositions = allPositions && entry.position != nil
+		}
+		// Direct lookups carry unique positions. A sparse search result may
+		// omit them; do not interleave guessed positions with known ones.
+		mainTracks := ordered
+		if hasPregap {
+			mainTracks = ordered[1:]
+		}
+		less := func(i, j int) bool {
+			return *mainTracks[i].position < *mainTracks[j].position
+		}
+		if allPositions && !sort.SliceIsSorted(mainTracks, less) {
+			sort.SliceStable(mainTracks, less)
+			// Slot-based consumers of the accepted media must see the same
+			// order as normalized_tracks. Keep the wire payload untouched.
+			sorted := make([]json.RawMessage, len(mainTracks))
+			for i, entry := range mainTracks {
+				sorted[i] = tracks[entry.index]
+			}
+			var err error
+			mediumRaw["tracks"], err = json.Marshal(sorted)
+			if err != nil {
+				return err
+			}
+			media[mediumIndex], err = json.Marshal(mediumRaw)
+			if err != nil {
+				return err
+			}
+			mediaReordered = true
+		}
+		for trackIndex, entry := range ordered {
+			trackRaw := entry.raw
 			recordingRaw := trackRaw["recording"]
 			var recording map[string]json.RawMessage
 			if len(recordingRaw) == 0 || string(recordingRaw) == "null" || json.Unmarshal(recordingRaw, &recording) != nil {
@@ -282,6 +329,9 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 				number := trackIndex + 1
 				if hasPregap {
 					number = trackIndex
+				}
+				if entry.position != nil {
+					number = *entry.position
 				}
 				displayed = strconv.Itoa(number)
 			}
@@ -306,7 +356,8 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 				}
 			}
 			normalizedTracks = append(normalizedTracks, persistence.ProviderNormalizedTrack{
-				ID: trackID, RecordingID: normalizedTrack.RecordingID, Medium: mediumIndex, Position: trackIndex,
+				MusicBrainzPosition: entry.position,
+				ID:                  trackID, RecordingID: normalizedTrack.RecordingID, Medium: mediumIndex, Position: trackIndex,
 				DisplayedNumber: displayed, RecordingProviderKey: strings.ToLower(recordingID), LengthMS: normalizedTrack.LengthMS,
 				Title: stringField(trackRaw, "title"), ArtistCredit: trackArtistCredit,
 				TrackRecording: cloneJSON(recordingRaw),
@@ -328,14 +379,23 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 		return err
 	}
 	if trackCollectionComplete {
-		if err := setNormalizedReleaseTracks(graph, id, normalizedTracks, authority); err != nil {
+		if !mediaReordered {
+			media = nil
+		}
+		if err := setNormalizedReleaseTracks(graph, id, normalizedTracks, authority, media); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func setNormalizedReleaseTracks(graph *persistence.ProviderGraph, releaseID string, tracks []persistence.ProviderNormalizedTrack, authority int) error {
+func setNormalizedReleaseTracks(
+	graph *persistence.ProviderGraph,
+	releaseID string,
+	tracks []persistence.ProviderNormalizedTrack,
+	authority int,
+	reorderedMedia []json.RawMessage,
+) error {
 	for index := range graph.Entities {
 		entity := &graph.Entities[index]
 		if entity.Kind != "release" || entity.ProviderKey != strings.ToLower(releaseID) {
@@ -357,6 +417,12 @@ func setNormalizedReleaseTracks(graph *persistence.ProviderGraph, releaseID stri
 			return fmt.Errorf("canonicalize MusicBrainz normalized tracks: %w", err)
 		}
 		fields["normalized_tracks"] = encoded
+		if reorderedMedia != nil {
+			fields["media"], err = json.Marshal(reorderedMedia)
+			if err != nil {
+				return err
+			}
+		}
 		entity.Fields, err = json.Marshal(fields)
 		if err != nil {
 			return err

@@ -10,7 +10,6 @@ import (
 	"maps"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -491,13 +490,6 @@ func buildFirstPublicationPreviewSelectedModeWithPolicy(contextSnapshot *persist
 	} else {
 		preview.DesiredTags = projection
 		preview.Warnings = append(preview.Warnings, projection.Notices...)
-		if label := strings.TrimSpace(contextSnapshot.TemplateTokens["TRACK_NUMBER"]); label != "" {
-			if _, written := projection.Tags["TRACKNUMBER"]; !written {
-				if _, err := strconv.Atoi(label); err != nil {
-					preview.Warnings = append(preview.Warnings, fmt.Sprintf("Track label %q is kept in the path and catalog; it is not a numeric TRACKNUMBER tag", label))
-				}
-			}
-		}
 	}
 	parsed, parseErr := publication.ParseTemplate(pathTemplate)
 	if parseErr != nil {

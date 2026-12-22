@@ -183,11 +183,6 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 			return FrozenMaterialization{}, fmt.Errorf("%w: decode recording fields: %v", errInvalidFrozenMaterialization, err)
 		}
 		normalizedTrack, normalizedPresent := acceptedNormalizedTrackRecord(releaseFields["normalized_tracks"], track.Medium, track.Position, assignment.RecordingKey)
-		var embeddedFields map[string]json.RawMessage
-		embeddedPresent := normalizedPresent && matchingHasEmbeddedRecording(normalizedTrack.Recording)
-		if embeddedPresent {
-			embeddedFields, _ = decodeFrozenRecordingObject(normalizedTrack.Recording)
-		}
 		recordingEntity, _ := findProjectionEntity(snapshot.ProjectionEntities, "recording", assignment.RecordingKey)
 		directRecording := recordingEntity != nil && matchingDirectRecordingMarker(recordingEntity.FieldEvidence)
 		if !directRecording {
@@ -200,29 +195,11 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		var embeddedTitle string
 		var embeddedCredits []FrozenArtistCredit
 		var embeddedCreditsPresent bool
-		if embeddedPresent {
+		if embeddedFields, ok := acceptedNormalizedRecording(normalizedTrack.Recording, selected.FieldEvidence, assignment.RecordingKey, track.Authority, track.FetchOrder); normalizedPresent && ok {
 			embeddedTitle = jsonString(embeddedFields["title"])
 			embeddedCredits, embeddedCreditsPresent, err = decodeFrozenCredits(embeddedFields["artist-credit"])
 			if err != nil {
 				return FrozenMaterialization{}, fmt.Errorf("%w: decode embedded recording credits: %v", errInvalidFrozenMaterialization, err)
-			}
-		}
-		// Pre-upgrade caches predate normalized_tracks[].recording. Their accepted
-		// raw media still proves the exact position and recording ID, so recover
-		// the nested recording for position-scoped values only.
-		var mediaTitle string
-		var mediaCredits []FrozenArtistCredit
-		var mediaCreditsPresent bool
-		var mediaSource *FrozenFieldSource
-		if !directRecording && !embeddedPresent {
-			if mediaFields, evidence, ok := acceptedEmbeddedMediaRecording(releaseFields["media"], selected.FieldEvidence, track.Medium, track.Position, assignment.RecordingKey, track.Authority, track.FetchOrder); ok {
-				mediaTitle = jsonString(mediaFields["title"])
-				mediaCredits, mediaCreditsPresent, err = decodeFrozenCredits(mediaFields["artist-credit"])
-				if err != nil {
-					return FrozenMaterialization{}, fmt.Errorf("%w: decode embedded media recording credits: %v", errInvalidFrozenMaterialization, err)
-				}
-				source := frozenFieldSource("release", selected.ProviderKey, "media", evidence)
-				mediaSource = &source
 			}
 		}
 
@@ -268,9 +245,6 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		} else if title == "" && embeddedTitle != "" {
 			title = embeddedTitle
 			titleSource = frozenNormalizedTrackSource(selected)
-		} else if title == "" && mediaTitle != "" {
-			title = mediaTitle
-			titleSource = mediaSource
 		} else if title == "" {
 			title = track.TrackTitle
 		}
@@ -289,10 +263,6 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 			credits = embeddedCredits
 			trackCreditOverride = true
 			creditSource = frozenNormalizedTrackSource(selected)
-		} else if !recordingCreditsPresent && mediaCreditsPresent {
-			credits = mediaCredits
-			trackCreditOverride = true
-			creditSource = mediaSource
 		}
 		for index := range credits {
 			if creditSource != nil {
@@ -304,9 +274,6 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		var trackLengthMS *int64
 		if matchingPositionFieldEvidence(selected.FieldEvidence, "normalized_tracks", track.Authority, track.FetchOrder) {
 			trackLengthMS = track.ReleaseLengthMS
-		}
-		if trackLengthMS == nil && matchingPositionFieldEvidence(selected.FieldEvidence, "media", track.Authority, track.FetchOrder) {
-			trackLengthMS = matchingMediaTrackLength(releaseFields["media"], track.Medium, track.Position, track.RecordingProviderKey)
 		}
 		mediumTitle, mediumFormat := acceptedReleaseMediumValues(releaseFields["media"], selected.FieldEvidence, track.Medium, track.Authority, track.FetchOrder)
 		result.Tracks = append(result.Tracks, FrozenRecordingTrack{ProviderTrackID: assignment.ProviderTrackID, ProviderReleaseID: selected.ID, RecordingProviderKey: track.RecordingProviderKey, Medium: assignment.Medium, Position: assignment.Position, DisplayedNumber: track.DisplayedNumber, TrackLengthMS: trackLengthMS, MediumTitle: mediumTitle, MediumFormat: mediumFormat, RecordingTitle: recordingTitle, RecordingTitleSource: recordingTitleSource, RecordingCredits: recordingCredits, RecordingCreditSource: recordingCreditSource, Title: title, TitleSource: titleSource, Credits: credits, CreditSource: creditSource, TrackCreditOverride: trackCreditOverride})
@@ -457,48 +424,23 @@ func decodeFrozenRecordingObject(raw json.RawMessage) (map[string]json.RawMessag
 	return object, true
 }
 
-// acceptedEmbeddedMediaRecording recovers the recording object embedded at one
-// exact accepted release position. Pre-upgrade caches keep the raw release media
-// but not normalized_tracks[].recording, so media is their only contextual
-// source. The media, normalized-track and track-collection evidence must all
-// match the accepted track edge, and the embedded recording ID must equal
-// recordingKey. The result is position-scoped and must never feed shared
-// recording writes.
-func acceptedEmbeddedMediaRecording(
-	media json.RawMessage,
+// acceptedNormalizedRecording validates the recording embedded in the selected
+// normalized track. The result is position-scoped, not shared recording data.
+func acceptedNormalizedRecording(
+	raw json.RawMessage,
 	fieldEvidence map[string]ProviderFieldEvidence,
-	medium, position int,
 	recordingKey string,
 	authority int,
 	fetchOrder int64,
-) (map[string]json.RawMessage, ProviderFieldEvidence, bool) {
-	mediaEvidence, ok := fieldEvidence["media"]
-	if !ok || mediaEvidence.Authority != authority || mediaEvidence.FetchOrder != fetchOrder {
-		return nil, ProviderFieldEvidence{}, false
+) (map[string]json.RawMessage, bool) {
+	if recordingKey == "" || !matchingPositionFieldEvidence(fieldEvidence, "normalized_tracks", authority, fetchOrder) {
+		return nil, false
 	}
-	for _, field := range []string{"normalized_tracks", "__tracks"} {
-		evidence, ok := fieldEvidence[field]
-		if !ok || evidence.Authority != authority || evidence.FetchOrder != fetchOrder {
-			return nil, ProviderFieldEvidence{}, false
-		}
-	}
-	if len(media) == 0 || string(media) == "null" {
-		return nil, ProviderFieldEvidence{}, false
-	}
-	var mediaValues []struct {
-		Tracks []struct {
-			Recording json.RawMessage `json:"recording"`
-		} `json:"tracks"`
-	}
-	if json.Unmarshal(media, &mediaValues) != nil || medium < 0 || medium >= len(mediaValues) ||
-		position < 0 || position >= len(mediaValues[medium].Tracks) {
-		return nil, ProviderFieldEvidence{}, false
-	}
-	recording, ok := decodeFrozenRecordingObject(mediaValues[medium].Tracks[position].Recording)
+	recording, ok := decodeFrozenRecordingObject(raw)
 	if !ok || !strings.EqualFold(jsonString(recording["id"]), recordingKey) {
-		return nil, ProviderFieldEvidence{}, false
+		return nil, false
 	}
-	return recording, mediaEvidence, true
+	return recording, true
 }
 
 func frozenNormalizedTrackSource(release *MatchingRelease) *FrozenFieldSource {

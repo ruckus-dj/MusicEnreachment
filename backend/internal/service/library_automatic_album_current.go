@@ -18,13 +18,13 @@ var (
 	errAutomaticAlbumCurrentPrerequisites = errors.New("current automatic album inputs are not ready")
 	// ErrAutomaticAlbumCurrentInputsChanged lets a position retry from current
 	// data instead of settling demand against its superseded start snapshot.
-	ErrAutomaticAlbumCurrentInputsChanged = errors.New("current automatic album inputs changed during admission")
+	ErrAutomaticAlbumCurrentInputsChanged = persistence.ErrAutomaticAlbumCurrentInputsChanged
 	// ErrAutomaticAlbumCurrentSourcePending leaves the logical position open
 	// while scoped automatic source data is temporarily unavailable.
 	ErrAutomaticAlbumCurrentSourcePending = errors.New("current automatic album source is not ready")
 	// ErrAutomaticAlbumCurrentPositionBusy waits for an active attempt without
 	// treating an unfinished first publication as a committed generation.
-	ErrAutomaticAlbumCurrentPositionBusy = errors.New("current automatic album position has an unfinished publication")
+	ErrAutomaticAlbumCurrentPositionBusy = persistence.ErrAutomaticAlbumCurrentPositionBusy
 	// ErrAutomaticAlbumCurrentManualSourceRequired is terminal for automatic
 	// delivery, not a successful no-op.
 	ErrAutomaticAlbumCurrentManualSourceRequired = errors.New("automatic album position requires manual source selection")
@@ -34,17 +34,7 @@ var (
 )
 
 // AutomaticAlbumPositionBusy identifies the unfinished publication occupying a position.
-type AutomaticAlbumPositionBusy struct {
-	OwnerOperationID uuid.UUID
-}
-
-func (err AutomaticAlbumPositionBusy) Error() string {
-	return ErrAutomaticAlbumCurrentPositionBusy.Error()
-}
-
-func (err AutomaticAlbumPositionBusy) Unwrap() error {
-	return ErrAutomaticAlbumCurrentPositionBusy
-}
+type AutomaticAlbumPositionBusy = persistence.AutomaticAlbumPositionBusy
 
 func automaticAlbumPositionBusy(ownerOperationID uuid.UUID) error {
 	if ownerOperationID == uuid.Nil {

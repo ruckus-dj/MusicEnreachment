@@ -342,13 +342,13 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 	}
 	current, err := readPublicationAutoAlbum(ctx, tx, expected.ApplyOperationID, expected.Delivery)
 	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
-		return ErrPublicationAdmissionConflict
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	if err != nil {
 		return err
 	}
 	if !reflect.DeepEqual(current, expected) {
-		return ErrPublicationAdmissionConflict
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	if expected.LocalLayout != nil {
 		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected)
@@ -365,19 +365,19 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		return err
 	}
 	edition := position.ProviderEdition
-	if edition == nil || edition.Threshold != threshold {
+	if edition == nil {
 		return ErrPublicationAdmissionConflict
+	}
+	if edition.Threshold != threshold {
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	// The caller already fences configuration and the selected release graph.
 	source, ok, err := catalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return ErrPublicationAdmissionConflict
-	}
-	if edition.SourceID != source.ID || edition.ProviderID != source.ProviderID {
-		return ErrPublicationAdmissionConflict
+	if !ok || edition.SourceID != source.ID || edition.ProviderID != source.ProviderID {
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	var bound bool
 	err = tx.NewRaw(`SELECT EXISTS(SELECT 1
@@ -402,7 +402,7 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		return fmt.Errorf("revalidate automatic publication edition position: %w", err)
 	}
 	if !bound {
-		return ErrPublicationAdmissionConflict
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	return validatePublicationAutoAlbumSource(ctx, tx, admission, expected, position)
 }
@@ -421,13 +421,13 @@ func validatePublicationAutoAlbumSource(ctx context.Context, tx bun.Tx, admissio
 		admission.Source.MediaVariantID, admission.Source.WorkID, admission.Source.LocationID,
 		admission.PositionID, admission.ExpectedReleaseID, method).Scan(ctx, &associationID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrPublicationAdmissionConflict
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	if err != nil {
 		return fmt.Errorf("revalidate accepted publication source: %w", err)
 	}
 	if !expected.AllowsPositionSource(admission.PositionID, *admission.Source, associationID) {
-		return ErrPublicationAdmissionConflict
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	if expected.ConfirmationID != uuid.Nil {
 		return readMatchingReceiptPublicationSource(ctx, tx, expected.ReleaseID, admission.PositionID, admission.Source.MediaVariantID,

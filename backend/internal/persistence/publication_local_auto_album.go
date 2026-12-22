@@ -491,7 +491,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 	captures, err := recheckMatchingLayoutTarget(ctx, tx, layout.GroupID, layout.PolicyVersion, layout.LayoutTarget, false)
 	if err != nil {
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, sql.ErrNoRows) {
-			return ErrPublicationAdmissionConflict
+			return ErrAutomaticAlbumPositionSuperseded
 		}
 		return fmt.Errorf("recheck automatic Local album target: %w", err)
 	}
@@ -508,13 +508,13 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 	selected, err := readMatchingLocalSelectionSnapshotTx(ctx, tx, []uuid.UUID{layout.ProviderReleaseID})
 	if err != nil {
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, sql.ErrNoRows) {
-			return ErrPublicationAdmissionConflict
+			return ErrAutomaticAlbumPositionSuperseded
 		}
 		return fmt.Errorf("recheck automatic Local album catalog: %w", err)
 	}
 	if len(selected.Releases) != 1 || selected.Releases[0].ID != layout.ProviderReleaseID ||
 		selected.Digest != layout.CatalogDigest {
-		return ErrPublicationAdmissionConflict
+		return ErrAutomaticAlbumPositionSuperseded
 	}
 	tracks := make(map[uuid.UUID]bool, len(selected.Releases[0].Tracks))
 	for _, track := range selected.Releases[0].Tracks {
@@ -525,13 +525,13 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 	}
 	for _, position := range scope {
 		if !tracks[position.ProviderTrackID] {
-			return ErrPublicationAdmissionConflict
+			return ErrAutomaticAlbumPositionSuperseded
 		}
 	}
 	for _, source := range layout.Sources {
 		capture, ok := capturesByLocation[source.SourceLocationID]
 		if !ok || capture.VariantID != source.FileMemberID || !publicationLocalSourceMatchesCapture(source, capture) {
-			return ErrPublicationAdmissionConflict
+			return ErrAutomaticAlbumPositionSuperseded
 		}
 		if _, err := readMatchingLocalRecheckSourceBinding(ctx, tx, layout.ProviderReleaseID, layout.LocalReleaseID, matchingLocalMaterializedSource{
 			FileMemberID: source.FileMemberID, MediaVariantID: source.MediaVariantID,
@@ -539,7 +539,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 			ReleaseTrackID: source.ReleaseTrackID, TrackSourceID: source.TrackSourceID, Inserted: source.TrackSourceInserted,
 		}, false); err != nil {
 			if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) {
-				return ErrPublicationAdmissionConflict
+				return ErrAutomaticAlbumPositionSuperseded
 			}
 			return fmt.Errorf("recheck automatic Local album source: %w", err)
 		}

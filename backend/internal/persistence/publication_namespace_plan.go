@@ -15,6 +15,14 @@ import (
 // again from fresh claims. It is also an admission conflict.
 var ErrPublicationNamespaceChanged = fmt.Errorf("publication namespace changed: %w", ErrPublicationAdmissionConflict)
 
+type publicationNamespaceConflict struct {
+	cause  error
+	reason string
+}
+
+func (err publicationNamespaceConflict) Error() string { return err.cause.Error() }
+func (err publicationNamespaceConflict) Unwrap() error { return err.cause }
+
 // PublicationNamespacePlan witnesses the identities observed by native planning
 // and the complete sibling sets under parents where it selected new keys.
 type PublicationNamespacePlan struct {
@@ -67,7 +75,8 @@ func fencePublicationNamespacePlan(ctx context.Context, tx bun.Tx, request Publi
 		// Read the sibling set and revision in one statement snapshot. If
 		// another creator commits while the write waits, the CAS sees its
 		// newer revision rather than relying on that earlier snapshot.
-		result, err := tx.ExecContext(ctx, `WITH target AS (
+		var siblingsMatch, revisionAdvanced bool
+		err := tx.NewRaw(`WITH target AS (
 			SELECT ?::uuid AS epoch, ?::text COLLATE "C" AS parent_path
 		), scope AS (
 			SELECT epoch,parent_path,sha256(replace(parent_path,chr(92),repeat(chr(92),2))::bytea) AS parent_digest
@@ -82,20 +91,23 @@ func fencePublicationNamespacePlan(ctx context.Context, tx bun.Tx, request Publi
 					AND regexp_replace(c.relative_path COLLATE "C",'(^|/)[^/]*$','')=scope.parent_path
 				ORDER BY c.id
 			)=COALESCE(?::uuid[],'{}'::uuid[])
+		), bumped AS (
+			INSERT INTO publication_namespace_parent_revision AS p (epoch,parent_digest,revision)
+			SELECT epoch,parent_digest,revision+1 FROM observed
+			ON CONFLICT (epoch,parent_digest) DO UPDATE SET revision=EXCLUDED.revision
+			WHERE p.revision=EXCLUDED.revision-1
+			RETURNING 1
 		)
-		INSERT INTO publication_namespace_parent_revision AS p (epoch,parent_digest,revision)
-		SELECT epoch,parent_digest,revision+1 FROM observed
-		ON CONFLICT (epoch,parent_digest) DO UPDATE SET revision=EXCLUDED.revision
-		WHERE p.revision=EXCLUDED.revision-1`, request.ExpectedEpoch, parent, pgdialect.Array(plan.siblings[parent]))
+		SELECT EXISTS(SELECT 1 FROM observed), EXISTS(SELECT 1 FROM bumped)`,
+			request.ExpectedEpoch, parent, pgdialect.Array(plan.siblings[parent])).Scan(ctx, &siblingsMatch, &revisionAdvanced)
 		if err != nil {
 			return fmt.Errorf("admit publication: fence namespace parent: %w", err)
 		}
-		rows, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("admit publication: count namespace parent revisions: %w", err)
+		if !siblingsMatch {
+			return publicationNamespaceConflict{ErrPublicationNamespaceChanged, "namespace_sibling_set_changed"}
 		}
-		if rows != 1 {
-			return ErrPublicationNamespaceChanged
+		if !revisionAdvanced {
+			return publicationNamespaceConflict{ErrPublicationNamespaceChanged, "namespace_sibling_revision_cas"}
 		}
 	}
 	return nil

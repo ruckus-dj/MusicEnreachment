@@ -52,8 +52,13 @@ func TestLookupDiagnosticsDoNotExposeRequestOrResponse(t *testing.T) {
 				t.Errorf("diagnostic log lacks %q: %s", field, output)
 			}
 		}
-		if events := readExchangeLogs(t, bytes.NewBuffer(bytes.TrimSuffix(output, []byte("PASS\n"))), 3); events[0]["body_read_us"] != nil {
+		events := readExchangeLogs(t, bytes.NewBuffer(bytes.TrimSuffix(output, []byte("PASS\n"))), 4)
+		if events[0]["body_read_us"] != nil {
 			t.Error("durable lookup logged a body read for a status-only response")
+		}
+		if events[3]["basic_attached"] != true || events[3]["basic_challenge"] != true ||
+			events[3]["status"] != float64(http.StatusUnauthorized) {
+			t.Error("missing redacted authentication diagnostics")
 		}
 		return
 	}
@@ -74,6 +79,10 @@ func TestLookupDiagnosticsDoNotExposeRequestOrResponse(t *testing.T) {
 				t.Error("provider call did not send the search query")
 			}
 			switch req.URL.Query().Get("query") {
+			case querySecret + "-auth":
+				return &http.Response{StatusCode: http.StatusUnauthorized,
+					Header: http.Header{"Www-Authenticate": {`Basic realm="` + authSecret + `"`}},
+					Body:   io.NopCloser(strings.NewReader(bodySecret))}, nil
 			case querySecret + "-network":
 				return nil, errors.New(upstreamSecret)
 			case querySecret + "-decode":
@@ -118,6 +127,10 @@ func TestLookupDiagnosticsDoNotExposeRequestOrResponse(t *testing.T) {
 				t.Error("search error includes private material")
 			}
 		}
+	}
+	_, err = provider.SearchReleases(ctx, querySecret+"-auth", 0, 25)
+	if _, status, _ := FailureDiagnostic(err); status != http.StatusUnauthorized {
+		t.Fatal("authentication failure was not preserved")
 	}
 }
 

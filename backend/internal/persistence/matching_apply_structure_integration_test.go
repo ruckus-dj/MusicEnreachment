@@ -82,7 +82,7 @@ func TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL(t *t
 		t.Fatalf("project new publication tags: %v", err)
 	}
 	for key, want := range map[string][]string{
-		"TRACKNUMBER": {"7"}, "TRACKTOTAL": {"1"}, "DISCNUMBER": {"1"}, "DISCTOTAL": {"1"},
+		"TRACKNUMBER": {"1"}, "TRACKTOTAL": {"1"}, "DISCNUMBER": {"1"}, "DISCTOTAL": {"1"},
 		"DISCSUBTITLE": {"Disc A"}, "MEDIA": {"CD"}, "RELEASEDATE": {"2014-09-10"}, "ORIGINALDATE": {"2014-05"},
 		"RELEASETYPE": {"Album"}, "RELEASETYPES": {"Live"}, "RELEASECOUNTRY": {"XW"}, "RELEASESTATUS": {"Official"},
 		"BARCODE": {"1234567890123"}, "ISRC": {"USABC2400001"}, "ALBUMARTISTSORT": {"Fixture Artist"},
@@ -93,9 +93,20 @@ func TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL(t *t
 			t.Errorf("%s = %q, want %q", key, got, want)
 		}
 	}
-	for key, want := range map[string]string{"TRACK_NUMBER": "07", "ALBUM_YEAR": "2014", "ALBUM_TYPE": "Album - Live", "ALBUM_MBID_PART": "aaaaaaaa"} {
+	for key, want := range map[string]string{"TRACK_NUMBER": "1", "ALBUM_YEAR": "2014", "ALBUM_TYPE": "Album - Live", "ALBUM_MBID_PART": "aaaaaaaa"} {
 		if got := snapshot.TemplateTokens[key]; got != want {
 			t.Errorf("path token %s = %q, want %q", key, got, want)
 		}
+	}
+	template, err := publication.ParseTemplate(`{TRACK_NUMBER:02}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := template.Render(func(key string) publication.TokenValue {
+		value, ok := snapshot.TemplateTokens[key]
+		return publication.TokenValue{Value: value, Present: ok}
+	})
+	if err != nil || !reflect.DeepEqual(path, []string{"01"}) {
+		t.Fatalf("formatted track position = %v, %v; want 01 despite printed label 07", path, err)
 	}
 }

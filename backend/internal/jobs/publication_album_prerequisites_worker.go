@@ -56,14 +56,14 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 		errors.Is(err, service.ErrAutomaticAlbumCurrentInputsChanged) {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
-	if errors.Is(err, persistence.ErrPublicationAdmissionConflict) ||
-		errors.Is(err, persistence.ErrPublicationPositionNotFound) ||
+	if errors.Is(err, persistence.ErrAutomaticAlbumPositionSuperseded) ||
 		errors.Is(err, persistence.ErrPublicationAlbumDeliveryStale) ||
-		errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
-		// The position is no longer authorized by this source/edition grant.
+		errors.Is(err, persistence.ErrPublicationPositionNotFound) {
+		// Only an explicit loss of authority or a satisfied grant is a no-op.
 		err = nil
 	}
-	if err != nil && (job.MaxAttempts < 1 || job.Attempt < job.MaxAttempts) {
+	blocked := errors.Is(err, service.ErrAutomaticAlbumAdmissionBlocked)
+	if err != nil && !blocked && (job.MaxAttempts < 1 || job.Attempt < job.MaxAttempts) {
 		return err
 	}
 	if errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) ||
@@ -77,6 +77,9 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 	}
 	if completeErr := worker.completer.CompleteAutomaticAlbumReadyPosition(ctx, job.Args, execution, err != nil, diagnostic); completeErr != nil {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, completeErr)
+	}
+	if blocked {
+		return river.JobCancel(err)
 	}
 	return err
 }

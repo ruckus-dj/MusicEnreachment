@@ -72,12 +72,38 @@ func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hit
 	if err != nil || fact != nil {
 		t.Fatalf("unexecuted stage returned a fact: %+v, %v", fact, err)
 	}
-	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+	response := persistence.ProviderSuccessfulResponse{
 		Ticket: ticket, FetchedAt: time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), Payload: accepted,
 		Graph: persistence.ProviderGraph{}, Delivery: &fence,
-	}); err != nil {
+	}
+	if hitCount == 0 {
+		// A mismatched immutable registration must still roll back the
+		// whole acceptance, including the provisional child result.
+		flipRegistrationDigest := func() {
+			t.Helper()
+			if _, err := f.db.ExecContext(ctx, `UPDATE matching_fallback_request_registration
+				SET input_sha256=set_byte(input_sha256,0,get_byte(input_sha256,0) # 1) WHERE request_id=?`, operation.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		flipRegistrationDigest()
+		if err := cache.ApplySuccessfulDiscovery(ctx, response); err == nil {
+			t.Fatal("accepted a response with a mismatched request registration digest")
+		}
+		var clean bool
+		if err := f.db.NewRaw(`SELECT provider_result_epoch IS NULL
+			AND NOT EXISTS (SELECT 1 FROM matching_fallback_stage_fact WHERE run_id=?)
+			AND NOT EXISTS (SELECT 1 FROM matching_fallback_search_receipt WHERE request_id=?)
+			FROM operation WHERE id=?`, f.runID, operation.ID, operation.ID).Scan(ctx, &clean); err != nil || !clean {
+			t.Fatalf("rejected authority left a provider result or receipt: clean=%t err=%v", clean, err)
+		}
+		flipRegistrationDigest()
+	}
+	applyCtx, parent := holdProviderReceiptParent(t, f.db, f.runID)
+	if err := cache.ApplySuccessfulDiscovery(applyCtx, response); err != nil {
 		t.Fatalf("accept provider response and capture receipt: %v", err)
 	}
+	_ = parent.Rollback()
 	receipt, err := f.repository.GetMatchingFallbackSearchReceipt(ctx, f.runID, operation.ID)
 	if err != nil || receipt == nil {
 		t.Fatalf("read accepted receipt: receipt=%+v err=%v", receipt, err)
@@ -131,6 +157,29 @@ func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hit
 	if replayed, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence); err == nil || replayed != nil {
 		t.Fatalf("replayed a receipt whose logical stage fact had changed: %+v, %v", replayed, err)
 	}
+}
+
+// Hold ordinary progress changes on the parent. Callers either keep them
+// outstanding until acceptance commits or commit them inside an established
+// repeatable-read snapshot. The deadline only bounds a lock regression.
+func holdProviderReceiptParent(t *testing.T, db *bun.DB, runID uuid.UUID) (context.Context, bun.Tx) {
+	t.Helper()
+	parent, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = parent.Rollback() })
+	for _, query := range []string{
+		`UPDATE matching_run SET provider_wake_generation=provider_wake_generation+1 WHERE id=?`,
+		`UPDATE matching_acquisition SET revision=revision+1 WHERE run_id=?`,
+	} {
+		if _, err := parent.ExecContext(t.Context(), query, runID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	t.Cleanup(cancel)
+	return ctx, parent
 }
 
 type fallbackSQLRun struct {

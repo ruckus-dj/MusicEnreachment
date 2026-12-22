@@ -1,9 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"testing"
 
 	"github.com/google/uuid"
@@ -158,6 +162,7 @@ func TestCurrentAutomaticAlbumLyricsNeedsProofOfAbsence(t *testing.T) {
 }
 
 func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
+	const privateValue = "/private/metadata-not-for-diagnostics"
 	for _, scenario := range []struct {
 		name        string
 		change      func(*currentAlbumFixture)
@@ -165,16 +170,23 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 		wantWrites  int
 		wantWake    int
 		wantReceipt string
+		wantReason  string
 	}{
 		{name: "uses source lyrics changed after dispatch", wantWrites: 1, wantReceipt: "source"},
 		{name: "does not report a corrupt namespace as a superseded grant", wantErr: ErrAutomaticAlbumNamespaceUnavailable, change: func(r *currentAlbumFixture) {
-			r.snapshot.NamespaceClaims = []persistence.PublicationNamespaceClaim{
+			r.authoritative.NamespaceClaims = []persistence.PublicationNamespaceClaim{
 				{CanonicalKey: "a", RelativePath: "artist", NodeKind: "dir"},
 				{CanonicalKey: "a", RelativePath: "album", NodeKind: "dir"},
 			}
 		}},
-		{name: "replans after a sibling claims a shared directory", wantErr: ErrAutomaticAlbumCurrentInputsChanged, change: func(r *currentAlbumFixture) {
-			r.admissionErr = persistence.ErrPublicationNamespaceChanged
+		{name: "replans after a sibling claims a shared directory", wantErr: ErrAutomaticAlbumCurrentInputsChanged, wantReason: "namespace_changed", change: func(r *currentAlbumFixture) {
+			r.admissionErr = fmt.Errorf("%s: %w", privateValue, persistence.ErrPublicationNamespaceChanged)
+		}},
+		{name: "replans after a source association changes", wantErr: ErrAutomaticAlbumCurrentInputsChanged, wantReason: "source_association_changed", change: func(r *currentAlbumFixture) {
+			r.admissionErr = persistence.ErrAutomaticAlbumCurrentSourceChanged
+		}},
+		{name: "does not log an unrelated error", wantErr: errPrivateAutomaticAlbumFixture, change: func(r *currentAlbumFixture) {
+			r.admissionErr = fmt.Errorf("%s: %w", privateValue, errPrivateAutomaticAlbumFixture)
 		}},
 		{name: "preserves current manual lyrics", wantWrites: 1, wantReceipt: "manual", change: func(r *currentAlbumFixture) {
 			r.snapshot.Metadata.Position.Envelope.Desired = map[string]librarymetadata.FieldValue{
@@ -191,19 +203,25 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 			r.authoritative.EffectiveCover = r.snapshot.EffectiveCover
 			r.authoritative.EffectiveCoverInput = r.snapshot.EffectiveCoverInput
 		}},
-		{name: "rejects a cover selected after position start", wantErr: ErrAutomaticAlbumCurrentInputsChanged, change: func(r *currentAlbumFixture) {
+		{name: "rejects a cover selected after position start", wantErr: ErrAutomaticAlbumCurrentInputsChanged, wantReason: "cover_choice_changed", change: func(r *currentAlbumFixture) {
 			applyCurrentAlbumTestCover(r.authoritative)
 		}},
-		{name: "blocks changed lyrics after start", wantErr: ErrAutomaticAlbumCurrentInputsChanged, change: func(r *currentAlbumFixture) {
+		{name: "blocks changed lyrics after start", wantErr: ErrAutomaticAlbumCurrentInputsChanged, wantReason: "lyrics_receipt_changed", change: func(r *currentAlbumFixture) {
 			r.authoritative.Sources[0].Input.AnalysedMetadata = &persistence.PublicationAnalysedMetadata{
 				MetadataResultID: uuid.New(), WinningResultID: uuid.New(), Tags: map[string][]string{"LYRICS": {"[00:01.00] after start"}},
 			}
 		}},
-		{name: "blocks changed path after start", wantErr: ErrAutomaticAlbumCurrentInputsChanged, change: func(r *currentAlbumFixture) {
+		{name: "blocks changed path after start", wantErr: ErrAutomaticAlbumCurrentInputsChanged, wantReason: "path_witness_changed", change: func(r *currentAlbumFixture) {
 			r.authoritative.TemplateTokens = map[string]string{"TRACK_NAME": "Retitled"}
 			r.authoritative.Tags.Position.Title = "Retitled"
 		}},
-		{name: "does not replace a newer first publication", wantErr: persistence.ErrPublicationAdmissionConflict, change: func(r *currentAlbumFixture) {
+		{name: "blocks changed edition after start", wantErr: ErrAutomaticAlbumCurrentInputsChanged, wantReason: "edition_changed", change: func(r *currentAlbumFixture) {
+			r.authoritative.ArtworkEditionMBID = uuid.New()
+		}},
+		{name: "blocks changed frozen input after start", wantErr: ErrAutomaticAlbumCurrentInputsChanged, wantReason: "frozen_inputs_changed", change: func(r *currentAlbumFixture) {
+			r.authoritative.Sources[0].Input.ProbeResultID = uuid.New()
+		}},
+		{name: "does not replace a newer first publication", wantErr: persistence.ErrAutomaticAlbumPositionSuperseded, change: func(r *currentAlbumFixture) {
 			position := *r.authoritative.Library
 			position.Current = &persistence.LibraryPublicationCurrent{Record: persistence.TrackPublication{Generation: uuid.New()}}
 			r.authoritative.Library = &position
@@ -220,6 +238,15 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 		}},
 		{name: "returns unresolved cover demand to dispatcher", wantWake: 1, change: func(r *currentAlbumFixture) {
 			r.coverReady = false
+		}},
+		{name: "returns changed artwork edition to dispatcher", wantWake: 1, change: func(r *currentAlbumFixture) {
+			r.admissionErr = persistence.ErrPublicationAlbumEditionChanged
+		}},
+		{name: "reports a preview blocker instead of superseding the position", wantErr: ErrAutomaticAlbumAdmissionBlocked, change: func(r *currentAlbumFixture) {
+			r.snapshot.Blockers = []string{"publication preview blocked"}
+		}},
+		{name: "replans if a blocker appears after the initial preview", wantErr: ErrAutomaticAlbumCurrentInputsChanged, wantReason: "preview_became_blocked", change: func(r *currentAlbumFixture) {
+			r.authoritative.Blockers = []string{"publication preview blocked"}
 		}},
 		{name: "keeps demand when the scoped source disappears after dispatch", wantErr: ErrAutomaticAlbumCurrentSourcePending, change: func(r *currentAlbumFixture) {
 			r.snapshot.Sources = nil
@@ -275,11 +302,35 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 				scenario.change(r)
 			}
 			args := persistence.AutomaticAlbumPositionArgs{ApplyOperationID: r.request.ApplyOperationID, Delivery: r.request.Delivery, PositionID: position}
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
 			err := service.AdmitAutomaticAlbumPosition(t.Context(), args, persistence.AutomaticAlbumJobExecution{ID: 1, Attempt: 1})
 			if !errors.Is(err, scenario.wantErr) || r.admissionWrites != scenario.wantWrites || r.redispatched != scenario.wantWake || artwork.calls != 0 {
 				t.Fatalf("position err=%v writes=%d wakes=%d provider calls=%d", err, r.admissionWrites, r.redispatched, artwork.calls)
 			}
+			if scenario.wantReason == "" {
+				if logs.Len() != 0 {
+					t.Fatal("unexpected admission conflict log")
+				}
+			} else {
+				var record map[string]any
+				if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+					t.Fatalf("expected one structured conflict log: %v", err)
+				}
+				if record["reason"] != scenario.wantReason || record["job_kind"] != args.Kind() ||
+					record["river_job_id"] != float64(1) || record["river_attempt"] != float64(1) {
+					t.Fatalf("wrong conflict diagnostic: %v", record)
+				}
+				if bytes.Contains(logs.Bytes(), []byte(privateValue)) {
+					t.Fatal("admission diagnostic exposed private data")
+				}
+			}
 			if scenario.wantReceipt != "" {
+				if r.lastFirst.NamespaceManifest != nil || r.lastFirst.AutomaticAlbumPosition.Namespace == nil {
+					t.Fatal("automatic FIRST must bind the rendered target, not a preliminary native manifest")
+				}
 				receipt := r.lastFirst.AutomaticAlbumPosition
 				wantText := "[00:01.00] at position start"
 				if scenario.wantReceipt == "manual" {
@@ -292,6 +343,8 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 		})
 	}
 }
+
+var errPrivateAutomaticAlbumFixture = errors.New("unclassified admission failure")
 
 func applyCurrentAlbumTestCover(snapshot *persistence.LibraryFirstPublicationContext) {
 	generation := uuid.New()

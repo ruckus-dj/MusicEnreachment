@@ -48,16 +48,33 @@ func TestAutomaticAlbumPositionWorkerReportsOnlyTerminalFailure(t *testing.T) {
 	failure := errors.New("private provider response")
 	stale := fmt.Errorf("private grant: %w", persistence.ErrPublicationAlbumDeliveryStale)
 	for _, tt := range []struct {
-		name        string
-		err         error
-		wantErr     error
-		attempt     int
-		complete    bool
-		wantFailure bool
+		name     string
+		err      error
+		wantErr  error
+		attempt  int
+		complete bool
+		reason   string
+		cancel   bool
 	}{
 		{name: "retry", err: failure, wantErr: failure, attempt: 1},
-		{name: "terminal", err: failure, wantErr: failure, attempt: 2, complete: true, wantFailure: true},
+		{name: "terminal", err: failure, wantErr: failure, attempt: 2, complete: true, reason: "reason_unknown"},
 		{name: "stale", err: stale, attempt: 2, complete: true},
+		{
+			name: "unclassified admission conflict is not proof of supersession",
+			err:  persistence.ErrPublicationAdmissionConflict, wantErr: persistence.ErrPublicationAdmissionConflict, attempt: 1,
+		},
+		{
+			name: "unclassified admission conflict is a final failure",
+			err:  persistence.ErrPublicationAdmissionConflict, wantErr: persistence.ErrPublicationAdmissionConflict,
+			attempt: 2, complete: true, reason: "inputs_changed",
+		},
+		{name: "satisfied grant", err: persistence.ErrAutomaticAlbumPositionSuperseded, attempt: 1, complete: true},
+		{
+			name:    "deterministic blocker does not use retries",
+			err:     deliverydiagnostic.WithFacts(service.ErrAutomaticAlbumAdmissionBlocked, deliverydiagnostic.Facts{Reason: "invalid_input"}),
+			wantErr: service.ErrAutomaticAlbumAdmissionBlocked,
+			attempt: 1, complete: true, reason: "invalid_input", cancel: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fixture := &automaticAlbumPositionWorkerFixture{err: tt.err}
@@ -65,13 +82,19 @@ func TestAutomaticAlbumPositionWorkerReportsOnlyTerminalFailure(t *testing.T) {
 			job := &river.Job[persistence.AutomaticAlbumPositionArgs]{
 				JobRow: &rivertype.JobRow{ID: 1, Attempt: tt.attempt, MaxAttempts: 2},
 			}
-			if err := worker.Work(t.Context(), job); !errors.Is(err, tt.wantErr) {
+			err := worker.Work(t.Context(), job)
+			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("Work error = %v, want %v", err, tt.wantErr)
 			}
-			if fixture.completed != tt.complete || fixture.failed != tt.wantFailure || (fixture.diagnostic != nil) != tt.wantFailure {
+			var cancelled *river.JobCancelError
+			if errors.As(err, &cancelled) != tt.cancel {
+				t.Fatalf("cancellation = %v, want %t", err, tt.cancel)
+			}
+			wantFailure := tt.reason != ""
+			if fixture.completed != tt.complete || fixture.failed != wantFailure || (fixture.diagnostic != nil) != wantFailure {
 				t.Fatalf("completion = %t, failure = %t, diagnostic = %+v", fixture.completed, fixture.failed, fixture.diagnostic)
 			}
-			if fixture.diagnostic != nil && (fixture.diagnostic.Reason != "reason_unknown" || fixture.diagnostic.Impact != deliverydiagnostic.ImpactFailed) {
+			if fixture.diagnostic != nil && (fixture.diagnostic.Reason != tt.reason || fixture.diagnostic.Impact != deliverydiagnostic.ImpactFailed) {
 				t.Fatalf("expected a safe terminal diagnostic, got %+v", fixture.diagnostic)
 			}
 		})

@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -248,5 +250,126 @@ func TestMusicBrainzProviderWritesOnSameSourceUseEntityScope(t *testing.T) {
 	}
 	if err := cache.ApplySuccessfulResponse(ctx, first); err != nil {
 		t.Fatalf("overlapping response failed after release: %v", err)
+	}
+
+	// Hold the projection reservation before opening the first transaction.
+	// Both release cards introduce the same recording MBID and reverse layout.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	makeRelease := func(releaseKey, artistKey, recordingKey string) ProviderSuccessfulResponse {
+		t.Helper()
+		base := publicationProviderTagAuthorityGraph()
+		trackKey := uuid.NewString()
+		replacements := strings.NewReplacer(
+			base.Releases[0].ProviderKey, releaseKey,
+			base.Artists[0].ProviderKey, artistKey,
+			base.Recordings[0].ProviderKey, recordingKey,
+			"dddddddd-dddd-4ddd-8ddd-dddddddddddd", trackKey,
+			base.Releases[0].ID.String(), uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+releaseKey)).String(),
+			base.Artists[0].ID.String(), uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+artistKey)).String(),
+			base.Recordings[0].ID.String(), uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+recordingKey)).String(),
+			base.Tracks[0].ID.String(), musicbrainz.ReleaseTrackID(releaseKey, trackKey).String(),
+		)
+		encoded, err := json.Marshal(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var graph ProviderGraph
+		if err := json.Unmarshal([]byte(replacements.Replace(string(encoded))), &graph); err != nil {
+			t.Fatal(err)
+		}
+		graph.Releases[0].RawSource = json.RawMessage(replacements.Replace(string(base.Releases[0].RawSource)))
+		graph.Artists[0].RawSource = json.RawMessage(replacements.Replace(string(base.Artists[0].RawSource)))
+		for i := range graph.Entities {
+			graph.Entities[i].Fields = json.RawMessage(replacements.Replace(string(base.Entities[i].Fields)))
+			graph.Entities[i].RawSource = json.RawMessage(replacements.Replace(string(base.Entities[i].RawSource)))
+		}
+		graph.Entities = graph.Entities[:1]
+		graph.Entities[0].FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3}
+		graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}
+		if graph.Releases[0].ProviderKey != releaseKey || !providerLookupObjectIdentity(graph.Releases[0].RawSource, releaseKey) {
+			t.Fatalf("release fixture key=%s want=%s raw=%s", graph.Releases[0].ProviderKey, releaseKey, graph.Releases[0].RawSource)
+		}
+		ticket, err := cache.BeginRefresh(ctx, source.ID, "release-lookup:"+releaseKey, source.ConfigurationIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now(), Payload: graph.Releases[0].RawSource, Graph: graph}
+	}
+	sharedRecording := uuid.NewString()
+	cardA := makeRelease(uuid.NewString(), uuid.NewString(), sharedRecording)
+	cardB := makeRelease(uuid.NewString(), uuid.NewString(), sharedRecording)
+	cardC := makeRelease(uuid.NewString(), uuid.NewString(), uuid.NewString())
+	entered, releaseFirst := make(chan struct{}), make(chan struct{})
+	defer close(releaseFirst)
+	type outcome struct {
+		attempts int
+		err      error
+	}
+	run := func(response ProviderSuccessfulResponse, pause bool) <-chan outcome {
+		done := make(chan outcome, 1)
+		go func() {
+			var result outcome
+			result.err = cache.saveProviderProjection(ctx, response, func(attempt ProviderSuccessfulResponse) error {
+				result.attempts++
+				if pause && result.attempts == 1 {
+					close(entered)
+					select {
+					case <-releaseFirst:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				_, err := cache.applyProviderResponse(ctx, attempt)
+				return err
+			})
+			done <- result
+		}()
+		return done
+	}
+	a := run(cardA, true)
+	<-entered
+	b := run(cardB, false)
+	c := run(cardC, false)
+	select {
+	case result := <-c:
+		if result.err != nil || result.attempts != 1 {
+			t.Fatalf("independent card: attempts=%d err=%v", result.attempts, result.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("independent card blocked:", ctx.Err())
+	}
+	select {
+	case result := <-b:
+		t.Fatalf("shared recording card bypassed reservation: %+v", result)
+	case <-time.After(100 * time.Millisecond):
+	}
+	// Unblock A once; avoid closing twice in the deferred cleanup.
+	releaseFirst <- struct{}{}
+	for name, done := range map[string]<-chan outcome{"first": a, "second": b} {
+		select {
+		case result := <-done:
+			if result.err != nil || result.attempts != 1 {
+				t.Fatalf("%s card: attempts=%d err=%v", name, result.attempts, result.err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s card blocked: %v", name, ctx.Err())
+		}
+	}
+	var cards, tracks, recordings, cached int
+	if err := db.NewRaw(`SELECT
+		(SELECT count(*) FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key IN (?,?)),
+		(SELECT count(*) FROM provider_source_release_track t JOIN provider_recording r ON r.id=t.recording_id
+		 JOIN provider_release rel ON rel.id=t.release_id
+		 WHERE t.provider_source_id=? AND r.provider_id=? AND r.provider_key=? AND rel.provider_key IN (?,?) AND t.present),
+		(SELECT count(*) FROM provider_recording WHERE provider_id=? AND provider_key=?),
+		(SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key IN (?,?) AND payload IS NOT NULL AND accepted_generation=generation)`,
+		source.ID, cardA.Graph.Releases[0].ProviderKey, cardB.Graph.Releases[0].ProviderKey,
+		source.ID, provider.ID, sharedRecording, cardA.Graph.Releases[0].ProviderKey, cardB.Graph.Releases[0].ProviderKey,
+		provider.ID, sharedRecording, source.ID, cardA.Ticket.CacheKey, cardB.Ticket.CacheKey).Scan(ctx, &cards, &tracks, &recordings, &cached); err != nil {
+		t.Fatal(err)
+	}
+	if cards != 2 || tracks != 2 || recordings != 1 || cached != 2 {
+		t.Fatalf("persisted shared recording: cards=%d tracks=%d recordings=%d cached=%d", cards, tracks, recordings, cached)
 	}
 }

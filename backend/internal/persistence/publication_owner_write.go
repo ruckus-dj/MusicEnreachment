@@ -23,6 +23,8 @@ const audioPlanningWitnessSQL = `jsonb_build_array(
 	(SELECT jsonb_build_array(revision,mode,selected_generation,selected_mime,selected_sha256,selected_size,
 		pending_generation,acquisition_owner) FROM release_publication_cover WHERE release_id=?))`
 
+var errPublicationSlotChanged = fmt.Errorf("publication slot witness changed: %w", ErrPublicationAdmissionConflict)
+
 func claimPublicationSlot(ctx context.Context, tx bun.Tx, position, release, track uuid.UUID, observed int64, witness string) error {
 	var result sql.Result
 	var err error
@@ -44,8 +46,10 @@ func claimPublicationSlot(ctx context.Context, tx bun.Tx, position, release, tra
 	if err != nil {
 		return fmt.Errorf("claim publication slot: %w", err)
 	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return errors.Join(ErrPublicationAdmissionConflict, err)
+	if n, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("claim publication slot: count claimed rows: %w", err)
+	} else if n != 1 {
+		return errPublicationSlotChanged
 	}
 	return nil
 }

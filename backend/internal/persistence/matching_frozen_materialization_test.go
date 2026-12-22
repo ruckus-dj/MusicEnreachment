@@ -195,15 +195,31 @@ func TestAcceptedProjectionToMaterializationPreservesCreditProvenanceAndTitleAut
 	}
 }
 
-func TestAcceptedProjectionToMaterializationRecoversPreUpgradeMediaPositionData(t *testing.T) {
-	releaseID, trackID := uuid.New(), uuid.New()
-	key := "recording-a"
-	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"tracks":[{"recording":{"id":"recording-a","title":"Media title","artist-credit":[{"name":"Media artist","artist":{"id":"media-artist"}}]}}]}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a"}]}`)
-	release.Tracks = []MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: key, Authority: 3, FetchOrder: 40}}
-	release.FieldEvidence = map[string]ProviderFieldEvidence{
-		"normalized_tracks": {Authority: 3, FetchOrder: 40},
-		"media":             {Authority: 3, FetchOrder: 40},
-		"__tracks":          {Authority: 3, FetchOrder: 40},
+func TestAcceptedProjectionToMaterializationUsesNormalizedPositionData(t *testing.T) {
+	releaseID := uuid.New()
+	const key = "recording-a"
+	release := frozenTestRelease(releaseID, "release-a", `{"normalized_tracks":[
+		{"medium":0,"position":0,"musicbrainz_position":0,"recording_provider_key":"recording-a","length":0,"recording":{"id":"recording-a","title":"Pregap"}},
+		{"medium":0,"position":1,"musicbrainz_position":1,"recording_provider_key":"recording-a","length":90000,"recording":{"id":"recording-a","title":"First regular","artist-credit":[{"name":"First artist","artist":{"id":"first-artist"}}]}},
+		{"medium":0,"position":2,"musicbrainz_position":4,"recording_provider_key":"recording-a","length":94000,"recording":{"id":"recording-a","title":"After gap"}}]}`)
+	release.FieldEvidence["normalized_tracks"] = ProviderFieldEvidence{Authority: 3, FetchOrder: 40}
+	var assignments []FrozenTrackAssignment
+	wantTracks := []struct {
+		title  string
+		length int64
+	}{{"Pregap", 0}, {"First regular", 90000}, {"After gap", 94000}}
+	for position, want := range wantTracks {
+		id := uuid.New()
+		length := acceptedReleaseTrackLength(release.Fields, release.FieldEvidence, 0, position, key, 3, 40)
+		if length == nil || *length != want.length {
+			t.Fatalf("slot %d: want accepted length %d, got %v", position, want.length, length)
+		}
+		release.Tracks = append(release.Tracks, MatchingReleaseTrack{
+			ID: id, Position: position, RecordingProviderKey: key, Authority: 3, FetchOrder: 40, ReleaseLengthMS: length,
+		})
+		assignments = append(assignments, FrozenTrackAssignment{
+			ProviderTrackID: id, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Position: position,
+		})
 	}
 	snapshot := ProviderMatchingSnapshot{
 		Releases: []MatchingRelease{release},
@@ -213,57 +229,55 @@ func TestAcceptedProjectionToMaterializationRecoversPreUpgradeMediaPositionData(
 			FieldEvidence: json.RawMessage(`{"artist-credit":{"authority":3,"fetch_order":40}}`),
 		}},
 	}
-	got, err := acceptedProjectionToMaterialization(snapshot, "release-a", []FrozenTrackAssignment{{
-		ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0,
-	}})
+	got, err := acceptedProjectionToMaterialization(snapshot, "release-a", assignments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	track := got.Tracks[0]
-	if track.RecordingTitle != "" || len(track.RecordingCredits) != 0 || track.RecordingTitleSource != nil || track.RecordingCreditSource != nil {
-		t.Fatalf("unmarked shared recording projection leaked: %#v", track)
+	for position, want := range wantTracks {
+		track := got.Tracks[position]
+		if track.RecordingTitle != "" || len(track.RecordingCredits) != 0 || track.RecordingTitleSource != nil || track.RecordingCreditSource != nil {
+			t.Errorf("slot %d: unmarked shared recording projection leaked: %+v", position, track)
+		}
+		if track.Title != want.title || track.TitleSource == nil || track.TitleSource.EntityKind != "release" ||
+			track.TitleSource.Field != "normalized_tracks" || track.TitleSource.Authority != 3 || track.TitleSource.FetchOrder != 40 {
+			t.Errorf("slot %d: want position-scoped title %q, got %+v", position, want.title, track)
+		}
+		if track.TrackLengthMS == nil || *track.TrackLengthMS != want.length {
+			t.Errorf("slot %d: want frozen length %d, got %+v", position, want.length, track)
+		}
 	}
-	if track.Title != "Media title" || track.TitleSource == nil || track.TitleSource.EntityKind != "release" ||
-		track.TitleSource.Field != "media" || track.TitleSource.Authority != 3 || track.TitleSource.FetchOrder != 40 {
-		t.Fatalf("legacy media title not recovered with provenance: %#v", track)
-	}
-	if len(track.Credits) != 1 || track.Credits[0].Name != "Media artist" || track.CreditSource == nil ||
-		track.CreditSource.Field != "media" || track.CreditSource.Authority != 3 || !track.TrackCreditOverride {
-		t.Fatalf("legacy media credits not recovered as position data: %#v", track)
+	track := got.Tracks[1]
+	if len(track.Credits) != 1 || track.Credits[0].Name != "First artist" || track.CreditSource == nil ||
+		track.CreditSource.Field != "normalized_tracks" || track.CreditSource.Authority != 3 || !track.TrackCreditOverride {
+		t.Fatalf("embedded credits not recovered as position data: %+v", track)
 	}
 }
 
-func TestAcceptedProjectionToMaterializationIgnoresUnprovenLegacyRecordingProjection(t *testing.T) {
+func TestAcceptedProjectionToMaterializationIgnoresUnprovenRecordingProjection(t *testing.T) {
 	releaseID, trackID := uuid.New(), uuid.New()
 	key := "recording-a"
 	for _, test := range []struct {
 		name      string
-		media     string
+		item      string
 		authority int
-		recording string
 	}{
-		{name: "media evidence mismatch", media: `[{"tracks":[{"recording":{"id":"recording-a","title":"Media title"}}]}]`, authority: 2, recording: "recording-a"},
-		{name: "media recording mismatch", media: `[{"tracks":[{"recording":{"id":"recording-b","title":"Media title"}}]}]`, authority: 3, recording: "recording-b"},
-		{name: "media absent", authority: 3, recording: "recording-a"},
+		{name: "normalized evidence mismatch", item: `{"medium":0,"position":0,"recording_provider_key":"recording-a","recording":{"id":"recording-a","title":"Unproven"}}`, authority: 2},
+		{name: "embedded recording mismatch", item: `{"medium":0,"position":0,"recording_provider_key":"recording-a","recording":{"id":"recording-b","title":"Unproven"}}`, authority: 3},
+		{name: "normalized slot mismatch", item: `{"medium":0,"position":1,"recording_provider_key":"recording-a","recording":{"id":"recording-a","title":"Unproven"}}`, authority: 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fields := `{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a"}]}`
-			if test.media != "" {
-				fields = `{"media":` + test.media + `,"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a"}]}`
-			}
+			fields := `{"media":[{"tracks":[{"position":1,"length":90000,"recording":{"id":"recording-a","title":"Raw media title"}}]}],"normalized_tracks":[` + test.item + `]}`
 			release := frozenTestRelease(releaseID, "release-a", fields)
 			release.Tracks = []MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: key, Authority: 3, FetchOrder: 40}}
 			release.FieldEvidence = map[string]ProviderFieldEvidence{
-				"normalized_tracks": {Authority: 3, FetchOrder: 40},
+				"normalized_tracks": {Authority: test.authority, FetchOrder: 40},
 				"__tracks":          {Authority: 3, FetchOrder: 40},
-			}
-			if test.media != "" {
-				release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: test.authority, FetchOrder: 40}
+				"media":             {Authority: 3, FetchOrder: 40},
 			}
 			snapshot := ProviderMatchingSnapshot{
 				Releases: []MatchingRelease{release},
 				ProjectionEntities: []MatchingProjectionEntity{{
-					Kind: "recording", ProviderKey: test.recording, Name: "Unmarked shared title",
+					Kind: "recording", ProviderKey: key, Name: "Unmarked shared title",
 					Fields:        json.RawMessage(`{"artist-credit":[{"name":"Unmarked shared credit","artist":{"id":"shared-artist"}}]}`),
 					FieldEvidence: json.RawMessage(`{"artist-credit":{"authority":3,"fetch_order":40}}`),
 				}},
@@ -279,7 +293,10 @@ func TestAcceptedProjectionToMaterializationIgnoresUnprovenLegacyRecordingProjec
 				t.Fatalf("unmarked shared recording projection leaked: %#v", track)
 			}
 			if track.Title != "" || len(track.Credits) != 0 || track.TitleSource != nil || track.CreditSource != nil {
-				t.Fatalf("unproven legacy recording projection leaked into position data: %#v", track)
+				t.Fatalf("unproven recording projection leaked into position data: %#v", track)
+			}
+			if track.TrackLengthMS != nil {
+				t.Fatalf("unproven media length leaked into position data: %#v", track)
 			}
 		})
 	}
@@ -301,7 +318,7 @@ func TestAcceptedProjectionToMaterializationDoesNotMutateInputs(t *testing.T) {
 func TestAcceptedProjectionToMaterializationPreservesPositionStructure(t *testing.T) {
 	releaseID, trackID := uuid.New(), uuid.New()
 	key := "recording-a"
-	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"number":"A1","length":123000,"recording":{"id":"recording-a","title":"Media track"}}]}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","displayed_number":"A1","length":123000}]}`)
+	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"number":"A1","length":123000,"recording":{"id":"recording-a","title":"Media track"}}]}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","displayed_number":"A1","length":123000,"recording":{"id":"recording-a","title":"Media track"}}]}`)
 	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 2, FetchOrder: 2}
 	release.Tracks = []MatchingReleaseTrack{{
 		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "A1", RecordingProviderKey: key,
@@ -325,10 +342,10 @@ func TestAcceptedProjectionToMaterializationPreservesPositionStructure(t *testin
 	}
 }
 
-func TestAcceptedProjectionToMaterializationUsesMediaLengthOnlyForExactPosition(t *testing.T) {
+func TestAcceptedProjectionToMaterializationDoesNotBorrowMediaLength(t *testing.T) {
 	releaseID, trackID := uuid.New(), uuid.New()
 	key := "recording-a"
-	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"length":90000,"recording":{"id":"recording-a"}},{"length":91000,"recording":{"id":"recording-b"}}]}]}`)
+	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"position":2,"length":90000,"recording":{"id":"recording-a","length":91000}}]}],"normalized_tracks":[{"medium":0,"position":0,"musicbrainz_position":2,"recording_provider_key":"recording-a","recording":{"id":"recording-a","length":91000}}]}`)
 	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 2, FetchOrder: 2}
 	release.Tracks = []MatchingReleaseTrack{{
 		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "01", RecordingProviderKey: key, Authority: 2, FetchOrder: 2,
@@ -339,15 +356,15 @@ func TestAcceptedProjectionToMaterializationUsesMediaLengthOnlyForExactPosition(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Tracks[0].TrackLengthMS == nil || *got.Tracks[0].TrackLengthMS != 90000 {
-		t.Fatalf("media fallback length=%v, want exact first position length 90000", got.Tracks[0].TrackLengthMS)
+	if got.Tracks[0].TrackLengthMS != nil || acceptedReleaseTrackLength(release.Fields, release.FieldEvidence, 0, 0, key, 2, 2) != nil {
+		t.Fatal("absent normalized length must not be replaced by raw media or recording length")
 	}
 }
 
 func TestAcceptedProjectionToMaterializationRejectsForeignMediaEvidence(t *testing.T) {
 	releaseID, trackID := uuid.New(), uuid.New()
 	key := "recording-a"
-	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"length":91000,"recording":{"id":"recording-a"}}]}]}`)
+	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"length":91000,"recording":{"id":"recording-a"}}]}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","recording":{"id":"recording-a"}}]}`)
 	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3, FetchOrder: 40}
 	release.Tracks = []MatchingReleaseTrack{{
 		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "1", RecordingProviderKey: key, Authority: 2, FetchOrder: 2,

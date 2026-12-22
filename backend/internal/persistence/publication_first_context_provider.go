@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -18,17 +17,16 @@ import (
 // release position. Members only carry facts justified by an accepted
 // projection field or an exact Local provider catalog row.
 type firstPublicationProviderFacts struct {
-	ReleaseFields   map[string]librarymetadata.FieldValue
-	PositionFields  map[string]librarymetadata.FieldValue
-	ReleaseID       *uuid.UUID
-	ReleaseGroupID  *uuid.UUID
-	RecordingID     *uuid.UUID
-	ReleaseTrackID  *uuid.UUID
-	DisplayedNumber string
-	TrackNumber     *int
-	TrackTotal      *int
-	DiscTotal       *int
-	CatalogNumbers  []string
+	ReleaseFields  map[string]librarymetadata.FieldValue
+	PositionFields map[string]librarymetadata.FieldValue
+	ReleaseID      *uuid.UUID
+	ReleaseGroupID *uuid.UUID
+	RecordingID    *uuid.UUID
+	ReleaseTrackID *uuid.UUID
+	TrackNumber    *int
+	TrackTotal     *int
+	DiscTotal      *int
+	CatalogNumbers []string
 }
 
 func newFirstPublicationProviderFacts() *firstPublicationProviderFacts {
@@ -63,9 +61,6 @@ func mergeFirstPublicationProviderFacts(target, source *firstPublicationProvider
 	}
 	if target.ReleaseTrackID == nil {
 		target.ReleaseTrackID = source.ReleaseTrackID
-	}
-	if target.DisplayedNumber == "" {
-		target.DisplayedNumber = source.DisplayedNumber
 	}
 	if target.TrackNumber == nil {
 		target.TrackNumber = source.TrackNumber
@@ -111,15 +106,14 @@ func firstPublicationProviderUUID(value string) *uuid.UUID {
 }
 
 type firstPublicationMusicBrainzEdge struct {
-	ReleaseKey      string
-	TrackID         uuid.UUID
-	RecordingID     uuid.UUID
-	RecordingKey    string
-	Medium          int
-	Position        int
-	DisplayedNumber string
-	Authority       int
-	FetchOrder      int64
+	ReleaseKey   string
+	TrackID      uuid.UUID
+	RecordingID  uuid.UUID
+	RecordingKey string
+	Medium       int
+	Position     int
+	Authority    int
+	FetchOrder   int64
 }
 
 func readFirstPublicationMusicBrainzEdge(
@@ -132,7 +126,7 @@ func readFirstPublicationMusicBrainzEdge(
 	err := tx.NewRaw(`SELECT release.provider_key AS release_key,
 			accepted.track_id, accepted.recording_id,
 			recording.provider_key AS recording_key,
-			accepted.medium, accepted.position, accepted.displayed_number,
+			accepted.medium, accepted.position,
 			accepted.authority, accepted.fetch_order
 		FROM provider_local_release release_binding
 		JOIN provider ON provider.id=release_binding.provider_id AND provider.code='musicbrainz'
@@ -244,10 +238,6 @@ func readFirstPublicationMusicBrainzProviderFacts(
 	if edge == nil || !strings.EqualFold(edge.ReleaseKey, accepted.key) || edge.Medium != medium || edge.Position != ordinal {
 		return facts, nil
 	}
-	facts.DisplayedNumber = edge.DisplayedNumber
-	if number, err := strconv.Atoi(strings.TrimSpace(edge.DisplayedNumber)); err == nil && number > 0 {
-		facts.TrackNumber = &number
-	}
 	typedEvidence, err := firstPublicationProviderEvidence(accepted.evidence, "media", "normalized_tracks", "__tracks")
 	if err != nil {
 		return nil, err
@@ -256,6 +246,7 @@ func readFirstPublicationMusicBrainzProviderFacts(
 		ID: edge.TrackID, Medium: edge.Medium, Position: edge.Position, RecordingProviderKey: edge.RecordingKey,
 		Authority: edge.Authority, FetchOrder: edge.FetchOrder,
 	}
+	facts.TrackNumber = acceptedPublicationTrackNumber(accepted.fields, typedEvidence, providerPosition)
 	if publicationPositionEvidence(typedEvidence, providerPosition, "media") {
 		value, valuePresent, err := acceptedPublicationMediaAt(accepted.fields, edge.Medium)
 		if err != nil {
@@ -463,15 +454,7 @@ func applyFirstPublicationProviderFacts(result *LibraryFirstPublicationContext) 
 		!firstPublicationEnvelopeHasField(&result.Metadata.Position.Envelope, "release_track_mbid") {
 		result.Tags.Position.ReleaseTrackID = facts.ReleaseTrackID
 	}
-	if strings.TrimSpace(result.TemplateTokens["TRACK_NUMBER"]) == "" {
-		if strings.TrimSpace(facts.DisplayedNumber) != "" {
-			result.TemplateTokens["TRACK_NUMBER"] = facts.DisplayedNumber
-		}
-		if result.Tags.Position.TrackNumber == nil &&
-			!firstPublicationEnvelopeHasField(&result.Metadata.Position.Envelope, "track_number") {
-			result.Tags.Position.TrackNumber = facts.TrackNumber
-		}
-	}
+	result.Tags.Position.TrackNumber = facts.TrackNumber
 	if result.Tags.Position.TrackTotal == nil &&
 		!firstPublicationEnvelopeHasField(&result.Metadata.Position.Envelope, "track_total") {
 		result.Tags.Position.TrackTotal = facts.TrackTotal

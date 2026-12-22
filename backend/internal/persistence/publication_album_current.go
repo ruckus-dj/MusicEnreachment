@@ -17,7 +17,21 @@ import (
 var (
 	ErrAutomaticAlbumCurrentCoverNotReady = errors.New("current automatic album cover is not ready")
 	ErrAutomaticAlbumCurrentSourceChanged = errors.New("current automatic album selected source changed")
+	ErrAutomaticAlbumCurrentInputsChanged = errors.New("current automatic album inputs changed during admission")
+	ErrAutomaticAlbumCurrentPositionBusy  = errors.New("current automatic album position has an unfinished publication")
+	// ErrAutomaticAlbumPositionSuperseded means the matching grant is no
+	// longer applicable or the position already has a CURRENT publication.
+	ErrAutomaticAlbumPositionSuperseded = fmt.Errorf("automatic album position superseded: %w", ErrPublicationAdmissionConflict)
 )
+
+// AutomaticAlbumPositionBusy identifies the unfinished publication occupying a position.
+type AutomaticAlbumPositionBusy struct {
+	OwnerOperationID uuid.UUID
+}
+
+func (err AutomaticAlbumPositionBusy) Error() string { return err.Unwrap().Error() }
+
+func (err AutomaticAlbumPositionBusy) Unwrap() error { return ErrAutomaticAlbumCurrentPositionBusy }
 
 // DispatchCurrentAutomaticAlbum records only delivery ownership, not the
 // inputs that made the positions runnable. An already initialized legacy

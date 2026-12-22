@@ -30,6 +30,28 @@ import (
 // changed or refuses the requested admission.
 var ErrPublicationAdmissionConflict = errors.New("publication admission conflicts with current state")
 
+// PublicationAdmissionConflictReason reports only a fixed diagnostic code
+// for a recognized witness failure, never the underlying error text.
+func PublicationAdmissionConflictReason(err error) string {
+	var conflict publicationNamespaceConflict
+	if errors.As(err, &conflict) {
+		return conflict.reason
+	}
+	switch {
+	case errors.Is(err, errPublicationSourceSelectionChanged),
+		errors.Is(err, ErrAutomaticAlbumCurrentSourceChanged):
+		return "source_association_changed"
+	case errors.Is(err, errPublicationSlotChanged):
+		// The slot write checks both ownership and the planning witness.
+		// It does not expose which predicate failed.
+		return "position_slot_witness_changed"
+	case errors.Is(err, ErrPublicationNamespaceChanged):
+		return "namespace_changed"
+	default:
+		return ""
+	}
+}
+
 // PublicationNamespaceNode is a caller-planned namespace reservation. CanonicalKey
 // must use the caller's probed filesystem-equivalence rules; no path policy is
 // inferred here.
@@ -209,8 +231,14 @@ func (request *PublicationAdmission) prepareAdmission(client RiverInserter) (Pub
 	if request.validatedAudioUpgrade && !sameOptionalUUID(request.ExpectedGeneration, &input.AudioUpgrade.Current.Generation) {
 		return PublicationInputs{}, fmt.Errorf("admit publication: audio upgrade generation does not match frozen current: %w", ErrPublicationAdmissionConflict)
 	}
-	if err := validatePublicationManifest(request.NamespaceManifest); err != nil {
-		return PublicationInputs{}, err
+	// Automatic FIRST has no confirmed manifest. planAudioAdmission resolves
+	// and validates it before opening the write transaction.
+	first := request.firstAdmission
+	if first == nil || first.automaticAlbumPosition == nil || !first.automaticAlbumPosition.CurrentData ||
+		request.NamespaceManifest != nil {
+		if err := validatePublicationManifest(request.NamespaceManifest); err != nil {
+			return PublicationInputs{}, err
+		}
 	}
 	return input, nil
 }
@@ -361,6 +389,8 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	var pinnedInstallation *ToolInstallation
 	var sourceSelectionTrackID uuid.UUID
 	var sourceSelectionChanged bool
+	first := request.firstAdmission
+	currentAlbum := first != nil && first.automaticAlbumPosition != nil && first.automaticAlbumPosition.CurrentData
 	if request.validatedProviderTags {
 		if request.ExpectedReleaseID == uuid.Nil || request.ExpectedGeneration == nil || input.ProviderTags == nil {
 			return uuid.Nil, fmt.Errorf("admit provider tag publication: missing current identity: %w", ErrPublicationAdmissionConflict)
@@ -415,6 +445,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		return uuid.Nil, fmt.Errorf("admit publication: read output epoch: %w", err)
 	}
 	if epoch != request.ExpectedEpoch {
+		if currentAlbum {
+			return uuid.Nil, ErrAutomaticAlbumPositionSuperseded
+		}
 		return uuid.Nil, fmt.Errorf("admit publication: output epoch changed: %w", ErrPublicationAdmissionConflict)
 	}
 	// Observe the slot before checking CURRENT and any matching bridge.
@@ -425,11 +458,17 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		FROM release_track p LEFT JOIN publication_owner_revision r ON r.position_id=p.id
 		WHERE p.id=?`, request.PositionID).Scan(ctx, &position, &releaseID, &positionTrackID, &ownerRevision); err != nil {
 		if err == sql.ErrNoRows {
+			if currentAlbum {
+				return uuid.Nil, ErrPublicationPositionNotFound
+			}
 			return uuid.Nil, fmt.Errorf("admit publication: position no longer exists: %w", ErrPublicationAdmissionConflict)
 		}
 		return uuid.Nil, fmt.Errorf("admit publication: read position: %w", err)
 	}
 	if request.ExpectedReleaseID != uuid.Nil && releaseID != request.ExpectedReleaseID {
+		if currentAlbum {
+			return uuid.Nil, ErrAutomaticAlbumPositionSuperseded
+		}
 		return uuid.Nil, fmt.Errorf("admit publication: position does not belong to expected release: %w", ErrPublicationAdmissionConflict)
 	}
 	blocked, err := matchingRecheckPublicationUsesPosition(ctx, tx, epoch, position)
@@ -467,6 +506,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 					pipelineParent = operationID
 				}
 				if err := repository.applyFirstPublicationSourceSelection(ctx, tx, request.PositionID, epoch, pipelineParent, *request.Source, *input.Audio, *request.firstAdmission.sourceSelection); err != nil {
+					if currentAlbum && errors.Is(err, errPublicationSourceSelectionChanged) {
+						return uuid.Nil, fmt.Errorf("%w: %w", ErrAutomaticAlbumCurrentInputsChanged, err)
+					}
 					return uuid.Nil, err
 				}
 			}
@@ -481,6 +523,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		return uuid.Nil, fmt.Errorf("admit publication: read current generation: %w", err)
 	}
 	if !sameOptionalUUID(generation, request.ExpectedGeneration) {
+		if currentAlbum {
+			return uuid.Nil, ErrAutomaticAlbumPositionSuperseded
+		}
 		return uuid.Nil, fmt.Errorf("admit publication: current generation changed: %w", ErrPublicationAdmissionConflict)
 	}
 	if request.validatedAudioUpgrade {
@@ -527,6 +572,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	}
 	var active uuid.UUID
 	if err := tx.NewRaw(`SELECT operation_id FROM track_publication_attempt WHERE position_id=?`, request.PositionID).Scan(ctx, &active); err == nil {
+		if currentAlbum {
+			return uuid.Nil, AutomaticAlbumPositionBusy{OwnerOperationID: active}
+		}
 		return uuid.Nil, fmt.Errorf("admit publication: position already has an unfinished attempt: %w", ErrPublicationAdmissionConflict)
 	} else if err != sql.ErrNoRows {
 		return uuid.Nil, fmt.Errorf("admit publication: check active attempt: %w", err)
@@ -560,6 +608,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		return uuid.Nil, err
 	}
 	if err := claimAdmissionSlots(ctx, tx, request, releaseID, positionTrackID, ownerRevision); err != nil {
+		if currentAlbum && errors.Is(err, errPublicationSlotChanged) {
+			return uuid.Nil, fmt.Errorf("%w: %w", ErrAutomaticAlbumCurrentInputsChanged, err)
+		}
 		return uuid.Nil, fmt.Errorf("admit publication: position ownership changed: %w", err)
 	}
 	if err := reservePublicationNamespace(ctx, tx, request); err != nil {
@@ -864,19 +915,22 @@ func reservePublicationNamespaceNode(ctx context.Context, tx bun.Tx, request Pub
 			return false, err
 		}
 		if claim.CanonicalKey != n.CanonicalKey {
-			return false, fmt.Errorf("admit publication: namespace digest collision: %w", ErrPublicationNamespaceChanged)
+			return false, publicationNamespaceConflict{fmt.Errorf("admit publication: namespace digest collision: %w", ErrPublicationNamespaceChanged), "namespace_digest_collision"}
 		}
 		if n.RelativePath != claim.RelativePath || n.NodeKind != claim.NodeKind ||
 			n.NodeKind == "dir" && (claim.DirectoryScopeKey == nil || *claim.DirectoryScopeKey != n.DirectoryScope) {
-			return false, fmt.Errorf("admit publication: namespace claim does not match manifest: %w", ErrPublicationNamespaceChanged)
+			return false, publicationNamespaceConflict{fmt.Errorf("admit publication: namespace claim does not match manifest: %w", ErrPublicationNamespaceChanged), "namespace_claim_manifest_mismatch"}
 		}
 		adopted := false
 		if n.NodeKind == "file" {
 			if claim.OwnerPositionID == nil {
-				return false, fmt.Errorf("admit publication: namespace owner is missing at %q: %w", n.RelativePath, ErrPublicationAdmissionConflict)
+				return false, publicationNamespaceConflict{fmt.Errorf("admit publication: namespace owner is missing at %q: %w", n.RelativePath, ErrPublicationAdmissionConflict), "namespace_claim_owner_missing"}
 			}
 			if *claim.OwnerPositionID != request.PositionID {
 				if err := validatePublicationNamespaceAdoptionTx(ctx, tx, request, claim, n); err != nil {
+					if request.namespaceAdoption == nil {
+						err = publicationNamespaceConflict{err, "namespace_claim_owner_mismatch"}
+					}
 					return false, err
 				}
 				adopted = true
@@ -901,13 +955,13 @@ func reservePublicationNamespaceNode(ctx context.Context, tx bun.Tx, request Pub
 		}
 		if claimRetired {
 			if request.NamespacePlan != nil {
-				break
+				return false, namespaceReservationChanged("namespace_claim_retired")
 			}
 			continue
 		}
 		if rows != 1 {
 			if request.NamespacePlan != nil {
-				break
+				return false, namespaceReservationChanged("namespace_reservation_witness_mismatch")
 			}
 			// Retirement can also commit before the INSERT sees its source.
 			var stillPresent bool
@@ -934,7 +988,11 @@ func reservePublicationNamespaceNode(ctx context.Context, tx bun.Tx, request Pub
 		}
 		return adopted, nil
 	}
-	return false, fmt.Errorf("admit publication: namespace reservation changed: %w", ErrPublicationNamespaceChanged)
+	return false, namespaceReservationChanged("namespace_claim_retired")
+}
+
+func namespaceReservationChanged(reason string) error {
+	return publicationNamespaceConflict{fmt.Errorf("admit publication: namespace reservation changed: %w", ErrPublicationNamespaceChanged), reason}
 }
 
 func validateReservedPublicationFile(ctx context.Context, tx bun.Tx, claim PublicationNamespaceClaim) error {
@@ -942,18 +1000,23 @@ func validateReservedPublicationFile(ctx context.Context, tx bun.Tx, claim Publi
 	// admission or an owner transfer on the file claim. Every new descendant
 	// must reserve this key as a directory; older descendants may remain after
 	// their directory claim was retired.
-	var valid bool
-	if err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM publication_namespace_claim c
-		WHERE c.id=? AND c.epoch=? AND c.owner_position_id=? AND c.relative_path=? AND c.node_kind='file'
-			AND NOT EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=c.id)
-			AND NOT EXISTS (SELECT 1 FROM publication_namespace_claim d
-				WHERE d.epoch=c.epoch AND starts_with(d.canonical_key,?))
-	)`, claim.ID, claim.Epoch, claim.OwnerPositionID, claim.RelativePath, claim.CanonicalKey+"/").Scan(ctx, &valid); err != nil {
+	var conflict string
+	if err := tx.NewRaw(`SELECT COALESCE((
+		SELECT CASE
+			WHEN c.owner_position_id IS DISTINCT FROM ?::uuid THEN 'namespace_claim_owner_mismatch'
+			WHEN c.relative_path IS DISTINCT FROM ?::text OR c.node_kind IS DISTINCT FROM 'file' THEN 'namespace_claim_manifest_mismatch'
+			WHEN EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=c.id)
+				THEN 'namespace_file_cleanup_owns_claim'
+			WHEN EXISTS (SELECT 1 FROM publication_namespace_claim d
+				WHERE d.epoch=c.epoch AND starts_with(d.canonical_key,?)) THEN 'namespace_file_has_descendants'
+			ELSE '' END
+		FROM publication_namespace_claim c WHERE c.id=? AND c.epoch=?
+	), 'namespace_claim_identity_changed')`,
+		claim.OwnerPositionID, claim.RelativePath, claim.CanonicalKey+"/", claim.ID, claim.Epoch).Scan(ctx, &conflict); err != nil {
 		return fmt.Errorf("admit publication: recheck file namespace: %w", err)
 	}
-	if !valid {
-		return fmt.Errorf("admit publication: file namespace changed or occupied at %q: %w", claim.RelativePath, ErrPublicationAdmissionConflict)
+	if conflict != "" {
+		return publicationNamespaceConflict{fmt.Errorf("admit publication: file namespace changed or occupied at %q: %w", claim.RelativePath, ErrPublicationAdmissionConflict), conflict}
 	}
 	return nil
 }
@@ -969,7 +1032,7 @@ func readOrCreatePublicationNamespaceClaim(ctx context.Context, tx bun.Tx, reque
 	if plan := request.NamespacePlan; plan != nil {
 		expected, planned := plan.claims[node]
 		if !planned {
-			return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: missing namespace proof: %w", ErrPublicationNamespaceChanged)
+			return PublicationNamespaceClaim{}, publicationNamespaceConflict{fmt.Errorf("admit publication: missing namespace proof: %w", ErrPublicationNamespaceChanged), "namespace_claim_proof_missing"}
 		}
 		if expected != uuid.Nil {
 			claim, err := read()
@@ -979,7 +1042,7 @@ func readOrCreatePublicationNamespaceClaim(ctx context.Context, tx bun.Tx, reque
 			case err != nil && !errors.Is(err, sql.ErrNoRows):
 				return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: read planned namespace claim: %w", err)
 			default:
-				return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: planned namespace claim changed: %w", ErrPublicationNamespaceChanged)
+				return PublicationNamespaceClaim{}, publicationNamespaceConflict{fmt.Errorf("admit publication: planned namespace claim changed: %w", ErrPublicationNamespaceChanged), "namespace_claim_identity_changed"}
 			}
 		}
 	}
@@ -1031,7 +1094,7 @@ func readOrCreatePublicationNamespaceClaim(ctx context.Context, tx bun.Tx, reque
 			return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: read namespace claim: %w", err)
 		}
 	}
-	return PublicationNamespaceClaim{}, fmt.Errorf("admit publication: conflicting namespace claim: %w", ErrPublicationNamespaceChanged)
+	return PublicationNamespaceClaim{}, publicationNamespaceConflict{fmt.Errorf("admit publication: conflicting namespace claim: %w", ErrPublicationNamespaceChanged), "namespace_claim_create_conflict"}
 }
 
 // execPublicationNamespaceClaimDML lets the reservation FK arbitrate concurrent

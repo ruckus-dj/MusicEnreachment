@@ -74,15 +74,14 @@ func TestApplyFirstPublicationProviderFactsProjectsDatesTypesIdentitiesMediumAnd
 		PositionFields: map[string]librarymetadata.FieldValue{
 			"disc_title": firstPublicationProviderValue("disc_title", "media.title", "Disc One"),
 		},
-		ReleaseID:       &releaseID,
-		ReleaseGroupID:  &groupID,
-		RecordingID:     &recordingID,
-		ReleaseTrackID:  &releaseTrackID,
-		DisplayedNumber: "7",
-		TrackNumber:     firstPublicationIntPointerForTest(7),
-		TrackTotal:      &trackTotal,
-		DiscTotal:       &discTotal,
-		CatalogNumbers:  []string{"CAT-1", "CAT-2"},
+		ReleaseID:      &releaseID,
+		ReleaseGroupID: &groupID,
+		RecordingID:    &recordingID,
+		ReleaseTrackID: &releaseTrackID,
+		TrackNumber:    firstPublicationIntPointerForTest(7),
+		TrackTotal:     &trackTotal,
+		DiscTotal:      &discTotal,
+		CatalogNumbers: []string{"CAT-1", "CAT-2"},
 	}
 	applyFirstPublicationProviderFacts(result)
 	applyFirstPublicationPathTokens(result)
@@ -185,6 +184,67 @@ func TestApplyFirstPublicationProviderFactsPreservesManualValuesAndExplicitClear
 	}
 	if len(result.Tags.Release.CatalogNumbers) != 0 {
 		t.Fatalf("provider catalog list overrode a manual value: %#v", result.Tags.Release.CatalogNumbers)
+	}
+
+	template, err := publication.ParseTemplate(`{TRACK_NUMBER:02 | "unknown"}.{EXT}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		override librarymetadata.FieldValue
+		position *int
+		want     string
+		tag      []string
+	}{
+		{name: "pregap", position: firstPublicationIntPointer(0), want: "0", tag: []string{"0"}},
+		{name: "manual value", override: librarymetadata.FieldValue{State: librarymetadata.StateValue, Value: 12}, position: firstPublicationIntPointer(0), want: "12", tag: []string{"12"}},
+		{name: "manual clear", override: librarymetadata.FieldValue{State: librarymetadata.StateExplicitEmpty}, position: firstPublicationIntPointer(3), tag: []string{}},
+		{name: "absent override", override: librarymetadata.FieldValue{State: librarymetadata.StateAbsent}, position: firstPublicationIntPointer(3), want: "3", tag: []string{"3"}},
+		{name: "unknown position"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := map[string]librarymetadata.FieldValue{}
+			if tc.override.State != "" {
+				tc.override.Authority = librarymetadata.AuthorityManual
+				tc.override.Provenance.Kind = librarymetadata.ProvenanceManual
+				desired["track_number"] = tc.override
+			}
+			result := firstPublicationProviderTestContext(nil, desired)
+			result.providerFacts = &firstPublicationProviderFacts{TrackNumber: tc.position}
+			applyFirstPublicationProviderFacts(result)
+			applyFirstPublicationPathTokens(result)
+			if got, present := result.TemplateTokens["TRACK_NUMBER"]; got != tc.want || present != (tc.want != "") {
+				t.Fatalf("TRACK_NUMBER = %q, present = %t", got, present)
+			}
+			components, err := template.Render(func(key string) publication.TokenValue {
+				if key == "EXT" {
+					return publication.TokenValue{Value: "flac", Present: true}
+				}
+				value, present := result.TemplateTokens[key]
+				return publication.TokenValue{Value: value, Present: present}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPath := tc.want
+			switch len(wantPath) {
+			case 0:
+				wantPath = "unknown"
+			case 1:
+				wantPath = "0" + wantPath
+			}
+			if want := []string{wantPath + ".flac"}; !reflect.DeepEqual(components, want) {
+				t.Fatalf("rendered path = %v, want %v", components, want)
+			}
+			projection, err := publication.ProjectTags(result.Tags)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := projection.Tags["TRACKNUMBER"]; !reflect.DeepEqual(got, tc.tag) {
+				t.Fatalf("TRACKNUMBER = %#v, want %#v", got, tc.tag)
+			}
+		})
 	}
 }
 

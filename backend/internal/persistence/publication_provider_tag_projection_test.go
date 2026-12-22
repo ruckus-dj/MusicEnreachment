@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -831,7 +832,7 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsExactMediaTotalsAndNat
 	secondTrackID := musicbrainz.ReleaseTrackID(releaseKey, secondTrackMBID)
 	context := publicationTagProjectionFixture()
 	context.Release.ProviderKey = releaseKey
-	context.Release.Fields = json.RawMessage(`{"media":[{"format":"CD","title":"Disc One","tracks":[{"id":"` + trackMBID + `","recording":{"id":"` + recordingKey + `"}}]},{"format":"DVD","title":"Disc Two","tracks":[{"id":"` + secondTrackMBID + `","recording":{"id":"` + secondRecordingKey + `"}}]}],"normalized_tracks":[{"id":"` + trackID.String() + `","medium":0,"position":0,"recording_provider_key":"` + recordingKey + `"},{"id":"` + secondTrackID.String() + `","medium":1,"position":0,"recording_provider_key":"` + secondRecordingKey + `"}]}`)
+	context.Release.Fields = json.RawMessage(`{"media":[{"format":"CD","title":"Disc One","tracks":[{"id":"` + trackMBID + `","position":1,"recording":{"id":"` + recordingKey + `"}}]},{"format":"DVD","title":"Disc Two","tracks":[{"id":"` + secondTrackMBID + `","recording":{"id":"` + secondRecordingKey + `"}}]}],"normalized_tracks":[{"id":"` + trackID.String() + `","medium":0,"position":0,"musicbrainz_position":1,"recording_provider_key":"` + recordingKey + `"},{"id":"` + secondTrackID.String() + `","medium":1,"position":0,"musicbrainz_position":1,"recording_provider_key":"` + secondRecordingKey + `"}]}`)
 	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"media": {}, "normalized_tracks": {}, "__tracks": {}}
 	context.Position = MatchingReleaseTrack{ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "2", RecordingProviderKey: recordingKey}
 	context.Release.Tracks = []MatchingReleaseTrack{
@@ -850,22 +851,62 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsExactMediaTotalsAndNat
 		"DISCSUBTITLE":               {"Disc One"},
 		"DISCNUMBER":                 {"1"},
 		"DISCTOTAL":                  {"2"},
-		"TRACKNUMBER":                {"2"},
+		"TRACKNUMBER":                {"1"},
 		"TRACKTOTAL":                 {"1"},
 	}
 	if !reflect.DeepEqual(patch, want) {
 		t.Fatalf("patch = %#v, want %#v", patch, want)
 	}
 
-	// A raw nonnumeric provider label stays in the catalog/path. No numeric tag
-	// is guessed from its position.
+	// A nonnumeric provider label does not affect the tag or the path.
 	context.Position.DisplayedNumber = "A1"
-	patch, err = BuildPublicationProviderCanonicalTagPatch(context)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := patch["TRACKNUMBER"]; exists {
-		t.Fatalf("nonnumeric provider label produced a guessed numeric tag: %#v", patch["TRACKNUMBER"])
+	for _, tc := range []struct {
+		name     string
+		position int
+		musicPos string
+		want     string
+		stale    bool
+	}{
+		{name: "normalized first after pregap", position: 1, musicPos: `,"musicbrainz_position":1`, want: "1"},
+		{name: "normalized pregap", musicPos: `,"musicbrainz_position":0`, want: "0"},
+		{name: "normalized explicit numeric position", position: 4, musicPos: `,"musicbrainz_position":7`, want: "7"},
+		{name: "unknown despite catalog ordinal", position: 4},
+		{name: "invalid position", musicPos: `,"musicbrainz_position":-1`},
+		{name: "stale evidence", musicPos: `,"musicbrainz_position":1`, stale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			context := context
+			context.Release.Fields = json.RawMessage(fmt.Sprintf(`{"normalized_tracks":[{"id":%q,"medium":0,"position":%d,"recording_provider_key":%q%s}]}`, trackID.String(), tc.position, recordingKey, tc.musicPos))
+			context.Position.Position = tc.position
+			if tc.stale {
+				context.Position.FetchOrder++
+			}
+			context.Release.Tracks = []MatchingReleaseTrack{context.Position}
+			patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compared, err := libraryTagComparisonMusicBrainzTags(context.Release, context.Position, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			if tc.want != "" {
+				want = []string{tc.want}
+			}
+			if !reflect.DeepEqual(patch["TRACKNUMBER"], want) || !reflect.DeepEqual(compared["TRACKNUMBER"], want) {
+				t.Fatalf("publication = %v, comparison = %v, want %v", patch["TRACKNUMBER"], compared["TRACKNUMBER"], want)
+			}
+			base := map[string]string{"TRACK_NUMBER": "12"}
+			tokens := BuildMusicBrainzPublicationPathTokens(&context, base, nil)
+			if got, present := tokens["TRACK_NUMBER"]; got != tc.want || present != (tc.want != "") {
+				t.Fatalf("TRACK_NUMBER = %q, present = %t", got, present)
+			}
+			protected := BuildMusicBrainzPublicationPathTokens(&context, base, []string{"TRACKNUMBER"})
+			if got := protected["TRACK_NUMBER"]; got != "12" {
+				t.Fatalf("protected TRACK_NUMBER = %q", got)
+			}
+		})
 	}
 }
 

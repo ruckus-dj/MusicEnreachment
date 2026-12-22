@@ -182,6 +182,73 @@ func TestPlanFirstPublicationNamespaceMapsRenderedParentToPinnedScopePath(t *tes
 }
 
 func TestPlanFirstPublicationNamespaceProbesOnlyScopedParents(t *testing.T) {
+	t.Run("scratch reuse follows pinned parent", func(t *testing.T) {
+		ctx := t.Context()
+		root := prepareFirstPublicationRoot(t)
+		pin := func(relative string) *countingNamespaceProbeParent {
+			dir, err := sourcefs.NewOutputOpener().OpenRoot(ctx, filepath.Join(root, relative))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = dir.Close() })
+			return &countingNamespaceProbeParent{
+				OutputDirectory:          dir,
+				OutputDirectoryTraversal: dir.(sourcefs.OutputDirectoryTraversal),
+				OutputCleanup:            dir.(sourcefs.OutputCleanup),
+			}
+		}
+		ancestor := pin("")
+		var child *countingNamespaceProbeParent
+		openParent := func(relative string) (sourcefs.OutputDirectory, error) {
+			if relative == "" {
+				return ancestor, nil
+			}
+			if relative == "child" && child != nil {
+				return child, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		compare := newPublicationNamespaceComparator(openParent)
+		ancestor.nextErr = errors.New("scratch unavailable")
+		if _, err := compare(ctx, "child", "One", "Two"); !errors.Is(err, ancestor.nextErr) {
+			t.Fatalf("scratch error = %v", err)
+		}
+		ancestor.nextErr = nil
+		check := func(ctx context.Context, parent, a, b string, want bool) {
+			t.Helper()
+			if got, err := compare(ctx, parent, a, b); err != nil || got != want {
+				t.Fatalf("compare(%q, %q, %q) = %t, %v; want %t", parent, a, b, got, err, want)
+			}
+		}
+		check(ctx, "child", "One", "Two", false)
+		check(ctx, "child", "One", "Two", false)
+		check(ctx, "child", "Two", "One", false)
+		check(ctx, "child", "Same", "Same", true)
+		check(ctx, "child", "Same", "Same", true)
+		if ancestor.probes != 4 {
+			t.Fatalf("ancestor scratch attempts = %d, want 4", ancestor.probes)
+		}
+		if err := os.Mkdir(filepath.Join(root, "child"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		child = pin("child")
+		check(ctx, "child", "One", "Two", false)
+		check(ctx, "child", "One", "Two", false)
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := compare(cancelled, "child", "One", "Two"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cached comparison on cancelled context = %v", err)
+		}
+		if child.probes != 1 {
+			t.Fatalf("newly pinned child scratch attempts = %d, want 1", child.probes)
+		}
+		compare = newPublicationNamespaceComparator(openParent)
+		check(ctx, "child", "One", "Two", false)
+		if child.probes != 2 {
+			t.Fatalf("new plan scratch attempts = %d, want 2", child.probes)
+		}
+	})
+
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -246,6 +313,22 @@ func TestPlanFirstPublicationNamespaceProbesOnlyScopedParents(t *testing.T) {
 			t.Fatalf("unrelated path %q changed: data=%q, err=%v", name, data, err)
 		}
 	}
+}
+
+type countingNamespaceProbeParent struct {
+	sourcefs.OutputDirectory
+	sourcefs.OutputDirectoryTraversal
+	sourcefs.OutputCleanup
+	probes  int
+	nextErr error
+}
+
+func (p *countingNamespaceProbeParent) CreateDirExclusive(ctx context.Context, name string) (sourcefs.OutputDirectory, error) {
+	p.probes++
+	if p.nextErr != nil {
+		return nil, p.nextErr
+	}
+	return p.OutputDirectory.CreateDirExclusive(ctx, name)
 }
 
 func TestPlanCurrentComparisonNamespaceExemptsOnlyExactDiskSpelling(t *testing.T) {

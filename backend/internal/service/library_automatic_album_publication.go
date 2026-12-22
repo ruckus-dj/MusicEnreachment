@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 
 	"github.com/google/uuid"
@@ -15,6 +16,16 @@ type preparedAutomaticAlbum struct {
 	cover    persistence.EffectiveReleaseCoverSummary
 	position *persistence.AutomaticAlbumPositionAdmission
 }
+
+// automaticAlbumInputChange carries a fixed log code alongside the existing
+// error. It is not part of the persisted delivery diagnostic or retry policy.
+type automaticAlbumInputChange struct {
+	cause  error
+	reason string
+}
+
+func (err automaticAlbumInputChange) Error() string { return err.cause.Error() }
+func (err automaticAlbumInputChange) Unwrap() error { return err.cause }
 
 // ErrAutomaticAlbumPrerequisitesPending means exact child deliveries own the grant.
 var ErrAutomaticAlbumPrerequisitesPending = errors.New("automatic album position prerequisites scheduled")
@@ -220,9 +231,11 @@ func (service *LibraryPublications) AdmitAutomaticAlbumPosition(ctx context.Cont
 		position: &persistence.AutomaticAlbumPositionAdmission{Execution: execution, CurrentData: true},
 	}
 	_, err = service.admitFirstWithReceipt(ctx, request.ReleaseID, args.PositionID, "", request.OutputEpoch, nil, nil, &prepared)
+	logAutomaticAlbumPositionAdmissionConflict(ctx, args, execution, err)
 	// Only the dispatcher can settle a manual outcome, after re-proving the
 	// exact position and reason under the admission locks.
 	if errors.Is(err, errAutomaticAlbumCurrentPrerequisites) || errors.Is(err, persistence.ErrAutomaticAlbumCurrentCoverNotReady) ||
+		errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) ||
 		automaticAlbumManualReason(err) != "" {
 		current, ok := service.repository.(automaticAlbumCurrentRepository)
 		if !ok {
@@ -236,4 +249,27 @@ func (service *LibraryPublications) AdmitAutomaticAlbumPosition(ctx context.Cont
 		return ErrAutomaticAlbumCurrentInputsChanged
 	}
 	return err
+}
+
+func logAutomaticAlbumPositionAdmissionConflict(ctx context.Context, args persistence.AutomaticAlbumPositionArgs, execution persistence.AutomaticAlbumJobExecution, err error) {
+	var reason string
+	var changed automaticAlbumInputChange
+	if errors.As(err, &changed) {
+		reason = changed.reason
+	} else {
+		reason = persistence.PublicationAdmissionConflictReason(err)
+	}
+	if reason == "" {
+		return
+	}
+	attrs := []slog.Attr{
+		slog.String("job_kind", args.Kind()),
+		slog.Int64("river_job_id", execution.ID),
+		slog.Int("river_attempt", execution.Attempt),
+		slog.String("reason", reason),
+	}
+	if execution.AttemptedAt != nil {
+		attrs = append(attrs, slog.Time("attempted_at", *execution.AttemptedAt))
+	}
+	slog.LogAttrs(ctx, slog.LevelInfo, "automatic album position admission conflict", attrs...)
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptrace"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,6 +88,9 @@ type httpExchange struct {
 	wireReturnErr  error
 	responseUnseen bool
 	status         int
+	basicAttached  bool
+	basicChallenge bool
+	responseProto  int
 	trace          exchangePhases
 	bodyStart      time.Time
 	bodyEnd        time.Time
@@ -122,6 +126,7 @@ func (t exchangeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	deadline, _ := e.wireCtx.Deadline()
 	trace := &exchangeTrace{deadline: deadline}
 	req = req.WithContext(httptrace.WithClientTrace(e.wireCtx, trace.hooks()))
+	e.basicAttached = strings.HasPrefix(req.Header.Get("Authorization"), "Basic ")
 	e.wireStart = time.Now()
 	resp, err := t.base.RoundTrip(req)
 	returnedAt := time.Now()
@@ -133,6 +138,13 @@ func (t exchangeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	if resp != nil && e.wireReturnErr == nil {
 		e.status = resp.StatusCode
+		if resp.StatusCode == http.StatusUnauthorized {
+			e.responseProto = resp.ProtoMajor
+			for _, challenge := range resp.Header.Values("WWW-Authenticate") {
+				scheme, _, _ := strings.Cut(strings.TrimSpace(challenge), " ")
+				e.basicChallenge = e.basicChallenge || strings.EqualFold(scheme, "Basic")
+			}
+		}
 	}
 	e.responseUnseen = resp != nil && (e.wireReturnErr != nil || err != nil)
 	e.trace = trace.freeze()
@@ -225,6 +237,14 @@ func (e *httpExchange) log(ctx context.Context, err error) {
 		attrs = append(attrs, "wire_duration_us", duration.Microseconds())
 		attrs = e.trace.appendAttrs(attrs, e.wireStart)
 	}
+	if e.status == http.StatusUnauthorized {
+		// Header hooks observe encoding, not receipt by a proxy or origin.
+		// Never log the header, challenge realm, URL or response body.
+		attrs = append(attrs, "basic_attached", e.basicAttached, "basic_challenge", e.basicChallenge,
+			"auth_header_events", e.trace.authHeader.count, "http_major", e.responseProto)
+		slog.WarnContext(ctx, "musicbrainz HTTP exchange completed", attrs...)
+		return
+	}
 	slog.DebugContext(ctx, "musicbrainz HTTP exchange completed", attrs...)
 }
 
@@ -245,6 +265,7 @@ func (e *traceEvent) record(now time.Time) {
 type exchangePhases struct {
 	dnsStart, dnsDone, connectStart, connectDone, tlsStart, tlsDone traceEvent
 	gotConn, wroteRequest, firstHeaderByte                          traceEvent
+	authHeader                                                      traceEvent
 	reused, writeOK                                                 bool
 }
 
@@ -278,6 +299,11 @@ func (t *exchangeTrace) freeze() exchangePhases {
 func (t *exchangeTrace) hooks() *httptrace.ClientTrace {
 	p := &t.phases
 	return &httptrace.ClientTrace{
+		WroteHeaderField: func(key string, _ []string) {
+			if strings.EqualFold(key, "Authorization") {
+				t.record(&p.authHeader, nil, false)
+			}
+		},
 		DNSStart:             func(httptrace.DNSStartInfo) { t.record(&p.dnsStart, nil, false) },
 		DNSDone:              func(httptrace.DNSDoneInfo) { t.record(&p.dnsDone, nil, false) },
 		ConnectStart:         func(_, _ string) { t.record(&p.connectStart, nil, false) },

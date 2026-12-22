@@ -8,6 +8,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/coordination"
 )
 
 type providerRetrySQLState string
@@ -17,6 +20,49 @@ func (s providerRetrySQLState) SQLState() string { return string(s) }
 
 func TestRetryProviderProjection(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		provider := uuid.New()
+		order := coordination.NewCoordinator()
+		known := map[graphIdentity]uuid.UUID{
+			{kind: "artist", key: "shared"}: uuid.New(),
+			{kind: "recording", key: "one"}: uuid.New(),
+		}
+		plan := func(recording string) []coordination.ResourceLock {
+			return providerProjectionResources(provider, ProviderGraph{
+				Artists:    []ProviderArtist{{ProviderKey: "shared"}},
+				Releases:   []ProviderRelease{{ProviderKey: uuid.NewString()}},
+				Recordings: []ProviderRecording{{ProviderKey: recording}},
+				Tracks:     []ProviderReleaseTrack{{RecordingProviderKey: recording}},
+			}, known)
+		}
+		finish, err := order.Acquire(t.Context(), plan("one"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := make(chan error, 1)
+		go func() {
+			release, err := order.Acquire(t.Context(), plan("one"))
+			if err == nil {
+				release()
+			}
+			next <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-next:
+			t.Fatalf("second release ran before the shared recording layout committed: %v", err)
+		default:
+		}
+		independent, err := order.Acquire(t.Context(), plan("two"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		independent()
+		finish()
+		if err := <-next; err != nil {
+			t.Fatal(err)
+		}
+	})
 	synctest.Test(t, func(t *testing.T) {
 		fence := ProviderDeliveryFence{Attempt: 1, RiverJobID: 2, ExecutionEpoch: 3}
 		response := ProviderSuccessfulResponse{

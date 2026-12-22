@@ -191,8 +191,9 @@ func TestFirstAutomaticAlbumAdmissionConsumesExactReadyPositionPostgreSQL(t *tes
 		{"grant delivery", otherDelivery, execution},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := consume(tt.args, tt.job); !errors.Is(err, ErrPublicationAdmissionConflict) {
-				t.Fatalf("stale authorization consumed the ready position: %v", err)
+			if err := consume(tt.args, tt.job); !errors.Is(err, ErrPublicationAdmissionConflict) ||
+				!errors.Is(err, ErrPublicationAlbumDeliveryStale) {
+				t.Fatalf("expected a stale delivery, not an ordinary admission conflict: %v", err)
 			}
 		})
 	}

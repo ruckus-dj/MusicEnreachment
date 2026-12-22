@@ -92,7 +92,8 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-done; !errors.Is(err, ErrPublicationNamespaceChanged) {
+		if err := <-done; !errors.Is(err, ErrPublicationNamespaceChanged) ||
+			PublicationAdmissionConflictReason(err) != "namespace_sibling_revision_cas" {
 			t.Fatalf("reserve with a stale revision after waiting: %v", err)
 		}
 		third := plan(request(positions[0], "cas/three.flac"))
@@ -102,7 +103,8 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 		}
 		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		if err := reserve(waitCtx, second); !errors.Is(err, ErrPublicationNamespaceChanged) {
+		if err := reserve(waitCtx, second); !errors.Is(err, ErrPublicationNamespaceChanged) ||
+			PublicationAdmissionConflictReason(err) != "namespace_sibling_set_changed" {
 			t.Fatalf("already stale sibling set should not wait for a parent writer: %v", err)
 		}
 		if err := blocker.Commit(); err != nil {
@@ -123,11 +125,16 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := reserve(ctx, stale); !errors.Is(err, ErrPublicationNamespaceChanged) {
+		if err := reserve(ctx, stale); !errors.Is(err, ErrPublicationNamespaceChanged) ||
+			PublicationAdmissionConflictReason(err) != "namespace_claim_identity_changed" {
 			t.Fatalf("stale plan after retirement: %v", err)
 		}
 		if err := reserve(ctx, plan(request(positions[0], "planned-retirement.flac"))); err != nil {
 			t.Fatalf("fresh plan after retirement: %v", err)
+		}
+		if err := reserve(ctx, plan(request(positions[1], "planned-retirement.flac"))); !errors.Is(err, ErrPublicationAdmissionConflict) ||
+			errors.Is(err, ErrPublicationNamespaceChanged) || PublicationAdmissionConflictReason(err) != "namespace_claim_owner_mismatch" {
+			t.Fatalf("reserve established claim with another owner: %v", err)
 		}
 		if err := reserve(ctx, stale); !errors.Is(err, ErrPublicationNamespaceChanged) {
 			t.Fatalf("stale plan after replacement: %v", err)
@@ -205,7 +212,8 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
+		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) ||
+			PublicationAdmissionConflictReason(err) != "namespace_claim_owner_mismatch" {
 			t.Fatalf("old owner reserved re-bound claim: %v", err)
 		}
 	})
@@ -241,7 +249,8 @@ func TestPublicationNamespaceReservationsConcurrentPostgreSQL(t *testing.T) {
 		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
+		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) ||
+			PublicationAdmissionConflictReason(err) != "namespace_file_cleanup_owns_claim" {
 			t.Fatalf("reserved a file after cleanup took ownership: %v", err)
 		}
 		var retained int

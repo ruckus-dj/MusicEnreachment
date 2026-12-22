@@ -168,7 +168,10 @@ func (repository *ProviderCacheRepository) ReplayAutomaticFallbackSearchReceipt(
 }
 
 // captureAutomaticFallbackSearchReceipt is called inside the provider
-// acceptance transaction, before the worker can settle its dependency.
+// acceptance transaction, after the child delivery has been fenced and before
+// it can settle. The request registration, admission intent and binding used
+// here don't change when the parent advances. The receipt's foreign keys
+// protect the run and dependency from deletion, not from progress updates.
 func (repository *ProviderCacheRepository) captureAutomaticFallbackSearchReceipt(
 	ctx context.Context,
 	tx bun.Tx,
@@ -183,54 +186,44 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackSearchReceipt
 	var configurationIdentity, cacheKey string
 	var inputBytes []byte
 	var operationKind string
-	var stageIndex int
-	var registered bool
+	var stage sql.NullInt64
 	err := tx.NewRaw(`SELECT run.id,acquisition.intent,run.provider_source_id,run.provider_configuration_identity,
-		dependency.cache_key,operation.input_snapshot,operation.kind,
-		COALESCE((SELECT registration.stage_index FROM matching_fallback_request_registration registration WHERE registration.run_id=run.id AND registration.role='search' AND registration.request_id=operation.id),-1),
-		EXISTS(SELECT 1 FROM matching_fallback_request_registration registration WHERE registration.run_id=run.id AND registration.role='search' AND registration.request_id=operation.id)
-		FROM matching_run run
+		dependency.cache_key,operation.input_snapshot,operation.kind,registration.stage_index
+		FROM operation
+		JOIN matching_provider_dependency dependency ON dependency.request_id=operation.id
+		JOIN matching_run run ON run.id=dependency.parent_run_id
 		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND acquisition.intent_version=3
-		JOIN matching_provider_dependency dependency ON dependency.parent_run_id=run.id AND dependency.request_id=?
-		JOIN operation ON operation.id=dependency.request_id
-		WHERE run.id=dependency.parent_run_id AND operation.id=?
-		FOR SHARE OF run,acquisition,dependency`, fence.OperationID, fence.OperationID).
-		Scan(ctx, &runID, &intentBytes, &sourceID, &configurationIdentity, &cacheKey, &inputBytes, &operationKind, &stageIndex, &registered)
+		LEFT JOIN matching_fallback_request_registration registration
+			ON registration.request_id=operation.id AND registration.run_id=run.id AND registration.role='search'
+		WHERE operation.id=? AND (operation.kind IN ('provider_release_search','provider_recording_search')
+			OR registration.request_id IS NOT NULL)`, fence.OperationID).
+		Scan(ctx, &runID, &intentBytes, &sourceID, &configurationIdentity, &cacheKey, &inputBytes, &operationKind, &stage)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil // This operation is not the registered initial automatic fallback dependency.
+		return nil // Not a fallback retrieval stage (e.g. a hydration lookup).
 	}
 	if err != nil {
 		return err
 	}
-	if !registered && operationKind != "provider_release_search" && operationKind != "provider_recording_search" {
-		return nil // Lookup receipts are captured by the independent lookup manifest.
-	}
-	if !registered || operationKind != "provider_release_search" && operationKind != "provider_recording_search" {
+	if !stage.Valid || operationKind != "provider_release_search" && operationKind != "provider_recording_search" &&
+		operationKind != "provider_release_lookup" {
 		return errors.New("accepted fallback response has no immutable request registration")
 	}
+	stageIndex := int(stage.Int64)
 	var intent MatchingAcquisitionIntent
 	if json.Unmarshal(intentBytes, &intent) != nil || intent.SchemaVersion != matchingAutomaticFallbackAcquisitionIntentVersion ||
-		sourceID != ticket.ProviderSourceID || configurationIdentity != ticket.ConfigurationIdentity {
+		sourceID != ticket.ProviderSourceID || configurationIdentity != ticket.ConfigurationIdentity || cacheKey != ticket.CacheKey {
 		return errors.New("accepted fallback response differs from its registered request")
 	}
 	var plan policy.TypedFallbackQueryPlan
 	if json.Unmarshal(intent.FallbackQueryPlan, &plan) != nil || stageIndex < 0 || stageIndex >= len(plan.Stages) {
 		return errors.New("accepted fallback response has no registered plan stage")
 	}
-	if err := validateFallbackProviderInput(plan.Stages[stageIndex], &Operation{
-		Kind: operationKind, InputSnapshot: inputBytes,
-		ProviderCacheKey: fallbackStringPointer(cacheKey),
-	}); err != nil {
-		return fmt.Errorf("accepted fallback response request scope is invalid: %w", err)
-	}
 	registration, err := loadFallbackRequestRegistration(ctx, tx, runID, stageIndex, "search", fence.OperationID)
-	if err != nil || registration.ProviderSourceID != sourceID || registration.ConfigurationIdentity != configurationIdentity ||
-		validateFallbackRequestRegistration(registration, "search", intent, runID, fence.OperationID, sourceID, configurationIdentity, operationKind, cacheKey, inputBytes) != nil {
-		return errors.New("accepted fallback response immutable request registration is invalid")
-	}
-	canonicalInput, err := canonicalMatchingJSON(inputBytes)
 	if err != nil {
-		return errors.New("accepted fallback response input is invalid")
+		return fmt.Errorf("read immutable fallback response registration: %w", err)
+	}
+	if err := validateFallbackRequestRegistration(registration, "search", intent, runID, fence.OperationID, sourceID, configurationIdentity, operationKind, cacheKey, inputBytes); err != nil {
+		return fmt.Errorf("accepted fallback response immutable request registration is invalid: %w", err)
 	}
 	var canonicalPayload string
 	if err := tx.NewRaw(`SELECT ?::jsonb::text`, string(payload)).Scan(ctx, &canonicalPayload); err != nil {
@@ -254,7 +247,7 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackSearchReceipt
 	digest := sha256.Sum256(canonicalReceiptPayload)
 	receipt := MatchingFallbackSearchReceipt{
 		RunID: runID, RequestID: fence.OperationID, StageIndex: stageIndex, ProviderSourceID: ticket.ProviderSourceID,
-		ConfigurationIdentity: ticket.ConfigurationIdentity, CacheKey: cacheKey, RequestInput: canonicalInput,
+		ConfigurationIdentity: ticket.ConfigurationIdentity, CacheKey: cacheKey, RequestInput: registration.CanonicalInput,
 		Payload: canonicalReceiptPayload, PayloadSHA256: hex.EncodeToString(digest[:]), PayloadDigestVersion: 2, CacheRevision: nullablePointer(revision),
 		CacheGeneration: ticket.Generation, FetchOrder: ticket.FetchOrder, ExecutionEpoch: fence.ExecutionEpoch,
 		ProviderAttempt: fence.Attempt, RiverJobID: fence.RiverJobID,
@@ -263,13 +256,15 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackSearchReceipt
 }
 
 func insertOrVerifyFallbackReceipt(ctx context.Context, tx bun.Tx, receipt MatchingFallbackSearchReceipt, digest []byte) error {
+	// The fenced child result write serializes capture for this request.
+	// A receipt is insert-only, so comparing a replay needs no row lock.
 	var prior MatchingFallbackSearchReceipt
 	var priorDigest []byte
 	var priorPayloadText string
 	var priorDigestVersion int
 	err := tx.NewRaw(`SELECT run_id,request_id,stage_index,provider_source_id,configuration_identity,cache_key,
 		request_input,payload::text,payload_sha256,payload_digest_version,cache_revision,cache_generation,fetch_order,execution_epoch,
-		provider_attempt,river_job_id FROM matching_fallback_search_receipt WHERE request_id=? FOR UPDATE`, receipt.RequestID).
+		provider_attempt,river_job_id FROM matching_fallback_search_receipt WHERE request_id=?`, receipt.RequestID).
 		Scan(ctx, &prior.RunID, &prior.RequestID, &prior.StageIndex, &prior.ProviderSourceID,
 			&prior.ConfigurationIdentity, &prior.CacheKey, &prior.RequestInput, &priorPayloadText, &priorDigest, &priorDigestVersion,
 			&prior.CacheRevision, &prior.CacheGeneration, &prior.FetchOrder, &prior.ExecutionEpoch,

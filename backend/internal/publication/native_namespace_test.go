@@ -68,17 +68,24 @@ func TestPlanNativeNamespacePropagatesComparisonErrors(t *testing.T) {
 
 func TestPlanNativeNamespaceRequiresAndUsesExplicitScopedParents(t *testing.T) {
 	owner := uuid.New()
-	candidates := []NamespaceCandidate{{RelativePath: "Folder/Track.ogg", NodeKind: "file", PositionID: owner}, {RelativePath: "Folder", NodeKind: "directory", DirectoryScope: "approved", PositionID: owner}}
+	candidates := []NamespaceCandidate{
+		{RelativePath: "Музыка/Album/Track.ogg", NodeKind: "file", PositionID: owner},
+		{RelativePath: "Музыка/Album/Other.ogg", NodeKind: "file", PositionID: owner},
+		{RelativePath: "Музыка/Album", NodeKind: "directory", DirectoryScope: "album", PositionID: owner},
+		{RelativePath: "Музыка", NodeKind: "directory", DirectoryScope: "approved", PositionID: owner},
+	}
 	got, err := PlanNativeNamespace(context.Background(), candidates, nil, nativeComparator)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].RelativePath != "Folder/Track.ogg" || got[1].DirectoryScope != "approved" {
+	if len(got) != 4 || got[0].RelativePath != candidates[0].RelativePath ||
+		got[1].RelativePath != candidates[1].RelativePath ||
+		got[2].DirectoryScope != "album" || got[3].DirectoryScope != "approved" {
 		t.Fatalf("planned = %#v", got)
 	}
-	_, err = PlanNativeNamespace(context.Background(), candidates[:1], nil, nativeComparator)
-	if err == nil {
-		t.Fatal("expected missing parent scope to fail")
+	_, err = PlanNativeNamespace(context.Background(), candidates[:3], nil, nativeComparator)
+	if err == nil || !strings.Contains(err.Error(), `candidate directory chain is incomplete at "Музыка"`) {
+		t.Fatalf("missing ancestor error = %v", err)
 	}
 }
 

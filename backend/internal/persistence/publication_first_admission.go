@@ -209,6 +209,8 @@ func (repository *SetupManagerRepository) applyFirstPublicationSourceSelection(c
 	return recordScanPipelinePublicationEvents(ctx, tx, pipelineParent, epoch, requested)
 }
 
+var errPublicationSourceSelectionChanged = fmt.Errorf("source association witness changed: %w", ErrPublicationAdmissionConflict)
+
 // applyTrackSourceSelection validates a complete association witness and changes
 // only selection state. Callers own reconciliation fanout and its ordering.
 func applyTrackSourceSelection(ctx context.Context, tx bun.Tx, position uuid.UUID, source PublicationSourceSelection, frozen PublicationAudioInput, selection FirstPublicationSourceSelection, errorContext string) (uuid.UUID, bool, error) {
@@ -220,14 +222,17 @@ func applyTrackSourceSelection(ctx context.Context, tx bun.Tx, position uuid.UUI
 	if err := tx.NewSelect().Model(&current).Where("track_id=?", trackID).Order("id ASC").Scan(ctx); err != nil && err != sql.ErrNoRows {
 		return uuid.Nil, false, fmt.Errorf("%s: read source associations: %w", errorContext, err)
 	}
-	if len(current) != len(selection.Associations) || selection.AssociationID == uuid.Nil {
-		return uuid.Nil, false, fmt.Errorf("%s: source association witness changed: %w", errorContext, ErrPublicationAdmissionConflict)
+	if selection.AssociationID == uuid.Nil {
+		return uuid.Nil, false, fmt.Errorf("%s: source association witness has no selection: %w", errorContext, ErrPublicationAdmissionConflict)
+	}
+	if len(current) != len(selection.Associations) {
+		return uuid.Nil, false, fmt.Errorf("%s: %w", errorContext, errPublicationSourceSelectionChanged)
 	}
 	selectedFound := false
 	for i, actual := range current {
 		witness := selection.Associations[i]
 		if actual.ID != witness.ID || actual.TrackID != witness.TrackID || actual.MediaVariantID != witness.MediaVariantID || !sameOptionalUUID(actual.SourceMetadataResultID, witness.SourceMetadataResultID) || actual.Selected != witness.Selected || actual.Compatible != witness.Compatible || actual.DecisionMethod != witness.DecisionMethod || !sameOptionalString(actual.PolicyVersion, witness.PolicyVersion) || !bytes.Equal(actual.Metadata, witness.Metadata) || !actual.UpdatedAt.Equal(witness.UpdatedAt) {
-			return uuid.Nil, false, fmt.Errorf("%s: source association witness changed: %w", errorContext, ErrPublicationAdmissionConflict)
+			return uuid.Nil, false, fmt.Errorf("%s: %w", errorContext, errPublicationSourceSelectionChanged)
 		}
 		if actual.ID == selection.AssociationID {
 			if actual.TrackID != trackID || actual.MediaVariantID != frozen.MediaVariantID || !actual.Compatible {
@@ -301,12 +306,14 @@ func applyTrackSourceSelection(ctx context.Context, tx bun.Tx, position uuid.UUI
 			if err != nil {
 				var pg *pgconn.PgError
 				if errors.As(err, &pg) && pg.ConstraintName == "track_source_one_selected_idx" {
-					return uuid.Nil, false, errors.Join(err, ErrPublicationAdmissionConflict)
+					return uuid.Nil, false, errors.Join(err, errPublicationSourceSelectionChanged)
 				}
 				return uuid.Nil, false, fmt.Errorf("%s: change selected source: %w", errorContext, err)
 			}
-			if n, err := result.RowsAffected(); err != nil || n != 1 {
-				return uuid.Nil, false, errors.Join(err, ErrPublicationAdmissionConflict)
+			if n, err := result.RowsAffected(); err != nil {
+				return uuid.Nil, false, fmt.Errorf("%s: count changed source associations: %w", errorContext, err)
+			} else if n != 1 {
+				return uuid.Nil, false, fmt.Errorf("%s: %w", errorContext, errPublicationSourceSelectionChanged)
 			}
 		}
 	}
@@ -338,7 +345,7 @@ func validateFirstAdmissionGrant(ctx context.Context, tx bun.Tx, request Publica
 				return err
 			}
 			if ready == nil {
-				return fmt.Errorf("admit first publication: automatic album position changed: %w", ErrPublicationAdmissionConflict)
+				return fmt.Errorf("admit first publication: automatic album position changed: %w: %w", ErrPublicationAlbumDeliveryStale, ErrPublicationAdmissionConflict)
 			}
 		}
 	}
@@ -410,6 +417,12 @@ func readAudioAdmissionSnapshot(ctx context.Context, tx bun.Tx, request Publicat
 		return nil, fmt.Errorf("admit first publication: read context: %w", err)
 	}
 	if currentAlbum {
+		if snapshot.Context.Library.ActiveEpoch != request.ExpectedEpoch || snapshot.Context.Library.Current != nil {
+			return nil, ErrAutomaticAlbumPositionSuperseded
+		}
+		if active := snapshot.Context.Library.ActiveAttempt; active != nil {
+			return nil, AutomaticAlbumPositionBusy{OwnerOperationID: active.ID}
+		}
 		if hook.sourceSelection == nil || request.Source == nil {
 			return nil, ErrPublicationAdmissionConflict
 		}
