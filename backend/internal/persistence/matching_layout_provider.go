@@ -20,7 +20,8 @@ const MatchingProviderLayoutEvidenceVersion = 1
 // MatchingProviderLayoutEvidence freezes the accepted MusicBrainz evidence a
 // layout stage used. QueryKeys and PageKeys identify owner-held discovery
 // evidence; their payloads are validated by the owning path, not the shared
-// cache. HydrationKeys identify the accepted canonical release lookups.
+// cache. ReleaseLookupKey identifies a direct edition query (including a
+// possible miss). HydrationKeys identify the accepted canonical release lookups.
 //
 // AcceptedProjectionRevision is the direct digest of accepted response payloads
 // and provider projections (including accepted cache revisions); it deliberately
@@ -45,6 +46,7 @@ type MatchingProviderLayoutEvidence struct {
 	ReleaseKeys                  []string                       `json:"release_keys"`
 	QueryKeys                    []string                       `json:"query_keys"`
 	PageKeys                     []string                       `json:"page_keys"`
+	ReleaseLookupKey             string                         `json:"release_lookup_key,omitempty"`
 	HydrationKeys                []string                       `json:"hydration_keys"`
 	AcceptedProjectionRevision   string                         `json:"accepted_projection_revision"`
 }
@@ -186,7 +188,14 @@ func validateMatchingProviderLayoutEvidence(evidence MatchingProviderLayoutEvide
 			}
 		}
 	}
-	if len(seen) == 0 {
+	if evidence.ReleaseLookupKey != "" {
+		id, ok := strings.CutPrefix(evidence.ReleaseLookupKey, "release-lookup:")
+		if !ok || !validCanonicalID(id) || len(evidence.QueryKeys) != 0 || len(evidence.PageKeys) != 0 ||
+			len(keys) > 1 || (len(keys) == 1 && keys[0] != evidence.ReleaseLookupKey) {
+			return nil, errors.New("matching provider layout evidence has an invalid direct release query")
+		}
+	}
+	if len(seen) == 0 && evidence.ReleaseLookupKey == "" {
 		return nil, errors.New("matching provider layout evidence requires accepted responses")
 	}
 	if len(keys) != len(evidence.ReleaseKeys) {
