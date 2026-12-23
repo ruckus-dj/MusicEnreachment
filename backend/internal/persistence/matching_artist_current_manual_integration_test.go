@@ -3,6 +3,7 @@
 package persistence_test
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -145,6 +146,15 @@ func testManualCurrentArtistConfirmation(t *testing.T, detachSource bool) {
 	if err != nil || len(result.ConfirmedSources) != 1 || result.ConfirmedSources[0].FileMemberID != fixture.memberA {
 		t.Fatalf("confirm explicit current choice: %+v %v", result, err)
 	}
+	if err := setup.DeleteSucceededBefore(ctx, now.Add(time.Second)); err != nil {
+		t.Fatalf("clean completed evaluation: %v", err)
+	}
+	db = testpostgres.Reopen(t, db)
+	setup = persistence.NewSetupManagerRepository(db)
+	if _, err := setup.GetOperation(ctx, runID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("evaluation operation still present after cleanup: %v", err)
+	}
+	repository = persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(openScanEnqueueRiver(t, db))
 	var trackTitle, recordingTitle string
 	if err := db.NewRaw(`SELECT track.title,recording.title FROM release_track placement
 		JOIN local_track track ON track.id=placement.track_id

@@ -1,21 +1,19 @@
-package persistence
+package service
 
 import (
 	"encoding/json"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 func TestValidateMatchingPlanQueryScopeAcoustIDFences(t *testing.T) {
-	valid := func() (IncomingMatchEvaluation, matchingPublisherQueryScope) {
+	valid := func() (persistence.IncomingMatchEvaluation, MatchingEvaluationQueryScope) {
 		member, groupID := uuid.New(), uuid.New()
-		scope := matchingPublisherQueryScope{
-			ReleaseKeysByFile: map[uuid.UUID][]string{member: {"release-key"}},
-			SearchKeysByFile: map[uuid.UUID]struct {
-				Release   string `json:"release"`
-				Recording string `json:"recording"`
-			}{member: {Release: "release-query", Recording: "recording-query"}},
+		scope := MatchingEvaluationQueryScope{
+			ReleaseKeysByFile:  map[uuid.UUID][]string{member: {"release-key"}},
+			SearchKeysByFile:   map[uuid.UUID]MatchingSearchKeys{member: {Release: "release-query", Recording: "recording-query"}},
 			AcoustIDKeysByFile: map[uuid.UUID]string{member: "acoustid-key"},
 		}
 		revision := "payload-hash"
@@ -24,33 +22,35 @@ func TestValidateMatchingPlanQueryScopeAcoustIDFences(t *testing.T) {
 			"acoustid_cache_evidence": map[string]any{"cache_key": "acoustid-key", "accepted_revision": revision},
 		}}})
 		queryRevision := "query-revision"
-		evaluation := IncomingMatchEvaluation{Provider: IncomingMatchProviderFence{
+		evaluation := persistence.IncomingMatchEvaluation{Provider: persistence.IncomingMatchProviderFence{
 			CacheRevisions:  map[string]*string{"release-query": &queryRevision, "recording-query": &queryRevision},
 			ReleaseKeys:     []string{"release-key"},
-			AcoustID:        []IncomingMatchAcoustIDFence{{FileMemberID: member, CacheKey: "acoustid-key", AcceptedRevision: revision}},
-			AcoustIDSources: []IncomingMatchAcoustIDSourceFence{{FileMemberID: member, CacheKey: "acoustid-key", ExpectedAcceptedRevision: &revision}},
-		}, Groups: []IncomingMatchGroupEvaluation{{GroupID: groupID, Members: []IncomingMatchMemberFence{{FileMemberID: member}}, Evidence: evidence}}}
+			AcoustID:        []persistence.IncomingMatchAcoustIDFence{{FileMemberID: member, CacheKey: "acoustid-key", AcceptedRevision: revision}},
+			AcoustIDSources: []persistence.IncomingMatchAcoustIDSourceFence{{FileMemberID: member, CacheKey: "acoustid-key", ExpectedAcceptedRevision: &revision}},
+		}, Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: groupID, Members: []persistence.IncomingMatchMemberFence{{FileMemberID: member}}, Evidence: evidence}}}
 		return evaluation, scope
 	}
 	tests := []struct {
 		name   string
-		mutate func(*IncomingMatchEvaluation, *matchingPublisherQueryScope)
+		mutate func(*persistence.IncomingMatchEvaluation, *MatchingEvaluationQueryScope)
 		valid  bool
 	}{
 		{name: "accepted evidence", valid: true},
-		{name: "cache miss explicit null", valid: true, mutate: func(e *IncomingMatchEvaluation, _ *matchingPublisherQueryScope) {
+		{name: "cache miss explicit null", valid: true, mutate: func(e *persistence.IncomingMatchEvaluation, _ *MatchingEvaluationQueryScope) {
 			e.Provider.AcoustID = nil
 			e.Provider.AcoustIDSources[0].ExpectedAcceptedRevision = nil
 			e.Groups[0].Evidence = replacePublisherAcoustIDEvidence(t, e.Groups[0].Evidence, json.RawMessage("null"))
 		}},
-		{name: "scoped evidence field missing", mutate: func(e *IncomingMatchEvaluation, _ *matchingPublisherQueryScope) {
+		{name: "scoped evidence field missing", mutate: func(e *persistence.IncomingMatchEvaluation, _ *MatchingEvaluationQueryScope) {
 			e.Groups[0].Evidence = json.RawMessage(`{"files":[{"file_member_id":"` + e.Groups[0].Members[0].FileMemberID.String() + `","release_query_key":"release-query","recording_query_key":"recording-query"}]}`)
 		}},
-		{name: "extra source", mutate: func(e *IncomingMatchEvaluation, _ *matchingPublisherQueryScope) {
-			e.Provider.AcoustIDSources = append(e.Provider.AcoustIDSources, IncomingMatchAcoustIDSourceFence{FileMemberID: uuid.New(), CacheKey: "extra"})
+		{name: "extra source", mutate: func(e *persistence.IncomingMatchEvaluation, _ *MatchingEvaluationQueryScope) {
+			e.Provider.AcoustIDSources = append(e.Provider.AcoustIDSources, persistence.IncomingMatchAcoustIDSourceFence{FileMemberID: uuid.New(), CacheKey: "extra"})
 		}},
-		{name: "missing source", mutate: func(e *IncomingMatchEvaluation, _ *matchingPublisherQueryScope) { e.Provider.AcoustIDSources = nil }},
-		{name: "cache present revision mismatch", mutate: func(e *IncomingMatchEvaluation, _ *matchingPublisherQueryScope) {
+		{name: "missing source", mutate: func(e *persistence.IncomingMatchEvaluation, _ *MatchingEvaluationQueryScope) {
+			e.Provider.AcoustIDSources = nil
+		}},
+		{name: "cache present revision mismatch", mutate: func(e *persistence.IncomingMatchEvaluation, _ *MatchingEvaluationQueryScope) {
 			wrong := "other-payload-hash"
 			e.Provider.AcoustIDSources[0].ExpectedAcceptedRevision = &wrong
 		}},

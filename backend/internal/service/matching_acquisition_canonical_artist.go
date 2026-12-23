@@ -89,10 +89,10 @@ func canonicalSelectedReleaseDependencies(id string, receipt *persistence.Matchi
 		return nil, fmt.Errorf("selected canonical release receipt is invalid")
 	}
 	projection := receipt.Projection
-	if projection.ReleaseProjectionVersion < 0 || projection.ReleaseProjectionVersion > 1 {
-		return nil, fmt.Errorf("selected canonical release projection version is invalid")
+	deps, err := projection.SelectedReleaseDependencies(id)
+	if err != nil {
+		return nil, err
 	}
-	deps := projection.CanonicalDependencies
 	if projection.Source.ID != deps.Scope.ProviderSourceID || projection.Source.ConfigurationIdentity != deps.Scope.ConfigurationIdentity ||
 		len(projection.Releases) != 1 || projection.Releases[0].ProviderKey != id || !projection.Releases[0].Complete {
 		return nil, fmt.Errorf("selected canonical release projection is invalid")
@@ -109,21 +109,6 @@ func canonicalSelectedReleaseDependencies(id string, receipt *persistence.Matchi
 	saved, err := canonicalFallbackJSON(cached.Payload)
 	if err != nil || !bytes.Equal(actual, saved) {
 		return nil, fmt.Errorf("selected canonical release response differs from projection")
-	}
-	found := false
-	if len(deps.Discographies) != 0 {
-		return nil, fmt.Errorf("selected canonical release has unexpected discography references")
-	}
-	for _, ref := range deps.Entities {
-		if ref.Kind == "release" {
-			if found || ref.MBID != id || ref.Absent || ref.ContentRevision <= 0 {
-				return nil, fmt.Errorf("selected canonical release reference is invalid")
-			}
-			found = true
-		}
-	}
-	if !found {
-		return nil, fmt.Errorf("selected canonical release reference is missing")
 	}
 	return deps, nil
 }
@@ -256,7 +241,7 @@ func (acquisition *MatchingAcquisitionService) advanceArtistReleaseHeaders(ctx c
 		wave.CatalogRequest == uuid.Nil || wave.CatalogCacheKey != "artist-discography:"+wave.ArtistMBID {
 		return false, true, fmt.Errorf("saved artist header wave is invalid")
 	}
-	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, wave.CatalogRequest, "provider_artist_release_browse", wave.CatalogCacheKey)
+	response, err := acquisition.acceptedArtistResponse(ctx, runID, wave.CatalogRequest, "provider_artist_release_browse", wave.CatalogCacheKey)
 	if err != nil {
 		return false, true, err
 	}

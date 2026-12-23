@@ -754,9 +754,11 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			}
 			return
 		}
-		phases, err := repository.GetMatchingAcquisitionCatalogPhases(ctx, parentID)
-		if err != nil || len(phases) != 3 || phases[2].Revision != retryWave.Revision {
-			t.Fatalf("catalog proof does not use repaired header wave: %+v, %v", phases, err)
+		var headerRevision int64
+		if err := database.NewRaw(`SELECT revision FROM matching_acquisition_phase
+            WHERE run_id=? AND phase='artist_release_headers' AND output->>'canonical_mode'='canonical_artist_v1'
+            ORDER BY revision DESC LIMIT 1`, parentID).Scan(ctx, &headerRevision); err != nil || headerRevision != retryWave.Revision {
+			t.Fatalf("catalog proof does not use repaired header wave: %d, %v", headerRevision, err)
 		}
 	}
 	var browseChildren int
@@ -764,10 +766,6 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		t.Fatalf("browse children=%d err=%v; want one compound child", browseChildren, err)
 	}
 
-	acquisitionSnapshot, exists, err = repository.GetMatchingAcquisition(ctx, parentID)
-	if !(err != nil || !exists || acquisitionSnapshot.Phase != "catalog_ready") {
-		t.Fatalf("final acquisition phase=%q exists=%t err=%v; want catalog_ready", acquisitionSnapshot.Phase, exists, err)
-	}
 	acquisitionSnapshot, exists, err = repository.GetMatchingAcquisition(ctx, parentID)
 	if err != nil || !exists || acquisitionSnapshot.Phase != persistence.MatchingAcquisitionReleaseHydration {
 		operation, operationErr := repository.GetOperation(ctx, parentID)

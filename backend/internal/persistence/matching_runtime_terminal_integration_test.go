@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -80,6 +81,22 @@ func TestMatchingRuntimeRecoversEarlyLostDeliveryAtomicallyPostgreSQL(t *testing
 	jobID := *before.RiverJobID
 	if _, err := f.db.ExecContext(f.ctx, `DELETE FROM river_job WHERE id=?`, jobID); err != nil {
 		t.Fatal(err)
+	}
+	// A scanner may already be inspecting the undelivered job when history
+	// expires. Cleanup on another connection must leave its authority intact.
+	if err := f.db.RunInTx(f.ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var attempt int
+		if err := tx.NewRaw(`SELECT op.attempt FROM operation op JOIN matching_run run ON run.operation_id=op.id
+			JOIN matching_delivery delivery ON delivery.run_id=run.id
+			WHERE run.id=? AND delivery.river_job_id=? AND delivery.consumed_at IS NULL
+			FOR UPDATE OF op, run, delivery`, f.runID, jobID).Scan(ctx, &attempt); err != nil {
+			return err
+		}
+		cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return f.repository.DeleteSucceededBefore(cleanupCtx, time.Now().Add(time.Hour))
+	}); err != nil {
+		t.Fatalf("cleanup during recovery: %v", err)
 	}
 	if err := f.repository.RecoverMatchingRuntimeForTerminalJob(f.ctx, failResumeAfterInsert{client}, jobID); !errors.Is(err, errResumeInsert) {
 		t.Fatalf("expected recovery to roll back after an injected River insert failure: %v", err)

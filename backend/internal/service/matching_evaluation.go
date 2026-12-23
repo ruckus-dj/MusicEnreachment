@@ -12,7 +12,6 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -43,10 +42,6 @@ type matchingProviderSnapshotReader interface {
 	GetMusicBrainzMatchingSnapshot(context.Context, string, string, []string, []string) (persistence.ProviderMatchingSnapshot, error)
 }
 
-type matchingAcoustIDSnapshotReader interface {
-	GetAcoustIDMatchingSnapshot(context.Context, []string) (persistence.AcoustIDCachedResponseSnapshot, error)
-}
-
 type matchingEvaluationStore interface {
 	Get(context.Context, uuid.UUID) (*persistence.IncomingMatchEvaluationHeader, []persistence.IncomingMatchCandidate, error)
 	ReplaceIfCurrent(context.Context, persistence.IncomingMatchEvaluation, map[uuid.UUID]*string) error
@@ -60,16 +55,6 @@ type matchingConfigurationReader interface {
 	GetMusicBrainzConfig(context.Context) (settings.MusicBrainzConfig, error)
 }
 
-// MatchingEvaluationQueryScope contains caller-selected exact cache identities.
-// A file has one key per query family; the evaluator never invents, combines,
-// or fans out provider searches.
-type MatchingEvaluationQueryScope struct {
-	GroupIDs           []uuid.UUID                      `json:"group_ids"`
-	ReleaseKeysByFile  map[uuid.UUID][]string           `json:"release_keys_by_file"`
-	SearchKeysByFile   map[uuid.UUID]MatchingSearchKeys `json:"search_keys_by_file"`
-	AcoustIDKeysByFile map[uuid.UUID]string             `json:"acoustid_keys_by_file,omitempty"`
-}
-
 // MatchingEvaluationService composes persisted grouping/capture snapshots,
 // saved MusicBrainz configuration, exact cached provider snapshots, pure
 // evaluation, and CAS-protected result publication. Dependencies are narrow
@@ -80,7 +65,6 @@ type MatchingEvaluationService struct {
 	provider matchingProviderSnapshotReader
 	results  matchingEvaluationStore
 	config   matchingConfigurationReader
-	acoustID matchingAcoustIDSnapshotReader
 }
 
 type PreparedMatchingEvaluation struct {
@@ -94,192 +78,7 @@ func NewMatchingEvaluationService(groups *IncomingGroups, captures *persistence.
 }
 
 func newMatchingEvaluationService(groups matchingGroupingSnapshotReader, captures matchingCaptureReader, provider matchingProviderSnapshotReader, results matchingEvaluationStore, config matchingConfigurationReader) *MatchingEvaluationService {
-	evaluator := &MatchingEvaluationService{groups: groups, captures: captures, provider: provider, results: results, config: config}
-	if reader, ok := provider.(matchingAcoustIDSnapshotReader); ok {
-		evaluator.acoustID = reader
-	}
-	return evaluator
-}
-
-// EvaluateAndPersist reads only saved captures and provider cache state. If any
-// group is unready, it returns deferred results without publishing any group.
-func (evaluator *MatchingEvaluationService) EvaluateAndPersist(ctx context.Context, scope MatchingEvaluationQueryScope) ([]MatchingGroupEvaluationResult, error) {
-	prepared, err := evaluator.Prepare(ctx, scope)
-	if err != nil {
-		return prepared.Results, err
-	}
-	if err := evaluator.results.ReplaceIfCurrent(ctx, prepared.evaluation, prepared.ExpectedRevisions); err != nil {
-		return nil, err
-	}
-	return prepared.Results, nil
-}
-
-// Prepare evaluates exact persisted inputs and captures the prior evaluation
-// revisions before reading any mutable evaluation inputs. It performs no writes.
-func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope MatchingEvaluationQueryScope) (PreparedMatchingEvaluation, error) {
-	var prepared PreparedMatchingEvaluation
-	if evaluator == nil || evaluator.groups == nil || evaluator.captures == nil || evaluator.provider == nil || evaluator.results == nil || evaluator.config == nil {
-		return prepared, fmt.Errorf("matching evaluation dependencies are unavailable")
-	}
-	if len(scope.GroupIDs) == 0 {
-		return prepared, fmt.Errorf("matching evaluation requires an explicit group scope")
-	}
-	expectedRevisions, err := captureMatchingEvaluationRevisions(ctx, scope.GroupIDs, evaluator.results)
-	if err != nil {
-		return prepared, err
-	}
-	prepared.ExpectedRevisions = expectedRevisions
-	grouping, err := evaluator.groups.Snapshot(ctx)
-	if err != nil {
-		return prepared, err
-	}
-	requestedGroups, err := requestedMatchingGroups(grouping.Groups, scope.GroupIDs)
-	if err != nil {
-		return prepared, err
-	}
-	scope, err = exactMatchingEvaluationScope(scope, requestedGroups)
-	if err != nil {
-		return prepared, err
-	}
-	for _, group := range requestedGroups {
-		if len(group.UnreadyMembers) != 0 {
-			deferred := make([]MatchingGroupEvaluationResult, len(requestedGroups))
-			for index, current := range requestedGroups {
-				deferred[index] = MatchingGroupEvaluationResult{GroupID: current.ID, Decision: MatchingDecisionDeferred, Reason: "requested scope contains an unready group; no partial publication is allowed"}
-			}
-			prepared.Results = deferred
-			return prepared, ErrMatchingEvaluationDeferred
-		}
-	}
-	captures, err := evaluator.readMatchingWitnessCaptures(ctx, grouping, requestedGroups)
-	if err != nil {
-		return prepared, err
-	}
-	config, err := evaluator.config.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		return prepared, err
-	}
-	if config.Identity == "" {
-		return prepared, fmt.Errorf("matching evaluation requires saved MusicBrainz configuration identity")
-	}
-	memberIDs := make(map[uuid.UUID]bool)
-	for _, group := range requestedGroups {
-		for _, member := range group.Members {
-			memberIDs[member] = true
-		}
-	}
-	releaseSet, querySet := make(map[string]bool), make(map[string]bool)
-	for member := range memberIDs {
-		releases, ok := scope.ReleaseKeysByFile[member]
-		if !ok || !canonicalMatchingReleaseKeys(releases) {
-			return prepared, fmt.Errorf("matching evaluation requires sorted explicit release keys for every group member")
-		}
-		for _, key := range releases {
-			releaseSet[key] = true
-		}
-		keys, ok := scope.SearchKeysByFile[member]
-		if !ok || keys.Release == "" || keys.Recording == "" {
-			return prepared, fmt.Errorf("matching evaluation requires exactly one release and recording search key per group member")
-		}
-		querySet[keys.Release], querySet[keys.Recording] = true, true
-	}
-	providerSnapshot, err := evaluator.provider.GetMusicBrainzMatchingSnapshot(ctx,
-		musicBrainzEndpoint(config), config.Identity,
-		sortedMatchingKeys(releaseSet), sortedMatchingKeys(querySet))
-	if err != nil {
-		return prepared, err
-	}
-	var acoustIDSnapshot persistence.AcoustIDCachedResponseSnapshot
-	acoustIDScores := make(map[MatchingAcoustIDKey]float64)
-	acoustIDInputs := make(map[uuid.UUID][]persistence.IncomingMatchAcoustIDSourceInputFence)
-	acoustIDDiagnostics := make(map[uuid.UUID]string)
-	if len(scope.AcoustIDKeysByFile) != 0 {
-		if evaluator.acoustID == nil {
-			return prepared, fmt.Errorf("matching evaluation AcoustID cache reader is unavailable")
-		}
-		keys := make(map[string]bool)
-		for _, key := range scope.AcoustIDKeysByFile {
-			keys[key] = true
-		}
-		acoustIDSnapshot, err = evaluator.acoustID.GetAcoustIDMatchingSnapshot(ctx, sortedMatchingKeys(keys))
-		if err != nil {
-			return prepared, err
-		}
-		for fileID, key := range scope.AcoustIDKeysByFile {
-			memberCaptures := allCapturesForMember(captures, fileID)
-			matched := false
-			consistent := len(memberCaptures) != 0
-			var first persistence.IncomingGroupingCapture
-			for index, capture := range memberCaptures {
-				requestKey, keyErr := persistence.AcoustIDRequestCacheKeyForCapture(capture)
-				if keyErr != nil {
-					return prepared, fmt.Errorf("matching evaluation AcoustID source input is incomplete: %w", keyErr)
-				}
-				if requestKey == key {
-					matched = true
-				}
-				if index == 0 {
-					first = capture
-				} else if !persistence.SameAcoustIDFingerprintIdentity(first, capture) {
-					consistent = false
-				}
-				acoustIDInputs[fileID] = append(acoustIDInputs[fileID], persistence.IncomingMatchAcoustIDSourceInputFence{Capture: capture, RequestCacheKey: requestKey})
-			}
-			if !matched {
-				return prepared, fmt.Errorf("matching evaluation AcoustID cache key does not match any current selected fingerprint input")
-			}
-			if !consistent {
-				acoustIDDiagnostics[fileID] = "shared source locations have conflicting selected fingerprint identities; AcoustID evidence was not applied"
-			}
-			response := acoustIDSnapshot.Responses[key]
-			if response == nil || !consistent {
-				continue
-			}
-			var cached acoustIDCachedResponse
-			if err := json.Unmarshal(response.Payload, &cached); err != nil {
-				return prepared, fmt.Errorf("decode cached AcoustID response: %w", err)
-			}
-			if !cached.Available {
-				continue
-			}
-			for _, release := range providerSnapshot.Releases {
-				for _, track := range release.Tracks {
-					id := track.RecordingProviderKey
-					if score := acoustid.MaxScoreForRecording(acoustid.LookupResult{Available: true, Matches: cached.Results}, id); score != nil {
-						k := MatchingAcoustIDKey{FileID: fileID, RecordingID: id}
-						if old, ok := acoustIDScores[k]; !ok || *score > old {
-							acoustIDScores[k] = *score
-						}
-					}
-				}
-			}
-		}
-	}
-	results, err := EvaluateMatchingSnapshot(ctx, MatchingEvaluationSnapshot{
-		Grouping: grouping, Captures: captures, Provider: providerSnapshot,
-		RequestedGroupIDs: scope.GroupIDs, ReleaseKeysByFile: scope.ReleaseKeysByFile, SearchKeysByFile: scope.SearchKeysByFile,
-		acoustIDScores: acoustIDScores, acoustIDResponses: acoustIDSnapshot.Responses, acoustIDKeysByFile: scope.AcoustIDKeysByFile,
-		acoustIDSourceInputs: acoustIDInputs, acoustIDDiagnostics: acoustIDDiagnostics,
-	})
-	if err != nil {
-		return prepared, err
-	}
-	if len(results) == 0 {
-		return prepared, fmt.Errorf("matching evaluation produced no groups")
-	}
-	for _, result := range results {
-		if result.Decision == MatchingDecisionDeferred {
-			prepared.Results = results
-			return prepared, ErrMatchingEvaluationDeferred
-		}
-	}
-	combined, err := combineMatchingGroupResults(results, providerSnapshot, sortedMatchingKeys(releaseSet), sortedMatchingKeys(querySet))
-	if err != nil {
-		return prepared, err
-	}
-	prepared.Results = results
-	prepared.evaluation = combined
-	return prepared, nil
+	return &MatchingEvaluationService{groups: groups, captures: captures, provider: provider, results: results, config: config}
 }
 
 // readMatchingWitnessCaptures binds live evaluation to the locations selected
@@ -332,48 +131,6 @@ func (evaluator *MatchingEvaluationService) PublishForDelivery(ctx context.Conte
 		return false, fmt.Errorf("matching evaluation delivery is not prepared")
 	}
 	return publisher.PublishMatchingEvaluationForDelivery(ctx, operationID, attempt, riverJobID, executionEpoch, prepared.evaluation, prepared.ExpectedRevisions)
-}
-
-func exactMatchingEvaluationScope(scope MatchingEvaluationQueryScope, groups []IncomingGroup) (MatchingEvaluationQueryScope, error) {
-	memberIDs := make(map[uuid.UUID]struct{})
-	for _, group := range groups {
-		for _, member := range group.Members {
-			memberIDs[member] = struct{}{}
-		}
-		for _, member := range group.UnreadyMembers {
-			memberIDs[member] = struct{}{}
-		}
-	}
-	if len(scope.ReleaseKeysByFile) != len(memberIDs) || len(scope.SearchKeysByFile) != len(memberIDs) {
-		return MatchingEvaluationQueryScope{}, fmt.Errorf("matching evaluation query scope must cover exactly the selected group members")
-	}
-	copyScope := MatchingEvaluationQueryScope{
-		GroupIDs:           append([]uuid.UUID(nil), scope.GroupIDs...),
-		ReleaseKeysByFile:  make(map[uuid.UUID][]string, len(memberIDs)),
-		SearchKeysByFile:   make(map[uuid.UUID]MatchingSearchKeys, len(memberIDs)),
-		AcoustIDKeysByFile: make(map[uuid.UUID]string),
-	}
-	for member := range memberIDs {
-		releases, releaseOK := scope.ReleaseKeysByFile[member]
-		keys, searchOK := scope.SearchKeysByFile[member]
-		if !releaseOK || !searchOK {
-			return MatchingEvaluationQueryScope{}, fmt.Errorf("matching evaluation requires explicit query identities for every selected file")
-		}
-		copyScope.ReleaseKeysByFile[member] = append([]string{}, releases...)
-		copyScope.SearchKeysByFile[member] = keys
-		if key, ok := scope.AcoustIDKeysByFile[member]; ok {
-			if key == "" {
-				return MatchingEvaluationQueryScope{}, fmt.Errorf("matching evaluation AcoustID cache key must be non-empty")
-			}
-			copyScope.AcoustIDKeysByFile[member] = key
-		}
-	}
-	for member := range scope.AcoustIDKeysByFile {
-		if _, ok := memberIDs[member]; !ok {
-			return MatchingEvaluationQueryScope{}, fmt.Errorf("matching evaluation AcoustID scope contains an unselected member")
-		}
-	}
-	return copyScope, nil
 }
 
 func captureMatchingEvaluationRevisions(ctx context.Context, groupIDs []uuid.UUID, store matchingEvaluationStore) (map[uuid.UUID]*string, error) {

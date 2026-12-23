@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -60,14 +59,6 @@ func (repository *matchingAcquisitionRepositoryFixture) AdvanceMatchingAcquisiti
 type matchingAcquisitionProviderFixture struct {
 	responses map[string][]byte
 	prepared  []persistence.Operation
-}
-
-func (provider *matchingAcquisitionProviderFixture) CachedResponse(_ context.Context, key string) (*persistence.ProviderCachedResponse, error) {
-	payload, exists := provider.responses[key]
-	if !exists {
-		return nil, fmt.Errorf("no fixture response for %s", key)
-	}
-	return &persistence.ProviderCachedResponse{Payload: payload}, nil
 }
 
 func (provider *matchingAcquisitionProviderFixture) PrepareOperation(_ context.Context, kind, artist string, offset, limit int, _ bool) (*persistence.Operation, error) {
@@ -155,34 +146,13 @@ func TestAcceptedArtistResponseRequiresOwnedReceipt(t *testing.T) {
 	repository := &matchingAcquisitionRepositoryFixture{}
 	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{key: []byte(`{"artists":[]}`)}}
 	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	legacy := persistence.MatchingAcquisitionIntent{SchemaVersion: 1}
-	if _, err := service.acceptedArtistResponse(context.Background(), legacy, runID, requestID, "provider_artist_search", key); err == nil {
-		t.Fatal("legacy acquisition used an unowned cache response")
-	}
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2}
 	repository.acceptArtistResponse(uuid.New(), "provider_artist_search", key, provider.responses[key])
-	if _, err := service.acceptedArtistResponse(context.Background(), intent, runID, requestID, "provider_artist_search", key); err == nil {
+	if _, err := service.acceptedArtistResponse(context.Background(), runID, requestID, "provider_artist_search", key); err == nil {
 		t.Fatal("another request's receipt satisfied the requested response")
 	}
 	repository.acceptArtistResponse(requestID, "provider_artist_search", key, provider.responses[key])
 	service = NewMatchingAcquisitionService(repository, &matchingAcquisitionProviderFixture{}, matchingAcquisitionRiverFixture{})
-	if _, err := service.acceptedArtistResponse(context.Background(), intent, runID, requestID, "provider_artist_search", key); err != nil {
+	if _, err := service.acceptedArtistResponse(context.Background(), runID, requestID, "provider_artist_search", key); err != nil {
 		t.Fatalf("owned receipt unavailable after restart: %v", err)
 	}
-}
-
-func matchingDiscographyFixture(t *testing.T, artistID string, releases []string) []byte {
-	t.Helper()
-	hints := make([]persistence.ArtistDiscographyReleaseHint, 0, len(releases))
-	for _, id := range releases {
-		hints = append(hints, persistence.ArtistDiscographyReleaseHint{ReleaseID: id})
-	}
-	payload, err := json.Marshal(persistence.ArtistDiscographySnapshot{
-		Key:         persistence.ArtistDiscographyKey{ProviderSourceID: uuid.New(), ConfigurationIdentity: "config", ArtistMBID: artistID},
-		ReleaseKeys: releases, ReleaseHints: hints, ContentRevision: 1, LastVerifiedAt: time.Now(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return payload
 }

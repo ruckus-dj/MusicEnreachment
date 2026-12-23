@@ -152,7 +152,9 @@ var controlQueries = []struct{ kind, query string }{
 	{"local_position", `SELECT * FROM release_track`},
 
 	// Keep receipts even if the request or the current evaluation has gone.
-	{"apply_request", `SELECT q.*,o.state FROM matching_apply_request q LEFT JOIN operation o ON o.id=q.apply_operation_id`},
+	{"apply_request", `SELECT q.*,CASE WHEN o.id IS NULL AND c.operation_id IS NOT NULL THEN 'succeeded' ELSE o.state END AS state
+		FROM matching_apply_request q LEFT JOIN operation o ON o.id=q.apply_operation_id
+		LEFT JOIN operation_completion_receipt c ON c.operation_id=q.apply_operation_id AND c.kind='matching_apply_v1'`},
 	{"apply_receipt", `SELECT * FROM matching_apply_receipt`},
 	{"applied", `SELECT apply_operation_id,group_id FROM matching_apply_receipt WHERE outcome='applied'`},
 	{"write_rejected", `SELECT apply_operation_id,group_id FROM matching_apply_receipt WHERE outcome IN ('review_required','stale')

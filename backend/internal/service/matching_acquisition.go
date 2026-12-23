@@ -51,10 +51,6 @@ type matchingAcquisitionDeliveryCurrentChecker interface {
 	IsMatchingDeliveryCurrent(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim) (bool, error)
 }
 
-type matchingReleaseHydrationStarter interface {
-	StartMatchingReleaseHydration(context.Context, persistence.RiverInserter, uuid.UUID, int64, persistence.MatchingAcquisitionPhase, []persistence.MatchingProviderRequest) (bool, error)
-}
-
 type matchingAcquisitionProvider interface {
 	PrepareOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error)
 }
@@ -132,59 +128,6 @@ func (acquisition *MatchingAcquisitionService) DispatchCurrentArtistHydration(
 	return changed, true, err
 }
 
-// HydrateShortlist accepts an explicit caller-selected shortlist of catalog
-// release group identities. It intentionally does not rank or choose releases.
-func (acquisition *MatchingAcquisitionService) HydrateShortlist(ctx context.Context, runID uuid.UUID, expectedRevision int64, releaseIDs []string) (bool, error) {
-	if acquisition == nil || acquisition.repository == nil || acquisition.providers == nil || acquisition.river == nil {
-		return false, fmt.Errorf("matching acquisition service is unavailable")
-	}
-	if runID == uuid.Nil || len(releaseIDs) == 0 || len(releaseIDs) > 10 {
-		return false, fmt.Errorf("matching release shortlist must contain between one and ten releases")
-	}
-	snapshot, exists, err := acquisition.repository.GetMatchingAcquisition(ctx, runID)
-	if err != nil {
-		return false, err
-	}
-	if !exists || snapshot.Phase != "catalog_ready" || snapshot.Revision != expectedRevision {
-		return false, fmt.Errorf("matching acquisition catalog phase changed")
-	}
-	canonical := make([]string, len(releaseIDs))
-	seen := make(map[string]bool, len(releaseIDs))
-	for index, value := range releaseIDs {
-		id, err := canonicalMBID(value)
-		if err != nil || seen[id] {
-			return false, fmt.Errorf("matching release shortlist identities must be canonical and unique")
-		}
-		canonical[index] = id
-		seen[id] = true
-	}
-	sort.Strings(canonical)
-	children := make([]persistence.MatchingProviderRequest, 0, len(canonical))
-	lookups := make([]map[string]any, 0, len(canonical))
-	for _, id := range canonical {
-		child, err := acquisition.providers.PrepareOperation(ctx, "release_lookup", id, 0, 0, false)
-		if err != nil {
-			return false, err
-		}
-		if child.ProviderCacheKey == nil {
-			return false, fmt.Errorf("prepared release lookup has no cache scope")
-		}
-		children = append(children, persistence.MatchingProviderRequest{Operation: child, Args: ProviderFetchOperationArgs{OperationID: child.ID}})
-		lookups = append(lookups, map[string]any{"release_id": id, "request_id": child.ID, "cache_key": *child.ProviderCacheKey})
-	}
-	input, _ := json.Marshal(map[string]any{"release_ids": canonical})
-	output, _ := json.Marshal(map[string]any{"lookups": lookups})
-	phase := persistence.MatchingAcquisitionPhase{
-		Revision: expectedRevision + 1, Phase: persistence.MatchingAcquisitionReleaseHydration,
-		Input: input, Output: output, ResponseProvenance: json.RawMessage("[]"),
-	}
-	starter, ok := acquisition.repository.(matchingReleaseHydrationStarter)
-	if !ok {
-		return false, fmt.Errorf("matching release hydration persistence is unavailable")
-	}
-	return starter.StartMatchingReleaseHydration(ctx, acquisition.river, runID, expectedRevision, phase, children)
-}
-
 func (acquisition *MatchingAcquisitionService) Advance(ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
 	return acquisition.AdvanceDelivery(ctx, runID, attempt, riverJobID, claim, 0)
 }
@@ -214,9 +157,6 @@ func (acquisition *MatchingAcquisitionService) AdvanceDelivery(ctx context.Conte
 	}
 	if snapshot.FailedProviderRequestID != nil {
 		return false, true, MatchingAcquisitionDependencyFailure{RequestID: *snapshot.FailedProviderRequestID, cause: ErrMatchingAcquisitionProviderFailed}
-	}
-	if snapshot.Phase == "catalog_ready" {
-		return false, true, fmt.Errorf("legacy catalog ranking is unsupported: %w", ErrMatchingAcquisitionReceiptMissing)
 	}
 	if snapshot.Phase == persistence.MatchingAcquisitionReleaseHydration {
 		return acquisition.hydrateArtistRecordings(ctx, snapshot, runID, attempt, riverJobID, claim)
@@ -334,7 +274,7 @@ func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx conte
 			(index > 0 && phaseInput.ReleaseIDs[index-1] == id) || lookup.RequestID == uuid.Nil || lookup.CacheKey != "release-lookup:"+id {
 			return false, true, fmt.Errorf("saved matching release lookup descriptor is invalid")
 		}
-		response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, lookup.RequestID, "provider_release_lookup", lookup.CacheKey)
+		response, err := acquisition.acceptedArtistResponse(ctx, runID, lookup.RequestID, "provider_release_lookup", lookup.CacheKey)
 		if err != nil {
 			return false, true, err
 		}
@@ -377,11 +317,8 @@ func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx conte
 // request identity. The cache key and kind are part of that identity: a receipt
 // stored for another request or scope never substitutes for the requested step.
 func (acquisition *MatchingAcquisitionService) acceptedArtistResponse(
-	ctx context.Context, intent persistence.MatchingAcquisitionIntent, runID, requestID uuid.UUID, kind, cacheKey string,
+	ctx context.Context, runID, requestID uuid.UUID, kind, cacheKey string,
 ) (*persistence.MatchingArtistResponse, error) {
-	if intent.SchemaVersion == 1 {
-		return nil, fmt.Errorf("legacy %s: %w", strings.TrimPrefix(kind, "provider_"), ErrMatchingAcquisitionReceiptMissing)
-	}
 	reader, ok := acquisition.repository.(matchingArtistResponseReader)
 	if !ok {
 		return nil, fmt.Errorf("matching artist response reader is unavailable")
@@ -413,7 +350,7 @@ func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Con
 		return false, true, fmt.Errorf("matching acquisition initial artist search is invalid")
 	}
 	initial := snapshot.Intent.InitialProviderInputs[0]
-	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, initial.OperationID, initial.Kind, initial.CacheKey)
+	response, err := acquisition.acceptedArtistResponse(ctx, runID, initial.OperationID, initial.Kind, initial.CacheKey)
 	if err != nil {
 		return false, true, err
 	}
@@ -478,7 +415,7 @@ func (acquisition *MatchingAcquisitionService) advanceArtistCard(ctx context.Con
 	if err != nil || id != cursor.ArtistMBID || cursor.CanonicalMode != "canonical_artist_v1" || cursor.RequestID == uuid.Nil || cursor.CacheKey != "artist-lookup:"+id {
 		return false, true, fmt.Errorf("artist card cursor is invalid")
 	}
-	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, cursor.RequestID, "provider_artist_lookup", cursor.CacheKey)
+	response, err := acquisition.acceptedArtistResponse(ctx, runID, cursor.RequestID, "provider_artist_lookup", cursor.CacheKey)
 	if err != nil {
 		return false, true, err
 	}
@@ -604,7 +541,7 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	}
 	cacheKey := "artist-discography:" + prior.ArtistMBID
 	if cacheKey != prior.CacheKey || prior.NextOffset != 0 {
-		return false, true, fmt.Errorf("legacy incomplete artist catalog: %w", ErrMatchingAcquisitionReceiptMissing)
+		return false, true, fmt.Errorf("invalid artist discography request: %w", ErrMatchingAcquisitionReceiptMissing)
 	}
 	var inputCursor struct {
 		ArtistMBID string `json:"artist_mbid"`
@@ -616,7 +553,7 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 		inputCursor.Offset != 0 || inputCursor.Limit != matchingCatalogPageSize {
 		return false, true, fmt.Errorf("saved matching discography cursor is invalid")
 	}
-	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, responseRequestID, "provider_artist_release_browse", cacheKey)
+	response, err := acquisition.acceptedArtistResponse(ctx, runID, responseRequestID, "provider_artist_release_browse", cacheKey)
 	if err != nil {
 		return false, true, err
 	}

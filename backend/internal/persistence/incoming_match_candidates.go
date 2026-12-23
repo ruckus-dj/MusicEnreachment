@@ -927,12 +927,6 @@ func equalOptionalBytes(left, right []byte) bool {
 	return string(left) == string(right)
 }
 
-// lockAndValidateSealedMatchingProvider validates the live provider scope.
-// The manual publisher separately validates its immutable lookup receipt.
-func lockAndValidateSealedMatchingProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
-	return lockAndValidateMatchProvider(ctx, tx, evaluation)
-}
-
 func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
 	fence := evaluation.Provider
 	versioned, err := canonicalProviderFenceVersion(evaluation)
@@ -955,7 +949,7 @@ func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation Inc
 	if err := tx.NewRaw(`SELECT configuration_identity, namespace, endpoint FROM provider_source WHERE id=? AND provider_id=? FOR SHARE`, fence.ProviderSourceID, fence.ProviderID).Scan(ctx, &source); err != nil || source.ConfigurationIdentity != fence.ConfigurationIdentity || source.Namespace != fence.Namespace || source.Endpoint != fence.Endpoint {
 		return ErrIncomingMatchConflict
 	}
-	queryRevisions := effectiveMatchCacheRevisions(fence)
+	queryRevisions := fence.CacheRevisions
 	if revision, ok := queryRevisions[fence.CacheKey]; !ok || !equalOptionalString(revision, fence.CacheRevision) {
 		return ErrIncomingMatchConflict
 	}

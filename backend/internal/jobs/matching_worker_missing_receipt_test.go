@@ -27,10 +27,6 @@ func (r *missingReceiptRepository) GetMatchingAcquisition(context.Context, uuid.
 	return r.snapshot, true, nil
 }
 
-func (r *missingReceiptRepository) GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error) {
-	return "canonical_artist_v1", true, nil
-}
-
 func (r *missingReceiptRepository) GetMatchingRunFence(context.Context, uuid.UUID) (persistence.MatchingRunFenceSnapshot, bool, error) {
 	return persistence.MatchingRunFenceSnapshot{Version: 2, GroupID: uuid.New(), LayoutTarget: json.RawMessage(`{}`)}, true, nil
 }

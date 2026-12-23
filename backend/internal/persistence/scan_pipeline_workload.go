@@ -253,7 +253,7 @@ const scanPipelineMatchingWorkloadOperations = `
 				JOIN matching_run_target new_target ON new_target.run_id=generation.current_run_id
 					AND new_target.group_id=old_target.group_id
 				JOIN matching_run replacement ON replacement.id=new_target.run_id
-				JOIN operation newer ON newer.id=replacement.operation_id
+				JOIN lineage_operations newer ON newer.id=replacement.operation_id
 				WHERE old_target.run_id=run.id AND run.fence_version=2
 					AND new_target.target_generation>old_target.target_generation
 					AND replacement.quiesced_at IS NULL AND newer.stage<>'stale'

@@ -905,7 +905,7 @@ CREATE TABLE public.matching_apply_receipt (
 
 CREATE TABLE public.matching_apply_request (
     group_id uuid NOT NULL,
-    parent_run_id uuid NOT NULL,
+    parent_run_id uuid,
     evaluation_revision text NOT NULL,
     apply_operation_id uuid NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -6549,13 +6549,6 @@ ALTER TABLE ONLY public.local_release
     ADD CONSTRAINT local_release_primary_artist_id_fkey FOREIGN KEY (primary_artist_id) REFERENCES public.local_artist(id) ON DELETE RESTRICT;
 
 
---
--- Name: manual_matching_admission manual_matching_admission_lookup_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.manual_matching_admission
-    ADD CONSTRAINT manual_matching_admission_lookup_operation_id_fkey FOREIGN KEY (lookup_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
 
 --
 -- Name: manual_matching_admission manual_matching_admission_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -6564,13 +6557,6 @@ ALTER TABLE ONLY public.manual_matching_admission
 ALTER TABLE ONLY public.manual_matching_admission
     ADD CONSTRAINT manual_matching_admission_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
 
-
---
--- Name: manual_matching_lookup_seal manual_matching_lookup_seal_lookup_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.manual_matching_lookup_seal
-    ADD CONSTRAINT manual_matching_lookup_seal_lookup_operation_id_fkey FOREIGN KEY (lookup_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
 
 
 --
@@ -6597,12 +6583,6 @@ ALTER TABLE ONLY public.manual_matching_receipt
     ADD CONSTRAINT manual_matching_receipt_local_release_id_fkey FOREIGN KEY (local_release_id) REFERENCES public.local_release(id) ON DELETE RESTRICT;
 
 
---
--- Name: manual_matching_receipt manual_matching_receipt_retired_operation_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.manual_matching_receipt
-    ADD CONSTRAINT manual_matching_receipt_retired_operation_fkey FOREIGN KEY (retired_by_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
 
 
 --
@@ -6668,13 +6648,6 @@ ALTER TABLE ONLY public.matching_acquisition
 ALTER TABLE ONLY public.matching_apply_receipt
     ADD CONSTRAINT matching_apply_receipt_apply_operation_id_fkey FOREIGN KEY (apply_operation_id) REFERENCES public.matching_apply_request(apply_operation_id) ON DELETE RESTRICT;
 
-
---
--- Name: matching_apply_request matching_apply_request_apply_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_apply_request
-    ADD CONSTRAINT matching_apply_request_apply_operation_id_fkey FOREIGN KEY (apply_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
 
 
 --
@@ -6773,13 +6746,6 @@ ALTER TABLE ONLY public.matching_local_recheck_handoff
     ADD CONSTRAINT matching_local_recheck_handoff_recheck_id_fkey FOREIGN KEY (recheck_id) REFERENCES public.matching_local_recheck(id) ON DELETE CASCADE;
 
 
---
--- Name: matching_local_recheck matching_local_recheck_local_apply_operation_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_local_recheck
-    ADD CONSTRAINT matching_local_recheck_local_apply_operation_fk FOREIGN KEY (local_apply_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
 
 --
 -- Name: matching_local_recheck_publication matching_local_recheck_publication_operation_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -6829,20 +6795,6 @@ ALTER TABLE ONLY public.matching_provider_dependency
     ADD CONSTRAINT matching_provider_dependency_parent_run_id_fkey FOREIGN KEY (parent_run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
 
 
---
--- Name: matching_provider_dependency matching_provider_dependency_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_provider_dependency
-    ADD CONSTRAINT matching_provider_dependency_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
-
---
--- Name: matching_run matching_run_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_run
-    ADD CONSTRAINT matching_run_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE CASCADE;
 
 
 --
@@ -8236,3 +8188,6 @@ JOIN public.source_location l ON l.id=m.location_id AND l.source_root_id=m.sourc
 JOIN public.source_root r ON r.id=m.source_root_id
     AND r.configured_path=m.configured_path AND r.inventory_path=m.inventory_path
 WHERE l.media_variant_id IS NOT NULL;
+
+CREATE INDEX matching_provider_dependency_request_idx ON public.matching_provider_dependency(request_id);
+CREATE INDEX matching_apply_request_parent_idx ON public.matching_apply_request(parent_run_id);

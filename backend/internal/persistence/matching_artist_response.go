@@ -15,17 +15,6 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func hasAcceptedArtistResponses(ctx context.Context, tx bun.Tx, runID uuid.UUID) (bool, error) {
-	var frozen bool
-	err := tx.NewRaw(`SELECT EXISTS(
-		SELECT 1 FROM matching_acquisition acquisition JOIN matching_run run ON run.id=acquisition.run_id
-		WHERE run.id=? AND acquisition.intent_version=2
-			AND jsonb_typeof(acquisition.intent->'layout_target')='object'
-			AND run.immutable_plan->>'intent'='automatic_artist_acquisition'
-	)`, runID).Scan(ctx, &frozen)
-	return frozen, err
-}
-
 func validMatchingDiscographySnapshot(snapshot ArtistDiscographySnapshot) bool {
 	if validateDiscographyKey(snapshot.Key) != nil || snapshot.LastVerifiedAt.IsZero() ||
 		snapshot.ReleaseKeys == nil || snapshot.ReleaseHints == nil || len(snapshot.ReleaseKeys) != len(snapshot.ReleaseHints) {
@@ -144,6 +133,20 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistDiscography(ctx 
 	return err
 }
 
+// SelectedReleaseDependencies checks ownership before the selected layout is used.
+func (projection *ProviderMatchingSnapshot) SelectedReleaseDependencies(id string) (*MatchingCanonicalDependencies, error) {
+	deps := projection.CanonicalDependencies
+	if projection.ReleaseProjectionVersion != 1 || deps == nil || len(deps.Entities) != 1 || len(deps.Discographies) != 0 || len(projection.ProjectionEntities) != 1 {
+		return nil, errors.New("selected canonical release projection is invalid")
+	}
+	ref, entity := deps.Entities[0], projection.ProjectionEntities[0]
+	if ref.Kind != "release" || ref.MBID != id || ref.Absent || ref.ContentRevision <= 0 ||
+		entity.Kind != ref.Kind || entity.ProviderKey != id || !validCanonicalID(id) {
+		return nil, errors.New("selected canonical release reference is invalid")
+	}
+	return deps, nil
+}
+
 func appendCanonicalArtistProjection(result *ProviderMatchingSnapshot, entities map[MatchingCanonicalKey]MatchingProjectionEntity,
 	sets *[]MatchingCanonicalDependencies, receipt *MatchingArtistResponse, sourceID, providerID uuid.UUID, identity, releaseID string,
 ) error {
@@ -151,14 +154,15 @@ func appendCanonicalArtistProjection(result *ProviderMatchingSnapshot, entities 
 		return errors.New("canonical artist selected receipt is not a full release lookup")
 	}
 	projection := receipt.Projection
-	if projection.ReleaseProjectionVersion != 0 && projection.ReleaseProjectionVersion != 1 {
-		return errors.New("canonical artist selected receipt version is invalid")
+	deps, err := projection.SelectedReleaseDependencies(releaseID)
+	if err != nil {
+		return err
 	}
 	key := "release-lookup:" + releaseID
 	response := projection.Responses[key]
 	if receipt.CacheKey != key || projection.Source.ID != sourceID || projection.Source.ProviderID != providerID ||
-		projection.Source.ConfigurationIdentity != identity || projection.CanonicalDependencies == nil ||
-		projection.CanonicalDependencies.Scope != (MatchingCanonicalScope{ProviderSourceID: sourceID, ConfigurationIdentity: identity}) ||
+		projection.Source.ConfigurationIdentity != identity ||
+		deps.Scope != (MatchingCanonicalScope{ProviderSourceID: sourceID, ConfigurationIdentity: identity}) ||
 		len(projection.Releases) != 1 || projection.Releases[0].ID == uuid.Nil ||
 		projection.Releases[0].ProviderKey != releaseID || !projection.Releases[0].Complete ||
 		response == nil || response.ProviderSourceID != sourceID || response.ProviderID != providerID ||
@@ -173,42 +177,25 @@ func appendCanonicalArtistProjection(result *ProviderMatchingSnapshot, entities 
 		result.Source.ConfigurationIdentity != projection.Source.ConfigurationIdentity {
 		return errors.New("canonical artist selected receipt sources differ")
 	}
-	refs := make(map[MatchingCanonicalKey]MatchingCanonicalEntityRef, len(projection.CanonicalDependencies.Entities))
-	for _, ref := range projection.CanonicalDependencies.Entities {
-		refs[MatchingCanonicalKey{Kind: ref.Kind, MBID: ref.MBID}] = ref
-	}
-	releaseRef, hasRelease := refs[MatchingCanonicalKey{Kind: "release", MBID: releaseID}]
-	if !hasRelease || releaseRef.Absent || releaseRef.ContentRevision <= 0 {
-		return errors.New("canonical artist selected receipt lacks its release reference")
-	}
-	if !canonicalMatchingReleaseComplete(projection.Releases[0]) ||
-		projection.ReleaseProjectionVersion == 1 && (len(refs) != 1 || len(projection.ProjectionEntities) != 1) {
+	if !canonicalMatchingReleaseComplete(projection.Releases[0]) {
 		return errors.New("canonical artist selected receipt lacks an owned release layout")
 	}
-	for _, entity := range projection.ProjectionEntities {
-		entityKey := MatchingCanonicalKey{Kind: entity.Kind, MBID: entity.ProviderKey}
-		ref, ok := refs[entityKey]
-		if !validCanonicalKey(entityKey) || !ok || ref.Absent {
-			return errors.New("canonical artist selected projection has invalid entity identity")
-		}
-		if entity.Kind != "release" {
-			continue
-		}
-		if _, ok := entities[entityKey]; !ok {
-			entities[entityKey] = entity
-		}
+	entityKey := MatchingCanonicalKey{Kind: "release", MBID: releaseID}
+	if _, ok := entities[entityKey]; !ok {
+		entities[entityKey] = projection.ProjectionEntities[0]
 	}
 	result.Releases = append(result.Releases, projection.Releases[0])
 	result.Responses[key] = response
-	deps := *projection.CanonicalDependencies
-	deps.Entities = []MatchingCanonicalEntityRef{releaseRef}
-	*sets = append(*sets, deps)
+	*sets = append(*sets, *deps)
 	return nil
 }
 
 func validateAcceptedMatchingArtistResponse(
 	ctx context.Context, tx bun.Tx, runID uuid.UUID, response matchingAcquisitionResponseProvenance,
 ) (*MatchingArtistResponse, error) {
+	if response.RequestID == uuid.Nil || response.CacheKey == "" || len(response.PayloadSHA) != sha256.Size*2 {
+		return nil, errors.New("artist response provenance is incomplete")
+	}
 	accepted, err := getMatchingArtistResponse(ctx, tx, runID, response.RequestID, response.CacheKey, nil)
 	if err != nil {
 		return nil, err
@@ -223,8 +210,6 @@ func validateAcceptedMatchingArtistResponse(
 // lookup. The dependency key owns it; cache replacement cannot change it.
 type MatchingArtistResponse struct {
 	// SearchDelivery is only set for the mandatory initial artist search.
-	// Older receipts without provenance remain readable after settlement but
-	// cannot finish an active attempt.
 	SearchDelivery *matchingArtistSearchDelivery  `json:"search_delivery,omitempty"`
 	Kind           string                         `json:"kind"`
 	CacheKey       string                         `json:"cache_key"`
@@ -240,21 +225,28 @@ type matchingArtistSearchDelivery struct {
 	Attempt     int       `json:"attempt"`
 }
 
-const artistResponseScope = `
+const artistResponseTables = `
 	FROM matching_provider_dependency dependency
 	JOIN matching_run run ON run.id=dependency.parent_run_id
-	JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
-	JOIN operation child ON child.id=dependency.request_id
-	WHERE child.kind IN ('provider_artist_search','provider_artist_lookup','provider_artist_release_browse','provider_release_lookup')
-		AND acquisition.intent_version=2 AND jsonb_typeof(acquisition.intent->'layout_target')='object'
+	JOIN matching_acquisition acquisition ON acquisition.run_id=run.id`
+
+const artistResponseRunScope = `
+	` + matchingArtistIntentSQL + ` AND jsonb_typeof(acquisition.intent->'layout_target')='object'
 		AND run.immutable_plan->>'intent'='automatic_artist_acquisition'
 		AND run.immutable_plan->>'mode'='automatic'
 		AND EXISTS (SELECT 1 FROM matching_acquisition_phase admitted
 			WHERE admitted.run_id=run.id AND admitted.revision=0 AND admitted.phase='admitted'
-				AND admitted.output->>'canonical_mode'='canonical_artist_v1')
+				AND admitted.output->>'canonical_mode'='canonical_artist_v1')`
+
+const artistResponseOwner = `
+	child.kind IN ('provider_artist_search','provider_artist_lookup','provider_artist_release_browse','provider_release_lookup')
 		AND child.provider_source_id=run.provider_source_id
 		AND child.provider_configuration_identity=run.provider_configuration_identity
 		AND child.provider_cache_key=dependency.cache_key`
+
+const artistResponseScope = artistResponseTables + `
+	JOIN operation child ON child.id=dependency.request_id
+	WHERE ` + artistResponseRunScope + ` AND ` + artistResponseOwner
 
 func (repository *SetupManagerRepository) GetMatchingArtistResponse(ctx context.Context, runID, requestID uuid.UUID) (*MatchingArtistResponse, error) {
 	return getMatchingArtistResponse(ctx, repository.db, runID, requestID, "", nil)
@@ -262,11 +254,22 @@ func (repository *SetupManagerRepository) GetMatchingArtistResponse(ctx context.
 
 func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID uuid.UUID, cacheKey string, fence *ProviderDeliveryFence) (*MatchingArtistResponse, error) {
 	query := `SELECT dependency.accepted_artist_response::text, child.kind, dependency.cache_key,
-		child.provider_source_id, child.provider_configuration_identity, dependency.parent_run_id ` + artistResponseScope + `
+		child.provider_source_id, child.provider_configuration_identity, dependency.parent_run_id, child.mandatory_artist_search ` + artistResponseScope + `
 		AND dependency.request_id=? AND dependency.accepted_artist_response IS NOT NULL`
 	args := []any{requestID}
-	if runID != uuid.Nil {
-		query += ` AND dependency.parent_run_id=? AND dependency.terminal_outcome='succeeded' AND child.state='succeeded'`
+	if runID != uuid.Nil && fence == nil {
+		// Only settled reads may outlive the provider operation. Capture and
+		// delivery replay always require the live owner and its execution fence.
+		query = `SELECT dependency.accepted_artist_response::text,
+			COALESCE(child.kind, dependency.accepted_artist_response->>'kind'), dependency.cache_key,
+			run.provider_source_id, run.provider_configuration_identity, dependency.parent_run_id,
+            (acquisition.intent->'initial_provider_inputs'->0->>'operation_id' = dependency.request_id::text) ` + artistResponseTables + `
+			LEFT JOIN operation child ON child.id=dependency.request_id
+			WHERE ` + artistResponseRunScope + `
+			AND dependency.request_id=? AND dependency.parent_run_id=?
+			AND dependency.accepted_artist_response IS NOT NULL AND dependency.terminal_outcome='succeeded'
+			AND ((child.state='succeeded' AND ` + artistResponseOwner + `)
+				OR (child.id IS NULL AND run.state='succeeded'))`
 		args = append(args, runID)
 	}
 	if fence != nil {
@@ -281,8 +284,9 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 	var encoded, kind, savedKey string
 	var sourceID uuid.UUID
 	var savedRunID uuid.UUID
+	var mandatorySearch bool
 	var identity string
-	if err := db.NewRaw(query, args...).Scan(ctx, &encoded, &kind, &savedKey, &sourceID, &identity, &savedRunID); errors.Is(err, sql.ErrNoRows) {
+	if err := db.NewRaw(query, args...).Scan(ctx, &encoded, &kind, &savedKey, &sourceID, &identity, &savedRunID, &mandatorySearch); errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("read accepted artist matching response: %w", err)
@@ -290,6 +294,10 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 	var receipt MatchingArtistResponse
 	if err := json.Unmarshal([]byte(encoded), &receipt); err != nil {
 		return nil, fmt.Errorf("decode accepted artist matching response: %w", err)
+	}
+	if mandatorySearch && (kind != "provider_artist_search" || receipt.SearchDelivery == nil ||
+		receipt.SearchDelivery.OperationID != requestID || receipt.SearchDelivery.Attempt < 1) {
+		return nil, errors.New("accepted artist search delivery differs from dependency")
 	}
 	if receipt.Kind != kind || receipt.CacheKey != savedKey {
 		return nil, errors.New("accepted artist matching response identity differs from dependency")

@@ -537,6 +537,23 @@ func testManualLookupCacheReuseWorker(t *testing.T, scenario manualLookupWorkerS
 			state, _ := repository.GetOperation(ctx, parent.ID)
 			t.Fatalf("manual proposal was not published with canonical dependencies: header=%+v operation=%+v err=%v", header, state, err)
 		}
+		if err := repository.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		db = testpostgres.Reopen(t, db)
+		repository = persistence.NewSetupManagerRepository(db)
+		if _, err := repository.GetOperation(ctx, childID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("completed lookup still present: %v", err)
+		}
+		snapshot, exists, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
+		if err != nil || !exists || snapshot.Pending || snapshot.CanonicalDependencies == nil ||
+			snapshot.AcceptedPayloadSHA256 != fmt.Sprintf("%x", seal.Payload) {
+			t.Fatalf("lost sealed manual response after cleanup: exists=%t err=%v", exists, err)
+		}
+		reopened, _, err := persistence.NewIncomingMatchCandidateRepository(db).Get(ctx, group.ID)
+		if err != nil || reopened == nil || reopened.EvaluationRevision != header.EvaluationRevision || requests.Load() != wantRequests {
+			t.Fatalf("manual result changed after cleanup: requests=%d err=%v", requests.Load(), err)
+		}
 	}
 }
 

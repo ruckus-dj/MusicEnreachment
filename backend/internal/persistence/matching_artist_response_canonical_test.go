@@ -43,6 +43,11 @@ func TestAppendCanonicalArtistProjection(t *testing.T) {
 	if err := appendCanonicalArtistProjection(&result, nil, &sets, receipt, uuid.New(), providerID, "config", releaseID.String()); err == nil {
 		t.Fatal("cross-source receipt was accepted")
 	}
+	receipt.Projection.ReleaseProjectionVersion = 0
+	if _, err := receipt.Projection.SelectedReleaseDependencies(releaseID.String()); err == nil {
+		t.Fatal("unversioned projection accepted")
+	}
+	receipt.Projection.ReleaseProjectionVersion = 1
 	receipt.Role = "canonical_header"
 	if err := appendCanonicalArtistProjection(&result, nil, &sets, receipt, sourceID, providerID, "config", releaseID.String()); err == nil {
 		t.Fatal("compact header was accepted as a full lookup")

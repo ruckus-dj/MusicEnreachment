@@ -88,7 +88,7 @@ func readIncomingMatchAutomaticHistory(ctx context.Context, tx bun.Tx, groupID u
 		LEFT JOIN LATERAL (
 			SELECT request.evaluation_revision, receipt.outcome, op.state, op.started_at
 			FROM matching_apply_request request
-			JOIN operation op ON op.id=request.apply_operation_id
+			LEFT JOIN operation op ON op.id=request.apply_operation_id
 			LEFT JOIN matching_apply_receipt receipt ON receipt.apply_operation_id=request.apply_operation_id
 				AND receipt.group_id=request.group_id
 			WHERE request.group_id=groups.id AND request.parent_run_id=latest.id
@@ -131,11 +131,13 @@ func readAutomaticArtistHistory(ctx context.Context, tx bun.Tx, run incomingMatc
 	err := tx.NewRaw(`WITH phases AS (
 		SELECT revision, phase, input, output, response_provenance FROM matching_acquisition_phase WHERE run_id=?
 	), provider AS (
-		SELECT child.id, child.kind, dependency.cache_key, child.input_snapshot->>'query' AS query,
+		SELECT dependency.request_id AS id, COALESCE(child.kind, dependency.accepted_artist_response->>'kind') AS kind,
+			dependency.cache_key, COALESCE(child.input_snapshot->>'query',
+				regexp_replace(dependency.cache_key,'^artist-search:[0-9]+:[0-9]+:','')) AS query,
 			child.started_at IS NOT NULL OR dependency.terminal_outcome IS NOT NULL AS attempted,
 			dependency.accepted_artist_response->'payload' AS payload
 		FROM matching_provider_dependency dependency
-		JOIN operation child ON child.id=dependency.request_id
+		LEFT JOIN operation child ON child.id=dependency.request_id
 		WHERE dependency.parent_run_id=?
 	), artist_search AS (
 		SELECT query, CASE WHEN jsonb_typeof(payload->'artists')='array'
@@ -171,7 +173,7 @@ func readAutomaticArtistHistory(ctx context.Context, tx bun.Tx, run incomingMatc
 					AND jsonb_typeof(payload->'ReleaseKeys')='array' LIMIT 1),
 				(SELECT (doc->>'catalog_count')::int FROM (
 					SELECT revision, CASE WHEN phase='artist_release_headers' THEN input ELSE output END AS doc
-					FROM phases WHERE phase IN ('artist_release_headers','catalog_ready','artist_catalog_page')
+					FROM phases WHERE phase IN ('artist_release_headers','artist_catalog_page')
 				) catalog WHERE doc->'complete'='true'::jsonb AND jsonb_typeof(doc->'catalog_count')='number'
 				ORDER BY revision DESC LIMIT 1)) END,
 			COALESCE(outcome.reason, '')
@@ -179,7 +181,7 @@ func readAutomaticArtistHistory(ctx context.Context, tx bun.Tx, run incomingMatc
 			WHERE phase='waiting_policy' AND output->>'reason' IN ('catalog_no_results','no_candidates')
 			ORDER BY revision DESC LIMIT 1) AS reason) outcome
 		WHERE outcome.reason IS NOT NULL OR EXISTS (SELECT 1 FROM provider WHERE kind='provider_artist_release_browse' AND attempted)
-			OR EXISTS (SELECT 1 FROM phases WHERE phase IN ('catalog_ready','artist_release_headers'))
+			OR EXISTS (SELECT 1 FROM phases WHERE phase='artist_release_headers')
 		UNION ALL
 		SELECT 3, 'releases', '', (SELECT jsonb_array_length(input->'ranked_release_ids') FROM phases
 			WHERE phase='release_hydration' AND jsonb_typeof(input->'ranked_release_ids')='array'

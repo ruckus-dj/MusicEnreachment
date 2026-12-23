@@ -263,6 +263,7 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 }
 
 type manualMatchingTxState struct {
+	currentMembers  map[uuid.UUID]IncomingMatchMemberFence
 	header          IncomingMatchEvaluationHeader
 	fence           IncomingMatchProviderFence
 	release         MatchingRelease
@@ -294,8 +295,6 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	if state.header.ResultKind == MatchingArtistCurrentResultKind || state.header.ResultKind == MatchingFallbackCurrentResultKind {
 		return previewManualCurrentArtistTx(ctx, tx, state, releaseID, assignments)
 	}
-	// ResultKind is not part of legacy preview digests.
-	state.header.ResultKind = ""
 	if err := json.Unmarshal(state.header.ProviderFences, &state.fence); err != nil {
 		return result, state, fmt.Errorf("manual matching: decode provider fences: %w", err)
 	}
@@ -308,6 +307,25 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	}
 	if len(group.Members) == 0 {
 		return result, state, ErrIncomingMatchConflict
+	}
+	// Resolve execution again under the source locks on both preview and
+	// confirmation. Keep the saved evaluation immutable. The usual prelude
+	// validates the resolved work, active membership and provider fences.
+	ids := make([]uuid.UUID, len(group.Members))
+	for i, member := range group.Members {
+		ids[i] = member.FileMemberID
+	}
+	currentMembers, err := currentManualMatchingMembers(ctx, tx, groupID, ids)
+	if err != nil {
+		return result, state, err
+	}
+	if !sameManualMemberFences(group.Members, currentMembers) {
+		return result, state, ErrIncomingMatchConflict
+	}
+	group.Members = currentMembers
+	state.currentMembers = make(map[uuid.UUID]IncomingMatchMemberFence, len(currentMembers))
+	for _, member := range currentMembers {
+		state.currentMembers[member.FileMemberID] = member
 	}
 	evaluation := IncomingMatchEvaluation{ExpectedGroupsRevision: state.header.GroupsRevision, ExpectedGroupingEpoch: state.header.GroupingEpoch, PolicyVersion: state.header.PolicyVersion, Provider: state.fence, Groups: []IncomingMatchGroupEvaluation{group}}
 	if state.header.FenceVersion == 2 {
@@ -796,31 +814,30 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 			}
 			appliedOverrides[assignment.ProviderTrackID] = true
 		}
-		var workID uuid.UUID
-		if err := tx.NewRaw(`SELECT work_id FROM incoming_match_evaluation_member WHERE group_id=? AND file_member_id=?`, preview.GroupID, assignment.FileMemberID).Scan(ctx, &workID); err != nil {
-			return err
-		}
-		var variants []uuid.UUID
-		if err := tx.NewRaw(`SELECT DISTINCT media_variant_id FROM source_work_variant_identity WHERE work_id=? ORDER BY media_variant_id`, workID).Scan(ctx, &variants); err != nil {
-			return err
-		}
-		if len(variants) == 0 {
+		member, ok := state.currentMembers[assignment.FileMemberID]
+		if !ok {
 			return ErrIncomingMatchConflict
 		}
-		metadataResultID, err := sourceWorkMetadataResultID(ctx, tx, workID)
+		var variantID uuid.UUID
+		err = tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?`, member.WorkID).Scan(ctx, &variantID)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && len(member.SourceSHA256) != 0 && variantID != member.FileMemberID {
+			return ErrIncomingMatchConflict
+		}
 		if err != nil {
 			return err
 		}
-		for _, variantID := range variants {
-			if err := attachTrackSource(ctx, tx, localTrackID, variantID, materializationAuthority{method: "manual"}, metadataResultID); err != nil {
-				return err
-			}
-			if confirmed != nil {
-				*confirmed = append(*confirmed, manualConfirmedLink{
-					FileMemberID: assignment.FileMemberID, LocalTrackID: localTrackID,
-					MediaVariantID: variantID,
-				})
-			}
+		metadataResultID, err := sourceWorkMetadataResultID(ctx, tx, member.WorkID)
+		if err != nil {
+			return err
+		}
+		if err := attachTrackSource(ctx, tx, localTrackID, variantID, materializationAuthority{method: "manual"}, metadataResultID); err != nil {
+			return err
+		}
+		if confirmed != nil {
+			*confirmed = append(*confirmed, manualConfirmedLink{
+				FileMemberID: assignment.FileMemberID, LocalTrackID: localTrackID,
+				MediaVariantID: variantID,
+			})
 		}
 	}
 	return nil

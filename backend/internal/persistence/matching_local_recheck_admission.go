@@ -43,7 +43,7 @@ func (repository *IncomingMatchCandidateRepository) CaptureMatchingLayoutTarget(
 	return target, nil
 }
 
-func applyAutomaticLocalFallbackTx(ctx context.Context, tx bun.Tx, operationID uuid.UUID, preview MatchingLocalPreview, captures []IncomingGroupingCapture, bindings matchingBindingChanges) (uuid.UUID, uuid.UUID, matchingLocalRecheckSnapshot, error) {
+func applyAutomaticLocalFallbackTx(ctx context.Context, tx bun.Tx, operationID uuid.UUID, decision automaticLocalFallbackOperationSnapshot, preview MatchingLocalPreview, captures []IncomingGroupingCapture, bindings matchingBindingChanges) (uuid.UUID, uuid.UUID, matchingLocalRecheckSnapshot, error) {
 	if operationID == uuid.Nil || len(captures) == 0 {
 		return uuid.Nil, uuid.Nil, matchingLocalRecheckSnapshot{}, ErrIncomingMatchConflict
 	}
@@ -52,7 +52,7 @@ func applyAutomaticLocalFallbackTx(ctx context.Context, tx bun.Tx, operationID u
 		return uuid.Nil, uuid.Nil, matchingLocalRecheckSnapshot{}, err
 	}
 	recheckID, err := createMatchingLocalRecheckTx(ctx, tx, matchingLocalRecheckAdmission{
-		OperationID: operationID, ProviderReleaseID: preview.ProviderReleaseID, LocalReleaseID: localReleaseID,
+		ApplyDecision: decision, OperationID: operationID, ProviderReleaseID: preview.ProviderReleaseID, LocalReleaseID: localReleaseID,
 		Captures: captures, Sources: sources,
 	})
 	if err != nil {
@@ -198,7 +198,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 			return fmt.Errorf("apply automatic Local fallback: preview evidence changed: %w", ErrIncomingMatchConflict)
 		}
 		operationID := uuid.New()
-		snapshot, err := json.Marshal(automaticLocalFallbackOperationSnapshot{
+		decision := automaticLocalFallbackOperationSnapshot{
 			SchemaVersion:             1,
 			GroupID:                   commit.GroupID,
 			OutageRunID:               commit.OutageRunID,
@@ -206,7 +206,8 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 			ProviderReleaseID:         commit.ProviderReleaseID,
 			DecisionDigest:            decisionDigest,
 			PolicyVersion:             MatchingLayoutPolicyVersion,
-		})
+		}
+		snapshot, err := json.Marshal(decision)
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: encode operation snapshot: %w", err)
 		}
@@ -218,7 +219,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 			return fmt.Errorf("apply automatic Local fallback: create apply operation: %w", err)
 		}
 		bindings := make(matchingBindingChanges)
-		localReleaseID, recheckID, incumbent, err := applyAutomaticLocalFallbackTx(ctx, tx, operationID, preview, captures, bindings)
+		localReleaseID, recheckID, incumbent, err := applyAutomaticLocalFallbackTx(ctx, tx, operationID, decision, preview, captures, bindings)
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: materialize layout and source veto: %w", err)
 		}
@@ -316,11 +317,10 @@ func matchingLocalFallbackExactReplay(
 	}
 	if err := tx.NewRaw(`SELECT recheck.id AS recheck_id,
 			COALESCE(recheck.incumbent_snapshot->>'local_release_id','') AS local_release_id,
-			operation.input_snapshot
+			recheck.incumbent_snapshot->'apply_decision' AS input_snapshot
 		FROM matching_local_recheck recheck
-		JOIN operation operation ON operation.id=recheck.local_apply_operation_id
 		WHERE recheck.state IN ('waiting','publishing')
-		AND operation.input_snapshot->>'group_id'=?`, commit.GroupID.String()).Scan(ctx, &rows); err != nil {
+		AND recheck.incumbent_snapshot->'apply_decision'->>'group_id'=?`, commit.GroupID.String()).Scan(ctx, &rows); err != nil {
 		return false, uuid.Nil, uuid.Nil, fmt.Errorf("apply automatic Local fallback: read existing rechecks: %w", err)
 	}
 	found := false
@@ -395,6 +395,7 @@ func automaticLocalFallbackDecisionDigest(layoutTarget json.RawMessage, provider
 }
 
 type matchingLocalRecheckAdmission struct {
+	ApplyDecision     automaticLocalFallbackOperationSnapshot
 	OperationID       uuid.UUID
 	ProviderReleaseID uuid.UUID
 	LocalReleaseID    uuid.UUID
@@ -411,12 +412,13 @@ type matchingLocalRecheckAdmission struct {
 // It is a witness, not editable recheck progress: the migration guard rejects
 // any later change to this column.
 type matchingLocalRecheckSnapshot struct {
-	Version               int                                  `json:"version"`
-	LocalApplyOperationID uuid.UUID                            `json:"local_apply_operation_id"`
-	ProviderReleaseID     uuid.UUID                            `json:"provider_release_id"`
-	LocalReleaseID        uuid.UUID                            `json:"local_release_id"`
-	PolicyVersion         string                               `json:"policy_version"`
-	Sources               []matchingLocalRecheckSnapshotSource `json:"sources"`
+	ApplyDecision         automaticLocalFallbackOperationSnapshot `json:"apply_decision"`
+	Version               int                                     `json:"version"`
+	LocalApplyOperationID uuid.UUID                               `json:"local_apply_operation_id"`
+	ProviderReleaseID     uuid.UUID                               `json:"provider_release_id"`
+	LocalReleaseID        uuid.UUID                               `json:"local_release_id"`
+	PolicyVersion         string                                  `json:"policy_version"`
+	Sources               []matchingLocalRecheckSnapshotSource    `json:"sources"`
 }
 
 // matchingLocalRecheckSnapshotSource pins one exact physical capture to the
@@ -632,6 +634,7 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	}
 
 	snapshot := matchingLocalRecheckSnapshot{
+		ApplyDecision:         input.ApplyDecision,
 		Version:               1,
 		LocalApplyOperationID: input.OperationID,
 		ProviderReleaseID:     input.ProviderReleaseID,

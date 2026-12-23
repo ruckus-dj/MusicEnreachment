@@ -149,6 +149,15 @@ func TestAutomaticFallbackProofRetirementPostgreSQL(t *testing.T) {
 		t.Fatalf("retire expired proof graph after existing cutoff: %v", err)
 	}
 	assertFallbackRetirementGraph(t, ctx, db, parentID, childID, false)
+	var preserved bool
+	if err := db.NewRaw(`SELECT EXISTS (
+		SELECT FROM matching_apply_request request JOIN matching_apply_receipt receipt USING (apply_operation_id,group_id)
+		WHERE request.parent_run_id IS NULL AND request.group_id=? AND request.evaluation_revision<>''
+		AND request.apply_operation_id=? AND receipt.outcome='applied'
+	) AND (SELECT count(*) FROM operation_completion_receipt WHERE operation_id IN (?,?))=2`,
+		groupID, childID, parentID, childID).Scan(ctx, &preserved); err != nil || !preserved {
+		t.Fatalf("retired application evidence: preserved=%t err=%v", preserved, err)
+	}
 	var highWaterAfter, manualRevisionAfter int64
 	if err := db.NewRaw(`SELECT high_water FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &highWaterAfter); err != nil || highWaterAfter != highWaterBefore {
 		t.Fatalf("retirement changed generation high-water: before=%d after=%d err=%v", highWaterBefore, highWaterAfter, err)
@@ -390,6 +399,12 @@ func assertFallbackRetirementGraph(t *testing.T, ctx context.Context, db interfa
 	t.Helper()
 	counts := readFallbackRetirementCounts(t, ctx, db, parentID, childID)
 	for name, count := range counts {
+		if !retained && name == "apply_receipt" {
+			if count != 1 {
+				t.Fatalf("retirement lost the settled apply receipt: count=%d", count)
+			}
+			continue
+		}
 		if !retained && count != 0 {
 			t.Fatalf("retirement closure %s count=%d retained=%v, want zero", name, count, retained)
 		}

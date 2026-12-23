@@ -14,27 +14,25 @@ import (
 
 type admissionWorkerRepository struct {
 	*missingReceiptRepository
-	mode        string
-	hasRequests bool
-	err         error
+	err error
 }
 
-func (r *admissionWorkerRepository) GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error) {
-	return r.mode, r.hasRequests, r.err
+func (r *admissionWorkerRepository) GetMatchingAcquisition(context.Context, uuid.UUID) (persistence.MatchingAcquisitionSnapshot, bool, error) {
+	return r.snapshot, r.err == nil, r.err
 }
 
-func TestMatchingWorkerAdmissionCutover(t *testing.T) {
+func TestMatchingWorkerAdmissionProof(t *testing.T) {
 	transient := errors.New("database unavailable")
 	for _, tc := range []struct {
-		name        string
-		mode        string
-		hasRequests bool
-		err         error
-		wantFail    int
+		name     string
+		wantErr  error
+		err      error
+		wantFail int
 	}{
-		{name: "unmarked artist", hasRequests: true, wantFail: 1},
-		{name: "marked artist", mode: "canonical_artist_v1", hasRequests: true},
-		{name: "read error", err: transient},
+		{name: "missing artist proof", err: persistence.ErrMatchingDiscoveryProvenanceMissing, wantFail: 1},
+		{name: "verified artist"},
+		{name: "read error", err: transient, wantErr: transient},
+		{name: "freshness conflict", err: persistence.ErrIncomingMatchConflict, wantErr: persistence.ErrIncomingMatchConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			op := matchingWorkerTestOperation()
@@ -42,13 +40,13 @@ func TestMatchingWorkerAdmissionCutover(t *testing.T) {
 			repo := &admissionWorkerRepository{missingReceiptRepository: &missingReceiptRepository{
 				matchingWorkerTestRepository: base,
 				snapshot:                     persistence.MatchingAcquisitionSnapshot{Intent: persistence.MatchingAcquisitionIntent{SchemaVersion: 2}},
-			}, mode: tc.mode, hasRequests: tc.hasRequests, err: tc.err}
+			}, err: tc.err}
 			worker := NewMatchingEvaluationWorker(repo, &service.MatchingEvaluationService{}, service.NewOperations(&matchingOperationTestRepository{op: op})).
 				WithAcquisition(service.NewMatchingAcquisitionService(repo, missingReceiptProvider{}, missingReceiptRiver{}))
 			job := &river.Job[service.MatchingEvaluationOperationArgs]{JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1}, Args: service.MatchingEvaluationOperationArgs{OperationID: op.ID}}
 			err := worker.Work(context.Background(), job)
-			if !errors.Is(err, tc.err) || base.failCalls != tc.wantFail {
-				t.Fatalf("error=%v failures=%d, want error=%v failures=%d", err, base.failCalls, tc.err, tc.wantFail)
+			if !errors.Is(err, tc.wantErr) || base.failCalls != tc.wantFail {
+				t.Fatalf("error=%v failures=%d, want error=%v failures=%d", err, base.failCalls, tc.wantErr, tc.wantFail)
 			}
 		})
 	}

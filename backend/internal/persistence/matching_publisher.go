@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"sort"
 	"strings"
 	"time"
 
@@ -55,11 +54,7 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 		}
 		// The shared helper locks source/group, authority, provider, and evaluation
 		// state before replacing any published result.
-		allowedAuthorityMode := "automatic"
-		if evaluation.MatchingAuthorityMode == "manual_review" {
-			allowedAuthorityMode = "manual_review"
-		}
-		if err := replaceIncomingMatchesTx(ctx, tx, evaluation, expected, allowedAuthorityMode, lockAndValidateSealedMatchingProvider); err != nil {
+		if err := replaceIncomingMatchesTx(ctx, tx, evaluation, expected, "manual_review", lockAndValidateMatchProvider); err != nil {
 			return err
 		}
 		var targetIDs []uuid.UUID
@@ -159,31 +154,6 @@ type matchingPublisherRun struct {
 	ActiveExecutionEpoch *int64 `bun:"active_execution_epoch"`
 }
 
-type matchingPublisherPlan struct {
-	SchemaVersion int                             `json:"schema_version"`
-	GroupingEpoch int64                           `json:"grouping_epoch"`
-	Targets       []MatchingTarget                `json:"targets"`
-	PolicyVersion string                          `json:"policy_version"`
-	Scope         matchingPublisherQueryScope     `json:"evaluation_query_scope"`
-	Providers     []matchingPublisherPlanProvider `json:"provider_requests"`
-}
-
-type matchingPublisherQueryScope struct {
-	GroupIDs           []uuid.UUID            `json:"group_ids"`
-	ReleaseKeysByFile  map[uuid.UUID][]string `json:"release_keys_by_file"`
-	AcoustIDKeysByFile map[uuid.UUID]string   `json:"acoustid_keys_by_file,omitempty"`
-	SearchKeysByFile   map[uuid.UUID]struct {
-		Release   string `json:"release"`
-		Recording string `json:"recording"`
-	} `json:"search_keys_by_file"`
-}
-
-type matchingPublisherPlanProvider struct {
-	ProviderSourceID              uuid.UUID `json:"provider_source_id"`
-	EndpointConfigurationIdentity string    `json:"endpoint_configuration_identity"`
-	ProviderID                    uuid.UUID `json:"provider_id"`
-}
-
 type matchingPublisherRunPlan struct {
 	Plan                  json.RawMessage `bun:"immutable_plan"`
 	GroupingEpoch         int64           `bun:"grouping_epoch"`
@@ -202,61 +172,10 @@ func validateMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID uuid.U
 		FROM matching_run WHERE id=?`, runID).Scan(ctx, &run); err != nil {
 		return fmt.Errorf("publish matching evaluation: load admitted plan: %w", err)
 	}
-	var planEnvelope struct {
-		Mode string `json:"mode"`
-	}
-	if json.Unmarshal(run.Plan, &planEnvelope) == nil && planEnvelope.Mode == "manual_review" {
-		if err := validateManualMatchingPlanEvaluation(ctx, tx, runID, run, *evaluation); err != nil {
-			return err
-		}
-		evaluation.MatchingAuthorityMode = "manual_review"
-		return captureMatchingRunTargetAuthorities(ctx, tx, runID, evaluation)
-	}
-	var plan matchingPublisherPlan
-	if err := json.Unmarshal(run.Plan, &plan); err != nil {
-		return fmt.Errorf("publish matching evaluation: decode admitted plan: %w", err)
-	}
-	if plan.SchemaVersion != 2 && plan.SchemaVersion != 3 {
-		return fmt.Errorf("publish matching evaluation: admitted plan schema version is unsupported")
-	}
-	if plan.SchemaVersion == 2 && len(plan.Scope.AcoustIDKeysByFile) != 0 || plan.SchemaVersion == 3 && len(plan.Scope.AcoustIDKeysByFile) == 0 {
-		return fmt.Errorf("publish matching evaluation: admitted plan version does not match its AcoustID scope")
-	}
-	if plan.GroupingEpoch != run.GroupingEpoch || evaluation.ExpectedGroupingEpoch != run.GroupingEpoch || plan.PolicyVersion != run.PolicyVersion || evaluation.PolicyVersion != run.PolicyVersion || len(plan.Targets) == 0 || len(plan.Scope.GroupIDs) != len(plan.Targets) {
-		return fmt.Errorf("publish matching evaluation: evaluation does not match admitted plan")
-	}
-	targets := append([]MatchingTarget(nil), plan.Targets...)
-	sort.Slice(targets, func(i, j int) bool { return targets[i].GroupID.String() < targets[j].GroupID.String() })
-	groupIDs := append([]uuid.UUID(nil), plan.Scope.GroupIDs...)
-	sort.Slice(groupIDs, func(i, j int) bool { return groupIDs[i].String() < groupIDs[j].String() })
-	if len(targets) != len(evaluation.Groups) || len(groupIDs) != len(targets) {
-		return fmt.Errorf("publish matching evaluation: evaluated groups do not match admitted plan")
-	}
-	evaluated := make(map[uuid.UUID]IncomingMatchGroupEvaluation, len(evaluation.Groups))
-	for _, group := range evaluation.Groups {
-		evaluated[group.GroupID] = group
-	}
-	for i, target := range targets {
-		group, exists := evaluated[target.GroupID]
-		if !exists || target.GroupID == uuid.Nil || target.Revision == "" || target.GroupID != groupIDs[i] || target.Revision != group.GroupRevision {
-			return fmt.Errorf("publish matching evaluation: evaluated group differs from admitted target")
-		}
-	}
-	if err := validateMatchingPlanQueryScope(plan.Scope, *evaluation); err != nil {
+	if err := validateManualMatchingPlanEvaluation(ctx, tx, runID, run, *evaluation); err != nil {
 		return err
 	}
-	if evaluation.Provider.ProviderSourceID != run.ProviderSourceID || evaluation.Provider.ConfigurationIdentity != run.ConfigurationIdentity {
-		return fmt.Errorf("publish matching evaluation: provider identity differs from admitted plan")
-	}
-	for _, provider := range plan.Providers {
-		if provider.ProviderSourceID != run.ProviderSourceID || provider.EndpointConfigurationIdentity != run.ConfigurationIdentity || provider.ProviderID != evaluation.Provider.ProviderID {
-			return fmt.Errorf("publish matching evaluation: provider request differs from admitted plan")
-		}
-	}
-	if len(plan.Providers) == 0 {
-		return fmt.Errorf("publish matching evaluation: admitted provider request is missing")
-	}
-	evaluation.MatchingAuthorityMode = "automatic"
+	evaluation.MatchingAuthorityMode = "manual_review"
 	return captureMatchingRunTargetAuthorities(ctx, tx, runID, evaluation)
 }
 
@@ -301,7 +220,7 @@ func validateManualMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID 
 	if err := decoder.Decode(&plan); err != nil || decoder.Decode(new(any)) != io.EOF || plan.SchemaVersion != 1 || plan.Mode != "manual_review" || plan.RequestID == uuid.Nil || plan.GroupID == uuid.Nil || plan.GroupRevision == "" || plan.Evaluation != nil && *plan.Evaluation == "" || plan.ReleaseMBID == uuid.Nil || plan.LookupID == uuid.Nil || !jsonObject(plan.Plan) || !jsonObject(plan.GroupContext) || !jsonObject(plan.SourceContext) {
 		return fmt.Errorf("publish matching evaluation: manual plan is invalid")
 	}
-	if evaluation.ScopeVersion != 4 || evaluation.ExpectedGroupingEpoch != run.GroupingEpoch || evaluation.PolicyVersion != run.PolicyVersion || len(evaluation.Groups) != 1 || evaluation.Groups[0].GroupID != plan.GroupID || evaluation.Groups[0].GroupRevision != plan.GroupRevision || evaluation.Provider.ProviderSourceID != run.ProviderSourceID || evaluation.Provider.ConfigurationIdentity != run.ConfigurationIdentity {
+	if run.FenceVersion != 1 || evaluation.ScopeVersion != 4 || evaluation.ExpectedGroupingEpoch != run.GroupingEpoch || evaluation.PolicyVersion != run.PolicyVersion || len(evaluation.Groups) != 1 || evaluation.Groups[0].GroupID != plan.GroupID || evaluation.Groups[0].GroupRevision != plan.GroupRevision || evaluation.Provider.ProviderSourceID != run.ProviderSourceID || evaluation.Provider.ConfigurationIdentity != run.ConfigurationIdentity {
 		return fmt.Errorf("publish matching evaluation: manual evaluation differs from admitted scope")
 	}
 	var capturedSource struct {
@@ -356,10 +275,10 @@ func validateManualMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID 
 		return fmt.Errorf("publish matching evaluation: manual authority evidence differs from admission")
 	}
 	var lookupEvidence struct {
-		RequestID         uuid.UUID `json:"request_id"`
-		GroupID           uuid.UUID `json:"group_id"`
-		LookupOperationID uuid.UUID `json:"lookup_operation_id"`
-		PayloadSHA256     string    `json:"payload_sha256"`
+		RequestID        uuid.UUID `json:"request_id"`
+		GroupID          uuid.UUID `json:"group_id"`
+		ProjectionSHA256 string    `json:"projection_sha256"`
+		PayloadSHA256    string    `json:"payload_sha256"`
 	}
 	rawLookup, exists := evidence["manual_lookup"]
 	if !exists {
@@ -367,7 +286,7 @@ func validateManualMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID 
 	}
 	decoder = json.NewDecoder(bytes.NewReader(rawLookup))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&lookupEvidence); err != nil || decoder.Decode(new(any)) != io.EOF || lookupEvidence.RequestID != plan.RequestID || lookupEvidence.GroupID != plan.GroupID || lookupEvidence.LookupOperationID != plan.LookupID || len(lookupEvidence.PayloadSHA256) != 64 {
+	if err := decoder.Decode(&lookupEvidence); err != nil || decoder.Decode(new(any)) != io.EOF || lookupEvidence.RequestID != plan.RequestID || lookupEvidence.GroupID != plan.GroupID || len(lookupEvidence.ProjectionSHA256) != 64 || len(lookupEvidence.PayloadSHA256) != 64 {
 		return fmt.Errorf("publish matching evaluation: accepted manual lookup evidence differs from admission")
 	}
 	var lookupSeal struct {
@@ -386,16 +305,16 @@ func validateManualMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID 
 		FROM manual_matching_lookup_seal seal
 		JOIN manual_matching_admission admission ON admission.request_id=seal.request_id
 		JOIN matching_provider_dependency dependency ON dependency.parent_run_id=admission.run_id AND dependency.request_id=seal.lookup_operation_id AND dependency.cache_key=seal.cache_key
-		JOIN operation lookup ON lookup.id=seal.lookup_operation_id
 		WHERE seal.request_id=? AND seal.lookup_operation_id=? AND seal.sealed_at IS NOT NULL
-		AND dependency.terminal_outcome='succeeded' AND lookup.state='succeeded'
-		FOR SHARE OF seal,dependency,lookup`, plan.RequestID, plan.LookupID).Scan(ctx, &lookupSeal); err != nil {
+		AND dependency.terminal_outcome='succeeded'
+		FOR SHARE OF seal,dependency`, plan.RequestID, plan.LookupID).Scan(ctx, &lookupSeal); err != nil {
 		return fmt.Errorf("publish matching evaluation: read sealed manual lookup: %w", err)
 	}
 	evidencePayloadDigest := mustDecodeSHA256(lookupEvidence.PayloadSHA256)
 	if lookupSeal.RequestID != plan.RequestID || lookupSeal.LookupID != plan.LookupID || lookupSeal.ProviderSourceID != capturedSource.ProviderSourceID ||
 		lookupSeal.ConfigurationIdentity != capturedSource.ConfigurationIdentity || lookupSeal.CacheKey != admission.CacheKey ||
 		len(lookupSeal.PayloadSHA256) != sha256.Size || len(lookupSeal.ProjectionSHA256) != sha256.Size ||
+		!equalDigest(lookupSeal.ProjectionSHA256, mustDecodeSHA256(lookupEvidence.ProjectionSHA256)) ||
 		len(evidencePayloadDigest) != sha256.Size || !equalDigest(lookupSeal.PayloadSHA256, evidencePayloadDigest) {
 		return fmt.Errorf("publish matching evaluation: manual lookup does not match its immutable seal")
 	}
@@ -419,13 +338,13 @@ func validateManualMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID 
 	if !selected {
 		return fmt.Errorf("publish matching evaluation: manual canonical receipt does not include selected release: %w", ErrMatchingCanonicalDependenciesStale)
 	}
-	cacheRevisions := effectiveMatchCacheRevisions(evaluation.Provider)
+	cacheRevisions := evaluation.Provider.CacheRevisions
 	_, hasCacheRevision := cacheRevisions[lookupSeal.CacheKey]
 	if len(cacheRevisions) != 1 || !hasCacheRevision || len(evaluation.Provider.ReleaseKeys) != 1 || evaluation.Provider.ReleaseKeys[0] != plan.ReleaseMBID.String() {
 		return fmt.Errorf("publish matching evaluation: manual provider scope differs from sealed lookup")
 	}
 	var captured []IncomingMatchMemberFence
-	if json.Unmarshal(admission.Members, &captured) != nil || !sameManualMembers(captured, evaluation.Groups[0].Members) {
+	if json.Unmarshal(admission.Members, &captured) != nil || !sameManualMemberFences(captured, evaluation.Groups[0].Members) {
 		return fmt.Errorf("publish matching evaluation: captured manual member scope changed")
 	}
 	return nil
@@ -437,237 +356,4 @@ func mustDecodeSHA256(value string) []byte {
 		return nil
 	}
 	return decoded
-}
-
-func sameManualMembers(left, right []IncomingMatchMemberFence) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i].FileMemberID != right[i].FileMemberID || left[i].WorkID != right[i].WorkID || !reflect.DeepEqual(left[i].SourceSHA256, right[i].SourceSHA256) {
-			return false
-		}
-	}
-	return true
-}
-
-func validateMatchingPlanQueryScope(scope matchingPublisherQueryScope, evaluation IncomingMatchEvaluation) error {
-	memberGroups := make(map[uuid.UUID]map[uuid.UUID]struct{}, len(evaluation.Groups))
-	expectedReleaseKeys := make(map[string]struct{})
-	expectedQueryKeys := make(map[string]struct{})
-	selectedMembers := 0
-	for _, group := range evaluation.Groups {
-		members := make(map[uuid.UUID]struct{}, len(group.Members))
-		for _, member := range group.Members {
-			members[member.FileMemberID] = struct{}{}
-		}
-		memberGroups[group.GroupID] = members
-		selectedMembers += len(members)
-	}
-	if len(scope.ReleaseKeysByFile) != selectedMembers || len(scope.SearchKeysByFile) != selectedMembers {
-		return fmt.Errorf("publish matching evaluation: admitted query scope does not cover exactly the evaluated members")
-	}
-	for memberID, key := range scope.AcoustIDKeysByFile {
-		if key == "" || !matchingQueryScopeContainsMember(memberGroups, memberID) {
-			return fmt.Errorf("publish matching evaluation: admitted AcoustID scope contains an invalid member or key")
-		}
-	}
-	if len(evaluation.Provider.AcoustIDSources) != len(scope.AcoustIDKeysByFile) {
-		return fmt.Errorf("publish matching evaluation: AcoustID source fences do not cover exactly the admitted scope")
-	}
-	sourceByMember := make(map[uuid.UUID]IncomingMatchAcoustIDSourceFence, len(evaluation.Provider.AcoustIDSources))
-	for _, source := range evaluation.Provider.AcoustIDSources {
-		key, scoped := scope.AcoustIDKeysByFile[source.FileMemberID]
-		if !scoped || source.CacheKey != key {
-			return fmt.Errorf("publish matching evaluation: AcoustID source fence is outside admitted scope")
-		}
-		if _, duplicate := sourceByMember[source.FileMemberID]; duplicate {
-			return fmt.Errorf("publish matching evaluation: AcoustID source fence repeats a member")
-		}
-		sourceByMember[source.FileMemberID] = source
-	}
-	for memberID, releases := range scope.ReleaseKeysByFile {
-		keys, ok := scope.SearchKeysByFile[memberID]
-		if !ok || keys.Release == "" || keys.Recording == "" {
-			return fmt.Errorf("publish matching evaluation: admitted search identity is missing")
-		}
-		for index, key := range releases {
-			if key == "" || index > 0 && releases[index-1] >= key {
-				return fmt.Errorf("publish matching evaluation: admitted release identities are not canonical")
-			}
-			expectedReleaseKeys[key] = struct{}{}
-		}
-		expectedQueryKeys[keys.Release] = struct{}{}
-		expectedQueryKeys[keys.Recording] = struct{}{}
-	}
-	for memberID := range scope.SearchKeysByFile {
-		if !matchingQueryScopeContainsMember(memberGroups, memberID) {
-			return fmt.Errorf("publish matching evaluation: admitted query scope contains an unselected member")
-		}
-	}
-	for _, group := range evaluation.Groups {
-		var evidence struct {
-			Files []struct {
-				FileMemberID      uuid.UUID       `json:"file_member_id"`
-				ReleaseQueryKey   string          `json:"release_query_key"`
-				RecordingQueryKey string          `json:"recording_query_key"`
-				AcoustIDEvidence  json.RawMessage `json:"acoustid_cache_evidence"`
-			} `json:"files"`
-		}
-		if err := json.Unmarshal(group.Evidence, &evidence); err != nil || len(evidence.Files) != len(group.Members) {
-			return fmt.Errorf("publish matching evaluation: group evidence does not verify the admitted query scope")
-		}
-		seen := make(map[uuid.UUID]struct{}, len(evidence.Files))
-		groupMembers := memberGroups[group.GroupID]
-		for _, file := range evidence.Files {
-			if _, belongsToGroup := groupMembers[file.FileMemberID]; !belongsToGroup {
-				return fmt.Errorf("publish matching evaluation: group evidence contains a member from another group")
-			}
-			keys, ok := scope.SearchKeysByFile[file.FileMemberID]
-			if !ok || keys.Release == "" || keys.Recording == "" || keys.Release != file.ReleaseQueryKey || keys.Recording != file.RecordingQueryKey {
-				return fmt.Errorf("publish matching evaluation: evaluated query identity differs from admitted scope")
-			}
-			if _, duplicate := seen[file.FileMemberID]; duplicate {
-				return fmt.Errorf("publish matching evaluation: group evidence repeats a member")
-			}
-			acoustIDKey, scoped := scope.AcoustIDKeysByFile[file.FileMemberID]
-			if scoped && len(file.AcoustIDEvidence) == 0 {
-				return fmt.Errorf("publish matching evaluation: scoped AcoustID evidence field is missing")
-			}
-			if !scoped && len(file.AcoustIDEvidence) != 0 && string(file.AcoustIDEvidence) != "null" {
-				return fmt.Errorf("publish matching evaluation: AcoustID evidence is outside admitted scope")
-			}
-			if scoped && len(file.AcoustIDEvidence) != 0 && string(file.AcoustIDEvidence) != "null" {
-				var actual struct {
-					CacheKey         string `json:"cache_key"`
-					AcceptedRevision string `json:"accepted_revision"`
-					Diagnostic       string `json:"diagnostic"`
-				}
-				if err := json.Unmarshal(file.AcoustIDEvidence, &actual); err != nil {
-					return fmt.Errorf("publish matching evaluation: AcoustID evidence differs from admitted key")
-				}
-				if actual.Diagnostic != "" {
-					if actual.CacheKey != "" || actual.AcceptedRevision != "" {
-						return fmt.Errorf("publish matching evaluation: diagnostic AcoustID evidence contains a score reference")
-					}
-					for _, fence := range evaluation.Provider.AcoustID {
-						if fence.FileMemberID == file.FileMemberID {
-							return fmt.Errorf("publish matching evaluation: diagnostic AcoustID evidence has a response fence")
-						}
-					}
-					if _, ok := sourceByMember[file.FileMemberID]; !ok {
-						return fmt.Errorf("publish matching evaluation: diagnostic AcoustID evidence lacks a source fence")
-					}
-					seen[file.FileMemberID] = struct{}{}
-					continue
-				}
-				if actual.CacheKey != acoustIDKey || actual.AcceptedRevision == "" {
-					return fmt.Errorf("publish matching evaluation: AcoustID evidence differs from admitted key")
-				}
-				source, ok := sourceByMember[file.FileMemberID]
-				if !ok || source.ExpectedAcceptedRevision == nil || *source.ExpectedAcceptedRevision != actual.AcceptedRevision {
-					return fmt.Errorf("publish matching evaluation: AcoustID evidence differs from source revision fence")
-				}
-				fenced := false
-				for _, fence := range evaluation.Provider.AcoustID {
-					if fence.FileMemberID == file.FileMemberID && fence.CacheKey == acoustIDKey && fence.AcceptedRevision == actual.AcceptedRevision {
-						fenced = true
-					}
-				}
-				if !fenced {
-					return fmt.Errorf("publish matching evaluation: AcoustID evidence is not fenced by accepted response")
-				}
-			}
-			if scoped && string(file.AcoustIDEvidence) == "null" {
-				source, ok := sourceByMember[file.FileMemberID]
-				if !ok || source.ExpectedAcceptedRevision != nil {
-					return fmt.Errorf("publish matching evaluation: absent AcoustID evidence disagrees with source revision fence")
-				}
-				for _, fence := range evaluation.Provider.AcoustID {
-					if fence.FileMemberID == file.FileMemberID {
-						return fmt.Errorf("publish matching evaluation: absent AcoustID evidence has an unexpected cache fence")
-					}
-				}
-			}
-			seen[file.FileMemberID] = struct{}{}
-		}
-		if len(seen) != len(memberGroups[group.GroupID]) {
-			return fmt.Errorf("publish matching evaluation: group evidence omits an evaluated member")
-		}
-	}
-	for _, fence := range evaluation.Provider.AcoustID {
-		if key, ok := scope.AcoustIDKeysByFile[fence.FileMemberID]; !ok || key != fence.CacheKey {
-			return fmt.Errorf("publish matching evaluation: AcoustID response fence is outside admitted scope")
-		}
-	}
-	for _, fence := range evaluation.Provider.AcoustIDSources {
-		if fence.ExpectedAcceptedRevision == nil {
-			continue
-		}
-		found := false
-		for _, response := range evaluation.Provider.AcoustID {
-			if response.FileMemberID == fence.FileMemberID && response.CacheKey == fence.CacheKey && response.AcceptedRevision == *fence.ExpectedAcceptedRevision {
-				found = true
-				break
-			}
-		}
-		// Diagnostics intentionally do not apply the accepted response to scoring.
-		if !found {
-			for _, group := range evaluation.Groups {
-				var evidence struct {
-					Files []struct {
-						FileMemberID uuid.UUID `json:"file_member_id"`
-						Evidence     struct {
-							Diagnostic string `json:"diagnostic"`
-						} `json:"acoustid_cache_evidence"`
-					} `json:"files"`
-				}
-				_ = json.Unmarshal(group.Evidence, &evidence)
-				for _, file := range evidence.Files {
-					if file.FileMemberID == fence.FileMemberID && file.Evidence.Diagnostic != "" {
-						found = true
-					}
-				}
-			}
-		}
-		if !found {
-			return fmt.Errorf("publish matching evaluation: source revision lacks matching response evidence")
-		}
-	}
-	queryRevisions := effectiveMatchCacheRevisions(evaluation.Provider)
-	if len(queryRevisions) != len(expectedQueryKeys) {
-		return fmt.Errorf("publish matching evaluation: cached query revisions differ from admitted search scope")
-	}
-	for key := range expectedQueryKeys {
-		if _, ok := queryRevisions[key]; !ok {
-			return fmt.Errorf("publish matching evaluation: cached query revisions omit an admitted search key")
-		}
-	}
-	if len(expectedReleaseKeys) != len(evaluation.Provider.ReleaseKeys) {
-		return fmt.Errorf("publish matching evaluation: inspected releases differ from admitted scope")
-	}
-	for _, key := range evaluation.Provider.ReleaseKeys {
-		if _, ok := expectedReleaseKeys[key]; !ok {
-			return fmt.Errorf("publish matching evaluation: inspected release differs from admitted scope")
-		}
-	}
-	return nil
-}
-
-// effectiveMatchCacheRevisions gives validation and locking one canonical view
-// of both multi-query fences and legacy single-key fences.
-func effectiveMatchCacheRevisions(fence IncomingMatchProviderFence) map[string]*string {
-	if len(fence.CacheRevisions) != 0 {
-		return fence.CacheRevisions
-	}
-	return map[string]*string{fence.CacheKey: fence.CacheRevision}
-}
-
-func matchingQueryScopeContainsMember(memberGroups map[uuid.UUID]map[uuid.UUID]struct{}, memberID uuid.UUID) bool {
-	for _, members := range memberGroups {
-		if _, ok := members[memberID]; ok {
-			return true
-		}
-	}
-	return false
 }

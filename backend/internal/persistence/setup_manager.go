@@ -2222,14 +2222,14 @@ func (repository *SetupManagerRepository) DeleteSucceededBefore(ctx context.Cont
 }
 
 // retireEligibleObsoleteQuiescedMatchingRuns is deliberately separate from
-// succeeded-operation cleanup: old automatic V2/V3 runs retain their operation
+// succeeded-operation cleanup: artist and fallback runs retain their operation
 // state until their durable execution and all references have drained.
 func (repository *SetupManagerRepository) DeleteObsoleteQuiescedMatchingRuns(ctx context.Context, before time.Time) error {
 	var runIDs []uuid.UUID
 	if err := repository.db.NewRaw(`SELECT run.id FROM matching_run run
 		JOIN operation parent ON parent.id=run.operation_id
 		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
-		WHERE acquisition.intent_version IN (2,3) AND parent.kind='matching_evaluation_v1'
+		WHERE `+matchingAutomaticIntentsSQL+` AND parent.kind='matching_evaluation_v1'
 		  AND parent.state IN ('queued','running','failed')
 		  AND run.quiesced_at IS NOT NULL
 		  AND run.quiesced_at < LEAST(?, transaction_timestamp() - interval '24 hours')
@@ -2274,7 +2274,7 @@ func obsoleteQuiescedMatchingRunRetirementEligible(ctx context.Context, tx bun.T
 		SELECT 1 FROM matching_run run
 		JOIN operation parent ON parent.id=run.operation_id
 		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
-		WHERE run.id=? AND acquisition.intent_version IN (2,3)
+		WHERE run.id=? AND `+matchingAutomaticIntentsSQL+`
 		  AND parent.kind='matching_evaluation_v1' AND parent.state IN ('queued','running','failed')
 		  AND run.quiesced_at IS NOT NULL
 		  AND run.active_river_job_id IS NULL AND run.active_river_attempt IS NULL AND run.active_execution_epoch IS NULL
@@ -2318,7 +2318,7 @@ func (repository *SetupManagerRepository) retireEligibleAutomaticFallbackProofs(
 	var runIDs []uuid.UUID
 	if err := repository.db.NewRaw(`SELECT run.id FROM matching_run run
 		JOIN operation parent ON parent.id=run.operation_id
-		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND acquisition.intent_version=3
+		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND `+matchingFallbackIntentSQL+`
 		WHERE parent.kind='matching_evaluation_v1' AND parent.state='succeeded'
 		  AND parent.finished_at < LEAST(?, transaction_timestamp() - interval '24 hours') AND run.state='succeeded'
 		ORDER BY run.id`, before).Scan(ctx, &runIDs); err != nil {
@@ -2382,13 +2382,11 @@ func lockMatchingProofRetirement(ctx context.Context, tx bun.Tx, runID uuid.UUID
 }
 
 // Only call after proving retirement eligibility and settling scan references
-// in this transaction. Delete the apply receipts before their request links;
-// all other proof and operation writes also roll back together. The final
-// operation delete cascades through the run and its artist-search revision;
-// an authority confirmation against that run can no longer succeed.
+// in this transaction. Keep applied decisions keyed by group and revision,
+// without retaining the retired run as a replay authority.
 func deleteRetiredMatchingProof(ctx context.Context, tx bun.Tx, runID uuid.UUID, parentStates []string) error {
 	statements := []struct{ name, sql string }{
-		{"apply receipts", `DELETE FROM matching_apply_receipt receipt USING matching_apply_request request WHERE request.parent_run_id=? AND request.apply_operation_id=receipt.apply_operation_id`},
+		{"settled apply links", `UPDATE matching_apply_request request SET parent_run_id=NULL WHERE parent_run_id=? AND EXISTS (SELECT FROM matching_apply_receipt receipt WHERE receipt.apply_operation_id=request.apply_operation_id)`},
 		{"apply requests", `DELETE FROM matching_apply_request WHERE parent_run_id=?`},
 		{"fallback search receipts", `DELETE FROM matching_fallback_search_receipt WHERE run_id=?`},
 		{"acquisition phases", `DELETE FROM matching_acquisition_phase WHERE run_id=?`},
@@ -2402,12 +2400,16 @@ func deleteRetiredMatchingProof(ctx context.Context, tx bun.Tx, runID uuid.UUID,
 			return fmt.Errorf("delete %s for retired matching run %s: %w", statement.name, runID, err)
 		}
 	}
-	result, err := tx.NewRaw(operationWriteSQL(`DELETE FROM operation WHERE id=(SELECT operation_id FROM matching_run WHERE id=?)
+	result, err := tx.NewRaw(operationHistoryDeleteSQL(`DELETE FROM operation WHERE id=(SELECT operation_id FROM matching_run WHERE id=?)
 		AND kind='matching_evaluation_v1' AND state IN (?)`), runID, bun.List(parentStates)).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("delete retired matching operation for run %s: %w", runID, err)
 	}
-	return requireRowsAffected(result, 1, "delete retired matching operation")
+	if err := requireRowsAffected(result, 1, "delete retired matching operation"); err != nil {
+		return err
+	}
+	_, err = tx.NewRaw(`DELETE FROM matching_run WHERE id=?`, runID).Exec(ctx)
+	return err
 }
 
 func fallbackRunRetirementEligible(ctx context.Context, tx bun.Tx, runID uuid.UUID, before time.Time) (bool, error) {
@@ -2415,7 +2417,7 @@ func fallbackRunRetirementEligible(ctx context.Context, tx bun.Tx, runID uuid.UU
 	err := tx.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM matching_run run
 		JOIN operation parent ON parent.id=run.operation_id
-		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND acquisition.intent_version=3
+		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND `+matchingFallbackIntentSQL+`
 		WHERE run.id=? AND parent.kind='matching_evaluation_v1' AND parent.state='succeeded'
 		  AND parent.finished_at < LEAST(?::timestamptz, transaction_timestamp() - interval '24 hours')
 		  AND run.state='succeeded'

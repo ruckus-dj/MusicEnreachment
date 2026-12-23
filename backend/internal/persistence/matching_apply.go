@@ -168,7 +168,7 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 	if header.CanonicalReviewStale {
 		return ErrIncomingMatchConflict
 	}
-	if err := lockAndValidateSealedMatchingProvider(ctx, tx, evaluation); err != nil {
+	if err := lockAndValidateMatchProvider(ctx, tx, evaluation); err != nil {
 		if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
 			return fmt.Errorf("apply matching evaluation: canonical evidence changed: %w: %w", ErrIncomingMatchConflict, err)
 		}

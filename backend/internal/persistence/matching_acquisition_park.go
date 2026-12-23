@@ -2,7 +2,6 @@ package persistence
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -59,10 +58,10 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(phase.Output, &output); err != nil || output.State != "waiting_policy" ||
-		(output.Reason != "artist_search_no_results" && output.Reason != "artist_not_fit" && output.Reason != "catalog_no_results" && output.Reason != "no_candidates") {
+		(output.Reason != "artist_search_no_results" && output.Reason != "artist_not_fit" && output.Reason != "catalog_no_results") {
 		return false, fmt.Errorf("park matching acquisition: empty search outcome is invalid")
 	}
-	catalogEmpty := output.Reason == "catalog_no_results" || output.Reason == "no_candidates"
+	catalogEmpty := output.Reason == "catalog_no_results"
 	artistNotFit := output.Reason == "artist_not_fit"
 	if recovery != nil && (output.Reason != "artist_search_no_results" || expectedRevision != 0) {
 		return false, fmt.Errorf("route empty artist recovery: expected the initial empty search")
@@ -100,33 +99,9 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 			ORDER BY generation.group_id FOR NO KEY UPDATE OF generation, current_group`, operationID).Scan(ctx, &lockedGroups); err != nil {
 			return fmt.Errorf("park matching acquisition: lock target groups: %w", err)
 		}
-		var stale bool
-		switch fenceVersion {
-		case 2:
-			if err := validateMatchingRunFence(ctx, tx, operationID, fenceVersion); err != nil {
-				return err
-			}
-			if err := tx.NewRaw(`SELECT EXISTS (
-				SELECT 1 FROM matching_run_target target
-				LEFT JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-				LEFT JOIN incoming_group current_group ON current_group.id=target.group_id
-				WHERE target.run_id=? AND (generation.current_run_id IS DISTINCT FROM target.run_id OR
-					generation.high_water IS DISTINCT FROM target.target_generation OR current_group.revision IS DISTINCT FROM target.captured_group_revision))`, operationID).Scan(ctx, &stale); err != nil {
-				return fmt.Errorf("park matching acquisition: validate target generations: %w", err)
-			}
-		case 1:
-			if err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM matching_run_target target
-			LEFT JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-			LEFT JOIN incoming_group current_group ON current_group.id=target.group_id
-			WHERE target.run_id=? AND (generation.current_run_id IS DISTINCT FROM target.run_id OR
-				generation.high_water IS DISTINCT FROM target.target_generation OR
-				current_group.revision IS DISTINCT FROM target.captured_group_revision)
-			) OR EXISTS (SELECT 1 FROM incoming_grouping_state WHERE singleton=true AND needs_refresh=true)`, operationID).Scan(ctx, &stale); err != nil {
-				return fmt.Errorf("park matching acquisition: validate target generations: %w", err)
-			}
-		default:
-			return fmt.Errorf("park matching acquisition: unsupported fence version %d", fenceVersion)
+		stale, err := staleArtistAcquisitionTarget(ctx, tx, operationID, fenceVersion)
+		if err != nil {
+			return err
 		}
 		if stale {
 			return nil
@@ -180,14 +155,11 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 		}
 		expectedPhase := "admitted"
 		if catalogEmpty {
-			expectedPhase = "catalog_ready"
-			if output.Reason == "catalog_no_results" && acquisition.Phase == MatchingAcquisitionArtistCatalogPage {
-				expectedPhase = MatchingAcquisitionArtistCatalogPage
-			}
-		} else if artistNotFit && acquisition.Phase == MatchingAcquisitionArtistCardLookup {
+			expectedPhase = MatchingAcquisitionArtistCatalogPage
+		} else if artistNotFit {
 			expectedPhase = MatchingAcquisitionArtistCardLookup
 		}
-		if !supportedMatchingAcquisitionIntentVersion(acquisition.Version) || acquisition.Phase != expectedPhase || acquisition.Revision != expectedRevision {
+		if acquisition.Version != matchingAutomaticAcquisitionIntentVersion || acquisition.Phase != expectedPhase || acquisition.Revision != expectedRevision {
 			return nil
 		}
 		var intent MatchingAcquisitionIntent
@@ -223,9 +195,8 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 		searchRequest := phase.Input
 		var canonicalDeps *MatchingCanonicalDependencies
 		var cardEvidence *matchingArtistCardReviewEvidence
-		canonicalEmptyCatalog := catalogEmpty && expectedPhase == MatchingAcquisitionArtistCatalogPage
-		if canonicalEmptyCatalog {
-			if acquisition.Version != matchingAutomaticAcquisitionIntentVersion || expectedRevision != 2 || !matchingJSONEqual(phase.Input, previous.Output) {
+		if catalogEmpty {
+			if expectedRevision != 2 || !matchingJSONEqual(phase.Input, previous.Output) {
 				return fmt.Errorf("park matching acquisition: canonical catalog cursor is invalid")
 			}
 			var err error
@@ -234,34 +205,8 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 				return err
 			}
 			searchRequest = intent.InitialProviderInputs[0].Input
-		} else if catalogEmpty {
-			if !json.Valid(phase.Input) || !json.Valid(previous.Output) || string(phase.Input) != string(previous.Output) {
-				return fmt.Errorf("park matching acquisition: catalog wait does not match the saved manifest")
-			}
-			kind, payload, err := validateMatchingAcquisitionResponse(ctx, tx, operationID, provenance[0])
-			if err != nil {
-				return err
-			}
-			var page struct {
-				Count    *int               `json:"release-count"`
-				Offset   *int               `json:"release-offset"`
-				Releases *[]json.RawMessage `json:"releases"`
-			}
-			var manifest struct {
-				Count *int     `json:"catalog_count"`
-				IDs   []string `json:"release_ids"`
-			}
-			if kind != "provider_artist_release_browse" || json.Unmarshal(payload, &page) != nil || page.Count == nil || *page.Count != 0 || page.Offset == nil || *page.Offset != 0 || page.Releases == nil || len(*page.Releases) != 0 ||
-				json.Unmarshal(phase.Input, &manifest) != nil || manifest.Count == nil || *manifest.Count != 0 || len(manifest.IDs) != 0 {
-				return fmt.Errorf("park matching acquisition: accepted catalog does not prove an empty result")
-			}
-			resultHash := sha256.Sum256(payload)
-			if fmt.Sprintf("%x", resultHash[:]) != provenance[0].PayloadSHA {
-				return fmt.Errorf("park matching acquisition: accepted catalog payload changed")
-			}
-			acceptedSearchPayload = payload
 		} else if expectedPhase == MatchingAcquisitionArtistCardLookup {
-			if acquisition.Version != matchingAutomaticAcquisitionIntentVersion || expectedRevision != 1 || !matchingJSONEqual(phase.Input, previous.Input) {
+			if expectedRevision != 1 || !matchingJSONEqual(phase.Input, previous.Input) {
 				return fmt.Errorf("park matching acquisition: artist card phase is invalid")
 			}
 			var search []matchingAcquisitionResponseProvenance
@@ -309,7 +254,7 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 				initial.CacheKey != fmt.Sprintf("artist-search:0:%d:%s", request.Limit, strings.TrimSpace(request.Query)) {
 				return fmt.Errorf("park matching acquisition: captured initial search is invalid")
 			}
-			kind, payload, err := validateMatchingAcquisitionResponse(ctx, tx, operationID, provenance[0])
+			receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, operationID, provenance[0])
 			if err != nil {
 				return err
 			}
@@ -318,66 +263,26 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 				Count   *int               `json:"count"`
 				Offset  *int               `json:"offset"`
 			}
-			if kind != "provider_artist_search" || json.Unmarshal(payload, &accepted) != nil || accepted.Artists == nil ||
+			if receipt.Kind != "provider_artist_search" || json.Unmarshal(receipt.Payload, &accepted) != nil || accepted.Artists == nil ||
 				accepted.Count == nil || accepted.Offset == nil || *accepted.Offset != request.Offset {
 				return fmt.Errorf("park matching acquisition: accepted search result is invalid")
 			}
-			if artistNotFit {
-				var marker struct {
-					Mode string `json:"canonical_mode"`
-				}
-				if json.Unmarshal(previous.Output, &marker) != nil || marker.Mode == "canonical_artist_v1" {
-					return fmt.Errorf("park matching acquisition: canonical artist requires a direct card for fit")
-				}
-				if *accepted.Count < 1 || len(*accepted.Artists) == 0 {
-					return fmt.Errorf("park matching acquisition: accepted search does not contain a result for artist-fit review")
-				}
-				var top struct {
-					ID   string `json:"id"`
-					Name string `json:"name"`
-				}
-				if json.Unmarshal((*accepted.Artists)[0], &top) != nil || strings.TrimSpace(top.Name) == "" {
-					return fmt.Errorf("park matching acquisition: accepted top artist is invalid")
-				}
-				parsedID, parseErr := uuid.Parse(top.ID)
-				if parseErr != nil || parsedID == uuid.Nil || parsedID.String() != strings.ToLower(top.ID) {
-					return fmt.Errorf("park matching acquisition: accepted top artist id is invalid")
-				}
-				if len(intent.CapturedMembers) == 0 {
-					return fmt.Errorf("park matching acquisition: saved metadata capture is empty")
-				}
-				fit, available, fitErr := MatchingCapturedArtistFit(intent.CapturedMembers, top.Name)
-				if fitErr != nil {
-					return fmt.Errorf("park matching acquisition: evaluate accepted artist fit: %w", fitErr)
-				}
-				if available && fit >= 0.70 {
-					return fmt.Errorf("park matching acquisition: accepted artist satisfies the fit policy")
-				}
-			} else if *accepted.Count != 0 || len(*accepted.Artists) != 0 {
+			if *accepted.Count != 0 || len(*accepted.Artists) != 0 {
 				return fmt.Errorf("park matching acquisition: accepted search does not prove an empty initial result")
 			}
-			resultHash := sha256.Sum256(payload)
-			if fmt.Sprintf("%x", resultHash[:]) != provenance[0].PayloadSHA {
-				return fmt.Errorf("park matching acquisition: accepted search payload changed")
+			acceptedSearchPayload = receipt.Payload
+			var marker struct {
+				Mode string `json:"canonical_mode"`
 			}
-			acceptedSearchPayload = payload
-			if !artistNotFit {
-				var marker struct {
-					Mode string `json:"canonical_mode"`
-				}
-				if json.Unmarshal(previous.Output, &marker) != nil {
-					return fmt.Errorf("park matching acquisition: admitted mode is invalid")
-				}
-				if marker.Mode == "canonical_artist_v1" {
-					canonicalDeps = &MatchingCanonicalDependencies{SchemaVersion: MatchingCanonicalDependenciesSchemaVersion,
-						Scope:    MatchingCanonicalScope{ProviderSourceID: sourceFence.SourceID, ConfigurationIdentity: sourceFence.Identity},
-						Entities: []MatchingCanonicalEntityRef{}, Discographies: []MatchingCanonicalDiscographyRef{}}
-				}
+			if json.Unmarshal(previous.Output, &marker) != nil || marker.Mode != "canonical_artist_v1" {
+				return fmt.Errorf("park matching acquisition: admitted mode is invalid")
 			}
+			canonicalDeps = &MatchingCanonicalDependencies{SchemaVersion: MatchingCanonicalDependenciesSchemaVersion,
+				Scope:    MatchingCanonicalScope{ProviderSourceID: sourceFence.SourceID, ConfigurationIdentity: sourceFence.Identity},
+				Entities: []MatchingCanonicalEntityRef{}, Discographies: []MatchingCanonicalDiscographyRef{}}
 		}
 		if recovery != nil {
-			if fenceVersion != 2 || acquisition.Version != matchingAutomaticAcquisitionIntentVersion ||
-				canonicalDeps == nil || len(targets) != 1 {
+			if canonicalDeps == nil || len(targets) != 1 {
 				return fmt.Errorf("route empty artist recovery: expected canonical artist acquisition")
 			}
 			if _, err := acceptedArtistSearchNamespace(ctx, tx, operationID, searchRequest, searchProvenance, sourceFence); err != nil {
@@ -390,10 +295,8 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 			}
 			canonicalDeps = &recovery.result.Dependencies
 		}
-		if acquisition.Version == matchingAutomaticAcquisitionIntentVersion && (!catalogEmpty || canonicalEmptyCatalog) {
-			if err := persistAutomaticArtistSearchReview(ctx, tx, operationID, intent, searchRequest, searchProvenance, acceptedSearchPayload, sourceFence, canonicalDeps, cardEvidence); err != nil {
-				return fmt.Errorf("park matching acquisition: persist artist-search review: %w", err)
-			}
+		if err := persistAutomaticArtistSearchReview(ctx, tx, operationID, intent, searchRequest, searchProvenance, acceptedSearchPayload, sourceFence, canonicalDeps, cardEvidence); err != nil {
+			return fmt.Errorf("park matching acquisition: persist artist-search review: %w", err)
 		}
 
 		now := time.Now().UTC()
