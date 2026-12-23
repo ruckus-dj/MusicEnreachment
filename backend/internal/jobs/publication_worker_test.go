@@ -13,6 +13,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic/testerrno"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -246,7 +247,7 @@ func TestPublicationWorkerSuppressesOverriddenRiverInstructions(t *testing.T) {
 	})
 	snooze := errors.Join(diagnosed, river.JobSnooze(time.Second))
 	cancelJob := river.JobCancel(diagnosed)
-	cleanup := fmt.Errorf("private staging path: %w", syscall.EIO)
+	cleanup := fmt.Errorf("private staging path: %w", testerrno.DeviceIO)
 	for _, tt := range []struct {
 		name        string
 		err         error
@@ -313,7 +314,7 @@ func TestPublicationWorkerSuppressesOverriddenRiverInstructions(t *testing.T) {
 				facts.Impact != deliverydiagnostic.ImpactFailed || facts.RetryCondition != "" || facts.NextStep == deliverydiagnostic.NextWait {
 				t.Errorf("safe error = %v, want sanitized failure; facts = %+v", safeErr, facts)
 			}
-			if tt.wantCleanup && (facts.Cleanup == nil || facts.Cleanup.OSCode != int(syscall.EIO) || !errors.Is(safeErr, cleanup)) {
+			if tt.wantCleanup && (facts.Cleanup == nil || facts.Cleanup.OSCode != int(testerrno.DeviceIO) || !errors.Is(safeErr, cleanup)) {
 				t.Errorf("lost cleanup cause: error = %v, facts = %+v", safeErr, facts.Cleanup)
 			}
 		})

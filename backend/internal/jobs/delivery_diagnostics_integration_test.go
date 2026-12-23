@@ -14,6 +14,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic/testerrno"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -42,7 +43,7 @@ func (*deliveryDiagnosticProbe) Work(ctx context.Context, job *river.Job[deliver
 		Stage: deliverydiagnostic.StagePreparingFile, Action: deliverydiagnostic.ActionCreateWriterMarker,
 		Role: deliverydiagnostic.RoleWriterMarker,
 	})
-	return deliverydiagnostic.WithCleanup(primary, &os.PathError{Op: "remove", Path: "/data/test-secret", Err: syscall.EACCES})
+	return deliverydiagnostic.WithCleanup(primary, &os.PathError{Op: "remove", Path: "/data/test-secret", Err: testerrno.AccessDenied})
 }
 
 func TestRiverPersistsRedactedDeliveryReason(t *testing.T) {
@@ -81,7 +82,7 @@ func TestRiverPersistsRedactedDeliveryReason(t *testing.T) {
 		output, ok := readDeliveryDiagnostic(job, job.Attempt)
 		if !ok || output.Reason != "filesystem_error" || output.OSCode != int(syscall.ENOENT) ||
 			output.Action != deliverydiagnostic.ActionCreateWriterMarker || output.Stage != deliverydiagnostic.StagePreparingFile ||
-			output.Cleanup == nil || output.Cleanup.OSCode != int(syscall.EACCES) ||
+			output.Cleanup == nil || output.Cleanup.OSCode != int(testerrno.AccessDenied) ||
 			strings.Contains(string(job.Metadata), "test-secret") {
 			t.Fatalf("River persisted incorrect or unsafe diagnostic metadata: %+v", output)
 		}

@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic/testerrno"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -79,7 +79,7 @@ func TestMoveDiagnosticSurvivesReadStackRestart(t *testing.T) {
 		}
 	}
 	cause := deliverydiagnostic.WithCleanup(
-		fmt.Errorf("nested-secret: %w", &os.PathError{Op: "open", Path: "/private/path-secret", Err: syscall.EACCES}),
+		fmt.Errorf("nested-secret: %w", &os.PathError{Op: "open", Path: "/private/path-secret", Err: testerrno.AccessDenied}),
 		readDiagnosticSQLFailure{},
 	)
 	stamped, outcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(ctx, stamp))
@@ -108,7 +108,7 @@ func TestMoveDiagnosticSurvivesReadStackRestart(t *testing.T) {
 	}
 	facts, reported := outcome()
 	if !reported || !deliverydiagnostic.FailureWasPersisted(stamped) ||
-		facts.Reason != "filesystem_error" || facts.OSCode != int(syscall.EACCES) ||
+		facts.Reason != "filesystem_error" || facts.OSCode != int(testerrno.AccessDenied) ||
 		facts.Action != deliverydiagnostic.ActionMoveTools || facts.Stage != deliverydiagnostic.StageMovingTools ||
 		facts.Role != deliverydiagnostic.RoleTool || facts.Impact != deliverydiagnostic.ImpactFailed ||
 		facts.Cleanup == nil || facts.Cleanup.SQLState != "40001" || facts.Cleanup.Reason != "database_contention" {
@@ -142,7 +142,7 @@ func TestMoveDiagnosticSurvivesReadStackRestart(t *testing.T) {
 	row := page.Operations[0]
 	diagnostic, ok := row["delivery_diagnostic"].(map[string]any)
 	if !ok || row["id"] != operation.ID.String() || row["state"] != "failed" ||
-		row["delivery_reason"] != "filesystem_error" || diagnostic["os_code"] != float64(syscall.EACCES) ||
+		row["delivery_reason"] != "filesystem_error" || diagnostic["os_code"] != float64(testerrno.AccessDenied) ||
 		diagnostic["action"] != string(deliverydiagnostic.ActionMoveTools) {
 		t.Fatalf("current operation missing owner or facts: %s", body)
 	}

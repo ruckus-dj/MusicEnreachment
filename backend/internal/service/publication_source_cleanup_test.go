@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic/testerrno"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -354,11 +355,11 @@ func TestPublicationSourceCleanupFailureFacts(t *testing.T) {
 		{name: "path unavailable", outcome: sourcefs.SourceRemovalNotRemoved, native: persistence.PublicationSourceCleanupNativeNotRemoved, err: errors.Join(sourcefs.ErrSourcePathUnavailable, os.ErrNotExist),
 			reason: deliverydiagnostic.ReasonSourcePathUnavailable, action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckInputs},
 		{name: "permission denied", outcome: sourcefs.SourceRemovalNotRemoved, native: persistence.PublicationSourceCleanupNativeNotRemoved,
-			err:    &os.PathError{Op: "remove", Path: "/private/source", Err: syscall.EACCES},
-			reason: deliverydiagnostic.ReasonPermissionDenied, action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckPermissions, osCode: int(syscall.EACCES)},
+			err:    &os.PathError{Op: "remove", Path: "/private/source", Err: testerrno.AccessDenied},
+			reason: deliverydiagnostic.ReasonPermissionDenied, action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckPermissions, osCode: int(testerrno.AccessDenied)},
 		{name: "permission denied resolving parent", outcome: sourcefs.SourceRemovalNotRemoved, native: persistence.PublicationSourceCleanupNativeNotRemoved,
-			err:    errors.Join(sourcefs.ErrSourcePathUnavailable, syscall.EACCES),
-			reason: deliverydiagnostic.ReasonPermissionDenied, action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckPermissions, osCode: int(syscall.EACCES)},
+			err:    errors.Join(sourcefs.ErrSourcePathUnavailable, testerrno.AccessDenied),
+			reason: deliverydiagnostic.ReasonPermissionDenied, action: deliverydiagnostic.ActionRemoveSourceFile, next: deliverydiagnostic.NextCheckPermissions, osCode: int(testerrno.AccessDenied)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := validPublicationSourceCleanupFake()

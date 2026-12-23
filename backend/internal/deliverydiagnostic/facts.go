@@ -57,7 +57,10 @@ func SafeSQLState(code string) string {
 // OSCodeOf extracts a bounded numeric errno, without platform error messages.
 func OSCodeOf(err error) int {
 	var errno syscall.Errno
-	if errors.As(err, &errno) && errno >= OSCodeMin && errno <= OSCodeMax {
+	if !errors.As(err, &errno) {
+		errno = statusErrno(err)
+	}
+	if errno >= OSCodeMin && errno <= OSCodeMax {
 		return int(errno)
 	}
 	return 0

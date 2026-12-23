@@ -6,8 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic/testerrno"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -24,7 +25,7 @@ func TestPlan18CleanupErrorDoesNotMaskPrimaryFailure(t *testing.T) {
 	t.Parallel()
 
 	const secret = "private-path"
-	primary := deliverydiagnostic.WithFacts(&os.PathError{Op: "open", Path: secret, Err: syscall.EACCES}, deliverydiagnostic.Facts{
+	primary := deliverydiagnostic.WithFacts(&os.PathError{Op: "open", Path: secret, Err: testerrno.AccessDenied}, deliverydiagnostic.Facts{
 		Action: deliverydiagnostic.ActionCreateWriterMarker,
 		Stage:  deliverydiagnostic.StagePreparingFile,
 		Role:   deliverydiagnostic.RoleWriterMarker,
@@ -38,14 +39,14 @@ func TestPlan18CleanupErrorDoesNotMaskPrimaryFailure(t *testing.T) {
 		return deliverydiagnostic.WithCleanup(primary, cleanup)
 	})
 	if err == nil || err.Error() != "delivery:permission_denied" ||
-		!errors.Is(err, syscall.EACCES) || !errors.Is(err, cleanup) {
+		!errors.Is(err, testerrno.AccessDenied) || !errors.Is(err, cleanup) {
 		t.Fatalf("unexpected delivery result: %v", err)
 	}
 	if got := logs.String(); strings.Contains(got, secret) ||
 		!strings.Contains(got, `"action":"create_writer_marker"`) ||
 		!strings.Contains(got, `"execution_stage":"preparing_file"`) ||
 		!strings.Contains(got, `"role":"writer_marker"`) ||
-		!strings.Contains(got, `"os_code":13`) ||
+		!strings.Contains(got, `"os_code":`+strconv.Itoa(int(testerrno.AccessDenied))+`,`) ||
 		!strings.Contains(got, `"cleanup":{"reason":"database_contention"`) ||
 		!strings.Contains(got, `"sqlstate":"55P03"`) {
 		t.Fatalf("unexpected execution diagnostic: %s", got)
