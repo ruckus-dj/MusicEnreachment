@@ -55,7 +55,7 @@ func TestReadScanPipelineStatusReadOnlyDoesNotFreezeTheLedger(t *testing.T) {
 	}
 }
 
-func TestReadPipelineQueueStatesReadsRunningAndReadyJobs(t *testing.T) {
+func TestReadPipelineQueueSnapshotReadsRunningAndReadyJobs(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -77,10 +77,11 @@ func TestReadPipelineQueueStatesReadsRunningAndReadyJobs(t *testing.T) {
 		t.Fatalf("insert not-yet-due job: %v", err)
 	}
 
-	states, err := repository.ReadPipelineQueueStates(ctx, []string{"provider-musicbrainz-public", "missing"})
+	queueSnapshot, err := repository.ReadPipelineQueueSnapshot(ctx, []string{"provider-musicbrainz-public", "missing"})
 	if err != nil {
 		t.Fatalf("read queue states: %v", err)
 	}
+	states := queueSnapshot.Queues
 	if len(states) != 2 || states[0].Name != "provider-musicbrainz-public" || states[1].Name != "missing" {
 		t.Fatalf("queue states = %#v", states)
 	}

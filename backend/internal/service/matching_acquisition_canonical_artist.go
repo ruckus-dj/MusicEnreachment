@@ -260,7 +260,7 @@ func (acquisition *MatchingAcquisitionService) advanceArtistReleaseHeaders(ctx c
 	if err != nil {
 		return false, true, err
 	}
-	catalog, _, err := parseMatchingDiscography(response.Payload, wave.ArtistMBID)
+	catalog, err := parseMatchingDiscography(response.Payload, wave.ArtistMBID)
 	if err != nil {
 		return false, true, err
 	}

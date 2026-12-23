@@ -14,7 +14,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestListDueMatchingLocalRechecksSkipsActiveHandoffsPostgreSQL(t *testing.T) {
+func TestCatchUpMatchingLocalRecheckDueJobsSkipsActiveHandoffsPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -97,22 +97,24 @@ func TestListDueMatchingLocalRechecksSkipsActiveHandoffsPostgreSQL(t *testing.T)
 	addDelivery(MatchingLocalRecheckSettlementArgs{RecheckID: obsolete, Due: obsoleteDue, HandoffID: obsoleteHandoff})
 	missing := addRecheck(staleDue.Add(3 * time.Second))
 
-	requirePage := func(want ...uuid.UUID) {
+	checkCatchUp := func(added int, want ...uuid.UUID) {
 		t.Helper()
-		ids, err := repository.ListDueMatchingLocalRechecks(ctx, 16)
+		count, err := repository.CatchUpMatchingLocalRecheckDueJobs(ctx, 16)
+		if err != nil || count != added {
+			t.Fatalf("catch up dispatchable rechecks = %d, %v; want %d", count, err, added)
+		}
+		var ids []uuid.UUID
+		err = db.NewRaw(`SELECT (args->>'recheck_id')::uuid FROM river_job WHERE kind=? ORDER BY id`, MatchingLocalRecheckDueJobKind).Scan(ctx, &ids)
 		if err != nil || !slices.Equal(ids, want) {
-			t.Fatalf("dispatchable rechecks = %v, %v; want %v", ids, err, want)
+			t.Fatalf("enqueued rechecks = %v, %v; want %v", ids, err, want)
 		}
 	}
-	requirePage(stale, unowned, obsolete, missing)
+	checkCatchUp(4, stale, unowned, obsolete, missing)
 	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now()
 		WHERE args->>'recheck_id'=?`, fetching.String()); err != nil {
 		t.Fatal(err)
 	}
-	requirePage(fetching, stale, unowned, obsolete, missing)
-	if count, err := repository.CatchUpMatchingLocalRecheckDueJobs(ctx, 16); err != nil || count != 5 {
-		t.Fatalf("catch up dispatchable rechecks = %d, %v; want 5", count, err)
-	}
+	checkCatchUp(1, stale, unowned, obsolete, missing, fetching)
 
 	target := MatchingLocalRecheckTarget{ID: stale, Next: staleDue, ProviderConfigurationIdentity: uuid.NewString()}
 	postponedUntil := firstDue.Add(2 * time.Hour)

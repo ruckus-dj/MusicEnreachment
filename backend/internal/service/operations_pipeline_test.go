@@ -18,18 +18,26 @@ type pipelineQueueFixture struct {
 	queues []string
 }
 
-func (fixture *pipelineQueueFixture) ReadPipelineQueueStates(_ context.Context, queues []string) ([]persistence.PipelineQueueState, error) {
+func (fixture *pipelineQueueFixture) ReadPipelineQueueSnapshot(_ context.Context, queues []string) (persistence.PipelineQueueSnapshot, error) {
 	fixture.queues = append([]string(nil), queues...)
-	return fixture.states, nil
+	return persistence.PipelineQueueSnapshot{Queues: fixture.states}, nil
+}
+
+func (*pipelineQueueFixture) ListRecentAutomaticPublicationOutcomes(context.Context) ([]persistence.AutomaticPublicationOutcome, error) {
+	return nil, nil
+}
+
+type pipelineRunKey struct {
+	scanID  uuid.UUID
+	attempt int
 }
 
 type pipelineRunFixture struct {
 	refs      []persistence.PipelineScanRunRef
-	statuses  map[uuid.UUID]persistence.ScanPipelineStatus
-	statusErr map[uuid.UUID]error
-	readCount map[uuid.UUID]int
-	readOnly  bool
 	limit     int
+	snapshots map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot
+	calls     []pipelineRunKey
+	err       error
 }
 
 func (fixture *pipelineRunFixture) ListRecentScanPipelineRuns(_ context.Context, limit int) ([]persistence.PipelineScanRunRef, error) {
@@ -37,118 +45,99 @@ func (fixture *pipelineRunFixture) ListRecentScanPipelineRuns(_ context.Context,
 	return fixture.refs, nil
 }
 
-func (fixture *pipelineRunFixture) ReadScanPipelineStatusReadOnly(_ context.Context, scanID uuid.UUID, _ int) (persistence.ScanPipelineStatus, error) {
-	fixture.readOnly = true
-	if fixture.readCount != nil {
-		fixture.readCount[scanID]++
-	}
-	if err := fixture.statusErr[scanID]; err != nil {
-		return persistence.ScanPipelineStatus{}, err
-	}
-	return fixture.statuses[scanID], nil
-}
-
-func TestOperationsPipelineDoesNotFreezeLegacyDerivedStatus(t *testing.T) {
-	completed, active := uuid.New(), uuid.New()
-	finished := time.Now()
-	runs := &pipelineRunFixture{
-		refs: []persistence.PipelineScanRunRef{
-			{ScanID: completed, Attempt: 1, Target: "original name"},
-			{ScanID: active, Attempt: 1},
-		},
-		statuses:  map[uuid.UUID]persistence.ScanPipelineStatus{completed: {FinishedAt: &finished}},
-		readCount: make(map[uuid.UUID]int),
-	}
-	pipeline := NewOperationsPipeline(&pipelineQueueFixture{}, runs, pipelineLimitFixture{}, nil)
-	if _, err := pipeline.Read(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	runs.refs[0].Target = "updated name"
-	runs.statuses[completed] = persistence.ScanPipelineStatus{}
-	snapshot, err := pipeline.Read(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runs.readCount[completed] != 2 || runs.readCount[active] != 2 ||
-		snapshot.Runs[0].Target != "updated name" || snapshot.Runs[0].FinishedAt != nil {
-		t.Fatalf("run reads = %v, runs = %+v", runs.readCount, snapshot.Runs)
-	}
-}
-
-type livePipelineRunFixture struct {
-	*pipelineRunFixture
-	current []persistence.ScanPipelineCurrentErrors
-	reads   int
-}
-
-func (fixture *livePipelineRunFixture) ReadScanPipelineCurrentErrors(
-	_ context.Context,
-	_ []persistence.PipelineScanRunRef,
-) ([]persistence.ScanPipelineCurrentErrors, error) {
-	fixture.reads++
-	return fixture.current, nil
-}
-
-func TestOperationsPipelineRefreshesCurrentErrorsWithoutRewritingHistory(t *testing.T) {
-	scanID, release := uuid.New(), uuid.New()
-	finished := time.Now()
-	detail := persistence.ScanPipelineArtworkFailure{
-		Reason: persistence.ScanPipelineAutomaticAlbumCoverUnavailable, ReleaseID: release,
-	}
-	one, zero := 1, 0
-	runs := &livePipelineRunFixture{
-		pipelineRunFixture: &pipelineRunFixture{
-			refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}, {ScanID: scanID, Attempt: 2}},
-			statuses: map[uuid.UUID]persistence.ScanPipelineStatus{
-				scanID: {
-					FinishedAt: &finished, Publication: persistence.ScanPipelineStageStatus{TerminalErrors: 1},
-					ArtworkFailures: []persistence.ScanPipelineArtworkFailure{detail},
-				},
-			},
-			readCount: make(map[uuid.UUID]int),
-		},
-		current: []persistence.ScanPipelineCurrentErrors{
-			{ScanID: scanID, Attempt: 2, Publication: &one, ArtworkFailures: []persistence.ScanPipelineArtworkFailure{detail}},
-		},
-	}
-	pipeline := NewOperationsPipeline(&pipelineQueueFixture{}, runs, pipelineLimitFixture{}, nil)
-	before, err := pipeline.Read(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	archived := before.Runs[0].Stages[4]
-	active := before.Runs[1].Stages[4]
-	if archived.CurrentErrors != nil || active.CurrentErrors == nil || *active.CurrentErrors != 1 ||
-		!reflect.DeepEqual(active.CurrentArtworkFailures, []persistence.ScanPipelineArtworkFailure{detail}) {
-		t.Fatalf("live errors were not keyed by attempt: archived=%+v active=%+v", archived, active)
-	}
-	runs.current = []persistence.ScanPipelineCurrentErrors{{ScanID: scanID, Attempt: 2, Publication: &zero}}
-	after, err := pipeline.Read(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	active = after.Runs[1].Stages[4]
-	if runs.reads != 2 || runs.readCount[scanID] != 4 || active.CurrentErrors == nil || *active.CurrentErrors != 0 ||
-		len(active.CurrentArtworkFailures) != 0 || active.Errors != 1 ||
-		!reflect.DeepEqual(active.ArtworkFailures, []persistence.ScanPipelineArtworkFailure{detail}) ||
-		!after.Runs[1].FinishedAt.Equal(finished) {
-		t.Fatalf("retry did not refresh only the overlay: live reads=%d historical reads=%v stage=%+v", runs.reads, runs.readCount, active)
-	}
-}
-
-type exactPipelineRunFixture struct {
-	*livePipelineRunFixture
-	snapshots map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot
-	calls     []pipelineRunKey
-	err       error
-}
-
-func (fixture *exactPipelineRunFixture) ReadScanPipelineAttemptSnapshot(
+func (fixture *pipelineRunFixture) ReadScanPipelineAttemptSnapshot(
 	_ context.Context, scanID uuid.UUID, attempt int,
 ) (persistence.ScanPipelineAttemptSnapshot, error) {
 	key := pipelineRunKey{scanID: scanID, attempt: attempt}
 	fixture.calls = append(fixture.calls, key)
 	return fixture.snapshots[key], fixture.err
+}
+
+func readPipelineRuns(t *testing.T, pipeline *OperationsPipeline) []PipelineRun {
+	t.Helper()
+	snapshot, err := pipeline.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot.Runs
+}
+
+func TestOperationsPipelineDoesNotFreezeLegacyDerivedStatus(t *testing.T) {
+	t.Parallel()
+	derived := pipelineRunKey{scanID: uuid.New(), attempt: 1}
+	active := pipelineRunKey{scanID: uuid.New(), attempt: 1}
+	finished := time.Now()
+	runs := &pipelineRunFixture{
+		refs: []persistence.PipelineScanRunRef{
+			{ScanID: derived.scanID, Attempt: derived.attempt, Target: "original name"},
+			{ScanID: active.scanID, Attempt: active.attempt},
+		},
+		snapshots: map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot{
+			derived: {Status: persistence.ScanPipelineStatus{
+				FinishedAt: &finished, CompletionState: persistence.ScanPipelineCompletionComplete,
+			}},
+			active: {},
+		},
+	}
+	pipeline := NewOperationsPipeline(&pipelineQueueFixture{}, runs, pipelineLimitFixture{}, nil)
+	before := readPipelineRuns(t, pipeline)
+	runs.refs[0].Target = "updated name"
+	runs.snapshots[derived] = persistence.ScanPipelineAttemptSnapshot{
+		Status: persistence.ScanPipelineStatus{CompletionState: persistence.ScanPipelineCompletionPending},
+	}
+	after := readPipelineRuns(t, pipeline)
+	if before[0].Target != "original name" || after[0].Target != "updated name" {
+		t.Fatalf("target did not refresh: before=%q after=%q", before[0].Target, after[0].Target)
+	}
+	if after[0].FinishedAt != nil ||
+		before[0].AutomaticCompletedAt == nil || after[0].AutomaticCompletedAt != nil {
+		t.Fatalf("derived finish was frozen by the service: before=%+v after=%+v", before[0], after[0])
+	}
+	if !reflect.DeepEqual(runs.calls, []pipelineRunKey{derived, active, derived, active}) {
+		t.Fatalf("expected both scans to be refreshed: %v", runs.calls)
+	}
+}
+
+func TestOperationsPipelineRefreshesCurrentErrorsWithoutRewritingHistory(t *testing.T) {
+	t.Parallel()
+	scanID := uuid.New()
+	current := pipelineRunKey{scanID: scanID, attempt: 2}
+	finished := time.Now()
+	one, zero := 1, 0
+	artwork := []persistence.ScanPipelineArtworkFailure{{
+		Reason: persistence.ScanPipelineAutomaticAlbumCoverUnavailable, ReleaseID: uuid.New(),
+	}}
+	runs := &pipelineRunFixture{
+		refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}, {ScanID: scanID, Attempt: 2}},
+		snapshots: map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot{
+			current: {
+				Status: persistence.ScanPipelineStatus{
+					FinishedAt: &finished, Frozen: true,
+					Publication:     persistence.ScanPipelineStageStatus{TerminalErrors: 1},
+					ArtworkFailures: artwork,
+				},
+				CurrentErrors: persistence.ScanPipelineCurrentErrors{Publication: &one, ArtworkFailures: artwork},
+			},
+		},
+	}
+	pipeline := NewOperationsPipeline(&pipelineQueueFixture{}, runs, pipelineLimitFixture{}, nil)
+	before := readPipelineRuns(t, pipeline)
+	publication := before[1].Stages[4]
+	if before[0].Stages[4].CurrentErrors != nil || publication.CurrentErrors == nil || *publication.CurrentErrors != 1 ||
+		!reflect.DeepEqual(publication.CurrentArtworkFailures, artwork) {
+		t.Fatalf("unexpected current publication failures: %+v", before)
+	}
+
+	updated := runs.snapshots[current]
+	updated.CurrentErrors = persistence.ScanPipelineCurrentErrors{Publication: &zero}
+	runs.snapshots[current] = updated
+	after := readPipelineRuns(t, pipeline)
+	publication = after[1].Stages[4]
+	if publication.CurrentErrors == nil || *publication.CurrentErrors != 0 || len(publication.CurrentArtworkFailures) != 0 ||
+		publication.Errors != 1 || !reflect.DeepEqual(publication.ArtworkFailures, artwork) ||
+		after[1].FinishedAt == nil || !after[1].FinishedAt.Equal(finished) {
+		t.Fatalf("retry changed publication history or retained current failures: %+v", after[1])
+	}
 }
 
 func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *testing.T) {
@@ -164,21 +153,10 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *t
 		Positions: &one, Partial: true, ScheduledAt: finished.Add(time.Hour),
 		JobID: 31, Kind: "matching_apply_v1", Reason: "provider_cooldown",
 	}
-	runs := &exactPipelineRunFixture{
-		livePipelineRunFixture: &livePipelineRunFixture{
-			pipelineRunFixture: &pipelineRunFixture{
-				refs: []persistence.PipelineScanRunRef{
-					{ScanID: scanID, Attempt: 1}, {ScanID: scanID, Attempt: 2},
-				},
-			},
-		},
+	runs := &pipelineRunFixture{
+		refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}, {ScanID: scanID, Attempt: 2}},
 		snapshots: map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot{
-			first: {
-				Status: persistence.ScanPipelineStatus{
-					FinishedAt: &finished, CompletionState: persistence.ScanPipelineCompletionComplete,
-					LastNewPublicationAt: &generated,
-				},
-			},
+			first: {Status: persistence.ScanPipelineStatus{LastNewPublicationAt: &generated}},
 			second: {
 				Status: persistence.ScanPipelineStatus{
 					FinishedAt: &finished, CompletionState: persistence.ScanPipelineCompletionComplete, Frozen: true,
@@ -193,12 +171,9 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *t
 	queues := &pipelineQueueFixture{states: []persistence.PipelineQueueState{{Name: "matching", Busy: 7, Ready: 8}}}
 	limits := pipelineLimitFixture{limits: []PipelineQueueLimit{{Name: "matching", Limit: 10}}}
 	pipeline := NewOperationsPipeline(queues, runs, limits, nil)
-	before, err := pipeline.Read(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	archived := before.Runs[0].Stages[3]
-	matching := before.Runs[1].Stages[3]
+	before := readPipelineRuns(t, pipeline)
+	archived := before[0].Stages[3]
+	matching := before[1].Stages[3]
 	if archived.Retry != nil || archived.Workload != nil || archived.CurrentErrors != nil {
 		t.Fatalf("archived attempt borrowed live or global data: %+v", archived)
 	}
@@ -212,39 +187,23 @@ func TestOperationsPipelineUsesExactAttemptSnapshotAndRefreshesLiveOverlays(t *t
 	updated.Workload = map[string]persistence.ScanPipelineWorkload{"matching": {}}
 	updated.Retries = nil
 	runs.snapshots[second] = updated
-	// Unlike the second attempt's durable history, the first attempt's
-	// derived finish can disappear when its state is re-evaluated.
-	runs.snapshots[first] = persistence.ScanPipelineAttemptSnapshot{
-		Status: persistence.ScanPipelineStatus{
-			CompletionState: persistence.ScanPipelineCompletionPending, LastNewPublicationAt: &generated,
-		},
-	}
-	after, err := pipeline.Read(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	matching = after.Runs[1].Stages[3]
+	after := readPipelineRuns(t, pipeline)
+	matching = after[1].Stages[3]
 	if matching.Workload == nil || *matching.Workload != (persistence.ScanPipelineWorkload{}) ||
 		matching.CurrentErrors == nil || *matching.CurrentErrors != 0 || matching.Retry != nil || matching.Errors != 3 ||
-		after.Runs[1].AutomaticCompletedAt == nil || !after.Runs[1].AutomaticCompletedAt.Equal(finished) {
-		t.Fatalf("live read did not refresh separately from completed history: %+v", after.Runs[1])
+		after[1].AutomaticCompletedAt == nil || !after[1].AutomaticCompletedAt.Equal(finished) {
+		t.Fatalf("live read did not refresh separately from completed history: %+v", after[1])
 	}
-	if before.Runs[0].AutomaticCompletedAt == nil || after.Runs[0].AutomaticCompletedAt != nil {
-		t.Fatalf("derived finish was frozen by the service: before=%+v after=%+v", before.Runs[0], after.Runs[0])
+	if after[0].LastOutputGeneratedAt == nil || !after[0].LastOutputGeneratedAt.Equal(generated) ||
+		after[1].LastOutputGeneratedAt != nil {
+		t.Fatalf("generation receipt must be independent of completion and keyed by attempt: %+v", after)
 	}
-	if after.Runs[0].LastOutputGeneratedAt == nil || !after.Runs[0].LastOutputGeneratedAt.Equal(generated) ||
-		after.Runs[1].LastOutputGeneratedAt != nil {
-		t.Fatalf("generation receipt must be independent of completion and keyed by attempt: %+v", after.Runs)
+	if !reflect.DeepEqual(runs.calls, []pipelineRunKey{first, second, first, second}) {
+		t.Fatalf("expected one combined read per attempt per request: %v", runs.calls)
 	}
-	if !reflect.DeepEqual(runs.calls, []pipelineRunKey{first, second, first, second}) || runs.readOnly || runs.reads != 0 {
-		t.Fatalf("expected one combined read per attempt per request: calls %v, separate status %t, separate errors %d",
-			runs.calls, runs.readOnly, runs.reads)
-	}
-
 	runs.err = errors.New("combined read unavailable")
-	if _, err := pipeline.Read(t.Context()); !errors.Is(err, runs.err) || runs.readOnly || runs.reads != 0 {
-		t.Fatalf("combined read must not fall back on error: err %v, separate status %t, separate errors %d",
-			err, runs.readOnly, runs.reads)
+	if _, err := pipeline.Read(t.Context()); !errors.Is(err, runs.err) {
+		t.Fatalf("combined read error = %v, want %v", err, runs.err)
 	}
 }
 
@@ -275,8 +234,8 @@ func TestOperationsPipelineReadBuildsBoundedSnapshot(t *testing.T) {
 	}}
 	runs := &pipelineRunFixture{
 		refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 2, Target: "/music/кис-кис"}},
-		statuses: map[uuid.UUID]persistence.ScanPipelineStatus{
-			scanID: {
+		snapshots: map[pipelineRunKey]persistence.ScanPipelineAttemptSnapshot{
+			{scanID: scanID, attempt: 2}: {Status: persistence.ScanPipelineStatus{
 				ScanPipelineAnalysisStatus: persistence.ScanPipelineAnalysisStatus{
 					ScanFinishedAt: &finished, ScanSafeError: &scanError,
 					Pending: 1, Failed: 2, GroupingPending: true,
@@ -284,7 +243,7 @@ func TestOperationsPipelineReadBuildsBoundedSnapshot(t *testing.T) {
 				Matching:    persistence.ScanPipelineStageStatus{Pending: 3, TerminalErrors: 4, ManualRequired: 5},
 				Publication: persistence.ScanPipelineStageStatus{Pending: 6, TerminalErrors: 7, ManualRequired: 8},
 				FinishedAt:  &finished,
-			},
+			}},
 		},
 	}
 	pipeline := NewOperationsPipeline(queues, runs, pipelineLimitFixture{limits: []PipelineQueueLimit{
@@ -296,8 +255,8 @@ func TestOperationsPipelineReadBuildsBoundedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read pipeline: %v", err)
 	}
-	if runs.limit != pipelineRecentRuns || !runs.readOnly {
-		t.Fatalf("run read limit=%d readOnly=%v, want %d and true", runs.limit, runs.readOnly, pipelineRecentRuns)
+	if runs.limit != pipelineRecentRuns {
+		t.Fatalf("run read limit=%d, want %d", runs.limit, pipelineRecentRuns)
 	}
 	if len(queues.queues) != 2 || queues.queues[0] != "provider-musicbrainz-public" || queues.queues[1] != "source_analysis" {
 		t.Fatalf("queue catalog = %v", queues.queues)
@@ -427,8 +386,8 @@ func TestPipelineExecutionStageRequiresCurrentDelivery(t *testing.T) {
 func TestOperationsPipelineReadSkipsDeletedRunAndRejectsUnavailableDependencies(t *testing.T) {
 	deleted := uuid.New()
 	runs := &pipelineRunFixture{
-		refs:      []persistence.PipelineScanRunRef{{ScanID: deleted, Attempt: 1}},
-		statusErr: map[uuid.UUID]error{deleted: sql.ErrNoRows},
+		refs: []persistence.PipelineScanRunRef{{ScanID: deleted, Attempt: 1}},
+		err:  sql.ErrNoRows,
 	}
 	pipeline := NewOperationsPipeline(&pipelineQueueFixture{}, runs, pipelineLimitFixture{}, nil)
 	snapshot, err := pipeline.Read(context.Background())

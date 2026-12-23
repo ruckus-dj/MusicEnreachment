@@ -1251,12 +1251,6 @@ func (r *Registry) LoadSourceFileConcurrency(ctx context.Context) (limit int, cl
 	return value, false, err
 }
 
-// GetMatchingPairThreshold returns the automatic file-to-position matching threshold.
-func (r *Registry) GetMatchingPairThreshold(ctx context.Context) (float64, error) {
-	value, _, err := readSetting(ctx, r.store, matchingPairThresholdSetting)
-	return value, err
-}
-
 // SetSourceFileConcurrency validates and stores the per-file processing limit.
 func (r *Registry) SetSourceFileConcurrency(ctx context.Context, concurrency int) error {
 	value, err := serializeSetting(sourceFileConcurrencySetting, concurrency)

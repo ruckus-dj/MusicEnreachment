@@ -14,26 +14,24 @@ import (
 
 type admissionWorkerRepository struct {
 	*missingReceiptRepository
-	mode        string
-	hasRequests bool
-	err         error
+	mode string
+	err  error
 }
 
-func (r *admissionWorkerRepository) GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error) {
-	return r.mode, r.hasRequests, r.err
+func (r *admissionWorkerRepository) GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, error) {
+	return r.mode, r.err
 }
 
-func TestMatchingWorkerAdmissionCutover(t *testing.T) {
+func TestMatchingWorkerValidatesAdmissionMode(t *testing.T) {
 	transient := errors.New("database unavailable")
 	for _, tc := range []struct {
-		name        string
-		mode        string
-		hasRequests bool
-		err         error
-		wantFail    int
+		name     string
+		mode     string
+		err      error
+		wantFail int
 	}{
-		{name: "unmarked artist", hasRequests: true, wantFail: 1},
-		{name: "marked artist", mode: "canonical_artist_v1", hasRequests: true},
+		{name: "unmarked artist", wantFail: 1},
+		{name: "marked artist", mode: "canonical_artist_v1"},
 		{name: "read error", err: transient},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -42,7 +40,7 @@ func TestMatchingWorkerAdmissionCutover(t *testing.T) {
 			repo := &admissionWorkerRepository{missingReceiptRepository: &missingReceiptRepository{
 				matchingWorkerTestRepository: base,
 				snapshot:                     persistence.MatchingAcquisitionSnapshot{Intent: persistence.MatchingAcquisitionIntent{SchemaVersion: 2}},
-			}, mode: tc.mode, hasRequests: tc.hasRequests, err: tc.err}
+			}, mode: tc.mode, err: tc.err}
 			worker := NewMatchingEvaluationWorker(repo, &service.MatchingEvaluationService{}, service.NewOperations(&matchingOperationTestRepository{op: op})).
 				WithAcquisition(service.NewMatchingAcquisitionService(repo, missingReceiptProvider{}, missingReceiptRiver{}))
 			job := &river.Job[service.MatchingEvaluationOperationArgs]{JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1}, Args: service.MatchingEvaluationOperationArgs{OperationID: op.ID}}

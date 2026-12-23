@@ -426,10 +426,6 @@ func (repository *SetupManagerRepository) ListSourceAnalysisArtifactCleanupCandi
 	return repository.listSourceAnalysisArtifactCleanupCandidates(ctx, uuid.Nil, limit, false)
 }
 
-func (repository *SetupManagerRepository) ListAutomaticSourceAnalysisArtifactCleanupCandidates(ctx context.Context, limit int) ([]SourceAnalysisArtifactCleanupCandidate, error) {
-	return repository.ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx, uuid.Nil, limit)
-}
-
 // ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter returns a bounded
 // UUID-ordered page; a zero cursor starts at the beginning.
 func (repository *SetupManagerRepository) ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx context.Context, after uuid.UUID, limit int) ([]SourceAnalysisArtifactCleanupCandidate, error) {
@@ -743,19 +739,6 @@ func verifyCleanupSnapshotMembership(ctx context.Context, tx *sql.Tx, fence Sour
 		return fmt.Errorf("artifact is outside the exact cleanup delivery snapshot")
 	}
 	return nil
-}
-
-func (repository *SetupManagerRepository) ListSourceAnalysisArtifactCleanupItems(ctx context.Context, operationID uuid.UUID) ([]SourceAnalysisArtifactCleanupItem, error) {
-	if operationID == uuid.Nil {
-		return nil, fmt.Errorf("list cleanup outcomes: operation is required")
-	}
-	items := make([]SourceAnalysisArtifactCleanupItem, 0)
-	err := repository.db.NewRaw(`SELECT artifact_id,operation_id,operation_attempt,job_id,relative_output_path,state,safe_error
-		FROM source_analysis_artifact_cleanup_item WHERE operation_id=? ORDER BY artifact_id`, operationID).Scan(ctx, &items)
-	if err != nil {
-		return nil, fmt.Errorf("list cleanup outcomes: %w", err)
-	}
-	return items, nil
 }
 
 func eligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID) ([]uuid.UUID, error) {

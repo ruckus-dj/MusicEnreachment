@@ -176,7 +176,7 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 	if outcome != "failed" || wakes != 1 {
 		t.Fatalf("artist dependency outcome=%q wakes=%d", outcome, wakes)
 	}
-	rows, _, err := repository.ListCurrentOperations(ctx, persistence.CurrentOperationsFilter{Status: "failed"})
+	rows, _, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, persistence.CurrentOperationsFilter{Status: "failed"})
 	if err != nil || len(rows) != len(wantByJobID) {
 		t.Fatalf("read failed provider lookups: got %d rows, err=%v", len(rows), err)
 	}
@@ -200,7 +200,7 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *artist.RiverJobID); err != nil {
 		t.Fatal(err)
 	}
-	rows, _, err = repository.ListCurrentOperations(ctx, persistence.CurrentOperationsFilter{Status: "failed"})
+	rows, _, _, err = repository.ListCurrentOperationsWithIssueCount(ctx, persistence.CurrentOperationsFilter{Status: "failed"})
 	if err != nil {
 		t.Fatal(err)
 	}

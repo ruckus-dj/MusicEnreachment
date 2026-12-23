@@ -70,34 +70,6 @@ func NormalizeMusicBrainzEndpoint(endpoint string) string {
 	return strings.TrimSuffix(endpoint, "/")
 }
 
-// ResolveAcoustIDSource snapshots the credential revision and returns the one
-// fixed official source. Credential values never enter provider-source identity.
-func (repository *ProviderCacheRepository) ResolveAcoustIDSource(ctx context.Context, expectedRevision string) (ProviderSource, error) {
-	var source ProviderSource
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "acoustid-config"); err != nil {
-			return fmt.Errorf("resolve AcoustID source: lock credential configuration: %w", err)
-		}
-		var revision string
-		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='internal_acoustid_config_identity'`).Scan(ctx, &revision); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("resolve AcoustID source: read credential revision: %w", err)
-		}
-		if revision != expectedRevision {
-			return fmt.Errorf("resolve AcoustID source: credential configuration changed")
-		}
-		var err error
-		source, err = ensureAcoustIDProviderSource(ctx, tx)
-		if err != nil {
-			return fmt.Errorf("resolve AcoustID source: register official source: %w", err)
-		}
-		return nil
-	})
-	if err != nil {
-		return ProviderSource{}, err
-	}
-	return source, nil
-}
-
 // BeginAcoustIDRefresh fences generation reservation against key replacement.
 func (repository *ProviderCacheRepository) BeginAcoustIDRefresh(ctx context.Context, sourceID uuid.UUID, cacheKey, expectedRevision string) (ProviderRefreshTicket, error) {
 	var ticket ProviderRefreshTicket

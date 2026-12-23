@@ -21,7 +21,7 @@ func TestCurrentOperationsSeparateMatchingWaitFromClaimedExecution(t *testing.T)
 	}
 	expect := func(status, display string, total int) {
 		t.Helper()
-		rows, count, err := f.repository.ListCurrentOperations(f.ctx, persistence.CurrentOperationsFilter{
+		rows, count, _, err := f.repository.ListCurrentOperationsWithIssueCount(f.ctx, persistence.CurrentOperationsFilter{
 			Kind: "matching", Status: status,
 		})
 		if err != nil || len(rows) != total || count != total {
@@ -85,7 +85,7 @@ func TestCurrentOperationsSeparateMatchingWaitFromClaimedExecution(t *testing.T)
 		t.Fatal(err)
 	}
 	stamp := deliverydiagnostic.ExecutionStamp{JobID: wake, Attempt: 1, AttemptedAt: started}
-	retryRows, _, err := f.repository.ListCurrentOperations(f.ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "queued"})
+	retryRows, _, _, err := f.repository.ListCurrentOperationsWithIssueCount(f.ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "queued"})
 	if err != nil || len(retryRows) != 1 {
 		t.Fatalf("read matching retry: rows=%+v err=%v", retryRows, err)
 	}
@@ -97,7 +97,7 @@ func TestCurrentOperationsSeparateMatchingWaitFromClaimedExecution(t *testing.T)
 		t.Fatalf("registered matching retry lost its own evidence: %+v", row)
 	}
 	exec(`UPDATE river_job SET attempted_at=attempted_at+interval '1 second' WHERE id=?`, wake)
-	retryRows, _, err = f.repository.ListCurrentOperations(f.ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "queued"})
+	retryRows, _, _, err = f.repository.ListCurrentOperationsWithIssueCount(f.ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "queued"})
 	if err != nil || len(retryRows) != 1 || retryRows[0].DisplayState != "waiting_retry" ||
 		retryRows[0].DeliveryReason != nil || retryRows[0].DeliveryDiagnostic != nil {
 		t.Fatalf("stale matching evidence changed the retry display: rows=%+v err=%v", retryRows, err)

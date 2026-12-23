@@ -100,18 +100,17 @@ func TestLimitedRunnerReleasesAfterToolOutcomes(t *testing.T) {
 		t.Fatalf("NewFFProbe: %v", err)
 	}
 	probe.runner = runner
-	probe.technical = func(context.Context, string, []string) (technicalProcess, error) {
+	probe.fileTech = func(context.Context, string, []string, *os.File) (technicalProcess, error) {
 		return nil, errors.New("launch failed")
 	}
-	useFileTechnicalStarter(probe)
-	if _, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t)); err == nil {
+	if _, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t)); err == nil {
 		t.Fatal("ffprobe launch failure was ignored")
 	}
 	if got := runner.InUse(); got != 0 {
 		t.Fatalf("in use after ffprobe launch failure = %d, want 0", got)
 	}
-	probe.technical = fixedTechnicalStarter(fakeTechnicalProcessFor(validTechnicalJSON, ""))
-	if _, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t)); err != nil {
+	probe.fileTech = fixedTechnicalStarter(fakeTechnicalProcessFor(validTechnicalJSON, ""))
+	if _, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t)); err != nil {
 		t.Fatalf("successful ffprobe: %v", err)
 	}
 	if got := runner.InUse(); got != 0 {
@@ -179,7 +178,7 @@ func TestLimitedRunnerSharesBudgetAcrossTools(t *testing.T) {
 	defer cancelProbe()
 	probeDone := make(chan error, 1)
 	go func() {
-		_, err := probe.ProbeTechnicalFile(probeContext, fixture)
+		_, err := probe.ProbeMediaFile(probeContext, fixture)
 		probeDone <- err
 	}()
 	waitForLimiterHelperReady(t, directory, "ffprobe")

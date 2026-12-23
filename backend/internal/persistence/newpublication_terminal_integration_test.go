@@ -492,7 +492,7 @@ func TestRecoverTerminalPublicationSnapshotsExactRiverDiagnosticPostgreSQL(t *te
 			if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, stamp.JobID); err != nil {
 				t.Fatal(err)
 			}
-			rows, _, err := repo.ListCurrentOperations(ctx, CurrentOperationsFilter{Status: "all"})
+			rows, _, _, err := repo.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{Status: "all"})
 			if err != nil || len(rows) != 1 {
 				t.Fatalf("current operations = %d rows, %v", len(rows), err)
 			}

@@ -7,12 +7,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// FailSourceAnalysisOperation fails a normalized analysis, releases every
-// persisted hold, and clears all step delivery fences atomically.
-func (repository *SourceInventoryRepository) FailSourceAnalysisOperation(ctx context.Context, id uuid.UUID, stage, safe string) error {
-	return repository.SettleNormalizedSourceAnalysisOperation(ctx, id, "failed", stage, safe)
-}
-
 // RecoverInterruptedSourceAnalysis returns an orphaned delivery to pending work.
 // It deliberately does not decode the operation snapshot: recovery cleans up
 // durable holds and step fences even if a historical snapshot is malformed.

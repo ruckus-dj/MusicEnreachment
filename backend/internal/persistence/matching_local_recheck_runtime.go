@@ -35,24 +35,6 @@ type MatchingLocalRecheckTarget struct {
 	HandoffID                     uuid.UUID
 }
 
-func (repository *IncomingMatchCandidateRepository) ListDueMatchingLocalRechecks(ctx context.Context, limit int) ([]uuid.UUID, error) {
-	if limit < 1 || limit > 16 {
-		return nil, errors.New("local recheck limit must be between 1 and 16")
-	}
-	ids := make([]uuid.UUID, 0, limit)
-	// A batch of active exact claims must not hide other due obligations.
-	err := repository.db.NewRaw(`SELECT r.id FROM matching_local_recheck r
-		WHERE r.state='waiting' AND r.next_recheck_at<=now()
-		AND NOT EXISTS (
-			SELECT 1 FROM river_job j WHERE j.kind IN (?,?) AND j.state IN (?)
-			AND `+matchingLocalRecheckExactClaimSQL+` AND `+matchingLocalRecheckOwnsDeliverySQL+`
-		)
-		ORDER BY r.next_recheck_at,r.id LIMIT ?`,
-		MatchingLocalRecheckFetchJobKind, MatchingLocalRecheckSettlementJobKind,
-		bun.List(matchingLocalRecheckActiveJobStates), limit).Scan(ctx, &ids)
-	return ids, err
-}
-
 func (repository *IncomingMatchCandidateRepository) ReadDueMatchingLocalRecheck(ctx context.Context, id uuid.UUID) (*MatchingLocalRecheckTarget, error) {
 	var target *MatchingLocalRecheckTarget
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
@@ -63,20 +45,8 @@ func (repository *IncomingMatchCandidateRepository) ReadDueMatchingLocalRecheck(
 	return target, err
 }
 
-// RetireSupersededMatchingLocalRecheck only closes a waiting obligation whose
-// exact automatic assignment no longer exists or is now under manual authority.
-// It never releases a publishing obligation or treats an unavailable root,
-// changed analysis policy, or changed Local catalog as supersession.
-func (repository *IncomingMatchCandidateRepository) RetireSupersededMatchingLocalRecheck(ctx context.Context, id uuid.UUID) (bool, error) {
-	return repository.retireSupersededMatchingLocalRecheck(ctx, id, nil)
-}
-
 // RetireExactSupersededMatchingLocalRecheck fences retirement to one due version.
 func (repository *IncomingMatchCandidateRepository) RetireExactSupersededMatchingLocalRecheck(ctx context.Context, id uuid.UUID, due time.Time) (bool, error) {
-	return repository.retireSupersededMatchingLocalRecheck(ctx, id, &due)
-}
-
-func (repository *IncomingMatchCandidateRepository) retireSupersededMatchingLocalRecheck(ctx context.Context, id uuid.UUID, due *time.Time) (bool, error) {
 	// Most due rows still own their incumbent. Prove that in a snapshot without
 	// taking any write fences. A candidate for retirement is checked again
 	// under the mutation gate before we can release its source veto.
@@ -116,15 +86,15 @@ func (repository *IncomingMatchCandidateRepository) retireSupersededMatchingLoca
 	return retired && err == nil, err
 }
 
-func readMatchingLocalRecheckRetirement(ctx context.Context, tx bun.Tx, id uuid.UUID, due *time.Time, lock bool) (*matchingLocalRecheckSnapshot, error) {
+func readMatchingLocalRecheckRetirement(ctx context.Context, tx bun.Tx, id uuid.UUID, due time.Time, lock bool) (*matchingLocalRecheckSnapshot, error) {
 	query := `SELECT incumbent_snapshot::text FROM matching_local_recheck
 			WHERE id=? AND state='waiting' AND next_recheck_at<=now()
-			AND (?::timestamptz IS NULL OR next_recheck_at=?::timestamptz)`
+			AND next_recheck_at=?::timestamptz`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	var snapshot string
-	if err := tx.NewRaw(query, id, due, due).Scan(ctx, &snapshot); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.NewRaw(query, id, due).Scan(ctx, &snapshot); errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("read waiting Local recheck before retirement: %w", err)

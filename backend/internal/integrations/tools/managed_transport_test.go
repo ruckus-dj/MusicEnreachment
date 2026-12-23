@@ -45,7 +45,7 @@ func TestManagedFFProbeDescriptorTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := probe.CheckFileTransport(ctx); err != nil {
+	if err := probe.CheckFileTransport(ctx, startBaseline); err != nil {
 		t.Fatalf("check generated fd transport witness: %v", err)
 	}
 
@@ -55,7 +55,7 @@ func TestManagedFFProbeDescriptorTransport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("probe trusted fixture baseline: %v", err)
 	}
-	pathSeek, err := probe.probePacketSeekWitness(ctx, manifest.FixturePath)
+	pathSeek, err := probe.probePacketSeekWitness(ctx, manifest.FixturePath, startBaseline)
 	if err != nil {
 		t.Fatalf("seek trusted fixture baseline: %v", err)
 	}
@@ -65,38 +65,24 @@ func TestManagedFFProbeDescriptorTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = opened.Close() }()
-	fileTechnical, err := probe.ProbeTechnicalFile(ctx, opened)
+	fileTechnical, err := probe.ProbeMediaFile(ctx, opened)
 	if err != nil {
 		t.Fatalf("probe fixture through borrowed descriptor: %v", err)
 	}
 	assertTechnicalEquivalent(t, pathTechnical, fileTechnical)
-	pathQuick, err := trustedPathQuickBaseline(ctx, probe, manifest.FixturePath)
-	if err != nil {
-		t.Fatalf("probe trusted fixture quick baseline: %v", err)
-	}
-	fileQuick, err := probe.ProbeFile(ctx, opened)
-	if err != nil {
-		t.Fatalf("quick-probe fixture through borrowed descriptor: %v", err)
-	}
-	if fileQuick != pathQuick {
-		t.Fatalf("quick probe differs from trusted pathname baseline: path=%v fd=%v", pathQuick, fileQuick)
-	}
-	evidence, err := probe.ProbeFileTransportCapabilities(ctx, opened)
+	packets, err := probe.probeTransportPackets(ctx, opened)
 	if err != nil {
 		t.Fatalf("verify fd protocol and backward seek: %v", err)
 	}
-	if !containsString(evidence.Protocols, "fd") {
-		t.Fatalf("managed ffprobe input protocols = %q, want fd", evidence.Protocols)
-	}
-	if !jsonEqual(pathSeek, evidence.Packets) {
-		t.Fatalf("fd packet seek differs from trusted file baseline\npath: %s\nfd: %s", pathSeek, evidence.Packets)
+	if !jsonEqual(pathSeek, packets) {
+		t.Fatalf("fd packet seek differs from trusted file baseline\npath: %s\nfd: %s", pathSeek, packets)
 	}
 	witnessPath := filepath.Join(t.TempDir(), "seek-witness.wav")
 	if err := writeSeekWitness(ctx, witnessPath); err != nil {
 		t.Fatal(err)
 	}
 	assertPipeCannotSeek(t, manifest.FFprobePath, witnessPath)
-	assertSecondaryReferencesBlocked(t, probe, manifest.FixturePath, pathQuick)
+	assertSecondaryReferencesBlocked(t, probe, manifest.FixturePath)
 
 	t.Run("opened fixture survives pathname replacement", func(t *testing.T) {
 		root := t.TempDir()
@@ -104,7 +90,7 @@ func TestManagedFFProbeDescriptorTransport(t *testing.T) {
 		if err := copyManagedFixture(manifest.FixturePath, fixturePath); err != nil {
 			t.Fatal(err)
 		}
-		baseline, err := probe.probePacketSeekWitness(ctx, fixturePath)
+		baseline, err := probe.probePacketSeekWitness(ctx, fixturePath, startBaseline)
 		if err != nil {
 			t.Fatalf("probe pinned fixture baseline: %v", err)
 		}
@@ -199,27 +185,8 @@ func TestManagedFFProbeDescriptorTransportLargeID3FLAC(t *testing.T) {
 	}
 }
 
-// trustedPathQuickBaseline is a test-only pathname control for the trusted
-// managed fixture. Source probes themselves always use the borrowed fd path.
-func trustedPathQuickBaseline(ctx context.Context, probe *FFProbe, path string) (bool, error) {
-	if !filepath.IsAbs(path) {
-		return false, fmt.Errorf("trusted fixture path must be absolute")
-	}
-	args := []string{"-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_entries", "stream=codec_type", path}
-	output, err := probe.runTechnical(ctx, args, func(ctx context.Context, executable string, args []string) (technicalProcess, error) {
-		return probe.technical(ctx, executable, args)
-	})
-	if err != nil {
-		return false, err
-	}
-	return probeHasAudio(output)
-}
-
-func assertSecondaryReferencesBlocked(t *testing.T, probe *FFProbe, fixturePath string, expectedAudio bool) {
+func assertSecondaryReferencesBlocked(t *testing.T, probe *FFProbe, fixturePath string) {
 	t.Helper()
-	if !expectedAudio {
-		t.Fatal("managed fixture must expose audio to prove secondary-resource controls consumed valid media")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	root := t.TempDir()
@@ -231,18 +198,18 @@ func assertSecondaryReferencesBlocked(t *testing.T, probe *FFProbe, fixturePath 
 	if err := os.WriteFile(localPlaylist, []byte("ffconcat version 1.0\nfile '"+secondary+"'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	localControl := assertConcatPathControl(t, ctx, probe, localPlaylist, "file")
-	if localControl != expectedAudio {
-		t.Fatalf("trusted local concat control audio=%v, fixture baseline=%v", localControl, expectedAudio)
-	}
+	assertConcatPathControl(t, ctx, probe, localPlaylist, "file")
 	localFile, err := openManagedFixture(ctx, localPlaylist)
 	if err != nil {
 		t.Fatal(err)
 	}
-	localHasAudio, localErr := probe.ProbeFile(ctx, localFile)
+	_, localErr := probe.ProbeMediaFile(ctx, localFile)
 	_ = localFile.Close()
+	if err := ctx.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if localErr == nil {
-		t.Fatalf("fd-only local concat source was not rejected (audio=%v)", localHasAudio)
+		t.Fatal("fd-only local concat source was not rejected")
 	}
 
 	var requests atomic.Int32
@@ -266,42 +233,62 @@ func assertSecondaryReferencesBlocked(t *testing.T, probe *FFProbe, fixturePath 
 	if err := os.WriteFile(httpPlaylist, []byte(playlist), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	httpControl := assertConcatPathControl(t, ctx, probe, httpPlaylist, "file,http,tcp")
-	if httpControl != expectedAudio {
-		t.Fatalf("trusted HTTP concat control audio=%v, fixture baseline=%v", httpControl, expectedAudio)
-	}
+	assertConcatPathControl(t, ctx, probe, httpPlaylist, "file,http,tcp")
 	if requests.Load() == 0 {
-		t.Fatal("trusted whitelistfile/http concat control did not request its loopback secondary resource")
+		t.Fatal("trusted file/http concat control did not request its loopback secondary resource")
 	}
 	requests.Store(0)
 	httpFile, err := openManagedFixture(ctx, httpPlaylist)
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpHasAudio, httpErr := probe.ProbeFile(ctx, httpFile)
+	_, httpErr := probe.ProbeMediaFile(ctx, httpFile)
 	_ = httpFile.Close()
+	if err := ctx.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if httpErr == nil {
-		t.Fatalf("fd-only HTTP concat source was not rejected (audio=%v)", httpHasAudio)
+		t.Fatal("fd-only HTTP concat source was not rejected")
 	}
 	if got := requests.Load(); got != 0 {
 		t.Fatalf("fd-only probe made %d loopback secondary-resource requests", got)
 	}
 }
 
-func assertConcatPathControl(t *testing.T, ctx context.Context, probe *FFProbe, playlist, whitelist string) bool {
+func assertConcatPathControl(t *testing.T, ctx context.Context, probe *FFProbe, playlist, whitelist string) {
 	t.Helper()
-	args := []string{"-v", "error", "-protocol_whitelist", whitelist, "-f", "concat", "-safe", "0", "-print_format", "json", "-show_entries", "stream=codec_type", playlist}
-	output, err := probe.runTechnical(ctx, args, func(ctx context.Context, executable string, args []string) (technicalProcess, error) {
-		return probe.technical(ctx, executable, args)
-	})
+	args := []string{"-v", "error", "-protocol_whitelist", whitelist, "-f", "concat", "-safe", "0", "-show_format", "-show_streams", "-of", "json", playlist}
+	output, err := probe.runTechnical(ctx, args, startBaseline)
 	if err != nil {
 		t.Fatalf("trusted concat whitelist control (%s) failed: %v", strings.Join(args, " "), err)
 	}
-	hasAudio, err := probeHasAudio(output)
-	if err != nil {
+	if err := validateAudioFixture(output); err != nil {
 		t.Fatalf("trusted concat whitelist control returned invalid stream response: %v", err)
 	}
-	return hasAudio
+}
+
+func validateAudioFixture(output []byte) error {
+	if err := validateTechnicalResponse(output); err != nil {
+		return err
+	}
+	var response struct {
+		Streams []struct {
+			CodecType string `json:"codec_type"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(output, &response); err != nil {
+		return err
+	}
+	for _, stream := range response.Streams {
+		if stream.CodecType == "audio" {
+			return nil
+		}
+	}
+	return fmt.Errorf("trusted fixture has no audio stream")
+}
+
+func startBaseline(ctx context.Context, executable string, args []string) (technicalProcess, error) {
+	return &execTechnicalProcess{command: exec.CommandContext(ctx, executable, args...)}, nil
 }
 
 // trustedPathTechnicalBaseline is test-only equivalence evidence for the
@@ -310,13 +297,11 @@ func trustedPathTechnicalBaseline(ctx context.Context, probe *FFProbe, path stri
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("trusted fixture path must be absolute")
 	}
-	output, err := probe.runTechnical(ctx, []string{"-v", "error", "-show_format", "-show_streams", "-of", "json", path}, func(ctx context.Context, executable string, args []string) (technicalProcess, error) {
-		return probe.technical(ctx, executable, args)
-	})
+	output, err := probe.runTechnical(ctx, []string{"-v", "error", "-show_format", "-show_streams", "-of", "json", path}, startBaseline)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateTechnicalResponse(output); err != nil {
+	if err := validateAudioFixture(output); err != nil {
 		return nil, err
 	}
 	return output, nil

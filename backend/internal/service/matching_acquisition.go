@@ -51,10 +51,6 @@ type matchingAcquisitionDeliveryCurrentChecker interface {
 	IsMatchingDeliveryCurrent(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim) (bool, error)
 }
 
-type matchingReleaseHydrationStarter interface {
-	StartMatchingReleaseHydration(context.Context, persistence.RiverInserter, uuid.UUID, int64, persistence.MatchingAcquisitionPhase, []persistence.MatchingProviderRequest) (bool, error)
-}
-
 type matchingAcquisitionProvider interface {
 	PrepareOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error)
 }
@@ -132,63 +128,6 @@ func (acquisition *MatchingAcquisitionService) DispatchCurrentArtistHydration(
 	return changed, true, err
 }
 
-// HydrateShortlist accepts an explicit caller-selected shortlist of catalog
-// release group identities. It intentionally does not rank or choose releases.
-func (acquisition *MatchingAcquisitionService) HydrateShortlist(ctx context.Context, runID uuid.UUID, expectedRevision int64, releaseIDs []string) (bool, error) {
-	if acquisition == nil || acquisition.repository == nil || acquisition.providers == nil || acquisition.river == nil {
-		return false, fmt.Errorf("matching acquisition service is unavailable")
-	}
-	if runID == uuid.Nil || len(releaseIDs) == 0 || len(releaseIDs) > 10 {
-		return false, fmt.Errorf("matching release shortlist must contain between one and ten releases")
-	}
-	snapshot, exists, err := acquisition.repository.GetMatchingAcquisition(ctx, runID)
-	if err != nil {
-		return false, err
-	}
-	if !exists || snapshot.Phase != "catalog_ready" || snapshot.Revision != expectedRevision {
-		return false, fmt.Errorf("matching acquisition catalog phase changed")
-	}
-	canonical := make([]string, len(releaseIDs))
-	seen := make(map[string]bool, len(releaseIDs))
-	for index, value := range releaseIDs {
-		id, err := canonicalMBID(value)
-		if err != nil || seen[id] {
-			return false, fmt.Errorf("matching release shortlist identities must be canonical and unique")
-		}
-		canonical[index] = id
-		seen[id] = true
-	}
-	sort.Strings(canonical)
-	children := make([]persistence.MatchingProviderRequest, 0, len(canonical))
-	lookups := make([]map[string]any, 0, len(canonical))
-	for _, id := range canonical {
-		child, err := acquisition.providers.PrepareOperation(ctx, "release_lookup", id, 0, 0, false)
-		if err != nil {
-			return false, err
-		}
-		if child.ProviderCacheKey == nil {
-			return false, fmt.Errorf("prepared release lookup has no cache scope")
-		}
-		children = append(children, persistence.MatchingProviderRequest{Operation: child, Args: ProviderFetchOperationArgs{OperationID: child.ID}})
-		lookups = append(lookups, map[string]any{"release_id": id, "request_id": child.ID, "cache_key": *child.ProviderCacheKey})
-	}
-	input, _ := json.Marshal(map[string]any{"release_ids": canonical})
-	output, _ := json.Marshal(map[string]any{"lookups": lookups})
-	phase := persistence.MatchingAcquisitionPhase{
-		Revision: expectedRevision + 1, Phase: persistence.MatchingAcquisitionReleaseHydration,
-		Input: input, Output: output, ResponseProvenance: json.RawMessage("[]"),
-	}
-	starter, ok := acquisition.repository.(matchingReleaseHydrationStarter)
-	if !ok {
-		return false, fmt.Errorf("matching release hydration persistence is unavailable")
-	}
-	return starter.StartMatchingReleaseHydration(ctx, acquisition.river, runID, expectedRevision, phase, children)
-}
-
-func (acquisition *MatchingAcquisitionService) Advance(ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
-	return acquisition.AdvanceDelivery(ctx, runID, attempt, riverJobID, claim, 0)
-}
-
 func (acquisition *MatchingAcquisitionService) AdvanceDelivery(ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim, recoveryVersion int) (bool, bool, error) {
 	if acquisition == nil || acquisition.repository == nil || acquisition.providers == nil || acquisition.river == nil {
 		return false, false, fmt.Errorf("matching acquisition service is unavailable")
@@ -214,9 +153,6 @@ func (acquisition *MatchingAcquisitionService) AdvanceDelivery(ctx context.Conte
 	}
 	if snapshot.FailedProviderRequestID != nil {
 		return false, true, MatchingAcquisitionDependencyFailure{RequestID: *snapshot.FailedProviderRequestID, cause: ErrMatchingAcquisitionProviderFailed}
-	}
-	if snapshot.Phase == "catalog_ready" {
-		return false, true, fmt.Errorf("legacy catalog ranking is unsupported: %w", ErrMatchingAcquisitionReceiptMissing)
 	}
 	if snapshot.Phase == persistence.MatchingAcquisitionReleaseHydration {
 		return acquisition.hydrateArtistRecordings(ctx, snapshot, runID, attempt, riverJobID, claim)
@@ -557,31 +493,25 @@ func (acquisition *MatchingAcquisitionService) artistRetrievalCapture(ctx contex
 	return MatchingLayoutRetrievalMembers(captures)
 }
 
-func parseMatchingDiscography(payload []byte, artistID string) (*persistence.ArtistDiscographySnapshot, map[string]MatchingRetrievalCandidate, error) {
+func parseMatchingDiscography(payload []byte, artistID string) (*persistence.ArtistDiscographySnapshot, error) {
 	var catalog persistence.ArtistDiscographySnapshot
 	canonical, err := canonicalMBID(artistID)
 	if err != nil || canonical != artistID || json.Unmarshal(payload, &catalog) != nil ||
 		catalog.Key.ArtistMBID != artistID || catalog.Key.ProviderSourceID == uuid.Nil ||
 		catalog.Key.ConfigurationIdentity == "" || catalog.ContentRevision <= 0 || catalog.LastVerifiedAt.IsZero() ||
 		catalog.ReleaseKeys == nil || catalog.ReleaseHints == nil || len(catalog.ReleaseKeys) != len(catalog.ReleaseHints) {
-		return nil, nil, fmt.Errorf("accepted artist discography is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+		return nil, fmt.Errorf("accepted artist discography is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
-	headers, err := matchingDiscographyHeaders(&catalog)
-	if err != nil {
-		return nil, nil, fmt.Errorf("accepted artist discography hints are invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+	if _, err := matchingDiscographyHeaders(&catalog); err != nil {
+		return nil, fmt.Errorf("accepted artist discography hints are invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
-	candidates := make(map[string]MatchingRetrievalCandidate, len(headers))
-	for i, header := range headers {
-		id, err := canonicalMBID(catalog.ReleaseKeys[i])
-		if err != nil || id != catalog.ReleaseKeys[i] || catalog.ReleaseHints[i].ReleaseID != id {
-			return nil, nil, fmt.Errorf("accepted artist discography membership is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+	for i, id := range catalog.ReleaseKeys {
+		canonical, err := canonicalMBID(id)
+		if err != nil || canonical != id || catalog.ReleaseHints[i].ReleaseID != id {
+			return nil, fmt.Errorf("accepted artist discography membership is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 		}
-		if _, exists := candidates[id]; exists {
-			return nil, nil, fmt.Errorf("accepted artist discography contains duplicate releases: %w", ErrInvalidMatchingAcquisitionResponse)
-		}
-		candidates[id] = header.MatchingRetrievalCandidate
 	}
-	return &catalog, candidates, nil
+	return &catalog, nil
 }
 
 func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
@@ -598,13 +528,16 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	if err := json.Unmarshal(snapshot.Output, &prior); err != nil || canonicalArtistCursor(prior.ArtistMBID, prior.NextOffset) != nil {
 		return false, true, fmt.Errorf("saved matching catalog cursor is invalid")
 	}
+	if prior.CanonicalMode != "canonical_artist_v1" {
+		return false, true, fmt.Errorf("unsupported canonical artist mode")
+	}
 	responseRequestID := prior.RequestID
 	if responseRequestID == uuid.Nil || prior.CacheKey == "" {
 		return false, true, fmt.Errorf("saved matching catalog child descriptor is invalid")
 	}
 	cacheKey := "artist-discography:" + prior.ArtistMBID
 	if cacheKey != prior.CacheKey || prior.NextOffset != 0 {
-		return false, true, fmt.Errorf("legacy incomplete artist catalog: %w", ErrMatchingAcquisitionReceiptMissing)
+		return false, true, fmt.Errorf("discography cursor does not match the request: %w", ErrMatchingAcquisitionReceiptMissing)
 	}
 	var inputCursor struct {
 		ArtistMBID string `json:"artist_mbid"`
@@ -620,12 +553,9 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	if err != nil {
 		return false, true, err
 	}
-	catalog, _, err := parseMatchingDiscography(response.Payload, prior.ArtistMBID)
+	catalog, err := parseMatchingDiscography(response.Payload, prior.ArtistMBID)
 	if err != nil {
 		return false, true, err
-	}
-	if prior.CanonicalMode != "canonical_artist_v1" {
-		return false, true, fmt.Errorf("unsupported canonical artist mode")
 	}
 	for range 3 {
 		changed, acquired, err := acquisition.startArtistReleaseHeaders(ctx, snapshot, runID, attempt, riverJobID, claim, catalog, prior.ArtistRef, responseRequestID, cacheKey, response.Payload)

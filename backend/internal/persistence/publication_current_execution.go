@@ -273,47 +273,6 @@ func finishUnpreparedProviderRefresh(ctx context.Context, tx bun.Tx, delivery *p
 	return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
 }
 
-// RecordCurrentPublicationNativeResult records the validated bytes and their
-// output projection before a sequential install. It does not grant filesystem
-// authority; the guarded installer still verifies the plan and predecessor.
-func (repository *SetupManagerRepository) RecordCurrentPublicationNativeResult(ctx context.Context, guard PublicationDeliveryGuard,
-	input PublicationInputs, result PublicationResult,
-) error {
-	identity := result.InstalledOwnership.Identity
-	if !validPublicationStageObservation(result.Observation) || !validInstalledPublicationOwnership(result.InstalledOwnership) ||
-		!sameOptionalInt64(result.Observation.Ownership.ExpectedSize, identity.SizeBytes) ||
-		!sameOptionalInt64(result.Observation.Ownership.ExpectedMTime, identity.MTime) ||
-		result.Observation.PayloadSHA256 != identity.SHA256 || result.RecordedNativeRecovery || result.PreparedCandidateRecovery {
-		return ErrPublicationAdmissionConflict
-	}
-	var delivery *publicationDeliverySnapshot
-	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
-		var err error
-		delivery, err = readPublicationStartDelivery(ctx, tx, guard, "record publication candidate result")
-		if err != nil {
-			return err
-		}
-		if delivery == nil {
-			return ErrPublicationAdmissionConflict
-		}
-		attempt := &delivery.Attempt
-		if attempt.ExecutionStart == nil || attempt.PreparedCandidate != nil ||
-			attempt.ExecutionStart.NativeResult != nil || !publicationResultPathMatches(attempt.NamespaceManifest, result.Observation.RelativePath) ||
-			!sameJSONValue(mustPublicationJSON(attempt.ExecutionStart.Inputs), mustPublicationJSON(input)) {
-			return ErrPublicationAdmissionConflict
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	start := *delivery.Attempt.ExecutionStart
-	start.NativeResult = &result
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return savePublicationStartReceipt(ctx, tx, delivery, "execution_start", &start)
-	})
-}
-
 func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, release uuid.UUID, target string, input *PublicationInputs, observedDelta *json.RawMessage) error {
 	provider := input.ProviderTags
 	var current TrackPublication

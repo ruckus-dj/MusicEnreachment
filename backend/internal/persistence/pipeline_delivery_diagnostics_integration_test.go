@@ -162,7 +162,7 @@ func TestCurrentOrdinaryRetryUsesExactRiverOutputWithoutDetachedDuplicate(t *tes
 		VALUES (?,'refresh_genre_catalog_v1','running','refreshing','{}',4,'Known safe error.',?)`, operationID, jobID)
 	read := func() CurrentOperationRow {
 		t.Helper()
-		rows, total, err := NewSetupManagerRepository(db).ListCurrentOperations(ctx, CurrentOperationsFilter{Status: "all"})
+		rows, total, _, err := NewSetupManagerRepository(db).ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{Status: "all"})
 		if err != nil || len(rows) != 1 || total != 1 {
 			t.Fatalf("read after reopening projection: rows=%+v total=%d err=%v", rows, total, err)
 		}

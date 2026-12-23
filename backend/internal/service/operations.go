@@ -440,10 +440,6 @@ func (s *Operations) FailForDelivery(ctx context.Context, operation *persistence
 	return s.transitionForDelivery(ctx, operation, "failed", stage, safe, &facts, nil)
 }
 
-func (s *Operations) SucceedForDelivery(ctx context.Context, operation *persistence.Operation, stage string) error {
-	return s.transitionForDelivery(ctx, operation, "succeeded", stage, "", nil, nil)
-}
-
 // Provider delivery transitions are fenced by the claim's monotonically
 // increasing execution epoch in addition to the durable attempt and job.
 func (s *Operations) RunningForProviderDelivery(ctx context.Context, operation *persistence.Operation, epoch int64, stage string) error {
@@ -619,9 +615,6 @@ func (s *Operations) transitionForDelivery(ctx context.Context, expected *persis
 }
 func (s *Operations) Progress(ctx context.Context, id uuid.UUID, stage string, completed int64, total *int64) error {
 	return s.transition(ctx, id, "running", stage, "", func(o *persistence.Operation) { o.BytesCompleted = completed; o.BytesTotal = total })
-}
-func (s *Operations) Succeed(ctx context.Context, id uuid.UUID, stage string) error {
-	return s.transition(ctx, id, "succeeded", stage, "", nil)
 }
 func (s *Operations) Fail(ctx context.Context, id uuid.UUID, stage, safe string) error {
 	if safe == "" {
@@ -818,7 +811,7 @@ func (s *Operations) transition(ctx context.Context, id uuid.UUID, state, stage,
 			return fmt.Errorf("operation is already final")
 		}
 		now := s.now()
-		if (state == "succeeded" || state == "failed") && o.TargetSourceRootID != nil {
+		if state == "failed" && o.TargetSourceRootID != nil {
 			pendingRootID = *o.TargetSourceRootID
 		}
 		o.State = state
@@ -828,9 +821,6 @@ func (s *Operations) transition(ctx context.Context, id uuid.UUID, state, stage,
 		}
 		if state == "failed" {
 			o.SafeError = &safe
-			o.FinishedAt = &now
-		}
-		if state == "succeeded" {
 			o.FinishedAt = &now
 		}
 		if modify != nil {

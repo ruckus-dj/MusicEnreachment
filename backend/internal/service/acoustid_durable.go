@@ -38,23 +38,6 @@ type acoustIDCachedResponse struct {
 	Raw       json.RawMessage  `json:"raw"`
 }
 
-// CachedAcoustIDEvidence reads only the accepted response for this captured
-// file cache key. It does not query the provider or join entity-global data.
-func (service *ProviderFetchService) CachedAcoustIDEvidence(ctx context.Context, sourceID uuid.UUID, cacheKey, recordingID string) (*float64, bool, error) {
-	response, err := service.cache.GetCachedResponse(ctx, sourceID, cacheKey)
-	if err != nil || response == nil || len(response.Payload) == 0 {
-		return nil, false, err
-	}
-	var cached acoustIDCachedResponse
-	if err := json.Unmarshal(response.Payload, &cached); err != nil {
-		return nil, false, fmt.Errorf("decode cached AcoustID response: %w", err)
-	}
-	if !cached.Available {
-		return nil, false, nil
-	}
-	return acoustid.MaxScoreForRecording(acoustid.LookupResult{Available: true, Matches: cached.Results}, recordingID), true, nil
-}
-
 // StartAcoustIDLookup admits a durable, ID-only provider delivery. Cache
 // identity is a versioned digest of captured input, never the application key.
 func (service *ProviderFetchService) StartAcoustIDLookup(ctx context.Context, workID uuid.UUID, explicitRefresh bool) (*persistence.Operation, error) {

@@ -70,21 +70,6 @@ type PublicationProviderTagOwner struct {
 	BindingPolicyVersion  *string         `json:"binding_policy_version,omitempty"`
 }
 
-// ReadPublicationProviderTagContext reads only accepted projection fields for
-// one already-selected MusicBrainz release/track edge and the corresponding
-// local owners. It is a repeatable, read-only snapshot; callers may also reuse
-// readPublicationProviderTagContextTx inside an existing transaction.
-func (repository *SetupManagerRepository) ReadPublicationProviderTagContext(ctx context.Context, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string) (*PublicationProviderTagContext, error) {
-	var result *PublicationProviderTagContext
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		return readPublicationProviderTagContextTx(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, releaseKey, trackKey, &result)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
 // ReadPublicationProviderTagContextForPosition resolves provider keys only
 // from the existing MusicBrainz/local bindings for this position. The binding
 // lookup and accepted projection read share one repeatable-read transaction.
@@ -142,11 +127,6 @@ func readPublicationProviderTagContextForPositionTxWithAvailability(ctx context.
 		return fmt.Errorf("read publication provider tag context: selected local provider binding is incomplete: %w", ErrPublicationAdmissionConflict)
 	}
 	return readPublicationProviderTagContextTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, binding.ReleaseKey, binding.TrackKey, result, graphPending)
-}
-
-// readPublicationProviderTagContextTx is reusable in an existing transaction.
-func readPublicationProviderTagContextTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string, result **PublicationProviderTagContext) error {
-	return readPublicationProviderTagContextTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, releaseKey, trackKey, result, nil)
 }
 
 func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string, result **PublicationProviderTagContext, graphPending *bool) error {

@@ -101,7 +101,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 		}
 	}
 
-	repeatedFirstPage, repeatedTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{})
+	repeatedFirstPage, repeatedTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{})
 	if err != nil {
 		t.Fatalf("repeat default attention page: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 		t.Fatalf("repeated page = %d/%v; want %d/%v", repeatedTotal, operationRowIDs(repeatedFirstPage), total, operationRowIDs(firstPage))
 	}
 
-	allStates, allTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{Status: "all"})
+	allStates, allTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{Status: "all"})
 	if err != nil {
 		t.Fatalf("list all current states: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 	wantTargetAsc := []uuid.UUID{aardvarkID, auroraID, searchID, zephyrID}
 	wantTargetDesc := []uuid.UUID{zephyrID, searchID, auroraID, aardvarkID}
 
-	targetAscPage, targetAscTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	targetAscPage, targetAscTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Sort: "target", Direction: "asc", Locale: "en",
 	})
 	if err != nil {
@@ -216,7 +216,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 			t.Fatalf("target ascending placed resolved row %s after unresolved labels", row.ID)
 		}
 	}
-	targetAscRest, targetAscRestTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	targetAscRest, targetAscRestTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Sort: "target", Direction: "asc", Locale: "en", Offset: currentOperationsPageSize,
 	})
 	if err != nil {
@@ -232,7 +232,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 		}
 	}
 
-	targetDescPage, targetDescTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	targetDescPage, targetDescTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Sort: "target", Direction: "desc", Locale: "en",
 	})
 	if err != nil {
@@ -251,7 +251,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 		}
 	}
 
-	targetRussianPage, targetRussianTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	targetRussianPage, targetRussianTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Sort: "target", Direction: "asc", Locale: "ru",
 	})
 	if err != nil {
@@ -264,7 +264,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 	}
 
 	// Creation order stays the default ordering, newest first.
-	defaultPage, defaultTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{})
+	defaultPage, defaultTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{})
 	if err != nil {
 		t.Fatalf("list default page after named roots: %v", err)
 	}
@@ -280,7 +280,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 			t.Fatalf("default newest-first page included the oldest operation %s", row.ID)
 		}
 	}
-	explicitDescPage, explicitDescTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	explicitDescPage, explicitDescTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Sort: "created", Direction: "desc",
 	})
 	if err != nil {
@@ -292,7 +292,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 			explicitDescTotal, operationRowIDs(explicitDescPage), defaultTotal, operationRowIDs(defaultPage))
 	}
 
-	createdAscPage, createdAscTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	createdAscPage, createdAscTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Sort: "created", Direction: "asc",
 	})
 	if err != nil {
@@ -310,7 +310,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 			t.Fatalf("created ascending first page included newer operation %s", row.ID)
 		}
 	}
-	createdAscRest, createdAscRestTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	createdAscRest, createdAscRestTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Sort: "created", Direction: "asc", Offset: currentOperationsPageSize,
 	})
 	if err != nil {
@@ -327,7 +327,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 
 	// Search pages over the label-sorted match set, so the offset is applied
 	// after sorting and the total still counts every match.
-	archivePage, archiveTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	archivePage, archiveTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Query: "archive", Sort: "target", Direction: "asc",
 	})
 	if err != nil {
@@ -337,7 +337,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 		t.Fatalf("search sorted archive page = %d/%v; want 2/%v",
 			archiveTotal, operationRowIDs(archivePage), []uuid.UUID{aardvarkID, auroraID})
 	}
-	archiveSecondPage, archiveSecondTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	archiveSecondPage, archiveSecondTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Query: "archive", Sort: "target", Direction: "asc", Offset: 1,
 	})
 	if err != nil {
@@ -347,7 +347,7 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 		t.Fatalf("search sorted archive offset page = %d/%v; want 2/%v",
 			archiveSecondTotal, operationRowIDs(archiveSecondPage), []uuid.UUID{auroraID})
 	}
-	archiveBeyondPage, archiveBeyondTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	archiveBeyondPage, archiveBeyondTotal, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Query: "archive", Sort: "target", Direction: "asc", Offset: 2,
 	})
 	if err != nil {
@@ -439,7 +439,7 @@ func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *test
 				tt.state, stage, jobID, finishedAt, safeError, operationID).Exec(ctx); err != nil {
 				t.Fatalf("update fixture operation: %v", err)
 			}
-			rows, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+			rows, total, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 				Status: "all", Kind: "publication",
 			})
 			if err != nil || len(rows) != total {
@@ -472,7 +472,7 @@ func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *test
 		{filter: "failed", want: []string{"failed"}},
 	} {
 		t.Run(tt.filter, func(t *testing.T) {
-			rows, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+			rows, total, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 				Status: tt.filter, Kind: "publication", Sort: "state", Direction: "asc",
 			})
 			if err != nil || total != len(tt.want) {
@@ -487,7 +487,7 @@ func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *test
 			}
 		})
 	}
-	rows, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+	rows, total, _, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{
 		Status: "queued", Kind: "publication", Sort: "state", Direction: "asc", Offset: 3,
 	})
 	if err != nil || total != 8 || len(rows) != 5 {

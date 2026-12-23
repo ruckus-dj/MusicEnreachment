@@ -841,19 +841,6 @@ func (repository *SourceInventoryRepository) FailSourceAnalysisStep(ctx context.
 	})
 }
 
-// CleanupSourceMediaVariants removes only requested digest-less variants that
-// have no location, selected-step consumer, operation result reference, or active work hold.
-// SHA rows are intentionally durable orphan caches.
-func (repository *SourceInventoryRepository) CleanupSourceMediaVariants(ctx context.Context, ids []uuid.UUID) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		pruning := sourceResultPruning{variants: append([]uuid.UUID(nil), ids...)}
-		return pruning.deleteOrphans(ctx, tx)
-	})
-}
-
 func lockSourceAnalysisStep(ctx context.Context, tx bun.Tx, workID, operationID uuid.UUID, operationAttempt int, jobID int64, stepName SourceStepName) (*lockedSourceStep, error) {
 	var rootID, locationID uuid.UUID
 	if err := tx.NewRaw(`SELECT source_root_id,location_id FROM source_analysis_work WHERE id=?`, workID).Scan(ctx, &rootID, &locationID); err != nil {

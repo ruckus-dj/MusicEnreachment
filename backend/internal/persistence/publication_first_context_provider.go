@@ -293,8 +293,7 @@ func readFirstPublicationMusicBrainzProviderFacts(
 		}
 		if err == nil {
 			facts.RecordingID = firstPublicationProviderUUID(edge.RecordingKey)
-			if len(record.Fields) != 0 && len(record.Evidence) != 0 &&
-				(embedded == nil || matchingDirectRecordingMarker(record.Evidence)) {
+			if len(record.Fields) != 0 && matchingDirectRecordingMarker(record.Evidence) {
 				fields, decodeErr := decodeFrozenObject(record.Fields)
 				if decodeErr != nil {
 					return nil, fmt.Errorf("decode accepted provider recording fields: %w", decodeErr)

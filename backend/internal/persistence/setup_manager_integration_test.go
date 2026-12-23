@@ -80,9 +80,6 @@ func TestSetupManagerPersistenceWithPostgreSQL(t *testing.T) {
 	if err != nil || len(installations) != 1 {
 		t.Fatalf("list installations = %d, %v; want 1, nil", len(installations), err)
 	}
-	if _, err := repository.GetInstallationByIdentity(ctx, "ffmpeg", "btbn", "7.1", "linux", "amd64"); err != nil {
-		t.Fatalf("get installation by identity: %v", err)
-	}
 	verifiedAt := time.Now().UTC()
 	if err := repository.MarkInstallationReady(ctx, installation.ID, json.RawMessage(`{"ffmpeg":"ffmpeg version 7.1","ffprobe":"ffprobe version 7.1"}`), verifiedAt); err != nil {
 		t.Fatalf("mark installation ready: %v", err)

@@ -267,12 +267,8 @@ type publicationPositionRecording struct {
 	embeddedCreditsUsable  bool
 }
 
-// resolvePublicationPositionRecording mirrors applyMatchingTrackProjections for
-// one release position. Edition-owned normalized_tracks values win first. A
-// recording projection is shared authority only when it is a direct observation
-// or the position is genuinely legacy (no embedded recording). The release-
-// embedded recording at this exact position is the final, position-scoped
-// fallback.
+// Edition-specific values take precedence over a direct recording lookup.
+// The embedded recording can fill gaps only for its own release position.
 func resolvePublicationPositionRecording(context PublicationProviderTagContext, releaseFields map[string]json.RawMessage) (publicationPositionRecording, error) {
 	var result publicationPositionRecording
 	normalized := hasProviderFieldEvidence(context.Release.FieldEvidence, "normalized_tracks")
@@ -307,7 +303,7 @@ func resolvePublicationPositionRecording(context PublicationProviderTagContext, 
 	}
 	result.direct = context.RecordingBound && context.Recording != nil &&
 		context.Recording.Kind == "recording" &&
-		(!result.modern || matchingDirectRecordingMarker(context.Recording.FieldEvidence))
+		matchingDirectRecordingMarker(context.Recording.FieldEvidence)
 	result.identity = result.direct && strings.EqualFold(context.Recording.ProviderKey, context.Position.RecordingProviderKey)
 	return result, nil
 }

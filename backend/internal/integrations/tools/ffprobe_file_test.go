@@ -17,11 +17,9 @@ import (
 )
 
 type borrowedFixture struct {
-	file      *os.File
-	borrowed  bool
-	closed    bool
-	started   chan struct{}
-	startOnce sync.Once
+	file     *os.File
+	borrowed bool
+	closed   bool
 }
 
 func (f *borrowedFixture) Stat(context.Context) (os.FileInfo, error) { return f.file.Stat() }
@@ -34,7 +32,6 @@ func (f *borrowedFixture) Borrow(ctx context.Context, callback func(*os.File) er
 		return os.ErrClosed
 	}
 	f.borrowed = true
-	f.startOnce.Do(func() { close(f.started) })
 	defer func() { f.borrowed = false }()
 	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -75,7 +72,7 @@ func newBorrowedFixtureWithContents(t *testing.T, contents []byte) *borrowedFixt
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = file.Close() })
-	return &borrowedFixture{file: file, started: make(chan struct{})}
+	return &borrowedFixture{file: file}
 }
 
 func newFileProbe(t *testing.T) *FFProbe {
@@ -87,7 +84,7 @@ func newFileProbe(t *testing.T) *FFProbe {
 	return probe
 }
 
-func TestProbeTechnicalFileUsesBorrowedHandleAndFixedFDArguments(t *testing.T) {
+func TestProbeMediaFileUsesBorrowedHandleAndFixedFDArguments(t *testing.T) {
 	fixture := newBorrowedFixture(t)
 	probe := newFileProbe(t)
 	response := `{"format":{},"streams":[{"codec_type":"audio"}]}`
@@ -96,10 +93,10 @@ func TestProbeTechnicalFileUsesBorrowedHandleAndFixedFDArguments(t *testing.T) {
 		if !fixture.borrowed || handle != fixture.file {
 			t.Fatal("child was not started inside the source file borrow")
 		}
-		if executable != probe.executable {
+		if !filepath.IsAbs(executable) || executable != probe.executable {
 			t.Fatalf("executable = %q", executable)
 		}
-		want := technicalFileArguments()
+		want := []string{"-v", "error", "-protocol_whitelist", "fd", "-fd", fileTransportDescriptor(), "-show_format", "-show_streams", "-of", "json", "fd:"}
 		if !slices.Equal(args, want) {
 			t.Fatalf("args = %q, want %q", args, want)
 		}
@@ -111,10 +108,10 @@ func TestProbeTechnicalFileUsesBorrowedHandleAndFixedFDArguments(t *testing.T) {
 		return &fileProbeProcess{
 			stdout: io.NopCloser(strings.NewReader(response)),
 			stderr: io.NopCloser(strings.NewReader("")),
-			waitFn: func() error { waited = true; return nil },
+			waitFn: func() error { waited = fixture.borrowed; return nil },
 		}, nil
 	}
-	got, err := probe.ProbeTechnicalFile(context.Background(), fixture)
+	got, err := probe.ProbeMediaFile(context.Background(), fixture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,64 +120,30 @@ func TestProbeTechnicalFileUsesBorrowedHandleAndFixedFDArguments(t *testing.T) {
 	}
 }
 
-func TestQuickAndTechnicalProbeReadBorrowedBytesAcrossOutwardSymlinkSwap(t *testing.T) {
+func TestProbeMediaFileReadsBorrowedBytesAcrossOutwardSymlinkSwap(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("directory rename and symlink replacement are not portable to Windows")
 	}
-	for _, test := range []struct {
-		name  string
-		args  []string
-		probe func(*FFProbe, context.Context, *borrowedFixture) ([]byte, error)
-	}{
-		{
-			name: "quick",
-			args: quickFileArguments(),
-			probe: func(probe *FFProbe, ctx context.Context, file *borrowedFixture) ([]byte, error) {
-				got, err := probe.ProbeFile(ctx, file)
-				if err != nil {
-					return nil, err
-				}
-				return []byte(fmt.Sprintf(`{"streams":[{"codec_type":%q}]}`, map[bool]string{true: "audio", false: "video"}[got])), nil
-			},
-		},
-		{
-			name: "technical",
-			args: technicalFileArguments(),
-			probe: func(probe *FFProbe, ctx context.Context, file *borrowedFixture) ([]byte, error) {
-				return probe.ProbeTechnicalFile(ctx, file)
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			fixture := newBorrowedFixtureWithContents(t, []byte("tag=original;type=audio"))
-			probe := newFileProbe(t)
-			probe.fileTech = func(_ context.Context, executable string, args []string, handle *os.File) (technicalProcess, error) {
-				if executable != probe.executable || !slices.Equal(args, test.args) {
-					t.Fatalf("child executable/args = %q %q", executable, args)
-				}
-				marker, err := readBorrowedAfterOutwardSymlinkSwap(t, fixture, handle)
-				if err != nil {
-					return nil, err
-				}
-				tag, streamType := parseProbeMarker(t, marker)
-				response := fmt.Sprintf(`{"format":{"tags":{"title":%q}},"streams":[{"codec_type":%q}]}`, tag, streamType)
-				if test.name == "quick" {
-					response = fmt.Sprintf(`{"streams":[{"codec_type":%q}]}`, streamType)
-				}
-				return &fileProbeProcess{stdout: io.NopCloser(strings.NewReader(response)), stderr: io.NopCloser(strings.NewReader(""))}, nil
-			}
-			output, err := test.probe(probe, context.Background(), fixture)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if test.name == "quick" {
-				if !bytes.Contains(output, []byte(`"audio"`)) {
-					t.Fatalf("quick probe did not report audio from original borrowed bytes: %s", output)
-				}
-			} else if !bytes.Contains(output, []byte(`"title":"original"`)) || !bytes.Contains(output, []byte(`"codec_type":"audio"`)) {
-				t.Fatalf("technical probe did not reflect original borrowed bytes: %s", output)
-			}
-		})
+	fixture := newBorrowedFixtureWithContents(t, []byte("tag=original;type=audio"))
+	probe := newFileProbe(t)
+	probe.fileTech = func(_ context.Context, executable string, args []string, handle *os.File) (technicalProcess, error) {
+		if executable != probe.executable || !slices.Equal(args, technicalFileArguments()) {
+			t.Fatalf("child executable/args = %q %q", executable, args)
+		}
+		marker, err := readBorrowedAfterOutwardSymlinkSwap(t, fixture, handle)
+		if err != nil {
+			return nil, err
+		}
+		tag, streamType := parseProbeMarker(t, marker)
+		response := fmt.Sprintf(`{"format":{"tags":{"title":%q}},"streams":[{"codec_type":%q}]}`, tag, streamType)
+		return &fileProbeProcess{stdout: io.NopCloser(strings.NewReader(response)), stderr: io.NopCloser(strings.NewReader(""))}, nil
+	}
+	output, err := probe.ProbeMediaFile(context.Background(), fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(output, []byte(`"title":"original"`)) || !bytes.Contains(output, []byte(`"codec_type":"audio"`)) {
+		t.Fatalf("technical probe did not reflect original borrowed bytes: %s", output)
 	}
 }
 
@@ -228,30 +191,32 @@ func parseProbeMarker(t *testing.T, marker []byte) (string, string) {
 	return tag, streamType
 }
 
-func TestProbeTechnicalFileBoundsOutputAndWaitsBeforeBorrowReturns(t *testing.T) {
+func TestProbeMediaFileBoundsOutputAndWaitsBeforeBorrowReturns(t *testing.T) {
 	fixture := newBorrowedFixture(t)
 	probe := newFileProbe(t)
+	waited := false
 	process := &fileProbeProcess{
+		waitFn: func() error { waited = fixture.borrowed; return nil },
 		stdout: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("x"), maxProbeOutputBytes+1))),
 		stderr: io.NopCloser(strings.NewReader("")),
 	}
 	probe.fileTech = func(context.Context, string, []string, *os.File) (technicalProcess, error) { return process, nil }
-	if _, err := probe.ProbeTechnicalFile(context.Background(), fixture); err == nil {
+	if _, err := probe.ProbeMediaFile(context.Background(), fixture); err == nil {
 		t.Fatal("oversized output was accepted")
 	}
-	if !process.killed || fixture.borrowed {
-		t.Fatalf("killed=%v borrowActive=%v", process.killed, fixture.borrowed)
+	if !process.killed || !waited || fixture.borrowed {
+		t.Fatalf("killed=%v waited=%v borrowActive=%v", process.killed, waited, fixture.borrowed)
 	}
 }
 
-func TestProbeTechnicalFileCancellationStopsAndWaitsInsideBorrow(t *testing.T) {
+func TestProbeMediaFileCancellationStopsAndWaitsInsideBorrow(t *testing.T) {
 	fixture := newBorrowedFixture(t)
 	probe := newFileProbe(t)
 	probe.timeout = time.Second
 	reader := &blockingFileReader{closed: make(chan struct{})}
 	process := &fileProbeProcess{stdout: reader, stderr: io.NopCloser(strings.NewReader(""))}
 	waited := false
-	process.waitFn = func() error { waited = true; return nil }
+	process.waitFn = func() error { waited = fixture.borrowed; return nil }
 	started := make(chan struct{})
 	var startOnce sync.Once
 	probe.fileTech = func(context.Context, string, []string, *os.File) (technicalProcess, error) {
@@ -260,7 +225,7 @@ func TestProbeTechnicalFileCancellationStopsAndWaitsInsideBorrow(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { _, err := probe.ProbeTechnicalFile(ctx, fixture); done <- err }()
+	go func() { _, err := probe.ProbeMediaFile(ctx, fixture); done <- err }()
 	select {
 	case <-started:
 	case <-time.After(time.Second):
@@ -280,15 +245,15 @@ func TestProbeTechnicalFileCancellationStopsAndWaitsInsideBorrow(t *testing.T) {
 	}
 }
 
-func TestProbeTechnicalFileTimeoutStopsAndWaitsInsideBorrow(t *testing.T) {
+func TestProbeMediaFileTimeoutStopsAndWaitsInsideBorrow(t *testing.T) {
 	fixture := newBorrowedFixture(t)
 	probe := newFileProbe(t)
 	probe.timeout = 20 * time.Millisecond
 	process := &fileProbeProcess{stdout: &blockingFileReader{closed: make(chan struct{})}, stderr: io.NopCloser(strings.NewReader(""))}
 	waited := false
-	process.waitFn = func() error { waited = true; return nil }
+	process.waitFn = func() error { waited = fixture.borrowed; return nil }
 	probe.fileTech = func(context.Context, string, []string, *os.File) (technicalProcess, error) { return process, nil }
-	_, err := probe.ProbeTechnicalFile(context.Background(), fixture)
+	_, err := probe.ProbeMediaFile(context.Background(), fixture)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v, want deadline exceeded", err)
 	}
@@ -341,12 +306,12 @@ func TestProbeFileTransportCapabilitiesRunsProtocolAndBackwardSeek(t *testing.T)
 		calls++
 		return &fileProbeProcess{stdout: io.NopCloser(strings.NewReader(response)), stderr: io.NopCloser(strings.NewReader(""))}, nil
 	}
-	evidence, err := probe.ProbeFileTransportCapabilities(context.Background(), fixture)
+	packets, err := probe.probeTransportPackets(context.Background(), fixture)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || !slices.Equal(evidence.Protocols, []string{"file", "fd"}) || len(evidence.Packets) == 0 {
-		t.Fatalf("calls=%d evidence=%+v", calls, evidence)
+	if calls != 2 || string(packets) != responses[1] {
+		t.Fatalf("calls=%d packets=%s", calls, packets)
 	}
 }
 
@@ -374,13 +339,13 @@ func TestCheckFileTransportUsesAndCleansGeneratedWitness(t *testing.T) {
 		}
 		return &fileProbeProcess{stdout: io.NopCloser(strings.NewReader(response)), stderr: io.NopCloser(strings.NewReader(""))}, nil
 	}
-	probe.technical = func(_ context.Context, _ string, args []string) (technicalProcess, error) {
+	startBaseline := func(_ context.Context, _ string, args []string) (technicalProcess, error) {
 		if !filepath.IsAbs(args[len(args)-1]) || args[len(args)-1] != witnessPath {
 			t.Fatalf("pathname baseline args = %q, witness = %q", args, witnessPath)
 		}
 		return &fileProbeProcess{stdout: io.NopCloser(strings.NewReader(packets)), stderr: io.NopCloser(strings.NewReader(""))}, nil
 	}
-	if err := probe.CheckFileTransport(context.Background()); err != nil {
+	if err := probe.CheckFileTransport(context.Background(), startBaseline); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 2 {
@@ -392,6 +357,11 @@ func TestCheckFileTransportUsesAndCleansGeneratedWitness(t *testing.T) {
 }
 
 func TestCheckFileTransportCancellationAndCapabilityFailures(t *testing.T) {
+	startBaseline := func(context.Context, string, []string) (technicalProcess, error) {
+		t.Fatal("unexpected pathname baseline after cancellation or failed capability check")
+		return nil, nil
+	}
+
 	t.Run("cancel before witness creation", func(t *testing.T) {
 		probe := newFileProbe(t)
 		called := false
@@ -401,7 +371,7 @@ func TestCheckFileTransportCancellationAndCapabilityFailures(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if err := probe.CheckFileTransport(ctx); !errors.Is(err, context.Canceled) {
+		if err := probe.CheckFileTransport(ctx, startBaseline); !errors.Is(err, context.Canceled) {
 			t.Fatalf("error = %v, want canceled", err)
 		}
 		if called {
@@ -417,7 +387,7 @@ func TestCheckFileTransportCancellationAndCapabilityFailures(t *testing.T) {
 			cancel()
 			return &fileProbeProcess{stdout: &blockingFileReader{closed: make(chan struct{})}, stderr: io.NopCloser(strings.NewReader(""))}, nil
 		}
-		if err := probe.CheckFileTransport(ctx); !errors.Is(err, context.Canceled) {
+		if err := probe.CheckFileTransport(ctx, startBaseline); !errors.Is(err, context.Canceled) {
 			t.Fatalf("error = %v, want canceled", err)
 		}
 		if _, err := os.Stat(witnessPath); !errors.Is(err, os.ErrNotExist) {
@@ -445,7 +415,7 @@ func TestCheckFileTransportCancellationAndCapabilityFailures(t *testing.T) {
 				}
 				return &fileProbeProcess{stdout: io.NopCloser(strings.NewReader(response)), stderr: io.NopCloser(strings.NewReader(""))}, nil
 			}
-			if err := probe.CheckFileTransport(context.Background()); err == nil || !strings.Contains(err.Error(), test.want) {
+			if err := probe.CheckFileTransport(context.Background(), startBaseline); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("error = %v, want classification containing %q", err, test.want)
 			}
 		})
@@ -456,16 +426,16 @@ func TestProbePacketSeekUsesPathOnlyForExplicitBaseline(t *testing.T) {
 	probe := newFileProbe(t)
 	path := filepath.Join(t.TempDir(), "baseline media.mp4")
 	response := `{"packets":[{"pts_time":"8.0","data_hash":"SHA256:first"},{"pts_time":"0.0","data_hash":"SHA256:second"}]}`
-	probe.technical = func(_ context.Context, _ string, args []string) (technicalProcess, error) {
+	startBaseline := func(_ context.Context, _ string, args []string) (technicalProcess, error) {
 		if want := packetSeekPathArguments(path); !slices.Equal(args, want) {
 			t.Fatalf("args = %q, want %q", args, want)
 		}
-		if args[3] != "file" {
-			t.Fatalf("trusted fixture baseline protocol whitelist = %q, want file", args[3])
+		if slices.Contains(args, "-fd") || args[3] != "file" {
+			t.Fatalf("expected file-only baseline without descriptor options, got %q", args)
 		}
 		return &fileProbeProcess{stdout: io.NopCloser(strings.NewReader(response)), stderr: io.NopCloser(strings.NewReader(""))}, nil
 	}
-	if _, err := probe.probePacketSeekWitness(context.Background(), path); err != nil {
+	if _, err := probe.probePacketSeekWitness(context.Background(), path, startBaseline); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -68,7 +68,7 @@ func (f currentMusicBrainzTestFixture) providerOp(kind, key, identity, state str
 
 func (f currentMusicBrainzTestFixture) assertCurrent(status string, want ...uuid.UUID) {
 	f.t.Helper()
-	rows, total, err := f.repo.ListCurrentOperations(f.t.Context(), persistence.CurrentOperationsFilter{Status: status})
+	rows, total, _, err := f.repo.ListCurrentOperationsWithIssueCount(f.t.Context(), persistence.CurrentOperationsFilter{Status: status})
 	got := make(map[uuid.UUID]bool, len(rows))
 	for _, row := range rows {
 		got[row.ID] = true

@@ -87,36 +87,6 @@ type ordinaryPublicationInstall struct {
 	record                          *ordinaryPublicationInstallRecord
 }
 
-// DiscardOrdinaryPublicationCollision clears evidence of a candidate known not
-// to have been installed: RenameNoReplace ran and found the destination occupied.
-// Do not use it when the rename or the final transaction outcome is ambiguous.
-func (repository *SetupManagerRepository) DiscardOrdinaryPublicationCollision(
-	ctx context.Context, guard PublicationDeliveryGuard, result PublicationResult,
-) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		delivery, err := readLivePublicationDelivery(ctx, tx, guard, "discard uninstalled publication candidate", true)
-		if err != nil || delivery == nil || delivery.ordinaryRow != nil || delivery.preparedRow != nil {
-			return errors.Join(err, ErrPublicationAdmissionConflict)
-		}
-		attempt := &delivery.Attempt
-		if start := attempt.ExecutionStart; start != nil && start.NativeResult != nil &&
-			samePublicationPreparedResult(*start.NativeResult, result) {
-			start.NativeResult = nil
-			if err := delivery.writeAttempt(ctx, tx, "execution_start=?::jsonb", string(mustPublicationJSON(start))); err != nil {
-				return fmt.Errorf("discard ordinary publication result after collision: %w", err)
-			}
-		}
-		if start := attempt.SourceRepublishStart; start != nil && start.Candidate != nil &&
-			sameJSONValue(mustPublicationJSON(*start.Candidate), mustPublicationJSON(result.InstalledOwnership.Identity)) {
-			start.Candidate = nil
-			if err := delivery.writeAttempt(ctx, tx, "source_republish_start=?::jsonb", string(mustPublicationJSON(start))); err != nil {
-				return fmt.Errorf("discard source-republish candidate after collision: %w", err)
-			}
-		}
-		return delivery.checkAuxiliaryWriteScope(ctx, tx, "", nil)
-	})
-}
-
 func (repository *SetupManagerRepository) commitPublicationResultTx(
 	ctx context.Context,
 	tx bun.Tx,

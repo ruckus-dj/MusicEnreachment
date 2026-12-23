@@ -129,17 +129,17 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 		}
 		if exists && snapshot.Intent.SchemaVersion == 2 {
 			admission, ok := worker.repository.(interface {
-				GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error)
+				GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, error)
 			})
 			if !ok {
 				return fmt.Errorf("matching acquisition admission reader is unavailable")
 			}
-			admittedMode, _, err := admission.GetMatchingAcquisitionAdmissionMode(ctx, operation.ID)
+			admittedMode, err := admission.GetMatchingAcquisitionAdmissionMode(ctx, operation.ID)
 			if err != nil {
 				return err
 			}
 			if admittedMode != "canonical_artist_v1" {
-				return worker.handleLegacyMatchingPublicationError(ctx, operation, claim, job.ID, persistence.ErrMatchingDiscoveryProvenanceMissing)
+				return worker.failMissingAdmissionEvidence(ctx, operation, claim, job.ID)
 			}
 		}
 		if exists && worker.acquisition != nil {
@@ -386,10 +386,7 @@ func (worker *MatchingEvaluationWorker) failSavedPlan(ctx context.Context, opera
 	return nil
 }
 
-func (worker *MatchingEvaluationWorker) handleLegacyMatchingPublicationError(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64, cause error) error {
-	if !errors.Is(cause, persistence.ErrMatchingDiscoveryProvenanceMissing) {
-		return cause
-	}
+func (worker *MatchingEvaluationWorker) failMissingAdmissionEvidence(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64) error {
 	changed, err := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim,
 		"The saved matching evidence is unavailable. Matching must be planned again.",
 		deliverydiagnostic.Facts{Reason: "invalid_input", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})

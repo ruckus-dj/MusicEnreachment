@@ -11,17 +11,15 @@ import (
 
 // GetMatchingAcquisitionAdmissionMode reads the immutable initial phase, rather
 // than a later cursor which may no longer carry the admission marker.
-func (repository *SetupManagerRepository) GetMatchingAcquisitionAdmissionMode(ctx context.Context, runID uuid.UUID) (string, bool, error) {
+func (repository *SetupManagerRepository) GetMatchingAcquisitionAdmissionMode(ctx context.Context, runID uuid.UUID) (string, error) {
 	var mode string
-	var hasRequests bool
-	err := repository.db.NewRaw(`SELECT COALESCE(output->>'canonical_mode', ''),
-		EXISTS (SELECT 1 FROM matching_provider_dependency WHERE parent_run_id=?)
-		FROM matching_acquisition_phase WHERE run_id=? AND revision=0`, runID, runID).Scan(ctx, &mode, &hasRequests)
+	err := repository.db.NewRaw(`SELECT COALESCE(output->>'canonical_mode', '')
+		FROM matching_acquisition_phase WHERE run_id=? AND revision=0`, runID).Scan(ctx, &mode)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", true, nil
+		return "", nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("read matching acquisition admission mode: %w", err)
+		return "", fmt.Errorf("read matching acquisition admission mode: %w", err)
 	}
-	return mode, hasRequests, nil
+	return mode, nil
 }

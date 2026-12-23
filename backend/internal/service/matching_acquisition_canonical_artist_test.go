@@ -72,7 +72,7 @@ func TestCanonicalArtistHeaderWave(t *testing.T) {
 			cursor, _ := json.Marshal(map[string]any{"canonical_mode": "canonical_artist_v1", "artist_mbid": artist, "artist_ref": artistRef, "next_offset": 0, "next_request_id": requestID, "next_cache_key": "artist-discography:" + artist})
 			repository.snapshot = persistence.MatchingAcquisitionSnapshot{Phase: persistence.MatchingAcquisitionArtistCatalogPage, Intent: persistence.MatchingAcquisitionIntent{SchemaVersion: 2}, Input: json.RawMessage(fmt.Sprintf(`{"artist_mbid":%q,"offset":0,"limit":100}`, artist)), Output: cursor}
 			repository.acceptArtistResponse(requestID, "provider_artist_release_browse", "artist-discography:"+artist, payload)
-			if _, _, err := service.Advance(context.Background(), runID, 1, 1, persistence.MatchingDeliveryClaim{}); err != nil {
+			if _, _, err := service.AdvanceDelivery(context.Background(), runID, 1, 1, persistence.MatchingDeliveryClaim{}, 0); err != nil {
 				t.Fatal(err)
 			}
 			var wave artistHeaderWave
@@ -90,7 +90,7 @@ func TestCanonicalArtistHeaderWave(t *testing.T) {
 			}
 			data.Missing = nil
 			provider.data = data
-			if _, _, err := service.Advance(context.Background(), runID, 1, 1, persistence.MatchingDeliveryClaim{}); err != nil {
+			if _, _, err := service.AdvanceDelivery(context.Background(), runID, 1, 1, persistence.MatchingDeliveryClaim{}, 0); err != nil {
 				t.Fatal(err)
 			}
 			var proof struct {
@@ -194,7 +194,7 @@ func TestCanonicalArtistHeaderWaveRetriesWithNewlyUsableCard(t *testing.T) {
 		return nil
 	}
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	changed, acquired, err := acquisition.Advance(t.Context(), runID, 1, 17, claim)
+	changed, acquired, err := acquisition.AdvanceDelivery(t.Context(), runID, 1, 17, claim, 0)
 	if !changed || !acquired || err != nil {
 		t.Fatalf("advance = (%t, %t, %v)", changed, acquired, err)
 	}

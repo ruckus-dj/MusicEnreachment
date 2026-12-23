@@ -91,12 +91,6 @@ type ManualLyricsReceiptProjection struct {
 	Pending           bool
 }
 
-// ReadManualLyricsReceiptProjection reads the desired revision, active epoch,
-// current publication and receipt in one SQL statement/snapshot.
-func (repository *SetupManagerRepository) ReadManualLyricsReceiptProjection(ctx context.Context, positionID uuid.UUID) (ManualLyricsReceiptProjection, error) {
-	return readManualLyricsReceiptProjection(ctx, repository.db, positionID)
-}
-
 func readManualLyricsReceiptProjection(ctx context.Context, database bun.IDB, positionID uuid.UUID) (ManualLyricsReceiptProjection, error) {
 	var row struct {
 		MetadataRevision    int64           `bun:"metadata_revision"`

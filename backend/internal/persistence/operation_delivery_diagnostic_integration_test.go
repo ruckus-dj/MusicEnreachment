@@ -78,7 +78,7 @@ func (f operationDiagnosticFixture) assertCurrent(t *testing.T, display, reason 
 	repo := NewSetupManagerRepository(f.db)
 	// Both status sorting (before paging) and ordinary reads use this projection.
 	for _, sort := range []string{"state", ""} {
-		rows, _, err := repo.ListCurrentOperations(t.Context(), CurrentOperationsFilter{Status: "all", Sort: sort})
+		rows, _, _, err := repo.ListCurrentOperationsWithIssueCount(t.Context(), CurrentOperationsFilter{Status: "all", Sort: sort})
 		if err != nil || len(rows) != 1 {
 			t.Fatalf("current operations: got %d rows, err=%v", len(rows), err)
 		}

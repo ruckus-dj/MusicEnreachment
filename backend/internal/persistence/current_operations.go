@@ -94,25 +94,12 @@ type currentOperationTargetRow struct {
 	ArtistID                  *uuid.UUID                  `bun:"resolved_artist_id"`
 }
 
-// ListCurrentOperations is a read-only, bounded list for the Operations screen.
+// ListCurrentOperationsWithIssueCount is a read-only, bounded list for the Operations screen.
 // Quiesced runs are already known to be superseded; the projection neither
 // rewrites their history nor interprets a River job state as an operation state.
 // Ordering applies to the whole filtered set before the page is cut.
-func (repo *SetupManagerRepository) ListCurrentOperations(
-	ctx context.Context, filter CurrentOperationsFilter,
-) ([]CurrentOperationRow, int, error) {
-	rows, total, _, err := repo.listCurrentOperations(ctx, filter, false)
-	return rows, total, err
-}
-
 func (repo *SetupManagerRepository) ListCurrentOperationsWithIssueCount(
 	ctx context.Context, filter CurrentOperationsFilter,
-) ([]CurrentOperationRow, int, int, error) {
-	return repo.listCurrentOperations(ctx, filter, true)
-}
-
-func (repo *SetupManagerRepository) listCurrentOperations(
-	ctx context.Context, filter CurrentOperationsFilter, countIssues bool,
 ) ([]CurrentOperationRow, int, int, error) {
 	displayStates, kinds, err := currentOperationsScope(filter)
 	if err != nil {
@@ -199,14 +186,12 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 		if countErr != nil {
 			return fmt.Errorf("count current operations: %w", countErr)
 		}
-		if countIssues {
-			if filter.Status == "failed" && len(kinds) == 0 && query == "" {
-				issueCount = total
-			} else {
-				issueCount, countErr = current(true).Where("op.state='failed'").Count(ctx)
-				if countErr != nil {
-					return fmt.Errorf("count current issues: %w", countErr)
-				}
+		if filter.Status == "failed" && len(kinds) == 0 && query == "" {
+			issueCount = total
+		} else {
+			issueCount, countErr = current(true).Where("op.state='failed'").Count(ctx)
+			if countErr != nil {
+				return fmt.Errorf("count current issues: %w", countErr)
 			}
 		}
 		if offset >= total {

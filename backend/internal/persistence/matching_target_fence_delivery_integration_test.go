@@ -92,7 +92,7 @@ func TestMatchingDeliveryFailurePersistsExactRegisteredWakePostgreSQL(t *testing
 	assertMatchingTerminalDiagnostic(t, ctx, f.db, f.runID, stamp.JobID, stamp.AttemptedAt, "invalid_input")
 	assertProjectedReason := func(phase string) {
 		t.Helper()
-		rows, total, err := f.repository.ListCurrentOperations(ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "failed"})
+		rows, total, _, err := f.repository.ListCurrentOperationsWithIssueCount(ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "failed"})
 		if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != f.runID ||
 			rows[0].DeliveryReason == nil || *rows[0].DeliveryReason != "invalid_input" {
 			t.Fatalf("%s: failed matching projection = %+v, total=%d err=%v", phase, rows, total, err)

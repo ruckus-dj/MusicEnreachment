@@ -354,27 +354,6 @@ func (service *ProviderFetchService) StartMusicBrainzReleaseRefresh(ctx context.
 	}
 }
 
-// ArtistDiscographyComplete is a cache-only readiness check for automatic
-// album planning. It never starts provider I/O.
-func (service *ProviderFetchService) ArtistDiscographyComplete(ctx context.Context, artistMBID string) (bool, error) {
-	artistID := strings.ToLower(strings.TrimSpace(artistMBID))
-	if !validProviderMBID(artistID) {
-		return false, errors.New("invalid MusicBrainz artist id")
-	}
-	config, err := service.registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		return false, fmt.Errorf("read MusicBrainz provider configuration: %w", err)
-	}
-	if config.Identity == "" {
-		return false, ErrMusicBrainzConfigurationMissing
-	}
-	source, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		return false, err
-	}
-	return service.cache.IsArtistDiscographyComplete(ctx, source.ID, config.Identity, artistID)
-}
-
 // StartArtistDiscographyOperation admits the complete discography as one
 // durable provider operation. The caller should only use it after a cache-only
 // readiness check; the worker reloads the pinned configuration and skips browse
@@ -1161,12 +1140,6 @@ const artistDiscographyPageSize = 100
 func (service *ProviderFetchService) EnsureArtistDiscography(ctx context.Context, artistMBID string) error {
 	_, err := service.ensureArtistDiscographySnapshot(ctx, artistMBID, false)
 	return err
-}
-
-// EnsureArtistDiscographySnapshot returns the complete, configuration-pinned
-// membership. Synchronous callers wait briefly for a concurrent owner.
-func (service *ProviderFetchService) EnsureArtistDiscographySnapshot(ctx context.Context, artistMBID string) (*persistence.ArtistDiscographySnapshot, error) {
-	return service.ensureArtistDiscographySnapshot(ctx, artistMBID, true)
 }
 
 // EnsureArtistDiscographySnapshotForSource refuses to follow a configuration
