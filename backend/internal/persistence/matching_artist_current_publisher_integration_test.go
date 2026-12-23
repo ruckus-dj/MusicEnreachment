@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,8 +24,30 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// Commit the competing receipt once the reader has acquired its snapshot.
+type controlReceiptCommit struct {
+	writer bun.Tx
+	done   bool
+	err    error
+}
+
+func (*controlReceiptCommit) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+func (h *controlReceiptCommit) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if !h.done && event.Err == nil && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(event.Query)), "SELECT") {
+		h.done = true
+		h.err = h.writer.Commit()
+	}
+}
+
 func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
-	t.Parallel()
+	// Keep this test serial while intercepting the default HTTP transport.
+	transport := &rejectDiscographyHTTP{}
+	original := http.DefaultTransport
+	http.DefaultTransport = transport
+	defer func() { http.DefaultTransport = original }()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
 	fixture := newIncomingMatchFixture(t, ctx, db)
@@ -36,6 +60,39 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 		if _, err := db.ExecContext(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
+	}
+	queue := func() string {
+		t.Helper()
+		var versions string
+		if err := db.NewRaw(`SELECT jsonb_agg(jsonb_build_array(id,xmin) ORDER BY id)::text FROM river_job`).Scan(ctx, &versions); err != nil {
+			t.Fatal(err)
+		}
+		return versions
+	}
+	control := func(kind string) persistence.MatchingControl {
+		t.Helper()
+		before := queue()
+		first, err := persistence.ReadMatchingControl(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := first.Count(kind); n != 1 {
+			t.Fatalf("control: expected one %s observation, got %d", kind, n)
+		}
+		if first.Count("failed_lookup") != 3 || (kind != "incomplete" && first.Count("incomplete") != 0) {
+			t.Fatal("control conflated historical lookup failures with missing cards")
+		}
+		second, err := persistence.ReadMatchingControl(ctx, db)
+		if err != nil || !first.Equal(second) || !second.Equal(first) {
+			t.Fatalf("control changed on repeat (%s): %v", kind, err)
+		}
+		if queue() != before {
+			t.Fatal("control changed River jobs")
+		}
+		if transport.calls.Load() != 0 {
+			t.Fatal("unexpected HTTP during control")
+		}
+		return first
 	}
 	exec(`INSERT INTO app_setting(setting_name,setting_value)
 		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
@@ -218,6 +275,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	publish(old, olderStart, claim, true, nil)
 	oldRevision := assertCommitted(old, olderStart)
 	assertScanFailures(2)
+	control("score_rejected")
 	var used, independent, truthful bool
 	if err := db.NewRaw(`SELECT current_calculation_recording_used,
 		NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id IN (?,?) AND current_calculation_recording_used),
@@ -282,6 +340,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	lostGraph := newDelivery("automatic")
 	lostGraphStart := read()
 	exec(`DELETE FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='recording'`, fixture.source)
+	control("incomplete")
 	publish(newer, newerStart, claim, false, persistence.ErrIncomingMatchConflict)
 	publish(lostGraph, lostGraphStart, claim, false, persistence.ErrCurrentArtistCalculationInputsChanged)
 	setRecording("C", 5)
@@ -312,6 +371,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	}
 	publish(automatic, empty, claim, true, nil)
 	assertCommitted(automatic, empty)
+	control("no_candidate")
 
 	// Complete the currently selected edition before the real apply worker
 	// starts. The old child remains queued, but no longer owns this result.
@@ -354,8 +414,47 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	assertCommitted(last, lastStart)
 	// Model an unresolved receipt on the exact current evaluation. Reading
 	// it must not settle the real queued child or materialize its sources.
-	exec(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome)
-		SELECT apply_operation_id,group_id,'review_required' FROM matching_apply_request WHERE parent_run_id=?`, last.runID)
+	selected := control("selected")
+	saved, _ := mustIncomingMatchResult(t, ctx, results, fixture.group.ID)
+	if selected.Count("file") != 2 || selected.Count("group") != 1 || selected.Count("grouping") != 1 || selected.Count("evaluated_member") != 2 {
+		t.Fatal("control omitted the two-file group")
+	}
+	exec(`UPDATE incoming_grouping_state SET needs_refresh=NOT needs_refresh WHERE singleton`)
+	if selected.Equal(control("selected")) {
+		t.Fatal("control missed grouping readiness change")
+	}
+	exec(`UPDATE incoming_grouping_state SET needs_refresh=NOT needs_refresh WHERE singleton`)
+	// The same recording appears twice. Swapping the files must be visible
+	// even though every count and the selected edition stay the same.
+	decision.Assignments[0].FileMemberID, decision.Assignments[1].FileMemberID = fixture.memberB, fixture.memberA
+	swapped, err := json.Marshal(decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=jsonb_set(evaluation_evidence,'{evaluation_decision}',?::jsonb) WHERE group_id=?`, string(swapped), fixture.group.ID)
+	if selected.Equal(control("selected")) {
+		t.Fatal("control missed swapped positions")
+	}
+	exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=?::jsonb WHERE group_id=?`, string(saved.EvaluationEvidence), fixture.group.ID)
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Rollback() }()
+	if _, err := writer.ExecContext(ctx, `INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome)
+		SELECT apply_operation_id,group_id,'review_required' FROM matching_apply_request WHERE parent_run_id=?`, last.runID); err != nil {
+		t.Fatal(err)
+	}
+	commit := &controlReceiptCommit{writer: writer}
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	during, err := persistence.ReadMatchingControl(readCtx, db.WithQueryHook(commit))
+	if err != nil || !commit.done || commit.err != nil || !during.Equal(selected) {
+		t.Fatalf("inconsistent control during receipt commit: read=%v committed=%t err=%v", err, commit.done, commit.err)
+	}
+	if selected.Equal(control("write_rejected")) {
+		t.Fatal("next snapshot missed committed receipt")
+	}
 	checkReview := func(changed bool) {
 		t.Helper()
 		var rows []persistence.MatchingApplyDiagnostic
@@ -382,6 +481,10 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	exec(`UPDATE matching_run SET state='waiting_provider' WHERE id=?`, last.runID)
 	exec(`UPDATE operation SET state='running',stage='waiting_provider',finished_at=NULL WHERE id=?`, last.runID)
 	runCurrentArtistApplyJobs(t, db, setup, newest.runID, last.runID, fixture.provider, fixture.releaseID)
+	applied := control("applied")
+	if applied.Count("assignment") != 2 || applied.Count("local_recording") != 1 || applied.Count("local_release") != 1 || applied.Count("local_position") != 2 {
+		t.Fatal("control lost applied identities")
+	}
 	var replaced int
 	if err := persistence.ReadMatchingApplyDiagnostics(ctx, db, func(row persistence.MatchingApplyDiagnostic) {
 		if row.Unavailable == "evaluation_replaced" {

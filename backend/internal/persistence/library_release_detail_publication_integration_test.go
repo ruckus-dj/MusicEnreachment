@@ -79,9 +79,39 @@ func TestReadReleaseDetailIncludesCurrentPublicationPerPositionPostgreSQL(t *tes
 	}); err != nil {
 		t.Fatal(err)
 	}
-	generation := uuid.New()
-	if _, err := db.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?, ?, ?, ?, '{}', '{"facts":{"codec":"FLAC","container":"MKA"}}', '{}', '{}', 1, '2026-11-05T12:30:00Z')`, publishedPositionID, uuid.New(), generation, "Artist/Album/01 - Song.mka").Exec(ctx); err != nil {
+	before, err := ReadMatchingControl(ctx, db)
+	if err != nil {
 		t.Fatal(err)
+	}
+	epoch, generation := uuid.New(), uuid.New()
+	if _, err := db.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?, ?, ?, ?, '{}', '{"facts":{"codec":"FLAC","container":"MKA"}}', '{}', '{}', 1, '2026-11-05T12:30:00Z')`, publishedPositionID, epoch, generation, "Artist/Album/01 - Song.mka").Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := ReadMatchingControl(ctx, db)
+	if err != nil || before.Equal(after) || after.Count("publication") != 1 {
+		t.Fatalf("control missed publication: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO position_source_authority
+		(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id)
+		VALUES (?,'manual',?,?,?,?,?)`, publishedPositionID, uuid.New(), epoch, generation, uuid.New(), uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	withSource, err := ReadMatchingControl(ctx, db)
+	if err != nil || withSource.Count("position_authority") != 1 {
+		t.Fatalf("control missed manual source selection: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE position_source_authority SET source_location_id=? WHERE position_id=?`,
+		uuid.New(), publishedPositionID); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := ReadMatchingControl(ctx, db)
+	if err != nil || changed.Equal(withSource) {
+		t.Fatalf("control missed source change within one generation: %v", err)
+	}
+	repeated, err := ReadMatchingControl(ctx, db)
+	if err != nil || !changed.Equal(repeated) {
+		t.Fatalf("publication changed on repeat: %v", err)
 	}
 
 	detail, err := NewLibraryRepository(db).ReadReleaseDetail(ctx, releaseID)

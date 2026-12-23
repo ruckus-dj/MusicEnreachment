@@ -147,8 +147,16 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if err := db.NewRaw(`SELECT count(*) FROM track_source`).Scan(ctx, &linksBeforeStale); err != nil {
 		t.Fatal(err)
 	}
+	ready, err := persistence.ReadMatchingControl(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET canonical_review_stale=true WHERE group_id=?`, fixture.group.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
+	}
+	stale, err := persistence.ReadMatchingControl(ctx, db)
+	if err != nil || ready.Equal(stale) {
+		t.Fatalf("control missed stale canonical review: %v", err)
 	}
 	if _, err := candidates.PreviewMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
 		t.Fatalf("preview of canonical-stale evaluation: %v", err)

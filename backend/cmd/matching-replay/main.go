@@ -58,20 +58,24 @@ type decision struct {
 }
 
 func main() {
+	selfCheck := len(os.Args) == 2 && os.Args[1] == "--self-check"
 	conflicts := len(os.Args) == 2 && os.Args[1] == "--apply-conflicts"
 	albumFirst := len(os.Args) == 2 && os.Args[1] == "--album-first"
 	compilations := len(os.Args) == 2 && os.Args[1] == "--compilations"
 	recovery := len(os.Args) == 2 && os.Args[1] == "--recovery"
 	full := len(os.Args) == 2 && os.Args[1] == "--recovery-full"
 	live := full || len(os.Args) == 2 && os.Args[1] == "--recovery-live"
-	if len(os.Args) != 1 && !albumFirst && !compilations && !recovery && !live && !conflicts {
-		fmt.Fprintln(os.Stderr, "usage: matching-replay [--album-first | --apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
+	if len(os.Args) != 1 && !albumFirst && !compilations && !recovery && !live && !conflicts && !selfCheck {
+		fmt.Fprintln(os.Stderr, "usage: matching-replay [--self-check | --album-first | --apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
 		os.Exit(2)
 	}
 	dsn := os.Getenv("MATCHING_REPLAY_DSN")
 	if dsn == "" {
 		fmt.Fprintln(os.Stderr, "matching-replay: MATCHING_REPLAY_DSN is required")
 		os.Exit(1)
+	}
+	if selfCheck {
+		os.Exit(runSelfCheck(dsn, os.Stdout))
 	}
 	if conflicts {
 		os.Exit(runApplyConflicts(dsn, os.Stdout))
