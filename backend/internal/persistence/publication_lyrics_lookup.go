@@ -259,7 +259,7 @@ func (repository *SetupManagerRepository) CompletePublicationLyricsLookup(ctx co
 			return err
 		}
 		updated, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup
-			SET state='ready', source=?, lyrics=?, sha256=?, warning_code='', safe_error='', updated_at=now()
+			SET state='ready', operation_id=NULL, source=?, lyrics=?, sha256=?, warning_code='', safe_error='', updated_at=now()
 			WHERE operation_id=? AND state IN ('queued','running')`,
 			prepared.Source, prepared.Lyrics, prepared.SHA256, operationID)
 		if err := checkPublicationLyricsLookupWrite("save result", updated, err); err != nil {
@@ -416,7 +416,8 @@ func (job publicationLyricsJob) writeMilestone(ctx context.Context, tx bun.Tx, o
 func validatePublicationLyricsLookupRow(row *PublicationLyricsLookup) error {
 	if row == nil || row.LookupKey == "" || row.ReleaseID == uuid.Nil || row.PositionID == uuid.Nil ||
 		row.CurrentGeneration == uuid.Nil || row.SourceAuthorityRevision == uuid.Nil || row.AssociationID == uuid.Nil ||
-		len(row.CanonicalSourceSHA256) != 0 && len(row.CanonicalSourceSHA256) != sha256.Size || row.OperationID == uuid.Nil || !row.Lookup.Enabled ||
+		len(row.CanonicalSourceSHA256) != 0 && len(row.CanonicalSourceSHA256) != sha256.Size ||
+		(row.State == PublicationLyricsLookupReady) != (row.OperationID == uuid.Nil) || !row.Lookup.Enabled ||
 		row.SourceTags == nil {
 		return errors.New("publication lyrics lookup row is incomplete")
 	}

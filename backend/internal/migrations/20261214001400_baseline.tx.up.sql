@@ -2336,7 +2336,7 @@ CREATE TABLE public.publication_lyrics_lookup (
     lookup jsonb NOT NULL,
     source_tags jsonb NOT NULL,
     state text NOT NULL,
-    operation_id uuid NOT NULL,
+    operation_id uuid,
     source text DEFAULT ''::text NOT NULL,
     lyrics text DEFAULT ''::text NOT NULL,
     sha256 text DEFAULT ''::text NOT NULL,
@@ -2344,6 +2344,7 @@ CREATE TABLE public.publication_lyrics_lookup (
     safe_error text DEFAULT ''::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT publication_lyrics_lookup_owner CHECK ((state='ready') = (operation_id IS NULL)),
     CONSTRAINT publication_lyrics_lookup_lookup_check CHECK ((jsonb_typeof(lookup) = 'object'::text)),
     CONSTRAINT publication_lyrics_lookup_source_tags_check CHECK ((jsonb_typeof(source_tags) = 'object'::text)),
     CONSTRAINT publication_lyrics_lookup_state_check CHECK ((state = ANY (ARRAY['queued'::text, 'running'::text, 'ready'::text, 'failed'::text])))

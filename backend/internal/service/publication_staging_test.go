@@ -83,7 +83,7 @@ func (receipts publicationStagingReceipts) PublicationPreparedDirectories(contex
 }
 
 func TestPublicationStagingPreservesWritersAndReceipts(t *testing.T) {
-	t.Parallel()
+	// An unrelated fork can briefly retain the writer lock across Close.
 	staging := testPublicationStaging(t)
 	receipts := publicationStagingReceipts{}
 	ctx := t.Context()

@@ -137,7 +137,7 @@ func (service *LibraryPublications) ensurePublicationLyricsPreparation(ctx conte
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("start publication lyrics preparation: %w", err)
 	}
-	if row == nil || row.OperationID == uuid.Nil {
+	if row == nil || (row.State != persistence.PublicationLyricsLookupReady && row.OperationID == uuid.Nil) {
 		return uuid.Nil, errors.New("start publication lyrics preparation returned no operation")
 	}
 	switch row.State {
