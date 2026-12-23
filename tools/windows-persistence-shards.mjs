@@ -5,13 +5,15 @@ import { fileURLToPath } from "node:url";
 const persistencePackage =
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence";
 const shardCount = 2;
+const integrationTag = "-tags=integration";
 const testFlags = [
-	"-tags=integration",
+	integrationTag,
 	"-count=1",
 	"-p",
 	"1",
 	"-parallel",
-	"8",
+	"4",
+	"-timeout=30m",
 ];
 const topLevelPrefixes = ["Test", "Example", "Fuzz"];
 // "Test", "Example", and "Fuzz" are valid bare Go test names. The prefix check
@@ -107,16 +109,20 @@ export function run(
 	return result.stdout ?? "";
 }
 
-function listTopLevelTests() {
+function listTopLevelTests(spawn) {
 	return parseTestList(
-		run("go", ["test", "-tags=integration", "-list=.", persistencePackage], {
+		run("go", ["test", ...testFlags, "-list=.", persistencePackage], {
 			capture: true,
+			spawn,
 		}),
 	);
 }
 
-function main() {
-	const packages = run("go", ["list", "./..."], { capture: true })
+export function main(spawn = spawnSync) {
+	const packages = run("go", ["list", integrationTag, "./..."], {
+		capture: true,
+		spawn,
+	})
 		.split(/\r?\n/)
 		.filter(Boolean);
 	if (!packages.includes(persistencePackage)) {
@@ -125,27 +131,33 @@ function main() {
 		);
 	}
 
+	// Discovery must succeed, but a failed suite shouldn't hide later failures.
+	let exitCode = 0;
+	function runSuite(args) {
+		run("go", ["test", ...testFlags, ...args], {
+			spawn,
+			exit: (code) => {
+				exitCode ||= code;
+			},
+		});
+	}
+
 	const otherPackages = packages.filter((pkg) => pkg !== persistencePackage);
 	if (otherPackages.length > 0) {
 		console.log(
 			`Testing ${otherPackages.length} non-persistence backend packages once`,
 		);
-		run("go", ["test", ...testFlags, ...otherPackages]);
+		runSuite(otherPackages);
 	}
 
-	const shards = partitionTests(listTopLevelTests());
+	const shards = partitionTests(listTopLevelTests(spawn));
 	for (const [index, names] of shards.entries()) {
 		console.log(
 			`Persistence integration shard ${index + 1}/${shardCount} (${names.length} top-level tests): ${names.join(", ")}`,
 		);
-		run("go", [
-			"test",
-			...testFlags,
-			"-run",
-			testRunPattern(names),
-			persistencePackage,
-		]);
+		runSuite(["-run", testRunPattern(names), persistencePackage]);
 	}
+	return exitCode;
 }
 
 if (
@@ -153,7 +165,7 @@ if (
 	fileURLToPath(import.meta.url) === resolve(process.argv[1])
 ) {
 	try {
-		main();
+		process.exitCode = main();
 	} catch (error) {
 		console.error(error instanceof Error ? error.message : error);
 		process.exitCode = 1;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	main,
 	parseTestList,
 	partitionTests,
 	run,
@@ -26,6 +27,40 @@ test("persistence tests are split into stable, balanced, disjoint shards", () =>
 	assert.ok(Math.abs(shards[0].length - shards[1].length) <= 1);
 	assert.deepEqual(shards.flat().sort(), [...input].sort());
 	assert.equal(new Set(shards.flat()).size, input.length);
+
+	const pkg = "github.com/ruckus/MusicEnreachment/backend/internal/persistence";
+	const flags = [
+		"test",
+		"-tags=integration",
+		"-count=1",
+		"-p",
+		"1",
+		"-parallel",
+		"4",
+		"-timeout=30m",
+	];
+	const expected = [
+		["list", "-tags=integration", "./..."],
+		[...flags, "other", "integrationOnly"],
+		[...flags, "-list=.", pkg],
+		...shards.map((names) => [...flags, "-run", testRunPattern(names), pkg]),
+	];
+	for (const failedCall of [-1, 1, 3, 4]) {
+		const calls = [];
+		const status = main((command, args, options) => {
+			assert.equal(command, "go");
+			assert.equal(options.env ?? process.env, process.env);
+			const index = calls.push(args) - 1;
+			const stdout = [
+				`other\r\n${pkg}\r\nintegrationOnly\r\n`,
+				null,
+				input.join("\r\n"),
+			][index];
+			return { status: index === failedCall ? 7 : 0, stdout };
+		});
+		assert.deepEqual(calls, expected);
+		assert.equal(status, failedCall === -1 ? 0 : 7);
+	}
 });
 
 test("shard run patterns anchor and escape every selected top-level name", () => {
