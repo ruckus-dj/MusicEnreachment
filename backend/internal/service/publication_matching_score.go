@@ -5,6 +5,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func ScorePublicationMatchingCapture(capture persistence.IncomingGroupingCapture, provider persistence.PublicationProviderTagContext) (*float64, error) {
@@ -64,8 +65,8 @@ type PublicationMatchingEvidence struct {
 // zero-based coordinates without conversion.
 func PublicationMatchingPairForSource(
 	workID, mediaVariantID uuid.UUID,
-	release persistence.MatchingRelease,
-	position persistence.MatchingReleaseTrack,
+	release catalogdb.MatchingRelease,
+	position catalogdb.MatchingReleaseTrack,
 ) PublicationMatchingPair {
 	return PublicationMatchingPair{
 		WorkID: workID, MediaVariantID: mediaVariantID,
@@ -99,7 +100,7 @@ func PublicationMatchingProviderSnapshot(provider persistence.PublicationProvide
 	}
 	return persistence.ProviderMatchingSnapshot{
 		Source:   provider.Source,
-		Releases: []persistence.MatchingRelease{provider.Release},
+		Releases: []catalogdb.MatchingRelease{provider.Release},
 	}, true
 }
 
@@ -126,7 +127,7 @@ func ScorePublicationMatchingProviderContext(
 
 // ScorePublicationMatching returns the exact assignment confidence for one
 // saved source file and accepted provider release-position. It reuses the same
-// BuildMatchingInputs projection and ScoreMatching calculation as automatic and
+// buildMatchingInputs projection and ScoreMatching calculation as automatic and
 // manual assignment. ok is false when any part of the exact pair is absent, and
 // no other source, release, recording, or position is substituted.
 func ScorePublicationMatching(
@@ -152,7 +153,7 @@ func ScorePublicationMatching(
 		return MatchingScore{}, false, nil
 	}
 
-	selectedReleases := make([]persistence.MatchingRelease, 0, 1)
+	selectedReleases := make([]catalogdb.MatchingRelease, 0, 1)
 	for _, release := range snapshot.Releases {
 		if release.ProviderKey != pair.ReleaseID {
 			continue

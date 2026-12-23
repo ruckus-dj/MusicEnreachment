@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
@@ -307,9 +308,9 @@ func TestMatchingEvaluationUsesSeparateReleaseAndAssignmentProfiles(t *testing.T
 		syntheticMatchingInput(fileID, "release-a", 0, 0, .95, .2),
 		syntheticMatchingInput(fileID, "release-b", 0, 1, .8, .99),
 	}
-	provider := persistence.ProviderMatchingSnapshot{Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"}, AcceptedProjectionRevision: "projection-r1", Releases: []persistence.MatchingRelease{
-		{ID: releaseID, ProviderKey: "release-a", Tracks: []persistence.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording"}}},
-		{ID: runnerUpID, ProviderKey: "release-b", Tracks: []persistence.MatchingReleaseTrack{{ID: runnerUpTrackID, Medium: 0, Position: 1, RecordingProviderKey: "recording"}}},
+	provider := persistence.ProviderMatchingSnapshot{Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"}, AcceptedProjectionRevision: "projection-r1", Releases: []catalogdb.MatchingRelease{
+		{ID: releaseID, ProviderKey: "release-a", Tracks: []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording"}}},
+		{ID: runnerUpID, ProviderKey: "release-b", Tracks: []catalogdb.MatchingReleaseTrack{{ID: runnerUpTrackID, Medium: 0, Position: 1, RecordingProviderKey: "recording"}}},
 	}}
 	result, decision, reason, err := makeMatchingGroupResult(context.Background(), MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{Epoch: 1, Groups: []IncomingGroup{group}}}, "groups-r1", group, []persistence.IncomingMatchMemberFence{{FileMemberID: fileID, WorkID: uuid.New()}}, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
 	if err != nil {
@@ -356,7 +357,7 @@ func TestMatchingEvaluationPersistsExactUniqueSolverAssignmentDeterministically(
 	provider := persistence.ProviderMatchingSnapshot{
 		Source:                     persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
 		AcceptedProjectionRevision: "projection-r1",
-		Releases: []persistence.MatchingRelease{{ID: releaseID, ProviderKey: "release-key", Tracks: []persistence.MatchingReleaseTrack{
+		Releases: []catalogdb.MatchingRelease{{ID: releaseID, ProviderKey: "release-key", Tracks: []catalogdb.MatchingReleaseTrack{
 			{ID: trackOne, Medium: 0, Position: 0}, {ID: trackTwo, Medium: 1, Position: 2},
 		}}},
 	}
@@ -425,7 +426,7 @@ func TestMatchingEvaluationTieRetainsSelectedReleaseWithoutAssignments(t *testin
 	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{fileID}}
 	provider := persistence.ProviderMatchingSnapshot{
 		Source:   persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
-		Releases: []persistence.MatchingRelease{{ID: releaseID, ProviderKey: "release-key", Tracks: []persistence.MatchingReleaseTrack{{ID: trackOne, Medium: 1, Position: 1}, {ID: trackTwo, Medium: 1, Position: 2}}}},
+		Releases: []catalogdb.MatchingRelease{{ID: releaseID, ProviderKey: "release-key", Tracks: []catalogdb.MatchingReleaseTrack{{ID: trackOne, Medium: 1, Position: 1}, {ID: trackTwo, Medium: 1, Position: 2}}}},
 	}
 	snapshot := MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{Files: []IncomingFile{{VariantID: fileID, Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "album/a.flac"}}}}}}
 	inputs := []MatchingInput{
@@ -457,9 +458,9 @@ func TestMatchingEvaluationInfeasibleSelectedReleaseDoesNotAbortOtherGroup(t *te
 	goodGroup := IncomingGroup{ID: uuid.New(), Revision: "good-r1", Members: []uuid.UUID{good}}
 	provider := persistence.ProviderMatchingSnapshot{
 		Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
-		Releases: []persistence.MatchingRelease{
-			{ID: releaseAID, ProviderKey: "release-a", Tracks: []persistence.MatchingReleaseTrack{{ID: trackA, Medium: 1, Position: 1}}},
-			{ID: releaseBID, ProviderKey: "release-b", Tracks: []persistence.MatchingReleaseTrack{{ID: trackB1, Medium: 1, Position: 1}, {ID: trackB2, Medium: 1, Position: 2}}},
+		Releases: []catalogdb.MatchingRelease{
+			{ID: releaseAID, ProviderKey: "release-a", Tracks: []catalogdb.MatchingReleaseTrack{{ID: trackA, Medium: 1, Position: 1}}},
+			{ID: releaseBID, ProviderKey: "release-b", Tracks: []catalogdb.MatchingReleaseTrack{{ID: trackB1, Medium: 1, Position: 1}, {ID: trackB2, Medium: 1, Position: 2}}},
 		},
 	}
 	snapshot := MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{Files: []IncomingFile{
@@ -538,9 +539,9 @@ func TestMatchingEvaluationDoesNotDropMembersWithoutEdgesOrFallback(t *testing.T
 		syntheticMatchingInput(first, "release-a", 0, 0, .9, .9),
 		syntheticMatchingInput(first, "release-b", 0, 1, .8, .99),
 	}
-	provider := persistence.ProviderMatchingSnapshot{Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"}, AcceptedProjectionRevision: "projection-r1", Releases: []persistence.MatchingRelease{
-		{ID: releaseA, ProviderKey: "release-a", Tracks: []persistence.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 0}}},
-		{ID: releaseB, ProviderKey: "release-b", Tracks: []persistence.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 1}}},
+	provider := persistence.ProviderMatchingSnapshot{Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"}, AcceptedProjectionRevision: "projection-r1", Releases: []catalogdb.MatchingRelease{
+		{ID: releaseA, ProviderKey: "release-a", Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 0}}},
+		{ID: releaseB, ProviderKey: "release-b", Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 1}}},
 	}}
 	members := []persistence.IncomingMatchMemberFence{{FileMemberID: first, WorkID: uuid.New()}, {FileMemberID: second, WorkID: uuid.New()}}
 	result, decision, _, err := makeMatchingGroupResult(context.Background(), MatchingEvaluationSnapshot{Provider: provider}, "groups-r1", group, members, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
@@ -572,9 +573,9 @@ func TestMatchingEvaluationEqualReleaseSumsAreReview(t *testing.T) {
 		syntheticMatchingInput(one, "release-a", 0, 0, .8, .9), syntheticMatchingInput(two, "release-a", 0, 1, .7, .9),
 		syntheticMatchingInput(one, "release-b", 0, 2, .7, .9), syntheticMatchingInput(two, "release-b", 0, 3, .8, .9),
 	}
-	provider := persistence.ProviderMatchingSnapshot{Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"}, AcceptedProjectionRevision: "projection-r1", Releases: []persistence.MatchingRelease{
-		{ID: uuid.New(), ProviderKey: "release-a", Tracks: []persistence.MatchingReleaseTrack{{ID: uuid.New(), Position: 0}, {ID: uuid.New(), Position: 1}}},
-		{ID: uuid.New(), ProviderKey: "release-b", Tracks: []persistence.MatchingReleaseTrack{{ID: uuid.New(), Position: 2}, {ID: uuid.New(), Position: 3}}},
+	provider := persistence.ProviderMatchingSnapshot{Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"}, AcceptedProjectionRevision: "projection-r1", Releases: []catalogdb.MatchingRelease{
+		{ID: uuid.New(), ProviderKey: "release-a", Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Position: 0}, {ID: uuid.New(), Position: 1}}},
+		{ID: uuid.New(), ProviderKey: "release-b", Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Position: 2}, {ID: uuid.New(), Position: 3}}},
 	}}
 	_, decision, _, err := makeMatchingGroupResult(context.Background(), MatchingEvaluationSnapshot{Provider: provider}, "groups-r1", group, []persistence.IncomingMatchMemberFence{{FileMemberID: one, WorkID: uuid.New()}, {FileMemberID: two, WorkID: uuid.New()}}, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
 	if err != nil {

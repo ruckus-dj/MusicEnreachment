@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestFrozenCreditDistinguishesArtistNameFromCredit(t *testing.T) {
@@ -32,10 +33,10 @@ func TestAcceptedProjectionToMaterializationUsesSelectedReleaseOnly(t *testing.T
 	trackID := uuid.New()
 	recordingKey := "recording-a"
 	selected := frozenTestRelease(releaseID, "release-a", `{"title":"ignored","date":"2001","label-info":[{"label":{"name":"A"}},{"label":{"name":"A"}}],"artist-credit":[{"name":"Credit name","joinphrase":" & ","artist":{"id":"artist-a"}},{"name":"Again","joinphrase":" feat. ","artist":{"id":"artist-a"}}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","title":"Track title","artist-credit":[{"name":"Guest","joinphrase":" + ","artist":{"id":"artist-a"}}]}]}`)
-	selected.Tracks = []MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: recordingKey, RecordingTitle: "recording fallback"}}
+	selected.Tracks = []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: recordingKey, RecordingTitle: "recording fallback"}}
 	other := frozenTestRelease(uuid.New(), "release-b", `{"artist-credit":[{"name":"Wrong","artist":{"id":"artist-b"}}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","title":"wrong track"}]}`)
-	other.Tracks = []MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: recordingKey, RecordingTitle: "wrong recording"}}
-	snapshot := ProviderMatchingSnapshot{Releases: []MatchingRelease{selected, other}, ProjectionEntities: []MatchingProjectionEntity{
+	other.Tracks = []catalogdb.MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: recordingKey, RecordingTitle: "wrong recording"}}
+	snapshot := ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{selected, other}, ProjectionEntities: []MatchingProjectionEntity{
 		{Kind: "recording", ProviderKey: recordingKey, Name: "recording source", Fields: json.RawMessage(`{"title":"recording fields title"}`), FieldEvidence: json.RawMessage(`{"title":{"authority":2,"fetch_order":8}}`)},
 		{Kind: "artist", ProviderKey: "artist-a", Name: "Canonical artist", Complete: true, Fields: json.RawMessage(`{}`), FieldEvidence: json.RawMessage(`{"name":{"authority":2,"fetch_order":9}}`)},
 	}}
@@ -79,11 +80,11 @@ func TestAcceptedProjectionToMaterializationCreditsFallbackAndExplicitEmpty(t *t
 	key := "recording-a"
 	firstTrackID, secondTrackID := uuid.New(), uuid.New()
 	release := frozenTestRelease(releaseID, "release-a", `{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","artist-credit":[]},{"medium":0,"position":1,"recording_provider_key":"recording-a"}]}`)
-	release.Tracks = []MatchingReleaseTrack{
+	release.Tracks = []catalogdb.MatchingReleaseTrack{
 		{ID: firstTrackID, Medium: 0, Position: 0, RecordingProviderKey: key, RecordingTitle: "first"},
 		{ID: secondTrackID, Medium: 0, Position: 1, RecordingProviderKey: key},
 	}
-	snapshot := ProviderMatchingSnapshot{Releases: []MatchingRelease{release}, ProjectionEntities: []MatchingProjectionEntity{{Kind: "recording", ProviderKey: key, Name: "recording name", Fields: json.RawMessage(`{"artist-credit":[{"name":"Recording display","joinphrase":" and ","artist":{"id":"artist-c"}}]}`), FieldEvidence: json.RawMessage(`{"artist-credit":{"authority":3,"fetch_order":12},"__direct_recording_lookup":{"authority":3}}`)}}}
+	snapshot := ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}, ProjectionEntities: []MatchingProjectionEntity{{Kind: "recording", ProviderKey: key, Name: "recording name", Fields: json.RawMessage(`{"artist-credit":[{"name":"Recording display","joinphrase":" and ","artist":{"id":"artist-c"}}]}`), FieldEvidence: json.RawMessage(`{"artist-credit":{"authority":3,"fetch_order":12},"__direct_recording_lookup":{"authority":3}}`)}}}
 	assignments := []FrozenTrackAssignment{
 		{ProviderTrackID: firstTrackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0},
 		{ProviderTrackID: secondTrackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 1},
@@ -107,8 +108,8 @@ func TestAcceptedProjectionToMaterializationRejectsInvalidIdentityAndMissingData
 	releaseID := uuid.New()
 	trackID := uuid.New()
 	release := frozenTestRelease(releaseID, "release-a", `{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a"}]}`)
-	release.Tracks = []MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording-a"}}
-	snapshot := ProviderMatchingSnapshot{Releases: []MatchingRelease{release}}
+	release.Tracks = []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording-a"}}
+	snapshot := ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}}
 	valid := FrozenTrackAssignment{ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: "recording-a", Medium: 0, Position: 0}
 	for _, test := range []struct {
 		name         string
@@ -161,15 +162,15 @@ func TestAcceptedProjectionToMaterializationPreservesCreditProvenanceAndTitleAut
 	trackID := uuid.New()
 	key := "recording-a"
 	release := frozenTestRelease(releaseID, "release-a", `{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","artist-credit":[{"name":"Track credit","artist":{"id":"track-artist"}}]}]}`)
-	release.FieldEvidence["artist-credit"] = ProviderFieldEvidence{Authority: 4, FetchOrder: 40}
+	release.FieldEvidence["artist-credit"] = catalogdb.FieldEvidence{Authority: 4, FetchOrder: 40}
 	delete(release.FieldEvidence, "normalized_tracks")
-	release.Credits = []MatchingReleaseCredit{
+	release.Credits = []catalogdb.MatchingReleaseCredit{
 		{Position: 0, ArtistProviderKey: "release-artist-a", Name: "First", Authority: 2, FetchOrder: 11},
 		{Position: 1, ArtistProviderKey: "release-artist-b", Name: "Second", Authority: 3, FetchOrder: 22},
 	}
-	release.Tracks = []MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: key, RecordingTitle: "track fallback"}}
+	release.Tracks = []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: key, RecordingTitle: "track fallback"}}
 	snapshot := ProviderMatchingSnapshot{
-		Releases: []MatchingRelease{release},
+		Releases: []catalogdb.MatchingRelease{release},
 		ProjectionEntities: []MatchingProjectionEntity{{
 			Kind: "recording", ProviderKey: key, Name: "Recording.Name", Fields: json.RawMessage(`{"title":"conflicting fields.title","artist-credit":[{"name":"Recording credit","artist":{"id":"recording-artist"}}]}`),
 			FieldEvidence: json.RawMessage(`{"title":{"authority":5,"fetch_order":55},"artist-credit":{"authority":6,"fetch_order":66},"__direct_recording_lookup":{"authority":3}}`),
@@ -202,7 +203,7 @@ func TestAcceptedProjectionToMaterializationUsesNormalizedPositionData(t *testin
 		{"medium":0,"position":0,"musicbrainz_position":0,"recording_provider_key":"recording-a","length":0,"recording":{"id":"recording-a","title":"Pregap"}},
 		{"medium":0,"position":1,"musicbrainz_position":1,"recording_provider_key":"recording-a","length":90000,"recording":{"id":"recording-a","title":"First regular","artist-credit":[{"name":"First artist","artist":{"id":"first-artist"}}]}},
 		{"medium":0,"position":2,"musicbrainz_position":4,"recording_provider_key":"recording-a","length":94000,"recording":{"id":"recording-a","title":"After gap"}}]}`)
-	release.FieldEvidence["normalized_tracks"] = ProviderFieldEvidence{Authority: 3, FetchOrder: 40}
+	release.FieldEvidence["normalized_tracks"] = catalogdb.FieldEvidence{Authority: 3, FetchOrder: 40}
 	var assignments []FrozenTrackAssignment
 	wantTracks := []struct {
 		title  string
@@ -214,7 +215,7 @@ func TestAcceptedProjectionToMaterializationUsesNormalizedPositionData(t *testin
 		if length == nil || *length != want.length {
 			t.Fatalf("slot %d: want accepted length %d, got %v", position, want.length, length)
 		}
-		release.Tracks = append(release.Tracks, MatchingReleaseTrack{
+		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{
 			ID: id, Position: position, RecordingProviderKey: key, Authority: 3, FetchOrder: 40, ReleaseLengthMS: length,
 		})
 		assignments = append(assignments, FrozenTrackAssignment{
@@ -222,7 +223,7 @@ func TestAcceptedProjectionToMaterializationUsesNormalizedPositionData(t *testin
 		})
 	}
 	snapshot := ProviderMatchingSnapshot{
-		Releases: []MatchingRelease{release},
+		Releases: []catalogdb.MatchingRelease{release},
 		ProjectionEntities: []MatchingProjectionEntity{{
 			Kind: "recording", ProviderKey: key, Name: "Unmarked shared title",
 			Fields:        json.RawMessage(`{"artist-credit":[{"name":"Unmarked shared credit","artist":{"id":"shared-artist"}}]}`),
@@ -268,14 +269,14 @@ func TestAcceptedProjectionToMaterializationIgnoresUnprovenRecordingProjection(t
 		t.Run(test.name, func(t *testing.T) {
 			fields := `{"media":[{"tracks":[{"position":1,"length":90000,"recording":{"id":"recording-a","title":"Raw media title"}}]}],"normalized_tracks":[` + test.item + `]}`
 			release := frozenTestRelease(releaseID, "release-a", fields)
-			release.Tracks = []MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: key, Authority: 3, FetchOrder: 40}}
-			release.FieldEvidence = map[string]ProviderFieldEvidence{
+			release.Tracks = []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: key, Authority: 3, FetchOrder: 40}}
+			release.FieldEvidence = map[string]catalogdb.FieldEvidence{
 				"normalized_tracks": {Authority: test.authority, FetchOrder: 40},
 				"__tracks":          {Authority: 3, FetchOrder: 40},
 				"media":             {Authority: 3, FetchOrder: 40},
 			}
 			snapshot := ProviderMatchingSnapshot{
-				Releases: []MatchingRelease{release},
+				Releases: []catalogdb.MatchingRelease{release},
 				ProjectionEntities: []MatchingProjectionEntity{{
 					Kind: "recording", ProviderKey: key, Name: "Unmarked shared title",
 					Fields:        json.RawMessage(`{"artist-credit":[{"name":"Unmarked shared credit","artist":{"id":"shared-artist"}}]}`),
@@ -304,7 +305,7 @@ func TestAcceptedProjectionToMaterializationIgnoresUnprovenRecordingProjection(t
 
 func TestAcceptedProjectionToMaterializationDoesNotMutateInputs(t *testing.T) {
 	release := frozenTestRelease(uuid.New(), "release-a", `{"date":"2020","label-info":[1,1]}`)
-	snapshot := ProviderMatchingSnapshot{Releases: []MatchingRelease{release}}
+	snapshot := ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}}
 	before, _ := json.Marshal(snapshot)
 	if _, err := acceptedProjectionToMaterialization(snapshot, "release-a", nil); err != nil {
 		t.Fatal(err)
@@ -319,12 +320,12 @@ func TestAcceptedProjectionToMaterializationPreservesPositionStructure(t *testin
 	releaseID, trackID := uuid.New(), uuid.New()
 	key := "recording-a"
 	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"number":"A1","length":123000,"recording":{"id":"recording-a","title":"Media track"}}]}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","displayed_number":"A1","length":123000,"recording":{"id":"recording-a","title":"Media track"}}]}`)
-	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 2, FetchOrder: 2}
-	release.Tracks = []MatchingReleaseTrack{{
+	release.FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 2, FetchOrder: 2}
+	release.Tracks = []catalogdb.MatchingReleaseTrack{{
 		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "A1", RecordingProviderKey: key,
 		ReleaseLengthMS: frozenInt64Pointer(123000), Authority: 2, FetchOrder: 2,
 	}}
-	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
+	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
 		ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0,
 	}})
 	if err != nil {
@@ -346,11 +347,11 @@ func TestAcceptedProjectionToMaterializationDoesNotBorrowMediaLength(t *testing.
 	releaseID, trackID := uuid.New(), uuid.New()
 	key := "recording-a"
 	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"position":2,"length":90000,"recording":{"id":"recording-a","length":91000}}]}],"normalized_tracks":[{"medium":0,"position":0,"musicbrainz_position":2,"recording_provider_key":"recording-a","recording":{"id":"recording-a","length":91000}}]}`)
-	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 2, FetchOrder: 2}
-	release.Tracks = []MatchingReleaseTrack{{
+	release.FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 2, FetchOrder: 2}
+	release.Tracks = []catalogdb.MatchingReleaseTrack{{
 		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "01", RecordingProviderKey: key, Authority: 2, FetchOrder: 2,
 	}}
-	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
+	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
 		ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0,
 	}})
 	if err != nil {
@@ -365,11 +366,11 @@ func TestAcceptedProjectionToMaterializationRejectsForeignMediaEvidence(t *testi
 	releaseID, trackID := uuid.New(), uuid.New()
 	key := "recording-a"
 	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"length":91000,"recording":{"id":"recording-a"}}]}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","recording":{"id":"recording-a"}}]}`)
-	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3, FetchOrder: 40}
-	release.Tracks = []MatchingReleaseTrack{{
+	release.FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 3, FetchOrder: 40}
+	release.Tracks = []catalogdb.MatchingReleaseTrack{{
 		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "1", RecordingProviderKey: key, Authority: 2, FetchOrder: 2,
 	}}
-	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
+	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
 		ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0,
 	}})
 	if err != nil {
@@ -382,6 +383,6 @@ func TestAcceptedProjectionToMaterializationRejectsForeignMediaEvidence(t *testi
 
 func frozenInt64Pointer(value int64) *int64 { return &value }
 
-func frozenTestRelease(id uuid.UUID, key, fields string) MatchingRelease {
-	return MatchingRelease{ID: id, ProviderKey: key, Name: "release name " + key, Fields: json.RawMessage(fields), FieldEvidence: map[string]ProviderFieldEvidence{"title": {Authority: 1, FetchOrder: 1}, "artist-credit": {Authority: 1, FetchOrder: 1}, "normalized_tracks": {Authority: 2, FetchOrder: 2}, "date": {Authority: 1, FetchOrder: 1}, "label-info": {Authority: 1, FetchOrder: 1}}}
+func frozenTestRelease(id uuid.UUID, key, fields string) catalogdb.MatchingRelease {
+	return catalogdb.MatchingRelease{ID: id, ProviderKey: key, Name: "release name " + key, Fields: json.RawMessage(fields), FieldEvidence: map[string]catalogdb.FieldEvidence{"title": {Authority: 1, FetchOrder: 1}, "artist-credit": {Authority: 1, FetchOrder: 1}, "normalized_tracks": {Authority: 2, FetchOrder: 2}, "date": {Authority: 1, FetchOrder: 1}, "label-info": {Authority: 1, FetchOrder: 1}}}
 }

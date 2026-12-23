@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMatchingLayoutSplitEligible(t *testing.T) {
@@ -17,12 +18,12 @@ func TestMatchingLayoutSplitEligible(t *testing.T) {
 	}}
 	inputs := []MatchingInput{{ReleaseID: "album", ReleaseScore: exact}}
 
-	release := func(fields string) persistence.MatchingRelease {
-		return persistence.MatchingRelease{ProviderKey: "album", Complete: true, Fields: json.RawMessage(fields)}
+	release := func(fields string) catalogdb.MatchingRelease {
+		return catalogdb.MatchingRelease{ProviderKey: "album", Complete: true, Fields: json.RawMessage(fields)}
 	}
 
 	t.Run("album with exact title and artist is eligible", func(t *testing.T) {
-		eligible := matchingLayoutSplitEligible([]persistence.MatchingRelease{
+		eligible := matchingLayoutSplitEligible([]catalogdb.MatchingRelease{
 			release(`{"release-group":{"primary-type":"Album"}}`),
 		}, inputs)
 		if !eligible["album"] {
@@ -31,7 +32,7 @@ func TestMatchingLayoutSplitEligible(t *testing.T) {
 	})
 
 	t.Run("live secondary type keeps the album primary type eligible", func(t *testing.T) {
-		eligible := matchingLayoutSplitEligible([]persistence.MatchingRelease{
+		eligible := matchingLayoutSplitEligible([]catalogdb.MatchingRelease{
 			release(`{"release-group":{"primary-type":"Album","secondary-types":["Live"]}}`),
 		}, inputs)
 		if !eligible["album"] {
@@ -47,7 +48,7 @@ func TestMatchingLayoutSplitEligible(t *testing.T) {
 			"malformed":   `{"release-group":`,
 		} {
 			t.Run(name, func(t *testing.T) {
-				eligible := matchingLayoutSplitEligible([]persistence.MatchingRelease{
+				eligible := matchingLayoutSplitEligible([]catalogdb.MatchingRelease{
 					release(fields),
 				}, inputs)
 				if eligible["album"] {
@@ -73,7 +74,7 @@ func TestMatchingLayoutSplitEligible(t *testing.T) {
 		}
 		for name, score := range cases {
 			t.Run(name, func(t *testing.T) {
-				eligible := matchingLayoutSplitEligible([]persistence.MatchingRelease{
+				eligible := matchingLayoutSplitEligible([]catalogdb.MatchingRelease{
 					release(`{"release-group":{"primary-type":"Album"}}`),
 				}, []MatchingInput{{ReleaseID: "album", ReleaseScore: score}})
 				if eligible["album"] {
@@ -96,7 +97,7 @@ func TestMatchingLayoutSplitEligible(t *testing.T) {
 				TransliteratedSourceNormalized: "kiskis", TransliteratedCandidateNormalized: "kiskis",
 			},
 		}}
-		eligible := matchingLayoutSplitEligible([]persistence.MatchingRelease{
+		eligible := matchingLayoutSplitEligible([]catalogdb.MatchingRelease{
 			release(`{"release-group":{"primary-type":"Album"}}`),
 		}, []MatchingInput{{ReleaseID: "album", AssignmentScore: score}})
 		if !eligible["album"] {
@@ -168,8 +169,8 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 		}
 		ids := []string{expanded.ProviderKey, album.ProviderKey}
 		snapshots := []persistence.ProviderMatchingSnapshot{
-			{Releases: []persistence.MatchingRelease{expanded}},
-			{Releases: []persistence.MatchingRelease{album}},
+			{Releases: []catalogdb.MatchingRelease{expanded}},
+			{Releases: []catalogdb.MatchingRelease{album}},
 		}
 		partial, _, err := CheckRecoveryEdition(t.Context(), input, snapshots[0])
 		if err != nil || partial.Decision.Status != MatchingLayoutSelectionSelected || partial.Decision.FullEdition {
@@ -219,7 +220,7 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				release := matchingLayoutIncomingRelease("album", 2, fields)
 				stage, err := calculateIncomingMatchingLayoutStage(
-					t.Context(), captures, []string{"album"}, []persistence.MatchingRelease{release}, 0.5,
+					t.Context(), captures, []string{"album"}, []catalogdb.MatchingRelease{release}, 0.5,
 					func() ([]MatchingInput, error) { return edges, nil },
 				)
 				if err != nil {
@@ -234,7 +235,7 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 
 	t.Run("generic selector keeps the all-member fence", func(t *testing.T) {
 		stage, err := calculateMatchingLayoutStage(
-			t.Context(), captures, []string{"album"}, []persistence.MatchingRelease{album}, 0.5,
+			t.Context(), captures, []string{"album"}, []catalogdb.MatchingRelease{album}, 0.5,
 			func() ([]MatchingInput, error) { return edges, nil },
 		)
 		if err != nil {
@@ -269,7 +270,7 @@ func TestEvaluateMatchingSnapshotEnablesSplitOnlyForV2Layouts(t *testing.T) {
 	}
 	provider := persistence.ProviderMatchingSnapshot{
 		Source:   persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
-		Releases: []persistence.MatchingRelease{release},
+		Releases: []catalogdb.MatchingRelease{release},
 	}
 	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: members}
 	threshold := 0.5
@@ -334,7 +335,7 @@ func TestRenderMatchingGroupResultAuthorizesProvenLeftoverSubset(t *testing.T) {
 	maxed := matchingLayoutIncomingRelease("maxed", 3, `{"release-group":{"primary-type":"Album"}}`)
 	provider := persistence.ProviderMatchingSnapshot{
 		Source:   persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
-		Releases: []persistence.MatchingRelease{release},
+		Releases: []catalogdb.MatchingRelease{release},
 	}
 	snapshot := MatchingEvaluationSnapshot{
 		Provider: provider,
@@ -421,7 +422,7 @@ func TestRenderMatchingGroupResultAuthorizesProvenLeftoverSubset(t *testing.T) {
 			},
 		}
 		maxedSnapshot := snapshot
-		maxedSnapshot.Provider.Releases = []persistence.MatchingRelease{maxed}
+		maxedSnapshot.Provider.Releases = []catalogdb.MatchingRelease{maxed}
 		_, decision, _, err := renderMatchingGroupResult(
 			t.Context(), maxedSnapshot, "groups-r1", group, members, nil, []string{"maxed"}, map[string]*string{}, &maxedStage,
 		)
@@ -449,14 +450,14 @@ func matchingLayoutIncomingCapture(id, root uuid.UUID, position int) persistence
 	}
 }
 
-func matchingLayoutIncomingRelease(key string, positions int, fields string) persistence.MatchingRelease {
-	release := persistence.MatchingRelease{
+func matchingLayoutIncomingRelease(key string, positions int, fields string) catalogdb.MatchingRelease {
+	release := catalogdb.MatchingRelease{
 		ID: uuid.New(), ProviderKey: key, Name: "Album", Complete: true,
-		Credits: []persistence.MatchingReleaseCredit{{Position: 0, Name: "Artist"}},
+		Credits: []catalogdb.MatchingReleaseCredit{{Position: 0, Name: "Artist"}},
 		Fields:  json.RawMessage(fields),
 	}
 	for position := 0; position < positions; position++ {
-		release.Tracks = append(release.Tracks, persistence.MatchingReleaseTrack{
+		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{
 			ID: uuid.New(), Medium: 0, Position: position, DisplayedNumber: fmt.Sprintf("%d", position+1),
 			RecordingProviderKey: fmt.Sprintf("%s-recording-%d", key, position), RecordingTitle: fmt.Sprintf("Track %d", position+1),
 		})

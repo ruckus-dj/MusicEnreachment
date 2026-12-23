@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestProviderNativeTrackMBIDAudioPositions(t *testing.T) {
@@ -36,7 +37,7 @@ func TestProviderNativeTrackMBIDAudioPositions(t *testing.T) {
 		{name: "first normal shared recording", position: 1, native: first, recording: recording, recordingID: recordingID},
 		{name: "last normal", position: 2, native: last, recording: otherRecording, recordingID: otherRecordingID},
 	}
-	evidence := map[string]ProviderFieldEvidence{
+	evidence := map[string]catalogdb.FieldEvidence{
 		"media": {Authority: 3, FetchOrder: 7}, "normalized_tracks": {Authority: 3, FetchOrder: 7},
 		"__tracks": {Authority: 3, FetchOrder: 7},
 	}
@@ -63,7 +64,7 @@ func TestProviderNativeTrackMBIDAudioPositions(t *testing.T) {
 			if got, ok := providerPositionNativeTrackKey(fieldsJSON, evidenceJSON, source, releaseKey, tt.recording); !ok || got != tt.native {
 				t.Errorf("library link = %q, %v; want %q, true", got, ok, tt.native)
 			}
-			position := MatchingReleaseTrack{ID: trackID, Medium: 0, Position: tt.position, RecordingProviderKey: tt.recording, Authority: 3, FetchOrder: 7}
+			position := catalogdb.MatchingReleaseTrack{ID: trackID, Medium: 0, Position: tt.position, RecordingProviderKey: tt.recording, Authority: 3, FetchOrder: 7}
 			if got, ok := acceptedPublicationNativeReleaseTrackMBID(fields, evidence, position, releaseKey); !ok || got != tt.native {
 				t.Errorf("publication track MBID = %q, %v; want %q, true", got, ok, tt.native)
 			}

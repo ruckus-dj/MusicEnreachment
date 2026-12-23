@@ -10,7 +10,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func (*RecordingRepository) ReplaceReleaseCredits(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, credits []catalogdb.ReleaseCreditWrite) error {
+func (*Repository) ReplaceReleaseCredits(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, credits []catalogdb.ReleaseCreditWrite) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE provider_release_artist_credit SET present=false WHERE provider_id=? AND release_id=?`, catalogdb.LocalProviderID, releaseID); err != nil {
 		return fmt.Errorf("retire local release credits: %w", err)
 	}
@@ -34,7 +34,7 @@ func (*RecordingRepository) ReplaceReleaseCredits(ctx context.Context, tx bun.Tx
 	return nil
 }
 
-func (*RecordingRepository) ReplaceReleaseTracks(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, tracks []catalogdb.ReleaseTrackWrite, write catalogdb.TrackWriter) error {
+func (*Repository) ReplaceReleaseTracks(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, tracks []catalogdb.ReleaseTrackWrite, write catalogdb.TrackWriter) error {
 	// Free all live positions before assigning the new order, including swaps.
 	if _, err := write(ctx, tx, `UPDATE provider_release_track SET present=false,medium=NULL,position=NULL
 		WHERE provider_id=? AND release_id=? AND present`, catalogdb.LocalProviderID, releaseID); err != nil {

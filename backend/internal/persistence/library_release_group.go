@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -206,7 +207,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditionTracks(ctx co
 			return fmt.Errorf("decode release track fields: %w", err)
 		}
 		var normalized []ProviderNormalizedTrack
-		var normalizedEvidence ProviderFieldEvidence
+		var normalizedEvidence catalogdb.FieldEvidence
 		normalizedAccepted := false
 		if raw := envelope["normalized_tracks"]; len(raw) > 0 {
 			if err := json.Unmarshal(raw, &normalizedEvidence); err != nil {

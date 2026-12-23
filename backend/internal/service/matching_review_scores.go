@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputReader, review MatchingReview, evidence json.RawMessage) ([]MatchingReviewCandidate, error) {
@@ -73,7 +74,7 @@ func scoreCurrentFallbackReview(ctx context.Context, review MatchingReview, inpu
 	return matchingReviewCandidates(review, input.Projection.Releases, edges)
 }
 
-func matchingReviewCandidates(review MatchingReview, graph []persistence.MatchingRelease, edges []MatchingInput) ([]MatchingReviewCandidate, error) {
+func matchingReviewCandidates(review MatchingReview, graph []catalogdb.MatchingRelease, edges []MatchingInput) ([]MatchingReviewCandidate, error) {
 	result := make([]MatchingReviewCandidate, 0)
 	releases := make(map[string]MatchingReviewRelease, len(review.Releases))
 	for _, release := range review.Releases {

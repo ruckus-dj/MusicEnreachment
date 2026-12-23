@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -155,7 +156,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph.Entities[0].FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3}
+	graph.Entities[0].FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 3}
 	graph.Entities = graph.Entities[:1]
 	graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}
 	ticket, err := cache.BeginRefresh(ctx, source.ID, "release-lookup:"+target.String(), source.ConfigurationIdentity)

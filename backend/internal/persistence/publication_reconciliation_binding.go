@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -172,8 +173,8 @@ func readPublicationBindingProviderArtistKeys(
 	selectedSource := ProviderSource{
 		ID: source.ID, ProviderID: source.ProviderID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
 	}
-	var release MatchingRelease
-	var track MatchingReleaseTrack
+	var release catalogdb.MatchingRelease
+	var track catalogdb.MatchingReleaseTrack
 	recordings := make([]MatchingProjectionEntity, 0, 2)
 	var releaseKey, trackKey string
 	err = tx.NewRaw(`SELECT release.provider_key,COALESCE(track_binding.provider_track_id::text,'')

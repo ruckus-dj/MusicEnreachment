@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -22,7 +23,7 @@ import (
 type MatchingLocalRecheckTarget struct {
 	ID          uuid.UUID
 	Next        time.Time
-	Local       MatchingRelease
+	Local       catalogdb.MatchingRelease
 	LocalDigest string
 	// CaptureDigest covers the current analysis inputs of the exact held sources.
 	CaptureDigest string

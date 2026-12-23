@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
@@ -75,12 +76,18 @@ type MatchingEvaluationQueryScope struct {
 // evaluation, and CAS-protected result publication. Dependencies are narrow
 // repository/service interfaces; this layer has no Bun or SQL access.
 type MatchingEvaluationService struct {
-	groups   matchingGroupingSnapshotReader
-	captures matchingCaptureReader
-	provider matchingProviderSnapshotReader
-	results  matchingEvaluationStore
-	config   matchingConfigurationReader
-	acoustID matchingAcoustIDSnapshotReader
+	releaseReader catalogdb.ReleaseReader
+	groups        matchingGroupingSnapshotReader
+	captures      matchingCaptureReader
+	provider      matchingProviderSnapshotReader
+	results       matchingEvaluationStore
+	config        matchingConfigurationReader
+	acoustID      matchingAcoustIDSnapshotReader
+}
+
+func (evaluator *MatchingEvaluationService) WithReleaseReader(reader catalogdb.ReleaseReader) *MatchingEvaluationService {
+	evaluator.releaseReader = reader
+	return evaluator
 }
 
 type PreparedMatchingEvaluation struct {
@@ -256,7 +263,8 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 		}
 	}
 	results, err := EvaluateMatchingSnapshot(ctx, MatchingEvaluationSnapshot{
-		Grouping: grouping, Captures: captures, Provider: providerSnapshot,
+		releaseReader: evaluator.releaseReader,
+		Grouping:      grouping, Captures: captures, Provider: providerSnapshot,
 		RequestedGroupIDs: scope.GroupIDs, ReleaseKeysByFile: scope.ReleaseKeysByFile, SearchKeysByFile: scope.SearchKeysByFile,
 		acoustIDScores: acoustIDScores, acoustIDResponses: acoustIDSnapshot.Responses, acoustIDKeysByFile: scope.AcoustIDKeysByFile,
 		acoustIDSourceInputs: acoustIDInputs, acoustIDDiagnostics: acoustIDDiagnostics,
@@ -453,6 +461,7 @@ func combineMatchingGroupResults(results []MatchingGroupEvaluationResult, provid
 // keys and release keys are explicit per-file cache identities; a full provider
 // union snapshot is retained for its projection fence and filtered only here.
 type MatchingEvaluationSnapshot struct {
+	releaseReader          catalogdb.ReleaseReader
 	Grouping               IncomingGroupingSnapshot
 	Captures               []persistence.IncomingGroupingCapture
 	Provider               persistence.ProviderMatchingSnapshot
@@ -491,7 +500,7 @@ type MatchingGroupEvaluationInput struct {
 	Members                 []persistence.IncomingMatchMemberFence
 	Inputs                  []MatchingInput
 	Files                   []IncomingFile
-	ReleaseLayouts          []persistence.MatchingRelease
+	ReleaseLayouts          []catalogdb.MatchingRelease
 	ConflictingFingerprints map[uuid.UUID]bool
 }
 
@@ -708,7 +717,7 @@ func validMatchingConfidence(confidence float64) bool {
 	return !math.IsNaN(confidence) && !math.IsInf(confidence, 0) && confidence >= 0 && confidence <= 1
 }
 
-func matchingGroupTrackID(releases []persistence.MatchingRelease, releaseKey string, medium, position int) uuid.UUID {
+func matchingGroupTrackID(releases []catalogdb.MatchingRelease, releaseKey string, medium, position int) uuid.UUID {
 	for _, release := range releases {
 		if release.ProviderKey == releaseKey {
 			for _, track := range release.Tracks {
@@ -910,7 +919,9 @@ func evaluateMatchingGroup(
 	if snapshot.layoutThreshold != nil {
 		score := func() ([]MatchingInput, error) {
 			var err error
-			inputs, err = BuildLayoutMatchingInputs(allCaptures, filtered, searchKeys, snapshot.acoustIDScores)
+			inputs, err = buildMatchingInputs(allCaptures, filtered, matchingScoringOptions{
+				releaseReader: snapshot.releaseReader, searchKeys: searchKeys, acoustIDScores: snapshot.acoustIDScores, layoutPolicy: true,
+			})
 			return inputs, err
 		}
 		var stage MatchingLayoutStage
@@ -944,7 +955,9 @@ func evaluateMatchingGroup(
 				perFileSnapshot.Releases = append(perFileSnapshot.Releases, release)
 			}
 		}
-		perFileInputs, err := BuildMatchingInputs(allCapturesForMember(allCaptures, memberID), perFileSnapshot, map[uuid.UUID]MatchingSearchKeys{memberID: searchKeys[memberID]}, snapshot.acoustIDScores)
+		perFileInputs, err := buildMatchingInputs(allCapturesForMember(allCaptures, memberID), perFileSnapshot, matchingScoringOptions{
+			releaseReader: snapshot.releaseReader, searchKeys: map[uuid.UUID]MatchingSearchKeys{memberID: searchKeys[memberID]}, acoustIDScores: snapshot.acoustIDScores,
+		})
 		if err != nil {
 			return persistence.IncomingMatchEvaluation{}, "", "", err
 		}
@@ -1221,7 +1234,7 @@ func renderMatchingGroupResult(
 	return evaluation, decision, reason, nil
 }
 
-func matchingLayoutReviewCore(releases []persistence.MatchingRelease, inputs []MatchingInput, layout MatchingLayoutStage) MatchingGroupEvaluationDecisionResult {
+func matchingLayoutReviewCore(releases []catalogdb.MatchingRelease, inputs []MatchingInput, layout MatchingLayoutStage) MatchingGroupEvaluationDecisionResult {
 	core := MatchingGroupEvaluationDecisionResult{
 		Decision: MatchingDecisionReview, Reason: layout.Decision.Reason,
 		Outcome: MatchingDecisionOutcomeInfeasible, PositionsByFileRelease: make(map[matchingGroupEdgeKey][]persistence.IncomingMatchPosition),
@@ -1241,8 +1254,8 @@ func matchingLayoutReviewCore(releases []persistence.MatchingRelease, inputs []M
 	return core
 }
 
-func matchingLayoutReviewAssignments(releases []persistence.MatchingRelease, layout MatchingLayoutStage) []MatchingDecisionAssignment {
-	positions := make(map[uuid.UUID]persistence.MatchingReleaseTrack)
+func matchingLayoutReviewAssignments(releases []catalogdb.MatchingRelease, layout MatchingLayoutStage) []MatchingDecisionAssignment {
+	positions := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack)
 	for _, release := range releases {
 		if release.ProviderKey == layout.Decision.ReleaseID {
 			for _, track := range release.Tracks {
@@ -1269,9 +1282,9 @@ func matchingLayoutReviewAssignments(releases []persistence.MatchingRelease, lay
 // the renderer fence: the selected release must be present, non-empty, and every
 // one of its positions must appear in the decision assignments exactly once.
 func matchingLayoutAssignmentsCoverSelectedTracklist(
-	releases []persistence.MatchingRelease, layout MatchingLayoutStage, assignments []MatchingDecisionAssignment,
+	releases []catalogdb.MatchingRelease, layout MatchingLayoutStage, assignments []MatchingDecisionAssignment,
 ) error {
-	var selected *persistence.MatchingRelease
+	var selected *catalogdb.MatchingRelease
 	for index := range releases {
 		if releases[index].ProviderKey == layout.Decision.ReleaseID {
 			selected = &releases[index]
@@ -1305,7 +1318,7 @@ func makeMatchingReviewProposal(snapshot MatchingEvaluationSnapshot, group Incom
 	for _, key := range releaseKeys {
 		allowed[key] = true
 	}
-	providerReleases := append([]persistence.MatchingRelease(nil), snapshot.Provider.Releases...)
+	providerReleases := append([]catalogdb.MatchingRelease(nil), snapshot.Provider.Releases...)
 	sort.Slice(providerReleases, func(i, j int) bool { return providerReleases[i].ProviderKey < providerReleases[j].ProviderKey })
 	for _, release := range providerReleases {
 		if !allowed[release.ProviderKey] {

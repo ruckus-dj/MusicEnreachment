@@ -56,6 +56,8 @@ func (a ArtistRow) Key() domain.CatalogKey { return a.Catalog }
 func (a ArtistRow) Name() string           { return a.ArtistName }
 func (a ArtistRow) ProviderCode() string   { return a.Code }
 
+// FieldEvidence ranks one accepted projection field. Persistence assigns
+// FetchOrder from the refresh ticket.
 type FieldEvidence struct {
 	Authority  int   `json:"authority"`
 	FetchOrder int64 `json:"fetch_order"`

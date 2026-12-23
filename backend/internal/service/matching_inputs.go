@@ -11,7 +11,9 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
@@ -54,29 +56,8 @@ type MatchingInput struct {
 	AssignmentScore      MatchingScore
 }
 
-// BuildMatchingInputs maps immutable saved captures and a provider snapshot to
-// scoring edges. Search keys are scoped by file; AcoustID scores are scoped by
-// file and recording, and optional recording artist projections by recording ID.
-func BuildMatchingInputs(
-	captures []persistence.IncomingGroupingCapture,
-	snapshot persistence.ProviderMatchingSnapshot,
-	searchKeys map[uuid.UUID]MatchingSearchKeys,
-	acoustIDScores map[MatchingAcoustIDKey]float64,
-	recordingArtistsOptions ...map[string][]string,
-) ([]MatchingInput, error) {
-	if len(recordingArtistsOptions) > 1 {
-		return nil, fmt.Errorf("at most one recording artist projection is allowed")
-	}
-	var recordingArtists map[string][]string
-	if len(recordingArtistsOptions) == 1 {
-		recordingArtists = recordingArtistsOptions[0]
-	}
-	return buildMatchingInputs(captures, snapshot, matchingScoringOptions{
-		searchKeys: searchKeys, acoustIDScores: acoustIDScores, recordingArtists: recordingArtists,
-	})
-}
-
 type matchingScoringOptions struct {
+	releaseReader    catalogdb.ReleaseReader
 	searchKeys       map[uuid.UUID]MatchingSearchKeys
 	acoustIDScores   map[MatchingAcoustIDKey]float64
 	recordingArtists map[string][]string
@@ -105,6 +86,14 @@ func buildMatchingInputs(
 	if err != nil {
 		return nil, err
 	}
+	reader := options.releaseReader
+	if reader == nil {
+		reader = catalogdb.SnapshotReader{}
+	}
+	releases, err := reader.LoadReleases(snapshot.Source.ProviderID, snapshot.Releases, domain.ReleaseMatching())
+	if err != nil {
+		return nil, err
+	}
 	inputs := make([]MatchingInput, 0)
 	for _, file := range view.Files {
 		capture, err := matchingCaptureForFile(captures, file.VariantID)
@@ -130,64 +119,93 @@ func buildMatchingInputs(
 		releaseMBID, recordingMBID := matchingSourceMBIDs(fields["release_mbid"]), matchingSourceMBIDs(fields["recording_mbid"])
 		mbidDiagnostics := matchingMBIDDiagnostics(file.VariantID, fields)
 		keys := options.searchKeys[file.VariantID]
-		for _, release := range snapshot.Releases {
-			candidateArtists := make([]string, 0, len(release.Credits))
-			for _, credit := range release.Credits {
+		for index, release := range releases {
+			complete := snapshot.Releases[index].Complete
+			credits, err := release.ArtistCredits()
+			if err != nil {
+				return nil, err
+			}
+			tracks, err := release.Tracks()
+			if err != nil {
+				return nil, err
+			}
+			candidateArtists := make([]string, 0, len(credits))
+			for _, credit := range credits {
 				candidateArtists = append(candidateArtists, credit.Name)
 			}
 			variousArtists := options.layoutPolicy && len(candidateArtists) == 1 &&
 				strings.EqualFold(strings.TrimSpace(candidateArtists[0]), "Various Artists")
 			tracksPerMedium := make(map[int]int)
 			mediumCount := make(map[int]struct{})
-			for _, candidateTrack := range release.Tracks {
-				tracksPerMedium[candidateTrack.Medium]++
-				mediumCount[candidateTrack.Medium] = struct{}{}
+			for _, candidateTrack := range tracks {
+				tracksPerMedium[candidateTrack.Position().Medium]++
+				mediumCount[candidateTrack.Position().Medium] = struct{}{}
 			}
-			releaseScore := matchingSnapshotSearchScore(snapshot, keys.Release, release.ProviderKey)
-			for _, track := range release.Tracks {
+			releaseScore := matchingSnapshotSearchScore(snapshot, keys.Release, release.Key().Key)
+			for _, track := range tracks {
+				position := track.Position()
+				overrides := track.Overrides()
+				recording, err := track.Recording()
+				if err != nil {
+					return nil, err
+				}
+				recordingKey := recording.Key().Key
 				var releaseDuration *float64
-				if track.ReleaseLengthMS != nil {
-					value := float64(*track.ReleaseLengthMS) / 1000
+				if overrides.ReleaseLengthMS != nil {
+					value := float64(*overrides.ReleaseLengthMS) / 1000
 					releaseDuration = &value
 				}
+				// Scoring historically uses one-based storage slots, including pregaps.
 				releaseInput := MatchingScoreInput{
 					Profile:                        ReleaseMatchingProfile,
 					ReleaseArtist:                  MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
-					ReleaseTitle:                   MatchingTextPair{Source: fields["album"], Candidate: []string{release.Name}, Provenance: "saved metadata tags / provider release title"},
+					ReleaseTitle:                   MatchingTextPair{Source: fields["album"], Candidate: []string{release.Title()}, Provenance: "saved metadata tags / provider release title"},
 					ReleaseExpectedDurationSeconds: cloneFloat(duration), ReleaseActualDurationSeconds: releaseDuration, ReleaseMusicBrainzScore: releaseScore,
 					TrackNumber: trackNumber, DiscNumber: discNumber,
 					TrackTotal: trackTotal, DiscTotal: discTotal,
-					CandidateTrack: intPointer(track.Position + 1), CandidateDisc: intPointer(track.Medium + 1),
-					CandidateTrackTotal: matchingCompleteTotal(release.Complete, tracksPerMedium[track.Medium]), CandidateDiscTotal: matchingCompleteTotal(release.Complete, len(mediumCount)),
+					CandidateTrack: intPointer(position.Ordinal + 1), CandidateDisc: intPointer(position.Medium + 1),
+					CandidateTrackTotal: matchingCompleteTotal(complete, tracksPerMedium[position.Medium]), CandidateDiscTotal: matchingCompleteTotal(complete, len(mediumCount)),
 					Evidence: MatchingEvidence{ReleaseMBID: releaseMBID},
 				}
 				releaseResult, err := ScoreMatching(releaseInput)
 				if err != nil {
 					return nil, fmt.Errorf("score release candidate: %w", err)
 				}
-				trackScore := matchingSnapshotSearchScore(snapshot, keys.Recording, track.RecordingProviderKey)
+				trackScore := matchingSnapshotSearchScore(snapshot, keys.Recording, recordingKey)
 				var acoustID *float64
-				if score, ok := options.acoustIDScores[MatchingAcoustIDKey{FileID: file.VariantID, RecordingID: track.RecordingProviderKey}]; ok {
+				if score, ok := options.acoustIDScores[MatchingAcoustIDKey{FileID: file.VariantID, RecordingID: recordingKey}]; ok {
 					value := score
 					acoustID = &value
 				}
 				var recordingCreditNames []string
-				if track.TrackArtists != nil {
-					recordingCreditNames = *track.TrackArtists
+				if overrides.ArtistNames != nil {
+					recordingCreditNames = *overrides.ArtistNames
 				}
 				if recordingCreditNames == nil {
-					recordingCreditNames = track.RecordingArtists
+					artists, err := recording.ArtistCredits()
+					if err != nil {
+						return nil, err
+					}
+					if artists != nil {
+						recordingCreditNames = make([]string, 0, len(artists))
+						for _, artist := range artists {
+							name := artist.DisplayName()
+							if name != "" || artist.Artist == nil {
+								recordingCreditNames = append(recordingCreditNames, name)
+							}
+						}
+					}
 				}
 				if recordingCreditNames == nil {
-					recordingCreditNames = options.recordingArtists[track.RecordingProviderKey]
+					recordingCreditNames = options.recordingArtists[recordingKey]
 				}
-				recordingTitle := track.TrackTitle
-				if recordingTitle == "" {
-					recordingTitle = track.RecordingTitle
+				recordingTitle := recording.Title()
+				if overrides.Title != nil {
+					recordingTitle = *overrides.Title
 				}
-				recordingLengthMS := track.TrackLengthMS
+				recordingLengthMS := overrides.DurationMS
 				if recordingLengthMS == nil {
-					recordingLengthMS = track.RecordingLengthMS
+					recordingLengthMS = recording.Metadata().DurationMS
 				}
 				var recordingDuration *float64
 				if recordingLengthMS != nil {
@@ -197,7 +215,7 @@ func buildMatchingInputs(
 				assignmentInput := MatchingScoreInput{
 					Profile:                        RecordingReleaseMatchingProfile,
 					ReleaseArtist:                  MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
-					ReleaseTitle:                   MatchingTextPair{Source: fields["album"], Candidate: []string{release.Name}, Provenance: "saved metadata tags / provider release title"},
+					ReleaseTitle:                   MatchingTextPair{Source: fields["album"], Candidate: []string{release.Title()}, Provenance: "saved metadata tags / provider release title"},
 					RecordingArtist:                MatchingTextPair{Source: fields["artist"], Candidate: recordingCreditNames, Provenance: "saved metadata tags / provider recording credits"},
 					RecordingTitle:                 MatchingTextPair{Source: fields["title"], Candidate: []string{recordingTitle}, Provenance: "saved metadata tags / provider track title"},
 					ReleaseExpectedDurationSeconds: cloneFloat(duration), ReleaseActualDurationSeconds: cloneFloat(releaseDuration), ReleaseMusicBrainzScore: releaseScore,
@@ -205,9 +223,9 @@ func buildMatchingInputs(
 					RecordingMusicBrainzScore: trackScore, AcoustIDScore: acoustID,
 					TrackNumber: trackNumber, DiscNumber: discNumber,
 					TrackTotal: trackTotal, DiscTotal: discTotal,
-					CandidateTrack: intPointer(track.Position + 1), CandidateDisc: intPointer(track.Medium + 1),
-					CandidateTrackTotal: matchingCompleteTotal(release.Complete, tracksPerMedium[track.Medium]), CandidateDiscTotal: matchingCompleteTotal(release.Complete, len(mediumCount)),
-					Evidence: MatchingEvidence{ReleaseMBID: releaseMBID, RecordingMBID: recordingMBID, TrackMBID: track.RecordingProviderKey},
+					CandidateTrack: intPointer(position.Ordinal + 1), CandidateDisc: intPointer(position.Medium + 1),
+					CandidateTrackTotal: matchingCompleteTotal(complete, tracksPerMedium[position.Medium]), CandidateDiscTotal: matchingCompleteTotal(complete, len(mediumCount)),
+					Evidence: MatchingEvidence{ReleaseMBID: releaseMBID, RecordingMBID: recordingMBID, TrackMBID: recordingKey},
 				}
 				if variousArtists {
 					assignmentInput.ReleaseArtist = MatchingTextPair{
@@ -227,8 +245,8 @@ func buildMatchingInputs(
 					Diagnostics:          append([]IncomingGroupingDiagnostic(nil), mbidDiagnostics...),
 					SourceReleaseMBIDs:   append([]string(nil), matchingSourceMBIDList(fields["release_mbid"])...),
 					SourceRecordingMBIDs: append([]string(nil), matchingSourceMBIDList(fields["recording_mbid"])...),
-					ReleaseID:            release.ProviderKey, RecordingID: track.RecordingProviderKey,
-					Medium: track.Medium, Track: track.Position,
+					ReleaseID:            release.Key().Key, RecordingID: recordingKey,
+					Medium: position.Medium, Track: position.Ordinal,
 					ReleaseScoreInput: releaseInput, ReleaseScore: releaseResult,
 					AssignmentInput: assignmentInput, AssignmentScore: assignmentResult,
 				})

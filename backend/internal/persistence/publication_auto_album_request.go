@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -169,7 +170,7 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	if decision.Outcome != "unique" || decision.SelectedRelease == nil {
 		return nil
 	}
-	var releases []MatchingRelease
+	var releases []catalogdb.MatchingRelease
 	if err := readMatchingReleases(ctx, tx, source.ID, evidence.ProviderID, []string{decision.SelectedRelease.ProviderReleaseKey}, &releases); err != nil {
 		return fmt.Errorf("read automatic album accepted edition: %w", err)
 	}

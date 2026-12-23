@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -69,7 +70,7 @@ func currentFallbackAutoAlbumEligible(ctx context.Context, db bun.IDB, groupID u
 	if err != nil || !found || source.ProviderID != header.ProviderID {
 		return false, err
 	}
-	var releases []MatchingRelease
+	var releases []catalogdb.MatchingRelease
 	if err := readMatchingReleases(ctx, db, source.ID, source.ProviderID, []string{decision.SelectedRelease.ProviderReleaseKey}, &releases); err != nil {
 		return false, fmt.Errorf("read current fallback automatic album edition: %w", err)
 	}

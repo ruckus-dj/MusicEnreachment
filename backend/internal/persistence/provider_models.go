@@ -112,22 +112,17 @@ type ProviderGraph struct {
 // sparse object so omitted provider fields remain distinguishable from explicit
 // empty values. Authority orders lookup, search, and nested summary evidence.
 type ProviderSourceEntity struct {
-	Kind          string                           `json:"kind"`
-	ProviderKey   string                           `json:"provider_key"`
-	Name          string                           `json:"name,omitempty"`
-	Fields        json.RawMessage                  `json:"fields"`
-	RawSource     json.RawMessage                  `json:"raw_source"`
-	Authority     int                              `json:"authority"`
-	FieldEvidence map[string]ProviderFieldEvidence `json:"field_evidence,omitempty"`
-	Complete      bool                             `json:"complete"`
+	Kind          string                             `json:"kind"`
+	ProviderKey   string                             `json:"provider_key"`
+	Name          string                             `json:"name,omitempty"`
+	Fields        json.RawMessage                    `json:"fields"`
+	RawSource     json.RawMessage                    `json:"raw_source"`
+	Authority     int                                `json:"authority"`
+	FieldEvidence map[string]catalogdb.FieldEvidence `json:"field_evidence,omitempty"`
+	Complete      bool                               `json:"complete"`
 }
 
-// ProviderFieldEvidence is the winning source rank for one sparse projection field.
-// FetchOrder is assigned by persistence from the refresh ticket, never trusted from callers.
-type ProviderFieldEvidence = catalogdb.FieldEvidence
-
-// DirectRecordingLookupEvidence marks a recording projection accepted from its
-// dedicated MusicBrainz lookup rather than a legacy merged observation.
+// DirectRecordingLookupEvidence marks an independent recording lookup.
 const DirectRecordingLookupEvidence = "__direct_recording_lookup"
 
 type ProviderCachedResponse struct {

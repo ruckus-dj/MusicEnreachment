@@ -17,8 +17,6 @@ import (
 
 var localProviderID = catalogdb.LocalProviderID
 
-type LocalProviderCredit = catalogdb.Credit
-
 type LocalProviderTrack struct {
 	ID                  uuid.UUID `json:"id"`
 	RecordingID         uuid.UUID `json:"recording_id"`
@@ -62,7 +60,7 @@ type LocalProviderItem struct {
 	Script            *string               `json:"script,omitempty"`
 	Genres            json.RawMessage       `json:"genres"`
 	Tags              []string              `json:"tags"`
-	Credits           []LocalProviderCredit `json:"credits"`
+	Credits           []catalogdb.Credit    `json:"credits"`
 	ArtistCredit      string                `json:"artist_credit,omitempty"`
 	Tracks            []LocalProviderTrack  `json:"tracks"`
 	Edition           *LocalProviderEdition `json:"edition,omitempty"`
@@ -84,7 +82,11 @@ type LocalProviderRepository struct {
 func NewLocalProviderRepository(db *bun.DB, editable catalogdb.EditableCatalog, external ...catalogdb.RecordingReader) *LocalProviderRepository {
 	readers := map[string]catalogdb.RecordingReader{editable.Code(): editable}
 	for _, reader := range external {
-		readers[reader.Code()] = reader
+		code := reader.Code()
+		if _, exists := readers[code]; exists {
+			panic(fmt.Sprintf("duplicate recording reader for provider %q", code))
+		}
+		readers[code] = reader
 	}
 	return &LocalProviderRepository{db: db, editable: editable, readers: readers}
 }
@@ -180,7 +182,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 			return LocalProviderList{}, fmt.Errorf("scan local provider catalog: %w", err)
 		}
 		item.Kind = entityKind
-		if item.Kind == "recording" && r.readers[item.ProviderCode] != nil {
+		if item.Kind == "recording" {
 			row.RowID, row.TitleText, row.Data = item.ID, item.Title, json.RawMessage(metadata)
 			row.Catalog = domain.CatalogKey{ProviderID: item.ProviderID, Key: item.ProviderKey}
 			page[item.ProviderCode] = append(page[item.ProviderCode], row)
@@ -199,7 +201,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 		if item.Kind == "release" {
 			item.Tags = nil
 		}
-		item.Credits = []LocalProviderCredit{}
+		item.Credits = []catalogdb.Credit{}
 		item.Tracks = []LocalProviderTrack{}
 		result.Items = append(result.Items, item)
 	}
@@ -267,7 +269,7 @@ func (r *LocalProviderRepository) Read(ctx context.Context, kind string, id uuid
 		return releaseItem(release, r.editable.Code())
 	}
 	table, titleExpr := providerCatalogTable(kind + "s")
-	item := LocalProviderItem{ID: id, Kind: kind, Genres: json.RawMessage("[]"), Tags: []string{}, SecondaryTypes: []string{}, Credits: []LocalProviderCredit{}, Tracks: []LocalProviderTrack{}}
+	item := LocalProviderItem{ID: id, Kind: kind, Genres: json.RawMessage("[]"), Tags: []string{}, SecondaryTypes: []string{}, Credits: []catalogdb.Credit{}, Tracks: []LocalProviderTrack{}}
 	var metadata string
 	err := r.db.NewRaw(`SELECT provider_id,provider_key,`+titleExpr+`,metadata::text FROM `+table+` WHERE id=? AND provider_id=?`, id, localProviderID).Scan(ctx, &item.ProviderID, &item.ProviderKey, &item.Title, &metadata)
 	if err != nil {
@@ -307,17 +309,6 @@ func releaseItem(release catalogdb.EditableRelease, code string) (LocalProviderI
 	if err != nil {
 		return LocalProviderItem{}, err
 	}
-	item.Credits = make([]LocalProviderCredit, 0, len(credits))
-	var caption strings.Builder
-	for _, credit := range credits {
-		a := credit.Artist
-		item.Credits = append(item.Credits, LocalProviderCredit{
-			ArtistID: a.ID(), ProviderID: a.Key().ProviderID, ProviderCode: a.ProviderCode(), ArtistName: a.Name(),
-			Name: credit.Name, JoinPhrase: credit.JoinPhrase,
-		})
-		caption.WriteString(credit.DisplayName())
-		caption.WriteString(credit.JoinPhrase)
-	}
 	tracks, err := release.Tracks()
 	if err != nil {
 		return LocalProviderItem{}, err
@@ -341,7 +332,7 @@ func releaseItem(release catalogdb.EditableRelease, code string) (LocalProviderI
 		item.Edition = &LocalProviderEdition{}
 	}
 	item.Edition.TrackCount = len(tracks)
-	item.Edition.ArtistCredit = caption.String()
+	item.Edition.ArtistCredit, item.Credits = catalogCredits(credits, true)
 	return item, nil
 }
 
@@ -401,7 +392,7 @@ func (r *LocalProviderRepository) Save(ctx context.Context, tx bun.Tx, item Loca
 	return id, nil
 }
 
-func validateLocalRecordingCredits(ctx context.Context, tx bun.Tx, credits []LocalProviderCredit) error {
+func validateLocalRecordingCredits(ctx context.Context, tx bun.Tx, credits []catalogdb.Credit) error {
 	if len(credits) == 0 {
 		return nil
 	}
@@ -441,7 +432,6 @@ func providerCatalogTableName(kind string) string {
 func decodeLocalProviderMetadata(item *LocalProviderItem, data []byte) error {
 	var fields struct {
 		SortName          *string               `json:"sort_name"`
-		DurationMS        *int64                `json:"duration_ms"`
 		ReleaseGroupTitle string                `json:"release_group_title"`
 		PrimaryType       *string               `json:"release_group_primary_type"`
 		SecondaryTypes    []string              `json:"release_group_secondary_types"`
@@ -449,19 +439,17 @@ func decodeLocalProviderMetadata(item *LocalProviderItem, data []byte) error {
 		Script            *string               `json:"script"`
 		Genres            json.RawMessage       `json:"genres"`
 		Tags              []string              `json:"tags"`
-		Credits           []LocalProviderCredit `json:"credits"`
 		Edition           *LocalProviderEdition `json:"edition"`
 	}
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return fmt.Errorf("decode local provider metadata: %w", err)
 	}
-	item.SortName, item.DurationMS, item.ReleaseGroupTitle = fields.SortName, fields.DurationMS, fields.ReleaseGroupTitle
+	item.SortName, item.ReleaseGroupTitle = fields.SortName, fields.ReleaseGroupTitle
 	item.PrimaryType, item.SecondaryTypes, item.Language, item.Script = fields.PrimaryType, fields.SecondaryTypes, fields.Language, fields.Script
 	if len(fields.Genres) > 0 {
 		item.Genres = fields.Genres
 	}
 	item.Tags = fields.Tags
-	item.Credits = fields.Credits
 	if item.Kind == "release" {
 		item.Edition = fields.Edition
 	}

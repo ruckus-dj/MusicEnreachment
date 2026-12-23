@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMatchingLayoutFullAssignmentOutranksHigherScoringPartial(t *testing.T) {
@@ -36,7 +37,7 @@ func TestSelectMatchingLayoutRequiresEveryMemberInLargeGroup(t *testing.T) {
 
 	const members = 21
 	root := uuid.New()
-	release := persistence.MatchingRelease{ProviderKey: "edition", Complete: true}
+	release := catalogdb.MatchingRelease{ProviderKey: "edition", Complete: true}
 	input := MatchingGroupEvaluationInput{}
 	for i := 0; i < members; i++ {
 		file := uuid.New()
@@ -45,7 +46,7 @@ func TestSelectMatchingLayoutRequiresEveryMemberInLargeGroup(t *testing.T) {
 			VariantID: file,
 			Locations: []IncomingLocation{{RootID: root, RelativePath: fmt.Sprintf("album/%02d.flac", i)}},
 		})
-		release.Tracks = append(release.Tracks, persistence.MatchingReleaseTrack{
+		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{
 			ID: uuid.New(), Medium: 0, Position: i,
 		})
 		edge := experimentLayoutEdge(file, release.ProviderKey, 0, i, 0.9, 0.9)
@@ -54,7 +55,7 @@ func TestSelectMatchingLayoutRequiresEveryMemberInLargeGroup(t *testing.T) {
 		}}
 		input.Inputs = append(input.Inputs, edge)
 	}
-	input.ReleaseLayouts = []persistence.MatchingRelease{release}
+	input.ReleaseLayouts = []catalogdb.MatchingRelease{release}
 
 	selected, err := SelectMatchingLayout(t.Context(), input, 0.7)
 	if err != nil {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -1098,7 +1099,7 @@ func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation Inc
 	}
 	type currentTrack struct {
 		releaseKey string
-		track      MatchingReleaseTrack
+		track      catalogdb.MatchingReleaseTrack
 	}
 	tracks := make(map[uuid.UUID]currentTrack)
 	for _, release := range snapshot.Releases {

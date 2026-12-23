@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestCurrentFallbackPartialSelectionOnlyAfterExhaustion(t *testing.T) {
@@ -36,9 +37,9 @@ func TestCurrentFallbackPartialSelectionOnlyAfterExhaustion(t *testing.T) {
 			TerminalInventory: &CurrentFallbackInventoryV1{StageIndex: stage, ReleaseIDs: []string{key}},
 		},
 	}
-	layout := MatchingRelease{
+	layout := catalogdb.MatchingRelease{
 		ID: releaseID, ProviderKey: key, Complete: true,
-		Tracks: []MatchingReleaseTrack{
+		Tracks: []catalogdb.MatchingReleaseTrack{
 			{ID: trackID, RecordingProviderKey: recording, Medium: 0, Position: 0},
 			{ID: uuid.New(), RecordingProviderKey: uuid.NewString(), Medium: 0, Position: 1},
 		},

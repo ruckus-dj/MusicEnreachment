@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -19,7 +20,7 @@ import (
 func TestLocalProviderUnhydratedMusicBrainzRecordingsPostgreSQL(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
-	localRepo := local.NewRecordingRepository(db)
+	localRepo := local.NewRepository(db)
 	mbRepo := mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)
 	repository := persistence.NewLocalProviderRepository(db, localRepo, mbRepo)
 
@@ -175,7 +176,7 @@ func TestLocalProviderUnhydratedMusicBrainzRecordingsPostgreSQL(t *testing.T) {
 
 	before := db.DBStats().Queries
 	item, err := repository.Read(ctx, "recording", localID)
-	wantCredits := []persistence.LocalProviderCredit{
+	wantCredits := []catalogdb.Credit{
 		{ArtistID: localArtist, ProviderID: localProviderID, ProviderCode: "local", ArtistName: "Local canonical", Name: "Alias", JoinPhrase: " & "},
 		{ArtistID: mbArtist, ProviderID: musicBrainzProviderID, ProviderCode: "musicbrainz", ArtistName: "MB canonical"},
 	}
@@ -213,6 +214,19 @@ func TestLocalProviderUnhydratedMusicBrainzRecordingsPostgreSQL(t *testing.T) {
 			}
 		}
 	}
+
+	localOnly := persistence.NewLocalProviderRepository(db, localRepo)
+	if _, err := localOnly.List(ctx, "recordings", "", "all", 10, 0); err == nil {
+		t.Fatal("mixed recording page accepted an unregistered provider")
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("duplicate recording reader registration succeeded")
+			}
+		}()
+		persistence.NewLocalProviderRepository(db, localRepo, mbRepo, mbRepo)
+	}()
 
 	// Additional recordings on the same page must reuse both artist queries.
 	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title,metadata)
@@ -320,6 +334,34 @@ func TestLocalProviderUnhydratedMusicBrainzRecordingsPostgreSQL(t *testing.T) {
 			}
 		}
 	}
+	// The Local editor joins stored recording facts even when the configured
+	// MusicBrainz source has a different title for the same recording.
+	exec(`UPDATE provider_recording SET metadata='{"duration_ms":234567}' WHERE id=?`, hydratedID)
+	exec(`UPDATE provider_release_track SET recording_id=? WHERE id=?`, hydratedID, second)
+	before = db.DBStats().Queries
+	mixed, err := localRepo.ReadRelease(ctx, releaseID, domain.ReleaseEdit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracks, err = mixed.Tracks()
+	if err != nil || len(tracks) != 2 {
+		t.Fatalf("mixed tracks: %v, %v", tracks, err)
+	}
+	external, err := tracks[1].Recording()
+	if err != nil || external == nil {
+		t.Fatalf("external recording: %v, %v", external, err)
+	}
+	if _, isLocal := external.(*local.Recording); isLocal || external.ID() != hydratedID ||
+		external.Key() != (domain.CatalogKey{ProviderID: musicBrainzProviderID, Key: key}) ||
+		external.LocalID() != boundRecording || external.Title() != "Hydrated recording" ||
+		external.Metadata().DurationMS == nil || *external.Metadata().DurationMS != 234567 ||
+		mixed.RecordingProviderCode(external.Key().ProviderID) != "musicbrainz" {
+		t.Fatalf("joined MusicBrainz recording: %T %+v", external, external)
+	}
+	if _, err := external.ArtistCredits(); !errors.Is(err, domain.ErrNotLoaded) || db.DBStats().Queries-before != 3 {
+		t.Fatalf("joined recording credits: err=%v SQL=%d", err, db.DBStats().Queries-before)
+	}
+
 	exec(`UPDATE provider_release_track SET metadata='{"duration_override_ms":"bad"}' WHERE id=?`, second)
 	if _, err := localRepo.ReadRelease(ctx, releaseID, domain.ReleaseEdit()); err == nil || errors.Is(err, domain.ErrNotLoaded) {
 		t.Fatalf("invalid track duration: %v", err)

@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
@@ -326,7 +327,7 @@ func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx conte
 	if len(phaseInput.ReleaseIDs) == 0 || len(phaseInput.ReleaseIDs) > 10 || len(phaseInput.ReleaseIDs) != len(phaseOutput.Lookups) {
 		return false, true, fmt.Errorf("saved matching release hydration manifest is invalid")
 	}
-	releases := make([]persistence.MatchingRelease, 0, len(phaseOutput.Lookups))
+	releases := make([]catalogdb.MatchingRelease, 0, len(phaseOutput.Lookups))
 	provenance := make([]matchingArtistReleaseReceipt, 0, len(phaseOutput.Lookups))
 	for index, lookup := range phaseOutput.Lookups {
 		id, err := canonicalMBID(lookup.ReleaseID)

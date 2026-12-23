@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -285,7 +286,7 @@ func TestMusicBrainzProviderWritesOnSameSourceUseEntityScope(t *testing.T) {
 			graph.Entities[i].RawSource = json.RawMessage(replacements.Replace(string(base.Entities[i].RawSource)))
 		}
 		graph.Entities = graph.Entities[:1]
-		graph.Entities[0].FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3}
+		graph.Entities[0].FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 3}
 		graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}
 		if graph.Releases[0].ProviderKey != releaseKey || !providerLookupObjectIdentity(graph.Releases[0].RawSource, releaseKey) {
 			t.Fatalf("release fixture key=%s want=%s raw=%s", graph.Releases[0].ProviderKey, releaseKey, graph.Releases[0].RawSource)

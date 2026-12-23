@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -35,7 +36,7 @@ type MatchingArtistHydrationOutput struct {
 
 // MatchingRequiredRecordingIDs derives the exact required set from selected
 // immutable release layouts, not from search, headers, or the whole catalog.
-func MatchingRequiredRecordingIDs(releases []MatchingRelease) ([]string, error) {
+func MatchingRequiredRecordingIDs(releases []catalogdb.MatchingRelease) ([]string, error) {
 	set := make(map[string]bool)
 	for _, release := range releases {
 		for _, track := range release.Tracks {

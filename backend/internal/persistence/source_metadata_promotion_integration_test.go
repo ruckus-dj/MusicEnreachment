@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -161,10 +162,10 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 			t.Fatalf("%s: retrieval tags = %v, %v; want %v", stage, retrievalTags, err, want)
 		}
 		pairs, err := service.BuildLayoutMatchingInputs(captures, persistence.ProviderMatchingSnapshot{
-			Releases: []persistence.MatchingRelease{{
+			Releases: []catalogdb.MatchingRelease{{
 				ProviderKey: "edition", Name: readableAlbum,
-				Credits: []persistence.MatchingReleaseCredit{{Name: readableArtist}},
-				Tracks:  []persistence.MatchingReleaseTrack{{RecordingTitle: "Track"}},
+				Credits: []catalogdb.MatchingReleaseCredit{{Name: readableArtist}},
+				Tracks:  []catalogdb.MatchingReleaseTrack{{RecordingTitle: "Track"}},
 			}},
 		}, nil, nil)
 		if err != nil || len(pairs) != 1 {

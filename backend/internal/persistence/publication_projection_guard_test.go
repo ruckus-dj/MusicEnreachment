@@ -6,18 +6,19 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestPublicationProjectionArtistKeysUseOnlyReleaseAndSelectedTrack(t *testing.T) {
 	t.Parallel()
 
-	selected := MatchingReleaseTrack{
+	selected := catalogdb.MatchingReleaseTrack{
 		ID: uuid.MustParse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"), RecordingProviderKey: "selected-recording",
 		Authority: 3, FetchOrder: 5,
 	}
-	release := MatchingRelease{
-		Credits: []MatchingReleaseCredit{{ArtistProviderKey: "relational"}},
-		FieldEvidence: map[string]ProviderFieldEvidence{
+	release := catalogdb.MatchingRelease{
+		Credits: []catalogdb.MatchingReleaseCredit{{ArtistProviderKey: "relational"}},
+		FieldEvidence: map[string]catalogdb.FieldEvidence{
 			"artist-credit":     {Authority: 3, FetchOrder: 5},
 			"__tracks":          {Authority: 3, FetchOrder: 5},
 			"normalized_tracks": {Authority: 3, FetchOrder: 5},

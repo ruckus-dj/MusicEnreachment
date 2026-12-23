@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -69,7 +70,7 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 				if err != nil {
 					t.Fatal(err)
 				}
-				graph.Entities[0].FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3}
+				graph.Entities[0].FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 3}
 				graph.Entities = graph.Entities[:1]
 				graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}
 				ticket, err := repo.BeginRefresh(ctx, source.ID, "release-lookup:"+graph.Releases[0].ProviderKey, source.ConfigurationIdentity)

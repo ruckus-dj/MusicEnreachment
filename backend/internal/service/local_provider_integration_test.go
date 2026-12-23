@@ -42,7 +42,7 @@ func TestLocalProviderCRUDPreservesIdentityAndCrossProviderReferencesPostgreSQL(
 	testpostgres.SeedCatalogRevisions(t, db)
 
 	catalog := NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db,
-		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
+		local.NewRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
 	recording, err := catalog.Create(ctx, "recording", LocalProviderItem{
 		Title: "Saved recording",
 		Credits: []LocalProviderCredit{

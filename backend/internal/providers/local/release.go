@@ -57,6 +57,26 @@ type ReleaseGroup string
 func (g ReleaseGroup) Key() domain.CatalogKey { return domain.CatalogKey{} }
 func (g ReleaseGroup) Title() string          { return string(g) }
 
+// A release can reference a recording from any catalog. The edit query
+// joins only its identity, stored title and duration.
+type joinedRecording struct {
+	id, binding uuid.UUID
+	key         domain.CatalogKey
+	title       string
+	durationMS  *int64
+}
+
+func (r joinedRecording) ID() uuid.UUID          { return r.id }
+func (r joinedRecording) LocalID() uuid.UUID     { return r.binding }
+func (r joinedRecording) Key() domain.CatalogKey { return r.key }
+func (r joinedRecording) Title() string          { return r.title }
+func (r joinedRecording) Metadata() domain.RecordingMetadata {
+	return domain.RecordingMetadata{DurationMS: r.durationMS}
+}
+func (joinedRecording) ArtistCredits() ([]domain.ArtistCredit, error) {
+	return nil, domain.ErrNotLoaded
+}
+
 type Track struct {
 	id        uuid.UUID
 	position  domain.TrackPosition
@@ -74,7 +94,7 @@ func (t *Track) Recording() (domain.Recording, error) {
 	return t.recording, nil
 }
 
-func (repo *RecordingRepository) ReadRelease(
+func (repo *Repository) ReadRelease(
 	ctx context.Context, id uuid.UUID, profile domain.ReleaseProfile,
 ) (catalogdb.EditableRelease, error) {
 	if err := profile.ValidateGraph(); err != nil {
@@ -111,7 +131,7 @@ func (repo *RecordingRepository) ReadRelease(
 	return r, nil
 }
 
-func (repo *RecordingRepository) readReleaseCredits(ctx context.Context, r *Release) error {
+func (repo *Repository) readReleaseCredits(ctx context.Context, r *Release) error {
 	rows, err := repo.db.QueryContext(ctx, `SELECT a.id,a.provider_id,a.provider_key,p.code,a.name,b.local_artist_id,
  c.credit_name,c.name_join_phrase
  FROM provider_release_artist_credit c JOIN provider_artist a ON a.id=c.artist_id
@@ -136,7 +156,7 @@ func (repo *RecordingRepository) readReleaseCredits(ctx context.Context, r *Rele
 	return rows.Err()
 }
 
-func (repo *RecordingRepository) readReleaseTracks(ctx context.Context, r *Release, load domain.Load) error {
+func (repo *Repository) readReleaseTracks(ctx context.Context, r *Release, load domain.Load) error {
 	columns, joins := "", ""
 	if load == domain.Joined {
 		columns = `,rec.id,rec.provider_id,rec.provider_key,p.code,rec.title,b.local_recording_id,
@@ -158,10 +178,10 @@ func (repo *RecordingRepository) readReleaseTracks(ctx context.Context, r *Relea
 		var t Track
 		pos := &t.position
 		fields := []any{&t.id, &pos.Medium, &pos.Ordinal, &pos.DisplayedNumber, &t.overrides.Title, &t.overrides.DurationMS}
-		var rec Recording
+		var rec joinedRecording
 		var code string
 		if load == domain.Joined {
-			fields = append(fields, &rec.RowID, &rec.Catalog.ProviderID, &rec.Catalog.Key, &code, &rec.TitleText, &rec.Binding, &rec.metadata.DurationMS)
+			fields = append(fields, &rec.id, &rec.key.ProviderID, &rec.key.Key, &code, &rec.title, &rec.binding, &rec.durationMS)
 		}
 		if err := rows.Scan(fields...); err != nil {
 			return err
@@ -169,14 +189,14 @@ func (repo *RecordingRepository) readReleaseTracks(ctx context.Context, r *Relea
 		pos.DiscNumber, pos.Number = new(pos.Medium+1), new(pos.Ordinal+1)
 		if load == domain.Joined {
 			t.recording = &rec
-			r.providers[rec.Catalog.ProviderID] = code
+			r.providers[rec.key.ProviderID] = code
 		}
 		r.tracks = append(r.tracks, &t)
 	}
 	return rows.Err()
 }
 
-func (repo *RecordingRepository) LoadReleaseSummaries(
+func (repo *Repository) LoadReleaseSummaries(
 	ctx context.Context, ids []uuid.UUID, profile domain.ReleaseProfile,
 ) (map[uuid.UUID]catalogdb.ReleaseSummary, error) {
 	if profile != domain.ReleaseList() {

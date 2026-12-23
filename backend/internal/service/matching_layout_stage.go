@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // MatchingLayoutPolicyVersion identifies the two-stage selection rule, distinct
@@ -87,7 +88,7 @@ func calculateMatchingLayoutStage(
 	ctx context.Context,
 	captures []persistence.IncomingGroupingCapture,
 	shortlist []string,
-	releases []persistence.MatchingRelease,
+	releases []catalogdb.MatchingRelease,
 	threshold float64,
 	score func() ([]MatchingInput, error),
 ) (MatchingLayoutStage, error) {
@@ -104,7 +105,7 @@ func calculateIncomingMatchingLayoutStage(
 	ctx context.Context,
 	captures []persistence.IncomingGroupingCapture,
 	shortlist []string,
-	releases []persistence.MatchingRelease,
+	releases []catalogdb.MatchingRelease,
 	threshold float64,
 	score func() ([]MatchingInput, error),
 ) (MatchingLayoutStage, error) {
@@ -120,7 +121,7 @@ func calculateMatchingLayoutStageWithSelection(
 	ctx context.Context,
 	captures []persistence.IncomingGroupingCapture,
 	shortlist []string,
-	releases []persistence.MatchingRelease,
+	releases []catalogdb.MatchingRelease,
 	threshold float64,
 	score func() ([]MatchingInput, error),
 	selectLayout func(context.Context, MatchingGroupEvaluationInput) (MatchingLayoutSelection, error),
@@ -137,7 +138,7 @@ func calculateMatchingLayoutUniverse(
 	ctx context.Context,
 	captures []persistence.IncomingGroupingCapture,
 	releaseKeys []string,
-	releases []persistence.MatchingRelease,
+	releases []catalogdb.MatchingRelease,
 	threshold float64,
 	score func() ([]MatchingInput, error),
 	selectLayout func(context.Context, MatchingGroupEvaluationInput) (MatchingLayoutSelection, error),
@@ -160,7 +161,7 @@ func calculateMatchingLayoutUniverse(
 		}
 		expected[key] = true
 	}
-	byKey := make(map[string]persistence.MatchingRelease, len(releaseKeys))
+	byKey := make(map[string]catalogdb.MatchingRelease, len(releaseKeys))
 	releaseIDs := make(map[uuid.UUID]bool, len(releaseKeys))
 	incomplete := false
 	for _, release := range releases {

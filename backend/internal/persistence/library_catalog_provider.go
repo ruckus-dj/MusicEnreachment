@@ -14,8 +14,6 @@ import (
 	"github.com/uptrace/bun"
 )
 
-type catalogProviderSource = catalogdb.Source
-
 // enrichLibraryCatalogReleaseProvider reads only the configured MusicBrainz
 // source's accepted projections. A missing or incomplete release projection
 // leaves provider totals unknown rather than inferring them from local rows.
@@ -174,25 +172,25 @@ func CatalogMusicBrainzSource(ctx context.Context, tx bun.IDB) (catalogdb.Source
 		COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_base_url'),'') AS base_url,
 		COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'),'') AS identity`).Scan(ctx, &config); err != nil {
 		if err == sql.ErrNoRows {
-			return catalogProviderSource{}, false, nil
+			return catalogdb.Source{}, false, nil
 		}
-		return catalogProviderSource{}, false, fmt.Errorf("read configured MusicBrainz source: %w", err)
+		return catalogdb.Source{}, false, fmt.Errorf("read configured MusicBrainz source: %w", err)
 	}
 	endpoint := musicbrainz.APIEndpoint(config.BaseURL)
 	if config.Mode == "public" {
 		endpoint = musicbrainz.OfficialEndpoint
 	}
 	if config.Identity == "" || endpoint == "" {
-		return catalogProviderSource{}, false, nil
+		return catalogdb.Source{}, false, nil
 	}
-	var source catalogProviderSource
+	var source catalogdb.Source
 	err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity FROM provider_source source JOIN provider ON provider.id=source.provider_id
 		WHERE provider.code='musicbrainz' AND source.endpoint=? AND source.configuration_identity=?`, strings.TrimSuffix(endpoint, "/"), config.Identity).Scan(ctx, &source)
 	if err == sql.ErrNoRows {
-		return catalogProviderSource{}, false, nil
+		return catalogdb.Source{}, false, nil
 	}
 	if err != nil {
-		return catalogProviderSource{}, false, fmt.Errorf("resolve configured MusicBrainz source: %w", err)
+		return catalogdb.Source{}, false, fmt.Errorf("resolve configured MusicBrainz source: %w", err)
 	}
 	return source, true, nil
 }

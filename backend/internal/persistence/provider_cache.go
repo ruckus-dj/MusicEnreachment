@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/coordination"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -1375,7 +1376,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			continue
 		}
 		storedFields := map[string]json.RawMessage{}
-		storedEvidence := map[string]ProviderFieldEvidence{}
+		storedEvidence := map[string]catalogdb.FieldEvidence{}
 		if err := json.Unmarshal([]byte(currentFields), &storedFields); err != nil {
 			return acceptedProviderSourceChanges{}, err
 		}
@@ -1384,11 +1385,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 		}
 		direct, marked := entity.FieldEvidence[DirectRecordingLookupEvidence]
 		if marked {
-			if _, wasDirect := storedEvidence[DirectRecordingLookupEvidence]; !wasDirect {
-				clear(storedFields)
-				clear(storedEvidence)
-			}
-			storedEvidence[DirectRecordingLookupEvidence] = ProviderFieldEvidence{Authority: direct.Authority, FetchOrder: ticket.FetchOrder}
+			storedEvidence[DirectRecordingLookupEvidence] = catalogdb.FieldEvidence{Authority: direct.Authority, FetchOrder: ticket.FetchOrder}
 		}
 		incomingFields := map[string]json.RawMessage{}
 		if err := json.Unmarshal(json.RawMessage(fields), &incomingFields); err != nil {
@@ -1425,7 +1422,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 				if wins {
 					storedFields[field] = incomingFields[field]
 					storedFields[collectionInput[field]] = incomingFields[collectionInput[field]]
-					evidence := ProviderFieldEvidence{Authority: authority, FetchOrder: ticket.FetchOrder}
+					evidence := catalogdb.FieldEvidence{Authority: authority, FetchOrder: ticket.FetchOrder}
 					storedEvidence[field], storedEvidence[marker], storedEvidence[collectionInput[field]] = evidence, evidence, evidence
 					acceptedCollections[marker] = true
 					changed, acceptedFieldChanged = true, true
@@ -1450,7 +1447,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			if !exists || incomingAuthority > previous.Authority ||
 				(incomingAuthority == previous.Authority && ticket.FetchOrder > previous.FetchOrder) {
 				storedFields[key] = value
-				storedEvidence[key] = ProviderFieldEvidence{Authority: incomingAuthority, FetchOrder: ticket.FetchOrder}
+				storedEvidence[key] = catalogdb.FieldEvidence{Authority: incomingAuthority, FetchOrder: ticket.FetchOrder}
 				changed = true
 				acceptedFieldChanged = true
 			}
@@ -1816,7 +1813,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			if err := tx.NewRaw(`SELECT field_evidence FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, ticket.ProviderSourceID, entity.ProviderKey).Scan(ctx, &raw); err != nil {
 				return err
 			}
-			var evidence map[string]ProviderFieldEvidence
+			var evidence map[string]catalogdb.FieldEvidence
 			if err := json.Unmarshal([]byte(raw), &evidence); err != nil {
 				return err
 			}

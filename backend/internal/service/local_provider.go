@@ -11,6 +11,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -118,7 +119,7 @@ func NewLocalProviderCatalog(store LocalProviderStore, genres LocalProviderGenre
 	return &LocalProviderCatalog{store: store, genres: genres}
 }
 
-// WithRecordingHydrator enables narrow compatibility hydration for MusicBrainz
+// WithRecordingHydrator fetches independent MusicBrainz cards for
 // recording identities that were observed only by search or as release-embedded
 // tracks. It is optional so Local-only catalogs keep working unchanged.
 func (catalog *LocalProviderCatalog) WithRecordingHydrator(hydrator LocalProviderRecordingHydrator) *LocalProviderCatalog {
@@ -405,10 +406,10 @@ func persistenceLocalProviderItem(item LocalProviderItem) persistence.LocalProvi
 		result.Edition = &edition
 	}
 	// The editor submits a complete replacement, including empty lists.
-	result.Credits = make([]persistence.LocalProviderCredit, 0, len(item.Credits))
+	result.Credits = make([]catalogdb.Credit, 0, len(item.Credits))
 	result.Tracks = make([]persistence.LocalProviderTrack, 0, len(item.Tracks))
 	for _, credit := range item.Credits {
-		result.Credits = append(result.Credits, persistence.LocalProviderCredit{ArtistID: credit.ArtistID, ProviderID: credit.ProviderID, ProviderCode: credit.ProviderCode, ArtistName: credit.ArtistName, Name: credit.Name, JoinPhrase: credit.JoinPhrase})
+		result.Credits = append(result.Credits, catalogdb.Credit{ArtistID: credit.ArtistID, ProviderID: credit.ProviderID, ProviderCode: credit.ProviderCode, ArtistName: credit.ArtistName, Name: credit.Name, JoinPhrase: credit.JoinPhrase})
 	}
 	for _, track := range item.Tracks {
 		result.Tracks = append(result.Tracks, persistence.LocalProviderTrack{ID: track.ID, RecordingID: track.RecordingID, ProviderID: track.ProviderID, ProviderCode: track.ProviderCode, RecordingTitle: track.RecordingTitle, RecordingDurationMS: track.RecordingDurationMS, Position: track.Position, DisplayedNumber: track.DisplayedNumber, TitleOverride: track.TitleOverride, DurationOverrideMS: track.DurationOverrideMS})

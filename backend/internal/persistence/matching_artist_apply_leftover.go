@@ -6,9 +6,10 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-func matchingReleaseAllowsLeftovers(release MatchingRelease) bool {
+func matchingReleaseAllowsLeftovers(release catalogdb.MatchingRelease) bool {
 	var fields struct {
 		Group struct {
 			PrimaryType string `json:"primary-type"`
@@ -39,7 +40,7 @@ func currentArtistLeftoverMembers(evaluated []uuid.UUID, activeLocations []Incom
 // decision assigns every accepted track of the selected release exactly once.
 // This distinguishes a complete edition plus extra files from a partial layout
 // that must stay in review.
-func matchingDecisionCoversWholeSelectedTracklist(decision persistedMatchingDecision, release MatchingRelease) error {
+func matchingDecisionCoversWholeSelectedTracklist(decision persistedMatchingDecision, release catalogdb.MatchingRelease) error {
 	if release.ID == uuid.Nil || release.ProviderKey == "" || !release.Complete || len(release.Tracks) == 0 {
 		return fmt.Errorf("leftover-bearing decision requires a complete selected release tracklist")
 	}

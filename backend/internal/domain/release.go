@@ -54,6 +54,10 @@ func ReleaseEdit() ReleaseProfile {
 	return ReleaseProfile{Group: Joined, Credits: SelectIn, Tracks: SelectIn, Recording: Joined}
 }
 
+func ReleaseMatching() ReleaseProfile {
+	return ReleaseProfile{Credits: SelectIn, Tracks: SelectIn, Recording: Joined}
+}
+
 // ValidateGraph checks the load strategies supported by release detail queries.
 // Collections are batched separately to avoid multiplying tracks by credits.
 func (p ReleaseProfile) ValidateGraph() error {

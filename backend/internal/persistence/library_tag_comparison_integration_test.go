@@ -48,7 +48,7 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 	}
 
 	native := NewLocalProviderRepository(db,
-		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, CatalogMusicBrainzSource))
+		local.NewRepository(db), mbprovider.NewRecordingRepository(db, CatalogMusicBrainzSource))
 	localPosition := uuid.New()
 	var releaseID uuid.UUID
 	if err := native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {

@@ -5,10 +5,13 @@ package persistence
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -161,5 +164,132 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	}
 	if err := validate(emptySelection.HeaderDigest, nil, emptySelection.Layouts.Digest); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("empty proof after phantom error = %v, want %v", err, ErrIncomingMatchConflict)
+	}
+
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sourceID, guestID, sharedID := uuid.New(), uuid.New(), uuid.New()
+	guestKey, sharedKey := uuid.NewString(), uuid.NewString()
+	exec(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
+		VALUES (?,?,'test','https://example.test/ws/2','test')`, sourceID, otherProvider)
+	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Guest')`, guestID, otherProvider, guestKey)
+	exec(`INSERT INTO provider_release_artist_credit(provider_id,release_id,position,artist_id,name_join_phrase,present)
+		VALUES (?,?,0,?,'',true)`, localProviderID, phantomID, guestID)
+	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title,metadata)
+		VALUES (?,?,?,'Shared','{"duration_ms":999}')`, sharedID, otherProvider, sharedKey)
+	exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,authority,fetch_order,fields,field_evidence)
+		VALUES (?,?,'recording',?,'Shared',3,1,jsonb_build_object('length',120000,'artist-credit',jsonb_build_array(
+			jsonb_build_object('name','Guest','joinphrase',' feat. '),
+			jsonb_build_object('name','Alias','joinphrase',' & ','artist',jsonb_build_object('id',?::text)),
+			jsonb_build_object('artist',jsonb_build_object('id',?::text,'name','Nested')))),
+			'{"artist-credit":{"authority":3,"fetch_order":1},"length":{"authority":3,"fetch_order":1}}')`,
+		sourceID, otherProvider, sharedKey, guestKey, guestKey)
+	const insertTrack = `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,metadata)
+		VALUES (?,?,?,?,?,?,?,?::jsonb)`
+	exec(insertTrack, uuid.New(), localProviderID, phantomID, sharedID, 0, 0, "1", "{}")
+	read := func(ids ...uuid.UUID) MatchingLocalSelection {
+		t.Helper()
+		got, err := repository.ReadMatchingLocalSelection(ctx, func([]MatchingLocalSelectionHeader) ([]uuid.UUID, error) { return ids, nil })
+		if err != nil || len(got.Layouts.Releases) != len(ids) {
+			t.Fatalf("selection=%+v err=%v", got, err)
+		}
+		return got
+	}
+	before := db.DBStats().Queries
+	read(phantomID)
+	oneSQL := db.DBStats().Queries - before
+	exec(insertTrack, uuid.New(), localProviderID, phantomID, sharedID, 1, 0, "B1", `{"title_override":"Edit","duration_override_ms":42000}`)
+	before = db.DBStats().Queries
+	batch := read(phantomID, releaseID)
+	if got := db.DBStats().Queries - before; oneSQL == 0 || got != oneSQL {
+		t.Fatalf("Local selection SQL: one=%d batch=%d", oneSQL, got)
+	}
+	t.Logf("Local selection SQL for one position and three across two releases: %d", oneSQL)
+	releases, err := (catalogdb.SnapshotReader{}).LoadReleases(uuid.Nil, batch.Layouts.Releases, domain.ReleaseMatching())
+	if err != nil || len(releases) != 2 {
+		t.Fatalf("releases=%v err=%v", releases, err)
+	}
+	shared := releases[0]
+	if shared.ID() != phantomID {
+		shared = releases[1]
+	}
+	credits, err := shared.ArtistCredits()
+	if shared.ID() != phantomID || shared.Key().ProviderID != localProviderID || err != nil || len(credits) != 1 || credits[0].Artist == nil ||
+		credits[0].Artist.Key() != (domain.CatalogKey{ProviderID: otherProvider, Key: guestKey}) {
+		t.Fatalf("release=%v credits=%v err=%v", shared, credits, err)
+	}
+	tracks, err := shared.Tracks()
+	if err != nil || len(tracks) != 2 || tracks[1].Position().Medium != 1 || tracks[1].Position().DisplayedNumber != "B1" {
+		t.Fatalf("tracks=%v err=%v", tracks, err)
+	}
+	for _, track := range tracks {
+		recording, err := track.Recording()
+		if err != nil || recording == nil || recording.ID() != sharedID || recording.Key() != (domain.CatalogKey{ProviderID: otherProvider, Key: sharedKey}) ||
+			recording.Title() != "Shared" || recording.Metadata().DurationMS == nil || *recording.Metadata().DurationMS != 120000 {
+			t.Fatalf("recording=%v err=%v", recording, err)
+		}
+		artists, err := recording.ArtistCredits()
+		if err != nil || len(artists) != 3 || artists[0].Name != "Guest" || artists[0].Artist != nil || artists[0].JoinPhrase != " feat. " ||
+			artists[1].Name != "Alias" || artists[2].DisplayName() != "Nested" || artists[1].JoinPhrase != " & " ||
+			artists[1].Artist == nil || artists[1].Artist.ID() != guestID || artists[1].Artist.Key() != (domain.CatalogKey{ProviderID: otherProvider, Key: guestKey}) {
+			t.Fatalf("artists=%v err=%v", artists, err)
+		}
+	}
+	original, edit := tracks[0].Overrides(), tracks[1].Overrides()
+	if original.Title != nil || original.DurationMS != nil || edit.Title == nil || *edit.Title != "Edit" || edit.DurationMS == nil || *edit.DurationMS != 42000 {
+		t.Fatalf("original=%+v edit=%+v", original, edit)
+	}
+	if err := validate(batch.HeaderDigest, []uuid.UUID{phantomID, releaseID}, batch.Layouts.Digest); err != nil {
+		t.Fatal(err)
+	}
+
+	locked, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = locked.Rollback() }()
+	if _, err := loadMatchingProviderRelease(ctx, locked, phantomID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `SELECT id FROM provider_artist WHERE id=? FOR UPDATE NOWAIT`, guestID); !errors.Is(mapMatchingLocalCatalogLockError(err), ErrMatchingLocalCatalogLocked) {
+		t.Fatalf("release artist lock: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `SELECT provider_key FROM provider_source_entity WHERE provider_source_id=? FOR UPDATE NOWAIT`, sourceID); !errors.Is(mapMatchingLocalCatalogLockError(err), ErrMatchingLocalCatalogLocked) {
+		t.Fatalf("accepted recording projection lock: %v", err)
+	}
+	if err := locked.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// An external identity without accepted fields must not inherit Local metadata.
+	exec(`UPDATE provider_source_entity SET field_evidence='{}' WHERE provider_source_id=? AND entity_kind='recording'`, sourceID)
+	exec(`UPDATE provider_recording SET metadata=jsonb_build_object('duration_ms',999,'credits',
+		jsonb_build_array(jsonb_build_object('artist_id','external-key'))) WHERE id=?`, sharedID)
+	withoutFields := read(phantomID)
+	if err := validate(withoutFields.HeaderDigest, []uuid.UUID{phantomID}, withoutFields.Layouts.Digest); err != nil {
+		t.Fatalf("external metadata affected the evidence fence: %v", err)
+	}
+	absent := withoutFields.Layouts.Releases[0].Tracks[0]
+	if absent.RecordingLengthMS != nil || len(absent.RecordingArtists) != 0 {
+		t.Fatalf("external recording inherited Local fields: %+v", absent)
+	}
+
+	exec(`UPDATE provider_recording SET metadata=jsonb_build_object('credits',jsonb_build_array(
+		jsonb_build_object('artist_id',?::uuid),jsonb_build_object('artist_id',?::uuid))) WHERE id=?`, artistID, guestID, recordingID)
+	before = db.DBStats().Queries
+	read(releaseID)
+	localSQL := db.DBStats().Queries - before
+	secondLocalID := uuid.New()
+	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title,metadata)
+		SELECT ?,provider_id,?,'Another',metadata FROM provider_recording WHERE id=?`, secondLocalID, uuid.NewString(), recordingID)
+	exec(insertTrack, uuid.New(), localProviderID, releaseID, secondLocalID, 0, 1, "2", "{}")
+	before = db.DBStats().Queries
+	localTracks := read(releaseID).Layouts.Releases[0].Tracks
+	if got := db.DBStats().Queries - before; got != localSQL || len(localTracks) != 2 || !slices.Equal(localTracks[1].RecordingArtists, []string{"Local Artist", "Guest"}) {
+		t.Fatalf("fallback SQL one=%d two=%d tracks=%+v", localSQL, got, localTracks)
 	}
 }

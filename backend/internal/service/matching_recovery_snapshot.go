@@ -9,6 +9,7 @@ import (
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // RecoveryRecordings memoizes direct recording observations for one sequential
@@ -42,7 +43,7 @@ func (cache RecoveryRecordings) FetchRecoverySnapshot(
 		return empty, err
 	}
 
-	snapshot := persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{release}}
+	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}}
 	ids, err := persistence.MatchingRequiredRecordingIDs(snapshot.Releases)
 	if err != nil {
 		return empty, err
@@ -73,8 +74,8 @@ func (cache RecoveryRecordings) FetchRecoverySnapshot(
 
 func recoveryReleaseLayout(
 	graph persistence.ProviderGraph, id string, raw json.RawMessage,
-) (persistence.MatchingRelease, error) {
-	var release persistence.MatchingRelease
+) (catalogdb.MatchingRelease, error) {
+	var release catalogdb.MatchingRelease
 	entity, found := recoveryGraphEntity(graph, "release", id)
 	if !found || !entity.Complete || len(graph.Releases) != 1 || graph.Releases[0].ProviderKey != id {
 		return release, fmt.Errorf("%w: incomplete recovery release %q", persistence.ErrMatchingCanonicalGraphUnavailable, id)
@@ -94,24 +95,24 @@ func recoveryReleaseLayout(
 		return release, fmt.Errorf("%w: missing recovery release %q credits or tracks", persistence.ErrMatchingCanonicalGraphUnavailable, id)
 	}
 
-	release = persistence.MatchingRelease{
+	release = catalogdb.MatchingRelease{
 		ID: graph.Releases[0].ID, ProviderKey: id, Name: entity.Name, Complete: entity.Complete,
 		Fields: entity.Fields, FieldEvidence: entity.FieldEvidence, RawSource: raw, Authority: entity.Authority,
-		Credits: make([]persistence.MatchingReleaseCredit, 0, len(graph.Credits)),
-		Tracks:  make([]persistence.MatchingReleaseTrack, len(fields.Tracks)),
+		Credits: make([]catalogdb.MatchingReleaseCredit, 0, len(graph.Credits)),
+		Tracks:  make([]catalogdb.MatchingReleaseTrack, len(fields.Tracks)),
 	}
 	artistKeys := make(map[string]string, len(graph.Artists))
 	for _, artist := range graph.Artists {
 		artistKeys[artist.ID.String()] = artist.ProviderKey
 	}
 	for _, credit := range graph.Credits {
-		release.Credits = append(release.Credits, persistence.MatchingReleaseCredit{
+		release.Credits = append(release.Credits, catalogdb.MatchingReleaseCredit{
 			Position: credit.Position, ArtistProviderKey: artistKeys[credit.ArtistID.String()],
 			Name: credit.Name, NameJoinPhrase: credit.NameJoinPhrase, Authority: entity.Authority,
 		})
 	}
 	for i, track := range fields.Tracks {
-		release.Tracks[i] = persistence.MatchingReleaseTrack{
+		release.Tracks[i] = catalogdb.MatchingReleaseTrack{
 			ID: track.ID, Medium: track.Medium, Position: track.Position, DisplayedNumber: track.DisplayedNumber,
 			RecordingProviderKey: track.RecordingProviderKey, ReleaseLengthMS: track.LengthMS,
 			Authority: entity.FieldEvidence["normalized_tracks"].Authority,
