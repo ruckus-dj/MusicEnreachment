@@ -69,7 +69,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditions(ctx context
 		Items:        []LibraryReleaseGroupEdition{},
 	}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		source, found, err := catalogMusicBrainzSource(ctx, tx)
+		source, found, err := CatalogMusicBrainzSource(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -107,6 +107,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditions(ctx context
 		if err := tx.NewRaw(query, append(baseArgs, limit, offset)...).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("read release group editions: %w", err)
 		}
+		bindings := make(groupArtistBindings)
 		for _, row := range rows {
 			edition, err := libraryCatalogProviderEdition(row.Fields, row.Evidence)
 			if err != nil {
@@ -133,10 +134,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditions(ctx context
 			item.Edition = edition
 			item.Artists = []LibraryCatalogCredit{}
 			if jsonbHasEvidence(acceptedEvidence, "artist-credit") {
-				item.Artists = releaseProjectionCredits(row.Fields)
-				if err := attachMissingReleaseGroupArtistIDs(ctx, tx, source.ProviderID, row.Fields, &item.Artists); err != nil {
-					return err
-				}
+				item.Artists = bindings.credits(row.Fields)
 			}
 			if row.HasCount {
 				count := row.TrackCount
@@ -144,7 +142,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditions(ctx context
 			}
 			result.Items = append(result.Items, item)
 		}
-		return nil
+		return bindings.load(ctx, tx, source.ProviderID)
 	})
 	if err != nil {
 		return LibraryReleaseGroupEditions{}, fmt.Errorf("read release group editions: %w", err)
@@ -160,7 +158,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditionTracks(ctx co
 		Tracks:             []LibraryReleaseGroupTrack{},
 	}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		source, found, err := catalogMusicBrainzSource(ctx, tx)
+		source, found, err := CatalogMusicBrainzSource(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -319,7 +317,10 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditionTracks(ctx co
 	return result, nil
 }
 
-func releaseProjectionCredits(fields json.RawMessage) []LibraryCatalogCredit {
+// Keep each occurrence in credit order while resolving a page in one query.
+type groupArtistBindings map[string][]*LibraryCatalogCredit
+
+func (bindings groupArtistBindings) credits(fields json.RawMessage) []LibraryCatalogCredit {
 	var projection map[string]json.RawMessage
 	if json.Unmarshal(fields, &projection) != nil {
 		return []LibraryCatalogCredit{}
@@ -334,7 +335,8 @@ func releaseProjectionCredits(fields json.RawMessage) []LibraryCatalogCredit {
 			Name       string `json:"name"`
 			JoinPhrase string `json:"joinphrase"`
 			Artist     struct {
-				Name string `json:"name"`
+				ID   json.RawMessage `json:"id"`
+				Name string          `json:"name"`
 			} `json:"artist"`
 		}
 		if json.Unmarshal(raw, &credit) != nil {
@@ -345,6 +347,10 @@ func releaseProjectionCredits(fields json.RawMessage) []LibraryCatalogCredit {
 			artistName = credit.Name
 		}
 		credits = append(credits, LibraryCatalogCredit{ArtistName: artistName, CreditName: credit.Name, JoinPhrase: credit.JoinPhrase})
+		key := strings.ToLower(matchingJSONString(credit.Artist.ID))
+		if _, err := uuid.Parse(key); err == nil {
+			bindings[key] = append(bindings[key], &credits[len(credits)-1])
+		}
 	}
 	return credits
 }
@@ -376,7 +382,7 @@ func acceptedProviderInt64(fields map[string]json.RawMessage, key string) (int64
 
 func readLibraryMissingReleaseGroupCounts(ctx context.Context, tx bun.Tx) (map[uuid.UUID]int, error) {
 	counts := make(map[uuid.UUID]int)
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return counts, err
 	}
@@ -426,7 +432,7 @@ func readLibraryMissingReleaseGroupCounts(ctx context.Context, tx bun.Tx) (map[u
 }
 
 func readMixedLibraryReleasePage(ctx context.Context, tx bun.Tx, request LibraryCatalogRequest, page *LibraryCatalogReleasePage) error {
-	source, sourceFound, err := catalogMusicBrainzSource(ctx, tx)
+	source, sourceFound, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -527,6 +533,7 @@ func readMixedLibraryReleasePage(ctx context.Context, tx bun.Tx, request Library
 		return fmt.Errorf("read mixed library release page: %w", err)
 	}
 	ids := make([]uuid.UUID, 0, len(selected))
+	bindings := make(groupArtistBindings)
 	for _, row := range selected {
 		if row.Kind == "library_release" && row.Release != nil {
 			id := *row.Release
@@ -535,14 +542,14 @@ func readMixedLibraryReleasePage(ctx context.Context, tx bun.Tx, request Library
 			page.Items = append(page.Items, LibraryCatalogReleaseItem{Kind: row.Kind, LibraryRelease: &release})
 			continue
 		}
-		missing, err := missingReleaseGroupFromProjection(row.GroupKey, row.Title, row.Fields, row.Evidence)
+		missing, err := bindings.missingReleaseGroupFromProjection(row.GroupKey, row.Title, row.Fields, row.Evidence)
 		if err != nil {
 			return err
 		}
-		if err := attachMissingReleaseGroupArtistIDs(ctx, tx, providerID, row.Fields, &missing.Artists); err != nil {
-			return err
-		}
 		page.Items = append(page.Items, LibraryCatalogReleaseItem{Kind: row.Kind, MissingReleaseGroup: &missing})
+	}
+	if err := bindings.load(ctx, tx, providerID); err != nil {
+		return err
 	}
 	if len(ids) > 0 {
 		if err := enrichCatalogReleasePage(ctx, tx, ids, request, page); err != nil {
@@ -552,7 +559,7 @@ func readMixedLibraryReleasePage(ctx context.Context, tx bun.Tx, request Library
 	return nil
 }
 
-func missingReleaseGroupFromProjection(groupKey, title string, fields, evidence json.RawMessage) (LibraryCatalogMissingReleaseGroup, error) {
+func (bindings groupArtistBindings) missingReleaseGroupFromProjection(groupKey, title string, fields, evidence json.RawMessage) (LibraryCatalogMissingReleaseGroup, error) {
 	var accepted map[string]json.RawMessage
 	if err := json.Unmarshal(evidence, &accepted); err != nil {
 		return LibraryCatalogMissingReleaseGroup{}, fmt.Errorf("decode missing release group evidence: %w", err)
@@ -575,7 +582,7 @@ func missingReleaseGroupFromProjection(groupKey, title string, fields, evidence 
 	}
 	var artists []LibraryCatalogCredit
 	if jsonbHasEvidence(accepted, "artist-credit") {
-		artists = releaseProjectionCredits(fields)
+		artists = bindings.credits(fields)
 	} else {
 		artists = []LibraryCatalogCredit{}
 	}
@@ -588,36 +595,13 @@ func missingReleaseGroupFromProjection(groupKey, title string, fields, evidence 
 	}, nil
 }
 
-func attachMissingReleaseGroupArtistIDs(ctx context.Context, tx bun.Tx, providerID any, fields json.RawMessage, credits *[]LibraryCatalogCredit) error {
-	if len(*credits) == 0 {
+func (refs groupArtistBindings) load(ctx context.Context, tx bun.Tx, providerID any) error {
+	if len(refs) == 0 {
 		return nil
 	}
-	var keys []string
-	var projection map[string]json.RawMessage
-	if err := json.Unmarshal(fields, &projection); err != nil {
-		return fmt.Errorf("decode missing release group credits: %w", err)
-	}
-	var rawCredits []json.RawMessage
-	if err := json.Unmarshal(projection["artist-credit"], &rawCredits); err != nil {
-		return fmt.Errorf("decode missing release group artist identities: %w", err)
-	}
-	for _, raw := range rawCredits {
-		var credit struct {
-			Artist struct {
-				ID string `json:"id"`
-			} `json:"artist"`
-		}
-		if json.Unmarshal(raw, &credit) != nil {
-			continue
-		}
-		if _, err := uuid.Parse(credit.Artist.ID); err != nil {
-			keys = append(keys, "")
-			continue
-		}
-		keys = append(keys, strings.ToLower(credit.Artist.ID))
-	}
-	if len(keys) == 0 {
-		return nil
+	keys := make([]string, 0, len(refs))
+	for key := range refs {
+		keys = append(keys, key)
 	}
 	var bindings []struct {
 		ProviderKey string    `bun:"provider_key"`
@@ -630,17 +614,9 @@ func attachMissingReleaseGroupArtistIDs(ctx context.Context, tx bun.Tx, provider
 	if err := tx.NewRaw(query, providerID, bun.List(keys)).Scan(ctx, &bindings); err != nil {
 		return fmt.Errorf("read missing release group artist bindings: %w", err)
 	}
-	byKey := make(map[string]uuid.UUID, len(bindings))
 	for _, binding := range bindings {
-		byKey[binding.ProviderKey] = binding.ArtistID
-	}
-	for i, key := range keys {
-		if key == "" || i >= len(*credits) {
-			continue
-		}
-		id, ok := byKey[key]
-		if ok {
-			(*credits)[i].ArtistID = &id
+		for _, credit := range refs[binding.ProviderKey] {
+			credit.ArtistID = &binding.ArtistID
 		}
 	}
 	return nil

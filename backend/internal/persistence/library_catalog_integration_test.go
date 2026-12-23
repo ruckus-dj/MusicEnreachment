@@ -334,12 +334,20 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	if missingGroups != 1 {
 		t.Fatalf("missing group rows = %d, want one for the unbound group only: %#v", missingGroups, groupPage.Items)
 	}
+	beforeEditions := db.DBStats().Queries
 	editions, err := repository.ReadLibraryReleaseGroupEditions(ctx, groupMissingID, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// BEGIN and COMMIT, source resolution, count, page and a single binding lookup.
+	if queries := db.DBStats().Queries - beforeEditions; queries != 7 {
+		t.Fatalf("release group editions: %d SQL, want 7", queries)
+	}
 	editionKeys := map[string]bool{}
 	for _, edition := range editions.Items {
+		if len(edition.Artists) != 1 || edition.Artists[0].ArtistID == nil || *edition.Artists[0].ArtistID != artistID {
+			t.Fatalf("edition credits = %#v", edition.Artists)
+		}
 		editionKeys[edition.ProviderKey] = edition.TrackCount == nil
 	}
 	if editions.Total != 2 || len(editions.Items) != 2 || !editionKeys[keys[2]] || !editionKeys[keys[3]] {

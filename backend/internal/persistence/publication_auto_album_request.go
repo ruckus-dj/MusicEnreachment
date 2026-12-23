@@ -372,7 +372,7 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		return ErrAutomaticAlbumPositionSuperseded
 	}
 	// The caller already fences configuration and the selected release graph.
-	source, ok, err := catalogMusicBrainzSource(ctx, tx)
+	source, ok, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return err
 	}

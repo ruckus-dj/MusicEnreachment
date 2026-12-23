@@ -413,7 +413,7 @@ func lockMatchingLocalCatalogEvidenceTx(ctx context.Context, tx bun.Tx, ids []uu
 		if err := tryLockProviderProjectionMembership(ctx, tx, creditProviders[0]); err != nil {
 			return err
 		}
-		source, found, err := catalogMusicBrainzSource(ctx, tx)
+		source, found, err := CatalogMusicBrainzSource(ctx, tx)
 		if err != nil {
 			return err
 		}

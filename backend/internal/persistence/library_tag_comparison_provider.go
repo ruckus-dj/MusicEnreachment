@@ -89,7 +89,7 @@ func readLibraryTagComparisonMusicBrainzBinding(ctx context.Context, tx bun.Tx, 
 
 func readLibraryTagComparisonMusicBrainz(ctx context.Context, tx bun.Tx, binding libraryTagComparisonMusicBrainzBinding) (LibraryTagComparisonProvider, error) {
 	unavailable := LibraryTagComparisonProvider{Name: libraryTagComparisonNameMusicBrainz, Status: libraryTagComparisonStatusUnavailable, Tags: map[string][]string{}}
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return LibraryTagComparisonProvider{}, err
 	}

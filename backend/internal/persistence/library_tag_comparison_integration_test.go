@@ -12,6 +12,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testing.T) {
@@ -48,19 +49,22 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 
 	native := NewLocalProviderRepository(db,
 		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, CatalogMusicBrainzSource))
-	recording, err := native.Save(ctx, LocalProviderItem{Kind: "recording", Title: "Local comparison track"}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
 	localPosition := uuid.New()
-	release, err := native.Save(ctx, LocalProviderItem{
-		Kind: "release", Title: "Local comparison release",
-		Tracks: []LocalProviderTrack{{ID: localPosition, RecordingID: recording.ID}},
-	}, true)
-	if err != nil {
+	var releaseID uuid.UUID
+	if err := native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		recordingID, err := native.Save(ctx, tx, LocalProviderItem{Kind: "recording", Title: "Local comparison track"}, true)
+		if err != nil {
+			return err
+		}
+		releaseID, err = native.Save(ctx, tx, LocalProviderItem{
+			Kind: "release", Title: "Local comparison release",
+			Tracks: []LocalProviderTrack{{ID: localPosition, RecordingID: recordingID}},
+		}, true)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	exec(testpostgres.ManualBindingSQL("release", 1), localProviderID, release.ID, fixture.release)
+	exec(testpostgres.ManualBindingSQL("release", 1), localProviderID, releaseID, fixture.release)
 	exec(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`), localProviderID, localPosition, fixture.position)
 	exec(`UPDATE release_track SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb,true) WHERE id=?`,
 		`{"version":1,"scope":"position","desired":{

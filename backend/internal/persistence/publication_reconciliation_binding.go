@@ -165,7 +165,7 @@ func readPublicationBindingProviderArtistKeys(
 	tx bun.Tx,
 	selector reconciliationPosition,
 ) (uuid.UUID, []string, error) {
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return uuid.Nil, nil, err
 	}

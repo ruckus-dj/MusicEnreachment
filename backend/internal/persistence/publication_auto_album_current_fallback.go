@@ -65,7 +65,7 @@ func currentFallbackAutoAlbumEligible(ctx context.Context, db bun.IDB, groupID u
 	if err != nil || evidence.Threshold != threshold {
 		return false, err
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, db)
+	source, found, err := CatalogMusicBrainzSource(ctx, db)
 	if err != nil || !found || source.ProviderID != header.ProviderID {
 		return false, err
 	}

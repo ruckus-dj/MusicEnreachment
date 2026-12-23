@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/uptrace/bun"
 )
 
 type localProviderHydrationStore struct {
@@ -31,18 +32,23 @@ func (store *localProviderHydrationStore) Read(context.Context, string, uuid.UUI
 	return store.read, store.readErr
 }
 
-func (store *localProviderHydrationStore) Save(_ context.Context, item persistence.LocalProviderItem, _ bool) (persistence.LocalProviderItem, error) {
+func (*localProviderHydrationStore) RunInTx(ctx context.Context, fn func(context.Context, bun.Tx) error) error {
+	return fn(ctx, bun.Tx{})
+}
+
+func (store *localProviderHydrationStore) Save(_ context.Context, _ bun.Tx, item persistence.LocalProviderItem, _ bool) (uuid.UUID, error) {
 	*store.calls = append(*store.calls, "save")
 	store.saved = &item
 	if store.saveErr != nil {
-		return persistence.LocalProviderItem{}, store.saveErr
+		return uuid.Nil, store.saveErr
 	}
 	if item.ID == uuid.Nil {
 		item.ID = uuid.New()
 	}
 	item.ProviderID, item.ProviderCode, item.ProviderKey = uuid.New(), "local", "local-key"
 	item.Genres = json.RawMessage("[]")
-	return item, nil
+	store.read = item
+	return item.ID, nil
 }
 
 func (store *localProviderHydrationStore) UnhydratedMusicBrainzRecordings(_ context.Context, recordingIDs []uuid.UUID) ([]persistence.LocalProviderRecordingIdentity, error) {

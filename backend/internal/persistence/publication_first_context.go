@@ -799,7 +799,7 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	if !ok {
 		return nil, nil, false, errors.New("linked MusicBrainz genre context requires a transaction")
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, txValue)
+	source, found, err := CatalogMusicBrainzSource(ctx, txValue)
 	if err != nil || !found {
 		return nil, nil, false, err
 	}
@@ -1068,7 +1068,7 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 	if !ok {
 		return nil, errors.New("publication genre context requires a transaction")
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, txValue)
+	source, found, err := CatalogMusicBrainzSource(ctx, txValue)
 	if err != nil {
 		return nil, fmt.Errorf("read configured MusicBrainz source for publication genres: %w", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/uptrace/bun"
 )
 
 var ErrLocalProviderInvalid = errors.New("local provider catalog request is invalid")
@@ -18,7 +19,8 @@ var ErrLocalProviderInvalid = errors.New("local provider catalog request is inva
 type LocalProviderStore interface {
 	List(context.Context, string, string, string, int, int) (persistence.LocalProviderList, error)
 	Read(context.Context, string, uuid.UUID) (persistence.LocalProviderItem, error)
-	Save(context.Context, persistence.LocalProviderItem, bool) (persistence.LocalProviderItem, error)
+	RunInTx(context.Context, func(context.Context, bun.Tx) error) error
+	Save(context.Context, bun.Tx, persistence.LocalProviderItem, bool) (uuid.UUID, error)
 	UnhydratedMusicBrainzRecordings(context.Context, []uuid.UUID) ([]persistence.LocalProviderRecordingIdentity, error)
 }
 
@@ -165,11 +167,7 @@ func (catalog *LocalProviderCatalog) Create(ctx context.Context, kind string, it
 	if err := catalog.hydrateReleaseRecordings(ctx, item); err != nil {
 		return LocalProviderItem{}, err
 	}
-	result, err := catalog.store.Save(ctx, persistenceLocalProviderItem(item), true)
-	if err != nil {
-		return LocalProviderItem{}, err
-	}
-	return localProviderItem(result)
+	return catalog.save(ctx, item, true)
 }
 
 func (catalog *LocalProviderCatalog) Update(ctx context.Context, kind string, id uuid.UUID, item LocalProviderItem) (LocalProviderItem, error) {
@@ -188,11 +186,21 @@ func (catalog *LocalProviderCatalog) Update(ctx context.Context, kind string, id
 	if err := catalog.hydrateReleaseRecordings(ctx, item); err != nil {
 		return LocalProviderItem{}, err
 	}
-	result, err := catalog.store.Save(ctx, persistenceLocalProviderItem(item), false)
+	return catalog.save(ctx, item, false)
+}
+
+func (catalog *LocalProviderCatalog) save(ctx context.Context, item LocalProviderItem, create bool) (LocalProviderItem, error) {
+	input := persistenceLocalProviderItem(item)
+	var id uuid.UUID
+	err := catalog.store.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		id, err = catalog.store.Save(ctx, tx, input, create)
+		return err
+	})
 	if err != nil {
-		return LocalProviderItem{}, err
+		return LocalProviderItem{}, fmt.Errorf("save local provider catalog item: %w", err)
 	}
-	return localProviderItem(result)
+	return catalog.Read(ctx, item.Kind, id)
 }
 
 // hydrateReleaseRecordings fills the shared recording metadata that strict
@@ -396,6 +404,9 @@ func persistenceLocalProviderItem(item LocalProviderItem) persistence.LocalProvi
 		edition := persistence.LocalProviderEdition(*item.Edition)
 		result.Edition = &edition
 	}
+	// The editor submits a complete replacement, including empty lists.
+	result.Credits = make([]persistence.LocalProviderCredit, 0, len(item.Credits))
+	result.Tracks = make([]persistence.LocalProviderTrack, 0, len(item.Tracks))
 	for _, credit := range item.Credits {
 		result.Credits = append(result.Credits, persistence.LocalProviderCredit{ArtistID: credit.ArtistID, ProviderID: credit.ProviderID, ProviderCode: credit.ProviderCode, ArtistName: credit.ArtistName, Name: credit.Name, JoinPhrase: credit.JoinPhrase})
 	}

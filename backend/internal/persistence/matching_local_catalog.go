@@ -38,7 +38,7 @@ func loadMatchingProviderRelease(ctx context.Context, db bun.IDB, id uuid.UUID, 
 	if err := db.NewRaw(creditQuery, localProviderID, id).Scan(ctx, &release.Artists); err != nil {
 		return nil, err
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, db)
+	source, found, err := CatalogMusicBrainzSource(ctx, db)
 	if err != nil {
 		return nil, err
 	}

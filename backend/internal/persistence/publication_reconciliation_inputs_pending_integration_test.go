@@ -452,7 +452,7 @@ func observeFirstPublicationProjection(ctx context.Context, tx bun.Tx, releaseID
 	if releaseKey == "" {
 		return nil
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return err
 	}

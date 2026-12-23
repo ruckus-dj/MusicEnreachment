@@ -23,7 +23,7 @@ func enrichLibraryCatalogReleaseProvider(ctx context.Context, tx bun.Tx, rows []
 	if len(rows) == 0 {
 		return nil
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return err
 	}
@@ -86,7 +86,7 @@ func enrichLibraryCatalogPositionProvider(ctx context.Context, tx bun.Tx, rows [
 	if len(rows) == 0 {
 		return nil
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return err
 	}
@@ -161,10 +161,6 @@ func enrichLibraryCatalogPositionRecordingLinks(ctx context.Context, tx bun.Tx, 
 		}
 	}
 	return nil
-}
-
-func catalogMusicBrainzSource(ctx context.Context, tx bun.IDB) (catalogProviderSource, bool, error) {
-	return CatalogMusicBrainzSource(ctx, tx)
 }
 
 func CatalogMusicBrainzSource(ctx context.Context, tx bun.IDB) (catalogdb.Source, bool, error) {

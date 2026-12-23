@@ -15,7 +15,7 @@ import (
 )
 
 func readProviderGenreBaseline(ctx context.Context, tx bun.Tx, scope librarymetadata.Scope, ownerID uuid.UUID) (*ProviderGenreBaseline, error) {
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -101,7 +101,7 @@ type acceptedProviderReleaseFields struct {
 }
 
 func readAcceptedProviderReleaseFields(ctx context.Context, tx bun.Tx, ownerID uuid.UUID) (*acceptedProviderReleaseFields, error) {
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return nil, err
 	}
