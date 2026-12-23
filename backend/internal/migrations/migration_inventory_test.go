@@ -51,7 +51,6 @@ func TestEmbeddedMigrationInventoryHasUniquePrefixesAndUpDownPairs(t *testing.T)
 	}
 	expected := map[string]string{
 		"20261214001400": "baseline",
-		"20261222000100": "matching_fallback_release_lookup",
 	}
 	if len(pairs) != len(expected) {
 		t.Fatalf("found %d embedded migrations; want %d", len(pairs), len(expected))

@@ -18,7 +18,7 @@ import (
 
 const initialSchemaMigration = "20261214001400"
 
-var currentMigrationNames = []string{initialSchemaMigration, "20261222000100"}
+var currentMigrationNames = []string{initialSchemaMigration}
 
 func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	t.Parallel()

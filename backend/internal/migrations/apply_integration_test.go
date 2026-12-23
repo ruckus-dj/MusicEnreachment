@@ -75,18 +75,7 @@ func TestApplyRejectsUnknownAppliedMigrationWithoutTouchingSchema(t *testing.T) 
 		name   string
 		reason string
 	}{
-		{name: "20261015000001", reason: "historical migration name"},
-		{name: "20261127000300", reason: "superseded pre-release baseline"},
-		{name: "20261127000400", reason: "superseded pre-release baseline"},
-		{name: "20261127000500", reason: "superseded pre-release baseline"},
-		{name: "20261127000600", reason: "superseded initial schema"},
-		{name: "20261205130000", reason: "superseded last incremental migration"},
-		{name: "20261205140000", reason: "baseline without MusicBrainz lookup status"},
-		{name: "20261205150000", reason: "baseline without MusicBrainz merge authority"},
-		{name: "20261206000500", reason: "previous application baseline"},
-		{name: "20261211001700", reason: "superseded final incremental migration"},
-		{name: "20261212000100", reason: "superseded development baseline"},
-		{name: "20261214001300", reason: "superseded development chain"},
+		{name: "20000101000000", reason: "unknown earlier migration name"},
 		{name: "20990101000000", reason: "unknown newer migration name"},
 	} {
 		t.Run(applied.name, func(t *testing.T) {

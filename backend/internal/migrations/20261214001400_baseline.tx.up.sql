@@ -974,7 +974,7 @@ CREATE TABLE public.matching_fallback_request_registration (
     CONSTRAINT matching_fallback_request_registration_cache_key_check CHECK ((length(btrim(cache_key)) > 0)),
     CONSTRAINT matching_fallback_request_registration_canonical_input_check CHECK ((jsonb_typeof(canonical_input) = 'object'::text)),
     CONSTRAINT matching_fallback_request_registration_input_sha256_check CHECK ((octet_length(input_sha256) = 32)),
-    CONSTRAINT matching_fallback_request_registration_kind_check CHECK ((kind = ANY (ARRAY['provider_release_search'::text, 'provider_recording_search'::text]))),
+    CONSTRAINT matching_fallback_request_registration_kind_check CHECK ((kind = ANY (ARRAY['provider_release_search'::text, 'provider_recording_search'::text, 'provider_release_lookup'::text]))),
     CONSTRAINT matching_fallback_request_registration_role_check CHECK ((role = 'search'::text)),
     CONSTRAINT matching_fallback_request_registration_stage_index_check CHECK ((stage_index >= 0))
 );
