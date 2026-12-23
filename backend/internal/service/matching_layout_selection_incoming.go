@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
@@ -301,21 +302,21 @@ func matchingLayoutSplitEligible(
 // be available, positive, and identical under the existing normalization. The
 // comparison mirrors the scored evidence rather than re-reading raw tags, so a
 // missing or weak comparison never authorizes a split.
-func matchingLayoutExactReleaseIdentity(score MatchingScore) bool {
+func matchingLayoutExactReleaseIdentity(score matching.MatchingScore) bool {
 	var artist, title bool
 	for _, factor := range score.Factors {
 		switch factor.Component {
-		case MatchingReleaseArtist:
+		case matching.MatchingReleaseArtist:
 			artist = artist || matchingLayoutExactTextFactor(factor)
-		case MatchingReleaseTitle:
+		case matching.MatchingReleaseTitle:
 			title = title || matchingLayoutExactTextFactor(factor)
 		}
 	}
 	return artist && title
 }
 
-func matchingLayoutExactTextFactor(factor MatchingFactor) bool {
-	if factor.State != MatchingFactorAvailable || factor.Value <= 0 {
+func matchingLayoutExactTextFactor(factor matching.MatchingFactor) bool {
+	if factor.State != matching.MatchingFactorAvailable || factor.Value <= 0 {
 		return false
 	}
 	if factor.SourceNormalized != "" && factor.SourceNormalized == factor.CandidateNormalized {

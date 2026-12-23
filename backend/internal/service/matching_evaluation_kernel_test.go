@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -120,10 +121,10 @@ func TestEvaluateMatchingGroupFromInputsRejectsMalformedScoresAndLayoutsBeforeSe
 		mutate func(*MatchingGroupEvaluationInput)
 	}{
 		{"foreign release profile below threshold", func(input *MatchingGroupEvaluationInput) {
-			input.Inputs[0].ReleaseScore.Profile = RecordingReleaseMatchingProfile
+			input.Inputs[0].ReleaseScore.Profile = matching.RecordingReleaseMatchingProfile
 		}},
 		{"foreign assignment profile below threshold", func(input *MatchingGroupEvaluationInput) {
-			input.Inputs[0].AssignmentScore.Profile = ReleaseMatchingProfile
+			input.Inputs[0].AssignmentScore.Profile = matching.ReleaseMatchingProfile
 		}},
 		{"NaN release confidence", func(input *MatchingGroupEvaluationInput) { input.Inputs[0].ReleaseScore.Confidence = math.NaN() }},
 		{"infinite assignment confidence", func(input *MatchingGroupEvaluationInput) { input.Inputs[0].AssignmentScore.Confidence = math.Inf(1) }},
@@ -200,7 +201,7 @@ func TestEvaluateMatchingGroupFromInputsSortsInfeasibleCandidatesDeterministical
 func kernelEdge(file uuid.UUID, release string, medium, position int, confidence float64) MatchingInput {
 	return MatchingInput{
 		FileID: file, ReleaseID: release, Medium: medium, Track: position,
-		ReleaseScore:    MatchingScore{Profile: ReleaseMatchingProfile, Confidence: confidence},
-		AssignmentScore: MatchingScore{Profile: RecordingReleaseMatchingProfile, Confidence: confidence},
+		ReleaseScore:    matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, Confidence: confidence},
+		AssignmentScore: matching.MatchingScore{Profile: matching.RecordingReleaseMatchingProfile, Confidence: confidence},
 	}
 }

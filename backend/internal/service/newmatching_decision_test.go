@@ -6,12 +6,13 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 )
 
 func TestDecodeMatchingDecisionRejectsUnsupportedOrInvalidRecords(t *testing.T) {
 	groupID, releaseID, fileID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	valid := MatchingEvaluationDecision{
-		Version: matchingDecisionVersion, GroupID: groupID, PolicyVersion: MatchingPolicyVersion,
+		Version: matchingDecisionVersion, GroupID: groupID, PolicyVersion: matching.MatchingPolicyVersion,
 		Outcome:         MatchingDecisionOutcomeUnique,
 		SelectedRelease: &MatchingDecisionSelectedRelease{ProviderReleaseID: releaseID, ProviderReleaseKey: "release-key"},
 		Assignments:     []MatchingDecisionAssignment{{FileMemberID: fileID, ProviderTrackID: trackID, Medium: 1, Position: 1}},

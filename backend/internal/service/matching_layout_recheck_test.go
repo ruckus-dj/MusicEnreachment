@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -119,7 +120,7 @@ func TestMatchingLayoutRecheckExactSumIsNotRounded(t *testing.T) {
 		release := &input.ReleaseLayouts[0]
 		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{Position: pos})
 		edge := experimentLayoutEdge(file, releaseKey, 0, pos, 1, confidence)
-		edge.AssignmentScore.Factors = []MatchingFactor{{Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 1}}
+		edge.AssignmentScore.Factors = []matching.MatchingFactor{{Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 1}}
 		input.Inputs = append(input.Inputs, edge)
 		if pos == 0 {
 			edge.AssignmentScore.Confidence = nearOne

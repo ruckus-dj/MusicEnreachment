@@ -7,14 +7,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMatchingLayoutSplitEligible(t *testing.T) {
-	exact := MatchingScore{Factors: []MatchingFactor{
-		{Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 1, SourceNormalized: "artist", CandidateNormalized: "artist"},
-		{Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1, SourceNormalized: "album", CandidateNormalized: "album"},
+	exact := matching.MatchingScore{Factors: []matching.MatchingFactor{
+		{Component: matching.MatchingReleaseArtist, State: matching.MatchingFactorAvailable, Value: 1, SourceNormalized: "artist", CandidateNormalized: "artist"},
+		{Component: matching.MatchingReleaseTitle, State: matching.MatchingFactorAvailable, Value: 1, SourceNormalized: "album", CandidateNormalized: "album"},
 	}}
 	inputs := []MatchingInput{{ReleaseID: "album", ReleaseScore: exact}}
 
@@ -59,17 +60,17 @@ func TestMatchingLayoutSplitEligible(t *testing.T) {
 	})
 
 	t.Run("missing or inexact identity is not eligible", func(t *testing.T) {
-		cases := map[string]MatchingScore{
-			"missing artist": {Factors: []MatchingFactor{
-				{Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1, SourceNormalized: "album", CandidateNormalized: "album"},
+		cases := map[string]matching.MatchingScore{
+			"missing artist": {Factors: []matching.MatchingFactor{
+				{Component: matching.MatchingReleaseTitle, State: matching.MatchingFactorAvailable, Value: 1, SourceNormalized: "album", CandidateNormalized: "album"},
 			}},
-			"inexact title": {Factors: []MatchingFactor{
-				{Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 1, SourceNormalized: "artist", CandidateNormalized: "artist"},
-				{Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: .8, SourceNormalized: "album", CandidateNormalized: "albumdeluxe"},
+			"inexact title": {Factors: []matching.MatchingFactor{
+				{Component: matching.MatchingReleaseArtist, State: matching.MatchingFactorAvailable, Value: 1, SourceNormalized: "artist", CandidateNormalized: "artist"},
+				{Component: matching.MatchingReleaseTitle, State: matching.MatchingFactorAvailable, Value: .8, SourceNormalized: "album", CandidateNormalized: "albumdeluxe"},
 			}},
-			"zero value": {Factors: []MatchingFactor{
-				{Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 0, SourceNormalized: "artist", CandidateNormalized: "artist"},
-				{Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1, SourceNormalized: "album", CandidateNormalized: "album"},
+			"zero value": {Factors: []matching.MatchingFactor{
+				{Component: matching.MatchingReleaseArtist, State: matching.MatchingFactorAvailable, Value: 0, SourceNormalized: "artist", CandidateNormalized: "artist"},
+				{Component: matching.MatchingReleaseTitle, State: matching.MatchingFactorAvailable, Value: 1, SourceNormalized: "album", CandidateNormalized: "album"},
 			}},
 		}
 		for name, score := range cases {
@@ -85,14 +86,14 @@ func TestMatchingLayoutSplitEligible(t *testing.T) {
 	})
 
 	t.Run("transliterated identity is exact evidence", func(t *testing.T) {
-		score := MatchingScore{Factors: []MatchingFactor{
+		score := matching.MatchingScore{Factors: []matching.MatchingFactor{
 			{
-				Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 1,
+				Component: matching.MatchingReleaseArtist, State: matching.MatchingFactorAvailable, Value: 1,
 				SourceNormalized: "кис-кис", CandidateNormalized: "kiskis",
 				TransliteratedSourceNormalized: "kiskis", TransliteratedCandidateNormalized: "kiskis",
 			},
 			{
-				Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1,
+				Component: matching.MatchingReleaseTitle, State: matching.MatchingFactorAvailable, Value: 1,
 				SourceNormalized: "кис-кис", CandidateNormalized: "kiskis",
 				TransliteratedSourceNormalized: "kiskis", TransliteratedCandidateNormalized: "kiskis",
 			},
@@ -467,12 +468,12 @@ func matchingLayoutIncomingRelease(key string, positions int, fields string) cat
 
 func matchingLayoutIncomingExactEdge(file uuid.UUID, release string, position int) MatchingInput {
 	edge := experimentLayoutEdge(file, release, 0, position, .9, .9)
-	edge.AssignmentScore.Factors = []MatchingFactor{{
-		Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 1,
+	edge.AssignmentScore.Factors = []matching.MatchingFactor{{
+		Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 1,
 	}}
-	edge.ReleaseScore.Factors = []MatchingFactor{
-		{Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 1, SourceNormalized: "artist", CandidateNormalized: "artist"},
-		{Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1, SourceNormalized: "album", CandidateNormalized: "album"},
+	edge.ReleaseScore.Factors = []matching.MatchingFactor{
+		{Component: matching.MatchingReleaseArtist, State: matching.MatchingFactorAvailable, Value: 1, SourceNormalized: "artist", CandidateNormalized: "artist"},
+		{Component: matching.MatchingReleaseTitle, State: matching.MatchingFactorAvailable, Value: 1, SourceNormalized: "album", CandidateNormalized: "album"},
 	}
 	return edge
 }

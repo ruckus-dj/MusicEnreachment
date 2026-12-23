@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/assignment"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 )
 
 // MatchingAssignmentLocation is one inventory location occupied by a file
@@ -21,7 +22,7 @@ type MatchingAssignmentCandidate struct {
 	CandidateID   string
 	PositionID    string
 	RecordingMBID string
-	Score         MatchingScore
+	Score         matching.MatchingScore
 	Locations     []MatchingAssignmentLocation
 }
 
@@ -39,7 +40,7 @@ type MatchingAssignmentResult struct {
 func SelectMatchingAssignments(ctx context.Context, candidates []MatchingAssignmentCandidate) (MatchingAssignmentResult, error) {
 	edges := make([]assignment.Candidate, len(candidates))
 	for i, candidate := range candidates {
-		if candidate.Score.Profile != RecordingReleaseMatchingProfile {
+		if candidate.Score.Profile != matching.RecordingReleaseMatchingProfile {
 			return MatchingAssignmentResult{}, fmt.Errorf("assignment candidate %q does not use combined recording-release score", candidate.CandidateID)
 		}
 		locations := make([]assignment.Location, len(candidate.Locations))

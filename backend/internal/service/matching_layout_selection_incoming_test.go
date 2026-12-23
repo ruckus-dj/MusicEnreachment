@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -333,14 +334,14 @@ func TestSelectIncomingMatchingLayoutFullEdition(t *testing.T) {
 	})
 }
 
-func exactGlobalSplitFactors() []MatchingFactor {
-	return []MatchingFactor{
+func exactGlobalSplitFactors() []matching.MatchingFactor {
+	return []matching.MatchingFactor{
 		{
-			Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1,
+			Component: matching.MatchingReleaseTitle, State: matching.MatchingFactorAvailable, Value: 1,
 			SourceNormalized: "album", CandidateNormalized: "album",
 		},
 		{
-			Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 1,
+			Component: matching.MatchingReleaseArtist, State: matching.MatchingFactorAvailable, Value: 1,
 			SourceNormalized: "artist", CandidateNormalized: "artist",
 		},
 	}
@@ -417,9 +418,9 @@ func TestSelectIncomingMatchingLayoutFailClosed(t *testing.T) {
 		input := incomingLayoutInput(files, incomingLayoutRelease("album", 2))
 		for position := range files {
 			edge := experimentLayoutEdge(files[position].VariantID, "album", 0, position, 1, 1)
-			edge.AssignmentScore.Factors = []MatchingFactor{
-				{Component: MatchingTrackNumber, State: MatchingFactorAvailable, Value: 1},
-				{Component: MatchingRecordingDuration, State: MatchingFactorAvailable, Value: 1},
+			edge.AssignmentScore.Factors = []matching.MatchingFactor{
+				{Component: matching.MatchingTrackNumber, State: matching.MatchingFactorAvailable, Value: 1},
+				{Component: matching.MatchingRecordingDuration, State: matching.MatchingFactorAvailable, Value: 1},
 			}
 			input.Inputs = append(input.Inputs, edge)
 		}
@@ -499,8 +500,8 @@ func incomingLayoutSingleRelease(key string, positions int) catalogdb.MatchingRe
 
 func incomingLayoutEdge(file uuid.UUID, release string, position int, confidence float64) MatchingInput {
 	edge := experimentLayoutEdge(file, release, 0, position, 1, confidence)
-	edge.AssignmentScore.Factors = []MatchingFactor{{
-		Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 1,
+	edge.AssignmentScore.Factors = []matching.MatchingFactor{{
+		Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 1,
 	}}
 	return edge
 }

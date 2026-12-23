@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -212,7 +213,7 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 	checkEdge := func(review service.MatchingReview, sourceTitle, releaseTitle string) {
 		t.Helper()
 		var edge struct {
-			Assignment service.MatchingScoreInput `json:"assignment_profile_input"`
+			Assignment matching.MatchingScoreInput `json:"assignment_profile_input"`
 		}
 		if err := json.Unmarshal(review.Candidates[0].Edges[0], &edge); err != nil {
 			t.Fatal(err)

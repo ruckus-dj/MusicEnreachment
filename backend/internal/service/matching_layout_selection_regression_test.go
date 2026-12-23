@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -50,8 +51,8 @@ func TestSelectMatchingLayoutRequiresEveryMemberInLargeGroup(t *testing.T) {
 			ID: uuid.New(), Medium: 0, Position: i,
 		})
 		edge := experimentLayoutEdge(file, release.ProviderKey, 0, i, 0.9, 0.9)
-		edge.AssignmentScore.Factors = []MatchingFactor{{
-			Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 0.9,
+		edge.AssignmentScore.Factors = []matching.MatchingFactor{{
+			Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 0.9,
 		}}
 		input.Inputs = append(input.Inputs, edge)
 	}

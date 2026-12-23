@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -336,7 +337,7 @@ func TestMatchingReviewProjectsOnlySavedUniqueAutomaticAssignment(t *testing.T) 
 	}
 	uniqueDecision := func() MatchingEvaluationDecision {
 		return MatchingEvaluationDecision{
-			Version: matchingDecisionVersion, GroupID: groupID, PolicyVersion: MatchingPolicyVersion,
+			Version: matchingDecisionVersion, GroupID: groupID, PolicyVersion: matching.MatchingPolicyVersion,
 			Outcome:         MatchingDecisionOutcomeUnique,
 			SelectedRelease: &MatchingDecisionSelectedRelease{ProviderReleaseID: releaseID, ProviderReleaseKey: "release"},
 			Assignments: []MatchingDecisionAssignment{

@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 const TypedFallbackQueryPlanVersion = 2
@@ -99,9 +97,9 @@ func editionQueries(titles []string, sets []map[string][]string) (string, string
 		artistHints := []string{query + "^4"}
 		var words []string
 		for _, title := range titles {
-			words = append(words, strings.Fields(fallbackCanonicalText(title))...)
+			words = append(words, strings.Fields(textnorm.CanonicalText(title))...)
 		}
-		if words = fallbackUnique(words); len(words) != 0 {
+		if words = textnorm.StableUniqueValues(words); len(words) != 0 {
 			artistHints = append(artistHints, fallbackFieldQuery("release", words)+"^2")
 		}
 		artistHints = append(artistHints, hints...)
@@ -179,7 +177,7 @@ func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan,
 			}
 			return a < b
 		})
-		tracks = fallbackUnique(tracks)
+		tracks = textnorm.StableUniqueValues(tracks)
 		add("track", recordingEditionQuery(strings.Join(tracks[:min(len(tracks), 3)], " OR ")))
 	}
 	if byArtist != "" && len(byArtist) <= 2048 {
@@ -219,7 +217,7 @@ func fallbackTagValues(tags map[string][]string, aliases ...string) ([]string, b
 func fallbackFieldQuery(field string, values []string) string {
 	terms := make([]string, 0, len(values))
 	for _, value := range values {
-		if fallbackHasText(value) {
+		if textnorm.HasNonWhitespaceRune(value) {
 			terms = append(terms, field+":\""+fallbackEscapePhrase(value)+"\"")
 		}
 	}
@@ -227,42 +225,6 @@ func fallbackFieldQuery(field string, values []string) string {
 		return terms[0]
 	}
 	return "(" + strings.Join(terms, " OR ") + ")"
-}
-
-func fallbackUnique(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		if _, exists := seen[value]; exists {
-			continue
-		}
-		seen[value] = struct{}{}
-		result = append(result, value)
-	}
-	return result
-}
-
-func fallbackCanonicalText(value string) string {
-	value = norm.NFC.String(cases.Fold().String(norm.NFC.String(value)))
-	var canonical strings.Builder
-	canonical.Grow(len(value))
-	for _, character := range value {
-		if unicode.IsLetter(character) || unicode.IsNumber(character) {
-			canonical.WriteRune(character)
-		} else {
-			canonical.WriteByte(' ')
-		}
-	}
-	return strings.Join(strings.Fields(canonical.String()), " ")
-}
-
-func fallbackHasText(value string) bool {
-	for _, character := range value {
-		if !unicode.IsSpace(character) && (character < 0x1c || character > 0x1f) {
-			return true
-		}
-	}
-	return false
 }
 
 func fallbackEscapePhrase(value string) string {

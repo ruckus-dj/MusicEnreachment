@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -440,7 +441,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	admission := persistence.AutomaticFallbackMatchingAdmission{
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: runID}, Provider: providerRequest,
 		Source:  persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: identity},
-		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", PolicyVersion: service.MatchingPolicyVersion, Plan: plan,
+		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", PolicyVersion: matching.MatchingPolicyVersion, Plan: plan,
 		EventID: eventID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 	}
 	admitted, err := repository.AdmitAutomaticFallbackMatchingRun(ctx, client, admission)

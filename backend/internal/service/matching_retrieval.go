@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -83,30 +84,30 @@ func matchingRetrievalRankFor(files []matchingRetrievalSourceFile, candidate Mat
 	for _, file := range files {
 		var textTotal big.Rat
 		textCount := 0
-		artistFactor, err := matchingTextFactor(MatchingReleaseArtist, MatchingTextPair{Source: file.fields["album_artist"], Candidate: artistValues})
+		artistFactor, err := matching.TextFactor(matching.MatchingReleaseArtist, matching.MatchingTextPair{Source: file.fields["album_artist"], Candidate: artistValues})
 		if err != nil {
 			return matchingRetrievalRank{}, err
 		}
-		if artistFactor.State == MatchingFactorAvailable {
+		if artistFactor.State == matching.MatchingFactorAvailable {
 			textTotal.Add(&textTotal, new(big.Rat).SetFloat64(artistFactor.Value))
 			textCount++
 		}
-		albumFactor, err := matchingTextFactor(MatchingReleaseTitle, MatchingTextPair{Source: file.fields["album"], Candidate: []string{candidate.Title}})
+		albumFactor, err := matching.TextFactor(matching.MatchingReleaseTitle, matching.MatchingTextPair{Source: file.fields["album"], Candidate: []string{candidate.Title}})
 		if err != nil {
 			return matchingRetrievalRank{}, err
 		}
 		if strings.TrimSpace(candidate.Disambiguation) != "" {
-			qualifiedFactor, factorErr := matchingTextFactor(MatchingReleaseTitle, MatchingTextPair{
+			qualifiedFactor, factorErr := matching.TextFactor(matching.MatchingReleaseTitle, matching.MatchingTextPair{
 				Source: file.fields["album"], Candidate: []string{candidate.Title + " " + candidate.Disambiguation},
 			})
 			if factorErr != nil {
 				return matchingRetrievalRank{}, factorErr
 			}
-			if qualifiedFactor.State == MatchingFactorAvailable && (albumFactor.State != MatchingFactorAvailable || qualifiedFactor.Value > albumFactor.Value) {
+			if qualifiedFactor.State == matching.MatchingFactorAvailable && (albumFactor.State != matching.MatchingFactorAvailable || qualifiedFactor.Value > albumFactor.Value) {
 				albumFactor = qualifiedFactor
 			}
 		}
-		if albumFactor.State == MatchingFactorAvailable {
+		if albumFactor.State == matching.MatchingFactorAvailable {
 			textTotal.Add(&textTotal, new(big.Rat).SetFloat64(albumFactor.Value))
 			textCount++
 		}

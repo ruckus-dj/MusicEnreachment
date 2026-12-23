@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -146,7 +147,7 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 	}
 	core := matchingLayoutReviewCore(selected, nil, layout)
 	decision := MatchingEvaluationDecision{
-		Version: matchingDecisionVersion, GroupID: input.Target.GroupID, PolicyVersion: MatchingPolicyVersion,
+		Version: matchingDecisionVersion, GroupID: input.Target.GroupID, PolicyVersion: matching.MatchingPolicyVersion,
 		Outcome: core.Outcome, Assignments: []MatchingDecisionAssignment{},
 	}
 	if layout.ProviderReleaseID != nil {

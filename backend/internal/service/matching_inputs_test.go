@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -31,9 +32,9 @@ func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing
 		t.Fatalf("expected one file to position pair, got %d", len(pairs))
 	}
 	pair := pairs[0]
-	releaseArtist := matchingFactor(pair.AssignmentScore.Factors, MatchingReleaseArtist)
-	trackArtist := matchingFactor(pair.AssignmentScore.Factors, MatchingRecordingArtist)
-	if releaseArtist.State != MatchingFactorMissing || trackArtist.State != MatchingFactorAvailable ||
+	releaseArtist := matchingFactor(pair.AssignmentScore.Factors, matching.MatchingReleaseArtist)
+	trackArtist := matchingFactor(pair.AssignmentScore.Factors, matching.MatchingRecordingArtist)
+	if releaseArtist.State != matching.MatchingFactorMissing || trackArtist.State != matching.MatchingFactorAvailable ||
 		trackArtist.Value != 1 || pair.AssignmentScore.Confidence < 0.70 {
 		t.Fatalf("unexpected compilation evidence: %+v / %+v", releaseArtist, trackArtist)
 	}
@@ -83,10 +84,10 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 	if got := input.AssignmentInput.RecordingArtist.Candidate; len(got) != 1 || got[0] != "Recording Artist" {
 		t.Fatalf("recording artist must use recording credits: %#v", got)
 	}
-	if input.ReleaseScoreInput.Profile != ReleaseMatchingProfile || input.ReleaseScore.Profile != ReleaseMatchingProfile {
+	if input.ReleaseScoreInput.Profile != matching.ReleaseMatchingProfile || input.ReleaseScore.Profile != matching.ReleaseMatchingProfile {
 		t.Fatalf("release score did not use release profile: %+v / %+v", input.ReleaseScoreInput, input.ReleaseScore)
 	}
-	if input.AssignmentInput.Profile != RecordingReleaseMatchingProfile || input.AssignmentScore.Profile != RecordingReleaseMatchingProfile {
+	if input.AssignmentInput.Profile != matching.RecordingReleaseMatchingProfile || input.AssignmentScore.Profile != matching.RecordingReleaseMatchingProfile {
 		t.Fatalf("assignment score did not use combined profile: %+v / %+v", input.AssignmentInput, input.AssignmentScore)
 	}
 	if input.ReleaseScoreInput.ReleaseMusicBrainzScore == nil || *input.ReleaseScoreInput.ReleaseMusicBrainzScore != 80 || input.AssignmentInput.RecordingMusicBrainzScore == nil || *input.AssignmentInput.RecordingMusicBrainzScore != 60 {
@@ -102,7 +103,7 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 		input.AssignmentInput.CandidateTrack == nil || *input.AssignmentInput.CandidateTrack != 1 {
 		t.Fatalf("track position projection incorrect: %+v", input.AssignmentInput)
 	}
-	number, total := matchingPositionAndTotal([]string{"4/3", "2/3/4", "01 / 02"}, []string{"3"})
+	number, total := matching.PositionAndTotal([]string{"4/3", "2/3/4", "01 / 02"}, []string{"3"})
 	if number == nil || *number != 1 || total == nil || *total != 3 {
 		t.Fatal("invalid compound positions must be skipped and explicit totals preserved")
 	}
@@ -119,27 +120,27 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 		input.AssignmentInput.ReleaseActualDurationSeconds == nil || *input.AssignmentInput.ReleaseActualDurationSeconds != 13.5 {
 		t.Fatalf("release actual duration missing or incorrect: %v / %v", input.ReleaseScoreInput.ReleaseActualDurationSeconds, input.AssignmentInput.ReleaseActualDurationSeconds)
 	}
-	if matchingFactor(input.ReleaseScore.Factors, MatchingReleaseDuration).State != MatchingFactorAvailable ||
-		matchingFactor(input.AssignmentScore.Factors, MatchingReleaseDuration).State != MatchingFactorAvailable ||
-		matchingFactor(input.AssignmentScore.Factors, MatchingRecordingDuration).State != MatchingFactorMissing {
+	if matchingFactor(input.ReleaseScore.Factors, matching.MatchingReleaseDuration).State != matching.MatchingFactorAvailable ||
+		matchingFactor(input.AssignmentScore.Factors, matching.MatchingReleaseDuration).State != matching.MatchingFactorAvailable ||
+		matchingFactor(input.AssignmentScore.Factors, matching.MatchingRecordingDuration).State != matching.MatchingFactorMissing {
 		t.Fatal("release track and recording duration evidence were not scored independently")
 	}
-	for _, factor := range []MatchingFactor{
-		matchingFactor(input.ReleaseScore.Factors, MatchingReleaseDuration),
-		matchingFactor(input.AssignmentScore.Factors, MatchingReleaseDuration),
+	for _, factor := range []matching.MatchingFactor{
+		matchingFactor(input.ReleaseScore.Factors, matching.MatchingReleaseDuration),
+		matchingFactor(input.AssignmentScore.Factors, matching.MatchingReleaseDuration),
 	} {
 		if factor.SourceNormalized != "12" || factor.CandidateNormalized != "14" {
 			t.Fatalf("release track duration did not use ties-to-even seconds: %+v", factor)
 		}
 	}
-	acoustIDFactor := matchingFactor(input.AssignmentScore.Factors, MatchingAcoustID)
-	if acoustIDFactor.State != MatchingFactorMissing {
+	acoustIDFactor := matchingFactor(input.AssignmentScore.Factors, matching.MatchingAcoustID)
+	if acoustIDFactor.State != matching.MatchingFactorMissing {
 		t.Fatal("absent AcoustID evidence should remain missing")
 	}
 	if acoustIDFactor.Weight != 4 || input.AssignmentScore.TotalWeight != 21 {
 		t.Fatalf("missing AcoustID should not enter the score denominator: factor=%+v weight=%d", acoustIDFactor, input.AssignmentScore.TotalWeight)
 	}
-	if input.ReleaseScore.FactorsContainRecordingEvidence() {
+	if factorsContainRecordingEvidence(input.ReleaseScore) {
 		t.Fatal("release score contains recording-only evidence")
 	}
 	if input.AssignmentInput.ReleaseMusicBrainzScore != nil {
@@ -178,7 +179,7 @@ func TestBuildMatchingInputsUsesRecordingProjectionForAssignment(t *testing.T) {
 	if input.RecordingExpectedDurationSeconds == nil || *input.RecordingExpectedDurationSeconds != 200 || input.RecordingActualDurationSeconds == nil || *input.RecordingActualDurationSeconds != 123 || input.ReleaseExpectedDurationSeconds == nil || *input.ReleaseExpectedDurationSeconds != 200 || input.ReleaseActualDurationSeconds != nil {
 		t.Fatalf("release/recording durations = %v / %v", input.ReleaseExpectedDurationSeconds, input.RecordingExpectedDurationSeconds)
 	}
-	if matchingFactor(inputs[0].AssignmentScore.Factors, MatchingReleaseDuration).State != MatchingFactorMissing || matchingFactor(inputs[0].AssignmentScore.Factors, MatchingRecordingDuration).State != MatchingFactorAvailable {
+	if matchingFactor(inputs[0].AssignmentScore.Factors, matching.MatchingReleaseDuration).State != matching.MatchingFactorMissing || matchingFactor(inputs[0].AssignmentScore.Factors, matching.MatchingRecordingDuration).State != matching.MatchingFactorAvailable {
 		t.Fatal("release and recording durations were not scored from their distinct evidence")
 	}
 }
@@ -199,7 +200,7 @@ func TestBuildMatchingInputsKeepsSearchScoresFileScopedAndOptional(t *testing.T)
 	if len(inputs) != 2 {
 		t.Fatalf("got %d inputs, want two", len(inputs))
 	}
-	byFile := map[uuid.UUID]MatchingScoreInput{inputs[0].FileID: inputs[0].AssignmentInput, inputs[1].FileID: inputs[1].AssignmentInput}
+	byFile := map[uuid.UUID]matching.MatchingScoreInput{inputs[0].FileID: inputs[0].AssignmentInput, inputs[1].FileID: inputs[1].AssignmentInput}
 	if score := byFile[fileOne].ReleaseMusicBrainzScore; score == nil || *score != 95 {
 		t.Fatalf("file one's query score absent: %v", score)
 	}
@@ -213,11 +214,11 @@ func TestBuildMatchingInputsKeepsSearchScoresFileScopedAndOptional(t *testing.T)
 		t.Fatalf("missing AcoustID evidence should remain absent")
 	}
 	for _, input := range inputs {
-		if input.FileID == fileOne && matchingFactor(input.AssignmentScore.Factors, MatchingAcoustID).State != MatchingFactorMissing {
+		if input.FileID == fileOne && matchingFactor(input.AssignmentScore.Factors, matching.MatchingAcoustID).State != matching.MatchingFactorMissing {
 			t.Fatal("absent AcoustID score should not be projected as available")
 		}
 	}
-	if len(inputs[0].AssignmentInput.RecordingArtist.Candidate) != 0 || matchingFactor(inputs[0].AssignmentScore.Factors, MatchingRecordingArtist).State != MatchingFactorMissing {
+	if len(inputs[0].AssignmentInput.RecordingArtist.Candidate) != 0 || matchingFactor(inputs[0].AssignmentScore.Factors, matching.MatchingRecordingArtist).State != matching.MatchingFactorMissing {
 		t.Fatal("missing recording credits must not be replaced with release artists")
 	}
 }
@@ -270,19 +271,19 @@ func TestBuildMatchingInputsSeparatesReleaseWinnerFromAssignmentWinner(t *testin
 	}
 }
 
-func matchingFactor(factors []MatchingFactor, component MatchingComponent) MatchingFactor {
+func matchingFactor(factors []matching.MatchingFactor, component matching.MatchingComponent) matching.MatchingFactor {
 	for _, factor := range factors {
 		if factor.Component == component {
 			return factor
 		}
 	}
-	return MatchingFactor{}
+	return matching.MatchingFactor{}
 }
 
-func (score MatchingScore) FactorsContainRecordingEvidence() bool {
+func factorsContainRecordingEvidence(score matching.MatchingScore) bool {
 	for _, factor := range score.Factors {
 		switch factor.Component {
-		case MatchingRecordingArtist, MatchingRecordingTitle, MatchingRecordingDuration, MatchingRecordingMusicBrainz, MatchingAcoustID:
+		case matching.MatchingRecordingArtist, matching.MatchingRecordingTitle, matching.MatchingRecordingDuration, matching.MatchingRecordingMusicBrainz, matching.MatchingAcoustID:
 			return true
 		}
 	}

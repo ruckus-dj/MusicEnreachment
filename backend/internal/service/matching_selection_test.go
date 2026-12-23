@@ -4,6 +4,8 @@ import (
 	"math"
 	"reflect"
 	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 )
 
 func selectionFile(id string, candidates ...ReleaseSelectionCandidate) ReleaseSelectionFile {
@@ -11,7 +13,7 @@ func selectionFile(id string, candidates ...ReleaseSelectionCandidate) ReleaseSe
 }
 
 func releaseCandidate(id string, confidence float64) ReleaseSelectionCandidate {
-	return ReleaseSelectionCandidate{ReleaseID: id, Score: MatchingScore{Profile: ReleaseMatchingProfile, Confidence: confidence}}
+	return ReleaseSelectionCandidate{ReleaseID: id, Score: matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, Confidence: confidence}}
 }
 
 func TestSelectReleaseGroupRequiresIntersectionAndPerFileThreshold(t *testing.T) {
@@ -123,7 +125,7 @@ func TestSelectReleaseGroupRejectsInvalidInputs(t *testing.T) {
 		{"empty release ID", []ReleaseSelectionFile{selectionFile("f", releaseCandidate("", .8))}},
 		{"duplicate release ID", []ReleaseSelectionFile{selectionFile("f", releaseCandidate("r", .8), releaseCandidate("r", .8))}},
 		{"conflicting duplicate score", []ReleaseSelectionFile{selectionFile("f", releaseCandidate("r", .8), releaseCandidate("r", .9))}},
-		{"wrong profile", []ReleaseSelectionFile{{ID: "f", Candidates: []ReleaseSelectionCandidate{{ReleaseID: "r", Score: MatchingScore{Profile: RecordingMatchingProfile, Confidence: .8}}}}}},
+		{"wrong profile", []ReleaseSelectionFile{{ID: "f", Candidates: []ReleaseSelectionCandidate{{ReleaseID: "r", Score: matching.MatchingScore{Profile: matching.RecordingMatchingProfile, Confidence: .8}}}}}},
 		{"nan", []ReleaseSelectionFile{selectionFile("f", releaseCandidate("r", math.NaN()))}},
 		{"positive infinity", []ReleaseSelectionFile{selectionFile("f", releaseCandidate("r", math.Inf(1)))}},
 		{"negative infinity", []ReleaseSelectionFile{selectionFile("f", releaseCandidate("r", math.Inf(-1)))}},

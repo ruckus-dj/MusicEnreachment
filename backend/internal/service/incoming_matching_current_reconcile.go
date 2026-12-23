@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -278,7 +279,7 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			Parent: parent, ParentArgs: MatchingEvaluationOperationArgs{OperationID: parent.ID},
 			Provider: persistence.MatchingProviderRequest{Operation: providerOperation, Args: ProviderFetchOperationArgs{OperationID: providerOperation.ID}},
 			GroupID:  groupID, ExpectedGroupRevision: target.GroupRevision,
-			PolicyVersion: MatchingPolicyVersion, ArtistQueryPlanVersion: 1,
+			PolicyVersion: matching.MatchingPolicyVersion, ArtistQueryPlanVersion: 1,
 			QueryDescriptor: append([]byte(nil), providerOperation.InputSnapshot...),
 			EventID:         delivery.EventID, EventRiverJobID: delivery.RiverJobID,
 			EventRiverAttempt: delivery.RiverAttempt, EventDeliveryEpoch: delivery.Epoch,

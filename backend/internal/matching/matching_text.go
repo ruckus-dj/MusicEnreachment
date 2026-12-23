@@ -1,28 +1,26 @@
-package service
+package matching
 
 import (
 	"fmt"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/anyascii/go"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/textsimilarity"
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
-func matchingTextFactor(component MatchingComponent, pair MatchingTextPair) (MatchingFactor, error) {
+func TextFactor(component MatchingComponent, pair MatchingTextPair) (MatchingFactor, error) {
 	factor := MatchingFactor{
 		Component: component, Provenance: pair.Provenance,
 		SourceRaw:    append([]string(nil), pair.Source...),
 		CandidateRaw: append([]string(nil), pair.Candidate...),
 	}
-	sourceValues, err := matchingComparisonValues(pair.Source)
+	sourceValues, err := ComparisonValues(pair.Source)
 	if err != nil {
 		return MatchingFactor{}, fmt.Errorf("normalize source matching text: %w", err)
 	}
-	candidateValues, err := matchingComparisonValues(pair.Candidate)
+	candidateValues, err := ComparisonValues(pair.Candidate)
 	if err != nil {
 		return MatchingFactor{}, fmt.Errorf("normalize candidate matching text: %w", err)
 	}
@@ -33,11 +31,11 @@ func matchingTextFactor(component MatchingComponent, pair MatchingTextPair) (Mat
 	left := strings.Join(sourceValues, "; ")
 	right := strings.Join(candidateValues, "; ")
 	factor.State = MatchingFactorAvailable
-	factor.SourceNormalized = canonicalMatchingText(left)
-	factor.CandidateNormalized = canonicalMatchingText(right)
-	factor.TransliteratedSourceNormalized = canonicalMatchingText(anyascii.Transliterate(left))
-	factor.TransliteratedCandidateNormalized = canonicalMatchingText(anyascii.Transliterate(right))
-	factor.Value, err = matchingTextSimilarityProcessed(
+	factor.SourceNormalized = textnorm.CanonicalText(left)
+	factor.CandidateNormalized = textnorm.CanonicalText(right)
+	factor.TransliteratedSourceNormalized = textnorm.CanonicalText(anyascii.Transliterate(left))
+	factor.TransliteratedCandidateNormalized = textnorm.CanonicalText(anyascii.Transliterate(right))
+	factor.Value, err = TextSimilarityProcessed(
 		factor.SourceNormalized,
 		factor.CandidateNormalized,
 		factor.TransliteratedSourceNormalized,
@@ -49,21 +47,21 @@ func matchingTextFactor(component MatchingComponent, pair MatchingTextPair) (Mat
 	return factor, nil
 }
 
-func matchingComparisonValues(values []string) ([]string, error) {
-	unique := stableUniqueMatchingValues(values)
+func ComparisonValues(values []string) ([]string, error) {
+	unique := textnorm.StableUniqueValues(values)
 	comparison := make([]string, 0, len(unique))
 	for _, value := range unique {
 		if !utf8.ValidString(value) {
 			return nil, fmt.Errorf("text is not valid UTF-8")
 		}
-		if hasNonWhitespaceRune(value) {
+		if textnorm.HasNonWhitespaceRune(value) {
 			comparison = append(comparison, value)
 		}
 	}
 	return comparison, nil
 }
 
-func matchingTextSimilarityProcessed(left, right, transliteratedLeft, transliteratedRight string) (float64, error) {
+func TextSimilarityProcessed(left, right, transliteratedLeft, transliteratedRight string) (float64, error) {
 	normalized, err := softTokenSimilarity(left, right)
 	if err != nil {
 		return 0, err
@@ -93,27 +91,4 @@ func softTokenSimilarity(left, right string) (float64, error) {
 		return 0, fmt.Errorf("compare tokens with RapidFuzz: %w", err)
 	}
 	return ratio * coveragePenalty, nil
-}
-
-func canonicalMatchingText(value string) string {
-	value = norm.NFC.String(cases.Fold().String(norm.NFC.String(value)))
-	var canonical strings.Builder
-	canonical.Grow(len(value))
-	for _, character := range value {
-		if unicode.IsLetter(character) || unicode.IsNumber(character) {
-			canonical.WriteRune(character)
-		} else {
-			canonical.WriteByte(' ')
-		}
-	}
-	return strings.Join(strings.Fields(canonical.String()), " ")
-}
-
-func hasNonWhitespaceRune(value string) bool {
-	for _, character := range value {
-		if !unicode.IsSpace(character) && (character < 0x1c || character > 0x1f) {
-			return true
-		}
-	}
-	return false
 }

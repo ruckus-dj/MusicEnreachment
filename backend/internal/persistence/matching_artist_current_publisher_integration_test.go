@@ -18,6 +18,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -547,7 +548,7 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 		t.Fatal(err)
 	}
 	defer func() { _ = winner.Rollback() }()
-	local, err := persistence.CreateConcurrentMatchingRelease(ctx, winner, provider, release, service.MatchingPolicyVersion)
+	local, err := persistence.CreateConcurrentMatchingRelease(ctx, winner, provider, release, matching.MatchingPolicyVersion)
 	if err != nil {
 		t.Fatal(err)
 	}

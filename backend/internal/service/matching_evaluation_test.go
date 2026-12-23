@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -270,7 +271,7 @@ func (store *baselineRaceStore) ReplaceIfCurrent(_ context.Context, evaluation p
 }
 
 func baselineRaceEvaluation(group IncomingGroup, provider persistence.ProviderMatchingSnapshot, candidate persistence.IncomingMatchCandidate) persistence.IncomingMatchEvaluation {
-	return persistence.IncomingMatchEvaluation{ExpectedGroupsRevision: "groups-r1", ExpectedGroupingEpoch: 1, PolicyVersion: MatchingPolicyVersion, Provider: persistence.IncomingMatchProviderFence{ProviderID: provider.Source.ProviderID, ProviderSourceID: provider.Source.ID, Namespace: provider.Source.Namespace, Endpoint: provider.Source.Endpoint, ConfigurationIdentity: provider.Source.ConfigurationIdentity, CacheKey: "release-query", AcceptedProjectionRevision: provider.AcceptedProjectionRevision, ReleaseKeys: []string{}}, Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: group.ID, GroupRevision: group.Revision, Members: []persistence.IncomingMatchMemberFence{{FileMemberID: group.Members[0], WorkID: uuid.New()}}, Candidates: []persistence.IncomingMatchCandidate{candidate}}}}
+	return persistence.IncomingMatchEvaluation{ExpectedGroupsRevision: "groups-r1", ExpectedGroupingEpoch: 1, PolicyVersion: matching.MatchingPolicyVersion, Provider: persistence.IncomingMatchProviderFence{ProviderID: provider.Source.ProviderID, ProviderSourceID: provider.Source.ID, Namespace: provider.Source.Namespace, Endpoint: provider.Source.Endpoint, ConfigurationIdentity: provider.Source.ConfigurationIdentity, CacheKey: "release-query", AcceptedProjectionRevision: provider.AcceptedProjectionRevision, ReleaseKeys: []string{}}, Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: group.ID, GroupRevision: group.Revision, Members: []persistence.IncomingMatchMemberFence{{FileMemberID: group.Members[0], WorkID: uuid.New()}}, Candidates: []persistence.IncomingMatchCandidate{candidate}}}}
 }
 func baselineRaceCandidate(file, provider, source, release uuid.UUID, score float64) persistence.IncomingMatchCandidate {
 	return persistence.IncomingMatchCandidate{FileMemberID: file, ProviderID: provider, ProviderSourceID: source, ReleaseID: release, Score: score, Evidence: json.RawMessage(`{"kind":"race-test"}`), Positions: []persistence.IncomingMatchPosition{{TrackID: uuid.New(), Medium: 0, Position: 0}}}
@@ -626,6 +627,6 @@ func TestMatchingEvaluationKeepsMissingQueryScoreDistinctFromZero(t *testing.T) 
 
 func syntheticMatchingInput(file uuid.UUID, release string, medium, position int, releaseScore, assignmentScore float64) MatchingInput {
 	return MatchingInput{FileID: file, ReleaseID: release, RecordingID: "recording", Medium: medium, Track: position,
-		ReleaseScore:    MatchingScore{Profile: ReleaseMatchingProfile, PolicyVersion: MatchingPolicyVersion, Confidence: releaseScore},
-		AssignmentScore: MatchingScore{Profile: RecordingReleaseMatchingProfile, PolicyVersion: MatchingPolicyVersion, Confidence: assignmentScore}}
+		ReleaseScore:    matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, PolicyVersion: matching.MatchingPolicyVersion, Confidence: releaseScore},
+		AssignmentScore: matching.MatchingScore{Profile: matching.RecordingReleaseMatchingProfile, PolicyVersion: matching.MatchingPolicyVersion, Confidence: assignmentScore}}
 }

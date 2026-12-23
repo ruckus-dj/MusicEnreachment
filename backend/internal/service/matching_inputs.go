@@ -7,11 +7,12 @@ import (
 	"math"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
@@ -50,10 +51,10 @@ type MatchingInput struct {
 	RecordingID          string
 	Medium               int
 	Track                int
-	ReleaseScoreInput    MatchingScoreInput
-	ReleaseScore         MatchingScore
-	AssignmentInput      MatchingScoreInput
-	AssignmentScore      MatchingScore
+	ReleaseScoreInput    matching.MatchingScoreInput
+	ReleaseScore         matching.MatchingScore
+	AssignmentInput      matching.MatchingScoreInput
+	AssignmentScore      matching.MatchingScore
 }
 
 type matchingScoringOptions struct {
@@ -105,8 +106,8 @@ func buildMatchingInputs(
 			return nil, err
 		}
 		fields := matchingSourceFields(tags)
-		trackNumber, trackTotal := matchingPositionAndTotal(fields["track_number"], fields["track_total"])
-		discNumber, discTotal := matchingPositionAndTotal(fields["disc_number"], fields["disc_total"])
+		trackNumber, trackTotal := matching.PositionAndTotal(fields["track_number"], fields["track_total"])
+		discNumber, discTotal := matching.PositionAndTotal(fields["disc_number"], fields["disc_total"])
 		technical, err := ParseSourceTechnicalAnalysis(capture.ProbeResult)
 		if err != nil && !isEmptyProbe(capture.ProbeResult) {
 			return nil, fmt.Errorf("parse saved source technical analysis: %w", err)
@@ -156,18 +157,18 @@ func buildMatchingInputs(
 					releaseDuration = &value
 				}
 				// Scoring historically uses one-based storage slots, including pregaps.
-				releaseInput := MatchingScoreInput{
-					Profile:                        ReleaseMatchingProfile,
-					ReleaseArtist:                  MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
-					ReleaseTitle:                   MatchingTextPair{Source: fields["album"], Candidate: []string{release.Title()}, Provenance: "saved metadata tags / provider release title"},
+				releaseInput := matching.MatchingScoreInput{
+					Profile:                        matching.ReleaseMatchingProfile,
+					ReleaseArtist:                  matching.MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
+					ReleaseTitle:                   matching.MatchingTextPair{Source: fields["album"], Candidate: []string{release.Title()}, Provenance: "saved metadata tags / provider release title"},
 					ReleaseExpectedDurationSeconds: cloneFloat(duration), ReleaseActualDurationSeconds: releaseDuration, ReleaseMusicBrainzScore: releaseScore,
 					TrackNumber: trackNumber, DiscNumber: discNumber,
 					TrackTotal: trackTotal, DiscTotal: discTotal,
 					CandidateTrack: intPointer(position.Ordinal + 1), CandidateDisc: intPointer(position.Medium + 1),
 					CandidateTrackTotal: matchingCompleteTotal(complete, tracksPerMedium[position.Medium]), CandidateDiscTotal: matchingCompleteTotal(complete, len(mediumCount)),
-					Evidence: MatchingEvidence{ReleaseMBID: releaseMBID},
+					Evidence: matching.MatchingEvidence{ReleaseMBID: releaseMBID},
 				}
-				releaseResult, err := ScoreMatching(releaseInput)
+				releaseResult, err := matching.ScoreMatching(releaseInput)
 				if err != nil {
 					return nil, fmt.Errorf("score release candidate: %w", err)
 				}
@@ -212,12 +213,12 @@ func buildMatchingInputs(
 					value := float64(*recordingLengthMS) / 1000
 					recordingDuration = &value
 				}
-				assignmentInput := MatchingScoreInput{
-					Profile:                        RecordingReleaseMatchingProfile,
-					ReleaseArtist:                  MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
-					ReleaseTitle:                   MatchingTextPair{Source: fields["album"], Candidate: []string{release.Title()}, Provenance: "saved metadata tags / provider release title"},
-					RecordingArtist:                MatchingTextPair{Source: fields["artist"], Candidate: recordingCreditNames, Provenance: "saved metadata tags / provider recording credits"},
-					RecordingTitle:                 MatchingTextPair{Source: fields["title"], Candidate: []string{recordingTitle}, Provenance: "saved metadata tags / provider track title"},
+				assignmentInput := matching.MatchingScoreInput{
+					Profile:                        matching.RecordingReleaseMatchingProfile,
+					ReleaseArtist:                  matching.MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
+					ReleaseTitle:                   matching.MatchingTextPair{Source: fields["album"], Candidate: []string{release.Title()}, Provenance: "saved metadata tags / provider release title"},
+					RecordingArtist:                matching.MatchingTextPair{Source: fields["artist"], Candidate: recordingCreditNames, Provenance: "saved metadata tags / provider recording credits"},
+					RecordingTitle:                 matching.MatchingTextPair{Source: fields["title"], Candidate: []string{recordingTitle}, Provenance: "saved metadata tags / provider track title"},
 					ReleaseExpectedDurationSeconds: cloneFloat(duration), ReleaseActualDurationSeconds: cloneFloat(releaseDuration), ReleaseMusicBrainzScore: releaseScore,
 					RecordingExpectedDurationSeconds: cloneFloat(duration), RecordingActualDurationSeconds: recordingDuration,
 					RecordingMusicBrainzScore: trackScore, AcoustIDScore: acoustID,
@@ -225,14 +226,14 @@ func buildMatchingInputs(
 					TrackTotal: trackTotal, DiscTotal: discTotal,
 					CandidateTrack: intPointer(position.Ordinal + 1), CandidateDisc: intPointer(position.Medium + 1),
 					CandidateTrackTotal: matchingCompleteTotal(complete, tracksPerMedium[position.Medium]), CandidateDiscTotal: matchingCompleteTotal(complete, len(mediumCount)),
-					Evidence: MatchingEvidence{ReleaseMBID: releaseMBID, RecordingMBID: recordingMBID, TrackMBID: recordingKey},
+					Evidence: matching.MatchingEvidence{ReleaseMBID: releaseMBID, RecordingMBID: recordingMBID, TrackMBID: recordingKey},
 				}
 				if variousArtists {
-					assignmentInput.ReleaseArtist = MatchingTextPair{
+					assignmentInput.ReleaseArtist = matching.MatchingTextPair{
 						Provenance: "compilation credit is not compared with the source performer",
 					}
 				}
-				assignmentResult, err := ScoreAssignmentCandidate(assignmentInput)
+				assignmentResult, err := matching.ScoreAssignmentCandidate(assignmentInput)
 				if err != nil {
 					return nil, fmt.Errorf("score assignment candidate: %w", err)
 				}
@@ -397,7 +398,7 @@ func matchingSourceFields(tags map[string][]string) map[string][]string {
 
 func matchingHasUsableText(values []string) bool {
 	for _, value := range values {
-		if hasNonWhitespaceRune(value) {
+		if textnorm.HasNonWhitespaceRune(value) {
 			return true
 		}
 	}
@@ -435,37 +436,3 @@ func matchingMBIDDiagnostics(fileID uuid.UUID, fields map[string][]string) []Inc
 }
 
 func intPointer(value int) *int { return &value }
-
-// A dedicated total takes precedence over the optional denominator in N/T.
-// Only use a compound tag when both parts form a valid position.
-func matchingPositionAndTotal(values, totals []string) (*int, *int) {
-	total := parseMatchingPosition(totals)
-	for _, value := range values {
-		head, tail, compound := strings.Cut(value, "/")
-		number, err := strconv.Atoi(strings.TrimSpace(head))
-		if err != nil || number < 1 {
-			continue
-		}
-		if compound {
-			count, err := strconv.Atoi(strings.TrimSpace(tail))
-			if err != nil || count < number {
-				continue
-			}
-			if total == nil {
-				total = &count
-			}
-		}
-		return &number, total
-	}
-	return nil, total
-}
-
-func parseMatchingPosition(values []string) *int {
-	for _, value := range values {
-		number, err := strconv.Atoi(strings.TrimSpace(value))
-		if err == nil && number > 0 {
-			return &number
-		}
-	}
-	return nil
-}

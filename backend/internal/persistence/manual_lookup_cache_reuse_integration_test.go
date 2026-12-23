@@ -17,6 +17,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -84,7 +85,7 @@ func testManualLookupReplayPreservesProjection(t *testing.T, captureByApply bool
 		ProviderConfigurationIdentity: &identity, ProviderCacheKey: &cacheKey,
 	}, Args: service.ProviderFetchOperationArgs{OperationID: childID}}
 	plan := persistence.ManualMatchingRunPlan{
-		GroupingEpoch: state.Revision, PolicyVersion: service.MatchingPolicyVersion,
+		GroupingEpoch: state.Revision, PolicyVersion: matching.MatchingPolicyVersion,
 		Plan:         json.RawMessage(`{"schema_version":1,"mode":"manual_review"}`),
 		GroupContext: manualGroupContext(t, group),
 		SourceContext: json.RawMessage(fmt.Sprintf(`{"provider_id":%q,"provider_source_id":%q,"endpoint":%q,"configuration_identity":%q}`,

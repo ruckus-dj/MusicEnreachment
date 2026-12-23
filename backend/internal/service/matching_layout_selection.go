@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 )
 
 const (
@@ -226,20 +228,20 @@ func buildMatchingSelectionLayouts(input MatchingGroupEvaluationInput, threshold
 // Require evidence that relates the audio to a track, not merely a high
 // available-only average from a position number or duration. A known album,
 // exact track number and positive duration fit can corroborate a missing title.
-func matchingLayoutHasTrackEvidence(score MatchingScore) bool {
+func matchingLayoutHasTrackEvidence(score matching.MatchingScore) bool {
 	var matchedAlbum, matchedNumber, matchedDuration bool
 	for _, factor := range score.Factors {
-		if factor.State != MatchingFactorAvailable || factor.Value <= 0 {
+		if factor.State != matching.MatchingFactorAvailable || factor.Value <= 0 {
 			continue
 		}
 		switch factor.Component {
-		case MatchingRecordingTitle, MatchingAcoustID:
+		case matching.MatchingRecordingTitle, matching.MatchingAcoustID:
 			return true
-		case MatchingReleaseTitle:
+		case matching.MatchingReleaseTitle:
 			matchedAlbum = true
-		case MatchingTrackNumber:
+		case matching.MatchingTrackNumber:
 			matchedNumber = true
-		case MatchingRecordingDuration, MatchingReleaseDuration:
+		case matching.MatchingRecordingDuration, matching.MatchingReleaseDuration:
 			matchedDuration = true
 		}
 	}

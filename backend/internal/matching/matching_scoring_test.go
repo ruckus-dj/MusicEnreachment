@@ -1,4 +1,4 @@
-package service
+package matching
 
 import (
 	"math"
@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/textsimilarity"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 func TestScoreMatchingFactorsAvailableOnlyAndMissingDuration(t *testing.T) {
@@ -145,7 +146,7 @@ func TestCombinedLegacyProfileHasBothEvidenceSets(t *testing.T) {
 
 func TestStableUniqueMatchingValuesKeepsFirstOccurrence(t *testing.T) {
 	values := []string{"artist-b", "artist-a", "artist-b", "artist-c", "artist-a"}
-	got := stableUniqueMatchingValues(values)
+	got := textnorm.StableUniqueValues(values)
 	want := []string{"artist-b", "artist-a", "artist-c"}
 	if len(got) != len(want) {
 		t.Fatalf("values = %#v, want %#v", got, want)
@@ -168,13 +169,13 @@ func TestMatchingRejectsDurationAboveOneEvenWhenAverageIsValid(t *testing.T) {
 }
 
 func TestGoTextCanonicalizationGoldenCases(t *testing.T) {
-	if got, want := canonicalMatchingText("A_B—İ Straße"), "a b i strasse"; got != want {
+	if got, want := textnorm.CanonicalText("A_B—İ Straße"), "a b i strasse"; got != want {
 		t.Fatalf("canonical text = %q, want %q", got, want)
 	}
-	if got, want := canonicalMatchingText("Cafe\u0301"), "café"; got != want {
+	if got, want := textnorm.CanonicalText("Cafe\u0301"), "café"; got != want {
 		t.Fatalf("decomposed NFC form = %q, want %q", got, want)
 	}
-	if got, want := canonicalMatchingText("Café"), "café"; got != want {
+	if got, want := textnorm.CanonicalText("Café"), "café"; got != want {
 		t.Fatalf("composed NFC form = %q, want %q", got, want)
 	}
 	for _, test := range []struct {
@@ -186,7 +187,7 @@ func TestGoTextCanonicalizationGoldenCases(t *testing.T) {
 		{"!!!", "???", 0},
 		{"a b", "a", 0.7666666666666667},
 	} {
-		factor, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{Source: []string{test.left}, Candidate: []string{test.right}})
+		factor, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{Source: []string{test.left}, Candidate: []string{test.right}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +198,7 @@ func TestGoTextCanonicalizationGoldenCases(t *testing.T) {
 }
 
 func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
-	blank, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{
+	blank, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{
 		Source: []string{"\t\n\v\f\r"}, Candidate: []string{"Track"},
 	})
 	if err != nil {
@@ -206,7 +207,7 @@ func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
 	if blank.State != MatchingFactorMissing {
 		t.Fatalf("whitespace-only source state = %q, want missing", blank.State)
 	}
-	punctuation, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{
+	punctuation, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{
 		Source: []string{"!!!"}, Candidate: []string{"???"},
 	})
 	if err != nil {
@@ -215,7 +216,7 @@ func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
 	if punctuation.State != MatchingFactorAvailable || punctuation.Value != 0 {
 		t.Fatalf("punctuation factor = (%q, %v), want available zero", punctuation.State, punctuation.Value)
 	}
-	mixed, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{
+	mixed, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{
 		Source: []string{" \t ", "Title", "Title"}, Candidate: []string{"Title"},
 	})
 	if err != nil {
@@ -225,7 +226,7 @@ func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
 		mixed.SourceRaw[1] != "Title" || mixed.SourceRaw[2] != "Title" {
 		t.Fatalf("mixed blank/nonblank values = %+v, want exact match preserving raw values", mixed)
 	}
-	invalid, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{
+	invalid, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{
 		Source: []string{string([]byte{0xff})}, Candidate: []string{"Track"},
 	})
 	if err == nil || invalid.State != "" {
