@@ -204,7 +204,7 @@ func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirs
 		for _, position := range grant.Scope {
 			slot := automaticAlbumScopePosition{PublicationAutoAlbumPosition: position}
 			if position.PositionID != scope.PositionID {
-				slot.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true, Failed: failed[position.PositionID]}
+				slot.Prerequisites = &automaticAlbumPrerequisites{Done: true, Failed: failed[position.PositionID]}
 			}
 			positions = append(positions, slot)
 		}
@@ -266,10 +266,6 @@ func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirs
 		if _, err := tx.NewRaw(`DELETE FROM publication_automatic_album_position
 			WHERE apply_operation_id=? AND position_id=? AND album_delivery=?`, row.ApplyOperationID, scope.PositionID, row.Delivery).Exec(ctx); err != nil {
 			return fmt.Errorf("rearm current first position: %w", err)
-		}
-		if _, err := tx.NewRaw(`DELETE FROM publication_automatic_album_legacy_position
-			WHERE apply_operation_id=? AND album_delivery=?`, row.ApplyOperationID, row.Delivery).Exec(ctx); err != nil {
-			return fmt.Errorf("retire legacy automatic album handoff: %w", err)
 		}
 	}
 	live, err := readPublicationAutoAlbum(ctx, automaticAlbumReadSnapshot{tx}, row.ApplyOperationID, row.Delivery)

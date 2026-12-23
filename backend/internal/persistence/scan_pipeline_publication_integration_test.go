@@ -420,23 +420,19 @@ func TestScanPipelineCountsDistinctPendingPublicationPositions(t *testing.T) {
 	FROM obsolete WHERE operation.id=obsolete.operation_id`, obsoleteEpoch, guard.OperationID)
 	assertPending("obsolete album and track attempt epoch", 0, false)
 	exec(`UPDATE publication_automatic_album SET output_epoch=? WHERE apply_operation_id=?`, guard.Epoch, matching)
-	exec(`INSERT INTO publication_automatic_album_legacy_position(apply_operation_id,album_delivery,position_id)
-		SELECT apply_operation_id,album_delivery,(scope->0->>'position_id')::uuid FROM publication_automatic_album
-		WHERE apply_operation_id=?`, matching)
 	exec(`UPDATE river_job SET state='completed',finalized_at=clock_timestamp()
 		WHERE id=(SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?)`, matching)
+	exec(`INSERT INTO publication_automatic_album_position(apply_operation_id,position_id,album_delivery,position_job_id)
+		SELECT album.apply_operation_id,(album.scope->0->>'position_id')::uuid,album.album_delivery,pipeline.job_id
+		FROM publication_automatic_album album JOIN scan_pipeline_album pipeline USING (apply_operation_id)
+		WHERE album.apply_operation_id=?`, matching)
 	assertPending("initialized album keeps only selected position after planner completion", 1, false)
 
-	exec(`UPDATE publication_automatic_album_legacy_position SET done=true WHERE apply_operation_id=?`, matching)
-	assertPending("done position no longer contributes before album settlement", 0, false)
-
-	exec(`DELETE FROM publication_automatic_album_legacy_position WHERE apply_operation_id=?`, matching)
-	exec(`INSERT INTO publication_automatic_album_position(apply_operation_id,position_id,album_delivery,position_job_id,done)
-		SELECT album.apply_operation_id,(slot->>'position_id')::uuid,album.album_delivery,
-			CASE WHEN ordinal=1 THEN pipeline.job_id ELSE NULL END,ordinal<>1
-		FROM publication_automatic_album album JOIN scan_pipeline_album pipeline USING (apply_operation_id)
+	exec(`INSERT INTO publication_automatic_album_position(apply_operation_id,position_id,album_delivery,done)
+		SELECT album.apply_operation_id,(slot->>'position_id')::uuid,album.album_delivery,true
+		FROM publication_automatic_album album
 		CROSS JOIN LATERAL jsonb_array_elements(album.scope) WITH ORDINALITY AS scope(slot,ordinal)
-		WHERE album.apply_operation_id=?`, matching)
+		WHERE album.apply_operation_id=? AND ordinal>1`, matching)
 	assertPending("relational dispatch keeps only the registered position", 1, false)
 	exec(`UPDATE publication_automatic_album_position SET done=true WHERE apply_operation_id=?`, matching)
 	assertPending("relational completion no longer contributes before album settlement", 0, false)

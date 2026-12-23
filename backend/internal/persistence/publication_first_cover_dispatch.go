@@ -76,7 +76,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 		}
 		grant = row
 		plan, err := planAutomaticFirstCoverDemand(ctx, tx, row, scope, positionID, editionID)
-		if err != nil || plan.handled {
+		if err != nil || plan.pending {
 			requested = plan.pending
 			return err
 		}
@@ -91,7 +91,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 			// The mutable demand is not the grant. A producer may have
 			// finished or another planner may now own the same repair.
 			plan, err := planAutomaticFirstCoverDemand(ctx, tx, live, scope, positionID, editionID)
-			if err != nil || plan.handled {
+			if err != nil || plan.pending {
 				requested = plan.pending
 				return err
 			}
@@ -142,8 +142,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 }
 
 type automaticFirstCoverDemandPlan struct {
-	handled   bool // an existing handoff owns the next step
-	pending   bool // the existing handoff uses current data
+	pending   bool // an existing handoff owns the next step
 	fallback  bool
 	exhausted bool
 }
@@ -153,7 +152,7 @@ func planAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *automati
 	var plan automaticFirstCoverDemandPlan
 	for _, position := range scope {
 		if position.Prerequisites != nil && !position.consumedCurrent() {
-			return automaticFirstCoverDemandPlan{handled: true, pending: position.Prerequisites.CurrentData}, nil
+			return automaticFirstCoverDemandPlan{pending: true}, nil
 		}
 	}
 	if target := automaticAlbumLyricsDemandAt(scope, positionID); target == nil || target.consumedCurrent() {
@@ -168,7 +167,7 @@ func planAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *automati
 				return plan, err
 			}
 			if automaticFirstCoverDeliveryActive(state) {
-				return automaticFirstCoverDemandPlan{handled: true, pending: true}, nil
+				return automaticFirstCoverDemandPlan{pending: true}, nil
 			}
 			plan.fallback, plan.exhausted = nextAutomaticFirstCoverDelivery(state, demand)
 		}
@@ -538,9 +537,7 @@ type automaticFirstCoverDemandKey struct {
 func (key automaticFirstCoverDemandKey) demandFilter() (string, any) {
 	filter := ` FROM publication_automatic_album album
 		JOIN publication_automatic_album_cover_demand demand USING (apply_operation_id,album_delivery)
-		WHERE NOT EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
-			WHERE p.apply_operation_id=album.apply_operation_id AND p.album_delivery=album.album_delivery)
-		AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+		WHERE NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
 			WHERE p.apply_operation_id=album.apply_operation_id AND p.album_delivery=album.album_delivery AND NOT p.done)`
 	switch {
 	case key.releaseID != uuid.Nil:

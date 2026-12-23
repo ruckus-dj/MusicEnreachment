@@ -50,7 +50,7 @@ DECLARE
         'provider_response_cache', 'provider_source', 'provider_source_entity',
         'provider_source_entity_change', 'provider_source_release_artist_credit', 'provider_source_release_track',
         'publication_attempt_cover_input', 'publication_automatic_album', 'publication_automatic_album_cover_demand',
-        'publication_automatic_album_legacy_position', 'publication_automatic_album_lyrics_demand', 'publication_automatic_album_position',
+        'publication_automatic_album_lyrics_demand', 'publication_automatic_album_position',
         'publication_cover_derivative', 'publication_execution_claim', 'publication_first_lyrics_result',
         'publication_install_endpoint', 'publication_lyrics_lookup', 'publication_manual_lyrics_receipt',
         'publication_namespace_claim', 'publication_namespace_parent_revision', 'publication_namespace_reservation', 'publication_namespace_state',

@@ -39,9 +39,10 @@ func TestAutomaticAlbumCoordinationConstraints(t *testing.T) {
 		(apply_operation_id,album_delivery,position_id,lookup_key,job_id,job_delivery,demanded,exhausted)
 		VALUES (?,?,?,?,18,?,true,false),(?,?,?,?,NULL,NULL,true,true),(?,?,?,NULL,NULL,NULL,true,false)`,
 		apply, delivery, first, key, originalDelivery, apply, delivery, second, exhaustedKey, apply, delivery, third)
-	exec(`INSERT INTO publication_automatic_album_legacy_position
+	// Demand follows the grant. Position jobs retain their original delivery.
+	exec(`INSERT INTO publication_automatic_album_position
 		(apply_operation_id,album_delivery,position_id,position_job_id,done,failed)
-		VALUES (?,?,?,19,true,true),(?,?,?,NULL,false,false)`, apply, delivery, second, apply, delivery, third)
+		VALUES (?,?,?,19,true,true),(?,?,?,20,false,false)`, apply, delivery, second, apply, delivery, third)
 	nextDelivery := uuid.New()
 	exec(`UPDATE publication_automatic_album SET album_delivery=? WHERE apply_operation_id=?`, nextDelivery, apply)
 	var correct bool
@@ -58,15 +59,15 @@ func TestAutomaticAlbumCoordinationConstraints(t *testing.T) {
 		AND EXISTS (SELECT 1 FROM publication_automatic_album_lyrics_demand
 			WHERE apply_operation_id=album.apply_operation_id AND album_delivery=album.album_delivery
 				AND position_id=? AND lookup_key IS NULL AND demanded AND NOT exhausted)
-		AND EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position
-			WHERE apply_operation_id=album.apply_operation_id AND album_delivery=album.album_delivery
+		AND EXISTS (SELECT 1 FROM publication_automatic_album_position
+			WHERE apply_operation_id=album.apply_operation_id AND album_delivery=? AND album_delivery<>album.album_delivery
 				AND position_id=? AND position_job_id=19 AND done AND failed)
-		AND EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position
-			WHERE apply_operation_id=album.apply_operation_id AND album_delivery=album.album_delivery
-				AND position_id=? AND position_job_id IS NULL AND NOT done AND NOT failed)
+		AND EXISTS (SELECT 1 FROM publication_automatic_album_position
+			WHERE apply_operation_id=album.apply_operation_id AND album_delivery=? AND album_delivery<>album.album_delivery
+				AND position_id=? AND position_job_id=20 AND NOT done AND NOT failed)
 		FROM publication_automatic_album album WHERE apply_operation_id=?`,
 		scope,
-		second, edition, first, key, originalDelivery, second, exhaustedKey, third, second, third, apply).
+		second, edition, first, key, originalDelivery, second, exhaustedKey, third, delivery, second, delivery, third, apply).
 		Scan(ctx, &correct); err != nil || !correct {
 		t.Fatalf("delivery rotation lost authorization or coordination: %v, %v", correct, err)
 	}

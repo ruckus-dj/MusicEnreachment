@@ -353,10 +353,8 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			LEFT JOIN publication_automatic_album request USING(apply_operation_id)
 			LEFT JOIN river_job job ON job.id=album.job_id
 			CROSS JOIN LATERAL (
-				SELECT (EXISTS (SELECT 1 FROM publication_automatic_album_position p
-					WHERE p.apply_operation_id=request.apply_operation_id AND p.album_delivery=request.album_delivery AND NOT p.done)
-					OR EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
-						WHERE p.apply_operation_id=request.apply_operation_id AND p.album_delivery=request.album_delivery)) AS initialized
+				SELECT EXISTS (SELECT 1 FROM publication_automatic_album_position p
+					WHERE p.apply_operation_id=request.apply_operation_id AND p.album_delivery=request.album_delivery AND NOT p.done) AS initialized
 			) scope_state
 			CROSS JOIN LATERAL (SELECT scope_state.initialized
 				OR EXISTS (SELECT 1 FROM publication_automatic_album_position p WHERE p.apply_operation_id=request.apply_operation_id AND p.done)
@@ -378,10 +376,7 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			CROSS JOIN LATERAL jsonb_array_elements(album.scope) pos
 			LEFT JOIN publication_automatic_album_position p ON p.apply_operation_id=album.apply_operation_id
 				AND p.position_id=(pos->>'position_id')::uuid AND (p.done OR p.album_delivery=album.album_delivery)
-			LEFT JOIN publication_automatic_album_legacy_position legacy ON legacy.apply_operation_id=album.apply_operation_id
-				AND legacy.album_delivery=album.album_delivery AND legacy.position_id=(pos->>'position_id')::uuid
-			WHERE album.pending AND (NOT album.initialized OR legacy.position_id IS NOT NULL OR p.position_id IS NOT NULL)
-				AND NOT COALESCE(legacy.done,false)
+			WHERE album.pending AND (NOT album.initialized OR p.position_id IS NOT NULL)
 				AND NOT COALESCE(p.done,false)
 				AND NOT EXISTS (SELECT 1 FROM track_publication current
 					WHERE current.position_id=(pos->>'position_id')::uuid AND current.epoch=album.output_epoch)

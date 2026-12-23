@@ -150,8 +150,6 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 		CROSS JOIN LATERAL (
 			SELECT EXISTS (SELECT 1 FROM publication_automatic_album_position p
 					WHERE p.apply_operation_id=request.apply_operation_id AND (p.done OR p.album_delivery=request.album_delivery))
-				OR EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
-					WHERE p.apply_operation_id=request.apply_operation_id AND p.album_delivery=request.album_delivery)
 				OR EXISTS (SELECT 1 FROM publication_automatic_album_lyrics_demand d
 					WHERE d.apply_operation_id=request.apply_operation_id AND d.album_delivery=request.album_delivery AND d.demanded)
 				OR EXISTS (SELECT 1 FROM publication_automatic_album_cover_demand d

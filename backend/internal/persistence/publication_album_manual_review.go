@@ -159,7 +159,7 @@ func (repository *SetupManagerRepository) SettleAutomaticAlbumManualReview(ctx c
 			if err := recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, string(reason), nil); err != nil {
 				return err
 			}
-			liveTarget.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true}
+			liveTarget.Prerequisites = &automaticAlbumPrerequisites{Done: true}
 			for _, position := range liveScope {
 				if !position.consumedCurrent() {
 					settled = true

@@ -140,9 +140,6 @@ func (repository *SetupManagerRepository) SavePublicationFirstLyricsResult(
 					SELECT 1 FROM publication_automatic_album album, jsonb_array_elements(album.scope) AS scope(slot)
 					WHERE album.apply_operation_id=? AND album.release_id=position.release_id AND album.output_epoch=ns.output_epoch
 						AND slot->>'position_id'=position.id::text
-						AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
-							WHERE p.apply_operation_id=album.apply_operation_id AND p.album_delivery=album.album_delivery
-								AND p.position_id=position.id)
 						AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
 							WHERE p.apply_operation_id=album.apply_operation_id AND p.position_id=position.id
 								AND (p.done OR p.album_delivery=album.album_delivery))

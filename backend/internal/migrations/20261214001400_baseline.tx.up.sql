@@ -2200,19 +2200,6 @@ CREATE TABLE public.publication_automatic_album_cover_demand (
 );
 
 
---
--- Name: publication_automatic_album_legacy_position; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.publication_automatic_album_legacy_position (
-    apply_operation_id uuid CONSTRAINT publication_automatic_album_legacy__apply_operation_id_not_null NOT NULL,
-    album_delivery uuid CONSTRAINT publication_automatic_album_legacy_posi_album_delivery_not_null NOT NULL,
-    position_id uuid CONSTRAINT publication_automatic_album_legacy_positio_position_id_not_null NOT NULL,
-    position_job_id bigint,
-    done boolean DEFAULT false NOT NULL,
-    failed boolean DEFAULT false NOT NULL
-);
-
 
 --
 -- Name: publication_automatic_album_lyrics_demand; Type: TABLE; Schema: public; Owner: -
@@ -4793,13 +4780,6 @@ ALTER TABLE ONLY public.publication_automatic_album_cover_demand
 ALTER TABLE ONLY public.publication_automatic_album
     ADD CONSTRAINT publication_automatic_album_delivery_key UNIQUE (apply_operation_id, album_delivery);
 
-
---
--- Name: publication_automatic_album_legacy_position publication_automatic_album_legacy_position_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.publication_automatic_album_legacy_position
-    ADD CONSTRAINT publication_automatic_album_legacy_position_pkey PRIMARY KEY (apply_operation_id, album_delivery, position_id);
 
 
 --
@@ -7421,13 +7401,6 @@ ALTER TABLE ONLY public.publication_attempt_cover_input
 ALTER TABLE ONLY public.publication_attempt_cover_input
     ADD CONSTRAINT publication_attempt_cover_input_release_position_fkey FOREIGN KEY (position_id, release_id) REFERENCES public.release_track(id, release_id) ON DELETE RESTRICT;
 
-
---
--- Name: publication_automatic_album_legacy_position publication_automatic_album__apply_operation_id_album_del_fkey1; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.publication_automatic_album_legacy_position
-    ADD CONSTRAINT publication_automatic_album__apply_operation_id_album_del_fkey1 FOREIGN KEY (apply_operation_id, album_delivery) REFERENCES public.publication_automatic_album(apply_operation_id, album_delivery) ON UPDATE CASCADE ON DELETE CASCADE;
 
 
 --
