@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -780,8 +781,21 @@ func TestSourceAnalysisInputPreparerRejectsReplacedSourceNamespace(t *testing.T)
 					if replaceParent {
 						parent := filepath.Dir(originalPath)
 						moved := parent + "-original"
+						// Windows blocks a directory rename with an open descendant.
+						// Park the borrowed file outside it, then restore the old tree.
+						parked := filepath.Join(fixture.sourcePath, "audio.bin")
+						if runtime.GOOS == "windows" {
+							if err := os.Rename(originalPath, parked); err != nil {
+								return err
+							}
+						}
 						if err := os.Rename(parent, moved); err != nil {
 							return err
+						}
+						if runtime.GOOS == "windows" {
+							if err := os.Rename(parked, filepath.Join(moved, "audio.bin")); err != nil {
+								return err
+							}
 						}
 						if err := os.Mkdir(parent, 0o700); err != nil {
 							return err

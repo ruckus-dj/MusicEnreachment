@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -105,7 +106,7 @@ func TestFirstPublicationReturnWakesConcurrentReconciliationDemand(t *testing.T)
 	verified := time.Now().UTC()
 	if err := repo.CreateInstallation(ctx, &ToolInstallation{
 		ID: installationID, PackageKind: "ffmpeg", PlatformGOOS: runtime.GOOS, PlatformGOARCH: runtime.GOARCH,
-		SourceName: "fixture", ReleaseIdentity: "return-fixture", RelativePath: "ffmpeg/return-fixture",
+		SourceName: "fixture", ReleaseIdentity: "return-fixture", RelativePath: filepath.Join("ffmpeg", "return-fixture"),
 		State: "ready", ExecutableVerificationOutput: verification, Version: "ffmpeg 7.0 + ffprobe 7.0",
 		ArtifactIdentities: []byte(`{}`), VerifiedAt: &verified,
 	}); err != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -320,9 +321,23 @@ func TestRecoverOrdinaryInstallReadsConfiguredRootAfterNativeMove(t *testing.T) 
 	}
 	// Replace the configured tree while preserving the original native
 	// handles. The new tree deliberately has the same file version.
-	oldRoot := filepath.Join(t.TempDir(), "old-root")
-	if err := os.Rename(output, oldRoot); err != nil {
-		t.Fatal(err)
+	oldRoot := output
+	if runtime.GOOS == "windows" {
+		// Windows pins the tree while the staging lease is open. Redirect
+		// configured readback without disturbing the original handles.
+		output, err = filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		work.outputRoot = output
+		if err := work.verify(ctx); err != nil {
+			t.Fatalf("pinned staging must remain valid before readback: %v", err)
+		}
+	} else {
+		oldRoot = filepath.Join(t.TempDir(), "old-root")
+		if err := os.Rename(output, oldRoot); err != nil {
+			t.Fatal(err)
+		}
 	}
 	target := filepath.Join(output, filepath.FromSlash(simpleStagingTestTarget))
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
