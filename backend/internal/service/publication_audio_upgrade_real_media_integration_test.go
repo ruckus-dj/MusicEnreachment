@@ -1159,7 +1159,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			}
 		},
 	}
-	testPublicationSourceExecution(t, "Track.flac", true, false, scenario)
+	testPublicationSourceExecution(t, scenario)
 }
 
 type toolsManagedExecutables struct{ ffmpeg, ffprobe string }

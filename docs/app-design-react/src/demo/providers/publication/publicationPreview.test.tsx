@@ -1,5 +1,4 @@
 import {
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -7,7 +6,7 @@ import {
   within,
 } from "@testing-library/react";
 import { useEffect } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { firstPublicationPreviewMessages } from "../../../ui/features/library/firstPublicationPreviewMessages";
 import { ContextPublicationPreviewOutlet } from "../../../ui/features/publication/ContextPublicationPreview";
 import { contextPublicationPreviewMessages } from "../../../ui/features/publication/contextPublicationPreviewMessages";
@@ -33,11 +32,6 @@ import {
   fixturePublicationDestination,
   type PublicationDestination,
 } from "./publicationOutput";
-
-afterEach(() => {
-  cleanup();
-  localStorage.clear();
-});
 
 const release = originalReleases.find((item) => item.id === "north")!;
 const publishedTrack = release.tracks.find((track) => track.published)!;

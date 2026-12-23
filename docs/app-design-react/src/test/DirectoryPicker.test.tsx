@@ -1,12 +1,6 @@
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { browseDemoDirectory } from "../demo/fixtures/directoryBrowseDemo";
 import { directoryPickerMessages } from "../ui/components/DirectoryPickerMessages";
 import {
@@ -14,11 +8,6 @@ import {
   type DirectoryPage,
   DirectoryPickerView,
 } from "../ui/components/DirectoryPickerView";
-
-afterEach(() => {
-  cleanup();
-  localStorage.clear();
-});
 
 it.each([
   ["en", "/not-in-the-demo-tree", "notFound"],

@@ -13,7 +13,6 @@ import { SourcesScreen } from "./sourcesScreen";
 
 const rootPath = "/api/sources/root-refresh";
 export const operationPath = "/api/operations/scan-refresh";
-const rootError = "The source directory is not readable.";
 export const operationError =
   "The source tree could not be read. Retry the scan.";
 
@@ -58,7 +57,6 @@ export function scanFixture() {
     locations: [savedLocation],
     rootReads: 0,
     locationReads: 0,
-    refused: false,
     retryRequests: 0,
   };
   server.use(
@@ -75,11 +73,7 @@ export function scanFixture() {
     }),
     http.get("/api/operations", () => HttpResponse.json({ operations: [] })),
     http.get(operationPath, () => HttpResponse.json(fixture.operation)),
-    http.post(`${rootPath}/scan`, () =>
-      fixture.refused
-        ? HttpResponse.json({ detail: rootError }, { status: 400 })
-        : HttpResponse.json(fixture.operation),
-    ),
+    http.post(`${rootPath}/scan`, () => HttpResponse.json(fixture.operation)),
     http.post(`${operationPath}/retry`, () => {
       fixture.retryRequests += 1;
       fixture.operation = {

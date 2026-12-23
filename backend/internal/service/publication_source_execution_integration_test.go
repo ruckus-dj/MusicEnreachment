@@ -18,8 +18,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	riverdatabasesql "github.com/riverqueue/river/riverdriver/riverdatabasesql"
-	rivermigrate "github.com/riverqueue/river/rivermigrate"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	integrationtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
@@ -43,7 +41,7 @@ func TestFirstPublicationPreviewConfirmationDeliveryPostgreSQL(t *testing.T) {
 		},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			testPublicationSourceExecution(t, "Track.flac", true, scenario)
+			testPublicationSourceExecution(t, scenario)
 		})
 	}
 }
@@ -56,8 +54,6 @@ type firstPublicationTemplateScenario struct {
 	fromMatchingReceipt bool
 	recordingTitle      string
 }
-
-type explicitFirstPublicationAuthority struct{}
 
 func seedFirstPublicationMatchingReceipt(t *testing.T, ctx context.Context, db *bun.DB, releaseID, positionID, trackID, variantID, workID uuid.UUID) *persistence.MatchingReceiptPublicationSource {
 	t.Helper()
@@ -148,18 +144,10 @@ type publicationDeliveryScenario struct {
 	run                   func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, jobID int64, source, output, target string, original []byte)
 }
 
-func testPublicationSourceExecution(t *testing.T, target string, confirmation ...any) {
+func testPublicationSourceExecution(t *testing.T, confirmation ...any) {
 	t.Helper()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	driver := riverdatabasesql.New(db.DB)
-	migrator, err := rivermigrate.New(driver, nil)
-	if err != nil {
-		t.Fatalf("create River migrator: %v", err)
-	}
-	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
-		t.Fatalf("apply River migrations: %v", err)
-	}
 	manager := persistence.NewSetupManagerRepository(db)
 
 	sourceRoot, err := filepath.EvalSymlinks(t.TempDir())
@@ -177,16 +165,13 @@ func testPublicationSourceExecution(t *testing.T, target string, confirmation ..
 			}
 		}
 	}
-	sourceBytes := []byte("integration audio bytes")
-	if target != "" {
-		sourceBytes, err = os.ReadFile("../integrations/metadata/testdata/eg.flac")
-		if err != nil {
-			t.Fatal(err)
-		}
-		sourceBytes, err = flacFixtureWithoutPictures(sourceBytes)
-		if err != nil {
-			t.Fatal(err)
-		}
+	sourceBytes, err := os.ReadFile("../integrations/metadata/testdata/eg.flac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceBytes, err = flacFixtureWithoutPictures(sourceBytes)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(sourceFile, sourceBytes, 0o600); err != nil {
 		t.Fatal(err)
@@ -281,376 +266,250 @@ func testPublicationSourceExecution(t *testing.T, target string, confirmation ..
 		}
 	}
 	installationID := uuid.New()
-	tools := []persistence.SourceAnalysisToolSelection{
-		{PackageKind: "ffmpeg", InstallationID: installationID, RelativePath: "bin/ffmpeg", Executable: "ffmpeg", Version: "ffmpeg 1 + ffprobe 1", VersionBanner: "ffmpeg version 1"},
-		{PackageKind: "ffmpeg", InstallationID: installationID, RelativePath: "bin/ffmpeg", Executable: "ffprobe", Version: "ffmpeg 1 + ffprobe 1", VersionBanner: "ffprobe version 1"},
-	}
-	inputs := persistence.PublicationInputs{Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion, IntentKind: "audio", InitialLyrics: &persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 1}, Format: "source", DesiredTags: map[string][]string{}, Tools: tools, Audio: &persistence.PublicationAudioInput{
-		WorkID: workID, RootID: rootID, LocationID: locationID, MediaVariantID: variantID, ProbeResultID: variantID,
-		ConfiguredRootPath: sourceRoot, InventoryRootPath: sourceRoot, RelativePath: "track.flac", SizeBytes: info.Size(), MTime: oldMTime,
-		AnalysisPolicyVersion: 1, FFProbeVersion: "ffprobe 1", AudioFacts: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: preparationBoolPointer(true), Channels: preparationIntPointer(2), ChannelLayout: "stereo", SampleRate: preparationIntPointer(48000), BitDepth: preparationIntPointer(24), Container: "flac", SupportedSourceContainer: true},
-	}}
-	frozen, err := json.Marshal(inputs)
+	output, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	operationID, candidateID, holdID := uuid.New(), uuid.New(), uuid.New()
-	expectedAuthorityMode := ""
-	var scenarioOutput string
-	var riverJobID int64
-	if err := db.NewRaw(`INSERT INTO river_job(kind,args,queue,state,attempt)
-		VALUES (?,jsonb_build_object('operation_id', ?::text),?,'available',0) RETURNING id`,
-		(publication.AssetsArgs{}).Kind(), operationID, publication.AssetsQueue).Scan(ctx, &riverJobID); err != nil {
+	toolsRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, _ := json.Marshal(map[string]any{"version": 1, "position_id": positionID, "output_epoch": epoch, "intent_kind": "audio"})
-	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,finished_at) VALUES (?,'publish_track_v1','succeeded','queued',?::jsonb,1,?,now())`, operationID, string(snapshot), riverJobID); err != nil {
+	dir := filepath.Join(toolsRoot, "ffmpeg", "1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	manifest, _ := json.Marshal(map[string]any{"version": 1, "nodes": []persistence.PublicationNamespaceNode{{CanonicalKey: "root", RelativePath: "root", NodeKind: "dir", DirectoryScope: "root"}, {CanonicalKey: "track.flac", RelativePath: "track.flac", NodeKind: "file"}}})
-	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication_attempt(operation_id,position_id,epoch,expected_generation,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest) VALUES (?,?,?,NULL,?,'audio','queued',?::jsonb,?::jsonb)`, operationID, positionID, epoch, candidateID, string(frozen), string(manifest)); err != nil {
+	for _, name := range []string{"ffmpeg", "ffprobe"} {
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("controlled command transport"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verified := time.Now().UTC()
+	versions := map[string]string{}
+	for _, name := range integrationtools.ExpectedExecutables(integrationtools.PackageFFmpeg, runtime.GOOS) {
+		versions[name] = strings.TrimSuffix(name, ".exe") + " version 1"
+	}
+	executableVersions, err := json.Marshal(versions)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE operation SET state='queued', finished_at=NULL WHERE id=?`, operationID); err != nil {
+	installation := &persistence.ToolInstallation{ID: installationID, PackageKind: "ffmpeg", PlatformGOOS: runtime.GOOS, PlatformGOARCH: runtime.GOARCH, SourceName: "fixture", ReleaseIdentity: "1", RelativePath: filepath.Join("ffmpeg", "1"), Version: "ffmpeg 1 + ffprobe 1", State: "ready", VerifiedAt: &verified, ArtifactIdentities: json.RawMessage(`{}`), ExecutableVerificationOutput: executableVersions}
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetToolsDirectory(ctx, toolsRoot, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO publication_source_hold(operation_id,application_attempt,river_job_id,epoch,hold_uuid,source_root_id,source_location_id,work_id,media_variant_id,configured_path,inventory_path,relative_path,size_bytes,mtime) VALUES (?,1,?,?,?,?,?,?,?,?,?,'track.flac',?,?)`, operationID, riverJobID, epoch, holdID, rootID, locationID, workID, variantID, sourceRoot, sourceRoot, info.Size(), oldMTime); err != nil {
+	if err := registry.SetOutputDirectory(ctx, output, ""); err != nil {
 		t.Fatal(err)
 	}
-	if target != "" {
-		output, err := filepath.EvalSymlinks(t.TempDir())
+	if err := os.Mkdir(filepath.Join(output, "analysis"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.CreateInstallation(ctx, installation); err != nil {
+		t.Fatal(err)
+	}
+
+	target := "Track.flac"
+	// Keep the existing namespace claim without staging a disposable operation.
+	key := strings.ToLower(target)
+	digest := sha256.Sum256([]byte(key))
+	if _, err := db.ExecContext(ctx, `INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id)
+		VALUES (?,?,?,?,?,'file',?)`, uuid.New(), epoch, digest[:], key, target, positionID); err != nil {
+		t.Fatal(err)
+	}
+	expectedTitle := "Published track"
+	expectedAuthorityMode := "automatic"
+	if err := persistence.NewSettingsRepository(db).Set(ctx, settings.PublicationPathTemplateKey, "Track.{EXT}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistence.NewSettingsRepository(db).SetMany(ctx, map[string]string{
+		settings.PublicationFormatKey:        "source",
+		settings.ActiveFFmpegInstallationKey: installationID.String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO track_artist(track_id,artist_id,position,name,name_join_phrase) VALUES (?,?,0,'Artist','')`, trackID, artistID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE local_track SET metadata=jsonb_set(metadata,'{artist_credit_origin}','{"version":1,"kind":"recording_fallback"}'::jsonb,true) WHERE id=?`, trackID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE local_track SET title='Published track' WHERE id=?`, trackID); err != nil {
+		t.Fatal(err)
+	}
+	publications := NewLibraryPublications(manager, registry, libraryPublicationTestInserter{}, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH})
+	for _, option := range confirmation {
+		if run, ok := option.(func(*bun.DB, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, *LibraryPublications)); ok {
+			run(db, releaseID, positionID, trackID, epoch, publications)
+			return
+		}
+	}
+	var templateScenario firstPublicationTemplateScenario
+	for _, option := range confirmation {
+		if scenario, ok := option.(firstPublicationTemplateScenario); ok {
+			templateScenario = scenario
+		}
+	}
+	if title := templateScenario.recordingTitle; title != "" {
+		library := persistence.NewLibraryRepository(db)
+		before, err := library.ReadMetadata(ctx, librarymetadata.ScopeRecording, uuid.Nil, recordingID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		scenarioOutput = output
-		toolsRoot, err := filepath.EvalSymlinks(t.TempDir())
+		before.Envelope.Desired["title"] = librarymetadata.FieldValue{
+			State: librarymetadata.StateValue, Value: title,
+			Authority: librarymetadata.AuthorityManual, Provenance: librarymetadata.Provenance{Kind: librarymetadata.ProvenanceManual},
+		}
+		saved, err := library.UpdateMetadata(ctx, librarymetadata.ScopeRecording, uuid.Nil, recordingID, before.Revision, before.Envelope, nil)
+		if err != nil || saved.Revision != before.Revision+1 || saved.Envelope.Desired["title"].Value != title {
+			t.Fatalf("save recording title: revision %d, %v", saved.Revision, err)
+		}
+		expectedTitle = title
+	}
+	if templateScenario.defaultLayout {
+		if err := persistence.NewSettingsRepository(db).Set(ctx, settings.PublicationPathTemplateKey, publication.DefaultTemplate); err != nil {
+			t.Fatal(err)
+		}
+	} else if templateScenario.template != "" {
+		if err := persistence.NewSettingsRepository(db).Set(ctx, settings.PublicationPathTemplateKey, templateScenario.template); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, option := range confirmation {
+		if scenario, ok := option.(publicationDeliveryScenario); ok && scenario.beforeAdmission != nil {
+			scenario.beforeAdmission(ctx, db, manager, releaseID)
+		}
+	}
+	var receipt *persistence.MatchingReceiptPublicationSource
+	var preview FirstPublicationPreview
+	if templateScenario.fromMatchingReceipt {
+		receipt = seedFirstPublicationMatchingReceipt(t, ctx, db, releaseID, positionID, trackID, variantID, workID)
+		seedCompetingFirstPublicationSource(t, ctx, db, trackID, workID, sourceRoot, sourceBytes, oldMTime)
+		snapshot, readErr := manager.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
+		if readErr != nil || snapshot == nil || len(snapshot.Sources) != 2 {
+			t.Fatalf("both linked sources must be eligible for preview: %+v, %v", snapshot, readErr)
+		}
+		preview, err = publications.PreviewFirstFromMatchingReceipt(ctx, releaseID, positionID, *receipt, nil)
+		expectedAuthorityMode = "manual"
+	} else {
+		preview, err = publications.PreviewFirst(ctx, releaseID, positionID)
+	}
+	if err != nil || len(preview.Blockers) != 0 || preview.SelectedSource == nil {
+		t.Fatalf("first publication preview = %+v, %v", preview, err)
+	}
+	if preview.Current != nil || !slices.Equal(preview.DesiredTags.Tags["TITLE"], []string{expectedTitle}) {
+		t.Fatalf("first publication preview: current = %+v, TITLE = %q", preview.Current, preview.DesiredTags.Tags["TITLE"])
+	}
+	var sourceChoice *FirstPublicationSourceChoice
+	if receipt != nil {
+		if preview.SelectedSource.AssociationID != receipt.TrackSourceID || len(preview.SourceCandidates) != 1 ||
+			preview.SourceCandidates[0].AssociationID != receipt.TrackSourceID {
+			t.Fatalf("receipt preview exposed an unrelated association: %+v", preview.SourceCandidates)
+		}
+		sourceChoice = &FirstPublicationSourceChoice{
+			LocationID:     preview.SelectedSource.LocationID,
+			MediaVariantID: preview.SelectedSource.MediaVariantID,
+			StreamIndex:    preview.SelectedSource.StreamIndex,
+		}
+		substitute := *receipt
+		substitute.RequestID = uuid.New()
+		copied, err := db.NewRaw(`INSERT INTO local_matching_receipt(request_id,group_id,intent_hash,preview_digest,response)
+			SELECT ?,group_id,intent_hash,preview_digest,response FROM local_matching_receipt WHERE request_id=?`,
+			substitute.RequestID, receipt.RequestID).Exec(ctx)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("seed a second valid receipt: %v", err)
 		}
-		dir := filepath.Join(toolsRoot, "ffmpeg", "1")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
+		if n, err := copied.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("copied %d receipts, err=%v; want one", n, err)
 		}
-		for _, name := range []string{"ffmpeg", "ffprobe"} {
-			if runtime.GOOS == "windows" {
-				name += ".exe"
-			}
-			if err := os.WriteFile(filepath.Join(dir, name), []byte("controlled command transport"), 0o755); err != nil {
-				t.Fatal(err)
-			}
+		other, err := publications.PreviewFirstFromMatchingReceipt(ctx, releaseID, positionID, substitute, nil)
+		if err != nil || len(other.Blockers) != 0 || other.ContextDigest == preview.ContextDigest {
+			t.Fatalf("a second valid receipt must produce a distinct preview digest: %+v, %v", other, err)
 		}
-		verified := time.Now().UTC()
-		versions := map[string]string{}
-		for _, name := range integrationtools.ExpectedExecutables(integrationtools.PackageFFmpeg, runtime.GOOS) {
-			versions[name] = strings.TrimSuffix(name, ".exe") + " version 1"
+		if _, err := publications.AdmitFirst(ctx, releaseID, positionID, FirstPublicationConfirmation{
+			PreviewDigest: preview.ContextDigest, ExpectedEpoch: epoch, SourceChoice: sourceChoice, Receipt: &substitute,
+		}); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+			t.Fatalf("admit a substituted receipt with the original digest: %v; want conflict", err)
 		}
-		executableVersions, err := json.Marshal(versions)
-		if err != nil {
-			t.Fatal(err)
+	}
+	if templateScenario.defaultLayout {
+		if len(preview.PathComponents) != 4 {
+			t.Fatalf("default-layout preview components = %#v, want 4", preview.PathComponents)
 		}
-		installation := &persistence.ToolInstallation{ID: installationID, PackageKind: "ffmpeg", PlatformGOOS: runtime.GOOS, PlatformGOARCH: runtime.GOARCH, SourceName: "fixture", ReleaseIdentity: "1", RelativePath: filepath.Join("ffmpeg", "1"), Version: "ffmpeg 1 + ffprobe 1", State: "ready", VerifiedAt: &verified, ArtifactIdentities: json.RawMessage(`{}`), ExecutableVerificationOutput: executableVersions}
-		registry := settings.New(persistence.NewSettingsRepository(db), nil)
-		if err := registry.SetToolsDirectory(ctx, toolsRoot, ""); err != nil {
-			t.Fatal(err)
+		target = strings.Join(preview.PathComponents, "/")
+	} else if templateScenario.expectedPath != "" {
+		if got, want := strings.Join(preview.PathComponents, "/"), templateScenario.expectedPath; got != want {
+			t.Fatalf("custom nested preview path = %q, want %q", got, want)
 		}
-		if err := registry.SetOutputDirectory(ctx, output, ""); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(filepath.Join(output, "analysis"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := manager.CreateInstallation(ctx, installation); err != nil {
-			t.Fatal(err)
-		}
-		inputs.DesiredTags = map[string][]string{"TITLE": {"Published track"}, "ARTIST": {"Artist"}}
-		for index := range inputs.Tools {
-			inputs.Tools[index].RelativePath = "ffmpeg/1"
-		}
-		frozen, err := json.Marshal(inputs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		nodes := []persistence.PublicationNamespaceNode{{CanonicalKey: strings.ToLower(target), RelativePath: target, NodeKind: "file"}}
-		if strings.Contains(target, "/") {
-			nodes = append([]persistence.PublicationNamespaceNode{{CanonicalKey: "artist", RelativePath: "Artist", NodeKind: "dir", DirectoryScope: "artist"}, {CanonicalKey: "artist/album", RelativePath: "Artist/Album", NodeKind: "dir", DirectoryScope: "album"}}, nodes...)
-		}
-		manifest, err := json.Marshal(map[string]any{"version": 1, "nodes": nodes})
-		if err != nil {
-			t.Fatal(err)
-		}
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = tx.Rollback() }()
-		if _, err := tx.ExecContext(ctx, `UPDATE track_publication_attempt SET frozen_inputs=?::jsonb, namespace_manifest=?::jsonb WHERE operation_id=?`, string(frozen), string(manifest), operationID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE operation SET tools_read_required=true WHERE id=?`, operationID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO operation_tool_read_hold(operation_id,installation_id) VALUES (?,?)`, operationID, installationID); err != nil {
-			t.Fatal(err)
-		}
-		for _, node := range nodes {
-			id := uuid.New()
-			digest := sha256.Sum256([]byte(node.CanonicalKey))
-			var owner, scope any
-			if node.NodeKind == "file" {
-				owner = positionID
-			} else {
-				scope = node.DirectoryScope
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id,directory_scope_key) VALUES (?,?,?,?,?,?,?,?)`, id, epoch, digest[:], node.CanonicalKey, node.RelativePath, node.NodeKind, owner, scope); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation) VALUES (?,?,?)`, id, positionID, candidateID); err != nil {
-				t.Fatal(err)
+		target = strings.Join(preview.PathComponents, "/")
+	}
+	operationID, err := publications.AdmitFirst(ctx, releaseID, positionID, FirstPublicationConfirmation{
+		PreviewDigest: preview.ContextDigest, ExpectedEpoch: epoch, SourceChoice: sourceChoice, Receipt: receipt,
+	})
+	if err != nil {
+		t.Fatalf("confirm first publication: %v", err)
+	}
+	attempt, err := manager.ReadPublicationAttempt(ctx, operationID)
+	if err != nil || attempt == nil {
+		t.Fatalf("read admitted attempt = %+v, %v", attempt, err)
+	}
+	candidateID := attempt.CandidateGeneration
+	op, err := manager.GetOperation(ctx, operationID)
+	if err != nil || op.RiverJobID == nil {
+		t.Fatalf("read admitted operation = %+v, %v", op, err)
+	}
+	riverJobID := *op.RiverJobID
+
+	var commands PublicationCommandRunner = audioDeliveryTestCommands{}
+	skipStagedPreparation := false
+	for _, option := range confirmation {
+		if scenario, ok := option.(publicationDeliveryScenario); ok {
+			skipStagedPreparation = scenario.skipStagedPreparation
+			if scenario.preparationCommands != nil {
+				commands = scenario.preparationCommands
 			}
 		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
+	}
+	executor := NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).WithPreparedCandidateInserter(libraryPublicationTestInserter{})
+	riverJobID, deliveryCtx := startPreparedPublicationFixture(t, ctx, db, manager, registry, executor, operationID, riverJobID, skipStagedPreparation)
+	for _, option := range confirmation {
+		if scenario, ok := option.(publicationDeliveryScenario); ok {
+			scenario.run(ctx, deliveryCtx, db, manager, executor, operationID, riverJobID, sourceFile, output, target, sourceBytes)
+			return
 		}
-		expectedTitle := "Published track"
-		if len(confirmation) > 0 && confirmation[0] == true {
-			expectedAuthorityMode = "automatic"
-			// Remove only this fixture's synthetic admission. The source graph and
-			// verified installation remain the exact inputs consumed by PreviewFirst.
-			cleanup, err := db.BeginTx(ctx, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = cleanup.Rollback() }()
-			for _, table := range []string{"publication_source_hold", "operation_tool_read_hold", "publication_execution_claim", "track_publication_attempt"} {
-				if _, err := cleanup.ExecContext(ctx, "DELETE FROM "+table+" WHERE operation_id=?", operationID); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := cleanup.ExecContext(ctx, `DELETE FROM operation WHERE id=?`, operationID); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := cleanup.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, riverJobID); err != nil {
-				t.Fatal(err)
-			}
-			if err := cleanup.Commit(); err != nil {
-				t.Fatal(err)
-			}
-			// The synthetic admission reserved the same candidate namespace. Remove
-			// only its generation reservations before exercising real admission.
-			if _, err := db.ExecContext(ctx, `DELETE FROM publication_namespace_reservation WHERE position_id=? AND generation=?`, positionID, candidateID); err != nil {
-				t.Fatal(err)
-			}
-			if err := persistence.NewSettingsRepository(db).Set(ctx, settings.PublicationPathTemplateKey, "Track.{EXT}"); err != nil {
-				t.Fatal(err)
-			}
-			if err := persistence.NewSettingsRepository(db).SetMany(ctx, map[string]string{
-				settings.PublicationFormatKey:        "source",
-				settings.ActiveFFmpegInstallationKey: installationID.String(),
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO track_artist(track_id,artist_id,position,name,name_join_phrase) VALUES (?,?,0,'Artist','')`, trackID, artistID); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(ctx, `UPDATE local_track SET metadata=jsonb_set(metadata,'{artist_credit_origin}','{"version":1,"kind":"recording_fallback"}'::jsonb,true) WHERE id=?`, trackID); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(ctx, `UPDATE local_track SET title='Published track' WHERE id=?`, trackID); err != nil {
-				t.Fatal(err)
-			}
-			publications := NewLibraryPublications(manager, registry, libraryPublicationTestInserter{}, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH})
-			for _, option := range confirmation {
-				if run, ok := option.(func(*bun.DB, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, *LibraryPublications)); ok {
-					run(db, releaseID, positionID, trackID, epoch, publications)
-					return
-				}
-			}
-			var templateScenario firstPublicationTemplateScenario
-			for _, option := range confirmation {
-				if scenario, ok := option.(firstPublicationTemplateScenario); ok {
-					templateScenario = scenario
-				}
-			}
-			if title := templateScenario.recordingTitle; title != "" {
-				library := persistence.NewLibraryRepository(db)
-				before, err := library.ReadMetadata(ctx, librarymetadata.ScopeRecording, uuid.Nil, recordingID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				before.Envelope.Desired["title"] = librarymetadata.FieldValue{
-					State: librarymetadata.StateValue, Value: title,
-					Authority: librarymetadata.AuthorityManual, Provenance: librarymetadata.Provenance{Kind: librarymetadata.ProvenanceManual},
-				}
-				saved, err := library.UpdateMetadata(ctx, librarymetadata.ScopeRecording, uuid.Nil, recordingID, before.Revision, before.Envelope, nil)
-				if err != nil || saved.Revision != before.Revision+1 || saved.Envelope.Desired["title"].Value != title {
-					t.Fatalf("save recording title: revision %d, %v", saved.Revision, err)
-				}
-				expectedTitle = title
-			}
-			legacyDefaultLayout := len(confirmation) > 1 && confirmation[1] == true
-			if templateScenario.defaultLayout || legacyDefaultLayout {
-				if err := persistence.NewSettingsRepository(db).Set(ctx, settings.PublicationPathTemplateKey, publication.DefaultTemplate); err != nil {
-					t.Fatal(err)
-				}
-			} else if templateScenario.template != "" {
-				if err := persistence.NewSettingsRepository(db).Set(ctx, settings.PublicationPathTemplateKey, templateScenario.template); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for _, option := range confirmation {
-				if scenario, ok := option.(publicationDeliveryScenario); ok && scenario.beforeAdmission != nil {
-					scenario.beforeAdmission(ctx, db, manager, releaseID)
-				}
-			}
-			var receipt *persistence.MatchingReceiptPublicationSource
-			var preview FirstPublicationPreview
-			if templateScenario.fromMatchingReceipt {
-				receipt = seedFirstPublicationMatchingReceipt(t, ctx, db, releaseID, positionID, trackID, variantID, workID)
-				seedCompetingFirstPublicationSource(t, ctx, db, trackID, workID, sourceRoot, sourceBytes, oldMTime)
-				snapshot, readErr := manager.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
-				if readErr != nil || snapshot == nil || len(snapshot.Sources) != 2 {
-					t.Fatalf("both linked sources must be eligible for preview: %+v, %v", snapshot, readErr)
-				}
-				preview, err = publications.PreviewFirstFromMatchingReceipt(ctx, releaseID, positionID, *receipt, nil)
-				expectedAuthorityMode = "manual"
-			} else {
-				preview, err = publications.PreviewFirst(ctx, releaseID, positionID)
-			}
-			if err != nil || len(preview.Blockers) != 0 || preview.SelectedSource == nil {
-				t.Fatalf("first publication preview = %+v, %v", preview, err)
-			}
-			if preview.Current != nil || !slices.Equal(preview.DesiredTags.Tags["TITLE"], []string{expectedTitle}) {
-				t.Fatalf("first publication preview: current = %+v, TITLE = %q", preview.Current, preview.DesiredTags.Tags["TITLE"])
-			}
-			var sourceChoice *FirstPublicationSourceChoice
-			if receipt != nil {
-				if preview.SelectedSource.AssociationID != receipt.TrackSourceID || len(preview.SourceCandidates) != 1 ||
-					preview.SourceCandidates[0].AssociationID != receipt.TrackSourceID {
-					t.Fatalf("receipt preview exposed an unrelated association: %+v", preview.SourceCandidates)
-				}
-				sourceChoice = &FirstPublicationSourceChoice{
-					LocationID:     preview.SelectedSource.LocationID,
-					MediaVariantID: preview.SelectedSource.MediaVariantID,
-					StreamIndex:    preview.SelectedSource.StreamIndex,
-				}
-				substitute := *receipt
-				substitute.RequestID = uuid.New()
-				copied, err := db.NewRaw(`INSERT INTO local_matching_receipt(request_id,group_id,intent_hash,preview_digest,response)
-					SELECT ?,group_id,intent_hash,preview_digest,response FROM local_matching_receipt WHERE request_id=?`,
-					substitute.RequestID, receipt.RequestID).Exec(ctx)
-				if err != nil {
-					t.Fatalf("seed a second valid receipt: %v", err)
-				}
-				if n, err := copied.RowsAffected(); err != nil || n != 1 {
-					t.Fatalf("copied %d receipts, err=%v; want one", n, err)
-				}
-				other, err := publications.PreviewFirstFromMatchingReceipt(ctx, releaseID, positionID, substitute, nil)
-				if err != nil || len(other.Blockers) != 0 || other.ContextDigest == preview.ContextDigest {
-					t.Fatalf("a second valid receipt must produce a distinct preview digest: %+v, %v", other, err)
-				}
-				if _, err := publications.AdmitFirst(ctx, releaseID, positionID, FirstPublicationConfirmation{
-					PreviewDigest: preview.ContextDigest, ExpectedEpoch: epoch, SourceChoice: sourceChoice, Receipt: &substitute,
-				}); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-					t.Fatalf("admit a substituted receipt with the original digest: %v; want conflict", err)
-				}
-			}
-			for _, option := range confirmation {
-				if _, explicit := option.(explicitFirstPublicationAuthority); explicit {
-					choice := FirstPublicationSourceChoice{LocationID: preview.SelectedSource.LocationID, MediaVariantID: preview.SelectedSource.MediaVariantID, StreamIndex: preview.SelectedSource.StreamIndex}
-					sourceChoice = &choice
-					preview, err = publications.PreviewFirstSelected(ctx, releaseID, positionID, sourceChoice)
-					if err != nil || len(preview.Blockers) != 0 || preview.SelectedSource == nil {
-						t.Fatalf("explicit already-selected preview = %+v, %v", preview, err)
-					}
-					expectedAuthorityMode = "manual"
-				}
-			}
-			if templateScenario.defaultLayout || legacyDefaultLayout {
-				if len(preview.PathComponents) != 4 {
-					t.Fatalf("default-layout preview components = %#v, want 4", preview.PathComponents)
-				}
-				target = strings.Join(preview.PathComponents, "/")
-			} else if templateScenario.expectedPath != "" {
-				if got, want := strings.Join(preview.PathComponents, "/"), templateScenario.expectedPath; got != want {
-					t.Fatalf("custom nested preview path = %q, want %q", got, want)
-				}
-				target = strings.Join(preview.PathComponents, "/")
-			}
-			admittedID, err := publications.AdmitFirst(ctx, releaseID, positionID, FirstPublicationConfirmation{
-				PreviewDigest: preview.ContextDigest, ExpectedEpoch: epoch, SourceChoice: sourceChoice, Receipt: receipt,
-			})
-			if err != nil {
-				t.Fatalf("confirm first publication: %v", err)
-			}
-			operationID = admittedID
-			attempt, err := manager.ReadPublicationAttempt(ctx, operationID)
-			if err != nil || attempt == nil {
-				t.Fatalf("read admitted attempt = %+v, %v", attempt, err)
-			}
-			candidateID = attempt.CandidateGeneration
-			op, err := manager.GetOperation(ctx, operationID)
-			if err != nil || op.RiverJobID == nil {
-				t.Fatalf("read admitted operation = %+v, %v", op, err)
-			}
-			riverJobID = *op.RiverJobID
+	}
+	err = executor.ExecutePublicationDelivery(deliveryCtx, operationID, riverJobID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture, err := (metadata.Reader{}).Read(ctx, filepath.Join(output, filepath.FromSlash(target)), metadata.ReadRequest{CoverInspection: true})
+	if err != nil || !slices.Equal(capture.Tags["TITLE"], []string{expectedTitle}) {
+		t.Fatalf("published metadata = %#v, %v", capture.Tags, err)
+	}
+	var current persistence.TrackPublication
+	if err := db.NewSelect().Model(&current).Where("position_id=?", positionID).Scan(ctx); err != nil || current.Generation != candidateID {
+		t.Fatalf("current generation: %v", err)
+	}
+	authority, authorityErr := manager.ReadPositionSourceAuthority(ctx, positionID)
+	if authorityErr != nil || authority == nil || authority.Mode != expectedAuthorityMode || authority.PublicationGeneration != current.Generation || authority.PublicationEpoch != current.Epoch {
+		t.Fatalf("committed %s source authority = %+v, %v", expectedAuthorityMode, authority, authorityErr)
+	}
+	for _, table := range []string{"track_publication_attempt", "publication_execution_claim", "publication_source_hold", "operation_tool_read_hold"} {
+		var count int
+		if err := db.NewRaw(`SELECT count(*) FROM `+table+` WHERE operation_id=?`, operationID).Scan(ctx, &count); err != nil || count != 0 {
+			t.Fatalf("retained %s = %d, %v", table, count, err)
 		}
-		var commands PublicationCommandRunner = audioDeliveryTestCommands{}
-		skipStagedPreparation := false
-		for _, option := range confirmation {
-			if scenario, ok := option.(publicationDeliveryScenario); ok {
-				skipStagedPreparation = scenario.skipStagedPreparation
-				if scenario.preparationCommands != nil {
-					commands = scenario.preparationCommands
-				}
-			}
-		}
-		executor := NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).WithPreparedCandidateInserter(libraryPublicationTestInserter{})
-		riverJobID, deliveryCtx := startPreparedPublicationFixture(t, ctx, db, manager, registry, executor, operationID, riverJobID, skipStagedPreparation)
-		for _, option := range confirmation {
-			if scenario, ok := option.(publicationDeliveryScenario); ok {
-				scenario.run(ctx, deliveryCtx, db, manager, executor, operationID, riverJobID, sourceFile, scenarioOutput, target, sourceBytes)
-				return
-			}
-		}
-		err = executor.ExecutePublicationDelivery(deliveryCtx, operationID, riverJobID, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		capture, err := (metadata.Reader{}).Read(ctx, filepath.Join(output, filepath.FromSlash(target)), metadata.ReadRequest{CoverInspection: true})
-		if err != nil || !slices.Equal(capture.Tags["TITLE"], []string{expectedTitle}) {
-			t.Fatalf("published metadata = %#v, %v", capture.Tags, err)
-		}
-		var current persistence.TrackPublication
-		if err := db.NewSelect().Model(&current).Where("position_id=?", positionID).Scan(ctx); err != nil || current.Generation != candidateID {
-			t.Fatalf("current generation: %v", err)
-		}
-		if expectedAuthorityMode != "" {
-			authority, authorityErr := manager.ReadPositionSourceAuthority(ctx, positionID)
-			if authorityErr != nil || authority == nil || authority.Mode != expectedAuthorityMode || authority.PublicationGeneration != current.Generation || authority.PublicationEpoch != current.Epoch {
-				t.Fatalf("committed %s source authority = %+v, %v", expectedAuthorityMode, authority, authorityErr)
-			}
-		}
-		for _, table := range []string{"track_publication_attempt", "publication_execution_claim", "publication_source_hold", "operation_tool_read_hold"} {
-			var count int
-			if err := db.NewRaw(`SELECT count(*) FROM `+table+` WHERE operation_id=?`, operationID).Scan(ctx, &count); err != nil || count != 0 {
-				t.Fatalf("retained %s = %d, %v", table, count, err)
-			}
-		}
-		op, err := manager.GetOperation(ctx, operationID)
-		if err != nil || op.State != "succeeded" {
-			t.Fatalf("publication operation = %+v, %v", op, err)
-		}
-		actualSource, err := os.ReadFile(sourceFile)
-		if err != nil || !bytes.Equal(actualSource, sourceBytes) {
-			t.Fatal("source changed during publication")
-		}
-		return
+	}
+	op, err = manager.GetOperation(ctx, operationID)
+	if err != nil || op.State != "succeeded" {
+		t.Fatalf("publication operation = %+v, %v", op, err)
+	}
+	actualSource, err := os.ReadFile(sourceFile)
+	if err != nil || !bytes.Equal(actualSource, sourceBytes) {
+		t.Fatal("source changed during publication")
 	}
 }
-
-func preparationBoolPointer(value bool) *bool { return &value }
-
-func preparationIntPointer(value int) *int { return &value }
 
 // This transport exercises dispatch/settlement with real FLAC bytes, not codec
 // or executable compatibility. All metadata and filesystem readback stay native.

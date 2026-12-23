@@ -13,6 +13,9 @@ import (
 
 func TestScanPipelineMatchingErrorsCountProviderFailureOnce(t *testing.T) {
 	t.Parallel()
+	// Each case owns a separate scan, group, provider and request key.
+	// All reads and ledger writes are scoped to those IDs.
+	db := testpostgres.OpenMigratedWithRiver(t)
 	for _, tc := range []struct {
 		name               string
 		parentState        string
@@ -73,7 +76,6 @@ func TestScanPipelineMatchingErrorsCountProviderFailureOnce(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			db := testpostgres.OpenMigratedWithRiver(t)
 			inventory := persistence.NewSourceInventoryRepository(db)
 			exec := func(query string, args ...any) {
 				t.Helper()
@@ -83,7 +85,7 @@ func TestScanPipelineMatchingErrorsCountProviderFailureOnce(t *testing.T) {
 			}
 			scan, group, child := uuid.New(), uuid.New(), uuid.New()
 			provider, source := uuid.New(), uuid.New()
-			exec(`INSERT INTO provider(id,code) VALUES(?,'scan-pipeline-test')`, provider)
+			exec(`INSERT INTO provider(id,code) VALUES(?,?)`, provider, provider.String())
 			exec(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
 				VALUES(?,?,'scan-pipeline-test','https://musicbrainz.invalid/ws/2','test')`, source, provider)
 			exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
@@ -120,10 +122,10 @@ func TestScanPipelineMatchingErrorsCountProviderFailureOnce(t *testing.T) {
 				stage = "finished"
 			}
 			parent := admit(1, tc.parentState, stage)
-			kind, cacheKey, mbid := "provider_release_lookup", "release-lookup:test", ""
+			kind, cacheKey, mbid := "provider_release_lookup", "release-lookup:"+child.String(), ""
 			if tc.recording {
 				kind = "provider_recording_lookup"
-				mbid = "abcdef00-0000-4000-8000-000000000001"
+				mbid = uuid.NewString()
 				cacheKey = "recording-lookup:" + mbid
 			}
 			childState := tc.outcome

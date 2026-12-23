@@ -6,15 +6,6 @@ const persistencePackage =
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence";
 const shardCount = 2;
 const integrationTag = "-tags=integration";
-const testFlags = [
-	integrationTag,
-	"-count=1",
-	"-p",
-	"1",
-	"-parallel",
-	"4",
-	"-timeout=30m",
-];
 const topLevelPrefixes = ["Test", "Example", "Fuzz"];
 // "Test", "Example", and "Fuzz" are valid bare Go test names. The prefix check
 // plus whole-identifier validation rejects TestMain debug output such as
@@ -109,7 +100,7 @@ export function run(
 	return result.stdout ?? "";
 }
 
-function listTopLevelTests(spawn) {
+function listTopLevelTests(spawn, testFlags) {
 	return parseTestList(
 		run("go", ["test", ...testFlags, "-list=.", persistencePackage], {
 			capture: true,
@@ -118,7 +109,14 @@ function listTopLevelTests(spawn) {
 	);
 }
 
-export function main(spawn = spawnSync) {
+export function main(spawn = spawnSync, platform = process.platform) {
+	const testFlags = [
+		integrationTag,
+		"-count=1",
+		...(platform === "win32"
+			? ["-p", "1", "-parallel", "4", "-timeout=30m"]
+			: ["-p", "8", "-parallel", "8", "-timeout=10m"]),
+	];
 	const packages = run("go", ["list", integrationTag, "./..."], {
 		capture: true,
 		spawn,
@@ -150,7 +148,7 @@ export function main(spawn = spawnSync) {
 		runSuite(otherPackages);
 	}
 
-	const shards = partitionTests(listTopLevelTests(spawn));
+	const shards = partitionTests(listTopLevelTests(spawn, testFlags));
 	for (const [index, names] of shards.entries()) {
 		console.log(
 			`Persistence integration shard ${index + 1}/${shardCount} (${names.length} top-level tests): ${names.join(", ")}`,

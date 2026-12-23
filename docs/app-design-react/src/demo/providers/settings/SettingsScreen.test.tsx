@@ -18,7 +18,6 @@ import {
 import { readSettingsDraft, writeSettingsDraft } from "./settingsDraft";
 
 beforeEach(() => {
-  localStorage.clear();
   window.sessionStorage.clear();
   writeSettingsDraft(window.sessionStorage, null);
   window.location.hash = "";

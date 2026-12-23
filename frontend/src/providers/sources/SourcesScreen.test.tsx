@@ -494,9 +494,6 @@ it.each([
   const remove = vi.fn();
   server.use(
     http.get("/api/sources", () => json([])),
-    http.get("/api/source-analysis/artifacts/cleanup", () =>
-      HttpResponse.json({ candidates: [], count: 0 }),
-    ),
     http.get("/api/sources/root-1", () => HttpResponse.json(root())),
     http.get("/api/sources/root-2", () =>
       HttpResponse.json(root({ id: "root-2", display_name: "Архив" })),
@@ -602,9 +599,6 @@ describe("source root creation", () => {
         scanRequests += 1;
         return new HttpResponse(null, { status: 500 });
       }),
-      http.get("/api/source-analysis/artifacts/cleanup", () =>
-        HttpResponse.json({ candidates: [], count: 0 }),
-      ),
       http.post("/api/sources", async ({ request }) => {
         expect(await request.json()).toEqual({
           display_name: "Диск",
@@ -735,9 +729,6 @@ it("shares a pending row scan with the detail card without starting it twice", a
   );
   server.use(
     http.get("/api/sources", () => json([source])),
-    http.get("/api/source-analysis/artifacts/cleanup", () =>
-      HttpResponse.json({ candidates: [], count: 0 }),
-    ),
     http.get("/api/sources/root-1", () => HttpResponse.json(source)),
     locationsHandler([]),
     http.get("/api/operations", () => {
