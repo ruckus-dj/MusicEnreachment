@@ -38,7 +38,6 @@ function generalModel(
       onChange: noop,
       onSave: noop,
     },
-    sha256: { enabled: false, onChange: noop },
     logLevel: { value: "info", onChange: noop },
     cleanup: {
       enabled: false,
@@ -93,9 +92,22 @@ describe("SettingsHelpDetails", () => {
   });
 });
 
-describe.each(["en", "ru"] as const)("source deletion help (%s)", (locale) => {
-  it("keeps the destructive caveat visible and discloses only safeguards", () => {
+describe.each(["en", "ru"] as const)("general settings (%s)", (locale) => {
+  it("checks publication controls, absence of SHA-256 and source deletion safeguards", () => {
     render(<SettingsGeneralSection model={generalModel(locale)} />);
+    expect(
+      screen.getByRole("switch", {
+        name:
+          locale === "en"
+            ? "Automatically publish matched tracks"
+            : "Автоматически публиковать сопоставленные треки",
+      }),
+    ).toBeInTheDocument();
+
+    const name = /sha[-\s]?256/i;
+    expect(screen.queryByRole("switch", { name })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name })).not.toBeInTheDocument();
+
     const section = screen.getByRole("region", {
       name: locale === "en" ? "Source deletion" : "Удаление исходников",
     });

@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -191,7 +192,7 @@ func currentArtistDisplayEvidence(evidence json.RawMessage, graph ProviderMatchi
 	if len(raw) == 0 || json.Unmarshal(raw, &proposal) != nil || proposal == nil {
 		return evidence, nil
 	}
-	releases := make(map[uuid.UUID]MatchingRelease, len(graph.Releases))
+	releases := make(map[uuid.UUID]catalogdb.MatchingRelease, len(graph.Releases))
 	for _, release := range graph.Releases {
 		releases[release.ID] = release
 	}
@@ -200,7 +201,7 @@ func currentArtistDisplayEvidence(evidence json.RawMessage, graph ProviderMatchi
 		if !ok || live.ProviderKey != saved.ReleaseID || saved.TracklistComplete && len(saved.Positions) != len(live.Tracks) {
 			return false
 		}
-		tracks := make(map[uuid.UUID]MatchingReleaseTrack, len(live.Tracks))
+		tracks := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(live.Tracks))
 		for _, track := range live.Tracks {
 			tracks[track.ID] = track
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -321,7 +322,7 @@ func checkAssignments(
 	for i, member := range input.Intent.CapturedMembers {
 		tags[member.MemberID] = input.Tags[i]
 	}
-	tracks := make(map[uuid.UUID]persistence.MatchingReleaseTrack, len(release.Tracks))
+	tracks := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(release.Tracks))
 	for _, track := range release.Tracks {
 		tracks[track.ID] = track
 	}

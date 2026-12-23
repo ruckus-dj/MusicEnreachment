@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // NormalizeMusicBrainzReleaseSearch converts SDK projections to the persisted
@@ -428,9 +429,9 @@ func setNormalizedReleaseTracks(
 			return err
 		}
 		if entity.FieldEvidence == nil {
-			entity.FieldEvidence = make(map[string]persistence.ProviderFieldEvidence)
+			entity.FieldEvidence = make(map[string]catalogdb.FieldEvidence)
 		}
-		entity.FieldEvidence["normalized_tracks"] = persistence.ProviderFieldEvidence{Authority: authority}
+		entity.FieldEvidence["normalized_tracks"] = catalogdb.FieldEvidence{Authority: authority}
 		return nil
 	}
 	return fmt.Errorf("normalized MusicBrainz release entity is missing")
@@ -462,7 +463,7 @@ func normalizeRecording(data json.RawMessage, graph *persistence.ProviderGraph, 
 		for i := range graph.Entities {
 			entity := &graph.Entities[i]
 			if entity.Kind == "recording" && entity.ProviderKey == recording.ProviderKey {
-				entity.FieldEvidence[persistence.DirectRecordingLookupEvidence] = persistence.ProviderFieldEvidence{Authority: authority}
+				entity.FieldEvidence[persistence.DirectRecordingLookupEvidence] = catalogdb.FieldEvidence{Authority: authority}
 				break
 			}
 		}
@@ -510,12 +511,12 @@ func appendSourceEntity(graph *persistence.ProviderGraph, kind, id, name string,
 			return err
 		}
 		if entity.FieldEvidence == nil {
-			entity.FieldEvidence = make(map[string]persistence.ProviderFieldEvidence)
+			entity.FieldEvidence = make(map[string]catalogdb.FieldEvidence)
 		}
 		for field, value := range fields {
 			if fieldEvidenceWins(entity.FieldEvidence[field], authority) {
 				previous[field] = value
-				entity.FieldEvidence[field] = persistence.ProviderFieldEvidence{Authority: authority}
+				entity.FieldEvidence[field] = catalogdb.FieldEvidence{Authority: authority}
 			}
 		}
 		entity.Fields, err = json.Marshal(previous)
@@ -524,7 +525,7 @@ func appendSourceEntity(graph *persistence.ProviderGraph, kind, id, name string,
 		}
 		if fieldEvidenceWins(entity.FieldEvidence["name"], authority) {
 			entity.Name = name
-			entity.FieldEvidence["name"] = persistence.ProviderFieldEvidence{Authority: authority}
+			entity.FieldEvidence["name"] = catalogdb.FieldEvidence{Authority: authority}
 		}
 		if authority > entity.Authority {
 			entity.Authority = authority
@@ -533,18 +534,18 @@ func appendSourceEntity(graph *persistence.ProviderGraph, kind, id, name string,
 		entity.Complete = entity.Complete || complete
 		return nil
 	}
-	evidence := make(map[string]persistence.ProviderFieldEvidence, len(fields)+1)
+	evidence := make(map[string]catalogdb.FieldEvidence, len(fields)+1)
 	for field := range fields {
-		evidence[field] = persistence.ProviderFieldEvidence{Authority: authority}
+		evidence[field] = catalogdb.FieldEvidence{Authority: authority}
 	}
-	evidence["name"] = persistence.ProviderFieldEvidence{Authority: authority}
+	evidence["name"] = catalogdb.FieldEvidence{Authority: authority}
 	graph.Entities = append(graph.Entities, persistence.ProviderSourceEntity{
 		Kind: kind, ProviderKey: key, Name: name, Fields: encoded, RawSource: rawBytes, Authority: authority, FieldEvidence: evidence, Complete: complete,
 	})
 	return nil
 }
 
-func fieldEvidenceWins(previous persistence.ProviderFieldEvidence, authority int) bool {
+func fieldEvidenceWins(previous catalogdb.FieldEvidence, authority int) bool {
 	return authority >= previous.Authority
 }
 
@@ -659,7 +660,7 @@ func setReleaseRelations(graph *persistence.ProviderGraph, releaseID string, raw
 		}
 		if fieldEvidenceWins(target.FieldEvidence["normalized_artist_credits"], authority) {
 			fields["normalized_artist_credits"] = encoded
-			target.FieldEvidence["normalized_artist_credits"] = persistence.ProviderFieldEvidence{Authority: authority}
+			target.FieldEvidence["normalized_artist_credits"] = catalogdb.FieldEvidence{Authority: authority}
 		}
 	}
 	encoded, err := json.Marshal(fields)

@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -40,7 +42,7 @@ func TestLocalProviderCRUDPreservesIdentityAndCrossProviderReferencesPostgreSQL(
 	testpostgres.SeedCatalogRevisions(t, db)
 
 	catalog := NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db,
-		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
+		local.NewRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
 	recording, err := catalog.Create(ctx, "recording", LocalProviderItem{
 		Title: "Saved recording",
 		Credits: []LocalProviderCredit{
@@ -128,6 +130,77 @@ func TestLocalProviderCRUDPreservesIdentityAndCrossProviderReferencesPostgreSQL(
 	}
 	if edition := read.Edition; edition == nil || edition.TrackCount != 1 || edition.ReleaseDate != "1999-02" || edition.Country != "JP" || edition.Format != "CD" || edition.Label != "First label" || edition.CatalogNumber != "CAT-1" || edition.Disambiguation != "Limited" {
 		t.Fatalf("created release edition = %#v", edition)
+	}
+
+	other, err := catalog.Create(ctx, "release", LocalProviderItem{
+		Title: "Other edition", ReleaseGroupTitle: "Other group",
+		Tracks: []LocalProviderTrack{{RecordingID: recording.ID}, {RecordingID: recording.ID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(other.Tracks) != 2 {
+		t.Fatalf("expected two positions: %+v", other.Tracks)
+	}
+	first, second := other.Tracks[0].ID, other.Tracks[1].ID
+	revisions := func() map[uuid.UUID]int64 {
+		t.Helper()
+		var rows []struct {
+			OwnerID  uuid.UUID
+			Revision int64
+		}
+		if err := db.NewRaw(`SELECT owner_id, revision FROM catalog_edge_revision
+			WHERE (scope='track_layout' AND owner_id IN (?,?)) OR (scope='recording_layout' AND owner_id=?)`,
+			first, second, recording.ID).Scan(ctx, &rows); err != nil {
+			t.Fatal(err)
+		}
+		result := make(map[uuid.UUID]int64)
+		for _, row := range rows {
+			result[row.OwnerID] = row.Revision
+		}
+		if len(result) != 3 {
+			t.Fatalf("layout revisions: %v", result)
+		}
+		return result
+	}
+	initial := revisions()
+	other.Tracks[0], other.Tracks[1] = other.Tracks[1], other.Tracks[0]
+	other.Tracks[0].TitleOverride = new("Reordered")
+	other, err = catalog.Update(ctx, "release", other.ID, other)
+	if err != nil || len(other.Tracks) != 2 || other.Tracks[0].ID != second || other.Tracks[1].ID != first || other.Tracks[0].TitleOverride == nil || *other.Tracks[0].TitleOverride != "Reordered" {
+		t.Fatalf("reorder: %+v, %v", other, err)
+	}
+	for id, rev := range revisions() {
+		if initial[id] == rev {
+			t.Fatalf("unchanged layout revision for %s", id)
+		}
+	}
+	layoutRevision := func() int64 {
+		t.Helper()
+		var revision int64
+		if err := db.NewRaw(`SELECT revision FROM catalog_edge_revision WHERE scope='release_layout' AND owner_id=?`, created.ID).Scan(ctx, &revision); err != nil {
+			t.Fatal(err)
+		}
+		return revision
+	}
+	before := layoutRevision()
+	invalid := created
+	invalid.Title = "Rollback title"
+	invalid.Credits = []LocalProviderCredit{{ArtistID: externalArtistID, Name: "Rollback credit"}}
+	override := "Rollback override"
+	invalid.Tracks = []LocalProviderTrack{
+		{ID: created.Tracks[0].ID, RecordingID: recording.ID, TitleOverride: &override},
+		other.Tracks[0],
+	}
+	if _, err := catalog.Update(ctx, "release", created.ID, invalid); err == nil || !strings.Contains(err.Error(), "does not belong to this release") {
+		t.Fatalf("foreign track update error = %v", err)
+	}
+	if after, err := catalog.Read(ctx, "release", created.ID); err != nil || !reflect.DeepEqual(after, read) {
+		t.Fatalf("failed edit changed release: %#v, err=%v", after, err)
+	}
+
+	if after := layoutRevision(); after != before {
+		t.Fatalf("failed edit advanced release layout from %d to %d", before, after)
 	}
 
 	trackID := created.Tracks[0].ID
@@ -219,6 +292,15 @@ func TestLocalProviderCRUDPreservesIdentityAndCrossProviderReferencesPostgreSQL(
 	}
 	if present || medium.Valid || position.Valid {
 		t.Fatalf("omitted track retained live position: present=%v medium=%v position=%v", present, medium, position)
+	}
+	var title, artist string
+	if err := db.NewRaw(`SELECT r.title,a.name FROM provider_recording r
+		JOIN provider_artist a ON a.provider_id=r.provider_id
+		WHERE r.provider_id=? AND r.id=? AND a.id=?`, externalProviderID, externalRecordingID, externalArtistID).Scan(ctx, &title, &artist); err != nil {
+		t.Fatalf("read shared recording and artist after retiring position: %v", err)
+	}
+	if title != "External recording" || artist != "External artist" {
+		t.Fatalf("retiring position changed shared recording or artist: %q, %q", title, artist)
 	}
 	page, err := catalog.List(ctx, "releases", "renamed", "local", 10, 0)
 	if err != nil {

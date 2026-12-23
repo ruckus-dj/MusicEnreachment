@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -248,7 +249,7 @@ func readFallbackCurrentReviewLayouts(ctx context.Context, tx bun.Tx, providerID
 	if err := readMatchingReleases(ctx, tx, source.ID, source.ProviderID, keys, &graph.Releases); err != nil {
 		return graph, fmt.Errorf("read current fallback review layouts: %w", err)
 	}
-	graph.Releases = slices.DeleteFunc(graph.Releases, func(release MatchingRelease) bool {
+	graph.Releases = slices.DeleteFunc(graph.Releases, func(release catalogdb.MatchingRelease) bool {
 		return !release.Complete || !canonicalMatchingReleaseComplete(release)
 	})
 	// Terminal alternatives need the current release-owned layout, not direct
@@ -257,7 +258,7 @@ func readFallbackCurrentReviewLayouts(ctx context.Context, tx bun.Tx, providerID
 	return graph, nil
 }
 
-func fallbackDecisionFitsCurrentRelease(decision persistedMatchingDecision, fullEdition bool, release MatchingRelease) bool {
+func fallbackDecisionFitsCurrentRelease(decision persistedMatchingDecision, fullEdition bool, release catalogdb.MatchingRelease) bool {
 	if decision.SelectedRelease == nil || release.ID != decision.SelectedRelease.ProviderReleaseID ||
 		release.ProviderKey != decision.SelectedRelease.ProviderReleaseKey || !release.Complete {
 		return false
@@ -265,7 +266,7 @@ func fallbackDecisionFitsCurrentRelease(decision persistedMatchingDecision, full
 	if fullEdition && matchingDecisionCoversWholeSelectedTracklist(decision, release) != nil {
 		return false
 	}
-	byTrack := make(map[uuid.UUID]MatchingReleaseTrack, len(release.Tracks))
+	byTrack := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(release.Tracks))
 	for _, track := range release.Tracks {
 		byTrack[track.ID] = track
 	}

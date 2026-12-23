@@ -11,11 +11,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
 func readProviderGenreBaseline(ctx context.Context, tx bun.Tx, scope librarymetadata.Scope, ownerID uuid.UUID) (*ProviderGenreBaseline, error) {
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -94,14 +95,14 @@ func readProviderGenreBaseline(ctx context.Context, tx bun.Tx, scope librarymeta
 }
 
 type acceptedProviderReleaseFields struct {
-	source   catalogProviderSource
+	source   catalogdb.Source
 	key      string
 	fields   map[string]json.RawMessage
 	evidence map[string]json.RawMessage
 }
 
 func readAcceptedProviderReleaseFields(ctx context.Context, tx bun.Tx, ownerID uuid.UUID) (*acceptedProviderReleaseFields, error) {
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -150,7 +151,7 @@ func readProviderReleaseIdentifierBaseline(ctx context.Context, tx bun.Tx, owner
 
 func (accepted *acceptedProviderReleaseFields) identifierBaseline(ownerID uuid.UUID) (*ProviderReleaseIdentifierBaseline, error) {
 	source, fields, rawEvidence := accepted.source, accepted.fields, accepted.evidence
-	result := &ProviderReleaseIdentifierBaseline{ProviderCode: "musicbrainz", SourceID: source.ID, ProviderKey: accepted.key, Evidence: make(map[string]ProviderFieldEvidence)}
+	result := &ProviderReleaseIdentifierBaseline{ProviderCode: "musicbrainz", SourceID: source.ID, ProviderKey: accepted.key, Evidence: make(map[string]catalogdb.FieldEvidence)}
 	if raw, present := rawEvidence["asin"]; present {
 		evidence, err := acceptedReleaseFieldEvidence(raw)
 		if err != nil {
@@ -181,15 +182,15 @@ func (accepted *acceptedProviderReleaseFields) identifierBaseline(ownerID uuid.U
 		return nil, nil
 	}
 	identity := struct {
-		Version               int                              `json:"version"`
-		Owner                 uuid.UUID                        `json:"owner"`
-		Source                uuid.UUID                        `json:"source"`
-		ConfigurationIdentity string                           `json:"configuration_identity"`
-		Provider              string                           `json:"provider"`
-		Key                   string                           `json:"key"`
-		ASIN                  *string                          `json:"asin,omitempty"`
-		Script                *string                          `json:"script,omitempty"`
-		Evidence              map[string]ProviderFieldEvidence `json:"evidence"`
+		Version               int                                `json:"version"`
+		Owner                 uuid.UUID                          `json:"owner"`
+		Source                uuid.UUID                          `json:"source"`
+		ConfigurationIdentity string                             `json:"configuration_identity"`
+		Provider              string                             `json:"provider"`
+		Key                   string                             `json:"key"`
+		ASIN                  *string                            `json:"asin,omitempty"`
+		Script                *string                            `json:"script,omitempty"`
+		Evidence              map[string]catalogdb.FieldEvidence `json:"evidence"`
 	}{1, ownerID, source.ID, source.ConfigurationIdentity, "musicbrainz", accepted.key, result.ASIN, result.Script, result.Evidence}
 	encoded, err := json.Marshal(identity)
 	if err != nil {
@@ -200,17 +201,17 @@ func (accepted *acceptedProviderReleaseFields) identifierBaseline(ownerID uuid.U
 	return result, nil
 }
 
-func acceptedReleaseFieldEvidence(raw json.RawMessage) (ProviderFieldEvidence, error) {
+func acceptedReleaseFieldEvidence(raw json.RawMessage) (catalogdb.FieldEvidence, error) {
 	var object map[string]json.RawMessage
 	if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, &object) != nil || object == nil {
-		return ProviderFieldEvidence{}, errors.New("expected an evidence object")
+		return catalogdb.FieldEvidence{}, errors.New("expected an evidence object")
 	}
-	var result ProviderFieldEvidence
+	var result catalogdb.FieldEvidence
 	if err := strictNonnegativeInteger(object, "authority", &result.Authority); err != nil {
-		return ProviderFieldEvidence{}, err
+		return catalogdb.FieldEvidence{}, err
 	}
 	if err := strictNonnegativeInteger(object, "fetch_order", &result.FetchOrder); err != nil {
-		return ProviderFieldEvidence{}, err
+		return catalogdb.FieldEvidence{}, err
 	}
 	return result, nil
 }

@@ -117,7 +117,6 @@ export interface DemoSettings {
   acoustIDVerified?: boolean;
   hasGitHubToken?: boolean;
   lrclibEnabled?: boolean;
-  sha256Enabled?: boolean;
   concurrency?: string;
   backgroundLoad?: BackgroundLoadNumbers;
   matchingPairThreshold?: string;
@@ -166,7 +165,6 @@ export const initialDemoSettings: DemoSettings = {
   hasAcoustIDApplicationKey: false,
   acoustIDVerified: false,
   lrclibEnabled: true,
-  sha256Enabled: true,
   concurrency: "4",
   backgroundLoad: initialDemoBackgroundLoad,
   matchingPairThreshold: "0.70",
@@ -1555,10 +1553,6 @@ export function useDemoSettingsModel({
         onChange: (matchingPairThreshold) =>
           updateDraft({ matchingPairThreshold }),
         onSave: () => commitMatchingThreshold(),
-      },
-      sha256: {
-        enabled: settings.sha256Enabled ?? true,
-        onChange: (sha256Enabled) => update({ sha256Enabled }),
       },
       logLevel: {
         value: settings.logLevel ?? "info",

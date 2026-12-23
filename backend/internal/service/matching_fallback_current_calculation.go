@@ -8,11 +8,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // RankCurrentFallbackReleases returns the complete direct release universe in
 // canonical order. Search rank does not limit or order the scoring universe.
-func RankCurrentFallbackReleases(_ []persistence.IncomingGroupingCapture, releases []persistence.MatchingRelease) ([]string, error) {
+func RankCurrentFallbackReleases(_ []persistence.IncomingGroupingCapture, releases []catalogdb.MatchingRelease) ([]string, error) {
 	keys := make([]string, 0, len(releases))
 	for _, release := range releases {
 		keys = append(keys, release.ProviderKey)
@@ -42,7 +43,7 @@ func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 	}
 
 	keys := make([]string, 0)
-	releases := make([]persistence.MatchingRelease, 0)
+	releases := make([]catalogdb.MatchingRelease, 0)
 	releaseIndex := make(map[string]int)
 	firstStage := make(map[string]int)
 	for _, stage := range input.Stages {
@@ -136,7 +137,7 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 	for _, file := range view.Files {
 		result.MemberIDs = append(result.MemberIDs, file.VariantID)
 	}
-	var selected []persistence.MatchingRelease
+	var selected []catalogdb.MatchingRelease
 	for _, stage := range input.Stages {
 		result.Witness.ScoredStages = append(result.Witness.ScoredStages, stage.Witness)
 		if stage.Index == scored.StageIndex {

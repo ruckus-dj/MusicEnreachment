@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // MatchingLayoutDecisionSchemaVersion is the durable schema of a whole-layout
@@ -88,7 +89,7 @@ func (decision MatchingLayoutDecision) Validate(
 	expectedPolicyVersion string,
 	expectedPairThreshold float64,
 	readyMemberIDs []uuid.UUID,
-	candidateReleases []MatchingRelease,
+	candidateReleases []catalogdb.MatchingRelease,
 ) error {
 	if err := decision.validate(); err != nil {
 		return err
@@ -247,7 +248,7 @@ func matchingLayoutDecisionReadyMembers(ids []uuid.UUID) (map[uuid.UUID]struct{}
 	return members, nil
 }
 
-func matchingLayoutDecisionCandidateScope(releases []MatchingRelease) (map[uuid.UUID]map[uuid.UUID]struct{}, error) {
+func matchingLayoutDecisionCandidateScope(releases []catalogdb.MatchingRelease) (map[uuid.UUID]map[uuid.UUID]struct{}, error) {
 	scope := make(map[uuid.UUID]map[uuid.UUID]struct{}, len(releases))
 	for _, release := range releases {
 		if release.ID == uuid.Nil || !release.Complete {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // MatchingLayoutRecheckStatus reports whether a recovered MusicBrainz layout
@@ -44,7 +45,7 @@ type MatchingLayoutRecheckInput struct {
 	MusicBrainzSearchKeys     map[uuid.UUID]MatchingSearchKeys
 	MusicBrainzAcoustIDScores map[MatchingAcoustIDKey]float64
 
-	CurrentLocal               persistence.MatchingRelease
+	CurrentLocal               catalogdb.MatchingRelease
 	CurrentLocalAcoustIDScores map[MatchingAcoustIDKey]float64
 	CurrentLocalAssignments    []MatchingLayoutAssignment
 
@@ -120,7 +121,7 @@ func RecheckMatchingLayout(ctx context.Context, input MatchingLayoutRecheckInput
 
 	localEdges, err := BuildLayoutMatchingInputs(
 		input.Captures,
-		persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{input.CurrentLocal}},
+		persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{input.CurrentLocal}},
 		nil,
 		input.CurrentLocalAcoustIDScores,
 	)
@@ -162,12 +163,12 @@ func ineligibleMatchingLayoutRecheck(reason string) MatchingLayoutRecheck {
 // matchingLayoutRecheckLocalPairs resolves recorded provider positions to the
 // scoring matrix coordinates, without substituting a different assignment.
 func matchingLayoutRecheckLocalPairs(
-	files []IncomingFile, release persistence.MatchingRelease, assignments []MatchingLayoutAssignment,
+	files []IncomingFile, release catalogdb.MatchingRelease, assignments []MatchingLayoutAssignment,
 ) (map[matchingLayoutRecheckEdgeKey]bool, string) {
 	if release.ID == uuid.Nil || !release.Complete || len(release.Tracks) == 0 {
 		return nil, "current Local baseline is missing or incomplete"
 	}
-	byID := make(map[uuid.UUID]persistence.MatchingReleaseTrack, len(release.Tracks))
+	byID := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(release.Tracks))
 	coordinates := make(map[[2]int]bool, len(release.Tracks))
 	for _, track := range release.Tracks {
 		if track.ID == uuid.Nil {

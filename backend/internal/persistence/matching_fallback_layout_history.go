@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func fallbackLayoutProjectionValues(snapshot ProviderMatchingSnapshot) ([]byte, error) {
@@ -31,7 +33,7 @@ func fallbackLayoutProjectionValues(snapshot ProviderMatchingSnapshot) ([]byte, 
 		if len(entity.FieldEvidence) == 0 {
 			continue
 		}
-		var fields map[string]ProviderFieldEvidence
+		var fields map[string]catalogdb.FieldEvidence
 		if err := json.Unmarshal(entity.FieldEvidence, &fields); err != nil {
 			return nil, err
 		}
@@ -43,7 +45,7 @@ func fallbackLayoutProjectionValues(snapshot ProviderMatchingSnapshot) ([]byte, 
 		entity.FieldEvidence = normalized
 	}
 	encoded, err := json.Marshal(struct {
-		Releases []MatchingRelease
+		Releases []catalogdb.MatchingRelease
 		Entities []MatchingProjectionEntity
 	}{snapshot.Releases, snapshot.ProjectionEntities})
 	if err != nil {
@@ -52,7 +54,7 @@ func fallbackLayoutProjectionValues(snapshot ProviderMatchingSnapshot) ([]byte, 
 	return canonicalMatchingJSON(encoded)
 }
 
-func omitFallbackLayoutFieldFetchOrder(fields map[string]ProviderFieldEvidence) {
+func omitFallbackLayoutFieldFetchOrder(fields map[string]catalogdb.FieldEvidence) {
 	for name, evidence := range fields {
 		evidence.FetchOrder = 0
 		fields[name] = evidence

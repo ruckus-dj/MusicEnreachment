@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing.T) {
@@ -15,10 +16,10 @@ func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing
 		VariantID: uuid.New(), CaptureAnalysisID: &analysisID, Ready: true,
 		Tags: json.RawMessage(`{"ALBUM":["Compilation"],"ALBUMARTIST":["Performer"],"ARTIST":["Performer"],"TITLE":["Song"]}`),
 	}}
-	snapshot := persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{{
+	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
 		ProviderKey: "compilation", Name: "Compilation",
-		Credits: []persistence.MatchingReleaseCredit{{Name: "Various Artists"}},
-		Tracks: []persistence.MatchingReleaseTrack{{
+		Credits: []catalogdb.MatchingReleaseCredit{{Name: "Various Artists"}},
+		Tracks: []catalogdb.MatchingReleaseTrack{{
 			RecordingTitle: "Song", RecordingArtists: []string{"Performer"},
 		}},
 	}}}
@@ -48,15 +49,15 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 		ProbeResult: json.RawMessage(`{"format":{"duration":"12.5"},"streams":[{"codec_type":"audio","duration":"12.5"}]}`),
 	}}
 	snapshot := persistence.ProviderMatchingSnapshot{
-		Releases: []persistence.MatchingRelease{{ProviderKey: "release", Name: "Album", Credits: []persistence.MatchingReleaseCredit{
+		Releases: []catalogdb.MatchingRelease{{ProviderKey: "release", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{
 			{Position: 0, Name: "Artist"}, {Position: 1, Name: "Artist"},
-		}, Tracks: []persistence.MatchingReleaseTrack{{Medium: 0, Position: 0, DisplayedNumber: "A1", RecordingProviderKey: "recording", RecordingTitle: "Song", ReleaseLengthMS: int64Pointer(13500)}}}},
+		}, Tracks: []catalogdb.MatchingReleaseTrack{{Medium: 0, Position: 0, DisplayedNumber: "A1", RecordingProviderKey: "recording", RecordingTitle: "Song", ReleaseLengthMS: int64Pointer(13500)}}}},
 		SearchScores: map[string]map[string]persistence.MatchingSearchScore{
 			"file-release-query":   {"release": {Value: 80, Present: true}},
 			"file-recording-query": {"recording": {Value: 60, Present: true}},
 		},
 	}
-	inputs, err := BuildMatchingInputs(captures, snapshot, map[uuid.UUID]MatchingSearchKeys{fileID: {Release: "file-release-query", Recording: "file-recording-query"}}, nil, map[string][]string{"recording": {"Recording Artist"}})
+	inputs, err := buildMatchingInputs(captures, snapshot, matchingScoringOptions{searchKeys: map[uuid.UUID]MatchingSearchKeys{fileID: {Release: "file-release-query", Recording: "file-recording-query"}}, recordingArtists: map[string][]string{"recording": {"Recording Artist"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,11 +157,11 @@ func TestBuildMatchingInputsUsesRecordingProjectionForAssignment(t *testing.T) {
 		Ready: true, RelativePath: "track.flac", ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0),
 		Tags: json.RawMessage(`{"ARTIST":["Recording Artist"],"TITLE":["Song"]}`), ProbeResult: json.RawMessage(`{"format":{"duration":"200"},"streams":[{"codec_type":"audio","duration":"200"}]}`),
 	}
-	snapshot := persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{{
-		ProviderKey: "release", Name: "Album", Credits: []persistence.MatchingReleaseCredit{{Name: "Release Artist"}},
-		Tracks: []persistence.MatchingReleaseTrack{{RecordingProviderKey: "recording", RecordingTitle: "Song", RecordingArtists: []string{"Recording Artist", "Recording Artist"}, RecordingLengthMS: int64Pointer(123000)}},
+	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
+		ProviderKey: "release", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{{Name: "Release Artist"}},
+		Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: "recording", RecordingTitle: "Song", RecordingArtists: []string{"Recording Artist", "Recording Artist"}, RecordingLengthMS: int64Pointer(123000)}},
 	}}}
-	inputs, err := BuildMatchingInputs([]persistence.IncomingGroupingCapture{capture}, snapshot, nil, nil, map[string][]string{"recording": {"Stale caller artist"}})
+	inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{recordingArtists: map[string][]string{"recording": {"Stale caller artist"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,8 +191,8 @@ func TestBuildMatchingInputsKeepsSearchScoresFileScopedAndOptional(t *testing.T)
 	capture := func(file, analysis uuid.UUID, path string) persistence.IncomingGroupingCapture {
 		return persistence.IncomingGroupingCapture{VariantID: file, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysis, Ready: true, RelativePath: path, ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"TITLE":["Song"],"ARTIST":["Artist"]}`), ProbeResult: json.RawMessage(`{}`)}
 	}
-	snapshot := persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{{ProviderKey: "r", Name: "Album", Tracks: []persistence.MatchingReleaseTrack{{Position: 1, Medium: 0, RecordingProviderKey: "rec", RecordingTitle: "Song"}}}}, SearchScores: map[string]map[string]persistence.MatchingSearchScore{"query-one": {"r": {Value: 95, Present: true}}}}
-	inputs, err := BuildMatchingInputs([]persistence.IncomingGroupingCapture{capture(fileOne, analysisOne, "one.flac"), capture(fileTwo, analysisTwo, "two.flac")}, snapshot, map[uuid.UUID]MatchingSearchKeys{fileOne: {Release: "query-one"}, fileTwo: {Release: "query-two"}}, map[MatchingAcoustIDKey]float64{{FileID: fileTwo, RecordingID: "rec"}: .75})
+	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{ProviderKey: "r", Name: "Album", Tracks: []catalogdb.MatchingReleaseTrack{{Position: 1, Medium: 0, RecordingProviderKey: "rec", RecordingTitle: "Song"}}}}, SearchScores: map[string]map[string]persistence.MatchingSearchScore{"query-one": {"r": {Value: 95, Present: true}}}}
+	inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture(fileOne, analysisOne, "one.flac"), capture(fileTwo, analysisTwo, "two.flac")}, snapshot, matchingScoringOptions{searchKeys: map[uuid.UUID]MatchingSearchKeys{fileOne: {Release: "query-one"}, fileTwo: {Release: "query-two"}}, acoustIDScores: map[MatchingAcoustIDKey]float64{{FileID: fileTwo, RecordingID: "rec"}: .75}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,19 +230,19 @@ func TestBuildMatchingInputsSeparatesReleaseWinnerFromAssignmentWinner(t *testin
 		Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album"],"TITLE":["Song"],"ARTIST":["Artist"],"MUSICBRAINZ_TRACKID":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}`), ProbeResult: json.RawMessage(`{}`),
 	}
 	snapshot := persistence.ProviderMatchingSnapshot{
-		Releases: []persistence.MatchingRelease{
-			{ProviderKey: "release-exact", Name: "Album", Credits: []persistence.MatchingReleaseCredit{{Name: "Artist"}}, Tracks: []persistence.MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: "recording-wrong", RecordingTitle: "Wrong"}}},
-			{ProviderKey: "release-assignment", Name: "Elsewhere", Credits: []persistence.MatchingReleaseCredit{{Name: "Artist"}}, Tracks: []persistence.MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: "recording-exact", RecordingTitle: "Song"}}},
+		Releases: []catalogdb.MatchingRelease{
+			{ProviderKey: "release-exact", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{{Name: "Artist"}}, Tracks: []catalogdb.MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: "recording-wrong", RecordingTitle: "Wrong"}}},
+			{ProviderKey: "release-assignment", Name: "Elsewhere", Credits: []catalogdb.MatchingReleaseCredit{{Name: "Artist"}}, Tracks: []catalogdb.MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: "recording-exact", RecordingTitle: "Song"}}},
 		},
 		SearchScores: map[string]map[string]persistence.MatchingSearchScore{
 			"release-search":   {"release-exact": {Value: 0, Present: true}, "release-assignment": {Value: 100, Present: true}},
 			"recording-search": {"recording-wrong": {Value: 0, Present: true}, "recording-exact": {Value: 100, Present: true}},
 		},
 	}
-	inputs, err := BuildMatchingInputs([]persistence.IncomingGroupingCapture{capture}, snapshot, map[uuid.UUID]MatchingSearchKeys{fileID: {Release: "release-search", Recording: "recording-search"}}, map[MatchingAcoustIDKey]float64{
+	inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{searchKeys: map[uuid.UUID]MatchingSearchKeys{fileID: {Release: "release-search", Recording: "recording-search"}}, acoustIDScores: map[MatchingAcoustIDKey]float64{
 		{FileID: fileID, RecordingID: "recording-wrong"}: 0.1,
 		{FileID: fileID, RecordingID: "recording-exact"}: 0.95,
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,10 +306,10 @@ func TestBuildMatchingInputsDoesNotInventTotalsForIncompleteTracks(t *testing.T)
 		Ready: true, RelativePath: "track.flac", ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0),
 		Tags: json.RawMessage(`{"ALBUM":["Album"],"ARTIST":["Artist"]}`), ProbeResult: json.RawMessage(`{}`),
 	}
-	track := persistence.MatchingReleaseTrack{Medium: 0, Position: 0, RecordingProviderKey: "recording", RecordingTitle: "Song"}
+	track := catalogdb.MatchingReleaseTrack{Medium: 0, Position: 0, RecordingProviderKey: "recording", RecordingTitle: "Song"}
 	for _, complete := range []bool{false, true} {
-		snapshot := persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{{ProviderKey: "release", Name: "Album", Complete: complete, Tracks: []persistence.MatchingReleaseTrack{track}}}}
-		inputs, err := BuildMatchingInputs([]persistence.IncomingGroupingCapture{capture}, snapshot, nil, nil)
+		snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{ProviderKey: "release", Name: "Album", Complete: complete, Tracks: []catalogdb.MatchingReleaseTrack{track}}}}
+		inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}

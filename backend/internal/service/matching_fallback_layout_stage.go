@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // Fallback searches discover release identities but their scores do not
@@ -11,14 +12,14 @@ import (
 func scoreFallbackReleases(
 	ctx context.Context,
 	captures []persistence.IncomingGroupingCapture,
-	releases []persistence.MatchingRelease,
+	releases []catalogdb.MatchingRelease,
 ) ([]MatchingInput, error) {
 	var edges []MatchingInput
 	for _, release := range releases {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		projection := persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{release}}
+		projection := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}}
 		pairs, err := BuildLayoutMatchingInputs(captures, projection, nil, nil)
 		if err != nil {
 			return nil, err

@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestEvaluateMatchingGroupFromInputsSelectsUniqueReleaseAndAssignment(t *testing.T) {
@@ -21,7 +22,7 @@ func TestEvaluateMatchingGroupFromInputsSelectsUniqueReleaseAndAssignment(t *tes
 	input := MatchingGroupEvaluationInput{
 		Members: []persistence.IncomingMatchMemberFence{{FileMemberID: first}, {FileMemberID: second}},
 		Files:   files,
-		ReleaseLayouts: []persistence.MatchingRelease{{ProviderKey: "release", Tracks: []persistence.MatchingReleaseTrack{
+		ReleaseLayouts: []catalogdb.MatchingRelease{{ProviderKey: "release", Tracks: []catalogdb.MatchingReleaseTrack{
 			{ID: trackA, Medium: 0, Position: 0}, {ID: trackB, Medium: 0, Position: 1},
 		}}},
 		Inputs: []MatchingInput{
@@ -51,10 +52,10 @@ func TestEvaluateMatchingGroupFromInputsReviewsTiedAndInfeasibleAssignments(t *t
 		{VariantID: first, Locations: []IncomingLocation{{RootID: root, RelativePath: "album/one.flac"}}},
 		{VariantID: second, Locations: []IncomingLocation{{RootID: root, RelativePath: "album/two.flac"}}},
 	}
-	tracks := []persistence.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 0}, {ID: uuid.New(), Medium: 0, Position: 1}}
+	tracks := []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 0}, {ID: uuid.New(), Medium: 0, Position: 1}}
 	input := MatchingGroupEvaluationInput{
 		Members: []persistence.IncomingMatchMemberFence{{FileMemberID: first}, {FileMemberID: second}}, Files: files,
-		ReleaseLayouts: []persistence.MatchingRelease{{ProviderKey: "release", Tracks: tracks}},
+		ReleaseLayouts: []catalogdb.MatchingRelease{{ProviderKey: "release", Tracks: tracks}},
 		Inputs:         []MatchingInput{kernelEdge(first, "release", 0, 0, 0.8), kernelEdge(first, "release", 0, 1, 0.8), kernelEdge(second, "release", 0, 0, 0.8), kernelEdge(second, "release", 0, 1, 0.8)},
 	}
 	tied, err := EvaluateMatchingGroupFromInputs(context.Background(), input)
@@ -76,11 +77,11 @@ func TestEvaluateMatchingGroupFromInputsReviewsTiedAndInfeasibleAssignments(t *t
 
 func TestEvaluateMatchingGroupFromInputsValidatesScopeAndReleaseEligibility(t *testing.T) {
 	member, foreign := uuid.New(), uuid.New()
-	track := persistence.MatchingReleaseTrack{ID: uuid.New(), Medium: 0, Position: 0}
+	track := catalogdb.MatchingReleaseTrack{ID: uuid.New(), Medium: 0, Position: 0}
 	base := MatchingGroupEvaluationInput{
 		Members:        []persistence.IncomingMatchMemberFence{{FileMemberID: member}},
 		Files:          []IncomingFile{{VariantID: member, Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "album/song.flac"}}}},
-		ReleaseLayouts: []persistence.MatchingRelease{{ProviderKey: "release", Tracks: []persistence.MatchingReleaseTrack{track}}},
+		ReleaseLayouts: []catalogdb.MatchingRelease{{ProviderKey: "release", Tracks: []catalogdb.MatchingReleaseTrack{track}}},
 		Inputs:         []MatchingInput{kernelEdge(member, "release", 0, 0, 0.70)},
 	}
 	result, err := EvaluateMatchingGroupFromInputs(context.Background(), base)
@@ -111,7 +112,7 @@ func TestEvaluateMatchingGroupFromInputsRejectsMalformedScoresAndLayoutsBeforeSe
 	base := MatchingGroupEvaluationInput{
 		Members:        []persistence.IncomingMatchMemberFence{{FileMemberID: member}},
 		Files:          []IncomingFile{{VariantID: member, Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "album/song.flac"}}}},
-		ReleaseLayouts: []persistence.MatchingRelease{{ProviderKey: "release", Tracks: []persistence.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0}}}},
+		ReleaseLayouts: []catalogdb.MatchingRelease{{ProviderKey: "release", Tracks: []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0}}}},
 		Inputs:         []MatchingInput{kernelEdge(member, "release", 0, 0, .69)},
 	}
 	tests := []struct {
@@ -131,15 +132,15 @@ func TestEvaluateMatchingGroupFromInputsRejectsMalformedScoresAndLayoutsBeforeSe
 		{"negative medium", func(input *MatchingGroupEvaluationInput) { input.ReleaseLayouts[0].Tracks[0].Medium = -1 }},
 		{"negative position", func(input *MatchingGroupEvaluationInput) { input.ReleaseLayouts[0].Tracks[0].Position = -1 }},
 		{"duplicate track UUID", func(input *MatchingGroupEvaluationInput) {
-			input.ReleaseLayouts = append(input.ReleaseLayouts, persistence.MatchingRelease{ProviderKey: "other", Tracks: []persistence.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0}}})
+			input.ReleaseLayouts = append(input.ReleaseLayouts, catalogdb.MatchingRelease{ProviderKey: "other", Tracks: []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0}}})
 		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			input := base
 			input.Inputs = append([]MatchingInput(nil), base.Inputs...)
-			input.ReleaseLayouts = append([]persistence.MatchingRelease(nil), base.ReleaseLayouts...)
-			input.ReleaseLayouts[0].Tracks = append([]persistence.MatchingReleaseTrack(nil), base.ReleaseLayouts[0].Tracks...)
+			input.ReleaseLayouts = append([]catalogdb.MatchingRelease(nil), base.ReleaseLayouts...)
+			input.ReleaseLayouts[0].Tracks = append([]catalogdb.MatchingReleaseTrack(nil), base.ReleaseLayouts[0].Tracks...)
 			test.mutate(&input)
 			if _, err := EvaluateMatchingGroupFromInputs(context.Background(), input); err == nil {
 				t.Fatal("malformed kernel input was accepted")
@@ -156,11 +157,11 @@ func TestEvaluateMatchingGroupFromInputsSortsInfeasibleCandidatesDeterministical
 		{VariantID: first, Locations: []IncomingLocation{{RootID: root, RelativePath: "album/one.flac"}}},
 		{VariantID: second, Locations: []IncomingLocation{{RootID: root, RelativePath: "album/two.flac"}}},
 	}
-	release := persistence.MatchingRelease{ProviderKey: "release", Tracks: []persistence.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 0}}}
+	release := catalogdb.MatchingRelease{ProviderKey: "release", Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 0}}}
 	input := MatchingGroupEvaluationInput{
 		Members:        []persistence.IncomingMatchMemberFence{{FileMemberID: first}, {FileMemberID: second}},
 		Files:          files,
-		ReleaseLayouts: []persistence.MatchingRelease{release},
+		ReleaseLayouts: []catalogdb.MatchingRelease{release},
 		Inputs: []MatchingInput{
 			kernelEdge(first, "release", 0, 0, 0.8),
 			kernelEdge(second, "release", 0, 0, 0.8),

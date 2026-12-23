@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestAppendCanonicalArtistProjection(t *testing.T) {
@@ -21,7 +22,7 @@ func TestAppendCanonicalArtistProjection(t *testing.T) {
 		Kind: "provider_release_lookup", CacheKey: key, Payload: payload,
 		Projection: &ProviderMatchingSnapshot{
 			Source: ProviderSource{ID: sourceID, ProviderID: providerID, ConfigurationIdentity: "config"},
-			Releases: []MatchingRelease{{
+			Releases: []catalogdb.MatchingRelease{{
 				ID: uuid.New(), ProviderKey: releaseID.String(), Complete: true, Name: "Release",
 				Fields: json.RawMessage(`{"artist-credit":[],"normalized_artist_credits":[],"media":[],"normalized_tracks":[]}`),
 			}},

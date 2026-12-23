@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -22,7 +23,7 @@ type editionAudit struct {
 	counts     map[string]int
 }
 
-func auditEdition(input persistence.RecoveryDiagnosticInput, release persistence.MatchingRelease, assignments []service.MatchingLayoutAssignment, edges []service.MatchingInput) (editionAudit, error) {
+func auditEdition(input persistence.RecoveryDiagnosticInput, release catalogdb.MatchingRelease, assignments []service.MatchingLayoutAssignment, edges []service.MatchingInput) (editionAudit, error) {
 	a := editionAudit{make(map[uuid.UUID]string), make(map[string]int)}
 	header, err := service.RecoveryLocalHeader(release.ProviderKey, release.Fields)
 	if err != nil {
@@ -32,11 +33,11 @@ func auditEdition(input persistence.RecoveryDiagnosticInput, release persistence
 	for i, member := range input.Intent.CapturedMembers {
 		tags[member.MemberID] = input.Tags[i]
 	}
-	tracks := make(map[uuid.UUID]persistence.MatchingReleaseTrack)
+	tracks := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack)
 	for _, track := range release.Tracks {
 		tracks[track.ID] = track
 	}
-	selected := make(map[uuid.UUID]persistence.MatchingReleaseTrack)
+	selected := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack)
 	for _, pair := range assignments {
 		if track, ok := tracks[pair.ProviderTrackID]; ok {
 			selected[pair.FileMemberID] = track

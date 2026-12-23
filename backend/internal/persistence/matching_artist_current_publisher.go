@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -279,7 +280,7 @@ func validateCurrentArtistResult(input CurrentArtistCalculationInput, result Cur
 		if release.ProviderKey != decision.SelectedRelease.ProviderReleaseKey || release.ID != decision.SelectedRelease.ProviderReleaseID {
 			continue
 		}
-		tracks := make(map[uuid.UUID]MatchingReleaseTrack, len(release.Tracks))
+		tracks := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(release.Tracks))
 		for _, track := range release.Tracks {
 			tracks[track.ID] = track
 		}

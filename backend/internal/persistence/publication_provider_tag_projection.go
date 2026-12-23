@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
@@ -635,12 +636,12 @@ func acceptedProviderStringList(fields map[string]json.RawMessage, key string) (
 	return values, true, nil
 }
 
-func hasProviderFieldEvidence(evidence map[string]ProviderFieldEvidence, field string) bool {
+func hasProviderFieldEvidence(evidence map[string]catalogdb.FieldEvidence, field string) bool {
 	_, ok := evidence[field]
 	return ok
 }
 
-func canonicalRelationalCredits(source []MatchingReleaseCredit, artists []MatchingProjectionEntity, facts []PublicationProviderTagArtist) ([]librarymetadata.ArtistCredit, error) {
+func canonicalRelationalCredits(source []catalogdb.MatchingReleaseCredit, artists []MatchingProjectionEntity, facts []PublicationProviderTagArtist) ([]librarymetadata.ArtistCredit, error) {
 	credits := make([]FrozenArtistCredit, 0, len(source))
 	for _, credit := range source {
 		credits = append(credits, FrozenArtistCredit{Position: credit.Position, ArtistProviderKey: credit.ArtistProviderKey, Name: credit.Name, JoinPhrase: credit.NameJoinPhrase})
@@ -818,11 +819,11 @@ func publicationProviderPositionIsExact(context PublicationProviderTagContext) b
 	return matches == 1
 }
 
-func publicationPositionEvidence(evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack, field string) bool {
+func publicationPositionEvidence(evidence map[string]catalogdb.FieldEvidence, position catalogdb.MatchingReleaseTrack, field string) bool {
 	return matchingPositionFieldEvidence(evidence, field, position.Authority, position.FetchOrder)
 }
 
-func publicationNormalizedTrack(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack) *ProviderNormalizedTrack {
+func publicationNormalizedTrack(fields map[string]json.RawMessage, evidence map[string]catalogdb.FieldEvidence, position catalogdb.MatchingReleaseTrack) *ProviderNormalizedTrack {
 	if position.ID == uuid.Nil || !publicationPositionEvidence(evidence, position, "normalized_tracks") {
 		return nil
 	}
@@ -843,7 +844,7 @@ func publicationNormalizedTrack(fields map[string]json.RawMessage, evidence map[
 	return selected
 }
 
-func publicationEmbeddedRecording(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack) map[string]json.RawMessage {
+func publicationEmbeddedRecording(fields map[string]json.RawMessage, evidence map[string]catalogdb.FieldEvidence, position catalogdb.MatchingReleaseTrack) map[string]json.RawMessage {
 	track := publicationNormalizedTrack(fields, evidence, position)
 	if track == nil {
 		return nil
@@ -855,7 +856,7 @@ func publicationEmbeddedRecording(fields map[string]json.RawMessage, evidence ma
 	return embedded
 }
 
-func acceptedPublicationTotals(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack) (int, int, bool) {
+func acceptedPublicationTotals(fields map[string]json.RawMessage, evidence map[string]catalogdb.FieldEvidence, position catalogdb.MatchingReleaseTrack) (int, int, bool) {
 	if !publicationPositionEvidence(evidence, position, "__tracks") ||
 		!publicationPositionEvidence(evidence, position, "normalized_tracks") {
 		return 0, 0, false
@@ -894,7 +895,7 @@ func acceptedPublicationTotals(fields map[string]json.RawMessage, evidence map[s
 	return trackTotal, discTotal, trackTotal > 0 && discTotal > 0
 }
 
-func acceptedPublicationNativeReleaseTrackMBID(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack, releaseKey string) (string, bool) {
+func acceptedPublicationNativeReleaseTrackMBID(fields map[string]json.RawMessage, evidence map[string]catalogdb.FieldEvidence, position catalogdb.MatchingReleaseTrack, releaseKey string) (string, bool) {
 	if _, ok := canonicalProviderMBID(releaseKey); !ok || position.ID == uuid.Nil {
 		return "", false
 	}
@@ -930,7 +931,7 @@ func acceptedPublicationNativeReleaseTrackMBID(fields map[string]json.RawMessage
 	return strings.ToLower(native), true
 }
 
-func acceptedMusicBrainzRecordingPublicationFields(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence) map[string]librarymetadata.FieldValue {
+func acceptedMusicBrainzRecordingPublicationFields(fields map[string]json.RawMessage, evidence map[string]catalogdb.FieldEvidence) map[string]librarymetadata.FieldValue {
 	accepted := make(map[string]json.RawMessage, 2)
 	if hasProviderFieldEvidence(evidence, "isrcs") {
 		accepted["isrcs"] = fields["isrcs"]

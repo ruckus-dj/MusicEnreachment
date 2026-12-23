@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
@@ -16,7 +17,7 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	capture := matchingLayoutIncomingCapture(uuid.New(), uuid.New(), 1)
 	release := matchingLayoutIncomingRelease("release", 1, `{}`)
 	captures := []persistence.IncomingGroupingCapture{capture}
-	releases := []persistence.MatchingRelease{release}
+	releases := []catalogdb.MatchingRelease{release}
 	edges, err := scoreFallbackReleases(t.Context(), captures, releases)
 	if err != nil || len(edges) != 1 {
 		t.Fatalf("score fallback: %d pairs, %v", len(edges), err)
@@ -64,7 +65,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 	captures := []persistence.IncomingGroupingCapture{capture}
 	partial := matchingLayoutIncomingRelease("partial", 2, `{}`)
 	full := matchingLayoutIncomingRelease("full", 1, `{}`)
-	makeStage := func(index int, kind string, releases ...persistence.MatchingRelease) persistence.CurrentFallbackStageInput {
+	makeStage := func(index int, kind string, releases ...catalogdb.MatchingRelease) persistence.CurrentFallbackStageInput {
 		providerKind, _, _ := policy.ProviderKindForFallbackStage(kind)
 		stage := persistence.CurrentFallbackStageInput{
 			Index: index,
@@ -100,7 +101,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		input := baseInput
 		input.Exhausted = true
 		early := matchingLayoutIncomingRelease("zz-early", 1, `{}`)
-		crowded := make([]persistence.MatchingRelease, 0, MatchingReleaseShortlistLimit+1)
+		crowded := make([]catalogdb.MatchingRelease, 0, MatchingReleaseShortlistLimit+1)
 		for i := range MatchingReleaseShortlistLimit {
 			crowded = append(crowded, matchingLayoutIncomingRelease(fmt.Sprintf("edition-%02d", i), 2, `{}`))
 		}
@@ -169,7 +170,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		input := baseInput
 		input.Exhausted = true
 		input.Target.PairThreshold = 1
-		reject := func(key string) persistence.MatchingRelease {
+		reject := func(key string) catalogdb.MatchingRelease {
 			release := matchingLayoutIncomingRelease(key, 1, `{}`)
 			release.Name = "Unrelated"
 			release.Tracks[0].RecordingTitle = "Another song"

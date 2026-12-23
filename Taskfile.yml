@@ -177,11 +177,11 @@ tasks:
     cmds:
       - node ../tools/run-go-tests.mjs
 
-  ci:windows-tests:
-    desc: Run Windows CI backend tests with the persistence package split into two deterministic shards
+  ci:sharded-tests:
+    desc: Run CI backend tests with the persistence package split into two deterministic shards
     dir: backend
     cmds:
-      - node ../tools/windows-persistence-shards.mjs
+      - node ../tools/persistence-shards.mjs
 
   native:windows-vips:
     desc: Build pinned native Windows image libraries for CI

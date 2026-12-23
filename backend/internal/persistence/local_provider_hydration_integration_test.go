@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -19,7 +20,7 @@ import (
 func TestLocalProviderUnhydratedMusicBrainzRecordingsPostgreSQL(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
-	localRepo := local.NewRecordingRepository(db)
+	localRepo := local.NewRepository(db)
 	mbRepo := mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)
 	repository := persistence.NewLocalProviderRepository(db, localRepo, mbRepo)
 
@@ -175,7 +176,7 @@ func TestLocalProviderUnhydratedMusicBrainzRecordingsPostgreSQL(t *testing.T) {
 
 	before := db.DBStats().Queries
 	item, err := repository.Read(ctx, "recording", localID)
-	wantCredits := []persistence.LocalProviderCredit{
+	wantCredits := []catalogdb.Credit{
 		{ArtistID: localArtist, ProviderID: localProviderID, ProviderCode: "local", ArtistName: "Local canonical", Name: "Alias", JoinPhrase: " & "},
 		{ArtistID: mbArtist, ProviderID: musicBrainzProviderID, ProviderCode: "musicbrainz", ArtistName: "MB canonical"},
 	}
@@ -214,6 +215,19 @@ func TestLocalProviderUnhydratedMusicBrainzRecordingsPostgreSQL(t *testing.T) {
 		}
 	}
 
+	localOnly := persistence.NewLocalProviderRepository(db, localRepo)
+	if _, err := localOnly.List(ctx, "recordings", "", "all", 10, 0); err == nil {
+		t.Fatal("mixed recording page accepted an unregistered provider")
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("duplicate recording reader registration succeeded")
+			}
+		}()
+		persistence.NewLocalProviderRepository(db, localRepo, mbRepo, mbRepo)
+	}()
+
 	// Additional recordings on the same page must reuse both artist queries.
 	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title,metadata)
 		SELECT ?,provider_id,'another','C local',metadata FROM provider_recording WHERE id=?`, uuid.New(), localID)
@@ -225,6 +239,132 @@ func TestLocalProviderUnhydratedMusicBrainzRecordingsPostgreSQL(t *testing.T) {
 	if err != nil || len(page.Items) != 4 || page.Items[2].ArtistCredit != "Alias & MB canonical" ||
 		page.Items[3].ArtistCredit != mbCaption || db.DBStats().Queries-before != 6 {
 		t.Fatalf("batch = %+v, err=%v, SQL=%d", page, err, db.DBStats().Queries-before)
+	}
+
+	releaseID, emptyID := uuid.New(), uuid.New()
+	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title,metadata) VALUES
+		(?,?,'edition','A edition','{"release_group_title":"Group"}'),(?,?,'empty','B empty','{}')`,
+		releaseID, localProviderID, emptyID, localProviderID)
+	exec(`INSERT INTO provider_release_artist_credit(provider_id,release_id,position,artist_id,credit_name,name_join_phrase)
+		VALUES (?,?,1,?,'',''),(?,?,0,?,'Alias',' & ')`, localProviderID, releaseID, mbArtist, localProviderID, releaseID, localArtist)
+	first, second := uuid.New(), uuid.New()
+	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,metadata)
+		VALUES (?,?,?,?,1,0,'B1','{"title_override":"Encore","duration_override_ms":42000}'),(?,?,?,?,0,0,'A1','{}')`,
+		second, localProviderID, releaseID, localID, first, localProviderID, releaseID, localID)
+
+	before = db.DBStats().Queries
+	bare, err := localRepo.ReadRelease(ctx, releaseID, domain.ReleaseProfile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, groupErr := bare.Group()
+	_, creditsErr := bare.ArtistCredits()
+	_, tracksErr := bare.Tracks()
+	if !errors.Is(groupErr, domain.ErrNotLoaded) || !errors.Is(creditsErr, domain.ErrNotLoaded) ||
+		!errors.Is(tracksErr, domain.ErrNotLoaded) || db.DBStats().Queries-before != 1 {
+		t.Fatalf("Raise: group=%v credits=%v tracks=%v SQL=%d", groupErr, creditsErr, tracksErr, db.DBStats().Queries-before)
+	}
+	before = db.DBStats().Queries
+	partial, err := localRepo.ReadRelease(ctx, releaseID, domain.ReleaseProfile{Tracks: domain.SelectIn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracks, err := partial.Tracks()
+	if err != nil || len(tracks) != 2 {
+		t.Fatalf("tracks: %v, %v", tracks, err)
+	}
+	if _, err := tracks[0].Recording(); !errors.Is(err, domain.ErrNotLoaded) || db.DBStats().Queries-before != 2 {
+		t.Fatalf("unloaded recording: %v, SQL=%d", err, db.DBStats().Queries-before)
+	}
+	for _, id := range []uuid.UUID{emptyID, releaseID} {
+		before = db.DBStats().Queries
+		edition, err := localRepo.ReadRelease(ctx, id, domain.ReleaseEdit())
+		if err != nil {
+			t.Fatal(err)
+		}
+		group, groupErr := edition.Group()
+		credits, creditsErr := edition.ArtistCredits()
+		tracks, tracksErr := edition.Tracks()
+		if groupErr != nil || creditsErr != nil || tracksErr != nil {
+			t.Fatalf("edit: group=%v credits=%v tracks=%v", groupErr, creditsErr, tracksErr)
+		}
+		if id == emptyID {
+			if group != nil || len(credits) != 0 || len(tracks) != 0 {
+				t.Fatalf("empty release: %v %v %v", group, credits, tracks)
+			}
+		} else {
+			if group == nil || group.Title() != "Group" || len(credits) != 2 || credits[0].Artist.ID() != localArtist ||
+				credits[0].Name != "Alias" || credits[0].JoinPhrase != " & " || credits[1].Artist.ID() != mbArtist || credits[1].DisplayName() != "MB canonical" {
+				t.Fatalf("group=%v credits=%+v", group, credits)
+			}
+			if len(tracks) != 2 {
+				t.Fatalf("tracks=%v", tracks)
+			}
+			for i, track := range tracks {
+				pos := track.Position()
+				if track.ID() != []uuid.UUID{first, second}[i] || pos.Medium != i || pos.Ordinal != 0 || pos.DisplayedNumber != []string{"A1", "B1"}[i] {
+					t.Fatalf("track %d: %s %+v", i, track.ID(), pos)
+				}
+				rec, err := track.Recording()
+				if err != nil || rec == nil || rec.ID() != localID || rec.Title() != "A local" || rec.Metadata().DurationMS == nil || *rec.Metadata().DurationMS != 123456 {
+					t.Fatalf("recording %d: %+v, %v", i, rec, err)
+				}
+			}
+			a, b := tracks[0].Overrides(), tracks[1].Overrides()
+			if a.Title != nil || a.DurationMS != nil || b.Title == nil || *b.Title != "Encore" || b.DurationMS == nil || *b.DurationMS != 42000 {
+				t.Fatalf("position overrides: %+v %+v", a, b)
+			}
+		}
+		if got := db.DBStats().Queries - before; got != 3 {
+			t.Fatalf("edit %s: SQL=%d, want 3", id, got)
+		}
+	}
+	for _, limit := range []int{1, 2} {
+		before = db.DBStats().Queries
+		page, err := repository.List(ctx, "releases", "", "local", limit, 0)
+		if err != nil || len(page.Items) != limit || page.Total != 2 || db.DBStats().Queries-before != 5 {
+			t.Fatalf("release page limit=%d: %+v err=%v SQL=%d", limit, page, err, db.DBStats().Queries-before)
+		}
+		if edition := page.Items[0].Edition; edition == nil || edition.TrackCount != 2 || edition.ArtistCredit != "Alias & MB canonical" {
+			t.Fatalf("release summary: %+v", edition)
+		}
+		if limit == 2 {
+			if empty := page.Items[1].Edition; empty == nil || empty.TrackCount != 0 || empty.ArtistCredit != "" {
+				t.Fatalf("empty release summary: %+v", empty)
+			}
+		}
+	}
+	// The Local editor joins stored recording facts even when the configured
+	// MusicBrainz source has a different title for the same recording.
+	exec(`UPDATE provider_recording SET metadata='{"duration_ms":234567}' WHERE id=?`, hydratedID)
+	exec(`UPDATE provider_release_track SET recording_id=? WHERE id=?`, hydratedID, second)
+	before = db.DBStats().Queries
+	mixed, err := localRepo.ReadRelease(ctx, releaseID, domain.ReleaseEdit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracks, err = mixed.Tracks()
+	if err != nil || len(tracks) != 2 {
+		t.Fatalf("mixed tracks: %v, %v", tracks, err)
+	}
+	external, err := tracks[1].Recording()
+	if err != nil || external == nil {
+		t.Fatalf("external recording: %v, %v", external, err)
+	}
+	if _, isLocal := external.(*local.Recording); isLocal || external.ID() != hydratedID ||
+		external.Key() != (domain.CatalogKey{ProviderID: musicBrainzProviderID, Key: key}) ||
+		external.LocalID() != boundRecording || external.Title() != "Hydrated recording" ||
+		external.Metadata().DurationMS == nil || *external.Metadata().DurationMS != 234567 ||
+		mixed.RecordingProviderCode(external.Key().ProviderID) != "musicbrainz" {
+		t.Fatalf("joined MusicBrainz recording: %T %+v", external, external)
+	}
+	if _, err := external.ArtistCredits(); !errors.Is(err, domain.ErrNotLoaded) || db.DBStats().Queries-before != 3 {
+		t.Fatalf("joined recording credits: err=%v SQL=%d", err, db.DBStats().Queries-before)
+	}
+
+	exec(`UPDATE provider_release_track SET metadata='{"duration_override_ms":"bad"}' WHERE id=?`, second)
+	if _, err := localRepo.ReadRelease(ctx, releaseID, domain.ReleaseEdit()); err == nil || errors.Is(err, domain.ErrNotLoaded) {
+		t.Fatalf("invalid track duration: %v", err)
 	}
 
 	// Without field evidence the source credit is not an accepted fact.

@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -791,7 +792,7 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 	return genres, artists, nil
 }
 
-func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerID uuid.UUID, providerKey, kind string) (map[string]json.RawMessage, map[string]ProviderFieldEvidence, bool, error) {
+func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerID uuid.UUID, providerKey, kind string) (map[string]json.RawMessage, map[string]catalogdb.FieldEvidence, bool, error) {
 	if providerKey == "" {
 		return nil, nil, false, nil
 	}
@@ -799,7 +800,7 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	if !ok {
 		return nil, nil, false, errors.New("linked MusicBrainz genre context requires a transaction")
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, txValue)
+	source, found, err := CatalogMusicBrainzSource(ctx, txValue)
 	if err != nil || !found {
 		return nil, nil, false, err
 	}
@@ -815,7 +816,7 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("decode accepted MusicBrainz linked %s fields: %w", kind, err)
 	}
-	var evidence map[string]ProviderFieldEvidence
+	var evidence map[string]catalogdb.FieldEvidence
 	if err := json.Unmarshal([]byte(evidenceRaw), &evidence); err != nil {
 		return nil, nil, false, fmt.Errorf("decode accepted MusicBrainz linked %s evidence: %w", kind, err)
 	}
@@ -1068,7 +1069,7 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 	if !ok {
 		return nil, errors.New("publication genre context requires a transaction")
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, txValue)
+	source, found, err := CatalogMusicBrainzSource(ctx, txValue)
 	if err != nil {
 		return nil, fmt.Errorf("read configured MusicBrainz source for publication genres: %w", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // FrozenMatchingEvaluation is the selected layout and assignments built from
@@ -26,10 +27,10 @@ type FrozenMatchingAssignment struct {
 
 // FrozenMatchingReviewReleases converts accepted zero-based provider ordinals
 // to the one-based representation used by review and apply.
-func FrozenMatchingReviewReleases(releases []MatchingRelease) []MatchingRelease {
-	copied := append([]MatchingRelease(nil), releases...)
+func FrozenMatchingReviewReleases(releases []catalogdb.MatchingRelease) []catalogdb.MatchingRelease {
+	copied := append([]catalogdb.MatchingRelease(nil), releases...)
 	for i := range copied {
-		copied[i].Tracks = append([]MatchingReleaseTrack(nil), releases[i].Tracks...)
+		copied[i].Tracks = append([]catalogdb.MatchingReleaseTrack(nil), releases[i].Tracks...)
 		for j := range copied[i].Tracks {
 			copied[i].Tracks[j].Medium++
 			copied[i].Tracks[j].Position++
@@ -40,7 +41,7 @@ func FrozenMatchingReviewReleases(releases []MatchingRelease) []MatchingRelease 
 
 // BuildFrozenMatchingLayoutEvaluation projects a sealed result onto a
 // one-based review inventory. Coordinates are display data, not identity.
-func BuildFrozenMatchingLayoutEvaluation(decision *MatchingLayoutDecision, releases []MatchingRelease) (FrozenMatchingEvaluation, error) {
+func BuildFrozenMatchingLayoutEvaluation(decision *MatchingLayoutDecision, releases []catalogdb.MatchingRelease) (FrozenMatchingEvaluation, error) {
 	result := FrozenMatchingEvaluation{Outcome: "review", Decision: "review", Assignments: []FrozenMatchingAssignment{}}
 	if decision == nil {
 		result.Reason = "no provider query was available"
@@ -53,7 +54,7 @@ func BuildFrozenMatchingLayoutEvaluation(decision *MatchingLayoutDecision, relea
 	if decision.Status != MatchingLayoutDecisionSelected {
 		return result, nil
 	}
-	var selected *MatchingRelease
+	var selected *catalogdb.MatchingRelease
 	for i := range releases {
 		if releases[i].ID != *decision.ProviderReleaseID {
 			continue
@@ -66,7 +67,7 @@ func BuildFrozenMatchingLayoutEvaluation(decision *MatchingLayoutDecision, relea
 	if selected == nil || selected.ProviderKey == "" || !selected.Complete {
 		return FrozenMatchingEvaluation{}, errors.New("sealed layout release is absent or incomplete in the review inventory")
 	}
-	tracks := make(map[uuid.UUID]MatchingReleaseTrack, len(selected.Tracks))
+	tracks := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(selected.Tracks))
 	for _, track := range selected.Tracks {
 		if track.ID == uuid.Nil || track.Medium < 1 || track.Position < 1 || tracks[track.ID].ID != uuid.Nil {
 			return FrozenMatchingEvaluation{}, errors.New("sealed layout release has an invalid track identity or coordinate")
