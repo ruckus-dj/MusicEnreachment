@@ -80,6 +80,30 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 	second.TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[]},"user_revision":"new"}`)
 	second.ProbeResult = json.RawMessage(`{"format":{"duration":"1.00001","bit_rate":"123"},"streams":[{"codec_type":"audio","codec_name":"flac"}]}`)
 
+	// Compare the original observations before any scoring normalization.
+	key, err := AcoustIDRequestCacheKeyForCapture(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := AcoustIDRequestCacheKeyForCapture(second); err != nil || other != key || !SameAcoustIDFingerprintIdentity(first, second) {
+		t.Fatalf("equivalent fingerprint from another work lost cache identity: %q, %v", other, err)
+	}
+	for name, change := range map[string]func(*IncomingGroupingCapture){
+		"fingerprint": func(c *IncomingGroupingCapture) { c.Fingerprint = new("other") },
+		"duration":    func(c *IncomingGroupingCapture) { c.FingerprintDuration = new(2.0) },
+		"namespace":   func(c *IncomingGroupingCapture) { c.FingerprintAlgorithmNamespace = new("other") },
+		"algorithm":   func(c *IncomingGroupingCapture) { c.FingerprintAlgorithmID = new(int16(2)) },
+		"fpcalc":      func(c *IncomingGroupingCapture) { c.FingerprintVersion = new("other") },
+		"parser":      func(c *IncomingGroupingCapture) { c.FingerprintParserVersion = new(2) },
+		"source":      func(c *IncomingGroupingCapture) { c.SourceSHA256 = make([]byte, 32) },
+	} {
+		changed := second
+		change(&changed)
+		if other, err := AcoustIDRequestCacheKeyForCapture(changed); err != nil || other == key || SameAcoustIDFingerprintIdentity(first, changed) {
+			t.Fatalf("changed %s did not produce a distinct valid cache identity: %q, %v", name, other, err)
+		}
+	}
+
 	input := CurrentArtistCalculationInput{
 		GroupID: uuid.UUID{12}, Captures: []IncomingGroupingCapture{first, second},
 		Locations: []IncomingGroupingMemberLocation{

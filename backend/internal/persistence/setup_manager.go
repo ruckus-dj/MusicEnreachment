@@ -235,6 +235,7 @@ func (repository *SetupManagerRepository) CreateOperationAndEnqueue(ctx context.
 // AcoustIDLookupCapture validates the selected provenance at admission. Workers
 // read the selected provenance again when they execute the work command.
 type AcoustIDLookupCapture struct {
+	WorkID uuid.UUID
 	AcoustIDLookupRequestIdentity
 	ProviderSourceID      uuid.UUID
 	ConfigurationIdentity string
@@ -288,7 +289,7 @@ func (repository *SetupManagerRepository) CreateAcoustIDLookupOperationAndEnqueu
 			return fmt.Errorf("admit AcoustID lookup: resolve official provider source: %w", err)
 		}
 		capture := AcoustIDLookupCapture{
-			AcoustIDLookupRequestIdentity: identity, ProviderSourceID: source.ID, ConfigurationIdentity: revision,
+			WorkID: workID, AcoustIDLookupRequestIdentity: identity, ProviderSourceID: source.ID, ConfigurationIdentity: revision,
 		}
 		operation, err := build(capture)
 		if err != nil {

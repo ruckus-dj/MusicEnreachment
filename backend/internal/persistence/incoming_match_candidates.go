@@ -602,7 +602,7 @@ func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation
 			if input.RequestCacheKey == fence.CacheKey {
 				matchedKey = true
 			}
-			key, err := acoustIDRequestCacheKey(capture)
+			key, err := AcoustIDRequestCacheKeyForCapture(capture)
 			if err != nil || key != input.RequestCacheKey {
 				return fmt.Errorf("replace incoming matches: AcoustID request key differs from copied source input")
 			}
@@ -628,7 +628,7 @@ func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation
 			if input.RequestCacheKey == fence.CacheKey {
 				matchedKey = true
 			}
-			key, err := acoustIDRequestCacheKey(capture)
+			key, err := AcoustIDRequestCacheKeyForCapture(capture)
 			if err != nil || key != input.RequestCacheKey {
 				return fmt.Errorf("replace incoming matches: AcoustID request key differs from copied source input")
 			}
@@ -1033,7 +1033,7 @@ func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation Inc
 					!reflect.DeepEqual(observed, frozen) {
 					return ErrIncomingMatchConflict
 				}
-				requestKey, keyErr := acoustIDRequestCacheKey(capture)
+				requestKey, keyErr := AcoustIDRequestCacheKeyForCapture(capture)
 				if keyErr != nil || requestKey != copied[index].RequestCacheKey {
 					return ErrIncomingMatchConflict
 				}
