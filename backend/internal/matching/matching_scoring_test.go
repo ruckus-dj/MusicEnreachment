@@ -107,7 +107,7 @@ func TestMatchingIDsAreEvidenceOnlyAndDurationMayGoNegative(t *testing.T) {
 	}
 }
 
-func TestScoreMatchingFactorsRejectsInvalidProviderValues(t *testing.T) {
+func TestScoreMatchingFactorsRejectsInvalidValues(t *testing.T) {
 	for _, value := range []float64{math.NaN(), math.Inf(1), 1.01, -0.01} {
 		_, err := ScoreMatchingFactors(RecordingMatchingProfile, []MatchingFactor{{
 			Component: MatchingAcoustID, State: MatchingFactorAvailable, Value: value,
@@ -115,6 +115,14 @@ func TestScoreMatchingFactorsRejectsInvalidProviderValues(t *testing.T) {
 		if err == nil {
 			t.Errorf("accepted invalid provider value %v", value)
 		}
+	}
+
+	_, err := ScoreMatchingFactors(RecordingMatchingProfile, []MatchingFactor{
+		{Component: MatchingRecordingDuration, State: MatchingFactorAvailable, Value: 2},
+		{Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 0},
+	}, MatchingEvidence{})
+	if err == nil {
+		t.Fatal("duration above one must not be hidden by a valid aggregate")
 	}
 }
 
@@ -129,16 +137,6 @@ func TestStableUniqueMatchingValuesKeepsFirstOccurrence(t *testing.T) {
 		if got[index] != want[index] {
 			t.Fatalf("values = %#v, want %#v", got, want)
 		}
-	}
-}
-
-func TestMatchingRejectsDurationAboveOneEvenWhenAverageIsValid(t *testing.T) {
-	_, err := ScoreMatchingFactors(RecordingMatchingProfile, []MatchingFactor{
-		{Component: MatchingRecordingDuration, State: MatchingFactorAvailable, Value: 2},
-		{Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 0},
-	}, MatchingEvidence{})
-	if err == nil {
-		t.Fatal("duration above one must not be hidden by a valid aggregate")
 	}
 }
 
@@ -418,6 +416,7 @@ func TestExperimentTrack(t *testing.T) {
 }
 
 func TestExperimentAlbum(t *testing.T) {
+	t.Run("catalog", checkTrialCatalog)
 	first := map[string][]string{
 		"ARTIST": {"Slim feat. Rihanna"}, "MUSICBRAINZ_ALBUMID": {"22222222-2222-4222-8222-222222222222"},
 	}

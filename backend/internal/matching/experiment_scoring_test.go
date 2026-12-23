@@ -3,6 +3,7 @@ package matching
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -155,7 +156,36 @@ func releaseYear(dates []string) *int {
 	return nil
 }
 
-type albumFactors [5]weightedMean
+// Accumulate album factors exactly so repeated equal inputs cannot drift
+// below the inclusive threshold. Round once per resulting mean.
+type albumMean struct {
+	sum    big.Rat
+	weight int
+}
+
+func (m *albumMean) add(value float64, weight int) {
+	var term big.Rat
+	term.SetFloat64(value)
+	m.sum.Add(&m.sum, term.Mul(&term, big.NewRat(int64(weight), 1)))
+	m.weight += weight
+}
+
+func (m *albumMean) factor(f MatchingFactor, weight int) {
+	if f.State == MatchingFactorAvailable {
+		m.add(f.Value, weight)
+	}
+}
+
+func (m *albumMean) score() experimentScore {
+	if m.weight == 0 {
+		return experimentScore{}
+	}
+	var mean big.Rat
+	value, _ := mean.Quo(&m.sum, big.NewRat(int64(m.weight), 1)).Float64()
+	return experimentScore{Value: value, Weight: m.weight}
+}
+
+type albumFactors [5]albumMean
 
 func (a *albumFactors) collect(entry albumFile, album experimentAlbum) error {
 	tags := entry.File.Tags
@@ -198,9 +228,9 @@ func scoreAlbum(files []albumFile, album experimentAlbum) (experimentScore, erro
 			return experimentScore{}, err
 		}
 	}
-	var result weightedMean
+	var result albumMean
 	for i, weight := range [...]int{4, 4, 1, 1, 1} {
-		var factor weightedMean
+		var factor albumMean
 		for _, group := range groups {
 			if value := group[i].score(); value.Weight > 0 {
 				factor.add(value.Value, 1)
