@@ -3500,7 +3500,47 @@ CREATE TABLE public.track_publication (
     CONSTRAINT track_publication_actual_assets_object_check CHECK ((jsonb_typeof(actual_assets) = 'object'::text)),
     CONSTRAINT track_publication_actual_audio_object_check CHECK ((jsonb_typeof(actual_audio) = 'object'::text)),
     CONSTRAINT track_publication_actual_metadata_object_check CHECK ((jsonb_typeof(actual_metadata) = 'object'::text)),
-    CONSTRAINT track_publication_cover_embedding_projection_check CHECK (((cover_embedding IS NULL) OR (((jsonb_typeof(cover_embedding) = 'object'::text) IS TRUE) AND ((cover_embedding ?& ARRAY['version'::text, 'generation'::text, 'receipt_operation_id'::text, 'receipt_release_id'::text, 'receipt_revision'::text, 'receipt_mode'::text, 'requested_generation'::text, 'requested_sha256'::text, 'outcome'::text, 'warning_code'::text]) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'version'::text)) = 'number'::text) IS TRUE) AND (((cover_embedding ->> 'version'::text) = ANY (ARRAY['1'::text, '2'::text])) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'generation'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'generation'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'receipt_operation_id'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'receipt_operation_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'receipt_release_id'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'receipt_release_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'receipt_revision'::text)) = 'number'::text) IS TRUE) AND (((cover_embedding ->> 'receipt_revision'::text) ~ '^[1-9][0-9]*$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'receipt_mode'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'receipt_mode'::text) = ANY (ARRAY['automatic'::text, 'manual'::text])) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'requested_generation'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'requested_generation'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'requested_sha256'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'requested_sha256'::text) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'outcome'::text)) = 'string'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'warning_code'::text)) = 'string'::text) IS TRUE) AND (((((cover_embedding ->> 'version'::text) = '1'::text) AND (NOT (cover_embedding ?| ARRAY['embedded_sha256'::text, 'embedded_mime'::text, 'embedded_size'::text])) AND ((cover_embedding ->> 'outcome'::text) = ANY (ARRAY['verified'::text, 'write_failed'::text, 'read_failed'::text, 'mismatch'::text]))) OR (((cover_embedding ->> 'version'::text) = '2'::text) AND ((((cover_embedding ->> 'outcome'::text) = 'verified'::text) AND ((cover_embedding ?& ARRAY['embedded_sha256'::text, 'embedded_mime'::text, 'embedded_size'::text]) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'embedded_sha256'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'embedded_sha256'::text) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'embedded_mime'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'embedded_mime'::text) = 'image/png'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'embedded_size'::text)) = 'number'::text) IS TRUE) AND (((cover_embedding ->> 'embedded_size'::text) ~ '^[1-9][0-9]*$'::text) IS TRUE)) OR (((cover_embedding ->> 'outcome'::text) <> 'verified'::text) AND (NOT (cover_embedding ?| ARRAY['embedded_sha256'::text, 'embedded_mime'::text, 'embedded_size'::text])) AND ((cover_embedding ->> 'outcome'::text) = ANY (ARRAY['write_failed'::text, 'read_failed'::text, 'mismatch'::text, 'preparation_failed'::text, 'absent_after_interruption'::text])))))) IS TRUE) AND (((((cover_embedding ->> 'outcome'::text) = 'verified'::text) AND ((cover_embedding ->> 'warning_code'::text) = ''::text)) OR (((cover_embedding ->> 'outcome'::text) = 'write_failed'::text) AND ((cover_embedding ->> 'warning_code'::text) = 'cover_write_failed'::text)) OR (((cover_embedding ->> 'outcome'::text) = 'read_failed'::text) AND ((cover_embedding ->> 'warning_code'::text) = 'cover_read_failed'::text)) OR (((cover_embedding ->> 'outcome'::text) = 'mismatch'::text) AND ((cover_embedding ->> 'warning_code'::text) = 'cover_mismatch'::text)) OR (((cover_embedding ->> 'version'::text) = '2'::text) AND ((cover_embedding ->> 'outcome'::text) = 'preparation_failed'::text) AND ((cover_embedding ->> 'warning_code'::text) = ANY (ARRAY['unsupported_source'::text, 'decode_failed'::text, 'derivative_failed'::text, 'source_unavailable'::text]))) OR (((cover_embedding ->> 'version'::text) = '2'::text) AND ((cover_embedding ->> 'outcome'::text) = 'absent_after_interruption'::text) AND ((cover_embedding ->> 'warning_code'::text) = 'cover_absent_after_interruption'::text))) IS TRUE)))),
+    CONSTRAINT track_publication_cover_embedding_projection_check CHECK (
+        cover_embedding IS NULL OR (
+            jsonb_typeof(cover_embedding) = 'object'
+            AND cover_embedding - ARRAY[
+                'generation', 'receipt_release_id', 'receipt_revision', 'receipt_mode',
+                'requested_generation', 'requested_sha256', 'outcome', 'warning_code',
+                'embedded_sha256', 'embedded_mime', 'embedded_size'
+            ] = '{}'::jsonb
+            AND cover_embedding->'generation' = to_jsonb(generation)
+            AND generation <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND cover_embedding->>'receipt_release_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            AND cover_embedding->>'receipt_release_id' <> '00000000-0000-0000-0000-000000000000'
+            AND jsonb_typeof(cover_embedding->'receipt_revision') = 'number'
+            AND cover_embedding->>'receipt_revision' ~ '^[1-9][0-9]*$'
+            AND cover_embedding->>'receipt_mode' IN ('automatic', 'manual')
+            AND cover_embedding->>'requested_generation' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            AND cover_embedding->>'requested_generation' <> '00000000-0000-0000-0000-000000000000'
+            AND jsonb_typeof(cover_embedding->'requested_sha256') = 'string'
+            AND cover_embedding->>'requested_sha256' ~ '^[0-9a-f]{64}$'
+            AND CASE cover_embedding->>'outcome'
+                WHEN 'verified' THEN
+                    cover_embedding->>'warning_code' = ''
+                    AND jsonb_typeof(cover_embedding->'embedded_sha256') = 'string'
+                    AND cover_embedding->>'embedded_sha256' ~ '^[0-9a-f]{64}$'
+                    AND cover_embedding->>'embedded_mime' = 'image/png'
+                    AND jsonb_typeof(cover_embedding->'embedded_size') = 'number'
+                    AND cover_embedding->>'embedded_size' ~ '^[1-9][0-9]*$'
+                ELSE
+                    NOT (cover_embedding ?| ARRAY['embedded_sha256', 'embedded_mime', 'embedded_size'])
+                    AND CASE cover_embedding->>'outcome'
+                        WHEN 'write_failed' THEN cover_embedding->>'warning_code' = 'cover_write_failed'
+                        WHEN 'read_failed' THEN cover_embedding->>'warning_code' = 'cover_read_failed'
+                        WHEN 'mismatch' THEN cover_embedding->>'warning_code' = 'cover_mismatch'
+                        WHEN 'absent_after_interruption' THEN cover_embedding->>'warning_code' = 'cover_absent_after_interruption'
+                        WHEN 'preparation_failed' THEN cover_embedding->>'warning_code' IN
+                            ('unsupported_source', 'decode_failed', 'derivative_failed', 'source_unavailable')
+                        ELSE false
+                    END
+            END
+        ) IS TRUE
+    ),
     CONSTRAINT track_publication_initial_lyrics_object CHECK (((initial_lyrics IS NULL) OR (jsonb_typeof(initial_lyrics) = 'object'::text))),
     CONSTRAINT track_publication_matching_confidence_check CHECK (((matching_confidence IS NULL) OR ((matching_confidence >= (0)::double precision) AND (matching_confidence <= (1)::double precision)))),
     CONSTRAINT track_publication_ownership_object_check CHECK ((jsonb_typeof(ownership) = 'object'::text)),

@@ -231,12 +231,13 @@ func TestSourceRepublishCoverPreparationRollbackRetainsOutcome(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	generation := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,cover_embedding,quality_policy_version,validated_at)
 		VALUES (?,?,?,'Track.flac','{}','{}','{}','{}',jsonb_build_object(
-		'version',2,'generation',?::text,'receipt_operation_id',?::text,'receipt_release_id',?::text,
+		'generation',?::text,'receipt_release_id',?::text,
 		'receipt_revision',1,'receipt_mode','automatic','requested_generation',?::text,
 		'requested_sha256',repeat('a',64),'outcome','preparation_failed','warning_code','decode_failed'),1,now())`,
-		positionID, uuid.New(), uuid.New(), uuid.New(), uuid.New(), releaseID, uuid.New()); err != nil {
+		positionID, uuid.New(), generation, generation, releaseID, uuid.New()); err != nil {
 		t.Fatalf("insert retained preparation failure projection: %v", err)
 	}
 	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil {
@@ -282,30 +283,35 @@ func TestCoverProjectionOutcomeConstraintAndBaselineRollback(t *testing.T) {
 				return err
 			}
 			_, err := tx.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,cover_embedding,quality_policy_version,validated_at)
-				VALUES (?,?,?,'Track.flac','{}','{}','{}','{}',?::jsonb,1,now())`, positionID, uuid.New(), uuid.New(), projection)
+				VALUES (?,?,(?::jsonb->>'generation')::uuid,'Track.flac','{}','{}','{}','{}',?::jsonb,1,now())`, positionID, uuid.New(), projection, projection)
 			return err
 		})
 	}
 
-	// Version 1 keeps its pre-recovery contract in the final schema.
-	v1Position := uuid.New()
-	v1Projection := fmt.Sprintf(`{"version":1,"generation":%q,"receipt_operation_id":%q,"receipt_release_id":%q,"receipt_revision":1,"receipt_mode":"automatic","requested_generation":%q,"requested_sha256":"%s","outcome":"mismatch","warning_code":"cover_mismatch"}`,
-		uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), strings.Repeat("a", 64))
-	if err := insertProjection(v1Position, uuid.New(), v1Projection); err != nil {
-		t.Fatalf("insert legacy v1 cover projection: %v", err)
+	// A mismatch has a diagnostic and no verified derivative.
+	mismatchPosition := uuid.New()
+	mismatchProjection := fmt.Sprintf(`{"generation":%q,"receipt_release_id":%q,"receipt_revision":1,"receipt_mode":"automatic","requested_generation":%q,"requested_sha256":"%s","outcome":"mismatch","warning_code":"cover_mismatch"}`,
+		uuid.NewString(), uuid.NewString(), uuid.NewString(), strings.Repeat("a", 64))
+	if err := insertProjection(mismatchPosition, uuid.New(), mismatchProjection); err != nil {
+		t.Fatalf("insert mismatch cover projection: %v", err)
 	}
 
 	// The recovered outcome requires all projection keys and its exact diagnostic.
 	recoveredPosition, recoveredRelease := uuid.New(), uuid.New()
-	recoveredProjection := fmt.Sprintf(`{"version":2,"generation":%q,"receipt_operation_id":%q,"receipt_release_id":%q,"receipt_revision":1,"receipt_mode":"automatic","requested_generation":%q,"requested_sha256":"%s","outcome":"absent_after_interruption","warning_code":"cover_absent_after_interruption"}`,
-		uuid.NewString(), uuid.NewString(), recoveredRelease.String(), uuid.NewString(), strings.Repeat("b", 64))
+	recoveredProjection := fmt.Sprintf(`{"generation":%q,"receipt_release_id":%q,"receipt_revision":1,"receipt_mode":"automatic","requested_generation":%q,"requested_sha256":"%s","outcome":"absent_after_interruption","warning_code":"cover_absent_after_interruption"}`,
+		uuid.NewString(), recoveredRelease.String(), uuid.NewString(), strings.Repeat("b", 64))
 	if err := insertProjection(recoveredPosition, recoveredRelease, recoveredProjection); err != nil {
 		t.Fatalf("insert recovered cover absence projection: %v", err)
 	}
 
+	for _, extra := range []string{`"receipt_operation_id":"` + uuid.NewString() + `"`, `"version":2`} {
+		if err := insertProjection(uuid.New(), uuid.New(), "{"+extra+","+recoveredProjection[1:]); err == nil {
+			t.Fatalf("unexpected projection field accepted: %s", extra)
+		}
+	}
 	malformedPosition := uuid.New()
-	malformed := fmt.Sprintf(`{"version":2,"generation":%q,"receipt_operation_id":%q,"receipt_release_id":%q,"receipt_revision":1,"receipt_mode":"automatic","requested_generation":%q,"requested_sha256":"%s","outcome":"absent_after_interruption"}`,
-		uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), strings.Repeat("c", 64))
+	malformed := fmt.Sprintf(`{"generation":%q,"receipt_release_id":%q,"receipt_revision":1,"receipt_mode":"automatic","requested_generation":%q,"requested_sha256":"%s","outcome":"absent_after_interruption"}`,
+		uuid.NewString(), uuid.NewString(), uuid.NewString(), strings.Repeat("c", 64))
 	if err := insertProjection(malformedPosition, uuid.New(), malformed); err == nil {
 		t.Fatal("cover projection with missing required warning_code was accepted")
 	}
@@ -317,9 +323,9 @@ func TestCoverProjectionOutcomeConstraintAndBaselineRollback(t *testing.T) {
 	if err := db.NewRaw(`SELECT cover_embedding->>'warning_code'='cover_absent_after_interruption' FROM track_publication WHERE position_id=?`, recoveredPosition).Scan(ctx, &retained); err != nil || !retained {
 		t.Fatalf("recovered cover outcome retained after rollback refusal = %t, %v", retained, err)
 	}
-	var legacyRetained bool
-	if err := db.NewRaw(`SELECT cover_embedding->>'outcome'='mismatch' FROM track_publication WHERE position_id=?`, v1Position).Scan(ctx, &legacyRetained); err != nil || !legacyRetained {
-		t.Fatalf("legacy v1 cover outcome retained = %t, %v", legacyRetained, err)
+	var mismatchRetained bool
+	if err := db.NewRaw(`SELECT cover_embedding->>'outcome'='mismatch' FROM track_publication WHERE position_id=?`, mismatchPosition).Scan(ctx, &mismatchRetained); err != nil || !mismatchRetained {
+		t.Fatalf("mismatch cover outcome retained = %t, %v", mismatchRetained, err)
 	}
 }
 

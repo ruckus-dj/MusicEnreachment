@@ -98,7 +98,7 @@ func validateSourceRepublishResultTx(
 			return nil, nil, fmt.Errorf("source-republish lyrics authority changed: %w", ErrPublicationAdmissionConflict)
 		}
 	}
-	coverProjection, err := sourceRepublishCoverProjectionTx(ctx, tx, attempt, republish.Cover, assets.Cover, receipt.CoverOutcome)
+	coverProjection, err := sourceRepublishCoverProjectionTx(ctx, tx, attempt, republish.Cover, receipt.CoverOutcome)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -288,7 +288,6 @@ func sourceRepublishCoverProjectionTx(
 	tx bun.Tx,
 	attempt *TrackPublicationAttempt,
 	frozen PublicationRepublishCover,
-	actual PublicationCoverOutcome,
 	outcome PublicationSourceRepublishCoverOutcome,
 ) (*PublicationCoverEmbeddingProjection, error) {
 	if !isCurrentSourceRepublishRecovery(attempt) {
@@ -300,86 +299,31 @@ func sourceRepublishCoverProjectionTx(
 			return nil, fmt.Errorf("source-republish cover authority changed or is pending: %w", ErrPublicationAdmissionConflict)
 		}
 	}
+	// validateSourceRepublishTagsAndAssets already checked the outcome
+	// against the observed bytes, derivation and recovery mode.
 	if frozen.Derivation == "absent" {
-		if actual.State != PublicationAssetAbsent || outcome != PublicationSourceRepublishCoverNotRequested {
-			return nil, errors.New("source-republish absent cover does not match selected authority or installed assets")
-		}
 		return nil, nil
 	}
-	if frozen.Derivation == "optional_failure" {
-		if actual.State != PublicationAssetAbsent || outcome != PublicationSourceRepublishCoverPreparationFailed {
-			return nil, errors.New("source-republish preparation failure does not match selected cover result")
-		}
-		projection := &PublicationCoverEmbeddingProjection{
-			Version: PublicationCoverEmbeddingDerivativeProjectionVersion, Generation: attempt.CandidateGeneration,
-			ReceiptOperationID: attempt.OperationID, ReceiptReleaseID: frozen.ReleaseID, ReceiptRevision: frozen.AuthorityRevision,
-			ReceiptMode: frozen.AuthorityMode, RequestedGeneration: frozen.SelectedGeneration,
-			RequestedSHA256: frozen.OriginalSHA256, Outcome: string(outcome), WarningCode: frozen.Failure,
-		}
-		if err := projection.Validate(); err != nil {
-			return nil, fmt.Errorf("validate source-republish preparation failure projection: %w", err)
-		}
-		return projection, nil
-	}
-	if outcome == PublicationSourceRepublishCoverAbsentAfterInterruption {
-		if attempt.ResumeMode != PublicationResumeModeInspectSourceRepublishTarget || actual.State != PublicationAssetAbsent {
-			return nil, errors.New("source-republish recovered cover absence does not match interruption mode or actual assets")
-		}
-		projection := &PublicationCoverEmbeddingProjection{
-			Version: PublicationCoverEmbeddingDerivativeProjectionVersion, Generation: attempt.CandidateGeneration,
-			ReceiptOperationID: attempt.OperationID, ReceiptReleaseID: frozen.ReleaseID, ReceiptRevision: frozen.AuthorityRevision,
-			ReceiptMode: frozen.AuthorityMode, RequestedGeneration: frozen.SelectedGeneration,
-			RequestedSHA256: frozen.OriginalSHA256, Outcome: string(outcome), WarningCode: "cover_absent_after_interruption",
-		}
-		if err := projection.Validate(); err != nil {
-			return nil, fmt.Errorf("validate source-republish recovered cover absence projection: %w", err)
-		}
-		return projection, nil
-	}
-	if outcome != PublicationSourceRepublishCoverVerified {
-		if actual.State != PublicationAssetAbsent || outcome != PublicationSourceRepublishCoverWriteFailed && outcome != PublicationSourceRepublishCoverReadFailed && outcome != PublicationSourceRepublishCoverMismatch {
-			return nil, errors.New("source-republish cover failure receipt does not match actual absence")
-		}
-		projection := &PublicationCoverEmbeddingProjection{
-			Version: PublicationCoverEmbeddingProjectionVersion, Generation: attempt.CandidateGeneration,
-			ReceiptOperationID: attempt.OperationID, ReceiptReleaseID: frozen.ReleaseID, ReceiptRevision: frozen.AuthorityRevision,
-			ReceiptMode: frozen.AuthorityMode, RequestedGeneration: frozen.SelectedGeneration,
-			RequestedSHA256: frozen.OriginalSHA256, Outcome: string(outcome), WarningCode: coverOutcomeWarning(string(outcome)),
-		}
-		if err := projection.Validate(); err != nil {
-			return nil, fmt.Errorf("validate source-republish failed cover projection: %w", err)
-		}
-		return projection, nil
-	}
-	if actual.State != PublicationAssetEmbedded || actual.SHA256 != frozen.SHA256 || actual.MIME != frozen.MIME || actual.SizeBytes == nil || *actual.SizeBytes != frozen.SizeBytes {
-		return nil, errors.New("source-republish verified cover receipt does not match actual derivative")
-	}
 	projection := &PublicationCoverEmbeddingProjection{
-		Version: PublicationCoverEmbeddingDerivativeProjectionVersion, Generation: attempt.CandidateGeneration,
-		ReceiptOperationID: attempt.OperationID, ReceiptReleaseID: frozen.ReleaseID, ReceiptRevision: frozen.AuthorityRevision,
-		ReceiptMode: frozen.AuthorityMode, RequestedGeneration: frozen.SelectedGeneration, RequestedSHA256: frozen.OriginalSHA256,
-		EmbeddedSHA256: frozen.SHA256, EmbeddedMIME: frozen.MIME, EmbeddedSize: int64Pointer(frozen.SizeBytes),
-		Outcome: "verified",
+		Generation: attempt.CandidateGeneration, ReceiptReleaseID: frozen.ReleaseID,
+		ReceiptRevision: frozen.AuthorityRevision, ReceiptMode: frozen.AuthorityMode,
+		RequestedGeneration: frozen.SelectedGeneration, RequestedSHA256: frozen.OriginalSHA256,
+		Outcome: string(outcome),
+	}
+	switch outcome {
+	case PublicationSourceRepublishCoverVerified:
+		projection.EmbeddedSHA256 = frozen.SHA256
+		projection.EmbeddedMIME = frozen.MIME
+		projection.EmbeddedSize = &frozen.SizeBytes
+	case PublicationSourceRepublishCoverPreparationFailed:
+		projection.WarningCode = frozen.Failure
+	default:
+		projection.WarningCode = "cover_" + string(outcome)
 	}
 	if err := projection.Validate(); err != nil {
 		return nil, fmt.Errorf("validate source-republish cover projection: %w", err)
 	}
 	return projection, nil
-}
-
-func int64Pointer(value int64) *int64 { return &value }
-
-func coverOutcomeWarning(outcome string) string {
-	switch outcome {
-	case "write_failed":
-		return "cover_write_failed"
-	case "read_failed":
-		return "cover_read_failed"
-	case "mismatch":
-		return "cover_mismatch"
-	default:
-		return ""
-	}
 }
 
 func recordSourceRepublishManualLyricsTx(

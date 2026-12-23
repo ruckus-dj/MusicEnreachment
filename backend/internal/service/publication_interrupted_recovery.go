@@ -376,8 +376,7 @@ func interruptedCoverEmbedding(
 		return nil, errors.New("interrupted cover-rewrite receipt is incomplete")
 	}
 	projection := &persistence.PublicationCoverEmbeddingProjection{
-		Version:    persistence.PublicationCoverEmbeddingDerivativeProjectionVersion,
-		Generation: generation, ReceiptOperationID: receipt.OperationID,
+		Generation:       generation,
 		ReceiptReleaseID: receipt.ReleaseID, ReceiptRevision: receipt.Revision, ReceiptMode: receipt.Mode,
 		RequestedGeneration: *receipt.Generation, RequestedSHA256: hex.EncodeToString(receipt.SHA256),
 	}
@@ -671,9 +670,7 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 			return false, errors.New("interrupted publication cover receipt has no generation")
 		}
 		projection := persistence.PublicationCoverEmbeddingProjection{
-			Version:             persistence.PublicationCoverEmbeddingDerivativeProjectionVersion,
 			Generation:          guard.CandidateGeneration,
-			ReceiptOperationID:  cover.OperationID,
 			ReceiptReleaseID:    cover.ReleaseID,
 			ReceiptRevision:     cover.Revision,
 			ReceiptMode:         cover.Mode,

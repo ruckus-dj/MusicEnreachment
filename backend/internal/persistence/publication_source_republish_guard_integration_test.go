@@ -577,7 +577,7 @@ func TestCommitSourceRepublishOptionalResultBridgesPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode preparation-failed cover summary: %v", err)
 	}
-	if coverProjection.Version != PublicationCoverEmbeddingDerivativeProjectionVersion || coverProjection.Outcome != string(PublicationSourceRepublishCoverPreparationFailed) ||
+	if coverProjection.Outcome != string(PublicationSourceRepublishCoverPreparationFailed) ||
 		coverProjection.WarningCode != "decode_failed" || coverProjection.RequestedGeneration != coverInput.SourceRepublish.Cover.SelectedGeneration {
 		t.Fatalf("cover preparation failure summary does not retain selected authority and safe code: %+v", coverProjection)
 	}
