@@ -39,6 +39,9 @@
 │   │   ├── app/                    # Startup, lifecycle и wiring компонентов
 │   │   ├── api/                    # Huma operations, HTTP middleware и API DTO
 │   │   ├── service/                # Application services и оркестрация операций
+│   │   ├── domain/                 # Контракты записи и исполнителей
+│   │   ├── providers/              # Модели и репозитории Local и MusicBrainz
+│   │   ├── matching/               # Чистые функции сопоставления на контрактах domain
 │   │   ├── persistence/            # Bun models, repositories и транзакции PostgreSQL
 │   │   ├── jobs/                   # River job arguments, workers и scheduling
 │   │   ├── integrations/           # MusicBrainz, LRCLIB, external tools и будущие providers
@@ -83,8 +86,14 @@
   request ID, panic recovery и live/ready handlers.
 - `service` координирует use cases через интерфейсы технических слоёв и не
   зависит от конкретных HTTP-деталей.
-- `persistence` владеет Bun и PostgreSQL. Только этот слой выполняет доступ к
-  доменным таблицам и транзакции.
+- `domain` определяет контракты чтения записи и исполнителей. `matching`
+  получает уже загруженные данные. Оба пакета независимы от БД, API и очередей.
+- `persistence` содержит общую инфраструктуру Bun и PostgreSQL. Для чтения
+  записей каталога `app` подключает репозитории `providers/local` и
+  `providers/musicbrainz`. Они отвечают за свои модели и загрузку связей.
+  Общий код БД не импортирует реализации из `providers`. Граф зависимостей
+  проверяет [check-catalog-imports.mjs](../../tools/check-catalog-imports.mjs)
+  в составе `task lint`.
 - `ToolInstallationRepository` владеет CRUD и активацией записей managed tools;
   `app` передаёт его напрямую сервису управления инструментами.
 - `jobs` содержит инфраструктуру асинхронного выполнения River; фактическую

@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/uptrace/bun"
 )
 
@@ -266,19 +268,9 @@ func canonicalEmbeddedCreditNames(raw json.RawMessage) ([]string, bool) {
 	if json.Unmarshal(raw, &credits) != nil {
 		return []string{}, true
 	}
-	names := make([]string, 0, len(credits))
-	for _, credit := range credits {
-		name := matchingJSONString(credit["name"])
-		if name == "" {
-			var artist map[string]json.RawMessage
-			_ = json.Unmarshal(credit["artist"], &artist)
-			name = matchingJSONString(artist["name"])
-		}
-		if name != "" {
-			names = append(names, name)
-		}
-	}
-	return names, true
+	return snapshotCreditNames(credits, func(artist map[string]json.RawMessage) string {
+		return matchingJSONString(artist["name"])
+	}), true
 }
 
 func canonicalMatchingReleaseCredits(release *MatchingRelease) {
@@ -704,23 +696,29 @@ func matchingArtistCreditNames(raw json.RawMessage, sourceArtistNames map[string
 	if json.Unmarshal(raw, &values) != nil {
 		return []string{}, true
 	}
-	names := make([]string, 0, len(values))
+	credits := make([]map[string]json.RawMessage, 0, len(values))
 	for _, value := range values {
 		var credit map[string]json.RawMessage
-		if json.Unmarshal(value, &credit) != nil {
-			continue
-		}
-		name := matchingJSONString(credit["name"])
-		if name == "" {
-			var artist map[string]json.RawMessage
-			_ = json.Unmarshal(credit["artist"], &artist)
-			name = sourceArtistNames[strings.ToLower(matchingJSONString(artist["id"]))]
-		}
-		if name != "" {
-			names = append(names, name)
+		if json.Unmarshal(value, &credit) == nil {
+			credits = append(credits, credit)
 		}
 	}
-	return names, true
+	return snapshotCreditNames(credits, func(artist map[string]json.RawMessage) string {
+		return sourceArtistNames[strings.ToLower(matchingJSONString(artist["id"]))]
+	}), true
+}
+
+func snapshotCreditNames(values []map[string]json.RawMessage, artistName func(map[string]json.RawMessage) string) []string {
+	credits := make([]domain.ArtistCredit, len(values))
+	for i, value := range values {
+		credits[i].Name = matchingJSONString(value["name"])
+		if credits[i].Name == "" {
+			var artist map[string]json.RawMessage
+			_ = json.Unmarshal(value["artist"], &artist)
+			credits[i].EmbeddedName = artistName(artist)
+		}
+	}
+	return matching.ArtistNames(credits)
 }
 
 // matchingRecordingArtistNames reports whether an artist-credit array (or a

@@ -49,4 +49,17 @@ func TestCanonicalMatchingRecordingArtistKeys(t *testing.T) {
 	if got := canonicalMatchingRecordingArtistKeys(fields); !reflect.DeepEqual(got, []string{id}) {
 		t.Fatalf("artist dependencies = %v", got)
 	}
+	names := map[string]string{id: "Canonical", "ignored": "Other"}
+	got, present := matchingRecordingArtistNames(fields, names)
+	if !present || !reflect.DeepEqual(got, []string{"Override", "Canonical"}) {
+		t.Fatalf("recording artists = %v, present=%t", got, present)
+	}
+	for _, raw := range []string{`null`, `[]`, `[{"artist":{"id":"unknown"}}]`, `{}`} {
+		if got, present := matchingArtistCreditNames(json.RawMessage(raw), names); !present || got == nil || len(got) != 0 {
+			t.Fatalf("credit %s should suppress fallback, got %v, present=%t", raw, got, present)
+		}
+	}
+	if got, present := matchingArtistCreditNames(nil, names); present || got != nil {
+		t.Fatalf("missing credit = %v, present=%t", got, present)
+	}
 }
