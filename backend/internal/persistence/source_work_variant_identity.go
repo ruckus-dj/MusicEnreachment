@@ -142,7 +142,7 @@ func notifySourceWorkVariantIdentityChanges(ctx context.Context, tx bun.IDB, wor
 	return notifyIncomingGroupQuery(ctx, tx, true, true, `
 		SELECT DISTINCT member.group_id
 		FROM source_work_variant_identity identity
-		JOIN incoming_group_member_location member ON member.work_id=identity.work_id
+		JOIN incoming_group_location_execution member ON member.work_id=identity.work_id
 		WHERE identity.work_id IN (?)
 		  AND EXISTS (SELECT 1 FROM track_source WHERE media_variant_id=identity.media_variant_id)`, bun.List(workIDs))
 }

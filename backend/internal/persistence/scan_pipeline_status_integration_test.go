@@ -4,8 +4,8 @@ package persistence
 
 import (
 	"database/sql"
+	"errors"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -135,87 +135,89 @@ func TestScanPipelineCompletionRequiresAutomaticSettlement(t *testing.T) {
 	}
 }
 
-func TestScanPipelineCompletionCannotProvePartialZeroOrReplaceLegacyResult(t *testing.T) {
+func TestScanPipelineCompletionRejectsPartialScopeAndInvalidResult(t *testing.T) {
 	t.Parallel()
 	f := newPublicationWorkloadFixture(t)
 	ctx := t.Context()
 	inventory := NewSourceInventoryRepository(f.db)
 	missing := uuid.New()
 	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, missing)
-	check := func(got ScanPipelineStatus, frozen bool, want ScanPipelineCompletionState) {
+	checkUnproven := func(got ScanPipelineStatus) {
 		t.Helper()
-		if got.FinishedAt != nil || got.CompletionState != want || got.Frozen != frozen || got.LastNewPublicationAt != nil {
-			t.Fatalf("completion = %+v; want %q, frozen %t", got, want, frozen)
+		if got.FinishedAt != nil || got.CompletionState != ScanPipelineCompletionUnproven || got.Frozen || got.LastNewPublicationAt != nil {
+			t.Fatalf("unexpected proof of completion: %+v", got)
 		}
 	}
-	read := func() ScanPipelineAttemptSnapshot {
-		t.Helper()
-		got, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, f.scan, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return got
+	partial, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, f.scan, 1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	partial := read()
 	if stage, ok := partial.Workload["publication"]; ok {
 		t.Fatalf("unknown scope exposed a complete zero bucket: %+v", stage)
 	}
 	if partial.CurrentErrors.PublicationManual != nil {
 		t.Fatalf("unknown publication scope exposed a measured manual count: %+v", partial.CurrentErrors)
 	}
-	check(partial.Status, false, ScanPipelineCompletionUnproven)
-	checkWriter := func(frozen bool) {
-		t.Helper()
-		status, err := inventory.ReadScanPipelineStatus(ctx, f.scan, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		check(status, frozen, ScanPipelineCompletionUnproven)
-	}
-	checkWriter(false)
-
-	var legacy string
-	if err := f.db.NewRaw(`UPDATE scan_pipeline_run
-		SET result=jsonb_build_object('ScanFinishedAt',scan_finished_at,'FinishedAt',scan_finished_at)
-		WHERE scan_operation_id=? AND scan_attempt=1 RETURNING result::text`, f.scan).Scan(ctx, &legacy); err != nil {
+	checkUnproven(partial.Status)
+	status, err := inventory.ReadScanPipelineStatus(ctx, f.scan, 1)
+	if err != nil {
 		t.Fatal(err)
 	}
-	check(read().Status, true, ScanPipelineCompletionUnproven)
-	checkWriter(true)
-	// A fresh settlement later supplies proof only for its own time; it
-	// cannot reinstate the original unproven finish or rewrite frozen bytes.
+	checkUnproven(status)
+
+	var original string
+	if err := f.db.NewRaw(`UPDATE scan_pipeline_run
+		SET result=jsonb_build_object('StartedAt',started_at,'ScanFinishedAt',scan_finished_at,'FinishedAt',scan_finished_at)
+		WHERE scan_operation_id=? AND scan_attempt=1 RETURNING result::text`, f.scan).Scan(ctx, &original); err != nil {
+		t.Fatal(err)
+	}
+	checkRejected := func() {
+		t.Helper()
+		if _, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, f.scan, 1); !errors.Is(err, errInvalidScanPipelineResult) {
+			t.Fatalf("snapshot with invalid result: %v", err)
+		}
+		if _, err := inventory.ReadScanPipelineStatus(ctx, f.scan, 1); !errors.Is(err, errInvalidScanPipelineResult) {
+			t.Fatalf("writer with invalid result: %v", err)
+		}
+		var stored string
+		if err := f.db.NewRaw(`SELECT result::text FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=1`,
+			f.scan).Scan(ctx, &stored); err != nil || stored != original {
+			t.Fatalf("stored result = %s, %v; want %s", stored, err, original)
+		}
+	}
+	checkRejected()
+	// Even after the missing operation settles, the original proof is invalid.
 	f.exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
 		SELECT ?,kind,'succeeded','succeeded',input_snapshot,clock_timestamp() FROM operation WHERE id=?`,
 		missing, f.guard.OperationID)
-	check(read().Status, true, ScanPipelineCompletionUnproven)
-	var stored string
-	if err := f.db.NewRaw(`SELECT result::text FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=1`,
-		f.scan).Scan(ctx, &stored); err != nil || stored != legacy {
-		t.Fatalf("legacy bytes = %s, %v; want %s", stored, err, legacy)
-	}
+	checkRejected()
 }
 
-func TestScanPipelineCompletionPreservesProvenLegacyFinish(t *testing.T) {
+func TestScanPipelineCompletionPreservesFrozenFinishAndManualCounts(t *testing.T) {
 	t.Parallel()
 	f := newPublicationWorkloadFixture(t)
 	ctx := t.Context()
-	var finish time.Time
-	if err := f.db.NewRaw(`UPDATE scan_pipeline_run
-		SET result=jsonb_build_object('Matching',jsonb_build_object('ManualRequired',1),
-			'Publication',jsonb_build_object('ManualRequired',1),'ScanFinishedAt',scan_finished_at,'FinishedAt',
-			GREATEST(scan_finished_at,(SELECT max(acknowledged_at) FROM scan_pipeline_match_admission)))
-		WHERE scan_operation_id=? AND scan_attempt=1 RETURNING (result->>'FinishedAt')::timestamptz`,
-		f.scan).Scan(ctx, &finish); err != nil {
-		t.Fatal(err)
-	}
 	inventory := NewSourceInventoryRepository(f.db)
+	frozen, err := inventory.ReadScanPipelineStatus(ctx, f.scan, 1)
+	if err != nil || !frozen.Frozen || frozen.FinishedAt == nil {
+		t.Fatalf("freeze complete attempt: %+v, %v", frozen, err)
+	}
+	f.exec(`UPDATE scan_pipeline_run SET result=jsonb_set(jsonb_set(result,
+		'{Matching,ManualRequired}','1'),'{Publication,ManualRequired}','1')
+		WHERE scan_operation_id=? AND scan_attempt=1`, f.scan)
 	status, err := inventory.ReadScanPipelineStatusReadOnly(ctx, f.scan, 1)
 	if err != nil || !status.Frozen || status.CompletionState != ScanPipelineCompletionComplete ||
-		status.FinishedAt == nil || !status.FinishedAt.Equal(finish) || status.LastNewPublicationAt != nil {
-		t.Fatalf("proven legacy finish = %+v, %v; want %v", status, err, finish)
+		status.FinishedAt == nil || !status.FinishedAt.Equal(*frozen.FinishedAt) || status.LastNewPublicationAt != nil ||
+		status.Matching.ManualRequired != 1 || status.Publication.ManualRequired != 1 {
+		t.Fatalf("frozen history = %+v, %v; want finish %v and manual counts", status, err, frozen.FinishedAt)
 	}
 	snapshot, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, f.scan, 1)
 	if err != nil || snapshot.CurrentErrors.MatchingManual != nil || snapshot.CurrentErrors.PublicationManual != nil {
 		t.Fatalf("historical-only manual counts must not appear as current counts: %+v, %v", snapshot.CurrentErrors, err)
+	}
+	// The live chain is complete, but cannot supply a missing frozen finish.
+	f.exec(`UPDATE scan_pipeline_run SET result=result-'FinishedAt' WHERE scan_operation_id=? AND scan_attempt=1`, f.scan)
+	if _, err := inventory.ReadScanPipelineStatusReadOnly(ctx, f.scan, 1); !errors.Is(err, errInvalidScanPipelineResult) {
+		t.Fatalf("read without frozen finish: %v", err)
 	}
 }

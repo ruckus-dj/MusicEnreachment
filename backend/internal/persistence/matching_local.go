@@ -366,7 +366,7 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 				source.SourceMetadataResults[*capture.MediaVariantID] = nil
 			}
 		}
-		if err := tx.NewRaw(`SELECT DISTINCT identity.media_variant_id FROM incoming_group_member_location member_location
+		if err := tx.NewRaw(`SELECT DISTINCT identity.media_variant_id FROM incoming_group_location_execution member_location
 			JOIN source_work_variant_identity identity ON identity.work_id=member_location.work_id
 				WHERE member_location.group_id=? AND member_location.variant_id=? AND identity.media_variant_id IS NOT NULL ORDER BY identity.media_variant_id`, groupID, id).Scan(ctx, &source.MediaIDs); err != nil {
 			return result, err

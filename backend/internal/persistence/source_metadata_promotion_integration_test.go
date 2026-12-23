@@ -87,6 +87,15 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 		t.Fatalf("promoted selection = %s, %v; want %s", selectedID, err, result.ID)
 	}
 
+	if err := repository.SettleNormalizedSourceAnalysisOperation(ctx, fixture.operation.ID, "succeeded", "metadata", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistence.NewSetupManagerRepository(db).DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET applied_operation_id=NULL WHERE id=?`, result.ID); err != nil {
+		t.Fatal(err)
+	}
 	grouping := persistence.NewIncomingGroupingRepository(db)
 	groups := service.NewIncomingGroups(grouping)
 	if err := groups.RefreshIfNeeded(ctx); err != nil {

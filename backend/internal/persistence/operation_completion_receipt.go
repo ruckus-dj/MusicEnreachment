@@ -2,23 +2,14 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
-
-// genreCatalogRefreshOperationKind is the first kind eligible for physical
-// success deletion. Its published catalog lives in genre_catalog, and no
-// durable claim, receipt, proof, or replay table references its operation row.
-const genreCatalogRefreshOperationKind = "refresh_genre_catalog_v1"
-
-// completionReceiptOperationKinds is the explicit first-wave allowlist for
-// physical success deletion. A kind is added only after confirming that no
-// table references its operation row and that REST followers can finish from
-// the minimal completion receipt.
-var completionReceiptOperationKinds = []string{genreCatalogRefreshOperationKind}
 
 // OperationCompletionReceipt is the minimal terminal projection retained after
 // a successful operation row is physically deleted. It intentionally excludes
@@ -36,8 +27,7 @@ type OperationCompletionReceipt struct {
 }
 
 // ReadOperationCompletionReceipt reads the receipt of a physically deleted
-// successful operation. Only REST snapshots consult it; worker and retry reads
-// stay authoritative against the operation table.
+// successful operation. Worker and retry reads still require a live operation.
 func (repository *SetupManagerRepository) ReadOperationCompletionReceipt(ctx context.Context, id uuid.UUID) (*OperationCompletionReceipt, error) {
 	if id == uuid.Nil {
 		return nil, fmt.Errorf("read operation completion receipt: operation is required")
@@ -49,45 +39,124 @@ func (repository *SetupManagerRepository) ReadOperationCompletionReceipt(ctx con
 	return receipt, nil
 }
 
-// DeleteSucceededWithCompletionReceiptsBefore atomically records a completion
-// receipt and physically deletes each eligible successful operation. Both
-// statements share one transaction, so a REST follower observes either the live
-// operation or its terminal receipt, never a gap. Only
-// completionReceiptOperationKinds are affected; other kinds remain owned by the
-// existing guarded cleanup.
-func (repository *SetupManagerRepository) DeleteSucceededWithCompletionReceiptsBefore(ctx context.Context, before time.Time) (int64, error) {
-	kinds := completionReceiptOperationKinds
-	if len(kinds) == 0 {
-		return 0, nil
-	}
+// Lock candidates before checking dependencies. At READ COMMITTED a writer
+// can commit a claim after the locking SELECT takes its snapshot but before
+// it reaches that operation. The DELETE must use a fresh statement snapshot.
+// The predicate is application-owned SQL. Its value is bound separately.
+func (repository *SetupManagerRepository) deleteOperationHistory(ctx context.Context, predicate string, arg any) (int64, error) {
 	var deleted int64
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`
-			INSERT INTO operation_completion_receipt (operation_id, kind, stage, created_at, updated_at, finished_at)
-			SELECT id, kind, stage, created_at, updated_at, finished_at
-			FROM operation
-			WHERE state = 'succeeded' AND finished_at < ? AND kind IN (?)
-			ON CONFLICT (operation_id) DO NOTHING`,
-			before, bun.List(kinds),
-		).Exec(ctx); err != nil {
-			return fmt.Errorf("record operation completion receipts: %w", err)
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		var ids []uuid.UUID
+		if err := tx.NewRaw(`SELECT id FROM operation WHERE `+predicate+` FOR UPDATE SKIP LOCKED`, arg).Scan(ctx, &ids); err != nil {
+			return fmt.Errorf("lock terminal operations: %w", err)
 		}
-		result, err := tx.NewRaw(operationWriteSQL(`
-			DELETE FROM operation
-			WHERE state = 'succeeded' AND finished_at < ? AND kind IN (?)`),
-			before, bun.List(kinds),
-		).Exec(ctx)
+		if len(ids) == 0 {
+			return nil
+		}
+		ids, err := excludeUnsettledScans(ctx, tx, ids)
+		if err != nil || len(ids) == 0 {
+			return err
+		}
+		result, err := tx.NewRaw(operationHistoryDeleteSQL(`
+			DELETE FROM operation WHERE id IN (?) AND `+operationHistoryDeletionAllowedSQL), bun.List(ids)).Exec(ctx)
 		if err != nil {
-			return fmt.Errorf("delete succeeded operations: %w", err)
+			return err
 		}
 		deleted, err = result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("count deleted operations: %w", err)
-		}
-		return nil
+		return err
 	})
 	if err != nil {
-		return 0, fmt.Errorf("delete succeeded operations with completion receipts: %w", err)
+		return 0, err
 	}
 	return deleted, nil
 }
+
+// Deleting the scan cascades through every attempt. Lock the runs against
+// new attribution links and check automatic settlement, including work that
+// outlives enumeration and grouping. A missing proof keeps the entire scan.
+func excludeUnsettledScans(ctx context.Context, tx bun.Tx, ids []uuid.UUID) ([]uuid.UUID, error) {
+	var attempts []struct {
+		ScanOperationID uuid.UUID
+		ScanAttempt     int
+	}
+	if err := tx.NewRaw(`SELECT scan_operation_id, scan_attempt FROM scan_pipeline_run
+		WHERE scan_operation_id IN (?) ORDER BY scan_operation_id, scan_attempt FOR UPDATE`, bun.List(ids)).Scan(ctx, &attempts); err != nil {
+		return nil, fmt.Errorf("lock scan attempts for history cleanup: %w", err)
+	}
+	if len(attempts) == 0 {
+		return ids, nil
+	}
+	retain := make(map[uuid.UUID]bool)
+	for _, attempt := range attempts {
+		id := attempt.ScanOperationID
+		if retain[id] {
+			continue
+		}
+		status, err := readScanPipelineStatusTx(ctx, tx, id, attempt.ScanAttempt, false)
+		if err != nil {
+			return nil, fmt.Errorf("check scan %s attempt %d before history cleanup: %w", id, attempt.ScanAttempt, err)
+		}
+		retain[id] = status.CompletionState != ScanPipelineCompletionComplete || status.FinishedAt == nil
+	}
+	return slices.DeleteFunc(ids, func(id uuid.UUID) bool { return retain[id] }), nil
+}
+
+// operationHistoryDeleteSQL records exactly the successes returned by DELETE.
+// A constraint error aborts the delete, receipt and notification together.
+// Failed dismissals and obsolete non-successful runs leave no positive receipt.
+func operationHistoryDeleteSQL(write string) string {
+	return `WITH operation_write AS (` + write + `
+		RETURNING id, kind, state, stage, created_at, updated_at, finished_at
+	), cleanup_history AS (
+		DELETE FROM source_analysis_artifact_cleanup_item item USING operation_write op
+		WHERE item.operation_id=op.id AND item.state IN ('succeeded','failed')
+	), execution_history AS (
+		DELETE FROM source_analysis_work_execution execution USING operation_write op
+		WHERE execution.operation_id=op.id AND NOT EXISTS (
+			SELECT FROM source_analysis_artifact artifact
+			WHERE artifact.work_id=execution.work_id AND artifact.owner_operation_id=execution.operation_id
+			  AND artifact.owner_operation_attempt=execution.operation_attempt AND artifact.owner_job_id=execution.job_id
+		)
+	), receipts AS (
+		INSERT INTO operation_completion_receipt (operation_id, kind, stage, created_at, updated_at, finished_at)
+		SELECT id, kind, stage, created_at, updated_at, finished_at
+		FROM operation_write WHERE state='succeeded'
+	)
+	SELECT ` + operationChangeNotifySQL + ` FROM operation_write`
+}
+
+// Both dismissal and expiry must leave live execution and recovery owners
+// intact. A completed analysis execution can still identify a staged artifact,
+// but only acquisition or borrowing needs the live operation. Output reset
+// journals are keyed by reset token and carry their own cleanup outcomes.
+const operationHistoryDeletionAllowedSQL = `
+	(kind <> 'delete_library_v1' OR (state='succeeded' AND input_snapshot->'residual_publication_ids'='[]'::jsonb))
+	AND NOT EXISTS (SELECT FROM tools_execution_claim WHERE operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM operation_source_work_hold WHERE operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM operation_tool_read_hold WHERE operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM source_analysis_step WHERE execution_operation_id=operation.id)
+	-- Settlement can commit while the worker still holds staged files.
+	-- Keep the same delivery witnesses used by source-root deletion.
+	AND (kind <> 'analyze_source' OR NOT EXISTS (
+		SELECT FROM river_job job WHERE job.state='running' AND (
+			(job.kind='analyze_source_v1' AND (job.id=operation.river_job_id OR job.args->>'operation_id'=operation.id::text))
+			OR EXISTS (SELECT FROM source_analysis_work_execution execution
+				WHERE execution.operation_id=operation.id AND execution.job_id=job.id)
+		)
+	))
+	AND NOT EXISTS (SELECT FROM source_analysis_artifact WHERE owner_operation_id=operation.id AND state='acquiring')
+	AND NOT EXISTS (SELECT FROM source_analysis_work_artifact_binding WHERE borrower_operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM source_analysis_artifact_cleanup_item WHERE operation_id=operation.id AND state='claimed')
+	AND NOT EXISTS (SELECT FROM scan_pipeline_run WHERE scan_operation_id=operation.id AND grouping_pending)
+	AND NOT EXISTS (SELECT FROM matching_run WHERE operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM matching_fallback_request_registration WHERE request_id=operation.id)
+	AND NOT EXISTS (SELECT FROM matching_fallback_search_receipt WHERE request_id=operation.id)
+	AND NOT EXISTS (SELECT FROM matching_apply_request WHERE apply_operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM matching_provider_dependency WHERE request_id=operation.id)
+	AND NOT EXISTS (SELECT FROM matching_local_recheck WHERE local_apply_operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM manual_matching_admission WHERE lookup_operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM manual_matching_lookup_seal WHERE lookup_operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM manual_matching_receipt WHERE retired_by_operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM library_recording_search_result WHERE operation_id=operation.id)
+	AND NOT EXISTS (SELECT FROM manual_picker_search WHERE operation_id=operation.id)
+	AND (` + publicationHistoryDeletionAllowedSQL + `)`

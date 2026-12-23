@@ -113,7 +113,7 @@ func TestOperationWritesNotifyOnlyCommittedChangedRowsPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertWakes(first)
-	result, err = execOperationDelete(ctx, db, db.NewDelete().Model((*Operation)(nil)).Where("id=?", uuid.New()))
+	result, err = db.ExecContext(ctx, operationHistoryDeleteSQL("DELETE FROM operation WHERE id=?"), uuid.New())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,11 +138,11 @@ func TestOperationWritesNotifyOnlyCommittedChangedRowsPostgreSQL(t *testing.T) {
 	}
 	assertWakes()
 
-	result, err = execOperationDelete(ctx, db, db.NewDelete().Model((*Operation)(nil)).Where("id IN (?)", bun.List([]uuid.UUID{first, second})))
+	result, err = db.ExecContext(ctx, operationHistoryDeleteSQL("DELETE FROM operation WHERE id IN (?)"), bun.List([]uuid.UUID{first, second}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := requireRowsAffected(result, 2, "delete operation models"); err != nil {
+	if err := requireRowsAffected(result, 2, "delete operations"); err != nil {
 		t.Fatal(err)
 	}
 	assertWakes(first, second)

@@ -95,6 +95,12 @@ func (repository *SetupManagerRepository) RegisterPublicationWorkspace(
 		if err := publicationWorkspaceRequireChange(result, action); err != nil {
 			return err
 		}
+		// Registration and settlement advance the same delivery marker.
+		// If settlement wins, this CAS misses. Otherwise settlement cannot
+		// commit before the workspace is visible to history cleanup.
+		if err := snapshot.writeRiver(ctx, tx, "workspace_registered:"+id.String()); err != nil {
+			return err
+		}
 		return snapshot.checkAuxiliaryWriteScope(ctx, tx, rootPredicate, []any{expectedRoot})
 	})
 	if err != nil {

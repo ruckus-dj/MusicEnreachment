@@ -198,12 +198,16 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if fpState != "pending" {
 		t.Fatalf("fingerprint state = %q; want pending", fpState)
 	}
-	fingerprintID := uuid.New()
+	fingerprintID, foreignID := uuid.New(), uuid.New()
+	foreignVariant := insertAssociationCleanupVariant(t, ctx, database, true)
 	if _, err := database.NewRaw(`INSERT INTO media_fingerprint_result
 		(id, fpcalc_version, version_banner, algorithm_namespace, algorithm_id, fingerprint,
 		 reported_duration, calculated_at, applied_operation_id, parser_contract_version, source_sha256, winning_result_id)
-		VALUES (?, '1.4.0', 'fpcalc version 1.4.0', 'chromaprint', 1, 'cached-fingerprint', 1, ?, ?, 1, ?, ?)`,
-		fingerprintID, inspected, originalOperation, digest, fingerprintID).Exec(ctx); err != nil {
+		VALUES (?, '1.4.0', 'fpcalc version 1.4.0', 'chromaprint', 1, 'cached-fingerprint', 1, ?, ?, 1, ?, ?),
+		(?, '1.4.0', 'fpcalc version 1.4.0', 'chromaprint', 1, 'other-fingerprint', 1, ?, ?, 1,
+		 (SELECT source_sha256 FROM media_variant WHERE id=?), ?)`,
+		fingerprintID, inspected, originalOperation, digest, fingerprintID,
+		foreignID, inspected, originalOperation, foreignVariant, foreignID).Exec(ctx); err != nil {
 		t.Fatalf("insert canonical fingerprint cache: %v", err)
 	}
 	if reused, err := repository.ReusePendingSourceAnalysisCache(
@@ -212,6 +216,11 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 		t.Fatalf("reuse valid fingerprint for explicit rerun = %t, %v; want false without error", reused, err)
 	}
 	retain(persistence.SourceStepFingerprint, false)
+	if reused, err := repository.ReusePendingSourceAnalysisCache(
+		ctx, root.ID, work.ID, persistence.SourceStepFingerprint, foreignID, "", settings.Platform{},
+	); err != nil || reused {
+		t.Fatalf("reuse fingerprint for another SHA-256 = %t, %v; want false without error", reused, err)
+	}
 	if reused, err := repository.ReusePendingSourceAnalysisCache(
 		ctx, root.ID, work.ID, persistence.SourceStepFingerprint, uuid.New(), "", settings.Platform{},
 	); err != nil || reused {
@@ -269,5 +278,26 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	}
 	if _, err := database.NewRaw(`DELETE FROM operation WHERE id=?`, move.ID).Exec(ctx); err != nil {
 		t.Fatalf("retire fixture tools move %s: %v", move.ID, err)
+	}
+
+	scan := newSourceScanOperation(t, ctx, database, root, "running")
+	candidate := enumerationCandidate(location.RelativePath, location.SizeBytes, location.Mtime)
+	if err := repository.AppendSourceScanCandidatesForDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ApplySourceEnumeration(ctx, enumerationApply(scan, root, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.FinishSourceScanDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, "succeeded", "finished", ""); err != nil {
+		t.Fatal(err)
+	}
+	var preserved bool
+	if err := database.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM source_analysis_work w
+		JOIN source_analysis_step s ON s.work_id=w.id AND s.step='fingerprint'
+		JOIN source_location l ON l.id=w.current_location_id
+		WHERE w.id=? AND l.id=? AND l.media_variant_id=? AND s.state='succeeded' AND s.success_fingerprint_result_id=?
+	)`, work.ID, location.ID, shaVariantID, fingerprintID).Scan(ctx, &preserved); err != nil || !preserved {
+		t.Fatalf("unchanged rescan lost the selected fingerprint: preserved=%t err=%v", preserved, err)
 	}
 }

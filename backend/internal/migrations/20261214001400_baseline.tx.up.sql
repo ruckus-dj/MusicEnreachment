@@ -324,7 +324,6 @@ CREATE TABLE public.incoming_group_member_location (
     group_id uuid NOT NULL,
     variant_id uuid NOT NULL,
     source_root_id uuid NOT NULL,
-    work_id uuid NOT NULL,
     location_id uuid NOT NULL,
     configured_path text NOT NULL,
     inventory_path text NOT NULL,
@@ -1233,7 +1232,7 @@ CREATE TABLE public.media_fingerprint_result (
     fingerprint text NOT NULL,
     reported_duration double precision NOT NULL,
     calculated_at timestamp with time zone NOT NULL,
-    applied_operation_id uuid NOT NULL,
+    applied_operation_id uuid,
     parser_contract_version integer NOT NULL,
     source_sha256 bytea,
     winning_result_id uuid NOT NULL,
@@ -1259,7 +1258,7 @@ CREATE TABLE public.media_metadata_result (
     provenance jsonb NOT NULL,
     observed_at timestamp with time zone NOT NULL,
     winning_result_id uuid NOT NULL,
-    applied_operation_id uuid NOT NULL,
+    applied_operation_id uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     cover_observed boolean DEFAULT false NOT NULL,
     cover_data bytea,
@@ -1317,10 +1316,10 @@ CREATE TABLE public.media_variant (
     CONSTRAINT media_variant_analysis_policy_version_positive CHECK ((analysis_policy_version >= 1)),
     CONSTRAINT media_variant_audio_stream_count_nonnegative CHECK (((audio_stream_count IS NULL) OR (audio_stream_count >= 0))),
     CONSTRAINT media_variant_ffprobe_version_not_empty CHECK ((ffprobe_version <> ''::text)),
-    CONSTRAINT media_variant_probe_group_all_or_none CHECK ((((ffprobe_version IS NULL) AND (ffprobe_json IS NULL) AND (analysis_policy_version IS NULL) AND (observed_tags IS NULL) AND (inspected_at IS NULL) AND (applied_operation_id IS NULL)) OR ((ffprobe_version IS NOT NULL) AND (ffprobe_json IS NOT NULL) AND (analysis_policy_version IS NOT NULL) AND (observed_tags IS NOT NULL) AND (inspected_at IS NOT NULL) AND (applied_operation_id IS NOT NULL)))),
+    CONSTRAINT media_variant_probe_group_all_or_none CHECK ((((ffprobe_version IS NULL) AND (ffprobe_json IS NULL) AND (analysis_policy_version IS NULL) AND (observed_tags IS NULL) AND (inspected_at IS NULL) AND (applied_operation_id IS NULL)) OR ((ffprobe_version IS NOT NULL) AND (ffprobe_json IS NOT NULL) AND (analysis_policy_version IS NOT NULL) AND (observed_tags IS NOT NULL) AND (inspected_at IS NOT NULL)))),
     CONSTRAINT media_variant_probe_values_valid CHECK (((ffprobe_version IS NULL) OR ((ffprobe_version <> ''::text) AND (analysis_policy_version >= 1) AND (jsonb_typeof(observed_tags) = 'object'::text)))),
     CONSTRAINT media_variant_sha256_length CHECK (((source_sha256 IS NULL) OR (octet_length(source_sha256) = 32))),
-    CONSTRAINT media_variant_sha256_provenance CHECK ((((source_sha256 IS NULL) AND (sha256_calculated_at IS NULL) AND (sha256_algorithm IS NULL) AND (sha256_applied_operation_id IS NULL)) OR ((source_sha256 IS NOT NULL) AND (sha256_calculated_at IS NOT NULL) AND (sha256_algorithm IS NOT NULL) AND (sha256_algorithm <> ''::text) AND (sha256_applied_operation_id IS NOT NULL)))),
+    CONSTRAINT media_variant_sha256_provenance CHECK ((((source_sha256 IS NULL) AND (sha256_calculated_at IS NULL) AND (sha256_algorithm IS NULL) AND (sha256_applied_operation_id IS NULL)) OR ((source_sha256 IS NOT NULL) AND (sha256_calculated_at IS NOT NULL) AND (sha256_algorithm IS NOT NULL) AND (sha256_algorithm <> ''::text)))),
     CONSTRAINT media_variant_size_not_negative CHECK ((size_bytes >= 0))
 );
 
@@ -3363,7 +3362,6 @@ CREATE TABLE public.source_root (
     scan_generation bigint DEFAULT 0 NOT NULL,
     inventory_path text,
     last_successful_scan_at timestamp with time zone,
-    last_applied_operation_id uuid,
     status text DEFAULT 'unknown'::text NOT NULL,
     safe_error text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -3388,27 +3386,8 @@ CREATE TABLE public.source_scan_candidate (
     relative_path text NOT NULL,
     size_bytes bigint NOT NULL,
     mtime timestamp with time zone NOT NULL,
-    probe_status text NOT NULL,
-    safe_error text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    source_sha256 bytea,
-    sha256_calculated_at timestamp with time zone,
-    sha256_applied_operation_id uuid,
-    audio_stream_count integer,
-    ffprobe_version text,
-    ffprobe_json jsonb,
-    analysis_policy_version integer,
-    observed_tags jsonb,
-    inspected_at timestamp with time zone,
-    probe_applied_operation_id uuid,
-    prepared_analysis jsonb,
-    CONSTRAINT source_scan_candidate_probe_error_has_error CHECK (((probe_status <> 'probe_error'::text) OR (safe_error IS NOT NULL))),
-    CONSTRAINT source_scan_candidate_probe_group_all_or_none CHECK ((((ffprobe_version IS NULL) AND (ffprobe_json IS NULL) AND (analysis_policy_version IS NULL) AND (observed_tags IS NULL) AND (inspected_at IS NULL) AND (probe_applied_operation_id IS NULL)) OR ((ffprobe_version IS NOT NULL) AND (ffprobe_json IS NOT NULL) AND (analysis_policy_version IS NOT NULL) AND (analysis_policy_version >= 1) AND (observed_tags IS NOT NULL) AND (inspected_at IS NOT NULL) AND (probe_applied_operation_id IS NOT NULL)))),
-    CONSTRAINT source_scan_candidate_probe_status_allowed CHECK ((probe_status = ANY (ARRAY['not_analyzed'::text, 'audio'::text, 'no_audio'::text, 'probe_error'::text]))),
-    CONSTRAINT source_scan_candidate_probe_status_has_no_error CHECK (((probe_status = 'probe_error'::text) OR (safe_error IS NULL))),
     CONSTRAINT source_scan_candidate_relative_path_not_empty CHECK ((relative_path <> ''::text)),
-    CONSTRAINT source_scan_candidate_sha256_length CHECK (((source_sha256 IS NULL) OR (octet_length(source_sha256) = 32))),
-    CONSTRAINT source_scan_candidate_sha256_provenance CHECK ((((source_sha256 IS NULL) AND (sha256_calculated_at IS NULL) AND (sha256_applied_operation_id IS NULL)) OR ((source_sha256 IS NOT NULL) AND (sha256_calculated_at IS NOT NULL) AND (sha256_applied_operation_id IS NOT NULL)))),
     CONSTRAINT source_scan_candidate_size_not_negative CHECK ((size_bytes >= 0))
 );
 
@@ -5682,12 +5661,6 @@ CREATE INDEX incoming_group_member_location_location_idx ON public.incoming_grou
 CREATE INDEX incoming_group_member_location_variant_idx ON public.incoming_group_member_location USING btree (variant_id);
 
 
---
--- Name: incoming_group_member_location_work_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX incoming_group_member_location_work_idx ON public.incoming_group_member_location USING btree (work_id);
-
 
 --
 -- Name: incoming_group_return_automatic_receipt_group_idx; Type: INDEX; Schema: public; Owner: -
@@ -7912,13 +7885,6 @@ ALTER TABLE ONLY public.source_analysis_work
     ADD CONSTRAINT source_analysis_work_current_location_fk FOREIGN KEY (current_location_id, source_root_id) REFERENCES public.source_location(id, source_root_id) ON DELETE SET NULL (current_location_id);
 
 
---
--- Name: source_analysis_work_execution source_analysis_work_execution_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.source_analysis_work_execution
-    ADD CONSTRAINT source_analysis_work_execution_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
 
 --
 -- Name: source_analysis_work_execution source_analysis_work_execution_work_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -8241,3 +8207,32 @@ INSERT INTO public.genre_catalog (singleton) VALUES (true);
 INSERT INTO public.incoming_grouping_state (singleton, revision, needs_refresh) VALUES (true, 0, true);
 INSERT INTO public.publication_namespace_state (singleton, output_epoch) VALUES (true, gen_random_uuid());
 INSERT INTO public.provider (id, code) VALUES ('00000000-0000-4000-8000-000000000001', 'local');
+
+-- One replay marker per inventory. It survives operation history cleanup.
+CREATE TABLE public.source_scan_apply_receipt (
+    source_root_id uuid PRIMARY KEY REFERENCES public.source_root(id) ON DELETE CASCADE,
+    scan_generation bigint NOT NULL,
+    operation_id uuid NOT NULL
+);
+
+-- Resolve the execution fence only for the exact saved file version.
+CREATE VIEW public.incoming_group_location_execution AS
+SELECT member.*, COALESCE((
+    SELECT w.id FROM public.source_analysis_work w
+    WHERE w.current_location_id=member.location_id AND w.source_root_id=member.source_root_id
+      AND w.configured_path=member.configured_path AND w.inventory_path=member.inventory_path
+      AND w.relative_path=member.relative_path AND w.size_bytes=member.size_bytes AND w.mtime=member.mtime
+      AND w.invalidated_at IS NULL
+), member.location_id) AS work_id
+FROM public.incoming_group_member_location member;
+
+-- A location retains its media association across replacement of analysis work.
+-- Never project it onto a saved member from a different inventory or file version.
+CREATE VIEW public.incoming_group_member_media AS
+SELECT m.group_id, m.variant_id, m.location_id, l.media_variant_id
+FROM public.incoming_group_member_location m
+JOIN public.source_location l ON l.id=m.location_id AND l.source_root_id=m.source_root_id
+    AND l.relative_path=m.relative_path AND l.size_bytes=m.size_bytes AND l.mtime=m.mtime
+JOIN public.source_root r ON r.id=m.source_root_id
+    AND r.configured_path=m.configured_path AND r.inventory_path=m.inventory_path
+WHERE l.media_variant_id IS NOT NULL;

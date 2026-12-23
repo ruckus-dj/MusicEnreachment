@@ -187,7 +187,7 @@ func readCurrentArtistAutoAlbumWorks(ctx context.Context, tx bun.IDB, groupID, p
 	}
 	if err := tx.NewRaw(`SELECT DISTINCT location.variant_id,binding.provider_track_id,location.work_id,
 			location.location_id,identity.media_variant_id,source.id AS track_source_id
-		FROM incoming_group_member_location location
+		FROM incoming_group_location_execution location
 		JOIN source_analysis_work work ON work.id=location.work_id AND work.current_location_id=location.location_id
 		JOIN source_work_variant_identity identity ON identity.work_id=work.id
 		JOIN track_source source ON source.media_variant_id=identity.media_variant_id AND source.decision_method='automatic'

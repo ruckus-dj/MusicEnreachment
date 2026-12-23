@@ -15,7 +15,7 @@ import (
 // is gone. It reports whether the generation of that operation was already
 // applied to its root: the apply is deliberately not atomic with the operation
 // transition, so a process that stopped between the two leaves the operation
-// active while the root already records it as the last applied generation. Such
+// active while the receipt already identifies the applied generation. Such
 // an operation is only finished, never applied again.
 //
 // The private candidates of an operation that was not applied are dropped in the
@@ -66,7 +66,10 @@ func (repository *SetupManagerRepository) RecoverInterruptedSourceScan(ctx conte
 		}
 		// The apply commits before the operation settles. Recognize that durable
 		// marker before considering the snapshot generation or deleting candidates.
-		applied = root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operationID
+		if err := readSourceScanApply(ctx, tx, root, operationID); err != nil {
+			return err
+		}
+		applied = root.ScanAlreadyApplied
 		if applied {
 			return nil
 		}
@@ -192,7 +195,12 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 		if terminalOnly && !terminal {
 			return nil
 		}
-		applied := rootErr == nil && root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operationID && operation.SafeError == nil
+		if rootErr == nil {
+			if err := readSourceScanApply(ctx, tx, root, operationID); err != nil {
+				return err
+			}
+		}
+		applied := root.ScanAlreadyApplied && operation.SafeError == nil
 		if !applied && missing && rootErr == nil && operation.State == "queued" && operation.StartedAt == nil &&
 			operation.TargetSourceRootID != nil && repository.riverInserter != nil {
 			if err := deleteSourceScanCandidates(ctx, tx, operationID); err != nil {

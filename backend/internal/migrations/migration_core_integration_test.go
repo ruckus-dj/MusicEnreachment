@@ -63,7 +63,7 @@ func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 			t.Errorf("application table %s remains after rollback", table)
 		}
 	}
-	for _, table := range []string{"app_setting", "operation", "source_root", "media_metadata_result", "release_track", "publication_manual_lyrics_receipt", "publication_lyrics_lookup", "publication_cover_derivative", "collection", "collection_artist", "collection_release"} {
+	for _, table := range []string{"app_setting", "operation", "source_root", "source_scan_apply_receipt", "incoming_group_location_execution", "incoming_group_member_media", "media_metadata_result", "release_track", "publication_manual_lyrics_receipt", "publication_lyrics_lookup", "publication_cover_derivative", "collection", "collection_artist", "collection_release"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after baseline rollback", table)
 		}

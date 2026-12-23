@@ -111,8 +111,8 @@ func TestSourceAnalysisFingerprintAdmissionDoesNotExcludeUnrelatedSourceWork(t *
 			if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member(group_id,variant_id) VALUES(?,?)`, groupID, fixture.work.ID); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,work_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
-				SELECT ?,id,source_root_id,id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`, groupID, fixture.work.ID); err != nil {
+			if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
+				SELECT ?,id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`, groupID, fixture.work.ID); err != nil {
 				t.Fatal(err)
 			}
 			before := analysisJobs(t, ctx, db)

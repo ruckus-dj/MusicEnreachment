@@ -349,7 +349,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 			if locked.Step.State == "succeeded" && locked.Step.StepAttempt == apply.StepAttempt && sameUUID(locked.Step.LastOperationID, apply.OperationID) && locked.Step.SuccessProbeVariantID != nil {
 				id := *locked.Step.SuccessProbeVariantID
 				var matches bool
-				if scanErr := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_variant WHERE id=? AND size_bytes=? AND ffprobe_version=? AND ffprobe_json=?::jsonb AND observed_tags=?::jsonb AND analysis_policy_version=? AND inspected_at=? AND applied_operation_id=? AND audio_stream_count=?)`, id, apply.SizeBytes, apply.FFProbeVersion, apply.FFProbeJSON, apply.ObservedTags, apply.AnalysisPolicy, apply.InspectedAt, apply.OperationID, apply.AudioStreamCount).Scan(ctx, &matches); scanErr == nil && matches {
+				if scanErr := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_variant WHERE id=? AND size_bytes=? AND ffprobe_version=? AND ffprobe_json=?::jsonb AND observed_tags=?::jsonb AND analysis_policy_version=? AND inspected_at=? AND audio_stream_count=?)`, id, apply.SizeBytes, apply.FFProbeVersion, apply.FFProbeJSON, apply.ObservedTags, apply.AnalysisPolicy, apply.InspectedAt, apply.AudioStreamCount).Scan(ctx, &matches); scanErr == nil && matches {
 					result = new(SourceMediaVariant)
 					if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, id).Scan(ctx, result); err == nil {
 						return repairReplayedSourceProbe(ctx, tx, locked, apply.AudioStreamCount)
@@ -560,8 +560,8 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 						SELECT 1 FROM media_metadata_result WHERE id=? AND observed_tags=?::jsonb AND provenance=?::jsonb
 							AND cover_observed=? AND cover_data IS NOT DISTINCT FROM ? AND cover_mime IS NOT DISTINCT FROM ?
 							AND cover_error IS NOT DISTINCT FROM ? AND properties IS NOT DISTINCT FROM ?::jsonb
-							AND observed_at=? AND applied_operation_id=?
-						)`, selected.ID, apply.ObservedTags, apply.Provenance, apply.CoverObserved, nullableBytes(apply.CoverData), nullableMetadataString(apply.CoverMIME), nullableMetadataString(apply.CoverError), nullableJSON(apply.Properties), result.ObservedAt, apply.OperationID).Scan(ctx, &sameResult); err != nil {
+							AND observed_at=?
+						)`, selected.ID, apply.ObservedTags, apply.Provenance, apply.CoverObserved, nullableBytes(apply.CoverData), nullableMetadataString(apply.CoverMIME), nullableMetadataString(apply.CoverError), nullableJSON(apply.Properties), result.ObservedAt).Scan(ctx, &sameResult); err != nil {
 					return fmt.Errorf("apply source metadata: validate replay: %w", err)
 				}
 				if !sameResult {
@@ -797,16 +797,10 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 }
 
 func deleteUnreferencedSourceFingerprintResult(ctx context.Context, tx bun.IDB, resultID uuid.UUID) error {
-	if _, err := artistSearchWrite(tx, artistSearchFingerprintMutation, `DELETE FROM media_fingerprint_result AS result WHERE result.id=?
-		AND result.source_sha256 IS NULL
-		AND NOT EXISTS (SELECT 1 FROM source_analysis_step AS step WHERE step.success_fingerprint_result_id=result.id)
-		AND NOT EXISTS (SELECT 1 FROM operation_source_work_hold AS hold
-			JOIN source_analysis_step AS step ON step.work_id=hold.work_id
-			WHERE hold.operation_id IN (SELECT id FROM operation WHERE state IN ('queued','running'))
-			AND step.success_fingerprint_result_id=result.id)`, resultID).Exec(ctx); err != nil {
-		return fmt.Errorf("delete unreferenced source fingerprint result: %w", err)
+	if resultID == uuid.Nil {
+		return nil
 	}
-	return nil
+	return (sourceResultPruning{fingerprints: []uuid.UUID{resultID}}).deleteOrphans(ctx, tx)
 }
 
 // FailSourceAnalysisStep records one safe error while retaining any successful
@@ -1041,8 +1035,4 @@ func repairReplayedSourceProbe(ctx context.Context, tx bun.Tx, locked *lockedSou
 		return invalidateIncomingGroupingForLocations(ctx, tx, locked.Location.ID)
 	}
 	return nil
-}
-
-func sameFingerprintResult(left *SourceFingerprintResult, right SourceFingerprintResult) bool {
-	return left.ID == right.ID && left.FPCalcVersion == right.FPCalcVersion && left.VersionBanner == right.VersionBanner && left.AlgorithmNamespace == right.AlgorithmNamespace && left.AlgorithmID == right.AlgorithmID && left.Fingerprint == right.Fingerprint && left.ReportedDuration == right.ReportedDuration && left.CalculatedAt.Truncate(time.Microsecond).Equal(right.CalculatedAt.Truncate(time.Microsecond)) && left.ParserContractVersion == right.ParserContractVersion && left.AppliedOperationID == right.AppliedOperationID
 }

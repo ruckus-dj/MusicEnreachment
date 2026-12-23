@@ -144,7 +144,7 @@ func TestMatchingDeliveryClaimLocksSelectedEvidenceBeforeGroupingPostgreSQL(t *t
 	}
 	if _, err := holder.ExecContext(f.ctx, `UPDATE media_metadata_result SET observed_tags='{"ALBUM":["Changed"]}'
 		WHERE id=(SELECT step.success_metadata_result_id
-			FROM matching_run_target target JOIN incoming_group_member_location location ON location.group_id=target.group_id
+			FROM matching_run_target target JOIN incoming_group_location_execution location ON location.group_id=target.group_id
 			JOIN source_analysis_step step ON step.work_id=location.work_id AND step.step='metadata'
 			WHERE target.run_id=? ORDER BY location.location_id LIMIT 1)`, f.runID); err != nil {
 		t.Fatal(err)

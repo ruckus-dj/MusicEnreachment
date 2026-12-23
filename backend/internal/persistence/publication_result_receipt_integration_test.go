@@ -87,6 +87,20 @@ func TestReadScanPipelinePublicationResultPostgreSQL(t *testing.T) {
 	// A successor operation's new attempt cannot borrow an older receipt.
 	f.exec(`UPDATE operation SET attempt=attempt+1 WHERE id=?`, second.guard.OperationID)
 	check(1, &firstAt)
+	// Retain the scan itself while expiring its completed deliveries.
+	cutoff := time.Now().Add(-time.Hour)
+	f.exec("UPDATE operation SET finished_at=? WHERE id IN (?, ?, ?)", cutoff.Add(-time.Minute), first.guard.OperationID, second.guard.OperationID, explicitRetry.guard.OperationID)
+	repo := NewSetupManagerRepository(f.db)
+	if err := repo.DeleteSucceededBefore(t.Context(), cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.ReadOperationCompletionReceipt(t.Context(), first.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.GetOperation(t.Context(), second.guard.OperationID); err != nil {
+		t.Fatalf("mismatched attempt lost its live witness: %v", err)
+	}
+	check(1, &firstAt)
 }
 
 func requirePublicationResultReceipt(t *testing.T, db *bun.DB, guard PublicationDeliveryGuard) time.Time {

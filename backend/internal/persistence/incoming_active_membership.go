@@ -12,7 +12,7 @@ import (
 
 // IncomingMembershipActivity is the transaction-local active/dormant split of a
 // persisted incoming group. A member is dormant when its canonical media
-// identity (the source work's source_work_variant_identity anchor) already has
+// identity at any matching inventory location already has
 // a live track_source association. Activity is independent of selected,
 // compatible, and decision_method: any live association hides the identity.
 //
@@ -59,9 +59,8 @@ func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uui
 	}
 	if err := db.NewRaw(`WITH member_activity AS (
 			SELECT member.group_id, member.variant_id, member.ready, EXISTS (
-				SELECT 1 FROM incoming_group_member_location witness
-				JOIN source_work_variant_identity identity ON identity.work_id=witness.work_id
-				JOIN track_source link ON link.media_variant_id=identity.media_variant_id
+				SELECT 1 FROM incoming_group_member_media witness
+				JOIN track_source link ON link.media_variant_id=witness.media_variant_id
 				WHERE witness.group_id=member.group_id AND witness.variant_id=member.variant_id
 			) AS linked
 			FROM incoming_group_member member WHERE member.group_id=?
@@ -70,7 +69,7 @@ func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uui
 			location.location_id, location.configured_path, location.inventory_path, location.relative_path,
 			location.size_bytes, location.mtime
 		FROM member_activity member
-		LEFT JOIN incoming_group_member_location location
+		LEFT JOIN incoming_group_location_execution location
 			ON location.group_id=member.group_id AND location.variant_id=member.variant_id
 		ORDER BY member.variant_id, location.source_root_id, location.relative_path`, groupID).Scan(ctx, &rows); err != nil {
 		return result, fmt.Errorf("read incoming membership activity: %w", err)

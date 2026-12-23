@@ -48,7 +48,6 @@ func readLibrarySourceLocations(ctx context.Context, tx bun.IDB, variantIDs, obs
 			AND observation.analysis_policy_version IS NOT NULL
 			AND observation.ffprobe_version IS NOT NULL
 			AND observation.inspected_at IS NOT NULL
-			AND observation.applied_operation_id IS NOT NULL
 			AND observation.audio_stream_count IS NOT NULL
 		WHERE location.media_variant_id IN (?)
 		ORDER BY location.media_variant_id,root.id,location.relative_path,location.id`,

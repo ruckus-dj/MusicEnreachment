@@ -39,8 +39,7 @@ func trackSourceWrite(db bun.IDB, statement string, args ...any) *bun.RawQuery {
 		),
 		groups AS (
 			SELECT DISTINCT l.group_id, v.toggled FROM visibility v
-			JOIN source_work_variant_identity i ON i.media_variant_id=v.key
-			JOIN incoming_group_member_location l ON l.work_id=i.work_id
+			JOIN incoming_group_member_media l ON l.media_variant_id=v.key
 			WHERE v.toggled OR (v.detail AND v.key IN (
 				SELECT old_key FROM artist_search_change WHERE old_key=new_key AND method_changed))
 		),

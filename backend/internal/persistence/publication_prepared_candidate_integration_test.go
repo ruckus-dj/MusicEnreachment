@@ -50,8 +50,8 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	}
 	input.SourceRepublish = nil
 	input.AudioUpgrade.Current.AudioFacts.ChannelLayout = "stereo"
-	input.AudioUpgrade.Current.AudioFacts.BitDepth = intPointer(16)
-	input.AudioUpgrade.Current.AudioFacts.SampleRate = intPointer(44100)
+	input.AudioUpgrade.Current.AudioFacts.BitDepth = new(16)
+	input.AudioUpgrade.Current.AudioFacts.SampleRate = new(44100)
 	if err := input.Validate(); err != nil {
 		t.Fatalf("typed upgrade inputs: %v", err)
 	}
@@ -91,8 +91,8 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	candidate.Result.Observation.RelativePath = input.AudioUpgrade.Current.RelativePath
 	candidate.Result.Observation.QualityPolicyVersion = input.QualityPolicyVersion
 	facts := input.AudioUpgrade.Current.AudioFacts
-	facts.BitDepth = intPointer(24)
-	facts.SampleRate = intPointer(48000)
+	facts.BitDepth = new(24)
+	facts.SampleRate = new(48000)
 	candidate.Result.Observation.ActualAudio = mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: facts})
 	candidate.Result.Observation.ActualMetadata = mustPublicationJSON(PublicationCommitMetadata{Version: 1, Tags: input.DesiredTags})
 	candidate.Result.Observation.ActualAssets = mustPublicationJSON(input.AudioUpgrade.Current.Assets)

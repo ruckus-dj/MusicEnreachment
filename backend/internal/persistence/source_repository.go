@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -32,32 +31,18 @@ var ErrSourceRootActiveScan = errors.New("source root has an active scan")
 // matches the root or its inventory at the point of deletion.
 var ErrSourceRootConfirmation = errors.New("source root deletion confirmation does not match")
 
-// Probe statuses written into source_location by a scan apply.
+// Probe statuses recorded by source analysis.
 const (
 	SourceProbeStatusAudio      = "audio"
 	SourceProbeStatusNoAudio    = "no_audio"
 	SourceProbeStatusProbeError = "probe_error"
 )
 
-// SourceScanCandidateInput is one traversed file a scan wants to apply. It
-// carries no identity: identity belongs to the location row the apply reuses.
+// SourceScanCandidateInput records only the file version observed during traversal.
 type SourceScanCandidateInput struct {
-	RelativePath             string
-	SizeBytes                int64
-	Mtime                    time.Time
-	ProbeStatus              string
-	SafeError                *string
-	SourceSHA256             []byte
-	SHA256CalculatedAt       *time.Time
-	SHA256AppliedOperationID *uuid.UUID
-	AudioStreamCount         *int
-	FFProbeVersion           *string         `bun:"ffprobe_version"`
-	FFProbeJSON              json.RawMessage `bun:"ffprobe_json"`
-	AnalysisPolicyVersion    *int
-	ObservedTags             json.RawMessage
-	InspectedAt              *time.Time
-	ProbeAppliedOperationID  *uuid.UUID
-	PreparedAnalysis         *SourceScanPreparedAnalysis `bun:"prepared_analysis,type:jsonb"`
+	RelativePath string    `json:"relative_path"`
+	SizeBytes    int64     `json:"size_bytes"`
+	Mtime        time.Time `json:"mtime"`
 }
 
 // SourceLocationCursor is the stable pagination key of the location list. It
@@ -66,20 +51,6 @@ type SourceScanCandidateInput struct {
 type SourceLocationCursor struct {
 	RelativePath string
 	ID           uuid.UUID
-}
-
-// SourceScanApply names one successful scan generation. The candidate rows of
-// the operation are already durable, so the apply reads them inside its own
-// transaction instead of trusting a slice another writer could have replaced
-// after traversal. It accepts the generation only while the root still carries
-// ExpectedConfiguredPath: a path change between traversal and apply discards
-// the whole generation instead of attributing old files to a new path.
-type SourceScanApply struct {
-	OperationID            uuid.UUID
-	ExpectedConfiguredPath string
-	ExpectedAttempt        int
-	ExpectedJobID          int64
-	SHA256Enabled          *bool
 }
 
 // SourceEnumerationScope is one unreadable portion of an enumeration. The root
@@ -643,171 +614,11 @@ func (repository *SourceInventoryRepository) ListSourceLocationsPage(ctx context
 	return locations, &SourceLocationCursor{RelativePath: last.RelativePath, ID: last.ID}, nil
 }
 
-// ReplaceSourceScanCandidates stores candidates of one operation as a whole
-// batch. A retry re-runs the batch of the same operation, so the previous
-// candidates of that operation are dropped in the same transaction.
-func (repository *SourceInventoryRepository) ReplaceSourceScanCandidates(ctx context.Context, operationID uuid.UUID, candidates []SourceScanCandidateInput) error {
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := deleteSourceScanCandidates(ctx, tx, operationID); err != nil {
-			return err
-		}
-		return storeSourceScanCandidates(ctx, tx, operationID, candidates)
-	})
-}
-
-// AppendSourceScanCandidates adds one batch of candidates to an operation
-// without touching the batches already stored, so a traversal can persist
-// results as it goes.
-func (repository *SourceInventoryRepository) AppendSourceScanCandidates(ctx context.Context, operationID uuid.UUID, batch []SourceScanCandidateInput) error {
-	return storeSourceScanCandidates(ctx, repository.db, operationID, batch)
-}
-
-// DeleteSourceScanCandidates drops the candidates of one operation. An empty
-// candidate set is a normal outcome of a run that started after the previous
-// one, so a missing operation is not an error.
-func (repository *SourceInventoryRepository) DeleteSourceScanCandidates(ctx context.Context, operationID uuid.UUID) error {
-	return deleteSourceScanCandidates(ctx, repository.db, operationID)
-}
-
-// ApplySourceScan installs the candidate batch as the next generation of the
-// root. Everything in this method is one transaction: when the root is gone, the
-// operation does not target it, the configured path moved, or the commit fails,
-// the previous generation, its locations and inventory_path stay untouched. The
-// generation advances and the pruning of unseen locations happen only after
-// every candidate was written.
-func (repository *SourceInventoryRepository) ApplySourceScan(ctx context.Context, apply SourceScanApply) error {
-	wide := false
-	errWideScan := errors.New("source scan needs cross-root result mutation")
-	applyTx := func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceMutationScope(ctx, tx, wide); err != nil {
-			return fmt.Errorf("apply source scan: lock fingerprint mutations: %w", err)
-		}
-		rootID, err := operationTargetSourceRoot(ctx, tx, apply.OperationID)
-		if err != nil {
-			if err == sql.ErrNoRows {
-				return fmt.Errorf("apply source scan: operation must be a scan of a source root")
-			}
-			return fmt.Errorf("apply source scan: read operation target: %w", err)
-		}
-		if rootID == nil {
-			return fmt.Errorf("apply source scan: operation does not target a source root")
-		}
-		var root SourceRoot
-		if err := tx.NewRaw("SELECT * FROM source_root WHERE id = ? FOR UPDATE", *rootID).Scan(ctx, &root); err != nil {
-			if err == sql.ErrNoRows {
-				return fmt.Errorf("apply source scan: source root no longer exists")
-			}
-			return fmt.Errorf("apply source scan: lock source root: %w", err)
-		}
-		operation := new(Operation)
-		if err := tx.NewRaw("SELECT * FROM operation WHERE id = ? FOR UPDATE", apply.OperationID).Scan(ctx, operation); err != nil {
-			return fmt.Errorf("apply source scan: lock operation: %w", err)
-		}
-		if operation.Kind != sourceScanOperationKind || operation.State != "running" || operation.TargetSourceRootID == nil || *operation.TargetSourceRootID != root.ID || operation.Attempt != apply.ExpectedAttempt || operation.RiverJobID == nil || *operation.RiverJobID != apply.ExpectedJobID {
-			return fmt.Errorf("apply source scan: delivery identity changed")
-		}
-		if root.ConfiguredPath != apply.ExpectedConfiguredPath {
-			return fmt.Errorf("apply source scan: configured path changed since the scan started")
-		}
-		// The candidates of the generation are read from their durable rows inside
-		// this transaction. The caller's slice is not consulted, so a traversal that
-		// persisted nothing applies nothing, and rows another writer replaced after
-		// traversal cannot be silently swapped for a different inventory.
-		stored, err := loadSourceScanCandidates(ctx, tx, apply.OperationID)
-		if err != nil {
-			return fmt.Errorf("apply source scan: %w", err)
-		}
-		var preparedPaths []string
-		candidateByPath := make(map[string]SourceScanCandidateInput, len(stored))
-		for _, candidate := range stored {
-			candidateByPath[candidate.RelativePath] = candidate
-			if candidate.PreparedAnalysis != nil {
-				preparedPaths = append(preparedPaths, candidate.RelativePath)
-			}
-		}
-		var pruning sourceResultPruning
-		missingVariantIDs, err := pruning.collectScanResults(ctx, tx, root, candidateByPath)
-		if err != nil {
-			return fmt.Errorf("apply source scan: %w", err)
-		}
-		if !wide && len(preparedPaths) > 0 {
-			// Prepared scans can publish several digests and reusable results.
-			// River scans use stat-only ApplySourceEnumeration instead.
-			return errWideScan
-		}
-		if len(preparedPaths) > 0 {
-			if err := pruning.collectPreparedScanWorkResults(ctx, tx, root.ID, preparedPaths); err != nil {
-				return fmt.Errorf("apply source scan: %w", err)
-			}
-		}
-		if err := lockSourcePruningVariants(ctx, tx, pruning.variants); err != nil {
-			return fmt.Errorf("apply source scan: %w", err)
-		}
-		generation := root.ScanGeneration + 1
-		if err := applySourceScanCandidates(ctx, tx, root, generation, stored); err != nil {
-			return fmt.Errorf("apply source scan: %w", err)
-		}
-		if len(preparedPaths) > 0 {
-			if apply.SHA256Enabled == nil || apply.ExpectedAttempt < 1 || apply.ExpectedJobID < 1 {
-				return fmt.Errorf("apply source scan: prepared analysis requires explicit policy and delivery identity")
-			}
-			if err := publishPreparedSourceScanAnalysis(ctx, tx, root, *operation, *apply.SHA256Enabled, stored); err != nil {
-				return fmt.Errorf("apply source scan: %w", err)
-			}
-		}
-		if err := pruning.deleteUnlocatedTrackSources(ctx, tx, missingVariantIDs); err != nil {
-			return fmt.Errorf("apply source scan: clean track sources for missing locations: %w", err)
-		}
-		if err := pruning.deleteOrphans(ctx, tx); err != nil {
-			return fmt.Errorf("apply source scan: %w", err)
-		}
-		// Candidates are removed only now, after the generation was written in
-		// full. A failed apply rolls the whole transaction back and leaves them
-		// durable for the retry.
-		if _, err := tx.NewDelete().Model((*SourceScanCandidate)(nil)).Where("operation_id = ?", apply.OperationID).Exec(ctx); err != nil {
-			return fmt.Errorf("apply source scan: remove applied candidates: %w", err)
-		}
-		var publishedAt time.Time
-		if err := tx.NewRaw("SELECT clock_timestamp()").Scan(ctx, &publishedAt); err != nil {
-			return fmt.Errorf("apply source scan: read database clock: %w", err)
-		}
-		if _, err := artistSearchUpdate(ctx, tx, artistSearchRootMutation, tx.NewUpdate().Model((*SourceRoot)(nil)).
-			Set("scan_generation = ?", generation).
-			Set("inventory_path = ?", root.ConfiguredPath).
-			Set("last_successful_scan_at = ?", publishedAt).
-			Set("last_applied_operation_id = ?", apply.OperationID).
-			Set("status = ?", SourceRootStatusAvailable).
-			Set("safe_error = NULL").
-			Set("updated_at = ?", publishedAt).
-			Where("id = ?", root.ID)); err != nil {
-			return fmt.Errorf("apply source scan: record successful scan: %w", err)
-		}
-		if sourceRootAvailabilityChanged(&root) {
-			if err := notifySourceRootLibraryChanges(ctx, tx, root.ID); err != nil {
-				return err
-			}
-		}
-		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
-			return fmt.Errorf("apply source scan: %w", err)
-		}
-		return nil
-	}
-	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
-	err := repository.db.RunInTx(ctx, options, applyTx)
-	if errors.Is(err, errWideScan) {
-		// Release the shared fence before taking the exclusive one and
-		// revalidate the root, delivery, and candidates in the new transaction.
-		wide = true
-		err = repository.db.RunInTx(ctx, options, applyTx)
-	}
-	return err
-}
-
 // MarkSourceRootUnavailable records that the registered directory of a scan is
 // currently unreadable, so the UI can show the last successful inventory
 // together with a truthful reason. Only status, safe_error and updated_at change:
 // scan_generation, inventory_path, last_successful_scan_at,
-// last_applied_operation_id and every location stay exactly as the last
+// the scan receipt and every location stay exactly as the last
 // successful scan left them, because an unavailable root keeps its inventory.
 //
 // The write is refused as a no-op when the operation's current attempt began

@@ -80,7 +80,7 @@ func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
 	unapplied = rebound
 
 	// A terminal transition before subscription must be recovered by catch-up.
-	appendScanRecoveryCandidates(t, ctx, inventory, unapplied.ID, scanRecoveryCandidates(t, source, "first.flac")...)
+	seedInterruptedScanCandidates(t, ctx, db, unapplied.ID, scanRecoveryCandidates(t, source, "first.flac")...)
 	before := readScanDispatchLocations(t, ctx, db, root.ID)
 	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded', finalized_at=now() WHERE id=?`, *unapplied.RiverJobID); err != nil {
 		t.Fatal(err)

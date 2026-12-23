@@ -34,7 +34,6 @@ type incomingGroupingLocationWriteRow struct {
 	GroupID        uuid.UUID `json:"group_id"`
 	VariantID      uuid.UUID `json:"variant_id"`
 	SourceRootID   uuid.UUID `json:"source_root_id"`
-	WorkID         uuid.UUID `json:"work_id"`
 	LocationID     uuid.UUID `json:"location_id"`
 	ConfiguredPath string    `json:"configured_path"`
 	InventoryPath  string    `json:"inventory_path"`
@@ -91,14 +90,14 @@ func prepareIncomingGroupingRows(groups []IncomingGroupingGroup) (incomingGroupi
 			})
 		}
 		for _, location := range group.Locations {
-			if location.VariantID == uuid.Nil || location.RootID == uuid.Nil || location.WorkID == uuid.Nil ||
+			if location.VariantID == uuid.Nil || location.RootID == uuid.Nil ||
 				location.LocationID == uuid.Nil || location.ConfiguredPath == "" || location.InventoryPath == "" ||
 				location.RelativePath == "" {
 				return incomingGroupingRows{}, fmt.Errorf("incoming group location fence is invalid")
 			}
 			locationRows = append(locationRows, incomingGroupingLocationWriteRow{
 				GroupID: group.ID, VariantID: location.VariantID, SourceRootID: location.RootID,
-				WorkID: location.WorkID, LocationID: location.LocationID,
+				LocationID:     location.LocationID,
 				ConfiguredPath: location.ConfiguredPath, InventoryPath: location.InventoryPath,
 				RelativePath: location.RelativePath, SizeBytes: location.SizeBytes,
 				Mtime: fileversion.NormalizeMTime(location.Mtime),
@@ -161,10 +160,10 @@ func (rows incomingGroupingRows) insert(ctx context.Context, tx bun.Tx) error {
 	}
 	for _, payload := range rows.locationBatches {
 		if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `INSERT INTO incoming_group_member_location
-			(group_id, variant_id, source_root_id, work_id, location_id, configured_path, inventory_path, relative_path, size_bytes, mtime)
-			SELECT batch.group_id, batch.variant_id, batch.source_root_id, batch.work_id, batch.location_id,
+			(group_id, variant_id, source_root_id, location_id, configured_path, inventory_path, relative_path, size_bytes, mtime)
+			SELECT batch.group_id, batch.variant_id, batch.source_root_id, batch.location_id,
 				batch.configured_path, batch.inventory_path, batch.relative_path, batch.size_bytes, batch.mtime
-			FROM jsonb_to_recordset(?::jsonb) AS batch(group_id uuid, variant_id uuid, source_root_id uuid, work_id uuid,
+			FROM jsonb_to_recordset(?::jsonb) AS batch(group_id uuid, variant_id uuid, source_root_id uuid,
 				location_id uuid, configured_path text, inventory_path text, relative_path text, size_bytes bigint, mtime timestamptz)`, payload).Exec(ctx); err != nil {
 			return fmt.Errorf("insert incoming group location fence: %w", err)
 		}

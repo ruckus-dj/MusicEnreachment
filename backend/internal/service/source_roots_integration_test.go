@@ -82,13 +82,13 @@ func applyScanInventory(t *testing.T, ctx context.Context, inventory *persistenc
 	for _, relativePath := range relativePaths {
 		candidates = append(candidates, persistence.SourceScanCandidateInput{
 			RelativePath: relativePath, SizeBytes: 1024,
-			Mtime: time.Now().UTC().Truncate(time.Microsecond), ProbeStatus: persistence.SourceProbeStatusAudio,
+			Mtime: time.Now().UTC().Truncate(time.Microsecond),
 		})
 	}
-	if err := inventory.ReplaceSourceScanCandidates(ctx, operation.ID, candidates); err != nil {
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, candidates); err != nil {
 		t.Fatalf("store candidates of operation %s: %v", operation.ID, err)
 	}
-	if err := inventory.ApplySourceScan(ctx, persistence.SourceScanApply{
+	if err := inventory.ApplySourceEnumeration(ctx, persistence.SourceEnumerationApply{
 		OperationID: operation.ID, ExpectedConfiguredPath: configuredPath,
 		ExpectedAttempt: operation.Attempt, ExpectedJobID: *operation.RiverJobID,
 	}); err != nil {

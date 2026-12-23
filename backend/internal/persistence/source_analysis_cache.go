@@ -27,7 +27,7 @@ func (repository *SourceInventoryRepository) LookupSourceProbe(ctx context.Conte
 	err = repository.db.NewRaw(`SELECT result.* FROM media_probe_cache cache
 		JOIN media_variant result ON result.id=cache.result_id
 		WHERE cache.source_sha256=? AND cache.ffprobe_version_sha256=sha256(convert_to(?, 'UTF8')) AND cache.ffprobe_version=? AND cache.analysis_policy_version=?
-		AND result.ffprobe_json IS NOT NULL AND result.inspected_at IS NOT NULL AND result.applied_operation_id IS NOT NULL`, digest[:], version, version, policy).Scan(ctx, result)
+		AND result.ffprobe_json IS NOT NULL AND result.inspected_at IS NOT NULL`, digest[:], version, version, policy).Scan(ctx, result)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}

@@ -144,7 +144,7 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	}
 	// The apply of this operation committed before the process stopped. The
 	// operation's durable root target is sufficient to finish the delivery.
-	if root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operation.ID {
+	if root.ScanAlreadyApplied {
 		logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "inventory_already_applied", started)
 		return worker.finishApplied(ctx, operation, deliverydiagnostic.Facts{})
 	}

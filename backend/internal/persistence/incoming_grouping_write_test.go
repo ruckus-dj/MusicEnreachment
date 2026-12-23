@@ -3,6 +3,7 @@ package persistence
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,9 +74,12 @@ func TestPrepareIncomingGroupingRowsNormalizesAndOrders(t *testing.T) {
 	if len(locations) != 1 {
 		t.Fatalf("location payload = %+v; want one location", locations)
 	}
+	if strings.Contains(rows.locationBatches[0], "work_id") || strings.Contains(rows.locationBatches[0], location.WorkID.String()) {
+		t.Fatal("location payload contains execution identity")
+	}
 	got := locations[0]
 	if got.GroupID != groupID || got.VariantID != ready || got.SourceRootID != location.RootID ||
-		got.WorkID != location.WorkID || got.LocationID != location.LocationID ||
+		got.LocationID != location.LocationID ||
 		got.ConfiguredPath != location.ConfiguredPath || got.InventoryPath != location.InventoryPath ||
 		got.RelativePath != location.RelativePath || got.SizeBytes != location.SizeBytes || got.Mtime != mtime {
 		t.Errorf("location payload = %+v; want %+v with mtime %s", got, location, mtime)
@@ -146,11 +150,6 @@ func TestPrepareIncomingGroupingRowsRejectsInvalidLocationFence(t *testing.T) {
 		{name: "root", location: func() IncomingGroupingMemberLocation {
 			location := valid
 			location.RootID = uuid.Nil
-			return location
-		}()},
-		{name: "work", location: func() IncomingGroupingMemberLocation {
-			location := valid
-			location.WorkID = uuid.Nil
 			return location
 		}()},
 		{name: "location", location: func() IncomingGroupingMemberLocation {

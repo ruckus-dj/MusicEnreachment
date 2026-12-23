@@ -214,10 +214,10 @@ func TestPreparedUpgradeResultSeparatesCleanupProof(t *testing.T) {
 func TestAudioUpgradeObservationEligibility(t *testing.T) {
 	input := publicationAudioUpgradeFixture(t)
 	input.AudioUpgrade.Current.AudioFacts.ChannelLayout = "stereo"
-	input.AudioUpgrade.Current.AudioFacts.SampleRate = intPointer(44100)
+	input.AudioUpgrade.Current.AudioFacts.SampleRate = new(44100)
 	facts := input.AudioUpgrade.Current.AudioFacts
-	facts.BitDepth = intPointer(24)
-	facts.SampleRate = intPointer(48000)
+	facts.BitDepth = new(24)
+	facts.SampleRate = new(48000)
 	observation := PublicationStageObservation{
 		ActualAudio:    mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: facts}),
 		ActualMetadata: mustPublicationJSON(PublicationCommitMetadata{Version: 1, Tags: input.DesiredTags}),

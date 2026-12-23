@@ -358,8 +358,8 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	if _, err := db.NewRaw(`INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,?,true)`, groupID, workID).Exec(ctx); err != nil {
 		t.Fatalf("seed current group member: %v", err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,work_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
-		VALUES (?,?,?,?,?,?,?,?,?,?)`, groupID, workID, root.ID, workID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
+		VALUES (?,?,?,?,?,?,?,?,?)`, groupID, workID, root.ID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
 		t.Fatalf("seed current group location fence: %v", err)
 	}
 	tagSets := []map[string][]string{{"TITLE": {"Fallback Track"}, "ISRC": {"USABC1200001"}}}

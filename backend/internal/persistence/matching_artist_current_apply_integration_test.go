@@ -143,7 +143,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			UPDATE incoming_group_member SET group_id=? WHERE group_id=? AND variant_id=? RETURNING group_id,variant_id)
 			UPDATE incoming_group_member_location l SET group_id=m.group_id FROM moved m WHERE l.variant_id=m.variant_id`,
 			otherGroup, fixture.group.ID, omitted)
-		if err := db.NewRaw(`SELECT identity.media_variant_id FROM incoming_group_member_location location
+		if err := db.NewRaw(`SELECT identity.media_variant_id FROM incoming_group_location_execution location
 			JOIN source_work_variant_identity identity ON identity.work_id=location.work_id WHERE location.group_id=?`, otherGroup).Scan(ctx, &otherVariant); err != nil {
 			t.Fatal(err)
 		}
@@ -244,7 +244,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	// automatic authority. Its lock is held from the new read through commit.
 	exec(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=2 WHERE group_id=?`, fixture.group.ID)
 	var linkedVariant uuid.UUID
-	if err := db.NewRaw(`SELECT identity.media_variant_id FROM incoming_group_member_location location
+	if err := db.NewRaw(`SELECT identity.media_variant_id FROM incoming_group_location_execution location
 		JOIN source_work_variant_identity identity ON identity.work_id=location.work_id
 		WHERE location.group_id=? AND location.variant_id=? LIMIT 1`, fixture.group.ID, fixture.memberA).Scan(ctx, &linkedVariant); err != nil {
 		t.Fatal(err)

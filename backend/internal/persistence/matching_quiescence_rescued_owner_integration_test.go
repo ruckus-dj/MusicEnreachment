@@ -82,7 +82,7 @@ func TestQuiescencePreservesRescuedActiveOwnerPostgreSQL(t *testing.T) {
 		SET tag_encoding='{"version":1,"automatic":{"version":1,"entries":[
 			{"key":"ARTIST","index":0,"original":"Fixture Artist","replacement":"Corrected Artist"}
 		]}}'::jsonb WHERE id IN (SELECT step.success_metadata_result_id FROM source_analysis_step step
-			JOIN incoming_group_member_location location ON location.work_id=step.work_id
+			JOIN incoming_group_location_execution location ON location.work_id=step.work_id
 			WHERE location.group_id=? AND step.step='metadata')`, fixture.group.ID); err != nil {
 		t.Fatal(err)
 	}

@@ -1447,7 +1447,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		WHERE ts.track_id=? AND ts.compatible AND r.status='available' AND r.inventory_path=w.inventory_path
 		AND r.configured_path=w.configured_path AND l.probe_status='audio' AND v.size_bytes=w.size_bytes
 		AND v.analysis_policy_version IS NOT NULL AND v.ffprobe_version IS NOT NULL AND v.inspected_at IS NOT NULL
-		AND v.applied_operation_id IS NOT NULL AND v.audio_stream_count IS NOT NULL
+		AND v.audio_stream_count IS NOT NULL
 		AND l.media_variant_id=i.media_variant_id AND l.size_bytes=w.size_bytes AND l.mtime=w.mtime
 		AND w.relative_path=l.relative_path AND w.invalidated_at IS NULL
 		ORDER BY ts.created_at, ts.id`, trackID).Scan(ctx, &rows)
@@ -1494,7 +1494,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		if row.Variant.FFProbeVersion != nil {
 			input.FFProbeVersion = *row.Variant.FFProbeVersion
 		}
-		if row.Variant.AnalysisPolicyVersion == nil || row.Variant.FFProbeVersion == nil || row.Variant.InspectedAt == nil || row.Variant.AppliedOperationID == nil || row.Variant.SizeBytes != row.Size {
+		if row.Variant.AnalysisPolicyVersion == nil || row.Variant.FFProbeVersion == nil || row.Variant.InspectedAt == nil || row.Variant.SizeBytes != row.Size {
 			blocker(fmt.Sprintf("selected source %s has stale or incomplete probe provenance", row.LocationID))
 			continue
 		}

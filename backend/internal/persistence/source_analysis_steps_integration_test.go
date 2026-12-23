@@ -51,6 +51,10 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 	operation := fixture.operation
 	jobID := *operation.RiverJobID
 
+	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_work_execution(work_id,operation_id,operation_attempt,job_id,processing_mode)
+ VALUES (?,?,?,?,'in_place') ON CONFLICT DO NOTHING`, work.ID, operation.ID, operation.Attempt, jobID); err != nil {
+		t.Fatal(err)
+	}
 	shaAttempt := fixture.claim(persistence.SourceStepSHA256)
 	digest := make([]byte, 32)
 	digest[0] = 0x7a
@@ -159,6 +163,40 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 	}
 	if err := repository.SettleNormalizedSourceAnalysisOperation(ctx, operation.ID, "succeeded", "fingerprint", ""); err != nil {
 		t.Fatalf("finish initial normalized operation: %v", err)
+	}
+	history := persistence.NewSetupManagerRepository(database)
+	cutoff := time.Now().Add(time.Hour)
+	if _, err := database.ExecContext(ctx, `UPDATE river_job SET state='running', attempted_at=now() WHERE id=?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := history.DeleteSucceededBefore(ctx, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	var live bool
+	if err := database.NewRaw(`SELECT EXISTS (SELECT FROM source_analysis_work_execution e JOIN operation o ON o.id=e.operation_id
+		WHERE e.operation_id=? AND e.work_id=? AND e.job_id=?)`, operation.ID, work.ID, jobID).Scan(ctx, &live); err != nil || !live {
+		t.Fatalf("lost running analysis delivery after settlement: %v", err)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE river_job SET state='completed', finalized_at=now() WHERE id=?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := history.DeleteSucceededBefore(ctx, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	var retired bool
+	if err := database.NewRaw(`SELECT NOT EXISTS(SELECT 1 FROM operation WHERE id=?)
+        AND NOT EXISTS(SELECT 1 FROM source_analysis_work_execution WHERE operation_id=? AND work_id=?)`, operation.ID, operation.ID, work.ID).Scan(ctx, &retired); err != nil || !retired {
+		t.Fatalf("unreferenced analysis execution or operation retained: %v", err)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE media_variant SET applied_operation_id=NULL, sha256_applied_operation_id=NULL WHERE id IN (?,?)`, probeResult.ID, canonical.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE media_fingerprint_result SET applied_operation_id=NULL WHERE id=?`, winner.ID); err != nil {
+		t.Fatal(err)
+	}
+	repository = persistence.NewSourceInventoryRepository(database)
+	if cached, ok, err := repository.LookupSourceProbe(ctx, lookupDigest, probe.FFProbeVersion, probe.AnalysisPolicy); err != nil || !ok || cached.ID != probeResult.ID {
+		t.Fatalf("reopened probe cache after history cleanup: %v", err)
 	}
 	targetStep := string(persistence.SourceStepFingerprint)
 	cacheReuseFixture := newAnalysisStepFixture(t, ctx, database, repository, client, root, location, work,

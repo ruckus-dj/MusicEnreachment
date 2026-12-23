@@ -19,7 +19,7 @@ import (
 func TestOperationsKeepsPositiveTerminalSnapshotAfterPhysicalSuccessDeletionPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	database := testpostgres.OpenMigrated(t)
+	database := testpostgres.OpenMigratedWithRiver(t)
 	repository := persistence.NewSetupManagerRepository(database)
 	operationID := uuid.New()
 	finishedAt := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Microsecond)

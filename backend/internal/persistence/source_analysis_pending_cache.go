@@ -155,7 +155,7 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 				return fmt.Errorf("reuse pending source analysis cache: read probe cache result: %w", err)
 			}
 			if cached.FFProbeVersion == nil || *cached.FFProbeVersion != activeVersion || cached.AnalysisPolicyVersion == nil ||
-				*cached.AnalysisPolicyVersion != SourceAnalysisPolicyVersion || cached.AppliedOperationID == nil ||
+				*cached.AnalysisPolicyVersion != SourceAnalysisPolicyVersion ||
 				len(cached.FFProbeJSON) == 0 || cached.InspectedAt == nil || cached.ObservedTags == nil || cached.AudioStreamCount == nil {
 				return nil
 			}
@@ -184,7 +184,7 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 				return fmt.Errorf("reuse pending source analysis cache: read fingerprint cache result: %w", err)
 			}
 			if cached.FPCalcVersion == "" || cached.VersionBanner == "" || cached.AlgorithmNamespace == "" ||
-				cached.Fingerprint == "" || cached.AppliedOperationID == uuid.Nil {
+				cached.Fingerprint == "" {
 				return nil
 			}
 			update = tx.NewUpdate().Table("source_analysis_step").Set("state='succeeded'").

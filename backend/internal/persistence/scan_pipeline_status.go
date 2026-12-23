@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -40,6 +41,8 @@ type ScanPipelineLyricsFailure struct {
 const maxScanPipelineLyricsFailures = 10
 const maxScanPipelinePublicationManualFailures = 10
 
+var errInvalidScanPipelineResult = errors.New("invalid frozen scan pipeline result")
+
 type ScanPipelineCompletionState string
 
 const (
@@ -65,8 +68,7 @@ type ScanPipelineStatus struct {
 	FinishedAt               *time.Time
 	LastNewPublicationAt     *time.Time                  `json:",omitempty"`
 	CompletionState          ScanPipelineCompletionState `json:",omitempty"`
-	// Frozen reports the presence of a durable ledger, even if a legacy
-	// ledger's automatic finish could not be corroborated.
+	// Frozen marks a complete result persisted for this attempt.
 	Frozen bool `json:"-"`
 }
 
@@ -111,12 +113,20 @@ func readScanPipelineStatusWithWorkload(
 	}
 	if stored.Valid {
 		if err := json.Unmarshal([]byte(stored.String), &status); err != nil {
-			return status, err
+			return ScanPipelineStatus{}, fmt.Errorf("%w: %w", errInvalidScanPipelineResult, err)
+		}
+		// Only the original terminal snapshot proves settlement. Later work
+		// cannot repair missing or contradictory evidence in a stored result.
+		if status.CompletionState != ScanPipelineCompletionComplete ||
+			status.StartedAt.IsZero() || status.ScanFinishedAt == nil || status.ScanFinishedAt.IsZero() ||
+			status.FinishedAt == nil || status.FinishedAt.Before(*status.ScanFinishedAt) ||
+			(status.LastNewPublicationAt != nil && status.FinishedAt.Before(*status.LastNewPublicationAt)) ||
+			status.GroupingPending || status.ActiveAnalysisOperations != 0 || status.Pending != 0 ||
+			status.Matching.Pending != 0 || status.Publication.Pending != 0 {
+			return ScanPipelineStatus{}, errInvalidScanPipelineResult
 		}
 		status.Frozen = true
-		if status.CompletionState == ScanPipelineCompletionComplete && status.FinishedAt != nil {
-			return status, nil
-		}
+		return status, nil
 	}
 	analysis, err := readScanPipelineAnalysisStatus(ctx, tx, scanID, attempt)
 	if err != nil {
@@ -134,20 +144,6 @@ func readScanPipelineStatusWithWorkload(
 		workload = &evidence
 	}
 	state := scanPipelineCompletion(analysis, next, *workload)
-	if status.Frozen {
-		// Old ledgers froze without checking blocked and unattributable scope.
-		// Keep their bytes and counts, but require independent evidence for
-		// their original completion time; never replace it with a later one.
-		if state == ScanPipelineCompletionComplete &&
-			(status.FinishedAt == nil || next.LastSettlement.After(*status.FinishedAt)) {
-			state = ScanPipelineCompletionUnproven
-		}
-		status.CompletionState = state
-		if state != ScanPipelineCompletionComplete {
-			status.FinishedAt = nil
-		}
-		return status, nil
-	}
 	status.ScanPipelineAnalysisStatus = analysis
 	status.CompletionState = state
 	status.LastNewPublicationAt, err = readScanPipelinePublicationResultTx(ctx, tx, scanID, attempt)
@@ -281,17 +277,22 @@ const scanPipelineSuccessorLineageSQL = `
 			AND (d.acknowledged_generation IS NULL OR a.generation<=d.acknowledged_generation)
 			WHERE a.run_id IS NOT NULL
 		),
+		lineage_operations AS NOT MATERIALIZED (
+			SELECT id,kind,state,stage,created_at,finished_at FROM operation
+			UNION ALL
+			SELECT operation_id,kind,'succeeded',stage,created_at,finished_at FROM operation_completion_receipt
+		),
 		edges AS NOT MATERIALIZED (
 			SELECT request.parent_run_id AS parent,request.apply_operation_id AS child
 			FROM matching_apply_request request
-			JOIN operation child ON child.id=request.apply_operation_id
+			JOIN lineage_operations child ON child.id=request.apply_operation_id
 			LEFT JOIN scan_pipeline_operation_end ending ON ending.operation_id=request.parent_run_id
 			WHERE ending.operation_id IS NULL OR child.created_at<=ending.settled_at
 			UNION ALL
 			SELECT parent_operation_id,operation_id FROM scan_pipeline_publication
 			UNION ALL
 			SELECT dependency.parent_run_id,dependency.request_id FROM matching_provider_dependency dependency
-			JOIN operation child ON child.id=dependency.request_id
+			JOIN lineage_operations child ON child.id=dependency.request_id
 			LEFT JOIN scan_pipeline_operation_end ending ON ending.operation_id=dependency.parent_run_id
 			WHERE ending.operation_id IS NULL OR child.created_at<=ending.settled_at
 		),
@@ -320,7 +321,7 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 				COALESCE(ending.settled_at,run.quiesced_at,op.finished_at) AS settled_at,
 				(ending.operation_id IS NULL AND run.quiesced_at IS NULL AND op.state IN ('queued','running')) AS pending,
 				COALESCE(ending.manual,false) AS publication_manual
-			FROM work JOIN operation op USING(id) LEFT JOIN matching_run run ON run.id=op.id
+			FROM work JOIN lineage_operations op USING(id) LEFT JOIN matching_run run ON run.id=op.id
 			LEFT JOIN scan_pipeline_operation_end ending ON ending.operation_id=op.id
 		),
 		publication_requests AS (
@@ -449,7 +450,7 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			(SELECT jsonb_agg(to_jsonb(failure) ORDER BY release_id,position_id,reason) FROM manual_failures failure) AS manual_failures,
 			GREATEST(scan.scan_finished_at,scan.grouped_at,
 				(SELECT max(GREATEST(link.settled_at,analysis.finished_at)) FROM scan_pipeline_analysis link
-				 LEFT JOIN operation analysis ON analysis.id=link.operation_id
+				 LEFT JOIN lineage_operations analysis ON analysis.id=link.operation_id
 				 WHERE link.scan_operation_id=scan.scan_operation_id AND link.scan_attempt=scan.scan_attempt),
 				(SELECT max(acknowledged_at) FROM dispositions),
 				(SELECT max(settled_at) FROM ops),

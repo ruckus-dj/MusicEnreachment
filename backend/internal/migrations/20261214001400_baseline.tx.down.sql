@@ -69,7 +69,7 @@ DECLARE
         'source_cleanup_explicit_retry_item', 'source_cleanup_explicit_retry_resolution',
         'source_cleanup_item', 'source_cleanup_owner', 'source_cleanup_recovery_item',
         'source_cleanup_recovery_state', 'source_cleanup_root_abandonment', 'source_location',
-        'source_root', 'source_scan_candidate', 'source_work_variant_identity',
+        'source_root', 'source_scan_apply_receipt', 'source_scan_candidate', 'source_work_variant_identity',
         'tool_installation', 'tools_execution_claim', 'track_artist',
         'track_edition_revision', 'track_publication', 'track_publication_attempt',
         'track_source', 'track_source_visibility'
@@ -183,6 +183,8 @@ BEGIN
             RAISE EXCEPTION 'cannot discard MusicBrainz enrichment while jobs are live';
         END IF;
     END IF;
+
+    DROP VIEW public.incoming_group_member_media, public.incoming_group_location_execution RESTRICT;
 
     -- Drop the owned graph as one unit so intra-application foreign keys do
     -- not require dismantling. RESTRICT still protects external dependencies.

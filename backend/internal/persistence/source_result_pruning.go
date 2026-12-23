@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"iter"
 	"slices"
-	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
 
@@ -18,58 +16,6 @@ import (
 // the affected result anchors.
 type sourceResultPruning struct {
 	variants, fingerprints, metadata []uuid.UUID
-}
-
-// collectScanResults compares the previous links with the exact candidate
-// snapshot the caller will write, not a second read of mutable candidate rows.
-func (pruning *sourceResultPruning) collectScanResults(ctx context.Context, tx bun.Tx, root SourceRoot, candidates map[string]SourceScanCandidateInput) ([]uuid.UUID, error) {
-	var locations []struct {
-		RelativePath   string    `bun:"relative_path"`
-		SizeBytes      int64     `bun:"size_bytes"`
-		Mtime          time.Time `bun:"mtime"`
-		ProbeStatus    string    `bun:"probe_status"`
-		MediaVariantID uuid.UUID `bun:"media_variant_id"`
-	}
-	if err := tx.NewRaw(`SELECT relative_path,size_bytes,mtime,probe_status,media_variant_id
-		FROM source_location WHERE source_root_id=? AND media_variant_id IS NOT NULL`, root.ID).Scan(ctx, &locations); err != nil {
-		return nil, fmt.Errorf("read previous scan links: %w", err)
-	}
-	var missing []uuid.UUID
-	for _, location := range locations {
-		candidate, seen := candidates[location.RelativePath]
-		if !seen {
-			missing = append(missing, location.MediaVariantID)
-		}
-		// Prepared analysis may relink even unchanged files. Otherwise match
-		// insertSourceLocations' rules for retaining the previous link.
-		sameStatus := candidate.ProbeStatus == location.ProbeStatus || (location.ProbeStatus == "probe_error" && candidate.ProbeStatus == "audio")
-		if !seen || root.Stale() || candidate.PreparedAnalysis != nil || !sameStatus ||
-			!fileversion.Same(candidate.SizeBytes, candidate.Mtime, location.SizeBytes, location.Mtime) {
-			pruning.variants = append(pruning.variants, location.MediaVariantID)
-		}
-	}
-	return missing, nil
-}
-
-func (pruning *sourceResultPruning) collectPreparedScanWorkResults(ctx context.Context, tx bun.Tx, rootID uuid.UUID, paths []string) error {
-	var works []struct {
-		ID      uuid.UUID  `bun:"id"`
-		Variant *uuid.UUID `bun:"media_variant_id"`
-	}
-	if err := tx.NewRaw(`SELECT work.id, identity.media_variant_id FROM source_location location
-		JOIN source_analysis_work work ON work.current_location_id=location.id AND work.location_id=location.id
-		LEFT JOIN source_work_variant_identity identity ON identity.work_id=work.id
-		WHERE location.source_root_id=? AND location.relative_path IN (?)`, rootID, bun.List(paths)).Scan(ctx, &works); err != nil {
-		return fmt.Errorf("read work overwritten by prepared scan: %w", err)
-	}
-	workIDs := make([]uuid.UUID, 0, len(works))
-	for _, work := range works {
-		workIDs = append(workIDs, work.ID)
-		if work.Variant != nil {
-			pruning.variants = append(pruning.variants, *work.Variant)
-		}
-	}
-	return pruning.collectWorkResults(ctx, tx, workIDs)
 }
 
 func (pruning *sourceResultPruning) collectWorkResults(ctx context.Context, tx bun.Tx, workIDs []uuid.UUID) error {
@@ -156,7 +102,10 @@ func (pruning *sourceResultPruning) deleteTrackSources(ctx context.Context, tx b
 	return len(removed), nil
 }
 
-func (pruning *sourceResultPruning) deleteOrphans(ctx context.Context, tx bun.Tx) error {
+// deleteOrphans runs inside the caller's transaction. Only digestless
+// results with no remaining consumers can be reclaimed. Execution history
+// neither pins a result nor authorizes deleting it.
+func (pruning sourceResultPruning) deleteOrphans(ctx context.Context, tx bun.IDB) error {
 	for _, result := range []struct {
 		table, references string
 		ids               []uuid.UUID

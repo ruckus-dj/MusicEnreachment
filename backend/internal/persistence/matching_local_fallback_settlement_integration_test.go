@@ -77,9 +77,9 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 			t.Fatalf("insert new active unready member: %v", err)
 		}
 		if _, err := run.db.NewRaw(`INSERT INTO incoming_group_member_location(
-			group_id,variant_id,source_root_id,work_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
-			VALUES(?,?,?,?,?,?,?,?,?,now())`,
-			settlement.GroupID, newVariant, rootID, uuid.New(), uuid.New(), configured, inventory, relative, sizeBytes).Exec(run.ctx); err != nil {
+			group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
+			VALUES(?,?,?,?,?,?,?,?,now())`,
+			settlement.GroupID, newVariant, rootID, uuid.New(), configured, inventory, relative, sizeBytes).Exec(run.ctx); err != nil {
 			t.Fatalf("insert new active unready member location: %v", err)
 		}
 		candidates := persistence.NewIncomingMatchCandidateRepository(run.db)

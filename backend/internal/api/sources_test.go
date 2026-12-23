@@ -608,7 +608,7 @@ func TestListSourceLocationsPaginatesThePublishedInventory(t *testing.T) {
 	fixture.seedRoot(t, root, locations)
 	// The candidates of a scan that has not been applied must never be served.
 	fixture.repository.candidates[root.ID] = []persistence.SourceScanCandidate{
-		{ID: uuid.New(), OperationID: uuid.New(), RelativePath: "unfinished.flac", ProbeStatus: persistence.SourceProbeStatusAudio},
+		{ID: uuid.New(), OperationID: uuid.New(), RelativePath: "unfinished.flac"},
 	}
 
 	collected := make([]string, 0, len(expected))

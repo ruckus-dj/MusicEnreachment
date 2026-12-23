@@ -471,7 +471,7 @@ func readAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID
 	}
 	var locations []IncomingGroupingMemberLocation
 	locationQuery := `SELECT variant_id, source_root_id AS root_id, work_id, location_id, configured_path, inventory_path, relative_path, size_bytes, mtime
-		FROM incoming_group_member_location WHERE group_id=?`
+		FROM incoming_group_location_execution WHERE group_id=?`
 	locationArgs := []any{groupID}
 	if activeMembers != nil {
 		locationQuery += ` AND variant_id IN (?)`

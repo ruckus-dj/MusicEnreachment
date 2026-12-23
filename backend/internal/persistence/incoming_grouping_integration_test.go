@@ -101,9 +101,8 @@ func TestIncomingGroupingCorrectionsCASAndInvalidationWithPostgreSQL(t *testing.
 	}
 	for i, want := range wantLocations {
 		got := firstPersisted.Locations[i]
-		if got.VariantID != want.VariantID || got.RootID != want.RootID || got.WorkID != want.WorkID || got.LocationID != want.LocationID ||
-			got.ConfiguredPath != want.ConfiguredPath || got.InventoryPath != want.InventoryPath || got.RelativePath != want.RelativePath ||
-			got.SizeBytes != want.SizeBytes || !got.Mtime.Equal(want.Mtime) {
+		// A supplied work ID cannot be replayed as a current execution fence.
+		if got.WorkID == want.WorkID || incomingGroupingLocationKeyOf(got) != incomingGroupingLocationKeyOf(want) {
 			t.Errorf("ordered location %d = %+v; want %+v", i, got, want)
 		}
 	}

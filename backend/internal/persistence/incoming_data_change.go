@@ -35,7 +35,7 @@ func notifyIncomingMetadataResults(ctx context.Context, tx bun.IDB, resultIDs []
 	return notifyIncomingGroupQuery(ctx, tx, true, false, `
 		SELECT DISTINCT member.group_id
 		FROM source_analysis_step step
-		JOIN incoming_group_member_location member ON member.work_id=step.work_id
+		JOIN incoming_group_location_execution member ON member.work_id=step.work_id
 		WHERE step.step='metadata' AND step.success_metadata_result_id IN (?)`, bun.List(resultIDs))
 }
 

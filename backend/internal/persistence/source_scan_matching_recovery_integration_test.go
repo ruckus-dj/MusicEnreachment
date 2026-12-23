@@ -53,7 +53,7 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 	scan := func(root *persistence.SourceRoot, candidates []persistence.SourceScanCandidateInput) *persistence.Operation {
 		t.Helper()
 		op := newSourceScanOperation(t, ctx, db, root, "running")
-		if err := inventory.ReplaceSourceScanCandidates(ctx, op.ID, candidates); err != nil {
+		if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID, candidates); err != nil {
 			t.Fatal(err)
 		}
 		if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(op, root, nil)); err != nil {

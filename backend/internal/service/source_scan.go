@@ -117,7 +117,6 @@ func (s *SourceScan) EnumerateObserved(
 		}
 		candidates = append(candidates, persistence.SourceScanCandidateInput{
 			RelativePath: relativePath, SizeBytes: entry.SizeBytes, Mtime: entry.Mtime,
-			ProbeStatus: persistence.SourceProbeStatusNotAnalyzed,
 		})
 		return nil
 	})

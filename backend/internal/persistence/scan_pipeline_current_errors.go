@@ -93,7 +93,7 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 				JOIN matching_run_target new_target ON new_target.run_id=generation.current_run_id
 					AND new_target.group_id=old_target.group_id
 				JOIN matching_run replacement ON replacement.id=new_target.run_id
-				JOIN operation newer ON newer.id=replacement.operation_id
+				JOIN lineage_operations newer ON newer.id=replacement.operation_id
 				WHERE old_target.run_id=run.id AND run.fence_version=2
 					AND new_target.target_generation>old_target.target_generation
 					AND replacement.quiesced_at IS NULL AND newer.stage<>'stale'
@@ -198,7 +198,7 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 	) analysis
 	CROSS JOIN LATERAL (
 		SELECT EXISTS (
-			SELECT 1 FROM work LEFT JOIN operation op USING(id)
+			SELECT 1 FROM work LEFT JOIN lineage_operations op USING(id)
 			WHERE work.scan_operation_id=scan.scan_operation_id AND work.scan_attempt=scan.scan_attempt AND op.id IS NULL
 				AND NOT EXISTS (SELECT 1 FROM albums album WHERE album.scan_operation_id=work.scan_operation_id
 					AND album.scan_attempt=work.scan_attempt AND album.apply_operation_id=work.id)
@@ -278,9 +278,8 @@ const scanPipelineCurrentManualSQL = `
 				AND review.matching_authority_revision=COALESCE(authority.revision,0))
 		) AND EXISTS (
 			SELECT 1 FROM incoming_group_member member WHERE member.group_id=groups.id AND NOT EXISTS (
-				SELECT 1 FROM incoming_group_member_location witness
-				JOIN source_work_variant_identity identity ON identity.work_id=witness.work_id
-				JOIN track_source link ON link.media_variant_id=identity.media_variant_id
+				SELECT 1 FROM incoming_group_member_media witness
+				JOIN track_source link ON link.media_variant_id=witness.media_variant_id
 				WHERE witness.group_id=member.group_id AND witness.variant_id=member.variant_id))
 	),
 	publication_manual_origins(scan_operation_id,scan_attempt,output_epoch,position_id,unresolved) AS (

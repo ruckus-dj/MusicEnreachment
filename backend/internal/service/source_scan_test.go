@@ -123,11 +123,8 @@ func TestSourceScanEnumeratesStatOnlyApprovedCandidates(t *testing.T) {
 		}
 	}
 	for _, candidate := range candidates {
-		if candidate.ProbeStatus != persistence.SourceProbeStatusNotAnalyzed || candidate.SizeBytes <= 0 || candidate.Mtime.IsZero() {
+		if candidate.SizeBytes <= 0 || candidate.Mtime.IsZero() {
 			t.Errorf("candidate is not a complete stat-only observation: %+v", candidate)
-		}
-		if candidate.SafeError != nil || candidate.PreparedAnalysis != nil || len(candidate.SourceSHA256) != 0 || candidate.FFProbeJSON != nil {
-			t.Errorf("candidate includes analysis output: %+v", candidate)
 		}
 		if !candidate.Mtime.Equal(candidate.Mtime.Truncate(time.Microsecond)) {
 			t.Errorf("candidate mtime was not truncated to PostgreSQL precision: %v", candidate.Mtime)

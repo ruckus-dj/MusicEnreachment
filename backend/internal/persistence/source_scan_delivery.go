@@ -32,8 +32,8 @@ func (repository *SourceInventoryRepository) ReadSourceScanInputs(ctx context.Co
 		if err := tx.NewSelect().Model(&root).Where("source_root.id=?", fence.RootID).Scan(ctx); err != nil {
 			return err
 		}
-		if root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == fence.OperationID {
-			return nil
+		if err := readSourceScanApply(ctx, tx, &root, fence.OperationID); err != nil || root.ScanAlreadyApplied {
+			return err
 		}
 		return tx.NewRaw(`SELECT COALESCE((SELECT setting_value FROM app_setting WHERE setting_name=?), 'true')`,
 			settings.SHA256EnabledKey).Scan(ctx, &rawSHA256)
@@ -41,7 +41,7 @@ func (repository *SourceInventoryRepository) ReadSourceScanInputs(ctx context.Co
 	if err != nil {
 		return nil, false, err
 	}
-	if root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == fence.OperationID {
+	if root.ScanAlreadyApplied {
 		return &root, false, nil
 	}
 	hash, err := strconv.ParseBool(rawSHA256)
@@ -170,7 +170,10 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 			if err := tx.NewSelect().Model(&root).Where("id=?", *target).For("UPDATE").Scan(ctx); err != nil {
 				return fmt.Errorf("finish source scan delivery: lock root: %w", err)
 			}
-			if root.LastAppliedOperationID == nil || *root.LastAppliedOperationID != operationID || root.Stale() {
+			if err := readSourceScanApply(ctx, tx, &root, operationID); err != nil {
+				return err
+			}
+			if !root.ScanAlreadyApplied || root.Stale() {
 				return fmt.Errorf("finish source scan delivery: %w", ErrSourceAnalysisStale)
 			}
 			rootID = root.ID
@@ -300,3 +303,14 @@ func scanDeliveryForUpdate(ctx context.Context, tx bun.Tx, operationID uuid.UUID
 }
 
 func ptrTime(value time.Time) *time.Time { return &value }
+
+func readSourceScanApply(ctx context.Context, tx bun.Tx, root *SourceRoot, operationID uuid.UUID) error {
+	return tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM source_scan_apply_receipt
+		WHERE source_root_id=? AND scan_generation=? AND operation_id=?)`, root.ID, root.ScanGeneration, operationID).Scan(ctx, &root.ScanAlreadyApplied)
+}
+
+func recordSourceScanApply(ctx context.Context, db bun.IDB, rootID uuid.UUID, generation int64, operationID uuid.UUID) error {
+	_, err := db.NewRaw(`INSERT INTO source_scan_apply_receipt(source_root_id,scan_generation,operation_id) VALUES(?,?,?)
+		ON CONFLICT(source_root_id) DO UPDATE SET scan_generation=excluded.scan_generation,operation_id=excluded.operation_id`, rootID, generation, operationID).Exec(ctx)
+	return err
+}

@@ -123,7 +123,7 @@ func TestPublicationAdmissionAtomicNamespaceAndFencesPostgreSQL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return PublicationAdmission{PositionID: position, ExpectedEpoch: epoch, ExpectedGeneration: uuidPointer(input.Rewrite.CurrentGeneration), CandidateGeneration: uuid.New(), IntentKind: "rewrite", ToolsReadRequired: true, Tools: selections, FrozenInputs: frozen, NamespaceManifest: manifest(path)}
+		return PublicationAdmission{PositionID: position, ExpectedEpoch: epoch, ExpectedGeneration: new(input.Rewrite.CurrentGeneration), CandidateGeneration: uuid.New(), IntentKind: "rewrite", ToolsReadRequired: true, Tools: selections, FrozenInputs: frozen, NamespaceManifest: manifest(path)}
 	}
 	req := newRewriteRequest(positions[0], "root/a.flac")
 	inserter := new(publicationAdmissionInserter)
@@ -215,7 +215,7 @@ func TestPublicationAdmissionAtomicNamespaceAndFencesPostgreSQL(t *testing.T) {
 	}
 	stale = newRewriteRequest(positions[2], "root/stale.flac")
 	staleGeneration := uuid.New()
-	stale.ExpectedGeneration = uuidPointer(staleGeneration)
+	stale.ExpectedGeneration = new(staleGeneration)
 	staleInput, err := DecodePublicationInputs(stale.FrozenInputs)
 	if err != nil {
 		t.Fatal(err)

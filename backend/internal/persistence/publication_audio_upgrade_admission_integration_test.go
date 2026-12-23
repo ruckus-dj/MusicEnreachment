@@ -44,7 +44,7 @@ func TestAudioUpgradeAdmissionDoesNotLockCatalogEvidencePostgreSQL(t *testing.T)
 				ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, input.Tools[0].InstallationID.String(), root)
 			write(`UPDATE media_variant SET ffprobe_json=jsonb_set(ffprobe_json,'{streams,0,channel_layout}','"stereo"') WHERE id=?`, base.variantID)
 			input.Audio.AudioFacts.ChannelLayout = "stereo"
-			current.AudioFacts = PersistedAudioFacts{Lossless: boolPointer(false), Codec: "mp3", Channels: intPointer(2),
+			current.AudioFacts = PersistedAudioFacts{Lossless: boolPointer(false), Codec: "mp3", Channels: new(2),
 				ChannelLayout: "stereo", Container: publication.AudioContainerMKA, SupportedSourceContainer: true}
 			write(`UPDATE track_publication SET actual_audio=?::jsonb WHERE position_id=?`,
 				string(mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: current.AudioFacts})), f.position)

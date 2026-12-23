@@ -13,7 +13,7 @@ import (
 // current, unlinked member in the scanned inventory. The parameters are the
 // root ID and the just-applied scan generation.
 const scanPipelineRetainedMemberWitnessSQL = `SELECT DISTINCT groups.id AS group_id
-	FROM incoming_group_member_location member
+	FROM incoming_group_location_execution member
 	JOIN source_location location ON location.id=member.location_id
 		AND location.source_root_id=member.source_root_id
 		AND location.relative_path=member.relative_path
@@ -32,9 +32,8 @@ const scanPipelineRetainedMemberWitnessSQL = `SELECT DISTINCT groups.id AS group
 	WHERE groups.manual=false AND COALESCE(authority.mode,'automatic')='automatic'
 		AND member.work_id=COALESCE(work.id,location.id)
 		AND member.variant_id=COALESCE(sha.success_sha_variant_id,work.id,location.id)
-		AND NOT EXISTS (SELECT 1 FROM incoming_group_member_location witness
-			JOIN source_work_variant_identity identity ON identity.work_id=witness.work_id
-			JOIN track_source link ON link.media_variant_id=identity.media_variant_id
+		AND NOT EXISTS (SELECT 1 FROM incoming_group_member_media witness
+			JOIN track_source link ON link.media_variant_id=witness.media_variant_id
 			WHERE witness.group_id=member.group_id AND witness.variant_id=member.variant_id)`
 
 // recordScanPipelineInventory shares existing work rather than admitting it.

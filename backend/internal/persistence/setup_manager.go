@@ -2195,29 +2195,11 @@ func verifyToolsOperationRootForRetry(ctx context.Context, tx bun.Tx, operation 
 }
 
 func (repository *SetupManagerRepository) DismissOperation(ctx context.Context, id uuid.UUID) error {
-	result, err := execOperationDelete(ctx, repository.db, repository.db.NewDelete().Model((*Operation)(nil)).
-		Where("id = ?", id).
-		Where("kind <> 'delete_library_v1'").
-		Where("state = 'failed'").
-		Where("NOT EXISTS (SELECT 1 FROM tools_execution_claim WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM source_analysis_work_execution WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM source_analysis_artifact_cleanup_item WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_source_hold WHERE operation_id = operation.id)").
-		// Dismissal must not cascade through append-only matching evidence.
-		// Only the matching retirement paths may remove those graphs.
-		Where(`NOT EXISTS (SELECT 1 FROM matching_run run WHERE run.operation_id=operation.id AND (
-			EXISTS (SELECT 1 FROM matching_acquisition_phase phase WHERE phase.run_id=run.id)
-			OR EXISTS (SELECT 1 FROM matching_fallback_search_receipt receipt WHERE receipt.run_id=run.id)
-			OR EXISTS (SELECT 1 FROM matching_fallback_request_registration registration WHERE registration.run_id=run.id)
-		))`).
-		Where("NOT EXISTS (SELECT 1 FROM manual_matching_receipt WHERE retired_by_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_source_cleanup_request WHERE originating_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id = operation.id)").
-		Where("kind <> 'delete_library_v1' OR (state = 'succeeded' AND jsonb_array_length(input_snapshot->'residual_publication_ids') = 0)"))
+	count, err := repository.deleteOperationHistory(ctx, "id=? AND state='failed'", id)
 	if err != nil {
 		return fmt.Errorf("dismiss operation: %w", err)
 	}
-	if count, _ := result.RowsAffected(); count != 1 {
+	if count != 1 {
 		return fmt.Errorf("only failed operations can be dismissed")
 	}
 	return nil
@@ -2231,27 +2213,7 @@ func (repository *SetupManagerRepository) DeleteSucceededBefore(ctx context.Cont
 	if err := repository.DeleteObsoleteQuiescedMatchingRuns(ctx, before); err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup obsolete quiesced matching proofs: %w", err))
 	}
-	// The first-wave allowlist is deleted only together with its completion
-	// receipt. A failed receipt transaction leaves the operation in place; the
-	// legacy guarded cleanup below must never remove an allowlisted kind without
-	// that receipt.
-	if _, err := repository.DeleteSucceededWithCompletionReceiptsBefore(ctx, before); err != nil {
-		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup succeeded operations with completion receipts: %w", err))
-	}
-	_, err := execOperationDelete(ctx, repository.db, repository.db.NewDelete().Model((*Operation)(nil)).
-		Where("state = 'succeeded'").
-		Where("finished_at < ?", before).
-		Where("kind NOT IN (?)", bun.List(completionReceiptOperationKinds)).
-		Where("NOT EXISTS (SELECT 1 FROM tools_execution_claim WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM source_analysis_work_execution WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM source_analysis_artifact_cleanup_item WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_source_hold WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_source_cleanup_request WHERE originating_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_run WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_apply_request WHERE apply_operation_id = operation.id OR parent_run_id IN (SELECT id FROM matching_run WHERE operation_id = operation.id))").
-		Where("NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id = operation.id)"))
+	_, err := repository.deleteOperationHistory(ctx, "state='succeeded' AND finished_at < ?", before)
 	if err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup succeeded operations: %w", err))
 	}

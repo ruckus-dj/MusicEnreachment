@@ -52,8 +52,8 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		if operation.Kind != sourceScanOperationKind || operation.State != "running" || operation.TargetSourceRootID == nil || *operation.TargetSourceRootID != root.ID || operation.Attempt != apply.ExpectedAttempt || operation.RiverJobID == nil || *operation.RiverJobID != apply.ExpectedJobID {
 			return fmt.Errorf("apply source enumeration: delivery identity changed")
 		}
-		if root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operation.ID {
-			return nil
+		if err := readSourceScanApply(ctx, tx, root, operation.ID); err != nil || root.ScanAlreadyApplied {
+			return err
 		}
 		if root.ConfiguredPath != apply.ExpectedConfiguredPath {
 			return deliverydiagnostic.WithFacts(fmt.Errorf("apply source enumeration: configured path changed since traversal"),
@@ -75,8 +75,8 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].RelativePath < candidates[j].RelativePath })
 		for i := range candidates {
 			candidate := candidates[i]
-			if candidate.ProbeStatus != SourceProbeStatusNotAnalyzed || candidate.SafeError != nil || candidate.SizeBytes < 0 || candidate.Mtime.IsZero() || !validSourceEnumerationCandidatePath(candidate.RelativePath) || candidate.PreparedAnalysis != nil || len(candidate.SourceSHA256) != 0 || candidate.SHA256CalculatedAt != nil || candidate.SHA256AppliedOperationID != nil || candidate.AudioStreamCount != nil || candidate.FFProbeVersion != nil || candidate.FFProbeJSON != nil || candidate.AnalysisPolicyVersion != nil || candidate.ObservedTags != nil || candidate.InspectedAt != nil || candidate.ProbeAppliedOperationID != nil {
-				return fmt.Errorf("apply source enumeration: candidate %q is not stat-only", candidate.RelativePath)
+			if candidate.SizeBytes < 0 || candidate.Mtime.IsZero() || !validSourceEnumerationCandidatePath(candidate.RelativePath) {
+				return fmt.Errorf("apply source enumeration: invalid file observation for %q", candidate.RelativePath)
 			}
 			if i > 0 && candidates[i-1].RelativePath == candidate.RelativePath {
 				return fmt.Errorf("apply source enumeration: duplicate candidate path %q", candidate.RelativePath)
@@ -259,11 +259,14 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		}
 		if _, err := artistSearchUpdate(ctx, tx, artistSearchRootMutation,
 			tx.NewUpdate().Model((*SourceRoot)(nil)).Set("scan_generation=?", generation).
-				Set("inventory_path=?", root.ConfiguredPath).Set("last_applied_operation_id=?", operation.ID).
+				Set("inventory_path=?", root.ConfiguredPath).
 				Set("updated_at=now()").Set("last_successful_scan_at=now()").
 				Set("status=?", SourceRootStatusAvailable).Set("safe_error=NULL").
 				Where("id=?", root.ID)); err != nil {
 			return fmt.Errorf("apply source enumeration: update root inventory: %w", err)
+		}
+		if err := recordSourceScanApply(ctx, tx, root.ID, generation, operation.ID); err != nil {
+			return err
 		}
 		if sourceRootAvailabilityChanged(root) {
 			if err := notifySourceRootLibraryChanges(ctx, tx, root.ID); err != nil {

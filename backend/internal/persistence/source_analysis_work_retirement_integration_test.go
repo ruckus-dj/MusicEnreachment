@@ -28,7 +28,7 @@ func runEnumerationRetainsArtifactWorkAsIrreversibleTombstone(t *testing.T, data
 	root := createInventoryRoot(t, ctx, inventory, t.TempDir())
 	mtime := probeMtime()
 	first := newSourceScanOperation(t, ctx, database, root, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, first.ID, []persistence.SourceScanCandidateInput{
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, first.ID, first.Attempt, *first.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate("track.flac", 5, mtime),
 	}); err != nil {
 		t.Fatalf("store initial enumeration: %v", err)
@@ -58,7 +58,7 @@ func runEnumerationRetainsArtifactWorkAsIrreversibleTombstone(t *testing.T, data
 	t.Logf("phase=artifact_seed duration=%s", time.Since(artifactSeedStarted))
 	changedSetupStarted := time.Now()
 	second := newSourceScanOperation(t, ctx, database, root, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, second.ID, []persistence.SourceScanCandidateInput{
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, second.ID, second.Attempt, *second.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate("track.flac", 6, mtime.Add(time.Second)),
 	}); err != nil {
 		t.Fatalf("store changed enumeration: %v", err)
@@ -136,7 +136,7 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	}
 	mtime := probeMtime()
 	first := newSourceScanOperation(t, ctx, database, root, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, first.ID, []persistence.SourceScanCandidateInput{
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, first.ID, first.Attempt, *first.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate("retained.flac", 5, mtime), enumerationCandidate("removed.flac", 7, mtime),
 		enumerationCandidate("unreadable.flac", 9, mtime),
 	}); err != nil {
@@ -187,7 +187,7 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	insertStagedAnalysisArtifact(t, ctx, database, unreadableID, first.ID, first.Attempt, *first.RiverJobID, "", 9, mtime)
 	setOperationState(t, ctx, database, first.ID, "succeeded")
 	second := newSourceScanOperation(t, ctx, database, root, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, second.ID, []persistence.SourceScanCandidateInput{
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, second.ID, second.Attempt, *second.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate("retained.flac", 5, mtime),
 		enumerationCandidate("unreadable.flac", 9, mtime),
 	}); err != nil {

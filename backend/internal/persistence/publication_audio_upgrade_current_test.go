@@ -101,9 +101,9 @@ func TestAutomaticAudioUpgradeCurrentRequiresExactWitness(t *testing.T) {
 }
 
 func TestAutomaticAudioUpgradeQualityBetterRequiresStrictCompatibleImprovement(t *testing.T) {
-	base := PersistedAudioFacts{Codec: "flac", Lossless: boolPointer(true), Channels: intPointer(2), ChannelLayout: "stereo", BitDepth: intPointer(16), SampleRate: intPointer(44100)}
+	base := PersistedAudioFacts{Codec: "flac", Lossless: boolPointer(true), Channels: new(2), ChannelLayout: "stereo", BitDepth: new(16), SampleRate: new(44100)}
 	better := base
-	better.BitDepth, better.SampleRate = intPointer(24), intPointer(48000)
+	better.BitDepth, better.SampleRate = new(24), new(48000)
 	if !automaticAudioUpgradeQualityBetter(better, base) {
 		t.Fatal("higher bit depth and sample rate should be better")
 	}
@@ -112,8 +112,8 @@ func TestAutomaticAudioUpgradeQualityBetterRequiresStrictCompatibleImprovement(t
 		actual PersistedAudioFacts
 	}{
 		{"equal", base},
-		{"worse", func() PersistedAudioFacts { f := base; f.BitDepth = intPointer(16); return f }()},
-		{"incompatible layout", func() PersistedAudioFacts { f := better; f.ChannelLayout = "5.1"; f.Channels = intPointer(6); return f }()},
+		{"worse", func() PersistedAudioFacts { f := base; f.BitDepth = new(16); return f }()},
+		{"incompatible layout", func() PersistedAudioFacts { f := better; f.ChannelLayout = "5.1"; f.Channels = new(6); return f }()},
 		{"unknown", func() PersistedAudioFacts { f := better; f.BitDepth = nil; return f }()},
 	} {
 		t.Run(test.name, func(t *testing.T) {

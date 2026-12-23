@@ -88,15 +88,5 @@ func retireSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID uuid.UUID)
 			return fmt.Errorf("retire source analysis work: delete work: %w", err)
 		}
 	}
-	for _, resultID := range resultIDs {
-		if err := deleteUnreferencedSourceFingerprintResult(ctx, tx, resultID); err != nil {
-			return err
-		}
-	}
-	for _, resultID := range metadataResultIDs {
-		if err := deleteUnreferencedSourceMetadataResult(ctx, tx, resultID); err != nil {
-			return err
-		}
-	}
-	return nil
+	return (sourceResultPruning{fingerprints: resultIDs, metadata: metadataResultIDs}).deleteOrphans(ctx, tx)
 }

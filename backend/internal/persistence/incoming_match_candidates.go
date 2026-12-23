@@ -888,7 +888,7 @@ func loadCurrentMatchWitnessCaptures(ctx context.Context, tx bun.Tx, groups []In
 		var saved []IncomingGroupingMemberLocation
 		if err := tx.NewRaw(`SELECT variant_id, source_root_id AS root_id, work_id, location_id,
 				configured_path, inventory_path, relative_path, size_bytes, mtime
-			FROM incoming_group_member_location WHERE group_id=? AND variant_id IN (?)`,
+			FROM incoming_group_location_execution WHERE group_id=? AND variant_id IN (?)`,
 			group.GroupID, bun.List(members)).Scan(ctx, &saved); err != nil {
 			return nil, fmt.Errorf("read saved matching member locations: %w", err)
 		}
@@ -1240,11 +1240,10 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 			return fmt.Errorf("get incoming match review authority: %w", err)
 		}
 		result.CurrentLinkedManualMediaSourceIDs = make([]uuid.UUID, 0)
-		if err := tx.NewRaw(`SELECT DISTINCT identity.media_variant_id
-			FROM incoming_group_member_location member
-			JOIN source_work_variant_identity identity ON identity.work_id=member.work_id
-			JOIN track_source source ON source.media_variant_id=identity.media_variant_id AND source.decision_method='manual'
-			WHERE member.group_id=? ORDER BY identity.media_variant_id`, groupID).Scan(ctx, &result.CurrentLinkedManualMediaSourceIDs); err != nil {
+		if err := tx.NewRaw(`SELECT DISTINCT member.media_variant_id
+			FROM incoming_group_member_media member
+			JOIN track_source source ON source.media_variant_id=member.media_variant_id AND source.decision_method='manual'
+			WHERE member.group_id=? ORDER BY member.media_variant_id`, groupID).Scan(ctx, &result.CurrentLinkedManualMediaSourceIDs); err != nil {
 			return fmt.Errorf("get incoming match review manual links: %w", err)
 		}
 		history, err := readIncomingMatchAutomaticHistory(ctx, tx, groupID)

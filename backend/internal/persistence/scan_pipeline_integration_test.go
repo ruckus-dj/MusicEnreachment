@@ -77,7 +77,7 @@ func testScanPipelineRetainedInventory(t *testing.T, settledOnly bool) {
 		if root.ID != otherRoot.ID {
 			candidates = append(candidates, otherFolder)
 		}
-		if err := inventory.ReplaceSourceScanCandidates(ctx, op.ID, candidates); err != nil {
+		if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID, candidates); err != nil {
 			t.Fatal(err)
 		}
 		if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(op, root, nil)); err != nil {
@@ -288,7 +288,7 @@ func TestScanPipelineRetainedInventorySharesDirtyGroupingWithoutForeignGroups(t 
 	scan := func(root *persistence.SourceRoot) *persistence.Operation {
 		t.Helper()
 		op := newSourceScanOperation(t, ctx, db, root, "running")
-		if err := inventory.ReplaceSourceScanCandidates(ctx, op.ID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
+		if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
 			t.Fatal(err)
 		}
 		if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(op, root, nil)); err != nil {
@@ -506,7 +506,7 @@ func TestScanPipelineAttributesCrossRootGroupAfterRemovingLocalMember(t *testing
 	scan := func(candidates ...persistence.SourceScanCandidateInput) *persistence.Operation {
 		t.Helper()
 		op := newSourceScanOperation(t, ctx, db, root, "running")
-		if err := inventory.ReplaceSourceScanCandidates(ctx, op.ID, candidates); err != nil {
+		if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID, candidates); err != nil {
 			t.Fatal(err)
 		}
 		if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(op, root, nil)); err != nil {
@@ -588,7 +588,7 @@ func TestScanPipelineSharesPendingAnalysisAcrossScans(t *testing.T) {
 	scan := func(sha256Enabled bool, candidates ...persistence.SourceScanCandidateInput) *persistence.Operation {
 		t.Helper()
 		op := newSourceScanOperation(t, ctx, db, root, "running")
-		if err := inventory.ReplaceSourceScanCandidates(ctx, op.ID, candidates); err != nil {
+		if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID, candidates); err != nil {
 			t.Fatal(err)
 		}
 		apply := enumerationApply(op, root, nil)

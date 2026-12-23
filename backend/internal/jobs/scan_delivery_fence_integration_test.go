@@ -41,11 +41,9 @@ func TestSourceScanDeliveryFencePreservesCurrentRetryPostgreSQL(t *testing.T) {
 	if err := manager.CreateOperation(ctx, operation); err != nil {
 		t.Fatal(err)
 	}
-	if err := inventory.ReplaceSourceScanCandidates(ctx, operation.ID, []persistence.SourceScanCandidateInput{{
-		RelativePath: "new-attempt.flac", SizeBytes: 17, Mtime: time.Now().UTC(), ProbeStatus: persistence.SourceProbeStatusAudio,
-	}}); err != nil {
-		t.Fatal(err)
-	}
+	seedInterruptedScanCandidates(t, ctx, database, operation.ID, persistence.SourceScanCandidateInput{
+		RelativePath: "new-attempt.flac", SizeBytes: 17, Mtime: time.Now().UTC(),
+	})
 	// A's failure arrives after the durable operation has moved to attempt/job B.
 	worker := NewSourceScanWorker(scanDispatchRepository{manager, inventory})
 	oldDelivery := &river.Job[service.ScanSourceJobArgs]{
@@ -114,12 +112,15 @@ func TestHistoricalSourceScanRetryUsesCurrentGenerationPostgreSQL(t *testing.T) 
 	if err := manager.CreateOperation(ctx, b); err != nil {
 		t.Fatal(err)
 	}
-	if err := inventory.ReplaceSourceScanCandidates(ctx, b.ID, []persistence.SourceScanCandidateInput{{
-		RelativePath: "current.flac", SizeBytes: 22, Mtime: time.Now().UTC(), ProbeStatus: persistence.SourceProbeStatusAudio,
-	}}); err != nil {
+	batch := []persistence.SourceScanCandidateInput{{RelativePath: "current.flac", SizeBytes: 22, Mtime: time.Now().UTC()}}
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, b.ID, b.Attempt, originalJobID, batch); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("wrong job appended scan candidates: %v", err)
+	}
+	requireScanDispatchCandidates(t, ctx, database, b.ID, 0)
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, b.ID, b.Attempt, *b.RiverJobID, batch); err != nil {
 		t.Fatal(err)
 	}
-	if err := inventory.ApplySourceScan(ctx, persistence.SourceScanApply{OperationID: b.ID, ExpectedAttempt: 1, ExpectedJobID: 303,
+	if err := inventory.ApplySourceEnumeration(ctx, persistence.SourceEnumerationApply{OperationID: b.ID, ExpectedAttempt: 1, ExpectedJobID: 303,
 		ExpectedConfiguredPath: root.ConfiguredPath}); err != nil {
 		t.Fatalf("apply successful scan B: %v", err)
 	}
