@@ -10,15 +10,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
-type catalogProviderSource struct {
-	ID                    uuid.UUID `bun:"id,type:uuid"`
-	ProviderID            uuid.UUID `bun:"provider_id,type:uuid"`
-	Endpoint              string    `bun:"endpoint"`
-	ConfigurationIdentity string    `bun:"configuration_identity"`
-}
+type catalogProviderSource = catalogdb.Source
 
 // enrichLibraryCatalogReleaseProvider reads only the configured MusicBrainz
 // source's accepted projections. A missing or incomplete release projection
@@ -168,6 +164,10 @@ func enrichLibraryCatalogPositionRecordingLinks(ctx context.Context, tx bun.Tx, 
 }
 
 func catalogMusicBrainzSource(ctx context.Context, tx bun.IDB) (catalogProviderSource, bool, error) {
+	return CatalogMusicBrainzSource(ctx, tx)
+}
+
+func CatalogMusicBrainzSource(ctx context.Context, tx bun.IDB) (catalogdb.Source, bool, error) {
 	var config struct {
 		Mode     string `bun:"mode"`
 		BaseURL  string `bun:"base_url"`

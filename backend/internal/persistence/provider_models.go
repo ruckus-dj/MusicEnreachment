@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -123,10 +124,7 @@ type ProviderSourceEntity struct {
 
 // ProviderFieldEvidence is the winning source rank for one sparse projection field.
 // FetchOrder is assigned by persistence from the refresh ticket, never trusted from callers.
-type ProviderFieldEvidence struct {
-	Authority  int   `json:"authority"`
-	FetchOrder int64 `json:"fetch_order"`
-}
+type ProviderFieldEvidence = catalogdb.FieldEvidence
 
 // DirectRecordingLookupEvidence marks a recording projection accepted from its
 // dedicated MusicBrainz lookup rather than a legacy merged observation.

@@ -5,11 +5,13 @@ package persistence
 import (
 	"context"
 	"errors"
-	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"slices"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
+	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testing.T) {
@@ -44,7 +46,8 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 		t.Fatalf("read accepted exact MusicBrainz baseline = %+v", baseline)
 	}
 
-	native := NewLocalProviderRepository(db)
+	native := NewLocalProviderRepository(db,
+		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, CatalogMusicBrainzSource))
 	recording, err := native.Save(ctx, LocalProviderItem{Kind: "recording", Title: "Local comparison track"}, true)
 	if err != nil {
 		t.Fatal(err)

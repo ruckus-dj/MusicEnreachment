@@ -25,6 +25,8 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
+	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -247,7 +249,8 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		t.Fatal(err)
 	}
 	db := fixture.database
-	catalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), nil)
+	catalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db,
+		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
 	artist, err := catalog.Create(ctx, "artist", service.LocalProviderItem{Name: "Fixture Artist"})
 	if err != nil {
 		t.Fatal(err)

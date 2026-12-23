@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
+	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -513,7 +515,8 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	}
 
 	titleOverride, durationOverride := "Local title", int64(123456)
-	catalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), nil)
+	catalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db,
+		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
 	created, err := catalog.Create(ctx, "release", service.LocalProviderItem{
 		Title: "Local matching edition", ReleaseGroupTitle: "Local matching group",
 		Credits: []service.LocalProviderCredit{{ArtistID: artistID, Name: "Local artist credit", JoinPhrase: " & "}},

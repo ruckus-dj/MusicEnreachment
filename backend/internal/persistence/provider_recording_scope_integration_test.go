@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
+	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -325,7 +327,8 @@ func TestMusicBrainzNestedLookupsDoNotOverwriteCards(t *testing.T) {
 		title != "Position title" || number != "A1" || recordingKey != recording {
 		t.Fatalf("position = %q %q %q, err=%v", title, number, recordingKey, err)
 	}
-	catalog := persistence.NewLocalProviderRepository(db)
+	catalog := persistence.NewLocalProviderRepository(db,
+		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource))
 	list := func(kind, query string, want int) {
 		t.Helper()
 		result, err := catalog.List(ctx, kind, query, "musicbrainz", 20, 0)

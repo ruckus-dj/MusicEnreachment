@@ -11,6 +11,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
+	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -37,7 +39,8 @@ func TestLocalProviderCRUDPreservesIdentityAndCrossProviderReferencesPostgreSQL(
 	}
 	testpostgres.SeedCatalogRevisions(t, db)
 
-	catalog := NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), nil)
+	catalog := NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db,
+		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
 	recording, err := catalog.Create(ctx, "recording", LocalProviderItem{
 		Title: "Saved recording",
 		Credits: []LocalProviderCredit{

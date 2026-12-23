@@ -10,19 +10,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
-var localProviderID = uuid.MustParse("00000000-0000-4000-8000-000000000001")
+var localProviderID = catalogdb.LocalProviderID
 
-type LocalProviderCredit struct {
-	ArtistID     uuid.UUID `json:"artist_id"`
-	ProviderID   uuid.UUID `json:"provider_id"`
-	ProviderCode string    `json:"provider_code"`
-	ArtistName   string    `json:"artist_name"`
-	Name         string    `json:"credit_name"`
-	JoinPhrase   string    `json:"join_phrase"`
-}
+type LocalProviderCredit = catalogdb.Credit
 
 type LocalProviderTrack struct {
 	ID                  uuid.UUID `json:"id"`
@@ -80,10 +75,18 @@ type LocalProviderList struct {
 	Offset int                 `json:"offset"`
 }
 
-type LocalProviderRepository struct{ db *bun.DB }
+type LocalProviderRepository struct {
+	db       *bun.DB
+	editable catalogdb.RecordingReader
+	readers  map[string]catalogdb.RecordingReader
+}
 
-func NewLocalProviderRepository(db *bun.DB) *LocalProviderRepository {
-	return &LocalProviderRepository{db: db}
+func NewLocalProviderRepository(db *bun.DB, editable catalogdb.RecordingReader, external ...catalogdb.RecordingReader) *LocalProviderRepository {
+	readers := map[string]catalogdb.RecordingReader{editable.Code(): editable}
+	for _, reader := range external {
+		readers[reader.Code()] = reader
+	}
+	return &LocalProviderRepository{db: db, editable: editable, readers: readers}
 }
 
 func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provider string, limit, offset int) (LocalProviderList, error) {
@@ -112,7 +115,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 	table, titleExpr := providerCatalogTable(kind)
 	entityKind := strings.TrimSuffix(kind, "s")
 	from := table + ` e JOIN provider p ON p.id=e.provider_id LEFT JOIN LATERAL (
-		SELECT NULLIF(s.name,'') AS name FROM provider_source_entity s
+		SELECT NULLIF(s.name,'') AS name,s.fields,s.field_evidence FROM provider_source_entity s
 		WHERE s.provider_source_id=? AND s.provider_id=e.provider_id AND s.provider_key=e.provider_key AND s.entity_kind='` + entityKind + `'
 	) source_card ON true`
 	titleExpr = "CASE WHEN p.code='musicbrainz' THEN COALESCE(source_card.name,'') ELSE e." + titleExpr + " END"
@@ -154,7 +157,13 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 	if err := r.db.NewRaw("SELECT count(*) FROM "+from+" WHERE "+where, append([]any{sourceID}, args...)...).Scan(ctx, &result.Total); err != nil {
 		return LocalProviderList{}, fmt.Errorf("count local provider catalog: %w", err)
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT e.id,e.provider_id,e.provider_key,`+titleExpr+`,e.metadata::text,p.code FROM `+from+` WHERE `+where+` ORDER BY `+titleExpr+`,e.id LIMIT ? OFFSET ?`, append(append([]any{sourceID}, args...), limit, offset)...)
+	page := make(map[string][]catalogdb.RecordingRow)
+	extra := ""
+	if kind == "recordings" {
+		extra = `,binding.local_recording_id,COALESCE(source_card.fields->'artist-credit','null'::jsonb),COALESCE(source_card.field_evidence->'artist-credit','null'::jsonb)`
+		from += ` LEFT JOIN provider_local_recording binding ON binding.provider_id=e.provider_id AND binding.provider_recording_id=e.id`
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT e.id,e.provider_id,e.provider_key,`+titleExpr+`,e.metadata::text,p.code`+extra+` FROM `+from+` WHERE `+where+` ORDER BY `+titleExpr+`,e.id LIMIT ? OFFSET ?`, append(append([]any{sourceID}, args...), limit, offset)...)
 	if err != nil {
 		return LocalProviderList{}, fmt.Errorf("list local provider catalog: %w", err)
 	}
@@ -162,10 +171,22 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 	for rows.Next() {
 		item := LocalProviderItem{Genres: json.RawMessage("[]")}
 		var metadata string
-		if err := rows.Scan(&item.ID, &item.ProviderID, &item.ProviderKey, &item.Title, &metadata, &item.ProviderCode); err != nil {
+		var row catalogdb.RecordingRow
+		dest := []any{&item.ID, &item.ProviderID, &item.ProviderKey, &item.Title, &metadata, &item.ProviderCode}
+		if kind == "recordings" {
+			dest = append(dest, &row.Binding, &row.Credits, &row.Evidence)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return LocalProviderList{}, fmt.Errorf("scan local provider catalog: %w", err)
 		}
-		item.Kind = strings.TrimSuffix(kind, "s")
+		item.Kind = entityKind
+		if item.Kind == "recording" && r.readers[item.ProviderCode] != nil {
+			row.RowID, row.TitleText, row.Data = item.ID, item.Title, json.RawMessage(metadata)
+			row.Catalog = domain.CatalogKey{ProviderID: item.ProviderID, Key: item.ProviderKey}
+			page[item.ProviderCode] = append(page[item.ProviderCode], row)
+			result.Items = append(result.Items, item)
+			continue
+		}
 		if item.Kind == "artist" {
 			item.Name, item.Title = item.Title, ""
 		}
@@ -178,9 +199,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 		if item.Kind == "release" {
 			item.Tags = nil
 		}
-		if item.Kind != "recording" || item.ProviderCode != "local" || item.Credits == nil {
-			item.Credits = []LocalProviderCredit{}
-		}
+		item.Credits = []LocalProviderCredit{}
 		item.Tracks = []LocalProviderTrack{}
 		result.Items = append(result.Items, item)
 	}
@@ -193,7 +212,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 			return LocalProviderList{}, err
 		}
 	case "recordings":
-		if err := r.readListedRecordingCredits(ctx, result.Items); err != nil {
+		if err := r.readListedRecordings(ctx, result.Items, page); err != nil {
 			return LocalProviderList{}, err
 		}
 	}
@@ -269,6 +288,13 @@ func (r *LocalProviderRepository) readReleaseEditions(ctx context.Context, items
 }
 
 func (r *LocalProviderRepository) Read(ctx context.Context, kind string, id uuid.UUID) (LocalProviderItem, error) {
+	if kind == "recording" {
+		rec, err := r.editable.ReadRecording(ctx, id, domain.SelectIn)
+		if err != nil {
+			return LocalProviderItem{}, err
+		}
+		return recordingItem(rec, r.editable.Code(), true)
+	}
 	table, titleExpr := providerCatalogTable(kind + "s")
 	item := LocalProviderItem{ID: id, Kind: kind, Genres: json.RawMessage("[]"), Tags: []string{}, SecondaryTypes: []string{}, Credits: []LocalProviderCredit{}, Tracks: []LocalProviderTrack{}}
 	var metadata string
@@ -302,13 +328,6 @@ func (r *LocalProviderRepository) Read(ctx context.Context, kind string, id uuid
 		item.Edition.ArtistCredit = localCatalogCreditCaption(item.Credits)
 	}
 	item.ProviderCode = "local"
-	if kind == "recording" {
-		items := []LocalProviderItem{item}
-		if err := r.readListedLocalRecordingCredits(ctx, items); err != nil {
-			return LocalProviderItem{}, err
-		}
-		item = items[0]
-	}
 	return item, nil
 }
 

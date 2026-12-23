@@ -31,6 +31,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
+	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -272,7 +274,11 @@ func Run(ctx context.Context, config Config) error {
 	matchingLocal := service.NewMatchingLocalService(matchingWrites)
 	libraryRepository := persistence.NewLibraryRepository(db).WithArtistPhotoJobs(riverSlot).WithAutomaticFirstCoverWakes(riverSlot)
 	coverDerivatives := service.NewPublicationCoverDerivatives(libraryRepository)
-	localProviderCatalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
+	catalogStore := persistence.NewLocalProviderRepository(db,
+		local.NewRecordingRepository(db),
+		mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource),
+	)
+	localProviderCatalog := service.NewLocalProviderCatalog(catalogStore, persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
 	libraryCatalog := service.NewLibraryCatalog(libraryRepository)
 	appleMusic := applemusic.NewClient(nil)
 	libraryArtistPhotos := service.NewLibraryArtistPhotos(libraryRepository, registry, providerFetch, newLibraryArtistPhotoResolver(appleMusic))
