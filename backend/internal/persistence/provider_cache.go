@@ -250,38 +250,6 @@ func NewProviderCacheRepository(db *bun.DB) *ProviderCacheRepository {
 	return &ProviderCacheRepository{db: db, projections: coordination.NewCoordinator()}
 }
 
-func (repository *ProviderCacheRepository) CreateProvider(ctx context.Context, provider *Provider) error {
-	if provider.ID == uuid.Nil {
-		provider.ID = uuid.New()
-	}
-	if strings.TrimSpace(provider.Code) == "" {
-		return fmt.Errorf("create provider: code is required")
-	}
-	if _, err := repository.db.NewInsert().Model(provider).Exec(ctx); err != nil {
-		return fmt.Errorf("create provider: %w", err)
-	}
-	return nil
-}
-
-func (repository *ProviderCacheRepository) CreateProviderSource(ctx context.Context, source *ProviderSource) error {
-	if source.ID == uuid.Nil {
-		source.ID = uuid.New()
-	}
-	if source.ProviderID == uuid.Nil || strings.TrimSpace(source.Namespace) == "" || source.Endpoint == "" || source.ConfigurationIdentity == "" {
-		return fmt.Errorf("create provider source: provider, namespace, endpoint, and configuration identity are required")
-	}
-	if err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockProviderProjectionMembership(ctx, tx, source.ProviderID); err != nil {
-			return err
-		}
-		_, err := tx.NewInsert().Model(source).Exec(ctx)
-		return err
-	}); err != nil {
-		return fmt.Errorf("create provider source: %w", err)
-	}
-	return nil
-}
-
 // ResolveMusicBrainzSource returns the source synchronized with the current
 // saved configuration. It is read-only and safe to repeat.
 func (repository *ProviderCacheRepository) ResolveMusicBrainzSource(ctx context.Context, endpoint, expectedIdentity string) (ProviderSource, error) {
@@ -1286,14 +1254,14 @@ func (repository *ProviderCacheRepository) HasCapturedManualPickerSearchResult(c
 		}
 		if err := tx.NewRaw(`SELECT EXISTS (
 			SELECT 1 FROM manual_picker_search search
-			JOIN manual_picker_search_result result USING(operation_id)
+			JOIN manual_picker_search_result result USING(request_id)
 			WHERE search.operation_id=? AND search.provider_source_id=?
 			AND search.configuration_identity=? AND search.cache_key=?
 			AND result.group_id=search.group_id AND result.search_kind=search.search_kind
 			AND result.provider_source_id=search.provider_source_id
 			AND result.configuration_identity=search.configuration_identity AND result.cache_key=search.cache_key
-			AND search.configuration_identity=? AND search.cache_key=?)`,
-			fence.OperationID, sourceID, operationIdentity, operationCacheKey, operationIdentity, operationCacheKey).Scan(ctx, &captured); err != nil {
+			AND 'provider_' || search.search_kind=?)`,
+			fence.OperationID, sourceID, operationIdentity, operationCacheKey, kind).Scan(ctx, &captured); err != nil {
 			return err
 		}
 		return nil

@@ -149,6 +149,4 @@ const operationHistoryDeletionAllowedSQL = `
 	AND NOT EXISTS (SELECT FROM source_analysis_artifact_cleanup_item WHERE operation_id=operation.id AND state='claimed')
 	AND NOT EXISTS (SELECT FROM scan_pipeline_run WHERE scan_operation_id=operation.id AND grouping_pending)
 	AND (` + matchingHistoryDeletionAllowedSQL + `)
-	AND NOT EXISTS (SELECT FROM library_recording_search_result WHERE operation_id=operation.id)
-	AND NOT EXISTS (SELECT FROM manual_picker_search WHERE operation_id=operation.id)
 	AND (` + publicationHistoryDeletionAllowedSQL + `)`

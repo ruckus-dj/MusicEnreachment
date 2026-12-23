@@ -618,15 +618,26 @@ CREATE TABLE public.library_artwork_delivery (
 
 
 --
+-- Name: library_recording_search; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.library_recording_search (
+    request_id uuid DEFAULT gen_random_uuid() PRIMARY KEY,
+    operation_id uuid NOT NULL UNIQUE,
+    intent jsonb NOT NULL,
+    provider_id uuid NOT NULL,
+    provider_source_id uuid NOT NULL,
+    configuration_identity text NOT NULL,
+    cache_key text NOT NULL
+);
+
+
+--
 -- Name: library_recording_search_result; Type: TABLE; Schema: public; Owner: -
 --
 
 CREATE TABLE public.library_recording_search_result (
-    operation_id uuid NOT NULL,
-    provider_id uuid NOT NULL,
-    provider_source_id uuid NOT NULL,
-    configuration_identity text NOT NULL,
-    cache_key text NOT NULL,
+    request_id uuid NOT NULL REFERENCES public.library_recording_search(request_id),
     payload jsonb NOT NULL,
     CONSTRAINT library_recording_search_result_payload_check CHECK ((jsonb_typeof(payload) = 'object'::text))
 );
@@ -821,7 +832,7 @@ CREATE TABLE public.manual_picker_search (
 --
 
 CREATE TABLE public.manual_picker_search_result (
-    operation_id uuid NOT NULL,
+    request_id uuid NOT NULL,
     group_id uuid NOT NULL,
     search_kind text NOT NULL,
     provider_source_id uuid NOT NULL,
@@ -3858,7 +3869,7 @@ ALTER TABLE ONLY public.library_artwork_delivery
 --
 
 ALTER TABLE ONLY public.library_recording_search_result
-    ADD CONSTRAINT library_recording_search_result_pkey PRIMARY KEY (operation_id);
+    ADD CONSTRAINT library_recording_search_result_pkey PRIMARY KEY (request_id);
 
 
 --
@@ -3978,7 +3989,7 @@ ALTER TABLE ONLY public.manual_picker_search
 --
 
 ALTER TABLE ONLY public.manual_picker_search_result
-    ADD CONSTRAINT manual_picker_search_result_pkey PRIMARY KEY (operation_id);
+    ADD CONSTRAINT manual_picker_search_result_pkey PRIMARY KEY (request_id);
 
 
 --
@@ -6538,28 +6549,21 @@ ALTER TABLE ONLY public.incoming_matching_generation
     ADD CONSTRAINT incoming_matching_generation_current_run_fk FOREIGN KEY (current_run_id) REFERENCES public.matching_run(id) ON DELETE SET NULL;
 
 
---
--- Name: library_recording_search_result library_recording_search_result_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.library_recording_search_result
-    ADD CONSTRAINT library_recording_search_result_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE CASCADE;
-
 
 --
--- Name: library_recording_search_result library_recording_search_result_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: library_recording_search library_recording_search_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.library_recording_search_result
-    ADD CONSTRAINT library_recording_search_result_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.provider(id);
+ALTER TABLE ONLY public.library_recording_search
+    ADD CONSTRAINT library_recording_search_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.provider(id);
 
 
 --
--- Name: library_recording_search_result library_recording_search_result_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: library_recording_search library_recording_search_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.library_recording_search_result
-    ADD CONSTRAINT library_recording_search_result_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id);
+ALTER TABLE ONLY public.library_recording_search
+    ADD CONSTRAINT library_recording_search_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id);
 
 
 --
@@ -6607,14 +6611,6 @@ ALTER TABLE ONLY public.manual_matching_receipt
 
 
 --
--- Name: manual_picker_search manual_picker_search_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.manual_picker_search
-    ADD CONSTRAINT manual_picker_search_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE CASCADE;
-
-
---
 -- Name: manual_picker_search manual_picker_search_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6623,11 +6619,11 @@ ALTER TABLE ONLY public.manual_picker_search
 
 
 --
--- Name: manual_picker_search_result manual_picker_search_result_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: manual_picker_search_result manual_picker_search_result_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.manual_picker_search_result
-    ADD CONSTRAINT manual_picker_search_result_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.manual_picker_search(operation_id) ON DELETE CASCADE;
+    ADD CONSTRAINT manual_picker_search_result_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.manual_picker_search(request_id);
 
 
 --

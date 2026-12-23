@@ -26,7 +26,7 @@ DECLARE
         'incoming_grouping_state', 'incoming_match_canonical_dependency', 'incoming_match_evaluation',
         'incoming_match_evaluation_location', 'incoming_match_evaluation_member', 'incoming_matching_automatic_admission',
         'incoming_matching_generation', 'incoming_matching_reconcile_event', 'library_artist_photo',
-        'library_artwork_delivery', 'library_recording_search_result', 'local_artist',
+        'library_artwork_delivery', 'library_recording_search', 'library_recording_search_result', 'local_artist',
         'local_matching_receipt', 'local_recording', 'local_release',
         'local_track', 'manual_matching_admission', 'manual_matching_lookup_seal',
         'manual_matching_receipt', 'manual_picker_search', 'manual_picker_search_result',

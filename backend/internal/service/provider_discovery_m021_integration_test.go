@@ -165,7 +165,7 @@ func TestProviderDiscoveryM021OwnedSearchPostgreSQL(t *testing.T) {
 			if err != nil || result != nil {
 				t.Fatalf("fenced result=%+v err=%v; want invisible", result, err)
 			}
-			if err := db.NewRaw(`SELECT count(*) FROM manual_picker_search_result WHERE operation_id=?`, fenced.ID).Scan(ctx, &count); err != nil || count != 0 {
+			if err := db.NewRaw(`SELECT count(*) FROM manual_picker_search_result JOIN manual_picker_search USING(request_id) WHERE operation_id=?`, fenced.ID).Scan(ctx, &count); err != nil || count != 0 {
 				t.Fatalf("fenced owned result rows=%d err=%v; want none", count, err)
 			}
 		})

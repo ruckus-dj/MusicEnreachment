@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -84,7 +85,8 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	riverInserter.client = client
 	fetch.WithDurableOperations(repository, client)
 	searches := service.NewManualPickerSearchService(repository, fetch, client)
-	operation, err := searches.Start(ctx, group.ID, uuid.New(), group.Revision, "artist_search", "artist", 0, 2)
+	requestID := uuid.New()
+	operation, err := searches.Start(ctx, group.ID, requestID, group.Revision, "artist_search", "artist", 0, 2)
 	if err != nil {
 		t.Fatalf("admit manual artist search: %v", err)
 	}
@@ -151,6 +153,20 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	if err != nil || current != nil {
 		t.Fatalf("shared search cache response = %+v err=%v; want absent", current, err)
 	}
+	if err := repository.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.GetOperation(ctx, operation.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("picker history still present: %v", err)
+	}
+	searches = service.NewManualPickerSearchService(persistence.NewSetupManagerRepository(db), fetch, client)
+	replay, err := searches.Start(ctx, group.ID, requestID, group.Revision, "artist_search", "artist", 0, 2)
+	if err != nil || replay == nil || replay.ID != operation.ID || replay.State != "succeeded" || requests != 1 {
+		t.Fatalf("repeat picker request: %+v requests=%d err=%v", replay, requests, err)
+	}
+	if _, err := searches.Start(ctx, group.ID, requestID, group.Revision, "artist_search", "artist", 1, 2); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("changed page reused request: %v", err)
+	}
 	stillFrozen, err := searches.Result(ctx, group.ID, operation.ID)
 	if err != nil || stillFrozen == nil || stillFrozen.PayloadSHA256 != frozen.PayloadSHA256 || string(stillFrozen.Payload) != string(frozen.Payload) {
 		t.Fatalf("manual result changed after later search: result=%+v err=%v", stillFrozen, err)
@@ -158,5 +174,15 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	wrongGroup, err := repository.GetManualPickerSearchResult(ctx, uuid.New(), operation.ID)
 	if err != nil || wrongGroup != nil {
 		t.Fatalf("wrong-group manual search result = %+v err=%v; want not found", wrongGroup, err)
+	}
+
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/changed"); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := searches.Result(ctx, group.ID, operation.ID); err != nil || result != nil {
+		t.Fatalf("rotated picker result: %+v err=%v", result, err)
+	}
+	if _, err := searches.Start(ctx, group.ID, requestID, group.Revision, "artist_search", "artist", 0, 2); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("rotated picker replay: %v", err)
 	}
 }

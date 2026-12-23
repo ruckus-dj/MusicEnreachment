@@ -56,7 +56,30 @@ func (repository *SetupManagerRepository) AdmitManualPickerSearch(ctx context.Co
 				return ErrIncomingMatchConflict
 			}
 			returned, err = repository.GetOperationForUpdate(ctx, tx, priorOperation)
-			return err
+			if err == nil && returned.State != "succeeded" {
+				return nil
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			// A repeated successful request must resolve to the same readable
+			// page, whether or not cleanup has already removed the operation.
+			var authorized bool
+			err = tx.NewRaw(`SELECT EXISTS (SELECT 1 `+manualPickerPageSQL+`
+				AND search.request_id=? AND search.provider_source_id=?
+				AND search.configuration_identity=? AND search.cache_key=?)`,
+				input.GroupID, priorOperation, input.RequestID, input.Operation.ProviderSourceID,
+				input.Operation.ProviderConfigurationIdentity, input.Operation.ProviderCacheKey).Scan(ctx, &authorized)
+			if err != nil {
+				return err
+			}
+			if !authorized {
+				return ErrIncomingMatchConflict
+			}
+			if returned == nil {
+				returned = &Operation{ID: priorOperation, Kind: "provider_" + input.Kind, State: "succeeded"}
+			}
+			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -87,14 +110,31 @@ func (repository *SetupManagerRepository) AdmitManualPickerSearch(ctx context.Co
 	return returned, nil
 }
 
+// The live operation takes precedence over any receipt. Match the exact
+// registered kind, group and provider authority in the same snapshot.
+const manualPickerPageSQL = `
+	FROM manual_picker_search search
+	JOIN manual_picker_search_result result USING(request_id)
+	JOIN provider_source source ON source.id=search.provider_source_id
+	JOIN app_setting config ON config.setting_name='musicbrainz_config_identity'
+	LEFT JOIN operation live ON live.id=search.operation_id
+	LEFT JOIN operation_completion_receipt receipt ON receipt.operation_id=search.operation_id
+	WHERE search.group_id=? AND search.operation_id=?
+	AND result.group_id=search.group_id AND result.search_kind=search.search_kind
+	AND result.provider_source_id=search.provider_source_id
+	AND result.configuration_identity=search.configuration_identity AND result.cache_key=search.cache_key
+	AND config.setting_value=search.configuration_identity AND source.configuration_identity=search.configuration_identity
+	AND ((live.id IS NULL AND receipt.kind='provider_' || search.search_kind)
+		OR (live.state='succeeded' AND live.kind='provider_' || search.search_kind
+			AND live.provider_source_id=search.provider_source_id
+			AND live.provider_configuration_identity=search.configuration_identity
+			AND live.provider_cache_key=search.cache_key))`
+
 func (repository *SetupManagerRepository) GetManualPickerSearchResult(ctx context.Context, groupID, operationID uuid.UUID) (*ManualPickerSearchResult, error) {
 	result := new(ManualPickerSearchResult)
-	err := repository.db.NewRaw(`SELECT result.group_id,result.operation_id,result.search_kind AS kind,result.payload,
+	err := repository.db.NewRaw(`SELECT result.group_id,search.operation_id,result.search_kind AS kind,result.payload,
 		encode(result.payload_sha256,'hex') AS payload_sha256,result.cache_revision
-		FROM manual_picker_search_result result JOIN manual_picker_search search USING(operation_id)
-		JOIN operation ON operation.id=result.operation_id
-		WHERE result.group_id=? AND search.group_id=? AND result.operation_id=? AND operation.kind IN
-		('provider_artist_search','provider_release_search','provider_artist_release_browse') AND operation.state='succeeded'`, groupID, groupID, operationID).Scan(ctx, result)
+		`+manualPickerPageSQL, groupID, operationID).Scan(ctx, result)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -105,10 +145,10 @@ func (repository *SetupManagerRepository) GetManualPickerSearchResult(ctx contex
 }
 
 func (repository *ProviderCacheRepository) captureManualPickerSearchResult(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence, ticket ProviderRefreshTicket, payload []byte, revision string) error {
-	var groupID uuid.UUID
+	var requestID, groupID uuid.UUID
 	var kind, configurationIdentity, cacheKey string
-	err := tx.NewRaw(`SELECT group_id,search_kind,configuration_identity,cache_key FROM manual_picker_search
-		WHERE operation_id=? AND provider_source_id=? FOR SHARE`, fence.OperationID, ticket.ProviderSourceID).Scan(ctx, &groupID, &kind, &configurationIdentity, &cacheKey)
+	err := tx.NewRaw(`SELECT request_id,group_id,search_kind,configuration_identity,cache_key FROM manual_picker_search
+		WHERE operation_id=? AND provider_source_id=? FOR SHARE`, fence.OperationID, ticket.ProviderSourceID).Scan(ctx, &requestID, &groupID, &kind, &configurationIdentity, &cacheKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -135,9 +175,9 @@ func (repository *ProviderCacheRepository) captureManualPickerSearchResult(ctx c
 	digest := sha256.Sum256(apiPayload)
 	// A delivery may replay, but it never replaces the operation's saved result.
 	_, err = tx.NewRaw(`INSERT INTO manual_picker_search_result
-		(operation_id,group_id,search_kind,provider_source_id,configuration_identity,cache_key,payload,payload_sha256,cache_revision)
-		VALUES (?,?,?,?,?,?,?::jsonb,?,NULLIF(?,'')) ON CONFLICT (operation_id) DO NOTHING`,
-		fence.OperationID, groupID, kind, ticket.ProviderSourceID, configurationIdentity, cacheKey, canonicalPayload, digest[:], revision).Exec(ctx)
+		(request_id,group_id,search_kind,provider_source_id,configuration_identity,cache_key,payload,payload_sha256,cache_revision)
+		VALUES (?,?,?,?,?,?,?::jsonb,?,NULLIF(?,'')) ON CONFLICT (request_id) DO NOTHING`,
+		requestID, groupID, kind, ticket.ProviderSourceID, configurationIdentity, cacheKey, canonicalPayload, digest[:], revision).Exec(ctx)
 	if err != nil {
 		return err
 	}
