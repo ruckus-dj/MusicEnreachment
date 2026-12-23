@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -12,14 +13,27 @@ function contains(parent, child) {
 	return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
-function checkDownloadsMounts(config, source) {
+function downloadsMount(config) {
 	const appMounts = config.services?.app?.volumes ?? [];
 	const mount = appMounts.find((volume) => volume.target === "/downloads");
 	assert.ok(mount, "app must mount /downloads");
+	return mount;
+}
+
+function checkDownloadsMounts(config, source, control) {
+	const mount = downloadsMount(config);
 	assert.equal(mount.type, "bind");
 	assert.equal(path.resolve(mount.source), source);
 	assert.equal(mount.read_only, true, "/downloads must be read-only");
-	assert.equal(mount.bind?.create_host_path, false, "missing source must not be created");
+	// Compose 2.38 omits false from JSON. Only accept that omission if
+	// flipping an explicit false in the input changes this very mount.
+	if (mount.bind?.create_host_path === undefined && control) {
+		const changed = downloadsMount(control);
+		assert.equal(changed.source, mount.source);
+		assert.equal(changed.bind?.create_host_path, true);
+	} else {
+		assert.equal(mount.bind?.create_host_path, false, "missing source must not be created");
+	}
 
 	for (const [service, definition] of Object.entries(config.services ?? {})) {
 		for (const volume of definition.volumes ?? []) {
@@ -35,19 +49,25 @@ function checkDownloadsMounts(config, source) {
 	}
 }
 
+function renderCompose(input) {
+	return JSON.parse(execFileSync("docker", ["compose", "-f", "-", "config", "--format", "json"], {
+		cwd: path.join(root, "test_stand"),
+		encoding: "utf8",
+		input,
+		stdio: ["pipe", "pipe", "pipe"],
+	}));
+}
+
 test("stand compose protects the downloads bind", (t) => {
-	let output;
+	const input = readFileSync(path.join(root, "test_stand", "compose.yaml"), "utf8");
+	const control = input.replace(/^([ \t]+create_host_path:\s*)false\b/gm, "$1true");
+	assert.notEqual(control, input, "require an explicit create_host_path: false");
 	try {
-		output = execFileSync("docker", ["compose", "-f", "test_stand/compose.yaml", "config", "--format", "json"], {
-			cwd: root,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		checkDownloadsMounts(renderCompose(input), downloads, renderCompose(control));
 	} catch (error) {
 		if (error.code === "ENOENT") return t.skip("docker compose is unavailable");
 		throw error;
 	}
-	checkDownloadsMounts(JSON.parse(output), downloads);
 });
 
 test("downloads invariant rejects writable aliases and missing protections", () => {
@@ -57,6 +77,13 @@ test("downloads invariant rejects writable aliases and missing protections", () 
 	};
 	const config = () => ({ services: { app: { volumes: [structuredClone(protectedMount)] } } });
 	checkDownloadsMounts(config(), downloads);
+	const omitted = config();
+	delete omitted.services.app.volumes[0].bind.create_host_path;
+	const control = config();
+	control.services.app.volumes[0].bind.create_host_path = true;
+	checkDownloadsMounts(omitted, downloads, control);
+	assert.throws(() => checkDownloadsMounts(omitted, downloads, omitted));
+	assert.throws(() => checkDownloadsMounts(control, downloads, control));
 	for (const mutate of [
 		(c) => { c.services.app.volumes[0].read_only = false; },
 		(c) => { delete c.services.app.volumes[0].bind.create_host_path; },
