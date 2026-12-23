@@ -34,9 +34,9 @@ func (readDiagnosticSQLFailure) SQLState() string { return "40001" }
 // diagnostic store, and a newly constructed HTTP read stack after settlement.
 func TestMoveDiagnosticSurvivesReadStackRestart(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	db := testpostgres.OpenMigratedWithRiver(t)
 	repository := persistence.NewSetupManagerRepository(db)
 	operation := &persistence.Operation{
 		ID: uuid.New(), Kind: "move_tools_root", State: "running", Stage: "rolled_back",

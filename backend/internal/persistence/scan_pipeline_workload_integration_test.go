@@ -181,7 +181,7 @@ func TestScanPipelineAttemptSnapshotScanFenceAndFrozenResult(t *testing.T) {
 		t.Fatalf("running attempt = %+v", latest)
 	}
 	older := read(1)
-	if _, ok := older.Workload["scan"]; ok || !reflect.DeepEqual(frozen, older.Status) || readResult(1) != raw {
+	if _, ok := older.Workload["scan"]; ok || !equalScanPipelineHistory(frozen, older.Status) || readResult(1) != raw {
 		t.Fatalf("old attempt changed: got %+v and %v, want %+v and %v", older, readResult(1), frozen, raw)
 	}
 	exec(`UPDATE river_job SET state='retryable',scheduled_at=now()+interval '1 hour' WHERE id=?`, job)

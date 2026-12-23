@@ -52,10 +52,10 @@ func TestFirstPublicationNamespacePlanningRacePostgreSQL(t *testing.T) {
 }
 
 func testPausedFirstAdmission(t *testing.T, scenario string) {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	initializeRiver(t, t.Context(), db)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 	repo := NewSetupManagerRepository(db)
 	releaseID, trackID, positionID := uuid.New(), uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {

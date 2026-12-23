@@ -110,7 +110,7 @@ func TestProviderDeliveryOptimisticConcurrentRelease(t *testing.T) {
 				t.Fatal(err)
 			}
 			fence := persistence.ProviderDeliveryFence{OperationID: operation.ID, Attempt: 1, RiverJobID: jobID, ExecutionEpoch: epoch}
-			response := m014Response(t, ticket, "accepted", time.Now().UTC())
+			response := m014Response(t, ticket, "accepted", time.Now().UTC().Truncate(time.Microsecond))
 			response.Delivery = &fence
 			before := f.snapshot(t)
 			hook := &deliveryOptimisticHook{db: f.db, fence: fence, rollback: rollback}

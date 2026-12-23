@@ -266,9 +266,9 @@ func TestOrdinaryPublicationInstallFencesRiverRestartDuringPermitWrite(t *testin
 	t.Parallel()
 	for _, action := range []string{"admitted", "aborted"} {
 		t.Run(action, func(t *testing.T) {
+			f, repository, input, observation := prepareManualLyricsCommitFixture(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			f, repository, input, observation := prepareManualLyricsCommitFixture(t)
 			guard := f.guard
 			root := t.TempDir()
 			if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('output_directory',?)`, root); err != nil {
