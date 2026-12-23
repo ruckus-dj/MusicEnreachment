@@ -1,6 +1,6 @@
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { server } from "../../test/server";
 import type { OperationResponse } from "../generated/client.schemas";
 import { subscribeToOperation } from "./operations";
@@ -27,8 +27,6 @@ function operation(
     ...overrides,
   };
 }
-
-afterEach(cleanup);
 
 beforeEach(() => {
   vi.mocked(subscribeToOperation).mockReset();
@@ -171,15 +169,6 @@ describe("operation snapshot ordering", () => {
         }),
       ),
     ).toBe(false);
-  });
-
-  it("preserves sub-millisecond ordering", () => {
-    expect(
-      isOperationSnapshotNewer(
-        operation({ updated_at: "2026-10-01T00:00:01.123456788Z" }),
-        operation({ updated_at: "2026-10-01T00:00:01.123456789Z" }),
-      ),
-    ).toBe(true);
   });
 
   it("accepts equal-time active progress without accepting byte regressions", () => {

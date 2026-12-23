@@ -6,6 +6,7 @@ env:
 tasks:
   design:install:
     desc: Install standalone React design dependencies
+    generates: [docs/app-design-react/node_modules/.package-lock.json]
     sources:
       - docs/app-design-react/package.json
       - docs/app-design-react/package-lock.json
@@ -38,6 +39,8 @@ tasks:
 
   frontend:install:
     desc: Install locked frontend dependencies
+    run: once
+    generates: [frontend/node_modules/.package-lock.json]
     sources:
       - frontend/package.json
       - frontend/package-lock.json
@@ -68,6 +71,10 @@ tasks:
   go:openapi:
     internal: true
     dir: backend
+    # Reuse the test runner's bounded build cache throughout verification.
+    env: &go-cache
+      GOCACHE:
+        sh: node --input-type=module -e 'import { goCacheDir } from "../tools/run-go-tests.mjs"; console.log(goCacheDir())'
     cmds:
       - go run ./cmd/openapi -output ../frontend/openapi.json
 
@@ -133,6 +140,7 @@ tasks:
   go:build:
     internal: true
     dir: backend
+    env: *go-cache
     cmds:
       - go build -o ../build/backend/ ./cmd/server
 
@@ -206,6 +214,7 @@ tasks:
   go:lint:
     internal: true
     dir: backend
+    env: *go-cache
     cmds:
       - golangci-lint run ./...
 
@@ -219,6 +228,7 @@ tasks:
   check:unused:deadcode:
     internal: true
     dir: backend
+    env: *go-cache
     cmds:
       # deadcode reports findings on stdout without failing.
       - |
@@ -231,6 +241,7 @@ tasks:
   check:unused:go-lint:
     internal: true
     dir: backend
+    env: *go-cache
     cmds:
       - golangci-lint run --default=none -E unused --tests=false --issues-exit-code=1 --max-issues-per-linter=0 --max-same-issues=0 ./cmd/server ./cmd/matching-replay ./internal/...
 

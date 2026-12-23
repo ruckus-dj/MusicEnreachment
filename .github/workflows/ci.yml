@@ -64,7 +64,9 @@ jobs:
         with:
           node-version-file: ".node-version"
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            frontend/package-lock.json
+            docs/app-design-react/package-lock.json
       - uses: go-task/setup-task@v2
         with:
           version: 3.54.0
@@ -85,6 +87,8 @@ jobs:
         with:
           version: v2.14.0
           args: --help
+      - name: Use the setup-go build cache for integration tests
+        run: echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
       - run: task verify
 
   platforms:
