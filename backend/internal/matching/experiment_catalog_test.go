@@ -90,6 +90,8 @@ func previewTrial(sources []trialSource, release trialRelease, threshold float64
 			means[j].add(rows[i].scores[j].Value, 1)
 		} else if len(sizes) == 1 {
 			files[i].TrackTotal = new(len(positions))
+		} else {
+			files[i].TrackTotal = freeTrackTotal(files[i].File.Tags["DISCNUMBER"], positions, sizes)
 		}
 	}
 	var mean albumMean
@@ -109,6 +111,45 @@ func previewTrial(sources []trialSource, release trialRelease, threshold float64
 	}
 	result.score, err = scoreAlbum(files, album)
 	return result, err
+}
+
+func freeTrackTotal(values []string, positions []trialPosition, sizes map[int]int) *int {
+	var disc *int
+	for _, value := range values {
+		number, _ := PositionAndTotal([]string{value}, nil)
+		if number == nil {
+			continue
+		}
+		if disc != nil && *disc != *number {
+			return nil
+		}
+		disc = number
+	}
+	if disc == nil {
+		return nil
+	}
+
+	// Printed disc numbers need not match the internal medium indices.
+	var medium *int
+	for i := range positions {
+		p := &positions[i]
+		if p.track.Disc == nil || *p.track.Disc != *disc {
+			continue
+		}
+		if medium != nil && *medium != p.medium {
+			return nil
+		}
+		medium = &p.medium
+	}
+	if medium == nil {
+		return nil
+	}
+	for _, p := range positions {
+		if p.medium == *medium && p.track.Disc != nil && *p.track.Disc != *disc {
+			return nil
+		}
+	}
+	return new(sizes[*medium])
 }
 
 func chooseTrial(sources []trialSource, releases []trialRelease, threshold float64, budget int) (*trialResult, error) {
@@ -150,6 +191,33 @@ func checkTrialCatalog(t *testing.T) {
 	if len(preview.selected) != 3 || preview.selected["c"].medium != 2 || preview.selected["a"].medium != 1 || preview.selected["b"].medium != 1 {
 		t.Fatalf("unexpected preview %+v", preview)
 	}
+
+	// A free file contributes DISCTOTAL even when its medium is unknown.
+	multi := trialRelease{
+		album: experimentAlbum{DiscTotal: new(2)},
+		positions: []trialPosition{
+			{medium: 7, ordinal: 1, track: experimentTrack{Disc: new(1), Number: new(1)}},
+			{medium: 9, ordinal: 1, track: experimentTrack{Disc: new(2), Number: new(1)}},
+			{medium: 9, ordinal: 2, track: experimentTrack{Disc: new(2), Number: new(2)}},
+		},
+	}
+	checkFree := func(disc []string, weight int, value float64) {
+		t.Helper()
+		tags := map[string][]string{
+			"DISCNUMBER": disc, "DISCTOTAL": {"2"},
+			"TRACKNUMBER": {"9"}, "TRACKTOTAL": {"2"},
+		}
+		free := []trialSource{{id: "free", file: experimentFile{Tags: tags}}}
+		got, err := previewTrial(free, multi, trialThreshold, budget)
+		checkExperimentScore(t, got.score, err, weight, value)
+	}
+	checkFree([]string{"2/2"}, 6, 2.0/6)
+	checkFree([]string{"1"}, 6, 1.0/6)
+	checkFree(nil, 5, 1.0/5)
+	checkFree([]string{"3"}, 5, 1.0/5)
+	checkFree([]string{"1", "2"}, 5, 1.0/5)
+	multi.positions[0].track.Disc = new(2) // Both media now claim disc 2.
+	checkFree([]string{"2"}, 5, 1.0/5)
 
 	// Higher surplus (.60 vs .50) loses on album score. The free file
 	// d cannot be picked up from this runner-up.
