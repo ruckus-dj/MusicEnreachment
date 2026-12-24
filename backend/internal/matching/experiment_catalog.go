@@ -24,6 +24,7 @@ type TrialSource struct {
 // Ordinals identify a position even when printed track numbers repeat.
 type TrialPosition struct {
 	Medium, Ordinal int
+	RecordingMBID   string
 	Track           ExperimentTrack
 	AcousticByFile  map[string]float64
 }

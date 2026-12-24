@@ -4,19 +4,22 @@ import (
 	"cmp"
 	"encoding/json"
 	"io"
-	"reflect"
 	"slices"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 // Supply one prepared catalog, either the artist shortlist or all completed
 // fallback stages. No saved decision participates in this calculation.
 type experimentInput struct {
-	Sources   []matching.TrialSource
-	Artist    []experimentRelease
-	Fallback  [][]experimentRelease
-	Threshold *float64
+	Sources        []matching.TrialSource
+	Artist         []experimentRelease
+	Fallback       [][]experimentRelease
+	Threshold      *float64
+	Identification []domain.IdentificationResult
+	Additional     []experimentRelease
 }
 
 type experimentRelease struct {
@@ -24,6 +27,7 @@ type experimentRelease struct {
 	Album     matching.ExperimentAlbum
 	Positions []struct {
 		Medium, Ordinal int
+		RecordingMBID   string
 		Track           matching.ExperimentTrack
 		AcousticByFile  map[string]*float64
 	}
@@ -50,14 +54,12 @@ func runExperiment(input io.Reader, output io.Writer) int {
 	if in.Threshold != nil {
 		threshold = *in.Threshold
 	}
-	releases, ok := in.catalog()
-	if !ok || threshold < 0 || threshold > 1 {
+	trial, ok := in.catalog()
+	if !ok {
 		return 1
 	}
-	// Limit branching search per edition. An incomplete search is an error,
-	// distinct from a completed calculation with no qualifying edition.
-	const nodeBudget = 1_000_000
-	winner, err := matching.ChooseTrial(in.Sources, releases, threshold, nodeBudget)
+	trial.Threshold = threshold
+	winner, err := trial.Replay(in.Identification)
 	if err != nil {
 		return 1
 	}
@@ -74,7 +76,7 @@ func runExperiment(input io.Reader, output io.Writer) int {
 	return 0
 }
 
-func (in experimentInput) catalog() ([]matching.TrialRelease, bool) {
+func (in experimentInput) catalog() (*service.IdentificationTrial, bool) {
 	if len(in.Sources) == 0 || (in.Artist == nil) == (in.Fallback == nil) {
 		return nil, false
 	}
@@ -89,10 +91,9 @@ func (in experimentInput) catalog() ([]matching.TrialRelease, bool) {
 	if in.Artist != nil {
 		stages = [][]experimentRelease{in.Artist}
 	}
-	var releases []matching.TrialRelease
-	seen := make(map[string]matching.TrialRelease)
-	for _, stage := range stages {
-		if stage == nil {
+	trial := &service.IdentificationTrial{Sources: in.Sources}
+	for i, stage := range append(stages, in.Additional) {
+		if stage == nil && i < len(stages) {
 			return nil, false
 		}
 		for _, card := range stage {
@@ -100,18 +101,14 @@ func (in experimentInput) catalog() ([]matching.TrialRelease, bool) {
 			if !ok {
 				return nil, false
 			}
-			// A hit can recur in later stages. Never choose between conflicting cards.
-			if previous, exists := seen[release.ID]; exists {
-				if !reflect.DeepEqual(previous, release) {
-					return nil, false
-				}
-				continue
+			if i < len(stages) {
+				trial.Text = append(trial.Text, release)
+			} else {
+				trial.Additional = append(trial.Additional, release)
 			}
-			seen[release.ID] = release
-			releases = append(releases, release)
 		}
 	}
-	return releases, true
+	return trial, true
 }
 
 func (card experimentRelease) trialRelease(files map[string]bool) (matching.TrialRelease, bool) {
@@ -133,7 +130,7 @@ func (card experimentRelease) trialRelease(files map[string]bool) (matching.Tria
 			}
 		}
 		release.Positions[i] = matching.TrialPosition{
-			Medium: p.Medium, Ordinal: p.Ordinal, Track: p.Track, AcousticByFile: scores,
+			Medium: p.Medium, Ordinal: p.Ordinal, Track: p.Track, RecordingMBID: p.RecordingMBID, AcousticByFile: scores,
 		}
 	}
 	slices.SortFunc(release.Positions, func(a, b matching.TrialPosition) int {

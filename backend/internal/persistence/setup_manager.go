@@ -241,84 +241,6 @@ type AcoustIDLookupCapture struct {
 	ConfigurationIdentity string
 }
 
-// CreateAcoustIDLookupOperationAndEnqueue reads the selected successful
-// fingerprint and provider configuration in the same transaction that saves
-// the operation and River job. The callback may only encode the captured intent.
-func (repository *SetupManagerRepository) CreateAcoustIDLookupOperationAndEnqueue(
-	ctx context.Context,
-	workID uuid.UUID,
-	explicitRefresh bool,
-	client RiverInserter,
-	args river.JobArgs,
-	options *river.InsertOpts,
-	build func(AcoustIDLookupCapture) (*Operation, error),
-) error {
-	if workID == uuid.Nil || client == nil || build == nil {
-		return fmt.Errorf("admit AcoustID lookup: work, River client, and intent builder are required")
-	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: lock output admission gate: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "acoustid-config"); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: lock credential configuration: %w", err)
-		}
-		identity, err := readAcoustIDLookupIdentity(ctx, tx, workID)
-		if err != nil {
-			return fmt.Errorf("admit AcoustID lookup: %w", err)
-		}
-		var key, revision string
-		var rows []AppSetting
-		if err := tx.NewSelect().Model(&rows).Where("setting_name IN (?)", bun.List([]string{"acoustid_application_key", "internal_acoustid_config_identity"})).Scan(ctx); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: read credential configuration: %w", err)
-		}
-		present := false
-		for _, row := range rows {
-			switch row.Name {
-			case "acoustid_application_key":
-				key, present = row.Value, true
-			case "internal_acoustid_config_identity":
-				revision = row.Value
-			}
-		}
-		if revision == "" || explicitRefresh && (!present || key == "") {
-			return fmt.Errorf("admit AcoustID lookup: AcoustID credential configuration is unavailable")
-		}
-		source, err := ensureAcoustIDProviderSource(ctx, tx)
-		if err != nil {
-			return fmt.Errorf("admit AcoustID lookup: resolve official provider source: %w", err)
-		}
-		capture := AcoustIDLookupCapture{
-			WorkID: workID, AcoustIDLookupRequestIdentity: identity, ProviderSourceID: source.ID, ConfigurationIdentity: revision,
-		}
-		operation, err := build(capture)
-		if err != nil {
-			return err
-		}
-		if operation == nil || operation.ID == uuid.Nil || operation.ProviderSourceID == nil || *operation.ProviderSourceID != source.ID || operation.ProviderConfigurationIdentity == nil || *operation.ProviderConfigurationIdentity != revision {
-			return fmt.Errorf("admit AcoustID lookup: built operation does not match captured provider configuration")
-		}
-		var intent struct {
-			SchemaVersion int       `json:"schema_version"`
-			WorkID        uuid.UUID `json:"work_id"`
-		}
-		if err := json.Unmarshal(operation.InputSnapshot, &intent); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: invalid encoded intent: %w", err)
-		}
-		if intent.SchemaVersion != 1 || intent.WorkID != capture.WorkID {
-			return fmt.Errorf("admit AcoustID lookup: encoded intent differs from selected work")
-		}
-		cacheKey, err := AcoustIDRequestCacheKey(capture.AcoustIDLookupRequestIdentity)
-		if err != nil {
-			return fmt.Errorf("admit AcoustID lookup: encode captured cache identity: %w", err)
-		}
-		if operation.ProviderCacheKey == nil || *operation.ProviderCacheKey != cacheKey {
-			return fmt.Errorf("admit AcoustID lookup: cache identity differs from selected source provenance")
-		}
-		return repository.createOperationAndEnqueueTx(ctx, tx, operation, client, args, options)
-	})
-}
-
 // createOperationAndEnqueueTx inserts an operation and its River delivery using
 // the caller's transaction. It is shared with coordinators that must atomically
 // admit multiple related operations.
@@ -1728,11 +1650,20 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 	}
 	var operation *Operation
 	var txOptions *sql.TxOptions
-	if captured.Kind == "move_tools_root" {
+	if captured.Kind == "move_tools_root" || captured.Kind == "provider_acoustid_lookup" {
 		txOptions = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 	}
 	err = repository.db.RunInTx(ctx, txOptions, func(ctx context.Context, tx bun.Tx) error {
-		if captured.Kind == "move_tools_root" {
+		var retryCacheKey string
+		if captured.Kind == "provider_acoustid_lookup" {
+			// Cache gates precede operation row locks, as in response acceptance.
+			group := IdentificationGroup{repository: repository, tx: tx}
+			key, err := group.lockAcoustIDRetry(ctx, captured)
+			if err != nil {
+				return err
+			}
+			retryCacheKey = key
+		} else if captured.Kind == "move_tools_root" {
 			if err := lockWorkDirectoryGate(ctx, tx); err != nil {
 				return fmt.Errorf("retry operation: lock work directory gate: %w", err)
 			}
@@ -1791,6 +1722,10 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 			(locked.TargetInstallationID == nil) != (captured.TargetInstallationID == nil) ||
 			(locked.TargetInstallationID != nil && *locked.TargetInstallationID != *captured.TargetInstallationID) {
 			return fmt.Errorf("retry operation: operation target changed")
+		}
+		if retryCacheKey != "" && (locked.Attempt != captured.Attempt || !sameJSONValue(locked.InputSnapshot, captured.InputSnapshot) ||
+			locked.ProviderSourceID == nil || *locked.ProviderSourceID != *captured.ProviderSourceID) {
+			return ErrAcoustIDLookupConflict
 		}
 		if locked.MandatoryArtistSearch {
 			return ErrMandatoryArtistSearchParentRetry
@@ -1988,7 +1923,12 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		locked.Attempt++
 		locked.UpdatedAt = time.Now().UTC()
 		locked.ProviderDeliveryClaimedAt = nil
-		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(locked).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "provider_delivery_claimed_at").WherePK()); err != nil {
+		update := tx.NewUpdate().Model(locked).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "provider_delivery_claimed_at")
+		if retryCacheKey != "" {
+			locked.ProviderCacheKey = &retryCacheKey
+			update = update.Column("provider_cache_key")
+		}
+		if _, err := execOperationUpdate(ctx, tx, update.WherePK()); err != nil {
 			return fmt.Errorf("retry operation: %w", err)
 		}
 		if err := validateSourceAnalysisOwnership(ctx, tx, locked.ID); err != nil {

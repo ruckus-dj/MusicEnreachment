@@ -4,6 +4,7 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -19,8 +20,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -661,7 +664,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insertFingerprint := func(duration int) uuid.UUID {
+	insertFingerprint := func(t *testing.T, duration int) uuid.UUID {
 		t.Helper()
 		fingerprintID := uuid.New()
 		if _, err := db.ExecContext(ctx, `INSERT INTO media_fingerprint_result
@@ -671,9 +674,9 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		}
 		return fingerprintID
 	}
-	seedWork := func(name string, duration int) uuid.UUID {
+	seedWork := func(t *testing.T, name string, duration int, content string) uuid.UUID {
 		t.Helper()
-		writeScanDispatchFile(t, filepath.Join(dir, name), "audio bytes")
+		writeScanDispatchFile(t, filepath.Join(dir, name), content)
 		location := registerAnalysisDispatchLocation(t, ctx, db, root, name, 1)
 		work := persistence.SourceAnalysisWork{
 			ID: uuid.New(), LocationID: location.ID, SourceRootID: root.ID,
@@ -684,7 +687,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		if err := persistence.NewSourceInventoryRepository(db).StoreSourceAnalysisWork(ctx, &work, nil); err != nil {
 			t.Fatal(err)
 		}
-		fingerprintID := insertFingerprint(duration)
+		fingerprintID := insertFingerprint(t, duration)
 		if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step
 		(work_id,step,state,success_fingerprint_result_id,success_reuse_origin)
 		VALUES (?,'fingerprint','succeeded',?,'executed')`, work.ID, fingerprintID); err != nil {
@@ -692,7 +695,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		}
 		return work.ID
 	}
-	workID := seedWork("track.flac", 180)
+	workID := seedWork(t, "track.flac", 180, "audio bytes")
 	const recordingID = "11111111-1111-4111-8111-111111111111"
 	var requests atomic.Int32
 	durations := make(chan string, 2)
@@ -701,18 +704,22 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		case durations <- r.FormValue("duration"):
 		default:
 		}
-		if requests.Add(1) == 1 {
+		if requests.Add(1) == 1 || r.FormValue("duration") == "183" {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte("provider-private-body queue-test-key"))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.FormValue("duration") == "184" {
+			_, _ = w.Write([]byte(`{"status":"ok","results":[]}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"status":"ok","results":[{"score":0.9,"recordings":[{"id":"` + recordingID + `"}]}]}`))
 	}))
 	defer server.Close()
 	session := startLookupSession(t, ctx, db, server)
 	defer func() { session.stop() }()
-	assertAcoustIDDelivery := func(operation *persistence.Operation, wantState string) {
+	assertAcoustIDDelivery := func(t *testing.T, operation *persistence.Operation, wantState string) {
 		t.Helper()
 		if operation.RiverJobID == nil {
 			t.Fatal("AcoustID operation has no delivery")
@@ -731,7 +738,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertAcoustIDDelivery(first, "failed")
+	assertAcoustIDDelivery(t, first, "failed")
 	failed, err := session.repo.GetOperation(ctx, first.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -753,7 +760,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		strings.Contains(string(failedDelivery.Metadata), server.URL) {
 		t.Fatalf("AcoustID settlement lost or leaked its diagnostic: %+v", diagnostic)
 	}
-	newFingerprintID := insertFingerprint(181)
+	newFingerprintID := insertFingerprint(t, 181)
 	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_fingerprint_result_id=?
 		WHERE work_id=? AND step='fingerprint'`, newFingerprintID, workID); err != nil {
 		t.Fatal(err)
@@ -765,7 +772,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertAcoustIDDelivery(retry, "succeeded")
+	assertAcoustIDDelivery(t, retry, "succeeded")
 	if requests.Load() != 2 {
 		t.Fatalf("AcoustID requests = %d; want one per explicit attempt", requests.Load())
 	}
@@ -822,15 +829,15 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	session = startLookupSession(t, ctx, db, server)
-	assertAcoustIDDelivery(active, "succeeded")
+	assertAcoustIDDelivery(t, active, "succeeded")
 
 	// Recompute the same fingerprint under unrelated work and result IDs.
-	otherWorkID := seedWork("other.flac", 181)
+	otherWorkID := seedWork(t, "other.flac", 181, "audio bytes")
 	reused, err := session.fetch.StartAcoustIDLookup(ctx, otherWorkID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertAcoustIDDelivery(reused, "succeeded")
+	assertAcoustIDDelivery(t, reused, "succeeded")
 	response, err := cache.GetCachedResponse(ctx, *reused.ProviderSourceID, *reused.ProviderCacheKey)
 	if err != nil || response == nil {
 		t.Fatalf("read reused AcoustID response: %v", err)
@@ -845,6 +852,343 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	match := result.Matches[0]
 	if len(match.RecordingIDs) != 1 || match.RecordingIDs[0] != recordingID || match.Score == nil || *match.Score != 0.9 {
 		t.Fatalf("cached AcoustID match: recording IDs=%v score=%v", match.RecordingIDs, match.Score)
+	}
+
+	// Hold River deliveries until all competing admissions have returned.
+	session.stop()
+	variants := make(map[string]uuid.UUID)
+	file := func(t *testing.T, name, content string, duration int) domain.IdentificationFile {
+		t.Helper()
+		work := seedWork(t, name, duration, content)
+		variant, exists := variants[content]
+		if !exists {
+			variant = uuid.New()
+			variants[content] = variant
+			digest := sha256.Sum256([]byte(content))
+			if _, err := db.ExecContext(ctx, `INSERT INTO media_variant
+				(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,analysis_policy_version,
+				ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count)
+				VALUES (?,?,?,now(),'sha256',1,'1','{"format":{"duration":"180"},"streams":[{"codec_type":"audio"}]}','{}',now(),1)`,
+				variant, len(content), digest[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step
+			(work_id,step,state,success_sha_variant_id,success_probe_variant_id,success_reuse_origin)
+			VALUES (?,'sha256','succeeded',?,NULL,'executed'),(?,'probe','succeeded',NULL,?,'executed'),
+			(?,'metadata','not_requested',NULL,NULL,NULL)`, work, variant, work, variant, work); err != nil {
+			t.Fatal(err)
+		}
+		return domain.IdentificationFile{FileID: name, WorkID: work, VariantID: variant}
+	}
+	identify := func(t *testing.T, input domain.IdentificationFile, previous []domain.IdentificationResult, want domain.IdentificationState) []domain.IdentificationResult {
+		t.Helper()
+		got, err := session.fetch.IdentifyGroup(ctx, []domain.IdentificationFile{input}, previous)
+		if err != nil || len(got) != 1 || got[0].FileID != input.FileID || got[0].VariantID != input.VariantID ||
+			got[0].Code != "acoustid" || got[0].State != want || (want != domain.IdentificationReady && len(got[0].Candidates) != 0) {
+			t.Fatalf("Identify %s = %+v, %v; want %s", input.FileID, got, err, want)
+		}
+		return got
+	}
+	delivery := func(t *testing.T, id uuid.UUID) *persistence.Operation {
+		t.Helper()
+		op, err := session.repo.GetOperation(ctx, id)
+		if err != nil || op == nil || op.RiverJobID == nil {
+			t.Fatalf("missing Identify delivery %s: %v", id, err)
+		}
+		return op
+	}
+	copies := []domain.IdentificationFile{file(t, "a.flac", "same", 182), file(t, "b.flac", "same", 182)}
+	var pending [2][]domain.IdentificationResult
+	var failures [2]error
+	var admissions sync.WaitGroup
+	start := make(chan struct{})
+	for i := range copies {
+		admissions.Go(func() {
+			<-start
+			pending[i], failures[i] = session.fetch.IdentifyGroup(ctx, copies[i:i+1], nil)
+		})
+	}
+	close(start)
+	admissions.Wait()
+	for i, results := range pending {
+		if failures[i] != nil || len(results) != 1 || results[0].State != domain.IdentificationPending ||
+			results[0].FileID != copies[i].FileID || results[0].OperationID != pending[0][0].OperationID {
+			t.Fatalf("copy %d admission: %+v, %v", i, results, failures[i])
+		}
+	}
+	shared := delivery(t, pending[0][0].OperationID)
+	releaseID := uuid.NewString()
+	trial := service.IdentificationTrial{
+		Sources: []matching.TrialSource{{ID: copies[1].FileID, Folders: []string{"x"}, File: matching.ExperimentFile{Tags: map[string][]string{"TITLE": {"Song"}}}}},
+		Additional: []matching.TrialRelease{{ID: releaseID, Positions: []matching.TrialPosition{{
+			Medium: 1, Ordinal: 1, RecordingMBID: recordingID, Track: matching.ExperimentTrack{Title: "Song"},
+		}}}},
+		Threshold: .7,
+	}
+	resume, winner, err := trial.Advance(ctx, session.fetch, copies[1:], pending[1])
+	if err != nil || winner != nil || len(resume) != 1 || resume[0].State != domain.IdentificationPending || resume[0].OperationID != shared.ID {
+		t.Fatalf("group advanced before delivery: %+v, %+v, %v", resume, winner, err)
+	}
+	session = startLookupSession(t, ctx, db, server)
+	assertAcoustIDDelivery(t, shared, "succeeded")
+	deleteLookupHistory(t, ctx, session.repo, shared.ID)
+	_, winner, err = trial.Advance(ctx, session.fetch, copies[1:], resume)
+	if err != nil || winner == nil || winner.ID != releaseID || winner.Selected[copies[1].FileID].RecordingMBID != recordingID {
+		t.Fatalf("identification after history cleanup: winner=%+v, err=%v", winner, err)
+	}
+	identify(t, copies[0], pending[0], domain.IdentificationReady)
+	identify(t, file(t, "later.flac", "same", 182), nil, domain.IdentificationReady)
+	if requests.Load() != 3 {
+		t.Fatalf("copies made %d extra requests", requests.Load()-3)
+	}
+	var failedFile domain.IdentificationFile
+	var failedLookup uuid.UUID
+	for _, tc := range []struct {
+		name      string
+		duration  int
+		operation string
+		state     domain.IdentificationState
+	}{
+		{"failed", 183, "failed", domain.IdentificationFailed},
+		{"empty", 184, "succeeded", domain.IdentificationReady},
+	} {
+		input := file(t, tc.name+".flac", tc.name, tc.duration)
+		queued := identify(t, input, nil, domain.IdentificationPending)
+		assertAcoustIDDelivery(t, delivery(t, queued[0].OperationID), tc.operation)
+		done := identify(t, input, queued, tc.state)
+		if len(done[0].Candidates) != 0 {
+			t.Fatalf("%s produced candidates", tc.name)
+		}
+		if tc.state == domain.IdentificationFailed {
+			failedFile, failedLookup = input, queued[0].OperationID
+		}
+		identify(t, input, done, tc.state)
+	}
+	// An accepted payload must not let a copy bypass a live refresh.
+	session.stop()
+	refresh, err := session.fetch.StartAcoustIDLookup(ctx, copies[0].WorkID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identify(t, copies[1], pending[1], domain.IdentificationReady)
+	waiting := identify(t, copies[1], nil, domain.IdentificationPending)
+	if waiting[0].OperationID != refresh.ID {
+		t.Fatalf("copy bypassed refresh: %+v", waiting)
+	}
+
+	// Another group can finish even with a refresh pending.
+	empty := file(t, "empty-copy.flac", "empty", 184)
+	identify(t, empty, nil, domain.IdentificationReady)
+	if _, err := session.client.JobCancel(ctx, *refresh.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	stopped := identify(t, copies[1], waiting, domain.IdentificationCancelled)
+	identify(t, copies[1], stopped, domain.IdentificationCancelled)
+
+	if requests.Load() != 5 {
+		t.Fatalf("unexpected requests before concurrent admissions: %d", requests.Load())
+	}
+
+	assertLookups := func(t *testing.T, op *persistence.Operation, wantOps int, wantRequests int32) {
+		t.Helper()
+		if op == nil || op.ProviderSourceID == nil || op.ProviderCacheKey == nil {
+			t.Fatal("AcoustID lookup has no provider or cache key")
+		}
+		got := countScanDispatchRows(t, ctx, db, `SELECT count(*) FROM operation
+			WHERE kind='provider_acoustid_lookup' AND provider_source_id=? AND provider_cache_key=?`,
+			*op.ProviderSourceID, *op.ProviderCacheKey)
+		if got != wantOps || requests.Load() != wantRequests {
+			t.Fatalf("operations=%d requests=%d, want %d and %d", got, requests.Load(), wantOps, wantRequests)
+		}
+	}
+	t.Run("mixed admission", func(t *testing.T) {
+		before := requests.Load()
+		input := file(t, "mixed.flac", "mixed", 186)
+		var direct *persistence.Operation
+		var results []domain.IdentificationResult
+		var directErr, groupErr error
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Go(func() {
+			<-start
+			direct, directErr = session.fetch.StartAcoustIDLookup(ctx, input.WorkID, false)
+		})
+		wg.Go(func() {
+			<-start
+			results, groupErr = session.fetch.IdentifyGroup(ctx, []domain.IdentificationFile{input}, nil)
+		})
+		close(start)
+		wg.Wait()
+		if directErr != nil || groupErr != nil || direct == nil || len(results) != 1 || results[0].State != domain.IdentificationPending ||
+			results[0].OperationID != direct.ID {
+			t.Fatalf("mixed admission: direct=%v group=%+v errors=%v, %v", direct, results, directErr, groupErr)
+		}
+		// Also cover the ordering where Identify won admission, regardless of scheduling.
+		again, err := session.fetch.StartAcoustIDLookup(ctx, input.WorkID, false)
+		if err != nil || again == nil || again.ID != direct.ID {
+			t.Fatalf("direct admission did not join the pending Identify operation: %v", err)
+		}
+		session = startLookupSession(t, ctx, db, server)
+		defer session.stop()
+		assertAcoustIDDelivery(t, direct, "succeeded")
+		identify(t, input, results, domain.IdentificationReady)
+		assertLookups(t, direct, 1, before+1)
+	})
+
+	t.Run("lost first copy", func(t *testing.T) {
+		first := file(t, "lost.flac", "pair", 189)
+		second := file(t, "remaining.flac", "pair", 189)
+		owner := identify(t, first, nil, domain.IdentificationPending)
+		joined := identify(t, second, nil, domain.IdentificationPending)
+		if owner[0].OperationID != joined[0].OperationID {
+			t.Fatal("second copy did not join the first")
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE source_analysis_work SET current_location_id=NULL,invalidated_at=now() WHERE id=?`, first.WorkID); err != nil {
+			t.Fatal(err)
+		}
+		before := requests.Load()
+		session = startLookupSession(t, ctx, db, server)
+		defer session.stop()
+		assertAcoustIDDelivery(t, delivery(t, owner[0].OperationID), "failed")
+		replacement := identify(t, second, joined, domain.IdentificationPending)
+		if replacement[0].OperationID == owner[0].OperationID {
+			t.Fatal("remaining copy retained obsolete delivery")
+		}
+		assertAcoustIDDelivery(t, delivery(t, replacement[0].OperationID), "succeeded")
+		identify(t, second, replacement, domain.IdentificationReady)
+		if requests.Load() != before+1 {
+			t.Fatalf("copy takeover made %d requests", requests.Load()-before)
+		}
+	})
+
+	assertConflict := func(t *testing.T, op *persistence.Operation, err error) {
+		t.Helper()
+		if op != nil || err == nil || !strings.Contains(err.Error(), "AcoustID lookup is already active") {
+			t.Fatalf("expected an explicit active lookup conflict, got operation=%t, err=%v", op != nil, err)
+		}
+	}
+	t.Run("retry while another lookup is pending", func(t *testing.T) {
+		// The failed delivery above is A. A new group has already queued B for the same key.
+		before := requests.Load()
+		pending := identify(t, failedFile, nil, domain.IdentificationPending)
+		active := delivery(t, pending[0].OperationID)
+		retried, err := service.NewOperationsWithRiver(session.repo, session.client).Retry(ctx, failedLookup)
+		assertConflict(t, retried, err)
+		assertOperationState(t, ctx, session.repo, failedLookup, "failed")
+		assertOperationState(t, ctx, session.repo, active.ID, "queued")
+		assertLookups(t, active, 2, before)
+		session = startLookupSession(t, ctx, db, server)
+		defer session.stop()
+		assertAcoustIDDelivery(t, active, "failed")
+		assertLookups(t, active, 2, before+1)
+	})
+
+	t.Run("refresh conflicts with cached lookup", func(t *testing.T) {
+		// The empty response is accepted and shared by both copies.
+		before := requests.Load()
+		ordinary, err := session.fetch.StartAcoustIDLookup(ctx, empty.WorkID, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conflict, err := session.fetch.StartAcoustIDLookup(ctx, empty.WorkID, true)
+		assertConflict(t, conflict, err)
+		assertLookups(t, ordinary, 2, before)
+		session = startLookupSession(t, ctx, db, server)
+		defer session.stop()
+		assertAcoustIDDelivery(t, ordinary, "succeeded")
+		assertLookups(t, ordinary, 2, before)
+		explicit, err := session.fetch.StartAcoustIDLookup(ctx, empty.WorkID, true)
+		if err != nil || explicit == nil || explicit.ID == ordinary.ID || !explicit.ProviderExplicitRefresh {
+			t.Fatalf("explicit refresh after cache reuse: %v", err)
+		}
+		assertAcoustIDDelivery(t, explicit, "succeeded")
+		assertLookups(t, explicit, 3, before+1)
+	})
+
+	t.Run("changed fingerprint duration", func(t *testing.T) {
+		input := file(t, "duration.flac", "duration", 187)
+		first := identify(t, input, nil, domain.IdentificationPending)
+		sibling := file(t, "unchanged.flac", "duration", 187)
+		joined := identify(t, sibling, nil, domain.IdentificationPending)
+		old := delivery(t, first[0].OperationID)
+		if joined[0].OperationID != old.ID {
+			t.Fatal("sibling did not join initial delivery")
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_fingerprint_result_id=?
+			WHERE work_id=? AND step='fingerprint'`, insertFingerprint(t, 188), input.WorkID); err != nil {
+			t.Fatal(err)
+		}
+		next := identify(t, input, first, domain.IdentificationPending)
+		current := delivery(t, next[0].OperationID)
+		if old.ID == current.ID || old.ProviderCacheKey == nil || current.ProviderCacheKey == nil || *old.ProviderCacheKey == *current.ProviderCacheKey {
+			t.Fatal("changed duration retained the pending lookup or its cache key")
+		}
+		for len(durations) > 0 {
+			<-durations
+		}
+		before := requests.Load()
+		session = startLookupSession(t, ctx, db, server)
+		defer session.stop()
+		// River may settle either delivery first. Waiting for one ID would discard the other event.
+		waiting := map[int64]bool{*old.RiverJobID: true, *current.RiverJobID: true}
+		for len(waiting) > 0 {
+			select {
+			case event, ok := <-session.events:
+				if !ok {
+					t.Fatal("delivery subscription closed")
+				}
+				if event != nil && event.Job != nil {
+					delete(waiting, event.Job.ID)
+				}
+			case <-ctx.Done():
+				t.Fatalf("missing deliveries %v: %v", waiting, ctx.Err())
+			}
+		}
+		assertOperationState(t, ctx, session.repo, old.ID, "failed")
+		assertOperationState(t, ctx, session.repo, current.ID, "succeeded")
+		if requests.Load() != before+1 || len(durations) != 1 || <-durations != "188" {
+			t.Fatal("expected only the current fingerprint duration at the provider")
+		}
+		identify(t, input, next, domain.IdentificationReady)
+		// Retry rebinds the old operation to 188. The sibling still needs 187.
+		rebound, err := service.NewOperationsWithRiver(session.repo, session.client).Retry(ctx, old.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertAcoustIDDelivery(t, rebound, "succeeded")
+		if rebound.ProviderCacheKey == nil || *rebound.ProviderCacheKey != *current.ProviderCacheKey {
+			t.Fatal("retry did not bind to the new request")
+		}
+		deleteLookupHistory(t, ctx, session.repo, rebound.ID)
+		replacement := identify(t, sibling, joined, domain.IdentificationPending)
+		recovered := delivery(t, replacement[0].OperationID)
+		if recovered.ProviderCacheKey == nil || *recovered.ProviderCacheKey != *old.ProviderCacheKey {
+			t.Fatal("sibling did not resume original request")
+		}
+		assertAcoustIDDelivery(t, recovered, "succeeded")
+		assertLookups(t, recovered, 1, before+2)
+		identify(t, sibling, replacement, domain.IdentificationReady)
+		if requests.Load() != before+2 || len(durations) != 1 || <-durations != "187" {
+			t.Fatal("retry lost the other copy or repeated the accepted request")
+		}
+	})
+
+	beforeSkip := requests.Load()
+	if err := settings.New(persistence.NewSettingsRepository(db), nil).DeleteAcoustIDApplicationKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+	disabled := file(t, "disabled.flac", "disabled", 185)
+	skipped := identify(t, disabled, nil, domain.IdentificationSkipped)
+	if skipped[0].OperationID != uuid.Nil || requests.Load() != beforeSkip {
+		t.Fatalf("unexpected Identify delivery: %+v, requests=%d", skipped, requests.Load())
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET state='not_requested',success_reuse_origin=NULL,
+		success_fingerprint_result_id=NULL WHERE work_id=? AND step='fingerprint'`, disabled.WorkID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.fetch.IdentifyGroup(ctx, []domain.IdentificationFile{disabled}, nil); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("Identify without local fingerprint: %v", err)
 	}
 }
 

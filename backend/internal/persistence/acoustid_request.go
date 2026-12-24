@@ -74,7 +74,7 @@ type AcoustIDLookupExecution struct {
 // ReadCurrentAcoustIDLookup resolves the work command against one snapshot of
 // the inventory, selected fingerprint, provider configuration, and cache.
 // The operation's cache key is a fence for this execution, not retry input.
-func (repository *ProviderCacheRepository) ReadCurrentAcoustIDLookup(ctx context.Context, workID, sourceID uuid.UUID, fence ProviderDeliveryFence) (AcoustIDLookupExecution, error) {
+func (repository *ProviderCacheRepository) ReadCurrentAcoustIDLookup(ctx context.Context, workID, sourceID uuid.UUID, admittedKey string, fence ProviderDeliveryFence) (AcoustIDLookupExecution, error) {
 	var execution AcoustIDLookupExecution
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		identity, err := readAcoustIDLookupIdentity(ctx, tx, workID)
@@ -86,26 +86,37 @@ func (repository *ProviderCacheRepository) ReadCurrentAcoustIDLookup(ctx context
 		if err != nil {
 			return err
 		}
+		// Every attempt is pinned when it is enqueued, including retries.
+		if execution.CacheKey != admittedKey {
+			return ErrSourceAnalysisStale
+		}
 		if err := tx.NewRaw(`SELECT config.setting_value FROM app_setting config
 			JOIN provider_source p ON p.id=? AND p.configuration_identity=?
 			WHERE config.setting_name='internal_acoustid_config_identity' AND config.setting_value <> ''`,
 			sourceID, acoustIDSourceIdentity).Scan(ctx, &execution.Revision); err != nil {
 			return fmt.Errorf("read current AcoustID configuration: %w", err)
 		}
-		result, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET provider_cache_key=?, provider_configuration_identity=?
+		result, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET provider_configuration_identity=?
 			WHERE id=? AND kind='provider_acoustid_lookup' AND state='running' AND attempt=? AND river_job_id=?
-			AND provider_execution_epoch=? AND provider_source_id=? AND input_snapshot->>'work_id'=?`),
-			execution.CacheKey, execution.Revision, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, sourceID, workID.String())
+			AND provider_execution_epoch=? AND provider_source_id=? AND provider_cache_key=? AND input_snapshot->>'work_id'=?`),
+			execution.Revision, fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch, sourceID, admittedKey, workID.String())
 		if err != nil {
 			return err
 		}
 		if updated, err := result.RowsAffected(); err != nil || updated != 1 {
 			return fmt.Errorf("bind current AcoustID lookup input: delivery is no longer current")
 		}
-		return tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_response_cache WHERE provider_source_id=? AND cache_key=? AND payload IS NOT NULL)`,
-			sourceID, execution.CacheKey).Scan(ctx, &execution.Cached)
+		execution.Cached, err = hasAcoustIDResponse(ctx, tx, sourceID, admittedKey)
+		return err
 	})
 	return execution, err
+}
+
+func hasAcoustIDResponse(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, key string) (bool, error) {
+	var cached bool
+	err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_response_cache WHERE provider_source_id=? AND cache_key=? AND payload IS NOT NULL)`,
+		sourceID, key).Scan(ctx, &cached)
+	return cached, err
 }
 
 func AcoustIDRequestIdentityForCapture(capture IncomingGroupingCapture) (AcoustIDLookupRequestIdentity, error) {

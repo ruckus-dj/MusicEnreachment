@@ -42,8 +42,9 @@ type ProviderFetchService struct {
 }
 
 type durableProviderOperationRepository interface {
+	identificationRepository
 	CreateOperationAndEnqueue(context.Context, *persistence.Operation, persistence.RiverInserter, river.JobArgs, *river.InsertOpts) error
-	CreateAcoustIDLookupOperationAndEnqueue(context.Context, uuid.UUID, bool, persistence.RiverInserter, river.JobArgs, *river.InsertOpts, func(persistence.AcoustIDLookupCapture) (*persistence.Operation, error)) error
+	StartOrReuseAcoustIDLookup(context.Context, uuid.UUID, bool, persistence.RiverInserter, *river.InsertOpts, persistence.AcoustIDOperationBuilder) (*persistence.Operation, error)
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
 	ClaimProviderOperationDelivery(context.Context, uuid.UUID, int, int64) (int64, bool, error)
 }
