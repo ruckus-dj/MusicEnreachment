@@ -279,7 +279,7 @@ it("keeps matching search and preparation while the open group is re-read", () =
 
   const search = within(
     screen.getByRole("region", { name: "Поиск изданий" }),
-  ).getByRole("textbox", { name: "Поиск в Local и MusicBrainz" });
+  ).getByRole("textbox", { name: "Поиск по каталогам" });
   const mbid = screen.getByRole("textbox", {
     name: "MBID или официальная ссылка на издание",
   });

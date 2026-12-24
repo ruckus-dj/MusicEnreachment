@@ -9,6 +9,7 @@ import {
   backgroundLoadQueueIDs,
   backgroundLoadValues,
 } from "../../../ui/features/settings/backgroundLoadSettings";
+import type { ProviderOrderModel } from "../../../ui/features/settings/ProviderOrder";
 import type {
   SettingsScreenTabsViewProps,
   SettingsScreenViewProps,
@@ -30,6 +31,7 @@ import type {
 } from "../setup/useSetupToolDownloadsDemoProvider";
 import { overlapsAnyDemoPath } from "../sources/demoPathValidation";
 import { useGitHubTokenDemo } from "../tools/useGitHubTokenDemo";
+import { type ProviderPreferences, providerOrder } from "./providerOrder";
 import {
   isValidMusicBrainzConfiguration,
   type MusicBrainzConfiguration,
@@ -94,6 +96,7 @@ const matchingThresholdNumber = (value: string) => {
 };
 
 export interface DemoSettings {
+  preferences?: ProviderPreferences;
   toolsPath: string;
   workDirectory: string;
   publicationTemplate?: string;
@@ -193,6 +196,7 @@ type PendingMusicBrainzCheck = {
 };
 
 export type SettingsScreenProps = {
+  libraryPriorities?: ProviderOrderModel["library"];
   settings: DemoSettings;
   onSettings: (settings: DemoSettings) => void;
   onOutputReset?: (nextPath: string) => void;
@@ -381,6 +385,7 @@ const invalidField = (field: SettingsFocusField): DraftValidation => ({
  * receipts retain their original preflight data, not the dialog's open state.
  */
 export function useDemoSettingsModel({
+  libraryPriorities,
   settings,
   onSettings,
   onOutputReset,
@@ -1692,10 +1697,7 @@ export function useDemoSettingsModel({
             (!authConfigured || !!authUsername || !!authPassword) &&
             (!authUsername.trim() || !authPassword),
         },
-        lrclib: {
-          enabled: settings.lrclibEnabled ?? true,
-          dirty: false,
-        },
+        order: providerOrder(settings, update, libraryPriorities),
         errors: {
           musicBrainzMode: Boolean(fieldErrors.musicBrainzMode),
           musicBrainzBaseURL: Boolean(fieldErrors.musicBrainzURL),
@@ -1729,7 +1731,6 @@ export function useDemoSettingsModel({
         onMusicBrainzMetadataIntervalChange: (musicBrainzMetadataInterval) =>
           updateDraft({ musicBrainzMetadataInterval }),
         onSaveAndCheckMusicBrainz: () => commitProviders(),
-        onLrclibEnabledChange: (lrclibEnabled) => update({ lrclibEnabled }),
       },
     },
     genres: {

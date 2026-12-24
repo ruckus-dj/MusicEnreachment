@@ -623,7 +623,7 @@ it("retains matching search and preparation while creating a Local release", asy
   render(<CatalogDemo />);
   const search = within(screen.getByRole("region", { name: "Поиск изданий" }));
   fireEvent.change(
-    search.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
+    search.getByRole("textbox", { name: "Поиск по каталогам" }),
     { target: { value: "Northern Lines" } },
   );
   fireEvent.click(search.getByRole("button", { name: "Искать" }));
@@ -638,10 +638,14 @@ it("retains matching search and preparation while creating a Local release", asy
   );
 
   await act(async () => {
-    fireEvent.click(screen.getByRole("link", { name: "Создать свой релиз" }));
+    fireEvent.click(
+      screen.getByRole("link", { name: "Создать локальный релиз из группы" }),
+    );
   });
   expect(
-    await screen.findByRole("heading", { name: "Создать свой релиз" }),
+    await screen.findByRole("heading", {
+      name: "Создать локальный релиз из группы",
+    }),
   ).toBeInTheDocument();
 
   expect(window.location.hash).toBe(
@@ -653,10 +657,10 @@ it("retains matching search and preparation while creating a Local release", asy
   if (!matchingScreen) throw new Error("Missing matching screen");
   expect(matchingScreen).toHaveAttribute("hidden");
   expect(
-    screen.getByRole("heading", { name: "Создать свой релиз" }),
+    screen.getByRole("heading", { name: "Создать локальный релиз из группы" }),
   ).toHaveFocus();
   expect(
-    screen.queryByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
+    screen.queryByRole("textbox", { name: "Поиск по каталогам" }),
   ).not.toBeInTheDocument();
   expect(
     within(matchingScreen).getByDisplayValue("Northern Lines"),
@@ -690,7 +694,7 @@ it("retains matching search and preparation while creating a Local release", asy
     }),
   ).toBeInTheDocument();
   expect(
-    screen.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
+    screen.getByRole("textbox", { name: "Поиск по каталогам" }),
   ).toHaveValue("Northern Lines");
   expect(
     screen.getByRole("textbox", {

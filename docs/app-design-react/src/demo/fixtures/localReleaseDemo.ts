@@ -5,17 +5,28 @@ import type {
   IncomingReleases,
   IncomingState,
 } from "../providers/incoming/incomingModel";
-import type { CatalogArtist } from "../providers/library/catalogData";
+import {
+  type CatalogArtist,
+  trackNumberLabel,
+} from "../providers/library/catalogData";
 import type {
   LocalProviderRecord,
   LocalProviderState,
   LocalProviderType,
 } from "../providers/local-catalog/localProviderModel";
+import {
+  matchingArtistCredit,
+  matchingEditionDetails,
+} from "../providers/matching/matchingSearch";
 
 const normalize = (value: string) =>
   value.normalize("NFC").trim().replace(/\s+/gu, " ").toLowerCase();
 
-function commonTag(group: IncomingGroup, files: IncomingFiles, key: string) {
+export function commonTag(
+  group: IncomingGroup,
+  files: IncomingFiles,
+  key: string,
+) {
   const distinct = new Map<string, string>();
   for (const id of group.fileIds) {
     for (const value of files[id]?.tags?.[key] ?? []) {
@@ -60,15 +71,31 @@ export function checkDemoReleases(
       (artist && !normalize(name).includes(artist))
     )
       return [];
+    const details = matchingEditionDetails(release);
     return [
       {
         id: release.id,
         title: release.title,
-        artist: name,
+        artist: matchingArtistCredit(release, artists),
         provider: release.provider ?? "MusicBrainz",
-        details: [release.year, release.country, release.catalog]
-          .filter(Boolean)
-          .join(" · "),
+        year: details.date,
+        disambiguation: details.disambiguation,
+        country: details.country,
+        catalog: details.labels[0]?.catalogNumber,
+        trackCount: details.trackCount || undefined,
+        mediaCount: details.mediaCount || undefined,
+        tracks: release.tracks.map((track) => ({
+          id: track.id,
+          number: trackNumberLabel(release, track),
+          title: track.title,
+          artist:
+            track.recordingCredits
+              ?.map((credit) => credit.creditName + (credit.joinPhrase ?? ""))
+              .join("") ||
+            artists.find((item) => item.id === track.artistId)?.name,
+          durationMs:
+            track.duration == null ? undefined : track.duration * 1000,
+        })),
       },
     ];
   });
@@ -139,7 +166,6 @@ export function selectDemoRelease(
   state: IncomingState,
   groupId: string,
   release: Pick<ReleaseCheckHit, "id" | "title">,
-  isNew = false,
 ): IncomingState {
   if (!state.groups.some((group) => group.id === groupId)) return state;
   return {
@@ -150,9 +176,6 @@ export function selectDemoRelease(
             ...group,
             mode: "provider",
             candidateId: release.id,
-            drafts: isNew
-              ? { ...group.drafts, [release.id]: {} }
-              : group.drafts,
           }
         : group,
     ),
@@ -164,12 +187,10 @@ export function selectDemoRelease(
       state.plan?.groupId === groupId ? false : state.confirmDowngrade,
     notice: "",
     noticeDescriptor: null,
-    uiNotice: isNew
-      ? {
-          namespace: "library",
-          id: "localReleaseSelected",
-          params: { title: release.title },
-        }
-      : null,
+    uiNotice: {
+      namespace: "library",
+      id: "localReleaseSelected",
+      params: { title: release.title },
+    },
   };
 }

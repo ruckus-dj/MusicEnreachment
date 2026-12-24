@@ -2,6 +2,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -9,6 +10,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsScreenView } from "../../../ui/features/settings/SettingsScreenView";
 import { I18nProvider } from "../demoPreferences";
+import { originalReleases } from "../library/catalogData";
+import { enabledCatalogs, useDemoPriorities } from "./providerOrder";
 import {
   type DemoSettings,
   initialDemoSettings,
@@ -466,7 +469,7 @@ it("keeps the GitHub token draft across Settings tabs in memory", () => {
   expect(onSettings).not.toHaveBeenCalled();
 });
 
-it("mocks a successful AcoustID check on save and clears it afterwards", () => {
+it("preserves AcoustID verification across independent provider edits until key deletion", () => {
   localStorage.setItem("music-design-v2-language", "en");
   let current = { ...initialDemoSettings };
   const onSettings = vi.fn((next: typeof initialDemoSettings) => {
@@ -497,12 +500,90 @@ it("mocks a successful AcoustID check on save and clears it afterwards", () => {
     ),
   ).toBeInTheDocument();
 
+  const priorities = renderHook(() =>
+    useDemoPriorities(
+      originalReleases,
+      enabledCatalogs(current),
+      current.preferences?.catalogRevision,
+    ),
+  );
+  const north = originalReleases.find((r) => r.id === "north");
+  if (!north) throw new Error("Missing release");
+  const { album, tracks } = priorities.result.current.forRelease(north);
+  expect(tracks[8].choices.find((c) => c.id === "Orbit")?.unavailable).toBe(
+    true,
+  );
+  expect(tracks[7].choices.find((c) => c.id === "Orbit")?.unavailable).toBe(
+    false,
+  );
+  expect(album.choices.find((c) => c.id === "Orbit")?.edition).toMatchObject({
+    catalog: "OR-101",
+    year: "2025",
+    trackCount: 8,
+  });
+  const double = {
+    ...north,
+    tracks: north.tracks.map((t, i) => ({
+      ...t,
+      medium: i + 1,
+      displayedNumber: "01",
+    })),
+  };
+  expect(priorities.result.current.forRelease(double).tracks[1].position).toBe(
+    "2.01",
+  );
+  act(() =>
+    priorities.result.current.forRelease(north).tracks[0].choose("Orbit"),
+  );
+  act(() => priorities.result.current.library.calculate());
   const providers = screen.getByRole("region", {
     name: "Metadata providers",
   });
   fireEvent.click(
     within(providers).getByRole("switch", { name: "LRCLIB is enabled" }),
   );
+  expect(current.lrclibEnabled).toBe(false);
+  const move = (name: string, index: number) =>
+    fireEvent.change(
+      within(providers).getByRole("combobox", { name: "Position · " + name }),
+      { target: { value: String(index) } },
+    );
+  move("Local", 0);
+  move("Local", 2);
+  expect(current.preferences?.order?.catalogs).toEqual([
+    "MusicBrainz",
+    "Orbit",
+    "Local",
+  ]);
+  move("Local", 0);
+  move("Sleeve", 0);
+  priorities.rerender();
+  expect(priorities.result.current.library.preview?.stale).toBe(true);
+  act(() => priorities.result.current.library.apply());
+  expect(
+    priorities.result.current.forRelease(north).album.current.provider,
+  ).toBe("MusicBrainz");
+  act(() => priorities.result.current.library.calculate());
+  expect(
+    priorities.result.current.library.preview?.rows.find(
+      (r) => r.id === "signals",
+    ),
+  ).toMatchObject({
+    reason: "partial",
+    coverage: { covered: 5, total: 6 },
+    current: { provider: "MusicBrainz" },
+    proposed: { provider: "Local" },
+  });
+  act(() => priorities.result.current.library.apply());
+  expect(
+    priorities.result.current.forRelease(north).album.current.provider,
+  ).toBe("Local");
+  expect(priorities.result.current.forRelease(north).tracks[0].pinned).toBe(
+    "Orbit",
+  );
+  expect(current.preferences?.order?.catalogs?.[0]).toBe("Local");
+  expect(current.preferences?.order?.covers?.[0]).toBe("Sleeve");
+  expect(current.lrclibEnabled).toBe(false);
   expect(current.hasAcoustIDApplicationKey).toBe(true);
   expect(current.acoustIDVerified).toBe(true);
 

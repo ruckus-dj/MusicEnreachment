@@ -18,7 +18,6 @@ const actions: SettingsProvidersActions = {
   onMusicBrainzDelaySecondsChange: noop,
   onMusicBrainzMetadataIntervalChange: noop,
   onSaveAndCheckMusicBrainz: noop,
-  onLrclibEnabledChange: noop,
 };
 
 function snapshot(): SettingsProvidersSnapshot {
@@ -34,7 +33,7 @@ function snapshot(): SettingsProvidersSnapshot {
       verifiedAt: null,
       dirty: false,
     },
-    lrclib: { enabled: false, dirty: false },
+    order: { groups: [], lyricsMode: "any", setLyricsMode: () => {} },
   };
 }
 
@@ -51,9 +50,7 @@ describe("SettingsProvidersSection frame", () => {
     expect(panel).not.toBeNull();
     expect(panel).not.toHaveClass("max-w-3xl");
     expect(
-      screen.getByText(
-        /Valid mode changes and the LRCLIB switch save automatically\./,
-      ),
+      screen.getByText(/Changes save automatically for new matches\./),
     ).toHaveClass("max-w-3xl");
   });
 });

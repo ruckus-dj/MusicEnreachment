@@ -33,7 +33,7 @@ const english = {
   saveConcurrency: "Save analysis concurrency",
   matchingThreshold: "Matching threshold",
   matchingThresholdHint:
-    "Each file → position pair in an automatic layout must reach at least this score. Enter a number from 0 to 1; the default is 0.70.",
+    "The album and each file → position pair must independently reach this score. Choosing an edition manually skips only the album check. Enter a number from 0 to 1; the default is 0.70.",
   matchingThresholdDetails:
     "Changing the threshold does not re-confirm saved links or start publication.",
   matchingThresholdInvalid: "Enter a number from 0 to 1.",
@@ -84,7 +84,7 @@ const russian: SettingsGeneralCopy = {
   saveConcurrency: "Сохранить параллельность анализа",
   matchingThreshold: "Порог сопоставления",
   matchingThresholdHint:
-    "Каждая пара «файл → позиция» в автоматической раскладке должна набрать не меньше этого значения. Введите число от 0 до 1; значение по умолчанию — 0.70.",
+    "Альбом и каждая пара «файл → позиция» должны пройти этот порог по отдельности. Ручной выбор издания снимает только проверку альбома. Введите число от 0 до 1; значение по умолчанию — 0.70.",
   matchingThresholdDetails:
     "Изменение порога не переподтверждает сохранённые связи и не запускает публикацию.",
   matchingThresholdInvalid: "Введите число от 0 до 1.",

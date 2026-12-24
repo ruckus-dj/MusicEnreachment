@@ -118,14 +118,32 @@ it("requires a successful search and saves a missing recording separately from t
       title: "Another edition",
       artist: "Mira Vale",
       provider: "Local",
+      trackCount: 2,
+      mediaCount: 2,
+      tracks: [
+        { id: "a", number: "1.1", title: "First track", durationMs: 125000 },
+        { id: "b", number: "2.1", title: "Second track", artist: "Guest" },
+      ],
     },
   ]);
   fireEvent.click(
     screen.getByRole("button", { name: "Back to the edition check" }),
   );
+  fireEvent.change(screen.getByRole("textbox", { name: "Release title" }), {
+    target: { value: "Another edition" },
+  });
   fireEvent.click(screen.getByRole("button", { name: "Check editions" }));
+  fireEvent.click(await screen.findByText("Tracklist"));
+  const results = screen.getByRole("list", { name: "Existing editions" });
+  expect(results).toHaveTextContent("Tracks · 2");
+  expect(results).toHaveTextContent("Discs · 2");
+  const preview = within(screen.getByRole("list", { name: "Another edition" }));
+  expect(preview.getAllByRole("listitem")).toHaveLength(2);
+  expect(preview.getByText("2:05")).toBeVisible();
+  expect(preview.getByText("Guest")).toBeVisible();
+  expect(onUseRelease).not.toHaveBeenCalled();
   fireEvent.click(
-    await screen.findByRole("button", { name: "Return with this edition" }),
+    screen.getByRole("button", { name: "Return with this edition" }),
   );
   expect(onUseRelease).not.toHaveBeenCalled();
   fireEvent.click(
@@ -133,7 +151,7 @@ it("requires a successful search and saves a missing recording separately from t
       name: "Keep editing",
     }),
   );
-  fireEvent.click(screen.getByRole("button", { name: next }));
+  fireEvent.click(screen.getByRole("button", { name: "Return to draft" }));
   expect(screen.getByRole("list", { name: "Tracklist" })).toHaveTextContent(
     "Still Water",
   );
@@ -225,7 +243,9 @@ it("preserves provider credits and uses commas for new Local recording artists",
     expect(add).toBeDisabled();
   }
   expect(picker.queryByRole("textbox", { name: /separator/i })).toBeNull();
-  fireEvent.click(picker.getByRole("button", { name: "Move artist up 2" }));
+  fireEvent.change(picker.getByRole("combobox", { name: "Position · AC/DC" }), {
+    target: { value: "0" },
+  });
   expect(picker.getByText("AC/DC, Mira Vale")).toBeInTheDocument();
   expect(saveRecording).not.toHaveBeenCalled();
   expect(saveArtist).not.toHaveBeenCalled();

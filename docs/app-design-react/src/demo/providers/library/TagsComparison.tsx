@@ -10,6 +10,7 @@ import {
   recordingScalarOverrideTags,
   releaseScalarOverrideTags,
   type SourceFiles,
+  sameEdition,
 } from "./catalogData";
 import { projectMetadataValues } from "./metadata/projection";
 import {
@@ -49,10 +50,8 @@ export function tagsComparisonModel(
     locations.length === 1
       ? locations[0]
       : locations.find(({ id }) => id === locationId);
-  const boundRelease = providers.find(
-    (candidate) =>
-      candidate.id === release.providerId ||
-      (candidate.providerId && candidate.providerId === release.providerId),
+  const boundRelease = providers.find((candidate) =>
+    sameEdition(release, candidate),
   );
   const providerTrack = boundRelease?.tracks.find(
     ({ id }) => id === track.providerTrackId,

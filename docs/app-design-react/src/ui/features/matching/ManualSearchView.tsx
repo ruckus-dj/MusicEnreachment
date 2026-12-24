@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { Button as AriaButton, type ButtonProps } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
+import { EditionCard } from "../../components/EditionCard";
 import {
 	type ManualSearchMessageKey,
 	type ManualSearchSelection,
@@ -44,7 +45,7 @@ function editionDetails(
 			? message("releaseTracks", { count: item.trackCount })
 			: undefined,
 		formats ? message("releaseFormats", { formats }) : undefined,
-		item.mediaCount > 1
+		item.mediaCount > 0
 			? message("discCount", { count: item.mediaCount })
 			: undefined,
 		labels.length
@@ -92,8 +93,7 @@ function normalizedSelection(value: ManualSearchSelection | null | undefined) {
 	if (!value) return undefined;
 	const { provider } = value;
 	const id = typeof value.id === "string" ? value.id.trim() : "";
-	if (!id || (provider !== "Local" && provider !== "MusicBrainz"))
-		return undefined;
+	if (!id || !provider) return undefined;
 	return { provider, id };
 }
 
@@ -118,6 +118,9 @@ export function ManualSearchView({
 	variant = "editions",
 	compact = false,
 	actions,
+	catalogs,
+	catalog,
+	onCatalogChange,
 	query,
 	limit,
 	offset,
@@ -201,6 +204,22 @@ export function ManualSearchView({
 					if (canSearch) onSearch();
 				}}
 			>
+				{catalogs && onCatalogChange && (
+					<select
+						aria-label={message("catalog")}
+						className="h-9 w-full min-w-0 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 text-sm focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:h-11"
+						disabled={pending || disabled}
+						value={catalog}
+						onChange={(event) => onCatalogChange(event.target.value)}
+					>
+						<option value="">
+							{message(catalogs.length ? "all" : "none")}
+						</option>
+						{catalogs.map((name) => (
+							<option key={name}>{name}</option>
+						))}
+					</select>
+				)}
 				<label
 					className={compact ? "text-sm font-medium" : "sr-only"}
 					htmlFor={`${id}-query`}
@@ -298,41 +317,18 @@ export function ManualSearchView({
 										key={`${item.provider}:${item.id}`}
 										className="flex items-start justify-between gap-2 px-3 py-2"
 									>
-										<div className="min-w-0 flex-1">
-											<p className="m-0 font-medium wrap-anywhere">
-												<span>{item.title}</span>
-												{item.disambiguation ? (
-													<span className="ml-1 text-sm font-normal text-[var(--muted)]">
-														({item.disambiguation})
-													</span>
-												) : null}
-											</p>
-											{showProviders ? (
-												<p className="mt-1 mb-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere">
-													<span className="rounded border border-[var(--line)] bg-[var(--raised)] px-1.5 py-0.5 text-xs text-[var(--muted)]">
-														{item.provider}
-													</span>
-													{item.artistCredit ? (
-														<span>
-															{message("releaseArtist", {
-																artist: item.artistCredit,
-															})}
-														</span>
-													) : null}
-												</p>
-											) : item.artistCredit ? (
-												<p className="m-0 text-sm">
-													{message("releaseArtist", {
-														artist: item.artistCredit,
-													})}
-												</p>
-											) : null}
-											{details.length ? (
-												<p className="mt-1 mb-0 text-xs text-[var(--muted)] wrap-anywhere">
-													{details.join(" · ")}
-												</p>
-											) : null}
-										</div>
+										<EditionCard
+											locale={locale}
+											edition={{
+												title: item.title,
+												artist: item.artistCredit,
+												provider: item.provider,
+												href: item.href,
+												disambiguation: item.disambiguation,
+											}}
+											showProvider={showProviders}
+											details={details}
+										/>
 										<Button
 											aria-label={chooseLabel(
 												item,

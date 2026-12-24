@@ -181,7 +181,7 @@ it("reviews standalone files, resolves album tags, and keeps search drafts throu
     ).getAllByRole("listitem"),
   ).toHaveLength(1);
   const search = screen.getByRole("textbox", {
-    name: "Поиск в Local и MusicBrainz",
+    name: "Поиск по каталогам",
   });
   expect(search).toHaveValue("Paper Orbits Unlit Maps");
   expect(screen.queryByText("Совпадений нет.")).not.toBeInTheDocument();
@@ -207,7 +207,7 @@ it("reviews standalone files, resolves album tags, and keeps search drafts throu
   navigate(incomingGroupMatchingHref("hours"));
   expect(container.querySelector("[data-matching-positions]")).toBeNull();
   expect(
-    screen.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
+    screen.getByRole("textbox", { name: "Поиск по каталогам" }),
   ).toHaveValue("Arden Trio Small Hours");
   fireEvent.click(screen.getByRole("button", { name: "Искать" }));
   const edition = await screen.findByRole("button", {
@@ -236,6 +236,7 @@ it("reviews standalone files, resolves album tags, and keeps search drafts throu
   expect(details().getByRole("table")).toHaveTextContent("Northbound (live?)");
   expect(details().getByText("3:46")).toBeVisible();
   expect(screen.getByText("Назначено 7/9")).toBeVisible();
+  expect(screen.getByText(/43% ниже порога/)).toBeVisible();
   fireEvent.click(
     within(north).getByRole("button", { name: /^Добавить 03 - Northbound/ }),
   );
@@ -268,7 +269,7 @@ it("switches between Local and MusicBrainz search results without losing the dra
   const search = openSearch();
   expect(search.queryByRole("list")).not.toBeInTheDocument();
   fireEvent.change(
-    search.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
+    search.getByRole("textbox", { name: "Поиск по каталогам" }),
     { target: { value: "Northern Lines" } },
   );
   fireEvent.click(search.getByRole("button", { name: "Искать" }));
@@ -279,6 +280,12 @@ it("switches between Local and MusicBrainz search results without losing the dra
     search.getAllByRole("button", {
       name: /^Выбрать «Northern Lines» \(MusicBrainz,/,
     })[0];
+  expect(
+    search.getAllByRole("link", { name: "Открыть издание в MusicBrainz" })[0],
+  ).toHaveAttribute(
+    "href",
+    expect.stringMatching(/^https:\/\/musicbrainz\.org\/release\//),
+  );
   expect(local).toHaveAccessibleName(/Исполнитель: Mira Vale.*Треков: 1\b/);
   expect(remote()).toHaveAccessibleName(/Исполнитель: Mira Vale.*Треков: 11\b/);
   expect(search.getByRole("button", { pressed: true })).toHaveAccessibleName(

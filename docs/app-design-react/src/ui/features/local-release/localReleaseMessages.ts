@@ -1,6 +1,14 @@
 export const localReleaseMessages = {
 	en: {
-		title: "Create your own release",
+		locale: "en",
+		tagFallback: "Clear the title or duration to use the source file’s values.",
+		createAndMatch: "Create release and pin Local",
+		groupHelp:
+			"Each file follows its position when reordered. Saving confirms the match manually and pins Local for the album. Audio is not published.",
+		conflict:
+			"The group revision changed. Files are unchanged. Review the draft and retry against the updated revision.",
+		retry: "Retry creation",
+		title: "Create a local release from this group",
 		from: "Incoming group",
 		checkStep: "1. Check existing editions",
 		editStep: "2. Assemble the release",
@@ -10,6 +18,9 @@ export const localReleaseMessages = {
 		release: "Release title",
 		search: "Search",
 		check: "Check editions",
+		recheckHelp:
+			"Changing the search or viewing a tracklist keeps your draft intact.",
+		resumeDraft: "Return to draft",
 		recheck: "Back to the edition check",
 		checking: "Searching…",
 		checkError: "Search is unavailable. Try again; no records were created.",
@@ -45,8 +56,6 @@ export const localReleaseMessages = {
 		artistResults: "Matching artists",
 		noArtists: "No artists found for this search.",
 		addArtist: "Add artist",
-		artistUp: "Move artist up",
-		artistDown: "Move artist down",
 		removeArtist: "Remove artist",
 		createArtist: "No suitable artist — save Local artist",
 		newArtist: "New Local artist",
@@ -71,8 +80,9 @@ export const localReleaseMessages = {
 		savedHelp: "These recordings persist even if you cancel the release.",
 		details: "More details",
 		edition: "Edition title",
-		editionHelp:
-			"Optional edition values are never filled in automatically. Leave the edition title empty to use the release title.",
+		editionHelp: "Leave the edition title empty to use the release title.",
+		groupEditionHelp:
+			"Review the edition details filled in from the files’ tags. You can edit or clear them.",
 		type: "Primary type",
 		secondaryTypesCommaSeparated: "Secondary types · comma-separated",
 		language: "Language",
@@ -91,8 +101,6 @@ export const localReleaseMessages = {
 		positionTitle: "Title at this position",
 		positionDuration: "Duration at this position (M:SS or seconds)",
 		positionHelp: "Leave empty to use the recording's values.",
-		up: "Move up",
-		down: "Move down",
 		remove: "Remove from tracklist",
 		save: "Save release and return",
 		saveHelp:
@@ -109,7 +117,16 @@ export const localReleaseMessages = {
 		discard: "Discard release",
 	},
 	ru: {
-		title: "Создать свой релиз",
+		locale: "ru",
+		tagFallback:
+			"Если очистить название или длительность, используем данные исходного файла.",
+		createAndMatch: "Создать релиз и закрепить Local",
+		groupHelp:
+			"При перестановке файл перемещается вместе с позицией. Сохранение подтвердит сопоставление вручную и закрепит Local для альбома. Аудио не публикуется.",
+		conflict:
+			"Ревизия группы изменилась. Файлы остались прежними. Проверьте черновик и повторите создание для новой ревизии.",
+		retry: "Повторить создание",
+		title: "Создать локальный релиз из группы",
 		from: "Входящая группа",
 		checkStep: "1. Проверить существующие издания",
 		editStep: "2. Собрать релиз",
@@ -119,6 +136,9 @@ export const localReleaseMessages = {
 		release: "Название релиза",
 		search: "Найти",
 		check: "Проверить издания",
+		recheckHelp:
+			"Можно изменить запрос и посмотреть треклисты. Черновик останется без изменений.",
+		resumeDraft: "Вернуться к черновику",
 		recheck: "Вернуться к проверке изданий",
 		checking: "Ищем…",
 		checkError: "Поиск недоступен. Попробуйте ещё раз. Записи не созданы.",
@@ -155,8 +175,6 @@ export const localReleaseMessages = {
 		artistResults: "Найденные исполнители",
 		noArtists: "По этому запросу исполнителей не найдено.",
 		addArtist: "Добавить исполнителя",
-		artistUp: "Переместить исполнителя выше",
-		artistDown: "Переместить исполнителя ниже",
 		removeArtist: "Убрать исполнителя",
 		createArtist: "Нет подходящего — сохранить исполнителя Local",
 		newArtist: "Новый исполнитель Local",
@@ -182,7 +200,9 @@ export const localReleaseMessages = {
 		details: "Подробнее",
 		edition: "Название издания",
 		editionHelp:
-			"Необязательные поля издания не заполняются автоматически. Оставьте название издания пустым, чтобы использовать название релиза.",
+			"Оставьте название издания пустым, чтобы использовать название релиза.",
+		groupEditionHelp:
+			"Проверьте данные издания из тегов файлов. Их можно исправить или удалить.",
 		type: "Основной тип",
 		secondaryTypesCommaSeparated: "Дополнительные типы · через запятую",
 		language: "Язык",
@@ -201,8 +221,6 @@ export const localReleaseMessages = {
 		positionTitle: "Название в этой позиции",
 		positionDuration: "Длительность в этой позиции (М:СС или секунды)",
 		positionHelp: "Пустые поля сохраняют название и длительность композиции.",
-		up: "Переместить выше",
-		down: "Переместить ниже",
 		remove: "Убрать из треклиста",
 		save: "Сохранить релиз и вернуться",
 		saveHelp:

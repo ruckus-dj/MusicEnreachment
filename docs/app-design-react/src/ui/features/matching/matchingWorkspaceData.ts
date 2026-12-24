@@ -10,7 +10,9 @@ import type {
 } from "./types";
 
 export type MatchingTarget = {
+  /** Stable adapter projection key shared by search, routes and drafts, unique across external catalogs. */
   id: string;
+  provider: string;
   mode: "local" | "provider";
   hasTrackList: boolean;
   detail: readonly (string | undefined)[];
@@ -44,6 +46,11 @@ export type MatchingGroupData = {
 export type MatchingBoardData = {
   release: MatchingWorkspaceRelease;
   associations: Readonly<Record<string, readonly string[]>>;
+  review?: {
+    threshold: number;
+    pairs: readonly { sourceId: string; trackId: string; score: number }[];
+    reason?: "changed" | "unconfirmed";
+  };
   positionLabels: Readonly<Record<string, string>>;
 };
 
@@ -62,12 +69,17 @@ export type MatchingReceiptData = {
 };
 
 export type MatchingSearchRequest = {
+  catalog?: string;
   query: string;
   limit: number;
   offset: number;
 };
 
-export type MatchingSearchResult = ManualSearchViewResults & { offset: number };
+export type MatchingSearchResult = ManualSearchViewResults & {
+  offset: number;
+  unavailable?: readonly string[];
+  invalidLink?: boolean;
+};
 
 export type MatchingPreparationRequest = {
   value: string;
@@ -86,8 +98,10 @@ export type MatchingWorkspaceData = {
   };
   targets: readonly MatchingTarget[];
   revision: MatchingSaveRequest["revision"];
+  catalogs: readonly string[];
   initialSearchLimit: number;
-  search: (request: MatchingSearchRequest) => MatchingSearchResult;
+  search: (request: MatchingSearchRequest) => Promise<MatchingSearchResult>;
+  preparationEnabled: boolean;
   prepare: (request: MatchingPreparationRequest) => Promise<string | undefined>;
   readBoard: (target: MatchingTarget) => MatchingBoardData | null;
   /** Omit the target for the latest receipt; pass null for no matching target. */

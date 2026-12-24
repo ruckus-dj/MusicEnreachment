@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import {
 	formatLocalDuration,
+	GroupRevisionConflict,
 	isOutcomeUncertain,
 	type LocalReleaseArtist,
 	type LocalReleaseDraft,
@@ -38,6 +39,7 @@ export type LocalReleaseFormInitialValues = {
 };
 
 type Options = {
+	fromGroup?: boolean;
 	initialValues?: LocalReleaseFormInitialValues;
 	onSave: (draft: LocalReleaseDraft) => void | Promise<void>;
 };
@@ -52,7 +54,11 @@ function initialTracks(
 	}));
 }
 
-export function useLocalReleaseForm({ initialValues, onSave }: Options) {
+export function useLocalReleaseForm({
+	initialValues,
+	onSave,
+	fromGroup,
+}: Options) {
 	const [artist, setArtist] = useState(initialValues?.artist ?? "");
 	const [title, setTitle] = useState(initialValues?.title ?? "");
 	const [artistIds, setArtistIds] = useState<string[]>(
@@ -107,7 +113,9 @@ export function useLocalReleaseForm({ initialValues, onSave }: Options) {
 	const [cancel, setCancel] = useState(false);
 	const [savingRelease, setSavingRelease] = useState(false);
 	const [writingCatalogRecord, setWritingCatalogRecordState] = useState(false);
-	const [saveReleaseError, setSaveReleaseError] = useState(false);
+	const [saveReleaseError, setSaveReleaseError] = useState<
+		false | "conflict" | "failed"
+	>(false);
 	const [releaseUncertain, setReleaseUncertain] = useState(false);
 	const savingReleaseRef = useRef(false);
 	const writingCatalogRecordRef = useRef(false);
@@ -162,12 +170,11 @@ export function useLocalReleaseForm({ initialValues, onSave }: Options) {
 		if (badPosition === id) setBadPosition(undefined);
 	}
 
-	function move(index: number, by: number) {
-		const target = index + by;
+	function move(index: number, target: number) {
 		if (target < 0 || target >= positions.length) return;
 		setPositions((current) => {
 			const next = [...current];
-			[next[index], next[target]] = [next[target], next[index]];
+			next.splice(target, 0, ...next.splice(index, 1));
 			return next;
 		});
 	}
@@ -183,6 +190,7 @@ export function useLocalReleaseForm({ initialValues, onSave }: Options) {
 				position.id,
 				position.recordingId,
 				position.titleOverride,
+				position.sourceArtist,
 				position.durationInput,
 				position.durationOverrideMs ?? "",
 			].join("|");
@@ -248,6 +256,7 @@ export function useLocalReleaseForm({ initialValues, onSave }: Options) {
 		setSaveReleaseError(false);
 		try {
 			await onSave({
+				...(fromGroup ? { groupArtist: artist.trim() } : {}),
 				title: edition.trim() || title.trim(),
 				release_group_title: title.trim(),
 				artistIds,
@@ -273,7 +282,10 @@ export function useLocalReleaseForm({ initialValues, onSave }: Options) {
 			});
 		} catch (error) {
 			if (isOutcomeUncertain(error)) setReleaseUncertain(true);
-			else setSaveReleaseError(true);
+			else
+				setSaveReleaseError(
+					error instanceof GroupRevisionConflict ? "conflict" : "failed",
+				);
 		} finally {
 			savingReleaseRef.current = false;
 			setSavingRelease(false);

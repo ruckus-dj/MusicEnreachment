@@ -35,7 +35,6 @@ import {
   demoRecordingWithCredits,
   findDemoArtists,
   findDemoRecordings,
-  localReleaseSuggestions,
   newDemoLocalRecord,
   selectDemoRelease,
 } from "./fixtures/localReleaseDemo";
@@ -52,6 +51,7 @@ import {
   incomingMatchingCount,
   pruneIncomingInventory,
   runAutomaticMatching,
+  usableFile,
 } from "./providers/incoming/incomingModel";
 import {
   createPublicationWalkthroughReleases,
@@ -113,9 +113,13 @@ import {
 import type { DemoReleaseCoverState } from "./providers/library/useReleaseCoverEditorDemoModel";
 import type { ReleaseOverviewScreenProps } from "./providers/library/useReleaseOverviewDemoModel";
 import type { TrackScreenProps } from "./providers/library/useTrackScreenDemoProvider";
-import { releaseDraftToRecord } from "./providers/local-catalog/localCatalogModel";
 import { localProviderReleases } from "./providers/local-catalog/localProviderModel";
 import { useDemoOwnCatalogAdapter } from "./providers/local-catalog/useLocalCatalogScreenDemoProvider";
+import {
+  groupReleaseCommand,
+  groupSources,
+  prepareGroupRelease,
+} from "./providers/local-release/createGroupRelease";
 import { useDemoLocalReleaseGenreCatalog } from "./providers/local-release/DemoLocalReleaseGenreCatalogProvider";
 import {
   commitMatchingReceiptPublication,
@@ -168,6 +172,11 @@ import {
   readDemoWorkerLimits,
   writeDemoWorkerLimits,
 } from "./providers/settings/backgroundLoadDemoStorage";
+import {
+  enabledCatalogs,
+  savedThreshold,
+  useDemoPriorities,
+} from "./providers/settings/providerOrder";
 import { defaultPublicationTemplate } from "./providers/settings/publicationTemplateDemo";
 import {
   initialDemoSettings,
@@ -359,6 +368,7 @@ function useDemoMeloTroveState(
   const [releases, renderReleases] = useState(
     createPublicationWalkthroughReleases,
   );
+  const catalogs = enabledCatalogs(settings);
   const releasesRef = useRef(releases);
   const setReleases = (
     update:
@@ -376,6 +386,13 @@ function useDemoMeloTroveState(
   const [artists, setArtists] = useState<CatalogArtist[]>(() =>
     structuredClone(catalogData.artists),
   );
+  const priorities = useDemoPriorities(
+    releases,
+    catalogs,
+    settings.preferences?.catalogRevision,
+    artists,
+    musicBrainzBaseURL,
+  );
   const publicationEditions = incomingPublicationEditions(releases, artists);
   const derivedIncomingCount =
     incomingMatchingCount(incoming.groups) +
@@ -385,6 +402,9 @@ function useDemoMeloTroveState(
     ...originalProviders,
     ...localProviderReleases(localProvider),
   ];
+  const activeProviders = providers.filter((release) =>
+    catalogs.includes(release.provider ?? "MusicBrainz"),
+  );
   const providerArtists = [
     ...artists,
     ...localProvider.items.artists
@@ -407,7 +427,9 @@ function useDemoMeloTroveState(
       nextReleases
         .filter(
           (release) =>
-            release.providerId && localProviderKeys.has(release.providerId),
+            release.provider === "Local" &&
+            release.providerId &&
+            localProviderKeys.has(release.providerId),
         )
         .flatMap((release) => [
           release.artistId,
@@ -451,7 +473,7 @@ function useDemoMeloTroveState(
     if (completed.length === 0) return;
     const nextIncoming = structuredClone(incoming);
     const nextReleases = structuredClone(releases);
-    const minimumScore = Number(settings.matchingPairThreshold ?? "0.70");
+    const minimumScore = savedThreshold(settings);
     const result = runAutomaticMatching(
       nextIncoming,
       files,
@@ -459,7 +481,7 @@ function useDemoMeloTroveState(
       completed,
       minimumScore,
       settings.publicationAutoCompleteAlbums === true,
-      providers,
+      activeProviders,
       providerArtists,
       publicationDestination,
     );
@@ -480,9 +502,8 @@ function useDemoMeloTroveState(
     files,
     incoming,
     releases,
-    settings.matchingPairThreshold,
-    settings.publicationAutoCompleteAlbums,
-    providers,
+    settings,
+    activeProviders,
     providerArtists,
     publicationDestination,
     setImportedReleases,
@@ -1019,6 +1040,7 @@ function useDemoMeloTroveState(
           }
         : undefined;
     const overview: ReleaseOverviewScreenProps = {
+      metadataSource: priorities.forRelease(release),
       release,
       primaryArtistResolution,
       artists,
@@ -1192,15 +1214,38 @@ function useDemoMeloTroveState(
       locale,
       useCreationData({ groupId }) {
         const group = incoming.groups.find((item) => item.id === groupId);
-        if (!group) return { kind: "missing" };
-        const suggested = localReleaseSuggestions(
-          group,
-          files,
-          providerArtists,
+        const available =
+          group &&
+          !group.processed &&
+          group.fileIds.length > 0 &&
+          group.fileIds.every((id) => usableFile(files[id]));
+        const [prepared] = useState(() =>
+          available
+            ? prepareGroupRelease(group, files, providerArtists)
+            : undefined,
         );
+        const [apply] = useState(() =>
+          groupReleaseCommand(incoming.inventoryVersion),
+        );
+        if (!group || group.processed) return { kind: "missing" };
+        if (
+          !prepared ||
+          !available ||
+          prepared.snapshot !== groupSources(group, files)
+        ) {
+          return {
+            kind: "error",
+            message:
+              locale === "ru"
+                ? "Состав группы изменился или файл недоступен. Откройте группу заново."
+                : "The group changed or a file is unavailable. Reopen the group.",
+          };
+        }
+        const { suggested } = prepared;
         return {
           kind: "editor",
           editor: {
+            groupDraft: prepared.initial,
             incomingLabel: group.title,
             suggestedArtist: suggested.artist,
             suggestedTitle: suggested.title,
@@ -1215,7 +1260,12 @@ function useDemoMeloTroveState(
               demoRecordingWithCredits(recording, localProvider.items.artists),
             ),
             checkRelease: async (artist, title) =>
-              checkDemoReleases(providers, providerArtists, artist, title),
+              checkDemoReleases(
+                activeProviders,
+                providerArtists,
+                artist,
+                title,
+              ),
             findRecordings: async (query) =>
               findDemoRecordings(localProvider.items.recordings, query).map(
                 (recording) =>
@@ -1245,7 +1295,7 @@ function useDemoMeloTroveState(
             },
           },
           useRelease: (id) => {
-            const candidate = providers.find((item) => item.id === id);
+            const candidate = activeProviders.find((item) => item.id === id);
             if (!candidate) return;
             if (candidate.provider !== "Local") {
               return {
@@ -1258,29 +1308,41 @@ function useDemoMeloTroveState(
             );
             return { kind: "local", id: candidate.id };
           },
-          saveRelease: (draft) => {
-            const release = releaseDraftToRecord(
-              draft,
-              undefined,
-              localProvider.items.artists,
-            );
-            setLocalProvider((current) =>
-              appendDemoLocalRecord(current, "releases", release),
-            );
-            setIncoming((current) =>
-              selectDemoRelease(
-                current,
-                group.id,
-                { id: release.id, title: draft.title },
-                true,
-              ),
-            );
-            return release.id;
-          },
+          saveRelease: (draft) =>
+            apply(
+              {
+                draft,
+                sources: prepared.sources,
+                groupId,
+                incoming,
+                files,
+                releases,
+                localProvider,
+              },
+              (result) => {
+                const additions = result.artists
+                  .filter(
+                    (artist) => !artists.some((item) => item.id === artist.id),
+                  )
+                  .map((artist) => ({
+                    id: artist.id,
+                    name: artist.name ?? "",
+                    genre: demoCopy.localCatalog,
+                    color: "slate",
+                  }));
+                setLocalProvider(result.catalog);
+                setReleases(result.library);
+                setArtists([...artists, ...additions]);
+                setIncoming(result.state);
+                priorities.pinLocal(result.releaseId);
+              },
+            ),
         };
       },
     };
     return useDemoIncomingWorkspaceData({
+      matchingPolicy: { catalogs, threshold: savedThreshold(settings) * 100 },
+      musicBrainzBaseURL,
       list: {
         destination: publicationDestination,
         state: incoming,
@@ -1299,6 +1361,7 @@ function useDemoMeloTroveState(
   }
   function useSettingsModel() {
     return useDemoSettingsModel({
+      libraryPriorities: priorities.library,
       settings,
       sourceRoots: sourceRoots.map((root) => root.path),
       browseDirectory: browseDemoDirectory,

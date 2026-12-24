@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { Button } from "react-aria-components";
+import { useReorder } from "../../components/useReorder";
 import {
 	buildLocalRecordingCredits,
 	type FindLocalArtists,
@@ -22,8 +23,6 @@ import {
 	secondary,
 	useLookup,
 } from "./localReleaseUi";
-
-type CreditControl = "up" | "down" | "remove";
 
 function formatArtistName(artist: LocalReleaseArtist): string {
 	return artist.name?.trim() || artist.id;
@@ -60,9 +59,7 @@ export function LocalRecordingArtistField({
 	const [uncertain, setUncertain] = useState(false);
 	const savingRef = useRef(false);
 	const searchForm = useRef<HTMLFormElement>(null);
-	const controlRefs = useRef(
-		new Map<string, Partial<Record<CreditControl, HTMLButtonElement>>>(),
-	);
+	const removeRefs = useRef(new Map<string, HTMLButtonElement>());
 	const descriptionBase = useId();
 	const trimQuery = query.trim();
 	const isBusy = busy || saving;
@@ -72,55 +69,26 @@ export function LocalRecordingArtistField({
 	function focusSearch() {
 		searchForm.current?.querySelector<HTMLInputElement>("input")?.focus();
 	}
-	function setControl(
-		artistId: string,
-		control: CreditControl,
-		node: HTMLButtonElement | null,
-	) {
-		const row = controlRefs.current.get(artistId) ?? {};
-		if (node) row[control] = node;
-		else delete row[control];
-		controlRefs.current.set(artistId, row);
-	}
-	function focusControl(artistId: string, order: readonly CreditControl[]) {
-		requestAnimationFrame(() => {
-			const row = controlRefs.current.get(artistId);
-			for (const control of order) {
-				const button = row?.[control];
-				if (
-					button &&
-					!button.disabled &&
-					button.getAttribute("aria-disabled") !== "true"
-				) {
-					button.focus();
-					return;
-				}
-			}
-			focusSearch();
-		});
-	}
-	function moveCreditRow(index: number, by: number) {
-		const credit = credits[index];
-		const target = index + by;
-		if (!credit || target < 0 || target >= credits.length) return;
-		const next = [...credits];
-		next[index] = next[target];
-		next[target] = credit;
-		onCreditsChange(next);
-		focusControl(
-			credit.artistId,
-			by < 0 ? ["up", "down", "remove"] : ["down", "up", "remove"],
-		);
-	}
+	const order = useReorder(
+		copy.locale,
+		credits.map((credit) => credit.artistId),
+		(from, to) => {
+			const next = [...credits];
+			const [moved] = next.splice(from, 1);
+			next.splice(to, 0, moved);
+			onCreditsChange(next);
+		},
+		isBusy,
+	);
 	function removeCreditRow(index: number) {
 		const next = credits.filter((_, item) => item !== index);
 		onCreditsChange(next);
 		const target = next[Math.min(index, next.length - 1)];
-		if (!target) {
-			focusSearch();
-			return;
-		}
-		focusControl(target.artistId, ["remove", "up", "down"]);
+		requestAnimationFrame(() => {
+			const button = target && removeRefs.current.get(target.artistId);
+			if (button && !button.disabled) button.focus();
+			else focusSearch();
+		});
 	}
 	function addCredit(artist: LocalReleaseArtist) {
 		if (credits.some((credit) => credit.artistId === artist.id)) return;
@@ -210,10 +178,9 @@ export function LocalRecordingArtistField({
 					<ol className={rows} aria-label={copy.creditsOrder}>
 						{credits.map((credit, index) => {
 							const name = credit.creditName || credit.artistId;
-							const last = index + 1 >= credits.length;
 							return (
-								<li key={credit.artistId} className="grid gap-2 py-2">
-									<div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+								<li key={credit.artistId} {...order.item(index)}>
+									<div className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2">
 										<p className="m-0 min-w-0 text-sm wrap-anywhere">
 											<span className="mr-1 text-xs opacity-60 tabular-nums">
 												{index + 1}.
@@ -221,31 +188,14 @@ export function LocalRecordingArtistField({
 											<strong>{name}</strong>
 										</p>
 										<div className={actions}>
+											{order.handle(index, name)}
 											<Button
 												className={secondary}
-												ref={(node) => setControl(credit.artistId, "up", node)}
-												aria-label={`${copy.artistUp} ${index + 1}`}
-												isDisabled={isBusy || index === 0}
-												onPress={() => moveCreditRow(index, -1)}
-											>
-												{copy.up}
-											</Button>
-											<Button
-												className={secondary}
-												ref={(node) =>
-													setControl(credit.artistId, "down", node)
-												}
-												aria-label={`${copy.artistDown} ${index + 1}`}
-												isDisabled={isBusy || last}
-												onPress={() => moveCreditRow(index, 1)}
-											>
-												{copy.down}
-											</Button>
-											<Button
-												className={secondary}
-												ref={(node) =>
-													setControl(credit.artistId, "remove", node)
-												}
+												ref={(node) => {
+													if (node)
+														removeRefs.current.set(credit.artistId, node);
+													else removeRefs.current.delete(credit.artistId);
+												}}
 												aria-label={`${copy.removeArtist} ${index + 1}`}
 												isDisabled={isBusy}
 												onPress={() => removeCreditRow(index)}

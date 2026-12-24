@@ -36,7 +36,11 @@ export type LocalReleaseRecording = {
 	credits?: LocalReleaseCredit[];
 };
 
+export class GroupRevisionConflict extends Error {}
+
 export type LocalReleaseTrack = {
+	sourceName?: string;
+	sourceArtist?: string;
 	id: string;
 	recordingId: string;
 	titleOverride: string;
@@ -63,6 +67,7 @@ export type LocalReleaseEditionDraft = {
 };
 
 export type LocalReleaseDraft = {
+	groupArtist?: string;
 	title: string;
 	release_group_title: string;
 	artistIds: string[];

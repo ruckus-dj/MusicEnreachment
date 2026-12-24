@@ -34,6 +34,7 @@ import {
   originalArtistName,
   originalProviders,
   type SourceFiles,
+  sameEdition,
   trackNumberFacts,
 } from "./catalogData";
 import {
@@ -51,6 +52,7 @@ import {
 import {
   demoMusicBrainzEntityId,
   musicBrainzEntityHref,
+  releaseMusicBrainzHref,
 } from "./musicBrainzLinks";
 
 /** Live edition search matches title, release artists/credits and catalogue. */
@@ -176,7 +178,7 @@ export function useDemoLibraryArtistModel(
       (id) => files[id]?.available && files[id]?.locations?.length,
     );
   const providerFor = (release: OriginalRelease) =>
-    originalProviders.find((item) => item.id === release.providerId);
+    originalProviders.find((item) => sameEdition(release, item));
   const providerComplete = (release: OriginalRelease) => {
     const provider = providerFor(release);
     return Boolean(
@@ -386,11 +388,7 @@ export function useDemoLibraryArtistModel(
             : release.providerId
               ? `${release.provider || "MusicBrainz"} · ${release.providerId}`
               : m("localRelease"),
-        providerHref: musicBrainzEntityHref(
-          musicBrainzBaseURL,
-          "release",
-          demoMusicBrainzEntityId("release", release.providerId ?? release.id),
-        ),
+        providerHref: releaseMusicBrainzHref(musicBrainzBaseURL, release),
         positionCount: release.tracks.length,
         country: release.country,
         label: release.label,

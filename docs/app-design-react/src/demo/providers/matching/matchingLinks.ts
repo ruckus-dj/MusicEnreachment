@@ -12,6 +12,7 @@ import {
   unassignFile,
   usableFile,
 } from "../incoming/incomingModel";
+import { sameEdition } from "../library/catalogData";
 
 type SaveMatchingLinksResult = {
   receipt: MatchingLinkReceipt;
@@ -116,6 +117,8 @@ export function saveMatchingLinks(
             item.provider === "Local" && item.providerId === localProviderId,
         )
       : releases.find((item) => item.id === plan.localReleaseId);
+  if (plan.mode === "provider" && release && !sameEdition(release, plan.target))
+    return null;
   if (!release) {
     if (plan.mode === "local") {
       release = materializeLocalRelease(plan.target, localProviderId ?? "");
@@ -204,7 +207,7 @@ export function saveMatchingLinks(
     const draft = plan.assignments[String(targetTrack.id)];
     const provider = findProviderTrack(
       draft?.providerTrackId ?? null,
-      providers,
+      plan.mode === "provider" ? [plan.target] : providers,
     );
     if (plan.mode === "provider") {
       if (draft?.providerTrackId) track.providerTrackId = draft.providerTrackId;

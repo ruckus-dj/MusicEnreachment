@@ -43,7 +43,11 @@ export function matchingEditionDetails(
     ...(country ? { country } : {}),
     trackCount: release.tracks.length,
     formats,
-    mediaCount: media.length,
+    mediaCount:
+      media.length ||
+      new Set(release.tracks.map((track) => track.medium).filter(Boolean))
+        .size ||
+      ("medium" in release && release.medium === "CD" ? 1 : 0),
     labels:
       name || catalogNumber
         ? [
@@ -59,7 +63,7 @@ export function matchingEditionDetails(
 /** Ordered release credits, including join phrases, when the fixture provides them. */
 export function matchingArtistCredit(
   release: OriginalRelease,
-  artists: CatalogArtist[],
+  artists: readonly CatalogArtist[],
 ) {
   const credit = (release.credits ?? [])
     .map(
@@ -105,6 +109,7 @@ export function searchMatchingReleases(
       [
         matchingArtistCredit(release, artists),
         release.title,
+        ...release.tracks.map((track) => track.title),
         details.date,
         details.country,
         ...details.formats,

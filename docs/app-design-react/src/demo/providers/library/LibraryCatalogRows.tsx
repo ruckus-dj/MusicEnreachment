@@ -36,6 +36,7 @@ import {
   effectiveRecordingTitle,
   originalArtistName,
   originalProviders,
+  sameEdition,
   trackNumberFacts,
 } from "./catalogData";
 import type { AbsentCatalogGroup } from "./catalogViewModel";
@@ -49,6 +50,7 @@ import {
 import {
   demoMusicBrainzEntityId,
   musicBrainzEntityHref,
+  releaseMusicBrainzHref,
 } from "./musicBrainzLinks";
 
 type CatalogTrack = Omit<OriginalTrack, "published"> & {
@@ -382,8 +384,8 @@ export function libraryCatalogAlbumResults({
     (entry): LibraryAlbumRow => {
       if (entry.kind === "release") {
         const release = entry.release;
-        const provider = originalProviders.find(
-          (item) => item.id === release.providerId,
+        const provider = originalProviders.find((item) =>
+          sameEdition(release, item),
         );
         const credits = releaseCredits(release);
         return {
@@ -410,15 +412,15 @@ export function libraryCatalogAlbumResults({
               Boolean(provider?.tracks.length) &&
               provider?.tracks.length === release.tracks.length,
           },
-          provider: provider ? "musicbrainz" : "local",
-          providerHref: musicBrainzEntityHref(
-            musicBrainzBaseURL,
-            "release",
-            demoMusicBrainzEntityId(
-              "release",
-              release.providerId ?? release.id,
-            ),
-          ),
+          provider:
+            release.provider &&
+            release.provider !== "MusicBrainz" &&
+            release.provider !== "Local"
+              ? { name: release.provider }
+              : provider
+                ? "musicbrainz"
+                : "local",
+          providerHref: releaseMusicBrainzHref(musicBrainzBaseURL, release),
           selectionReleaseId: release.id,
         };
       }

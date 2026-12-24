@@ -18,12 +18,17 @@ export function useMatchingSearch(
   {
     locale,
     search,
+    catalogs,
     initialSearchLimit,
-  }: Pick<MatchingWorkspaceData, "locale" | "search" | "initialSearchLimit">,
+  }: Pick<
+    MatchingWorkspaceData,
+    "locale" | "catalogs" | "search" | "initialSearchLimit"
+  >,
   selectedItem: ManualSearchSelection | null,
   onSelect: (selection: ManualSearchSelection) => boolean,
   suggestedQuery = "",
 ): ManualSearchModel {
+  const [catalog, setCatalog] = useState("");
   const [draft, setDraft] = useState<string>();
   const query = draft ?? suggestedQuery;
   const [limit, setLimit] = useState(String(initialSearchLimit));
@@ -32,28 +37,29 @@ export function useMatchingSearch(
   const [searchError, setSearchError] = useState(false);
   const [selectionError, setSelectionError] = useState(false);
 
-  function read(offset: number) {
-    try {
-      setResult(
-        search({ query: query.trim(), limit: limitValue(limit), offset }),
-      );
-    } catch {
-      setResult(undefined);
-      setSearchError(true);
-    }
-  }
-
-  async function submit() {
-    if (!query.trim() || !limitValue(limit) || pending) return;
-    // Keep a submitted suggestion paired with its results when the file changes.
+  async function read(offset: number) {
+    if (!catalogs.length || !query.trim() || !limitValue(limit) || pending)
+      return;
     setDraft(query);
     setPending(true);
     setResult(undefined);
     setSearchError(false);
     setSelectionError(false);
-    await Promise.resolve();
-    read(0);
-    setPending(false);
+    try {
+      setResult(
+        await search({
+          catalog: catalog || undefined,
+          query: query.trim(),
+          limit: limitValue(limit),
+          offset,
+        }),
+      );
+    } catch {
+      setResult(undefined);
+      setSearchError(true);
+    } finally {
+      setPending(false);
+    }
   }
 
   function resetResults() {
@@ -68,8 +74,26 @@ export function useMatchingSearch(
     limit,
     offset,
     pending,
-    results: result,
+    catalogs,
+    catalog,
+    disabled: !catalogs.length,
+    onCatalogChange: (value) => {
+      setCatalog(value);
+      resetResults();
+    },
+    results:
+      result?.invalidLink || (result?.unavailable?.length && !result.count)
+        ? undefined
+        : result,
     errors: [
+      ...(result?.unavailable ?? []).map((provider) => ({
+        id: `offline-${provider}`,
+        message: manualSearchMessage(locale, "offline", { provider }),
+        onRetry: () => void read(0),
+      })),
+      ...(result?.invalidLink
+        ? [{ id: "url", message: manualSearchMessage(locale, "invalidLink") }]
+        : []),
       ...(searchError
         ? [
             {
@@ -96,7 +120,7 @@ export function useMatchingSearch(
       setLimit(value);
       resetResults();
     },
-    onSearch: () => void submit(),
+    onSearch: () => void read(0),
     onSelectItem: (selection) => {
       if (
         result?.items.some(
@@ -106,7 +130,7 @@ export function useMatchingSearch(
       )
         setSelectionError(!onSelect(selection));
     },
-    onPrevious: () => read(Math.max(0, offset - limitValue(limit))),
-    onNext: () => read(offset + limitValue(limit)),
+    onPrevious: () => void read(Math.max(0, offset - limitValue(limit))),
+    onNext: () => void read(offset + limitValue(limit)),
   };
 }

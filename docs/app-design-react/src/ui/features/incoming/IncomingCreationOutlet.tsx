@@ -10,6 +10,7 @@ import type { MountedIncomingModel } from "./IncomingModelSource";
 import {
   type IncomingMatchingRoute,
   incomingGroupMatchingHref,
+  incomingGroupsListHref,
 } from "./incomingGroupsRoute";
 
 function IncomingCreationFallbackView({
@@ -229,10 +230,7 @@ function CreationRouteEditor({
       onSave={(draft) =>
         navigateWhenCurrent(
           () => saveRelease(draft),
-          (id) =>
-            incomingGroupMatchingHref(groupId, undefined, {
-              localReleaseId: id,
-            }),
+          () => incomingGroupsListHref(),
         )
       }
       onCancel={() => navigateHash(returnHref(route), true)}

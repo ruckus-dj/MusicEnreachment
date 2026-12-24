@@ -135,7 +135,8 @@ export function demoMusicBrainzEntityId(
   demoKey?: string | null,
 ): string | undefined {
   const key = demoKey?.trim();
-  if (!key || key.startsWith("local:")) return undefined;
+  if (!key || key.startsWith("local:") || key.startsWith("catalog:"))
+    return undefined;
   if (kind === "artist") {
     if (!demoArtists.has(key) || localArtistKeys.has(key)) return undefined;
     return demoUUID(kind, key);
@@ -166,4 +167,16 @@ export function musicBrainzEntityHref(
   const id = mbid?.trim();
   if (!base || !id || !uuidPattern.test(id)) return undefined;
   return `${base}/${kindPaths[kind]}/${id.toLocaleLowerCase("en")}`;
+}
+
+export function releaseMusicBrainzHref(
+  base: string | undefined,
+  release: Pick<FixtureRelease, "id" | "provider" | "providerId">,
+) {
+  if ((release.provider ?? "MusicBrainz") !== "MusicBrainz") return undefined;
+  return musicBrainzEntityHref(
+    base,
+    "release",
+    demoMusicBrainzEntityId("release", release.providerId ?? release.id),
+  );
 }

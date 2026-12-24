@@ -18,7 +18,7 @@ export function MatchingScreenHarness({
   const matching = useMatchingWorkspace({
     data,
     releaseId: selection
-      ? selection.provider === "MusicBrainz"
+      ? selection.provider !== "Local"
         ? selection.id
         : undefined
       : releaseId,

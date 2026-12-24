@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "react-aria-components";
+import { EditionCard, type EditionInfo } from "../../components/EditionCard";
 import { LocalReleaseCancelDialog } from "./LocalReleaseCancelDialog";
 import { LocalReleaseForm } from "./LocalReleaseForm";
 import {
 	LocalReleaseGenreCatalogContent,
 	type LocalReleaseGenreCatalogModel,
 } from "./LocalReleaseGenreCatalogOutlet";
-import type {
-	FindLocalArtists,
-	LocalRecordingDraft,
-	LocalReleaseArtist,
-	LocalReleaseDraft,
-	LocalReleaseRecording,
-	SaveLocalArtist,
+import {
+	type FindLocalArtists,
+	formatLocalDuration,
+	type LocalRecordingDraft,
+	type LocalReleaseArtist,
+	type LocalReleaseDraft,
+	type LocalReleaseRecording,
+	type SaveLocalArtist,
 } from "./localReleaseFormModel";
 import { localReleaseMessages } from "./localReleaseMessages";
 import {
@@ -21,26 +23,71 @@ import {
 	muted,
 	panel,
 	primary,
-	row,
 	rows,
 	secondary,
 	useLookup,
 } from "./localReleaseUi";
-import { useLocalReleaseForm } from "./useLocalReleaseForm";
+import {
+	type LocalReleaseFormInitialValues,
+	useLocalReleaseForm,
+} from "./useLocalReleaseForm";
 
-export type ReleaseCheckHit = {
+export type ReleaseCheckHit = EditionInfo & {
 	id: string;
-	title: string;
-	artist: string;
-	provider: string;
-	details?: string;
+	tracks?: readonly {
+		id: string;
+		number: string;
+		title: string;
+		artist?: string;
+		durationMs?: number;
+	}[];
 };
+
+function EditionTracklist({
+	edition,
+	locale,
+}: {
+	edition: ReleaseCheckHit;
+	locale: "ru" | "en";
+}) {
+	const copy = localReleaseMessages[locale];
+	if (!edition.tracks?.length) return null;
+	return (
+		<details className="min-w-0">
+			<summary className="min-h-11 cursor-pointer py-3 font-medium text-[var(--accent)]">
+				{copy.tracklist}
+			</summary>
+			<ol className={rows} aria-label={edition.title}>
+				{edition.tracks.map((track) => (
+					<li
+						key={track.id}
+						className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-3 py-2"
+					>
+						<span className="text-[var(--muted)] tabular-nums">
+							{track.number}
+						</span>
+						<div className="wrap-anywhere">
+							{track.title}
+							{track.artist && track.artist !== edition.artist && (
+								<p className={muted}>{track.artist}</p>
+							)}
+						</div>
+						<span className="text-[var(--muted)] tabular-nums">
+							{formatLocalDuration(track.durationMs)}
+						</span>
+					</li>
+				))}
+			</ol>
+		</details>
+	);
+}
 
 export type LocalReleaseEditorProps = {
 	locale: "ru" | "en";
 	suggestedArtist: string;
 	suggestedTitle: string;
 	incomingLabel: string;
+	groupDraft?: LocalReleaseFormInitialValues;
 	artists: readonly LocalReleaseArtist[];
 	recordings: readonly LocalReleaseRecording[];
 	checkRelease: (
@@ -69,16 +116,20 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 	const copy = localReleaseMessages[locale];
 	const lookup = useLookup<ReleaseCheckHit>();
 	const [step, setStep] = useState<"check" | "edit">("check");
-	const [returningToCheck, setReturningToCheck] = useState(false);
+	const [query, setQuery] = useState<{ artist: string; title: string }>();
 	const [editionToUse, setEditionToUse] = useState<string>();
 	const heading = useRef<HTMLHeadingElement>(null);
 	const form = useLocalReleaseForm({
+		fromGroup: Boolean(props.groupDraft),
 		initialValues: {
+			...props.groupDraft,
 			artist: props.suggestedArtist,
 			title: props.suggestedTitle,
 		},
 		onSave: props.onSave,
 	});
+	// A second lookup may use different search terms without editing the draft.
+	const search = query ?? form;
 	useEffect(() => heading.current?.focus(), []);
 
 	return (
@@ -107,18 +158,18 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 						>
 							{copy.checkStep}
 						</h2>
-						<p className={muted}>{copy.checkHelp}</p>
+						<p className={muted}>{query ? copy.recheckHelp : copy.checkHelp}</p>
 						<form
 							aria-label={copy.checkStep}
 							className="grid items-end gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
 							onSubmit={(event) => {
 								event.preventDefault();
-								if (!form.title.trim() || lookup.result.kind === "pending")
+								if (!search.title.trim() || lookup.result.kind === "pending")
 									return;
 								void lookup.search((signal) =>
 									props.checkRelease(
-										form.artist.trim(),
-										form.title.trim(),
+										search.artist.trim(),
+										search.title.trim(),
 										signal,
 									),
 								);
@@ -126,18 +177,20 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 						>
 							<Field
 								label={copy.artist}
-								value={form.artist}
+								value={search.artist}
 								onChange={(value) => {
-									form.setArtist(value);
+									if (query) setQuery({ ...query, artist: value });
+									else form.setArtist(value);
 									lookup.reset();
 								}}
 							/>
 							<Field
 								label={copy.release}
-								value={form.title}
+								value={search.title}
 								required
 								onChange={(value) => {
-									form.setTitle(value);
+									if (query) setQuery({ ...query, title: value });
+									else form.setTitle(value);
 									lookup.reset();
 								}}
 							/>
@@ -145,12 +198,23 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 								className={primary}
 								type="submit"
 								isDisabled={
-									!form.title.trim() || lookup.result.kind === "pending"
+									!search.title.trim() || lookup.result.kind === "pending"
 								}
 							>
 								{copy.check}
 							</Button>
 						</form>
+						{query && (
+							<Button
+								className={`${secondary} w-fit`}
+								onPress={() => {
+									if (lookup.result.kind === "pending") lookup.reset();
+									setStep("edit");
+								}}
+							>
+								{copy.resumeDraft}
+							</Button>
+						)}
 						<LookupStatus
 							result={lookup.result}
 							copy={copy}
@@ -161,19 +225,13 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 									{hits.length > 0 && (
 										<ul className={rows} aria-label={copy.editionResults}>
 											{hits.map((hit) => (
-												<li className={row} key={hit.id}>
-													<div className="min-w-0 wrap-anywhere">
-														<strong>{hit.title}</strong>
-														<p className={muted}>
-															{[hit.artist, hit.provider, hit.details]
-																.filter(Boolean)
-																.join(" · ")}
-														</p>
-													</div>
+												<li className="grid min-w-0 gap-1 py-3" key={hit.id}>
+													<EditionCard edition={hit} locale={locale} />
+													<EditionTracklist edition={hit} locale={locale} />
 													<Button
-														className={secondary}
+														className={`${secondary} w-fit`}
 														onPress={() => {
-															if (returningToCheck && form.hasDraft()) {
+															if (query && form.hasDraft()) {
 																setEditionToUse(hit.id);
 																form.setCancel(true);
 															} else {
@@ -187,12 +245,17 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 											))}
 										</ul>
 									)}
-									<Button
-										className={`${primary} w-fit`}
-										onPress={() => setStep("edit")}
-									>
-										{copy.next}
-									</Button>
+									{!query && (
+										<Button
+											className={`${primary} w-fit`}
+											onPress={() => {
+												setQuery({ artist: form.artist, title: form.title });
+												setStep("edit");
+											}}
+										>
+											{copy.next}
+										</Button>
+									)}
 								</>
 							)}
 						</LookupStatus>
@@ -212,11 +275,9 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 							locale={locale}
 							form={form}
 							heading={copy.editStep}
-							titleReadOnly
-							onRecheck={() => {
-								setReturningToCheck(true);
-								setStep("check");
-							}}
+							titleReadOnly={!props.groupDraft}
+							fromGroup={Boolean(props.groupDraft)}
+							onRecheck={() => setStep("check")}
 							suggestedArtist={props.suggestedArtist}
 							artists={props.artists}
 							recordings={props.recordings}

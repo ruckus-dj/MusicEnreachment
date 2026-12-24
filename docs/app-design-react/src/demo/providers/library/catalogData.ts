@@ -318,6 +318,14 @@ export const originalProviders: OriginalRelease[] =
     })),
   }));
 
+type EditionIdentity = Pick<OriginalRelease, "id" | "provider" | "providerId">;
+export function sameEdition(saved: EditionIdentity, target: EditionIdentity) {
+  return (
+    (saved.provider ?? "MusicBrainz") === (target.provider ?? "MusicBrainz") &&
+    saved.providerId === (target.providerId ?? target.id)
+  );
+}
+
 const providerRecordingTitles = new Map<string, string>();
 for (const release of originalProviders) {
   for (const track of release.tracks) {
@@ -699,7 +707,7 @@ export function desiredTags(
     MUSICBRAINZ_ARTISTID: [],
     MUSICBRAINZ_ALBUMID:
       release.manual ||
-      release.provider === "Local" ||
+      (release.provider ?? "MusicBrainz") !== "MusicBrainz" ||
       !release.providerId ||
       !musicBrainzUUID.test(release.providerId)
         ? []

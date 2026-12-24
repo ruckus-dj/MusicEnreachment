@@ -32,6 +32,11 @@ export type UiNotice =
   | { namespace: "incoming"; id: "nothingToPublish" }
   | {
       namespace: "library";
+      id: "localReleaseCreated";
+      params: { title: string; count: number; checks: number };
+    }
+  | {
+      namespace: "library";
       id: "localReleaseSelected";
       params: { title: string };
     };
@@ -65,6 +70,12 @@ export function formatUiNotice(locale: Locale, notice: UiNotice): string {
         ? incomingMessage(locale, "automaticNotice", notice.params)
         : incomingMessage(locale, "noAutomaticNotice");
     case "library":
+      if (notice.id === "localReleaseCreated") {
+        const { title, count, checks } = notice.params;
+        return locale === "ru"
+          ? `Создан релиз «${title}». Сопоставление подтверждено вручную, Local закреплён. Привязано файлов — ${count}. Других групп в очереди на проверку — ${checks}.`
+          : `Created “${title}”. Match confirmed manually and Local pinned. Files linked: ${count}. Other groups queued for review: ${checks}.`;
+      }
       return locale === "ru"
         ? `Для сопоставления входящих выбрано издание Local «${notice.params.title}».`
         : `Local release “${notice.params.title}” selected for incoming matching.`;

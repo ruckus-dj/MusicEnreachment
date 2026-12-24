@@ -1,5 +1,6 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { incomingGroupPlan } from "../../../test/incomingGroupPlan";
+import { GroupRevisionConflict } from "../../../ui/features/local-release/localReleaseFormModel";
 import {
   appendDemoLocalRecord,
   findDemoRecordings,
@@ -13,6 +14,7 @@ import {
   incomingFixtures,
 } from "../incoming/incomingModel";
 import { createLocalProviderState } from "../local-catalog/localProviderModel";
+import { groupReleaseCommand, prepareGroupRelease } from "./createGroupRelease";
 
 function groupById(state: IncomingState, id: string) {
   const group = state.groups.find((item) => item.id === id);
@@ -20,7 +22,7 @@ function groupById(state: IncomingState, id: string) {
   return group;
 }
 
-it("selects a freshly saved release only on the named group and keeps publication state", () => {
+it("preserves unrelated publication plans and confirms reordered group sources once", () => {
   const state = createIncomingState();
   const files = incomingFixtures.files;
   const north = groupById(state, "north");
@@ -45,17 +47,14 @@ it("selects a freshly saved release only on the named group and keeps publicatio
     artistIds: ["arden"],
   });
   const savedTarget = { id: saved.id, title: saved.title ?? "" };
-  const next = selectDemoRelease(state, "hours", savedTarget, true);
+  const next = selectDemoRelease(state, "hours", savedTarget);
   const nextHours = groupById(next, "hours");
 
   expect(nextHours).toEqual({
     ...hours,
     mode: "provider",
     candidateId: saved.id,
-    drafts: { ...hours.drafts, [saved.id]: {} },
   });
-  expect(Object.hasOwn(nextHours.drafts, saved.id)).toBe(true);
-  expect(nextHours.drafts[saved.id]).toEqual({});
   expect(next.groups.filter((item) => item.id !== "hours")).toEqual(
     groupsBefore.filter((item) => item.id !== "hours"),
   );
@@ -77,7 +76,44 @@ it("selects a freshly saved release only on the named group and keeps publicatio
 
   expect(state.groups).toEqual(groupsBefore);
   expect(state.groupId).toBe("north");
-  expect(selectDemoRelease(state, "missing", savedTarget, true)).toBe(state);
+  expect(selectDemoRelease(state, "missing", savedTarget)).toBe(state);
+
+  const prepared = prepareGroupRelease(hours, files, incomingFixtures.artists);
+  const tracks = [...(prepared.initial.tracks ?? [])].reverse();
+  tracks[0].titleOverride = "Edited";
+  const command = groupReleaseCommand(state.inventoryVersion);
+  const commit = vi.fn<Parameters<typeof command>[1]>();
+  const input = {
+    groupId: hours.id,
+    incoming: state,
+    files,
+    sources: prepared.sources,
+    releases: incomingFixtures.releases,
+    localProvider: createLocalProviderState(),
+    draft: {
+      title: "Test",
+      release_group_title: "Test",
+      artistIds: [],
+      genres: [],
+      tracks,
+    },
+  };
+  expect(() => command(input, commit)).toThrow(GroupRevisionConflict);
+  expect(commit).not.toHaveBeenCalled();
+  const id = command(input, commit);
+  expect(command(input, commit)).toBe(id);
+  expect(commit).toHaveBeenCalledOnce();
+  const [result] = commit.mock.calls[0];
+  expect(result.state.plan).toEqual(plan);
+  expect(result.state.receipts[0].positions[0]).toMatchObject({
+    title: "Edited",
+    sourceIds: [hours.fileIds.at(-1)],
+  });
+  expect(result.state.receipts[0].localCreation?.checkGroupIds).not.toContain(
+    hours.id,
+  );
+  expect(groupById(result.state, hours.id).processed).toBe(true);
+  expect(state.groups).toEqual(groupsBefore);
 });
 
 it("finds the fixture recordings and appends one catalog kind without touching the other", () => {

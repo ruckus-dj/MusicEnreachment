@@ -13,6 +13,7 @@ import {
   originalProviders,
   originalReleases,
   publicationMetadataIssues,
+  sameEdition,
   sourceOnlyAudioTagKeys,
 } from "../library/catalogData";
 import { demoReleasePrimaryArtistId } from "../library/libraryPrimaryArtistDemo";
@@ -108,6 +109,7 @@ export type MatchingLinkReceiptPosition = {
  * the data provider; presentation code only maps it to a typed view.
  */
 export type MatchingLinkReceipt = {
+  localCreation?: { method: "manual"; checkGroupIds: string[] };
   id: string;
   groupId: string;
   groupTitle: string;
@@ -403,9 +405,7 @@ function makeGroupPlan(
   const local =
     group.mode === "local"
       ? target
-      : releases.find(
-          (release) => release.providerId === (target.providerId ?? target.id),
-        );
+      : releases.find((release) => sameEdition(release, target));
   return {
     mode: group.mode,
     groupId: group.id,

@@ -73,7 +73,7 @@ export interface LibraryAlbumRow {
   publishedCount?: number | null;
   /** Local coverage may have a different denominator than cached audio totals. */
   publicationCoverage?: { total: number; complete: boolean };
-  provider: "musicbrainz" | "local";
+  provider: "musicbrainz" | "local" | { name: string };
   /** Provider release/group page supplied by the host; absent hides the link. */
   providerHref?: string | null;
   /**
@@ -373,7 +373,9 @@ function fields(
         Brainz
       </span>
     ) : (
-      <span key="provider">{text.local}</span>
+      <span key="provider">
+        {album.provider === "local" ? text.local : album.provider.name}
+      </span>
     ),
   ];
 }

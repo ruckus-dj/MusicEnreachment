@@ -6,6 +6,7 @@ import {
   libraryArtistAddressHref,
   libraryPositionHref,
 } from "../../../ui/features/library/libraryDetailRoute";
+import type { MetadataSourceModel } from "../../../ui/features/library/MetadataSource";
 import type {
   ReleaseOverviewCredit,
   ReleaseOverviewMedia,
@@ -41,10 +42,7 @@ import {
 import { demoPrimaryArtist } from "./libraryPrimaryArtistDemo";
 import { useDemoReleaseMetadataEditorModel } from "./metadata/ReleaseMetadataEditor";
 import { releaseCreditValues } from "./metadata/scopedArtistCredits";
-import {
-  demoMusicBrainzEntityId,
-  musicBrainzEntityHref,
-} from "./musicBrainzLinks";
+import { releaseMusicBrainzHref } from "./musicBrainzLinks";
 import {
   type DemoReleaseCoverEditorModel,
   type DemoReleaseCoverState,
@@ -52,6 +50,7 @@ import {
 } from "./useReleaseCoverEditorDemoModel";
 
 export type ReleaseOverviewScreenProps = {
+  metadataSource?: MetadataSourceModel;
   release: OriginalRelease;
   artists: CatalogArtist[];
   files: SourceFiles;
@@ -79,6 +78,7 @@ export type ReleaseOverviewScreenProps = {
 
 /** Resolved facts and narrow actors for one release overview projection. */
 type ReleaseOverviewDemoModelInput = {
+  metadataSource?: MetadataSourceModel;
   primaryArtistResolution?: ReleaseOverviewScreenProps["primaryArtistResolution"];
   locale: Locale;
   release: OriginalRelease;
@@ -109,6 +109,7 @@ type ReleaseOverviewDemoModelInput = {
  * position route owns the workspace selection.
  */
 function buildReleaseOverviewDemoModel({
+  metadataSource,
   primaryArtistResolution,
   locale,
   release,
@@ -237,14 +238,7 @@ function buildReleaseOverviewDemoModel({
       ? release.tracks.reduce((sum, track) => sum + (track.duration ?? 0), 0)
       : null;
   const ariaLabel = `${release.title} · ${release.year} · ${release.catalog || "—"}`;
-  const providerHref =
-    release.provider === "Local"
-      ? undefined
-      : musicBrainzEntityHref(
-          musicBrainzBaseURL,
-          "release",
-          demoMusicBrainzEntityId("release", release.providerId ?? release.id),
-        );
+  const providerHref = releaseMusicBrainzHref(musicBrainzBaseURL, release);
   const primary = demoPrimaryArtist(
     releaseCreditValues(release, artists),
     artists,
@@ -253,6 +247,7 @@ function buildReleaseOverviewDemoModel({
   );
 
   return {
+    metadataSource,
     libraryHref: meloTrovePaths.library,
     artistHref: primary.effectiveId
       ? libraryArtistAddressHref(primary.effectiveId)
@@ -269,7 +264,7 @@ function buildReleaseOverviewDemoModel({
         release.provider === "Local"
           ? "Local"
           : release.providerId
-            ? `${release.provider || "MusicBrainz"} · ${release.providerId}`
+            ? release.provider || "MusicBrainz"
             : m("localRelease"),
       palette: release.color || artist?.color,
       artwork:
@@ -347,6 +342,7 @@ const emptySelection: ReadonlySet<string> = new Set();
 
 /** Provides facts and actions for the requested edition. */
 export function useReleaseOverviewDemoModel({
+  metadataSource,
   release: givenRelease,
   artists,
   files,
@@ -379,6 +375,7 @@ export function useReleaseOverviewDemoModel({
   };
 
   return buildReleaseOverviewDemoModel({
+    metadataSource,
     locale,
     release,
     artists,

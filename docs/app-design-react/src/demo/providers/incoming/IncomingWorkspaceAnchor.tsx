@@ -14,12 +14,16 @@ import {
 } from "./IncomingScreen";
 
 type DemoIncomingInputs = {
+  matchingPolicy?: { catalogs: readonly string[]; threshold: number };
+  musicBrainzBaseURL?: string;
   list: IncomingScreenProps;
   creationData?: IncomingCreationData | null;
 };
 
 export function useDemoIncomingWorkspaceData({
   list,
+  matchingPolicy,
+  musicBrainzBaseURL,
   creationData,
 }: DemoIncomingInputs): IncomingWorkspaceData & {
   matching?: IncomingMatchingSource;
@@ -39,6 +43,8 @@ export function useDemoIncomingWorkspaceData({
       ? {
           useModel: useDemoMatchingReview.bind(null, {
             ...list,
+            matchingPolicy,
+            musicBrainzBaseURL,
             route: matching,
             hidden: !current || Boolean(current.creatingLocalRelease),
             rows: listModel.groups?.rows ?? [],

@@ -124,11 +124,23 @@ it.each([
   expect(selectRelease).toHaveBeenCalledExactlyOnceWith("result");
 });
 
-it("routes a saved Local ID and preserves the exact matching selector on cancel", async () => {
+it("returns to incoming after confirmation and preserves the exact matching selector on cancel", async () => {
   const saveRelease = vi.fn(async () => "new local");
   const read = (): IncomingCreationResult => ({
     kind: "editor",
-    editor: { ...editor, checkRelease: async () => [] },
+    editor: {
+      ...editor,
+      checkRelease: async () => [],
+      groupDraft: {
+        tracks: ["one", "two"].map((id) => ({
+          id,
+          recordingId: id,
+          sourceName: `${id}.flac`,
+          titleOverride: id,
+          durationOverrideMs: 120000,
+        })),
+      },
+    },
     useRelease: () => undefined,
     saveRelease,
   });
@@ -150,18 +162,33 @@ it("routes a saved Local ID and preserves the exact matching selector on cancel"
       name: "No suitable edition — continue",
     }),
   );
+  fireEvent.click(screen.getByRole("button", { name: "Edit position 1" }));
+  fireEvent.change(
+    screen.getByRole("textbox", { name: "Title at this position" }),
+    {
+      target: { value: "Edited" },
+    },
+  );
+  fireEvent.change(
+    screen.getByRole("combobox", { name: "Position · Edited" }),
+    { target: { value: "1" } },
+  );
   fireEvent.click(
-    screen.getByRole("button", { name: "Save release and return" }),
+    screen.getByRole("button", { name: "Create release and pin Local" }),
   );
-  await waitFor(() =>
-    expect(window.location.hash).toBe(
-      incomingGroupMatchingHref(route.groupId, undefined, {
-        localReleaseId: "new local",
-      }),
-    ),
-  );
+  await waitFor(() => expect(window.location.hash).toBe("#/incoming-groups"));
   expect(saveRelease).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ title: "Example Record" }),
+    expect.objectContaining({
+      title: "Example Record",
+      tracks: [
+        expect.objectContaining({ id: "two" }),
+        expect.objectContaining({
+          id: "one",
+          titleOverride: "Edited",
+          sourceName: "one.flac",
+        }),
+      ],
+    }),
   );
 });
 

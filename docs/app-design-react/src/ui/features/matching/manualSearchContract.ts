@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 /** Search presentation contract. Provider loading and preparation stay in the controller. */
 export type ManualSearchViewLocale = "en" | "ru";
 
-export type ManualSearchProvider = "Local" | "MusicBrainz";
+export type ManualSearchProvider = string;
 
 /** Unified edition search across providers, or the MusicBrainz-only consumer. */
 export type ManualSearchVariant = "editions" | "musicbrainz";
@@ -12,6 +12,7 @@ export type ManualSearchViewItem = {
 	id: string;
 	title: string;
 	provider: ManualSearchProvider;
+	href?: string;
 	artistCredit?: string;
 	disambiguation?: string;
 	releaseGroupTitle?: string;
@@ -46,6 +47,9 @@ export type ManualSearchViewProps = {
 	variant?: ManualSearchVariant;
 	compact?: boolean;
 	actions?: ReactNode;
+	catalogs?: readonly string[];
+	catalog?: string;
+	onCatalogChange?: (catalog: string) => void;
 	query: string;
 	limit: string;
 	offset: number;
@@ -64,6 +68,12 @@ export type ManualSearchViewProps = {
 
 export const manualSearchViewMessages = {
 	en: {
+		catalog: "Catalog",
+		all: "All enabled catalogs",
+		none: "No catalogs enabled",
+
+		offline: "{provider} is unavailable. Results may be incomplete.",
+		invalidLink: "No selected catalog recognizes this release link.",
 		invalidResults: "MusicBrainz returned invalid search results.",
 		invalidLocalResults: "Local returned invalid search results.",
 		readResultsFailed: "Could not read search results.",
@@ -77,10 +87,10 @@ export const manualSearchViewMessages = {
 		searchDescription:
 			"Enter an artist and release title together in one query. Search runs only after you submit a request; results do not start preparation automatically.",
 		searchDescriptionEditions:
-			"Enter an artist, a release title, or both to search Local and MusicBrainz.",
+			"Enter an artist, album, track, year, release ID or link.",
 		searchQuery: "Artist and release title",
-		searchPlaceholder: "Artist or release title",
-		searchScopeEditions: "Search Local and MusicBrainz",
+		searchPlaceholder: "Artist, album, track, year, ID or URL",
+		searchScopeEditions: "Search catalogs",
 		resultLimit: "Number of results",
 		resultsPerPage: "Results per page",
 		invalidPageSize: "Enter a whole number from 1 to 100.",
@@ -88,14 +98,14 @@ export const manualSearchViewMessages = {
 		searching: "Searching MusicBrainz…",
 		searchingEditions: "Searching editions…",
 		noMatches: "No matches found.",
-		score: "MusicBrainz score: {score}",
+		score: "Search score: {score}",
 		releaseArtist: "Artist: {artist}",
 		releaseDate: "Released: {date}",
 		releaseCountry: "Country: {country}",
 		releaseGroup: "Release group: {title}",
 		releaseTracks: "Tracks: {count}",
 		releaseFormats: "Format: {formats}",
-		discCount: "{count} discs",
+		discCount: "Discs: {count}",
 		releaseLabels: "Labels: {labels}",
 		catalogNumbers: "Catalog no.: {numbers}",
 		selectRelease: "Choose",
@@ -111,6 +121,12 @@ export const manualSearchViewMessages = {
 		retryReading: "Retry reading results",
 	},
 	ru: {
+		catalog: "Каталог",
+		all: "Все включённые каталоги",
+		none: "Нет включённых каталогов",
+
+		offline: "Каталог {provider} недоступен. Выдача может быть неполной.",
+		invalidLink: "Выбранные каталоги не распознали ссылку на издание.",
 		invalidResults: "MusicBrainz вернул некорректные результаты поиска.",
 		invalidLocalResults: "Local вернул некорректные результаты поиска.",
 		readResultsFailed: "Не удалось прочитать результаты поиска.",
@@ -124,10 +140,10 @@ export const manualSearchViewMessages = {
 		searchDescription:
 			"Введите артиста и название издания одним поисковым запросом. Поиск выполняется только после отправки; результаты не запускают подготовку автоматически.",
 		searchDescriptionEditions:
-			"Введите артиста, название издания или оба поля в одной строке. Поиск идёт по каталогам Local и MusicBrainz.",
+			"Введите исполнителя, альбом, трек, год, идентификатор или ссылку на издание.",
 		searchQuery: "Артист и название издания",
-		searchPlaceholder: "Исполнитель или название издания",
-		searchScopeEditions: "Поиск в Local и MusicBrainz",
+		searchPlaceholder: "Исполнитель, альбом, трек, год, ID или URL",
+		searchScopeEditions: "Поиск по каталогам",
 		resultLimit: "Количество результатов",
 		resultsPerPage: "Результатов на странице",
 		invalidPageSize: "Введите целое число от 1 до 100.",
@@ -135,7 +151,7 @@ export const manualSearchViewMessages = {
 		searching: "Поиск MusicBrainz…",
 		searchingEditions: "Ищем издания…",
 		noMatches: "Совпадений нет.",
-		score: "Оценка MusicBrainz: {score}",
+		score: "Оценка поиска: {score}",
 		releaseArtist: "Исполнитель: {artist}",
 		releaseDate: "Дата релиза: {date}",
 		releaseCountry: "Страна: {country}",

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type {
   MatchingBoardData,
   MatchingTarget,
@@ -23,15 +23,24 @@ import {
   type IncomingState,
   incomingFixtures,
   type MatchingLinkReceipt,
+  matchingDraftKey,
   providerReleases,
   sourceIds,
   unassignFile,
   usableFile,
 } from "../incoming/incomingModel";
-import type { CatalogArtist, OriginalRelease } from "../library/catalogData";
+import {
+  type CatalogArtist,
+  type OriginalRelease,
+  sameEdition,
+} from "../library/catalogData";
 import type { PublicationDestination } from "../publication/publicationOutput";
 import { prepareDemoMatchingEdition } from "./matchingEditionPreparation";
-import { searchDemoMatchingEditions } from "./matchingEditionSearch";
+import {
+  projectEditions,
+  projectionKey,
+  searchDemoMatchingEditions,
+} from "./matchingEditionSearch";
 import { saveMatchingLinks } from "./matchingLinks";
 import { readDemoReceiptPublication } from "./matchingReceiptPublicationData";
 import type { MatchingReceiptPublicationQueuePort } from "./matchingReceiptPublicationQueue";
@@ -41,7 +50,14 @@ import {
 } from "./matchingSearch";
 import { useDemoReceiptPublicationData } from "./useDemoReceiptPublicationData";
 
+const orbitPairScores: Readonly<Record<string, number>> = {
+  "north-f5": 58,
+  "north-f8": 66,
+};
+
 type DemoMatchingInputs = {
+  matchingPolicy?: { catalogs: readonly string[]; threshold: number };
+  musicBrainzBaseURL?: string;
   destination?: PublicationDestination;
   files?: IncomingFiles;
   releases?: IncomingReleases;
@@ -60,6 +76,7 @@ function describeTarget(
 ): MatchingTarget {
   return {
     id: release.id,
+    provider: release.provider ?? "MusicBrainz",
     mode,
     hasTrackList: release.tracks.length > 0,
     detail: [
@@ -75,35 +92,11 @@ function describeTarget(
 function receiptMatchesTarget(
   receipt: MatchingLinkReceipt,
   target: OriginalRelease,
-  mode: MatchingTarget["mode"],
-) {
-  const id = String(target.id);
-  if (mode === "local") {
-    return (
-      target.providerId != null &&
-      receipt.providerReleaseId === target.providerId
-    );
-  }
-  return (
-    receipt.releaseId === id ||
-    receipt.providerReleaseId === id ||
-    (target.providerId != null &&
-      receipt.providerReleaseId === target.providerId) ||
-    receipt.releaseId === `import-${id}`
-  );
-}
-
-function exactLocalRelease(
-  target: OriginalRelease,
   releases: IncomingReleases,
 ) {
-  return target.providerId
-    ? releases.filter(
-        (release) =>
-          release.provider === "Local" &&
-          release.providerId === target.providerId,
-      )
-    : [];
+  return releases.some(
+    (saved) => saved.id === receipt.releaseId && sameEdition(saved, target),
+  );
 }
 
 export function useDemoMatchingData({
@@ -111,7 +104,9 @@ export function useDemoMatchingData({
   destination,
   files = incomingFixtures.files,
   releases: givenReleases,
-  providers = providerReleases,
+  providers: supplied = providerReleases,
+  matchingPolicy,
+  musicBrainzBaseURL = "https://musicbrainz.org",
   artists = incomingFixtures.artists,
   state: givenState,
   onState,
@@ -119,6 +114,13 @@ export function useDemoMatchingData({
   publication,
 }: DemoMatchingInputs & { groupId?: string }): MatchingWorkspaceData {
   const { locale } = useI18n();
+  const catalogs = matchingPolicy?.catalogs ?? [
+    ...new Set(supplied.map((item) => item.provider ?? "MusicBrainz")),
+  ];
+  const threshold = matchingPolicy?.threshold ?? 70;
+  const providers = projectEditions(supplied, catalogs.includes("Orbit"));
+  const orbitFailed = useRef(false);
+  const [orbitRevision, setOrbitRevision] = useState(0);
   const [localState, setLocalState] = useState(createIncomingState);
   const [localReleases, setLocalReleases] = useState<IncomingReleases>(() =>
     structuredClone(incomingFixtures.releases),
@@ -129,15 +131,20 @@ export function useDemoMatchingData({
   const group = state.groups.find((item) => item.id === activeGroupId);
   const storedTarget = group ? findTarget(group, releases, providers) : null;
   const searchableEditions = providers.filter(
-    (release) => release.provider !== "Local" || release.tracks.length > 0,
+    (release) =>
+      catalogs.includes(release.provider ?? "MusicBrainz") &&
+      release.tracks.length > 0,
   );
-  const resolveTarget = ({ id, mode }: MatchingTarget) =>
+  const resolveTarget = ({ id, mode, provider }: MatchingTarget) =>
     providers.find(
       (release) =>
         release.id === id &&
+        (release.provider ?? "MusicBrainz") === provider &&
         (mode === "local") === (release.provider === "Local"),
     ) ??
-    (storedTarget?.id === id && group?.mode === mode
+    (storedTarget?.id === id &&
+    (storedTarget.provider ?? "MusicBrainz") === provider &&
+    group?.mode === mode
       ? storedTarget
       : undefined);
   const draftGroup = (
@@ -146,12 +153,80 @@ export function useDemoMatchingData({
   ): IncomingGroup => ({
     ...source,
     mode: target.mode,
-    drafts: { ...source.drafts },
+    drafts: structuredClone(source.drafts),
   });
 
+  // Both the board and the save projection start from the same scored pairs.
+  function reviewDraft(
+    source: IncomingGroup,
+    target: MatchingTarget,
+    release: OriginalRelease,
+  ) {
+    const draft = draftGroup(source, target);
+    // A split deliberately starts with an empty draft for the current edition.
+    // Only seed new drafts. Existing assignments include explicit user choices.
+    const existing = Object.hasOwn(
+      source.drafts,
+      matchingDraftKey(target.mode, release.id),
+    );
+    const assignments = getDraft(draft, files, providers, releases, release);
+    const pairs = source.fileIds.flatMap((sourceId) => {
+      const file = files[sourceId];
+      if (
+        !file?.providerTrackId ||
+        !usableFile(file) ||
+        target.mode === "local"
+      )
+        return [];
+      // File evidence refers to MusicBrainz. Only the synthetic Orbit edition
+      // has an independent set of corresponding source/position pairs.
+      const orbitPosition = /^north-f([1-8])$/.exec(sourceId)?.[1];
+      const trackId =
+        target.provider === "MusicBrainz"
+          ? projectionKey(target.provider, file.providerTrackId)
+          : target.provider === "Orbit" &&
+              release.providerId === "p-north" &&
+              orbitPosition
+            ? projectionKey(target.provider, "p-north-t" + orbitPosition)
+            : undefined;
+      if (!trackId) return [];
+      if (!release.tracks.some((track) => track.id === trackId)) return [];
+      // Illustrative pair evidence for the two editions, independent of album eligibility.
+      const score =
+        file.confidence === "high"
+          ? target.provider === "Orbit"
+            ? (orbitPairScores[sourceId] ?? 91)
+            : 97
+          : 43;
+      if (existing) return [{ sourceId, trackId, score }];
+      if (score < threshold) unassignFile(assignments, trackId, sourceId);
+      else if (!sourceIds(assignments[trackId]).includes(sourceId)) {
+        assignFile(
+          draft,
+          trackId,
+          sourceId,
+          files,
+          releases,
+          providers,
+          release,
+        );
+      }
+      return [{ sourceId, trackId, score }];
+    });
+    return { draft, assignments, pairs };
+  }
+
+  const revision = JSON.stringify([
+    state.inventoryVersion,
+    threshold,
+    catalogs,
+    orbitRevision,
+    group?.fileIds.map((id) => [id, files[id]?.sha256, usableFile(files[id])]),
+  ]);
   return {
     locale,
-    revision: state.inventoryVersion,
+    catalogs,
+    revision,
     initialSearchLimit: DEFAULT_MATCHING_PAGE_SIZE,
     group: group
       ? {
@@ -195,19 +270,32 @@ export function useDemoMatchingData({
         artists,
       ),
     ),
-    search: (request) =>
-      searchDemoMatchingEditions(request, searchableEditions, artists),
-    prepare: (request) => prepareDemoMatchingEdition(request, providers),
+    async search(request) {
+      const unavailable =
+        request.catalog === "Orbit" &&
+        catalogs.includes("Orbit") &&
+        !orbitFailed.current;
+      if (unavailable) orbitFailed.current = true;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return searchDemoMatchingEditions(
+        request,
+        searchableEditions,
+        artists,
+        musicBrainzBaseURL,
+        unavailable ? ["Orbit"] : [],
+      );
+    },
+    preparationEnabled: catalogs.includes("MusicBrainz"),
+    prepare: (request) =>
+      prepareDemoMatchingEdition(
+        request,
+        searchableEditions,
+        musicBrainzBaseURL,
+      ),
     readBoard(target): MatchingBoardData | null {
       const release = resolveTarget(target);
       if (!group || !release) return null;
-      const assignments = getDraft(
-        draftGroup(group, target),
-        files,
-        providers,
-        releases,
-        release,
-      );
+      const { assignments, pairs } = reviewDraft(group, target, release);
       const board = fixtureMatchingBoard(
         group.id,
         group.fileIds,
@@ -218,6 +306,19 @@ export function useDemoMatchingData({
       );
       return {
         release: board.release,
+        review:
+          target.mode === "local"
+            ? undefined
+            : {
+                threshold,
+                pairs,
+                reason:
+                  target.provider === "Orbit" && orbitRevision
+                    ? "changed"
+                    : group.id === "north"
+                      ? "unconfirmed"
+                      : undefined,
+              },
         associations: board.associations,
         positionLabels: Object.fromEntries(
           release.tracks.map((track) => [
@@ -235,7 +336,7 @@ export function useDemoMatchingData({
           (item) =>
             item.groupId === activeGroupId &&
             (!target ||
-              (release && receiptMatchesTarget(item, release, target.mode))),
+              (release && receiptMatchesTarget(item, release, releases))),
         )
         .at(-1);
       if (!receipt) return undefined;
@@ -278,17 +379,30 @@ export function useDemoMatchingData({
         },
       };
     },
-    saveLinks({ groupId, target, revision, trackIds, edits, associations }) {
+    saveLinks({
+      groupId,
+      target,
+      revision: expected,
+      trackIds,
+      edits,
+      associations,
+    }) {
       const release = resolveTarget(target);
       if (
         group?.id !== groupId ||
         !release ||
-        revision !== state.inventoryVersion ||
+        expected !== revision ||
         release.tracks.length !== trackIds.length ||
         release.tracks.some((track, index) => track.id !== trackIds[index])
       )
         return undefined;
-      let existing: OriginalRelease | undefined;
+      if (target.provider === "Orbit" && !orbitRevision) {
+        setOrbitRevision(1);
+        return undefined;
+      }
+      const exact = releases.filter((item) => sameEdition(item, release));
+      if (exact.length > 1) return undefined;
+      const existing = exact[0];
       if (target.mode === "local") {
         const current = providers.some(
           (item) =>
@@ -297,24 +411,11 @@ export function useDemoMatchingData({
             item.providerId === release.providerId,
         );
         if (!release.providerId || !current) return undefined;
-        const exact = exactLocalRelease(release, releases);
-        if (exact.length > 1) return undefined;
-        existing = exact[0];
-      } else {
-        existing = releases.find(
-          (item) =>
-            item.providerId === release.id ||
-            item.providerId === release.providerId,
-        );
       }
 
-      const editGroup = draftGroup(group, target);
-      editGroup.drafts = structuredClone(editGroup.drafts);
-      const assignments = getDraft(
-        editGroup,
-        files,
-        providers,
-        releases,
+      const { draft: editGroup, assignments } = reviewDraft(
+        group,
+        target,
         release,
       );
       for (const { action, trackId, sourceId } of edits) {

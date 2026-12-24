@@ -4,15 +4,14 @@ import {
   MusicBrainzBasicAuthFields,
   type MusicBrainzBasicAuthProps,
 } from "../setup/MusicBrainzBasicAuthFields";
-import { SettingsHelpDetails } from "./SettingsHelpDetails";
+import { ProviderOrder, type ProviderOrderModel } from "./ProviderOrder";
 
 const english = {
   title: "Metadata providers",
   autosaveHint:
-    "Valid mode changes and the LRCLIB switch save automatically. For a new self-hosted server, save and check MusicBrainz first.",
-  autosaveDetails:
-    "On an already saved server, the throttling switch saves automatically.",
-  detailsLabel: "Details",
+    "Each category has its own order. Changes save automatically for new matches. To update existing albums, preview and confirm catalogue priorities separately.",
+  modeHelp:
+    "Valid mode changes save automatically. Save and check a new self-hosted server first.",
   acoustIDTitle: "AcoustID",
   acoustIDKey: "AcoustID application key",
   keySaved: "The key is saved. Its value cannot be read from settings.",
@@ -46,11 +45,6 @@ const english = {
   invalidDelay: "Enter a request interval from 0 to 60 seconds.",
   unsavedMusicBrainz: "MusicBrainz has unsaved changes.",
   saveAndCheckMusicBrainz: "Save and check MusicBrainz",
-  lrclibTitle: "LRCLIB",
-  lrclibEnabled: "LRCLIB is enabled",
-  lrclibHelp:
-    "Saves automatically. When off, no new lyric requests are made. Saved lyrics and current publications are unchanged.",
-  unsavedLrclib: "LRCLIB has unsaved changes.",
 } as const;
 
 type SettingsProvidersCopy = Record<keyof typeof english, string>;
@@ -58,10 +52,9 @@ type SettingsProvidersCopy = Record<keyof typeof english, string>;
 const russian: SettingsProvidersCopy = {
   title: "Провайдеры метаданных",
   autosaveHint:
-    "Допустимый режим MusicBrainz и переключатель LRCLIB сохраняются автоматически. Новый собственный сервер нужно сохранить и проверить.",
-  autosaveDetails:
-    "Для уже сохранённого сервера ограничение частоты сохраняется автоматически.",
-  detailsLabel: "Подробнее",
+    "В каждой категории свой порядок. Изменения автоматически сохраняются для новых сопоставлений. Чтобы применить приоритеты каталогов к существующим альбомам, отдельно просмотрите и подтвердите изменения.",
+  modeHelp:
+    "Допустимый режим сохраняется автоматически. Новый собственный сервер сначала сохраните и проверьте.",
   acoustIDTitle: "AcoustID",
   acoustIDKey: "Ключ приложения AcoustID",
   keySaved: "Ключ сохранён. Его значение нельзя прочитать из настроек.",
@@ -96,11 +89,6 @@ const russian: SettingsProvidersCopy = {
   invalidDelay: "Введите интервал запросов от 0 до 60 секунд.",
   unsavedMusicBrainz: "Есть несохранённые изменения MusicBrainz.",
   saveAndCheckMusicBrainz: "Сохранить и проверить MusicBrainz",
-  lrclibTitle: "LRCLIB",
-  lrclibEnabled: "LRCLIB включён",
-  lrclibHelp:
-    "Сохраняется автоматически. Когда выключено, новые запросы текстов не выполняются. Сохранённые тексты и текущие публикации не меняются.",
-  unsavedLrclib: "Есть несохранённые изменения LRCLIB.",
 };
 
 type SettingsProvidersLocale = "en" | "ru";
@@ -138,10 +126,7 @@ export interface SettingsProvidersSnapshot {
     dirty: boolean;
     basicAuth?: MusicBrainzBasicAuthProps;
   };
-  lrclib: {
-    enabled: boolean;
-    dirty: boolean;
-  };
+  order: ProviderOrderModel;
   errors?: SettingsProvidersErrors;
 }
 
@@ -155,7 +140,6 @@ export interface SettingsProvidersActions {
   onMusicBrainzDelaySecondsChange: (value: string) => void;
   onMusicBrainzMetadataIntervalChange: (value: string) => void;
   onSaveAndCheckMusicBrainz: () => void;
-  onLrclibEnabledChange: (enabled: boolean) => void;
 }
 
 interface SettingsProvidersSectionProps {
@@ -186,8 +170,6 @@ const fieldIds = {
   musicBrainzManualSaveHelp: "settings-musicBrainz-save-help",
   musicBrainzThrottle: "settings-musicBrainzThrottle",
   autosaveHelp: "settings-providers-autosave-help",
-  lrclibEnabled: "settings-lrclib-enabled",
-  lrclibHelp: "settings-lrclib-help",
 } as const;
 
 const styles = {
@@ -222,7 +204,7 @@ export function SettingsProvidersSection({
 }: SettingsProvidersSectionProps) {
   const copy = messages[locale];
   const errors = snapshot.errors;
-  const { acoustID, musicBrainz, lrclib } = snapshot;
+  const { acoustID, musicBrainz } = snapshot;
   return (
     <section
       aria-labelledby="settings-providers-title"
@@ -232,14 +214,10 @@ export function SettingsProvidersSection({
         <h2 id="settings-providers-title" className={styles.heading}>
           {copy.title}
         </h2>
-        <p id={fieldIds.autosaveHelp} className={styles.help}>
-          {copy.autosaveHint}
-        </p>
-        <SettingsHelpDetails label={copy.detailsLabel}>
-          <p>{copy.autosaveDetails}</p>
-        </SettingsHelpDetails>
+        <p className={styles.help}>{copy.autosaveHint}</p>
       </div>
 
+      <ProviderOrder locale={locale} model={snapshot.order} />
       <section
         aria-labelledby="settings-acoustid-title"
         className={styles.group}
@@ -292,6 +270,9 @@ export function SettingsProvidersSection({
         <h3 id="settings-musicbrainz-title" className={styles.groupHeading}>
           {copy.musicBrainzTitle}
         </h3>
+        <p id={fieldIds.autosaveHelp} className={styles.help}>
+          {copy.modeHelp}
+        </p>
         <div className={styles.field}>
           <label htmlFor={fieldIds.musicBrainzMode}>
             {copy.musicBrainzMode}
@@ -491,19 +472,6 @@ export function SettingsProvidersSection({
             {copy.saveAndCheckMusicBrainz}
           </AppButton>
         </div>
-      </section>
-
-      <section aria-labelledby="settings-lrclib-title" className={styles.group}>
-        <h3 id="settings-lrclib-title" className={styles.groupHeading}>
-          {copy.lrclibTitle}
-        </h3>
-        <AppSwitch
-          label={copy.lrclibEnabled}
-          description={copy.lrclibHelp}
-          isSelected={lrclib.enabled}
-          onChange={actions.onLrclibEnabledChange}
-        />
-        {lrclib.dirty && <p className={styles.help}>{copy.unsavedLrclib}</p>}
       </section>
     </section>
   );

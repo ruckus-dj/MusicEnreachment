@@ -1,5 +1,12 @@
-import { type ReactNode, useId, useRef, useState } from "react";
+import {
+	type ReactNode,
+	useId,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import { AppButton } from "../../components/AppButton";
+import { focusView } from "../../components/useViewFocus";
 import type { MatchingScreenViewWorkspace } from "./MatchingScreenView";
 
 function counts(board: NonNullable<MatchingScreenViewWorkspace["board"]>) {
@@ -76,6 +83,153 @@ function CommitBar({ model }: { model: MatchingScreenViewWorkspace }) {
 	);
 }
 
+type PairReview = NonNullable<MatchingScreenViewWorkspace["pairReview"]>;
+type ReviewPair = PairReview["pairs"][number];
+
+function PairNavigator({
+	review,
+	board,
+	ru,
+	jump,
+}: {
+	review: PairReview;
+	board: NonNullable<MatchingScreenViewWorkspace["board"]>;
+	ru: boolean;
+	jump: (pair: ReviewPair) => void;
+}) {
+	const { reason, pairs, threshold } = review;
+	const dialog = useRef<HTMLDialogElement>(null);
+	const title = useId();
+	const current = pairs.findIndex(
+		(pair) =>
+			pair.sourceId === board.selectedSourceId &&
+			pair.trackId === board.inspectedTrackId,
+	);
+	const next = pairs[current + 1] ?? pairs[0];
+	const heading = reason ?? (ru ? "Ниже порога" : "Below threshold");
+	const limit = ru ? "Порог" : "Threshold";
+	const action =
+		current >= 0 && pairs.length > 1
+			? ru
+				? "Следующая"
+				: "Next"
+			: ru
+				? "К паре"
+				: "Go to pair";
+	return (
+		<div className="flex min-w-0 shrink-0 items-center gap-2 text-sm">
+			<span
+				className="min-w-0 truncate font-medium text-[var(--warning)]"
+				title={heading}
+			>
+				{heading}
+			</span>
+			{next && (
+				<AppButton
+					size="sm"
+					className="shrink-0 pointer-coarse:min-h-11"
+					isDisabled={board.disabled}
+					aria-label={`${action} · ${next.file} → ${next.position} · ${next.score}% · ${limit} ${threshold}%`}
+					onPress={() => jump(next)}
+				>
+					{action}
+					<span className="hidden max-w-48 truncate min-[900px]:inline">
+						{next.position}
+					</span>
+					<span className="hidden tabular-nums min-[560px]:inline">
+						{next.score}% · {limit} {threshold}%
+					</span>
+				</AppButton>
+			)}
+			<AppButton
+				variant="ghost"
+				size="sm"
+				className="shrink-0 pointer-coarse:min-h-11"
+				aria-haspopup="dialog"
+				onPress={() => dialog.current?.showModal()}
+			>
+				{ru ? "Детали" : "Details"}
+				{pairs.length ? ` (${pairs.length})` : ""}
+			</AppButton>
+			<dialog
+				ref={dialog}
+				aria-labelledby={title}
+				className="m-auto max-h-[85dvh] w-[min(34rem,calc(100vw-2rem))] overflow-auto overscroll-contain rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4 text-[var(--ink)] shadow-xl backdrop:bg-black/40"
+			>
+				<div className="flex items-center justify-between gap-2">
+					<h2 id={title} className="font-semibold">
+						{heading}
+					</h2>
+					<AppButton
+						size="sm"
+						className="pointer-coarse:min-h-11"
+						onPress={() => dialog.current?.close()}
+					>
+						{ru ? "Закрыть" : "Close"}
+					</AppButton>
+				</div>
+				{reason && (
+					<>
+						<p className="mt-3">{review.explanation}</p>
+						<p className="mt-2">
+							{ru
+								? "Прежнее назначение, опубликованный файл и теги сохранены."
+								: "The previous assignment, published file and tags are unchanged."}
+						</p>
+						<p className="mt-1 text-[var(--muted)]">
+							{ru
+								? "Проверьте соответствие или выберите другое издание."
+								: "Review the match or choose another edition."}
+						</p>
+					</>
+				)}
+				{!pairs.length && (
+					<p className="mt-3 font-medium">
+						{limit} {threshold}%
+					</p>
+				)}
+				{pairs.length > 0 && (
+					<>
+						<p className="mt-3 mb-2 text-[var(--muted)]">
+							{ru
+								? "Пары ниже порога можно назначить вручную. Выберите пару для сравнения."
+								: "Pairs below the threshold can be assigned manually. Select a pair to compare."}
+						</p>
+						<ul className="divide-y divide-[var(--line)]">
+							{pairs.map((pair) => (
+								<li key={JSON.stringify([pair.sourceId, pair.trackId])}>
+									<button
+										type="button"
+										disabled={board.disabled}
+										className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-md p-2 text-left hover:bg-[var(--raised)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+										onClick={() => {
+											dialog.current?.close();
+											jump(pair);
+										}}
+									>
+										<span className="min-w-0 wrap-anywhere">
+											{pair.file}
+											<span className="block text-[var(--muted)]">
+												→ {pair.position}
+											</span>
+										</span>
+										<span className="shrink-0 font-medium text-[var(--warning)] tabular-nums">
+											{pair.score}%
+											<span className="block text-xs text-[var(--muted)]">
+												{limit} {threshold}%
+											</span>
+										</span>
+									</button>
+								</li>
+							))}
+						</ul>
+					</>
+				)}
+			</dialog>
+		</div>
+	);
+}
+
 const heights = [
 	"h-1/5",
 	"h-1/4",
@@ -109,8 +263,40 @@ export function MatchingWorkspaceLayout({
 	const id = useId();
 	const ru = model.locale === "ru";
 	const title = ru ? "Сведения о файле" : "File details";
+	const [jumpTarget, setJumpTarget] = useState<ReviewPair>();
+	useLayoutEffect(() => {
+		if (!jumpTarget) return;
+		setJumpTarget(undefined);
+		const scroll = { block: "nearest" } as const;
+		area.current
+			?.querySelector<HTMLElement>("[data-matching-sources] [data-selected]")
+			?.scrollIntoView?.(scroll);
+		focusView(
+			area.current?.querySelector<HTMLElement>(
+				"[data-matching-positions] [data-inspected] [data-position-select]",
+			),
+			{ preventScroll: true, scroll },
+		);
+	}, [jumpTarget]);
 	return (
 		<div data-matching-workspace className="flex h-full min-h-0 flex-col gap-2">
+			{model.pairReview &&
+				model.board &&
+				!model.hidden &&
+				!model.preview &&
+				!searching && (
+					<PairNavigator
+						review={model.pairReview}
+						board={model.board}
+						ru={ru}
+						jump={(pair) => {
+							model.board?.onInspectPair?.(pair.sourceId, pair.trackId);
+							setFiles(false);
+							collapse(false);
+							setJumpTarget(pair);
+						}}
+					/>
+				)}
 			<div className="flex gap-2 min-[900px]:hidden">
 				<AppButton
 					size="sm"

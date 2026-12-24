@@ -25,7 +25,7 @@ it("keeps a rejected key and does not clear a newer draft on acceptance", async 
           verifiedAt: null,
           dirty: false,
         },
-        lrclib: { enabled: true, dirty: false },
+        order: { groups: [], lyricsMode: "any", setLyricsMode: () => {} },
       }}
       actions={{
         onSaveAcoustIDApplicationKey: save,
@@ -36,7 +36,6 @@ it("keeps a rejected key and does not clear a newer draft on acceptance", async 
         onMusicBrainzDelaySecondsChange: () => {},
         onMusicBrainzMetadataIntervalChange: () => {},
         onSaveAndCheckMusicBrainz: () => {},
-        onLrclibEnabledChange: () => {},
       }}
     />,
   );
