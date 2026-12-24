@@ -374,7 +374,7 @@ func scoringCredits() []domain.ArtistCredit {
 	}
 }
 
-func checkExperimentScore(t *testing.T, got experimentScore, err error, weight int, value float64) {
+func checkExperimentScore(t *testing.T, got ExperimentScore, err error, weight int, value float64) {
 	t.Helper()
 	if err != nil || got.Weight != weight || math.IsNaN(got.Value) || math.Abs(got.Value-value) > 1e-10 {
 		t.Errorf("got %+v, %v; want weight %d, value %g", got, err, weight, value)
@@ -384,47 +384,47 @@ func checkExperimentScore(t *testing.T, got experimentScore, err error, weight i
 func TestExperimentTrack(t *testing.T) {
 	// Title and artist each match 7 of 10 characters. With three equal
 	// weights, moving AcoustID by three ULPs moves the mean by one.
-	source := experimentFile{Tags: map[string][]string{"TITLE": {"abcdefghij"}, "ARTIST": {"abcdefghij"}}}
-	candidate := experimentTrack{Title: "abcdefgxyz", Credits: []domain.ArtistCredit{{Name: "abcdefgxyz"}}}
-	for _, want := range []float64{math.Nextafter(trialThreshold, 0), trialThreshold, math.Nextafter(trialThreshold, 1)} {
-		candidate.AcoustID = new(trialThreshold + 3*(want-trialThreshold))
+	source := ExperimentFile{Tags: map[string][]string{"TITLE": {"abcdefghij"}, "ARTIST": {"abcdefghij"}}}
+	candidate := ExperimentTrack{Title: "abcdefgxyz", Credits: []domain.ArtistCredit{{Name: "abcdefgxyz"}}}
+	for _, want := range []float64{math.Nextafter(TrialThreshold, 0), TrialThreshold, math.Nextafter(TrialThreshold, 1)} {
+		candidate.AcoustID = new(TrialThreshold + 3*(want-TrialThreshold))
 		got, err := scoreTrack(source, candidate)
-		if err != nil || got != (experimentScore{Value: want, Weight: 12}) {
+		if err != nil || got != (ExperimentScore{Value: want, Weight: 12}) {
 			t.Errorf("scoreTrack with AcoustID %g = %+v, %v, want %g with weight 12", *candidate.AcoustID, got, err, want)
 		}
 	}
 
-	file := experimentFile{Filename: "03 Song.flac", Duration: new(100.5), Tags: map[string][]string{
+	file := ExperimentFile{Filename: "03 Song.flac", Duration: new(100.5), Tags: map[string][]string{
 		"TITLE": {""}, "MUSICBRAINZ_TRACKID": {"11111111-1111-4111-8111-111111111111"},
 	}}
-	check := func(track experimentTrack, weight int, value float64) {
+	check := func(track ExperimentTrack, weight int, value float64) {
 		t.Helper()
 		got, err := scoreTrack(file, track)
 		checkExperimentScore(t, got, err, weight, value)
 	}
-	check(experimentTrack{Number: new(3)}, 0, 0)
-	check(experimentTrack{Title: "03 Song"}, 4, 1)
+	check(ExperimentTrack{Number: new(3)}, 0, 0)
+	check(ExperimentTrack{Title: "03 Song"}, 4, 1)
 	if title := file.Tags["TITLE"]; len(title) != 1 || title[0] != "" {
 		t.Fatal("filename fallback changed TITLE")
 	}
 	delete(file.Tags, "TITLE")
-	check(experimentTrack{Title: "03 Song", RecordingDuration: new(199.5)}, 6, 2.0/6)
-	check(experimentTrack{AcoustID: new(0.0), Duration: new(0.0)}, 4, 0)
+	check(ExperimentTrack{Title: "03 Song", RecordingDuration: new(199.5)}, 6, 2.0/6)
+	check(ExperimentTrack{AcoustID: new(0.0), Duration: new(0.0)}, 4, 0)
 
 	file.Tags["TITLE"] = []string{"SONG!"}
 	file.Tags["ARTIST"] = []string{"Slim feat. Rihanna"}
 	file.Tags["TRACKNUMBER"] = []string{"3/12"}
 	file.Tags["DISCNUMBER"] = []string{"1/2"}
-	track := experimentTrack{
+	track := ExperimentTrack{
 		Title: "Song", Credits: scoringCredits(), AcoustID: new(0.25),
 		Duration: new(99.5), RecordingDuration: new(200.0), Number: new(3), Disc: new(2),
 	}
 	check(track, 17, (4+4+1+2+2+0)/17.0)
 	file.Tags["ARTIST"] = []string{"Eminem; Rihanna"}
-	check(experimentTrack{Credits: track.Credits}, 4, 1)
+	check(ExperimentTrack{Credits: track.Credits}, 4, 1)
 	track.Credits[0].Artist = nil
 	track.Credits[0].EmbeddedName = "Eminem"
-	check(experimentTrack{Credits: track.Credits}, 4, 1)
+	check(ExperimentTrack{Credits: track.Credits}, 4, 1)
 }
 
 func TestExperimentAlbum(t *testing.T) {
@@ -432,13 +432,13 @@ func TestExperimentAlbum(t *testing.T) {
 	first := map[string][]string{
 		"ARTIST": {"Slim feat. Rihanna"}, "MUSICBRAINZ_ALBUMID": {"22222222-2222-4222-8222-222222222222"},
 	}
-	files := []albumFile{{File: experimentFile{Tags: first}, Position: new(0), TrackTotal: new(12)}}
-	check := func(album experimentAlbum, weight int, value float64) {
+	files := []albumFile{{File: ExperimentFile{Tags: first}, Position: new(0), TrackTotal: new(12)}}
+	check := func(album ExperimentAlbum, weight int, value float64) {
 		t.Helper()
 		got, err := scoreAlbum(files, album)
 		checkExperimentScore(t, got, err, weight, value)
 	}
-	album := experimentAlbum{Title: "Home", Credits: scoringCredits(), Year: new(2020), DiscTotal: new(2)}
+	album := ExperimentAlbum{Title: "Home", Credits: scoringCredits(), Year: new(2020), DiscTotal: new(2)}
 	check(album, 0, 0)
 	first["TRACKNUMBER"], first["DISCNUMBER"] = []string{"3/12"}, []string{"1/2"}
 	check(album, 2, 1)
@@ -450,15 +450,15 @@ func TestExperimentAlbum(t *testing.T) {
 	first["ALBUM"], first["DATE"] = []string{"Home"}, []string{"2020-05-01"}
 	first["ALBUMARTIST"] = []string{"Eminem; Rihanna"}
 	files = append(files,
-		albumFile{Position: new(0), File: experimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
-		albumFile{File: experimentFile{Tags: map[string][]string{"DATE": {"2020"}, "TRACKTOTAL": {"12"}}}},
-		albumFile{File: experimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
-		albumFile{File: experimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
+		albumFile{Position: new(0), File: ExperimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
+		albumFile{File: ExperimentFile{Tags: map[string][]string{"DATE": {"2020"}, "TRACKTOTAL": {"12"}}}},
+		albumFile{File: ExperimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
+		albumFile{File: ExperimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
 	)
 	album.Mean, album.Coverage = new(0.75), new(0.5)
 	check(album, 23, (6+4+4+2+(0.5+1+0+0)/4)/23)
 	files[0].TrackTotal = nil // medium unknown for this release
-	va := experimentAlbum{Credits: []domain.ArtistCredit{{Name: "Various Artists"}}}
+	va := ExperimentAlbum{Credits: []domain.ArtistCredit{{Name: "Various Artists"}}}
 	check(va, 0, 0)
 	files[1].File.Tags["ALBUMARTIST"] = []string{"Various Artists"}
 	check(va, 4, 1)

@@ -13,22 +13,21 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
-// The experiment runs only in matching tests until there is an approved consumer.
 // Tags are the file's own values under canonical keys, before grouping or fallback.
-type experimentFile struct {
+type ExperimentFile struct {
 	Tags     map[string][]string
 	Filename string
 	Duration *float64 // seconds
 }
 
-type experimentTrack struct {
+type ExperimentTrack struct {
 	Title                                 string
 	Credits                               []domain.ArtistCredit
 	Duration, RecordingDuration, AcoustID *float64
 	Number, Disc                          *int
 }
 
-type experimentScore struct {
+type ExperimentScore struct {
 	Value  float64
 	Weight int // zero means no comparable data
 }
@@ -75,7 +74,7 @@ func artistFactor(component MatchingComponent, source []string, credits []domain
 }
 
 // scoreTrack computes just the requested cell. Readiness is checked before scoring.
-func scoreTrack(file experimentFile, track experimentTrack) (experimentScore, error) {
+func scoreTrack(file ExperimentFile, track ExperimentTrack) (ExperimentScore, error) {
 	tags := file.Tags
 	titles := tags["TITLE"]
 	if !slices.ContainsFunc(titles, textnorm.HasNonWhitespaceRune) && file.Filename != "" {
@@ -84,15 +83,15 @@ func scoreTrack(file experimentFile, track experimentTrack) (experimentScore, er
 	}
 	title, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{Source: titles, Candidate: []string{track.Title}})
 	if err != nil {
-		return experimentScore{}, err
+		return ExperimentScore{}, err
 	}
 	artist, err := artistFactor(MatchingRecordingArtist, tags["ARTIST"], track.Credits)
 	if err != nil {
-		return experimentScore{}, err
+		return ExperimentScore{}, err
 	}
 	acoustic, err := matchingProviderFactor(MatchingAcoustID, track.AcoustID, 1, "AcoustID")
 	if err != nil {
-		return experimentScore{}, err
+		return ExperimentScore{}, err
 	}
 	duration := track.Duration
 	if duration == nil {
@@ -113,12 +112,12 @@ func scoreTrack(file experimentFile, track experimentTrack) (experimentScore, er
 }
 
 type albumFile struct {
-	File       experimentFile
+	File       ExperimentFile
 	Position   *int // release-wide position; nil for unmatched files
 	TrackTotal *int // candidate medium size, only when the medium is known
 }
 
-type experimentAlbum struct {
+type ExperimentAlbum struct {
 	Title           string
 	Credits         []domain.ArtistCredit
 	Year, DiscTotal *int
@@ -155,18 +154,18 @@ func (m *albumMean) factor(f MatchingFactor, weight int) {
 	}
 }
 
-func (m *albumMean) score() experimentScore {
+func (m *albumMean) score() ExperimentScore {
 	if m.weight == 0 {
-		return experimentScore{}
+		return ExperimentScore{}
 	}
 	var mean big.Rat
 	value, _ := mean.Quo(&m.sum, big.NewRat(int64(m.weight), 1)).Float64()
-	return experimentScore{Value: value, Weight: m.weight}
+	return ExperimentScore{Value: value, Weight: m.weight}
 }
 
 type albumFactors [5]albumMean
 
-func (a *albumFactors) collect(entry albumFile, album experimentAlbum) error {
+func (a *albumFactors) collect(entry albumFile, album ExperimentAlbum) error {
 	tags := entry.File.Tags
 	title, err := TextFactor(MatchingReleaseTitle, MatchingTextPair{Source: tags["ALBUM"], Candidate: []string{album.Title}})
 	if err != nil {
@@ -188,7 +187,7 @@ func (a *albumFactors) collect(entry albumFile, album experimentAlbum) error {
 
 // Average each tag within a position before averaging across positions.
 // Preserve input order for deterministic floating-point sums.
-func scoreAlbum(files []albumFile, album experimentAlbum) (experimentScore, error) {
+func scoreAlbum(files []albumFile, album ExperimentAlbum) (ExperimentScore, error) {
 	var groups []albumFactors
 	positions := make(map[int]int)
 	for _, file := range files {
@@ -204,7 +203,7 @@ func scoreAlbum(files []albumFile, album experimentAlbum) (experimentScore, erro
 			groups = append(groups, albumFactors{})
 		}
 		if err := groups[index].collect(file, album); err != nil {
-			return experimentScore{}, err
+			return ExperimentScore{}, err
 		}
 	}
 	var result albumMean
@@ -228,7 +227,7 @@ func scoreAlbum(files []albumFile, album experimentAlbum) (experimentScore, erro
 		}
 		v := *input.value
 		if math.IsNaN(v) || v < 0 || v > 1 {
-			return experimentScore{}, fmt.Errorf("album input outside [0, 1]")
+			return ExperimentScore{}, fmt.Errorf("album input outside [0, 1]")
 		}
 		result.add(v, input.weight)
 	}

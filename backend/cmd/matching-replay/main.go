@@ -57,6 +57,9 @@ type decision struct {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--experiment" {
+		os.Exit(runExperiment(os.Stdin, os.Stdout))
+	}
 	selfCheck := len(os.Args) == 2 && os.Args[1] == "--self-check"
 	conflicts := len(os.Args) == 2 && os.Args[1] == "--apply-conflicts"
 	albumFirst := len(os.Args) == 2 && os.Args[1] == "--album-first"
@@ -65,7 +68,7 @@ func main() {
 	full := len(os.Args) == 2 && os.Args[1] == "--recovery-full"
 	live := full || len(os.Args) == 2 && os.Args[1] == "--recovery-live"
 	if len(os.Args) != 1 && !albumFirst && !compilations && !recovery && !live && !conflicts && !selfCheck {
-		fmt.Fprintln(os.Stderr, "usage: matching-replay [--self-check | --album-first | --apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
+		fmt.Fprintln(os.Stderr, "usage: matching-replay [--experiment | --self-check | --album-first | --apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
 		os.Exit(2)
 	}
 	dsn := os.Getenv("MATCHING_REPLAY_DSN")

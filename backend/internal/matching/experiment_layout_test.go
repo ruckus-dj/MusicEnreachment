@@ -15,7 +15,7 @@ func TestExperimentLayout(t *testing.T) {
 			r.folders = append(r.folders, string(folder))
 		}
 		for _, value := range values {
-			r.scores = append(r.scores, experimentScore{Value: value, Weight: 1})
+			r.scores = append(r.scores, ExperimentScore{Value: value, Weight: 1})
 		}
 		return r
 	}
@@ -66,7 +66,7 @@ func TestExperimentLayout(t *testing.T) {
 
 	t.Run("missing score at zero threshold", func(t *testing.T) {
 		r := row("a", 0, 0)
-		r.scores[0] = experimentScore{}
+		r.scores[0] = ExperimentScore{}
 		check(t, []trialRow{r}, 0, []int{1})
 	})
 
