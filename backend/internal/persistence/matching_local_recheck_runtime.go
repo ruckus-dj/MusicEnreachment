@@ -211,7 +211,7 @@ func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UU
 		return nil, incumbent, err
 	}
 	if json.Unmarshal(row.Snapshot, &incumbent) != nil || incumbent.Version != 1 ||
-		incumbent.LocalApplyOperationID != row.Operation || incumbent.PolicyVersion != MatchingLayoutPolicyVersion ||
+		incumbent.LocalApplyOperationID != row.Operation ||
 		incumbent.ProviderReleaseID == uuid.Nil || incumbent.LocalReleaseID == uuid.Nil || len(incumbent.Sources) == 0 {
 		return nil, incumbent, errors.New("local matching recheck incumbent is invalid")
 	}

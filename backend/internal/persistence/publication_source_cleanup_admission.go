@@ -72,7 +72,7 @@ type publicationSourceCleanupLink struct {
 	Selected       bool      `json:"selected"`
 	Compatible     bool      `json:"compatible"`
 	DecisionMethod string    `json:"decision_method"`
-	PolicyVersion  *string   `json:"policy_version"`
+	DecisionOrigin *string   `json:"decision_origin"`
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
@@ -331,7 +331,7 @@ func capturePublicationSourceCleanupSnapshot(ctx context.Context, tx bun.IDB, c 
 		return snapshot, errCleanupCandidateConflict
 	}
 	var links []publicationSourceCleanupLink
-	if err := tx.NewRaw(`SELECT id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,updated_at FROM track_source WHERE media_variant_id=? ORDER BY track_id,id`, c.MediaVariantID).Scan(ctx, &links); err != nil {
+	if err := tx.NewRaw(`SELECT id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,updated_at FROM track_source WHERE media_variant_id=? ORDER BY track_id,id`, c.MediaVariantID).Scan(ctx, &links); err != nil {
 		return snapshot, err
 	}
 	borrowers := make([]publicationSourceCleanupWitness, 0, len(c.Borrowers))

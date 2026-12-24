@@ -219,3 +219,28 @@ func (g *musicBrainzGraphCapture) advance(ctx context.Context, tx bun.Tx) error 
 	}
 	return nil
 }
+
+// Refresh and automatic apply acquire all card keys in the same order. Row
+// locks alone cannot protect a missing artist card against its first insert.
+// The source and entity kind separate identical keys in different catalogs.
+func lockMatchingCards[T any](ctx context.Context, tx bun.Tx, sourceID uuid.UUID, cards map[graphIdentity]T, shared bool) error {
+	if len(cards) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(cards))
+	for card := range cards {
+		keys = append(keys, card.kind+":"+card.key)
+	}
+	fn := "pg_advisory_xact_lock"
+	if shared {
+		fn = "pg_advisory_xact_lock_shared"
+	}
+	_, err := tx.ExecContext(ctx, `SELECT `+fn+`(key) FROM (
+ SELECT DISTINCT hashtextextended('matching-card:' || ?::text || ':' || card, 0) AS key
+ FROM unnest(ARRAY[?]::text[]) AS cards(card) ORDER BY key
+ ) ordered`, sourceID, bun.List(keys))
+	if err != nil {
+		return fmt.Errorf("lock matching provider cards: %w", err)
+	}
+	return nil
+}

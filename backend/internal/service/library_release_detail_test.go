@@ -25,7 +25,7 @@ func (fixture libraryReleaseDetailReaderFixture) ReadReleaseDetail(context.Conte
 func TestLibraryReleaseDetailsMapsPersistenceReadModel(t *testing.T) {
 	artistID, releaseID, trackID, positionID, variantID, rootID, locationID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	artistName := "Local Artist"
-	policy := "policy-v1"
+	origin := "matching"
 	reader := libraryReleaseDetailReaderFixture{detail: &persistence.LibraryReleaseDetail{
 		ID: releaseID, Title: "Album", MetadataVersion: 4, MetadataRevision: 9,
 		PrimaryArtistID: &artistID, PrimaryArtistCandidates: []uuid.UUID{artistID},
@@ -41,7 +41,7 @@ func TestLibraryReleaseDetailsMapsPersistenceReadModel(t *testing.T) {
 			},
 			PrimaryArtistCandidates: []uuid.UUID{artistID},
 			Sources: []persistence.LibraryTrackSourceDetail{{
-				MediaVariantID: variantID, Selected: true, Compatible: true, DecisionMethod: "automatic", PolicyVersion: &policy,
+				MediaVariantID: variantID, Selected: true, Compatible: true, DecisionMethod: "automatic", DecisionOrigin: &origin,
 				Locations: []persistence.LibrarySourceLocationDetail{{RootID: rootID, LocationID: locationID, RelativePath: "a/song.flac", Mtime: sql.NullTime{Valid: true}}},
 			}},
 		}},
@@ -63,7 +63,7 @@ func TestLibraryReleaseDetailsMapsPersistenceReadModel(t *testing.T) {
 		t.Fatalf("track recording provider links = %+v", detail.Tracks[0].RecordingProviderLinks)
 	}
 	source := detail.Tracks[0].Sources[0]
-	if source.MediaVariantID != variantID || source.DecisionMethod != "automatic" || source.PolicyVersion == nil || len(source.Locations) != 1 || source.Locations[0].RootID != rootID || source.Locations[0].LocationID != locationID {
+	if source.MediaVariantID != variantID || source.DecisionMethod != "automatic" || source.DecisionOrigin == nil || *source.DecisionOrigin != origin || len(source.Locations) != 1 || source.Locations[0].RootID != rootID || source.Locations[0].LocationID != locationID {
 		t.Fatalf("source detail mapping = %+v", source)
 	}
 	publication := detail.Tracks[0].Publication

@@ -40,7 +40,7 @@ func newRetryResolutionFixtureWithDatabase(t *testing.T, db *bun.DB, scope strin
 	} else {
 		fixture, repository, variantID = publicationSourceCleanupReadyFixtureWithDatabase(t, db, scope)
 	}
-	if _, err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',policy_version='cleanup-remove-v1' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
+	if _, err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var work SourceAnalysisWork

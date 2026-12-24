@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
@@ -15,11 +14,10 @@ func TestCurrentFallbackPartialSelectionOnlyAfterExhaustion(t *testing.T) {
 	groupID, memberID, releaseID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	key, recording := uuid.NewString(), uuid.NewString()
 	stage := 0
-	policy := matchingpolicy.CurrentVersion
 	evidence, err := json.Marshal(map[string]any{
 		"fallback_full_edition": false,
 		"evaluation_decision": map[string]any{
-			"version": 1, "group_id": groupID, "policy_version": policy, "outcome": "unique",
+			"version": 1, "group_id": groupID, "outcome": "unique",
 			"selected_release": map[string]any{"provider_release_id": releaseID, "provider_release_key": key},
 			"assignments": []FrozenMatchingAssignment{
 				{FileMemberID: memberID, ProviderTrackID: trackID, Medium: 1, Position: 1},
@@ -30,7 +28,7 @@ func TestCurrentFallbackPartialSelectionOnlyAfterExhaustion(t *testing.T) {
 		t.Fatal(err)
 	}
 	header := IncomingMatchEvaluationHeader{
-		ResultKind: MatchingFallbackCurrentResultKind, GroupID: groupID, PolicyVersion: policy, EvaluationEvidence: evidence,
+		ResultKind: MatchingFallbackCurrentResultKind, GroupID: groupID, EvaluationEvidence: evidence,
 		CurrentFallbackInput: &CurrentFallbackInputV1{
 			Completion: "exhausted", SelectedStageIndex: &stage,
 			ScoredStages:      []CurrentFallbackScoredStageV1{{StageIndex: stage, RankedReleaseIDs: []string{key}}},

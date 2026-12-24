@@ -27,14 +27,14 @@ type MatchingLayoutTarget struct {
 // CaptureMatchingLayoutTarget freezes one automatic group's current layout
 // target in a short read-committed transaction. Calculation happens outside
 // that transaction; the eventual apply rechecks this exact evidence.
-func (repository *IncomingMatchCandidateRepository) CaptureMatchingLayoutTarget(ctx context.Context, groupID uuid.UUID, policyVersion string) (MatchingLayoutTarget, error) {
+func (repository *IncomingMatchCandidateRepository) CaptureMatchingLayoutTarget(ctx context.Context, groupID uuid.UUID) (MatchingLayoutTarget, error) {
 	if repository == nil || repository.db == nil {
 		return MatchingLayoutTarget{}, errors.New("matching layout target capture is unavailable")
 	}
 	var target MatchingLayoutTarget
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		target.Evidence, target.Captures, target.Threshold, err = CaptureMatchingLayoutTargetTx(ctx, tx, groupID, policyVersion)
+		target.Evidence, target.Captures, target.Threshold, err = CaptureMatchingLayoutTargetTx(ctx, tx, groupID)
 		return err
 	})
 	if err != nil {
@@ -181,7 +181,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if err := requireActiveIncomingMembers(activity, memberIDs); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: %w", err)
 		}
-		captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, commit.GroupID, MatchingLayoutPolicyVersion, commit.LayoutTarget)
+		captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, commit.GroupID, commit.LayoutTarget)
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: recheck layout target: %w", err)
 		}
@@ -205,7 +205,6 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 			ObservedRequestGeneration: commit.ObservedRequestGeneration,
 			ProviderReleaseID:         commit.ProviderReleaseID,
 			DecisionDigest:            decisionDigest,
-			PolicyVersion:             MatchingLayoutPolicyVersion,
 		}
 		snapshot, err := json.Marshal(decision)
 		if err != nil {
@@ -302,7 +301,6 @@ type automaticLocalFallbackOperationSnapshot struct {
 	ObservedRequestGeneration int64     `json:"observed_request_generation"`
 	ProviderReleaseID         uuid.UUID `json:"provider_release_id"`
 	DecisionDigest            string    `json:"decision_digest"`
-	PolicyVersion             string    `json:"policy_version"`
 }
 
 // matchingLocalFallbackExactReplay accepts only the same committed operation.
@@ -333,7 +331,7 @@ func matchingLocalFallbackExactReplay(
 			stored.ObservedRequestGeneration != commit.ObservedRequestGeneration ||
 			stored.ProviderReleaseID != commit.ProviderReleaseID ||
 			stored.DecisionDigest != decisionDigest ||
-			stored.PolicyVersion != MatchingLayoutPolicyVersion || found {
+			found {
 			return false, uuid.Nil, uuid.Nil, fmt.Errorf("apply automatic Local fallback: existing recheck is not an exact replay: %w", ErrIncomingMatchConflict)
 		}
 		parsedReleaseID, err := uuid.Parse(row.LocalReleaseIDText)
@@ -381,8 +379,7 @@ func automaticLocalFallbackDecisionDigest(layoutTarget json.RawMessage, provider
 		LayoutTarget      json.RawMessage `json:"layout_target"`
 		ProviderReleaseID uuid.UUID       `json:"provider_release_id"`
 		Assignments       json.RawMessage `json:"assignments"`
-		PolicyVersion     string          `json:"policy_version"`
-	}{canonicalTarget, providerReleaseID, canonicalAssignments, MatchingLayoutPolicyVersion})
+	}{canonicalTarget, providerReleaseID, canonicalAssignments})
 	if err != nil {
 		return "", fmt.Errorf("apply automatic Local fallback: encode decision identity: %w", err)
 	}
@@ -417,7 +414,6 @@ type matchingLocalRecheckSnapshot struct {
 	LocalApplyOperationID uuid.UUID                               `json:"local_apply_operation_id"`
 	ProviderReleaseID     uuid.UUID                               `json:"provider_release_id"`
 	LocalReleaseID        uuid.UUID                               `json:"local_release_id"`
-	PolicyVersion         string                                  `json:"policy_version"`
 	Sources               []matchingLocalRecheckSnapshotSource    `json:"sources"`
 }
 
@@ -639,7 +635,6 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 		LocalApplyOperationID: input.OperationID,
 		ProviderReleaseID:     input.ProviderReleaseID,
 		LocalReleaseID:        input.LocalReleaseID,
-		PolicyVersion:         MatchingLayoutPolicyVersion,
 		Sources:               snapshotSources,
 	}
 	encoded, err := json.Marshal(snapshot)
@@ -767,10 +762,10 @@ func readMatchingLocalRecheckSourceBinding(ctx context.Context, tx bun.Tx, provi
 		Selected               bool       `bun:"selected"`
 		Compatible             bool       `bun:"compatible"`
 		DecisionMethod         string     `bun:"decision_method"`
-		PolicyVersion          *string    `bun:"policy_version"`
+		DecisionOrigin         *string    `bun:"decision_origin"`
 		SourceMetadataResultID *uuid.UUID `bun:"source_metadata_result_id"`
 	}
-	query := `SELECT track_id,media_variant_id,selected,compatible,decision_method,policy_version,source_metadata_result_id
+	query := `SELECT track_id,media_variant_id,selected,compatible,decision_method,decision_origin,source_metadata_result_id
 		FROM track_source WHERE id=?`
 	if locking {
 		query += ` FOR UPDATE`
@@ -784,7 +779,7 @@ func readMatchingLocalRecheckSourceBinding(ctx context.Context, tx bun.Tx, provi
 	}
 	if association.TrackID != source.LocalTrackID || association.MediaVariantID != source.MediaVariantID ||
 		!association.Compatible || association.DecisionMethod != "automatic" ||
-		association.PolicyVersion == nil || *association.PolicyVersion != MatchingLayoutPolicyVersion {
+		association.DecisionOrigin == nil || *association.DecisionOrigin != DecisionOriginLocalFallback {
 		return result, fmt.Errorf("create Local recheck: track source association changed: %w", ErrIncomingMatchConflict)
 	}
 	result.selected = association.Selected

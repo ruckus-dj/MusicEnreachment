@@ -69,6 +69,7 @@ func readMatchingDiagnosticDatabaseRow(ctx context.Context, tx bun.Tx, group uui
 	input, err := readCurrentArtistCalculationInput(ctx, tx, group, saved.ReleaseIDs, false)
 	if err == nil && input.Witness.ActiveGroupRevision == saved.ActiveGroupRevision &&
 		artistDiagnosticWitnessMatches(input, header) {
+		input.Witness.Recovery = saved.Recovery
 		row.Artist = &input
 		return row, nil
 	}
@@ -77,6 +78,7 @@ func readMatchingDiagnosticDatabaseRow(ctx context.Context, tx bun.Tx, group uui
 	// exact saved scope, never just the surviving subset of members.
 	input, err = readHistoricalArtistDiagnosticInput(ctx, tx, header, row.Members)
 	if err == nil && artistDiagnosticWitnessMatches(input, header) {
+		input.Witness.Recovery = saved.Recovery
 		row.Artist, row.Historical = &input, true
 	}
 	return row, ctx.Err()

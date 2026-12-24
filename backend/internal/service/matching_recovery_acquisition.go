@@ -27,7 +27,7 @@ func (a *MatchingAcquisitionService) routeRecovery(ctx context.Context, snapshot
 	if len(intent.Targets) != 1 {
 		return false, ErrInvalidMatchingAcquisitionResponse
 	}
-	captures, _, err := persistence.DecodeMatchingLayoutTarget(intent.LayoutTarget, intent.Targets[0].GroupID, MatchingLayoutPolicyVersion)
+	captures, _, err := persistence.DecodeMatchingLayoutTarget(intent.LayoutTarget, intent.Targets[0].GroupID)
 	if err != nil {
 		return false, err
 	}

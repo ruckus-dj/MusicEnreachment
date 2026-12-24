@@ -68,7 +68,7 @@ type PublicationProviderTagOwner struct {
 	ManualOverridePresent bool            `json:"manual_matching_override_present"`
 	ManualOverride        json.RawMessage `json:"manual_matching_override,omitempty"`
 	BindingMethod         string          `json:"binding_method,omitempty"`
-	BindingPolicyVersion  *string         `json:"binding_policy_version,omitempty"`
+	BindingDecisionOrigin *string         `json:"binding_decision_origin,omitempty"`
 }
 
 // ReadPublicationProviderTagContext reads only accepted projection fields for
@@ -278,13 +278,13 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Metadata json.RawMessage `bun:"metadata,type:jsonb"`
 		Revision int64           `bun:"metadata_revision"`
 		Method   string          `bun:"method"`
-		Policy   *string         `bun:"policy_version"`
+		Origin   *string         `bun:"decision_origin"`
 	}
-	queryRelease := `SELECT r.id,r.title,r.metadata,r.metadata_revision,m.method,m.policy_version FROM provider_local_release m JOIN local_release r ON r.id=m.local_release_id WHERE m.provider_id=? AND m.provider_release_id=? AND r.id=?`
+	queryRelease := `SELECT r.id,r.title,r.metadata,r.metadata_revision,m.method,m.decision_origin FROM provider_local_release m JOIN local_release r ON r.id=m.local_release_id WHERE m.provider_id=? AND m.provider_release_id=? AND r.id=?`
 	if err := tx.NewRaw(queryRelease, result.Source.ProviderID, providerReleaseID, requestedReleaseID).Scan(ctx, &releaseOwner); err != nil {
 		return fmt.Errorf("read bound release owner: %w", err)
 	}
-	result.ReleaseOwner = publicationTagOwner(releaseOwner.ID, releaseOwner.Metadata, releaseOwner.Revision, releaseOwner.Method, releaseOwner.Policy)
+	result.ReleaseOwner = publicationTagOwner(releaseOwner.ID, releaseOwner.Metadata, releaseOwner.Revision, releaseOwner.Method, releaseOwner.Origin)
 	result.ReleaseOwner.Title = releaseOwner.Title
 	var edge struct {
 		TrackID         uuid.UUID       `bun:"track_id,type:uuid"`
@@ -307,13 +307,13 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Metadata json.RawMessage `bun:"metadata,type:jsonb"`
 		Revision int64           `bun:"metadata_revision"`
 		Method   string          `bun:"method"`
-		Policy   *string         `bun:"policy_version"`
+		Origin   *string         `bun:"decision_origin"`
 	}
-	queryTrack := `SELECT local_track.id,local_track.title,local_track.metadata,local_track.metadata_revision,m.method,m.policy_version FROM provider_local_track m JOIN local_track ON local_track.id=m.local_track_id WHERE m.provider_id=? AND m.provider_track_id=? AND m.local_track_id=?`
+	queryTrack := `SELECT local_track.id,local_track.title,local_track.metadata,local_track.metadata_revision,m.method,m.decision_origin FROM provider_local_track m JOIN local_track ON local_track.id=m.local_track_id WHERE m.provider_id=? AND m.provider_track_id=? AND m.local_track_id=?`
 	if err := tx.NewRaw(queryTrack, result.Source.ProviderID, providerTrackID, edge.TrackID).Scan(ctx, &trackOwner); err != nil {
 		return fmt.Errorf("read bound local track owner: %w", err)
 	}
-	result.TrackOwner = publicationTagOwner(trackOwner.ID, trackOwner.Metadata, trackOwner.Revision, trackOwner.Method, trackOwner.Policy)
+	result.TrackOwner = publicationTagOwner(trackOwner.ID, trackOwner.Metadata, trackOwner.Revision, trackOwner.Method, trackOwner.Origin)
 	result.TrackOwner.Title = trackOwner.Title
 	if edge.RecordingID == nil {
 		return nil
@@ -332,9 +332,9 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 	result.RecordingOwner.Title = recordingOwner.Title
 	var binding struct {
 		Method string  `bun:"method"`
-		Policy *string `bun:"policy_version"`
+		Origin *string `bun:"decision_origin"`
 	}
-	queryBinding := `SELECT m.method,m.policy_version FROM provider_local_recording m JOIN provider_recording pr ON pr.id=m.provider_recording_id AND pr.provider_id=m.provider_id WHERE m.provider_id=? AND pr.provider_key=? AND m.local_recording_id=?`
+	queryBinding := `SELECT m.method,m.decision_origin FROM provider_local_recording m JOIN provider_recording pr ON pr.id=m.provider_recording_id AND pr.provider_id=m.provider_id WHERE m.provider_id=? AND pr.provider_key=? AND m.local_recording_id=?`
 	if err := tx.NewRaw(queryBinding, result.Source.ProviderID, result.Position.RecordingProviderKey, *edge.RecordingID).Scan(ctx, &binding); err != nil {
 		if err == sql.ErrNoRows {
 			return nil
@@ -343,7 +343,7 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 	}
 	result.RecordingBound = true
 	result.RecordingOwner.BindingMethod = binding.Method
-	result.RecordingOwner.BindingPolicyVersion = binding.Policy
+	result.RecordingOwner.BindingDecisionOrigin = binding.Origin
 	return nil
 }
 
@@ -355,8 +355,8 @@ func releaseEvidence(release *catalogdb.MatchingRelease, field string) (catalogd
 	return evidence, ok
 }
 
-func publicationTagOwner(id uuid.UUID, metadata json.RawMessage, revision int64, method string, policy *string) PublicationProviderTagOwner {
-	owner := PublicationProviderTagOwner{ID: id, Metadata: append(json.RawMessage(nil), metadata...), Revision: revision, BindingMethod: method, BindingPolicyVersion: policy}
+func publicationTagOwner(id uuid.UUID, metadata json.RawMessage, revision int64, method string, origin *string) PublicationProviderTagOwner {
+	owner := PublicationProviderTagOwner{ID: id, Metadata: append(json.RawMessage(nil), metadata...), Revision: revision, BindingMethod: method, BindingDecisionOrigin: origin}
 	var root map[string]json.RawMessage
 	if json.Unmarshal(metadata, &root) == nil {
 		value, present := root["manual_matching_override"]

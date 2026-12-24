@@ -205,23 +205,23 @@ func publicationReconciliationNoopDecision(
 }
 
 type reconciliationBinding struct {
-	Kind          string
-	ProviderID    uuid.UUID
-	BoundID       uuid.UUID
-	Method        string
-	PolicyVersion *string
+	Kind           string
+	ProviderID     uuid.UUID
+	BoundID        uuid.UUID
+	Method         string
+	DecisionOrigin *string
 }
 
 func readReconciliationBindingWitness(ctx context.Context, tx bun.Tx, position reconciliationPosition) ([]reconciliationBinding, error) {
 	var bindings []reconciliationBinding
-	err := tx.NewRaw(`SELECT links.kind,links.provider_id,links.bound_id,links.method,links.policy_version
+	err := tx.NewRaw(`SELECT links.kind,links.provider_id,links.bound_id,links.method,links.decision_origin
 		FROM (
-			SELECT 'release' AS kind,provider_id,provider_release_id AS bound_id,method,policy_version
+			SELECT 'release' AS kind,provider_id,provider_release_id AS bound_id,method,decision_origin
 			FROM provider_local_release WHERE local_release_id=?
 			UNION ALL
-			SELECT 'track',provider_id,provider_track_id,method,policy_version FROM provider_local_track WHERE local_track_id=?
+			SELECT 'track',provider_id,provider_track_id,method,decision_origin FROM provider_local_track WHERE local_track_id=?
 			UNION ALL
-			SELECT 'recording',provider_id,provider_recording_id,method,policy_version FROM provider_local_recording WHERE local_recording_id=?
+			SELECT 'recording',provider_id,provider_recording_id,method,decision_origin FROM provider_local_recording WHERE local_recording_id=?
 		) links
 		ORDER BY links.kind,links.provider_id,links.bound_id`, position.ReleaseID, position.TrackID, position.RecordingID).Scan(ctx, &bindings)
 	return bindings, err

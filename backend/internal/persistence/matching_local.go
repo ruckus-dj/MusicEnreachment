@@ -445,8 +445,8 @@ func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview
 		}
 		delete(members, assignment.FileMemberID)
 	}
-	policyVersion := MatchingLayoutPolicyVersion
-	authority := materializationAuthority{method: "automatic", policyVersion: &policyVersion, reuseManualLocalCatalog: true, bindings: bindings}
+	decisionOrigin := DecisionOriginLocalFallback
+	authority := materializationAuthority{method: "automatic", decisionOrigin: &decisionOrigin, reuseManualLocalCatalog: true, bindings: bindings}
 	intent := MatchingLocalIntent{ProviderReleaseID: preview.ProviderReleaseID, Assignments: preview.Assignments}
 	var sources []matchingLocalMaterializedSource
 	release, err := materializeMatchingLocalRelease(ctx, tx, preview, intent, authority, &sources)
@@ -613,7 +613,7 @@ func ensureMatchingLocalRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	err = tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
-			if _, err := tx.NewRaw(`UPDATE provider_local_recording SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_recording_id=?`, providerID, providerRecordingID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`UPDATE provider_local_recording SET method='manual',decision_origin=NULL WHERE provider_id=? AND provider_recording_id=?`, providerID, providerRecordingID).Exec(ctx); err != nil {
 				return uuid.Nil, false, err
 			}
 			if err := notifyProviderLocalBindings(ctx, tx, "recording", localID); err != nil {
@@ -634,7 +634,7 @@ func ensureMatchingLocalRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	} else if err := insertLocalCatalogOwner(ctx, tx, "local_recording", localID, `INSERT INTO local_recording(id,title,metadata) VALUES(?,?,jsonb_build_object('duration_ms',?))`, localID, title, *durationMS); err != nil {
 		return uuid.Nil, false, err
 	}
-	if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, localID, authority.method, authority.policyVersion); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, localID, authority.method, authority.decisionOrigin); err != nil {
 		return uuid.Nil, false, err
 	}
 	authority.bindings.add("recording", providerID, localID, providerRecordingID)
@@ -672,14 +672,14 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 			if err := writeLocalLibraryOwner(ctx, tx, "artist", `INSERT INTO local_artist(id,name,metadata) VALUES(?,?,?::jsonb)`, artistID, name, string(metadata)); err != nil {
 				return err
 			}
-			if err := insertMatchingBinding(ctx, tx, "artist", credit.ProviderID, credit.ProviderArtistID, artistID, authority.method, authority.policyVersion); err != nil {
+			if err := insertMatchingBinding(ctx, tx, "artist", credit.ProviderID, credit.ProviderArtistID, artistID, authority.method, authority.decisionOrigin); err != nil {
 				return err
 			}
 			authority.bindings.add("artist", credit.ProviderID, artistID, credit.ProviderArtistID)
 		} else if err != nil {
 			return err
 		} else if method == "automatic" && authority.method == "manual" {
-			if _, err := tx.NewRaw(`UPDATE provider_local_artist SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_artist_id=?`, credit.ProviderID, credit.ProviderArtistID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`UPDATE provider_local_artist SET method='manual',decision_origin=NULL WHERE provider_id=? AND provider_artist_id=?`, credit.ProviderID, credit.ProviderArtistID).Exec(ctx); err != nil {
 				return err
 			}
 			if err := notifyProviderLocalBindings(ctx, tx, "artist", artistID); err != nil {

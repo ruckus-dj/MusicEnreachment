@@ -45,7 +45,7 @@ func moveMusicBrainzReleaseTrackBinding(ctx context.Context, tx bun.Tx, provider
 	}
 	n, err := writeCatalogBinding(ctx, tx, "track", bindingidentity.MoveProvisionedSQL("track", `,
 		method=CASE WHEN ? THEN 'manual' ELSE method END,
-		policy_version=CASE WHEN ? THEN NULL ELSE policy_version END`,
+		decision_origin=CASE WHEN ? THEN NULL ELSE decision_origin END`,
 		`provider_id=? AND provider_track_id=? AND local_track_id=?
 		AND EXISTS (
 			SELECT 1 FROM release_track p

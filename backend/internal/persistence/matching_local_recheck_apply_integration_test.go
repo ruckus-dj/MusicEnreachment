@@ -55,8 +55,7 @@ func TestMatchingLocalRecheckPreflightObservesPositionsWithoutCurrentPostgreSQL(
 	target := MatchingLocalRecheckTarget{ID: uuid.New(), Next: time.Now().UTC().Truncate(time.Microsecond)}
 	snapshot := matchingLocalRecheckSnapshot{
 		Version: 1, LocalApplyOperationID: operation, ProviderReleaseID: incumbentProviderRelease, LocalReleaseID: incumbentRelease,
-		PolicyVersion: MatchingLayoutPolicyVersion,
-		Sources:       []matchingLocalRecheckSnapshotSource{{ReleaseTrackID: incumbent}},
+		Sources: []matchingLocalRecheckSnapshotSource{{ReleaseTrackID: incumbent}},
 	}
 	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,started_at,finished_at)
 		VALUES (?,'matching_apply_v1','succeeded','succeeded','{}'::jsonb,1,now(),now())`, operation)

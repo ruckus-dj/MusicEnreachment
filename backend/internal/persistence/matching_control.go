@@ -109,7 +109,7 @@ var controlQueries = []struct{ kind, query string }{
 		relative_path,size_bytes,mtime FROM incoming_group_member_location`},
 	{"generation", `SELECT group_id,high_water,current_run_id,requested_generation,reconciled_generation,committed_current_artist_order FROM incoming_matching_generation`},
 	{"target", `SELECT * FROM matching_run_target`},
-	{"run", `SELECT id,operation_id,plan_digest,provider_source_id,provider_configuration_identity,policy_version,state FROM matching_run`},
+	{"run", `SELECT id,operation_id,plan_digest,provider_source_id,provider_configuration_identity,state FROM matching_run`},
 	{"acquisition", `SELECT run_id,intent_digest,current_phase,revision FROM matching_acquisition`},
 	{"phase", `SELECT run_id,revision,phase,input,output,response_provenance FROM matching_acquisition_phase`},
 	{"dependency", `SELECT parent_run_id,request_id,cache_key,terminal_outcome,accepted_artist_response FROM matching_provider_dependency`},

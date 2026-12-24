@@ -40,9 +40,9 @@ func currentFallbackReviewFixture(t *testing.T) (*bun.DB, *incomingMatchFixture,
 	}
 	exec := currentFallbackReviewExec(t, db)
 	exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-		VALUES (?,?,?,?,'{}',?,?,?,?,?,'succeeded')`, runID, runID, runID.String(), make([]byte, 32),
-		fixture.groupingEpoch, fixture.groupingEpoch, fixture.source, evaluation.Provider.ConfigurationIdentity, evaluation.PolicyVersion)
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+		VALUES (?,?,?,?,'{}',?,?,?,?,'succeeded')`, runID, runID, runID.String(), make([]byte, 32),
+		fixture.groupingEpoch, fixture.groupingEpoch, fixture.source, evaluation.Provider.ConfigurationIdentity)
 	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES
 		('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
 		ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
@@ -88,8 +88,10 @@ func TestCurrentFallbackTerminalInventoryIsManualOnlyPostgreSQL(t *testing.T) {
 		len(review.Releases[0].Positions) != 1 || review.Releases[0].Positions[0].TrackID != fixture.trackID {
 		t.Fatalf("want live, unscored terminal inventory without card lookups: %+v err=%v", review, err)
 	}
-	if err := repository.ApplyCurrentMatchingEvaluation(ctx, fixture.group.ID, result.EvaluationRevision); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-		t.Fatalf("terminal alternatives must not grant automatic apply: %v", err)
+	if outcome, err := persistence.NewSetupManagerRepository(db).MaterializeCurrentArtistOperationForTest(
+		ctx, runID, fixture.group.ID, persistence.MatchingFallbackCurrentResultKind, result.EvaluationRevision,
+	); err != nil || outcome != "review_required" {
+		t.Fatalf("terminal alternatives must not grant automatic apply: %q, %v", outcome, err)
 	}
 	choices := []persistence.MatchingManualAssignment{
 		{FileMemberID: fixture.memberA, ProviderTrackID: fixture.trackID, Medium: 1, Position: 1},
@@ -175,7 +177,7 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 		},
 	}
 	decision := service.MatchingEvaluationDecision{
-		Version: 1, GroupID: fixture.group.ID, PolicyVersion: header.PolicyVersion, Outcome: service.MatchingDecisionOutcomeUnique,
+		Version: 1, GroupID: fixture.group.ID, Outcome: service.MatchingDecisionOutcomeUnique,
 		SelectedRelease: &service.MatchingDecisionSelectedRelease{ProviderReleaseID: fixture.releaseID, ProviderReleaseKey: selected},
 		Assignments:     []service.MatchingDecisionAssignment{{FileMemberID: fixture.memberA, ProviderTrackID: fixture.trackID, Medium: 1, Position: 1}},
 	}

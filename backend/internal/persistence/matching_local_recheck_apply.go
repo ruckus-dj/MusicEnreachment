@@ -260,7 +260,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		for _, assignment := range target.Assignments {
 			ready = append(ready, assignment.FileMemberID)
 		}
-		if err := decision.Validate(MatchingLayoutPolicyVersion, target.Threshold, ready, snapshot.Releases); err != nil {
+		if err := decision.Validate(target.Threshold, ready, snapshot.Releases); err != nil {
 			return fmt.Errorf("validate musicbrainz recovery decision: %w", err)
 		}
 		if err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent); err != nil {
@@ -488,7 +488,7 @@ func materializeMatchingRecheckPositions(
 		AcceptedProjectionRevision: snapshot.AcceptedProjectionRevision,
 	}
 	destinations := make(map[uuid.UUID]uuid.UUID, len(group.Members))
-	_, err = materializeMatchingDecision(ctx, tx, client, group, persisted, fence, MatchingLayoutPolicyVersion, transition.acceptRelease,
+	_, err = materializeMatchingDecision(ctx, tx, client, group, persisted, fence, DecisionOriginLocalFallback, transition.acceptRelease,
 		func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int, trackCreated bool) error {
 			var id uuid.UUID
 			err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? AND track_id=? AND medium=? AND position=?`,

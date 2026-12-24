@@ -141,7 +141,7 @@ func prepareAutomaticLocalFallbackSettlement(t *testing.T) (*automaticArtistRevi
 		t.Fatalf("read admitted target generation: generation=%d err=%v", admitted, err)
 	}
 	target, err := persistence.NewIncomingMatchCandidateRepository(run.db).
-		CaptureMatchingLayoutTarget(run.ctx, groupID, persistence.MatchingLayoutPolicyVersion)
+		CaptureMatchingLayoutTarget(run.ctx, groupID)
 	if err != nil || len(target.Evidence) == 0 || len(target.Captures) == 0 {
 		t.Fatalf("capture fallback layout target: captures=%d err=%v", len(target.Captures), err)
 	}

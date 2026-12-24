@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -97,7 +96,7 @@ func (s *ManualReleaseSelectionService) Start(ctx context.Context, groupID, requ
 	}
 	return s.repository.AdmitManualReleaseMatchingRun(ctx, s.river, requestID, groupID, expectedGroupRevision, expectedEvaluationRevision, releaseMBID,
 		persistence.MatchingProviderRequest{Operation: child, Args: args}, persistence.ManualMatchingRunPlan{
-			GroupingEpoch: snapshot.Epoch, PolicyVersion: matchingpolicy.CurrentVersion,
-			Plan: planJSON, GroupContext: groupJSON, SourceContext: sourceJSON,
+			GroupingEpoch: snapshot.Epoch,
+			Plan:          planJSON, GroupContext: groupJSON, SourceContext: sourceJSON,
 		})
 }

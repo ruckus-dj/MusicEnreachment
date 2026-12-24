@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -36,7 +35,7 @@ type CurrentFallbackLayout struct {
 func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput) (CurrentFallbackLayout, error) {
 	result := CurrentFallbackLayout{
 		StageIndex: -1,
-		Layout: MatchingLayoutStage{PolicyVersion: MatchingLayoutPolicyVersion, PairThreshold: input.Target.PairThreshold,
+		Layout: MatchingLayoutStage{PairThreshold: input.Target.PairThreshold,
 			Decision: MatchingLayoutSelection{Status: MatchingLayoutSelectionNone}},
 	}
 	if err := ctx.Err(); err != nil {
@@ -119,7 +118,7 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 	}
 	core := matchingLayoutReviewCore(selected, nil, layout)
 	decision := MatchingEvaluationDecision{
-		Version: matchingDecisionVersion, GroupID: input.Target.GroupID, PolicyVersion: matching.MatchingPolicyVersion,
+		Version: matchingDecisionVersion, GroupID: input.Target.GroupID,
 		Outcome: core.Outcome, Assignments: []MatchingDecisionAssignment{},
 	}
 	if layout.ProviderReleaseID != nil {

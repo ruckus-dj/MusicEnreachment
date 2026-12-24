@@ -97,7 +97,7 @@ func TestPublicationR31PostgreSQLBaselinePlannerWakes(t *testing.T) {
 		SELECT ?,id,?,'Baseline edition' FROM provider_row RETURNING id,provider_id,binding_provider_key
 	), binding_destination AS (
 		SELECT provider_id,id AS entity_id,?::uuid AS local_id,'manual'::text AS method,
-			NULL::text AS policy_version,binding_provider_key FROM edition_row
+			NULL::text AS decision_origin,binding_provider_key FROM edition_row
 	)`), uuid.New(), providerRelease, edition, f.release)
 	f.exec(`INSERT INTO publication_automatic_album_cover_demand(apply_operation_id,album_delivery,position_id,edition_id)
 		VALUES (?,?,?,?)`, album.parent, album.delivery, f.positions[0], edition)

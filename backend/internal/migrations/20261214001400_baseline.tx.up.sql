@@ -416,7 +416,6 @@ CREATE TABLE public.incoming_match_evaluation (
     group_revision text NOT NULL,
     groups_revision text NOT NULL,
     grouping_epoch bigint NOT NULL,
-    policy_version text NOT NULL,
     provider_source_id uuid NOT NULL,
     provider_id uuid NOT NULL,
     provider_configuration_identity text CONSTRAINT incoming_match_evaluation_provider_configuration_ident_not_null NOT NULL,
@@ -446,10 +445,9 @@ CREATE TABLE public.incoming_match_evaluation (
     CONSTRAINT incoming_match_evaluation_grouping_epoch_check CHECK ((grouping_epoch >= 0)),
     CONSTRAINT incoming_match_evaluation_matching_authority_mode_check CHECK ((matching_authority_mode = ANY (ARRAY['automatic'::text, 'manual_review'::text]))),
     CONSTRAINT incoming_match_evaluation_matching_authority_revision_check CHECK ((matching_authority_revision >= 0)),
-    CONSTRAINT incoming_match_evaluation_policy_version_check CHECK ((length(btrim(policy_version)) > 0)),
     CONSTRAINT incoming_match_evaluation_provider_fences_check CHECK ((jsonb_typeof(provider_fences) = 'object'::text)),
     CONSTRAINT incoming_match_evaluation_provider_snapshot_revision_check CHECK ((length(btrim(provider_snapshot_revision)) > 0)),
-    CONSTRAINT incoming_match_evaluation_result_kind_check CHECK (((((result_kind = 'legacy'::text) AND (fence_version = ANY (ARRAY[1, 2])) AND (provider_fences IS NOT NULL) AND (calc_order IS NULL) AND (current_artist_input IS NULL) AND (current_fallback_input IS NULL)) OR ((result_kind = 'artist_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_fallback_input IS NULL) AND (jsonb_typeof(current_artist_input) = 'object'::text) AND (jsonb_typeof((current_artist_input -> 'release_ids'::text)) = 'array'::text) AND (jsonb_typeof((current_artist_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_artist_input ->> 'active_group_revision'::text))) > 0) AND ((current_artist_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_artist_input ->> 'effective_graph_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS NULL) AND (provider_snapshot_revision IS NULL) AND (canonical_dependencies IS NULL) AND (NOT canonical_review_stale)) OR ((result_kind = 'fallback_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_artist_input IS NULL) AND (jsonb_typeof(current_fallback_input) = 'object'::text) AND (jsonb_typeof((current_fallback_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_fallback_input ->> 'active_group_revision'::text))) > 0) AND ((current_fallback_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_fallback_input ->> 'plan_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (jsonb_typeof((current_fallback_input -> 'scored_stages'::text)) = 'array'::text) AND (jsonb_typeof((current_fallback_input -> 'selected_stage_index'::text)) = ANY (ARRAY['number'::text, 'null'::text])) AND
+    CONSTRAINT incoming_match_evaluation_result_kind_check CHECK (((((result_kind = 'legacy'::text) AND (fence_version = ANY (ARRAY[1, 2])) AND (provider_fences IS NOT NULL) AND (calc_order IS NULL) AND (current_artist_input IS NULL) AND (current_fallback_input IS NULL)) OR ((result_kind = 'artist_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_fallback_input IS NULL) AND (jsonb_typeof(current_artist_input) = 'object'::text) AND (jsonb_typeof((current_artist_input -> 'release_ids'::text)) = 'array'::text) AND (jsonb_typeof((current_artist_input -> 'recovery'::text)) = 'boolean'::text) AND (jsonb_typeof((current_artist_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_artist_input ->> 'active_group_revision'::text))) > 0) AND ((current_artist_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_artist_input ->> 'effective_graph_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS NULL) AND (provider_snapshot_revision IS NULL) AND (canonical_dependencies IS NULL) AND (NOT canonical_review_stale)) OR ((result_kind = 'fallback_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_artist_input IS NULL) AND (jsonb_typeof(current_fallback_input) = 'object'::text) AND (jsonb_typeof((current_fallback_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_fallback_input ->> 'active_group_revision'::text))) > 0) AND ((current_fallback_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_fallback_input ->> 'plan_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (jsonb_typeof((current_fallback_input -> 'scored_stages'::text)) = 'array'::text) AND (jsonb_typeof((current_fallback_input -> 'selected_stage_index'::text)) = ANY (ARRAY['number'::text, 'null'::text])) AND
 CASE (current_fallback_input ->> 'completion'::text)
     WHEN 'exhausted'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'object'::text)
     WHEN 'full_edition'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'null'::text)
@@ -1180,7 +1178,6 @@ CREATE TABLE public.matching_run (
     grouping_epoch bigint NOT NULL,
     provider_source_id uuid NOT NULL,
     provider_configuration_identity text NOT NULL,
-    policy_version text NOT NULL,
     state text NOT NULL,
     execution_epoch bigint DEFAULT 0 NOT NULL,
     current_river_job_id bigint,
@@ -1200,7 +1197,6 @@ CREATE TABLE public.matching_run (
     CONSTRAINT matching_run_immutable_plan_check CHECK ((jsonb_typeof(immutable_plan) = 'object'::text)),
     CONSTRAINT matching_run_plan_admission_key_check CHECK ((length(btrim(plan_admission_key)) > 0)),
     CONSTRAINT matching_run_plan_digest_check CHECK ((octet_length(plan_digest) = 32)),
-    CONSTRAINT matching_run_policy_version_check CHECK ((length(btrim(policy_version)) > 0)),
     CONSTRAINT matching_run_provider_configuration_identity_check CHECK ((length(btrim(provider_configuration_identity)) > 0)),
     CONSTRAINT matching_run_provider_wake_generation_check CHECK ((provider_wake_generation >= 0)),
     CONSTRAINT matching_run_quiescence_has_no_active_owner CHECK (((quiesced_at IS NULL) OR ((active_river_job_id IS NULL) AND (active_river_attempt IS NULL) AND (active_execution_epoch IS NULL)))),
@@ -1819,12 +1815,12 @@ CREATE TABLE public.provider_local_artist (
     provider_artist_id uuid NOT NULL,
     local_artist_id uuid NOT NULL,
     method text NOT NULL,
-    policy_version text,
+    decision_origin text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     binding_provider_key text NOT NULL,
     binding_entity_kind text GENERATED ALWAYS AS ('artist'::text) STORED NOT NULL,
     binding_requires_live boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
-    CONSTRAINT provider_local_artist_check CHECK ((((method = 'manual'::text) AND (policy_version IS NULL)) OR ((method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
+    CONSTRAINT provider_local_artist_check CHECK ((method = 'manual' AND decision_origin IS NULL) OR (method = 'automatic' AND decision_origin IS NOT NULL AND decision_origin IN ('matching', 'local_fallback'))),
     CONSTRAINT provider_local_artist_method_check CHECK ((method = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
 
@@ -1838,12 +1834,12 @@ CREATE TABLE public.provider_local_recording (
     provider_recording_id uuid NOT NULL,
     local_recording_id uuid NOT NULL,
     method text NOT NULL,
-    policy_version text,
+    decision_origin text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     binding_provider_key text NOT NULL,
     binding_entity_kind text GENERATED ALWAYS AS ('recording'::text) STORED NOT NULL,
     binding_requires_live boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
-    CONSTRAINT provider_local_recording_check CHECK ((((method = 'manual'::text) AND (policy_version IS NULL)) OR ((method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
+    CONSTRAINT provider_local_recording_check CHECK ((method = 'manual' AND decision_origin IS NULL) OR (method = 'automatic' AND decision_origin IS NOT NULL AND decision_origin IN ('matching', 'local_fallback'))),
     CONSTRAINT provider_local_recording_method_check CHECK ((method = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
 
@@ -1857,12 +1853,12 @@ CREATE TABLE public.provider_local_release (
     provider_release_id uuid NOT NULL,
     local_release_id uuid NOT NULL,
     method text NOT NULL,
-    policy_version text,
+    decision_origin text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     binding_provider_key text NOT NULL,
     binding_entity_kind text GENERATED ALWAYS AS ('release'::text) STORED NOT NULL,
     binding_requires_live boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
-    CONSTRAINT provider_local_release_check CHECK ((((method = 'manual'::text) AND (policy_version IS NULL)) OR ((method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
+    CONSTRAINT provider_local_release_check CHECK ((method = 'manual' AND decision_origin IS NULL) OR (method = 'automatic' AND decision_origin IS NOT NULL AND decision_origin IN ('matching', 'local_fallback'))),
     CONSTRAINT provider_local_release_method_check CHECK ((method = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
 
@@ -1876,13 +1872,13 @@ CREATE TABLE public.provider_local_track (
     provider_track_id uuid NOT NULL,
     local_track_id uuid NOT NULL,
     method text NOT NULL,
-    policy_version text,
+    decision_origin text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     binding_release_id uuid NOT NULL,
     binding_provider_key text NOT NULL,
     binding_entity_kind text GENERATED ALWAYS AS ('release'::text) STORED NOT NULL,
     binding_requires_live boolean GENERATED ALWAYS AS (true) STORED NOT NULL,
-    CONSTRAINT provider_local_track_check CHECK ((((method = 'manual'::text) AND (policy_version IS NULL)) OR ((method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
+    CONSTRAINT provider_local_track_check CHECK ((method = 'manual' AND decision_origin IS NULL) OR (method = 'automatic' AND decision_origin IS NOT NULL AND decision_origin IN ('matching', 'local_fallback'))),
     CONSTRAINT provider_local_track_method_check CHECK ((method = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
 
@@ -2184,7 +2180,7 @@ CASE
 END) STORED,
     album_delivery uuid NOT NULL,
     CONSTRAINT publication_automatic_album_confirmation_check CHECK ((num_nonnulls(local_layout, manual_receipt_request_id, local_receipt_request_id) <= 1)),
-    CONSTRAINT publication_automatic_album_local_layout_check CHECK (((local_layout IS NULL) OR (((jsonb_typeof(local_layout) = 'object'::text) AND (jsonb_typeof((local_layout -> 'layout_target'::text)) = 'object'::text) AND ((local_layout -> 'layout_target'::text) ?& ARRAY['schema_version'::text, 'target'::text, 'captures'::text, 'grouping_revision'::text, 'pair_threshold'::text, 'policy_version'::text]) AND (jsonb_typeof((local_layout -> 'catalog_digest'::text)) = 'string'::text) AND ((local_layout ->> 'catalog_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND
+    CONSTRAINT publication_automatic_album_local_layout_check CHECK (((local_layout IS NULL) OR (((jsonb_typeof(local_layout) = 'object'::text) AND (jsonb_typeof((local_layout -> 'layout_target'::text)) = 'object'::text) AND ((local_layout -> 'layout_target'::text) ?& ARRAY['schema_version'::text, 'target'::text, 'captures'::text, 'grouping_revision'::text, 'pair_threshold'::text]) AND (jsonb_typeof((local_layout -> 'catalog_digest'::text)) = 'string'::text) AND ((local_layout ->> 'catalog_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND
 CASE
     WHEN (jsonb_typeof((local_layout -> 'sources'::text)) = 'array'::text) THEN ((jsonb_array_length((local_layout -> 'sources'::text)) > 0) AND (NOT jsonb_path_exists(local_layout, '$."sources"[*]?(@.type() != "object")'::jsonpath)))
     ELSE false
@@ -3598,12 +3594,12 @@ CREATE TABLE public.track_source (
     selected boolean DEFAULT false NOT NULL,
     compatible boolean DEFAULT true NOT NULL,
     decision_method text NOT NULL,
-    policy_version text,
+    decision_origin text,
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     source_metadata_result_id uuid,
-    CONSTRAINT track_source_check CHECK ((((decision_method = 'manual'::text) AND (policy_version IS NULL)) OR ((decision_method = 'automatic'::text) AND (policy_version IS NOT NULL) AND (btrim(policy_version, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'::text) <> ''::text)))),
+    CONSTRAINT track_source_check CHECK ((decision_method = 'manual' AND decision_origin IS NULL) OR (decision_method = 'automatic' AND decision_origin IS NOT NULL AND decision_origin IN ('matching', 'local_fallback'))),
     CONSTRAINT track_source_decision_method_check CHECK ((decision_method = ANY (ARRAY['manual'::text, 'automatic'::text]))),
     CONSTRAINT track_source_metadata_check CHECK ((jsonb_typeof(metadata) = 'object'::text))
 );

@@ -250,7 +250,7 @@ func TestScanPipelineAttributesReconciliationForCurrentAndFirstAttempt(t *testin
 			}
 		}
 		var sources []PublicationSourceAssociation
-		if err := tx.NewRaw(`SELECT id,track_id,media_variant_id,source_metadata_result_id,selected,compatible,decision_method,policy_version,metadata,updated_at
+		if err := tx.NewRaw(`SELECT id,track_id,media_variant_id,source_metadata_result_id,selected,compatible,decision_method,decision_origin,metadata,updated_at
 			FROM track_source WHERE id=?`, association).Scan(ctx, &sources); err != nil {
 			return err
 		}

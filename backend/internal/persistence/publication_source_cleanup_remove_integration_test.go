@@ -246,7 +246,7 @@ func setupStartedCleanupRemovalWithDatabase(t *testing.T, db *bun.DB, scope stri
 	} else {
 		f, repo, variantID = publicationSourceCleanupReadyFixtureWithDatabase(t, db, scope)
 	}
-	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic',policy_version='cleanup-remove-v1' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	workRoot := t.TempDir()

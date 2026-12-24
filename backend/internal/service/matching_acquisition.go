@@ -353,7 +353,7 @@ func (acquisition *MatchingAcquisitionService) artistRetrievalCapture(ctx contex
 		return nil, fmt.Errorf("artist retrieval requires one captured group")
 	}
 	captures, _, err := persistence.DecodeMatchingLayoutTarget(
-		snapshot.Intent.LayoutTarget, snapshot.Intent.Targets[0].GroupID, MatchingLayoutPolicyVersion,
+		snapshot.Intent.LayoutTarget, snapshot.Intent.Targets[0].GroupID,
 	)
 	if err != nil {
 		return nil, err

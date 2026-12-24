@@ -62,7 +62,7 @@ func isMusicBrainzBindingKeyConflict(err error) bool {
 // insertMatchingBinding only creates bindings inferred from matching evidence.
 // Explicit rematch moves are separate: they can intentionally revive an
 // identity retired by a manual receipt, but not an accepted alias.
-func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, providerID, entityID, localID uuid.UUID, method string, policy any) error {
+func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, providerID, entityID, localID uuid.UUID, method string, origin any) error {
 	var providerColumn, retired string
 	var retiredArgs []any
 	graph := musicBrainzGraphCapture{providerID: providerID}
@@ -106,7 +106,7 @@ func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, provider
 	if err := bindingidentity.ProvisionEntity(ctx, tx, kind, providerID, entityID); err != nil {
 		return err
 	}
-	args := append([]any{providerID, entityID, localID, method, policy}, retiredArgs...)
+	args := append([]any{providerID, entityID, localID, method, origin}, retiredArgs...)
 	n, err := writeCatalogBinding(ctx, tx, kind, bindingidentity.InsertProvisionedSQL(kind, `
 		SELECT ?::uuid,?::uuid,?::uuid,?,?::text WHERE NOT EXISTS (`+retired+`)
 		`, `ON CONFLICT (provider_id,`+providerColumn+`) DO NOTHING`), args...)

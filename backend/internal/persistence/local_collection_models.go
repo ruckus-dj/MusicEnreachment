@@ -67,7 +67,7 @@ type TrackSource struct {
 	Selected               bool            `bun:"selected"`
 	Compatible             bool            `bun:"compatible"`
 	DecisionMethod         string          `bun:"decision_method"`
-	PolicyVersion          *string         `bun:"policy_version,nullzero"`
+	DecisionOrigin         *string         `bun:"decision_origin,nullzero"`
 	Metadata               json.RawMessage `bun:"metadata,type:jsonb"`
 	CreatedAt              time.Time       `bun:"created_at"`
 	UpdatedAt              time.Time       `bun:"updated_at"`

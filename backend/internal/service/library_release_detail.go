@@ -105,7 +105,7 @@ type LibraryTrackSourceDetail struct {
 	Selected       bool
 	Compatible     bool
 	DecisionMethod string
-	PolicyVersion  *string
+	DecisionOrigin *string
 	Metadata       json.RawMessage
 	Locations      []LibrarySourceLocationDetail
 }
@@ -226,7 +226,7 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 			}
 			item.Sources = append(item.Sources, LibraryTrackSourceDetail{
 				MediaVariantID: source.MediaVariantID, Selected: source.Selected, Compatible: source.Compatible,
-				DecisionMethod: source.DecisionMethod, PolicyVersion: source.PolicyVersion, Metadata: source.Metadata, Locations: locationList,
+				DecisionMethod: source.DecisionMethod, DecisionOrigin: source.DecisionOrigin, Metadata: source.Metadata, Locations: locationList,
 			})
 			if source.Selected {
 				item.SourceAudio = librarySelectedSourceAudio(source.Locations)

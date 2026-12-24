@@ -566,7 +566,7 @@ func (f releaseArtworkContinuationFixture) bindGalleryRelease(key string, withSo
 		SELECT ?, id, ?, 'Gallery edition' FROM provider_row RETURNING id,provider_id,binding_provider_key
 	), binding_destination AS (
 		SELECT provider_id,id AS entity_id,?::uuid AS local_id,'manual'::text AS method,
-			NULL::text AS policy_version,binding_provider_key FROM provider_edition
+			NULL::text AS decision_origin,binding_provider_key FROM provider_edition
 	)`), uuid.New(), providerRelease, key, local)
 	if withSource {
 		f.exec(`WITH track AS (
