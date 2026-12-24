@@ -20,6 +20,11 @@ const positionTitleOriginOverride = "position_override"
 func resolveFirstPublicationPositionTitle(
 	metadata FirstPublicationMetadata, rawTrackMetadata json.RawMessage, trackTitle, recordingTitle string,
 ) *FirstPublicationPositionTitle {
+	manual, positionOverride := materializedPositionTitle(rawTrackMetadata)
+	return resolveEditionPositionTitle(metadata, manual, positionOverride, trackTitle, recordingTitle)
+}
+
+func resolveEditionPositionTitle(metadata FirstPublicationMetadata, manual *string, positionOverride bool, trackTitle, recordingTitle string) *FirstPublicationPositionTitle {
 	result := &FirstPublicationPositionTitle{Baseline: trackTitle}
 	if strings.TrimSpace(result.Baseline) == "" && strings.TrimSpace(recordingTitle) != "" {
 		result.Baseline = recordingTitle
@@ -31,7 +36,6 @@ func resolveFirstPublicationPositionTitle(
 		}
 	}
 
-	manual, positionOverride := materializedPositionTitle(rawTrackMetadata)
 	if manual != nil {
 		result.Desired = &librarymetadata.FieldValue{
 			State: librarymetadata.StateValue, Value: *manual,

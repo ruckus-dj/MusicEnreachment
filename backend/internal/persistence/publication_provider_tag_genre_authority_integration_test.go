@@ -45,7 +45,7 @@ func TestPublicationProviderTagRecordingArtistGenreAuthorityPostgreSQL(t *testin
 		t.Fatal(err)
 	}
 	if err := fixture.f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		credits, err := firstPublicationCredits(ctx, tx, "track_artist", "track_id", trackID)
+		credits, err := firstPublicationEditionCredits(ctx, tx, "track_artist", "track_id", trackID, "musicbrainz")
 		if err != nil {
 			return err
 		}

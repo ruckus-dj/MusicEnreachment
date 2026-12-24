@@ -5,9 +5,12 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -209,6 +212,7 @@ func seedCollectionProviderFixtures(t *testing.T, db *bun.DB) collectionProvider
 	}); err != nil {
 		t.Fatalf("insert local library graph: %v", err)
 	}
+	artistKey, releaseKey, recordingKey := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	for _, entities := range []struct {
 		provider  uuid.UUID
 		artist    uuid.UUID
@@ -219,13 +223,13 @@ func seedCollectionProviderFixtures(t *testing.T, db *bun.DB) collectionProvider
 		{fixtures.manualProvider, fixtures.manualArtist, fixtures.manualRelease, fixtures.manualRecording, fixtures.manualTrack},
 		{fixtures.automaticProvider, fixtures.automaticArtist, fixtures.automaticRelease, fixtures.automaticRecording, fixtures.automaticTrack},
 	} {
-		if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?, 'Artist')`, entities.artist, entities.provider, uuid.NewString()); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?, 'Artist')`, entities.artist, entities.provider, artistKey); err != nil {
 			t.Fatalf("insert provider artist: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?, 'Release')`, entities.release, entities.provider, uuid.NewString()); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?, 'Release')`, entities.release, entities.provider, releaseKey); err != nil {
 			t.Fatalf("insert provider release: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?, 'Recording')`, entities.recording, entities.provider, uuid.NewString()); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?, 'Recording')`, entities.recording, entities.provider, recordingKey); err != nil {
 			t.Fatalf("insert provider recording: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number) VALUES (?,?,?,?,1,1,'1')`, entities.track, entities.provider, entities.release, entities.recording); err != nil {
@@ -246,7 +250,8 @@ func seedCollectionProviderFixtures(t *testing.T, db *bun.DB) collectionProvider
 func TestCollectionFoundationProviderIdentityLinkWritesWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	fixtures := seedCollectionProviderFixtures(t, db)
 	repository := newCollectionTestRepository(db)
 	origin := "matching"
@@ -284,6 +289,33 @@ func TestCollectionFoundationProviderIdentityLinkWritesWithPostgreSQL(t *testing
 		{"recording", fixtures.automaticRecording, fixtures.localRecordingFirst, fixtures.localRecordingSecond},
 		{"track", fixtures.automaticTrack, fixtures.localTrackFirst, fixtures.localTrackSecond},
 	}
+	// Keep the first catalog's new bindings uncommitted while the second
+	// catalog claims the same local owners with identical external keys.
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	artist, release, recording, track := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for _, row := range []struct {
+		query string
+		args  []any
+	}{
+		{"INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Other')", []any{artist, fixtures.manualProvider, uuid.NewString()}},
+		{"INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Other')", []any{release, fixtures.manualProvider, uuid.NewString()}},
+		{"INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Other')", []any{recording, fixtures.manualProvider, uuid.NewString()}},
+		{"INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number) VALUES (?,?,?,?,1,1,'1')", []any{track, fixtures.manualProvider, release, recording}},
+	} {
+		if _, err := writer.ExecContext(ctx, row.query, row.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := map[string]uuid.UUID{"artist": artist, "release": release, "recording": recording, "track": track}
+	for _, tc := range manual {
+		if _, err := writer.ExecContext(ctx, testpostgres.MoveBindingSQL(tc.kind, ",local_"+tc.kind+"_id=?", "provider_id=? AND local_"+tc.kind+"_id=?"), tc.providerID, tc.first, fixtures.manualProvider, tc.second); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, testCase := range automatic {
 		if err := repository.upsertProviderIdentityLink(ctx, testCase.kind, collectionTestProviderIdentityLink{
 			ProviderID: fixtures.automaticProvider, ProviderEntityID: testCase.providerID, LocalEntityID: testCase.first, Method: "automatic", DecisionOrigin: &origin,
@@ -294,6 +326,20 @@ func TestCollectionFoundationProviderIdentityLinkWritesWithPostgreSQL(t *testing
 			ProviderID: fixtures.automaticProvider, ProviderEntityID: testCase.providerID, LocalEntityID: testCase.second, Method: "automatic", DecisionOrigin: &origin,
 		}); err != nil {
 			t.Fatalf("%s: update automatic provider link: %v", testCase.kind, err)
+		}
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range manual {
+		for _, conflict := range []struct{ entity, owner uuid.UUID }{
+			{tc.providerID, tc.second}, {other[tc.kind], tc.first},
+		} {
+			_, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL(tc.kind, 1), fixtures.manualProvider, conflict.entity, conflict.owner)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+				t.Fatalf("%s binding %s -> %s: want unique violation, got %v", tc.kind, conflict.entity, conflict.owner, err)
+			}
 		}
 	}
 }

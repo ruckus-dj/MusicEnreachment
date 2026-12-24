@@ -75,6 +75,7 @@ type LibraryFirstPublicationContext struct {
 	ProviderReleaseIdentifierBaseline *ProviderReleaseIdentifierBaseline `json:"provider_release_identifier_baseline,omitempty"`
 	GenreArtistDigest                 string                             `json:"genre_artist_digest,omitempty"`
 	NamespaceClaims                   []PublicationNamespaceClaim        `json:"-"`
+	MetadataEdition                   string                             `json:"metadata_edition,omitempty"`
 	providerFacts                     *firstPublicationProviderFacts
 }
 
@@ -192,6 +193,30 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	if err != nil {
 		return err
 	}
+	result.Metadata.Release = LibraryMetadata{Revision: release.Revision, Envelope: *releaseEnv}
+	releaseProjection := releaseEnv.ForPublication()
+	releaseEnv = &releaseProjection
+	result.Tags.Release.Desired = releaseEnv
+	txValue, ok := tx.(bun.Tx)
+	if !ok {
+		return errors.New("first publication release identifiers require a transaction")
+	}
+	if err := readFirstPublicationProviderRelease(ctx, txValue, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result); err != nil {
+		return err
+	}
+	facts := result.providerFacts
+	var manualTitle *string
+	if result.MetadataEdition != "" {
+		release.Title = facts.ReleaseTitle
+		track.Title = facts.TrackTitle
+		if track.Title == "" {
+			track.Title = facts.RecordingTitle
+		}
+		manualTitle, _ = materializedPositionTitle(track.Metadata)
+		if manualTitle != nil {
+			track.Title = *manualTitle
+		}
+	}
 	releaseTitle := release.Title
 	if title, exists := releaseEnv.Desired["title"]; exists {
 		switch title.State {
@@ -203,45 +228,52 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 			}
 		}
 	}
-	positionEnv := &library.Metadata.Envelope
-	result.Metadata.Release = LibraryMetadata{Revision: release.Revision}
-	result.Metadata.Release.Envelope, err = decodeFirstPublicationEnvelopeValue(release.Metadata, librarymetadata.ScopeRelease)
-	if err != nil {
-		return err
-	}
+	positionProjection := library.Metadata.Envelope.ForPublication()
+	positionEnv := &positionProjection
 	result.Metadata.Track = LibraryMetadata{Revision: track.Revision}
 	result.Metadata.Track.Envelope, err = decodeFirstPublicationEnvelopeValue(track.Metadata, librarymetadata.ScopeTrack)
 	if err != nil {
 		return err
 	}
 	result.Metadata.Position = library.Metadata
+	rawMetadata := result.Metadata
 	result.Metadata.Position.Envelope = *positionEnv
+	result.Metadata.Release.Envelope = *cloneFirstPublicationEnvelope(releaseEnv)
+	result.Metadata.Track.Envelope = result.Metadata.Track.Envelope.ForPublication()
 	positionTagsEnvelope := cloneFirstPublicationEnvelope(positionEnv)
 	result.TemplateTokens["ALBUM_NAME"] = releaseTitle
 	result.TemplateTokens["TRACK_NAME"] = track.Title
 	result.TemplateTokens["POSITION_ID"] = positionID.String()
 	result.TemplateTokens["ALBUM_ID"] = releaseID.String()
-	result.TemplateTokens["DISC_NUMBER"] = strconv.Itoa(position.Medium + 1)
+	if result.MetadataEdition == "" {
+		facts.DiscNumber = firstPublicationIntPointer(position.Medium + 1)
+		facts.TrackNumber = firstPublicationIntPointer(position.Ordinal + 1)
+	}
+	if facts.DiscNumber != nil {
+		result.TemplateTokens["DISC_NUMBER"] = strconv.Itoa(*facts.DiscNumber)
+	}
 	result.Tags = publication.TagProjectionInput{
-		Release:  publication.ReleaseTags{Title: release.Title, Desired: releaseEnv},
-		Position: publication.PositionTags{Title: track.Title, Desired: positionTagsEnvelope, DiscNumber: firstPublicationIntPointer(position.Medium + 1)},
+		Release:  publication.ReleaseTags{Title: release.Title, Desired: releaseEnv, Disambiguation: result.Tags.Release.Disambiguation},
+		Position: publication.PositionTags{Title: track.Title, Desired: positionTagsEnvelope, DiscNumber: facts.DiscNumber},
 	}
-	result.Tags.Release.Artist, err = firstPublicationCredits(ctx, tx, "release_artist", "release_id", releaseID)
+	if result.MetadataEdition == "" {
+		result.ReleasePrimaryCredits, err = firstPublicationEditionCredits(ctx, tx, "release_artist", "release_id", releaseID, result.MetadataEdition)
+	} else {
+		result.ReleasePrimaryCredits, err = hydrateBoundCredits(ctx, tx, facts.ReleaseCredits, result.MetadataEdition)
+	}
 	if err != nil {
 		return err
 	}
-	result.Tags.Position.Artist, err = firstPublicationCredits(ctx, tx, "track_artist", "track_id", position.TrackID)
+	if result.MetadataEdition == "" || manualCreditOverridePresent(track.Metadata) {
+		result.PositionPrimaryCredits, err = firstPublicationEditionCredits(ctx, tx, "track_artist", "track_id", position.TrackID, result.MetadataEdition)
+	} else {
+		result.PositionPrimaryCredits, err = hydrateBoundCredits(ctx, tx, facts.PositionCredits, result.MetadataEdition)
+	}
 	if err != nil {
 		return err
 	}
-	result.ArtistDisambiguationDigest, err = firstPublicationArtistDisambiguationDigest(result.Tags.Release.Artist, result.Tags.Position.Artist)
-	if err != nil {
-		return fmt.Errorf("digest first publication artist disambiguation: %w", err)
-	}
-	result.ReleasePrimaryCredits = append([]librarymetadata.ArtistCredit(nil), result.Tags.Release.Artist...)
-	result.PositionPrimaryCredits = append([]librarymetadata.ArtistCredit(nil), result.Tags.Position.Artist...)
 	result.ArtistMetadataRevisions = make(map[string]int64)
-	for _, credit := range append(append([]librarymetadata.ArtistCredit{}, result.Tags.Release.Artist...), result.Tags.Position.Artist...) {
+	for _, credit := range append(append([]librarymetadata.ArtistCredit{}, result.ReleasePrimaryCredits...), result.PositionPrimaryCredits...) {
 		if credit.MetadataRevision > 0 {
 			result.ArtistMetadataRevisions[credit.ArtistID] = credit.MetadataRevision
 		}
@@ -271,12 +303,19 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		if err != nil {
 			return err
 		}
+		rawMetadata.Recording = result.Metadata.Recording
+		result.Metadata.Recording.Envelope = result.Metadata.Recording.Envelope.ForPublication()
 		recordingTitle = recording.Title
 		result.GenreArtists, err = readFirstPublicationGenreArtists(ctx, tx, *position.RecordingID)
 		if err != nil {
 			return err
 		}
-		for _, artist := range result.GenreArtists {
+		for i := range result.GenreArtists {
+			artist := &result.GenreArtists[i]
+			artist.Metadata = artist.Metadata.ForPublication()
+			if result.MetadataEdition != "musicbrainz" {
+				artist.MBID = nil
+			}
 			if artist.MetadataRevision > 0 {
 				result.ArtistMetadataRevisions[artist.ArtistID.String()] = artist.MetadataRevision
 			}
@@ -285,27 +324,13 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 			result.Tags.Position.RecordingID = firstPublicationUUID(&result.Metadata.Recording.Envelope, "recording_mbid")
 		}
 	}
-	result.FirstPositionTitle = resolveFirstPublicationPositionTitle(result.Metadata, track.Metadata, track.Title, recordingTitle)
+	if result.MetadataEdition == "" {
+		result.FirstPositionTitle = resolveFirstPublicationPositionTitle(result.Metadata, track.Metadata, track.Title, recordingTitle)
+	} else {
+		result.FirstPositionTitle = resolveEditionPositionTitle(result.Metadata, manualTitle, facts.TrackTitle != "", track.Title, facts.RecordingTitle)
+	}
 	if err := resolveFirstPublicationArtistCredits(ctx, tx, result, releaseEnv, positionEnv, track.Metadata, position.RecordingID); err != nil {
 		return err
-	}
-	txValue, ok := tx.(bun.Tx)
-	if !ok {
-		return errors.New("first publication release identifiers require a transaction")
-	}
-	if err := readFirstPublicationProviderRelease(ctx, txValue, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result); err != nil {
-		return err
-	}
-	if result.providerFacts.TrackNumber == nil && position.Ordinal >= 0 {
-		binding, err := readLibraryTagComparisonMusicBrainzBinding(ctx, txValue, releaseID, position.TrackID)
-		if err != nil {
-			return err
-		}
-		if binding.TrackID == uuid.Nil {
-			// Standalone and Local editions use a zero-based catalog sequence.
-			// A MusicBrainz edge, on the other hand, may include a pregap.
-			result.providerFacts.TrackNumber = firstPublicationIntPointer(position.Ordinal + 1)
-		}
 	}
 	if err := resolveFirstPublicationOptionalFields(result); err != nil {
 		return err
@@ -315,6 +340,7 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	if err := resolveFirstPublicationGenres(ctx, txValue, result, releaseID, positionID); err != nil {
 		return err
 	}
+	result.Metadata = rawMetadata
 	if err := readFirstPublicationSources(ctx, tx, position.TrackID, &result.Sources, &result.SourceAssociations, &result.DefaultSourceBlockers, &result.UnusableAutomaticSourceWorkIDs); err != nil {
 		return err
 	}
@@ -323,7 +349,22 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 }
 
 func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID, result *LibraryFirstPublicationContext) error {
-	facts := newFirstPublicationProviderFacts()
+	edition, err := readMetadataEdition(ctx, tx, releaseID)
+	if err != nil {
+		return fmt.Errorf("read first publication metadata edition: %w", err)
+	}
+	result.MetadataEdition = edition
+	result.providerFacts = newFirstPublicationProviderFacts()
+	switch edition {
+	case "":
+		return nil
+	case "local":
+		result.providerFacts, err = readFirstPublicationLocalProviderFacts(ctx, tx, releaseID, positionID)
+		return err
+	case "musicbrainz":
+	default:
+		return fmt.Errorf("unsupported metadata edition %q", edition)
+	}
 	accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
 	if err != nil {
 		return err
@@ -337,7 +378,7 @@ func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, release
 		if err != nil {
 			return err
 		}
-		mergeFirstPublicationProviderFacts(facts, musicBrainzFacts)
+		result.providerFacts = musicBrainzFacts
 		// A saved title override already determines ALBUM. Do not make it depend
 		// on a provider suffix that will not be written.
 		if !firstPublicationTitleOverridePresent(result) {
@@ -355,12 +396,6 @@ func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, release
 			}
 		}
 	}
-	localFacts, err := readFirstPublicationLocalProviderFacts(ctx, tx, releaseID)
-	if err != nil {
-		return err
-	}
-	mergeFirstPublicationProviderFacts(facts, localFacts)
-	result.providerFacts = facts
 	return nil
 }
 
@@ -380,7 +415,9 @@ func resolveFirstPublicationArtistCredits(ctx context.Context, tx bun.IDB, resul
 	if err != nil {
 		return fmt.Errorf("resolve first publication release artist credits: %w", err)
 	}
-	releaseCredits.Credits, err = hydrateArtistCredits(ctx, tx, releaseCredits.Credits)
+	if hasDesiredCredit(*release) {
+		releaseCredits.Credits, err = hydrateEditionArtistCredits(ctx, tx, releaseCredits.Credits, result.MetadataEdition)
+	}
 	if err != nil {
 		return err
 	}
@@ -398,6 +435,8 @@ func resolveFirstPublicationArtistCredits(ctx context.Context, tx bun.IDB, resul
 	var manualCandidate, providerCandidate librarymetadata.CreditCandidate
 	if manualPresent {
 		manualCandidate = librarymetadata.CreditCandidate{Present: true, Credits: result.PositionPrimaryCredits, Origin: librarymetadata.CreditOriginManualMatching}
+	} else if result.MetadataEdition != "" {
+		providerCandidate = librarymetadata.CreditCandidate{Present: result.providerFacts.PositionOverride, Credits: result.PositionPrimaryCredits}
 	} else if !hasDesiredCredit(*position) {
 		marker, present, err := artistCreditOrigin(trackMetadata)
 		if err != nil {
@@ -414,8 +453,11 @@ func resolveFirstPublicationArtistCredits(ctx context.Context, tx bun.IDB, resul
 	}
 	var recordingEnvelope *librarymetadata.Envelope
 	var recordingCandidate librarymetadata.CreditCandidate
-	if recordingID != nil {
-		recordingCredits, err := firstPublicationCredits(ctx, tx, "recording_artist", "recording_id", *recordingID)
+	if recordingID != nil || result.MetadataEdition != "" {
+		recordingCredits := result.PositionPrimaryCredits
+		if result.MetadataEdition == "" {
+			recordingCredits, err = firstPublicationEditionCredits(ctx, tx, "recording_artist", "recording_id", *recordingID, result.MetadataEdition)
+		}
 		if err != nil {
 			return err
 		}
@@ -428,7 +470,9 @@ func resolveFirstPublicationArtistCredits(ctx context.Context, tx bun.IDB, resul
 	if err != nil {
 		return fmt.Errorf("resolve first publication position artist credits: %w", err)
 	}
-	effective.Credits, err = hydrateArtistCredits(ctx, tx, effective.Credits)
+	if effective.Origin == librarymetadata.CreditOriginPosition || effective.Origin == librarymetadata.CreditOriginRecording && recordingEnvelope != nil && hasDesiredCredit(*recordingEnvelope) {
+		effective.Credits, err = hydrateEditionArtistCredits(ctx, tx, effective.Credits, result.MetadataEdition)
+	}
 	if err != nil {
 		return err
 	}
@@ -520,11 +564,14 @@ func resolveFirstPublicationOptionalFields(result *LibraryFirstPublicationContex
 }
 
 func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *LibraryFirstPublicationContext, releaseID, positionID uuid.UUID) error {
-	found, err := resolveFirstPublicationLocalGenres(result, librarymetadata.ScopePosition, librarymetadata.ScopeTrack, librarymetadata.ScopeRecording)
+	found, err := resolveFirstPublicationLocalGenres(result)
 	if err != nil || found {
 		return err
 	}
-	localProvider, err := readFirstPublicationLocalProviderGenres(ctx, tx, releaseID, positionID)
+	var localProvider *firstPublicationLinkedProviderGenres
+	if result.MetadataEdition == "local" {
+		localProvider, err = readFirstPublicationLocalProviderGenres(ctx, tx, releaseID, positionID)
+	}
 	if err != nil {
 		return fmt.Errorf("read first publication Local provider genres: %w", err)
 	}
@@ -534,10 +581,6 @@ func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *Libra
 			result.ProviderGenres = append([]librarymetadata.GenreReference(nil), localProvider.Recording...)
 			field := librarymetadata.FieldValue{State: librarymetadata.StateValue, Value: localProvider.Recording, Authority: librarymetadata.AuthorityAutomatic, Provenance: librarymetadata.Provenance{Kind: librarymetadata.ProvenanceProvider}}
 			return setFirstPublicationGenres(result, localProvider.Recording, librarymetadata.ScopeRecording, &field, false)
-		}
-		found, err = resolveFirstPublicationLocalGenres(result, librarymetadata.ScopeRelease)
-		if err != nil || found {
-			return err
 		}
 		if len(localProvider.Release) != 0 {
 			result.ProviderGenres = append([]librarymetadata.GenreReference(nil), localProvider.Release...)
@@ -562,7 +605,16 @@ func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *Libra
 		}
 		return setFirstPublicationGenres(result, genres, librarymetadata.ScopeArtist, field, explicitEmpty)
 	}
-	provider, err := readFirstPublicationProviderGenres(ctx, tx, releaseID, positionID)
+	var provider *PublicationProviderTagContext
+	if result.MetadataEdition == "musicbrainz" {
+		provider, err = readFirstPublicationProviderGenres(ctx, tx, releaseID, positionID)
+		if provider != nil {
+			if provider.Recording != nil && !matchingDirectRecordingMarker(provider.Recording.FieldEvidence) {
+				provider.Recording = nil
+			}
+			provider.GenreArtists = result.GenreArtists
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("read first publication provider genres: %w", err)
 	}
@@ -583,10 +635,6 @@ func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *Libra
 			field := librarymetadata.FieldValue{State: librarymetadata.StateValue, Value: providerGenres, Authority: librarymetadata.AuthorityAutomatic, Provenance: librarymetadata.Provenance{Kind: librarymetadata.ProvenanceProvider}}
 			return setFirstPublicationGenres(result, providerGenres, providerScope, &field, false)
 		}
-	}
-	found, err = resolveFirstPublicationLocalGenres(result, librarymetadata.ScopeRelease)
-	if err != nil || found {
-		return err
 	}
 	if providerScope == librarymetadata.ScopeRelease && len(providerGenres) != 0 {
 		result.ProviderGenres = append([]librarymetadata.GenreReference(nil), providerGenres...)
@@ -811,6 +859,9 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	}
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("read accepted MusicBrainz linked %s: %w", kind, err)
+	}
+	if kind == "recording" && !matchingDirectRecordingMarker(json.RawMessage(evidenceRaw)) {
+		return nil, nil, false, nil
 	}
 	fields, err := decodeFrozenObject(json.RawMessage(fieldsRaw))
 	if err != nil {
@@ -1296,7 +1347,39 @@ func decodeFirstPublicationEnvelopeValue(raw json.RawMessage, scope librarymetad
 	return envelope, nil
 }
 
-func firstPublicationCredits(ctx context.Context, tx bun.IDB, relation, parentColumn string, parent uuid.UUID) ([]librarymetadata.ArtistCredit, error) {
+// Hydrate local identities without losing the order of provider-only
+// credits. A stale or unresolved row invalidates the entire credit list.
+func hydrateBoundCredits(ctx context.Context, tx bun.IDB, credits []librarymetadata.ArtistCredit, edition string) ([]librarymetadata.ArtistCredit, error) {
+	bound := make([]librarymetadata.ArtistCredit, 0, len(credits))
+	for _, credit := range credits {
+		if credit.ArtistID != "" {
+			bound = append(bound, credit)
+		} else if credit.MBID == nil || credit.ArtistName == "" {
+			return nil, nil
+		}
+	}
+	hydrated, err := hydrateEditionArtistCredits(ctx, tx, bound, edition)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]librarymetadata.ArtistCredit, len(credits))
+	for i, credit := range credits {
+		if credit.ArtistID == "" {
+			result[i] = credit
+			continue
+		}
+		result[i], hydrated = hydrated[0], hydrated[1:]
+		// Local may explicitly reference an artist from MusicBrainz.
+		if edition == "local" && credit.MBID != nil {
+			if id, ok := canonicalProviderMBID(*credit.MBID); ok {
+				result[i].MBID = &id
+			}
+		}
+	}
+	return result, nil
+}
+
+func firstPublicationEditionCredits(ctx context.Context, tx bun.IDB, relation, parentColumn string, parent uuid.UUID, edition string) ([]librarymetadata.ArtistCredit, error) {
 	if (relation != "release_artist" && relation != "recording_artist" && relation != "track_artist") || (parentColumn != "release_id" && parentColumn != "recording_id" && parentColumn != "track_id") {
 		return nil, errors.New("invalid first publication artist relation")
 	}
@@ -1306,7 +1389,7 @@ func firstPublicationCredits(ctx context.Context, tx bun.IDB, relation, parentCo
 	if err := tx.NewRaw(query, parent).Scan(ctx, &credits); err != nil {
 		return nil, fmt.Errorf("read first publication artist credits: %w", err)
 	}
-	return hydrateArtistCredits(ctx, tx, credits)
+	return hydrateEditionArtistCredits(ctx, tx, credits, edition)
 }
 
 func firstPublicationProviderArtistDisambiguations(ctx context.Context, tx bun.IDB, artistIDs []uuid.UUID) (map[uuid.UUID]string, error) {

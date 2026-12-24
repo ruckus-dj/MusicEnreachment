@@ -21,6 +21,13 @@ type hydratedArtistIdentity struct {
 // and MBIDs are deliberately ignored as identity sources; edit-specific credit
 // text, order, roles, and join phrases remain as supplied.
 func hydrateArtistCredits(ctx context.Context, tx bun.IDB, credits []librarymetadata.ArtistCredit) ([]librarymetadata.ArtistCredit, error) {
+	return hydrateEditionArtistCredits(ctx, tx, credits, unrestrictedArtistIdentity)
+}
+
+// Outside publication, local artist identities retain all catalog links.
+const unrestrictedArtistIdentity = "*"
+
+func hydrateEditionArtistCredits(ctx context.Context, tx bun.IDB, credits []librarymetadata.ArtistCredit, edition string) ([]librarymetadata.ArtistCredit, error) {
 	ids := make([]uuid.UUID, 0, len(credits))
 	seen := make(map[uuid.UUID]bool, len(credits))
 	for _, credit := range credits {
@@ -43,13 +50,18 @@ func hydrateArtistCredits(ctx context.Context, tx bun.IDB, credits []librarymeta
 	if len(rows) != len(ids) {
 		return nil, ErrLibraryMetadataArtistNotFound
 	}
-	mbids, err := loadMusicBrainzArtistMBIDs(ctx, tx, ids)
-	if err != nil {
-		return nil, fmt.Errorf("hydrate artist credit MBIDs: %w", err)
-	}
-	disambiguations, err := firstPublicationProviderArtistDisambiguations(ctx, tx, ids)
-	if err != nil {
-		return nil, fmt.Errorf("hydrate artist credit disambiguations: %w", err)
+	var mbids map[uuid.UUID]*uuid.UUID
+	var disambiguations map[uuid.UUID]string
+	var err error
+	if edition == unrestrictedArtistIdentity || edition == "musicbrainz" {
+		mbids, err = loadMusicBrainzArtistMBIDs(ctx, tx, ids)
+		if err != nil {
+			return nil, fmt.Errorf("hydrate artist credit MBIDs: %w", err)
+		}
+		disambiguations, err = firstPublicationProviderArtistDisambiguations(ctx, tx, ids)
+		if err != nil {
+			return nil, fmt.Errorf("hydrate artist credit disambiguations: %w", err)
+		}
 	}
 	identities := make(map[uuid.UUID]hydratedArtistIdentity, len(rows))
 	for _, row := range rows {
@@ -83,7 +95,9 @@ func hydrateArtistCredits(ctx context.Context, tx bun.IDB, credits []librarymeta
 		if decodeErr != nil {
 			return nil, fmt.Errorf("decode local artist metadata: %w", decodeErr)
 		}
-		if sortName, exists := artistMetadata.Desired["sort_name"]; exists && sortName.State == librarymetadata.StateValue {
+		if sortName, exists := artistMetadata.Desired["sort_name"]; exists && sortName.State == librarymetadata.StateValue &&
+			(edition == unrestrictedArtistIdentity || sortName.Authority == librarymetadata.AuthorityManual || sortName.Provenance.Kind != librarymetadata.ProvenanceProvider ||
+				edition == "musicbrainz" && sortName.Provenance.SourceField == "sort-name" || edition == "local" && sortName.Provenance.SourceField == "sort_name") {
 			input.SortName, _ = sortName.Value.(string)
 		}
 		result[index] = input

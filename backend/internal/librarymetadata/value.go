@@ -502,3 +502,18 @@ func ValidPartialDate(value string) bool {
 		return false
 	}
 }
+
+// ForPublication keeps local intent separate from cached catalog values.
+// A provider reference identifies an entity only within its catalog. Rebuild
+// automatic provider fields from the selected edition, even for equal keys.
+func (e Envelope) ForPublication() Envelope {
+	desired := make(map[string]FieldValue, len(e.Desired))
+	for name, field := range e.Desired {
+		if field.Authority == AuthorityAutomatic && field.Provenance.Kind == ProvenanceProvider {
+			continue
+		}
+		desired[name] = field
+	}
+	e.Desired = desired
+	return e
+}

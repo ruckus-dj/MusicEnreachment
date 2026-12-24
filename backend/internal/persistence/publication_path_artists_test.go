@@ -45,6 +45,17 @@ func TestPublicationPathTokensUseEffectiveOrderedCredits(t *testing.T) {
 		t.Fatal("reordered credits reused the same collaboration identity")
 	}
 
+	snapshot.SelectedReleasePrimaryArtistID = nil
+	var previous string
+	for _, mbid := range []string{firstMBID, secondMBID} {
+		snapshot.Tags.Release.Artist = []librarymetadata.ArtistCredit{{ArtistName: "Unbound", MBID: &mbid}}
+		got := snapshot.PublicationPathTokens()
+		if got["ALBUM_ARTIST_MBID_PART"] != mbid[:8] || got["ALBUM_ARTIST_ID"] == previous || got["ALBUM_ARTIST_ID"] == mbid || snapshot.Tags.Release.Artist[0].ArtistID != "" {
+			t.Fatalf("unbound artist path identity: %#v", got)
+		}
+		previous = got["ALBUM_ARTIST_ID"]
+	}
+
 	snapshot.Tags.Release.Artist = nil
 	if got := snapshot.PublicationPathTokens(); got["ALBUM_ARTIST"] != "Unknown Artist" || got["ALBUM_ARTIST_ID"] == "" ||
 		got["ALBUM_PRIMARY_ARTIST_ID"] != "" || snapshot.Tags.Release.Artist != nil {

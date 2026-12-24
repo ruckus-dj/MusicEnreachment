@@ -59,6 +59,13 @@ func setPublicationPathArtistTokens(
 		name.WriteString(credit.JoinPhrase)
 
 		id := publicationPathUUID(credit.ArtistID)
+		// An accepted credit can precede its local binding. Use the same
+		// provider namespace as catalog ingestion for path identity only.
+		if credit.ArtistID == "" && credit.MBID != nil {
+			if mbid := publicationPathUUID(*credit.MBID); mbid != uuid.Nil {
+				id = uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+mbid.String()))
+			}
+		}
 		key = append(key, id[:]...)
 		if len(artists) == 0 {
 			soleArtistID = id
@@ -80,7 +87,7 @@ func setPublicationPathArtistTokens(
 		tokens[prefix] = name.String()
 	}
 	// Preserve the legacy local ID for a sole artist. Group identities use
-	// ordered local IDs, not artist names, punctuation, or provider identifiers.
+	// ordered identities, independent of names and punctuation.
 	if collaboration || soleArtistID == uuid.Nil {
 		soleArtistID = uuid.NewSHA1(uuid.NameSpaceURL, key)
 	}

@@ -10,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -73,6 +75,28 @@ func TestMatchingManualConfirmationPreservesPositionStructurePostgreSQL(t *testi
 	if mediumTitle != "Disc A" || mediumFormat != "CD" {
 		t.Fatalf("medium title/format=%q/%q, want accepted media values", mediumTitle, mediumFormat)
 	}
+	// The Local edition has a conflicting date and a catalog number absent from MusicBrainz.
+	localRelease, localRecording, localTrack := uuid.New(), uuid.New(), uuid.New()
+	var trackID uuid.UUID
+	if err := db.NewRaw("SELECT track_id FROM release_track WHERE id=?", positionID).Scan(ctx, &trackID); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO provider_release(id,provider_id,provider_key,title,metadata)
+ VALUES (?,?,?,'Local edition','{"edition":{"release_date":"1990","catalog_number":"LOCAL-ONLY"}}')`, []any{localRelease, catalogdb.LocalProviderID, fixture.releaseKeys[0]}},
+		{`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Local recording')`, []any{localRecording, catalogdb.LocalProviderID, uuid.NewString()}},
+		{`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+ SELECT ?,?,?,?,medium,position,displayed_number FROM release_track WHERE id=?`, []any{localTrack, catalogdb.LocalProviderID, localRelease, localRecording, positionID}},
+		{testpostgres.ManualBindingSQL("release", 1), []any{catalogdb.LocalProviderID, localRelease, releaseID}},
+		{testpostgres.ManualBindingSQL("track", 1), []any{catalogdb.LocalProviderID, localTrack, trackID}},
+	} {
+		if _, err := db.ExecContext(ctx, row.query, row.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
 	snapshot, err := persistence.NewSetupManagerRepository(db).ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
 	if err != nil {
 		t.Fatalf("read publication context: %v", err)
@@ -80,6 +104,9 @@ func TestMatchingManualConfirmationPreservesPositionStructurePostgreSQL(t *testi
 	projection, err := publication.ProjectTags(snapshot.Tags)
 	if err != nil {
 		t.Fatalf("project new publication tags: %v, release=%+v position=%+v", err, snapshot.Tags.Release, snapshot.Tags.Position)
+	}
+	if got := projection.Tags["CATALOGNUMBER"]; len(got) != 0 {
+		t.Errorf("Local catalog number leaked into MusicBrainz tags: %q", got)
 	}
 	for key, want := range map[string][]string{
 		"TRACKNUMBER": {"1"}, "TRACKTOTAL": {"1"}, "DISCNUMBER": {"1"}, "DISCTOTAL": {"1"},
@@ -108,5 +135,25 @@ func TestMatchingManualConfirmationPreservesPositionStructurePostgreSQL(t *testi
 	})
 	if err != nil || !reflect.DeepEqual(path, []string{"01"}) {
 		t.Fatalf("formatted track position = %v, %v; want 01 despite printed label 07", path, err)
+	}
+	library := persistence.NewLibraryRepository(db)
+	edit, err := library.ReadMetadata(ctx, librarymetadata.ScopeRelease, uuid.Nil, releaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit.Envelope.Desired["release_date"] = librarymetadata.FieldValue{State: librarymetadata.StateValue, Value: "2001", Authority: librarymetadata.AuthorityManual, Provenance: librarymetadata.Provenance{Kind: librarymetadata.ProvenanceManual}}
+	if _, err := library.UpdateMetadata(ctx, librarymetadata.ScopeRelease, uuid.Nil, releaseID, edit.Revision, edit.Envelope, nil); err != nil {
+		t.Fatal(err)
+	}
+	edited, err := persistence.NewSetupManagerRepository(db).ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err := publication.ProjectTags(edited.Tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(tags.Tags["RELEASEDATE"], []string{"2001"}) || edited.TemplateTokens["ALBUM_YEAR"] != "2001" || !reflect.DeepEqual(tags.Tags["BARCODE"], []string{"1234567890123"}) || len(tags.Tags["CATALOGNUMBER"]) != 0 {
+		t.Fatalf("manual date with two bound editions: tags=%v year=%s", tags.Tags, edited.TemplateTokens["ALBUM_YEAR"])
 	}
 }
