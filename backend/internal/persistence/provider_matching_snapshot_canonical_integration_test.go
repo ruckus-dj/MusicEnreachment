@@ -8,6 +8,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -65,10 +68,112 @@ func TestCanonicalMatchingSnapshotDependencies(t *testing.T) {
 	if err := validate(); !errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
 		t.Fatalf("new direct recording did not invalidate absence: %v", err)
 	}
+	before := db.DBStats().Queries
 	snapshot, err = repo.GetCanonicalMusicBrainzMatchingSnapshot(ctx, source.Endpoint, "config", []string{releaseKey}, nil)
 	if err != nil || snapshot.Releases[0].Tracks[0].TrackTitle != "Direct" {
 		t.Fatalf("direct recording: %+v, %v", snapshot, err)
 	}
+	oneRecordingSQL := db.DBStats().Queries - before
+	otherID, otherKey := uuid.New(), uuid.NewString()
+	pregap, last := uuid.New(), uuid.New()
+	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Other registry')`, otherID, provider.ID, otherKey)
+	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+		VALUES (?,?,?,?,1,1,'B7'),(?,?,?,?,1,0,'Hidden')`, last, provider.ID, releaseID, otherID, pregap, provider.ID, releaseID, recordingID)
+	exec(`INSERT INTO provider_source_release_track(provider_source_id,provider_id,track_id,release_id,recording_id,medium,position,displayed_number,authority,fetch_order)
+		SELECT ?,provider_id,id,release_id,recording_id,medium,position,displayed_number,3,1 FROM provider_release_track WHERE id IN (?,?)`, source.ID, last, pregap)
+	const groupKey = "10000000-0000-4000-8000-000000000003"
+	fields = `{"title":"Canonical release","artist-credit":[],"normalized_artist_credits":[],
+		"release-group":{"id":"` + groupKey + `","title":"Group"},"media":[{"position":1},{"position":4}],
+		"normalized_tracks":[
+			{"medium":0,"position":0,"recording_provider_key":"` + recordingKey + `","recording":{"title":"Embedded track"}},
+			{"medium":1,"position":0,"musicbrainz_position":0,"recording_provider_key":"` + recordingKey + `","title":"Intro","length":42000,"artist-credit":[],"recording":{"title":"Embedded track"}},
+			{"medium":1,"position":1,"musicbrainz_position":7,"recording_provider_key":"` + otherKey + `","recording":{"title":"Other embedded"}}]}`
+	exec(`UPDATE provider_source_entity SET fields=?::jsonb,content_revision=2,
+		field_evidence=field_evidence || '{"release-group":{"authority":3,"fetch_order":1}}'::jsonb
+		WHERE provider_source_id=? AND entity_kind='release'`, fields, source.ID)
+	before = db.DBStats().Queries
+	snapshot, err = repo.GetCanonicalMusicBrainzMatchingSnapshot(ctx, source.Endpoint, "config", []string{releaseKey}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withGroup := domain.ReleaseMatching()
+	withGroup.Group = domain.Joined
+	releases, err := musicbrainz.ReleaseRepository{}.LoadReleases(provider.ID, snapshot.Releases, withGroup)
+	if err != nil || len(releases) != 1 {
+		t.Fatalf("matching releases=%v err=%v", releases, err)
+	}
+	group, err := releases[0].Group()
+	if err != nil || group == nil || group.Title() != "Group" || group.Key() != (domain.CatalogKey{ProviderID: provider.ID, Key: groupKey}) {
+		t.Fatalf("release group=%v err=%v", group, err)
+	}
+	if credits, err := releases[0].ArtistCredits(); err != nil || len(credits) != 0 {
+		t.Fatalf("empty release credits=%v err=%v", credits, err)
+	}
+	tracks, err := releases[0].Tracks()
+	if err != nil || len(tracks) != 3 {
+		t.Fatalf("tracks=%v err=%v", tracks, err)
+	}
+	for i, want := range []struct {
+		id                            uuid.UUID
+		medium, ordinal, disc, number int
+		label, key                    string
+	}{
+		{trackID, 0, 0, 1, -1, "1", recordingKey},
+		{pregap, 1, 0, 4, 0, "Hidden", recordingKey},
+		{last, 1, 1, 4, 7, "B7", otherKey},
+	} {
+		pos := tracks[i].Position()
+		if tracks[i].ID() != want.id || pos.Medium != want.medium || pos.Ordinal != want.ordinal || pos.DisplayedNumber != want.label ||
+			pos.DiscNumber == nil || *pos.DiscNumber != want.disc || (pos.Number == nil) != (want.number < 0) || pos.Number != nil && *pos.Number != want.number {
+			t.Fatalf("track %d: %s %+v, want %+v", i, tracks[i].ID(), pos, want)
+		}
+		rec, err := tracks[i].Recording()
+		if err != nil || rec == nil || rec.Key() != (domain.CatalogKey{ProviderID: provider.ID, Key: want.key}) || want.key == recordingKey && rec.Title() != "Direct" {
+			t.Fatalf("track %d recording=%v err=%v", i, rec, err)
+		}
+	}
+	original, intro := tracks[0].Overrides(), tracks[1].Overrides()
+	if original.ReleaseLengthMS != nil || original.ArtistNames != nil || intro.Title == nil || *intro.Title != "Intro" ||
+		intro.ReleaseLengthMS == nil || *intro.ReleaseLengthMS != 42000 || intro.ArtistNames == nil || len(*intro.ArtistNames) != 0 {
+		t.Fatalf("shared recording overrides: original=%+v intro=%+v", original, intro)
+	}
+	if got := db.DBStats().Queries - before; got != oneRecordingSQL {
+		t.Fatalf("canonical SQL: one recording=%d, two recordings across three positions=%d", oneRecordingSQL, got)
+	}
+
+	t.Logf("canonical SQL for one and two recordings: %d", oneRecordingSQL)
+
+	// The accepted position now names a different recording. Even without
+	// loading the recording object we must check its key before using facts.
+	exec(`UPDATE provider_source_entity SET fields=jsonb_set(fields,
+		'{normalized_tracks,1,recording_provider_key}',to_jsonb(?::text))
+		WHERE provider_source_id=? AND entity_kind='release'`, otherKey, source.ID)
+	profile := domain.ReleaseProfile{Tracks: domain.SelectIn}
+	var rows []catalogdb.MatchingRelease
+	before = db.DBStats().Queries
+	if err := readMatchingReleasesWithProfile(ctx, db, source.ID, provider.ID, []string{releaseKey}, &rows, profile); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := musicbrainz.ReleaseRepository{}.LoadReleases(provider.ID, rows, profile)
+	if err != nil || len(partial) != 1 {
+		t.Fatalf("partial release=%v err=%v", partial, err)
+	}
+	tracks, err = partial[0].Tracks()
+	if err != nil || len(tracks) != 3 {
+		t.Fatalf("partial tracks=%v err=%v", tracks, err)
+	}
+	if tracks[1].Position().Number != nil || tracks[1].Overrides().ReleaseLengthMS != nil {
+		t.Fatal("partial profile borrowed position facts from another recording")
+	}
+	_, groupErr := partial[0].Group()
+	_, creditErr := partial[0].ArtistCredits()
+	_, recordingErr := tracks[0].Recording()
+	if !errors.Is(groupErr, domain.ErrNotLoaded) || !errors.Is(creditErr, domain.ErrNotLoaded) ||
+		!errors.Is(recordingErr, domain.ErrNotLoaded) || db.DBStats().Queries-before != 2 {
+		t.Fatalf("partial group=%v credits=%v recording=%v SQL=%d", groupErr, creditErr, recordingErr, db.DBStats().Queries-before)
+	}
+
+	exec(`UPDATE provider_source_entity SET fields=?::jsonb WHERE provider_source_id=? AND entity_kind='release'`, fields, source.ID)
 	exec(`UPDATE provider_source_entity SET field_evidence='{}' WHERE provider_source_id=? AND entity_kind='recording'`, source.ID)
 	_, err = repo.GetCanonicalMusicBrainzMatchingSnapshot(ctx, source.Endpoint, "config", []string{releaseKey}, nil)
 	if !errors.Is(err, ErrMatchingCanonicalGraphUnavailable) || err.Error() != `canonical recording "`+recordingKey+`" is not direct` {

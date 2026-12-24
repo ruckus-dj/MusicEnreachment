@@ -85,7 +85,7 @@ func (runner *t11TestRunner) encodeCalls() int64 { return runner.calls.Load() }
 func runT11FirstPublication(t *testing.T, run func(*t11FirstPublication), templates ...string) {
 	t.Helper()
 	var fixture *t11FirstPublication
-	testPublicationSourceExecution(t, "Track.flac", true, func(db *bun.DB, releaseID, positionID, trackID, epoch uuid.UUID, publications *LibraryPublications) {
+	testPublicationSourceExecution(t, func(db *bun.DB, releaseID, positionID, trackID, epoch uuid.UUID, publications *LibraryPublications) {
 		ctx := context.Background()
 		manager := persistence.NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, db))
 		publications.repository = manager

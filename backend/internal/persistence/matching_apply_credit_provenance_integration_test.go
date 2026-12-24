@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -40,7 +41,7 @@ func TestApplyCurrentMatchingEvaluationKeepsLegacyRecordingScopePositionOwnedPos
 	if err != nil {
 		t.Fatalf("read matching snapshot: %v", err)
 	}
-	var selected *persistence.MatchingRelease
+	var selected *catalogdb.MatchingRelease
 	for index := range snapshot.Releases {
 		if snapshot.Releases[index].ProviderKey == releaseKey {
 			selected = &snapshot.Releases[index]

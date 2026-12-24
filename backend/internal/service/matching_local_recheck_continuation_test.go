@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMatchingLocalRecheckContinuationPreservesRunOwnedSearchScores(t *testing.T) {
@@ -250,7 +251,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 			MatchingLayoutAssignment{FileMemberID: third, ProviderTrackID: localThird})
 		split := &input.MusicBrainzSnapshot.Releases[11]
 		split.Fields = json.RawMessage(`{"release-group":{"primary-type":"Album"}}`)
-		input.MusicBrainzSnapshot.Releases = []persistence.MatchingRelease{*split}
+		input.MusicBrainzSnapshot.Releases = []catalogdb.MatchingRelease{*split}
 		input.MusicBrainzShortlist = []string{split.ProviderKey}
 		input.Threshold = 1
 		result, err = recheckLocalGlobal(t.Context(), input, false)

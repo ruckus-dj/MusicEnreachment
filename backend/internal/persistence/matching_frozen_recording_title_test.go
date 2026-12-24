@@ -5,14 +5,15 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestAcceptedProjectionToMaterializationSeparatesRecordingAndTrackTitles(t *testing.T) {
 	releaseID, trackID := uuid.New(), uuid.New()
 	release := frozenTestRelease(releaseID, "release-a", `{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","title":"Track override"}]}`)
-	release.Tracks = []MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording-a", RecordingTitle: "Release recording title"}}
+	release.Tracks = []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording-a", RecordingTitle: "Release recording title"}}
 	snapshot := ProviderMatchingSnapshot{
-		Releases: []MatchingRelease{release},
+		Releases: []catalogdb.MatchingRelease{release},
 		ProjectionEntities: []MatchingProjectionEntity{{
 			Kind: "recording", ProviderKey: "recording-a", Name: "Original recording title",
 			Fields:        json.RawMessage(`{"title":"conflicting fields title"}`),
@@ -36,9 +37,9 @@ func TestAcceptedProjectionToMaterializationSeparatesRecordingAndTrackTitles(t *
 func TestAcceptedProjectionSeparatesRecordingCreditsFromTrackOverride(t *testing.T) {
 	releaseID, trackID := uuid.New(), uuid.New()
 	release := frozenTestRelease(releaseID, "release-a", `{"artist-credit":[{"name":"Recording artist","artist":{"id":"recording-artist"}}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","artist-credit":[{"name":"Track artist","artist":{"id":"track-artist"}}]}]}`)
-	release.Tracks = []MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording-a", RecordingTitle: "Original"}}
+	release.Tracks = []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording-a", RecordingTitle: "Original"}}
 	snapshot := ProviderMatchingSnapshot{
-		Releases: []MatchingRelease{release},
+		Releases: []catalogdb.MatchingRelease{release},
 		ProjectionEntities: []MatchingProjectionEntity{{
 			Kind: "recording", ProviderKey: "recording-a", Fields: json.RawMessage(`{"artist-credit":[{"name":"Recording artist","artist":{"id":"recording-artist"}}]}`),
 			FieldEvidence: json.RawMessage(`{"artist-credit":{"authority":2,"fetch_order":12},"__direct_recording_lookup":{"authority":3}}`),

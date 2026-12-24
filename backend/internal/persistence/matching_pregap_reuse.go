@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -56,7 +57,7 @@ type pregapRelease struct {
 	} `json:"media"`
 }
 
-func pregapProjectionMatches(raw pregapRelease, release MatchingRelease, releaseKey string) bool {
+func pregapProjectionMatches(raw pregapRelease, release catalogdb.MatchingRelease, releaseKey string) bool {
 	var fields struct {
 		Tracks []ProviderNormalizedTrack `json:"normalized_tracks"`
 	}

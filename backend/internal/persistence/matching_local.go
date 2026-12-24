@@ -19,6 +19,7 @@ import (
 var ErrMatchingLocalConflict = ErrIncomingMatchConflict
 
 type MatchingLocalArtist struct {
+	ArtistKey        string    `bun:"-" json:"-"`
 	Position         int       `bun:"position" json:"position,omitempty"`
 	ProviderID       uuid.UUID `bun:"provider_id" json:"provider_id"`
 	ProviderArtistID uuid.UUID `bun:"provider_artist_id" json:"provider_artist_id"`
@@ -29,6 +30,9 @@ type MatchingLocalArtist struct {
 }
 
 type MatchingLocalTrack struct {
+	// Keep name-only credit parts for scoring. Only identified artists can be bound.
+	creditParts         []MatchingLocalArtist
+	RecordingTitle      string                `bun:"recording_title" json:"-"`
 	LocalTrackID        *uuid.UUID            `json:"local_track_id,omitempty"`
 	ProviderTrackID     uuid.UUID             `bun:"provider_track_id" json:"provider_track_id,omitempty"`
 	RecordingID         uuid.UUID             `bun:"recording_id" json:"recording_id,omitempty"`

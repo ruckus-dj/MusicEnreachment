@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -105,7 +106,7 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 		return fmt.Errorf("automatic Local album edition is unavailable: %w", ErrIncomingMatchConflict)
 	}
 	release := selected.Releases[0]
-	tracks := make(map[uuid.UUID]MatchingReleaseTrack, len(release.Tracks))
+	tracks := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(release.Tracks))
 	for _, track := range release.Tracks {
 		if track.ID == uuid.Nil {
 			return fmt.Errorf("automatic Local album edition has an invalid track: %w", ErrIncomingMatchConflict)

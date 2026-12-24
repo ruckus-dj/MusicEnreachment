@@ -10,6 +10,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -114,7 +115,7 @@ func (r *matchingOperationTestRepository) DeleteSucceededBefore(context.Context,
 func matchingWorkerTestOperation() *persistence.Operation {
 	id, jobID := uuid.New(), int64(41)
 	return &persistence.Operation{ID: id, Kind: (service.MatchingEvaluationOperationArgs{}).Kind(), State: "running", Attempt: 2, RiverJobID: &jobID,
-		InputSnapshot: []byte(`{"schema_version":1,"plan":{"schema_version":2,"policy_version":"` + service.MatchingPolicyVersion + `","targets":[{"group_id":"00000000-0000-4000-8000-000000000001","revision":"r1"}],"evaluation_query_scope":{"group_ids":["00000000-0000-4000-8000-000000000001"]}}}`)}
+		InputSnapshot: []byte(`{"schema_version":1,"plan":{"schema_version":2,"policy_version":"` + matching.MatchingPolicyVersion + `","targets":[{"group_id":"00000000-0000-4000-8000-000000000001","revision":"r1"}],"evaluation_query_scope":{"group_ids":["00000000-0000-4000-8000-000000000001"]}}}`)}
 }
 
 func TestMatchingWorkerNotClaimedDoesNotConsume(t *testing.T) {

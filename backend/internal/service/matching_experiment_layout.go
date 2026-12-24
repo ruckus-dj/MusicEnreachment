@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 )
 
 const (
@@ -149,14 +150,14 @@ func matchingBuildLayouts(
 		if !exists {
 			return nil, 0, fmt.Errorf("matching experiment layout edge references unknown release position")
 		}
-		if candidate.ReleaseScore.Profile != ReleaseMatchingProfile || candidate.AssignmentScore.Profile != RecordingReleaseMatchingProfile {
+		if candidate.ReleaseScore.Profile != matching.ReleaseMatchingProfile || candidate.AssignmentScore.Profile != matching.RecordingReleaseMatchingProfile {
 			return nil, 0, fmt.Errorf("matching experiment layout edge has an invalid scoring profile")
 		}
 		if !validMatchingConfidence(candidate.ReleaseScore.Confidence) || !validMatchingConfidence(candidate.AssignmentScore.Confidence) {
 			return nil, 0, fmt.Errorf("matching experiment layout edge has an invalid confidence")
 		}
-		if candidate.ReleaseScore.PolicyVersion != "" && candidate.ReleaseScore.PolicyVersion != MatchingPolicyVersion ||
-			candidate.AssignmentScore.PolicyVersion != "" && candidate.AssignmentScore.PolicyVersion != MatchingPolicyVersion {
+		if candidate.ReleaseScore.PolicyVersion != "" && candidate.ReleaseScore.PolicyVersion != matching.MatchingPolicyVersion ||
+			candidate.AssignmentScore.PolicyVersion != "" && candidate.AssignmentScore.PolicyVersion != matching.MatchingPolicyVersion {
 			return nil, 0, fmt.Errorf("matching experiment layout edge has an invalid scoring policy version")
 		}
 		identity := fmt.Sprintf("%s/%s/%d/%d", candidate.FileID, candidate.ReleaseID, candidate.Medium, candidate.Track)

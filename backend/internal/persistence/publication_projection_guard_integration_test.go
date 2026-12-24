@@ -37,9 +37,9 @@ func TestPublicationProjectionIgnoresSiblingRecordingAndArtistChanges(t *testing
 		FROM provider_source_release_track WHERE provider_source_id=? AND present=true`,
 		track, recording, source.ID)
 	exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,raw_source,authority,complete,fetch_order)
-		VALUES (?,?,'recording',?,'Sibling',?::jsonb,'{}','{}',3,true,2),
+		VALUES (?,?,'recording',?,'Sibling',?::jsonb,'{"__direct_recording_lookup":{"authority":3,"fetch_order":2},"artist-credit":{"authority":3,"fetch_order":2}}','{}',3,true,2),
 		       (?,?,'artist',?,'Sibling artist','{}','{}','{}',3,true,2)`,
-		source.ID, source.ProviderID, recording.String(), `{"normalized_artists":["`+artist.String()+`"]}`,
+		source.ID, source.ProviderID, recording.String(), `{"artist-credit":[{"artist":{"id":"`+artist.String()+`"}}]}`,
 		source.ID, source.ProviderID, artist.String())
 
 	read := func() (*PublicationProviderTagContext, error) {

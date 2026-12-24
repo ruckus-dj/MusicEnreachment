@@ -3,17 +3,14 @@
 package matchingfit
 
 import (
-	"fmt"
 	"math/big"
+	"slices"
 	"sort"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/anyascii/go"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/textsimilarity"
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 // Fit averages one full-value comparison per captured member. Missing artist
@@ -38,7 +35,7 @@ func Fit(captures []map[string][]string, artist string) (float64, bool, error) {
 				values = append(values, tags[key]...)
 			}
 		}
-		if !hasUsable(values) {
+		if !slices.ContainsFunc(values, textnorm.HasNonWhitespaceRune) {
 			for _, key := range keys {
 				if strings.EqualFold(strings.TrimSpace(key), "ARTIST") {
 					values = append(values, tags[key]...)
@@ -62,11 +59,11 @@ func Fit(captures []map[string][]string, artist string) (float64, bool, error) {
 }
 
 func similarity(left, right []string) (float64, bool, error) {
-	left, err := comparisonValues(left)
+	left, err := matching.ComparisonValues(left)
 	if err != nil {
 		return 0, false, err
 	}
-	right, err = comparisonValues(right)
+	right, err = matching.ComparisonValues(right)
 	if err != nil {
 		return 0, false, err
 	}
@@ -74,77 +71,9 @@ func similarity(left, right []string) (float64, bool, error) {
 		return 0, false, nil
 	}
 	a, b := strings.Join(left, "; "), strings.Join(right, "; ")
-	value, err := maxSimilarity(canonical(a), canonical(b), canonical(anyascii.Transliterate(a)), canonical(anyascii.Transliterate(b)))
+	value, err := matching.TextSimilarityProcessed(
+		textnorm.CanonicalText(a), textnorm.CanonicalText(b),
+		textnorm.CanonicalText(anyascii.Transliterate(a)), textnorm.CanonicalText(anyascii.Transliterate(b)),
+	)
 	return value, true, err
-}
-
-func comparisonValues(values []string) ([]string, error) {
-	seen := make(map[string]struct{}, len(values))
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		if !utf8.ValidString(value) {
-			return nil, fmt.Errorf("text is not valid UTF-8")
-		}
-		if !hasUsable([]string{value}) {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		result = append(result, value)
-	}
-	return result, nil
-}
-
-func hasUsable(values []string) bool {
-	for _, value := range values {
-		for _, r := range value {
-			if !unicode.IsSpace(r) && (r < 0x1c || r > 0x1f) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func canonical(value string) string {
-	value = norm.NFC.String(cases.Fold().String(norm.NFC.String(value)))
-	var result strings.Builder
-	for _, r := range value {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			result.WriteRune(r)
-		} else {
-			result.WriteByte(' ')
-		}
-	}
-	return strings.Join(strings.Fields(result.String()), " ")
-}
-
-func maxSimilarity(left, right, transliteratedLeft, transliteratedRight string) (float64, error) {
-	normalized, err := softSimilarity(left, right)
-	if err != nil {
-		return 0, err
-	}
-	transliterated, err := softSimilarity(transliteratedLeft, transliteratedRight)
-	if transliterated > normalized {
-		return transliterated, err
-	}
-	return normalized, err
-}
-
-func softSimilarity(left, right string) (float64, error) {
-	a, b := strings.Fields(left), strings.Fields(right)
-	if len(a) == 0 || len(b) == 0 {
-		return 0, nil
-	}
-	left, right = strings.Join(a, " "), strings.Join(b, " ")
-	tokenCoverage := float64(min(len(a), len(b))) / float64(max(len(a), len(b)))
-	leftLength, rightLength := utf8.RuneCountInString(left), utf8.RuneCountInString(right)
-	characterCoverage := float64(min(leftLength, rightLength)) / float64(max(leftLength, rightLength))
-	ratio, err := textsimilarity.TokenSetSimilarity([]rune(left), []rune(right))
-	if err != nil {
-		return 0, fmt.Errorf("compare tokens with RapidFuzz: %w", err)
-	}
-	return ratio * (0.6 + 0.4*((tokenCoverage+characterCoverage)/2)), nil
 }

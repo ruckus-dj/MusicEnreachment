@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -42,13 +43,13 @@ type ProviderGenreBaseline struct {
 }
 
 type ProviderReleaseIdentifierBaseline struct {
-	ProviderCode string                           `json:"provider_code"`
-	SourceID     uuid.UUID                        `json:"provider_source_id"`
-	ProviderKey  string                           `json:"provider_key"`
-	ASIN         *string                          `json:"asin,omitempty"`
-	Script       *string                          `json:"script,omitempty"`
-	Evidence     map[string]ProviderFieldEvidence `json:"evidence"`
-	Digest       string                           `json:"digest"`
+	ProviderCode string                             `json:"provider_code"`
+	SourceID     uuid.UUID                          `json:"provider_source_id"`
+	ProviderKey  string                             `json:"provider_key"`
+	ASIN         *string                            `json:"asin,omitempty"`
+	Script       *string                            `json:"script,omitempty"`
+	Evidence     map[string]catalogdb.FieldEvidence `json:"evidence"`
+	Digest       string                             `json:"digest"`
 }
 
 type LibraryMetadataDisplay struct {

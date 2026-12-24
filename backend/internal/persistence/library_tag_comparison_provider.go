@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -89,7 +90,7 @@ func readLibraryTagComparisonMusicBrainzBinding(ctx context.Context, tx bun.Tx, 
 
 func readLibraryTagComparisonMusicBrainz(ctx context.Context, tx bun.Tx, binding libraryTagComparisonMusicBrainzBinding) (LibraryTagComparisonProvider, error) {
 	unavailable := LibraryTagComparisonProvider{Name: libraryTagComparisonNameMusicBrainz, Status: libraryTagComparisonStatusUnavailable, Tags: map[string][]string{}}
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return LibraryTagComparisonProvider{}, err
 	}
@@ -100,7 +101,7 @@ func readLibraryTagComparisonMusicBrainz(ctx context.Context, tx bun.Tx, binding
 	if err != nil {
 		return LibraryTagComparisonProvider{}, fmt.Errorf("read accepted tag comparison projection: %w", err)
 	}
-	var release *MatchingRelease
+	var release *catalogdb.MatchingRelease
 	for index := range snapshot.Releases {
 		if snapshot.Releases[index].ID != binding.ReleaseID || !strings.EqualFold(snapshot.Releases[index].ProviderKey, binding.ReleaseKey) {
 			continue
@@ -116,7 +117,7 @@ func readLibraryTagComparisonMusicBrainz(ctx context.Context, tx bun.Tx, binding
 	if _, hasTracks := releaseEvidence(release, "__tracks"); !hasTracks {
 		return unavailable, nil
 	}
-	var track *MatchingReleaseTrack
+	var track *catalogdb.MatchingReleaseTrack
 	for index := range release.Tracks {
 		if release.Tracks[index].ID != binding.TrackID {
 			continue
@@ -139,7 +140,7 @@ func readLibraryTagComparisonMusicBrainz(ctx context.Context, tx bun.Tx, binding
 // The caller resolved this track from the exact release_track row, so the
 // provider binding pair alone identifies the position.
 
-func libraryTagComparisonMusicBrainzTags(release MatchingRelease, track MatchingReleaseTrack, entities []MatchingProjectionEntity) (map[string][]string, error) {
+func libraryTagComparisonMusicBrainzTags(release catalogdb.MatchingRelease, track catalogdb.MatchingReleaseTrack, entities []MatchingProjectionEntity) (map[string][]string, error) {
 	values := publication.ProviderCanonicalTagValues{}
 	releaseFields, err := decodeFrozenObject(release.Fields)
 	if err != nil {
@@ -186,7 +187,7 @@ func libraryTagComparisonMusicBrainzTags(release MatchingRelease, track Matching
 	}
 	recording, _ := findProjectionEntity(entities, "recording", track.RecordingProviderKey)
 	var recordingFields map[string]json.RawMessage
-	var recordingEvidence map[string]ProviderFieldEvidence
+	var recordingEvidence map[string]catalogdb.FieldEvidence
 	if recording != nil {
 		recordingFields, err = decodeFrozenObject(recording.Fields)
 		if err != nil {

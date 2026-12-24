@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
@@ -17,7 +18,7 @@ import (
 // no longer matches the scope in which this run's search facts were accepted.
 var ErrCurrentFallbackScopeChanged = fmt.Errorf("current fallback query scope changed: %w", ErrIncomingMatchConflict)
 
-type CurrentFallbackRanker func([]IncomingGroupingCapture, []MatchingRelease) ([]string, error)
+type CurrentFallbackRanker func([]IncomingGroupingCapture, []catalogdb.MatchingRelease) ([]string, error)
 
 type CurrentFallbackStageInput struct {
 	Index      int
@@ -34,7 +35,7 @@ type CurrentFallbackStageInput struct {
 type CurrentFallbackCalculationInput struct {
 	Target          CurrentArtistCalculationInput
 	Stages          []CurrentFallbackStageInput
-	ReviewInventory []MatchingRelease
+	ReviewInventory []catalogdb.MatchingRelease
 	Exhausted       bool
 	PlanSHA256      string
 	NextStage       *policy.TypedFallbackQueryStage
@@ -52,13 +53,13 @@ type CurrentFallbackCalculationResult struct {
 	Evidence  json.RawMessage
 }
 
-type currentFallbackStageRanker func(int, []IncomingGroupingCapture, []MatchingRelease) ([]string, error)
+type currentFallbackStageRanker func(int, []IncomingGroupingCapture, []catalogdb.MatchingRelease) ([]string, error)
 
 func currentFallbackRanker(rank CurrentFallbackRanker) currentFallbackStageRanker {
 	if rank == nil {
 		return nil
 	}
-	return func(_ int, captures []IncomingGroupingCapture, releases []MatchingRelease) ([]string, error) {
+	return func(_ int, captures []IncomingGroupingCapture, releases []catalogdb.MatchingRelease) ([]string, error) {
 		return rank(captures, releases)
 	}
 }
@@ -158,7 +159,7 @@ func readCurrentFallbackCalculationForCommitTx(ctx context.Context, tx bun.Tx, r
 	if err != nil {
 		return CurrentFallbackCalculationInput{}, err
 	}
-	return readCurrentFallbackCalculationInputTx(ctx, tx, runID, route, func(index int, _ []IncomingGroupingCapture, releases []MatchingRelease) ([]string, error) {
+	return readCurrentFallbackCalculationInputTx(ctx, tx, runID, route, func(index int, _ []IncomingGroupingCapture, releases []catalogdb.MatchingRelease) ([]string, error) {
 		for _, stage := range start.Stages {
 			if stage.Index != index {
 				continue
@@ -277,7 +278,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 			return input, err
 		}
 		stage.Projection.Source = source
-		stage.Projection.Releases = make([]MatchingRelease, 0, len(releases))
+		stage.Projection.Releases = make([]catalogdb.MatchingRelease, 0, len(releases))
 		for _, release := range releases {
 			release.Tracks = slices.Clone(release.Tracks)
 			stage.Projection.Releases = append(stage.Projection.Releases, release)
@@ -313,7 +314,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 
 // The target digest already binds the source text and member count. Bind the
 // remaining source rank hints here, together with the direct release headers.
-func currentFallbackRankInputsSHA256(captures []IncomingGroupingCapture, releases []MatchingRelease) (string, error) {
+func currentFallbackRankInputsSHA256(captures []IncomingGroupingCapture, releases []catalogdb.MatchingRelease) (string, error) {
 	type hints struct {
 		Dates, CatalogNumbers []string
 	}
@@ -380,11 +381,11 @@ func validateCurrentFallbackPlan(captures []IncomingGroupingCapture, plan policy
 	return nil
 }
 
-func readCurrentFallbackReleaseUniverse(ctx context.Context, tx bun.Tx, source ProviderSource, ids []string) ([]MatchingRelease, []string, error) {
+func readCurrentFallbackReleaseUniverse(ctx context.Context, tx bun.Tx, source ProviderSource, ids []string) ([]catalogdb.MatchingRelease, []string, error) {
 	if len(ids) == 0 {
 		return nil, nil, nil
 	}
-	var releases []MatchingRelease
+	var releases []catalogdb.MatchingRelease
 	if err := readMatchingReleases(ctx, tx, source.ID, source.ProviderID, ids, &releases); err != nil {
 		return nil, nil, fmt.Errorf("read current fallback release universe: %w", err)
 	}

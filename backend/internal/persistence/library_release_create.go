@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -583,7 +584,7 @@ func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, recordingPar
 	if !created {
 		return mapped, nil
 	}
-	var fieldEvidence map[string]ProviderFieldEvidence
+	var fieldEvidence map[string]catalogdb.FieldEvidence
 	if err := json.Unmarshal(evidence, &fieldEvidence); err != nil {
 		return uuid.Nil, fmt.Errorf("decode accepted recording evidence: %w", err)
 	}

@@ -4,14 +4,16 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestCanonicalMatchingReleaseComplete(t *testing.T) {
 	recording := "10000000-0000-4000-8000-000000000001"
-	release := MatchingRelease{
+	release := catalogdb.MatchingRelease{
 		Name:   "Release",
 		Fields: json.RawMessage(`{"artist-credit":[],"normalized_artist_credits":[],"media":[{}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"` + recording + `","recording":{"title":"Embedded"}}]}`),
-		Tracks: []MatchingReleaseTrack{{RecordingProviderKey: recording}},
+		Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: recording}},
 	}
 	if !canonicalMatchingReleaseComplete(release) {
 		t.Fatal("complete graph rejected")
@@ -31,9 +33,9 @@ func TestCanonicalMatchingReleaseComplete(t *testing.T) {
 func TestCanonicalMatchingTrackEmbeddedCreditDoesNotUseGlobalArtist(t *testing.T) {
 	artist := "10000000-0000-4000-8000-000000000001"
 	recording := "10000000-0000-4000-8000-000000000002"
-	releases := []MatchingRelease{{
+	releases := []catalogdb.MatchingRelease{{
 		Fields: json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"` + recording + `","recording":{"title":"Embedded","artist-credit":[{"artist":{"id":"` + artist + `","name":"Embedded artist"}}]}}]}`),
-		Tracks: []MatchingReleaseTrack{{RecordingProviderKey: recording}},
+		Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: recording}},
 	}}
 	entities := []MatchingProjectionEntity{{Kind: "artist", ProviderKey: artist, Name: "Unrelated global name"}}
 	applyCanonicalMatchingTrackProjections(releases, entities)
@@ -45,7 +47,7 @@ func TestCanonicalMatchingTrackEmbeddedCreditDoesNotUseGlobalArtist(t *testing.T
 
 func TestCanonicalMatchingRecordingArtistKeys(t *testing.T) {
 	id := "10000000-0000-4000-8000-000000000001"
-	fields := json.RawMessage(`{"artist-credit":[{"name":"Override","artist":{"id":"ignored"}},{"artist":{"id":"` + id + `"}}],"normalized_artists":["ignored"]}`)
+	fields := json.RawMessage(`{"artist-credit":[{"name":"Override","artist":{"id":"ignored"}},{"artist":{"id":"` + id + `"}}]}`)
 	if got := canonicalMatchingRecordingArtistKeys(fields); !reflect.DeepEqual(got, []string{id}) {
 		t.Fatalf("artist dependencies = %v", got)
 	}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -19,8 +20,8 @@ import (
 // contains no source inventory or optional-asset lookup results.
 type PublicationProviderTagContext struct {
 	Source         ProviderSource                 `json:"source"`
-	Release        MatchingRelease                `json:"release"`
-	Position       MatchingReleaseTrack           `json:"position"`
+	Release        catalogdb.MatchingRelease      `json:"release"`
+	Position       catalogdb.MatchingReleaseTrack `json:"position"`
 	Recording      *MatchingProjectionEntity      `json:"recording,omitempty"`
 	ArtistEntities []MatchingProjectionEntity     `json:"artist_entities"`
 	ReleaseOwner   PublicationProviderTagOwner    `json:"release_owner"`
@@ -164,7 +165,7 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 	if err != nil {
 		return fmt.Errorf("read publication provider tag context: read accepted projection: %w", err)
 	}
-	var release *MatchingRelease
+	var release *catalogdb.MatchingRelease
 	for index := range snapshot.Releases {
 		if snapshot.Releases[index].ProviderKey == releaseKey {
 			if release != nil {
@@ -181,7 +182,7 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 		}
 		return fmt.Errorf("read publication provider tag context: accepted release track graph is unavailable")
 	}
-	var selected *MatchingReleaseTrack
+	var selected *catalogdb.MatchingReleaseTrack
 	for index := range release.Tracks {
 		track := &release.Tracks[index]
 		if track.ID.String() == trackKey {
@@ -346,9 +347,9 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 	return nil
 }
 
-func releaseEvidence(release *MatchingRelease, field string) (ProviderFieldEvidence, bool) {
+func releaseEvidence(release *catalogdb.MatchingRelease, field string) (catalogdb.FieldEvidence, bool) {
 	if release == nil {
-		return ProviderFieldEvidence{}, false
+		return catalogdb.FieldEvidence{}, false
 	}
 	evidence, ok := release.FieldEvidence[field]
 	return evidence, ok

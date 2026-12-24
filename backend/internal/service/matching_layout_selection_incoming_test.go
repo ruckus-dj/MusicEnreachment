@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestSelectIncomingMatchingLayoutFullEdition(t *testing.T) {
@@ -332,14 +334,14 @@ func TestSelectIncomingMatchingLayoutFullEdition(t *testing.T) {
 	})
 }
 
-func exactGlobalSplitFactors() []MatchingFactor {
-	return []MatchingFactor{
+func exactGlobalSplitFactors() []matching.MatchingFactor {
+	return []matching.MatchingFactor{
 		{
-			Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1,
+			Component: matching.MatchingReleaseTitle, State: matching.MatchingFactorAvailable, Value: 1,
 			SourceNormalized: "album", CandidateNormalized: "album",
 		},
 		{
-			Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 1,
+			Component: matching.MatchingReleaseArtist, State: matching.MatchingFactorAvailable, Value: 1,
 			SourceNormalized: "artist", CandidateNormalized: "artist",
 		},
 	}
@@ -416,9 +418,9 @@ func TestSelectIncomingMatchingLayoutFailClosed(t *testing.T) {
 		input := incomingLayoutInput(files, incomingLayoutRelease("album", 2))
 		for position := range files {
 			edge := experimentLayoutEdge(files[position].VariantID, "album", 0, position, 1, 1)
-			edge.AssignmentScore.Factors = []MatchingFactor{
-				{Component: MatchingTrackNumber, State: MatchingFactorAvailable, Value: 1},
-				{Component: MatchingRecordingDuration, State: MatchingFactorAvailable, Value: 1},
+			edge.AssignmentScore.Factors = []matching.MatchingFactor{
+				{Component: matching.MatchingTrackNumber, State: matching.MatchingFactorAvailable, Value: 1},
+				{Component: matching.MatchingRecordingDuration, State: matching.MatchingFactorAvailable, Value: 1},
 			}
 			input.Inputs = append(input.Inputs, edge)
 		}
@@ -471,7 +473,7 @@ func incomingLayoutFiles(count int, sameFolder bool) []IncomingFile {
 	return files
 }
 
-func incomingLayoutInput(files []IncomingFile, releases ...persistence.MatchingRelease) MatchingGroupEvaluationInput {
+func incomingLayoutInput(files []IncomingFile, releases ...catalogdb.MatchingRelease) MatchingGroupEvaluationInput {
 	members := make([]persistence.IncomingMatchMemberFence, 0, len(files))
 	for _, file := range files {
 		members = append(members, persistence.IncomingMatchMemberFence{FileMemberID: file.VariantID})
@@ -479,27 +481,27 @@ func incomingLayoutInput(files []IncomingFile, releases ...persistence.MatchingR
 	return MatchingGroupEvaluationInput{Members: members, Files: files, ReleaseLayouts: releases}
 }
 
-func incomingLayoutRelease(key string, positions int) persistence.MatchingRelease {
-	release := persistence.MatchingRelease{ProviderKey: key, Complete: true}
+func incomingLayoutRelease(key string, positions int) catalogdb.MatchingRelease {
+	release := catalogdb.MatchingRelease{ProviderKey: key, Complete: true}
 	for position := 0; position < positions; position++ {
-		release.Tracks = append(release.Tracks, persistence.MatchingReleaseTrack{
+		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{
 			ID: uuid.New(), Medium: 0, Position: position,
 		})
 	}
 	return release
 }
 
-func incomingLayoutSingleRelease(key string, positions int) persistence.MatchingRelease {
+func incomingLayoutSingleRelease(key string, positions int) catalogdb.MatchingRelease {
 	release := incomingLayoutRelease(key, positions)
 	release.Fields = json.RawMessage(`{"release-group":{"primary-type":"Single"}}`)
-	release.FieldEvidence = map[string]persistence.ProviderFieldEvidence{"release-group": {}}
+	release.FieldEvidence = map[string]catalogdb.FieldEvidence{"release-group": {}}
 	return release
 }
 
 func incomingLayoutEdge(file uuid.UUID, release string, position int, confidence float64) MatchingInput {
 	edge := experimentLayoutEdge(file, release, 0, position, 1, confidence)
-	edge.AssignmentScore.Factors = []MatchingFactor{{
-		Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 1,
+	edge.AssignmentScore.Factors = []matching.MatchingFactor{{
+		Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 1,
 	}}
 	return edge
 }

@@ -29,7 +29,7 @@ import (
 
 func TestPublicationRejectsChangedSourceAfterCandidatePreparationPostgreSQL(t *testing.T) {
 	t.Run("unchanged baseline publishes", func(t *testing.T) {
-		testPublicationSourceExecution(t, "Track.flac", true)
+		testPublicationSourceExecution(t)
 	})
 	for _, changed := range []string{"size", "mtime"} {
 		t.Run(changed, func(t *testing.T) {
@@ -59,7 +59,7 @@ func TestPublicationRejectsChangedSourceAfterCandidatePreparationPostgreSQL(t *t
 					}
 				},
 			}
-			testPublicationSourceExecution(t, "Track.flac", true, scenario)
+			testPublicationSourceExecution(t, scenario)
 		})
 	}
 }
@@ -124,7 +124,7 @@ func mutatePublicationSourceForFreshnessTest(sourceFile, changed string) error {
 }
 
 func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPostgreSQL(t *testing.T) {
-	testPublicationSourceExecution(t, "Track.flac", true, false, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, sourceBytes []byte) {
+	testPublicationSourceExecution(t, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, sourceBytes []byte) {
 		writer := &countingPublicationMetadataWriter{delegate: metadata.Writer{}}
 		executor.metadata = writer
 		if _, err := db.ExecContext(ctx, `CREATE FUNCTION reject_test_publication_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected publication settlement failure'; END $$`); err != nil {
@@ -184,7 +184,7 @@ func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPost
 }
 
 func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgreSQL(t *testing.T) {
-	testPublicationSourceExecution(t, "Track.flac", true, false, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, firstOperationID uuid.UUID, firstRiverJobID int64, sourceFile, output, target string, _ []byte) {
+	testPublicationSourceExecution(t, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, firstOperationID uuid.UUID, firstRiverJobID int64, sourceFile, output, target string, _ []byte) {
 		if err := executor.ExecutePublicationDelivery(deliveryCtx, firstOperationID, firstRiverJobID, 1); err != nil {
 			t.Fatalf("first publication delivery: %v", err)
 		}

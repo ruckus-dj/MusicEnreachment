@@ -17,8 +17,6 @@ import (
 
 var localProviderID = catalogdb.LocalProviderID
 
-type LocalProviderCredit = catalogdb.Credit
-
 type LocalProviderTrack struct {
 	ID                  uuid.UUID `json:"id"`
 	RecordingID         uuid.UUID `json:"recording_id"`
@@ -62,7 +60,7 @@ type LocalProviderItem struct {
 	Script            *string               `json:"script,omitempty"`
 	Genres            json.RawMessage       `json:"genres"`
 	Tags              []string              `json:"tags"`
-	Credits           []LocalProviderCredit `json:"credits"`
+	Credits           []catalogdb.Credit    `json:"credits"`
 	ArtistCredit      string                `json:"artist_credit,omitempty"`
 	Tracks            []LocalProviderTrack  `json:"tracks"`
 	Edition           *LocalProviderEdition `json:"edition,omitempty"`
@@ -77,14 +75,18 @@ type LocalProviderList struct {
 
 type LocalProviderRepository struct {
 	db       *bun.DB
-	editable catalogdb.RecordingReader
+	editable catalogdb.EditableCatalog
 	readers  map[string]catalogdb.RecordingReader
 }
 
-func NewLocalProviderRepository(db *bun.DB, editable catalogdb.RecordingReader, external ...catalogdb.RecordingReader) *LocalProviderRepository {
+func NewLocalProviderRepository(db *bun.DB, editable catalogdb.EditableCatalog, external ...catalogdb.RecordingReader) *LocalProviderRepository {
 	readers := map[string]catalogdb.RecordingReader{editable.Code(): editable}
 	for _, reader := range external {
-		readers[reader.Code()] = reader
+		code := reader.Code()
+		if _, exists := readers[code]; exists {
+			panic(fmt.Sprintf("duplicate recording reader for provider %q", code))
+		}
+		readers[code] = reader
 	}
 	return &LocalProviderRepository{db: db, editable: editable, readers: readers}
 }
@@ -104,7 +106,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 		provider = "local"
 	}
 	result := LocalProviderList{Items: []LocalProviderItem{}, Limit: limit, Offset: offset}
-	source, found, err := catalogMusicBrainzSource(ctx, r.db)
+	source, found, err := CatalogMusicBrainzSource(ctx, r.db)
 	if err != nil {
 		return LocalProviderList{}, err
 	}
@@ -180,7 +182,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 			return LocalProviderList{}, fmt.Errorf("scan local provider catalog: %w", err)
 		}
 		item.Kind = entityKind
-		if item.Kind == "recording" && r.readers[item.ProviderCode] != nil {
+		if item.Kind == "recording" {
 			row.RowID, row.TitleText, row.Data = item.ID, item.Title, json.RawMessage(metadata)
 			row.Catalog = domain.CatalogKey{ProviderID: item.ProviderID, Key: item.ProviderKey}
 			page[item.ProviderCode] = append(page[item.ProviderCode], row)
@@ -199,7 +201,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 		if item.Kind == "release" {
 			item.Tags = nil
 		}
-		item.Credits = []LocalProviderCredit{}
+		item.Credits = []catalogdb.Credit{}
 		item.Tracks = []LocalProviderTrack{}
 		result.Items = append(result.Items, item)
 	}
@@ -237,52 +239,16 @@ func (r *LocalProviderRepository) readReleaseEditions(ctx context.Context, items
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := r.db.QueryContext(ctx, `
-		WITH page_releases AS (
-			SELECT id, provider_id FROM provider_release WHERE id IN (?)
-		),
-		credits AS (
-			SELECT c.release_id,
-				string_agg(COALESCE(NULLIF(c.credit_name,''), NULLIF(a.name,''), '') || c.name_join_phrase, '' ORDER BY c.position) AS artist_credit
-			FROM page_releases page
-			JOIN provider_release_artist_credit c ON c.provider_id=page.provider_id AND c.release_id=page.id
-			JOIN provider_artist a ON a.id=c.artist_id
-			WHERE c.present
-			GROUP BY c.release_id
-		),
-		tracks AS (
-			SELECT t.release_id, count(*) AS track_count
-			FROM page_releases page
-			JOIN provider_release_track t ON t.provider_id=page.provider_id AND t.release_id=page.id
-			WHERE t.present
-			GROUP BY t.release_id
-		)
-		SELECT page.id, credits.artist_credit, COALESCE(tracks.track_count, 0)
-		FROM page_releases page
-		LEFT JOIN credits ON credits.release_id=page.id
-		LEFT JOIN tracks ON tracks.release_id=page.id`, bun.List(ids))
+	summaries, err := r.editable.LoadReleaseSummaries(ctx, ids, domain.ReleaseList())
 	if err != nil {
-		return fmt.Errorf("read local provider release editions: %w", err)
+		return err
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var id uuid.UUID
-		var artistCredit sql.NullString
-		var trackCount int
-		if err := rows.Scan(&id, &artistCredit, &trackCount); err != nil {
-			return fmt.Errorf("scan local provider release edition: %w", err)
+	for id, edition := range editions {
+		summary := summaries[id]
+		if summary.ArtistCredit != nil {
+			edition.ArtistCredit = *summary.ArtistCredit
 		}
-		edition, ok := editions[id]
-		if !ok {
-			continue
-		}
-		if artistCredit.Valid {
-			edition.ArtistCredit = artistCredit.String
-		}
-		edition.TrackCount = trackCount
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate local provider release editions: %w", err)
+		edition.TrackCount = summary.TrackCount
 	}
 	return nil
 }
@@ -295,8 +261,15 @@ func (r *LocalProviderRepository) Read(ctx context.Context, kind string, id uuid
 		}
 		return recordingItem(rec, r.editable.Code(), true)
 	}
+	if kind == "release" {
+		release, err := r.editable.ReadRelease(ctx, id, domain.ReleaseEdit())
+		if err != nil {
+			return LocalProviderItem{}, err
+		}
+		return releaseItem(release, r.editable.Code())
+	}
 	table, titleExpr := providerCatalogTable(kind + "s")
-	item := LocalProviderItem{ID: id, Kind: kind, Genres: json.RawMessage("[]"), Tags: []string{}, SecondaryTypes: []string{}, Credits: []LocalProviderCredit{}, Tracks: []LocalProviderTrack{}}
+	item := LocalProviderItem{ID: id, Kind: kind, Genres: json.RawMessage("[]"), Tags: []string{}, SecondaryTypes: []string{}, Credits: []catalogdb.Credit{}, Tracks: []LocalProviderTrack{}}
 	var metadata string
 	err := r.db.NewRaw(`SELECT provider_id,provider_key,`+titleExpr+`,metadata::text FROM `+table+` WHERE id=? AND provider_id=?`, id, localProviderID).Scan(ctx, &item.ProviderID, &item.ProviderKey, &item.Title, &metadata)
 	if err != nil {
@@ -308,105 +281,132 @@ func (r *LocalProviderRepository) Read(ctx context.Context, kind string, id uuid
 	if err := decodeLocalProviderMetadata(&item, []byte(metadata)); err != nil {
 		return LocalProviderItem{}, err
 	}
-	if kind != "release" {
-		item.SecondaryTypes = nil
-	}
-	if kind == "release" {
-		item.Tags = nil
-	}
+	item.SecondaryTypes = nil
 	if kind == "artist" {
 		item.Name, item.Title = item.Title, ""
-	}
-	if kind == "release" {
-		if err := r.readReleaseGraph(ctx, &item); err != nil {
-			return LocalProviderItem{}, err
-		}
-		if item.Edition == nil {
-			item.Edition = &LocalProviderEdition{}
-		}
-		item.Edition.TrackCount = len(item.Tracks)
-		item.Edition.ArtistCredit = localCatalogCreditCaption(item.Credits)
 	}
 	item.ProviderCode = "local"
 	return item, nil
 }
 
-func localCatalogCreditCaption(credits []LocalProviderCredit) string {
-	var caption strings.Builder
-	for _, credit := range credits {
-		name := credit.Name
-		if name == "" {
-			name = credit.ArtistName
-		}
-		caption.WriteString(name)
-		caption.WriteString(credit.JoinPhrase)
+func releaseItem(release catalogdb.EditableRelease, code string) (LocalProviderItem, error) {
+	item := LocalProviderItem{
+		ID: release.ID(), Kind: "release", ProviderCode: code, ProviderID: release.Key().ProviderID,
+		ProviderKey: release.Key().Key, Title: release.Title(), Genres: json.RawMessage("[]"),
 	}
-	return caption.String()
+	if err := decodeLocalProviderMetadata(&item, release.Metadata()); err != nil {
+		return LocalProviderItem{}, err
+	}
+	item.Tags = nil
+	group, err := release.Group()
+	if err != nil {
+		return LocalProviderItem{}, err
+	}
+	if group != nil {
+		item.ReleaseGroupTitle = group.Title()
+	}
+	credits, err := release.ArtistCredits()
+	if err != nil {
+		return LocalProviderItem{}, err
+	}
+	tracks, err := release.Tracks()
+	if err != nil {
+		return LocalProviderItem{}, err
+	}
+	item.Tracks = make([]LocalProviderTrack, 0, len(tracks))
+	for _, track := range tracks {
+		rec, err := track.Recording()
+		if err != nil {
+			return LocalProviderItem{}, err
+		}
+		pos, overrides := track.Position(), track.Overrides()
+		item.Tracks = append(item.Tracks, LocalProviderTrack{
+			ID: track.ID(), RecordingID: rec.ID(), ProviderID: rec.Key().ProviderID,
+			ProviderCode:   release.RecordingProviderCode(rec.Key().ProviderID),
+			RecordingTitle: rec.Title(), RecordingDurationMS: rec.Metadata().DurationMS,
+			Position: pos.Ordinal, DisplayedNumber: pos.DisplayedNumber,
+			TitleOverride: overrides.Title, DurationOverrideMS: overrides.DurationMS,
+		})
+	}
+	if item.Edition == nil {
+		item.Edition = &LocalProviderEdition{}
+	}
+	item.Edition.TrackCount = len(tracks)
+	item.Edition.ArtistCredit, item.Credits = catalogCredits(credits, true)
+	return item, nil
 }
 
-func (r *LocalProviderRepository) Save(ctx context.Context, item LocalProviderItem, create bool) (LocalProviderItem, error) {
+func (r *LocalProviderRepository) RunInTx(ctx context.Context, fn func(context.Context, bun.Tx) error) error {
+	return r.db.RunInTx(ctx, nil, fn)
+}
+
+// Save writes a Local item in the caller's transaction. Nil release relations
+// are untouched. A non-nil empty slice explicitly removes all members.
+func (r *LocalProviderRepository) Save(ctx context.Context, tx bun.Tx, item LocalProviderItem, create bool) (uuid.UUID, error) {
 	if item.Kind != "artist" && item.Kind != "recording" && item.Kind != "release" {
-		return LocalProviderItem{}, fmt.Errorf("invalid local provider catalog kind")
+		return uuid.Nil, fmt.Errorf("invalid local provider catalog kind")
 	}
 	id := item.ID
 	if create {
 		id = uuid.New()
 	} else if id == uuid.Nil {
-		return LocalProviderItem{}, fmt.Errorf("local provider catalog item ID is required")
+		return uuid.Nil, fmt.Errorf("local provider catalog item ID is required")
 	}
 	key := ""
 	if !create {
-		if err := r.db.NewRaw(`SELECT provider_key FROM `+providerCatalogTableName(item.Kind)+` WHERE id=? AND provider_id=?`, id, localProviderID).Scan(ctx, &key); err != nil {
-			return LocalProviderItem{}, err
+		if err := tx.NewRaw(`SELECT provider_key FROM `+providerCatalogTableName(item.Kind)+` WHERE id=? AND provider_id=?`, id, localProviderID).Scan(ctx, &key); err != nil {
+			return uuid.Nil, err
 		}
 	} else {
 		key = uuid.NewString()
 	}
 	metadata, err := encodeLocalProviderMetadata(item)
 	if err != nil {
-		return LocalProviderItem{}, fmt.Errorf("encode local provider metadata: %w", err)
+		return uuid.Nil, fmt.Errorf("encode local provider metadata: %w", err)
 	}
-	err = r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		now := time.Now().UTC()
-		graph := musicBrainzGraphCapture{providerID: localProviderID}
-		if err := graph.observe(ctx, tx, item.Kind, key); err != nil {
-			return err
+	now := time.Now().UTC()
+	graph := musicBrainzGraphCapture{providerID: localProviderID}
+	if err := graph.observe(ctx, tx, item.Kind, key); err != nil {
+		return uuid.Nil, err
+	}
+	switch item.Kind {
+	case "artist":
+		err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_artist(id,provider_id,provider_key,name,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_artist.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Name, string(metadata), now, localProviderID)
+	case "recording":
+		if err = validateLocalRecordingCredits(ctx, tx, item.Credits); err != nil {
+			return uuid.Nil, err
 		}
-		switch item.Kind {
-		case "artist":
-			err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_artist(id,provider_id,provider_key,name,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_artist.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Name, string(metadata), now, localProviderID)
-		case "recording":
-			if err = validateLocalRecordingCredits(ctx, tx, item.Credits); err != nil {
-				return err
-			}
-			err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_recording(id,provider_id,provider_key,title,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_recording.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Title, string(metadata), now, localProviderID)
-		case "release":
-			err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_release(id,provider_id,provider_key,title,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_release.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Title, string(metadata), now, localProviderID)
-			if err == nil {
-				err = saveLocalReleaseGraph(ctx, tx, id, item)
-			}
+		err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_recording(id,provider_id,provider_key,title,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_recording.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Title, string(metadata), now, localProviderID)
+	case "release":
+		err = graph.writeRegistry(ctx, tx, item.Kind, key, id, `INSERT INTO provider_release(id,provider_id,provider_key,title,metadata,raw_source,updated_at) VALUES(?,?,?, ?,?::jsonb,'{}',?) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,updated_at=EXCLUDED.updated_at WHERE provider_release.provider_id=? RETURNING old.id IS NULL`, id, localProviderID, key, item.Title, string(metadata), now, localProviderID)
+		if err == nil {
+			err = r.replaceReleaseRelations(ctx, tx, id, item)
 		}
-		if err != nil {
-			return err
-		}
-		return graph.advanceChanges(ctx, tx)
-	})
+	}
 	if err != nil {
-		return LocalProviderItem{}, fmt.Errorf("save local provider catalog item: %w", err)
+		return uuid.Nil, err
 	}
-	item.ID, item.ProviderID, item.ProviderCode, item.ProviderKey = id, localProviderID, "local", key
-	return r.Read(ctx, item.Kind, id)
+	if err := graph.advanceChanges(ctx, tx); err != nil {
+		return uuid.Nil, err
+	}
+	return id, nil
 }
 
-func validateLocalRecordingCredits(ctx context.Context, tx bun.Tx, credits []LocalProviderCredit) error {
-	for _, credit := range credits {
-		var exists bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_artist WHERE id=?)`, credit.ArtistID).Scan(ctx, &exists); err != nil {
-			return fmt.Errorf("validate local recording credit: %w", err)
-		}
-		if !exists {
-			return fmt.Errorf("local recording credit artist does not exist")
-		}
+func validateLocalRecordingCredits(ctx context.Context, tx bun.Tx, credits []catalogdb.Credit) error {
+	if len(credits) == 0 {
+		return nil
+	}
+	ids := make([]uuid.UUID, len(credits))
+	for i, c := range credits {
+		ids[i] = c.ArtistID
+	}
+	var missing bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT FROM unnest(ARRAY[?]::uuid[]) AS c(id)
+		WHERE NOT EXISTS(SELECT FROM provider_artist a WHERE a.id=c.id))`, bun.List(ids)).Scan(ctx, &missing); err != nil {
+		return fmt.Errorf("validate local recording credit: %w", err)
+	}
+	if missing {
+		return fmt.Errorf("local recording credit artist does not exist")
 	}
 	return nil
 }
@@ -432,7 +432,6 @@ func providerCatalogTableName(kind string) string {
 func decodeLocalProviderMetadata(item *LocalProviderItem, data []byte) error {
 	var fields struct {
 		SortName          *string               `json:"sort_name"`
-		DurationMS        *int64                `json:"duration_ms"`
 		ReleaseGroupTitle string                `json:"release_group_title"`
 		PrimaryType       *string               `json:"release_group_primary_type"`
 		SecondaryTypes    []string              `json:"release_group_secondary_types"`
@@ -440,19 +439,17 @@ func decodeLocalProviderMetadata(item *LocalProviderItem, data []byte) error {
 		Script            *string               `json:"script"`
 		Genres            json.RawMessage       `json:"genres"`
 		Tags              []string              `json:"tags"`
-		Credits           []LocalProviderCredit `json:"credits"`
 		Edition           *LocalProviderEdition `json:"edition"`
 	}
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return fmt.Errorf("decode local provider metadata: %w", err)
 	}
-	item.SortName, item.DurationMS, item.ReleaseGroupTitle = fields.SortName, fields.DurationMS, fields.ReleaseGroupTitle
+	item.SortName, item.ReleaseGroupTitle = fields.SortName, fields.ReleaseGroupTitle
 	item.PrimaryType, item.SecondaryTypes, item.Language, item.Script = fields.PrimaryType, fields.SecondaryTypes, fields.Language, fields.Script
 	if len(fields.Genres) > 0 {
 		item.Genres = fields.Genres
 	}
 	item.Tags = fields.Tags
-	item.Credits = fields.Credits
 	if item.Kind == "release" {
 		item.Edition = fields.Edition
 	}
@@ -519,36 +516,31 @@ func encodeLocalProviderMetadata(item LocalProviderItem) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
-func saveLocalReleaseGraph(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, item LocalProviderItem) error {
-	if _, err := tx.NewRaw(`UPDATE provider_release_artist_credit SET present=false WHERE provider_id=? AND release_id=?`, localProviderID, releaseID).Exec(ctx); err != nil {
-		return err
-	}
-	for i, credit := range item.Credits {
-		if _, err := tx.NewRaw(`INSERT INTO provider_release_artist_credit(provider_id,release_id,position,artist_id,credit_name,name_join_phrase,present,authority,fetch_order) VALUES(?,?,?,?,?,?,true,0,0) ON CONFLICT (provider_id,release_id,position) DO UPDATE SET artist_id=EXCLUDED.artist_id,credit_name=EXCLUDED.credit_name,name_join_phrase=EXCLUDED.name_join_phrase,present=true`, localProviderID, releaseID, i, credit.ArtistID, credit.Name, credit.JoinPhrase).Exec(ctx); err != nil {
-			return fmt.Errorf("save local release credit: %w", err)
+func (r *LocalProviderRepository) replaceReleaseRelations(ctx context.Context, tx bun.Tx, id uuid.UUID, item LocalProviderItem) error {
+	if item.Credits != nil {
+		credits := make([]catalogdb.ReleaseCreditWrite, len(item.Credits))
+		for i, c := range item.Credits {
+			credits[i] = catalogdb.ReleaseCreditWrite{ArtistID: c.ArtistID, Name: c.Name, JoinPhrase: c.JoinPhrase}
 		}
-	}
-	if _, err := writeCatalogEdges(ctx, tx, providerTrackMutation, `UPDATE provider_release_track SET present=false,medium=NULL,position=NULL WHERE provider_id=? AND release_id=? AND present`, localProviderID, releaseID); err != nil {
-		return fmt.Errorf("retire local release tracks: %w", err)
-	}
-	for i, track := range item.Tracks {
-		trackID := track.ID
-		if trackID == uuid.Nil {
-			trackID = uuid.New()
-		}
-		data, err := json.Marshal(map[string]any{"title_override": track.TitleOverride, "duration_override_ms": track.DurationOverrideMS})
-		if err != nil {
+		if err := r.editable.ReplaceReleaseCredits(ctx, tx, id, credits); err != nil {
 			return err
 		}
-		changed, err := writeCatalogEdges(ctx, tx, providerTrackMutation, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,present,authority,fetch_order,metadata) VALUES(?,?,?,?,0,?,?,true,0,0,?::jsonb) ON CONFLICT (id) DO UPDATE SET recording_id=EXCLUDED.recording_id,medium=0,position=EXCLUDED.position,displayed_number=EXCLUDED.displayed_number,present=true,metadata=EXCLUDED.metadata WHERE provider_release_track.provider_id=? AND provider_release_track.release_id=?`, trackID, localProviderID, releaseID, track.RecordingID, i, fmt.Sprint(i+1), string(data), localProviderID, releaseID)
-		if err != nil {
-			return fmt.Errorf("save local release track: %w", err)
-		}
-		if len(changed) != 1 {
-			return fmt.Errorf("local release track does not belong to this release")
-		}
 	}
-	return nil
+	if item.Tracks == nil {
+		return nil
+	}
+	tracks := make([]catalogdb.ReleaseTrackWrite, len(item.Tracks))
+	for i, t := range item.Tracks {
+		if t.ID == uuid.Nil {
+			t.ID = uuid.New()
+		}
+		tracks[i] = catalogdb.ReleaseTrackWrite{ID: t.ID, RecordingID: t.RecordingID, TitleOverride: t.TitleOverride, DurationOverrideMS: t.DurationOverrideMS}
+	}
+	return r.editable.ReplaceReleaseTracks(ctx, tx, id, tracks, writeLocalTracks)
+}
+
+func writeLocalTracks(ctx context.Context, tx bun.Tx, statement string, args ...any) ([]uuid.UUID, error) {
+	return writeCatalogEdges(ctx, tx, providerTrackMutation, statement, args...)
 }
 
 // LocalProviderRecordingIdentity identifies an unhydrated MusicBrainz recording
@@ -583,35 +575,4 @@ func (r *LocalProviderRepository) UnhydratedMusicBrainzRecordings(ctx context.Co
 		return nil, fmt.Errorf("iterate unhydrated local release MusicBrainz recordings: %w", err)
 	}
 	return identities, nil
-}
-
-func (r *LocalProviderRepository) readReleaseGraph(ctx context.Context, item *LocalProviderItem) error {
-	rows, err := r.db.QueryContext(ctx, `SELECT c.artist_id,a.provider_id,p.code,a.name,c.credit_name,c.name_join_phrase FROM provider_release_artist_credit c JOIN provider_artist a ON a.id=c.artist_id JOIN provider p ON p.id=a.provider_id WHERE c.provider_id=? AND c.release_id=? AND c.present ORDER BY c.position`, localProviderID, item.ID)
-	if err != nil {
-		return fmt.Errorf("read local release credits: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var credit LocalProviderCredit
-		if err := rows.Scan(&credit.ArtistID, &credit.ProviderID, &credit.ProviderCode, &credit.ArtistName, &credit.Name, &credit.JoinPhrase); err != nil {
-			return err
-		}
-		item.Credits = append(item.Credits, credit)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	tracks, err := r.db.QueryContext(ctx, `SELECT t.id,t.recording_id,r.provider_id,p.code,r.title,NULLIF(r.metadata->>'duration_ms','')::bigint,t.position,t.displayed_number,t.metadata->>'title_override',NULLIF(t.metadata->>'duration_override_ms','')::bigint FROM provider_release_track t JOIN provider_recording r ON r.id=t.recording_id JOIN provider p ON p.id=r.provider_id WHERE t.provider_id=? AND t.release_id=? AND t.present ORDER BY t.position`, localProviderID, item.ID)
-	if err != nil {
-		return fmt.Errorf("read local release tracks: %w", err)
-	}
-	defer func() { _ = tracks.Close() }()
-	for tracks.Next() {
-		var track LocalProviderTrack
-		if err := tracks.Scan(&track.ID, &track.RecordingID, &track.ProviderID, &track.ProviderCode, &track.RecordingTitle, &track.RecordingDurationMS, &track.Position, &track.DisplayedNumber, &track.TitleOverride, &track.DurationOverrideMS); err != nil {
-			return err
-		}
-		item.Tracks = append(item.Tracks, track)
-	}
-	return tracks.Err()
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestPregapProjectionMatches(t *testing.T) {
@@ -25,20 +26,20 @@ func TestPregapProjectionMatches(t *testing.T) {
 		{ID: id(hiddenTrack), RecordingID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+hidden)), Medium: 0, Position: 0, DisplayedNumber: "0", RecordingProviderKey: hidden},
 		{ID: id(mainTrack), RecordingID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+main)), Medium: 0, Position: 1, DisplayedNumber: "1", RecordingProviderKey: main},
 	}
-	edges := []MatchingReleaseTrack{
+	edges := []catalogdb.MatchingReleaseTrack{
 		{ID: id(hiddenTrack), Medium: 0, Position: 0, DisplayedNumber: "0", RecordingProviderKey: hidden},
 		{ID: id(mainTrack), Medium: 0, Position: 1, DisplayedNumber: "1", RecordingProviderKey: main},
 	}
 	for _, tc := range []struct {
 		name       string
 		normalized []ProviderNormalizedTrack
-		edges      []MatchingReleaseTrack
+		edges      []catalogdb.MatchingReleaseTrack
 		want       bool
 	}{
 		{"complete", normalized, edges, true},
 		{"legacy normalized", normalized[1:], edges, false},
 		{"legacy edges", normalized, edges[1:], false},
-		{"wrong position", normalized, []MatchingReleaseTrack{edges[1], edges[1]}, false},
+		{"wrong position", normalized, []catalogdb.MatchingReleaseTrack{edges[1], edges[1]}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fields, err := json.Marshal(struct {
@@ -47,10 +48,10 @@ func TestPregapProjectionMatches(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := pregapProjectionMatches(raw, MatchingRelease{Fields: fields, Tracks: tc.edges}, releaseKey); got != tc.want {
+			if got := pregapProjectionMatches(raw, catalogdb.MatchingRelease{Fields: fields, Tracks: tc.edges}, releaseKey); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
-			if pregapProjectionMatches(raw, MatchingRelease{Fields: fields, Tracks: tc.edges}, "00000000-0000-4000-8000-000000000099") {
+			if pregapProjectionMatches(raw, catalogdb.MatchingRelease{Fields: fields, Tracks: tc.edges}, "00000000-0000-4000-8000-000000000099") {
 				t.Fatal("accepted pregap projection from another release")
 			}
 		})

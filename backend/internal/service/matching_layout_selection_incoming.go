@@ -7,7 +7,8 @@ import (
 	"math/big"
 	"strings"
 
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // MatchingLayoutSelectionOptions carries the caller's edition policy for the
@@ -122,7 +123,7 @@ func selectIncomingFullEditionLayout(
 		}
 	}
 
-	releases := make(map[string]persistence.MatchingRelease, len(input.ReleaseLayouts))
+	releases := make(map[string]catalogdb.MatchingRelease, len(input.ReleaseLayouts))
 	for _, release := range input.ReleaseLayouts {
 		releases[release.ProviderKey] = release
 	}
@@ -273,7 +274,7 @@ func matchingFullEditionCandidateBetter(candidate, best *matchingFullEditionCand
 // missing, malformed, or unknown provider type fails closed, and an explicit
 // Single is never eligible even when the caller's evidence looks exact.
 func matchingLayoutSplitEligible(
-	releases []persistence.MatchingRelease, inputs []MatchingInput,
+	releases []catalogdb.MatchingRelease, inputs []MatchingInput,
 ) map[string]bool {
 	evidence := make(map[string]bool, len(releases))
 	for _, input := range inputs {
@@ -301,21 +302,21 @@ func matchingLayoutSplitEligible(
 // be available, positive, and identical under the existing normalization. The
 // comparison mirrors the scored evidence rather than re-reading raw tags, so a
 // missing or weak comparison never authorizes a split.
-func matchingLayoutExactReleaseIdentity(score MatchingScore) bool {
+func matchingLayoutExactReleaseIdentity(score matching.MatchingScore) bool {
 	var artist, title bool
 	for _, factor := range score.Factors {
 		switch factor.Component {
-		case MatchingReleaseArtist:
+		case matching.MatchingReleaseArtist:
 			artist = artist || matchingLayoutExactTextFactor(factor)
-		case MatchingReleaseTitle:
+		case matching.MatchingReleaseTitle:
 			title = title || matchingLayoutExactTextFactor(factor)
 		}
 	}
 	return artist && title
 }
 
-func matchingLayoutExactTextFactor(factor MatchingFactor) bool {
-	if factor.State != MatchingFactorAvailable || factor.Value <= 0 {
+func matchingLayoutExactTextFactor(factor matching.MatchingFactor) bool {
+	if factor.State != matching.MatchingFactorAvailable || factor.Value <= 0 {
 		return false
 	}
 	if factor.SourceNormalized != "" && factor.SourceNormalized == factor.CandidateNormalized {
@@ -330,13 +331,13 @@ func matchingLayoutExactTextFactor(factor MatchingFactor) bool {
 // this check only prevents splitting an explicitly single edition. The field is
 // read from the accepted release projection, so a missing evidence entry is not
 // treated as permission to split a release whose own metadata says Single.
-func matchingLayoutExplicitSingle(release persistence.MatchingRelease) bool {
+func matchingLayoutExplicitSingle(release catalogdb.MatchingRelease) bool {
 	return strings.EqualFold(matchingLayoutPrimaryType(release), "Single")
 }
 
 // matchingLayoutPrimaryType returns the provider release-group primary type, or
 // the empty string when the accepted projection has no usable value.
-func matchingLayoutPrimaryType(release persistence.MatchingRelease) string {
+func matchingLayoutPrimaryType(release catalogdb.MatchingRelease) string {
 	if len(release.Fields) == 0 {
 		return ""
 	}

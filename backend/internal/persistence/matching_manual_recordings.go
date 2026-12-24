@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -200,7 +201,7 @@ func readManualEditionMissingRecordings(ctx context.Context, tx bun.Tx, groupID 
 	if err := checkCurrentMatchingRelease(ctx, tx, source.ProviderID, releaseID); err != nil {
 		return source, nil, err
 	}
-	var releases []MatchingRelease
+	var releases []catalogdb.MatchingRelease
 	if err := readMatchingReleases(ctx, tx, source.ID, source.ProviderID, []string{key}, &releases); err != nil {
 		return source, nil, fmt.Errorf("read selected recording recovery layout: %w", err)
 	}

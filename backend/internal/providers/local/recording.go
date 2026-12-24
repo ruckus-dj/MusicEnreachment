@@ -11,10 +11,10 @@ import (
 	"github.com/uptrace/bun"
 )
 
-type RecordingRepository struct{ db bun.IDB }
+type Repository struct{ db bun.IDB }
 
-func NewRecordingRepository(db bun.IDB) *RecordingRepository { return &RecordingRepository{db} }
-func (*RecordingRepository) Code() string                    { return "local" }
+func NewRepository(db bun.IDB) *Repository { return &Repository{db} }
+func (*Repository) Code() string           { return "local" }
 
 type Recording struct {
 	catalogdb.RecordingRow
@@ -31,7 +31,7 @@ func (r *Recording) ArtistCredits() ([]domain.ArtistCredit, error) {
 	return r.credits, nil
 }
 
-func (repo *RecordingRepository) ReadRecording(ctx context.Context, id uuid.UUID, load domain.Load) (domain.Recording, error) {
+func (repo *Repository) ReadRecording(ctx context.Context, id uuid.UUID, load domain.Load) (domain.Recording, error) {
 	row := catalogdb.RecordingRow{RowID: id, Catalog: domain.CatalogKey{ProviderID: catalogdb.LocalProviderID}}
 	err := repo.db.NewRaw(`SELECT r.provider_key,r.title,r.metadata,b.local_recording_id
  FROM provider_recording r LEFT JOIN provider_local_recording b ON b.provider_id=r.provider_id AND b.provider_recording_id=r.id
@@ -46,7 +46,7 @@ func (repo *RecordingRepository) ReadRecording(ctx context.Context, id uuid.UUID
 	return recordings[0], nil
 }
 
-func (repo *RecordingRepository) LoadRecordings(ctx context.Context, rows []catalogdb.RecordingRow, load domain.Load) ([]domain.Recording, error) {
+func (repo *Repository) LoadRecordings(ctx context.Context, rows []catalogdb.RecordingRow, load domain.Load) ([]domain.Recording, error) {
 	result := make([]domain.Recording, 0, len(rows))
 	refs := make(map[uuid.UUID][]*domain.ArtistCredit)
 	for _, row := range rows {

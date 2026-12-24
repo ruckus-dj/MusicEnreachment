@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 type matchingReviewSnapshotReader struct {
@@ -87,18 +89,18 @@ func TestMatchingReviewProjectsSavedReleaseAndAssignmentConfidenceSeparately(t *
 func TestMatchingReviewRoundTripsAllGroupScopedWriterLayouts(t *testing.T) {
 	member := uuid.New()
 	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{member}}
-	makeRelease := func(key, title string, tracks ...persistence.MatchingReleaseTrack) persistence.MatchingRelease {
-		return persistence.MatchingRelease{ID: uuid.New(), ProviderKey: key, Name: title, Complete: true, Tracks: tracks}
+	makeRelease := func(key, title string, tracks ...catalogdb.MatchingReleaseTrack) catalogdb.MatchingRelease {
+		return catalogdb.MatchingRelease{ID: uuid.New(), ProviderKey: key, Name: title, Complete: true, Tracks: tracks}
 	}
 	releaseA := makeRelease("release-a", "Release A",
-		persistence.MatchingReleaseTrack{ID: uuid.New(), Medium: 1, Position: 1, DisplayedNumber: "A1", RecordingProviderKey: "same-recording", RecordingTitle: "First"},
-		persistence.MatchingReleaseTrack{ID: uuid.New(), Medium: 2, Position: 1, DisplayedNumber: "B1", RecordingProviderKey: "same-recording", RecordingTitle: "Second"},
+		catalogdb.MatchingReleaseTrack{ID: uuid.New(), Medium: 1, Position: 1, DisplayedNumber: "A1", RecordingProviderKey: "same-recording", RecordingTitle: "First"},
+		catalogdb.MatchingReleaseTrack{ID: uuid.New(), Medium: 2, Position: 1, DisplayedNumber: "B1", RecordingProviderKey: "same-recording", RecordingTitle: "Second"},
 	)
-	releaseB := makeRelease("release-b", "Release B", persistence.MatchingReleaseTrack{ID: uuid.New(), Medium: 1, Position: 1, DisplayedNumber: "1", RecordingProviderKey: "recording-b", RecordingTitle: "Other"})
-	outOfScope := makeRelease("release-c", "Other group", persistence.MatchingReleaseTrack{ID: uuid.New(), Medium: 1, Position: 1, RecordingProviderKey: "other"})
+	releaseB := makeRelease("release-b", "Release B", catalogdb.MatchingReleaseTrack{ID: uuid.New(), Medium: 1, Position: 1, DisplayedNumber: "1", RecordingProviderKey: "recording-b", RecordingTitle: "Other"})
+	outOfScope := makeRelease("release-c", "Other group", catalogdb.MatchingReleaseTrack{ID: uuid.New(), Medium: 1, Position: 1, RecordingProviderKey: "other"})
 	provider := persistence.ProviderMatchingSnapshot{
 		Source:   persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
-		Releases: []persistence.MatchingRelease{releaseA, releaseB, outOfScope},
+		Releases: []catalogdb.MatchingRelease{releaseA, releaseB, outOfScope},
 	}
 	inputs := []MatchingInput{
 		syntheticMatchingInput(member, "release-a", 1, 1, .8, .8),
@@ -170,12 +172,12 @@ func TestMatchingReviewRoundTripsSelectedReleaseAndAlternativeLayouts(t *testing
 	selectedTrack, edgeLessTrack := uuid.New(), uuid.New()
 	provider := persistence.ProviderMatchingSnapshot{
 		Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
-		Releases: []persistence.MatchingRelease{
-			{ID: selectedID, ProviderKey: "selected", Name: "Selected", Complete: true, Tracks: []persistence.MatchingReleaseTrack{
+		Releases: []catalogdb.MatchingRelease{
+			{ID: selectedID, ProviderKey: "selected", Name: "Selected", Complete: true, Tracks: []catalogdb.MatchingReleaseTrack{
 				{ID: selectedTrack, Medium: 1, Position: 1, DisplayedNumber: "A1", RecordingProviderKey: "same-recording", RecordingTitle: "First"},
 				{ID: edgeLessTrack, Medium: 2, Position: 1, DisplayedNumber: "B1", RecordingProviderKey: "same-recording", RecordingTitle: "Second"},
 			}},
-			{ID: alternativeID, ProviderKey: "alternative", Name: "Alternative", Complete: true, Tracks: []persistence.MatchingReleaseTrack{{ID: uuid.New(), Medium: 1, Position: 1, RecordingProviderKey: "other"}}},
+			{ID: alternativeID, ProviderKey: "alternative", Name: "Alternative", Complete: true, Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Medium: 1, Position: 1, RecordingProviderKey: "other"}}},
 		},
 	}
 	snapshotInput := MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{Files: []IncomingFile{{
@@ -335,7 +337,7 @@ func TestMatchingReviewProjectsOnlySavedUniqueAutomaticAssignment(t *testing.T) 
 	}
 	uniqueDecision := func() MatchingEvaluationDecision {
 		return MatchingEvaluationDecision{
-			Version: matchingDecisionVersion, GroupID: groupID, PolicyVersion: MatchingPolicyVersion,
+			Version: matchingDecisionVersion, GroupID: groupID, PolicyVersion: matching.MatchingPolicyVersion,
 			Outcome:         MatchingDecisionOutcomeUnique,
 			SelectedRelease: &MatchingDecisionSelectedRelease{ProviderReleaseID: releaseID, ProviderReleaseKey: "release"},
 			Assignments: []MatchingDecisionAssignment{

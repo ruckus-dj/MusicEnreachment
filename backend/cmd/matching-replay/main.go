@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -121,7 +122,7 @@ func (t *totals) addRow(r row) {
 			t.BaselineAmbiguous++
 		}
 	}
-	if baseline.PolicyVersion != service.MatchingPolicyVersion {
+	if baseline.PolicyVersion != matching.MatchingPolicyVersion {
 		t.PolicyMismatch++
 	}
 	switch r.Kind {
@@ -246,7 +247,7 @@ func decodeMatchingDecision(raw json.RawMessage) (service.MatchingEvaluationDeci
 	if rawPolicy, ok := fields["policy_version"]; !ok || json.Unmarshal(rawPolicy, &policy) != nil || policy == "" {
 		return service.MatchingEvaluationDecision{}, false
 	}
-	normalizedPolicy, err := json.Marshal(service.MatchingPolicyVersion)
+	normalizedPolicy, err := json.Marshal(matching.MatchingPolicyVersion)
 	if err != nil {
 		return service.MatchingEvaluationDecision{}, false
 	}

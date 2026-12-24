@@ -21,6 +21,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -502,7 +503,7 @@ func TestCurrentFallbackLookupsPreserveAcceptedReleaseProjectionPostgreSQL(t *te
 		ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: parentID},
 		Provider:   persistence.MatchingProviderRequest{Operation: search, Args: service.ProviderFetchOperationArgs{OperationID: search.ID}},
 		Source:     persistence.AutomaticFallbackProviderSource{ID: *search.ProviderSourceID, ProviderID: *search.ProviderID, Endpoint: search.ProviderEndpoint, ConfigurationIdentity: *search.ProviderConfigurationIdentity},
-		GroupID:    groups[0].ID, ExpectedGroupRevision: groups[0].Revision, PolicyVersion: service.MatchingPolicyVersion,
+		GroupID:    groups[0].ID, ExpectedGroupRevision: groups[0].Revision, PolicyVersion: matching.MatchingPolicyVersion,
 		Plan:    policy.TypedFallbackQueryPlan{SchemaVersion: plan.SchemaVersion, Stages: plan.Stages},
 		EventID: event.ID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 	})

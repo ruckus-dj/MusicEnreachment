@@ -26,21 +26,13 @@ afterEach(() => {
   );
 });
 
-it("renders independent publication and availability axes from a deep link", () => {
+it("removes only the touched axis from a mixed deep link", () => {
   render(<CatalogDemo />);
 
-  expect(screen.getByRole("row", { name: /Опубликовано/ })).toBeVisible();
+  const publication = screen.getByRole("row", { name: /Опубликовано/ });
+  expect(publication).toBeVisible();
   expect(screen.getByRole("row", { name: /В наличии/ })).toBeVisible();
-});
-
-it("removes only the touched axis and preserves the other", () => {
-  render(<CatalogDemo />);
-
-  fireEvent.click(
-    within(screen.getByRole("row", { name: /Опубликовано/ })).getByRole(
-      "button",
-    ),
-  );
+  fireEvent.click(within(publication).getByRole("button"));
   expect(window.location.hash).toBe(
     "#/library?view=albums&publication=all&availability=available",
   );

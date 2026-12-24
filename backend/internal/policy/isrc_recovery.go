@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 var recoveryISRC = regexp.MustCompile(`^([A-Z]{2}[A-Z0-9]{3}[0-9]{7}|[A-Z]{2}-[A-Z0-9]{3}-[0-9]{2}-[0-9]{5})$`)
@@ -46,7 +48,7 @@ func RecoveryISRCCodes(tags map[string][]string) []string {
 			codes = append(codes, code)
 		}
 	}
-	return fallbackUnique(codes)
+	return textnorm.StableUniqueValues(codes)
 }
 
 type isrcSlot struct {

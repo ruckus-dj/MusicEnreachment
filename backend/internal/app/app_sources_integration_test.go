@@ -20,7 +20,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
-	"github.com/riverqueue/river/rivermigrate"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/uptrace/bun"
 
@@ -597,13 +596,6 @@ func startSourceApplicationDatabase(t *testing.T) testContainer {
 	databaseSQL := database.DB
 
 	driver := riverdatabasesql.NewWithPgxListener(databaseSQL, mustRiverListener(t, databaseURL))
-	migrator, err := rivermigrate.New(driver, nil)
-	if err != nil {
-		t.Fatalf("create the River migrator: %v", err)
-	}
-	if _, err := migrator.Migrate(t.Context(), rivermigrate.DirectionUp, nil); err != nil {
-		t.Fatalf("apply the River schema: %v", err)
-	}
 	client, err := river.NewClient(driver, &river.Config{})
 	if err != nil {
 		t.Fatalf("create the River client: %v", err)

@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -440,7 +441,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 	if releaseKey != decision.SelectedRelease.ProviderReleaseKey {
 		return nil, ErrIncomingMatchConflict
 	}
-	var releaseFieldEvidence map[string]ProviderFieldEvidence
+	var releaseFieldEvidence map[string]catalogdb.FieldEvidence
 	if len(releaseEvidence) != 0 {
 		if err := json.Unmarshal([]byte(releaseEvidence), &releaseFieldEvidence); err != nil {
 			return nil, fmt.Errorf("apply matching evaluation: decode release field evidence: %w", err)
@@ -897,14 +898,14 @@ type matchingPositionValues struct {
 // acceptedReleaseMediumValues returns the accepted media title/format for one
 // zero-based medium ordinal. It requires the media field to belong to the same
 // accepted provider response as the position edge.
-func acceptedReleaseMediumValues(media json.RawMessage, evidence map[string]ProviderFieldEvidence, medium, authority int, fetchOrder int64) (string, string) {
+func acceptedReleaseMediumValues(media json.RawMessage, evidence map[string]catalogdb.FieldEvidence, medium, authority int, fetchOrder int64) (string, string) {
 	if !matchingPositionFieldEvidence(evidence, "media", authority, fetchOrder) {
 		return "", ""
 	}
 	return decodeReleaseMedium(media, medium)
 }
 
-func matchingPositionFieldEvidence(evidence map[string]ProviderFieldEvidence, field string, authority int, fetchOrder int64) bool {
+func matchingPositionFieldEvidence(evidence map[string]catalogdb.FieldEvidence, field string, authority int, fetchOrder int64) bool {
 	entry, ok := evidence[field]
 	return ok && entry.Authority == authority && entry.FetchOrder == fetchOrder
 }
@@ -933,7 +934,7 @@ func decodeReleaseMedium(media json.RawMessage, medium int) (string, string) {
 
 // acceptedReleaseTrackLength returns the position-owned length only when the
 // normalized track evidence belongs to the exact position edge.
-func acceptedReleaseTrackLength(fields json.RawMessage, evidence map[string]ProviderFieldEvidence, medium, position int, recordingKey string, authority int, fetchOrder int64) *int64 {
+func acceptedReleaseTrackLength(fields json.RawMessage, evidence map[string]catalogdb.FieldEvidence, medium, position int, recordingKey string, authority int, fetchOrder int64) *int64 {
 	if !matchingPositionFieldEvidence(evidence, "normalized_tracks", authority, fetchOrder) {
 		return nil
 	}
@@ -1179,7 +1180,7 @@ func acceptedRecordingArtistCredits(ctx context.Context, tx bun.IDB, providerID,
 	if err != nil {
 		return nil, fmt.Errorf("apply matching evaluation: read accepted recording artist credits: %w", err)
 	}
-	var fieldEvidence map[string]ProviderFieldEvidence
+	var fieldEvidence map[string]catalogdb.FieldEvidence
 	if len(evidence) != 0 {
 		if err := json.Unmarshal([]byte(evidence), &fieldEvidence); err != nil {
 			return nil, fmt.Errorf("apply matching evaluation: decode recording field evidence: %w", err)
@@ -1223,7 +1224,7 @@ func acceptedRecordingArtistCredits(ctx context.Context, tx bun.IDB, providerID,
 	return credits, nil
 }
 
-func acceptedCreditsFromFrozen(credits []FrozenArtistCredit, sourceKind, sourceKey, sourceField string, evidence ProviderFieldEvidence) []acceptedArtistCredit {
+func acceptedCreditsFromFrozen(credits []FrozenArtistCredit, sourceKind, sourceKey, sourceField string, evidence catalogdb.FieldEvidence) []acceptedArtistCredit {
 	result := make([]acceptedArtistCredit, 0, len(credits))
 	for _, credit := range credits {
 		result = append(result, acceptedArtistCredit{
@@ -1271,7 +1272,7 @@ func acceptedTrackArtistCredits(fields, evidence json.RawMessage, medium, positi
 		if err := json.Unmarshal(*track.ArtistCredit, &items); err != nil {
 			return nil, err
 		}
-		var sourceEvidence map[string]ProviderFieldEvidence
+		var sourceEvidence map[string]catalogdb.FieldEvidence
 		if len(evidence) != 0 {
 			if err := json.Unmarshal(evidence, &sourceEvidence); err != nil {
 				return nil, err
@@ -1330,7 +1331,7 @@ func writeMatchingMetadataFromEntity(ctx context.Context, tx bun.Tx, table strin
 	if table != "local_artist" && table != "local_release" && table != "local_recording" && table != "local_track" {
 		return fmt.Errorf("apply matching evaluation: invalid provenance table")
 	}
-	var evidence map[string]ProviderFieldEvidence
+	var evidence map[string]catalogdb.FieldEvidence
 	if len(fieldEvidence) != 0 {
 		if err := json.Unmarshal(fieldEvidence, &evidence); err != nil {
 			return err
@@ -1344,7 +1345,7 @@ func writeMatchingMetadataFromEntity(ctx context.Context, tx bun.Tx, table strin
 	}
 	metadata, err := json.Marshal(map[string]any{provenanceKey: map[string]any{
 		"source_id": sourceID, "provider_id": providerID, "source_entity_id": entityKey,
-		"projection_revision": revision, "field_evidence": map[string]ProviderFieldEvidence{field: evidence[field]},
+		"projection_revision": revision, "field_evidence": map[string]catalogdb.FieldEvidence{field: evidence[field]},
 		"provider_fields_reference": map[string]any{
 			"entity_kind":  entityKind,
 			"provider_key": entityKey, "fields": []string{field},
@@ -1391,7 +1392,7 @@ func materializeMatchingArtistCredits(ctx context.Context, tx bun.Tx, providerID
 		if acceptedName == "" {
 			_ = json.Unmarshal(projection["name"], &acceptedName)
 		}
-		var fieldEvidence map[string]ProviderFieldEvidence
+		var fieldEvidence map[string]catalogdb.FieldEvidence
 		_ = json.Unmarshal([]byte(artistEvidence), &fieldEvidence)
 		nameEvidence, hasNameEvidence := fieldEvidence["name"]
 		nameUsable := strings.TrimSpace(acceptedName) != "" && hasNameEvidence
@@ -1411,7 +1412,7 @@ func materializeMatchingArtistCredits(ctx context.Context, tx bun.Tx, providerID
 			nameField := "name"
 			sourceKind, sourceKey := "artist", credit.ProviderKey
 			if !nameUsable {
-				nameEvidence = ProviderFieldEvidence{Authority: credit.Authority, FetchOrder: credit.FetchOrder}
+				nameEvidence = catalogdb.FieldEvidence{Authority: credit.Authority, FetchOrder: credit.FetchOrder}
 				nameField = credit.SourceField
 				if nameField == "" {
 					nameField = "artist-credit"
@@ -1434,7 +1435,7 @@ func materializeMatchingArtistCredits(ctx context.Context, tx bun.Tx, providerID
 			provenance, marshalErr := encodeMatchedArtistMetadata(map[string]any{provenanceKey: map[string]any{
 				"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID,
 				"projection_revision": projectionRevision, "policy_version": policy,
-				"source_entity_id": sourceKey, "field_evidence": map[string]ProviderFieldEvidence{nameField: nameEvidence},
+				"source_entity_id": sourceKey, "field_evidence": map[string]catalogdb.FieldEvidence{nameField: nameEvidence},
 				"name_source":               nameField,
 				"provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{nameField}},
 			}}, sortName, "sort-name", credit.ProviderKey)
@@ -1629,7 +1630,7 @@ func ensureAutomaticLocalRecording(ctx context.Context, tx bun.Tx, providerID, p
 }
 
 func writeProjectedMatchingMetadata(ctx context.Context, tx bun.Tx, table string, id uuid.UUID, field, entityKey string, sourceID, providerID uuid.UUID, revision string, fieldSource FrozenFieldSource) error {
-	evidence, err := json.Marshal(map[string]ProviderFieldEvidence{field: {Authority: fieldSource.Authority, FetchOrder: fieldSource.FetchOrder}})
+	evidence, err := json.Marshal(map[string]catalogdb.FieldEvidence{field: {Authority: fieldSource.Authority, FetchOrder: fieldSource.FetchOrder}})
 	if err != nil {
 		return err
 	}
@@ -1692,16 +1693,16 @@ func materializeProjectedMatchingCredits(ctx context.Context, tx bun.Tx, sourceI
 			}
 			artistID = uuid.New()
 			sourceKind, sourceKey, field := "artist", credit.ArtistProviderKey, "artist-credit"
-			ev := ProviderFieldEvidence{}
+			ev := catalogdb.FieldEvidence{}
 			if credit.Source != nil {
 				sourceKind, sourceKey, field = credit.Source.EntityKind, credit.Source.ProviderKey, credit.Source.Field
-				ev = ProviderFieldEvidence{Authority: credit.Source.Authority, FetchOrder: credit.Source.FetchOrder}
+				ev = catalogdb.FieldEvidence{Authority: credit.Source.Authority, FetchOrder: credit.Source.FetchOrder}
 			}
 			if credit.ArtistNameSource != nil {
 				sourceKind, sourceKey, field = credit.ArtistNameSource.EntityKind, credit.ArtistNameSource.ProviderKey, credit.ArtistNameSource.Field
-				ev = ProviderFieldEvidence{Authority: credit.ArtistNameSource.Authority, FetchOrder: credit.ArtistNameSource.FetchOrder}
+				ev = catalogdb.FieldEvidence{Authority: credit.ArtistNameSource.Authority, FetchOrder: credit.ArtistNameSource.FetchOrder}
 			}
-			provenance, marshalErr := encodeMatchedArtistMetadata(map[string]any{"automatic_matching": map[string]any{"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID, "projection_revision": revision, "policy_version": policy, "source_entity_id": sourceKey, "field_evidence": map[string]ProviderFieldEvidence{field: ev}, "name_source": field, "provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{field}}}}, credit.ArtistSortName, "sort-name", credit.ArtistProviderKey)
+			provenance, marshalErr := encodeMatchedArtistMetadata(map[string]any{"automatic_matching": map[string]any{"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID, "projection_revision": revision, "policy_version": policy, "source_entity_id": sourceKey, "field_evidence": map[string]catalogdb.FieldEvidence{field: ev}, "name_source": field, "provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{field}}}}, credit.ArtistSortName, "sort-name", credit.ArtistProviderKey)
 			if marshalErr != nil {
 				return marshalErr
 			}

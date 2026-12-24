@@ -14,6 +14,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -266,7 +267,7 @@ type manualMatchingTxState struct {
 	currentMembers  map[uuid.UUID]IncomingMatchMemberFence
 	header          IncomingMatchEvaluationHeader
 	fence           IncomingMatchProviderFence
-	release         MatchingRelease
+	release         catalogdb.MatchingRelease
 	localReleaseID  *uuid.UUID
 	currentArtist   *manualCurrentArtistPlan
 	touchedTrackIDs *[]uuid.UUID
@@ -412,8 +413,8 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 			return result, state, errors.New("manual matching assignment is outside selected release layout")
 		}
 	}
-	var release MatchingRelease
-	releases := []MatchingRelease{}
+	var release catalogdb.MatchingRelease
+	releases := []catalogdb.MatchingRelease{}
 	if err := readMatchingReleases(ctx, tx, state.fence.ProviderSourceID, state.fence.ProviderID, []string{selectedProposal.ReleaseID}, &releases); err != nil {
 		return result, state, fmt.Errorf("manual matching: read selected release: %w", err)
 	}
@@ -484,7 +485,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	}
 	digestInput, err := json.Marshal(struct {
 		Header    IncomingMatchEvaluationHeader  `json:"header"`
-		Release   MatchingRelease                `json:"release"`
+		Release   catalogdb.MatchingRelease      `json:"release"`
 		Members   []MatchingManualMember         `json:"members"`
 		Current   manualCurrentState             `json:"current"`
 		Authority IncomingGroupMatchingAuthority `json:"authority"`
@@ -778,7 +779,7 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 		} else if err := reactivateProviderArtistCredits(ctx, tx, state.fence.ProviderID, recordingCredits); err != nil {
 			return fmt.Errorf("apply manual matching: reactivate retained recording artists: %w", err)
 		}
-		trackCreditEvidence, err := json.Marshal(map[string]ProviderFieldEvidence{"normalized_tracks": state.release.FieldEvidence["normalized_tracks"]})
+		trackCreditEvidence, err := json.Marshal(map[string]catalogdb.FieldEvidence{"normalized_tracks": state.release.FieldEvidence["normalized_tracks"]})
 		if err != nil {
 			return err
 		}
@@ -859,6 +860,6 @@ func manualMatchingPublicationPositions(ctx context.Context, tx bun.Tx, releaseI
 }
 
 func jsonEvidence(field string, source FrozenFieldSource) json.RawMessage {
-	encoded, _ := json.Marshal(map[string]ProviderFieldEvidence{field: {Authority: source.Authority, FetchOrder: source.FetchOrder}})
+	encoded, _ := json.Marshal(map[string]catalogdb.FieldEvidence{field: {Authority: source.Authority, FetchOrder: source.FetchOrder}})
 	return encoded
 }

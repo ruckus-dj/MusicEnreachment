@@ -124,7 +124,8 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 		}
 	}
 	results, err := EvaluateMatchingSnapshot(ctx, MatchingEvaluationSnapshot{
-		Grouping: grouping, Captures: captures, Provider: providerSnapshot,
+		releaseReader: evaluator.releaseReader,
+		Grouping:      grouping, Captures: captures, Provider: providerSnapshot,
 		RequestedGroupIDs: scope.GroupIDs, ReleaseKeysByFile: scope.ReleaseKeysByFile, SearchKeysByFile: scope.SearchKeysByFile,
 		acoustIDKeysByFile:   scope.AcoustIDKeysByFile,
 		acoustIDSourceInputs: acoustIDInputs, acoustIDDiagnostics: make(map[uuid.UUID]string),
