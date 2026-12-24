@@ -32,6 +32,7 @@ type MatchingRecheckPublicationPreparation struct {
 // unless the same unchanged tag set is still provable without a filesystem or
 // metadata read.
 type MatchingRecheckNoOpProof struct {
+	LocalEdition          bool
 	PositionID            uuid.UUID
 	ExpectedReleaseID     uuid.UUID
 	ExpectedEpoch         uuid.UUID
@@ -84,13 +85,8 @@ func (plan MatchingRecheckPublicationPlan) validate() error {
 }
 
 func (proof MatchingRecheckNoOpProof) validate() error {
-	if proof.PositionID == uuid.Nil || proof.ExpectedReleaseID == uuid.Nil || proof.ExpectedEpoch == uuid.Nil ||
-		proof.ProviderSourceID == uuid.Nil {
+	if proof.PositionID == uuid.Nil || proof.ExpectedReleaseID == uuid.Nil || proof.ExpectedEpoch == uuid.Nil {
 		return fmt.Errorf("apply Local recheck publication: no-op identity is incomplete: %w", ErrIncomingMatchConflict)
-	}
-	if strings.TrimSpace(proof.Endpoint) == "" || strings.TrimSpace(proof.ConfigurationIdentity) == "" ||
-		!validSHA256(proof.AuthorityRevision) || len(proof.Patch) == 0 || proof.ProtectedKeys == nil {
-		return fmt.Errorf("apply Local recheck publication: no-op authority is incomplete: %w", ErrIncomingMatchConflict)
 	}
 	current := proof.Current
 	if current.Generation == uuid.Nil || !frozenPublicationRelativePath(current.RelativePath) ||
@@ -106,6 +102,13 @@ func (proof MatchingRecheckNoOpProof) validate() error {
 	}
 	if err := current.Assets.Validate(); err != nil {
 		return fmt.Errorf("apply Local recheck publication: invalid no-op CURRENT assets: %w", err)
+	}
+	if proof.LocalEdition {
+		return nil
+	}
+	if proof.ProviderSourceID == uuid.Nil || strings.TrimSpace(proof.Endpoint) == "" || strings.TrimSpace(proof.ConfigurationIdentity) == "" ||
+		!validSHA256(proof.AuthorityRevision) || len(proof.Patch) == 0 || proof.ProtectedKeys == nil {
+		return fmt.Errorf("apply Local recheck publication: no-op authority is incomplete: %w", ErrIncomingMatchConflict)
 	}
 	desired, err := publication.ApplyProviderTagPatch(current.Tags, proof.Patch, proof.ProtectedKeys)
 	if err != nil {
@@ -356,6 +359,17 @@ func validateMatchingRecheckNoOpProofTx(
 		proof.ExpectedReleaseID != releaseID || proof.ExpectedEpoch != epoch ||
 		!publicationCurrentMatchesWitness(current, proof.Current, epoch) {
 		return fmt.Errorf("admit matching recheck publications: no-op CURRENT changed: %w", ErrPublicationAdmissionConflict)
+	}
+	// A new MusicBrainz binding does not authorize replacing a Local edition.
+	if proof.LocalEdition {
+		choice, err := readMetadataEdition(ctx, tx, releaseID, proof.PositionID)
+		if err != nil {
+			return err
+		}
+		if choice.Code != "local" {
+			return ErrPublicationAdmissionConflict
+		}
+		return admitMetadataEdition(ctx, tx, releaseID, proof.PositionID, choice.ProviderReleaseID)
 	}
 	var snapshot *PublicationProviderTagContext
 	if err := readPublicationProviderTagContextForPositionTx(ctx, tx, releaseID, proof.PositionID,

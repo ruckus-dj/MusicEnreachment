@@ -75,6 +75,7 @@ type LibraryFirstPublicationContext struct {
 	ProviderReleaseIdentifierBaseline *ProviderReleaseIdentifierBaseline `json:"provider_release_identifier_baseline,omitempty"`
 	GenreArtistDigest                 string                             `json:"genre_artist_digest,omitempty"`
 	NamespaceClaims                   []PublicationNamespaceClaim        `json:"-"`
+	MetadataReleaseID                 uuid.UUID                          `json:"metadata_release_id,omitzero"`
 	MetadataEdition                   string                             `json:"metadata_edition,omitempty"`
 	providerFacts                     *firstPublicationProviderFacts
 }
@@ -349,10 +350,15 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 }
 
 func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID, result *LibraryFirstPublicationContext) error {
-	edition, err := readMetadataEdition(ctx, tx, releaseID)
+	choice, err := readMetadataEdition(ctx, tx, releaseID, positionID)
 	if err != nil {
 		return fmt.Errorf("read first publication metadata edition: %w", err)
 	}
+	if choice.Disabled && result.Library.Current == nil {
+		result.Blockers = append(result.Blockers, "no enabled catalog has a matching edition")
+	}
+	edition := choice.Code
+	result.MetadataReleaseID = choice.ProviderReleaseID
 	result.MetadataEdition = edition
 	result.providerFacts = newFirstPublicationProviderFacts()
 	switch edition {

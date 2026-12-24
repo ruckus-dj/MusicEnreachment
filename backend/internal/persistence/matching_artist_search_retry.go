@@ -94,6 +94,9 @@ func (repository *SetupManagerRepository) retryMandatoryArtistSearch(
 			return nil, err
 		}
 	}
+	if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+		return nil, err
+	}
 	inserted, err := client.InsertTx(ctx, tx.Tx, mandatoryArtistSearchRetryArgs{OperationID: child.ID},
 		MusicBrainzFetchOpts(scope.Source.Endpoint, nil))
 	if err != nil {

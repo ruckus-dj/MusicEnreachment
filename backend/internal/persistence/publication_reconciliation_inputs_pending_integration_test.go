@@ -252,6 +252,26 @@ func TestMusicBrainzRefreshPersistsDeltaDuringFirstPublicationPostgreSQL(t *test
 		delta.AfterTags["ALBUM"][0] != title || delta.AfterPathTokens["ALBUM_NAME"] != title {
 		t.Fatalf("first publication lost accepted MusicBrainz tag/path diff: %+v", delta)
 	}
+
+	// A later refresh must not replace the Local edition or its path.
+	local := uuid.New()
+	if _, err := f.db.ExecContext(ctx, "INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Pinned')", local, localProviderID, fixture.releaseKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, testpostgres.ManualBindingSQL("release", 1), localProviderID, local, fixture.release); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.repo.SetMetadataEdition(ctx, fixture.release, uuid.Nil, local); err != nil {
+		t.Fatal(err)
+	}
+	refreshBoundPublicationProvider(t, ctx, fixture, "Unselected edition")
+	if _, err := fixture.repo.ReadPublicationProviderTagContextForPosition(ctx, fixture.release, fixture.position, fixture.source.Endpoint, pendingGraphTestIdentity); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("unselected provider retained tag authority: %v", err)
+	}
+	pending, err := fixture.repo.ReadPendingPublicationUpdate(ctx, f.guard.Epoch, fixture.position)
+	if err != nil || pending == nil || pending.ObservedGeneration != guard.ObservedGeneration {
+		t.Fatalf("unselected provider requested publication: %+v, %v", pending, err)
+	}
 }
 
 func TestMusicBrainzRefreshIncludesConcurrentFirstPublicationBinding(t *testing.T) {

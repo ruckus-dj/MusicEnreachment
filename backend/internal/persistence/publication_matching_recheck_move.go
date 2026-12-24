@@ -265,6 +265,14 @@ func admitMatchingRecheckMoveTx(
 	if err := recordScanPipelineRecheckPublication(ctx, tx, recheckID, operationID); err != nil {
 		return err
 	}
+	if err := admitMetadataEdition(ctx, tx, releaseID, move.destination, contextSnapshot.MetadataReleaseID); err != nil {
+		return err
+	}
+	// The selection and manual fields may have changed between the two
+	// reads above. Compare again after saving the album decision.
+	if err := validateMatchingRecheckMoveProtection(ctx, tx, releaseID, move.destination, matchingRecheckPublicationPredecessorWitness{LocalProtectionDigest: protection}); err != nil {
+		return err
+	}
 	witness, err := matchingRecheckMoveWitness(previous, claim.ID, protection)
 	if err != nil {
 		return err

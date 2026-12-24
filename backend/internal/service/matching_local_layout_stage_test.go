@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -161,6 +162,17 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 				t.Fatalf("mode %d: unexpected release for %q", mode, key)
 			}
 		}
+	}
+	disabled := provider
+	disabled.CheckEnabled = func(context.Context) error { return persistence.ErrCatalogDisabled }
+	beforeDisabled := repository.hydrateCalls
+	for _, mode := range []domain.CatalogMode{domain.Default, domain.ForceRefresh} {
+		if _, err := disabled.Candidates(t.Context(), members, mode); !errors.Is(err, persistence.ErrCatalogDisabled) || repository.hydrateCalls != beforeDisabled {
+			t.Fatalf("disabled Local search mode %d: %v", mode, err)
+		}
+	}
+	if _, err := disabled.Candidates(t.Context(), members, domain.CacheOnly); err != nil {
+		t.Fatal(err)
 	}
 	delete(layouts, rankedReleaseIDs[1])
 	partial, err := provider.Candidates(t.Context(), members, domain.CacheOnly)

@@ -800,6 +800,9 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	default:
 		err = fmt.Errorf("unsupported provider operation kind")
 	}
+	if errors.Is(err, persistence.ErrCatalogDisabled) {
+		return service.failProviderOperation(ctx, operations, operation, epoch, err)
+	}
 	if err != nil && len(payload) != 0 {
 		err = fmt.Errorf("%w: %w", musicbrainz.ErrInvalidResponse, err)
 	}
@@ -832,7 +835,9 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		service.fetchGate.pause(fetchKey)
 	}
 	retryReason := musicbrainz.UnavailableReason(err)
-	if ctx.Err() == nil && retryReason != "" && canRetryMusicBrainzLookup(operation.Kind, riverAttempt, riverMaxAttempts) {
+	// Only direct lookups have fenced recovery when River discards a delivery.
+	const maxLookupAttempts = 3
+	if ctx.Err() == nil && retryReason != "" && boundedLookup && riverAttempt < min(maxLookupAttempts, riverMaxAttempts) {
 		if err := service.releaseMusicBrainzLookupDelivery(ctx, artistDelivery); err != nil {
 			return err
 		}
@@ -872,6 +877,14 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 }
 
 func (service *ProviderFetchService) failProviderOperation(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch int64, cause error) error {
+	if errors.Is(cause, persistence.ErrCatalogDisabled) && !operation.MandatoryArtistSearch {
+		fence := persistence.ProviderDeliveryFence{
+			OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch,
+		}
+		return service.deferMusicBrainzDelivery(ctx, time.Time{}, cause, func(ctx context.Context, retryAt time.Time) (bool, error) {
+			return service.cache.PauseMusicBrainzDelivery(ctx, fence, nil, 0, retryAt)
+		})
+	}
 	stage := "provider_fetch_failed"
 	delivery, tracked := provideractivity.DeliveryFromContext(ctx)
 	activeStage, hasStage := provideractivity.CurrentStage(delivery)
@@ -949,7 +962,7 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 }
 
 // This deadline is per durable attempt, not per River delivery. StartedAt is
-// retained across redelivery and reset by an explicit operation retry.
+// retained across retries except when a disabled catalog pauses the job.
 // Queue waits between deliveries, admission and HTTP share this outer bound.
 // The transport still gives each admitted request at most 60 seconds.
 const musicBrainzLookupRetryWindow = 10 * time.Minute
@@ -1015,13 +1028,6 @@ func (service *ProviderFetchService) releaseMusicBrainzLookupDelivery(ctx contex
 		return errors.New("MusicBrainz lookup no longer owns its delivery claim")
 	}
 	return nil
-}
-
-// Only direct lookups have fenced terminal recovery for this job kind if River
-// cancels or discards the delivery before the worker can settle it.
-func canRetryMusicBrainzLookup(kind string, attempt, maxAttempts int) bool {
-	const maxLookupAttempts = 3
-	return isDirectMusicBrainzLookupKind(kind) && attempt > 0 && attempt < min(maxLookupAttempts, maxAttempts)
 }
 
 func isDirectMusicBrainzLookupKind(kind string) bool {

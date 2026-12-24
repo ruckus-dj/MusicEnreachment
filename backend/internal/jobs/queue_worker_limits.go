@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -20,15 +21,16 @@ import (
 // QueueWorkerLimits is consumed by one River client in this process. It changes
 // the number of jobs claimed, not how many already-claimed jobs may finish.
 type QueueWorkerLimits struct {
-	sourceAnalysis atomic.Int32
-	selfHostedMode atomic.Bool
-	background     atomic.Pointer[map[string]int]
-	backlogged     map[string]*atomic.Bool
-	change         atomic.Pointer[func()]
+	sourceAnalysis   atomic.Int32
+	checkMusicBrainz func(context.Context) error
+	selfHostedMode   atomic.Bool
+	background       atomic.Pointer[map[string]int]
+	backlogged       map[string]*atomic.Bool
+	change           atomic.Pointer[func()]
 }
 
 func NewQueueWorkerLimits(capacity WorkerCapacity) *QueueWorkerLimits {
-	limits := &QueueWorkerLimits{backlogged: make(map[string]*atomic.Bool)}
+	limits := &QueueWorkerLimits{checkMusicBrainz: capacity.CheckMusicBrainz, backlogged: make(map[string]*atomic.Bool)}
 	limits.selfHostedMode.Store(capacity.MusicBrainzUsesSelfHosted)
 	limits.SetSourceAnalysis(capacity.SourceAnalysis)
 	limits.ApplyBackgroundLoad(capacity.QueueWorkers, capacity.MusicBrainzSelfHosted)
@@ -176,6 +178,16 @@ func (e *queueCapacityExecutor) JobGetAvailable(
 	if free <= 0 {
 		e.limits.backlogged[params.Queue].Store(true)
 		return &riverdriver.JobGetAvailableResult{}, nil
+	}
+	// Leave disabled deliveries unclaimed, including public single-slot jobs.
+	if params.Queue == persistence.MusicBrainzFetchQueue && e.limits.checkMusicBrainz != nil {
+		err := e.limits.checkMusicBrainz(ctx)
+		if errors.Is(err, persistence.ErrCatalogDisabled) {
+			return &riverdriver.JobGetAvailableResult{}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	bounded := *params
 	bounded.MaxToLock = min(params.MaxToLock, free)

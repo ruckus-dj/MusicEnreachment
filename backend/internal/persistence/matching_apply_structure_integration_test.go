@@ -156,4 +156,46 @@ func TestMatchingManualConfirmationPreservesPositionStructurePostgreSQL(t *testi
 	if !reflect.DeepEqual(tags.Tags["RELEASEDATE"], []string{"2001"}) || edited.TemplateTokens["ALBUM_YEAR"] != "2001" || !reflect.DeepEqual(tags.Tags["BARCODE"], []string{"1234567890123"}) || len(tags.Tags["CATALOGNUMBER"]) != 0 {
 		t.Fatalf("manual date with two bound editions: tags=%v year=%s", tags.Tags, edited.TemplateTokens["ALBUM_YEAR"])
 	}
+
+	// Supply a complete Local credit list, independently of the MB release.
+	localArtist := uuid.New()
+	var artistID uuid.UUID
+	if err := db.NewRaw("SELECT artist_id FROM release_artist WHERE release_id=? ORDER BY position LIMIT 1", releaseID).Scan(ctx, &artistID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Local Artist')", localArtist, catalogdb.LocalProviderID, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL("artist", 1), catalogdb.LocalProviderID, localArtist, artistID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO provider_release_artist_credit(provider_id, release_id, position, artist_id,credit_name) VALUES (?,?,0,?,'Local Album Artist')", catalogdb.LocalProviderID, localRelease, localArtist); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_recording SET metadata=jsonb_build_object('credits',jsonb_build_array(jsonb_build_object('artist_id',?::uuid,'credit_name','Local Track Artist'))) WHERE id=?`, localArtist, localRecording); err != nil {
+		t.Fatal(err)
+	}
+	// A track pin overrides the album edition, but keeps the manual field.
+	settings := persistence.NewSetupManagerRepository(db)
+	if err := settings.SetMetadataEdition(ctx, releaseID, uuid.Nil, fixture.releaseID); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.SetMetadataEdition(ctx, releaseID, positionID, localRelease); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := settings.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localTags, err := publication.ProjectTags(pinned.Tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(localTags.Tags["ALBUM"], []string{"Local edition"}) || !reflect.DeepEqual(localTags.Tags["TITLE"], []string{"Local recording"}) ||
+		!reflect.DeepEqual(localTags.Tags["ALBUMARTIST"], []string{"Local Album Artist"}) || !reflect.DeepEqual(localTags.Tags["ARTIST"], []string{"Local Track Artist"}) ||
+		len(localTags.Tags["MUSICBRAINZ_ALBUMID"]) != 0 || len(localTags.Tags["MUSICBRAINZ_ARTISTID"]) != 0 ||
+		!reflect.DeepEqual(localTags.Tags["RELEASEDATE"], []string{"2001"}) || pinned.TemplateTokens["ALBUM_YEAR"] != "2001" ||
+		!reflect.DeepEqual(localTags.Tags["CATALOGNUMBER"], []string{"LOCAL-ONLY"}) || len(localTags.Tags["BARCODE"]) != 0 {
+		t.Fatalf("manual date with Local track pin: tags=%v year=%s", localTags.Tags, pinned.TemplateTokens["ALBUM_YEAR"])
+	}
 }

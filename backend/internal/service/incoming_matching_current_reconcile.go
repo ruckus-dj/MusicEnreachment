@@ -230,6 +230,10 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			continue
 		}
 		if handled, err := service.reconcileOutageFallback(ctx, groupID, request.RequestedGeneration); err != nil {
+			if errors.Is(err, persistence.ErrCatalogDisabled) {
+				deferred = true
+				continue
+			}
 			return fmt.Errorf("reconcile automatic Local fallback for group %s: %w", groupID, err)
 		} else if handled {
 			delete(deferredGroups, groupID)
@@ -242,6 +246,10 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 				continue
 			}
 			if err := service.admitFallback(ctx, fallback, delivery, request.RequestedGeneration); err != nil {
+				if errors.Is(err, persistence.ErrCatalogDisabled) {
+					deferred = true
+					continue
+				}
 				if errors.Is(err, ErrIncomingMatchingReconciliationDeferred) {
 					return err
 				}
@@ -294,6 +302,10 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 					delete(deferredGroups, groupID)
 					continue
 				}
+				deferred = true
+				continue
+			}
+			if errors.Is(err, persistence.ErrCatalogDisabled) {
 				deferred = true
 				continue
 			}

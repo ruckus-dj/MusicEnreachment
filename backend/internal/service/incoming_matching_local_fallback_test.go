@@ -141,6 +141,7 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 		name string
 		err  error
 	}{
+		{name: "disabled Local defers settlement", err: persistence.ErrCatalogDisabled},
 		{name: "negative settlement conflict defers", err: fmt.Errorf("stale: %w", persistence.ErrIncomingMatchConflict)},
 		{name: "negative settlement refresh defers", err: fmt.Errorf("stale: %w", persistence.ErrMatchingTargetNeedsRefresh)},
 		{name: "negative settlement catalog contention defers", err: fmt.Errorf("busy: %w", persistence.ErrMatchingLocalCatalogLocked)},
@@ -163,6 +164,7 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 		name string
 		err  error
 	}{
+		{name: "disabled Local defers application", err: persistence.ErrCatalogDisabled},
 		{name: "selected apply conflict defers", err: fmt.Errorf("stale: %w", persistence.ErrIncomingMatchConflict)},
 		{name: "selected apply refresh defers", err: fmt.Errorf("stale: %w", persistence.ErrMatchingTargetNeedsRefresh)},
 		{name: "selected apply catalog contention defers", err: fmt.Errorf("busy: %w", persistence.ErrMatchingLocalCatalogLocked)},

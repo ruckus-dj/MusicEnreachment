@@ -646,6 +646,20 @@ func TestMusicBrainzStableSourceIdentityAndConfigurationSwitchback(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
+	policy := persistence.NewSetupManagerRepository(db)
+	if err := policy.SetCatalogPolicy(ctx, "musicbrainz", 10, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.BeginRefresh(ctx, publicA.ID, "fixture-switchback", publicConfig.Identity); !errors.Is(err, persistence.ErrCatalogDisabled) {
+		t.Fatalf("disabled provider reserved a refresh: %v", err)
+	}
+	saved, err := cache.GetCachedResponse(ctx, publicA.ID, "fixture-switchback")
+	if err != nil || saved == nil || saved.Generation != ticket.Generation || saved.Revision == nil || *saved.Revision != "saved-revision" {
+		t.Fatalf("disabled catalog changed cache: %+v, %v", saved, err)
+	}
+	if err := policy.SetCatalogPolicy(ctx, "musicbrainz", 10, true); err != nil {
+		t.Fatal(err)
+	}
 	staleTicket, err := cache.BeginRefresh(ctx, publicA.ID, "stale-after-switch", publicConfig.Identity)
 	if err != nil {
 		t.Fatal(err)

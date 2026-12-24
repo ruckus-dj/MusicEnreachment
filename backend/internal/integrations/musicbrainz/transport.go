@@ -96,8 +96,9 @@ type responseCollector struct {
 }
 
 type preWireTransport struct {
-	base        http.RoundTripper
-	wireContext func() context.Context
+	base         http.RoundTripper
+	checkCatalog func(context.Context) error
+	wireContext  func() context.Context
 }
 
 func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -106,7 +107,17 @@ func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		closeRequestBody(req)
 		return nil, err
 	}
-	if check, ok := ctx.Value(preWireCheckKey{}).(func(context.Context) error); ok && check != nil {
+	// Do not reserve a request-specific attempt for a disabled catalog.
+	requestCheck, _ := ctx.Value(preWireCheckKey{}).(func(context.Context) error)
+	checks := []func(context.Context) error{t.checkCatalog}
+	if requestCheck != nil {
+		// A reservation can wait on locks while the catalog is disabled.
+		checks = append(checks, requestCheck, t.checkCatalog)
+	}
+	for _, check := range checks {
+		if check == nil {
+			continue
+		}
 		if err := check(ctx); err != nil {
 			if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
 				collector.mu.Lock()
@@ -481,6 +492,7 @@ type governedTransport struct {
 	gate             *PublicRateGate
 	selfHosted       *selfHostedGate
 	sharedSelfHosted *SelfHostedRateGate
+	checkCatalog     func(context.Context) error
 	selfHostedPool   *providerpool.Pool
 }
 
@@ -557,7 +569,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 		base = isolated
 	}
 	base = provideractivity.ObserveTransportStages(exchangeTransport{base: base, exchange: exchange})
-	base = preWireTransport{base: base, wireContext: startWire}
+	base = preWireTransport{base: base, wireContext: startWire, checkCatalog: t.checkCatalog}
 	public := IsPublicHost(req.URL.Hostname())
 	requestTransport := base
 	if !public {
@@ -808,7 +820,7 @@ func (g *selfHostedGate) wait(ctx context.Context) error {
 // NewGovernedHTTPClient constructs the shared HTTP transport used by the
 // connectivity checker and the provider.
 func NewGovernedHTTPClient(gate *PublicRateGate) *http.Client {
-	return newGovernedHTTPClient(gate, nil)
+	return NewCatalogHTTPClient(gate, nil, nil)
 }
 
 // SelfHostedHTTPLimit caps concurrent requests across all self-hosted clients.
@@ -816,17 +828,10 @@ func SelfHostedHTTPLimit(backgroundJobs int) int {
 	return min(backgroundJobs, 4)
 }
 
-// NewGovernedHTTPClientWithSelfHostedPool constructs the shared public
-// transport while also applying pool admission to non-public request hosts.
-// Public MusicBrainz hosts keep using gate exclusively, so the self-hosted
-// pool never consumes the public budget.
-func NewGovernedHTTPClientWithSelfHostedPool(gate *PublicRateGate, pool *providerpool.Pool) *http.Client {
-	return newGovernedHTTPClient(gate, pool)
-}
-
-func newGovernedHTTPClient(gate *PublicRateGate, pool *providerpool.Pool) *http.Client {
+// NewCatalogHTTPClient checks the live catalog policy after queue and rate admission.
+func NewCatalogHTTPClient(gate *PublicRateGate, pool *providerpool.Pool, check func(context.Context) error) *http.Client {
 	return &http.Client{
-		Transport: &governedTransport{base: http.DefaultTransport, gate: gate, selfHostedPool: pool},
+		Transport: &governedTransport{base: http.DefaultTransport, gate: gate, selfHostedPool: pool, checkCatalog: check},
 		Timeout:   RequestTimeout,
 	}
 }

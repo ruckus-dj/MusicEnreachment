@@ -112,7 +112,9 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 			if existing.gate == gate {
 				copyClient.Transport = existing
 			} else {
-				copyClient.Transport = &governedTransport{base: existing.base, gate: gate, selfHostedPool: existing.selfHostedPool}
+				cloned := *existing
+				cloned.gate = gate
+				copyClient.Transport = &cloned
 			}
 		} else {
 			copyClient.Transport = &governedTransport{base: baseTransport, gate: gate}
@@ -130,7 +132,9 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 			selfHostGate = &selfHostedGate{limiter: rate.NewLimiter(rate.Every(interval), 1)}
 		}
 		if existing, ok := baseTransport.(*governedTransport); ok {
-			copyClient.Transport = &governedTransport{base: existing.base, gate: existing.gate, selfHosted: selfHostGate, sharedSelfHosted: options.SelfHostedRateGate, selfHostedPool: existing.selfHostedPool}
+			cloned := *existing
+			cloned.selfHosted, cloned.sharedSelfHosted = selfHostGate, options.SelfHostedRateGate
+			copyClient.Transport = &cloned
 		} else {
 			copyClient.Transport = &governedTransport{base: baseTransport, gate: gate, selfHosted: selfHostGate, sharedSelfHosted: options.SelfHostedRateGate}
 		}

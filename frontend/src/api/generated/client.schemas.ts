@@ -72,6 +72,12 @@ export interface BackgroundLoadSettingsUpdate {
   values: BackgroundLoadSettings;
 }
 
+export interface BoundMetadataEdition {
+  code: string;
+  provider_release_id: string;
+  title: string;
+}
+
 export interface BrowseDirectoriesBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -108,6 +114,32 @@ export interface CatalogBody {
   platform: PlatformResponse;
   /** @nullable */
   releases: ReleaseResponse[] | null;
+}
+
+export type CatalogPolicyCode = typeof CatalogPolicyCode[keyof typeof CatalogPolicyCode];
+
+
+export const CatalogPolicyCode = {
+  musicbrainz: 'musicbrainz',
+  local: 'local',
+} as const;
+
+export interface CatalogPolicy {
+  code: CatalogPolicyCode;
+  enabled: boolean;
+  priority: number;
+}
+
+export interface CatalogPolicyUpdate {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  enabled: boolean;
+  /**
+     * Lower numbers rank first. MusicBrainz wins ties.
+     * @minimum 1
+     * @maximum 2147483647
+     */
+  priority: number;
 }
 
 export interface CheckMusicBrainzBody {
@@ -2882,6 +2914,23 @@ export interface MatchingReview {
   releases: MatchingReviewRelease[] | null;
 }
 
+export interface MetadataEditionPin {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  provider_release_id: string;
+}
+
+export interface MetadataEditionSettings {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  album_pin?: string;
+  disabled: boolean;
+  /** @nullable */
+  editions: BoundMetadataEdition[] | null;
+  position_pin?: string;
+  selected_provider_release_id?: string;
+}
+
 export interface MovePreflightBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -4107,6 +4156,27 @@ export const ListLibraryReleasesAvailability = {
   available: 'available',
   missing: 'missing',
 } as const;
+
+export type UnpinMetadataEditionParams = {
+/**
+ * Omit to address the album.
+ */
+position_id?: string;
+};
+
+export type GetMetadataEditionParams = {
+/**
+ * Omit to address the album.
+ */
+position_id?: string;
+};
+
+export type PinMetadataEditionParams = {
+/**
+ * Omit to address the album.
+ */
+position_id?: string;
+};
 
 export type GetLibraryReleaseRematchCandidateParams = {
 old_mbid: string;

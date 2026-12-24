@@ -251,6 +251,9 @@ func (repository *ProviderCacheRepository) BeginRefresh(ctx context.Context, sou
 		if source.ConfigurationIdentity != expectedConfigurationIdentity {
 			return fmt.Errorf("begin provider refresh: source configuration changed")
 		}
+		if err := CheckCatalogEnabled(ctx, tx, providerCode); err != nil {
+			return err
+		}
 		if providerCode == "musicbrainz" && isMusicBrainzDiscoveryKey(cacheKey) {
 			return fmt.Errorf("begin provider refresh: MusicBrainz discovery is request-owned")
 		}

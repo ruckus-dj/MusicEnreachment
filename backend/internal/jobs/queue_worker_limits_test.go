@@ -1,8 +1,14 @@
 package jobs
 
 import (
+	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
+
+	"github.com/riverqueue/river/riverdriver"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 func TestQueueWorkerLimitsExposeUserFacingPools(t *testing.T) {
@@ -41,6 +47,21 @@ func TestQueueWorkerLimitsExposeUserFacingPools(t *testing.T) {
 	if byName["source_analysis"] != 7 || byName["matching-local"] != 6 ||
 		byName["provider-musicbrainz"] != 9 {
 		t.Fatalf("live limits = %#v", byName)
+	}
+	failure := errors.New("policy read failed")
+	for _, hosted := range []bool{false, true} {
+		policy := persistence.ErrCatalogDisabled
+		limits := NewQueueWorkerLimits(WorkerCapacity{MusicBrainzSelfHosted: 4, MusicBrainzUsesSelfHosted: hosted, CheckMusicBrainz: func(context.Context) error { return policy }})
+		executor := queueCapacityExecutor{limits: limits}
+		params := &riverdriver.JobGetAvailableParams{Queue: persistence.MusicBrainzFetchQueue, MaxToLock: settings.MaxBackgroundWorkers}
+		result, err := executor.JobGetAvailable(t.Context(), params)
+		if err != nil || result == nil || len(result.Jobs) != 0 {
+			t.Fatalf("self-hosted=%t: got %v, %v", hosted, result, err)
+		}
+		policy = failure
+		if _, err := executor.JobGetAvailable(t.Context(), params); !errors.Is(err, failure) {
+			t.Fatalf("policy error: %v", err)
+		}
 	}
 }
 

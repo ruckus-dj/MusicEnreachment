@@ -29,7 +29,7 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 		WHERE n.nspname='public' AND c.relkind='r' AND c.relname NOT LIKE 'bun\_%' ESCAPE '\'`).Scan(ctx, &tableCount); err != nil {
 		t.Fatal(err)
 	}
-	const currentApplicationTables = 168
+	const currentApplicationTables = 170
 	if tableCount != currentApplicationTables {
 		t.Fatalf("current schema contains %d application tables, want %d", tableCount, currentApplicationTables)
 	}
@@ -60,6 +60,17 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 	}
 	if riverHistoryBefore == 0 {
 		t.Fatal("River migration fixture has no history")
+	}
+	if _, err := database.ExecContext(ctx, "INSERT INTO catalog_policy(code,priority,enabled) VALUES ('local',5,false)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrations.RollbackLastGroup(ctx, database); err == nil {
+		t.Fatal("rollback discarded catalog settings")
+	}
+	if result, err := database.ExecContext(ctx, "DELETE FROM catalog_policy WHERE code='local' AND priority=5 AND NOT enabled"); err != nil {
+		t.Fatal(err)
+	} else if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("saved policy missing after rollback refusal: %d %v", n, err)
 	}
 	if _, err := migrations.RollbackLastGroup(ctx, database); err != nil {
 		t.Fatalf("roll back empty current application schema alongside River: %v", err)

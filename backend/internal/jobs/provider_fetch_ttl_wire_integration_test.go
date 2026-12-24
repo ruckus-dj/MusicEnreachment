@@ -45,7 +45,7 @@ func TestProviderFetchTTLWorkerRechecksAfterPermitPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool := providerpool.New(1, 0)
-	httpClient := musicbrainz.NewGovernedHTTPClientWithSelfHostedPool(nil, pool)
+	httpClient := musicbrainz.NewCatalogHTTPClient(nil, pool, nil)
 	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, httpClient, nil), cache)
 	client, dbPool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, NewProviderFetchWorker(fetch, nil))

@@ -2,6 +2,7 @@ package musicbrainz
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -569,10 +570,10 @@ func TestSelfHostedPoolGatesOnlyNonPublicHosts(t *testing.T) {
 	})
 }
 
-func TestGovernedHTTPClientWithSelfHostedPoolKeepsClientSettings(t *testing.T) {
+func TestCatalogHTTPClientKeepsClientSettings(t *testing.T) {
 	gate := NewPublicRateGate()
 	pool := providerpool.New(2, time.Second)
-	client := NewGovernedHTTPClientWithSelfHostedPool(gate, pool)
+	client := NewCatalogHTTPClient(gate, pool, nil)
 	transport, ok := client.Transport.(*governedTransport)
 	if !ok {
 		t.Fatalf("transport = %T, want *governedTransport", client.Transport)
@@ -584,34 +585,64 @@ func TestGovernedHTTPClientWithSelfHostedPoolKeepsClientSettings(t *testing.T) {
 		t.Fatalf("timeout = %s, want %s", client.Timeout, RequestTimeout)
 	}
 
-	withoutPool := NewGovernedHTTPClientWithSelfHostedPool(gate, nil)
+	withoutPool := NewCatalogHTTPClient(gate, nil, nil)
 	plainTransport, ok := withoutPool.Transport.(*governedTransport)
 	if !ok || plainTransport.selfHostedPool != nil || plainTransport.gate != gate {
 		t.Fatalf("nil pool did not preserve the existing client behavior: %#v", plainTransport)
 	}
 }
 
-func TestProviderPreservesSelfHostedPool(t *testing.T) {
-	for _, throttle := range []bool{false, true} {
-		t.Run(map[bool]string{false: "without-delay", true: "with-delay"}[throttle], func(t *testing.T) {
-			gate := NewPublicRateGate()
-			pool := providerpool.New(2, time.Second)
-			client := NewGovernedHTTPClientWithSelfHostedPool(gate, pool)
-			provider, err := NewProvider(ProviderOptions{
-				BaseURL:            "https://mb.example.test",
-				PublicGate:         gate,
-				HTTPClient:         client,
-				SelfHostedThrottle: throttle,
+func TestCatalogCheckBeforeWire(t *testing.T) {
+	disabled := errors.New("disabled")
+	for _, tc := range []struct {
+		name, endpoint string
+		throttle       bool
+	}{
+		{"public", OfficialWebsite, false},
+		{"without-delay", "https://mb.example.test", false},
+		{"with-delay", "https://mb.example.test", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := tc.endpoint
+			pool := providerpool.New(1, 0)
+			gate := NewPublicRateGateWithWaiter(new(countingRequestWaiter), time.Now)
+			var enabled bool
+			client := NewCatalogHTTPClient(NewPublicRateGate(), pool, func(context.Context) error {
+				if !enabled {
+					return disabled
+				}
+				return nil
 			})
+			client.Transport.(*governedTransport).base = musicBrainzTestRoundTripper(func(*http.Request) (*http.Response, error) {
+				t.Fatal("unexpected network dispatch")
+				return nil, nil
+			})
+			provider, err := NewProvider(ProviderOptions{BaseURL: endpoint, PublicGate: gate, HTTPClient: client, SelfHostedThrottle: tc.throttle})
 			if err != nil {
 				t.Fatal(err)
 			}
 			transport, ok := provider.httpClient.Transport.(*governedTransport)
-			if !ok {
-				t.Fatalf("provider transport = %T, want *governedTransport", provider.httpClient.Transport)
-			}
-			if transport.selfHostedPool != pool {
+			if !ok || transport.selfHostedPool != pool {
 				t.Fatal("provider construction dropped the self-hosted pool")
+			}
+			reserved := errors.New("request check")
+			ctx := WithPreWireCheck(t.Context(), func(context.Context) error { return reserved })
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []error{disabled, reserved} {
+				if _, err := transport.RoundTrip(req.Clone(ctx)); !errors.Is(err, want) {
+					t.Fatalf("got %v, want %v", err, want)
+				}
+				enabled = true
+			}
+			ctx = WithPreWireCheck(t.Context(), func(context.Context) error {
+				enabled = false
+				return nil
+			})
+			if _, err := transport.RoundTrip(req.Clone(ctx)); enabled || !errors.Is(err, disabled) {
+				t.Fatalf("disabled during request check: enabled=%t, err=%v", enabled, err)
 			}
 		})
 	}

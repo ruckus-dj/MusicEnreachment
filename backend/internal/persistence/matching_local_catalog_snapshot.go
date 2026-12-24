@@ -243,6 +243,9 @@ func ValidateMatchingLocalLayoutEvidenceTx(ctx context.Context, tx bun.Tx, expec
 			return err
 		}
 	}
+	if err := CheckCatalogEnabled(ctx, tx, "local"); err != nil {
+		return err
+	}
 	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, ids, true); err != nil {
 		return err
 	}

@@ -145,6 +145,25 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 				VALUES (?,?,?)`, parent, op.ID, *op.ProviderCacheKey); err != nil {
 				t.Fatal(err)
 			}
+			if tt.name == "timeout recovers" {
+				// Simulate a job claimed just before the catalog was disabled.
+				if err := repo.SetCatalogPolicy(ctx, "musicbrainz", 1, false); err != nil {
+					t.Fatal(err)
+				}
+				err := NewProviderFetchWorker(newFetch(), ops).Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{
+					JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1, MaxAttempts: tt.maxAttempts},
+					Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
+				})
+				var snooze *river.JobSnoozeError
+				current := readScanDispatchOperation(t, ctx, repo, op.ID)
+				if !errors.As(err, &snooze) || requests != 1 || current.State != "queued" || current.StartedAt != nil ||
+					current.ProviderDeliveryClaimedAt != nil || current.RiverJobID == nil || *current.RiverJobID != *op.RiverJobID {
+					t.Fatalf("disabled lookup: err=%v requests=%d operation=%+v", err, requests, current)
+				}
+				if err := repo.SetCatalogPolicy(ctx, "musicbrainz", 1, true); err != nil {
+					t.Fatal(err)
+				}
+			}
 			attempt, wantRequests := 1, 1 // Include the last-good seed.
 			for i, status := range tt.statuses {
 				wireAttempt = i

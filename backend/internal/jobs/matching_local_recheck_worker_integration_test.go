@@ -49,6 +49,8 @@ const (
 	localRecheckProviderBindingChange
 	localRecheckProviderMissingReceipt
 	localRecheckProviderManualChange
+	localRecheckPinnedLocal
+	localRecheckPinAfterAdmission
 	localRecheckProviderMoveRestart
 	localRecheckProviderSamePathRestart
 )
@@ -57,7 +59,11 @@ func TestMatchingLocalRecheckPublicationRejectsLostAuthorityPostgreSQL(t *testin
 	for _, test := range []struct {
 		name string
 		mode localRecheckProviderMode
-	}{{"missing receipt", localRecheckProviderMissingReceipt}, {"manual metadata changed", localRecheckProviderManualChange}} {
+	}{
+		{"missing receipt", localRecheckProviderMissingReceipt},
+		{"manual metadata changed", localRecheckProviderManualChange},
+		{"Local pinned after admission", localRecheckPinAfterAdmission},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			runLocalFallbackAndMusicBrainzRecovery(t, "same position", test.mode)
@@ -83,10 +89,19 @@ func TestMatchingLocalRecheckReconciliationGenerationRacePostgreSQL(t *testing.T
 }
 
 func TestLocalFallbackAndMusicBrainzRecoveryPostgreSQL(t *testing.T) {
-	for _, name := range []string{"without CURRENT", "same position", "different position", "manual decision before apply"} {
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name, scenario string
+		mode           localRecheckProviderMode
+	}{
+		{"without CURRENT", "without CURRENT", localRecheckProviderHealthy},
+		{"same position", "same position", localRecheckProviderHealthy},
+		{"same position pinned Local", "same position", localRecheckPinnedLocal},
+		{"different position", "different position", localRecheckProviderHealthy},
+		{"manual decision before apply", "manual decision before apply", localRecheckProviderHealthy},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			runLocalFallbackAndMusicBrainzRecovery(t, name, localRecheckProviderHealthy)
+			runLocalFallbackAndMusicBrainzRecovery(t, test.scenario, test.mode)
 		})
 	}
 }
@@ -265,10 +280,11 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := catalog.Create(ctx, "release", service.LocalProviderItem{
+	localEdition, err := catalog.Create(ctx, "release", service.LocalProviderItem{
 		Title: "Fixture Album", ReleaseGroupTitle: "Fixture Album", Credits: credits,
 		Tracks: []service.LocalProviderTrack{{RecordingID: recording.ID}},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	grouping := persistence.NewIncomingGroupingRepository(db)
@@ -605,6 +621,45 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 	recheckPhase.Store(true)
 	switch mode {
+	case localRecheckPinnedLocal:
+		if err := fixture.setup.SetMetadataEdition(ctx, localReleaseID, position, localEdition.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Compare identities, allowing the recheck to refresh provider evidence.
+		const pinnedState = `SELECT to_jsonb(p)::text,
+			jsonb_agg(jsonb_build_array(c.code,b.provider_release_id,t.provider_track_id,r.provider_recording_id)
+				ORDER BY c.code)::text
+			FROM track_publication p JOIN release_track rt ON rt.id=p.position_id
+			JOIN track_source s ON s.track_id=rt.track_id AND s.id=?
+			JOIN metadata_edition e ON e.release_id=rt.release_id AND e.position_id=rt.id AND e.pinned AND e.provider_release_id=?
+			JOIN provider_local_release b ON b.local_release_id=rt.release_id
+			JOIN provider c ON c.id=b.provider_id AND c.code IN ('local','musicbrainz')
+			JOIN provider_local_track t ON t.provider_id=c.id AND t.local_track_id=rt.track_id AND t.binding_release_id=b.provider_release_id
+			JOIN provider_local_recording r ON r.provider_id=c.id AND r.local_recording_id=rt.recording_id
+			WHERE p.position_id=? GROUP BY p.position_id HAVING count(DISTINCT c.code)=2`
+		var current, bindings string
+		if err := db.NewRaw(pinnedState, associationID, localEdition.ID, position).Scan(ctx, &current, &bindings); err != nil {
+			t.Fatalf("read pinned CURRENT and both bindings: %v", err)
+		}
+		file, err := os.ReadFile(outputPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
+		var gotCurrent, gotBindings string
+		if err := db.NewRaw(pinnedState, associationID, localEdition.ID, position).Scan(ctx, &gotCurrent, &gotBindings); err != nil || current != gotCurrent || bindings != gotBindings {
+			t.Fatalf("pinned recheck changed CURRENT or bindings: %v, before=%s %s after=%s %s", err, current, bindings, gotCurrent, gotBindings)
+		}
+		if got, err := os.ReadFile(outputPath); err != nil || !bytes.Equal(file, got) {
+			t.Fatalf("pinned recheck changed CURRENT file: %v", err)
+		}
+		var settled bool
+		if err := db.NewRaw(`SELECT NOT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)
+			AND NOT EXISTS(SELECT 1 FROM matching_local_recheck_source WHERE work_id=?)
+			AND NOT EXISTS(SELECT 1 FROM track_publication_attempt WHERE position_id=?)`,
+			recheckID, fixture.work.ID, position).Scan(ctx, &settled); err != nil || !settled {
+			t.Fatalf("pinned recheck did not finish without publication: settled=%t err=%v", settled, err)
+		}
 	case localRecheckProviderGenerationRace, localRecheckProviderDestinationRace:
 		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
 		if !racingCandidates.called || !errors.Is(racingCandidates.applyErr, persistence.ErrPublicationAdmissionConflict) {
@@ -688,9 +743,12 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 	switch scenario {
 	case "same position":
-		if mode == localRecheckProviderMissingReceipt || mode == localRecheckProviderManualChange {
-			verifyMatchingRecheckPublicationLostAuthority(t, ctx, fixture, recheckID, position, outputPath, mode == localRecheckProviderMissingReceipt)
-		} else {
+		switch mode {
+		case localRecheckPinnedLocal:
+			// Already verified the no-op above.
+		case localRecheckProviderMissingReceipt, localRecheckProviderManualChange, localRecheckPinAfterAdmission:
+			verifyMatchingRecheckPublicationLostAuthority(t, ctx, fixture, recheckID, position, outputPath, mode, localReleaseID, localEdition.ID)
+		default:
 			verifyMatchingRecheckSamePositionPublication(t, ctx, fixture, coordinator, recheckID, associationID, position, outputPath, outputHash, mode == localRecheckProviderBindingChange)
 		}
 	case "different position":

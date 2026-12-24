@@ -31,6 +31,10 @@ var (
 type MandatoryArtistSearchBudget struct {
 	Attempts int
 	RetryAt  *time.Time
+
+	// Only the delivery that read this snapshot may undo its unsent charge.
+	fence            ProviderDeliveryFence
+	lastChargedEpoch *int64
 }
 
 // ClaimMandatoryArtistSearchDelivery starts only the exact current owned
@@ -94,11 +98,25 @@ func (repository *ProviderCacheRepository) ClaimMandatoryArtistSearchDelivery(ct
 // ReadMandatoryArtistSearchBudget returns nil only for unrelated provider work.
 // An owned operation that has lost its matching authority returns a stale error.
 func (repository *ProviderCacheRepository) ReadMandatoryArtistSearchBudget(ctx context.Context, fence ProviderDeliveryFence) (*MandatoryArtistSearchBudget, error) {
+	if !validMandatoryArtistSearchFence(fence) {
+		return nil, ErrMandatoryArtistSearchStale
+	}
 	var budget *MandatoryArtistSearchBudget
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		var err error
-		budget, err = readMandatoryArtistSearchBudget(ctx, tx, fence)
-		return err
+		scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
+		if err != nil || scope == nil {
+			return err
+		}
+		if err := scope.validateDelivery(fence); err != nil {
+			return err
+		}
+		budget = &MandatoryArtistSearchBudget{
+			Attempts:         scope.Operation.MandatoryArtistSearchAttempts,
+			RetryAt:          scope.Operation.MandatoryArtistSearchRetryAt,
+			fence:            fence,
+			lastChargedEpoch: scope.Operation.MandatoryArtistSearchLastChargedEpoch,
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -149,7 +167,11 @@ func (repository *ProviderCacheRepository) ReserveMandatoryArtistSearchAttempt(c
 		if !live {
 			return ErrMandatoryArtistSearchExpired
 		}
-		return scope.confirmDelivery(ctx, tx)
+		if err := scope.confirmDelivery(ctx, tx); err != nil {
+			return err
+		}
+		// A disable during the row-lock wait must roll back the debit.
+		return CheckCatalogEnabled(ctx, tx, "musicbrainz")
 	})
 	if err != nil {
 		return 0, err
@@ -161,6 +183,10 @@ func (repository *ProviderCacheRepository) ReserveMandatoryArtistSearchAttempt(c
 // claim for a River snooze without completing any matching dependency. This
 // also covers a provider cooldown that prevented a reservation in this epoch.
 func (repository *ProviderCacheRepository) DeferMandatoryArtistSearch(ctx context.Context, fence ProviderDeliveryFence, attempts int, retryAt time.Time) (bool, error) {
+	return repository.deferMandatoryArtistSearch(ctx, fence, attempts, retryAt, nil)
+}
+
+func (repository *ProviderCacheRepository) deferMandatoryArtistSearch(ctx context.Context, fence ProviderDeliveryFence, attempts int, retryAt time.Time, unsent *MandatoryArtistSearchBudget) (bool, error) {
 	if attempts < 0 || attempts > MandatoryArtistSearchMaxAttempts || retryAt.IsZero() {
 		return false, errors.New("defer mandatory artist search: invalid attempt count or retry time")
 	}
@@ -182,9 +208,17 @@ func (repository *ProviderCacheRepository) DeferMandatoryArtistSearch(ctx contex
 		}
 		var epoch int64
 		var live bool
-		args := append([]any{retryAt}, mandatoryArtistSearchCASArgs(child)...)
+		chargedEpoch := child.MandatoryArtistSearchLastChargedEpoch
+		if unsent != nil {
+			if unsent.fence != fence || !scope.chargedInEpoch(fence.ExecutionEpoch) || attempts != unsent.Attempts+1 {
+				return ErrMandatoryArtistSearchDeliveryChanged
+			}
+			attempts, chargedEpoch = unsent.Attempts, unsent.lastChargedEpoch
+		}
+		args := append([]any{retryAt, attempts, chargedEpoch}, mandatoryArtistSearchCASArgs(child)...)
 		args = append(args, child.ProviderDeliveryClaimedAt)
 		err = tx.NewRaw(operationWriteReturningSQL(`UPDATE operation SET mandatory_artist_search_retry_at=GREATEST(mandatory_artist_search_retry_at, ?::timestamptz),
+			mandatory_artist_search_attempts=?, mandatory_artist_search_last_charged_epoch=?,
 			provider_delivery_claimed_at=NULL, provider_execution_epoch=provider_execution_epoch+1, updated_at=clock_timestamp()`+
 			mandatoryArtistSearchCASWhere+`
 			AND provider_delivery_claimed_at >= clock_timestamp() - interval '5 minutes'`, "provider_execution_epoch, ?::timestamptz >= clock_timestamp() - interval '5 minutes' AS live, id", "provider_execution_epoch, live"),
@@ -211,23 +245,6 @@ func (repository *ProviderCacheRepository) DeferMandatoryArtistSearch(ctx contex
 
 func validMandatoryArtistSearchFence(fence ProviderDeliveryFence) bool {
 	return fence.OperationID != uuid.Nil && fence.Attempt > 0 && fence.RiverJobID > 0 && fence.ExecutionEpoch > 0
-}
-
-func readMandatoryArtistSearchBudget(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence) (*MandatoryArtistSearchBudget, error) {
-	if !validMandatoryArtistSearchFence(fence) {
-		return nil, ErrMandatoryArtistSearchStale
-	}
-	scope, err := observeMandatoryArtistSearchCapture(ctx, tx, fence.OperationID)
-	if err != nil || scope == nil {
-		return nil, err
-	}
-	if err := scope.validateDelivery(fence); err != nil {
-		return nil, err
-	}
-	return &MandatoryArtistSearchBudget{
-		Attempts: scope.Operation.MandatoryArtistSearchAttempts,
-		RetryAt:  scope.Operation.MandatoryArtistSearchRetryAt,
-	}, nil
 }
 
 type mandatoryArtistSearchScope struct {

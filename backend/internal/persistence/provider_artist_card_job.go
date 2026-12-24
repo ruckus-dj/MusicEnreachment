@@ -30,9 +30,17 @@ func (MusicBrainzArtistCardArgs) InsertOpts() river.InsertOpts {
 	}
 }
 
-func enqueueArtistCardTx(ctx context.Context, tx bun.Tx, client RiverInserter, args MusicBrainzArtistCardArgs) error {
+func enqueueArtistCardTx(ctx context.Context, tx bun.Tx, client RiverInserter, args MusicBrainzArtistCardArgs, recovering bool) error {
 	if client == nil {
 		return nil
+	}
+	if !recovering {
+		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+			if errors.Is(err, ErrCatalogDisabled) {
+				return nil
+			}
+			return err
+		}
 	}
 	result, err := client.InsertTx(ctx, tx.Tx, args, nil)
 	if err != nil {
@@ -120,7 +128,17 @@ func (repository *ProviderCacheRepository) recoverProviderArtistCardDelivery(ctx
 			if client == nil {
 				return errors.New("restore MusicBrainz artist card: River client is required")
 			}
-			if err := enqueueArtistCardTx(ctx, tx, client, args); err != nil {
+			// A missing job was already admitted. Restore it even while
+			// claims are paused, but defer new attempts for failed jobs.
+			if state.Valid {
+				if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+					if errors.Is(err, ErrCatalogDisabled) {
+						return nil
+					}
+					return err
+				}
+			}
+			if err := enqueueArtistCardTx(ctx, tx, client, args, true); err != nil {
 				return err
 			}
 		}

@@ -8164,6 +8164,33 @@ CREATE TABLE public.publication_source_lifecycle (
 INSERT INTO public.genre_catalog (singleton) VALUES (true);
 INSERT INTO public.incoming_grouping_state (singleton, revision, needs_refresh) VALUES (true, 0, true);
 INSERT INTO public.publication_namespace_state (singleton, output_epoch) VALUES (true, gen_random_uuid());
+-- Absent settings use the initial order MusicBrainz, Local.
+CREATE TABLE public.catalog_policy (
+    code text PRIMARY KEY CHECK (code IN ('musicbrainz', 'local')),
+    priority integer NOT NULL CHECK (priority > 0),
+    enabled boolean NOT NULL
+);
+
+-- A saved edition always names a real binding of this album. A position
+-- inherits the album unless the owner explicitly chooses another edition.
+ALTER TABLE public.provider_local_release
+    ADD UNIQUE (local_release_id, provider_id, provider_release_id);
+
+CREATE TABLE public.metadata_edition (
+    release_id uuid NOT NULL,
+    position_id uuid,
+    provider_id uuid NOT NULL,
+    provider_release_id uuid NOT NULL,
+    pinned boolean NOT NULL,
+    admitted boolean NOT NULL,
+    CHECK (CASE WHEN position_id IS NULL THEN pinned OR admitted ELSE pinned AND NOT admitted END),
+    UNIQUE NULLS NOT DISTINCT (release_id, position_id),
+    FOREIGN KEY (position_id, release_id) REFERENCES public.release_track(id, release_id) ON DELETE CASCADE,
+    FOREIGN KEY (release_id, provider_id, provider_release_id)
+        REFERENCES public.provider_local_release(local_release_id, provider_id, provider_release_id)
+        ON UPDATE CASCADE ON DELETE CASCADE
+);
+
 INSERT INTO public.provider (id, code) VALUES ('00000000-0000-4000-8000-000000000001', 'local');
 
 -- One replay marker per inventory. It survives operation history cleanup.

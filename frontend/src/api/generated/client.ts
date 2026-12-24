@@ -31,6 +31,8 @@ import type {
   BrowseDirectoriesBody,
   BrowseServerDirectoriesParams,
   CatalogBody,
+  CatalogPolicy,
+  CatalogPolicyUpdate,
   CheckMusicBrainzBody,
   CheckPathsBody,
   CheckPathsInputBody,
@@ -45,6 +47,7 @@ import type {
   GetLibraryFirstPublicationPreviewParams,
   GetLibraryMusicBrainzRematchCandidateParams,
   GetLibraryReleaseRematchCandidateParams,
+  GetMetadataEditionParams,
   IncomingGroupCountOutputBody,
   IncomingGroupReturnAutomaticResult,
   IncomingGroupingEditBody,
@@ -131,11 +134,14 @@ import type {
   MatchingRecheckAbandonmentPreview,
   MatchingReturnAutomaticBody,
   MatchingReview,
+  MetadataEditionPin,
+  MetadataEditionSettings,
   MovePreflightBody,
   MovePreflightInputBody,
   OperationResponse,
   OperationsBody,
   OperationsPipelineBody,
+  PinMetadataEditionParams,
   ReleaseCoverBatch,
   ReleaseCoverGalleryStatus,
   ReleaseCoverSummary,
@@ -156,6 +162,7 @@ import type {
   SourcesBody,
   StartInstallBody,
   StartMoveBody,
+  UnpinMetadataEditionParams,
   UpdateAcoustIDApplicationKeyBody,
   UpdateLRCLIBBody,
   UpdateLogLevelBody,
@@ -7668,6 +7675,451 @@ export const usePatchLibraryReleaseMetadata = <TError = ErrorModel,
       return useMutation(getPatchLibraryReleaseMetadataMutationOptions(options), queryClient);
     }
 
+export type unpinMetadataEditionResponse204 = {
+  data: void
+  status: 204
+}
+
+export type unpinMetadataEditionResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type unpinMetadataEditionResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type unpinMetadataEditionResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type unpinMetadataEditionResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type unpinMetadataEditionResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type unpinMetadataEditionResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type unpinMetadataEditionResponseSuccess = (unpinMetadataEditionResponse204) & {
+  headers: Headers;
+};
+export type unpinMetadataEditionResponseError = (unpinMetadataEditionResponse400 | unpinMetadataEditionResponse404 | unpinMetadataEditionResponse409 | unpinMetadataEditionResponse422 | unpinMetadataEditionResponse500 | unpinMetadataEditionResponse503) & {
+  headers: Headers;
+};
+
+export type unpinMetadataEditionResponse = (unpinMetadataEditionResponseSuccess | unpinMetadataEditionResponseError)
+
+export const getUnpinMetadataEditionUrl = (releaseId: string,
+    params?: UnpinMetadataEditionParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/library/releases/${releaseId}/metadata-edition?${stringifiedParams}` : `/api/library/releases/${releaseId}/metadata-edition`
+}
+
+/**
+ * @summary Remove the pin for an album or position
+ */
+export const unpinMetadataEdition = async (releaseId: string,
+    params?: UnpinMetadataEditionParams, options?: RequestInit): Promise<unpinMetadataEditionResponse> => {
+
+  const res = await fetch(getUnpinMetadataEditionUrl(releaseId,params),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: unpinMetadataEditionResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as unpinMetadataEditionResponse
+}
+
+
+
+
+
+export const getUnpinMetadataEditionMutationKey = () => ['unpinMetadataEdition'] as const;
+
+export const getUnpinMetadataEditionMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof unpinMetadataEdition>>, TError,UnpinMetadataEditionMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof unpinMetadataEdition>>, TError,UnpinMetadataEditionMutationVariables, TContext> => {
+
+const mutationKey = getUnpinMetadataEditionMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof unpinMetadataEdition>>, UnpinMetadataEditionMutationVariables> = (props) => {
+          const {releaseId,params} = props ?? {};
+
+          return  unpinMetadataEdition(releaseId,params,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UnpinMetadataEditionMutationResult = NonNullable<Awaited<ReturnType<typeof unpinMetadataEdition>>>
+
+    export type UnpinMetadataEditionMutationError = ErrorModel
+    export type UnpinMetadataEditionMutationVariables = {releaseId: string;params?: UnpinMetadataEditionParams}
+
+    /**
+ * @summary Remove the pin for an album or position
+ */
+export const useUnpinMetadataEdition = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof unpinMetadataEdition>>, TError,UnpinMetadataEditionMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof unpinMetadataEdition>>,
+        TError,
+        UnpinMetadataEditionMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUnpinMetadataEditionMutationOptions(options), queryClient);
+    }
+
+export type getMetadataEditionResponse200 = {
+  data: MetadataEditionSettings
+  status: 200
+}
+
+export type getMetadataEditionResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getMetadataEditionResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getMetadataEditionResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getMetadataEditionResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getMetadataEditionResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getMetadataEditionResponseSuccess = (getMetadataEditionResponse200) & {
+  headers: Headers;
+};
+export type getMetadataEditionResponseError = (getMetadataEditionResponse400 | getMetadataEditionResponse404 | getMetadataEditionResponse422 | getMetadataEditionResponse500 | getMetadataEditionResponse503) & {
+  headers: Headers;
+};
+
+export type getMetadataEditionResponse = (getMetadataEditionResponseSuccess | getMetadataEditionResponseError)
+
+export const getGetMetadataEditionUrl = (releaseId: string,
+    params?: GetMetadataEditionParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/library/releases/${releaseId}/metadata-edition?${stringifiedParams}` : `/api/library/releases/${releaseId}/metadata-edition`
+}
+
+/**
+ * @summary Read bound editions, effective selection and pins
+ */
+export const getMetadataEdition = async (releaseId: string,
+    params?: GetMetadataEditionParams, options?: RequestInit): Promise<getMetadataEditionResponse> => {
+
+  const res = await fetch(getGetMetadataEditionUrl(releaseId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getMetadataEditionResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getMetadataEditionResponse
+}
+
+
+
+
+
+export const getGetMetadataEditionQueryKey = (releaseId: string,
+    params?: GetMetadataEditionParams,) => {
+    return [
+    `/api/library/releases/${releaseId}/metadata-edition`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getGetMetadataEditionQueryOptions = <TData = Awaited<ReturnType<typeof getMetadataEdition>>, TError = ErrorModel>(releaseId: string,
+    params?: GetMetadataEditionParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataEdition>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetMetadataEditionQueryKey(releaseId,params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getMetadataEdition>>> = ({ signal }) => getMetadataEdition(releaseId,params, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getMetadataEdition>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetMetadataEditionQueryResult = NonNullable<Awaited<ReturnType<typeof getMetadataEdition>>>
+export type GetMetadataEditionQueryError = ErrorModel
+
+
+export function useGetMetadataEdition<TData = Awaited<ReturnType<typeof getMetadataEdition>>, TError = ErrorModel>(
+ releaseId: string,
+    params: undefined |  GetMetadataEditionParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataEdition>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMetadataEdition>>,
+          TError,
+          Awaited<ReturnType<typeof getMetadataEdition>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMetadataEdition<TData = Awaited<ReturnType<typeof getMetadataEdition>>, TError = ErrorModel>(
+ releaseId: string,
+    params?: GetMetadataEditionParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataEdition>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMetadataEdition>>,
+          TError,
+          Awaited<ReturnType<typeof getMetadataEdition>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMetadataEdition<TData = Awaited<ReturnType<typeof getMetadataEdition>>, TError = ErrorModel>(
+ releaseId: string,
+    params?: GetMetadataEditionParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataEdition>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read bound editions, effective selection and pins
+ */
+
+export function useGetMetadataEdition<TData = Awaited<ReturnType<typeof getMetadataEdition>>, TError = ErrorModel>(
+ releaseId: string,
+    params?: GetMetadataEditionParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataEdition>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetMetadataEditionQueryOptions(releaseId,params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type pinMetadataEditionResponse204 = {
+  data: void
+  status: 204
+}
+
+export type pinMetadataEditionResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type pinMetadataEditionResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type pinMetadataEditionResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type pinMetadataEditionResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type pinMetadataEditionResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type pinMetadataEditionResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type pinMetadataEditionResponseSuccess = (pinMetadataEditionResponse204) & {
+  headers: Headers;
+};
+export type pinMetadataEditionResponseError = (pinMetadataEditionResponse400 | pinMetadataEditionResponse404 | pinMetadataEditionResponse409 | pinMetadataEditionResponse422 | pinMetadataEditionResponse500 | pinMetadataEditionResponse503) & {
+  headers: Headers;
+};
+
+export type pinMetadataEditionResponse = (pinMetadataEditionResponseSuccess | pinMetadataEditionResponseError)
+
+export const getPinMetadataEditionUrl = (releaseId: string,
+    params?: PinMetadataEditionParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/library/releases/${releaseId}/metadata-edition?${stringifiedParams}` : `/api/library/releases/${releaseId}/metadata-edition`
+}
+
+/**
+ * @summary Pin a bound edition for an album or position
+ */
+export const pinMetadataEdition = async (releaseId: string,
+    metadataEditionPin: NonReadonly<MetadataEditionPin>,
+    params?: PinMetadataEditionParams, options?: RequestInit): Promise<pinMetadataEditionResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getPinMetadataEditionUrl(releaseId,params),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(metadataEditionPin)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: pinMetadataEditionResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as pinMetadataEditionResponse
+}
+
+
+
+
+
+export const getPinMetadataEditionMutationKey = () => ['pinMetadataEdition'] as const;
+
+export const getPinMetadataEditionMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof pinMetadataEdition>>, TError,PinMetadataEditionMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof pinMetadataEdition>>, TError,PinMetadataEditionMutationVariables, TContext> => {
+
+const mutationKey = getPinMetadataEditionMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof pinMetadataEdition>>, PinMetadataEditionMutationVariables> = (props) => {
+          const {releaseId,data,params} = props ?? {};
+
+          return  pinMetadataEdition(releaseId,data,params,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PinMetadataEditionMutationResult = NonNullable<Awaited<ReturnType<typeof pinMetadataEdition>>>
+    export type PinMetadataEditionMutationBody = NonReadonly<MetadataEditionPin>
+    export type PinMetadataEditionMutationError = ErrorModel
+    export type PinMetadataEditionMutationVariables = {releaseId: string;data: NonReadonly<MetadataEditionPin>;params?: PinMetadataEditionParams}
+
+    /**
+ * @summary Pin a bound edition for an album or position
+ */
+export const usePinMetadataEdition = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof pinMetadataEdition>>, TError,PinMetadataEditionMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof pinMetadataEdition>>,
+        TError,
+        PinMetadataEditionMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPinMetadataEditionMutationOptions(options), queryClient);
+    }
+
 export type refreshLibraryReleaseMusicbrainzResponse202 = {
   data: OperationResponse
   status: 202
@@ -13178,6 +13630,263 @@ export const useUpdateBackgroundLoadSettings = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getUpdateBackgroundLoadSettingsMutationOptions(options), queryClient);
+    }
+
+export type getCatalogPoliciesResponse200 = {
+  data: CatalogPolicy[] | null
+  status: 200
+}
+
+export type getCatalogPoliciesResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type getCatalogPoliciesResponseSuccess = (getCatalogPoliciesResponse200) & {
+  headers: Headers;
+};
+export type getCatalogPoliciesResponseError = (getCatalogPoliciesResponseDefault) & {
+  headers: Headers;
+};
+
+export type getCatalogPoliciesResponse = (getCatalogPoliciesResponseSuccess | getCatalogPoliciesResponseError)
+
+export const getGetCatalogPoliciesUrl = () => {
+
+
+
+
+  return `/api/settings/catalogs`
+}
+
+/**
+ * @summary Read catalog priorities and availability
+ */
+export const getCatalogPolicies = async ( options?: RequestInit): Promise<getCatalogPoliciesResponse> => {
+
+  const res = await fetch(getGetCatalogPoliciesUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getCatalogPoliciesResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getCatalogPoliciesResponse
+}
+
+
+
+
+
+export const getGetCatalogPoliciesQueryKey = () => {
+    return [
+    `/api/settings/catalogs`
+    ] as const;
+    }
+
+
+export const getGetCatalogPoliciesQueryOptions = <TData = Awaited<ReturnType<typeof getCatalogPolicies>>, TError = ErrorModel>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogPolicies>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetCatalogPoliciesQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getCatalogPolicies>>> = ({ signal }) => getCatalogPolicies({ signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getCatalogPolicies>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetCatalogPoliciesQueryResult = NonNullable<Awaited<ReturnType<typeof getCatalogPolicies>>>
+export type GetCatalogPoliciesQueryError = ErrorModel
+
+
+export function useGetCatalogPolicies<TData = Awaited<ReturnType<typeof getCatalogPolicies>>, TError = ErrorModel>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogPolicies>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogPolicies>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogPolicies>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogPolicies<TData = Awaited<ReturnType<typeof getCatalogPolicies>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogPolicies>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogPolicies>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogPolicies>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogPolicies<TData = Awaited<ReturnType<typeof getCatalogPolicies>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogPolicies>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read catalog priorities and availability
+ */
+
+export function useGetCatalogPolicies<TData = Awaited<ReturnType<typeof getCatalogPolicies>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogPolicies>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetCatalogPoliciesQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type updateCatalogPolicyResponse204 = {
+  data: void
+  status: 204
+}
+
+export type updateCatalogPolicyResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type updateCatalogPolicyResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type updateCatalogPolicyResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type updateCatalogPolicyResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type updateCatalogPolicyResponseSuccess = (updateCatalogPolicyResponse204) & {
+  headers: Headers;
+};
+export type updateCatalogPolicyResponseError = (updateCatalogPolicyResponse409 | updateCatalogPolicyResponse422 | updateCatalogPolicyResponse500 | updateCatalogPolicyResponse503) & {
+  headers: Headers;
+};
+
+export type updateCatalogPolicyResponse = (updateCatalogPolicyResponseSuccess | updateCatalogPolicyResponseError)
+
+export const getUpdateCatalogPolicyUrl = (code: 'musicbrainz' | 'local',) => {
+
+
+
+
+  return `/api/settings/catalogs/${code}`
+}
+
+/**
+ * @summary Set catalog policy for new decisions
+ */
+export const updateCatalogPolicy = async (code: 'musicbrainz' | 'local',
+    catalogPolicyUpdate: NonReadonly<CatalogPolicyUpdate>, options?: RequestInit): Promise<updateCatalogPolicyResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getUpdateCatalogPolicyUrl(code),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogPolicyUpdate)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: updateCatalogPolicyResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as updateCatalogPolicyResponse
+}
+
+
+
+
+
+export const getUpdateCatalogPolicyMutationKey = () => ['updateCatalogPolicy'] as const;
+
+export const getUpdateCatalogPolicyMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateCatalogPolicy>>, TError,UpdateCatalogPolicyMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof updateCatalogPolicy>>, TError,UpdateCatalogPolicyMutationVariables, TContext> => {
+
+const mutationKey = getUpdateCatalogPolicyMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateCatalogPolicy>>, UpdateCatalogPolicyMutationVariables> = (props) => {
+          const {code,data} = props ?? {};
+
+          return  updateCatalogPolicy(code,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateCatalogPolicyMutationResult = NonNullable<Awaited<ReturnType<typeof updateCatalogPolicy>>>
+    export type UpdateCatalogPolicyMutationBody = NonReadonly<CatalogPolicyUpdate>
+    export type UpdateCatalogPolicyMutationError = ErrorModel
+    export type UpdateCatalogPolicyMutationVariables = {code: 'musicbrainz' | 'local';data: NonReadonly<CatalogPolicyUpdate>}
+
+    /**
+ * @summary Set catalog policy for new decisions
+ */
+export const useUpdateCatalogPolicy = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateCatalogPolicy>>, TError,UpdateCatalogPolicyMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof updateCatalogPolicy>>,
+        TError,
+        UpdateCatalogPolicyMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUpdateCatalogPolicyMutationOptions(options), queryClient);
     }
 
 export type deleteGithubTokenResponse204 = {

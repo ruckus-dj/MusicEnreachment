@@ -187,6 +187,11 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 		if err := evidence.advance(ctx, tx); err != nil {
 			return err
 		}
+		// Recheck after the cache and revision writes acquired their locks.
+		// A disabled catalog rolls back the provisional generation.
+		if err := CheckCatalogEnabled(ctx, tx, code); err != nil {
+			return err
+		}
 		ticket = ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: source.ProviderID, CacheKey: cacheKey, Generation: generation, FetchOrder: fetchOrder, ConfigurationIdentity: identity}
 		return nil
 	})

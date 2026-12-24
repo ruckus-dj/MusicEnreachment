@@ -168,6 +168,13 @@ func (service *ProviderFetchService) searchArtistsForDelivery(ctx context.Contex
 		return nil
 	})
 	result, err := provider.SearchArtists(requestCtx, intent.Query, intent.Offset, intent.Limit)
+	// Only an explicit pre-wire refusal proves that a successfully charged
+	// attempt was never sent. An uncertain reservation keeps its debit.
+	if errors.Is(reservationErr, persistence.ErrCatalogDisabled) || (reservationErr == nil && errors.Is(err, persistence.ErrCatalogDisabled)) {
+		return musicbrainz.SearchResult{}, service.deferMusicBrainzDelivery(ctx, time.Time{}, persistence.ErrCatalogDisabled, func(ctx context.Context, retryAt time.Time) (bool, error) {
+			return service.cache.PauseMusicBrainzDelivery(ctx, fence, budget, attempt, retryAt)
+		})
+	}
 	if reservationErr != nil {
 		switch {
 		case errors.Is(reservationErr, persistence.ErrMandatoryArtistSearchTooEarly) && budget.RetryAt != nil:
@@ -210,6 +217,19 @@ func (service *ProviderFetchService) searchArtistsForDelivery(ctx context.Contex
 }
 
 func (service *ProviderFetchService) deferMandatoryArtistSearch(ctx context.Context, fence persistence.ProviderDeliveryFence, attempts int, retryAt time.Time, cause error) error {
+	return service.deferMusicBrainzDelivery(ctx, retryAt, cause, func(ctx context.Context, retryAt time.Time) (bool, error) {
+		return service.cache.DeferMandatoryArtistSearch(ctx, fence, attempts, retryAt)
+	})
+}
+
+func (service *ProviderFetchService) deferMusicBrainzDelivery(ctx context.Context, retryAt time.Time, cause error, release func(context.Context, time.Time) (bool, error)) error {
+	disabled := errors.Is(cause, persistence.ErrCatalogDisabled)
+	if disabled {
+		// The paused queue blocks claims until re-enabled. Allow an immediate
+		// resume without spending River attempts or waiting out the claim.
+		retryAt = service.now().Add(time.Second)
+		ctx = context.WithoutCancel(ctx)
+	}
 	// Reattempt only the journal write, using the same fence and deadline.
 	// If the first transaction committed but its acknowledgement was lost,
 	// the exact fence prevents the second call from changing the schedule.
@@ -217,17 +237,20 @@ func (service *ProviderFetchService) deferMandatoryArtistSearch(ctx context.Cont
 	var err error
 	for range 2 {
 		writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		released, err = service.cache.DeferMandatoryArtistSearch(writeCtx, fence, attempts, retryAt)
+		released, err = release(writeCtx, retryAt)
 		cancel()
 		if err == nil || ctx.Err() != nil || errors.Is(err, persistence.ErrMandatoryArtistSearchStale) ||
 			errors.Is(err, persistence.ErrMandatoryArtistSearchExpired) {
 			break
 		}
 	}
-	if !released {
+	if !released || err != nil {
 		return service.handleMandatoryArtistSearchJournalError(ctx, err, retryAt)
 	}
 	provideractivity.MarkDeferredRetry(ctx, retryAt)
+	if disabled {
+		return providerRetryError{cause: river.JobSnooze(time.Second), code: "inputs_changed", safe: "MusicBrainz is disabled. The request will resume when enabled."}
+	}
 	code, status := "provider_cooldown", 0
 	if cause != nil {
 		diagnostic := musicBrainzRetryError(ctx, cause, "")
@@ -254,6 +277,6 @@ func (service *ProviderFetchService) snoozeUncertainArtistSearch(ctx context.Con
 	return providerRetryError{
 		cause: river.JobSnooze(retryAt.Sub(now)),
 		code:  "database_error",
-		safe:  "The MusicBrainz artist search will retry after saved delivery state can be checked.",
+		safe:  "The MusicBrainz request will retry after saved delivery state can be checked.",
 	}
 }

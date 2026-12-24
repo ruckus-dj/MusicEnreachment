@@ -13,6 +13,7 @@ import (
 type Dependencies struct {
 	Setup             *service.SetupService
 	BackgroundLoad    *settings.Registry
+	CatalogSettings   CatalogSettingsRepository
 	GenreCatalog      *service.GenreCatalogService
 	ProviderFactory   *service.ProviderFactory
 	Catalog           *service.CatalogService

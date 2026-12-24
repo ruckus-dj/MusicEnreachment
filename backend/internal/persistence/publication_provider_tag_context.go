@@ -103,10 +103,22 @@ func (repository *SetupManagerRepository) ReadPublicationProviderTagContextForPo
 	return result, nil
 }
 
+var ErrLocalEditionSelected = fmt.Errorf("local edition selected: %w", ErrPublicationAdmissionConflict)
+
 // readPublicationProviderTagContextForPositionTx derives the provider keys from
 // the selected local bindings inside the caller's transaction without taking
 // locks.
 func readPublicationProviderTagContextForPositionTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, result **PublicationProviderTagContext) error {
+	choice, err := readMetadataEdition(ctx, tx, releaseID, positionID)
+	if err != nil {
+		return err
+	}
+	if choice.Code == "local" {
+		return ErrLocalEditionSelected
+	}
+	if choice.Code != "musicbrainz" {
+		return ErrPublicationAdmissionConflict
+	}
 	return readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, result, nil)
 }
 

@@ -31,7 +31,7 @@ import (
 // These destructive fixture mutations model lost execution authority only
 // after the real Local workflow has admitted its durable publication.
 func verifyMatchingRecheckPublicationLostAuthority(t *testing.T, ctx context.Context, fixture analysisDispatchFixture,
-	recheck, position uuid.UUID, outputPath string, missingReceipt bool,
+	recheck, position uuid.UUID, outputPath string, mode localRecheckProviderMode, releaseID, localEdition uuid.UUID,
 ) {
 	t.Helper()
 	var operation uuid.UUID
@@ -51,27 +51,31 @@ func verifyMatchingRecheckPublicationLostAuthority(t *testing.T, ctx context.Con
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = fixture.database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := persistence.AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
-		}
-		if !missingReceipt {
-			_, err := tx.NewRaw(`UPDATE release_track SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb,true),
-				metadata_revision=metadata_revision+1 WHERE id=?`,
-				`{"version":1,"scope":"position","desired":{"title":{"state":"value","value":"Manual after admission","authority":"manual","provenance":{"kind":"manual"}}}}`, position).Exec(ctx)
-			return err
-		}
-		// Keep the live binding valid: an accidental fallback to the ordinary
-		// provider rewrite would otherwise be rejected for an unrelated reason.
-		result, err := tx.NewRaw(`DELETE FROM matching_local_recheck_publication WHERE operation_id=?`, operation).Exec(ctx)
-		if err != nil {
-			return err
-		}
-		if count, err := result.RowsAffected(); err != nil || count != 1 {
-			return fmt.Errorf("remove receipt: rows=%d err=%v", count, err)
-		}
-		return nil
-	})
+	if mode == localRecheckPinAfterAdmission {
+		err = fixture.setup.SetMetadataEdition(ctx, releaseID, position, localEdition)
+	} else {
+		err = fixture.database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := persistence.AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return err
+			}
+			if mode == localRecheckProviderManualChange {
+				_, err := tx.NewRaw(`UPDATE release_track SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb,true),
+					metadata_revision=metadata_revision+1 WHERE id=?`,
+					`{"version":1,"scope":"position","desired":{"title":{"state":"value","value":"Manual after admission","authority":"manual","provenance":{"kind":"manual"}}}}`, position).Exec(ctx)
+				return err
+			}
+			// Keep the live binding valid: an accidental fallback to the ordinary
+			// provider rewrite would otherwise be rejected for an unrelated reason.
+			result, err := tx.NewRaw(`DELETE FROM matching_local_recheck_publication WHERE operation_id=?`, operation).Exec(ctx)
+			if err != nil {
+				return err
+			}
+			if count, err := result.RowsAffected(); err != nil || count != 1 {
+				return fmt.Errorf("remove receipt: rows=%d err=%v", count, err)
+			}
+			return nil
+		})
+	}
 	if err != nil {
 		t.Fatalf("change publication authority: %v", err)
 	}
@@ -335,6 +339,11 @@ func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture anal
 		JOIN track_publication_attempt a ON a.operation_id=m.operation_id
 		JOIN publication_source_hold h ON h.operation_id=m.operation_id
 		JOIN track_publication old ON old.position_id=m.predecessor_position_id AND old.generation=m.predecessor_generation
+		JOIN release_track dest ON dest.id=m.position_id
+		JOIN metadata_edition e ON e.release_id=dest.release_id AND e.position_id IS NULL AND NOT e.pinned
+		JOIN provider c ON c.id=e.provider_id AND c.code='musicbrainz'
+		JOIN provider_local_track t ON t.provider_id=e.provider_id AND t.local_track_id=dest.track_id
+			AND t.binding_release_id=e.provider_release_id
 		JOIN matching_local_recheck_source s ON s.recheck_id=r.id AND s.work_id=h.work_id AND s.source_location_id=h.source_location_id
 			AND s.media_variant_id=h.media_variant_id
 		JOIN operation_tool_read_hold tool ON tool.operation_id=m.operation_id

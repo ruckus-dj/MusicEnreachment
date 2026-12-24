@@ -152,6 +152,26 @@ func TestMandatoryArtistSearchBudgetRetainsCountAndDeadlinePostgreSQL(t *testing
 
 	run.exec(t, `UPDATE operation SET mandatory_artist_search_retry_at=? WHERE id=?`, past, fence.OperationID)
 	for count := 2; count <= persistence.MandatoryArtistSearchMaxAttempts; count++ {
+		if count == persistence.MandatoryArtistSearchMaxAttempts {
+			// A policy refusal after the final reservation must leave the
+			// last attempt available, without refunding either earlier send.
+			before, err := run.cache.ReadMandatoryArtistSearchBudget(ctx, fence)
+			if err != nil || before == nil {
+				t.Fatalf("read pre-dispatch budget: %v", err)
+			}
+			reserved, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence)
+			if err != nil || reserved != count {
+				t.Fatalf("reserve before disable: %d, %v", reserved, err)
+			}
+			if ok, err := run.cache.PauseMusicBrainzDelivery(ctx, fence, before, reserved, past); !ok || err != nil {
+				t.Fatalf("pause before dispatch: %t, %v", ok, err)
+			}
+			fence = run.claim(t, fence.RiverJobID)
+			assertMandatoryArtistSearchBudget(t, run, fence, count-1, &past)
+			if ok, err := run.cache.PauseMusicBrainzDelivery(ctx, fence, before, reserved, past); ok || err != nil {
+				t.Fatalf("old reservation released a new claim: %t, %v", ok, err)
+			}
+		}
 		if got, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, fence); got != count || err != nil {
 			t.Fatalf("reserve dispatch %d: %d, %v", count, got, err)
 		}

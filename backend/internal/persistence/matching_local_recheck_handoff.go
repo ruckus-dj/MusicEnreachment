@@ -100,6 +100,9 @@ func (repository *IncomingMatchCandidateRepository) DispatchMatchingLocalRecheck
 		if handoff != nil {
 			return insertMatchingLocalRecheckSettlementTx(ctx, tx, client, target, handoff.ID)
 		}
+		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+			return err
+		}
 		args := MatchingLocalRecheckFetchArgs{RecheckID: target.ID, Due: target.Next.UTC()}
 		_, err = client.InsertTx(ctx, tx.Tx, args, MusicBrainzFetchOpts(source.Endpoint, matchingLocalRecheckHandoffOptions(MusicBrainzFetchQueue)))
 		return err

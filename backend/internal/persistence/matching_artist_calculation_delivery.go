@@ -451,6 +451,11 @@ func enqueueCurrentArtistDelivery(
 	ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation, args river.JobArgs, opts *river.InsertOpts,
 	state, stage string, now time.Time,
 ) error {
+	if opts != nil && opts.Queue == MusicBrainzFetchQueue {
+		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+			return err
+		}
+	}
 	job, err := client.InsertTx(ctx, tx.Tx, args, opts)
 	if err != nil {
 		return fmt.Errorf("enqueue current artist delivery: %w", err)

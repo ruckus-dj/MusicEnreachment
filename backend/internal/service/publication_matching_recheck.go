@@ -78,7 +78,20 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 	if err != nil {
 		return nil, fmt.Errorf("read matching recheck MusicBrainz configuration: %w", err)
 	}
+	current := snapshot.Current
+	proof := &persistence.MatchingRecheckNoOpProof{
+		PositionID: positionID, ExpectedReleaseID: localReleaseID, ExpectedEpoch: snapshot.ActiveEpoch,
+		Current: persistence.PublicationCurrentWitness{
+			Generation: current.Record.Generation, RelativePath: current.Record.RelativePath,
+			Ownership: cloneFileIdentity(current.Ownership.Identity), AudioFacts: current.Audio.Facts,
+			Assets: current.Assets.Clone(), Tags: cloneTagMap(current.Metadata.Tags),
+		},
+	}
 	providerContext, err := repository.ReadPublicationProviderTagContextForPosition(ctx, localReleaseID, positionID, musicBrainzEndpoint(configuration), configuration.Identity)
+	if errors.Is(err, persistence.ErrLocalEditionSelected) {
+		proof.LocalEdition = true
+		return &persistence.MatchingRecheckPublicationPreparation{NoOp: proof}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +101,6 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 		providerContext.PositionOwner.Owner.ID != positionID || providerContext.Source.ID == uuid.Nil || providerContext.Digest == "" {
 		return nil, persistence.ErrPublicationAdmissionConflict
 	}
-	current := snapshot.Current
 	providerContext.OutputContainer = current.Audio.Facts.Container
 	protection, err := persistence.BuildPublicationProviderTagProtection(providerContext)
 	if err != nil {
@@ -103,21 +115,14 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 		return nil, fmt.Errorf("apply matching recheck provider patch: %w", err)
 	}
 	if reflect.DeepEqual(desired, current.Metadata.Tags) {
-		return &persistence.MatchingRecheckPublicationPreparation{NoOp: &persistence.MatchingRecheckNoOpProof{
-			PositionID: positionID, ExpectedReleaseID: localReleaseID, ExpectedEpoch: snapshot.ActiveEpoch,
-			Current: persistence.PublicationCurrentWitness{
-				Generation: current.Record.Generation, RelativePath: current.Record.RelativePath,
-				Ownership: cloneFileIdentity(current.Ownership.Identity), AudioFacts: current.Audio.Facts,
-				Assets: current.Assets.Clone(), Tags: cloneTagMap(current.Metadata.Tags),
-			},
-			ProviderSourceID:      providerContext.Source.ID,
-			Endpoint:              providerContext.Source.Endpoint,
-			ConfigurationIdentity: providerContext.Source.ConfigurationIdentity,
-			AuthorityRevision:     providerContext.Digest,
-			Patch:                 patch.Tags,
-			Notices:               append([]string{}, patch.Notices...),
-			ProtectedKeys:         protection.Keys,
-		}}, nil
+		proof.ProviderSourceID = providerContext.Source.ID
+		proof.Endpoint = providerContext.Source.Endpoint
+		proof.ConfigurationIdentity = providerContext.Source.ConfigurationIdentity
+		proof.AuthorityRevision = providerContext.Digest
+		proof.Patch = patch.Tags
+		proof.Notices = append([]string{}, patch.Notices...)
+		proof.ProtectedKeys = protection.Keys
+		return &persistence.MatchingRecheckPublicationPreparation{NoOp: proof}, nil
 	}
 	return service.prepareProviderTagRewrite(ctx, repository, planningReader, snapshot, providerContext, patch, protection, desired, nil, nil)
 }

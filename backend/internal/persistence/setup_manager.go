@@ -349,6 +349,9 @@ func (repository *SetupManagerRepository) createOperationAndEnqueueTx(ctx contex
 				return fmt.Errorf("enqueue AcoustID operation: source configuration changed")
 			}
 		} else {
+			if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 				return fmt.Errorf("enqueue provider operation: lock configuration: %w", err)
 			}
@@ -1864,6 +1867,9 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		previousStage := locked.Stage
 		retryOptions := options
 		if locked.ProviderSourceID != nil && strings.HasPrefix(locked.Kind, "provider_") && locked.Kind != "provider_acoustid_lookup" {
+			if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+				return err
+			}
 			var endpoint string
 			if err := tx.NewRaw(`SELECT endpoint FROM provider_source WHERE id=?`, *locked.ProviderSourceID).Scan(ctx, &endpoint); err != nil {
 				return fmt.Errorf("read captured provider endpoint for retry: %w", err)

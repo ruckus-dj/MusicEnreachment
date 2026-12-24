@@ -126,6 +126,13 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 			// filtering. Only the eventual CURRENT determines output format.
 			extension = "audio"
 		}
+		choice, err := readMetadataEdition(ctx, tx, releaseID, position)
+		if err != nil {
+			return nil, err
+		}
+		if choice.Code != "musicbrainz" {
+			continue
+		}
 		var provider *PublicationProviderTagContext
 		var pending bool
 		err = readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, position, source.Endpoint, ticket.ConfigurationIdentity, &provider, &pending)
@@ -236,9 +243,16 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		if !stillBound {
 			continue
 		}
+		choice, err := readMetadataEdition(ctx, tx, before.context.ReleaseOwner.ID, position)
+		if err != nil {
+			return err
+		}
+		if choice.Code != "musicbrainz" {
+			continue
+		}
 		var after *PublicationProviderTagContext
 		var pending bool
-		err := readPublicationProviderTagContextTxWithAvailability(ctx, tx, before.context.ReleaseOwner.ID, position,
+		err = readPublicationProviderTagContextTxWithAvailability(ctx, tx, before.context.ReleaseOwner.ID, position,
 			source.Endpoint, ticket.ConfigurationIdentity, before.context.Release.ProviderKey, before.context.Position.ID.String(), &after, &pending)
 		if pending || errors.Is(err, ErrPublicationAdmissionConflict) {
 			continue

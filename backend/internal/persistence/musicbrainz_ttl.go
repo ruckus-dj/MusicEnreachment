@@ -74,6 +74,9 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 	}
 	lockKey := fmt.Sprintf("%s:%s:%s:%s", operation.Kind, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, *operation.ProviderCacheKey)
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+			return err
+		}
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("admit MusicBrainz TTL: lock output gate: %w", err)
 		}
@@ -303,6 +306,9 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 ) ([]MusicBrainzTTLCandidate, error) {
 	if sourceID == uuid.Nil || configurationIdentity == "" || ttl <= 0 || now.IsZero() || limit < 1 {
 		return nil, errors.New("invalid MusicBrainz TTL sweep")
+	}
+	if err := CheckCatalogEnabled(ctx, repository.db, "musicbrainz"); err != nil {
+		return nil, err
 	}
 	var candidates []MusicBrainzTTLCandidate
 	err := repository.db.NewRaw(`WITH candidates AS (

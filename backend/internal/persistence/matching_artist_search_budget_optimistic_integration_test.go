@@ -21,6 +21,7 @@ type mandatoryBudgetWriteHook struct {
 	rollback  bool
 	charge    bool
 	expire    bool
+	disable   bool
 	authority string
 	hits      int
 	err       error
@@ -40,7 +41,9 @@ func (h *mandatoryBudgetWriteHook) BeforeQuery(ctx context.Context, event *bun.Q
 		return ctx
 	}
 	defer func() { _ = tx.Rollback() }()
-	if h.authority != "" {
+	if h.disable {
+		_, err = tx.ExecContext(writer, `INSERT INTO catalog_policy(code,priority,enabled) VALUES ('musicbrainz',10,false)`)
+	} else if h.authority != "" {
 		var id string
 		err = tx.NewRaw(h.authority, h.fence.OperationID).Scan(writer, &id)
 		if err == nil {
@@ -73,7 +76,8 @@ func (*mandatoryBudgetWriteHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 func TestMandatoryArtistSearchAuthorityDuringDebitPostgreSQL(t *testing.T) {
 	const owner = `SELECT parent_run_id FROM matching_provider_dependency WHERE request_id=?`
 	for name, query := range map[string]string{
-		"parent": `UPDATE operation SET attempt=attempt+1 WHERE id=(` + owner + `) RETURNING id::text`,
+		"disabled": "",
+		"parent":   `UPDATE operation SET attempt=attempt+1 WHERE id=(` + owner + `) RETURNING id::text`,
 		"target": `UPDATE incoming_matching_generation SET requested_generation=requested_generation+1
 			WHERE current_run_id=(` + owner + `) RETURNING group_id::text`,
 		"source": `UPDATE provider_source SET endpoint='https://other.invalid'
@@ -83,11 +87,15 @@ func TestMandatoryArtistSearchAuthorityDuringDebitPostgreSQL(t *testing.T) {
 			t.Run(name+map[bool]string{true: "/rollback", false: "/commit"}[rollback], func(t *testing.T) {
 				t.Parallel()
 				run := prepareMandatoryArtistSearchBudget(t)
-				hook := &mandatoryBudgetWriteHook{db: run.db, fence: run.fence, rollback: rollback, authority: query,
+				hook := &mandatoryBudgetWriteHook{db: run.db, fence: run.fence, rollback: rollback, authority: query, disable: name == "disabled",
 					match: "UPDATE OPERATION SET MANDATORY_ARTIST_SEARCH_ATTEMPTS="}
 				count, err := persistence.NewProviderCacheRepository(run.db.WithQueryHook(hook)).ReserveMandatoryArtistSearchAttempt(run.ctx, run.fence)
+				want := persistence.ErrMandatoryArtistSearchStale
+				if name == "disabled" {
+					want = persistence.ErrCatalogDisabled
+				}
 				if hook.err != nil || hook.hits != 1 || (rollback && (err != nil || count != 1)) ||
-					(!rollback && (!errors.Is(err, persistence.ErrMandatoryArtistSearchStale) || count != 0)) {
+					(!rollback && (!errors.Is(err, want) || count != 0)) {
 					t.Fatalf("charge=%d err=%v hits=%d writer=%v", count, err, hook.hits, hook.err)
 				}
 				var saved int

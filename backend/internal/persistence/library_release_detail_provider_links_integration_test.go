@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -183,4 +184,235 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 	if links, ok := linksByPosition[positionC]; !ok || links == nil || len(links) != 0 {
 		t.Fatalf("catalog track-only position recording links = %+v (present %t), want an empty slice", links, ok)
 	}
+
+	// Both catalogs cover A. Only MusicBrainz covers B, which must still
+	// follow the album unless the user explicitly pins that position.
+	localRelease, localRecording := uuid.New(), uuid.New()
+	variant := uuid.New()
+	for _, row := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,'release-mb','Local')`, []any{localRelease, localProviderID}},
+		{`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,'recording-a','Local A')`, []any{localRecording, localProviderID}},
+		{testpostgres.ManualBindingSQL("release", 1), []any{localProviderID, localRelease, releaseID}},
+		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,123)`, []any{variant}},
+		{`INSERT INTO track_source(id,track_id,media_variant_id,selected,decision_method) VALUES (?,?,?,true,'manual')`, []any{uuid.New(), trackA, variant}},
+		{`INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id)
+		 VALUES (?,'manual',?,?,?,?,?)`, []any{positionA, uuid.New(), uuid.New(), uuid.New(), uuid.New(), variant}},
+	} {
+		if _, err := db.ExecContext(ctx, row.query, row.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, edge := range []struct {
+		provider, release, recording, track uuid.UUID
+		number                              int
+	}{
+		{localProviderID, localRelease, localRecording, trackA, 0},
+		{musicbrainz, musicbrainzRelease, musicbrainzRecordingA, trackA, 0},
+		{musicbrainz, musicbrainzRelease, musicbrainzRecordingB, trackB, 1},
+	} {
+		id := uuid.New()
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+			VALUES (?,?,?,?,0,?,?)`, id, edge.provider, edge.release, edge.recording, edge.number, []string{"1", "2"}[edge.number]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL("track", 1), edge.provider, id, edge.track); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const preserved = `SELECT jsonb_build_array(
+		(SELECT jsonb_agg(r ORDER BY provider_id) FROM provider_local_release r),
+		(SELECT jsonb_agg(t ORDER BY provider_id,provider_track_id) FROM provider_local_track t),
+		(SELECT jsonb_agg(s ORDER BY id) FROM track_source s),
+		(SELECT jsonb_agg(a ORDER BY position_id) FROM position_source_authority a),
+		(SELECT count(*) FROM publication_reconciliation_request))::text`
+	var before string
+	if err := db.NewRaw(preserved).Scan(ctx, &before); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewSetupManagerRepository(db)
+	for index, step := range []struct {
+		name, code        string
+		priority          int
+		enabled           bool
+		position, edition uuid.UUID
+		wantA, wantB      string
+	}{
+		{name: "default", wantA: "musicbrainz", wantB: "musicbrainz"},
+		{name: "prefer Local", code: "local", priority: 5, enabled: true, wantA: "local", wantB: "local"},
+		{name: "disable Local", code: "local", priority: 5, wantA: "musicbrainz", wantB: "musicbrainz"},
+		{name: "disable both", code: "musicbrainz", priority: 10},
+		{name: "restore MusicBrainz", code: "musicbrainz", priority: 10, enabled: true, wantA: "musicbrainz", wantB: "musicbrainz"},
+		{name: "restore Local", code: "local", priority: 5, enabled: true, wantA: "local", wantB: "local"},
+		{name: "pin album", edition: musicbrainzRelease, wantA: "musicbrainz", wantB: "musicbrainz"},
+		{name: "pin A", position: positionA, edition: localRelease, wantA: "local", wantB: "musicbrainz"},
+		{name: "reorder while pinned", code: "local", priority: 20, enabled: true, wantA: "local", wantB: "musicbrainz"},
+		{name: "restore priority", code: "local", priority: 5, enabled: true, wantA: "local", wantB: "musicbrainz"},
+		{name: "unpin A", position: positionA, wantA: "musicbrainz", wantB: "musicbrainz"},
+		{name: "unpin album", wantA: "local", wantB: "local"},
+	} {
+		if step.code != "" {
+			err = repo.SetCatalogPolicy(ctx, step.code, step.priority, step.enabled)
+		} else if index != 0 {
+			err = repo.SetMetadataEdition(ctx, releaseID, step.position, step.edition)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		for position, want := range map[uuid.UUID]string{positionA: step.wantA, positionB: step.wantB} {
+			got, err := readMetadataEdition(ctx, db, releaseID, position)
+			if err != nil || got.Code != want || got.Disabled != (want == "") {
+				t.Fatalf("%s position %s: edition=%+v err=%v, want %q", step.name, position, got, err, want)
+			}
+		}
+		var after string
+		if err := db.NewRaw(preserved).Scan(ctx, &after); err != nil || after != before {
+			t.Fatalf("%s changed bindings, audio or reconciliation: %v before=%s after=%s", step.name, err, before, after)
+		}
+	}
+	// A competing first admission owns the unique album key. Roll it
+	// back after a policy change so the waiting insert uses its previous
+	// statement snapshot. Its final optimistic check must reject that row.
+	for _, enabled := range []bool{true, false} {
+		blocker, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blocker.Rollback()
+		if _, err := saveAutomaticEdition(ctx, blocker, releaseID); err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		if err := blocker.NewRaw("SELECT pg_backend_pid()").Scan(ctx, &pid); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				return admitMetadataEdition(ctx, tx, releaseID, positionA, localRelease)
+			})
+		}()
+		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+		priority := 5
+		if enabled {
+			priority = 20
+		}
+		if err := repo.SetCatalogPolicy(ctx, "local", priority, enabled); err != nil {
+			t.Fatal(err)
+		}
+		if err := blocker.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("stale policy enabled=%v: %v", enabled, err)
+		}
+		if err := repo.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return admitMetadataEdition(ctx, tx, releaseID, positionA, musicbrainzRelease)
+	}); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("stale planned edition: %v", err)
+	}
+	// The album pin happens to agree with the automatic choice. An unpin
+	// racing the first admission must still retain an admitted album.
+	if err := repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, localRelease); err != nil {
+		t.Fatal(err)
+	}
+	first, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Rollback()
+	if err := admitMetadataEdition(ctx, first, releaseID, positionA, localRelease); err != nil {
+		t.Fatal(err)
+	}
+	var firstPID int
+	if err := first.NewRaw("SELECT pg_backend_pid()").Scan(ctx, &firstPID); err != nil {
+		t.Fatal(err)
+	}
+	unpinned := make(chan error, 1)
+	go func() { unpinned <- repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, uuid.Nil) }()
+	waitForPublicationNamespaceBlocker(t, ctx, db, firstPID, unpinned)
+	if err := first.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-unpinned; err != nil {
+		t.Fatal(err)
+	}
+	const stored = `SELECT admitted AND NOT pinned FROM metadata_edition WHERE release_id=? AND position_id IS NULL`
+	var automatic bool
+	if err := db.NewRaw(stored, releaseID).Scan(ctx, &automatic); err != nil || !automatic {
+		t.Fatalf("unpin lost admitted state: %v %v", automatic, err)
+	}
+	if err := repo.SetCatalogPolicy(ctx, "local", 20, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readMetadataEdition(ctx, db, releaseID, positionB); err != nil || got.ProviderReleaseID != localRelease {
+		t.Fatalf("admitted album lost its edition: %+v, %v", got, err)
+	}
+	if err := repo.SetCatalogPolicy(ctx, "musicbrainz", 10, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uuid.UUID{localRelease, uuid.Nil} {
+		if err := repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.NewRaw(stored, releaseID).Scan(ctx, &automatic); err != nil || !automatic {
+		t.Fatalf("offline unpin lost admitted state: %v %v", automatic, err)
+	}
+	if err := repo.SetCatalogPolicy(ctx, "musicbrainz", 10, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetMetadataEdition(ctx, releaseID, positionB, localRelease); err == nil {
+		t.Fatal("pinned Local without an exact position binding")
+	}
+	if err := repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, uuid.New()); err == nil {
+		t.Fatal("pinned an unbound release")
+	}
+	// Two positions share the admitted edition. A concurrent position pin
+	// invalidates only the affected plan and must not wait for readers.
+	admission, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admission.Rollback()
+	if err := admitMetadataEdition(ctx, admission, releaseID, positionA, localRelease); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout='2s'"); err != nil {
+			return err
+		}
+		return admitMetadataEdition(ctx, tx, releaseID, positionB, localRelease)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := readMatchingRecheckProtection(ctx, admission, releaseID, positionA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetMetadataEdition(ctx, releaseID, positionA, musicbrainzRelease); err != nil {
+		t.Fatal(err)
+	}
+	if err := admitMetadataEdition(ctx, admission, releaseID, positionA, localRelease); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("accepted stale position edition: %v", err)
+	}
+	if err := admission.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readMetadataEdition(ctx, db, releaseID, positionA); err != nil || got.ProviderReleaseID != musicbrainzRelease {
+		t.Fatalf("concurrent position pin: %+v, %v", got, err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return validateMatchingRecheckMoveProtection(ctx, tx, releaseID, positionA, matchingRecheckPublicationPredecessorWitness{LocalProtectionDigest: digest})
+	}); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("accepted stale move protection after concurrent pin: %v", err)
+	}
+
 }

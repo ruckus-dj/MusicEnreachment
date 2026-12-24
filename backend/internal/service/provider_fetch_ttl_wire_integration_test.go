@@ -76,7 +76,7 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 				}
 				setChecked(now.Add(-ttl - time.Minute))
 				pool := providerpool.New(1, 0)
-				client := musicbrainz.NewGovernedHTTPClientWithSelfHostedPool(nil, pool)
+				client := musicbrainz.NewCatalogHTTPClient(nil, pool, nil)
 				held, err := client.Get(server.URL + "/hold")
 				if err != nil {
 					t.Fatal(err)

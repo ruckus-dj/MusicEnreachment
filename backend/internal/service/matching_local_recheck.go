@@ -140,7 +140,11 @@ func (service *MatchingLocalRecheckService) dispatch(ctx context.Context, target
 		}
 		return fmt.Errorf("resolve MusicBrainz provider source: %w", err)
 	}
-	return service.repository.DispatchMatchingLocalRecheck(ctx, *target, source, service.river)
+	err = service.repository.DispatchMatchingLocalRecheck(ctx, *target, source, service.river)
+	if errors.Is(err, persistence.ErrCatalogDisabled) {
+		return service.postpone(ctx, *target, matchingLocalRecheckOutageDelay)
+	}
+	return err
 }
 
 // ExecuteMatchingLocalRecheckFetch reads the current provider and target

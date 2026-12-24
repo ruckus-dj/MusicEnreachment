@@ -13,7 +13,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -53,7 +55,7 @@ func TestLibraryMetadataLyricsHTTPPostgreSQL(t *testing.T) {
 	request := func(method, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		if method == http.MethodPatch {
+		if method == http.MethodPatch || method == http.MethodPut {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		response := httptest.NewRecorder()
@@ -130,5 +132,55 @@ func TestLibraryMetadataLyricsHTTPPostgreSQL(t *testing.T) {
 		if observed.Revision != 3 || field.State != librarymetadata.StateExplicitEmpty || field.Value != nil || field.Authority != librarymetadata.AuthorityManual || field.Provenance.Kind != librarymetadata.ProvenanceManual {
 			t.Fatalf("explicit-empty round trip=%+v", observed)
 		}
+	}
+
+	// Changing the metadata edition must preserve the manual clear on this position.
+	editionID := uuid.New()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES(?,?,?,'Local edition')`, editionID, catalogdb.LocalProviderID, editionID.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), testpostgres.ManualBindingSQL("release", 1), catalogdb.LocalProviderID, editionID, releaseID); err != nil {
+		t.Fatal(err)
+	}
+	store := persistence.NewSettingsRepository(db)
+	registry := settings.New(store, nil)
+	platform, err := registry.InitializePlatform(t.Context(), settings.Platform{GOOS: "linux", GOARCH: "amd64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.CompleteSetup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	handler = HandlerWithDependencies(Dependencies{
+		Setup: service.NewSetup(store, registry, platform, nil, nil), CatalogSettings: persistence.NewSetupManagerRepository(db),
+		LibraryMetadata: service.NewLibraryMetadataService(persistence.NewLibraryRepository(db)),
+	})
+	metadataPath := path
+	album := "/library/releases/" + releaseID.String() + "/metadata-edition"
+	position := album + "?position_id=" + positionID.String()
+	pin := `{"provider_release_id":"` + editionID.String() + `"}`
+	for _, step := range []struct {
+		method, path, body string
+		status             int
+		contains           string
+	}{
+		{"PUT", "/settings/catalogs/local", `{"priority":1,"enabled":false}`, 204, ""},
+		{"GET", "/settings/catalogs", "", 200, `"enabled":false`},
+		{"GET", album, "", 200, `"disabled":true`},
+		{"PUT", album, pin, 204, ""},
+		{"GET", position, "", 200, `"album_pin":"` + editionID.String() + `"`},
+		{"PUT", position, pin, 409, ""},
+		{"DELETE", album, "", 204, ""},
+		{"GET", position, "", 200, `"disabled":true`},
+	} {
+		path = step.path
+		response = request(step.method, step.body)
+		if response.Code != step.status || !strings.Contains(response.Body.String(), step.contains) {
+			t.Fatalf("%s %s: %d %s", step.method, path, response.Code, response.Body)
+		}
+	}
+	path = metadataPath
+	if got := read(); got.Revision != 3 || got.Envelope.Desired["synced_lyrics"].State != librarymetadata.StateExplicitEmpty {
+		t.Fatalf("edition changed manual lyrics: %+v", got)
 	}
 }

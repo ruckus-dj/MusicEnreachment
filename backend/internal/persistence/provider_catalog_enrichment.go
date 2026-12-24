@@ -56,6 +56,12 @@ func (repository *ProviderCacheRepository) DispatchMusicBrainzEnrichmentPage(ctx
 func (repository *ProviderCacheRepository) dispatchMusicBrainzEnrichmentKind(ctx context.Context, client RiverInserter, source ProviderSource, kind string, limit int) (int, error) {
 	var inserted int
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+			if errors.Is(err, ErrCatalogDisabled) {
+				return nil
+			}
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return err
 		}

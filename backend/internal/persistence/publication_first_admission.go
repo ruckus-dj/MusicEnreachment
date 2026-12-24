@@ -77,6 +77,7 @@ type AutomaticAlbumPositionAdmission struct {
 }
 
 type firstPublicationAdmissionHook struct {
+	metadataReleaseID        uuid.UUID
 	digest                   string
 	prepare                  PrepareFirstPublicationAdmission
 	sourceSelection          *FirstPublicationSourceSelection
@@ -375,6 +376,9 @@ func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context
 	})
 	if err != nil {
 		return nil, err
+	}
+	if request.firstAdmission != nil {
+		request.firstAdmission.metadataReleaseID = snapshot.Context.MetadataReleaseID
 	}
 	// Detach every mutable request component before handing it to service code.
 	plannerRequest := *request

@@ -35,7 +35,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulArtistBrowse(ctx conte
 	return repository.applySuccessfulDiscovery(ctx, response, nil, nil, func(ctx context.Context, tx bun.Tx) error {
 		return enqueueArtistCardTx(ctx, tx, client, MusicBrainzArtistCardArgs{
 			SourceID: ticket.ProviderSourceID, ConfigurationIdentity: ticket.ConfigurationIdentity, ArtistMBID: id.String(),
-		})
+		}, false)
 	})
 }
 

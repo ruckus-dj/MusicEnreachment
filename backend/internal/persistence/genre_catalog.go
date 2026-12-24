@@ -351,6 +351,12 @@ func (repository *GenreCatalogRepository) DispatchDueRefreshWithRetired(ctx cont
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("lock output admission gate: %w", err)
 		}
+		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+			if errors.Is(err, ErrCatalogDisabled) {
+				return nil
+			}
+			return err
+		}
 		var dueAt *time.Time
 		var request GenreCatalogRefreshRequest
 		dest := append(request.scanFields(), &dueAt)
@@ -438,6 +444,9 @@ func (repository *GenreCatalogRepository) createRefreshOperation(
 ) (int64, uuid.UUID, error) {
 	if repository.operations == nil {
 		return 0, uuid.Nil, fmt.Errorf("genre catalog operation repository is unavailable")
+	}
+	if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+		return 0, uuid.Nil, err
 	}
 	operation := &Operation{ID: uuid.New(), Kind: "refresh_genre_catalog_v1", State: "queued", Stage: "queued", InputSnapshot: json.RawMessage(`{}`), Attempt: 1}
 	if err := repository.operations.CreateOperationWith(ctx, tx, operation); err != nil {

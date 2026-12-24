@@ -23,7 +23,7 @@ type matchingRecheckManualOwner struct {
 	Override map[string]json.RawMessage            `json:"override,omitempty"`
 }
 
-// readMatchingRecheckProtection reads only local manual authority at a receipt
+// readMatchingRecheckProtection reads local manual authority and edition selection at a receipt
 // destination. It takes no row or advisory locks; the caller owns any fences.
 func readMatchingRecheckProtection(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID) (string, error) {
 	if releaseID == uuid.Nil || positionID == uuid.Nil {
@@ -80,13 +80,21 @@ func readMatchingRecheckProtection(ctx context.Context, tx bun.Tx, releaseID, po
 		return "", fmt.Errorf("read matching recheck tag protection: %w", err)
 	}
 
+	choice, err := readMetadataEdition(ctx, tx, releaseID, positionID)
+	if err != nil {
+		return "", err
+	}
 	snapshot := struct {
+		Catalog          string
 		Version          int
 		Owners           []matchingRecheckManualOwner
 		TagProtection    PublicationProviderTagProtection
 		TrackCredits     json.RawMessage
 		RecordingCredits json.RawMessage
 	}{
+		// A technical rebind within the catalog must not invalidate frozen
+		// tags. Its new projection is handled by reconciliation.
+		Catalog:          choice.Code,
 		Version:          1,
 		Owners:           make([]matchingRecheckManualOwner, 0, 4),
 		TagProtection:    tagProtection,

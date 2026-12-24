@@ -17,13 +17,14 @@ type SelectionRepository interface {
 type Candidates = domain.CatalogCandidates[catalogdb.MatchingRelease, domain.LocalSelectionEvidence]
 
 type Catalog[Member any] struct {
-	Repository SelectionRepository
+	CheckEnabled func(context.Context) error
+	Repository   SelectionRepository
 	// Rank must use only frozen member and header evidence inside the snapshot.
 	Rank func([]Member, []catalogdb.MatchingLocalSelectionHeader) ([]string, error)
 }
 
-// Candidates always reads the authoritative Local snapshot. There is no
-// external cache to bypass or refresh in any mode.
+// Candidates uses the authoritative Local snapshot. Cache-only reads remain
+// available when the catalog is disabled for new searches.
 func (catalog Catalog[Member]) Candidates(ctx context.Context, members []Member, mode domain.CatalogMode) (Candidates, error) {
 	switch mode {
 	case domain.Default, domain.ForceRefresh, domain.CacheOnly:
@@ -32,6 +33,11 @@ func (catalog Catalog[Member]) Candidates(ctx context.Context, members []Member,
 	}
 	if catalog.Repository == nil || catalog.Rank == nil {
 		return Candidates{}, errors.New("local matching selection is unavailable")
+	}
+	if mode != domain.CacheOnly && catalog.CheckEnabled != nil {
+		if err := catalog.CheckEnabled(ctx); err != nil {
+			return Candidates{}, err
+		}
 	}
 	var result Candidates
 	selection, err := catalog.Repository.ReadMatchingLocalSelection(ctx, func(headers []catalogdb.MatchingLocalSelectionHeader) ([]uuid.UUID, error) {

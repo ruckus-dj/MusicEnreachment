@@ -218,7 +218,10 @@ func Run(ctx context.Context, config Config) error {
 	outputReset := service.NewOutputReset(setupManagerRepository, settings.NewResetFilesystem(), []string{"analysis", "publication", "checks", "media"}).WithPublicationCoordinator(publicationCoordinator)
 	musicBrainzGate := musicbrainz.NewPublicRateGate()
 	selfHostedPool := providerpool.New(musicbrainz.SelfHostedHTTPLimit(load.MusicBrainzSelfHostedConcurrency), 0)
-	governedHTTPClient := musicbrainz.NewGovernedHTTPClientWithSelfHostedPool(musicBrainzGate, selfHostedPool)
+	checkMusicBrainz := func(ctx context.Context) error {
+		return persistence.CheckCatalogEnabled(ctx, db, "musicbrainz")
+	}
+	governedHTTPClient := musicbrainz.NewCatalogHTTPClient(musicBrainzGate, selfHostedPool, checkMusicBrainz)
 	connectivityChecker := musicbrainz.NewClientWithHTTPClient(governedHTTPClient)
 	acoustIDHTTPClient := &http.Client{Transport: acoustid.NewPublicTransport(nil), Timeout: acoustid.RequestTimeout}
 	acoustIDVerifier := acoustid.NewClient(acoustIDHTTPClient, nil)
@@ -337,6 +340,9 @@ func Run(ctx context.Context, config Config) error {
 		WithRiverInserter(riverSlot).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
 	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(local.Catalog[persistence.MatchingAcquisitionCapturedMember]{
+		CheckEnabled: func(ctx context.Context) error {
+			return persistence.CheckCatalogEnabled(ctx, db, "local")
+		},
 		Repository: persistence.NewMatchingLocalCatalogRepository(db),
 		Rank:       service.RankLocalHeaders,
 	})
@@ -444,6 +450,7 @@ func Run(ctx context.Context, config Config) error {
 	queueLimits := jobs.NewQueueWorkerLimits(jobs.WorkerCapacity{
 		SourceAnalysis:            sourceFileConcurrency,
 		MusicBrainzSelfHosted:     load.MusicBrainzSelfHostedConcurrency,
+		CheckMusicBrainz:          checkMusicBrainz,
 		MusicBrainzUsesSelfHosted: usesSelfHostedMusicBrainz(musicBrainzTarget.Mode, musicBrainzTarget.BaseURL),
 		QueueWorkers:              load.QueueWorkers,
 	})
@@ -840,7 +847,7 @@ func Run(ctx context.Context, config Config) error {
 	router.Get("/health/live", api.Liveness)
 	router.Get("/health/ready", api.Readiness(sqldb, platform))
 	router.Mount("/api", api.HandlerWithDependencies(api.Dependencies{
-		Setup: setup, BackgroundLoad: registry, ProviderFactory: providerFactory, Catalog: toolCatalog, InstallOperations: installOperations,
+		Setup: setup, BackgroundLoad: registry, CatalogSettings: setupManagerRepository, ProviderFactory: providerFactory, Catalog: toolCatalog, InstallOperations: installOperations,
 		Installations: installations, MoveTools: moveTools, Operations: apiOperations, OperationsPipeline: operationsPipeline,
 		DataChanges: dataChanges,
 		SourceRoots: sourceRoots, SourceLocations: sourceLocations, SourceScan: sourceScan,

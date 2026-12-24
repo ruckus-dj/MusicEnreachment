@@ -763,6 +763,13 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	if err := validatePublicationOperationOwnership(ctx, tx, operationID); err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: %w", err)
 	}
+	// Recheck after the attempt and its dependencies are written. A stale
+	// edition rolls back the entire admission including the River job.
+	if request.firstAdmission != nil {
+		if err := admitMetadataEdition(ctx, tx, request.ExpectedReleaseID, request.PositionID, request.firstAdmission.metadataReleaseID); err != nil {
+			return uuid.Nil, err
+		}
+	}
 	return operationID, nil
 }
 

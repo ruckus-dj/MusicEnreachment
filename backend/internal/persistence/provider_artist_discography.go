@@ -454,7 +454,7 @@ func (repository *ProviderCacheRepository) EnqueueArtistCardForDiscographyOwner(
 		if !current {
 			return errors.New("artist discography: enrichment predecessor changed")
 		}
-		return enqueueArtistCardTx(ctx, tx, client, args)
+		return enqueueArtistCardTx(ctx, tx, client, args, false)
 	})
 }
 
@@ -564,7 +564,7 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		}
 		if err := enqueueArtistCardTx(ctx, tx, completion.ArtistCardInserter, MusicBrainzArtistCardArgs{
 			SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist.String(),
-		}); err != nil {
+		}, false); err != nil {
 			return err
 		}
 		return nil

@@ -48,6 +48,9 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 	}
 	ttl, now := time.Duration(hours)*time.Hour, time.Now().UTC()
 	candidates, err := sweep.repository.ListMusicBrainzTTLDue(ctx, source.ID, source.ConfigurationIdentity, ttl, now, musicBrainzTTLSweepBudget)
+	if errors.Is(err, persistence.ErrCatalogDisabled) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

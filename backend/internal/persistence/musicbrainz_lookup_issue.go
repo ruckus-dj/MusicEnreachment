@@ -28,11 +28,30 @@ type MusicBrainzLookupIssue struct {
 	CanRematch      bool   `bun:"can_rematch"`
 }
 
-// ReleaseMusicBrainzLookupIssueDelivery makes the unsettled lookup delivery
-// retryable after a failed observation transaction.
-func (repository *ProviderCacheRepository) ReleaseMusicBrainzLookupIssueDelivery(ctx context.Context, fence ProviderDeliveryFence) error {
-	_, err := repository.ReleaseMusicBrainzLookupDeliveryForRetry(ctx, fence)
-	return err
+// PauseMusicBrainzDelivery releases a pre-dispatch claim without settling its
+// dependencies. A completed reservation is refundable only for this exact epoch.
+func (repository *ProviderCacheRepository) PauseMusicBrainzDelivery(ctx context.Context, fence ProviderDeliveryFence, budget *MandatoryArtistSearchBudget, reserved int, retryAt time.Time) (bool, error) {
+	if budget != nil {
+		if reserved == 0 {
+			return repository.DeferMandatoryArtistSearch(ctx, fence, budget.Attempts, retryAt)
+		}
+		return repository.deferMandatoryArtistSearch(ctx, fence, reserved, retryAt, budget)
+	}
+	// A paused queue can outlast the direct lookup window. Start its clock
+	// on resume, without resetting River attempts or replacing the job.
+	result, err := repository.db.ExecContext(ctx, operationWriteSQL(`UPDATE operation
+		SET provider_delivery_claimed_at=NULL, provider_execution_epoch=provider_execution_epoch+1,
+			state='queued', stage='queued', started_at=NULL, updated_at=clock_timestamp()
+		WHERE id=? AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
+		AND kind IN ('provider_artist_lookup','provider_release_lookup','provider_recording_lookup',
+			'provider_artist_search','provider_release_search','provider_recording_search','provider_artist_release_browse')
+		AND NOT mandatory_artist_search AND state='running' AND provider_delivery_claimed_at IS NOT NULL`),
+		fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch)
+	if err != nil {
+		return false, fmt.Errorf("pause MusicBrainz delivery: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	return rows == 1, err
 }
 
 // ReleaseMusicBrainzLookupDeliveryForRetry invalidates only the exact running

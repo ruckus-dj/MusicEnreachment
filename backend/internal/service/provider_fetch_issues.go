@@ -75,9 +75,10 @@ func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Cont
 		if operation.RiverJobID != nil {
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			cause = deliverydiagnostic.WithCleanup(cause, service.cache.ReleaseMusicBrainzLookupIssueDelivery(releaseCtx, persistence.ProviderDeliveryFence{
+			_, releaseErr := service.cache.ReleaseMusicBrainzLookupDeliveryForRetry(releaseCtx, persistence.ProviderDeliveryFence{
 				OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch,
-			}))
+			})
+			cause = deliverydiagnostic.WithCleanup(cause, releaseErr)
 		}
 		return true, cause
 	}

@@ -1,0 +1,162 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+)
+
+type CatalogSettingsRepository interface {
+	ReadCatalogPolicies(context.Context) ([]persistence.CatalogPolicy, error)
+	SetCatalogPolicy(context.Context, string, int, bool) error
+	ReadMetadataEditionSettings(context.Context, uuid.UUID, uuid.UUID) (persistence.MetadataEditionSettings, error)
+	SetMetadataEdition(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+}
+
+type catalogPoliciesOutput struct{ Body []persistence.CatalogPolicy }
+
+type catalogPolicyInput struct {
+	Code string `path:"code" enum:"musicbrainz,local"`
+	Body catalogPolicyUpdate
+}
+
+type catalogPolicyUpdate struct {
+	Priority int  `json:"priority" minimum:"1" maximum:"2147483647" doc:"Lower numbers rank first. MusicBrainz wins ties."`
+	Enabled  bool `json:"enabled"`
+}
+
+type MetadataEditionTarget struct {
+	ReleaseID  uuid.UUID `path:"release_id"`
+	PositionID string    `query:"position_id" format:"uuid" doc:"Omit to address the album."`
+}
+
+type metadataEditionInput struct {
+	MetadataEditionTarget
+	Body metadataEditionPin
+}
+
+type metadataEditionPin struct {
+	ProviderReleaseID uuid.UUID `json:"provider_release_id"`
+}
+
+type metadataEditionOutput struct {
+	Body persistence.MetadataEditionSettings
+}
+
+func (target MetadataEditionTarget) position() (uuid.UUID, error) {
+	if target.ReleaseID == uuid.Nil {
+		return uuid.Nil, huma.Error400BadRequest("invalid release ID")
+	}
+	if target.PositionID == "" {
+		return uuid.Nil, nil
+	}
+	id, err := uuid.Parse(target.PositionID)
+	if err != nil || id == uuid.Nil {
+		return uuid.Nil, huma.Error400BadRequest("invalid position ID")
+	}
+	return id, nil
+}
+
+func registerCatalogSettings(api huma.API, deps Dependencies) {
+	store := deps.CatalogSettings
+	check := func(ctx context.Context, write bool) error {
+		if store == nil {
+			return huma.Error503ServiceUnavailable("catalog settings are unavailable")
+		}
+		if !write {
+			return nil
+		}
+		if err := requireSetupComplete(ctx, deps.Setup); err != nil {
+			return err
+		}
+		return requireSupportedPlatform(deps.Setup)
+	}
+	const policies = "/settings/catalogs"
+	huma.Register(api, huma.Operation{
+		OperationID: "get-catalog-policies", Method: http.MethodGet, Path: policies,
+		Summary: "Read catalog priorities and availability", Tags: []string{"Settings"},
+	}, func(ctx context.Context, _ *struct{}) (*catalogPoliciesOutput, error) {
+		if err := check(ctx, false); err != nil {
+			return nil, err
+		}
+		values, err := store.ReadCatalogPolicies(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("failed to read catalog policies")
+		}
+		return &catalogPoliciesOutput{Body: values}, nil
+	})
+	huma.Register(api, huma.Operation{
+		OperationID: "update-catalog-policy", Method: http.MethodPut, Path: policies + "/{code}",
+		Summary: "Set catalog policy for new decisions", Tags: []string{"Settings"}, DefaultStatus: http.StatusNoContent,
+		Errors: []int{http.StatusConflict, http.StatusServiceUnavailable},
+	}, func(ctx context.Context, input *catalogPolicyInput) (*struct{}, error) {
+		if err := check(ctx, true); err != nil {
+			return nil, err
+		}
+		if err := store.SetCatalogPolicy(ctx, input.Code, input.Body.Priority, input.Body.Enabled); err != nil {
+			return nil, huma.Error500InternalServerError("failed to save catalog policy")
+		}
+		return nil, nil
+	})
+
+	const path = "/library/releases/{release_id}/metadata-edition"
+	huma.Register(api, huma.Operation{
+		OperationID: "get-metadata-edition", Method: http.MethodGet, Path: path,
+		Summary: "Read bound editions, effective selection and pins", Tags: []string{"Library"}, Errors: []int{400, 404, 503},
+	}, func(ctx context.Context, input *MetadataEditionTarget) (*metadataEditionOutput, error) {
+		if err := check(ctx, false); err != nil {
+			return nil, err
+		}
+		position, err := input.position()
+		if err != nil {
+			return nil, err
+		}
+		result, err := store.ReadMetadataEditionSettings(ctx, input.ReleaseID, position)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, huma.Error404NotFound("release or position not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError("failed to read metadata edition")
+		}
+		return &metadataEditionOutput{Body: result}, nil
+	})
+	save := func(ctx context.Context, target MetadataEditionTarget, edition uuid.UUID) (*struct{}, error) {
+		if err := check(ctx, true); err != nil {
+			return nil, err
+		}
+		position, err := target.position()
+		if err != nil {
+			return nil, err
+		}
+		err = store.SetMetadataEdition(ctx, target.ReleaseID, position, edition)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil, huma.Error404NotFound("release not found")
+		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
+			return nil, huma.Error409Conflict("edition is not bound to this release or position")
+		case err != nil:
+			return nil, huma.Error500InternalServerError("failed to save metadata edition")
+		}
+		return nil, nil
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "pin-metadata-edition", Method: http.MethodPut, Path: path,
+		Summary: "Pin a bound edition for an album or position", Tags: []string{"Library"}, DefaultStatus: http.StatusNoContent, Errors: []int{400, 404, 409, 503},
+	}, func(ctx context.Context, input *metadataEditionInput) (*struct{}, error) {
+		if input.Body.ProviderReleaseID == uuid.Nil {
+			return nil, huma.Error400BadRequest("invalid provider release ID")
+		}
+		return save(ctx, input.MetadataEditionTarget, input.Body.ProviderReleaseID)
+	})
+	huma.Register(api, huma.Operation{
+		OperationID: "unpin-metadata-edition", Method: http.MethodDelete, Path: path,
+		Summary: "Remove the pin for an album or position", Tags: []string{"Library"}, DefaultStatus: http.StatusNoContent, Errors: []int{400, 404, 409, 503},
+	}, func(ctx context.Context, input *MetadataEditionTarget) (*struct{}, error) {
+		return save(ctx, *input, uuid.Nil)
+	})
+}

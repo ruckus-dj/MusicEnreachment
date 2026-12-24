@@ -30,6 +30,7 @@ func (*bootstrapWorker) Work(context.Context, *river.Job[BootstrapArgs]) error {
 type WorkerCapacity struct {
 	SourceAnalysis            int
 	MusicBrainzSelfHosted     int
+	CheckMusicBrainz          func(context.Context) error
 	MusicBrainzUsesSelfHosted bool
 	QueueWorkers              map[string]int
 }
